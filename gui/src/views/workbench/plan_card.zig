@@ -76,7 +76,14 @@ pub fn parsePlan(a: std.mem.Allocator, e: b.p.Entry) !?PlanData {
         var lines = std.mem.splitScalar(u8, doc.trailing, '\n');
         while (lines.next()) |line| if (markdownStep(line)) |step| try steps.append(a, step);
     }
-    if (steps.items.len == 0) return null;
+    if (steps.items.len == 0) {
+        // Markdown-only implementation plans (e.g. prose without bullets) still render an Implementation plan card.
+        const raw_body = t.trim(if (doc.root == .null) doc.trailing else t.string(doc.args, &.{ "explanation", "plan", "summary", "text" }));
+        if (t.nameIs(e.Kind, "plan") and raw_body.len > 0) {
+            return .{ .steps = &.{}, .explanation = raw_body };
+        }
+        return null;
+    }
     var explanation = t.string(doc.args, &.{"explanation"});
     if (explanation.len == 0) explanation = t.string(t.field(doc.args, &.{"plan"}), &.{"explanation"});
     var data: PlanData = .{ .steps = steps.items, .explanation = t.trim(explanation) };
@@ -159,8 +166,8 @@ fn inlineHeaderContent(f: *b.Frame, r: b.R, plan: PlanData, open: bool) !void {
 
     const title = f.s.tr("Execution plan", "执行计划");
     const title_x = tile.right() + 8;
-    const title_w = @min(r.right() - title_x, try b.textWidth(c, title, 12.5, .semibold));
-    try c.labelWeight(rect(title_x, r.y, title_w, r.h), title, 12.5, .semibold, p.text, false);
+    const title_w = @min(r.right() - title_x, try b.textWidth(c, title, 12.5, .medium));
+    try c.labelWeight(rect(title_x, r.y, title_w, r.h), title, 12.5, .medium, p.text, false);
     const badges_x = title_x + title_w + 8;
     const badges_end = try planProgressBadges(f, rect(badges_x, tile.y, r.right() - badges_x, tile.h), plan, null);
     if (!open) if (plan.current()) |step| {

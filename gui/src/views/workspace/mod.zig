@@ -209,6 +209,7 @@ pub const WorkspaceAction = union(enum) {
     terminal_input: []const u8,
     terminal_resize: struct { cols: u16, rows: u16 },
     terminal_restart,
+    terminal_close,
     terminal_open_settings,
     terminal_clear,
     terminal_split_h,
@@ -368,7 +369,7 @@ const entries = [_]Entry{
     .{ .key = .{ .tab = .files }, .short = "Files", .zh_short = "文件", .en = "File explorer", .zh = "文件浏览器", .desc = "Browse files, edit code, and preview Markdown", .zh_desc = "浏览文件、编辑代码和预览 Markdown", .icon = .folder },
     .{ .key = .{ .tab = .changes }, .short = "Changes", .zh_short = "变更", .en = "Review & diff", .zh = "审查与差异", .desc = "Inspect working tree diffs and review changes", .zh_desc = "查看工作区差异并审查变更", .icon = .file_diff },
     .{ .key = .{ .tab = .github }, .short = "PR", .zh_short = "PR", .en = "Pull Requests", .zh = "拉取请求", .desc = "Review PRs, replies, CI monitor & repair, and merge", .zh_desc = "审查、回复与合并拉取请求", .icon = .git_pr },
-    .{ .key = .{ .tab = .github, .issues = true }, .short = "Issues", .zh_short = "议题", .en = "Issues", .zh = "议题", .desc = "Browse, reply to, and dispatch GitHub Issues to Agent", .zh_desc = "查看、回复或委派 GitHub 议题", .icon = .alert_triangle },
+    .{ .key = .{ .tab = .github, .issues = true }, .short = "Issues", .zh_short = "议题", .en = "Issues", .zh = "议题", .desc = "Browse, reply to, and dispatch GitHub Issues to Agent", .zh_desc = "查看、回复或委派 GitHub 议题", .icon = .circle_alert },
     .{ .key = .{ .tab = .browser }, .short = "Browser", .zh_short = "浏览器", .en = "Browser", .zh = "浏览器", .desc = "Preview local dev servers and web pages", .zh_desc = "预览本地开发服务和网页", .icon = .globe },
     .{ .key = .{ .tab = .runs }, .short = "Runs", .zh_short = "运行", .en = "Background runs", .zh = "后台运行", .desc = "Inspect agent turns and verification checks", .zh_desc = "查看智能体回合与验证检查", .icon = .activity },
     .{ .key = .{ .tab = .handoffs }, .short = "Handoffs", .zh_short = "移交", .en = "Handoffs", .zh = "任务移交", .desc = "Inspect delegated tasks and handoffs", .zh_desc = "查看委派的任务与移交", .icon = .git_fork },
@@ -410,13 +411,20 @@ const DockIndicator = struct {
         };
         if (n > 0) {
             const text = try std.fmt.allocPrint(c.temp(), "{d}", .{n});
-            const size = try c.text.measure(text, .{ .px = 10.5 * c.scale, .mono = true, .weight = if (launcher) w.numericWeight(600) else .regular }, 0);
+            const size = try c.text.measure(text, .{ .px = 10.5 * c.scale, .mono = true, .weight = if (launcher) .medium else .regular }, 0);
             return .{ .text = text, .width = size.width / c.scale + if (launcher) @as(f32, 11) else 0 };
         }
         if (!launcher and key.tab == .terminal and s.terminal.terminal != null and !s.terminal.exited) return .{ .dot = c.palette.success, .width = 5 };
         if (!launcher and key.tab == .github and !key.issues) {
-            const status = if (s.git.pr_detail) |pr| pr.CheckSummary else "";
-            const col = if (std.mem.eql(u8, status, "fail")) c.palette.danger else if (std.mem.eql(u8, status, "pending")) c.palette.warning else if (std.mem.eql(u8, status, "pass")) c.palette.success else if ((status.len > 0 and !std.mem.eql(u8, status, "none")) or s.git.watched_prs.count() != 0) c.palette.accent else return .{};
+            const status = blk: {
+                if (s.git.pr_detail) |pr| if (pr.CheckSummary.len > 0) break :blk pr.CheckSummary;
+                for (s.git.pull_requests) |pr| if (pr.is_current_branch and pr.check_summary.len > 0) break :blk pr.check_summary;
+                break :blk "";
+            };
+            const has_branch_pr = for (s.git.pull_requests) |pr| {
+                if (pr.is_current_branch) break true;
+            } else false;
+            const col = if (std.mem.eql(u8, status, "fail")) c.palette.danger else if (std.mem.eql(u8, status, "pending")) c.palette.warning else if (std.mem.eql(u8, status, "pass")) c.palette.success else if ((status.len > 0 and !std.mem.eql(u8, status, "none")) or s.git.watched_prs.count() != 0 or has_branch_pr) c.palette.accent else return .{};
             return .{ .dot = col, .width = 5 };
         }
         return .{};
@@ -426,7 +434,7 @@ const DockIndicator = struct {
         if (b.text.len == 0) return;
         const r = w.rect(x, cy - 7.5, b.width, 15);
         if (launcher) try c.box(r, 7.5, ui.theme.withAlpha(c.palette.accent_surface, 0.85));
-        try c.labelStyled(r, b.text, .{ .px = 10.5, .mono = true, .weight = if (launcher) w.numericWeight(600) else .regular, .align_x = .center, .color = if (launcher) c.palette.accent else c.palette.text_subtle });
+        try c.labelStyled(r, b.text, .{ .px = 10.5, .mono = true, .weight = if (launcher) .medium else .regular, .align_x = .center, .color = if (launcher) c.palette.accent else c.palette.text_subtle });
     }
 };
 fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
@@ -490,7 +498,7 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
     const highlight = try c.slidingHighlight(w.childId(launcher_menu_id, 99), hover_rect, c.focus_visible);
     if (highlight.alpha > 0) {
         const hl_r = w.rect(x + highlight.r.x, y + highlight.r.y, highlight.r.w, highlight.r.h);
-        try c.box(hl_r, 11, ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * highlight.alpha));
+        try ui.glass.paintGlassRowHighlight(c, hl_r, 11, 0, highlight.alpha);
     }
     for (entries, 0..) |entry, i| {
         const row = w.rect(x, y, width, 54);
@@ -504,8 +512,8 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
         try c.icon(.chevron_right, w.rect(tail - 12.5, row.y + 20.75, 12.5, 12.5), c.palette.text_subtle);
         if (i < 8) {
             const hint = w.rect(tail - 47.5, row.y + 16, 22, 22);
-            try c.border(hint, 6, c.palette.surface, c.palette.border_subtle, 1);
-            try c.labelStyled(hint, "FDPIBRHT"[i..][0..1], .{ .px = 10.5, .weight = w.numericWeight(600), .mono = true, .align_x = .center, .color = c.palette.text_muted });
+            try c.border(hint, 6, ui.theme.withAlpha(c.palette.surface, 0.55), ui.theme.withAlpha(ui.glass.liquidGlassBorder(c.palette), 0.75), 1);
+            try c.labelStyled(hint, "FDPIBRHT"[i..][0..1], .{ .px = 10.5, .weight = .medium, .mono = true, .align_x = .center, .color = c.palette.text_muted });
         }
         try c.icon(entry.icon, w.rect(x + 15, row.y + 19, 16, 16), if (hit.hovered) c.palette.accent else if (open) c.palette.text else c.palette.icon_muted);
         const title = tr(s.language, entry.en, entry.zh);
@@ -620,7 +628,11 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
             selectPanel(c, s, s.panels.items[next]);
         };
         if (tile.intersect(track).isEmpty()) continue;
-        if (!active and hit.hovered) try c.box(tile, 7, c.palette.surface_hover);
+        if (!active and hit.hovered) try c.box(tile, 7, ui.glass.glassHoverBg(c.palette));
+        if (browser != null and hit.hovered and layout.label.len > 0) {
+            const elapsed = c.now - c.hover_since;
+            if (elapsed >= 0.5) try w.tooltip(c, tile, layout.label) else c.scheduleWake(0.5 - elapsed);
+        }
         const icon = w.rect(tile.x + 7, tile.y + 7.75, 12.5, 12.5);
         if (browser) |record| try browser_view.paintFavicon(c, &s.browser, record, icon) else try c.icon(layout.entry.icon, icon, if (active) c.palette.accent else c.palette.icon_muted);
         const pin_w: f32 = if (browser != null and browser.?.pinned) 16 else 0;
@@ -630,7 +642,8 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
         try layout.badge.paint(c, title_x + layout.label_w + 6, tile.y + 14, false);
         const cr = w.rect(tile.right() - 24, tile.y + 4, 20, 20);
         const ch = try c.control(if (browser != null) browser_view.closeId(key.browser_id) else w.childId(id, 99), cr, true);
-        if (active or hit.hovered or ch.hovered) try c.icon(.x, cr.inset(.all(5)), c.palette.icon_muted);
+        if (ch.hovered) try c.box(cr, 5, ui.glass.glassHoverBg(c.palette));
+        if (active or hit.hovered or ch.hovered) try c.icon(.x, cr.inset(.all(5)), if (ch.hovered) c.palette.text else c.palette.text_muted);
         if (ch.clicked) close = index;
     }
     if (!s.launcher_open) {
@@ -656,6 +669,7 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
     if (close) |idx| {
         const key = s.panels.orderedRemove(idx);
         if (key.browser_id != 0) s.sink.emit(.{ .browser_close_tab = key.browser_id });
+        if (key.tab == .terminal) s.sink.emit(.terminal_close);
         if (std.meta.eql(key, selected)) {
             if (s.panels.items.len != 0) selectPanel(c, s, s.panels.items[@min(idx, s.panels.items.len - 1)]) else s.launcher_open = true;
         }
@@ -699,7 +713,7 @@ fn navigation(c: *w.UiContext, r: w.Rect, state: *WorkspaceState, on_glass: bool
 
     const pad_x: f32 = if (r.w >= 260) 10 else 6;
     const btn_sz: f32 = 26;
-    const btn_gap: f32 = 4;
+    const btn_gap: f32 = 6;
     const btn_y = r.y + (r.h - btn_sz) / 2;
     const show_chrome = r.w >= 200;
     const show_launcher = r.w >= 140;
@@ -716,9 +730,9 @@ fn navigation(c: *w.UiContext, r: w.Rect, state: *WorkspaceState, on_glass: bool
             anchor,
             .plus,
             state.launcher_open,
-            tr(state.language, "Add panel", "添加面板"),
+            tr(state.language, "Open panel", "打开面板"),
         );
-        if (btn.clicked) {
+        if (btn.clicked and (!state.launcher_open or state.panels.items.len > 0)) {
             state.launcher_open = !state.launcher_open;
             c.requestFrame();
         }
@@ -747,6 +761,7 @@ fn navigation(c: *w.UiContext, r: w.Rect, state: *WorkspaceState, on_glass: bool
             tr(state.language, "Hide workspace", "隐藏工作区");
         const close_btn = try dockIconButton(c, close_id, close_r, .x, false, close_tip);
         if (close_btn.clicked) {
+            if (state.tab == .terminal) state.sink.emit(.terminal_close);
             state.close_requested = true;
             state.expanded = false;
             const chrome = try c.memory(ws_chrome_id);
@@ -832,7 +847,6 @@ test "run clocks normalize offsets across midnight before applying the local tim
 fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
     const p = c.palette;
     const lang = state.language;
-    try c.box(r, 0, p.canvas);
     const body = r;
     if (body.isEmpty()) return;
     if (state.runs.len == 0 and state.verification_checks.len == 0) {
@@ -872,19 +886,31 @@ fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
             const card = w.rect(inner.x, y, inner.w, 62 + detail_h + (if (queued) @as(f32, 30) else 0));
             y += card.h + 8;
             if (card.intersect(body).isEmpty()) continue;
-            try c.border(card, 10, p.surface_raised, p.border_subtle, 1);
+            try c.border(card, 10, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
             const name = if (std.mem.eql(u8, run.Kind, "check")) tr(lang, "Verification command", "验证命令") else if (std.mem.eql(u8, run.Kind, "browser")) tr(lang, "Browser check", "浏览器检查") else if (std.mem.eql(u8, run.Kind, "review")) tr(lang, "Claude review", "Claude 审查") else tr(lang, "Agent turn", "智能体回合");
             const icon = w.rect(card.x + 12, card.y + 12, 14, 14);
             if (std.mem.eql(u8, run.Kind, "check")) try c.icon(.terminal, icon, p.icon_muted) else if (std.mem.eql(u8, run.Kind, "browser")) try c.runtimeBrand("chrome", icon, null) else if (std.mem.eql(u8, run.Kind, "review")) try c.runtimeBrand("claude", icon, null) else if (state.run_runtime.len > 0) try c.runtimeBrand(state.run_runtime, icon, null) else try c.icon(.bot, icon, p.icon_muted);
-            try c.labelWeight(w.rect(card.x + 33, card.y + 10, @max(0, card.w - 98), 18), name, 12.5, w.numericWeight(600), p.text, false);
+            try c.labelWeight(w.rect(card.x + 33, card.y + 10, @max(0, card.w - 98), 18), name, 12.5, .semibold, p.text, false);
             var clock_buf: [5]u8 = undefined;
             const time = runClock(run.CreatedAt, &clock_buf);
             try c.labelStyled(w.rect(card.right() - 62, card.y + 10, 50, 18), time, .{ .px = 11, .mono = true, .align_x = .right, .color = p.text_subtle });
             const state_w = 14 + (try c.text.measure(run.State, .{ .px = 10.5 * c.scale }, 0)).width / c.scale;
             try w.badge(c, w.rect(icon.x, card.y + 34, state_w, 18), run.State, runTone(run.State));
-            if (run.ArtifactID.len > 0) try c.labelStyled(w.rect(icon.x + state_w + 6, card.y + 34, @max(0, card.w - state_w - 30), 18), run.ArtifactID[0..@min(12, run.ArtifactID.len)], .{ .px = 10.5, .mono = true, .color = p.text_subtle });
+            if (run.ArtifactID.len > 0) {
+                const art = run.ArtifactID[0..@min(12, run.ArtifactID.len)];
+                const art_w = @min(@max(0, card.w - state_w - 30), 10 + (try c.text.measure(art, .{ .px = 10.5 * c.scale, .mono = true }, 0)).width / c.scale);
+                const art_r = w.rect(icon.x + state_w + 6, card.y + 34, art_w, 18);
+                try c.border(art_r, 5, ui.theme.withAlpha(p.surface, 0.72), p.border_subtle, 1);
+                try c.labelStyled(art_r.inset(.symmetric(5, 0)), art, .{ .px = 10.5, .mono = true, .color = p.text_subtle });
+            }
             if (detail_h > 0) try detail.emitGlyphs(c.scene, icon.x * c.scale, (card.y + 58) * c.scale, p.text_muted);
-            if (queued and (try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.run.cancel"), idx), w.rect(icon.x, card.bottom() - 34, 80, 24), .{ .variant = .ghost, .label = tr(lang, "Withdraw", "撤回") })).clicked) state.sink.emit(.{ .cancel_run = run.ID });
+            if (queued) {
+                const wd_r = w.rect(icon.x, card.bottom() - 34, 80, 24);
+                const wd_hit = try c.control(w.childId(std.hash.Wyhash.hash(0, "ws.run.cancel"), idx), wd_r, true);
+                if (wd_hit.hovered) try c.border(wd_r, 6, p.danger_surface, ui.theme.withAlpha(p.danger, 0.35), 1);
+                try c.labelWeight(wd_r, tr(lang, "Withdraw", "撤回"), 11.5, .medium, p.danger, true);
+                if (wd_hit.clicked) state.sink.emit(.{ .cancel_run = run.ID });
+            }
         }
     }
     if (state.verification_checks.len > 0) {
@@ -915,17 +941,13 @@ fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
 fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
     const p = c.palette;
     const lang = state.language;
-    try c.box(r, 0, p.canvas);
-    const hdr = w.rect(r.x, r.y, r.w, 42);
-    try c.box(hdr, 0, ui.theme.withAlpha(p.toolbar, 0.65));
-    try c.box(w.rect(hdr.x, hdr.bottom() - 1, hdr.w, 1), 0, p.border_subtle);
-    try c.icon(.git_fork, w.rect(hdr.x + 12, hdr.y + 11, 18, 18), p.accent);
-    const title = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ tr(lang, "Handoffs & Tasks", "任务移交与审查"), state.tasks.len });
-    try c.labelWeight(w.rect(hdr.x + 36, hdr.y, hdr.w - 158, hdr.h), title, 12, w.numericWeight(560), p.text, false);
-    if (p.preset != .graphite) {
-        const action = try w.button(c, w.childId(tabs_id, 44), w.rect(hdr.right() - 122, hdr.y + 8, 110, 26), .{ .label = tr(lang, "Delegate task", "委派任务"), .variant = .secondary, .disabled = state.delegate_task == null });
-        if (action.clicked) if (state.delegate_task) |delegate| delegate(state.sink.context);
-    }
+    const hdr = w.rect(r.x, r.y, r.w, 38);
+    try c.box(hdr, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
+    try c.box(w.rect(hdr.x, hdr.bottom() - 1, hdr.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    const title = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ tr(lang, "Handoffs", "移交"), state.tasks.len });
+    try c.labelWeight(w.rect(hdr.x + 12, hdr.y, hdr.w - 138, hdr.h), title, 12, w.numericWeight(560), p.text_muted, false);
+    const action = try w.button(c, w.childId(tabs_id, 44), w.rect(hdr.right() - 118, hdr.y + 6, 108, 26), .{ .label = tr(lang, "Delegate task", "委派任务"), .variant = .secondary, .disabled = state.delegate_task == null });
+    if (action.clicked) if (state.delegate_task) |delegate| delegate(state.sink.context);
 
     const body = w.rect(r.x, hdr.bottom(), r.w, @max(0, r.bottom() - hdr.bottom()));
     if (body.isEmpty()) return;
@@ -968,19 +990,27 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
         }
         const findings: []const protocol.Finding = if (linked_review) |rev| (rev.Verdict.findings orelse &.{}) else &.{};
         const findings_h: f32 = if (findings.len > 0) 24 + ui.scene.number(@min(findings.len, 6)) * 26 else 0;
-        const card_h: f32 = 136 + findings_h;
+        const info_txt = if (task.Detail.len > 0) task.Detail else if (task.Check.len > 0) task.Check else if (task.Contract.len > 0) task.Contract else task.Request;
+        var info_layout = try c.text.layoutLines(c.temp(), info_txt, .{ .px = 12 * c.scale }, @max(1, (inner.w - 24) * c.scale), .word, false);
+        defer info_layout.deinit();
+        info_layout.line_height = 17.0 * c.scale;
+        const info_lines = @min(@max(1, info_layout.lines.items.len), 4);
+        const info_h: f32 = ui.scene.number(info_lines) * 17.0 + 4;
+        const card_h: f32 = 114 + info_h + findings_h;
         const card = w.rect(inner.x, y, inner.w, card_h);
         if (!card.intersect(body).isEmpty()) {
             const st_idx = taskStageIndex(task.State);
             const is_blocked = std.ascii.eqlIgnoreCase(task.State, "blocked") or std.ascii.eqlIgnoreCase(task.State, "reconcile");
             const is_done = std.ascii.eqlIgnoreCase(task.State, "accepted") or std.ascii.eqlIgnoreCase(task.State, "ready");
-            const border_col = if (is_done) ui.theme.withAlpha(p.success, 0.45) else if (is_blocked) ui.theme.withAlpha(p.warning, 0.45) else p.border_subtle;
-            try c.border(card, 11, p.panel_opaque, border_col, 1);
+            const border_col = if (is_done) ui.theme.withAlpha(p.success, 0.45) else if (is_blocked) ui.theme.withAlpha(p.warning, 0.45) else ui.glass.glassCardBorder(p);
+            try c.border(card, 11, ui.glass.glassCardFill(p), border_col, 1);
 
             // Title row + Attempt + State pill
             const tile_tone: w.Tone = if (is_done) .success else if (is_blocked) .warning else .accent;
-            try c.box(w.rect(card.x + 10, card.y + 10, 24, 24), 7, p.accent_surface);
-            try c.icon(.bot, w.rect(card.x + 15, card.y + 15, 14, 14), p.accent);
+            const tile_ink = if (is_done) p.success else if (is_blocked) p.warning else p.accent;
+            const tile_bg = if (is_done) p.success_surface else if (is_blocked) p.warning_surface else p.accent_surface;
+            try c.border(w.rect(card.x + 10, card.y + 10, 24, 24), 7, tile_bg, ui.theme.withAlpha(tile_ink, 0.30), 1);
+            try c.icon(.bot, w.rect(card.x + 15.75, card.y + 15.75, 12.5, 12.5), tile_ink);
             try c.labelWeight(w.rect(card.x + 42, card.y + 10, @max(0, card.w - 205), 22), if (task.Title.len > 0) task.Title else task.ID, 13.5, .semibold, p.text, false);
             var att_buf: [32]u8 = undefined;
             const att = try std.fmt.bufPrint(&att_buf, "{s} {d}", .{ tr(lang, "Attempt", "尝试"), @max(@as(i64, 1), task.Attempt) });
@@ -995,26 +1025,34 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
                 const sx = card.x + 10 + ui.scene.number(si) * (seg_w + seg_gap);
                 const reached = st_idx >= @as(i32, @intCast(si));
                 const active = st_idx == @as(i32, @intCast(si));
-                const bar_col = if (is_blocked and si == 2) p.warning else if (st_idx >= 5 or (reached and !active)) p.success else if (active) p.accent else p.surface_raised;
+                const bar_col = if (is_blocked and si == 2) p.warning else if (st_idx >= 5 or (reached and !active)) p.success else if (active) p.accent else p.border_subtle;
                 const bar = w.rect(sx, pipe_y, seg_w, 3);
                 if (active) {
                     const q = c.pixels(bar);
                     try c.scene.gradient(q, 1.5 * c.scale, false, .{ q[0], 0, q[0] + q[2], 0 }, &.{ .{ .at = 0, .color = p.send_grad[0] }, .{ .at = 1, .color = p.send_grad[1] } });
                 } else try c.box(bar, 1.5, bar_col);
                 const lbl = if (lang == .zh_CN) stages_zh[si] else stages_en[si];
-                try c.labelWeight(w.rect(sx, pipe_y + 6, seg_w, 16), lbl, 9.5, w.numericWeight(480), if (active or reached) p.text else p.text_subtle, true);
+                const lbl_col = if (active) p.accent else if (reached) p.text_muted else p.text_subtle;
+                try c.labelWeight(w.rect(sx, pipe_y + 6, seg_w, 16), lbl, 9.5, w.numericWeight(480), lbl_col, true);
             }
 
-            // Detail / Contract / Check summary
-            const info_txt = if (task.Detail.len > 0) task.Detail else if (task.Check.len > 0) task.Check else task.Contract;
-            try c.labelStyled(w.rect(card.x + 12, card.y + 68, card.w - 24, 20), if (info_txt.len > 0) info_txt else task.Request, .{ .px = 12, .color = p.text_muted });
+            // Detail / Contract / Check summary (wrapped up to 4 lines)
+            if (info_txt.len > 0) {
+                const info_clip = w.rect(card.x + 12, card.y + 68, card.w - 24, info_h);
+                const ic = c.layer.clip;
+                c.layer.clip = ic.intersect(info_clip);
+                try c.scene.pushClip(c.pixels(info_clip), 0);
+                try info_layout.emitGlyphs(c.scene, info_clip.x * c.scale, info_clip.y * c.scale, p.text_muted);
+                c.scene.popClip() catch unreachable;
+                c.layer.clip = ic;
+            }
 
             // Review findings if any
-            var ay = card.y + 94;
+            var ay = card.y + 72 + info_h;
             if (findings.len > 0) {
                 const verdict_txt = if (linked_review) |rev| rev.Verdict.decision else "";
                 const rev_hdr = try std.fmt.allocPrint(c.temp(), "{s} ({d}) {s}", .{ tr(lang, "Review Findings", "审查发现"), findings.len, verdict_txt });
-                try c.labelWeight(w.rect(card.x + 12, ay, card.w - 24, 20), rev_hdr, 11.5, .semibold, p.warning, false);
+                try c.labelWeight(w.rect(card.x + 12, ay, card.w - 24, 20), rev_hdr, 11.5, .medium, p.warning, false);
                 ay += 22;
                 for (findings[0..@min(findings.len, 6)], 0..) |fnd, fi| {
                     const fr = w.rect(card.x + 12, ay, card.w - 24, 22);
@@ -1035,18 +1073,28 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
             // Action strip
             var bx = card.x + 10;
             const act_y = card.bottom() - 34;
-            if (std.ascii.eqlIgnoreCase(task.State, "ready") or std.ascii.eqlIgnoreCase(task.State, "reviewing")) {
+            const is_ready = std.ascii.eqlIgnoreCase(task.State, "ready");
+            const is_reviewing = std.ascii.eqlIgnoreCase(task.State, "reviewing");
+            if (is_ready) {
                 if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.accept"), ti), w.rect(bx, act_y, 82, 26), .{ .variant = .primary, .label = tr(lang, "Accept", "接受") })).clicked)
                     state.sink.emit(.{ .task_accept = task.ID });
                 bx += 88;
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.revise"), ti), w.rect(bx, act_y, 108, 26), .{ .variant = .secondary, .label = tr(lang, "Revise", "请求修改") })).clicked)
+            }
+            if (is_ready or is_reviewing) {
+                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.revise"), ti), w.rect(bx, act_y, 98, 26), .{ .variant = .secondary, .label = tr(lang, "Revise", "请求修改") })).clicked)
                     state.sink.emit(.{ .task_request_revision = task.ID });
-                bx += 114;
+                bx += 104;
+            }
+            const rev_id = if (task.ReviewID.len > 0) task.ReviewID else if (linked_review) |rev| rev.ID else "";
+            if (rev_id.len > 0) {
+                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.review"), ti), w.rect(bx, act_y, 96, 26), .{ .variant = .subtle, .label = tr(lang, "View review", "查看审查") })).clicked)
+                    state.sink.emit(.{ .task_open_review = rev_id });
+                bx += 102;
             }
             if (task.WorkerThreadID.len > 0) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.worker"), ti), w.rect(bx, act_y, 92, 26), .{ .variant = .subtle, .label = tr(lang, "Worker", "查看执行") })).clicked)
+                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.worker"), ti), w.rect(bx, act_y, 88, 26), .{ .variant = .subtle, .label = tr(lang, "Worker", "查看执行") })).clicked)
                     state.sink.emit(.{ .task_open_worker = task.WorkerThreadID });
-                bx += 98;
+                bx += 94;
             }
             if (!std.ascii.eqlIgnoreCase(task.State, "accepted") and !std.ascii.eqlIgnoreCase(task.State, "cancelled")) {
                 if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.cancel"), ti), w.rect(card.right() - 78, act_y, 68, 26), .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked)
@@ -1107,6 +1155,7 @@ fn paintWorkspace(c: *w.UiContext, bounds: w.Rect, state: *WorkspaceState, on_gl
     if (on_glass and state.tab == .terminal and previous_tab != .terminal) return;
     const pane = w.rect(bounds.x, nav.bottom(), layout_w, @max(0, bounds.h - nav.h));
     if (pane.isEmpty()) return;
+    c.is_zh = state.language != .en;
     state.files.ui_language = state.language;
     state.git.language = state.language;
     state.browser.language = state.language;

@@ -341,7 +341,7 @@ pub const ImageCache = struct {
 pub fn isImage(file: b.p.Attachment) bool {
     if (std.ascii.startsWithIgnoreCase(file.mimeType, "image/")) return true;
     const ext = std.fs.path.extension(b.fallback(file.path, file.name));
-    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg" }) |s| if (std.ascii.eqlIgnoreCase(ext, s)) return true;
+    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico" }) |s| if (std.ascii.eqlIgnoreCase(ext, s)) return true;
     return false;
 }
 
@@ -775,7 +775,7 @@ fn chromeButton(c: *b.C, lb: *const LightboxState, key: u64, r: b.R, icon: ?b.w.
     if (hit.hovered or (hit.focused and c.focus_visible)) try c.box(r, r.h / 2, .{ 1, 1, 1, 0.13 });
     if (icon) |id| {
         try c.icon(id, rect(r.x + (r.w - 16.5) / 2, r.y + (r.h - 16.5) / 2, 16.5, 16.5), .{ 1, 1, 1, 1 });
-    } else try c.labelWeight(r, label, 12, .semibold, .{ 1, 1, 1, 1 }, true);
+    } else try c.labelWeight(r, label, 12, .medium, .{ 1, 1, 1, 1 }, true);
     if (hit.hovered and lb.open) {
         const tip = if (icon) |mark| switch (mark) {
             .rotate_ccw => "Rotate left",
@@ -813,7 +813,8 @@ fn metadata(c: *b.C, image: ?Texture, size: i64) ![]const u8 {
 
 fn paintChrome(c: *b.C, lb: *LightboxState, vp: b.R, image: ?Texture, path: []const u8, title: []const u8, cy: f32) !void {
     const file = path.len > 0;
-    const top_w: f32 = if (file) 153 else 42;
+    const has_mermaid = !file and lb.mermaid_len > 0;
+    const top_w: f32 = if (file) 153 else if (has_mermaid) 85 else 42;
     const insets = if (c.window) |win| win.titlebarInsets() else b.ui.platform.TitlebarInsets{};
     const info_x = vp.x + @max(20, insets.left + 16);
     const tools = rect(vp.right() - @max(20, insets.right + 16) - top_w, vp.y + 16, top_w, 38);
@@ -826,6 +827,11 @@ fn paintChrome(c: *b.C, lb: *LightboxState, vp: b.R, image: ?Texture, path: []co
         if (try chromeButton(c, lb, b.id("lightbox.reveal"), rect(x, y, 32, 32), .folder_open, "")) b.ui.platform.revealPath(c.temp(), path) catch {};
         x += 34;
         if (try chromeButton(c, lb, b.id("lightbox.open_ext"), rect(x, y, 32, 32), .external_link, "")) b.ui.platform.openPath(c.temp(), path) catch {};
+        x += 37;
+        try c.box(rect(x, y + 7, 1, 18), 0, b.ui.theme.rgba(186, 178, 245, 0.24));
+        x += 6;
+    } else if (has_mermaid) {
+        if (try chromeButton(c, lb, b.id("lightbox.copy_source"), rect(x, y, 32, 32), .copy, "")) try copyPathToClipboard(c, lb.mermaid_buf[0..lb.mermaid_len]);
         x += 37;
         try c.box(rect(x, y + 7, 1, 18), 0, b.ui.theme.rgba(186, 178, 245, 0.24));
         x += 6;

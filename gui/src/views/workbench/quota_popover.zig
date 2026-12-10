@@ -77,6 +77,11 @@ fn mergeQuota(runtime: ?b.p.QuotaInfo, provider: ?b.p.QuotaInfo) ?b.p.QuotaInfo 
     return quota;
 }
 
+fn isNonSubscriptionAuth(method: []const u8) bool {
+    const m = std.mem.trim(u8, method, " \t\r\n");
+    return eql(m, "api_key") or eql(m, "apikey") or eql(m, "openai_api_key") or eql(m, "gemini-api-key") or eql(m, "custom_providers") or eql(m, "codex_bridge") or eql(m, "none") or eql(m, "unknown");
+}
+
 fn runtimeProvider(f: *b.Frame, id: []const u8) !?Provider {
     const rt = for (f.s.runtimes) |rt| {
         if (b.same(models.runtimeID(rt), id)) break rt;
@@ -85,7 +90,9 @@ fn runtimeProvider(f: *b.Frame, id: []const u8) !?Provider {
     var row = for (f.s.quotas) |q| {
         if (!isBalance(q) and eql(q.provider_id, id)) break q;
     } else row: {
-        if (rt.Quota == null and !account.logged_in) return null;
+        if (rt.Quota == null) {
+            if (!rt.Available or !account.logged_in or isNonSubscriptionAuth(account.auth_method)) return null;
+        }
         break :row Provider{};
     };
     row.provider_id = id;
@@ -278,20 +285,32 @@ fn pillColors(p: b.ui.theme.Palette) struct { bg: Color, hov: Color, track: Colo
     };
 }
 
+fn summaryTooltip(f: *b.Frame) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const a = f.c.temp();
+    for (f.quota_providers) |q| {
+        if (isBalance(q)) continue;
+        const pct = tightest(q, agyFamily(f, q)) orelse continue;
+        if (out.items.len > 0) try out.appendSlice(a, " · ");
+        try out.print(a, "{s} {d:.0}%", .{ name(q), @round(pct) });
+    }
+    return out.items;
+}
+
 pub fn headerPill(f: *b.Frame, right: f32, y: f32) !b.R {
     const c = f.c;
     const s = f.s;
     const pct = summary(f);
     const label = s.tr("Quota", "配额速览");
     const tw = try b.textWidth(c, label, 11.5, .medium);
-    const width = 36 + tw + @as(f32, if (pct != null) 78 else 0);
+    const width = 38 + tw + @as(f32, if (pct != null) 78 else 0);
     const r = rect(right - width, y, width, 28);
     const hit = try c.control(b.id("hud.open"), r, true);
     if (hit.clicked) {
         s.quota_open = !s.quota_open;
         if (s.quota_open) {
             s.quota_list.scrollTo(0);
-            if (pct == null and !s.quotas_loading) try f.emit(.refresh_quotas);
+            if (!s.quotas_loading) try f.emit(.{ .refresh_quotas = false });
         }
     }
     const highlighted = hit.hovered or s.quota_open;
@@ -303,13 +322,20 @@ pub fn headerPill(f: *b.Frame, right: f32, y: f32) !b.R {
         c.palette.border
     else
         .{ 0, 0, 0, 0 };
-    try c.border(r, 14, bg, border_col, 1 / c.scale);
-    try c.icon(.puzzle, rect(r.x + 9, y + 8, 12, 12), c.palette.text_muted);
-    try c.labelWeight(rect(r.x + 26, y, tw + 1, 28), label, 11.5, .medium, c.palette.text, false);
+    try c.border(r, 14, bg, border_col, 1);
+    try c.icon(.puzzle, rect(r.x + 10, y + 8, 12, 12), c.palette.text_muted);
+    try c.labelWeight(rect(r.x + 28, y, tw + 1, 28), label, 11.5, .medium, c.palette.text, false);
     if (pct) |value| {
         const ink = if (value <= 20) health(c, value) else cols.bar;
-        try fuel(c, rect(r.x + 33 + tw, y + 11.75, 36, 4.5), try headerFuel(c, value), ink, cols.track);
-        try percent(c, rect(r.right() - 43, y, 34, 28), value, if (value <= 20) ink else c.palette.text);
+        try fuel(c, rect(r.x + 35 + tw, y + 11.75, 36, 4.5), try headerFuel(c, value), ink, cols.track);
+        try percent(c, rect(r.right() - 44, y, 34, 28), value, if (value <= 20) ink else c.palette.text);
+    }
+    if (hit.hovered and !s.quota_open and !hit.focused) {
+        const tip = try summaryTooltip(f);
+        if (tip.len > 0) {
+            const elapsed = c.now - c.hover_since;
+            if (elapsed >= 0.45) try b.w.tooltip(c, r, tip) else c.scheduleWake(0.45 - elapsed);
+        }
     }
     return r;
 }
@@ -519,7 +545,7 @@ fn balances(f: *b.Frame, rows: []const Provider, r: b.R, draw: bool) !f32 {
     const p = c.palette;
     if (draw) {
         try c.box(rect(r.x, r.y, r.w, 1), 0, p.border_subtle);
-        try c.labelWeight(rect(r.x, r.y + 8, r.w, 16), f.s.tr("API balances", "API 余额"), 10.5, .semibold, p.text_subtle, false);
+        try c.labelWeight(rect(r.x, r.y + 8, r.w, 16), f.s.tr("API balances", "API 余额"), 10.5, .medium, p.text_subtle, false);
     }
     var x = r.x;
     var y = r.y + 30;
@@ -575,7 +601,7 @@ fn section(c: *b.C, index: usize, area: b.R) !void {
     }
     const family = agyFamily(f, q);
     const status = quotaStatus(f, q, tightest(q, family));
-    const width = 12 + try b.textWidth(c, status.label, 10.5, .semibold);
+    const width = 12 + try b.textWidth(c, status.label, 10.5, .medium);
     const badge = rect(r.right() - width, y + 0.5, width, 19);
     const tile = rect(r.x, y, 20, 20);
     if (isBuiltin(q.provider_id)) {
@@ -590,7 +616,7 @@ fn section(c: *b.C, index: usize, area: b.R) !void {
     const plan_x = x + name_width + 8;
     try c.label(rect(plan_x, y, badge.x - 8 - plan_x, 20), q.plan, 11, c.palette.text_subtle, false);
     try c.border(badge, 9.5, alpha(status.ink, if (c.palette.dark) 0.14 else 0.10), alpha(status.ink, 0.28), 1 / c.scale);
-    try c.labelWeight(badge, status.label, 10.5, .semibold, status.ink, true);
+    try c.labelWeight(badge, status.label, 10.5, .medium, status.ink, true);
 
     y += 27;
     const entered = c.state.get(sweep_id).?.stamp;
@@ -610,7 +636,23 @@ fn section(c: *b.C, index: usize, area: b.R) !void {
         try numericLabel(c, rect(r.x + 15.5, y, r.w - 15.5, 18), try creditLabel(f, q.quota.?), 10.5, .regular, c.palette.text_subtle, false);
         y += 18;
     }
-    try c.label(rect(r.x, y, r.w, 20), detail(s, q), 11, status.ink, false);
+    if (bi == 0 and q.@"error".len == 0) {
+        if (s.quotas_loading) {
+            try paintQueryShimmerBar(c, rect(r.x, y + 8, r.w, 3), true, 1);
+        } else {
+            const check_lbl = s.tr("Check quota", "查询配额");
+            const cw = @min(r.w * 0.48, 28 + try b.textWidth(c, check_lbl, 11, .medium));
+            try c.label(rect(r.x, y, @max(0, r.w - cw - 8), 22), detail(s, q), 11, status.ink, false);
+            const btn_r = rect(r.right() - cw, y, cw, 22);
+            const btn = try c.control(b.keyId(b.id("quota.check"), q.provider_id), btn_r, true);
+            try c.border(btn_r, 6, b.ui.glass.glassControlBg(c.palette, btn.hovered), if (btn.hovered) c.palette.border_strong else b.ui.glass.glassCardBorder(c.palette), 1);
+            try c.icon(.refresh_cw, rect(btn_r.x + 7, btn_r.y + 5.5, 11, 11), if (btn.hovered) c.palette.accent else c.palette.icon_muted);
+            try c.labelWeight(rect(btn_r.x + 21, btn_r.y, @max(0, btn_r.w - 26), btn_r.h), check_lbl, 11, .medium, c.palette.text, false);
+            if (btn.clicked) try f.emit(.{ .refresh_quotas = true });
+        }
+    } else {
+        try c.label(rect(r.x, y, r.w, 20), detail(s, q), 11, status.ink, false);
+    }
 }
 
 fn paintQueryShimmerBar(c: *b.C, r: b.R, active: bool, fold: f32) !void {
@@ -667,7 +709,7 @@ fn content(c: *b.C, r: b.R) !void {
     try c.icon(.gauge, rect(inner.x, inner.y + 4.25, 13.5, 13.5), c.palette.accent);
     try c.labelWeight(rect(inner.x + 19.5, inner.y, refresh.x - inner.x - 23.5, 22), s.tr("Quota snapshot", "配额速览"), 13, b.weight(640), c.palette.text, false);
     const v = try c.control(b.id("quota.refresh"), refresh, !s.quotas_loading);
-    if (v.hovered or (v.focused and c.focus_visible)) try c.box(refresh, 6, c.palette.surface_hover);
+    if (v.hovered or (v.focused and c.focus_visible)) try c.box(refresh, 6, b.ui.glass.glassHoverBg(c.palette));
     const mark = rect(refresh.x + 7, refresh.y + 5.5, 11, 11);
     if (s.quotas_loading) {
         const motion = b.ui.kubai_motion;
@@ -676,7 +718,7 @@ fn content(c: *b.C, r: b.R) !void {
         try b.live_shimmer.paintTimedIcon(c, .loader, mark, c.workbench_time, colors, 1, f.store.connected);
     } else try c.icon(.refresh, mark, c.palette.icon_muted);
     try c.label(rect(mark.right() + 4, refresh.y, refresh.w - 22, 22), button_label, 11, c.palette.text_muted, false);
-    if (v.clicked) try f.emit(.refresh_quotas);
+    if (v.clicked) try f.emit(.{ .refresh_quotas = true });
 
     const fold: f32 = @floatCast(c.state.getPtr(shimmer_id).?.tween.?.value);
     try paintQueryShimmerBar(c, rect(inner.x, refresh.bottom() + 7, inner.w, 3), s.quotas_loading and f.store.connected, fold);

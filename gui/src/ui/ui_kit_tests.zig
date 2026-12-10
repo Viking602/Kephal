@@ -172,6 +172,8 @@ test "brand cache owns transient slugs and separates color, size, theme and acce
     try eq(@as(f32, 30), mark.uv[2] - mark.uv[0]);
     try eq(@as(f32, 15), mark.uv[3] - mark.uv[1]);
     c.palette.accent = ink;
+    c.palette.primary = ink;
+    c.palette.primary_fill = ink;
     try c.kephalMark(r);
     c.palette.dark = !c.palette.dark;
     try c.kephalMark(r);

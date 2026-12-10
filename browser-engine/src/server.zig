@@ -263,7 +263,7 @@ pub fn run(a: Allocator, io: std.Io, args: []const []const u8, opts: Options) !v
 
     if (opts.print_listening) {
         const ready_line = "listening\n";
-        _ = std.c.write(1, ready_line.ptr, ready_line.len);
+        std.Io.File.stdout().writeStreamingAll(io, ready_line) catch {};
     }
 
     var accept_ctx: AcceptCtx = .{

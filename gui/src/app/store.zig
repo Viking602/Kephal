@@ -438,7 +438,7 @@ pub const AppStore = struct {
             self.refresh_snapshot = false;
         }
         if (self.connected and self.refresh_catalog) {
-            _ = try queue.submit("probe", "", "{\"CachedOnly\":true}", 10000);
+            _ = try queue.submit("probe", "", "{\"CachedOnly\":true}", 20000);
             _ = try queue.submit("usage.stats", "", "null", 10000);
             _ = try queue.submit("providers.quotas", "", "{}", 45000);
             self.refresh_catalog = false;

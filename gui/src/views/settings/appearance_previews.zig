@@ -324,8 +324,10 @@ pub fn settingsSliderPreview(c: *w.UiContext, r: w.Rect, kind: PreviewKind, valu
         const preset = l.selected(&wallpapers, wallpaper_key);
         try scenic(c, r, if (preset == 0) 0 else preset - 1, if (kind == .blur) fraction else 0);
         if (kind == .clarity) {
-            try c.box(r, 6, alpha(hex(0x11192d), 0.70 * fraction));
-            try c.labelWeight(r, "Aa", 12, .semibold, hex(0xffffff), true);
+            const veil = if (pal.dark) hex(0x0b1220) else hex(0xf8fafc);
+            const ink = if (pal.dark) hex(0xffffff) else pal.text;
+            try c.box(r, 6, alpha(veil, (if (pal.dark) @as(f32, 0.70) else 0.78) * fraction));
+            try c.labelWeight(r, "Aa", 12, .semibold, ink, true);
         }
     }
     try c.border(r, 6, @splat(0), pal.border, 1 / c.scale);
@@ -408,7 +410,7 @@ pub fn sliderRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, kind: PreviewK
         emitted = def_val;
     }
     if (!is_default and (rst.hovered or rst.pressed)) {
-        try c.border(reset_r, 7, if (rst.pressed) pal.surface_pressed else pal.surface_hover, pal.border_subtle, 1 / c.scale);
+        try c.border(reset_r, 7, if (rst.pressed) pal.surface_pressed else ui.glass.glassHoverBg(pal), ui.glass.glassHoverBorder(pal), 1 / c.scale);
     } else if (rst.focused and c.focus_visible) {
         try c.border(reset_r, 7, @splat(0), pal.focus, 1 / c.scale);
     }
@@ -416,6 +418,18 @@ pub fn sliderRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, kind: PreviewK
 
     try l.numericLabel(c, pct_r, try p.f.fmt("{d}%", .{shown_pct}), 12, pal.text);
     try settingsSliderPreview(c, swatch, kind, shown_pct, p.f.s.prefs.Wallpaper);
+    if (kind == .glass and shown_pct == 0) {
+        const s = p.f.s;
+        const fix_lbl = s.local("Restore 60% glass", "恢复 60% 透明");
+        const fix_w = @min(p.body.w, try l.buttonWidth(c, fix_lbl, .rotate_ccw));
+        const fix_row = p.spacedRow(28, 6);
+        if (!fix_row.intersect(p.view).isEmpty()) {
+            const fix_r = rect(fix_row.right() - fix_w, fix_row.y, fix_w, 26);
+            if (try l.glassButton(c, w.childId(key, 101), fix_r, fix_lbl, .rotate_ccw, true)) {
+                emitted = 60;
+            }
+        }
+    }
     return emitted;
 }
 
@@ -568,9 +582,9 @@ pub fn wallpaperSection(p: *l.Pane) !void {
 
         // Line 1: Title + active wallpaper badge pill
         const title_str = s.local("Custom wallpaper", "自定义壁纸");
-        const title_m = try c.text.measure(title_str, .{ .px = 13.5 * c.scale, .weight = .semibold }, 0);
+        const title_m = try c.text.measure(title_str, .{ .px = 13.5 * c.scale, .weight = .medium }, 0);
         const title_w = @min(meta_w, @ceil(title_m.width / c.scale) + 2);
-        try c.labelWeight(rect(meta_x, meta_y, title_w, 22), title_str, 13.5, .semibold, pal.text, false);
+        try c.labelWeight(rect(meta_x, meta_y, title_w, 22), title_str, 13.5, .medium, pal.text, false);
 
         const badge_str = wallpaperBadgeName(s, s.prefs.Wallpaper);
         const badge_m = try c.text.measure(badge_str, .{ .px = 10.5 * c.scale, .weight = .medium }, 0);
@@ -656,19 +670,18 @@ pub fn wallpaperSection(p: *l.Pane) !void {
                     if (slot > 0) {
                         try scenic(c, art, slot - 1, 0);
                     } else {
-                        try sky(c, frame, .{
-                            pal.canvas,
-                            ui.theme.mix(pal.canvas, pal.accent_fill, 0.16),
-                            ui.theme.mix(pal.canvas, pal.primary, 0.22),
-                            pal.panel_opaque,
-                        });
+                        const prev_scale = c.scale;
+                        defer c.scale = prev_scale;
+                        const zoom = frame.w / 1200;
+                        c.scale *= zoom;
+                        try ui.glass.paintThemeBackdrop(c, desktopRect(frame, zoom), 0);
                     }
                     try wallpaperCaption(c, frame, preset_labels[slot]);
                 }
                 try c.scene.border(c.pixels(frame), 8 * c.scale, @splat(0), edge, @splat(if (active) 2 * c.scale else 1), false);
                 if (active) try w.selectionBadge(c, rect(frame.right() - 18, frame.y + 4, 14, 14));
             } else {
-                const bg = if (input.hovered) pal.surface_hover else alpha(pal.surface, if (pal.dark) 0.45 else 0.55);
+                const bg = if (input.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false);
                 try c.box(frame, 8, bg);
                 try c.scene.border(c.pixels(frame), 8 * c.scale, @splat(0), edge, @splat(1), true);
                 try c.icon(.plus, rect(frame.x + (frame.w - 14) / 2, frame.y + 11, 14, 14), if (input.hovered) pal.accent else pal.icon_muted);
@@ -703,8 +716,10 @@ pub fn wallpaperSection(p: *l.Pane) !void {
             const edge = if (active) pal.accent else if (input.hovered) pal.border_strong else pal.border;
             try c.border(frame, 8, @splat(0), edge, if (active) 2 else 1 / c.scale);
             if (active) try w.selectionBadge(c, rect(frame.x + 4, frame.y + 4, 14, 14));
-            try c.box(del_rect, 7.5, if (del_in.hovered) pal.danger else alpha(hex(0x0f172a), 0.68));
-            try c.icon(.x, l.centered(del_rect, 9.5, 9.5), hex(0xffffff));
+            if (input.hovered or del_in.hovered or (del_in.focused and c.focus_visible)) {
+                try c.box(del_rect, 7.5, if (del_in.hovered) pal.danger else alpha(hex(0x0f172a), 0.68));
+                try c.icon(.x, l.centered(del_rect, 9.5, 9.5), hex(0xffffff));
+            }
             if (del_in.clicked) {
                 if (active) s.prefs.Wallpaper = "";
                 try f.emit(.{ .wallpaper_delete = item.ref });
@@ -832,7 +847,7 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
         if (i == 0 or (i > 0 and (shown == 0 or i == 1))) {
             const heading = pane.spacedRow(19, 0);
             const caption = if (i == 0) s.local("Default", "默认") else s.local("Installed fonts", "已安装字体");
-            try c.labelWeight(heading.inset(.symmetric(8, 0)), caption, 10.5, w.numericWeight(620), pal.text_subtle, false);
+            try c.labelWeight(heading.inset(.symmetric(8, 0)), caption, 10.5, .medium, pal.text_subtle, false);
         }
         shown += 1;
         const row = pane.spacedRow(32, 0);
@@ -840,13 +855,11 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
         const row_id = w.childId(payload.key, i);
         const act = try c.control(row_id, row, true);
         const active = std.ascii.eqlIgnoreCase(family, payload.current);
-        if (active) {
-            try c.border(row, 8, pal.accent_surface, alpha(pal.accent, 0.35), 1 / c.scale);
-        } else if (act.hovered) {
-            try c.box(row, 8, pal.surface_hover);
+        if (active or act.hovered) {
+            try ui.glass.paintGlassRowHighlight(c, row, 8, if (active) 1 else 0, 1);
         }
         const text_r = row.inset(.{ .left = 8, .right = 24 });
-        try c.labelWeight(rect(text_r.x, text_r.y, text_r.w * 0.64, 32), display, 12.5, w.numericWeight(480), if (active) pal.accent else pal.text, false);
+        try paintSampleInFont(c, rect(text_r.x, text_r.y, text_r.w * 0.64, 32), family, display, payload.code, if (active) pal.accent else pal.text, 12.5);
         try paintSampleInFont(c, rect(text_r.x + text_r.w * 0.66, text_r.y, text_r.w * 0.34, 32), family, sample, payload.code, pal.text_muted, 11);
         if (active) try c.icon(.check, rect(row.right() - 20, row.y + 9, 14, 14), pal.accent);
         if (act.clicked) {
@@ -915,8 +928,8 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
     if (has_reset) {
         const reset_r = rect(trigger.x - 34, area.y + 1, 28, 28);
         const rst = try c.control(w.childId(key, 999), reset_r, true);
-        const bg = if (rst.pressed) pal.surface_pressed else if (rst.hovered) pal.surface_hover else pal.surface_raised;
-        try c.border(reset_r, 8, bg, if (rst.focused and c.focus_visible) pal.focus else pal.border_subtle, 1 / c.scale);
+        const bg = if (rst.pressed) pal.surface_pressed else ui.glass.glassControlBg(pal, rst.hovered);
+        try c.border(reset_r, 8, bg, if (rst.focused and c.focus_visible) pal.focus else if (rst.hovered) pal.border_strong else ui.glass.glassCardBorder(pal), 1 / c.scale);
         try c.icon(.rotate_ccw, l.centered(reset_r, 13, 13), pal.icon_muted);
         if (rst.clicked) {
             if (terminal) |term| {
@@ -935,8 +948,8 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
 
     const trig_in = try c.control(key, trigger, true);
     const open_now = s.font_picker_open == key;
-    const fill = if (trig_in.pressed) pal.surface_pressed else if (trig_in.hovered or open_now) pal.surface_hover else pal.surface_raised;
-    const rim = if (trig_in.focused and c.focus_visible) pal.focus else if (trig_in.hovered or open_now) pal.border_strong else pal.border;
+    const fill = if (trig_in.pressed) pal.surface_pressed else ui.glass.glassControlBg(pal, trig_in.hovered or open_now);
+    const rim = if (trig_in.focused and c.focus_visible) pal.focus else if (open_now) alpha(pal.accent, 0.75) else if (trig_in.hovered) pal.border_strong else ui.glass.glassCardBorder(pal);
     try c.border(trigger, 8, fill, rim, 1 / c.scale);
     try c.labelWeight(trigger.inset(.{ .left = 11, .right = 26 }), display, 12.5, .medium, pal.text, false);
     try c.icon(.chevron_down, rect(trigger.right() - 22, trigger.y + 8, 14, 14), pal.icon_muted);
@@ -979,7 +992,7 @@ pub fn typographyPreview(p: *l.Pane) !void {
     p.y += 8;
     const head = p.spacedRow(22, 6);
     if (!head.intersect(p.view).isEmpty()) {
-        try c.labelWeight(rect(head.x, head.y, head.w - 140, head.h), s.local("Live preview", "实时预览"), 11.5, .semibold, pal.text_subtle, false);
+        try c.labelWeight(rect(head.x, head.y, head.w - 140, head.h), s.local("Live preview", "实时预览"), 11.5, .medium, pal.text_subtle, false);
         if (has_custom) {
             const rst_lbl = s.local("Reset defaults", "恢复默认");
             const rw = @min(head.w * 0.5, try l.buttonWidth(c, rst_lbl, .rotate_ccw));

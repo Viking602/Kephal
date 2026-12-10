@@ -259,9 +259,11 @@ fn resetModalBody(c: *w.UiContext, r: w.Rect) !void {
             const row_r = pane.spacedRow(58, 5);
             if (row_r.intersect(list).isEmpty()) continue;
             const row_in = try c.control(w.childId(id("usage.reset.card"), i), row_r, avail);
-            const fill = if (active) pal.accent_surface else if (row_in.hovered and avail) pal.surface_hover else pal.surface;
-            const edge = if (active) pal.accent else pal.border_subtle;
-            try c.border(row_r, 9, fill, edge, if (active) 1.5 else 1 / c.scale);
+            if (active or (row_in.hovered and avail)) {
+                try ui.glass.paintGlassRowHighlight(c, row_r, 9, if (active) 1 else 0, 1);
+            } else {
+                try c.border(row_r, 9, ui.glass.glassControlBg(pal, false), pal.border_subtle, 1 / c.scale);
+            }
             const title = m.fallback(card.title, s.local("Codex Reset Card", "Codex 重置卡"));
             try c.labelWeight(rect(row_r.x + 12, row_r.y + 6, row_r.w - 110, 18), title, 13, .semibold, if (avail) pal.text else pal.text_subtle, false);
             const exp_str = if (card.expires_at > 0) try resetLabel(f, card.expires_at) else s.local("No expiration", "永久有效");
@@ -292,8 +294,7 @@ fn resetModalBody(c: *w.UiContext, r: w.Rect) !void {
     }
 
     const nonce = s.ensureResetNonce();
-    try c.labelStyled(rect(inner.x, y, inner.w, 18), try f.fmt("{s}: {s}", .{ s.local("Idempotency key", "幂等键"), nonce }), .{ .px = 10.5, .mono = true, .color = pal.text_subtle });
-    y += 22;
+    y += 4;
 
     if (s.data.codex_reset_error.len > 0) {
         try c.label(rect(inner.x, y, inner.w, 18), s.data.codex_reset_error, 12, pal.danger, false);
@@ -556,13 +557,13 @@ fn paintTokenStackedBar(c: *w.UiContext, r: w.Rect, read_tok: i64, write_tok: i6
 }
 
 fn trendCardHeight(narrow_card: bool) f32 {
-    // Header (36) + Plot (108) + X-axis (18) + Summary (58) + Breakdown (48) + Rhythm (74 or 146) + paddings/gaps
-    return if (narrow_card) 428 else 360;
+    // Header (40) + Plot (108) + X-axis (18) + Summary (58) + Breakdown (48) + Rhythm (74 or 146) + paddings/gaps
+    return if (narrow_card) 442 else 374;
 }
 
 fn agentCardHeight(runtimes: []const m.protocol.RuntimeUsageStat) f32 {
     const count = @max(@as(usize, 1), @min(runtimes.len, 6));
-    return 66 + l.num(count) * 48 + 14;
+    return 74 + l.num(count) * 48 + 14;
 }
 
 fn analyticsBento(p: *Pane, stats: m.protocol.UsageStats, today: LocalTime) !void {
@@ -612,13 +613,13 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
     const window = try usageWindowBuckets(f, full_days, want_days, today);
     const summary = computeTrendSummary(window, full_days, s.trend_tokens);
 
-    // Header controls (7天|14天|30天 + 回合|Token)
+    // Header controls (7天|14天|30天 + 回合|Token) — exact Go glassSegmented (31px track, 26px inner items)
     const range_opts = [_]m.Str{ s.local("7d", "7天"), s.local("14d", "14天"), s.local("30d", "30天") };
     const unit_opts = [_]m.Str{ s.local("Turns", "回合"), s.local("Tokens", "Token") };
     const range_w = try segmentWidth(c, &range_opts);
     const unit_w = try segmentWidth(c, &unit_opts);
     const ctrl_w = range_w + unit_w + 6;
-    const head_r = rect(body.x, body.y, body.w, 36);
+    const head_r = rect(body.x, body.y, body.w, 38);
     const title = switch (want_days) {
         7 => s.local("7-day activity", "近 7 天使用趋势"),
         30 => s.local("30-day activity", "近 30 天使用趋势"),
@@ -627,11 +628,11 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
     const title_w = @max(80, head_r.w - ctrl_w - 8);
     try c.labelWeight(rect(head_r.x, head_r.y, title_w, 19), title, 13.5, w.numericWeight(650), pal.text, false);
 
-    s.trend_range = try segment(c, id("usage.days"), rect(head_r.right() - ctrl_w, head_r.y + 1, range_w, 24), &range_opts, s.trend_range);
-    s.trend_tokens = (try segment(c, id("usage.unit"), rect(head_r.right() - unit_w, head_r.y + 1, unit_w, 24), &unit_opts, @intFromBool(s.trend_tokens))) == 1;
+    s.trend_range = try segment(c, id("usage.days"), rect(head_r.right() - ctrl_w, head_r.y + 3, range_w, glass_seg_height), &range_opts, s.trend_range);
+    s.trend_tokens = (try segment(c, id("usage.unit"), rect(head_r.right() - unit_w, head_r.y + 3, unit_w, glass_seg_height), &unit_opts, @intFromBool(s.trend_tokens))) == 1;
 
     // Bar Chart Area
-    const plot_top = head_r.bottom() + 8;
+    const plot_top = head_r.bottom() + 10;
     const plot_h: f32 = 96;
     const plot = rect(body.x, plot_top, body.w, plot_h);
     const bar_area = rect(plot.x, plot.y + 14, plot.w, plot.h - 14);
@@ -649,16 +650,8 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
         if (c.hovered == item_id) hovered_day = idx;
     }
 
-    // Subtitle in header (reflects hovered day or latest active day)
-    const inspect_idx: ?usize = hovered_day orelse blk: {
-        var i = window.len;
-        while (i > 0) {
-            i -= 1;
-            if (window[i].turns > 0 or window[i].total_tokens > 0) break :blk i;
-        }
-        break :blk null;
-    };
-    const sub_text = if (inspect_idx) |idx| blk: {
+    // Subtitle in header (idle prompt at rest, live day metrics when hovering a bar — exact Go parity)
+    const sub_text = if (hovered_day) |idx| blk: {
         const db = window[idx];
         const dlbl = if (idx + 1 == window.len) try f.fmt("{s} {s}", .{ s.local("Today", "今天"), shortDate(db.date) }) else shortDate(db.date);
         if (db.total_tokens > 0) {
@@ -668,8 +661,8 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
             break :blk try f.fmt("{s} · {d} {s} · {s} tok", .{ dlbl, db.turns, s.local("turns", "回合"), try tokenCount(f, db.total_tokens) });
         }
         break :blk try f.fmt("{s} · {d} {s}", .{ dlbl, db.turns, s.local("turns", "回合") });
-    } else s.local("Hover bar to inspect", "悬停柱状图查看详情");
-    try c.label(rect(head_r.x, head_r.y + 20, title_w, 16), sub_text, 11, if (hovered_day != null) pal.text_muted else pal.text_subtle, false);
+    } else s.local("Hover bar to inspect", "悬停柱条查看当日明细");
+    try c.label(rect(head_r.x, head_r.y + 21, title_w, 16), sub_text, 11, if (hovered_day != null) pal.text_muted else pal.text_subtle, false);
 
     // Top-left peak Y-axis caption
     if (summary.max_val > 0) {
@@ -732,7 +725,7 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
     if (window.len > 0) {
         try c.labelStyled(rect(body.x, axis_y, 60, 14), shortDate(window[0].date), .{ .px = 10, .mono = true, .color = pal.text_subtle });
         try c.labelStyled(rect(body.x + body.w * 0.35, axis_y, body.w * 0.3, 14), shortDate(window[window.len / 2].date), .{ .px = 10, .mono = true, .align_x = .center, .color = pal.text_subtle });
-        try c.labelStyled(rect(body.right() - 56, axis_y, 56, 14), s.local("Today", "今天"), .{ .px = 10, .weight = .semibold, .align_x = .right, .color = pal.accent });
+        try c.labelStyled(rect(body.right() - 56, axis_y, 56, 14), s.local("Today", "今天"), .{ .px = 10, .weight = .medium, .align_x = .right, .color = pal.accent });
     }
 
     // Module 1: 4-Column Period Summary Strip
@@ -825,23 +818,27 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
         break :blk try f.fmt("{s} · {d}{s}", .{ s.local("Token breakdown", "Token 构成"), want_days, s.local("d", "天") });
     };
     const bk_head = rect(body.x, y, body.w, 18);
-    const bk_tw = try textWidth(c, bk_title, 10.5, .semibold);
-    try c.labelWeight(rect(bk_head.x, bk_head.y, bk_tw + 2, 18), bk_title, 10.5, .semibold, pal.text_muted, false);
+    const bk_tw = try textWidth(c, bk_title, 10.5, .medium);
+    try c.labelWeight(rect(bk_head.x, bk_head.y, bk_tw + 2, 18), bk_title, 10.5, .medium, pal.text_muted, false);
     var left_end = bk_head.x + bk_tw + 8;
     if (cacheHitRate(bk_in, bk_read, bk_write)) |hit| {
         const hit_lbl = try f.fmt("{s} {d:.1}%", .{ s.local("Cache hit", "缓存命中"), hit });
-        const hw = try monoWidth(c, hit_lbl, 9.5, .semibold) + 12;
+        const hw = try monoWidth(c, hit_lbl, 9.5, .medium) + 12;
         const hr = rect(left_end, bk_head.y + 1, hw, 16);
         try c.box(hr, 8, alpha(pal.success, 0.13));
-        try c.labelStyled(hr, hit_lbl, .{ .px = 9.5, .mono = true, .weight = .semibold, .align_x = .center, .color = pal.success });
+        try c.labelStyled(hr, hit_lbl, .{ .px = 9.5, .mono = true, .weight = .medium, .align_x = .center, .color = pal.success });
         left_end = hr.right() + 8;
     }
     if (bk_read + bk_write + bk_in + bk_out > 0 and bk_head.right() - left_end >= 120) {
         const LegendItem = struct { col: w.Color, txt: m.Str };
-        var legend: [3]LegendItem = undefined;
+        var legend: [4]LegendItem = undefined;
         var lcount: usize = 0;
         if (bk_read > 0) {
             legend[lcount] = .{ .col = pal.success, .txt = try f.fmt("{s} {s}", .{ s.local("Cache", "缓存读"), try tokenCount(f, bk_read) }) };
+            lcount += 1;
+        }
+        if (bk_write > 0) {
+            legend[lcount] = .{ .col = pal.accent2, .txt = try f.fmt("{s} {s}", .{ s.local("Write", "缓存写"), try tokenCount(f, bk_write) }) };
             lcount += 1;
         }
         if (bk_in > 0) {
@@ -1012,7 +1009,7 @@ fn paintWeekdayRhythm(f: *m.Frame, r: w.Rect, weekdays: *const [7]i64) !void {
             const col = if (is_peak or is_hov) pal.accent else alpha(pal.accent, 0.32 + 0.44 * frac);
             try c.box(rect(bx, cell.bottom() - bh, bw, bh), 2.5, col);
         }
-        try c.labelWeight(rect(cell.x, tick_y, cell.w, 13), s.local(wd_short_en[i], wd_short_zh[i]), 9.5, if (is_peak) .semibold else .regular, if (is_peak) pal.accent else pal.text_subtle, true);
+        try c.labelWeight(rect(cell.x, tick_y, cell.w, 13), s.local(wd_short_en[i], wd_short_zh[i]), 9.5, if (is_peak) .medium else .regular, if (is_peak) pal.accent else pal.text_subtle, true);
     }
 }
 
@@ -1024,11 +1021,11 @@ fn paintAgentCard(f: *m.Frame, card_r: w.Rect, runtimes: []const m.protocol.Runt
     const body = card_r.inset(.symmetric(16, 15));
 
     // Header: Agent 用量构成 | [Token | 会话]
-    const head_r = rect(body.x, body.y, body.w, 26);
+    const head_r = rect(body.x, body.y, body.w, glass_seg_height);
     const mode_opts = [_]m.Str{ s.local("Tokens", "Token"), s.local("Sessions", "会话") };
     const mode_w = try segmentWidth(c, &mode_opts);
-    try c.labelWeight(rect(head_r.x, head_r.y, head_r.w - mode_w - 8, 24), s.local("Agent composition", "Agent 用量构成"), 13.5, w.numericWeight(650), pal.text, false);
-    s.usage_agent_sessions = (try segment(c, id("usage.agent.metric"), rect(head_r.right() - mode_w, head_r.y, mode_w, 24), &mode_opts, @intFromBool(s.usage_agent_sessions))) == 1;
+    try c.labelWeight(rect(head_r.x, head_r.y, head_r.w - mode_w - 8, head_r.h), s.local("Agent composition", "Agent 用量构成"), 13.5, w.numericWeight(650), pal.text, false);
+    s.usage_agent_sessions = (try segment(c, id("usage.agent.metric"), rect(head_r.right() - mode_w, head_r.y, mode_w, glass_seg_height), &mode_opts, @intFromBool(s.usage_agent_sessions))) == 1;
 
     var total_tok: f64 = 0;
     var total_thr: f64 = 0;
@@ -1417,6 +1414,17 @@ const LocalTime = extern struct {
             0 => f.s.local("Today", "今天"),
             1 => f.s.local("Tomorrow", "明天"),
             2...6 => weekdayName(f.s, @intCast(t.weekday)),
+            else => try f.fmt("{d:0>2}/{d:0>2}", .{ @as(u8, @intCast(t.month + 1)), @as(u8, @intCast(t.day)) }),
+        };
+        return f.fmt("{s} {s}", .{ label, try t.clock(f) });
+    }
+
+    fn compactMilestone(t: LocalTime, f: *m.Frame, today: LocalTime) !m.Str {
+        const day = t.ordinal() - today.ordinal();
+        const label = switch (day) {
+            0 => f.s.local("Today", "今天"),
+            1 => f.s.local("Tomorrow", "明天"),
+            2...6 => weekdayName(f.s, @intCast(t.weekday)),
             else => return f.fmt("{d:0>2}/{d:0>2}", .{ @as(u8, @intCast(t.month + 1)), @as(u8, @intCast(t.day)) }),
         };
         return f.fmt("{s} {s}", .{ label, try t.clock(f) });
@@ -1481,8 +1489,8 @@ const Pill = struct {
         if (r.intersect(c.layer.clip).isEmpty()) return false;
         const hit = if (v.key) |key| try c.control(key, r, v.enabled) else w.Interaction{};
         const fg = if (v.enabled) v.tint orelse c.palette.text_muted else c.palette.text_subtle;
-        const bg = if (v.tint != null) alpha(fg, if (hit.hovered) 0.19 else 0.10) else if (hit.hovered) c.palette.surface_hover else l.glassTint(c.palette, 0.44, 0.34);
-        const edge = if (hit.focused and c.focus_visible) c.palette.focus else if (v.tint != null) alpha(fg, 0.24) else c.palette.border_subtle;
+        const bg = if (v.tint != null) alpha(fg, if (hit.hovered) 0.19 else 0.10) else if (hit.hovered) ui.glass.glassHoverBg(c.palette) else l.glassTint(c.palette, 0.44, 0.34);
+        const edge = if (hit.focused and c.focus_visible) c.palette.focus else if (v.tint != null) alpha(fg, 0.24) else if (hit.hovered) ui.glass.glassHoverBorder(c.palette) else c.palette.border_subtle;
         try c.border(r, r.h / 2, bg, edge, 1 / c.scale);
         var label_r = r.inset(.symmetric(5, 0));
         if (v.dot) {
@@ -1515,17 +1523,42 @@ fn cardBuckets(card: CockpitCard) []const Bucket {
     return q.buckets orelse &.{};
 }
 
+const glass_seg_height: f32 = 31;
+const glass_seg_pad: f32 = 2.5;
+const glass_seg_gap: f32 = 2;
+
+const GlassChoice = struct {
+    label: m.Str,
+    icon: ?w.IconId = null,
+    brand: ?m.Str = null,
+    item_id: ?u64 = null,
+};
+
+fn choiceNaturalWidth(c: *w.UiContext, choice: GlassChoice) !f32 {
+    const has_media = choice.icon != null or choice.brand != null;
+    return 20 + @as(f32, if (has_media) 18 else 0) + try textWidth(c, choice.label, 12, w.numericWeight(540));
+}
+
+fn segmentChoicesWidth(c: *w.UiContext, choices: []const GlassChoice) !f32 {
+    if (choices.len == 0) return 0;
+    var width: f32 = 2 * glass_seg_pad + glass_seg_gap * l.num(choices.len - 1);
+    for (choices) |ch| width += try choiceNaturalWidth(c, ch);
+    return width;
+}
+
 fn segmentWidth(c: *w.UiContext, options: []const m.Str) !f32 {
-    var width: f32 = 4;
-    for (options) |label| width += 16 + try textWidth(c, label, 11.5, .medium);
+    if (options.len == 0) return 0;
+    var width: f32 = 2 * glass_seg_pad + glass_seg_gap * l.num(options.len - 1);
+    for (options) |label| width += 20 + try textWidth(c, label, 12, w.numericWeight(540));
     return width;
 }
 
 fn segmentIconsWidth(c: *w.UiContext, options: []const m.Str, icons: []const ?w.IconId) !f32 {
-    var width: f32 = 4;
+    if (options.len == 0) return 0;
+    var width: f32 = 2 * glass_seg_pad + glass_seg_gap * l.num(options.len - 1);
     for (options, 0..) |label, i| {
         const has_icon = i < icons.len and icons[i] != null;
-        width += 16 + @as(f32, if (has_icon) 16 else 0) + try textWidth(c, label, 11.5, .medium);
+        width += 20 + @as(f32, if (has_icon) 18 else 0) + try textWidth(c, label, 12, w.numericWeight(540));
     }
     return width;
 }
@@ -1535,49 +1568,80 @@ fn segment(c: *w.UiContext, key: u64, r: w.Rect, options: []const m.Str, value: 
 }
 
 fn segmentWithIcons(c: *w.UiContext, key: u64, r: w.Rect, options: []const m.Str, icons: []const ?w.IconId, value: usize) !usize {
-    if (options.len == 0 or r.intersect(c.layer.clip).isEmpty()) return value;
-    try c.border(r, r.h / 2, l.glassTint(c.palette, 0.44, 0.34), c.palette.border_subtle, 1 / c.scale);
-    const total_w = try segmentIconsWidth(c, options, icons);
-    const fit = (r.w - 4) / @max(1, total_w - 4);
-    const tiles = try c.temp().alloc(w.Rect, options.len);
-    const hits = try c.temp().alloc(w.Interaction, options.len);
-    var x = r.x + 2;
-    var selected = @min(value, options.len - 1);
+    const choices = try c.temp().alloc(GlassChoice, options.len);
     for (options, 0..) |label, i| {
-        const icon = if (i < icons.len) icons[i] else null;
-        const raw_w = 16 + @as(f32, if (icon != null) 16 else 0) + try textWidth(c, label, 11.5, .medium);
-        const tile = rect(x, r.y + 2, fit * raw_w, r.h - 4);
+        choices[i] = .{ .label = label, .icon = if (i < icons.len) icons[i] else null };
+    }
+    return segmentChoices(c, key, r, choices, value);
+}
+
+fn segmentChoices(c: *w.UiContext, key: u64, r: w.Rect, choices: []const GlassChoice, value: usize) !usize {
+    if (choices.len == 0 or r.intersect(c.layer.clip).isEmpty()) return value;
+    const track = rect(r.x, r.y + (r.h - glass_seg_height) / 2, r.w, glass_seg_height);
+    const trk = ui.glass.choiceTrackColors(c.palette);
+    try c.border(track, track.h / 2, trk.bg, trk.rim, 1);
+
+    const inner = track.inset(.all(glass_seg_pad));
+    const total_gap = glass_seg_gap * l.num(choices.len - 1);
+    var natural_items: f32 = 0;
+    const widths = try c.temp().alloc(f32, choices.len);
+    for (choices, widths) |ch, *cw| {
+        cw.* = try choiceNaturalWidth(c, ch);
+        natural_items += cw.*;
+    }
+    const avail = @max(1, inner.w - total_gap);
+    const shrink = @min(1.0, avail / @max(1, natural_items));
+    const extra = @max(0, avail - natural_items) / l.num(choices.len);
+
+    const tiles = try c.temp().alloc(w.Rect, choices.len);
+    const hits = try c.temp().alloc(w.Interaction, choices.len);
+    var x = inner.x;
+    var selected = @min(value, choices.len - 1);
+    for (choices, widths, 0..) |ch, cw, i| {
+        const tile_w = cw * shrink + extra;
+        const tile = rect(x, inner.y, tile_w, inner.h);
         tiles[i] = tile;
-        hits[i] = try c.control(w.childId(key, i), tile, true);
+        const ctrl_id = ch.item_id orelse w.childId(key, i);
+        hits[i] = try c.control(ctrl_id, tile, true);
         if (hits[i].clicked) {
             selected = i;
             c.requestFrame();
         }
-        x = tile.right();
+        x = tile.right() + glass_seg_gap;
     }
+
     const sel = tiles[selected];
-    var pill = try c.elasticPillFor(w.childId(key, 899), selected, rect(sel.x - r.x, sel.y - r.y, sel.w, sel.h), true, 0.12, c.focus_visible);
-    pill.x += r.x;
-    pill.y += r.y;
-    try ui.glass.paintLiquidActivePill(c, pill, pill.h / 2, 1);
-    for (options, tiles, hits, 0..) |label, tile, hit, i| {
-        const icon = if (i < icons.len) icons[i] else null;
+    var pill = try c.elasticPillFor(w.childId(key, 899), selected, rect(sel.x - inner.x, sel.y - inner.y, sel.w, sel.h), true, 0.12, c.focus_visible);
+    pill.x += inner.x;
+    pill.y += inner.y;
+    try ui.glass.paintLiquidActivePill(c, pill, inner.h / 2, 1);
+
+    const pal = c.palette;
+    const hov_bg = ui.glass.glassHoverBg(pal);
+    for (choices, tiles, hits, 0..) |ch, tile, hit, i| {
         const active = i == selected;
         if (!active and hit.hovered) {
-            try c.border(tile, tile.h / 2, c.palette.surface_hover, c.palette.border_subtle, 1 / c.scale);
+            try c.box(tile, tile.h / 2, hov_bg);
         }
         if (hit.focused and c.focus_visible) {
-            try c.border(tile, tile.h / 2, @splat(0), c.palette.focus, 1 / c.scale);
+            try c.border(tile, tile.h / 2, @splat(0), pal.focus, 1 / c.scale);
         }
-        const fg = if (active) c.palette.text else c.palette.text_muted;
-        if (icon) |ic| {
-            const tw = try textWidth(c, label, 11.5, .medium);
-            const content_w = 13 + 4 + tw;
-            const start_x = tile.x + @max(4, (tile.w - content_w) / 2);
-            try c.icon(ic, rect(start_x, tile.y + (tile.h - 12) / 2, 12, 12), if (active) c.palette.text else c.palette.icon_muted);
-            try c.labelWeight(rect(start_x + 16, tile.y, @max(0, tile.right() - start_x - 18), tile.h), label, 11.5, .medium, fg, false);
+        const fg = if (active or hit.hovered) pal.text else pal.text_muted;
+        if (ch.brand != null or ch.icon != null) {
+            const tw = try textWidth(c, ch.label, 12, w.numericWeight(540));
+            const media: f32 = 13;
+            const mgap: f32 = 5;
+            const content_w = media + mgap + tw;
+            const start_x = tile.x + @max(6, (tile.w - content_w) / 2);
+            const media_r = rect(start_x, tile.y + (tile.h - media) / 2, media, media);
+            if (ch.brand) |bk| {
+                try c.runtimeBrand(bk, media_r, if (active) pal.text else null);
+            } else if (ch.icon) |ic| {
+                try c.icon(ic, media_r, if (active) pal.text else pal.icon_muted);
+            }
+            try c.labelWeight(rect(start_x + media + mgap, tile.y, @max(0, tile.right() - (start_x + media + mgap) - 4), tile.h), ch.label, 12, w.numericWeight(540), fg, false);
         } else {
-            try c.labelWeight(tile, label, 11.5, .medium, fg, true);
+            try c.labelWeight(tile, ch.label, 12, w.numericWeight(540), fg, true);
         }
     }
     return selected;
@@ -1586,13 +1650,14 @@ fn segmentWithIcons(c: *w.UiContext, key: u64, r: w.Rect, options: []const m.Str
 fn cockpitHeader(p: *Pane, cards: []const CockpitCard) !void {
     const c = p.f.c;
     const s = p.f.s;
-    const title = s.local("Quota cockpit", "配额驾驶舱");
-    const categories = [_]m.Str{ s.local("All", "全部"), s.local("Subscription agents", "订阅 Agent"), s.local("Model providers", "模型供应商") };
+    const pal = c.palette;
+    const title = s.local("Quota overview", "配额驾驶舱");
+    const categories = [_]m.Str{ s.local("All", "全部"), s.local("Subscriptions", "订阅 Agent"), s.local("Model providers", "模型供应商") };
     const modes = [_]m.Str{ s.local("Dashboard", "仪表盘"), s.local("Compact", "紧凑") };
     const mode_icons = [_]?w.IconId{ .gauge, .align_left };
     const cat_w = @min(p.body.w, try segmentWidth(c, &categories));
     const mode_w = @min(p.body.w, try segmentIconsWidth(c, &modes, &mode_icons));
-    const count = Pill{ .label = try p.f.fmt("{d}", .{cards.len}) };
+    const count_lbl = try p.f.fmt("{d}", .{cards.len});
     var low: usize = 0;
     for (cards) |card| {
         for (cardBuckets(card)) |b| if (remaining(b) < 25) {
@@ -1600,23 +1665,29 @@ fn cockpitHeader(p: *Pane, cards: []const CockpitCard) !void {
             break;
         };
     }
-    const warning = Pill{ .label = try p.f.fmt("{d}{s}", .{ low, s.local(" low", " 项偏低") }), .tint = c.palette.warning, .dot = true };
-    const name_w = try textWidth(c, title, 14, .semibold);
-    const count_w = try count.width(c);
-    const low_w = if (low > 0) try warning.width(c) + 5 else 0;
+    const low_lbl = if (low > 0) try p.f.fmt("{d}{s}", .{ low, s.local(" low", " 项偏低") }) else "";
+    const name_w = try textWidth(c, title, 14.5, w.numericWeight(640));
+    const count_w = @max(24, try monoWidth(c, count_lbl, 10.5, w.numericWeight(540)) + 16);
+    const low_w = if (low > 0) 16 + 5.5 + 5 + try textWidth(c, low_lbl, 10.5, w.numericWeight(580)) else 0;
     const controls_w = cat_w + mode_w + 8;
-    const separate = name_w + count_w + low_w + controls_w + 20 > p.body.w;
-    var row = p.spacedRow(26, if (separate) 4 else 8);
-    try c.labelWeight(rect(row.x, row.y, name_w, row.h), title, 14, .semibold, c.palette.text, false);
-    const count_r = rect(row.x + name_w + 8, row.y + 3, count_w, 20);
-    _ = try count.paint(c, count_r);
-    if (low > 0) _ = try warning.paint(c, rect(count_r.right() + 5, count_r.y, low_w - 5, 20));
-    if (separate) row = p.row(26);
+    const separate = name_w + 8 + count_w + (if (low > 0) low_w + 8 else 0) + controls_w + 16 > p.body.w;
+    var row = p.spacedRow(glass_seg_height, if (separate) 6 else 10);
+    try c.labelWeight(rect(row.x, row.y, name_w, row.h), title, 14.5, w.numericWeight(640), pal.text, false);
+    const count_r = rect(row.x + name_w + 8, row.y + (row.h - 21) / 2, count_w, 21);
+    try c.border(count_r, 10.5, l.glassTint(pal, 0.44, 0.34), pal.border_subtle, 1 / c.scale);
+    try c.labelStyled(count_r, count_lbl, .{ .px = 10.5, .mono = true, .weight = w.numericWeight(540), .align_x = .center, .color = pal.text_muted });
+    if (low > 0) {
+        const warn_r = rect(count_r.right() + 8, count_r.y, low_w, 21);
+        try c.border(warn_r, 10.5, pal.warning_surface, alpha(pal.warning, 0.28), 1 / c.scale);
+        try c.box(rect(warn_r.x + 8, warn_r.y + (warn_r.h - 5.5) / 2, 5.5, 5.5), 2.75, pal.warning);
+        try c.labelWeight(rect(warn_r.x + 18.5, warn_r.y, warn_r.w - 24, warn_r.h), low_lbl, 10.5, w.numericWeight(580), pal.warning, false);
+    }
+    if (separate) row = p.spacedRow(glass_seg_height, 10);
     const wrap = controls_w > row.w;
     const x = if (separate) row.x else row.right() - controls_w;
-    s.usage_filter = try segment(c, id("usage.filter"), rect(x, row.y, cat_w, 26), &categories, s.usage_filter);
-    if (wrap) row = p.row(26);
-    s.usage_compact = (try segmentWithIcons(c, id("usage.view"), rect(if (wrap) row.x else x + cat_w + 8, row.y, mode_w, 26), &modes, &mode_icons, @intFromBool(s.usage_compact))) == 1;
+    s.usage_filter = try segment(c, id("usage.filter"), rect(x, row.y, cat_w, glass_seg_height), &categories, s.usage_filter);
+    if (wrap) row = p.spacedRow(glass_seg_height, 10);
+    s.usage_compact = (try segmentWithIcons(c, id("usage.view"), rect(if (wrap) row.x else x + cat_w + 8, row.y, mode_w, glass_seg_height), &modes, &mode_icons, @intFromBool(s.usage_compact))) == 1;
 }
 
 const Group = struct {
@@ -1657,58 +1728,83 @@ fn quotaStatus(s: *const m.SettingsState, p: ui.theme.Palette, provider: Provide
 
 fn providerHeader(f: *m.Frame, r: w.Rect, card: CockpitCard, minimum: ?f32) !void {
     const c = f.c;
+    const pal = c.palette;
     const provider = card.provider;
-    const status = quotaStatus(f.s, c.palette, provider, minimum);
+    const status = quotaStatus(f.s, pal, provider, minimum);
     const sw = try status.width(c);
-    _ = try status.paint(c, rect(r.right() - sw, r.y + 3, sw, 20));
+    _ = try status.paint(c, rect(r.right() - sw, r.y + (r.h - 20) / 2, sw, 20));
     const bkey = brandKey(provider);
     if (card.builtin) {
-        try c.agentTile(bkey, rect(r.x, r.y + 2, 22, 22), false);
+        try c.agentTile(bkey, rect(r.x, r.y + (r.h - 22) / 2, 22, 22), false);
     } else {
-        try c.border(rect(r.x, r.y + 2, 22, 22), 6, l.glassTint(c.palette, 0.62, 0.44), c.palette.border_subtle, 1 / c.scale);
-        try c.runtimeBrand(bkey, rect(r.x + 4, r.y + 6, 14, 14), null);
+        try c.border(rect(r.x, r.y + (r.h - 22) / 2, 22, 22), 6, l.glassTint(pal, 0.62, 0.44), pal.border_subtle, 1 / c.scale);
+        try c.runtimeBrand(bkey, rect(r.x + 4, r.y + (r.h - 14) / 2, 14, 14), null);
     }
     const name = providerName(provider);
-    const text = rect(r.x + 29, r.y, @max(0, r.w - 29 - sw - 6), 24);
-    const nw = @min(text.w, try textWidth(c, name, 13, .semibold));
-    try c.labelWeight(rect(text.x, text.y, nw, text.h), name, 13, .semibold, c.palette.text, false);
-    try c.label(text.inset(.{ .left = nw + 6 }), provider.plan, 11.5, c.palette.text_muted, false);
-    if (card.email.len > 0) {
-        try c.labelWeight(rect(r.x, r.y + 25, r.w - sw - 6, 15), card.email, 11, .medium, c.palette.text, false);
+    const sub = m.fallback(provider.plan, card.email);
+    const text = rect(r.x + 30, r.y, @max(0, r.w - 30 - sw - 8), r.h);
+    const nw = @min(text.w, try textWidth(c, name, 13.5, w.numericWeight(650)) + 1);
+    try c.labelWeight(rect(text.x, text.y, nw, text.h), name, 13.5, w.numericWeight(650), pal.text, false);
+    if (sub.len > 0 and text.w > nw + 10) {
+        try c.label(text.inset(.{ .left = nw + 6 }), sub, 11, pal.text_subtle, false);
     }
 }
 
-fn drawDial(f: *m.Frame, key: u64, slot: w.Rect, b: Bucket, count: usize, now: i64, today: LocalTime) !void {
+fn drawDial(f: *m.Frame, key: u64, slot: w.Rect, b: Bucket, count: usize, cols: usize, now: i64, today: LocalTime) !void {
     const c = f.c;
-    const small = count == 3;
-    const size: f32 = @min(slot.w, if (small) @as(f32, 64) else 74);
-    const dial = rect(slot.x + (slot.w - size) / 2, slot.y + (74 - size) / 2, size, size);
+    const pal = c.palette;
+    const is_triple = count == 3;
+    const desired_size: f32 = if (is_triple and cols >= 3) 74 else if (is_triple) 80 else 96;
+    const size: f32 = @min(slot.w, desired_size);
+    const stroke: f32 = if (is_triple and cols >= 3) 5.8 else if (is_triple) 6.2 else 7.0;
+    const pct_px: f32 = if (is_triple and cols >= 3) 15.5 else if (is_triple) 16.5 else 19;
+    const win_px: f32 = if (is_triple and cols >= 3) 9.5 else if (is_triple) 10 else 10.5;
+    const cap_gap: f32 = if (is_triple) 5 else 8;
+
+    const stamp = normalizeUnixSec(b.resets_at);
+    const local_opt = LocalTime.from(stamp);
+    const cap_h: f32 = if (local_opt == null) 0 else if (is_triple) 27 else 16;
+    const block_h = size + (if (cap_h > 0) cap_gap + cap_h else 0);
+    const top_y = slot.y + @max(0, (slot.h - block_h) / 2);
+    const dial = rect(slot.x + (slot.w - size) / 2, top_y, size, size);
+
     const target = remaining(b);
     const mem = try c.memory(key);
     if (mem.tween == null) mem.tween = .init(0, target, 0.42, .easeOutCubic) else if (mem.tween.?.to != target) mem.tween.?.retarget(target, 0.36, .easeInOut);
     const tw = &mem.tween.?;
     if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(c.dt)) c.animate();
     const pct: f32 = @floatCast(tw.value);
-    const ink = quotaInk(c.palette, pct);
-    try ui.kubai_motion.paintArcGauge(c, dial, if (small) 5 else 5.5, pct, ink, alpha(c.palette.text_subtle, 0.17));
+    const ink = quotaInk(pal, pct);
+    const arc_fg: w.Color = if (pct <= 0.4) @splat(0) else ink;
+    try ui.kubai_motion.paintArcGauge(c, dial, stroke, pct, arc_fg, alpha(pal.text_subtle, if (pal.dark) 0.22 else 0.14));
+
     const cy = dial.y + size / 2;
-    const number = rect(dial.x, cy - 15, size, 22);
+    const pct_h = pct_px + 5;
+    const number = rect(dial.x, cy - pct_h * 0.72, size, pct_h);
     const pixels = c.pixels(number);
-    var digits = try c.text.layoutLines(c.temp(), try percent(f, pct), .{ .px = (if (small) @as(f32, 15) else 17) * c.scale, .weight = .bold, .tnum = true }, pixels[2], .none, true);
+    var digits = try c.text.layoutLines(c.temp(), try percent(f, pct), .{ .px = pct_px * c.scale, .weight = .bold, .tnum = true }, pixels[2], .none, true);
     defer digits.deinit();
-    try digits.emitGlyphs(c.scene, pixels[0] + (pixels[2] - digits.metrics.width) / 2, pixels[1] + (pixels[3] - digits.line_height) / 2, c.palette.text);
-    try c.label(rect(dial.x + 4, cy + 5, size - 8, 14), try windowLabel(f, b), 10, c.palette.text_muted, true);
-    const stamp = normalizeUnixSec(b.resets_at);
-    if (LocalTime.from(stamp)) |t| {
-        const date = try t.milestone(f, today);
+    try digits.emitGlyphs(c.scene, pixels[0] + (pixels[2] - digits.metrics.width) / 2, pixels[1] + (pixels[3] - digits.line_height) / 2, pal.text);
+    try c.label(rect(dial.x + 4, cy + pct_px * 0.28, size - 8, 14), try windowLabel(f, b), win_px, pal.text_subtle, true);
+
+    if (local_opt) |t| {
         const eta = try countdown(f, stamp, now);
-        const both = try f.fmt("{s} · {s}", .{ date, eta });
-        const caption = rect(slot.x, slot.y + 76, slot.w, 15);
-        if (!small and try textWidth(c, both, 10.5, .regular) <= slot.w) {
-            try c.label(caption, both, 10.5, c.palette.text_muted, true);
+        const cap_y = dial.bottom() + cap_gap;
+        if (is_triple) {
+            const date_short = try t.compactMilestone(f, today);
+            try c.labelStyled(rect(slot.x, cap_y, slot.w, 14), date_short, .{ .px = 10, .align_x = .center, .color = pal.text_muted });
+            if (!m.equal(eta, date_short)) {
+                try c.labelStyled(rect(slot.x, cap_y + 14, slot.w, 13), eta, .{ .px = 9.5, .align_x = .center, .color = pal.text_subtle });
+            }
         } else {
-            try c.label(caption, date, 10.5, c.palette.text_muted, true);
-            try c.label(rect(slot.x, caption.bottom(), slot.w, 14), eta, 10.5, c.palette.text_subtle, true);
+            const date = try t.compactMilestone(f, today);
+            const both = try f.fmt("{s} · {s}", .{ date, eta });
+            if (try textWidth(c, both, 10.5, .regular) <= slot.w + 4) {
+                try c.labelStyled(rect(slot.x, cap_y, slot.w, 16), both, .{ .px = 10.5, .align_x = .center, .color = pal.text_subtle });
+            } else {
+                try c.labelStyled(rect(slot.x, cap_y, slot.w, 14), date, .{ .px = 10, .align_x = .center, .color = pal.text_muted });
+                try c.labelStyled(rect(slot.x, cap_y + 14, slot.w, 13), eta, .{ .px = 9.5, .align_x = .center, .color = pal.text_subtle });
+            }
         }
     }
 }
@@ -1726,7 +1822,7 @@ fn creditFooter(f: *m.Frame, r: w.Rect, card: CockpitCard) !void {
     const s = f.s;
     const balance = Pill{ .label = try balanceLabel(f, card) };
     const credits = if (card.provider.quota) |q| q.reset_credits else 0;
-    const action = Pill{ .label = if (s.language() == .en) try f.fmt("{d} resets", .{credits}) else try f.fmt("可用 {d} 次", .{credits}), .tint = c.palette.success, .key = id("usage.reset"), .enabled = !s.data.codex_reset_busy };
+    const action = Pill{ .label = if (s.language() == .en) try f.fmt("{d} resets", .{credits}) else try f.fmt("可用 {d} 次", .{credits}), .tint = c.palette.accent, .key = id("usage.reset"), .enabled = !s.data.codex_reset_busy };
     const aw = if (isCodex(card) and credits > 0) @min(r.w, try action.width(c)) else 0;
     const gap: f32 = if (aw > 0 and balance.label.len > 0) 6 else 0;
     const bw = if (balance.label.len > 0) @min(@max(0, r.w - aw - gap), try balance.width(c)) else 0;
@@ -1790,34 +1886,23 @@ const CardView = struct {
     detail: m.Str,
 
     fn height(v: CardView) f32 {
-        return 164 +
-            @as(f32, if (v.card.email.len > 0) 14 else 0) +
-            @as(f32, if (hasCredits(v.card) or v.groups.len > 1) 26 else 0) +
-            @as(f32, if (hasCredits(v.card) and v.groups.len > 1) 26 else 0) +
+        return 192 +
+            @as(f32, if (hasCredits(v.card) or v.groups.len > 1) 28 else 0) +
+            @as(f32, if (hasCredits(v.card) and v.groups.len > 1) 28 else 0) +
             @as(f32, if (v.detail.len > 0) 18 else 0);
     }
 
-    fn paint(v: CardView, f: *m.Frame, tile: w.Rect, now: i64, today: LocalTime) !void {
+    fn paint(v: CardView, f: *m.Frame, tile: w.Rect, cols: usize, now: i64, today: LocalTime) !void {
         const c = f.c;
         const s = f.s;
         try l.glassCardRadius(c, tile, 14);
-        const body = tile.inset(.symmetric(14, 11));
+        const body = tile.inset(.symmetric(16, 14));
         const key = w.childId(id("usage.group"), v.index);
         const stored = if (v.index < s.usage_group_page.len) s.usage_group_page[v.index] else (try c.memory(key)).index;
         const page = stored % @max(1, v.groups.len);
         const group = if (v.groups.len > 0) v.groups[page] else null;
-        const head_h: f32 = if (v.card.email.len > 0) 40 else 26;
+        const head_h: f32 = 26;
         try providerHeader(f, rect(body.x, body.y, body.w, head_h), v.card, if (group) |grp| grp.minimum else null);
-        const dial_top = body.y + head_h + 7;
-        if (group) |grp| {
-            for (grp.dials[0..grp.count], 0..) |b, i| {
-                const slot = l.column(rect(body.x, dial_top, body.w, 108), i, grp.count, 4);
-                try drawDial(f, w.childId(w.childId(key, page), i + 100), slot, b, grp.count, now, today);
-            }
-        } else {
-            const msg = if (v.card.provider.quota != null and v.card.provider.quota.?.unlimited) s.local("Unlimited", "无限制") else s.local("No quota windows", "暂无配额窗口");
-            try c.label(rect(body.x, dial_top, body.w, 80), msg, 12, c.palette.text_muted, true);
-        }
         var bottom = body.bottom();
         if (v.groups.len > 1) {
             const name = m.fallback(groupLabel(s, v.groups[page].name), s.local("General", "通用"));
@@ -1826,14 +1911,27 @@ const CardView = struct {
                 if (v.index < s.usage_group_page.len) s.usage_group_page[v.index] = next else (try c.memory(key)).index = next;
                 c.requestFrame();
             }
-            bottom -= 26;
+            bottom -= 28;
         }
         if (hasCredits(v.card)) {
             try creditFooter(f, rect(body.x, bottom - 22, body.w, 22), v.card);
-            bottom -= 26;
+            bottom -= 28;
         }
         if (v.detail.len > 0) {
             try c.label(rect(body.x, bottom - 17, body.w, 17), v.detail, 11.5, c.palette.text_muted, true);
+            bottom -= 20;
+        }
+        const dial_top = body.y + head_h + 8;
+        const dial_h = @max(112, bottom - dial_top);
+        if (group) |grp| {
+            const col_gap: f32 = if (grp.count == 3) 6 else 10;
+            for (grp.dials[0..grp.count], 0..) |b, i| {
+                const slot = l.column(rect(body.x, dial_top, body.w, dial_h), i, grp.count, col_gap);
+                try drawDial(f, w.childId(w.childId(key, page), i + 100), slot, b, grp.count, cols, now, today);
+            }
+        } else {
+            const msg = if (v.card.provider.quota != null and v.card.provider.quota.?.unlimited) s.local("Unlimited", "无限制") else s.local("No quota windows", "暂无配额窗口");
+            try c.label(rect(body.x, dial_top, body.w, dial_h), msg, 12, c.palette.text_muted, true);
         }
     }
 };
@@ -1843,12 +1941,12 @@ fn compactCard(p: *Pane, card: CockpitCard, now: i64, today: LocalTime) !void {
     const c = f.c;
     const buckets = cardBuckets(card);
     const detail = try cardDetail(f, card);
-    const head_h: f32 = if (card.email.len > 0) 40 else 26;
-    const height = 20 + head_h + 26 * l.num(buckets.len) + @as(f32, if (hasCredits(card)) 26 else 0) + @as(f32, if (detail.len > 0) 18 else 0);
+    const head_h: f32 = 26;
+    const height = 22 + head_h + 26 * l.num(buckets.len) + @as(f32, if (hasCredits(card)) 26 else 0) + @as(f32, if (detail.len > 0) 18 else 0);
     const r = p.spacedRow(height, 10);
     if (r.intersect(p.view).isEmpty()) return;
     try l.glassCardRadius(c, r, 14);
-    const body = r.inset(.symmetric(15, 10));
+    const body = r.inset(.symmetric(16, 12));
     var min_pct: f32 = 100;
     for (buckets) |b| min_pct = @min(min_pct, remaining(b));
     try providerHeader(f, rect(body.x, body.y, body.w, head_h), card, if (buckets.len > 0) min_pct else null);
@@ -1874,7 +1972,34 @@ fn compactCard(p: *Pane, card: CockpitCard, now: i64, today: LocalTime) !void {
     if (hasCredits(card)) try creditFooter(f, rect(body.x, y + 2, body.w, 21), card);
 }
 
+fn cockpitEmptyCard(p: *Pane, show_refresh: bool) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    const r = p.spacedRow(68, 12);
+    if (r.intersect(p.view).isEmpty()) return;
+    try l.glassCardRadius(c, r, 14);
+    const body = r.inset(.symmetric(18, 14));
+    try c.icon(.gauge, rect(body.x, body.y + (body.h - 18) / 2, 18, 18), pal.icon_muted);
+    const btn_lbl = s.local("Refresh quota", "刷新配额");
+    const btn_w = if (show_refresh) @min(140, try l.buttonWidth(c, btn_lbl, .refresh)) else 0;
+    const text_x = body.x + 30;
+    const text_w = @max(40, body.right() - text_x - (if (btn_w > 0) btn_w + 12 else 0));
+    try c.labelWeight(rect(text_x, body.y + 1, text_w, 19), s.local("Quota overview", "配额驾驶舱"), 13.5, .semibold, pal.text, false);
+    try c.label(rect(text_x, body.y + 21, text_w, 17), s.local("No live quota reported yet.", "暂无实时配额数据。"), 12, pal.text_muted, false);
+    if (show_refresh) {
+        if (try l.glassButton(c, id("usage.empty.refresh"), rect(body.right() - btn_w, body.y + (body.h - 28) / 2, btn_w, 28), btn_lbl, .refresh, true)) {
+            try f.emit(.refresh_usage);
+        }
+    }
+}
+
 fn cockpitDeck(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime) !void {
+    if (cards.len == 0) {
+        try cockpitEmptyCard(p, true);
+        return;
+    }
     try cockpitHeader(p, cards);
     const s = p.f.s;
     var views: std.ArrayList(CardView) = .empty;
@@ -1891,7 +2016,7 @@ fn cockpitDeck(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime)
             .detail = try cardDetail(p.f, card),
         });
     }
-    if (shown == 0) try p.note(s.local("No quota data", "暂无配额数据"));
+    if (shown == 0) try cockpitEmptyCard(p, false);
     // Match MyGo cockpit grid: balanced 2x2 when 4 cards, 3-col on wide screens, 2-col on medium, 1-col on narrow.
     const cols: usize = if (p.body.w < 540 or views.items.len <= 1)
         1
@@ -1906,7 +2031,7 @@ fn cockpitDeck(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime)
         for (group) |v| height = @max(height, v.height());
         const row = p.spacedRow(height, 12);
         if (row.intersect(p.view).isEmpty()) continue;
-        for (group, 0..) |v, i| try v.paint(p.f, l.column(row, i, cols, 12), now, today);
+        for (group, 0..) |v, i| try v.paint(p.f, l.column(row, i, cols, 12), cols, now, today);
     }
 }
 
@@ -1930,65 +2055,87 @@ const ResetEvent = struct {
     }
 };
 
-fn scheduleColor(c: *w.UiContext, index: usize) w.Color {
-    const colors = [_]w.Color{ c.palette.accent, c.palette.info, c.palette.warning, c.palette.success, c.palette.primary };
-    return colors[index % colors.len];
-}
-
 fn scheduleHeader(p: *Pane, cards: []const CockpitCard, has_events: []const bool, first: ResetEvent, today: LocalTime, now: i64) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    p.y += 2;
+    const pal = c.palette;
+    p.y += 4;
     const title = s.local("Reset schedule", "恢复周期日程");
-    const tw = try textWidth(c, title, 14, .semibold);
-    const next = Pill{
-        .dot = true,
-        .brand = brandKey(cards[first.index].provider),
-        .tint = scheduleColor(c, first.index),
-        .label = try f.fmt("{s} · {s} ({s})", .{ s.local("Next reset", "下次刷新"), try countdown(f, first.stamp, now), try first.local.milestone(f, today) }),
-    };
-    const next_w = try next.width(c);
-    const Filter = struct { pill: Pill, width: f32, value: usize };
-    var filters: std.ArrayList(Filter) = .empty;
-    var total: f32 = 0;
+    const tw = try textWidth(c, title, 14.5, w.numericWeight(640));
+
+    // Neutral frosted glass "Next reset" capsule matching Go hud_dashboard.go
+    const next_lbl = try f.fmt("{s} · {s} ({s})", .{ s.local("Next reset", "下次刷新"), try countdown(f, first.stamp, now), try first.local.milestone(f, today) });
+    const next_w = 20 + 5.5 + 6 + 12.5 + 6 + try textWidth(c, next_lbl, 11, w.numericWeight(540));
+
+    var choices: std.ArrayList(GlassChoice) = .empty;
+    var values: std.ArrayList(usize) = .empty;
+    var active_idx: usize = 0;
     for (0..cards.len + 1) |i| {
         if (i > 0 and !has_events[i - 1]) continue;
-        const label = if (i == 0)
-            s.local("All", "全部")
-        else if (cards[i - 1].email.len > 0)
-            try f.fmt("{s} · {s}", .{ providerName(cards[i - 1].provider), cards[i - 1].email })
-        else
-            providerName(cards[i - 1].provider);
-        const pill = Pill{
-            .label = label,
+        if (s.usage_schedule_filter == i) active_idx = choices.items.len;
+        try choices.append(c.temp(), .{
+            .label = if (i == 0) s.local("All", "全部") else providerName(cards[i - 1].provider),
             .brand = if (i == 0) null else brandKey(cards[i - 1].provider),
-            .key = w.childId(id("usage.schedule.provider"), i),
-            .tint = if (s.usage_schedule_filter == i) c.palette.accent else null,
-            .px = 11,
-        };
-        const width = @min(p.body.w, try pill.width(c));
-        try filters.append(c.temp(), .{ .pill = pill, .width = width, .value = i });
-        total += width + 4;
+            .item_id = w.childId(id("usage.schedule.provider"), i),
+        });
+        try values.append(c.temp(), i);
     }
-    if (total > 0) total -= 4;
-    var row = p.spacedRow(24, 7);
-    try c.labelWeight(rect(row.x, row.y, tw, row.h), title, 14, .semibold, c.palette.text, false);
-    const nx = row.x + tw + 8;
-    _ = try next.paint(c, rect(nx, row.y + 1, @min(row.right() - nx, next_w), 22));
-    if (tw + 18 + next_w + total > row.w) row = p.spacedRow(24, 7);
-    var x = @max(row.x, row.right() - total);
-    for (filters.items) |filter| {
-        if (x > row.x and x + filter.width > row.right() + 0.1) {
-            row = p.spacedRow(24, 7);
-            x = row.x;
-        }
-        if (try filter.pill.paint(c, rect(x, row.y + 1, filter.width, 22))) {
-            s.usage_schedule_filter = filter.value;
+
+    const show_filter = choices.items.len > 2;
+    const seg_w = if (show_filter) try segmentChoicesWidth(c, choices.items) else 0;
+    const use_seg = show_filter and choices.items.len <= 6 and seg_w <= p.body.w;
+    const separate = show_filter and (tw + 10 + next_w + 14 + seg_w > p.body.w);
+
+    var row = p.spacedRow(glass_seg_height, if (separate) 6 else 10);
+    try c.labelWeight(rect(row.x, row.y, tw, row.h), title, 14.5, w.numericWeight(640), pal.text, false);
+
+    // Paint frosted "Next reset" capsule
+    const nx = row.x + tw + 10;
+    const nw = @min(@max(0, row.right() - nx), next_w);
+    if (nw > 36) {
+        const nr = rect(nx, row.y + (row.h - 25) / 2, nw, 25);
+        try c.border(nr, 12.5, l.glassTint(pal, 0.62, 0.46), ui.glass.liquidGlassBorder(pal), 1 / c.scale);
+        const dot_col = quotaInk(pal, remaining(first.bucket));
+        try c.box(rect(nr.x + 10, nr.y + (nr.h - 5.5) / 2, 5.5, 5.5), 2.75, dot_col);
+        try c.runtimeBrand(brandKey(cards[first.index].provider), rect(nr.x + 21.5, nr.y + (nr.h - 12.5) / 2, 12.5, 12.5), null);
+        try c.labelWeight(rect(nr.x + 40, nr.y, @max(0, nr.right() - (nr.x + 40) - 8), nr.h), next_lbl, 11, w.numericWeight(540), pal.text_muted, false);
+    }
+
+    if (!show_filter) return;
+    if (separate) row = p.spacedRow(glass_seg_height, 10);
+
+    if (use_seg) {
+        const sx = if (separate) row.x else row.right() - seg_w;
+        const next_idx = try segmentChoices(c, id("usage.schedule.provider"), rect(sx, row.y, seg_w, glass_seg_height), choices.items, active_idx);
+        if (next_idx != active_idx and next_idx < values.items.len) {
+            s.usage_schedule_filter = values.items[next_idx];
             s.usage_selected_day = null;
             c.requestFrame();
         }
-        x += filter.width + 4;
+    } else {
+        // Fallback wrapped pills for >5 providers or narrow widths
+        var x = row.x;
+        for (choices.items, values.items) |ch, val| {
+            const pill = Pill{
+                .label = ch.label,
+                .brand = ch.brand,
+                .key = ch.item_id,
+                .tint = if (s.usage_schedule_filter == val) pal.accent else null,
+                .px = 11.5,
+            };
+            const pw = @min(row.w, try pill.width(c) + 4);
+            if (x > row.x and x + pw > row.right() + 0.1) {
+                row = p.spacedRow(28, 6);
+                x = row.x;
+            }
+            if (try pill.paint(c, rect(x, row.y + (row.h - 26) / 2, pw, 26))) {
+                s.usage_schedule_filter = val;
+                s.usage_selected_day = null;
+                c.requestFrame();
+            }
+            x += pw + 6;
+        }
     }
 }
 
@@ -1997,84 +2144,144 @@ fn calendarCell(f: *m.Frame, r: w.Rect, day: usize, today: LocalTime, events: []
     const c = f.c;
     const pal = c.palette;
     const pinned = s.usage_selected_day == day;
-    const hit = try c.control(w.childId(id("usage.schedule.day"), day), r, events.len > 0 or pinned);
+    const is_today = day == 0;
+    const has_ev = events.len > 0;
+    const hit = try c.control(w.childId(id("usage.schedule.day"), day), r, has_ev or pinned);
     if (hit.clicked) {
         s.usage_selected_day = if (pinned) null else day;
         c.requestFrame();
     }
-    const tint = pinned or day == 0;
-    const fill = if (tint) alpha(pal.accent, if (pinned) 0.16 else 0.07) else if (hit.hovered and events.len > 0) pal.surface_hover else l.glassTint(pal, 0.30, 0.22);
-    try c.border(r, 10, fill, if (hit.focused and c.focus_visible) pal.focus else if (tint) alpha(pal.accent, if (pinned) 0.58 else 0.32) else pal.border_subtle, if (pinned) 1.5 else 1 / c.scale);
-    const body = r.inset(.symmetric(if (r.w >= 80) 7 else 2, 5));
-    const week = if (day == 0) s.local("Today", "今天") else weekdayName(s, (@as(usize, @intCast(today.weekday)) + day) % 7);
+    const fill = if (pinned)
+        alpha(pal.accent, 0.16)
+    else if (is_today)
+        alpha(pal.accent, if (pal.dark) 0.11 else 0.065)
+    else if (has_ev)
+        (if (hit.hovered) l.glassTint(pal, 0.72, 0.54) else l.glassTint(pal, 0.44, 0.34))
+    else
+        l.glassTint(pal, 0.22, 0.18);
+    const edge = if (hit.focused and c.focus_visible)
+        pal.focus
+    else if (pinned)
+        alpha(pal.accent, 0.58)
+    else if (is_today)
+        alpha(pal.accent, 0.34)
+    else if (has_ev)
+        (if (hit.hovered) pal.border_strong else pal.border_subtle)
+    else
+        alpha(pal.border_subtle, 0.55);
+    try c.border(r, 11, fill, edge, if (pinned) 1.5 else 1 / c.scale);
+
+    const body = r.inset(.symmetric(if (r.w >= 80) 8 else 3, 7));
+    const week = if (is_today) s.local("Today", "今天") else weekdayName(s, (@as(usize, @intCast(today.weekday)) + day) % 7);
     const date = try today.dateAt(f, day);
     const stacked = body.w < 72;
     const top = rect(body.x, body.y, body.w, 16);
-    try c.labelWeight(top, week, 11, .medium, if (tint) pal.accent else pal.text_muted, stacked);
+    const week_col = if (is_today or pinned) pal.accent else if (has_ev) pal.text else pal.text_subtle;
+    try c.labelWeight(top, week, 11, .medium, week_col, stacked);
     try c.labelStyled(rect(top.x, if (stacked) top.bottom() else top.y, top.w, 15), date, .{ .px = 10, .mono = true, .align_x = if (stacked) .center else .right, .color = pal.text_subtle });
-    const y = top.bottom() + @as(f32, if (stacked) 16 else 4);
-    if (events.len == 0) {
-        try c.label(rect(body.x, y, body.w, body.bottom() - y), "—", 11, pal.text_subtle, true);
+    const y = top.bottom() + @as(f32, if (stacked) 16 else 6);
+    if (!has_ev) {
+        try c.label(rect(body.x, y, body.w, @max(14, body.bottom() - y)), "—", 11, alpha(pal.text_subtle, 0.42), true);
         return;
     }
     const short = body.w < 57;
-    const step: f32 = if (short) 30 else 20;
+    const chip_h: f32 = if (short) 28 else 21;
+    const step: f32 = chip_h + 4;
     for (events[0..@min(3, events.len)], 0..) |ev, i| {
-        const chip = rect(body.x, y + step * l.num(i), body.w, step - 2);
-        try c.border(chip, 5, l.glassTint(pal, 0.72, 0.48), pal.border_subtle, 1 / c.scale);
-        const dot: f32 = if (chip.w >= 42) 4 else 0;
-        if (dot > 0) try c.box(rect(chip.x + 5, chip.y + 7, dot, dot), 2, scheduleColor(c, ev.index));
-        const clock_r = chip.inset(.{ .left = if (dot > 0) dot + 9 else 4, .right = 2, .bottom = if (short) 12 else 0 });
-        try c.labelStyled(clock_r, try ev.local.clock(f), .{ .px = 10, .mono = true, .weight = .medium, .color = pal.text });
-        const tag = if (short) chip.inset(.{ .top = 14 }) else chip.inset(.{ .left = 40, .right = 4 });
-        try c.labelStyled(tag, try shortTag(f, ev.bucket), .{ .px = 10, .align_x = if (short) .center else .right, .color = pal.text_muted });
+        const chip = rect(body.x, y + step * l.num(i), body.w, chip_h);
+        try c.border(chip, 6, l.glassTint(pal, 0.70, 0.48), pal.border_subtle, 1 / c.scale);
+        const dot_col = quotaInk(pal, remaining(ev.bucket));
+        const dot: f32 = if (chip.w >= 44) 5 else 0;
+        if (dot > 0) try c.box(rect(chip.x + 6, chip.y + (chip.h - dot) / 2, dot, dot), dot / 2, dot_col);
+        const clock_r = chip.inset(.{ .left = if (dot > 0) dot + 10 else 4, .right = 4, .bottom = if (short) 12 else 0 });
+        try c.labelStyled(clock_r, try ev.local.clock(f), .{ .px = 10, .mono = true, .weight = .semibold, .color = pal.text });
+        const tag = if (short) chip.inset(.{ .top = 13 }) else chip.inset(.{ .left = 44, .right = 6 });
+        try c.labelStyled(tag, try shortTag(f, ev.bucket), .{ .px = 9.5, .mono = true, .align_x = if (short) .center else .right, .color = pal.text_subtle });
     }
 }
 
-fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, card: CockpitCard, today: LocalTime, now: i64, is_first: bool) !void {
+fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, card: CockpitCard, today: LocalTime, now: i64, is_first: bool, idx: usize) !void {
     const c = f.c;
     const s = f.s;
     const pal = c.palette;
     const provider = card.provider;
-    const narrow = r.w < 460;
-    const label_row = rect(r.x, r.y, r.w, if (narrow) 24 else r.h);
-    const ink = scheduleColor(c, ev.index);
+    const row_id = w.childId(id("usage.schedule.row"), idx);
+    try c.region(row_id, r, false, .default);
+    const hovered = c.hovered == row_id;
+
+    if (hovered) {
+        try l.hoverGlass(c, r, 10);
+    } else if (is_first) {
+        try c.border(r, 10, l.glassTint(pal, 0.34, 0.28), alpha(pal.border_subtle, 0.65), 1 / c.scale);
+    }
+
+    const inner = r.inset(.symmetric(9, 6));
+    const narrow = inner.w < 460;
+    const label_row = rect(inner.x, inner.y, inner.w, if (narrow) 24 else inner.h);
+    const pct = remaining(ev.bucket);
+    const ink = quotaInk(pal, pct);
     const imminent = ev.stamp > now and (ev.stamp - now) <= 2 * 3600;
     const time_lbl = try ev.local.milestone(f, today);
-    const badge_w = @max(102, try monoWidth(c, time_lbl, 11, .medium) + 28);
-    const tr = rect(r.x, label_row.y + (label_row.h - 22) / 2, badge_w, 22);
-    const badge_bg = if (is_first or imminent) alpha(pal.accent, 0.12) else l.glassTint(pal, 0.44, 0.34);
-    const badge_rim = if (is_first or imminent) alpha(pal.accent, 0.28) else alpha(pal.border_subtle, 0.72);
+    const badge_w = @max(106, try monoWidth(c, time_lbl, 11, w.numericWeight(580)) + 28);
+    const tr = rect(inner.x, label_row.y + (label_row.h - 24) / 2, badge_w, 24);
+    const badge_bg = if (is_first or imminent)
+        alpha(pal.accent, 0.12)
+    else if (hovered)
+        alpha(ink, 0.11)
+    else
+        l.glassTint(pal, 0.44, 0.34);
+    const badge_rim = if (is_first or imminent)
+        alpha(pal.accent, 0.26)
+    else if (hovered)
+        alpha(ink, 0.24)
+    else
+        alpha(pal.border_subtle, 0.65);
     try c.border(tr, 7, badge_bg, badge_rim, 1 / c.scale);
-    try c.box(rect(tr.x + 8, tr.y + (tr.h - 5) / 2, 5, 5), 2.5, ink);
-    try c.labelStyled(rect(tr.x + 18, tr.y, tr.w - 22, tr.h), time_lbl, .{ .px = 11, .mono = true, .weight = .medium, .color = if (is_first or imminent) pal.accent else pal.text_muted });
+    try c.box(rect(tr.x + 9, tr.y + (tr.h - 5.5) / 2, 5.5, 5.5), 2.75, ink);
+    try c.labelStyled(rect(tr.x + 20, tr.y, tr.w - 24, tr.h), time_lbl, .{
+        .px = 11,
+        .mono = true,
+        .weight = w.numericWeight(580),
+        .color = if (is_first or imminent) pal.accent else if (hovered) pal.text else pal.text_muted,
+    });
 
-    try c.runtimeBrand(brandKey(provider), rect(tr.right() + 10, label_row.y + (label_row.h - 14) / 2, 14, 14), null);
-    const pct = remaining(ev.bucket);
+    try c.runtimeBrand(brandKey(provider), rect(tr.right() + 10, label_row.y + (label_row.h - 15) / 2, 15, 15), null);
     const full = pct >= 99.5;
     const eta = try countdown(f, ev.stamp, now);
-    const meta = rect(r.x, if (narrow) label_row.bottom() else r.y, r.w, if (narrow) 19 else r.h);
-    const eta_r = rect(meta.right() - 68, meta.y, 68, meta.h);
-    const value_r = rect(eta_r.x - 98, meta.y, 92, meta.h);
-    const bar = rect(value_r.x - 62, meta.y + (meta.h - 4.5) / 2, 54, 4.5);
-    const name_x = tr.right() + 30;
-    const prov_display = if (card.email.len > 0)
-        try f.fmt("{s} · {s}", .{ providerName(provider), card.email })
-    else
-        providerName(provider);
-    const name = try f.fmt("{s} · {s}", .{ prov_display, try bucketName(f, provider, ev.bucket) });
-    try c.labelWeight(rect(name_x, label_row.y, @max(0, (if (narrow) r.right() else bar.x - 10) - name_x), label_row.h), name, 12, .medium, pal.text, false);
-    try progress(c, bar, pct, quotaInk(pal, pct));
+    const meta = rect(inner.x, if (narrow) label_row.bottom() + 2 else inner.y, inner.w, if (narrow) 18 else inner.h);
+    const eta_w: f32 = 86;
+    const val_w: f32 = 90;
+    const bar_w: f32 = 52;
+    const eta_r = rect(meta.right() - eta_w, meta.y, eta_w, meta.h);
+    const value_r = rect(eta_r.x - val_w - 8, meta.y, val_w, meta.h);
+    const bar = rect(value_r.x - bar_w - 8, meta.y + (meta.h - 4.5) / 2, bar_w, 4.5);
+
+    // Bold provider name + subtle separator + muted bucket label (no email)
+    const name_x = tr.right() + 32;
+    const name_max_r = if (narrow) inner.right() else bar.x - 10;
+    const prov_name = providerName(provider);
+    const prov_w = @min(@max(0, name_max_r - name_x), try textWidth(c, prov_name, 12, w.numericWeight(620)) + 1);
+    try c.labelWeight(rect(name_x, label_row.y, prov_w, label_row.h), prov_name, 12, w.numericWeight(620), pal.text, false);
+    const sep_x = name_x + prov_w + 3;
+    if (sep_x + 11 < name_max_r) {
+        try c.label(rect(sep_x, label_row.y, 8, label_row.h), "·", 12, pal.text_subtle, true);
+        const bkt_x = sep_x + 10;
+        try c.labelWeight(rect(bkt_x, label_row.y, @max(0, name_max_r - bkt_x), label_row.h), try bucketName(f, provider, ev.bucket), 12, .medium, pal.text_muted, false);
+    }
+
+    // Left-aligned capacity recovery right beside the bar (exact Go alignment)
+    try progress(c, bar, pct, ink);
     if (full) {
-        try c.labelStyled(value_r, s.local("100% full", "100% 已满"), .{ .px = 11, .mono = true, .weight = .medium, .color = pal.success, .align_x = .right });
+        const p100_w = try monoWidth(c, "100%", 11.5, w.numericWeight(620)) + 2;
+        try c.labelStyled(rect(value_r.x, value_r.y, p100_w, value_r.h), "100%", .{ .px = 11.5, .mono = true, .weight = w.numericWeight(620), .color = pal.success });
+        try c.label(rect(value_r.x + p100_w + 3, value_r.y, @max(0, value_r.w - p100_w - 3), value_r.h), s.local("Full", "已满"), 10.5, pal.text_subtle, false);
     } else {
         const pct_s = try percent(f, pct);
-        const tail_s = " → 100%";
-        const tail_w = try monoWidth(c, tail_s, 10.5, .regular) + 3;
-        try c.labelStyled(rect(value_r.x, value_r.y, @max(0, value_r.w - tail_w), value_r.h), pct_s, .{ .px = 11, .mono = true, .weight = .semibold, .color = quotaInk(pal, pct), .align_x = .right });
-        try c.labelStyled(rect(value_r.right() - tail_w, value_r.y, tail_w, value_r.h), tail_s, .{ .px = 10.5, .mono = true, .color = pal.text_subtle, .align_x = .right });
+        const pct_w = try monoWidth(c, pct_s, 11.5, w.numericWeight(650)) + 2;
+        try c.labelStyled(rect(value_r.x, value_r.y, pct_w, value_r.h), pct_s, .{ .px = 11.5, .mono = true, .weight = w.numericWeight(650), .color = ink });
+        try c.labelStyled(rect(value_r.x + pct_w + 3, value_r.y, @max(0, value_r.w - pct_w - 3), value_r.h), "→ 100%", .{ .px = 10.5, .mono = true, .color = pal.text_subtle });
     }
-    try c.labelStyled(eta_r, eta, .{ .px = 11, .mono = true, .weight = .medium, .align_x = .right, .color = if (imminent) pal.accent else pal.text_muted });
+    try c.labelStyled(eta_r, eta, .{ .px = 11.5, .mono = true, .weight = w.numericWeight(520), .align_x = .right, .color = if (imminent) pal.accent else pal.text_muted });
 }
 
 fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime) !void {
@@ -2114,29 +2321,36 @@ fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTim
     if (s.usage_selected_day) |day| {
         if (day >= days.len or days[day].items.len == 0) s.usage_selected_day = null;
     }
-    try p.beginSection();
-    p.y += 6;
+
+    // Unified 14px-radius frosted glass card with exact Go Padding(14, 15, 13, 15)
+    const card_outer_x = p.body.x;
+    const card_outer_w = p.body.w;
+    const card_top = p.y;
+    const first_item = c.scene.items.items.len;
+    p.body = p.body.inset(.symmetric(15, 0));
+    p.y += 14;
+
     var max_entries: usize = 0;
     for (days) |d| max_entries = @max(max_entries, @min(3, d.items.len));
-    const gap: f32 = if (p.body.w < 480) 3 else 6;
+    const gap: f32 = if (p.body.w < 480) 4 else 6;
     const width = l.column(p.body, 0, 7, gap).w;
-    const cell_body_w = width - @as(f32, if (width >= 80) 14 else 4);
-    const cell_top: f32 = if (cell_body_w < 72) 44 else 32;
-    const chip_step: f32 = if (cell_body_w < 57) 30 else 20;
-    const strip = p.row(@max(86, cell_top + chip_step * l.num(max_entries)));
+    const cell_body_w = width - @as(f32, if (width >= 80) 16 else 6);
+    const cell_top: f32 = if (cell_body_w < 72) 46 else 36;
+    const chip_step: f32 = if (cell_body_w < 57) 32 else 25;
+    const strip = p.spacedRow(@max(88, cell_top + chip_step * l.num(max_entries)), 12);
     for (days, 0..) |day, i| {
         if (!strip.intersect(p.view).isEmpty()) try calendarCell(f, l.column(strip, i, 7, gap), i, today, day.items);
     }
-    const divider = p.spacedRow(1, 6);
-    if (!divider.intersect(p.view).isEmpty()) try w.divider(c, divider, false);
+    const divider = p.spacedRow(1, 10);
+    if (!divider.intersect(p.view).isEmpty()) try c.box(divider, 0, c.palette.border_subtle);
+
     const queue = if (s.usage_selected_day) |day| days[day].items else filtered.items;
-    const can_collapse = queue.len > 6;
+    const can_collapse = s.usage_selected_day == null and queue.len > 6;
     const shown_len = if (can_collapse and !s.usage_schedule_expanded) 6 else queue.len;
     for (queue[0..shown_len], 0..) |ev, idx| {
-        const row = p.spacedRow(if (p.body.w < 460) 46 else 30, 2);
+        const row = p.spacedRow(if (p.body.w < 460) 54 else 38, 3);
         if (!row.intersect(p.view).isEmpty()) {
-            try agendaRow(f, row, ev, cards[ev.index], today, now, idx == 0);
-            if (idx + 1 < shown_len) try c.box(rect(row.x, row.bottom() + 0.5, row.w, 1), 0, alpha(c.palette.border_subtle, 0.55));
+            try agendaRow(f, row, ev, cards[ev.index], today, now, idx == 0 and s.usage_selected_day == null, idx);
         }
     }
     if (can_collapse) {
@@ -2151,8 +2365,8 @@ fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTim
             const bw = @min(toggle_row.w, try textWidth(c, lbl, 11, .medium) + 34);
             const br = l.centered(toggle_row, bw, 26);
             const hit = try c.control(id("usage.schedule.expand"), br, true);
-            const bg = if (hit.hovered) c.palette.surface_hover else l.glassTint(c.palette, 0.44, 0.34);
-            const edge = if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle;
+            const bg = if (hit.hovered) ui.glass.glassHoverBg(c.palette) else l.glassTint(c.palette, 0.44, 0.34);
+            const edge = if (hit.focused and c.focus_visible) c.palette.focus else if (hit.hovered) ui.glass.glassHoverBorder(c.palette) else c.palette.border_subtle;
             try c.border(br, 13, bg, edge, 1 / c.scale);
             try c.labelWeight(rect(br.x + 12, br.y, br.w - 30, br.h), lbl, 11, .medium, c.palette.text_muted, false);
             try c.icon(if (s.usage_schedule_expanded) .chevron_up else .chevron_down, rect(br.right() - 20, br.y + 7.5, 11, 11), c.palette.text_subtle);
@@ -2162,8 +2376,17 @@ fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTim
             }
         }
     }
-    p.y += 5;
-    try p.endSection();
+    p.y += 10;
+    const card = rect(card_outer_x, card_top, card_outer_w, p.y - card_top);
+    if (!card.intersect(p.view).isEmpty()) {
+        const count = c.scene.items.items.len - first_item;
+        try l.glassCardRadius(c, card, 14);
+        const items = c.scene.items.items[first_item..];
+        std.mem.rotate(@TypeOf(items[0]), items, count);
+    }
+    p.body.x = card_outer_x;
+    p.body.w = card_outer_w;
+    p.y = card.bottom() + 14;
 }
 
 fn projectName(s: *const m.SettingsState, project_id: m.Str) m.Str {
@@ -2174,7 +2397,7 @@ fn projectName(s: *const m.SettingsState, project_id: m.Str) m.Str {
 }
 
 fn totalRuntime(f: *m.Frame, duration_ms: i64) !m.Str {
-    if (duration_ms <= 0) return "—";
+    if (duration_ms <= 0) return f.s.local("Waiting for timed runs", "等待计时执行");
     const minutes = @divTrunc(duration_ms, 60_000);
     const h = @divTrunc(minutes, 60);
     const min = @mod(minutes, 60);
@@ -2192,35 +2415,36 @@ fn telemetry(p: *Pane) !void {
     const projects = v.by_project orelse &.{};
     const hit_opt = cacheHitRate(v.input_tokens, v.cache_read_tokens, v.cache_write_tokens);
     const hit_pct = hit_opt orelse 0;
-    const hit = Pill{
-        .label = if (s.language() == .en) try f.fmt("{d:.1}% hit", .{hit_pct}) else try f.fmt("命中 {d:.1}%", .{hit_pct}),
-        .tint = pal.success,
-        .px = 10,
-    };
+    const hit_lbl = if (s.language() == .en) try f.fmt("{d:.1}% hit", .{hit_pct}) else try f.fmt("命中 {d:.1}%", .{hit_pct});
     const detail_tokens = if (v.cache_read_tokens > 0)
         try f.fmt("{s} {s} · {s} {s} · {s} {s}", .{ s.local("Read", "读"), try tokenCount(f, v.cache_read_tokens), s.local("In", "输入"), try tokenCount(f, v.input_tokens), s.local("Out", "输出"), try tokenCount(f, v.output_tokens) })
+    else if (v.input_tokens > 0 or v.output_tokens > 0)
+        try f.fmt("{s} {s} · {s} {s}", .{ s.local("In", "输入"), try tokenCount(f, v.input_tokens), s.local("Out", "输出"), try tokenCount(f, v.output_tokens) })
+    else if (v.total_tokens > 0)
+        s.local("Tracked tokens", "已统计令牌")
     else
-        try f.fmt("{s} {s} · {s} {s}", .{ s.local("In", "输入"), try tokenCount(f, v.input_tokens), s.local("Out", "输出"), try tokenCount(f, v.output_tokens) });
+        s.local("No runs recorded yet", "尚未记录执行");
     const turns_detail = if (v.active_runs > 0)
-        try f.fmt("{d} {s} · {d} {s}", .{ v.threads, s.local("sessions", "会话"), v.active_runs, s.local("active", "活跃") })
+        try f.fmt("{d} {s} · {d} {s}", .{ v.threads, s.local("sessions", "会话"), v.active_runs, s.local("running", "运行中") })
     else
         try f.fmt("{d} {s}", .{ v.threads, s.local("sessions", "会话") });
 
     const Metric = struct { title: m.Str, value: m.Str, detail: m.Str, icon: w.IconId, ink: w.Color };
     const metrics = [_]Metric{
-        .{ .title = s.local("Total tokens", "累计令牌"), .value = try tokenCount(f, v.total_tokens), .detail = detail_tokens, .icon = .sparkles, .ink = pal.accent },
+        .{ .title = s.local("Total tokens", "累计令牌"), .value = if (v.total_tokens > 0) try tokenCount(f, v.total_tokens) else "—", .detail = detail_tokens, .icon = .sparkles, .ink = pal.accent },
         .{ .title = s.local("Completed turns", "已完成回合"), .value = try f.fmt("{d}", .{v.completed_runs}), .detail = turns_detail, .icon = .layers, .ink = pal.success },
         .{ .title = s.local("Average speed", "平均速率"), .value = if (v.avg_tok_per_sec > 0) try f.fmt("{d:.1} tok/s", .{v.avg_tok_per_sec}) else "—", .detail = try totalRuntime(f, v.total_duration_ms), .icon = .zap, .ink = pal.warning },
-        .{ .title = s.local("Active projects", "活跃项目"), .value = try f.fmt("{d}", .{v.projects}), .detail = if (projects.len > 0) try f.fmt("{s} · {s}", .{ s.local("Most active", "最活跃"), projectName(s, projects[0].project_id) }) else "—", .icon = .folder_kanban, .ink = pal.icon_muted },
+        .{ .title = s.local("Active projects", "活跃项目"), .value = try f.fmt("{d}", .{v.projects}), .detail = if (projects.len > 0) try f.fmt("{s} · {s}", .{ s.local("Most active", "最活跃"), projectName(s, projects[0].project_id) }) else try f.fmt("{d} {s}", .{ v.threads, s.local("sessions", "会话") }), .icon = .folder_kanban, .ink = pal.icon_muted },
     };
     const cols: usize = if (p.body.w >= 760) 4 else if (p.body.w >= 380) 2 else 1;
     const inner_w = l.column(p.body, 0, cols, 10).w - 30;
     var lines = try c.text.layoutLines(c.temp(), detail_tokens, .{ .px = 11 * c.scale }, @max(1, inner_w * c.scale), .word, false);
     defer lines.deinit();
     const line_h = lines.metrics.height / c.scale;
+    const row_h = @max(102, 84 + line_h);
     var row: w.Rect = undefined;
     for (metrics, 0..) |metric, i| {
-        if (i % cols == 0) row = p.spacedRow(if (i == 0) @max(98, 82 + line_h) else 98, 10);
+        if (i % cols == 0) row = p.spacedRow(row_h, 12);
         const tile = l.column(row, i % cols, cols, 10);
         if (tile.intersect(p.view).isEmpty()) continue;
         try l.glassCardRadius(c, tile, 14);
@@ -2230,20 +2454,23 @@ fn telemetry(p: *Pane) !void {
         try c.icon(metric.icon, l.centered(emblem, 12.5, 12.5), metric.ink);
         try c.labelWeight(rect(body.x, body.y, body.w - 30, 22), metric.title, 11.5, w.numericWeight(540), pal.text_muted, false);
         const value = if (stats != null) metric.value else "—";
-        const val_r = rect(body.x, body.y + 23, body.w, 27);
+        const val_r = rect(body.x, body.y + 24, body.w, 28);
         const show_hit = i == 0 and hit_opt != null;
-        const badge_w = if (show_hit) try hit.width(c) else 0;
-        var value_layout = try c.text.layoutLines(c.temp(), value, .{ .px = 22 * c.scale, .weight = w.numericWeight(680), .tnum = true }, @max(1, val_r.w - badge_w - 4) * c.scale, .none, true);
+        const badge_w = if (show_hit) try monoWidth(c, hit_lbl, 10, .semibold) + 14 else 0;
+        var value_layout = try c.text.layoutLines(c.temp(), value, .{ .px = 22 * c.scale, .weight = w.numericWeight(680), .tnum = true }, @max(1, val_r.w - badge_w - 6) * c.scale, .none, true);
         defer value_layout.deinit();
         const vw = value_layout.metrics.width / c.scale;
         try value_layout.emitGlyphs(c.scene, val_r.x * c.scale, (val_r.y + val_r.h / 2) * c.scale - value_layout.line_height / 2, pal.text);
         if (show_hit) {
-            _ = try hit.paint(c, rect(val_r.x + vw + 6, val_r.y + 4, badge_w, 19));
+            const pr = rect(val_r.x + vw + 6, val_r.y + 4.5, badge_w, 19);
+            try c.box(pr, 9.5, if (hit_pct >= 50) pal.success_surface else pal.surface);
+            try c.labelStyled(pr, hit_lbl, .{ .px = 10, .mono = true, .weight = .semibold, .align_x = .center, .color = if (hit_pct >= 50) pal.success else pal.text_muted });
             try paintTokenStackedBar(c, rect(body.x, val_r.bottom() + 4, body.w, 4), v.cache_read_tokens, v.cache_write_tokens, v.input_tokens, v.output_tokens);
         }
         if (i == 0 and stats != null) {
-            try lines.emitGlyphs(c.scene, body.x * c.scale, (val_r.bottom() + 11) * c.scale, pal.text_muted);
-        } else try c.label(rect(body.x, val_r.bottom() + 7, body.w, 20), if (stats != null) metric.detail else "—", 11.5, pal.text_muted, false);
+            const sub_y = if (show_hit) val_r.bottom() + 12 else val_r.bottom() + 7;
+            try lines.emitGlyphs(c.scene, body.x * c.scale, sub_y * c.scale, pal.text_subtle);
+        } else try c.label(rect(body.x, val_r.bottom() + 7, body.w, 18), if (stats != null) metric.detail else "—", 11, pal.text_subtle, false);
     }
 }
 
@@ -2274,7 +2501,7 @@ test "MyGo usage cockpit switches groups and filters the local reset calendar" {
         fn arcs(a: *Tester) usize {
             var count: usize = 0;
             for (a.ctx.scene.items.items) |item| {
-                if (item.i.params[2] == 6 and item.stops_len == 4 and (item.i.uv[0] == 5 or item.i.uv[0] == 5.5)) count += 1;
+                if (item.i.params[2] == 6 and item.stops_len == 4 and item.i.uv[0] >= 5.0 and item.i.uv[0] <= 7.5) count += 1;
             }
             return count;
         }
@@ -2493,9 +2720,11 @@ test "MyGo usage bento toggles trend period/unit, agent metric, schedule expand,
     try t.expect(reset_btn.y == agy_grp.y and agy_grp.x > reset_btn.right());
 
     // Expand reset schedule button (> 6 events) toggles cleanly.
+    state.pages[@backingInt(m.SettingsTab.usage)].offset = 240;
+    try a.frame();
     try Fixture.click(a, id("usage.schedule.expand"));
     try t.expect(state.usage_schedule_expanded);
-    state.pages[@backingInt(m.SettingsTab.usage)].offset = 140;
+    state.pages[@backingInt(m.SettingsTab.usage)].offset = 420;
     try a.frame();
     try Fixture.click(a, id("usage.schedule.expand"));
     try t.expect(!state.usage_schedule_expanded);
@@ -2503,7 +2732,7 @@ test "MyGo usage bento toggles trend period/unit, agent metric, schedule expand,
     try a.frame();
 
     // Scroll down to Analytics Bento & Leaderboards and verify toggles.
-    state.pages[@backingInt(m.SettingsTab.usage)].offset = 760;
+    state.pages[@backingInt(m.SettingsTab.usage)].offset = 920;
     try a.frame();
     for (0..35) |_| try a.advance(16);
     try Fixture.click(a, w.childId(id("usage.days"), 0));

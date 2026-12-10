@@ -122,13 +122,10 @@ test "GUI and CLI, bottom terminal and changes route to distinct island surfaces
     for (0..18) |_| _ = try f.frame();
     try t.expect(!d.stageTerminal() and d.prefs.value.ShowChecks);
     try t.expect(d.work.drawer_rect.h > 100);
-    try t.expect(d.pane.terminal.viewport.y >= d.work.drawer_rect.y);
-    try t.expect(!d.pane.terminal.hide_header);
-    try t.expectEqualStrings("Pull latest", d.pane.terminal.host_label);
-    try t.expectEqualStrings("worktree", d.pane.terminal.cwd_hint);
+    try t.expect(d.pane.terminal.viewport.isEmpty());
     try t.expectEqual(root.workspace.Language.en, d.pane.language);
     try t.expectEqual(d.modal.language(), d.pane.terminal.language);
-    try actions.workAction(d, .open_changes);
+    try actions.workAction(d, .{ .open_changes = "" });
     for (0..24) |_| _ = try f.frame();
     try t.expect(d.work.workspace_open and d.pane.tab == .changes);
     try t.expect(d.work.drawer_open and d.work.workspace_rect.x == d.work.stage_rect.right() + 10);
@@ -140,6 +137,8 @@ test "GUI and CLI, bottom terminal and changes route to distinct island surfaces
     d.prefs.value.Wallpaper = "preset:alpine-dusk";
     _ = try f.frame();
     try t.expect(!d.pane.terminal.hide_header);
+    try t.expectEqualStrings("Pull latest", d.pane.terminal.host_label);
+    try t.expectEqualStrings("worktree", d.pane.terminal.cwd_hint);
     const island = d.work.workspace_rect;
     try t.expectEqual(island.inset(.all(1)).inset(.{ .top = 42 + 36 }).inset(.all(8)), d.pane.terminal.viewport);
     var island_blurs: usize = 0;
@@ -531,7 +530,7 @@ test "workbench quota refresh tracks overlapping requests through success and fa
     defer tmp.cleanup();
     var d = try queuedDesktop(tmp.dir);
     defer d.deinit();
-    try actions.workAction(&d, .refresh_quotas);
+    try actions.workAction(&d, .{ .refresh_quotas = true });
     try d.rpc("providers.quotas", .{});
     const forced = try takeRequest(&d, "providers.quotas");
     defer forced.deinit();
@@ -788,14 +787,14 @@ test "terminal appearance projects Go and legacy JSON into the live terminal" {
             \\{"FontSize":19,"BackgroundTransparency":{"Set":true,"Value":81},"CursorShape":2,"CursorOpacity":{"Set":true,"Value":37},"Foreground":{"R":1,"G":2,"B":3,"A":128},"Background":"#102030","CursorColor":"#ef225540"}
             ,
             .size = 19,
-            .expected = .{ .bg_transparency_set = true, .bg_transparency = 81, .cursor_shape = .bar, .cursor_opacity = 37, .fg_color = root.ui.theme.rgba(1, 2, 3, 128.0 / 255.0), .bg_color = root.ui.theme.hex(0x102030), .cursor_color = root.ui.theme.rgba(239, 34, 85, 64.0 / 255.0) },
+            .expected = .{ .bg_transparency_set = true, .bg_transparency = 81, .cursor_shape = .bar, .cursor_opacity = 37, .cursor_opacity_set = true, .fg_color = root.ui.theme.rgba(1, 2, 3, 128.0 / 255.0), .bg_color = root.ui.theme.hex(0x102030), .cursor_color = root.ui.theme.rgba(239, 34, 85, 64.0 / 255.0) },
         },
         .{
             .json =
             \\{"FontSize":78,"BackgroundTransparency":0,"CursorOpacity":0,"CursorShape":"underline","Foreground":{"R":1,"G":2,"B":3,"A":0},"Background":"#abcdef80"}
             ,
             .size = 40,
-            .expected = .{ .bg_transparency_set = true, .cursor_shape = .underline, .cursor_opacity = 0, .bg_color = root.ui.theme.rgba(171, 205, 239, 128.0 / 255.0) },
+            .expected = .{ .bg_transparency_set = true, .cursor_shape = .underline, .cursor_opacity = 0, .cursor_opacity_set = true, .bg_color = root.ui.theme.rgba(171, 205, 239, 128.0 / 255.0) },
         },
         .{
             .json =
@@ -806,7 +805,7 @@ test "terminal appearance projects Go and legacy JSON into the live terminal" {
         },
         .{ .json =
         \\{"CursorStyle":"bar","BackgroundTransparency":54,"CursorOpacity":74}
-        , .size = 13, .expected = .{ .cursor_shape = .bar, .bg_transparency_set = true, .bg_transparency = 54, .cursor_opacity = 74 } },
+        , .size = 13, .expected = .{ .cursor_shape = .bar, .bg_transparency_set = true, .bg_transparency = 54, .cursor_opacity = 74, .cursor_opacity_set = true } },
         .{ .json = "{}", .size = 13, .expected = .{} },
     };
     for (cases) |case| {
@@ -906,7 +905,8 @@ test "desktop routes CLI and GUI terminal attach, stream, input, resize and rest
     _ = try expectRequest(&d, "tern.focus", .{ .block_id = "ext-1" });
     try t.expect(!d.terminalVisible() and d.pane.terminal.terminal == null);
     d.work.cli_mode = false;
-    d.work.drawer_open = true;
+    d.work.workspace_open = true;
+    d.pane.tab = .terminal;
     try actions.workspaceAction(&d, .terminal_restart);
     const gui = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "gui", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
     // Neither a successful nor a failed attach from the previous block may take this stream.
@@ -1494,4 +1494,45 @@ test "desktop notifications report OS denied state, localized test toasts, and c
     try t.expect(d.notifications.peekPendingThread() == null);
     try t.expect(!d.modal.open and !d.work.cli_mode);
     try t.expectEqualStrings("t-target", d.store.active_thread);
+}
+
+test "terminal can open in CLI mode and Workspace panel even with zero projects" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    try t.expectEqualStrings("", d.store.active_project);
+    try t.expectEqualStrings("", d.store.active_thread);
+
+    // 1. CLI mode with zero projects enters launchpad and spawns in home directory (project_id="").
+    try actions.workAction(&d, .{ .set_cli_mode = true });
+    try t.expect(d.work.cli_mode);
+    const cli_status_req = try expectRequest(&d, "tern.status", null);
+    _ = try expectRequest(&d, "tern.config.get", .{ .force = false });
+    try reply(&d, cli_status_req, "tern.status", "null", "{\"tabs\":[]}");
+    try t.expect(d.work.cli_composing);
+    try actions.workAction(&d, .{ .cli_spawn = .{ .project_id = "", .agent = "shell", .prompt = "" } });
+    _ = try expectRequest(&d, "tern.spawn", .{ .project_id = "", .agent_kind = "shell" });
+
+    // 2. Right Workspace panel Terminal with zero projects attaches to "__global__" and forwards I/O.
+    const owner = d.attachment[0..];
+    const initial = .{ .Cols = @as(u16, 80), .Rows = @as(u16, 24) };
+    d.work.cli_mode = false;
+    d.work.workspace_open = true;
+    d.pane.tab = .terminal;
+    try data.loadPane(&d);
+    const attach = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "__global__", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
+    data.project(&d);
+    try t.expectEqualStrings("~", d.pane.terminal.cwd_hint);
+    try t.expect(d.pane.terminal.host_label.len > 0);
+    try reply(&d, attach, "terminal.attach", "{}", "{\"Protocol\":1}");
+    try expectStream(&d, "terminal.stream", .{ .ThreadID = "__global__", .Attachment = owner, .after = @as(i64, 0) });
+    _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 0), .size = initial });
+    try actions.workspaceAction(&d, .{ .terminal_input = "ls\r" });
+    _ = try expectRequest(&d, "terminal.input", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 0), .input = "bHMN" });
+    try actions.workspaceAction(&d, .terminal_restart);
+    const stop = try expectRequest(&d, "terminal.stop", .{ .ThreadID = "__global__", .Attachment = owner });
+    try reply(&d, stop, "terminal.stop", "{\"ThreadID\":\"__global__\"}", "true");
+    _ = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "__global__", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
 }

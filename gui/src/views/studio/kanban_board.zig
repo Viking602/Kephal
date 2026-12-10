@@ -116,6 +116,7 @@ pub const State = struct {
     prev_scroll: [4]f32 = @splat(0),
     issues_scroll: f32 = 0,
     handoffs_scroll: f32 = 0,
+    inspector_scroll: f32 = 0,
     bounds: [4]Rect = @splat(.{}),
     prev_body: Rect = .{},
     drag: ?struct { card: u64, start: g.Point, moving: bool = false } = null,
@@ -413,22 +414,28 @@ fn cardText(c: *g.C, r: Rect, bytes: []const u8, title: bool, draw: bool) !f32 {
     if (draw) try layout.emitGlyphs(c.scene, r.x * c.scale, r.y * c.scale, if (title) c.palette.text else c.palette.text_muted);
     return g.num(layout.lines.items.len) * layout.line_height / c.scale;
 }
+fn truncateDesc(text: []const u8) []const u8 {
+    if (text.len <= 96) return text;
+    var cut: usize = 96;
+    while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
+    return text[0..cut];
+}
 fn cardHeight(c: *g.C, card: Card, width: f32) !f32 {
     const compact = width + 14 < 236;
     const r = rect(0, 0, width - if (compact) @as(f32, 20) else 24, 0);
     var height: f32 = if (compact) 19 else 22;
     height += 27 + try cardText(c, r, card.item.title, true, false);
-    if (card.item.description.len > 0) height += 4 + try cardText(c, r, card.item.description, false, false);
+    if (card.item.description.len > 0) height += 4 + try cardText(c, r, truncateDesc(card.item.description), false, false);
     if (card.item.labels) |labels| if (labels.len > 0) {
         height += 24;
     };
-    if (card.column() != .done or card.item.tern_block_id.len > 0) height += 33;
+    if (card.column() != .done or card.item.tern_block_id.len > 0) height += 34;
     return height;
 }
 fn cardAction(c: *g.C, key: u64, r: Rect, label: []const u8, tint: g.Color, enabled: bool) !bool {
     const hit = if (enabled) try c.control(key, r, true) else g.w.Interaction{};
     try c.border(r, 6, g.theme.withAlpha(tint, if (hit.hovered) 0.20 else 0.10), g.theme.withAlpha(tint, 0.35), 1);
-    try c.labelWeight(r, label, 10.5, .semibold, tint, true);
+    try c.labelWeight(r, label, 10.5, .medium, tint, true);
     return hit.clicked;
 }
 fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, flight: FlightOffset, exit_start: ?f64) !?Edit {
@@ -462,11 +469,14 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     var y = r.y + if (r.w + 14 < 236) @as(f32, 9.5) else 11;
     const compact = r.w + 14 < 236;
     const github = std.mem.eql(u8, it.source, "github");
-    const source = if (github) try std.fmt.allocPrint(c.temp(), "GH #{d}", .{it.issue_number}) else if (std.mem.eql(u8, it.source, "agent")) "AI" else if (std.mem.eql(u8, it.source, "dag")) "DAG" else tr(lang, "Manual", "人工");
+    const is_ai = std.mem.eql(u8, it.source, "agent");
+    const is_dag = std.mem.eql(u8, it.source, "dag");
+    const source = if (github) try std.fmt.allocPrint(c.temp(), "GH #{d}", .{it.issue_number}) else if (is_ai) "AI" else if (is_dag) "DAG" else tr(lang, "Manual", "人工");
     const source_w = @min(inner * 0.52, 12 + (try c.text.measure(source, .{ .px = 10 * c.scale }, 0)).width / c.scale);
     const badge = rect(x, y + 1, source_w, 18);
-    try c.border(badge, 9, c.palette.surface, c.palette.border_subtle, 1);
-    try c.labelWeight(badge, source, 10, .semibold, if (github) c.palette.info else c.palette.text_subtle, true);
+    const src_tint = if (github) c.palette.info else if (is_ai) c.palette.accent else if (is_dag) c.palette.accent2 else c.palette.text_subtle;
+    try c.border(badge, 9, if (github or is_ai or is_dag) g.theme.withAlpha(src_tint, 0.12) else c.palette.surface, if (github or is_ai or is_dag) g.theme.withAlpha(src_tint, 0.30) else c.palette.border_subtle, 1);
+    try c.labelWeight(badge, source, 10, .medium, src_tint, true);
     const agent = g.fallback(it.assigned_agent, "claude");
     const agent_w = if (compact) @as(f32, 22) else @min(inner * 0.46, 26 + (try c.text.measure(agent, .{ .px = 10.5 * c.scale, .weight = .medium }, 0)).width / c.scale);
     const pill = rect(x + inner - agent_w, y, agent_w, 20);
@@ -482,7 +492,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     y += try cardText(c, rect(x, y, inner, 0), it.title, true, true);
     if (it.description.len > 0) {
         y += 4;
-        y += try cardText(c, rect(x, y, inner, 0), it.description, false, true);
+        y += try cardText(c, rect(x, y, inner, 0), truncateDesc(it.description), false, true);
     }
     if (it.labels) |labels| if (labels.len > 0) {
         y += 7;
@@ -490,7 +500,9 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
         for (labels[0..@min(3, labels.len)]) |label| {
             const lw = @min(inner, 10 + (try c.text.measure(label, .{ .px = 9.5 * c.scale }, 0)).width / c.scale);
             if (lx + lw > x + inner) break;
-            try g.pill(c, rect(lx, y, lw, 17), label, c.palette.text_muted, 9.5);
+            const tr_r = rect(lx, y, lw, 17);
+            try c.border(tr_r, 4.5, g.theme.withAlpha(c.palette.surface, 0.72), c.palette.border_subtle, 1);
+            try c.label(tr_r.inset(.symmetric(4, 0)), label, 9.5, c.palette.text_muted, true);
             lx += lw + 4;
         }
         y += 17;
@@ -519,7 +531,8 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     const k: f32 = @floatCast(core.motion.Easing.sample(if (leaving) .easeOut else .softEase, t));
     const alpha = if (leaving) 1 - k else k;
     const scale: f32 = if (leaving) 1 - 0.04 * k else 0.98 + 0.02 * k;
-    const dy = (if (leaving) @as(f32, 0) else -6 * (1 - k)) - 1.5 * hover_t;
+    const dy = if (leaving) @as(f32, 0) else -6 * (1 - k);
+    _ = hover_t;
     c.scene.applyPoseAndOpacity(first_item, first_clip, flight.dx * c.scale, (flight.dy + dy) * c.scale, scale, scale, (r.x + r.w / 2) * c.scale, (r.y + r.h / 2) * c.scale, alpha * @as(f32, if (dragging) 0.55 else 1));
     if (t < 1 and !r.intersect(c.layer.clip).isEmpty()) {
         c.animate();
@@ -554,46 +567,63 @@ fn paintCardInspector(c: *g.C, r: Rect, s: *studio.StudioState, idx: usize) !boo
         return false;
     }
     try c.box(rect(r.x, r.y + 41, r.w, 1), 0, c.palette.border_subtle);
-    if (try g.iconButton(c, g.w.childId(key, 0), rect(inner.right() - 55, r.y + 8, 24, 24), .trash, tr(lang, "Delete card", "删除卡片"))) {
+    if (try g.iconButton(c, g.w.childId(key, 0), rect(inner.right() - 55, inner.y, 24, 24), .trash, tr(lang, "Delete card", "删除卡片"))) {
         return true;
     }
-    var y = r.y + 49;
-    try c.label(rect(inner.x, y, inner.w, 16), tr(lang, "Title", "标题"), 11, c.palette.text_muted, false);
-    y += 17;
-    _ = try g.w.textInput(c, g.id("board.insp.title"), rect(inner.x, y, inner.w, 28), &b.ed_title, .{ .font = .{ .px = 12.5 } });
-    y += 34;
+    const foot_h: f32 = 42;
+    const body_r = rect(inner.x, r.y + 46, inner.w, @max(0, inner.bottom() - foot_h - (r.y + 46)));
+    const insp_owner = g.id("board.insp.scroll");
+    {
+        const iclip = try g.Clip.begin(c, body_r, insp_owner);
+        defer iclip.end(c);
+        try c.region(insp_owner, body_r, false, .default);
+        const total_form_h: f32 = 340 + (if (card.item.workflow.len > 0) @as(f32, 36) else 0);
+        g.wheelOffset(c, insp_owner, &b.inspector_scroll, total_form_h, body_r.h);
+        var y = body_r.y + 3 - b.inspector_scroll;
+        try c.label(rect(inner.x, y, inner.w, 16), tr(lang, "Title", "标题"), 11, c.palette.text_muted, false);
+        y += 17;
+        _ = try g.w.textInput(c, g.id("board.insp.title"), rect(inner.x, y, inner.w, 28), &b.ed_title, .{ .font = .{ .px = 12.5 } });
+        y += 34;
 
-    try c.label(rect(inner.x, y, inner.w, 16), tr(lang, "Column", "所属列"), 11, c.palette.text_muted, false);
-    y += 17;
-    const col_sel = try g.w.segmentedControl(c, g.id("board.insp.col"), rect(inner.x, y, inner.w, 26), &.{
-        tr(lang, "Backlog", "待办"),
-        tr(lang, "Active", "进行"),
-        tr(lang, "Review", "审查"),
-        tr(lang, "Done", "完成"),
-    }, @backingInt(card.column()));
-    if (col_sel.changed) b.move(s, idx, @fromBackingInt(@intCast(col_sel.index)));
-    y += 34;
+        try c.label(rect(inner.x, y, inner.w, 16), tr(lang, "Column", "所属列"), 11, c.palette.text_muted, false);
+        y += 17;
+        const col_sel = try g.w.segmentedControl(c, g.id("board.insp.col"), rect(inner.x, y, inner.w, 26), &.{
+            tr(lang, "Backlog", "待办"),
+            tr(lang, "Active", "进行"),
+            tr(lang, "Review", "审查"),
+            tr(lang, "Done", "完成"),
+        }, @backingInt(card.column()));
+        if (col_sel.changed) b.move(s, idx, @fromBackingInt(@intCast(col_sel.index)));
+        y += 34;
 
-    const half = (inner.w - 6) / 2;
-    try c.label(rect(inner.x, y, half, 16), tr(lang, "Agent", "智能体"), 11, c.palette.text_muted, false);
-    try c.label(rect(inner.x + half + 6, y, half, 16), tr(lang, "Workflow", "工作流"), 11, c.palette.text_muted, false);
-    y += 17;
-    _ = try g.w.textInput(c, g.id("board.insp.agent"), rect(inner.x, y, half, 27), &b.ed_agent, .{ .placeholder = "codex", .font = .{ .px = 12 } });
-    _ = try g.w.textInput(c, g.id("board.insp.wf"), rect(inner.x + half + 6, y, half, 27), &b.ed_workflow, .{ .placeholder = "default", .font = .{ .px = 12 } });
-    y += 34;
+        const half = (inner.w - 6) / 2;
+        try c.label(rect(inner.x, y, half, 16), tr(lang, "Agent", "智能体"), 11, c.palette.text_muted, false);
+        try c.label(rect(inner.x + half + 6, y, half, 16), tr(lang, "Workflow", "工作流"), 11, c.palette.text_muted, false);
+        y += 17;
+        _ = try g.w.textInput(c, g.id("board.insp.agent"), rect(inner.x, y, half, 27), &b.ed_agent, .{ .placeholder = "codex", .font = .{ .px = 12 } });
+        _ = try g.w.textInput(c, g.id("board.insp.wf"), rect(inner.x + half + 6, y, half, 27), &b.ed_workflow, .{ .placeholder = "default", .font = .{ .px = 12 } });
+        y += 34;
 
-    try c.label(rect(inner.x, y, inner.w, 16), tr(lang, "Labels (comma separated)", "标签（逗号分隔）"), 11, c.palette.text_muted, false);
-    y += 17;
-    _ = try g.w.textInput(c, g.id("board.insp.labels"), rect(inner.x, y, inner.w, 27), &b.ed_labels, .{ .placeholder = "High, frontend", .font = .{ .px = 12 } });
-    y += 34;
+        try c.label(rect(inner.x, y, inner.w, 16), tr(lang, "Labels (comma separated)", "标签（逗号分隔）"), 11, c.palette.text_muted, false);
+        y += 17;
+        _ = try g.w.textInput(c, g.id("board.insp.labels"), rect(inner.x, y, inner.w, 27), &b.ed_labels, .{ .placeholder = "High, frontend", .font = .{ .px = 12 } });
+        y += 34;
 
-    try c.label(rect(inner.x, y, inner.w, 16), tr(lang, "Description", "描述"), 11, c.palette.text_muted, false);
-    y += 17;
-    const desc_h = @max(64, inner.bottom() - y - 42);
-    _ = try g.w.textArea(c, g.id("board.insp.desc"), rect(inner.x, y, inner.w, desc_h), &b.ed_desc, .{ .placeholder = tr(lang, "Task specification…", "任务说明…"), .font = .{ .px = 12 } });
+        try c.label(rect(inner.x, y, inner.w, 16), tr(lang, "Description", "描述"), 11, c.palette.text_muted, false);
+        y += 17;
+        const desc_h = @max(72, body_r.h - 245);
+        _ = try g.w.textArea(c, g.id("board.insp.desc"), rect(inner.x, y, inner.w, desc_h), &b.ed_desc, .{ .placeholder = tr(lang, "Task specification…", "任务说明…"), .font = .{ .px = 12 } });
+        y += desc_h + 10;
+        if (card.item.workflow.len > 0) {
+            if ((try g.w.button(c, g.id("board.insp.dag"), rect(inner.x, y, inner.w, 28), .{ .variant = .secondary, .leading = .workflow_dag, .label = tr(lang, "Open in DAG →", "在 DAG 中运行 →") })).clicked) {
+                s.emit(.{ .board_launch_dag = card.item.id });
+            }
+        }
+    }
 
     const foot_y = inner.bottom() - 32;
-    if (try g.button(c, g.id("board.insp.save"), rect(inner.x, foot_y, inner.w, 30), tr(lang, "Save card", "保存卡片"), .primary)) {
+    const t_trim = std.mem.trim(u8, b.ed_title.text(), " \t\r\n");
+    if ((try g.w.button(c, g.id("board.insp.save"), rect(inner.x, foot_y, inner.w, 30), .{ .label = tr(lang, "Save card", "保存卡片"), .variant = .primary, .disabled = t_trim.len == 0 })).clicked and t_trim.len > 0) {
         const t_txt = std.mem.trim(u8, b.ed_title.text(), " \t\r\n");
         if (t_txt.len > 0) {
             if (card.local) {
@@ -642,7 +672,16 @@ fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
     g.wheelOffset(c, owner, &b.issues_scroll, g.num(matched) * stride, body.h);
     var y = body.y - b.issues_scroll;
     for (b.board_issues, 0..) |iss, i| {
-        if (search.len > 0 and std.ascii.findIgnoreCase(iss.title, search) == null and std.ascii.findIgnoreCase(iss.body, search) == null) continue;
+        if (search.len > 0) {
+            var num_buf: [24]u8 = undefined;
+            const num_s = std.fmt.bufPrint(&num_buf, "#{d}", .{iss.number}) catch "";
+            var hit_s = std.ascii.findIgnoreCase(iss.title, search) != null or std.ascii.findIgnoreCase(iss.body, search) != null or std.mem.find(u8, num_s, search) != null;
+            if (!hit_s) for (iss.labels orelse &.{}) |lbl| if (std.ascii.findIgnoreCase(lbl, search) != null) {
+                hit_s = true;
+                break;
+            };
+            if (!hit_s) continue;
+        }
         const card = rect(body.x, y, body.w, 88);
         y += stride;
         if (card.intersect(body).isEmpty()) continue;
@@ -650,9 +689,26 @@ fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
         const is_open = std.ascii.eqlIgnoreCase(iss.state, "OPEN");
         try g.w.badge(c, rect(card.x + 12, card.y + 12, 58, 20), if (is_open) tr(lang, "Open", "开放") else tr(lang, "Closed", "关闭"), if (is_open) .success else .danger);
         const head = try std.fmt.allocPrint(c.temp(), "#{d}  {s}", .{ iss.number, iss.title });
-        try c.labelWeight(rect(card.x + 78, card.y + 10, @max(0, card.w - 246), 24), head, 12.5, .semibold, c.palette.text, false);
+        const has_url = iss.url.len > 0;
+        const ext_w: f32 = if (has_url) 32 else 0;
+        try c.labelWeight(rect(card.x + 78, card.y + 10, @max(0, card.w - 246 - ext_w), 24), head, 12.5, .semibold, c.palette.text, false);
+        const existing_card: ?u64 = for (b.cards.items) |existing| {
+            if (existing.item.issue_number == iss.number and iss.number > 0) break cardId(existing.item.id);
+        } else null;
+        if (has_url) {
+            if (try g.iconButton(c, g.w.childId(g.id("board.issue.ext"), i), rect(card.right() - 156 - ext_w, card.y + 10, 28, 28), .external_link, tr(lang, "Open on GitHub", "在 GitHub 打开"))) {
+                @import("ui").platform.openUrl(s.allocator, iss.url) catch {};
+            }
+        }
         const imp_btn = rect(card.right() - 156, card.y + 10, 144, 28);
-        if ((try g.w.button(c, g.w.childId(g.id("board.issue.import"), i), imp_btn, .{ .variant = .primary, .leading = .plus, .label = tr(lang, "Import to Backlog", "导入待办") })).clicked) {
+        if (existing_card) |ec_id| {
+            if ((try g.w.button(c, g.w.childId(g.id("board.issue.import"), i), imp_btn, .{ .variant = .secondary, .leading = .arrow_right, .label = tr(lang, "View on Board", "查看看板卡片") })).clicked) {
+                b.tab = .board;
+                b.selected_card = ec_id;
+                b.synced_card = null;
+                c.requestFrame();
+            }
+        } else if ((try g.w.button(c, g.w.childId(g.id("board.issue.import"), i), imp_btn, .{ .variant = .primary, .leading = .plus, .label = tr(lang, "Import to Backlog", "导入待办") })).clicked) {
             s.emit(.{ .board_import_issue = iss });
         }
         try c.label(rect(card.x + 12, card.y + 39, card.w - 24, 20), g.firstLine(iss.body), 12, c.palette.text_muted, false);
@@ -690,7 +746,7 @@ fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
     defer clip.end(c);
     try c.region(owner, body, false, .default);
 
-    const stages_en = [_][]const u8{ "Queued", "Implementing", "Verifying", "Reviewing", "Accepted" };
+    const stages_en = [_][]const u8{ "Queued", "Implementing", "Verifying", "Reviewing", "Ready" };
     const stages_zh = [_][]const u8{ "排队中", "实现中", "校验中", "审查中", "已就绪" };
 
     // Calculate total content height first
@@ -730,7 +786,7 @@ fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
         const is_active = stage >= 1 and stage <= 3;
 
         const accent = if (is_done) p_pal.success else if (is_blocked) p_pal.warning else if (is_cancelled) p_pal.text_muted else p_pal.accent;
-        try c.border(card, 12, p_pal.panel_opaque, g.theme.withAlpha(accent, if (is_active or is_done or is_blocked) 0.42 else 0.16), 1);
+        try c.border(card, 12, g.w.glassCardFill(p_pal), g.theme.withAlpha(accent, if (is_active or is_done or is_blocked) 0.42 else 0.16), 1);
 
         // Header row: bot icon, Title, Attempt badge, State pill
         try c.box(rect(card.x + 12, card.y + 12, 26, 26), 8, g.theme.withAlpha(accent, 0.14));
@@ -790,7 +846,7 @@ fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
                 findings.len,
                 if (rev.Stale) tr(lang, " [Stale]", " [已过期]") else "",
             });
-            try c.labelWeight(rect(card.x + 12, fy, card.w - 24, 20), hdr, 12, .semibold, p_pal.warning, false);
+            try c.labelWeight(rect(card.x + 12, fy, card.w - 24, 20), hdr, 12, .medium, p_pal.warning, false);
             fy += 24;
             for (findings[0..shown_findings], 0..) |fnd, fi| {
                 const fr = rect(card.x + 12, fy, card.w - 24, 22);
@@ -836,19 +892,19 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const lang = s.language;
     const right = r.right() - 12;
     const filter_w = @min(210, @max(96, r.w * 0.17));
-    const ai_w: f32 = if (r.w >= 860) (if (lang == .zh_CN) 96 else 104) else 0;
+    const ai_w: f32 = if (r.w >= 620) (if (lang == .zh_CN) 96 else 104) else 0;
     const sync_w: f32 = if (lang == .zh_CN) 98 else 112;
-    const new_w: f32 = if (lang == .zh_CN) 82 else 90;
+    const new_w: f32 = if (lang == .zh_CN) 96 else 104;
     const tabs_w: f32 = @min(290, @max(170, r.w * 0.25));
 
     // Right-aligned toolbar controls
     var rx = right;
-    const sync_r = rect(rx - sync_w, r.y + 8, sync_w, 34);
+    const sync_r = rect(rx - sync_w, r.y + 10, sync_w, 30);
     if (try g.button(c, g.id("board.sync"), sync_r, tr(lang, "Sync GitHub", "同步 GitHub"), .secondary)) s.emit(.board_sync_github);
     rx = sync_r.x - 6;
 
-    const new_r = rect(rx - new_w, r.y + 8, new_w, 34);
-    if (try g.button(c, g.id("board.new"), new_r, tr(lang, "New card", "新建卡片"), .primary)) {
+    const new_r = rect(rx - new_w, r.y + 10, new_w, 30);
+    if ((try g.w.button(c, g.id("board.new"), new_r, .{ .leading = .plus, .label = tr(lang, "New card", "新建卡片"), .variant = .primary })).clicked) {
         b.composing = !b.composing;
         b.ai_open = false;
         b.focus_draft = b.composing;
@@ -857,7 +913,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     rx = new_r.x - 6;
 
     if (ai_w > 0) {
-        const ai_r = rect(rx - ai_w, r.y + 8, ai_w, 34);
+        const ai_r = rect(rx - ai_w, r.y + 10, ai_w, 30);
         if ((try g.w.button(c, g.id("board.ai"), ai_r, .{ .variant = if (b.ai_open) .accent_pill else .subtle, .leading = .sparkles, .label = tr(lang, "AI Plan", "AI 拆解") })).clicked) {
             b.ai_open = !b.ai_open;
             b.composing = false;
@@ -866,8 +922,25 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         rx = ai_r.x - 6;
     }
 
-    const filter_r = rect(rx - filter_w, r.y + 8, filter_w, 34);
-    _ = try g.w.textInput(c, g.id("board.filter"), filter_r, &b.filter, .{ .placeholder = tr(lang, "Filter cards", "筛选卡片") });
+    const filter_r = rect(rx - filter_w, r.y + 10, filter_w, 30);
+    const has_bq = b.filter.text().len > 0;
+    _ = try g.w.textInput(c, g.id("board.filter"), filter_r, &b.filter, .{
+        .placeholder = tr(lang, "Filter cards…", "筛选卡片…"),
+        .font = .{ .px = 12.5 },
+        .leading_inset = 20,
+        .trailing_inset = if (has_bq) 22 else 0,
+    });
+    try c.icon(.search, rect(filter_r.x + 9, filter_r.y + 8.5, 13, 13), c.palette.icon_muted);
+    if (has_bq) {
+        const clr = rect(filter_r.right() - 23, filter_r.y + 6, 18, 18);
+        const ch = try c.control(g.id("board.filter.clear"), clr, true);
+        if (ch.hovered) try c.box(clr, 9, g.w.glassHoverBg(c.palette));
+        try c.icon(.x, clr.inset(.all(4)), if (ch.hovered) c.palette.text else c.palette.text_muted);
+        if (ch.clicked) {
+            try b.filter.setText("");
+            c.requestFrame();
+        }
+    }
     rx = filter_r.x - 10;
 
     const tab_r = rect(rx - tabs_w, r.y + 10.5, tabs_w, 29);
@@ -885,7 +958,8 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         const key = g.id("board.draft");
         if (b.focus_draft and c.layout.setFocus(key)) b.focus_draft = false;
         const input = try g.w.textInput(c, key, rect(r.x + 12, r.y + 52, @max(60, right - 153 - 6 - (r.x + 12)), 32), &b.draft, .{ .placeholder = tr(lang, "Card title", "卡片标题") });
-        const add = try g.button(c, g.id("board.add"), rect(right - 153, r.y + 52, 70, 32), tr(lang, "Add", "添加"), .primary);
+        const draft_trim = std.mem.trim(u8, b.draft.text(), " \t\r\n");
+        const add = (try g.w.button(c, g.id("board.add"), rect(right - 153, r.y + 52, 70, 32), .{ .label = tr(lang, "Add", "添加"), .variant = .primary, .disabled = draft_trim.len == 0 })).clicked;
         if (try g.button(c, g.id("board.dismiss"), rect(right - 77, r.y + 52, 77, 32), tr(lang, "Cancel", "取消"), .subtle)) b.composing = false;
         const form_x = r.x + 12;
         const form_w = r.w - 24;
@@ -960,7 +1034,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     // Board tab with optional editable Card Inspector drawer on the right
     const insp_idx = if (b.selected_card) |k| b.find(k) else null;
     if (insp_idx == null) b.selected_card = null;
-    const insp_w: f32 = if (insp_idx != null and full_body.w >= 680) 304 else 0;
+    const insp_w: f32 = if (insp_idx != null) @min(304, @max(220, full_body.w * 0.42)) else 0;
     const body = rect(full_body.x, full_body.y, full_body.w - (if (insp_w > 0) insp_w + 10 else 0), full_body.h);
 
     var nodes: [4]core.layout.Node = @splat(.{ .style = .{ .height = body.h } });
@@ -977,18 +1051,28 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     for (columns, b.bounds, 0..) |col, q, ix| {
         const tint = colInk(c, col);
         const highlight = if (b.drag) |drag| drag.moving and q.contains(c.pointer) else false;
-        try c.border(q, 12, c.palette.bg2, if (highlight) tint else c.palette.border_subtle, if (highlight) 2 else 1);
+        const col_bg = if (highlight) g.theme.withAlpha(c.palette.accent_surface, 0.55) else g.theme.withAlpha(c.palette.surface, if (c.palette.dark) 0.56 else 0.62);
+        try c.border(q, 13, col_bg, if (highlight) tint else g.w.glassCardBorder(c.palette), if (highlight) 2 else 1);
+        try c.box(rect(q.x + 12, q.y + 1, @max(0, q.w - 24), 2), 1, g.theme.withAlpha(tint, 0.65));
         try g.dot(c, .{ .x = q.x + 15, .y = q.y + 19 }, 4, tint);
-        try c.labelWeight(rect(q.x + 26, q.y, q.w - 67, 38), colName(lang, col), 12.5, g.w.numericWeight(630), c.palette.text, false);
+        try c.labelWeight(rect(q.x + 26, q.y, q.w - 94, 38), colName(lang, col), 12.5, g.w.numericWeight(630), c.palette.text, false);
         var count: usize = 0;
         for (b.cards.items) |card| if (card.column() == col and matches(card, search, b)) {
             count += 1;
         };
         const caption = try std.fmt.allocPrint(c.temp(), "{d}", .{count});
-        const cw = @max(20, 10 + (try c.text.measure(caption, .{ .px = 10.5 * c.scale, .weight = g.w.numericWeight(620) }, 0)).width / c.scale);
-        const counter = rect(q.right() - 11 - cw, q.y + 10, cw, 18);
-        try c.box(counter, 9, g.theme.withAlpha(tint, 0.13));
-        try c.labelWeight(counter, caption, 10.5, g.w.numericWeight(620), tint, true);
+        const cw = @max(20, 10 + (try c.text.measure(caption, .{ .px = 10.5 * c.scale, .weight = .medium }, 0)).width / c.scale);
+        const add_col_r = rect(q.right() - 29, q.y + 8, 22, 22);
+        if (try g.iconButton(c, g.w.childId(g.id("board.col.add"), ix), add_col_r, .plus, tr(lang, "Add card to column", "在此列新建卡片"))) {
+            b.draft_column = col;
+            b.composing = true;
+            b.ai_open = false;
+            b.focus_draft = true;
+            c.requestFrame();
+        }
+        const counter = rect(add_col_r.x - 4 - cw, q.y + 10, cw, 18);
+        try c.border(counter, 9, g.theme.withAlpha(tint, 0.13), g.theme.withAlpha(tint, 0.28), 1);
+        try c.labelWeight(counter, caption, 10.5, .medium, tint, true);
         const list = rect(q.x + 2, q.y + 38, q.w - 4, @max(0, q.h - 42));
         const owner = g.w.childId(g.id("board.list"), ix);
         const clip = try g.Clip.begin(c, list, owner);

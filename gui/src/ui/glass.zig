@@ -98,46 +98,159 @@ pub fn paintThemeBackdrop(c: *C, r: Rect, radius: f32) !void {
     try paintBackdropAtmosphere(c, r, radius, false);
 }
 
-/// MyGo `paintFloatingDockTopCatchlight`: 1px sculpted specular top lip + 1.4px chromatic prism kiss.
-pub fn paintFloatingDockTopCatchlight(c: *C, r: Rect, radius: f32, alpha_val: f32) !void {
+/// Scale a glass sheen/specular color by the user's glass_level [0, 1], matching Go `scaleGlassSheen`.
+pub fn scaleGlassSheen(col: Color, glass_level: f32) Color {
+    const level = std.math.clamp(glass_level, 0, 1);
+    if (level <= 0.005 or col[3] <= 0.001) return clear;
+    const mult = if (level <= 0.60) level / 0.60 else 1 + 0.18 * (level - 0.60) / 0.40;
+    return alpha(col, std.math.clamp(col[3] * mult, 0, 1));
+}
+
+/// Shared base fill surface for translucent Settings/Glass controls & cards (Go `settingsSurfaceBase`).
+pub fn glassSurfaceBase(p: Palette) Color {
+    if (p.dark) return if (p.surface[3] >= 0.78) p.surface else theme.mix(p.panel_opaque, white, 0.06);
+    return if (p.surface_raised[3] >= 0.78) p.surface_raised else white;
+}
+
+/// Unified glass tint fill (Go `settingsGlassTint`).
+pub fn glassTintColor(p: Palette, light_alpha: f32, dark_alpha: f32) Color {
+    const base_a = if (p.dark) dark_alpha else light_alpha;
+    return alpha(glassSurfaceBase(p), theme.glassTint(base_a, p.glass_level));
+}
+
+/// Tier-2 optical silk card fill shared across Settings cards (Go `settingsGlassCardMaterial`: 0.50 light / 0.44 dark).
+pub fn glassCardFill(p: Palette) Color {
+    return glassTintColor(p, 0.50, 0.44);
+}
+
+/// Crystalline glass hairline rim matching the Liquid Glass sheet (Go `settingsGlassCardBorder`).
+pub fn glassCardBorder(p: Palette) Color {
+    if (p.glass_level <= 0.005) return p.border;
+    if (p.dark) return theme.mix(p.border, alpha(white, 0.24), 0.34);
+    return theme.mix(p.border, alpha(white, 0.78), 0.38);
+}
+
+/// Soft elevation shadow for frosted glass cards (Go `settingsGlassCardShadow`).
+pub fn glassCardShadow(p: Palette) Color {
+    return if (p.dark) ink(0, 0.26) else ink(0x121c2a, 0.045);
+}
+
+/// Translucent control fill for fields, triggers, and glass buttons (Go `settingsGlassControlBg`).
+pub fn glassControlBg(p: Palette, hovered: bool) Color {
+    return if (hovered) glassTintColor(p, 0.84, 0.64) else glassTintColor(p, 0.64, 0.48);
+}
+
+/// Luminous translucent hover highlight for rows, pills, and icon buttons on glass surfaces (Go `settingsGlassHoverBg`).
+pub fn glassHoverBg(p: Palette) Color {
+    if (p.glass_level <= 0.005) return p.surface_hover;
+    if (p.dark) return alpha(white, 0.085);
+    return alpha(white, 0.60);
+}
+
+/// Specular hover rim paired with `glassHoverBg` (Go `settingsGlassHoverBorder`).
+pub fn glassHoverBorder(p: Palette) Color {
+    if (p.glass_level <= 0.005) return p.border_subtle;
+    if (p.dark) return alpha(white, 0.15);
+    return theme.mix(p.border, white, 0.52);
+}
+
+/// Recessed track fill for glass controls (Go `settingsGlassTrackBg`).
+pub fn glassTrackBg(p: Palette) Color {
+    return glassTintColor(p, 0.34, 0.30);
+}
+
+/// Active/selected translucent pill fill (Go `settingsGlassActivePillBg`).
+pub fn glassActivePillBg(p: Palette) Color {
+    if (p.dark) {
+        if (p.preset == .graphite) return alpha(white, 0.13);
+        return p.accent_surface;
+    }
+    return alpha(white, theme.glassTint(0.76, p.glass_level));
+}
+
+/// Hover/focus highlight colors for Liquid Glass dropdown and context menus (Go `liquidMenuHighlightColors`).
+pub fn liquidMenuHighlightColors(p: Palette) struct { bg: Color, border: Color } {
+    return .{
+        .bg = theme.mix(glassHoverBg(p), p.accent, 0.12),
+        .border = theme.mix(glassHoverBorder(p), p.accent, 0.24),
+    };
+}
+
+/// Paint a frosted glass row highlight blending between hover and selected states (Go `paintGlassRowHighlight`).
+pub fn paintGlassRowHighlight(c: *C, r: Rect, radius: f32, selected_mix: f32, alpha_val: f32) !void {
     const op = std.math.clamp(alpha_val, 0, 1);
-    if (r.w <= 16 or r.h <= 12 or op <= 0.01) return;
+    if (r.w <= 0.5 or r.h <= 0.5 or op <= 0.01) return;
     const p = c.palette;
-    const inset = @min(radius * 0.55, 14);
-    const span = r.w - 2 * inset;
-    if (span <= 8) return;
-    const x0 = r.x + inset;
-    const q_top = c.pixels(ui.rect(x0, r.y + 0.5, span, 1.0));
-    const w0: f32 = (if (p.dark) @as(f32, 0.28) else 0.92) * op;
-    const w1: f32 = (if (p.dark) @as(f32, 0.18) else 0.65) * op;
-    const w2: f32 = (if (p.dark) @as(f32, 0.12) else 0.42) * op;
-    try c.scene.gradient(q_top, 0.5 * c.scale, false, .{ q_top[0], q_top[1], q_top[0] + q_top[2], q_top[1] }, &.{
-        stop(0, clear),
-        stop(0.18, alpha(white, w0)),
-        stop(0.50, alpha(white, w1)),
-        stop(0.82, alpha(white, w2)),
-        stop(1, clear),
-    });
-    const q_prism = c.pixels(ui.rect(x0, r.y + 1.3, span, 1.4));
-    const prism_a: f32 = switch (p.preset) {
-        .spring_missive => (if (p.dark) @as(f32, 0.24) else 0.18) * op,
-        .nebula => (if (p.dark) @as(f32, 0.28) else 0.22) * op,
-        .graphite => 0.12 * op,
+    const rad = @min(radius, @min(r.w, r.h) * 0.5);
+    const sm = std.math.clamp(selected_mix, 0, 1);
+    const bg = theme.mix(glassHoverBg(p), glassActivePillBg(p), sm);
+    const bd = theme.mix(glassHoverBorder(p), alpha(p.accent, 0.32), sm);
+    if (p.glass_level > 0.005) {
+        const sh: Color = if (sm >= 0.5)
+            (if (!p.dark) alpha(p.primary_fill, 0.10) else clear)
+        else if (p.dark)
+            ink(0, 0.24)
+        else
+            fade(p.shadow, 0.18);
+        if (sh[3] > 0.001) {
+            try shadow(c, r, rad, 1, if (sm >= 0.5) 5 else 6, fade(sh, op));
+        }
+    }
+    try c.border(r, rad, fade(bg, op), fade(bd, op), 1);
+}
+
+/// Paint the active row highlight for Liquid Glass dropdown and context menus (Go `paintLiquidMenuHighlight`).
+pub fn paintLiquidMenuHighlight(c: *C, r: Rect, radius: f32, danger_mix: f32, alpha_val: f32) !void {
+    const op = std.math.clamp(alpha_val, 0, 1);
+    if (r.w <= 0.5 or r.h <= 0.5 or op <= 0.01) return;
+    const p = c.palette;
+    const rad = @min(radius, @min(r.w, r.h) * 0.5);
+    const dm = std.math.clamp(danger_mix, 0, 1);
+    const norm = liquidMenuHighlightColors(p);
+    const bg = theme.mix(norm.bg, p.danger_surface, dm);
+    const bd = theme.mix(norm.border, alpha(p.danger, 0.28), dm);
+    if (p.glass_level > 0.005 and dm < 0.95) {
+        const sh = if (p.dark) ink(0, 0.24) else fade(p.shadow, 0.18);
+        try shadow(c, r, rad, 1, 6, fade(sh, op * (1 - dm)));
+    }
+    try c.border(r, rad, fade(bg, op), fade(bd, op), 1);
+}
+
+/// MyGo `paintFloatingDockTopCatchlight`: 1px sculpted specular top lip + 1.4px chromatic prism kiss.
+pub fn paintFloatingDockTopCatchlight(c: *C, r: Rect, _: f32, alpha_val: f32) !void {
+    const p = c.palette;
+    const op = std.math.clamp(alpha_val, 0, 1);
+    if (p.glass_level <= 0.005 or op <= 0.01 or r.w <= 64 or r.h <= 12) return;
+    const inset = @min(r.w * 0.12, 28);
+    const spec_a: f32 = (if (p.dark) @as(f32, 0.24) else 0.84) * op;
+    const spec = scaleGlassSheen(alpha(white, spec_a), p.glass_level);
+    if (spec[3] > 0.001) {
+        const span = r.w - inset * 1.3;
+        if (span > 4) {
+            const q_top = c.pixels(ui.rect(r.x + inset * 0.65, r.y + 0.5, span, 1.0));
+            try c.scene.gradient(q_top, 0.5 * c.scale, false, .{ q_top[0], q_top[1], q_top[0] + q_top[2], q_top[1] }, &.{
+                stop(0, clear),
+                stop(0.16, spec),
+                stop(0.65, alpha(spec, spec[3] * 0.72)),
+                stop(1, clear),
+            });
+        }
+    }
+    if (p.preset == .graphite) return;
+    const prism_span = r.w - inset * 2;
+    if (prism_span <= 4) return;
+    const q_prism = c.pixels(ui.rect(r.x + inset, r.y, prism_span, 1.4));
+    const left_col, const right_col, const a1, const a2 = switch (p.preset) {
+        .spring_missive => .{ hex(0x248f83), hex(0xcbb27d), (if (p.dark) @as(f32, 0.24) else 0.32) * op, (if (p.dark) @as(f32, 0.28) else 0.42) * op },
+        .nebula => .{ p.send_grad[0], p.send_grad[1], (if (p.dark) @as(f32, 0.28) else 0.22) * op, (if (p.dark) @as(f32, 0.28) else 0.22) * op },
+        .graphite => unreachable,
     };
-    const left_col: Color = switch (p.preset) {
-        .spring_missive => hex(0x248f83),
-        .nebula => p.send_grad[0],
-        .graphite => white,
-    };
-    const right_col: Color = switch (p.preset) {
-        .spring_missive => hex(0xcbb27d),
-        .nebula => p.send_grad[1],
-        .graphite => white,
-    };
+    const c1 = scaleGlassSheen(alpha(left_col, a1), p.glass_level);
+    const c2 = scaleGlassSheen(alpha(right_col, a2), p.glass_level);
     try c.scene.gradient(q_prism, 0.7 * c.scale, false, .{ q_prism[0], q_prism[1], q_prism[0] + q_prism[2], q_prism[1] }, &.{
         stop(0, clear),
-        stop(0.20, alpha(left_col, prism_a)),
-        stop(0.80, alpha(right_col, prism_a)),
+        stop(0.20, c1),
+        stop(0.80, c2),
         stop(1, clear),
     });
 }
@@ -348,18 +461,21 @@ fn overlayPaneBlur(m: f32, clarity: f32, level: f32) f32 {
 
 pub const OverlayKind = enum { modal, popover, dropdown };
 pub fn paintOverlayGlass(c: *C, r: Rect, radius: f32, kind: OverlayKind) !void {
+    return paintOverlayGlassMinOpacity(c, r, radius, kind, 0);
+}
+pub fn paintOverlayGlassMinOpacity(c: *C, r: Rect, radius: f32, kind: OverlayKind, min_opacity: f32) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
     const sh_y: f32 = if (kind == .modal) 28 else 16;
     const sh_blur: f32 = if (kind == .modal) 84 else 40;
     try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
     const surface = if (kind == .modal) theme.settingsSheetBase(p) else p.panel_opaque;
-    if (p.glass_level <= 0.005) return c.border(r, radius, alpha(surface, 1), liquidGlassBorder(p), 1 / c.scale);
+    if (p.glass_level <= 0.005) return c.border(r, radius, alpha(surface, 1), liquidGlassBorder(p), 1);
     const q = c.pixels(r);
     const short = @min(q[2], q[3]);
     if (kind == .modal) {
         try c.scene.backdropGlassLens(q, radius * c.scale, theme.settingsGlass(p, short, c.scale));
-        try c.border(r, radius, clear, liquidGlassBorder(p), 1 / c.scale);
+        try c.border(r, radius, clear, liquidGlassBorder(p), 1);
         try paintLiquidGlassBevel(c, r, radius, true);
         return;
     }
@@ -373,16 +489,45 @@ pub fn paintOverlayGlass(c: *C, r: Rect, radius: f32, kind: OverlayKind) !void {
     else
         0.34;
     const clarity: f32 = if (kind == .dropdown) 0.52 else 0.44;
-    const tint_a = @min(theme.glassTint(base, p.glass_level) * 0.88, 1);
+    const tint_a = @max(min_opacity, @min(theme.glassTint(base, p.glass_level) * 0.88, 1));
     var lens = theme.regularGlass(p, short, c.scale, alpha(surface, tint_a), clarity, clear);
     lens.blur = overlayPaneBlur(short / c.scale, clarity, p.glass_level) * c.scale;
     try c.scene.backdropGlassLens(q, radius * c.scale, lens);
-    try c.border(r, radius, clear, liquidGlassBorder(p), 1 / c.scale);
+    try c.border(r, radius, clear, liquidGlassBorder(p), 1);
     const l = std.math.clamp(p.glass_level, 0, 1);
     const mult = if (l <= 0.60) l / 0.60 else 1 + 0.18 * (l - 0.60) / 0.40;
     const sheen_top: f32 = (if (p.dark) @as(f32, 0.055) else 0.28) * 0.65 * mult;
     const spec_edge: f32 = @min(sheen_top * 2.2, 0.82);
     try paintGlassOpticalSheen(c, r, radius, alpha(white, sheen_top), alpha(white, spec_edge));
+}
+
+pub const ChoiceTrack = struct { bg: Color, rim: Color };
+
+/// MyGo `glassChoiceTrackColors`: frosted recessed capsule track harmonized to the active theme.
+pub fn choiceTrackColors(p: Palette) ChoiceTrack {
+    if (p.glass_level <= 0.005) {
+        return .{ .bg = p.surface_pressed, .rim = p.border };
+    }
+    if (p.dark) {
+        return .{
+            .bg = alpha(white, 0.075),
+            .rim = alpha(white, 0.12),
+        };
+    }
+    return switch (p.preset) {
+        .spring_missive => .{
+            .bg = ink(0x443e32, 0.085),
+            .rim = alpha(white, 0.62),
+        },
+        .nebula => .{
+            .bg = ink(0x30246c, 0.075),
+            .rim = alpha(white, 0.62),
+        },
+        .graphite => .{
+            .bg = ink(0x161a22, 0.072),
+            .rim = alpha(white, 0.50),
+        },
+    };
 }
 
 pub fn paintLiquidActivePill(c: *C, r: Rect, radius: f32, alpha_value: f32) !void {

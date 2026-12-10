@@ -8,10 +8,51 @@ const Store = @import("../store/db.zig").Store;
 const PtyManager = @import("../pty/pty.zig").PtyManager;
 const workspace = @import("../workspace/workspace.zig");
 const executor = @import("../runtime/executor.zig");
+const thread_lock = @import("../runtime/thread_lock.zig");
 const title_gen = @import("../runtime/title.zig");
+const discover = @import("../runtime/discover.zig");
+const version_check = @import("../runtime/version.zig");
+const auth_probe = @import("../runtime/auth.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const ext = @import("../ext/ext.zig");
+const cua = @import("../cua/cua.zig");
+const providers_mod = @import("../providers/providers.zig");
+const relay_mod = @import("../relay/relay.zig");
 const Allocator = std.mem.Allocator;
 
 pub const TitleGenHookFn = *const fn (ctx: ?*anyopaque, a: Allocator, runtime: []const u8, model: []const u8, prompt: []const u8) anyerror![]u8;
+pub const TurnRunnerHookFn = *const fn (ctx: ?*anyopaque, daemon: *Daemon, spec: *executor.LiveTurnSpec) void;
+
+pub const ThreadLease = struct {
+    run_id: []u8,
+    writer_id: []u8,
+    epoch: u64,
+    has_live_worker: bool = false,
+    cancelling: bool = false,
+
+    pub fn deinit(self: *ThreadLease, a: Allocator) void {
+        a.free(self.run_id);
+        a.free(self.writer_id);
+        self.run_id = &.{};
+        self.writer_id = &.{};
+    }
+};
+
+pub const LiveControl = struct {
+    thread_id: []u8,
+    epoch: u64,
+    io: std.Io,
+    stdin_f: *std.Io.File,
+    codex_thread_id: []u8 = &.{},
+    codex_turn_id: []u8 = &.{},
+    next_rpc_id: i64 = 100,
+
+    pub fn deinit(self: *LiveControl, a: Allocator) void {
+        a.free(self.thread_id);
+        if (self.codex_thread_id.len > 0) a.free(self.codex_thread_id);
+        if (self.codex_turn_id.len > 0) a.free(self.codex_turn_id);
+    }
+};
 
 pub const ExtraRpcFn = *const fn (ctx: *anyopaque, method: []const u8, command_id: []const u8, params_json: []const u8) anyerror!?[]u8;
 
@@ -38,6 +79,7 @@ pub const Daemon = struct {
     self_exe: []u8,
     store: Store,
     pty: PtyManager,
+    relay_mgr: *relay_mod.RelayManager,
     actor_mu: std.Io.Mutex = .init, // serializes Core Actor execution cleanly across I/O reader threads
     event_cv: std.Io.Condition = .init,
     stopping: std.atomic.Value(bool) = .init(false),
@@ -49,17 +91,30 @@ pub const Daemon = struct {
     client_pids: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     anon_clients: usize = 0,
     settings_json: []u8,
+    extensions_settings_json: ?[]u8 = null,
     probe_json: []u8,
     subscribers: std.ArrayList(Subscriber) = .empty,
     extra_router: ?ExtraRpcFn = null,
     extra_router_ctx: ?*anyopaque = null,
     listener: ?shared.transport.Listener = null,
     pid_mu: std.Io.Mutex = .init,
+    /// Serializes live runtime CLI probes (`probe` RPC) so concurrent GUI refreshes share one pass.
+    probe_mu: std.Io.Mutex = .init,
+    last_full_probe_ms: ?i64 = null,
     active_pids: std.StringHashMapUnmanaged(std.process.Child.Id) = .empty,
     cancelled_runs: std.StringHashMapUnmanaged(void) = .empty,
+    /// Live Codex stdin control channels keyed by `run_id` (protected by `pid_mu`).
+    active_controls: std.StringHashMapUnmanaged(LiveControl) = .empty,
+    /// Single-writer per-thread leases keyed by `thread_id` (protected by `actor_mu`).
+    thread_leases: std.StringHashMapUnmanaged(ThreadLease) = .empty,
+    /// Strictly monotonically increasing writer fencing epoch (protected by `actor_mu`).
+    writer_epoch_seq: u64 = 0,
     /// Optional test hook overriding the ephemeral CLI invocation in `thread.generate_title`.
     title_gen_hook: ?TitleGenHookFn = null,
     title_gen_hook_ctx: ?*anyopaque = null,
+    /// Optional test hook overriding `executor.runLiveTurnThread` for deterministic concurrency tests.
+    turn_runner_hook: ?TurnRunnerHookFn = null,
+    turn_runner_hook_ctx: ?*anyopaque = null,
 
     pub fn init(a: Allocator, data_dir: []const u8, version: []const u8, build_id: []const u8, self_exe: []const u8) !*Daemon {
         const self = try a.create(Daemon);
@@ -72,13 +127,24 @@ pub const Daemon = struct {
         errdefer a.free(exe_copy);
         var st = try Store.open(a, data_dir);
         errdefer st.close();
-        const def_settings = loadSettingsStateJsonAlloc(a, data_dir) catch try std.fmt.allocPrint(a, "{{\"settings\":{{}},\"data_dir\":\"{s}\"}}", .{data_dir});
+        st.reconcileOrphanedRunsOnStartup();
+        const def_settings = loadSettingsStateJsonAlloc(a, data_dir) catch blk: {
+            var rb: shared.json_raw.RawBuilder = .{};
+            errdefer rb.deinit(a);
+            var f = true;
+            try rb.beginObject(a);
+            try rb.fieldRaw(a, &f, "settings", "{}");
+            try rb.fieldString(a, &f, "data_dir", data_dir);
+            try rb.endObject(a);
+            break :blk try rb.buf.toOwnedSlice(a);
+        };
         errdefer a.free(def_settings);
-        const def_probe = loadProbeMapJsonAlloc(a, data_dir) catch try a.dupe(
-            u8,
-            "{\"agy\":{\"ID\":\"agy\",\"Name\":\"AGY\"},\"claude\":{\"ID\":\"claude\",\"Name\":\"Claude Code\"},\"codex\":{\"ID\":\"codex\",\"Name\":\"Codex\"},\"dim\":{\"ID\":\"dim\",\"Name\":\"DimCode\"},\"pi\":{\"ID\":\"pi\",\"Name\":\"Pi\"}}",
-        );
+        // The disk catalog can supply models and account metadata. Availability is
+        // verified against this process's environment on the first probe.
+        const def_probe = loadProbeMapJsonAlloc(a, data_dir) catch try a.dupe(u8, "{}");
         errdefer a.free(def_probe);
+        const rm = try relay_mod.RelayManager.init(a, data_dir, def_settings);
+        errdefer rm.deinit();
 
         self.* = .{
             .allocator = a,
@@ -88,13 +154,14 @@ pub const Daemon = struct {
             .self_exe = exe_copy,
             .store = st,
             .pty = .{ .allocator = a },
+            .relay_mgr = rm,
             .settings_json = def_settings,
             .probe_json = def_probe,
         };
         return self;
     }
 
-    fn loadSettingsStateJsonAlloc(a: Allocator, dir: []const u8) ![]u8 {
+    pub fn loadSettingsStateJsonAlloc(a: Allocator, dir: []const u8) ![]u8 {
         if (std.mem.eql(u8, dir, ":memory:")) return error.NotOnDisk;
         const io = std.Io.Threaded.global_single_threaded.io();
         const p = try std.fs.path.join(a, &.{ dir, "settings.json" });
@@ -139,6 +206,122 @@ pub const Daemon = struct {
         return rb.buf.toOwnedSlice(a);
     }
 
+    fn saveProbeMapJson(a: Allocator, dir: []const u8, probe_map_json: []const u8) void {
+        if (dir.len == 0 or std.mem.eql(u8, dir, ":memory:")) return;
+        const parsed = std.json.parseFromSlice(std.json.Value, a, probe_map_json, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(a);
+        var f = true;
+        rb.beginObject(a) catch return;
+        rb.fieldInt(a, &f, "version", 4) catch return;
+        rb.fieldKey(a, &f, "entries") catch return;
+        rb.beginObject(a) catch return;
+        var ef = true;
+        var it = parsed.value.object.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* != .object) continue;
+            const avail = if (kv.value_ptr.object.get("Available")) |v| (v == .bool and v.bool) else false;
+            if (!avail) continue;
+            const info_raw = std.json.Stringify.valueAlloc(a, kv.value_ptr.*, .{}) catch continue;
+            defer a.free(info_raw);
+            rb.fieldKey(a, &ef, kv.key_ptr.*) catch return;
+            rb.appendRaw(a, "{\"info\":") catch return;
+            rb.appendRaw(a, info_raw) catch return;
+            rb.appendRaw(a, "}") catch return;
+        }
+        rb.endObject(a) catch return;
+        rb.endObject(a) catch return;
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const dst = std.fs.path.join(a, &.{ dir, "probe_cache.json" }) catch return;
+        defer a.free(dst);
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = rb.buf.items }) catch {};
+    }
+
+    fn saveSettingsJsonToDisk(a: Allocator, dir: []const u8, settings_obj_json: []const u8) void {
+        if (dir.len == 0 or std.mem.eql(u8, dir, ":memory:")) return;
+        const trimmed = std.mem.trim(u8, settings_obj_json, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{') return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const dst = std.fs.path.join(a, &.{ dir, "settings.json" }) catch return;
+        defer a.free(dst);
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = trimmed }) catch {};
+    }
+
+    const MergedSettings = struct { settings_obj: []u8, wrapper: []u8 };
+
+    fn mergeSettingsFieldAlloc(
+        a: Allocator,
+        wrapper_json: []const u8,
+        data_dir: []const u8,
+        field_name: []const u8,
+        clean_field_json: []const u8,
+    ) !MergedSettings {
+        var obj_rb: shared.json_raw.RawBuilder = .{};
+        errdefer obj_rb.deinit(a);
+        var of = true;
+        try obj_rb.beginObject(a);
+        if (std.json.parseFromSlice(std.json.Value, a, wrapper_json, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                const root = if (parsed.value.object.get("settings")) |sv|
+                    (if (sv == .object) sv.object else parsed.value.object)
+                else
+                    parsed.value.object;
+                var it = root.iterator();
+                while (it.next()) |kv| {
+                    if (std.mem.eql(u8, kv.key_ptr.*, field_name)) continue;
+                    const v_raw = try std.json.Stringify.valueAlloc(a, kv.value_ptr.*, .{});
+                    defer a.free(v_raw);
+                    try obj_rb.fieldRaw(a, &of, kv.key_ptr.*, v_raw);
+                }
+            }
+        } else |_| {}
+        try obj_rb.fieldRaw(a, &of, field_name, clean_field_json);
+        try obj_rb.endObject(a);
+        const settings_obj = try obj_rb.buf.toOwnedSlice(a);
+        errdefer a.free(settings_obj);
+
+        var wrap_rb: shared.json_raw.RawBuilder = .{};
+        errdefer wrap_rb.deinit(a);
+        var wf = true;
+        try wrap_rb.beginObject(a);
+        try wrap_rb.fieldRaw(a, &wf, "settings", settings_obj);
+        try wrap_rb.fieldString(a, &wf, "data_dir", data_dir);
+        try wrap_rb.endObject(a);
+        return .{
+            .settings_obj = settings_obj,
+            .wrapper = try wrap_rb.buf.toOwnedSlice(a),
+        };
+    }
+
+    fn mergeSandboxIntoSettingsAlloc(
+        a: Allocator,
+        wrapper_json: []const u8,
+        data_dir: []const u8,
+        clean_sandbox_json: []const u8,
+    ) !MergedSettings {
+        return mergeSettingsFieldAlloc(a, wrapper_json, data_dir, "sandbox", clean_sandbox_json);
+    }
+
+    fn settingsStateWithAuthJsonAlloc(self: *Daemon) ![]u8 {
+        const a = self.allocator;
+        const trimmed = std.mem.trim(u8, self.settings_json, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') {
+            return a.dupe(u8, self.settings_json);
+        }
+        const codex_auth = auth_probe.codexAuthJsonAlloc(a, trimmed) catch return a.dupe(u8, trimmed);
+        defer a.free(codex_auth);
+        const body = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+        if (body.len == 0) {
+            return std.fmt.allocPrint(a, "{{\"codex_auth\":{s}}}", .{codex_auth});
+        }
+        return std.fmt.allocPrint(a, "{{{s},\"codex_auth\":{s}}}", .{ body, codex_auth });
+    }
+
     pub fn deinit(self: *Daemon) void {
         self.stopping.store(true, .release);
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
@@ -148,20 +331,39 @@ pub const Daemon = struct {
             self.pid_mu.lockUncancelable(io);
             var pit = self.active_pids.iterator();
             while (pit.next()) |kv| {
-                if (builtin.os.tag != .windows) _ = std.c.kill(kv.value_ptr.*, std.c.SIG.TERM);
+                thread_lock.terminateChild(kv.value_ptr.*, false);
                 self.allocator.free(kv.key_ptr.*);
             }
             self.active_pids.deinit(self.allocator);
             var cit = self.cancelled_runs.keyIterator();
             while (cit.next()) |k| self.allocator.free(k.*);
             self.cancelled_runs.deinit(self.allocator);
+            var ctrl_it = self.active_controls.iterator();
+            while (ctrl_it.next()) |kv| {
+                self.allocator.free(kv.key_ptr.*);
+                kv.value_ptr.deinit(self.allocator);
+            }
+            self.active_controls.deinit(self.allocator);
             self.pid_mu.unlock(io);
+        }
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.actor_mu.lockUncancelable(io);
+            var lit = self.thread_leases.iterator();
+            while (lit.next()) |kv| {
+                self.allocator.free(kv.key_ptr.*);
+                kv.value_ptr.deinit(self.allocator);
+            }
+            self.thread_leases.deinit(self.allocator);
+            self.actor_mu.unlock(io);
         }
         self.subscribers.deinit(self.allocator);
         self.client_pids.deinit(self.allocator);
+        self.relay_mgr.deinit();
         self.pty.deinit();
         self.store.close();
         self.allocator.free(self.probe_json);
+        if (self.extensions_settings_json) |ej| self.allocator.free(ej);
         self.allocator.free(self.settings_json);
         self.allocator.free(self.self_exe);
         self.allocator.free(self.build_id);
@@ -243,6 +445,118 @@ pub const Daemon = struct {
         return self.cancelled_runs.contains(run_id);
     }
 
+    pub fn isCurrentWriterLocked(self: *const Daemon, thread_id: []const u8, run_id: []const u8, epoch: u64) bool {
+        if (epoch == 0) return true; // legacy unit-test helper without lease
+        const lease = self.thread_leases.get(thread_id) orelse return false;
+        return lease.epoch == epoch and std.mem.eql(u8, lease.run_id, run_id);
+    }
+
+    pub fn isCurrentWriter(self: *Daemon, thread_id: []const u8, run_id: []const u8, epoch: u64) bool {
+        if (epoch == 0) return true;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        return self.isCurrentWriterLocked(thread_id, run_id, epoch);
+    }
+
+    pub fn registerCodexControl(
+        self: *Daemon,
+        run_id: []const u8,
+        thread_id: []const u8,
+        epoch: u64,
+        io: std.Io,
+        stdin_f: *std.Io.File,
+        codex_thread_id: []const u8,
+    ) void {
+        const g_io = std.Io.Threaded.global_single_threaded.io();
+        self.pid_mu.lockUncancelable(g_io);
+        defer self.pid_mu.unlock(g_io);
+        if (self.active_controls.fetchRemove(run_id)) |old| {
+            self.allocator.free(old.key);
+            var v = old.value;
+            v.deinit(self.allocator);
+        }
+        const k = self.allocator.dupe(u8, run_id) catch return;
+        const tid = self.allocator.dupe(u8, thread_id) catch {
+            self.allocator.free(k);
+            return;
+        };
+        const ctid = self.allocator.dupe(u8, codex_thread_id) catch {
+            self.allocator.free(k);
+            self.allocator.free(tid);
+            return;
+        };
+        self.active_controls.put(self.allocator, k, .{
+            .thread_id = tid,
+            .epoch = epoch,
+            .io = io,
+            .stdin_f = stdin_f,
+            .codex_thread_id = ctid,
+        }) catch {
+            self.allocator.free(k);
+            self.allocator.free(tid);
+            self.allocator.free(ctid);
+        };
+    }
+
+    pub fn updateCodexTurnId(self: *Daemon, run_id: []const u8, turn_id: []const u8) void {
+        if (turn_id.len == 0) return;
+        const g_io = std.Io.Threaded.global_single_threaded.io();
+        self.pid_mu.lockUncancelable(g_io);
+        defer self.pid_mu.unlock(g_io);
+        if (self.active_controls.getPtr(run_id)) |ctrl| {
+            if (ctrl.codex_turn_id.len > 0) self.allocator.free(ctrl.codex_turn_id);
+            ctrl.codex_turn_id = self.allocator.dupe(u8, turn_id) catch &.{};
+        }
+    }
+
+    pub fn unregisterCodexControl(self: *Daemon, run_id: []const u8) void {
+        const g_io = std.Io.Threaded.global_single_threaded.io();
+        self.pid_mu.lockUncancelable(g_io);
+        defer self.pid_mu.unlock(g_io);
+        if (self.active_controls.fetchRemove(run_id)) |kv| {
+            self.allocator.free(kv.key);
+            var v = kv.value;
+            v.deinit(self.allocator);
+        }
+    }
+
+    /// Inject a native Codex `turn/steer` JSON-RPC request over the single live writer's stdin.
+    /// Returns true ONLY if the message was written to the active single writer; never spawns a second process.
+    pub fn tryDeliverCodexSteer(self: *Daemon, run_id: []const u8, steer_id: []const u8, text: []const u8) bool {
+        const g_io = std.Io.Threaded.global_single_threaded.io();
+        self.pid_mu.lockUncancelable(g_io);
+        defer self.pid_mu.unlock(g_io);
+        if (self.cancelled_runs.contains(run_id)) return false;
+        const ctrl = self.active_controls.getPtr(run_id) orelse return false;
+        if (ctrl.codex_thread_id.len == 0 or ctrl.codex_turn_id.len == 0) return false;
+
+        const rpc_id = ctrl.next_rpc_id;
+        ctrl.next_rpc_id += 1;
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.allocator);
+        var f = true;
+        rb.beginObject(self.allocator) catch return false;
+        rb.fieldString(self.allocator, &f, "jsonrpc", "2.0") catch return false;
+        rb.fieldInt(self.allocator, &f, "id", rpc_id) catch return false;
+        rb.fieldString(self.allocator, &f, "method", "turn/steer") catch return false;
+        rb.fieldKey(self.allocator, &f, "params") catch return false;
+        var pf = true;
+        rb.beginObject(self.allocator) catch return false;
+        rb.fieldString(self.allocator, &pf, "threadId", ctrl.codex_thread_id) catch return false;
+        rb.fieldString(self.allocator, &pf, "expectedTurnId", ctrl.codex_turn_id) catch return false;
+        rb.fieldString(self.allocator, &pf, "clientUserMessageId", steer_id) catch return false;
+        rb.fieldKey(self.allocator, &pf, "input") catch return false;
+        rb.appendRaw(self.allocator, "[{\"type\":\"text\",\"text\":") catch return false;
+        rb.appendQuoted(self.allocator, text) catch return false;
+        rb.appendRaw(self.allocator, "}]") catch return false;
+        rb.endObject(self.allocator) catch return false;
+        rb.endObject(self.allocator) catch return false;
+
+        executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch return false;
+        return true;
+    }
+
     fn cancelActiveRun(self: *Daemon, run_id: []const u8) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.pid_mu.lockUncancelable(io);
@@ -252,9 +566,233 @@ pub const Daemon = struct {
                 self.cancelled_runs.put(self.allocator, k, {}) catch self.allocator.free(k);
             } else |_| {}
         }
-        if (self.active_pids.get(run_id)) |pid| {
-            if (builtin.os.tag != .windows) _ = std.c.kill(pid, std.c.SIG.TERM);
+        // Gracefully signal Codex `turn/interrupt` on the live stdin before terminating OS process.
+        if (self.active_controls.getPtr(run_id)) |ctrl| {
+            if (ctrl.codex_thread_id.len > 0 and ctrl.codex_turn_id.len > 0) {
+                const rpc_id = ctrl.next_rpc_id;
+                ctrl.next_rpc_id += 1;
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(self.allocator);
+                var f = true;
+                if (rb.beginObject(self.allocator)) |_| {
+                    rb.fieldString(self.allocator, &f, "jsonrpc", "2.0") catch {};
+                    rb.fieldInt(self.allocator, &f, "id", rpc_id) catch {};
+                    rb.fieldString(self.allocator, &f, "method", "turn/interrupt") catch {};
+                    rb.fieldKey(self.allocator, &f, "params") catch {};
+                    var pf = true;
+                    rb.beginObject(self.allocator) catch {};
+                    rb.fieldString(self.allocator, &pf, "threadId", ctrl.codex_thread_id) catch {};
+                    rb.fieldString(self.allocator, &pf, "turnId", ctrl.codex_turn_id) catch {};
+                    rb.endObject(self.allocator) catch {};
+                    rb.endObject(self.allocator) catch {};
+                    executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch {};
+                } else |_| {}
+            }
         }
+        if (self.active_pids.get(run_id)) |pid| {
+            thread_lock.terminateChild(pid, false);
+        }
+    }
+
+    fn releaseThreadLeaseLocked(self: *Daemon, thread_id: []const u8, run_id: []const u8, epoch: u64) bool {
+        const lease = self.thread_leases.get(thread_id) orelse return false;
+        if (lease.epoch != epoch or !std.mem.eql(u8, lease.run_id, run_id)) return false;
+        if (self.thread_leases.fetchRemove(thread_id)) |kv| {
+            self.allocator.free(kv.key);
+            var v = kv.value;
+            v.deinit(self.allocator);
+        }
+        return true;
+    }
+
+    /// Called by `runLiveTurnThread` ONLY AFTER the child process has exited & OS locks have been released.
+    pub fn finishThreadLeaseAndDrain(self: *Daemon, thread_id: []const u8, run_id: []const u8, epoch: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        if (!self.releaseThreadLeaseLocked(thread_id, run_id, epoch)) return;
+        self.drainThreadQueueLocked(thread_id);
+    }
+
+    fn runWorkerEntry(daemon: *Daemon, spec: *executor.LiveTurnSpec) void {
+        if (daemon.turn_runner_hook) |hook| {
+            hook(daemon.turn_runner_hook_ctx, daemon, spec);
+        } else {
+            executor.runLiveTurnThread(daemon, spec);
+        }
+    }
+
+    fn startRunImmediateLocked(
+        self: *Daemon,
+        thread_id: []const u8,
+        run_id: []const u8,
+        text: []const u8,
+        created_at: []const u8,
+        existing_ordinal: ?i64,
+    ) ![]u8 {
+        const a = self.allocator;
+        const t_raw = (try self.store.getThreadJsonAlloc(thread_id)) orelse return error.NotFound;
+        defer a.free(t_raw);
+        var t_parsed = try std.json.parseFromSlice(std.json.Value, a, t_raw, .{});
+        defer t_parsed.deinit();
+        if (t_parsed.value != .object) return error.InvalidState;
+        const t_obj = t_parsed.value.object;
+        const proj_id = jsonGetStr(t_obj, "ProjectID");
+        const worktree_str = jsonGetStr(t_obj, "Worktree");
+        const rt = jsonGetStr(t_obj, "Runtime");
+        const model = jsonGetStr(t_obj, "Model");
+        const effort = jsonGetStr(t_obj, "Effort");
+        const perm = jsonGetStr(t_obj, "PermissionMode");
+        const tier = jsonGetStr(t_obj, "ServiceTier");
+        const prov_id = jsonGetStr(t_obj, "ProviderID");
+        const cwd_opt = if (worktree_str.len > 0)
+            try a.dupe(u8, worktree_str)
+        else
+            try self.store.resolveWorkspaceDirAlloc(proj_id, thread_id);
+        defer if (cwd_opt) |d| a.free(d);
+
+        const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
+        defer a.free(iso_now);
+        const created = if (created_at.len > 0) created_at else iso_now;
+
+        // Allocate strictly monotonic writer epoch + unique writer ID for fencing.
+        self.writer_epoch_seq += 1;
+        const epoch = self.writer_epoch_seq;
+        var wrnd: [8]u8 = undefined;
+        std.Io.Threaded.global_single_threaded.io().randomSecure(&wrnd) catch @memset(&wrnd, 0x33);
+        const writer_hex = std.fmt.bytesToHex(wrnd, .lower);
+
+        const spawn_worker = (!std.mem.eql(u8, self.data_dir, ":memory:")) or (self.turn_runner_hook != null);
+
+        // Reserve per-thread single-writer lease BEFORE persisting/spawning.
+        const lease_key = try a.dupe(u8, thread_id);
+        errdefer a.free(lease_key);
+        var lease: ThreadLease = .{
+            .run_id = try a.dupe(u8, run_id),
+            .writer_id = try a.dupe(u8, &writer_hex),
+            .epoch = epoch,
+            .has_live_worker = spawn_worker,
+            .cancelling = false,
+        };
+        errdefer lease.deinit(a);
+        try self.thread_leases.put(a, lease_key, lease);
+        errdefer _ = self.releaseThreadLeaseLocked(thread_id, run_id, epoch);
+
+        // Persist Run record with State = "running" & Writer Epoch.
+        var rrb: shared.json_raw.RawBuilder = .{};
+        errdefer rrb.deinit(a);
+        var rf = true;
+        try rrb.beginObject(a);
+        try rrb.fieldString(a, &rf, "ID", run_id);
+        try rrb.fieldString(a, &rf, "ThreadID", thread_id);
+        try rrb.fieldString(a, &rf, "Kind", "agent");
+        try rrb.fieldString(a, &rf, "Input", text);
+        try rrb.fieldString(a, &rf, "ProviderID", prov_id);
+        try rrb.fieldString(a, &rf, "WriterID", &writer_hex);
+        try rrb.fieldString(a, &rf, "State", "running");
+        try rrb.fieldInt(a, &rf, "Epoch", @as(i64, @intCast(epoch)));
+        try rrb.fieldString(a, &rf, "CreatedAt", created);
+        try rrb.fieldString(a, &rf, "StartedAt", iso_now);
+        try rrb.endObject(a);
+        const run_json = try rrb.buf.toOwnedSlice(a);
+        errdefer a.free(run_json);
+
+        if (existing_ordinal != null) {
+            try self.store.updateRunJson(run_id, "running", run_json);
+        } else {
+            const ord = self.store.nextRunOrdinal(thread_id);
+            try self.store.upsertRun(run_id, thread_id, "running", ord, run_json, run_json);
+        }
+
+        // Persist immediate User ("input") timeline entry.
+        const user_seq = self.store.nextTimelineSeq(thread_id);
+        var eid_buf: [64]u8 = undefined;
+        const user_eid = std.fmt.bufPrint(&eid_buf, "{s}-input-{d}", .{ run_id, user_seq }) catch "input";
+        var urb: shared.json_raw.RawBuilder = .{};
+        defer urb.deinit(a);
+        var uf = true;
+        try urb.beginObject(a);
+        try urb.fieldString(a, &uf, "ID", user_eid);
+        try urb.fieldString(a, &uf, "ThreadID", thread_id);
+        try urb.fieldString(a, &uf, "RunID", run_id);
+        try urb.fieldInt(a, &uf, "Seq", user_seq);
+        try urb.fieldString(a, &uf, "Kind", "input");
+        try urb.fieldString(a, &uf, "Text", text);
+        try urb.fieldString(a, &uf, "Status", "completed");
+        try urb.fieldString(a, &uf, "StartedAt", iso_now);
+        try urb.endObject(a);
+        try self.store.upsertTimelineEntry(user_eid, thread_id, run_id, user_seq, urb.bytes());
+
+        const ev_seq = try self.store.emitEvent("RunStarted", if (rt.len > 0) rt else "codex", thread_id, run_id, @as(i64, @intCast(epoch)), user_seq);
+        self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+        self.broadcastDelta(ev_seq, .{ .runs = true, .threads = true, .timeline = true }, thread_id, .run_upsert, run_json);
+
+        if (spawn_worker) {
+            const spec = try a.create(executor.LiveTurnSpec);
+            errdefer a.destroy(spec);
+            spec.* = .{
+                .thread_id = try a.dupe(u8, thread_id),
+                .run_id = try a.dupe(u8, run_id),
+                .writer_id = try a.dupe(u8, &writer_hex),
+                .epoch = epoch,
+                .runtime = try a.dupe(u8, if (rt.len > 0) rt else "codex"),
+                .model = try a.dupe(u8, model),
+                .effort = try a.dupe(u8, effort),
+                .permission_mode = try a.dupe(u8, perm),
+                .service_tier = try a.dupe(u8, tier),
+                .provider_id = try a.dupe(u8, prov_id),
+                .cwd = try a.dupe(u8, cwd_opt orelse ""),
+                .prompt = try a.dupe(u8, text),
+                .created_at = try a.dupe(u8, created),
+                .started_at = try a.dupe(u8, iso_now),
+            };
+            _ = self.active_runs.fetchAdd(1, .acq_rel);
+            if (std.Thread.spawn(.{}, runWorkerEntry, .{ self, spec })) |worker_thr| {
+                worker_thr.detach();
+            } else |_| {
+                _ = self.active_runs.fetchSub(1, .acq_rel);
+                spec.deinit(a);
+                a.destroy(spec);
+                _ = self.releaseThreadLeaseLocked(thread_id, run_id, epoch);
+                // Mark failed so the thread is never stuck active on thread spawn failure.
+                var frb: shared.json_raw.RawBuilder = .{};
+                defer frb.deinit(a);
+                var ff = true;
+                frb.beginObject(a) catch return run_json;
+                frb.fieldString(a, &ff, "ID", run_id) catch {};
+                frb.fieldString(a, &ff, "ThreadID", thread_id) catch {};
+                frb.fieldString(a, &ff, "Kind", "agent") catch {};
+                frb.fieldString(a, &ff, "Input", text) catch {};
+                frb.fieldString(a, &ff, "State", "failed") catch {};
+                frb.fieldString(a, &ff, "Detail", "Failed to spawn turn worker thread") catch {};
+                frb.fieldInt(a, &ff, "Epoch", @as(i64, @intCast(epoch))) catch {};
+                frb.endObject(a) catch {};
+                self.store.updateRunJson(run_id, "failed", frb.bytes()) catch {};
+            }
+        }
+        return run_json;
+    }
+
+    fn drainThreadQueueLocked(self: *Daemon, thread_id: []const u8) void {
+        if (self.stopping.load(.acquire)) return;
+        if (self.thread_leases.contains(thread_id)) return;
+        const a = self.allocator;
+        if (self.store.getActiveRunJsonForThreadAlloc(thread_id) catch null) |active_raw| {
+            a.free(active_raw);
+            return;
+        }
+        const q_raw = (self.store.getNextQueuedRunJsonForThreadAlloc(thread_id) catch null) orelse return;
+        defer a.free(q_raw);
+        var parsed = std.json.parseFromSlice(std.json.Value, a, q_raw, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const obj = parsed.value.object;
+        const q_id = jsonGetStr(obj, "ID");
+        const q_input = jsonGetStr(obj, "Input");
+        const q_created = jsonGetStr(obj, "CreatedAt");
+        if (q_id.len == 0) return;
+        const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_created, 1) catch return;
+        a.free(started_json);
     }
 
     /// Update a thread's bound `ProviderID` & `LastActiveAt` while `actor_mu` is held.
@@ -491,10 +1029,80 @@ pub const Daemon = struct {
         return .{ .codec = .json, .body = updated };
     }
 
-    fn importProjectLocked(self: *Daemon, path_in: []const u8, name_in: []const u8) ![]u8 {
+    fn probeRuntimes(self: *Daemon, only: []const u8, cached_only: bool, force: bool) ![]u8 {
         const a = self.allocator;
-        if (path_in.len == 0) return error.InvalidParams;
         const io = std.Io.Threaded.global_single_threaded.io();
+        if (only.len > 0 and discover.findSpec(only) == null) return error.InvalidParams;
+
+        // Take the snapshot after queuing behind other probes so two per-agent
+        // refreshes always merge against the most recently published catalog.
+        self.probe_mu.lockUncancelable(io);
+        defer self.probe_mu.unlock(io);
+        if (force) version_check.invalidateVersionCache(only);
+        while (true) {
+            var prev: []u8 = undefined;
+            var settings: []u8 = undefined;
+            const full = blk: {
+                self.actor_mu.lockUncancelable(io);
+                defer self.actor_mu.unlock(io);
+                const fresh = if (self.last_full_probe_ms) |last| std.Io.Clock.awake.now(io).toMilliseconds() - last < 90_000 else false;
+                if (cached_only and fresh) return a.dupe(u8, self.probe_json);
+                prev = try a.dupe(u8, self.probe_json);
+                errdefer a.free(prev);
+                settings = try a.dupe(u8, self.settings_json);
+                break :blk !fresh or only.len == 0;
+            };
+            defer a.free(prev);
+            defer a.free(settings);
+            const result = try discover.probeAllJsonAlloc(a, self.data_dir, prev, settings, if (full) "" else only, 8_000);
+            errdefer a.free(result);
+
+            self.actor_mu.lockUncancelable(io);
+            defer self.actor_mu.unlock(io);
+            if (!std.mem.eql(u8, self.settings_json, settings)) {
+                a.free(result);
+                continue;
+            }
+            const reply = try a.dupe(u8, result);
+            if (full) self.last_full_probe_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+            a.free(self.probe_json);
+            self.probe_json = result;
+            saveProbeMapJson(a, self.data_dir, self.probe_json);
+            return reply;
+        }
+    }
+
+    fn normalizeOsPathAlloc(a: Allocator, raw: []const u8) ![]u8 {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidParams;
+        const out = try a.dupe(u8, trimmed);
+        if (builtin.os.tag == .windows) {
+            for (out) |*ch| if (ch.* == '/') {
+                ch.* = '\\';
+            };
+        }
+        var end = out.len;
+        while (end > 1 and (out[end - 1] == '\\' or out[end - 1] == '/')) {
+            if (builtin.os.tag == .windows and end == 3 and out[1] == ':') break;
+            end -= 1;
+        }
+        if (end < out.len) {
+            const shrunk = try a.dupe(u8, out[0..end]);
+            a.free(out);
+            return shrunk;
+        }
+        return out;
+    }
+
+    fn importProjectLocked(self: *Daemon, path_raw: []const u8, name_in: []const u8, verify_exists: bool) ![]u8 {
+        const a = self.allocator;
+        const path_in = try normalizeOsPathAlloc(a, path_raw);
+        defer a.free(path_in);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (verify_exists and std.fs.path.isAbsolute(path_in)) {
+            var check_dir = std.Io.Dir.openDirAbsolute(io, path_in, .{}) catch return error.DirectoryNotFound;
+            check_dir.close(io);
+        }
         const branch = workspace.gitBranch(a, path_in) catch try a.dupe(u8, "");
         defer a.free(branch);
         const head = workspace.gitHead(a, path_in) catch try a.dupe(u8, "");
@@ -570,8 +1178,35 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "thread.generate_title")) {
             return self.handleGenerateTitle(params_json);
         }
+        // `probe` spawns `<cli> --version` for every runtime, so it also runs outside actor_mu.
+        if (std.mem.eql(u8, method, "probe")) {
+            const P = struct { Runtime: []const u8 = "", Force: bool = false, CachedOnly: bool = false };
+            const params = try shared.protocol.parse(P, self.allocator, if (params_json.len == 0 or std.mem.eql(u8, params_json, "null")) "{}" else params_json);
+            defer params.deinit();
+            const only = std.mem.trim(u8, params.value.Runtime, " \t\r\n");
+            return .{ .codec = .json, .body = try self.probeRuntimes(only, params.value.CachedOnly and !params.value.Force, params.value.Force) };
+        }
+        if (std.mem.eql(u8, method, "tool.list_agents")) {
+            const catalog = try self.probeRuntimes("", true, false);
+            defer self.allocator.free(catalog);
+            return .{ .codec = .json, .body = try discover.availableAgentsJsonAlloc(self.allocator, catalog) };
+        }
 
         const io = std.Io.Threaded.global_single_threaded.io();
+        if (std.mem.eql(u8, method, "changes")) {
+            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "" };
+            const a = self.allocator;
+            const p = try shared.protocol.parse(P, a, if (params_json.len == 0 or std.mem.eql(u8, params_json, "null")) "{}" else params_json);
+            defer p.deinit();
+            const dir = blk: {
+                self.actor_mu.lockUncancelable(io);
+                defer self.actor_mu.unlock(io);
+                break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
+            };
+            defer if (dir) |d| a.free(d);
+            return .{ .codec = .json, .body = try workspace.changesJsonAlloc(a, dir orelse p.value.Path) };
+        }
+
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
 
@@ -667,10 +1302,6 @@ pub const Daemon = struct {
             }
         }
 
-        if (std.mem.eql(u8, method, "probe")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, self.probe_json) };
-        }
-
         if (std.mem.eql(u8, method, "history")) {
             var thread_id: []const u8 = "";
             var parsed_opt: ?std.json.Parsed(shared.protocol.HistoryParams) = null;
@@ -698,7 +1329,7 @@ pub const Daemon = struct {
             if (p.value.InitGit and p.value.Path.len > 0) {
                 if (workspace.runCommand(a, p.value.Path, &.{ "git", "init" })) |out| out.deinit(a) else |_| {}
             }
-            return .{ .codec = .json, .body = try self.importProjectLocked(p.value.Path, p.value.Name) };
+            return .{ .codec = .json, .body = try self.importProjectLocked(p.value.Path, p.value.Name, std.mem.eql(u8, method, "project.import")) };
         }
 
         if (std.mem.eql(u8, method, "project.create")) {
@@ -706,12 +1337,14 @@ pub const Daemon = struct {
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
             if (p.value.ParentDir.len == 0 or p.value.Name.len == 0) return error.InvalidParams;
-            const full = try std.fs.path.join(a, &.{ p.value.ParentDir, p.value.Name });
+            const norm_parent = try normalizeOsPathAlloc(a, p.value.ParentDir);
+            defer a.free(norm_parent);
+            const full = try std.fs.path.join(a, &.{ norm_parent, p.value.Name });
             defer a.free(full);
             const io = std.Io.Threaded.global_single_threaded.io();
             try std.Io.Dir.cwd().createDirPath(io, full);
             if (workspace.runCommand(a, full, &.{ "git", "init" })) |out| out.deinit(a) else |_| {}
-            return .{ .codec = .json, .body = try self.importProjectLocked(full, p.value.Name) };
+            return .{ .codec = .json, .body = try self.importProjectLocked(full, p.value.Name, false) };
         }
 
         if (std.mem.eql(u8, method, "project.clone")) {
@@ -719,13 +1352,21 @@ pub const Daemon = struct {
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
             if (p.value.URL.len == 0 or p.value.ParentDir.len == 0) return error.InvalidParams;
-            const base = std.mem.trimEnd(u8, std.fs.path.basename(std.mem.trimEnd(u8, p.value.URL, "/")), ".git");
-            const dest = try std.fs.path.join(a, &.{ p.value.ParentDir, if (base.len > 0) base else "repo" });
+            const norm_parent = try normalizeOsPathAlloc(a, p.value.ParentDir);
+            defer a.free(norm_parent);
+            const raw_url = std.mem.trim(u8, p.value.URL, " \t\r\n");
+            const clone_url = if (std.mem.indexOf(u8, raw_url, "://") == null and std.mem.indexOf(u8, raw_url, "@") == null and std.mem.indexOfScalar(u8, raw_url, '/') != null)
+                try std.fmt.allocPrint(a, "https://github.com/{s}.git", .{std.mem.trimEnd(u8, raw_url, ".git")})
+            else
+                try a.dupe(u8, raw_url);
+            defer a.free(clone_url);
+            const base = std.mem.trimEnd(u8, std.fs.path.basename(std.mem.trimEnd(u8, clone_url, "/")), ".git");
+            const dest = try std.fs.path.join(a, &.{ norm_parent, if (base.len > 0) base else "repo" });
             defer a.free(dest);
-            const out = try workspace.runCommand(a, p.value.ParentDir, &.{ "git", "clone", p.value.URL, dest });
+            const out = try workspace.runCommand(a, norm_parent, &.{ "git", "clone", clone_url, dest });
             defer out.deinit(a);
             if (out.exit_code != 0) return error.GitCloneFailed;
-            return .{ .codec = .json, .body = try self.importProjectLocked(dest, base) };
+            return .{ .codec = .json, .body = try self.importProjectLocked(dest, base, false) };
         }
 
         if (std.mem.eql(u8, method, "project.update")) {
@@ -1106,7 +1747,73 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = updated };
         }
 
-        if (std.mem.eql(u8, method, "run.send") or std.mem.eql(u8, method, "run.steer")) {
+        if (std.mem.eql(u8, method, "run.steer")) {
+            const P = struct { RunID: []const u8 = "", ThreadID: []const u8 = "", Text: []const u8 = "" };
+            const p = try shared.protocol.parse(P, a, params_json);
+            defer p.deinit();
+            const trimmed_text = std.mem.trim(u8, p.value.Text, " \t\r\n");
+            if (trimmed_text.len == 0) return error.InvalidParams;
+
+            // Resolve active thread & run ID — NEVER spawn a second concurrent writer on run.steer!
+            var target_thread: []const u8 = p.value.ThreadID;
+            var target_run_buf: ?[]u8 = null;
+            defer if (target_run_buf) |b| a.free(b);
+            var target_run_id: []const u8 = p.value.RunID;
+
+            if (target_thread.len == 0 and target_run_id.len > 0) {
+                if (try self.store.getRunJsonAlloc(target_run_id)) |rraw| {
+                    target_run_buf = rraw;
+                    if (std.json.parseFromSlice(std.json.Value, a, rraw, .{})) |rp| {
+                        defer rp.deinit();
+                        if (rp.value == .object) {
+                            const tid = jsonGetStr(rp.value.object, "ThreadID");
+                            if (tid.len > 0) target_thread = try a.dupe(u8, tid);
+                        }
+                    } else |_| {}
+                }
+            }
+            defer if (target_thread.len > 0 and target_thread.ptr != p.value.ThreadID.ptr) a.free(target_thread);
+            if (target_thread.len == 0) return error.Conflict;
+
+            const lease = self.thread_leases.get(target_thread) orelse return error.Conflict;
+            if (lease.cancelling) return error.Conflict;
+            if (target_run_id.len > 0 and !std.mem.eql(u8, target_run_id, lease.run_id)) return error.Conflict;
+            target_run_id = lease.run_id;
+
+            const user_seq = self.store.nextTimelineSeq(target_thread);
+            var eid_buf: [64]u8 = undefined;
+            const steer_eid = std.fmt.bufPrint(&eid_buf, "{s}-steer-{d}", .{ target_run_id, user_seq }) catch "steer";
+
+            // Deliver over the SINGLE live writer's stdin (`turn/steer`); reject with Conflict if not steerable.
+            if (!self.tryDeliverCodexSteer(target_run_id, steer_eid, p.value.Text)) {
+                return error.Conflict;
+            }
+
+            const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
+            defer a.free(iso_now);
+            var urb: shared.json_raw.RawBuilder = .{};
+            defer urb.deinit(a);
+            var uf = true;
+            try urb.beginObject(a);
+            try urb.fieldString(a, &uf, "ID", steer_eid);
+            try urb.fieldString(a, &uf, "ThreadID", target_thread);
+            try urb.fieldString(a, &uf, "RunID", target_run_id);
+            try urb.fieldInt(a, &uf, "Seq", user_seq);
+            try urb.fieldString(a, &uf, "Kind", "steer");
+            try urb.fieldString(a, &uf, "Text", p.value.Text);
+            try urb.fieldString(a, &uf, "Status", "sent");
+            try urb.fieldString(a, &uf, "StartedAt", iso_now);
+            try urb.endObject(a);
+            try self.store.upsertTimelineEntry(steer_eid, target_thread, target_run_id, user_seq, urb.bytes());
+            const ev_seq = try self.store.emitEvent("EntryUpdated", "codex", target_thread, target_run_id, @as(i64, @intCast(lease.epoch)), user_seq);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            self.broadcastDelta(ev_seq, .{ .timeline = true }, target_thread, .entry_upsert, urb.bytes());
+
+            const run_raw = (try self.store.getRunJsonAlloc(target_run_id)) orelse try a.dupe(u8, "{}");
+            return .{ .codec = .json, .body = run_raw };
+        }
+
+        if (std.mem.eql(u8, method, "run.send")) {
             const P = struct { RunID: []const u8 = "", ThreadID: []const u8 = "", Text: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
@@ -1117,25 +1824,9 @@ pub const Daemon = struct {
             var t_parsed = try std.json.parseFromSlice(std.json.Value, a, t_raw, .{});
             defer t_parsed.deinit();
             if (t_parsed.value != .object) return error.InvalidState;
-            const t_obj = t_parsed.value.object;
-            const proj_id = jsonGetStr(t_obj, "ProjectID");
-            const worktree_str = jsonGetStr(t_obj, "Worktree");
-            const rt = jsonGetStr(t_obj, "Runtime");
-            const model = jsonGetStr(t_obj, "Model");
-            const effort = jsonGetStr(t_obj, "Effort");
-            const perm = jsonGetStr(t_obj, "PermissionMode");
-            const tier = jsonGetStr(t_obj, "ServiceTier");
-            const prov_id = jsonGetStr(t_obj, "ProviderID");
-            const cwd_opt = if (worktree_str.len > 0)
-                try a.dupe(u8, worktree_str)
-            else
-                try self.store.resolveWorkspaceDirAlloc(proj_id, p.value.ThreadID);
-            defer if (cwd_opt) |d| a.free(d);
+            const prov_id = jsonGetStr(t_parsed.value.object, "ProviderID");
+            const rt = jsonGetStr(t_parsed.value.object, "Runtime");
 
-            var rnd: [12]u8 = undefined;
-            std.Io.Threaded.global_single_threaded.io().randomSecure(&rnd) catch @memset(&rnd, 0x55);
-            const run_id = std.fmt.bytesToHex(rnd, .lower);
-            const now_ms = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
             const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
             defer a.free(iso_now);
 
@@ -1147,74 +1838,41 @@ pub const Daemon = struct {
             defer a.free(updated_thread);
             try self.store.updateThreadJson(p.value.ThreadID, updated_thread);
 
-            // Persist Run record
-            var rrb: shared.json_raw.RawBuilder = .{};
-            errdefer rrb.deinit(a);
-            var rf = true;
-            try rrb.beginObject(a);
-            try rrb.fieldString(a, &rf, "ID", &run_id);
-            try rrb.fieldString(a, &rf, "ThreadID", p.value.ThreadID);
-            try rrb.fieldString(a, &rf, "Kind", "agent");
-            try rrb.fieldString(a, &rf, "Input", p.value.Text);
-            try rrb.fieldString(a, &rf, "ProviderID", prov_id);
-            try rrb.fieldString(a, &rf, "State", "running");
-            try rrb.fieldInt(a, &rf, "Epoch", @as(i64, 1));
-            try rrb.fieldString(a, &rf, "CreatedAt", iso_now);
-            try rrb.fieldString(a, &rf, "StartedAt", iso_now);
-            try rrb.endObject(a);
-            const run_json = try rrb.buf.toOwnedSlice(a);
-            try self.store.upsertRun(&run_id, p.value.ThreadID, "running", now_ms, run_json, run_json);
+            var rnd: [12]u8 = undefined;
+            std.Io.Threaded.global_single_threaded.io().randomSecure(&rnd) catch @memset(&rnd, 0x55);
+            const run_id = std.fmt.bytesToHex(rnd, .lower);
 
-            // Persist immediate User ("input") timeline entry
-            const user_seq = self.store.nextTimelineSeq(p.value.ThreadID);
-            var eid_buf: [64]u8 = undefined;
-            const user_eid = std.fmt.bufPrint(&eid_buf, "{s}-input-{d}", .{ &run_id, user_seq }) catch "input";
-            var urb: shared.json_raw.RawBuilder = .{};
-            defer urb.deinit(a);
-            var uf = true;
-            try urb.beginObject(a);
-            try urb.fieldString(a, &uf, "ID", user_eid);
-            try urb.fieldString(a, &uf, "ThreadID", p.value.ThreadID);
-            try urb.fieldString(a, &uf, "RunID", &run_id);
-            try urb.fieldInt(a, &uf, "Seq", user_seq);
-            try urb.fieldString(a, &uf, "Kind", if (std.mem.eql(u8, method, "run.steer")) "steer" else "input");
-            try urb.fieldString(a, &uf, "Text", p.value.Text);
-            try urb.fieldString(a, &uf, "Status", "completed");
-            try urb.fieldString(a, &uf, "StartedAt", iso_now);
-            try urb.endObject(a);
-            try self.store.upsertTimelineEntry(user_eid, p.value.ThreadID, &run_id, user_seq, urb.bytes());
+            // Strict Single-Writer Gate: if ANY turn is active (`running` / `dispatching` / `cancelling`)
+            // on this thread, ENQUEUE this message as `State = "queued"` instead of spawning a 2nd writer!
+            const active_in_db = try self.store.getActiveRunJsonForThreadAlloc(p.value.ThreadID);
+            const thread_busy = self.thread_leases.contains(p.value.ThreadID) or active_in_db != null;
+            if (active_in_db) |buf| a.free(buf);
 
-            const ev_seq = try self.store.emitEvent("RunStarted", if (rt.len > 0) rt else "codex", p.value.ThreadID, &run_id, 1, user_seq);
-            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
-            self.broadcastDelta(ev_seq, .{ .runs = true, .threads = true, .timeline = true }, p.value.ThreadID, .run_upsert, run_json);
-
-            // Spawn live background execution thread unless in :memory: unit test mode
-            if (!std.mem.eql(u8, self.data_dir, ":memory:")) {
-                const spec = try a.create(executor.LiveTurnSpec);
-                errdefer a.destroy(spec);
-                spec.* = .{
-                    .thread_id = try a.dupe(u8, p.value.ThreadID),
-                    .run_id = try a.dupe(u8, &run_id),
-                    .runtime = try a.dupe(u8, if (rt.len > 0) rt else "codex"),
-                    .model = try a.dupe(u8, model),
-                    .effort = try a.dupe(u8, effort),
-                    .permission_mode = try a.dupe(u8, perm),
-                    .service_tier = try a.dupe(u8, tier),
-                    .provider_id = try a.dupe(u8, prov_id),
-                    .cwd = try a.dupe(u8, cwd_opt orelse ""),
-                    .prompt = try a.dupe(u8, p.value.Text),
-                    .created_at = try a.dupe(u8, iso_now),
-                    .started_at = try a.dupe(u8, iso_now),
-                };
-                _ = self.active_runs.fetchAdd(1, .acq_rel);
-                if (std.Thread.spawn(.{}, executor.runLiveTurnThread, .{ self, spec })) |worker_thr| {
-                    worker_thr.detach();
-                } else |_| {
-                    _ = self.active_runs.fetchSub(1, .acq_rel);
-                    spec.deinit(a);
-                    a.destroy(spec);
-                }
+            if (thread_busy) {
+                const ord = self.store.nextRunOrdinal(p.value.ThreadID);
+                var rrb: shared.json_raw.RawBuilder = .{};
+                errdefer rrb.deinit(a);
+                var rf = true;
+                try rrb.beginObject(a);
+                try rrb.fieldString(a, &rf, "ID", &run_id);
+                try rrb.fieldString(a, &rf, "ThreadID", p.value.ThreadID);
+                try rrb.fieldString(a, &rf, "Kind", "agent");
+                try rrb.fieldString(a, &rf, "Input", p.value.Text);
+                try rrb.fieldString(a, &rf, "ProviderID", prov_id);
+                try rrb.fieldString(a, &rf, "State", "queued");
+                try rrb.fieldInt(a, &rf, "Epoch", @as(i64, 0));
+                try rrb.fieldString(a, &rf, "CreatedAt", iso_now);
+                try rrb.endObject(a);
+                const q_json = try rrb.buf.toOwnedSlice(a);
+                errdefer a.free(q_json);
+                try self.store.upsertRun(&run_id, p.value.ThreadID, "queued", ord, q_json, q_json);
+                const ev_seq = try self.store.emitEvent("RunQueued", if (rt.len > 0) rt else "codex", p.value.ThreadID, &run_id, 0, null);
+                self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+                self.broadcastDelta(ev_seq, .{ .runs = true, .threads = true }, p.value.ThreadID, .run_upsert, q_json);
+                return .{ .codec = .json, .body = q_json };
             }
+
+            const run_json = try self.startRunImmediateLocked(p.value.ThreadID, &run_id, p.value.Text, iso_now, null);
             return .{ .codec = .json, .body = run_json };
         }
 
@@ -1223,7 +1881,7 @@ pub const Daemon = struct {
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
             if (p.value.RunID.len == 0) return .{ .codec = .json, .body = try a.dupe(u8, "{}") };
-            self.cancelActiveRun(p.value.RunID);
+
             if (try self.store.getRunJsonAlloc(p.value.RunID)) |rraw| {
                 defer a.free(rraw);
                 var parsed = try std.json.parseFromSlice(std.json.Value, a, rraw, .{});
@@ -1231,39 +1889,530 @@ pub const Daemon = struct {
                 if (parsed.value == .object) {
                     const arena = parsed.arena.allocator();
                     const tid = jsonGetStr(parsed.value.object, "ThreadID");
+                    const cur_state = jsonGetStr(parsed.value.object, "State");
+
+                    // Already terminal -> idempotent return
+                    if (std.mem.eql(u8, cur_state, "completed") or std.mem.eql(u8, cur_state, "failed") or std.mem.eql(u8, cur_state, "cancelled") or std.mem.eql(u8, cur_state, "interrupted")) {
+                        return .{ .codec = .json, .body = try a.dupe(u8, rraw) };
+                    }
+
+                    // Queued run -> cancel immediately without touching active writer!
+                    if (std.mem.eql(u8, cur_state, "queued")) {
+                        try parsed.value.object.put(arena, "State", .{ .string = "cancelled" });
+                        const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+                        try self.store.updateRunJson(p.value.RunID, "cancelled", updated);
+                        const ev_seq = try self.store.emitEvent("RunFinished", "core", tid, p.value.RunID, 0, null);
+                        self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+                        self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, updated);
+                        return .{ .codec = .json, .body = updated };
+                    }
+
+                    // Active run: check whether a live worker owns this thread lease.
+                    const live_lease = if (self.thread_leases.getPtr(tid)) |l|
+                        (l.has_live_worker and std.mem.eql(u8, l.run_id, p.value.RunID))
+                    else
+                        false;
+
+                    if (live_lease) {
+                        // Mark `cancelling` and KEEP the thread lease held until the child process exits & reaps!
+                        const lease = self.thread_leases.getPtr(tid).?;
+                        lease.cancelling = true;
+                        self.cancelActiveRun(p.value.RunID);
+                        try parsed.value.object.put(arena, "State", .{ .string = "cancelling" });
+                        const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+                        try self.store.updateRunJson(p.value.RunID, "cancelling", updated);
+                        const ev_seq = try self.store.emitEvent("RunCancelling", "core", tid, p.value.RunID, @as(i64, @intCast(lease.epoch)), null);
+                        self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+                        self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, updated);
+                        return .{ .codec = .json, .body = updated };
+                    }
+
+                    // Non-live (:memory: test or orphaned run): finalize `cancelled`, release lease, and drain queue!
+                    self.cancelActiveRun(p.value.RunID);
                     try parsed.value.object.put(arena, "State", .{ .string = "cancelled" });
                     const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
                     try self.store.updateRunJson(p.value.RunID, "cancelled", updated);
-                    _ = try self.store.emitEvent("RunFinished", "core", tid, p.value.RunID, 1, null);
+                    if (self.thread_leases.get(tid)) |l| {
+                        if (std.mem.eql(u8, l.run_id, p.value.RunID)) {
+                            _ = self.releaseThreadLeaseLocked(tid, p.value.RunID, l.epoch);
+                        }
+                    }
+                    const ev_seq = try self.store.emitEvent("RunFinished", "core", tid, p.value.RunID, 1, null);
                     self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+                    self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, updated);
+                    self.drainThreadQueueLocked(tid);
                     return .{ .codec = .json, .body = updated };
                 }
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "{}") };
         }
 
-        if (std.mem.eql(u8, method, "run.edit") or std.mem.eql(u8, method, "run.promote") or std.mem.eql(u8, method, "run.reconcile")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{}") };
+        if (std.mem.eql(u8, method, "run.edit")) {
+            const P = struct { RunID: []const u8 = "", Text: []const u8 = "" };
+            const p = try shared.protocol.parse(P, a, params_json);
+            defer p.deinit();
+            if (p.value.RunID.len == 0 or std.mem.trim(u8, p.value.Text, " \t\r\n").len == 0) return error.InvalidParams;
+            const rraw = (try self.store.getRunJsonAlloc(p.value.RunID)) orelse return error.NotFound;
+            defer a.free(rraw);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, rraw, .{});
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidState;
+            const cur_state = jsonGetStr(parsed.value.object, "State");
+            if (!std.mem.eql(u8, cur_state, "queued")) return error.Conflict;
+            const tid = jsonGetStr(parsed.value.object, "ThreadID");
+            const arena = parsed.arena.allocator();
+            try parsed.value.object.put(arena, "Input", .{ .string = try arena.dupe(u8, p.value.Text) });
+            const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+            try self.store.updateRunJson(p.value.RunID, "queued", updated);
+            const ev_seq = try self.store.emitEvent("RunUpdated", "core", tid, p.value.RunID, 0, null);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, updated);
+            return .{ .codec = .json, .body = updated };
+        }
+
+        if (std.mem.eql(u8, method, "run.promote")) {
+            const P = struct { RunID: []const u8 = "", Mode: []const u8 = "", ActiveRunID: []const u8 = "" };
+            const p = try shared.protocol.parse(P, a, params_json);
+            defer p.deinit();
+            if (p.value.RunID.len == 0) return error.InvalidParams;
+            const rraw = (try self.store.getRunJsonAlloc(p.value.RunID)) orelse return error.NotFound;
+            defer a.free(rraw);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, rraw, .{});
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidState;
+            const cur_state = jsonGetStr(parsed.value.object, "State");
+            if (!std.mem.eql(u8, cur_state, "queued")) return error.Conflict;
+            const tid = jsonGetStr(parsed.value.object, "ThreadID");
+            const q_text = jsonGetStr(parsed.value.object, "Input");
+            const mode = if (p.value.Mode.len > 0) p.value.Mode else "front";
+
+            if (std.mem.eql(u8, mode, "steer")) {
+                const lease = self.thread_leases.get(tid) orelse return error.Conflict;
+                if (lease.cancelling) return error.Conflict;
+                if (p.value.ActiveRunID.len > 0 and !std.mem.eql(u8, p.value.ActiveRunID, lease.run_id)) return error.Conflict;
+                const user_seq = self.store.nextTimelineSeq(tid);
+                var eid_buf: [64]u8 = undefined;
+                const steer_eid = std.fmt.bufPrint(&eid_buf, "{s}-psteer-{d}", .{ lease.run_id, user_seq }) catch "psteer";
+                if (!self.tryDeliverCodexSteer(lease.run_id, steer_eid, q_text)) return error.Conflict;
+
+                const arena = parsed.arena.allocator();
+                try parsed.value.object.put(arena, "State", .{ .string = "cancelled" });
+                const updated_q = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+                defer a.free(updated_q);
+                try self.store.updateRunJson(p.value.RunID, "cancelled", updated_q);
+
+                const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
+                defer a.free(iso_now);
+                var urb: shared.json_raw.RawBuilder = .{};
+                defer urb.deinit(a);
+                var uf = true;
+                try urb.beginObject(a);
+                try urb.fieldString(a, &uf, "ID", steer_eid);
+                try urb.fieldString(a, &uf, "ThreadID", tid);
+                try urb.fieldString(a, &uf, "RunID", lease.run_id);
+                try urb.fieldInt(a, &uf, "Seq", user_seq);
+                try urb.fieldString(a, &uf, "Kind", "steer");
+                try urb.fieldString(a, &uf, "Text", q_text);
+                try urb.fieldString(a, &uf, "Status", "sent");
+                try urb.fieldString(a, &uf, "StartedAt", iso_now);
+                try urb.endObject(a);
+                try self.store.upsertTimelineEntry(steer_eid, tid, lease.run_id, user_seq, urb.bytes());
+                const ev_seq = try self.store.emitEvent("EntryUpdated", "codex", tid, lease.run_id, @as(i64, @intCast(lease.epoch)), user_seq);
+                self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+                self.broadcastDelta(ev_seq, .{ .runs = true, .timeline = true }, tid, .run_upsert, updated_q);
+                return .{ .codec = .json, .body = try std.fmt.allocPrint(a, "{{\"Mode\":\"steer\",\"RunID\":\"{s}\",\"SteerID\":\"{s}\"}}", .{ p.value.RunID, steer_eid }) };
+            }
+
+            if (std.mem.eql(u8, mode, "front") or std.mem.eql(u8, mode, "interrupt_and_run")) {
+                const min_ord = self.store.minQueuedOrdinal(tid);
+                try self.store.updateRunOrdinal(p.value.RunID, min_ord - 1);
+                var interrupted_owned: ?[]u8 = null;
+                defer if (interrupted_owned) |b| a.free(b);
+                if (std.mem.eql(u8, mode, "interrupt_and_run")) {
+                    if (self.thread_leases.getPtr(tid)) |lease| {
+                        interrupted_owned = try a.dupe(u8, lease.run_id);
+                        if (lease.has_live_worker) {
+                            lease.cancelling = true;
+                            self.cancelActiveRun(lease.run_id);
+                            if (try self.store.getRunJsonAlloc(lease.run_id)) |araw| {
+                                defer a.free(araw);
+                                if (std.json.parseFromSlice(std.json.Value, a, araw, .{})) |ap_in| {
+                                    var ap = ap_in;
+                                    defer ap.deinit();
+                                    if (ap.value == .object) {
+                                        try ap.value.object.put(ap.arena.allocator(), "State", .{ .string = "cancelling" });
+                                        const upd_a = try std.json.Stringify.valueAlloc(a, ap.value, .{});
+                                        defer a.free(upd_a);
+                                        try self.store.updateRunJson(lease.run_id, "cancelling", upd_a);
+                                    }
+                                } else |_| {}
+                            }
+                        } else {
+                            // Non-live lease (:memory: test): finalize cancelled and immediately start promoted run.
+                            const old_id = interrupted_owned.?;
+                            const old_epoch = lease.epoch;
+                            self.cancelActiveRun(old_id);
+                            if (try self.store.getRunJsonAlloc(old_id)) |araw| {
+                                defer a.free(araw);
+                                if (std.json.parseFromSlice(std.json.Value, a, araw, .{})) |ap_in| {
+                                    var ap = ap_in;
+                                    defer ap.deinit();
+                                    if (ap.value == .object) {
+                                        try ap.value.object.put(ap.arena.allocator(), "State", .{ .string = "cancelled" });
+                                        const upd_a = try std.json.Stringify.valueAlloc(a, ap.value, .{});
+                                        defer a.free(upd_a);
+                                        try self.store.updateRunJson(old_id, "cancelled", upd_a);
+                                    }
+                                } else |_| {}
+                            }
+                            _ = self.releaseThreadLeaseLocked(tid, old_id, old_epoch);
+                            self.drainThreadQueueLocked(tid);
+                        }
+                    }
+                }
+                const interrupted_id = interrupted_owned orelse "";
+                const ev_seq = try self.store.emitEvent("RunPromoted", "core", tid, p.value.RunID, 0, null);
+                self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+                self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, rraw);
+                return .{ .codec = .json, .body = try std.fmt.allocPrint(a, "{{\"Mode\":\"{s}\",\"RunID\":\"{s}\",\"InterruptedRunID\":\"{s}\"}}", .{ mode, p.value.RunID, interrupted_id }) };
+            }
+            return error.InvalidParams;
+        }
+
+        if (std.mem.eql(u8, method, "run.reconcile")) {
+            const P = struct { RunID: []const u8 = "" };
+            const p = try shared.protocol.parse(P, a, params_json);
+            defer p.deinit();
+            if (p.value.RunID.len == 0) return .{ .codec = .json, .body = try a.dupe(u8, "{}") };
+            const rraw = (try self.store.getRunJsonAlloc(p.value.RunID)) orelse return error.NotFound;
+            defer a.free(rraw);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, rraw, .{});
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidState;
+            const tid = jsonGetStr(parsed.value.object, "ThreadID");
+            if (self.thread_leases.get(tid)) |lease| {
+                if (lease.has_live_worker and std.mem.eql(u8, lease.run_id, p.value.RunID)) return error.Conflict;
+                _ = self.releaseThreadLeaseLocked(tid, p.value.RunID, lease.epoch);
+            }
+            try parsed.value.object.put(parsed.arena.allocator(), "State", .{ .string = "interrupted" });
+            const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+            try self.store.updateRunJson(p.value.RunID, "interrupted", updated);
+            const ev_seq = try self.store.emitEvent("RunFinished", "core", tid, p.value.RunID, 0, null);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, updated);
+            self.drainThreadQueueLocked(tid);
+            return .{ .codec = .json, .body = updated };
         }
 
         if (std.mem.eql(u8, method, "settings.get")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, self.settings_json) };
+            return .{ .codec = .json, .body = try self.settingsStateWithAuthJsonAlloc() };
         }
 
         if (std.mem.eql(u8, method, "settings.save")) {
+            const raw_settings = if (params_json.len > 0) params_json else "{}";
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
             var f = true;
             try rb.beginObject(a);
-            try rb.fieldRaw(a, &f, "settings", if (params_json.len > 0) params_json else "{}");
+            try rb.fieldRaw(a, &f, "settings", raw_settings);
             try rb.fieldString(a, &f, "data_dir", self.data_dir);
             try rb.endObject(a);
             const next = try rb.buf.toOwnedSlice(a);
             a.free(self.settings_json);
             self.settings_json = next;
+            saveSettingsJsonToDisk(a, self.data_dir, raw_settings);
+            self.last_full_probe_ms = null;
             _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
-            return .{ .codec = .json, .body = try a.dupe(u8, self.settings_json) };
+            return .{ .codec = .json, .body = try self.settingsStateWithAuthJsonAlloc() };
+        }
+
+        if (std.mem.eql(u8, method, "sandbox.config.get")) {
+            var draft_cfg: ?[]u8 = null;
+            defer if (draft_cfg) |d| a.free(d);
+            const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
+            if (trimmed.len > 0 and !std.mem.eql(u8, trimmed, "null")) {
+                if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("draft")) |dv| {
+                            if (dv == .object) {
+                                draft_cfg = try std.json.Stringify.valueAlloc(a, dv, .{});
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+            const cfg_json = if (draft_cfg) |d| try a.dupe(u8, d) else try sandbox.extractSandboxConfigJsonAlloc(a, self.settings_json);
+            defer a.free(cfg_json);
+            return .{ .codec = .json, .body = try sandbox.capabilitiesJsonAlloc(a, cfg_json, true) };
+        }
+
+        if (std.mem.eql(u8, method, "sandbox.config.save")) {
+            const clean_cfg = try sandbox.validateConfigForSaveAlloc(a, params_json, true);
+            defer a.free(clean_cfg);
+            const merged = try mergeSandboxIntoSettingsAlloc(a, self.settings_json, self.data_dir, clean_cfg);
+            defer a.free(merged.settings_obj);
+            a.free(self.settings_json);
+            self.settings_json = merged.wrapper;
+            saveSettingsJsonToDisk(a, self.data_dir, merged.settings_obj);
+            _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            return .{ .codec = .json, .body = try sandbox.capabilitiesJsonAlloc(a, clean_cfg, true) };
+        }
+
+        if (std.mem.eql(u8, method, "sandbox.test")) {
+            const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
+            const cfg_json = if (trimmed.len > 0 and trimmed[0] == '{')
+                try a.dupe(u8, trimmed)
+            else
+                try sandbox.extractSandboxConfigJsonAlloc(a, self.settings_json);
+            defer a.free(cfg_json);
+            return .{ .codec = .json, .body = try sandbox.runTestForConfigJsonAlloc(a, cfg_json, self.data_dir) };
+        }
+
+        if (std.mem.eql(u8, method, "extensions.get")) {
+            return .{ .codec = .json, .body = try ext.getStateJsonAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json) };
+        }
+        if (std.mem.eql(u8, method, "extensions.save")) {
+            const res = try ext.saveSettingsAlloc(a, self.data_dir, null, params_json);
+            if (self.extensions_settings_json) |old| a.free(old);
+            self.extensions_settings_json = res.settings_json;
+            return .{ .codec = .json, .body = res.state_json };
+        }
+        if (std.mem.eql(u8, method, "extensions.skill.create")) {
+            const res = try ext.createSkillAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
+            if (self.extensions_settings_json) |old| a.free(old);
+            self.extensions_settings_json = res.settings_json;
+            return .{ .codec = .json, .body = res.state_json };
+        }
+        if (std.mem.eql(u8, method, "extensions.skill.read")) {
+            return .{ .codec = .json, .body = try ext.readSkillContentJsonAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json) };
+        }
+        if (std.mem.eql(u8, method, "extensions.skill.save_content")) {
+            return .{ .codec = .json, .body = try ext.saveSkillContentJsonAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json) };
+        }
+        if (std.mem.eql(u8, method, "extensions.skill.delete")) {
+            const res = try ext.deleteSkillAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
+            if (self.extensions_settings_json) |old| a.free(old);
+            self.extensions_settings_json = res.settings_json;
+            return .{ .codec = .json, .body = res.state_json };
+        }
+        if (std.mem.eql(u8, method, "extensions.skill.import")) {
+            const res = try ext.importSkillAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
+            if (self.extensions_settings_json) |old| a.free(old);
+            self.extensions_settings_json = res.settings_json;
+            return .{ .codec = .json, .body = res.state_json };
+        }
+        if (std.mem.eql(u8, method, "extensions.mcp.import_json")) {
+            const res = try ext.importMcpJsonAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
+            if (self.extensions_settings_json) |old| a.free(old);
+            self.extensions_settings_json = res.settings_json;
+            return .{ .codec = .json, .body = res.state_json };
+        }
+        if (std.mem.eql(u8, method, "extensions.plugin.import")) {
+            const res = try ext.importPluginAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
+            if (self.extensions_settings_json) |old| a.free(old);
+            self.extensions_settings_json = res.settings_json;
+            return .{ .codec = .json, .body = res.state_json };
+        }
+        if (std.mem.eql(u8, method, "extensions.plugin.delete")) {
+            const res = try ext.deletePluginAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
+            if (self.extensions_settings_json) |old| a.free(old);
+            self.extensions_settings_json = res.settings_json;
+            return .{ .codec = .json, .body = res.state_json };
+        }
+        if (std.mem.eql(u8, method, "extensions.plugin.reload")) {
+            return .{ .codec = .json, .body = try ext.getStateJsonAlloc(a, self.data_dir, self.extensions_settings_json, null, "{\"include_host\":true}") };
+        }
+        if (std.mem.eql(u8, method, "extensions.plugin.badges")) {
+            return .{ .codec = .json, .body = try a.dupe(u8, "{\"badges\":[]}") };
+        }
+        if (std.mem.eql(u8, method, "extensions.plugin.logs")) {
+            return .{ .codec = .json, .body = try a.dupe(u8, "{\"logs\":[]}") };
+        }
+        if (std.mem.eql(u8, method, "extensions.pi_market.search")) {
+            return .{ .codec = .json, .body = try a.dupe(u8, "{\"packages\":[]}") };
+        }
+        if (std.mem.eql(u8, method, "extensions.probe_mcp")) {
+            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":false,\"server_name\":\"\",\"tools_count\":0,\"latency_ms\":0,\"error\":\"MCP live probe not configured\"}") };
+        }
+        if (std.mem.eql(u8, method, "extensions.test_hook")) {
+            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":false,\"exit_code\":-1,\"stdout\":\"\",\"stderr\":\"\",\"error\":\"Hook dry-run not configured\"}") };
+        }
+
+        // Computer Automation (cua-driver)
+        if (std.mem.eql(u8, method, "computer.status") or std.mem.eql(u8, method, "computer.install.status")) {
+            const ex = try cua.extractConfigAlloc(a, self.settings_json);
+            defer ex.deinit(a);
+            return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, ex.cfg) };
+        }
+        if (std.mem.eql(u8, method, "computer.check_update")) {
+            const ex = try cua.extractConfigAlloc(a, self.settings_json);
+            defer ex.deinit(a);
+            var force = false;
+            const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
+            if (trimmed.len > 0 and trimmed[0] == '{') {
+                if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("force")) |fv| if (fv == .bool) {
+                            force = fv.bool;
+                        };
+                    }
+                } else |_| {}
+            } else {
+                // Bare/null params from manual "Check updates" button implies force.
+                force = true;
+            }
+            return .{ .codec = .json, .body = try cua.checkUpdateStateJsonAlloc(a, ex.cfg, force) };
+        }
+        if (std.mem.eql(u8, method, "computer.set_enabled") or std.mem.eql(u8, method, "computer.set_config")) {
+            const ex = try cua.extractConfigAlloc(a, self.settings_json);
+            defer ex.deinit(a);
+            var next_cfg = ex.cfg;
+            var new_driver_path: ?[]u8 = null;
+            defer if (new_driver_path) |dp| a.free(dp);
+
+            const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
+            if (trimmed.len > 0 and trimmed[0] == '{') {
+                if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        const o = parsed.value.object;
+                        if (o.get("enabled")) |v| if (v == .bool) {
+                            next_cfg.enabled = v.bool;
+                        };
+                        if (o.get("disable_auto_check")) |v| if (v == .bool) {
+                            next_cfg.disable_auto_check = v.bool;
+                        };
+                        if (o.get("driver_path")) |v| if (v == .string) {
+                            new_driver_path = try a.dupe(u8, std.mem.trim(u8, v.string, " \t\r\n"));
+                            next_cfg.driver_path = new_driver_path.?;
+                        };
+                    }
+                } else |_| {}
+            }
+            const clean_cfg_json = try cua.configToJsonAlloc(a, next_cfg);
+            defer a.free(clean_cfg_json);
+            const merged = try mergeSettingsFieldAlloc(a, self.settings_json, self.data_dir, "computer_use", clean_cfg_json);
+            defer a.free(merged.settings_obj);
+            a.free(self.settings_json);
+            self.settings_json = merged.wrapper;
+            saveSettingsJsonToDisk(a, self.data_dir, merged.settings_obj);
+            _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, next_cfg) };
+        }
+        if (std.mem.eql(u8, method, "computer.install") or std.mem.eql(u8, method, "computer.update")) {
+            const ex = try cua.extractConfigAlloc(a, self.settings_json);
+            defer ex.deinit(a);
+            var target_ver: ?[]u8 = null;
+            defer if (target_ver) |tv| a.free(tv);
+            const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
+            if (trimmed.len > 0 and trimmed[0] == '{') {
+                if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("target_version")) |v| if (v == .string) {
+                            target_ver = try a.dupe(u8, std.mem.trim(u8, v.string, " \t\r\n"));
+                        };
+                    }
+                } else |_| {}
+            }
+            const action = if (std.mem.eql(u8, method, "computer.update")) "update" else "install";
+            cua.startInstallOrUpdate(action, target_ver orelse "");
+            return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, ex.cfg) };
+        }
+        if (std.mem.eql(u8, method, "computer.install.cancel")) {
+            const ex = try cua.extractConfigAlloc(a, self.settings_json);
+            defer ex.deinit(a);
+            cua.cancelInstall();
+            return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, ex.cfg) };
+        }
+        if (std.mem.eql(u8, method, "computer.grant_permissions")) {
+            const ex = try cua.extractConfigAlloc(a, self.settings_json);
+            defer ex.deinit(a);
+            return .{ .codec = .json, .body = try cua.stateJsonAlloc(a, ex.cfg) };
+        }
+        if (std.mem.eql(u8, method, "computer.list_tools")) {
+            var filter_names: std.ArrayList([]const u8) = .empty;
+            defer filter_names.deinit(a);
+            var parsed_opt: ?std.json.Parsed(std.json.Value) = null;
+            defer if (parsed_opt) |*p| p.deinit();
+            const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
+            if (trimmed.len > 0 and trimmed[0] == '{') {
+                parsed_opt = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch null;
+                if (parsed_opt) |p| if (p.value == .object) {
+                    if (p.value.object.get("names")) |nv| if (nv == .array) {
+                        for (nv.array.items) |it| if (it == .string) try filter_names.append(a, it.string);
+                    };
+                };
+            }
+            const raw_arr = try cua.listToolsJsonAlloc(a, filter_names.items);
+            defer a.free(raw_arr);
+            return .{ .codec = .json, .body = try std.fmt.allocPrint(a, "{{\"tools\":{s}}}", .{raw_arr}) };
+        }
+
+        if (std.mem.eql(u8, method, "providers.quotas")) {
+            var force = false;
+            const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
+            if (trimmed.len > 0 and trimmed[0] == '{') {
+                if (std.json.parseFromSlice(std.json.Value, a, trimmed, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("force")) |fv| if (fv == .bool) {
+                            force = fv.bool;
+                        };
+                    }
+                } else |_| {}
+            }
+            return .{ .codec = .json, .body = try providers_mod.fetchProviderQuotasJsonAlloc(a, self.data_dir, self.settings_json, force) };
+        }
+
+        // E2EE Remote Access (Kephal Relay)
+        if (std.mem.eql(u8, method, "relay.status")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.statusJsonAlloc(a) };
+        }
+        if (std.mem.eql(u8, method, "relay.config")) {
+            const res = try self.relay_mgr.updateConfigAlloc(a, params_json);
+            defer a.free(res.clean_config_json);
+            errdefer a.free(res.status_json);
+            const merged = try mergeSettingsFieldAlloc(a, self.settings_json, self.data_dir, "relay", res.clean_config_json);
+            defer a.free(merged.settings_obj);
+            a.free(self.settings_json);
+            self.settings_json = merged.wrapper;
+            saveSettingsJsonToDisk(a, self.data_dir, merged.settings_obj);
+            _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            return .{ .codec = .json, .body = res.status_json };
+        }
+        if (std.mem.eql(u8, method, "relay.pair.start")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.startPairingAlloc(a, params_json) };
+        }
+        if (std.mem.eql(u8, method, "relay.pair.cancel")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.cancelPairingAlloc(a) };
+        }
+        if (std.mem.eql(u8, method, "relay.invite.create")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.createDirectInviteAlloc(a, params_json) };
+        }
+        if (std.mem.eql(u8, method, "relay.peer.revoke")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.revokePeerAlloc(a, params_json) };
+        }
+        if (std.mem.eql(u8, method, "relay.client.pair")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.clientPairAlloc(a, params_json) };
+        }
+        if (std.mem.eql(u8, method, "relay.client.connect")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.clientConnectAlloc(a, params_json) };
+        }
+        if (std.mem.eql(u8, method, "relay.client.disconnect")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.clientDisconnectAlloc(a) };
+        }
+        if (std.mem.eql(u8, method, "relay.client.remove")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.clientRemoveHostAlloc(a, params_json) };
+        }
+        if (std.mem.eql(u8, method, "relay.client.ping")) {
+            return .{ .codec = .json, .body = try self.relay_mgr.statusJsonAlloc(a) };
         }
 
         if (std.mem.eql(u8, method, "files")) {
@@ -1317,16 +2466,6 @@ pub const Daemon = struct {
             try rb.fieldBool(a, &f, "Binary", false);
             try rb.endObject(a);
             return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
-        }
-
-        if (std.mem.eql(u8, method, "changes")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "" };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const dir = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID)) orelse
-                (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return .{ .codec = .json, .body = try workspace.changesJsonAlloc(a, dir orelse "") };
         }
 
         if (std.mem.eql(u8, method, "diff")) {
@@ -1509,22 +2648,28 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "terminal.attach")) {
             const P = struct {
                 ThreadID: []const u8 = "",
+                ProjectID: []const u8 = "",
                 Reopen: bool = true,
                 size: struct { Cols: u16 = 80, Rows: u16 = 24 } = .{},
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            if (p.value.ThreadID.len == 0) return error.InvalidParams;
-            const cwd = try self.store.resolveWorkspaceDirAlloc("", p.value.ThreadID);
+            const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
+            const cwd = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, term_id)) orelse
+                (if (p.value.ProjectID.len == 0 and !std.mem.eql(u8, term_id, "__global__"))
+                    try self.store.resolveWorkspaceDirAlloc(term_id, "")
+                else
+                    null);
             defer if (cwd) |d| a.free(d);
-            try self.pty.attachThreadTerminal(p.value.ThreadID, cwd orelse "", p.value.size.Cols, p.value.size.Rows, p.value.Reopen);
+            try self.pty.attachThreadTerminal(term_id, cwd orelse "", p.value.size.Cols, p.value.size.Rows, p.value.Reopen);
             return .{ .codec = .json, .body = try a.dupe(u8, "{\"Protocol\":1}") };
         }
         if (std.mem.eql(u8, method, "terminal.input")) {
             const P = struct { ThreadID: []const u8 = "", input: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const sess = self.pty.retainThreadSession(p.value.ThreadID) orelse return error.NotFound;
+            const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
+            const sess = self.pty.retainThreadSession(term_id) orelse return error.NotFound;
             defer sess.release();
             if (p.value.input.len > 0) {
                 const dec = std.base64.standard.Decoder;
@@ -1543,7 +2688,8 @@ pub const Daemon = struct {
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            if (self.pty.retainThreadSession(p.value.ThreadID)) |sess| {
+            const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
+            if (self.pty.retainThreadSession(term_id)) |sess| {
                 defer sess.release();
                 try sess.resize(p.value.size.Cols, p.value.size.Rows);
             }
@@ -1556,7 +2702,8 @@ pub const Daemon = struct {
             const P = struct { ThreadID: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            _ = self.pty.closeSession(p.value.ThreadID);
+            const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
+            _ = self.pty.closeSession(term_id);
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
 
@@ -1599,6 +2746,15 @@ pub const Daemon = struct {
         write_mu: std.Io.Mutex = .init,
     };
 
+    fn rpcErrorCode(err: anyerror) []const u8 {
+        return switch (err) {
+            error.Conflict => "conflict",
+            error.InvalidParams => "invalid_params",
+            error.NotFound => "not_found",
+            else => "operation_failed",
+        };
+    }
+
     fn handleConnection(ctx: *ConnCtx) void {
         const d = ctx.daemon;
         const a = d.allocator;
@@ -1633,7 +2789,7 @@ pub const Daemon = struct {
                     break :blk std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                         .version = 1,
                         .request_id = req.value.request_id,
-                        .@"error" = .{ .code = "operation_failed", .message = @errorName(err) },
+                        .@"error" = .{ .code = rpcErrorCode(err), .message = @errorName(err) },
                     }, .{}) catch return;
                 };
                 defer a.free(reply_json);
@@ -1666,7 +2822,7 @@ pub const Daemon = struct {
                                 ctx.write_mu.unlock(io);
                                 if (d.stopping.load(.acquire)) wakeAcceptLoop(a, d.data_dir);
                             } else |err| {
-                                const err_body = (shared.frame.V2Error{ .code = "operation_failed", .message = @errorName(err) }).encodeAlloc(a) catch continue;
+                                const err_body = (shared.frame.V2Error{ .code = rpcErrorCode(err), .message = @errorName(err) }).encodeAlloc(a) catch continue;
                                 defer a.free(err_body);
                                 ctx.write_mu.lockUncancelable(io);
                                 ctx.conn.writeV2Frame(a, .{
@@ -1701,10 +2857,11 @@ pub const Daemon = struct {
         };
         defer parsed.deinit();
 
+        const term_id = if (parsed.value.ThreadID.len > 0) parsed.value.ThreadID else "__global__";
         const sess = (if (is_cli)
             self.pty.retainCliSession(parsed.value.block_id)
         else
-            self.pty.retainThreadSession(parsed.value.ThreadID)) orelse {
+            self.pty.retainThreadSession(term_id)) orelse {
             const err_json = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                 .version = 1,
                 .request_id = request_id,
@@ -1786,6 +2943,78 @@ test "Daemon Core Actor handles v1 ping + project.open + thread.create + v2 Segm
     const ci = try shared.protocol.parse(shared.protocol.ConnectInfo, a, ping_res.body);
     defer ci.deinit();
     try std.testing.expectEqualStrings("kephal", ci.value.Backend);
+
+    // settings.get includes fresh codex_auth alongside settings & data_dir
+    const set_res = try d.dispatchRpc("settings.get", "", "null", false);
+    defer set_res.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, set_res.body, "\"codex_auth\":") != null);
+
+    // sandbox.config.get / save / test persist into settings_json and return real OS backends
+    const sb_get = try d.dispatchRpc("sandbox.config.get", "", "{}", false);
+    defer sb_get.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, sb_get.body, "\"id\":\"none\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sb_get.body, "No sandbox: processes run on the host") != null);
+
+    const sb_save = try d.dispatchRpc("sandbox.config.save", "", "{\"backend\":\"none\",\"network\":false,\"ssh_agent\":true,\"gpu\":true,\"extra_binds\":[{\"path\":\"/tmp/cache\",\"access\":\"ro\"}]}", false);
+    defer sb_save.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, sb_save.body, "\"network\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sb_save.body, "\"ssh_agent\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sb_save.body, "/tmp/cache") != null);
+
+    const set_after = try d.dispatchRpc("settings.get", "", "null", false);
+    defer set_after.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, set_after.body, "\"sandbox\":{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, set_after.body, "\"ssh_agent\":true") != null);
+
+    const sb_test = try d.dispatchRpc("sandbox.test", "", "{\"backend\":\"none\"}", false);
+    defer sb_test.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, sb_test.body, "\"ok\":true") != null);
+
+    // extensions.get / save return summaries & persist in-memory overrides
+    const ext_get = try d.dispatchRpc("extensions.get", "", "{\"include_host\":true}", false);
+    defer ext_get.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, ext_get.body, "\"summaries\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_get.body, "\"clean_startup\":true") != null);
+
+    const ext_save = try d.dispatchRpc("extensions.save", "", "{\"settings\":{\"version\":1,\"clean_startup\":false,\"host_live\":false}}", false);
+    defer ext_save.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, ext_save.body, "\"clean_startup\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_save.body, "\"host_live\":false") != null);
+
+    const ext_after = try d.dispatchRpc("extensions.get", "", "{\"include_host\":false}", false);
+    defer ext_after.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, ext_after.body, "\"clean_startup\":false") != null);
+
+    // computer.status / set_enabled / set_config persist into settings_json
+    const comp_en = try d.dispatchRpc("computer.set_enabled", "", "{\"enabled\":true}", false);
+    defer comp_en.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, comp_en.body, "\"enabled\":true") != null);
+
+    const comp_cfg = try d.dispatchRpc("computer.set_config", "", "{\"disable_auto_check\":true}", false);
+    defer comp_cfg.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, comp_cfg.body, "\"disable_auto_check\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_cfg.body, "\"enabled\":true") != null);
+
+    // relay.config / status / pair.start / pair.cancel / invite.create / peer.revoke / client.pair
+    const rel_cfg = try d.dispatchRpc("relay.config", "", "{\"enabled\":true,\"relay_url\":\"https://relay.example.test/\",\"host_name\":\"TestPC\"}", false);
+    defer rel_cfg.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, rel_cfg.body, "\"relay_url\":\"https://relay.example.test\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rel_cfg.body, "\"host_name\":\"TestPC\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rel_cfg.body, "\"host_fingerprint\":\"") != null);
+
+    const rel_pair = try d.dispatchRpc("relay.pair.start", "", "{\"ttl_seconds\":300}", false);
+    defer rel_pair.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, rel_pair.body, "\"active\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rel_pair.body, "kephal-relay://pair?") != null);
+
+    const rel_cancel = try d.dispatchRpc("relay.pair.cancel", "", "{}", false);
+    defer rel_cancel.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, rel_cancel.body, "\"active\":false") != null);
+
+    const rel_inv = try d.dispatchRpc("relay.invite.create", "", "{\"label\":\"Phone\"}", false);
+    defer rel_inv.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, rel_inv.body, "kephal-relay://cred?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rel_inv.body, "\"label\":\"Phone\"") != null);
 
     const proj_res = try d.dispatchRpc("project.open", "cmd-proj-1", "{\"Path\":\"/tmp/demo\",\"Name\":\"Demo\"}", false);
     defer proj_res.deinit(a);
@@ -1915,4 +3144,273 @@ test "Daemon Core Actor handles v1 ping + project.open + thread.create + v2 Segm
     const del_r = try d.dispatchRpc("thread.delete", "", del_p, false);
     defer del_r.deinit(a);
     try std.testing.expectEqualStrings("true", del_r.body);
+}
+
+test "Issue #13: single-writer per thread strictly queues follow-ups, serializes cancel->next, fences stale epochs, and supports edit/promote/steer" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const p_res = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/issue13\",\"Name\":\"Issue13\"}", false);
+    defer p_res.deinit(a);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, p_res.body);
+    defer pp.deinit();
+
+    const tc_p = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Concurrency\",\"Runtime\":\"codex\"}}", .{pp.value.ID});
+    defer a.free(tc_p);
+    const t_res = try d.dispatchRpc("thread.create", "", tc_p, false);
+    defer t_res.deinit(a);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t_res.body);
+    defer pt.deinit();
+
+    // Deterministic multithreaded mock live runner verifying:
+    // - max_concurrent_on_thread == 1 (NEVER two concurrent writers!)
+    // - strictly increasing epochs (1 < 2 < 3)
+    // - run.cancel transitions active run to `cancelling` and NEVER starts queued run until old worker exits!
+    const Harness = struct {
+        mu: std.Io.Mutex = .init,
+        in_flight: usize = 0,
+        max_concurrent: usize = 0,
+        completed_count: usize = 0,
+        allow_finish_1: std.atomic.Value(bool) = .init(false),
+        turn1_started: std.atomic.Value(bool) = .init(false),
+        turn1_exited: std.atomic.Value(bool) = .init(false),
+        turn2_saw_turn1_exited: std.atomic.Value(bool) = .init(false),
+        epochs: [8]u64 = @splat(0),
+        prompts: [8][64]u8 = undefined,
+        prompt_lens: [8]usize = @splat(0),
+        run_order: usize = 0,
+
+        fn run(ctx: ?*anyopaque, daemon: *Daemon, spec: *executor.LiveTurnSpec) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const io = std.Io.Threaded.global_single_threaded.io();
+            defer {
+                spec.deinit(daemon.allocator);
+                daemon.allocator.destroy(spec);
+                _ = daemon.active_runs.fetchSub(1, .acq_rel);
+            }
+
+            // Record concurrency & order
+            var idx: usize = 0;
+            {
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                self.in_flight += 1;
+                if (self.in_flight > self.max_concurrent) self.max_concurrent = self.in_flight;
+                idx = self.run_order;
+                self.run_order += 1;
+                if (idx < 8) {
+                    self.epochs[idx] = spec.epoch;
+                    const n = @min(spec.prompt.len, 64);
+                    @memcpy(self.prompts[idx][0..n], spec.prompt[0..n]);
+                    self.prompt_lens[idx] = n;
+                }
+            }
+
+            if (idx == 0) {
+                self.turn1_started.store(true, .release);
+                while (!self.allow_finish_1.load(.acquire) and !daemon.isRunCancelled(spec.run_id)) {
+                    std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+                }
+            } else if (idx == 1) {
+                self.turn2_saw_turn1_exited.store(self.turn1_exited.load(.acquire), .release);
+            }
+
+            // Finalize DB state while holding writer epoch
+            const final_state = if (daemon.isRunCancelled(spec.run_id)) "cancelled" else "completed";
+            {
+                daemon.actor_mu.lockUncancelable(io);
+                defer daemon.actor_mu.unlock(io);
+                if (daemon.isCurrentWriterLocked(spec.thread_id, spec.run_id, spec.epoch)) {
+                    const body = std.fmt.allocPrint(daemon.allocator, "{{\"ID\":\"{s}\",\"ThreadID\":\"{s}\",\"State\":\"{s}\",\"Epoch\":{d}}}", .{ spec.run_id, spec.thread_id, final_state, spec.epoch }) catch "";
+                    if (body.len > 0) {
+                        defer daemon.allocator.free(body);
+                        daemon.store.updateRunJson(spec.run_id, final_state, body) catch {};
+                    }
+                }
+            }
+
+            {
+                self.mu.lockUncancelable(io);
+                defer self.mu.unlock(io);
+                self.in_flight -= 1;
+                self.completed_count += 1;
+                if (idx == 0) self.turn1_exited.store(true, .release);
+            }
+            daemon.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+        }
+    };
+
+    var h: Harness = .{};
+    d.turn_runner_hook = Harness.run;
+    d.turn_runner_hook_ctx = &h;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 1. Send message #1 -> starts immediately (`running`, epoch 1)
+    const p1 = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"first turn\"}}", .{pt.value.ID});
+    defer a.free(p1);
+    const r1 = try d.dispatchRpc("run.send", "", p1, false);
+    defer r1.deinit(a);
+    const pr1 = try shared.protocol.parse(shared.protocol.Run, a, r1.body);
+    defer pr1.deinit();
+    try std.testing.expectEqualStrings("running", pr1.value.State);
+    try std.testing.expectEqual(@as(i64, 1), pr1.value.Epoch);
+
+    // Wait until turn #1 worker is actively running
+    var spin: usize = 0;
+    while (!h.turn1_started.load(.acquire) and spin < 200) : (spin += 1) {
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(h.turn1_started.load(.acquire));
+
+    // 2. While turn #1 is STILL RUNNING, send message #2 & #3 -> BOTH MUST BE `queued` (NEVER concurrent `running`!)
+    const p2 = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"second turn\"}}", .{pt.value.ID});
+    defer a.free(p2);
+    const r2 = try d.dispatchRpc("run.send", "", p2, false);
+    defer r2.deinit(a);
+    const pr2 = try shared.protocol.parse(shared.protocol.Run, a, r2.body);
+    defer pr2.deinit();
+    try std.testing.expectEqualStrings("queued", pr2.value.State);
+
+    const p3 = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"third urgent\"}}", .{pt.value.ID});
+    defer a.free(p3);
+    const r3 = try d.dispatchRpc("run.send", "", p3, false);
+    defer r3.deinit(a);
+    const pr3 = try shared.protocol.parse(shared.protocol.Run, a, r3.body);
+    defer pr3.deinit();
+    try std.testing.expectEqualStrings("queued", pr3.value.State);
+
+    // 3. `run.steer` without live Codex stdin MUST return error.Conflict — NEVER spawn a concurrent writer!
+    const steer_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"RunID\":\"{s}\",\"Text\":\"steer now\"}}", .{ pt.value.ID, pr1.value.ID });
+    defer a.free(steer_p);
+    try std.testing.expectError(error.Conflict, d.dispatchRpc("run.steer", "", steer_p, false));
+
+    // 4. `run.edit` edits queued run #3 cleanly, and rejects active run #1 with Conflict
+    const edit_p = try std.fmt.allocPrint(a, "{{\"RunID\":\"{s}\",\"Text\":\"third edited\"}}", .{pr3.value.ID});
+    defer a.free(edit_p);
+    const edit_r = try d.dispatchRpc("run.edit", "", edit_p, false);
+    defer edit_r.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, edit_r.body, "third edited") != null);
+
+    const bad_edit = try std.fmt.allocPrint(a, "{{\"RunID\":\"{s}\",\"Text\":\"nope\"}}", .{pr1.value.ID});
+    defer a.free(bad_edit);
+    try std.testing.expectError(error.Conflict, d.dispatchRpc("run.edit", "", bad_edit, false));
+
+    // 5. `run.promote` (Mode=front) moves #3 ahead of #2, then `run.cancel` cancels #1 (`cancelling` -> worker exits -> #3 runs -> #2 runs)
+    const prom_p = try std.fmt.allocPrint(a, "{{\"RunID\":\"{s}\",\"Mode\":\"front\"}}", .{pr3.value.ID});
+    defer a.free(prom_p);
+    const prom_r = try d.dispatchRpc("run.promote", "", prom_p, false);
+    defer prom_r.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, prom_r.body, "\"Mode\":\"front\"") != null);
+
+    // Cancel #1 -> must return `cancelling` while keeping lease until worker exits!
+    const can_p = try std.fmt.allocPrint(a, "{{\"RunID\":\"{s}\"}}", .{pr1.value.ID});
+    defer a.free(can_p);
+    const can_r = try d.dispatchRpc("run.cancel", "", can_p, false);
+    defer can_r.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, can_r.body, "\"cancelling\"") != null);
+
+    // Wait for all 3 turns (#1 cancelled, #3 promoted first, #2 last) to drain cleanly
+    spin = 0;
+    while (spin < 400) : (spin += 1) {
+        h.mu.lockUncancelable(io);
+        const done = h.completed_count >= 3 and d.active_runs.load(.acquire) == 0;
+        h.mu.unlock(io);
+        if (done) break;
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    }
+
+    // Verify ALL concurrency & ordering invariants!
+    try std.testing.expectEqual(@as(usize, 3), h.completed_count);
+    try std.testing.expectEqual(@as(usize, 1), h.max_concurrent); // STRICTLY SINGLE WRITER!
+    try std.testing.expect(h.turn2_saw_turn1_exited.load(.acquire)); // Turn 2 NEVER started before Turn 1 exited!
+    try std.testing.expectEqual(@as(u64, 1), h.epochs[0]);
+    try std.testing.expectEqual(@as(u64, 2), h.epochs[1]);
+    try std.testing.expectEqual(@as(u64, 3), h.epochs[2]);
+    try std.testing.expectEqualStrings("first turn", h.prompts[0][0..h.prompt_lens[0]]);
+    try std.testing.expectEqualStrings("third edited", h.prompts[1][0..h.prompt_lens[1]]); // Promoted + edited!
+    try std.testing.expectEqualStrings("second turn", h.prompts[2][0..h.prompt_lens[2]]);
+
+    // Stale writer fencing: epoch 1, 2, 3 are all expired once all runs completed!
+    try std.testing.expect(!d.isCurrentWriter(pt.value.ID, pr1.value.ID, 1));
+    try std.testing.expect(!d.isCurrentWriter(pt.value.ID, pr3.value.ID, 2));
+    try std.testing.expect(!d.isCurrentWriter(pt.value.ID, pr2.value.ID, 3));
+}
+
+test "Issue #13: live Codex turn/steer delivers JSON-RPC over existing single stdin without spawning a second turn" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const p_res = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/steer13\",\"Name\":\"Steer13\"}", false);
+    defer p_res.deinit(a);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, p_res.body);
+    defer pp.deinit();
+
+    const tc_p = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Steer\",\"Runtime\":\"codex\"}}", .{pp.value.ID});
+    defer a.free(tc_p);
+    const t_res = try d.dispatchRpc("thread.create", "", tc_p, false);
+    defer t_res.deinit(a);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t_res.body);
+    defer pt.deinit();
+
+    const s_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"long turn\"}}", .{pt.value.ID});
+    defer a.free(s_p);
+    const r1 = try d.dispatchRpc("run.send", "", s_p, false);
+    defer r1.deinit(a);
+    const pr1 = try shared.protocol.parse(shared.protocol.Run, a, r1.body);
+    defer pr1.deinit();
+
+    // Capture live stdin writes in a temp file representing the single codex app-server stdin pipe.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fake_stdin = try tmp.dir.createFile(std.testing.io, "codex_stdin.jsonl", .{ .read = true });
+    defer fake_stdin.close(std.testing.io);
+
+    d.registerCodexControl(pr1.value.ID, pt.value.ID, 1, std.testing.io, &fake_stdin, "codex-thr-99");
+    defer d.unregisterCodexControl(pr1.value.ID);
+    d.updateCodexTurnId(pr1.value.ID, "turn-abc");
+
+    const steer_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"RunID\":\"{s}\",\"Text\":\"adjust approach\"}}", .{ pt.value.ID, pr1.value.ID });
+    defer a.free(steer_p);
+    const steer_r = try d.dispatchRpc("run.steer", "", steer_p, false);
+    defer steer_r.deinit(a);
+    const psteer = try shared.protocol.parse(shared.protocol.Run, a, steer_r.body);
+    defer psteer.deinit();
+    // Steer stays on the EXACT SAME run ID (no second turn created!)
+    try std.testing.expectEqualStrings(pr1.value.ID, psteer.value.ID);
+
+    // Verify native `turn/steer` JSON-RPC frame was written directly to the single writer's stdin!
+    const written = try tmp.dir.readFileAlloc(std.testing.io, "codex_stdin.jsonl", a, .limited(16384));
+    defer a.free(written);
+    try std.testing.expect(std.mem.indexOf(u8, written, "\"method\":\"turn/steer\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "\"threadId\":\"codex-thr-99\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "\"expectedTurnId\":\"turn-abc\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "adjust approach") != null);
+}
+
+test "Issue #13: startup orphan reconciliation clears crashed running runs so threads never deadlock" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir);
+
+    // Simulate a crashed daemon that left a `running` run in SQLite.
+    {
+        var st = try Store.open(a, dir);
+        defer st.close();
+        try st.upsertProject("p1", "/tmp/orphan", "{\"ID\":\"p1\",\"Path\":\"/tmp/orphan\",\"Name\":\"O\"}");
+        try st.upsertThread("t1", "p1", "/tmp/orphan", 1, "hot", "", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"codex\"}", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"codex\"}");
+        try st.upsertRun("r-orphan", "t1", "running", 1, "{\"ID\":\"r-orphan\",\"ThreadID\":\"t1\",\"State\":\"running\"}", "{\"ID\":\"r-orphan\",\"ThreadID\":\"t1\",\"State\":\"running\"}");
+    }
+
+    // Reopening Daemon reconciles `r-orphan` -> `interrupted` automatically!
+    const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    const raw = (try d.store.getRunJsonAlloc("r-orphan")) orelse return error.NotFound;
+    defer a.free(raw);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"interrupted\"") != null);
+    try std.testing.expect((try d.store.getActiveRunJsonForThreadAlloc("t1")) == null);
 }

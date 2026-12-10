@@ -320,6 +320,7 @@ pub const Window = struct {
     title_height: i32 = 48,
     caption_buttons_width: i32 = 138,
     caption_exclusions: []const @import("core").geometry.Rect = &.{},
+    maximize_rect: ?@import("core").geometry.Rect = null,
     modal: bool = false,
     caret: ?[3]i32 = null,
     high: u16 = 0,
@@ -748,9 +749,45 @@ pub const Window = struct {
                 if (hit == .caption) {
                     if (self.modal) return w.HTCLIENT;
                     const scale = @as(f32, @floatFromInt(self.dpi)) / 96;
-                    for (self.caption_exclusions) |r| if (r.contains(.{ .x = @as(f32, @floatFromInt(pt.x)) / scale, .y = @as(f32, @floatFromInt(pt.y)) / scale })) return w.HTCLIENT;
+                    const dip = @import("core").geometry.Vec2{ .x = @as(f32, @floatFromInt(pt.x)) / scale, .y = @as(f32, @floatFromInt(pt.y)) / scale };
+                    if (self.maximize_rect) |mr| if (mr.contains(dip)) return w.HTMAXBUTTON;
+                    for (self.caption_exclusions) |r| if (r.contains(dip)) return w.HTCLIENT;
                 }
                 return @backingInt(hit);
+            },
+            w.WM_NCMOUSEMOVE => {
+                if (wp == w.HTMAXBUTTON) {
+                    const at = point(lp);
+                    var pt = w.POINT{ .x = at.x, .y = at.y };
+                    _ = w.ScreenToClient(hwnd, &pt);
+                    self.send(.{ .pointer_move = .{ .x = pt.x, .y = pt.y } });
+                    return 0;
+                }
+                return w.DefWindowProcW(hwnd, msg, wp, lp);
+            },
+            w.WM_NCLBUTTONDOWN => {
+                if (wp == w.HTMAXBUTTON) {
+                    const at = point(lp);
+                    var pt = w.POINT{ .x = at.x, .y = at.y };
+                    _ = w.ScreenToClient(hwnd, &pt);
+                    self.send(.{ .pointer_down = .{ .at = .{ .x = pt.x, .y = pt.y }, .button = .left } });
+                    return 0;
+                }
+                return w.DefWindowProcW(hwnd, msg, wp, lp);
+            },
+            w.WM_NCLBUTTONUP => {
+                if (wp == w.HTMAXBUTTON) {
+                    const at = point(lp);
+                    var pt = w.POINT{ .x = at.x, .y = at.y };
+                    _ = w.ScreenToClient(hwnd, &pt);
+                    self.send(.{ .pointer_up = .{ .at = .{ .x = pt.x, .y = pt.y }, .button = .left } });
+                    return 0;
+                }
+                return w.DefWindowProcW(hwnd, msg, wp, lp);
+            },
+            w.WM_NCMOUSELEAVE => {
+                self.send(.pointer_leave);
+                return w.DefWindowProcW(hwnd, msg, wp, lp);
             },
             w.WM_GETMINMAXINFO => {
                 const mm: *w.MINMAXINFO = @ptrFromInt(@as(usize, @bitCast(lp)));

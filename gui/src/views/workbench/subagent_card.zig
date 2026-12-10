@@ -208,7 +208,7 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expand
         try b.w.badge(c, rect(title_end - width, r.y + 10, width, 20), chip, .neutral);
         title_end -= width + 6;
     }
-    try c.labelWeight(rect(r.x + 39, r.y, title_end - r.x - 39, 40), b.fallback(data.role, f.s.tr("Subagent", "子智能体")), 13, .semibold, p.text, false);
+    try c.labelWeight(rect(r.x + 39, r.y, title_end - r.x - 39, 40), b.fallback(data.role, f.s.tr("Subagent", "子智能体")), 13, .medium, p.text, false);
     if (expanded.*) {
         var y = r.y + 42;
         if (prompt_h > 0) {
@@ -480,7 +480,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
         var pill = try c.elasticPillFor(b.id("subagent.filter.runner.pill"), @intFromEnum(d.runner_filter), rect(sel.x - panel.x, sel.y - panel.y, sel.w, sel.h), true, 0.10, c.focus_visible);
         pill.x += panel.x;
         pill.y += panel.y;
-        try c.border(pill, 11, p.accent_surface, p.accent, 1);
+        try b.ui.glass.paintLiquidActivePill(c, pill, 11, 1);
     }
     for (runner_opts, 0..) |opt, i| {
         const pr = runner_rects[i] orelse continue;
@@ -526,7 +526,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
         var pill = try c.elasticPillFor(b.id("subagent.filter.status.pill"), @intFromEnum(d.status_filter), rect(sel.x - panel.x, sel.y - panel.y, sel.w, sel.h), true, 0.10, c.focus_visible);
         pill.x += panel.x;
         pill.y += panel.y;
-        try c.border(pill, 11, p.accent_surface, p.accent, 1);
+        try b.ui.glass.paintLiquidActivePill(c, pill, 11, 1);
     }
     for (status_opts, 0..) |opt, i| {
         const pr = status_rects[i] orelse continue;
@@ -567,7 +567,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
             const bw = @min(96, 16 + try b.textWidth(c, st_lbl, 10.5, .medium));
             try b.w.badge(c, rect(card_r.right() - bw - 8, card_r.y + 8, bw, 19), st_lbl, taskTone(task.State));
             try c.icon(.list_todo, rect(card_r.x + 9, card_r.y + 10, 14, 14), p.accent);
-            try c.labelWeight(rect(card_r.x + 28, card_r.y + 6, @max(0, card_r.w - bw - 42), 22), b.fallback(task.Title, task.ID), 12.5, .semibold, p.text, false);
+            try c.labelWeight(rect(card_r.x + 28, card_r.y + 6, @max(0, card_r.w - bw - 42), 22), b.fallback(task.Title, task.ID), 12.5, .medium, p.text, false);
             const sub = if (task.Attempt > 0)
                 try std.fmt.allocPrint(c.temp(), "#{d} · {s}", .{ task.Attempt, b.fallback(task.Detail, task.Contract) })
             else
@@ -591,7 +591,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
                 try c.border(br, 10, b.ui.theme.withAlpha(p.info, 0.08), b.ui.theme.withAlpha(p.info, 0.28), 1);
                 try c.icon(.message_square, rect(br.x + 9, br.y + 9, 13, 13), p.info);
                 const head_lbl = try std.fmt.allocPrint(c.temp(), "{s} → {s}", .{ f.s.tr("Peer", "协作消息"), recipient });
-                try c.labelWeight(rect(br.x + 26, br.y + 5, br.w - 86, 20), head_lbl, 11.5, .semibold, p.info, false);
+                try c.labelWeight(rect(br.x + 26, br.y + 5, br.w - 86, 20), head_lbl, 11.5, .medium, p.info, false);
                 const jump_r = rect(br.right() - 56, br.y + 5, 48, 20);
                 if ((try b.w.button(c, b.keyId(b.id("subagent.peer.jump"), std.mem.asBytes(&ei)), jump_r, .{ .label = f.s.tr("Jump", "定位"), .variant = .ghost })).clicked) {
                     jumpToEntry(f, ei);

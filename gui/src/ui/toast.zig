@@ -150,9 +150,9 @@ fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.
     if (!action_r.isEmpty()) {
         try c.border(action_r, 12, if (action_hot) theme.withAlpha(accent, 0.24) else theme.withAlpha(accent, 0.14), theme.withAlpha(accent, 0.36), 1);
         if (icon == .wifi_off) try c.icon(.refresh, rect(action_r.x + 8, action_r.y + 6.5, 11, 11), accent);
-        try c.labelWeight(action_r.inset(.{ .left = if (icon == .wifi_off) 17 else 0 }), item.action_label, 11.5, .semibold, accent, true);
+        try c.labelWeight(action_r.inset(.{ .left = if (icon == .wifi_off) 17 else 0 }), item.action_label, 11.5, w.numericWeight(600), accent, true);
     }
-    if (hot) try c.box(close, 11, if (c.palette.dark) theme.rgba(255, 255, 255, 0.12) else theme.rgba(18, 24, 34, 0.06));
+    if (hot) try c.box(close, 11, glass.glassHoverBg(c.palette));
     try c.icon(.x, close.inset(.all(5.25)), c.palette.text_muted);
     // Apply enter/exit scale & opacity uniformly across glass, glyphs and shadows.
     c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, scale_val, scale_val, (r.x + r.w * 0.5) * c.scale, (r.y + r.h * 0.5) * c.scale, std.math.clamp(opacity, 0, 1));
@@ -203,7 +203,7 @@ pub fn paint(c: *w.UiContext, viewport: Rect, toasts: []const ToastItem) !void {
         const measured = try c.text.measure(item.text, .{ .px = 12.5 * c.scale, .weight = w.numericWeight(580) }, 0);
         const disconnect = item.id == std.hash.Wyhash.hash(0x776f726b, "toast.disconnect") or (item.persistent and item.semantic() == .warning);
         const action_w: f32 = if (item.action_label.len > 0) blk: {
-            const am = try c.text.measure(item.action_label, .{ .px = 11.5 * c.scale, .weight = .semibold }, 0);
+            const am = try c.text.measure(item.action_label, .{ .px = 11.5 * c.scale, .weight = .medium }, 0);
             break :blk @max(52, am.width / c.scale + @as(f32, if (disconnect) 34 else 18));
         } else 0;
         const width = @min(std.math.clamp(viewport.w - 40, 220, 620), 87 + measured.width / c.scale + (if (action_w > 0) action_w + 10 else 0));

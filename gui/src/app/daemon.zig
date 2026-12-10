@@ -23,18 +23,27 @@ fn environment(a: Allocator, io: std.Io) !Env.Map {
     return env;
 }
 
+pub fn devChannel(env: Env.Map, exe_path: []const u8) bool {
+    const channel = std.mem.trim(u8, env.get("KEPHAL_CHANNEL") orelse "", " \t\r\n");
+    const dev = std.mem.trim(u8, env.get("KEPHAL_DEV") orelse "", " \t\r\n");
+    return std.ascii.eqlIgnoreCase(std.fs.path.stem(std.fs.path.basename(exe_path)), "kephal-gui-dev") or std.ascii.eqlIgnoreCase(channel, "dev") or
+        std.ascii.eqlIgnoreCase(dev, "dev") or std.ascii.eqlIgnoreCase(dev, "yes") or
+        std.ascii.eqlIgnoreCase(dev, "true") or std.mem.eql(u8, dev, "1");
+}
+
 pub fn resolveDataDir(a: Allocator, io: std.Io, env: Env.Map) ![]u8 {
+    const exe = try std.process.executablePathAlloc(io, a);
+    defer a.free(exe);
+    return channelDataDir(a, io, env, devChannel(env, exe));
+}
+
+pub fn channelDataDir(a: Allocator, io: std.Io, env: Env.Map, is_dev: bool) ![]u8 {
     const cwd = try std.process.currentPathAlloc(io, a);
     defer a.free(cwd);
     if (env.get("KEPHAL_DATA_DIR")) |dir| if (dir.len != 0)
         return std.fs.path.resolveAlloc(a, &.{ cwd, dir });
     const home_dir = env.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse return error.NoHomeDirectory;
     if (home_dir.len == 0) return error.NoHomeDirectory;
-    const channel = std.mem.trim(u8, env.get("KEPHAL_CHANNEL") orelse "", " \t\r\n");
-    const dev = std.mem.trim(u8, env.get("KEPHAL_DEV") orelse "", " \t\r\n");
-    const is_dev = std.ascii.eqlIgnoreCase(channel, "dev") or
-        std.ascii.eqlIgnoreCase(dev, "dev") or std.ascii.eqlIgnoreCase(dev, "yes") or
-        std.ascii.eqlIgnoreCase(dev, "true") or std.mem.eql(u8, dev, "1");
     return std.fs.path.resolveAlloc(a, &.{ cwd, home_dir, if (is_dev) ".kephal-dev" else ".kephal" });
 }
 

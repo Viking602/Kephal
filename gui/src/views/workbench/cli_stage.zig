@@ -270,7 +270,7 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
     try c.labelWeight(rect(x + 43, y, title_w, 24), title, 18.5, b.weight(650), c.palette.text, false);
     const path = rect(x + 43, y + 24, title_w, 20);
     if ((try c.control(b.id("cli.project"), path, true)).clicked) try f.emit(.open_project_picker);
-    try c.labelStyled(path, b.fallback(f.project.Path, s.tr("Switch project", "切换项目")), .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
+    try c.labelStyled(path, b.fallback(f.project.Path, s.tr("Home directory (~) · Select project", "默认主目录 (~) · 点击选择项目")), .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
     const metadata = rect(if (compact) x else x + width - metadata_width, if (compact) y + 52 else y + 8, metadata_width, 28);
     const host = b.fallback(s.cli_host_label, s.tr("Built-in", "内置终端"));
     const shell = b.fallback(s.cli_shell_label, s.tr("Default shell", "默认 Shell"));
@@ -292,7 +292,7 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
     const bar = rect(x, y, width, 48);
     try b.ui.glass.paintFloatingGlass(c, bar, 12, c.layout.focused == b.id("cli.prompt"));
     const target = shortName(s, s.cli_agent);
-    const tw = @min(width * 0.42, 56 + try b.textWidth(c, target, 12, .semibold));
+    const tw = @min(width * 0.42, 56 + try b.textWidth(c, target, 12, .medium));
     const selector = rect(x + 8, y + 8, tw, 32);
     const target_key = b.id("cli.target");
     var open = (try c.memory(target_key)).flag;
@@ -300,7 +300,7 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
     if (sel_hit.clicked) open = !open;
     try c.border(selector, 8, if (sel_hit.hovered or open) c.palette.surface_hover else c.palette.surface_raised, if (sel_hit.hovered or open) c.palette.border_strong else c.palette.border_subtle, 1);
     try mark(c, s.cli_agent, rect(selector.x + 9, selector.y + 8.75, 14.5, 14.5), false);
-    try c.labelWeight(rect(selector.x + 29.5, selector.y, @max(0, selector.w - 56), 32), target, 12, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(selector.x + 29.5, selector.y, @max(0, selector.w - 56), 32), target, 12, .medium, c.palette.text, false);
     try c.icon(.chevron_down, rect(selector.right() - 20.5, selector.y + 10.25, 11.5, 11.5), c.palette.text_subtle);
     const has_draft = std.mem.trim(u8, s.cli_prompt.text(), " \t\r\n").len != 0;
     const launch_label = if (has_draft) s.tr("Send ↵", "发送启动 ↵") else s.tr("Open ↵", "打开终端 ↵");
@@ -319,7 +319,7 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
     const grid_band = LaunchBand.start(c);
     const shortcuts = if (@import("builtin").os.tag == .macos) s.tr("⌘N New · ⌘D Split", "⌘N 新建 · ⌘D 分屏") else s.tr("Ctrl+N New · Ctrl+Shift+D Split", "Ctrl+N 新建 · Ctrl+Shift+D 分屏");
     const shortcuts_w: f32 = if (width > 460) 210 else 0;
-    try c.labelWeight(rect(x + 2, y, @max(0, width - shortcuts_w - 4), 16), s.tr("Quick Launch · Click any card to open terminal", "快速启动 · 点击即开终端"), 11.5, .semibold, c.palette.text_subtle, false);
+    try c.labelWeight(rect(x + 2, y, @max(0, width - shortcuts_w - 4), 16), s.tr("Quick Launch · Click any card to open terminal", "快速启动 · 点击即开终端"), 11.5, .medium, c.palette.text_subtle, false);
     if (shortcuts_w > 0) try c.labelStyled(rect(x + width - shortcuts_w - 2, y, shortcuts_w, 16), shortcuts, .{ .px = 10.5, .mono = true, .align_x = .right, .color = c.palette.text_subtle });
     y += 26;
     const cw = (width - 10 * b.num(layout.columns - 1)) / b.num(layout.columns);
@@ -334,7 +334,7 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
         try mark(c, kind, rect(card.x + 14, card.y + 13, 28, 28), true);
         const hint = if (selected) s.tr("Target", "当前目标") else commandHint(s, kind);
         const hw_hint = @min(cw * 0.30, 12 + try b.textWidth(c, hint, 10, .medium));
-        try c.labelWeight(rect(card.x + 51, card.y + 13, @max(0, cw - hw_hint - 74), 28), displayName(s, kind), 13, b.weight(620), c.palette.text, false);
+        try c.labelWeight(rect(card.x + 51, card.y + 13, @max(0, cw - hw_hint - 74), 28), displayName(s, kind), 13, .medium, c.palette.text, false);
         try c.labelStyled(rect(card.right() - hw_hint - 14, card.y + 17, hw_hint, 19), hint, .{ .px = 10, .mono = !selected, .color = if (selected) c.palette.accent else c.palette.text_subtle, .align_x = .right });
         try c.label(rect(card.x + 14, card.y + 49, @max(0, cw - 28), 16), explanation, 11.5, c.palette.text_muted, false);
     }
@@ -346,7 +346,7 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
 
 fn targetMenu(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
-    try c.labelWeight(rect(r.x + 10, r.y + 5, r.w - 20, 22), f.s.tr("Target CLI Agent", "选择命令行目标"), 11, .semibold, c.palette.text_subtle, false);
+    try c.labelWeight(rect(r.x + 10, r.y + 5, r.w - 20, 22), f.s.tr("Target CLI Agent", "选择命令行目标"), 11, .medium, c.palette.text_subtle, false);
     var hover_rel: ?b.R = null;
     for (launch_order, 0..) |kind, i| {
         if (c.hovered == b.keyId(b.id("cli.target.option"), kind)) {
@@ -379,21 +379,41 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
     const head = rect(pane.x, pane.y, pane.w, @min(38, pane.h));
     try c.box(head, 0, b.ui.theme.withAlpha(c.palette.toolbar, 0.5));
     try c.box(rect(head.x, head.bottom() - 1, head.w, 1), 0, c.palette.border_subtle);
-    var edge = head.right() - 6;
-    const compact = head.w < 660;
-    const labels = [_][]const u8{ s.tr("Close", "关闭"), s.tr("Terminal settings", "终端设置"), s.tr("Reopen", "重新打开"), s.tr("New", "新建") };
-    const ids = [_]u64{ b.id("cli.close"), b.id("cli.settings"), b.id("cli.reopen"), b.id("cli.new") };
-    for (labels, ids, [_]w.IconId{ .x, .settings, .refresh, .plus }, 0..) |label, id, icon, i| {
-        const width = if (compact) @min(29, head.w / 7) else 41 + try b.textWidth(c, label, 14, .medium);
-        edge -= width;
-        const r = rect(edge, head.y + 5, width, 27);
-        const hit = if (compact) try w.iconButton(c, id, r, icon, .{ .tooltip = label }) else try w.button(c, id, r, .{ .label = label, .leading = icon, .variant = .ghost });
-        if (hit.clicked) switch (i) {
-            0 => try f.emit(.{ .cli_close_tab = tab.block_id }),
-            1 => try f.emit(.open_terminal_settings),
-            2 => try f.emit(.{ .cli_reopen_tab = tab.block_id }),
-            else => try newSession(f),
-        };
+    var edge = head.right() - 8;
+    const show_reopen = !tab.live or tab.exited;
+    const btn_y = head.y + (head.h - 26) / 2;
+    {
+        edge -= 26;
+        const close_r = rect(edge, btn_y, 26, 26);
+        const ch = try c.control(b.id("cli.close"), close_r, true);
+        if (ch.hovered) try c.border(close_r, 7, c.palette.danger_surface, b.ui.theme.withAlpha(c.palette.danger, 0.36), 1);
+        try c.icon(.x, close_r.inset(.all(6)), if (ch.hovered) c.palette.danger else c.palette.icon_muted);
+        if (ch.clicked) try f.emit(.{ .cli_close_tab = tab.block_id });
+        edge -= 4;
+    }
+    {
+        edge -= 26;
+        const set_r = rect(edge, btn_y, 26, 26);
+        if ((try w.iconButton(c, b.id("cli.settings"), set_r, .sliders_horizontal, .{ .tooltip = s.tr("Terminal settings", "终端设置"), .icon_size = 13.5 })).clicked) {
+            try f.emit(.open_terminal_settings);
+        }
+        edge -= 4;
+    }
+    if (show_reopen) {
+        edge -= 26;
+        const re_r = rect(edge, btn_y, 26, 26);
+        if ((try w.iconButton(c, b.id("cli.reopen"), re_r, .refresh, .{ .tooltip = s.tr("Reopen", "重新打开"), .icon_size = 13.5 })).clicked) {
+            try f.emit(.{ .cli_reopen_tab = tab.block_id });
+        }
+        edge -= 4;
+    }
+    {
+        edge -= 26;
+        const new_r = rect(edge, btn_y, 26, 26);
+        if ((try w.iconButton(c, b.id("cli.new"), new_r, .plus, .{ .tooltip = s.tr("New terminal", "新建终端"), .icon_size = 14 })).clicked) {
+            try newSession(f);
+        }
+        edge -= 6;
     }
     const cy = head.y + head.h / 2;
     const dot = tab.program_status_color orelse if (tab.live and !tab.exited) c.palette.success else b.ui.theme.withAlpha(c.palette.text_subtle, 0.55);
@@ -412,8 +432,8 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
     const available = @max(0, edge - x - 6);
     const show_meta = meta_width > 0 and available > 60 + meta_width;
     const title = b.fallback(tab.title, displayName(s, tab.agent_kind));
-    const tw = @min(@max(0, available - (if (show_meta) 15 + meta_width else 0)), try b.textWidth(c, title, 12.5, .semibold));
-    try c.labelWeight(rect(x, head.y, tw, head.h), title, 12.5, .semibold, c.palette.text, false);
+    const tw = @min(@max(0, available - (if (show_meta) 15 + meta_width else 0)), try b.textWidth(c, title, 12.5, .medium));
+    try c.labelWeight(rect(x, head.y, tw, head.h), title, 12.5, .medium, c.palette.text, false);
     x += tw + 7;
     if (show_meta) {
         try c.box(rect(x, cy - 5.5, 1, 11), 0, c.palette.border_subtle);
@@ -435,13 +455,6 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
 
 pub fn paint(f: *b.Frame, pane: b.R) !void {
     if (!f.s.cli_composing) if (activeTab(f.s)) |tab| return terminal(f, pane, tab);
-    if (f.snap.Projects == null or f.snap.Projects.?.len == 0) {
-        const center = pane.y + pane.h / 2;
-        try f.c.labelWeight(rect(pane.x, center - 52, pane.w, 26), f.s.tr("Open a local project", "打开本地项目"), 18.5, b.weight(650), f.c.palette.text, true);
-        try f.c.label(rect(pane.x, center - 18, pane.w, 20), f.s.tr("Choose a local folder or Git repository to start working.", "选择本地文件夹或 Git 仓库开始工作。"), 13, f.c.palette.text_muted, true);
-        if ((try w.button(f.c, b.id("cli.project"), rect(pane.x + (pane.w - 120) / 2, center + 12, 120, 30), .{ .label = f.s.tr("Open project", "打开项目"), .leading = .folder_plus })).clicked) try f.emit(.open_project_picker);
-        return;
-    }
     const list = &f.s.cli_launch_list;
     if (list.itemCount() == 0) try list.setItemCount(1);
     list.updateItemHeight(0, @max(pane.h, @max(460, LaunchLayout.init(f.s, pane.w).height + 24 + 68)));

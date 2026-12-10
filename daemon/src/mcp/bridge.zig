@@ -283,22 +283,25 @@ pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const
     };
     defer bridge.deinit();
 
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const stdin_file = std.Io.File.stdin();
+    const stdout_file = std.Io.File.stdout();
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(a);
     var chunk: [4096]u8 = undefined;
 
     while (true) {
-        const rc = std.c.read(0, &chunk, chunk.len);
-        if (rc <= 0) break;
-        const data = chunk[0..@intCast(rc)];
+        const n = stdin_file.readStreaming(io, &.{&chunk}) catch break;
+        if (n == 0) break;
+        const data = chunk[0..n];
         var start: usize = 0;
         for (data, 0..) |c, i| {
             if (c == '\n') {
                 try line_buf.appendSlice(a, data[start..i]);
                 if (try bridge.handleJsonRpcLine(line_buf.items)) |resp| {
                     defer a.free(resp);
-                    _ = std.c.write(1, resp.ptr, resp.len);
-                    _ = std.c.write(1, "\n", 1);
+                    stdout_file.writeStreamingAll(io, resp) catch {};
+                    stdout_file.writeStreamingAll(io, "\n") catch {};
                 }
                 line_buf.clearRetainingCapacity();
                 start = i + 1;

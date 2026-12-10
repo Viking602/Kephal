@@ -401,13 +401,13 @@ pub fn effortSliderControl(c: *C, id: u64, r: Rect, o: EffortControlOptions) !Ef
     const ink = if (std.mem.eql(u8, level, "ultra")) theme.hex(if (p.dark) 0xf472b6 else 0xbe185d) else if (level.len == 0 or std.mem.eql(u8, level, "default")) p.text_muted else p.accent;
     try kubai.paintIcon(c, .brain, rect(r.x, r.y + 3, 14, 14), 0, .{ .primary = ink, .secondary = ink, .tint = alpha(ink, 0.13) }, 1, false);
     const badge_label = label(o, i);
-    const metrics = try c.text.measure(badge_label, .{ .px = 11 * c.scale, .weight = numericWeight(620) }, 0);
+    const metrics = try c.text.measure(badge_label, .{ .px = 11 * c.scale, .weight = .medium }, 0);
     const bw = @min(r.w / 2, metrics.width / c.scale + 16);
-    try c.labelWeight(rect(r.x + 20, r.y, r.w - 26 - bw, 20), o.title, 12.5, .semibold, p.text, false);
+    try c.labelWeight(rect(r.x + 20, r.y, r.w - 26 - bw, 20), o.title, 12.5, .medium, p.text, false);
     if (badge_label.len > 0) {
         const badge = rect(r.right() - bw, r.y, bw, 20);
         try c.border(badge, 10, alpha(ink, 0.14), alpha(ink, 0.35), 1);
-        try c.labelWeight(badge, badge_label, 11, numericWeight(620), ink, true);
+        try c.labelWeight(badge, badge_label, 11, .medium, ink, true);
     }
     for (ticks, 0..) |tile, j| {
         const tick = tickId(id, j);
@@ -482,11 +482,11 @@ pub fn flowCapsuleSlider(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !Eff
         const h = @min(r.h, @as(f32, if (compact) 24 else 28));
         const pill = rect(r.x, r.y + (r.h - h) / 2, r.w, h);
         try c.border(pill, h / 2, alpha(agent_fill, if (p.dark) 0.12 else 0.08), alpha(agent_fill, if (p.dark) 0.28 else 0.22), 1);
-        const m = try c.text.measure(opts.default_label, .{ .px = 12 * c.scale, .weight = .semibold }, 0);
+        const m = try c.text.measure(opts.default_label, .{ .px = 12 * c.scale, .weight = .medium }, 0);
         const width = @min(r.w, @ceil(m.width / c.scale) + 12);
         const x = r.x + (r.w - width) / 2;
         try c.box(rect(x, pill.y + h / 2 - 3, 6, 6), 3, agent);
-        try c.labelWeight(rect(x + 12, pill.y, width - 12, h), opts.default_label, 12, .semibold, agent, false);
+        try c.labelWeight(rect(x + 12, pill.y, width - 12, h), opts.default_label, 12, .medium, agent, false);
         return unchanged;
     }
 
@@ -577,12 +577,12 @@ pub fn flowCapsuleSlider(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !Eff
         try c.scene.pushClip(c.pixels(clip), 0);
         defer c.scene.popClip() catch unreachable;
         const name = stepLabel(opts.levels, opts.labels, index);
-        const m = try c.text.measure(name, .{ .px = 11 * c.scale, .weight = numericWeight(620) }, 0);
+        const m = try c.text.measure(name, .{ .px = 11 * c.scale, .weight = .medium }, 0);
         const width = @min(r.w, @max(36, @ceil(m.width / c.scale) + 14));
         const tip = rect(std.math.clamp(kx - width / 2, r.x, r.right() - width), track.y - 23, width, 19);
         try shadow(c, tip, 2, 8, theme.rgba(0, 0, 0, 0.24));
         try c.box(tip, 9.5, if (is_ultra) p.accent2_fill else agent_fill);
-        try c.labelWeight(tip, name, 11, numericWeight(620), white, true);
+        try c.labelWeight(tip, name, 11, .medium, white, true);
     }
     for (ticks, 0..) |tile, i| {
         const tick = tickId(id, i);

@@ -139,10 +139,11 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
         const count = try p.f.fmt("{d} {s}", .{ threads.len, s.local("tasks", "个任务") });
         const width = try l.buttonWidth(c, count, null);
         try w.badge(c, rect(header.right() - 12 - width, header.y + 12, width, 22), count, .neutral);
-        const body = header.inset(.{ .left = 60, .right = width + 22 });
+        var body = header.inset(.{ .left = 60, .right = width + 22 });
         if (project) |pr| if (pr.Archived) {
             const badge = rect(body.right() - 82, header.y + 13, 80, 19);
             try w.badge(c, badge, s.tr(.archive), .neutral);
+            body.w = @max(0, body.w - 86);
         };
         const path = if (project) |pr| pr.Path else "";
         const title = if (project) |pr| m.fallback(pr.Name, s.local("Local folder", "本地文件夹")) else s.local("Other sessions", "其他会话");
@@ -158,11 +159,24 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
     if (paginated) {
         const more = shown < threads.len;
         const label = if (more) try p.f.fmt("{s} ({d})", .{ s.local("View more", "查看更多"), threads.len - shown }) else s.local("Show less", "收起部分会话");
-        if (try l.settingsGlassButton(c, w.childId(key, 2), rect(card.x + 14, card.bottom() - 39, card.w - 28, 36), label, null, true)) {
+        const foot_r = rect(card.x + 14, card.bottom() - 39, card.w - 28, 36);
+        const showing = if (s.language() == .en)
+            try p.f.fmt("Showing {d} of {d}", .{ shown, threads.len })
+        else
+            try p.f.fmt("显示 {d} / {d}", .{ shown, threads.len });
+        try c.label(foot_r, showing, 11.5, c.palette.text_subtle, false);
+        if (try l.settingsGlassButton(c, w.childId(key, 2), foot_r, label, null, true)) {
             (try c.memory(page_key)).index = if (more) shown + page_size else page_size;
             c.requestFrame();
         }
     }
+}
+
+fn formatArchiveTime(f: *m.Frame, raw: m.Str) !m.Str {
+    if (raw.len >= 16 and raw[4] == '-' and raw[7] == '-' and (raw[10] == 'T' or raw[10] == ' ')) {
+        return f.fmt("{s} {s}", .{ raw[0..10], raw[11..16] });
+    }
+    return raw;
 }
 
 fn archiveRow(f: *m.Frame, row: w.Rect, thread: *const Thread) !void {
@@ -172,16 +186,19 @@ fn archiveRow(f: *m.Frame, row: w.Rect, thread: *const Thread) !void {
     const restore = s.local("Unarchive", "取消归档");
     const width_button = try l.buttonWidth(c, restore, .rotate_ccw);
     const restore_r = rect(row.right() - width_button, row.y + 8, width_button, 26);
-    try w.divider(c, rect(row.x, row.y, row.w, 1 / c.scale), false);
-    const brand = rect(row.x, row.y + 15, 16, 16);
-    if (thread.Runtime.len > 0) try c.runtimeBrand(thread.Runtime, brand, null) else try c.icon(.terminal, brand, c.palette.icon_muted);
+    try c.box(rect(row.x, row.y, row.w, 1), 0, c.palette.border_subtle);
+    const brand = rect(row.x + 4, row.y + 13, 16, 16);
     const x = brand.right() + 8;
     const width = @max(0, restore_r.x - 10 - x);
-    const timestamp_w: f32 = if (c.viewport.w >= 840) @min(150, width * 0.38) else 0;
+    const timestamp_w: f32 = if (c.viewport.w >= 840) @min(130, width * 0.36) else 0;
     const title = rect(x, row.y, width - timestamp_w, row.h);
+    const hit_area = rect(row.x, row.y + 2, @max(0, restore_r.x - 6 - row.x), row.h - 4);
+    const row_in = try c.control(w.childId(key, 9), hit_area, true);
+    if (row_in.hovered) try l.hoverGlass(c, hit_area, 8);
+    if (thread.Runtime.len > 0) try c.runtimeBrand(thread.Runtime, brand, null) else try c.icon(.terminal, brand, c.palette.icon_muted);
     try c.labelWeight(title, m.fallback(thread.Title, thread.ID), 13, .medium, c.palette.text, false);
-    if ((try c.control(w.childId(key, 9), title, true)).clicked) try f.emit(.{ .palette_execute = .{ .thread = thread.ID } });
-    if (timestamp_w > 0) try c.labelStyled(rect(title.right(), row.y, timestamp_w, row.h), archiveTime(thread), .{ .px = 11.5, .align_x = .right, .color = c.palette.text_subtle });
+    if (row_in.clicked) try f.emit(.{ .palette_execute = .{ .thread = thread.ID } });
+    if (timestamp_w > 0) try c.labelStyled(rect(title.right(), row.y, timestamp_w, row.h), try formatArchiveTime(f, archiveTime(thread)), .{ .px = 11.5, .mono = true, .align_x = .right, .color = c.palette.text_subtle });
     if (try l.glassButton(c, w.childId(key, 0), restore_r, restore, .rotate_ccw, true)) {
         s.confirm_delete = null;
         try f.emit(.{ .thread_unarchive = thread.ID });

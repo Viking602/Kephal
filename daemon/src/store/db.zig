@@ -3,10 +3,122 @@
 //! - Tracks per-domain monotonic `rev: u64` + pre-assembled raw JSON array byte slices.
 //! - Serves BOTH legacy v1 full JSON Snapshot AND v2 `RawSegments` (skipping unchanged domains).
 const std = @import("std");
+const builtin = @import("builtin");
 const shared = @import("shared");
 const sqlite = @import("../c_libs.zig").sqlite;
 const migrations = @import("migrations.zig");
 const Allocator = std.mem.Allocator;
+
+const UsageLocalTime = extern struct {
+    second: c_int,
+    minute: c_int,
+    hour: c_int,
+    day: c_int,
+    month: c_int,
+    year: c_int,
+    weekday: c_int,
+    yearday: c_int,
+    dst: c_int,
+    offset: c_long,
+    zone: ?[*:0]const u8,
+
+    extern "c" fn _localtime64_s(out: *UsageLocalTime, stamp: *const i64) c_int;
+    extern "c" fn localtime_r(stamp: *const std.c.time_t, out: *UsageLocalTime) ?*UsageLocalTime;
+
+    fn from(stamp: i64) ?UsageLocalTime {
+        if (stamp <= 0 or stamp > 253402300799) return null;
+        var res: UsageLocalTime = std.mem.zeroes(UsageLocalTime);
+        if (builtin.os.tag == .windows) {
+            if (_localtime64_s(&res, &stamp) != 0) return null;
+        } else {
+            const raw = std.math.cast(std.c.time_t, stamp) orelse return null;
+            _ = localtime_r(&raw, &res) orelse return null;
+        }
+        return res;
+    }
+};
+
+fn daysFromCivil(y_in: i32, mo: u8, d: u8) i64 {
+    const y: i64 = @as(i64, y_in) - @as(i64, @intFromBool(mo <= 2));
+    const era = @divFloor(y, 400);
+    const yoe: u64 = @intCast(y - era * 400);
+    const m_adj: u64 = if (mo > 2) @as(u64, mo) - 3 else @as(u64, mo) + 9;
+    const doy = (153 * m_adj + 2) / 5 + @as(u64, d) - 1;
+    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
+}
+
+fn civilFromDays(z_in: i64) struct { y: i32, m: u8, d: u8 } {
+    const z = z_in + 719468;
+    const era = @divFloor(z, 146097);
+    const doe: u64 = @intCast(z - era * 146097);
+    const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const y_raw: i64 = @as(i64, @intCast(yoe)) + era * 400;
+    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const mp = (5 * doy + 2) / 153;
+    const d: u8 = @intCast(doy - (153 * mp + 2) / 5 + 1);
+    const mo: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9);
+    const y: i32 = @intCast(y_raw + @as(i64, @intFromBool(mo <= 2)));
+    return .{ .y = y, .m = mo, .d = d };
+}
+
+/// Parses RFC3339 (`2026-12-10T14:23:01.123Z` or `+08:00`) into Unix milliseconds.
+fn parseRfc3339Ms(raw: []const u8) ?i64 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len < 19 or s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != ' ') or s[13] != ':' or s[16] != ':') return null;
+    const yr = std.fmt.parseInt(i32, s[0..4], 10) catch return null;
+    const mo = std.fmt.parseInt(u8, s[5..7], 10) catch return null;
+    const da = std.fmt.parseInt(u8, s[8..10], 10) catch return null;
+    const hh = std.fmt.parseInt(i64, s[11..13], 10) catch return null;
+    const mm = std.fmt.parseInt(i64, s[14..16], 10) catch return null;
+    const ss = std.fmt.parseInt(i64, s[17..19], 10) catch return null;
+    if (mo < 1 or mo > 12 or da < 1 or da > 31 or yr < 1970) return null;
+    var i: usize = 19;
+    var frac_ms: i64 = 0;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        var scale: i64 = 100;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
+            if (scale > 0) {
+                frac_ms += @as(i64, s[i] - '0') * scale;
+                scale = @divTrunc(scale, 10);
+            }
+        }
+    }
+    var tz_off_sec: i64 = 0;
+    if (i < s.len) {
+        if (s[i] == '+' or s[i] == '-') {
+            const sign: i64 = if (s[i] == '-') -1 else 1;
+            const rem = s[i + 1 ..];
+            if (rem.len >= 5 and rem[2] == ':') {
+                const tzh = std.fmt.parseInt(i64, rem[0..2], 10) catch 0;
+                const tzm = std.fmt.parseInt(i64, rem[3..5], 10) catch 0;
+                tz_off_sec = sign * (tzh * 3600 + tzm * 60);
+            } else if (rem.len >= 4) {
+                const tzh = std.fmt.parseInt(i64, rem[0..2], 10) catch 0;
+                const tzm = std.fmt.parseInt(i64, rem[2..4], 10) catch 0;
+                tz_off_sec = sign * (tzh * 3600 + tzm * 60);
+            }
+        }
+    }
+    const day_sec = daysFromCivil(yr, mo, da) * 86400 + hh * 3600 + mm * 60 + ss - tz_off_sec;
+    return day_sec * 1000 + frac_ms;
+}
+
+fn formatLocalDateBuf(lt: UsageLocalTime, buf: *[10]u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+        @as(u32, @intCast(@max(0, lt.year + 1900))),
+        @as(u8, @intCast(@max(1, lt.month + 1))),
+        @as(u8, @intCast(@max(1, lt.day))),
+    }) catch "1970-01-01";
+}
+
+fn appendFieldF64OneDec(rb: *shared.json_raw.RawBuilder, a: Allocator, first: *bool, key: []const u8, val: f64) !void {
+    try rb.fieldKey(a, first, key);
+    var tmp: [32]u8 = undefined;
+    const s = std.fmt.bufPrint(&tmp, "{d:.1}", .{val}) catch "0.0";
+    try rb.appendRaw(a, s);
+}
 
 pub const DomainSlot = struct {
     rev: u64 = 1,
@@ -277,6 +389,91 @@ pub const Store = struct {
 
     pub fn getRunJsonAlloc(self: *Store, id: []const u8) !?[]u8 {
         return self.querySingleBlobAlloc("SELECT data FROM runs WHERE id=? LIMIT 1", id);
+    }
+
+    pub fn getActiveRunJsonForThreadAlloc(self: *Store, thread_id: []const u8) !?[]u8 {
+        return self.querySingleBlobAlloc(
+            "SELECT data FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile') ORDER BY ordinal ASC, rowid ASC LIMIT 1",
+            thread_id,
+        );
+    }
+
+    pub fn getNextQueuedRunJsonForThreadAlloc(self: *Store, thread_id: []const u8) !?[]u8 {
+        return self.querySingleBlobAlloc(
+            "SELECT data FROM runs WHERE thread_id=? AND state='queued' ORDER BY ordinal ASC, rowid ASC LIMIT 1",
+            thread_id,
+        );
+    }
+
+    pub fn nextRunOrdinal(self: *Store, thread_id: []const u8) i64 {
+        const sql = "SELECT COALESCE(MAX(ordinal),0)+1 FROM runs WHERE thread_id=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return 1;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        sqlite.bindText(stmt.?, 1, thread_id) catch return 1;
+        if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) return sqlite.sqlite3_column_int64(stmt.?, 0);
+        return 1;
+    }
+
+    pub fn minQueuedOrdinal(self: *Store, thread_id: []const u8) i64 {
+        const sql = "SELECT COALESCE(MIN(ordinal),1) FROM runs WHERE thread_id=? AND state='queued'";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return 1;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        sqlite.bindText(stmt.?, 1, thread_id) catch return 1;
+        if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) return sqlite.sqlite3_column_int64(stmt.?, 0);
+        return 1;
+    }
+
+    pub fn updateRunOrdinal(self: *Store, id: []const u8, ordinal: i64) !void {
+        const sql = "UPDATE runs SET ordinal=? WHERE id=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 1, ordinal);
+        try sqlite.bindText(stmt.?, 2, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        self.cache.runs.invalidate(self.allocator);
+    }
+
+    /// Reconcile any active runs left behind by a previously crashed daemon so threads do not stay locked.
+    pub fn reconcileOrphanedRunsOnStartup(self: *Store) void {
+        const sql = "SELECT id, data FROM runs WHERE state IN ('dispatching','running','cancelling')";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+
+        const Entry = struct { id: []u8, data: []u8 };
+        var orphans: std.ArrayList(Entry) = .empty;
+        defer {
+            for (orphans.items) |it| {
+                self.allocator.free(it.id);
+                self.allocator.free(it.data);
+            }
+            orphans.deinit(self.allocator);
+        }
+        while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+            const rid = self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 0)) catch continue;
+            const raw = self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 1)) catch {
+                self.allocator.free(rid);
+                continue;
+            };
+            orphans.append(self.allocator, .{ .id = rid, .data = raw }) catch {
+                self.allocator.free(rid);
+                self.allocator.free(raw);
+            };
+        }
+        for (orphans.items) |it| {
+            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, it.data, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const arena = parsed.arena.allocator();
+            parsed.value.object.put(arena, "State", .{ .string = "interrupted" }) catch continue;
+            parsed.value.object.put(arena, "Detail", .{ .string = "Interrupted by previous daemon shutdown" }) catch {};
+            const updated = std.json.Stringify.valueAlloc(self.allocator, parsed.value, .{}) catch continue;
+            defer self.allocator.free(updated);
+            self.updateRunJson(it.id, "interrupted", updated) catch {};
+        }
     }
 
     pub fn updateProjectJson(self: *Store, id: []const u8, json_data: []const u8) !void {
@@ -708,16 +905,479 @@ pub const Store = struct {
     }
 
     pub fn queryUsageStatsJsonAlloc(self: *Store) ![]u8 {
-        const projects = self.queryScalarI64("SELECT COUNT(*) FROM projects WHERE id!='__dag_headless__'");
-        const threads = self.queryScalarI64("SELECT COUNT(*) FROM threads");
-        const completed = self.queryScalarI64("SELECT COUNT(*) FROM runs WHERE state='completed'");
-        const active = self.queryScalarI64("SELECT COUNT(*) FROM runs WHERE state IN ('dispatching','running','cancelling')");
-        const failed = self.queryScalarI64("SELECT COUNT(*) FROM runs WHERE state IN ('failed','error')");
-        return std.fmt.allocPrint(
-            self.allocator,
-            "{{\"projects\":{d},\"threads\":{d},\"completed_runs\":{d},\"active_runs\":{d},\"failed_runs\":{d},\"total_tokens\":0,\"daily\":[],\"by_runtime\":[],\"by_model\":[],\"by_project\":[]}}",
-            .{ projects, threads, completed, active, failed },
-        );
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        const projects_count = self.queryScalarI64("SELECT COUNT(*) FROM projects WHERE id!='__dag_headless__'");
+
+        const now_sec = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
+        const today_lt = UsageLocalTime.from(now_sec) orelse UsageLocalTime{
+            .second = 0, .minute = 0, .hour = 0, .day = 1, .month = 0, .year = 126, .weekday = 4, .yearday = 0, .dst = 0, .offset = 0, .zone = null,
+        };
+        const today_civil = daysFromCivil(today_lt.year + 1900, @intCast(today_lt.month + 1), @intCast(today_lt.day));
+        const start_civil = today_civil - 29;
+
+        const DayBucket = struct {
+            date: [10]u8 = undefined,
+            turns: i64 = 0,
+            total_tokens: i64 = 0,
+            input_tokens: i64 = 0,
+            output_tokens: i64 = 0,
+            cache_read_tokens: i64 = 0,
+            cache_write_tokens: i64 = 0,
+        };
+        var daily: [30]DayBucket = @splat(.{});
+        var day_index: std.StringHashMapUnmanaged(usize) = .empty;
+        for (0..30) |i| {
+            const c = civilFromDays(start_civil + @as(i64, @intCast(i)));
+            _ = std.fmt.bufPrint(&daily[i].date, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(@max(0, c.y))), c.m, c.d }) catch {};
+            try day_index.put(tmp, daily[i].date[0..10], i);
+        }
+
+        var hourly_turns: [24]i64 = @splat(0);
+        var weekday_turns: [7]i64 = @splat(0);
+
+        const ThreadMeta = struct {
+            runtime: []const u8,
+            model: []const u8,
+            project_id: []const u8,
+        };
+        var thread_map: std.StringHashMapUnmanaged(ThreadMeta) = .empty;
+
+        const RtAccum = struct {
+            runtime: []const u8,
+            threads: i64 = 0,
+            turns: i64 = 0,
+            total_tokens: i64 = 0,
+            input_tokens: i64 = 0,
+            output_tokens: i64 = 0,
+            cache_read_tokens: i64 = 0,
+            cache_write_tokens: i64 = 0,
+            speed_sum: f64 = 0,
+            speed_count: usize = 0,
+            dur_ms: i64 = 0,
+        };
+        var rt_map: std.StringHashMapUnmanaged(*RtAccum) = .empty;
+        const canonical_rts = [_][]const u8{ "codex", "claude", "agy", "pi", "dim" };
+        for (canonical_rts) |cid| {
+            const slot = try tmp.create(RtAccum);
+            slot.* = .{ .runtime = cid };
+            try rt_map.put(tmp, cid, slot);
+        }
+
+        const ProjAccum = struct {
+            project_id: []const u8,
+            threads: i64 = 0,
+            turns: i64 = 0,
+            total_tokens: i64 = 0,
+        };
+        var proj_map: std.StringHashMapUnmanaged(*ProjAccum) = .empty;
+
+        const ModelAccum = struct {
+            runtime: []const u8,
+            model: []const u8,
+            turns: i64 = 0,
+            total_tokens: i64 = 0,
+            input_tokens: i64 = 0,
+            output_tokens: i64 = 0,
+            cache_read_tokens: i64 = 0,
+            cache_write_tokens: i64 = 0,
+            speed_sum: f64 = 0,
+            speed_count: usize = 0,
+            dur_ms: i64 = 0,
+        };
+        var model_map: std.StringHashMapUnmanaged(*ModelAccum) = .empty;
+
+        const ensureRt = struct {
+            fn run(alloc: Allocator, map: *std.StringHashMapUnmanaged(*RtAccum), raw: []const u8) !*RtAccum {
+                const tr = std.mem.trim(u8, raw, " \t\r\n");
+                const key = if (tr.len > 0) try std.ascii.allocLowerString(alloc, tr) else "unknown";
+                if (map.get(key)) |existing| return existing;
+                const slot = try alloc.create(RtAccum);
+                slot.* = .{ .runtime = key };
+                try map.put(alloc, key, slot);
+                return slot;
+            }
+        }.run;
+
+        const ensureProj = struct {
+            fn run(alloc: Allocator, map: *std.StringHashMapUnmanaged(*ProjAccum), pid: []const u8) !?*ProjAccum {
+                if (pid.len == 0 or std.mem.eql(u8, pid, "__dag_headless__")) return null;
+                if (map.get(pid)) |existing| return existing;
+                const key = try alloc.dupe(u8, pid);
+                const slot = try alloc.create(ProjAccum);
+                slot.* = .{ .project_id = key };
+                try map.put(alloc, key, slot);
+                return slot;
+            }
+        }.run;
+
+        const ensureModel = struct {
+            fn run(alloc: Allocator, map: *std.StringHashMapUnmanaged(*ModelAccum), rt: []const u8, model_raw: []const u8) !?*ModelAccum {
+                const trimmed = std.mem.trim(u8, model_raw, " \t\r\n");
+                if (trimmed.len == 0) return null;
+                const lower_m = try std.ascii.allocLowerString(alloc, trimmed);
+                const key = try std.fmt.allocPrint(alloc, "{s}\x00{s}", .{ rt, lower_m });
+                if (map.get(key)) |existing| return existing;
+                const slot = try alloc.create(ModelAccum);
+                slot.* = .{ .runtime = rt, .model = try alloc.dupe(u8, trimmed) };
+                try map.put(alloc, key, slot);
+                return slot;
+            }
+        }.run;
+
+        var threads_count: i64 = 0;
+        {
+            const sql = "SELECT id, project_id, COALESCE(json_extract(CAST(data AS TEXT),'$.Runtime'),''), COALESCE(json_extract(CAST(data AS TEXT),'$.Model'),'') FROM threads";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK and stmt != null) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    threads_count += 1;
+                    const tid = try tmp.dupe(u8, sqlite.columnSlice(stmt.?, 0));
+                    const pid = try tmp.dupe(u8, sqlite.columnSlice(stmt.?, 1));
+                    const rt_raw = sqlite.columnSlice(stmt.?, 2);
+                    const model_raw = sqlite.columnSlice(stmt.?, 3);
+                    const ra = try ensureRt(tmp, &rt_map, rt_raw);
+                    ra.threads += 1;
+                    if (try ensureProj(tmp, &proj_map, pid)) |ps| ps.threads += 1;
+                    try thread_map.put(tmp, tid, .{
+                        .runtime = ra.runtime,
+                        .model = try tmp.dupe(u8, std.mem.trim(u8, model_raw, " \t\r\n")),
+                        .project_id = pid,
+                    });
+                }
+            }
+        }
+
+        const RunMeta = struct {
+            thread_id: []const u8,
+            day_key: []const u8,
+            dur_ms: i64,
+        };
+        var run_map: std.StringHashMapUnmanaged(RunMeta) = .empty;
+        var completed_runs: i64 = 0;
+        var active_runs: i64 = 0;
+        var failed_runs: i64 = 0;
+        var total_duration_ms: i64 = 0;
+
+        {
+            const sql = "SELECT id, thread_id, state, COALESCE(json_extract(CAST(data AS TEXT),'$.CreatedAt'),''), COALESCE(json_extract(CAST(data AS TEXT),'$.StartedAt'),''), COALESCE(json_extract(CAST(data AS TEXT),'$.FinishedAt'),'') FROM runs";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK and stmt != null) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    const rid = try tmp.dupe(u8, sqlite.columnSlice(stmt.?, 0));
+                    const tid = try tmp.dupe(u8, sqlite.columnSlice(stmt.?, 1));
+                    const state = sqlite.columnSlice(stmt.?, 2);
+                    const created_ms = parseRfc3339Ms(sqlite.columnSlice(stmt.?, 3));
+                    const started_ms = parseRfc3339Ms(sqlite.columnSlice(stmt.?, 4));
+                    const finished_ms = parseRfc3339Ms(sqlite.columnSlice(stmt.?, 5));
+                    const ts_ms = created_ms orelse started_ms orelse finished_ms;
+
+                    var day_key: []const u8 = "";
+                    var lt_opt: ?UsageLocalTime = null;
+                    if (ts_ms) |ms| {
+                        if (UsageLocalTime.from(@divTrunc(ms, 1000))) |lt| {
+                            lt_opt = lt;
+                            var dbuf: [10]u8 = undefined;
+                            day_key = try tmp.dupe(u8, formatLocalDateBuf(lt, &dbuf));
+                        }
+                    }
+                    var dur_ms: i64 = 0;
+                    if (started_ms != null and finished_ms != null and finished_ms.? > started_ms.?) {
+                        dur_ms = finished_ms.? - started_ms.?;
+                    }
+                    try run_map.put(tmp, rid, .{ .thread_id = tid, .day_key = day_key, .dur_ms = dur_ms });
+
+                    if (std.mem.eql(u8, state, "completed")) {
+                        completed_runs += 1;
+                    } else if (std.mem.eql(u8, state, "running") or std.mem.eql(u8, state, "dispatching") or std.mem.eql(u8, state, "cancelling")) {
+                        active_runs += 1;
+                    } else if (std.mem.eql(u8, state, "failed") or std.mem.eql(u8, state, "error") or std.mem.eql(u8, state, "interrupted")) {
+                        failed_runs += 1;
+                    }
+                    if (dur_ms > 0) total_duration_ms += dur_ms;
+
+                    if (!std.mem.eql(u8, state, "queued") and !std.mem.eql(u8, state, "cancelled")) {
+                        if (day_key.len > 0) {
+                            if (day_index.get(day_key)) |idx| daily[idx].turns += 1;
+                        }
+                        if (lt_opt) |lt| {
+                            if (lt.hour >= 0 and lt.hour < 24) hourly_turns[@intCast(lt.hour)] += 1;
+                            const wd: usize = @intCast(@mod(lt.weekday + 6, 7));
+                            weekday_turns[wd] += 1;
+                        }
+                        if (thread_map.get(tid)) |tm| {
+                            const ra = try ensureRt(tmp, &rt_map, tm.runtime);
+                            ra.turns += 1;
+                            if (dur_ms > 0) ra.dur_ms += dur_ms;
+                            if (try ensureProj(tmp, &proj_map, tm.project_id)) |ps| ps.turns += 1;
+                            if (try ensureModel(tmp, &model_map, tm.runtime, tm.model)) |ma| {
+                                ma.turns += 1;
+                                if (dur_ms > 0) ma.dur_ms += dur_ms;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var total_tokens: i64 = 0;
+        var input_tokens: i64 = 0;
+        var output_tokens: i64 = 0;
+        var cache_read_tokens: i64 = 0;
+        var cache_write_tokens: i64 = 0;
+        var usage_dur_ms: i64 = 0;
+        var global_speed_sum: f64 = 0;
+        var global_speed_count: usize = 0;
+
+        {
+            const sql = "SELECT run_id, thread_id, day_key, total_tokens, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms, tokens_per_sec FROM run_usage";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK and stmt != null) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    const rid = sqlite.columnSlice(stmt.?, 0);
+                    var tid = sqlite.columnSlice(stmt.?, 1);
+                    const stored_day = sqlite.columnSlice(stmt.?, 2);
+                    var tot = sqlite.sqlite3_column_int64(stmt.?, 3);
+                    const inp = sqlite.sqlite3_column_int64(stmt.?, 4);
+                    const out_t = sqlite.sqlite3_column_int64(stmt.?, 5);
+                    const cr = sqlite.sqlite3_column_int64(stmt.?, 6);
+                    const cw = sqlite.sqlite3_column_int64(stmt.?, 7);
+                    const dms = sqlite.sqlite3_column_int64(stmt.?, 8);
+                    const tps = sqlite.sqlite3_column_double(stmt.?, 9);
+
+                    if (tot == 0 and (inp > 0 or cr > 0 or cw > 0 or out_t > 0)) {
+                        tot = inp + cr + cw + out_t;
+                    }
+                    total_tokens += tot;
+                    input_tokens += inp;
+                    output_tokens += out_t;
+                    cache_read_tokens += cr;
+                    cache_write_tokens += cw;
+                    if (dms > 0) usage_dur_ms += dms;
+                    if (tps > 0 and !std.math.isNan(tps) and !std.math.isInf(tps)) {
+                        global_speed_sum += tps;
+                        global_speed_count += 1;
+                    }
+
+                    var day_key: []const u8 = stored_day;
+                    if (rid.len > 0) {
+                        if (run_map.get(rid)) |rm| {
+                            if (tid.len == 0) tid = rm.thread_id;
+                            if (rm.day_key.len > 0) day_key = rm.day_key;
+                        }
+                    }
+                    if (day_key.len > 0) {
+                        if (day_index.get(day_key)) |idx| {
+                            daily[idx].total_tokens += tot;
+                            daily[idx].input_tokens += inp;
+                            daily[idx].output_tokens += out_t;
+                            daily[idx].cache_read_tokens += cr;
+                            daily[idx].cache_write_tokens += cw;
+                        }
+                    }
+                    if (thread_map.get(tid)) |tm| {
+                        const ra = try ensureRt(tmp, &rt_map, tm.runtime);
+                        ra.total_tokens += tot;
+                        ra.input_tokens += inp;
+                        ra.output_tokens += out_t;
+                        ra.cache_read_tokens += cr;
+                        ra.cache_write_tokens += cw;
+                        if (tps > 0 and !std.math.isNan(tps) and !std.math.isInf(tps)) {
+                            ra.speed_sum += tps;
+                            ra.speed_count += 1;
+                        }
+                        if (try ensureProj(tmp, &proj_map, tm.project_id)) |ps| ps.total_tokens += tot;
+                        if (try ensureModel(tmp, &model_map, tm.runtime, tm.model)) |ma| {
+                            ma.total_tokens += tot;
+                            ma.input_tokens += inp;
+                            ma.output_tokens += out_t;
+                            ma.cache_read_tokens += cr;
+                            ma.cache_write_tokens += cw;
+                            if (tps > 0 and !std.math.isNan(tps) and !std.math.isInf(tps)) {
+                                ma.speed_sum += tps;
+                                ma.speed_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (usage_dur_ms > total_duration_ms) total_duration_ms = usage_dur_ms;
+        var avg_tok_per_sec: f64 = 0;
+        if (global_speed_count > 0) {
+            avg_tok_per_sec = @round((global_speed_sum / @as(f64, @floatFromInt(global_speed_count))) * 10.0) / 10.0;
+        } else if (output_tokens > 0 and total_duration_ms >= 500) {
+            avg_tok_per_sec = @round((@as(f64, @floatFromInt(output_tokens)) / (@as(f64, @floatFromInt(total_duration_ms)) / 1000.0)) * 10.0) / 10.0;
+        }
+
+        // Collect sorted lists
+        var rts_out: std.ArrayList(*RtAccum) = .empty;
+        for (canonical_rts) |cid| {
+            if (rt_map.get(cid)) |ra| try rts_out.append(tmp, ra);
+        }
+        var rt_it = rt_map.iterator();
+        while (rt_it.next()) |kv| {
+            const k = kv.key_ptr.*;
+            var is_canon = false;
+            for (canonical_rts) |cid| if (std.mem.eql(u8, k, cid)) {
+                is_canon = true;
+                break;
+            };
+            const ra = kv.value_ptr.*;
+            if (!is_canon and (ra.threads > 0 or ra.turns > 0 or ra.total_tokens > 0)) {
+                try rts_out.append(tmp, ra);
+            }
+        }
+
+        var models_out: std.ArrayList(*ModelAccum) = .empty;
+        var m_it = model_map.valueIterator();
+        while (m_it.next()) |mp| {
+            if (mp.*.turns > 0 or mp.*.total_tokens > 0) try models_out.append(tmp, mp.*);
+        }
+        std.mem.sort(*ModelAccum, models_out.items, {}, struct {
+            fn lt(_: void, x: *ModelAccum, y: *ModelAccum) bool {
+                if (x.total_tokens != y.total_tokens) return x.total_tokens > y.total_tokens;
+                if (x.turns != y.turns) return x.turns > y.turns;
+                return std.mem.lessThan(u8, x.model, y.model);
+            }
+        }.lt);
+
+        var projs_out: std.ArrayList(*ProjAccum) = .empty;
+        var p_it = proj_map.valueIterator();
+        while (p_it.next()) |pp| try projs_out.append(tmp, pp.*);
+        std.mem.sort(*ProjAccum, projs_out.items, {}, struct {
+            fn lt(_: void, x: *ProjAccum, y: *ProjAccum) bool {
+                if (x.total_tokens != y.total_tokens) return x.total_tokens > y.total_tokens;
+                if (x.turns != y.turns) return x.turns > y.turns;
+                if (x.threads != y.threads) return x.threads > y.threads;
+                return std.mem.lessThan(u8, x.project_id, y.project_id);
+            }
+        }.lt);
+
+        const a = self.allocator;
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldInt(a, &f, "projects", projects_count);
+        try rb.fieldInt(a, &f, "threads", threads_count);
+        try rb.fieldInt(a, &f, "completed_runs", completed_runs);
+        try rb.fieldInt(a, &f, "active_runs", active_runs);
+        try rb.fieldInt(a, &f, "failed_runs", failed_runs);
+        try rb.fieldInt(a, &f, "total_tokens", total_tokens);
+        try rb.fieldInt(a, &f, "input_tokens", input_tokens);
+        try rb.fieldInt(a, &f, "output_tokens", output_tokens);
+        try rb.fieldInt(a, &f, "cache_read_tokens", cache_read_tokens);
+        try rb.fieldInt(a, &f, "cache_write_tokens", cache_write_tokens);
+        try rb.fieldInt(a, &f, "total_duration_ms", total_duration_ms);
+        try appendFieldF64OneDec(&rb, a, &f, "avg_tok_per_sec", avg_tok_per_sec);
+
+        try rb.fieldKey(a, &f, "daily");
+        try rb.beginArray(a);
+        for (daily, 0..) |d, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var fd = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &fd, "date", d.date[0..10]);
+            try rb.fieldInt(a, &fd, "turns", d.turns);
+            try rb.fieldInt(a, &fd, "total_tokens", d.total_tokens);
+            try rb.fieldInt(a, &fd, "input_tokens", d.input_tokens);
+            try rb.fieldInt(a, &fd, "output_tokens", d.output_tokens);
+            try rb.fieldInt(a, &fd, "cache_read_tokens", d.cache_read_tokens);
+            try rb.fieldInt(a, &fd, "cache_write_tokens", d.cache_write_tokens);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "hourly_turns");
+        try rb.beginArray(a);
+        for (hourly_turns, 0..) |hv, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var b: [24]u8 = undefined;
+            try rb.appendRaw(a, std.fmt.bufPrint(&b, "{d}", .{hv}) catch "0");
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "weekday_turns");
+        try rb.beginArray(a);
+        for (weekday_turns, 0..) |wv, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var b: [24]u8 = undefined;
+            try rb.appendRaw(a, std.fmt.bufPrint(&b, "{d}", .{wv}) catch "0");
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "by_runtime");
+        try rb.beginArray(a);
+        for (rts_out.items, 0..) |ra, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var rt_tps: f64 = 0;
+            if (ra.speed_count > 0) {
+                rt_tps = @round((ra.speed_sum / @as(f64, @floatFromInt(ra.speed_count))) * 10.0) / 10.0;
+            } else if (ra.output_tokens > 0 and ra.dur_ms >= 500) {
+                rt_tps = @round((@as(f64, @floatFromInt(ra.output_tokens)) / (@as(f64, @floatFromInt(ra.dur_ms)) / 1000.0)) * 10.0) / 10.0;
+            }
+            var fr = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &fr, "runtime", ra.runtime);
+            try rb.fieldInt(a, &fr, "threads", ra.threads);
+            try rb.fieldInt(a, &fr, "turns", ra.turns);
+            try rb.fieldInt(a, &fr, "total_tokens", ra.total_tokens);
+            try rb.fieldInt(a, &fr, "input_tokens", ra.input_tokens);
+            try rb.fieldInt(a, &fr, "output_tokens", ra.output_tokens);
+            try rb.fieldInt(a, &fr, "cache_read_tokens", ra.cache_read_tokens);
+            try rb.fieldInt(a, &fr, "cache_write_tokens", ra.cache_write_tokens);
+            try appendFieldF64OneDec(&rb, a, &fr, "avg_tok_per_sec", rt_tps);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "by_model");
+        try rb.beginArray(a);
+        for (models_out.items, 0..) |ma, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var m_tps: f64 = 0;
+            if (ma.speed_count > 0) {
+                m_tps = @round((ma.speed_sum / @as(f64, @floatFromInt(ma.speed_count))) * 10.0) / 10.0;
+            } else if (ma.output_tokens > 0 and ma.dur_ms >= 500) {
+                m_tps = @round((@as(f64, @floatFromInt(ma.output_tokens)) / (@as(f64, @floatFromInt(ma.dur_ms)) / 1000.0)) * 10.0) / 10.0;
+            }
+            var fm = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &fm, "runtime", ma.runtime);
+            try rb.fieldString(a, &fm, "model", ma.model);
+            try rb.fieldInt(a, &fm, "turns", ma.turns);
+            try rb.fieldInt(a, &fm, "total_tokens", ma.total_tokens);
+            try rb.fieldInt(a, &fm, "input_tokens", ma.input_tokens);
+            try rb.fieldInt(a, &fm, "cache_read_tokens", ma.cache_read_tokens);
+            try rb.fieldInt(a, &fm, "cache_write_tokens", ma.cache_write_tokens);
+            try appendFieldF64OneDec(&rb, a, &fm, "avg_tok_per_sec", m_tps);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "by_project");
+        try rb.beginArray(a);
+        for (projs_out.items, 0..) |ps, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var fp = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &fp, "project_id", ps.project_id);
+            try rb.fieldInt(a, &fp, "threads", ps.threads);
+            try rb.fieldInt(a, &fp, "turns", ps.turns);
+            try rb.fieldInt(a, &fp, "total_tokens", ps.total_tokens);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        try rb.endObject(a);
+        return rb.buf.toOwnedSlice(a);
     }
 
     pub fn queryStorageStatsJsonAlloc(self: *Store) ![]u8 {
@@ -778,4 +1438,16 @@ test "SQLite 001..011 migrations + 6-domain SegmentCache skip + zero-double-serd
     try std.testing.expectEqual(@as(u16, 1), skip_view.count); // ONLY delta timeline!
     try std.testing.expect(!skip_view.mask.projects);
     try std.testing.expect(skip_view.mask.timeline);
+
+    // 3. UsageStats aggregates runs + run_usage across daily, hourly, runtime, model, project
+    try sqlite.exec(st.db, "UPDATE threads SET data='{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"codex\",\"Model\":\"gpt-5.4\"}' WHERE id='t1'");
+    try sqlite.exec(st.db, "INSERT INTO runs(id,thread_id,state,ordinal,data) VALUES('r1','t1','completed',1,'{\"ID\":\"r1\",\"ThreadID\":\"t1\",\"State\":\"completed\",\"CreatedAt\":\"2026-12-10T10:00:00Z\",\"StartedAt\":\"2026-12-10T10:00:00Z\",\"FinishedAt\":\"2026-12-10T10:00:10Z\"}')");
+    try sqlite.exec(st.db, "INSERT INTO run_usage(run_id,thread_id,runtime,model,day_key,total_tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,duration_ms,tokens_per_sec) VALUES('r1','t1','codex','gpt-5.4','2026-12-10',10000,1000,500,8500,0,10000,50.0)");
+    const stats_json = try st.queryUsageStatsJsonAlloc();
+    defer a.free(stats_json);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"total_tokens\":10000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"cache_read_tokens\":8500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"completed_runs\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"model\":\"gpt-5.4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"project_id\":\"p1\"") != null);
 }

@@ -70,7 +70,7 @@ const ColorMenu = struct {
         const inner = r.inset(.all(10));
         const input = try w.textInput(c, menu.key, rect(inner.x, inner.y, inner.w - 62, 30), menu.ed, .{ .placeholder = "#RRGGBB", .font = .{ .px = 12, .mono = true } });
         const color = l.parseHexRgb(menu.ed.text());
-        const apply = try l.glassButton(c, w.childId(menu.key, 1), rect(inner.right() - 56, inner.y, 56, 30), menu.frame.s.local("Set", "应用"), null, color != null);
+        const apply = try l.accentButton(c, w.childId(menu.key, 1), rect(inner.right() - 56, inner.y, 56, 30), menu.frame.s.local("Set", "应用"), null, color != null);
         if (input.submitted or apply) menu.result = color;
         for (menu.swatches, 0..) |sw, i| {
             const dot = rect(inner.x + l.num(i) * 27, inner.y + 39, 21, 21);
@@ -92,7 +92,8 @@ fn colorHexRow(p: *l.Pane, key: u64, title: m.Str, current: w.Color, swatches: [
     const anchor = try p.flatRow(title, "", 118, 28, true);
     if (anchor.intersect(p.view).isEmpty()) return null;
     const hit = try c.control(w.childId(key, 99), anchor, true);
-    try c.border(anchor, 8, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
+    const open_now = s.terminal_color_open == key;
+    try c.border(anchor, 8, ui.glass.glassControlBg(c.palette, hit.hovered or open_now), if (open_now) ui.theme.withAlpha(c.palette.accent, 0.75) else if (hit.hovered) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1);
     try c.border(rect(anchor.x + 8, anchor.y + 6, 16, 16), 4, current, c.palette.border_strong, 1);
     try c.labelStyled(anchor.inset(.{ .left = 30, .right = 18 }), value, .{ .px = 11.5, .mono = true });
     try c.icon(.chevron_down, rect(anchor.right() - 17, anchor.y + 9, 10, 10), c.palette.text_subtle);
@@ -172,7 +173,14 @@ pub fn paint(p: *l.Pane) !void {
     }
     try l.numericLabel(c, rect(size_area.right() - 42, size_area.y, 42, 26), try f.fmt("{d}px", .{v.size}), 12, c.palette.text);
     const cursors = [_]m.Str{ "program", "block", "bar", "underline" };
-    if (try p.segment(id("terminal.cursor"), s.local("Cursor style", "光标样式"), &.{ s.local("Program", "跟随程序"), s.local("Block", "块状"), s.local("Bar", "竖线"), s.local("Underline", "下划线") }, l.selected(&cursors, v.cursor))) |i| {
+    const cursor_labels = [_]m.Str{ s.local("Program", "跟随程序"), s.local("Block", "块状"), s.local("Bar", "竖线"), s.local("Underline", "下划线") };
+    var cursor_w: f32 = 8;
+    for (cursor_labels) |lbl| {
+        const m_sz = try c.text.measure(lbl, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0);
+        cursor_w += @ceil(m_sz.width / c.scale) + 22;
+    }
+    const cursor_r = try p.flatRow(s.local("Cursor style", "光标样式"), "", @min(p.body.w, @max(240, cursor_w)), 31, false);
+    if (try p.segmentAt(id("terminal.cursor"), cursor_r, &cursor_labels, l.selected(&cursors, v.cursor))) |i| {
         v.cursor = cursors[i];
         changed = true;
     }
@@ -192,6 +200,7 @@ pub fn paint(p: *l.Pane) !void {
         s.local("Editing Dark theme colors (saved separately from Light)", "当前编辑暗色主题配色（与亮色模式独立保存）")
     else
         s.local("Editing Light theme colors (saved separately from Dark)", "当前编辑亮色主题配色（与暗色模式独立保存）");
+    p.pad(6);
     try c.label(p.spacedRow(18, 2), mode_hint, 11.5, c.palette.text_subtle, false);
 
     const fg_swatches: [5][3]u8 = if (effective_dark)
@@ -271,7 +280,7 @@ pub fn paint(p: *l.Pane) !void {
     }
 
     const customized = raw != null or v.font.len > 0 or v.size != 13 or !m.equal(v.cursor, "program");
-    const row = p.row(@max(40, l.num(v.size) + 18));
+    const row = p.spacedRow(@max(40, l.num(v.size) + 18), 12);
     const reset_w: f32 = if (customized) @min(row.w * 0.45, 142) else 0;
     try preview(c, row.inset(.{ .right = if (customized) reset_w + 8 else 0 }), v, pal, resolved_ansi[2], percent, cursor_opacity);
     if (customized and try l.settingsGlassButton(c, id("terminal.reset"), rect(row.right() - reset_w, row.y, reset_w, row.h), s.local("Reset appearance", "重置外观"), .rotate_ccw, true)) {

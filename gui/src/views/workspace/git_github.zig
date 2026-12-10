@@ -66,6 +66,15 @@ pub const Item = struct {
     updated_at: str = "",
     body: str = "",
     comments: []const Comment = &.{},
+    head_ref: str = "",
+    base_ref: str = "",
+    additions: i64 = 0,
+    deletions: i64 = 0,
+    comments_count: i64 = 0,
+    review_decision: str = "",
+    check_summary: str = "",
+    is_current_branch: bool = false,
+    labels: []const str = &.{},
 };
 
 // ============================================================================
@@ -623,7 +632,7 @@ pub const State = struct {
             .pr_body = pr_body,
         };
         s.commit_list.setEstimatedHeight(58);
-        s.hub_list.setEstimatedHeight(62);
+        s.hub_list.setEstimatedHeight(74);
         return s;
     }
 
@@ -754,8 +763,9 @@ pub const State = struct {
 
     fn findCheckLog(s: *const State, check: protocol.GitHubCheck) ?protocol.GitHubCheckLogResult {
         for (s.check_logs) |entry| {
-            if (check.RunID.len > 0 and std.mem.eql(u8, entry.RunID, check.RunID) and std.mem.eql(u8, entry.Name, check.Name)) return entry;
-            if (std.mem.eql(u8, entry.Name, check.Name)) return entry;
+            const ename = if (entry.CheckName.len > 0) entry.CheckName else entry.Name;
+            if (check.RunID.len > 0 and std.mem.eql(u8, entry.RunID, check.RunID) and std.mem.eql(u8, ename, check.Name)) return entry;
+            if (std.mem.eql(u8, ename, check.Name)) return entry;
         }
         return null;
     }
@@ -767,8 +777,12 @@ fn rows(c: *C) *Rows {
 }
 
 fn rowSurface(c: *C, r: Rect, interaction: w.Interaction, selected: bool) !void {
-    if (selected or interaction.hovered or interaction.focused) {
-        try c.border(r.inset(.all(2)), 8, if (selected) c.palette.accent_surface else c.palette.surface_hover, if (interaction.focused) c.palette.focus else c.palette.border_subtle, 1);
+    const q = r.inset(.all(2));
+    if (selected or interaction.hovered) {
+        try ui.glass.paintGlassRowHighlight(c, q, 8, if (selected) 1 else 0, 1);
+    }
+    if (interaction.focused and c.focus_visible) {
+        try c.border(q, 8, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
     }
 }
 
@@ -857,6 +871,10 @@ const repo_ops = [_]ws.GitOpKind{
 };
 
 fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
+    const p = c.palette;
+    const bar_r = rect(r.x, r.y, r.w, 38);
+    try c.box(bar_r, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
+    try c.box(rect(bar_r.x, bar_r.bottom() - 1, bar_r.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
     const branches = s.log.branches orelse &.{};
     const labels = try c.temp().alloc(str, branches.len);
     var current: usize = branches.len;
@@ -864,26 +882,37 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
         label.* = b.name;
         if (b.current or std.mem.eql(u8, s.log.current_branch, b.name)) current = i;
     }
-    const width = @min(66, (r.w - 16) / 6);
-    const ops_w = @min(82, (r.w - 16) / 6);
-    const sidebar_w: f32 = 28;
-    const sidebar_btn = rect(r.x + 6, r.y + 5, sidebar_w, 30);
+    const width = @min(62, (r.w - 16) / 7);
+    const ops_w = @min(78, (r.w - 16) / 6);
+    const sidebar_w: f32 = 26;
+    const btn_y = r.y + 6;
+    const sidebar_btn = rect(r.x + 6, btn_y, sidebar_w, 26);
     if ((try w.iconButton(c, ids.branch_sidebar_toggle, sidebar_btn, .panel_left, .{ .active = s.branch_sidebar_open, .tooltip = tr(s.language, "Toggle branch sidebar", "切换分支侧边栏") })).clicked) {
         s.branch_sidebar_open = !s.branch_sidebar_open;
         c.requestFrame();
     }
-    const branch_x = sidebar_btn.right() + 4;
-    const branch_rect = rect(branch_x, r.y + 5, @max(80, @min(210, r.right() - branch_x - width * 3 - ops_w - 18)), 30);
+    const fp_btn = rect(sidebar_btn.right() + 3, btn_y, 26, 26);
+    if ((try w.iconButton(c, id("git.first_parent"), fp_btn, .git_commit, .{ .active = s.first_parent, .tooltip = tr(s.language, "First-parent history only", "仅显示主线提交") })).clicked) {
+        s.first_parent = !s.first_parent;
+        sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
+        c.requestFrame();
+    }
+    const ref_btn = rect(fp_btn.right() + 3, btn_y, 26, 26);
+    if ((try w.iconButton(c, id("git.log.refresh"), ref_btn, .refresh, .{ .tooltip = tr(s.language, "Refresh Git log", "刷新 Git 记录") })).clicked) {
+        sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
+    }
+    const branch_x = ref_btn.right() + 4;
+    const branch_rect = rect(branch_x, btn_y, @max(72, @min(190, r.right() - branch_x - width * 3 - ops_w - 16)), 26);
     if (branches.len > 0) {
         const options = if (current == branches.len) try std.mem.concat(c.temp(), str, &.{ labels, &.{if (s.log.detached) tr(s.language, "Detached HEAD", "分离的 HEAD") else tr(s.language, "Switch branch", "切换分支")} }) else labels;
         const pick = try w.dropdown(c, ids.branch, branch_rect, options, current, &s.branch_open);
         if (pick.changed and pick.index < branches.len) sink.emit(.{ .git_checkout = branches[pick.index] });
     } else {
-        try c.label(branch_rect, if (s.log.current_branch.len != 0) s.log.current_branch else tr(s.language, "Branches", "分支"), 13, c.palette.text_muted, false);
+        try c.label(branch_rect, if (s.log.current_branch.len != 0) s.log.current_branch else tr(s.language, "Branches", "分支"), 12.5, p.text_muted, false);
     }
 
     // All 14 git.action operations dropdown
-    const ops_rect = rect(r.right() - 8 - width * 3 - ops_w - 4, r.y + 5, ops_w, 30);
+    const ops_rect = rect(r.right() - 8 - width * 3 - ops_w - 4, btn_y, ops_w, 26);
     var op_labels: [repo_ops.len]str = undefined;
     for (repo_ops, &op_labels) |op, *lbl| lbl.* = opLabel(s.language, op);
     const ops_options = try std.mem.concat(c.temp(), str, &.{ &op_labels, &.{tr(s.language, "Actions", "操作")} });
@@ -896,7 +925,7 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
 
     inline for (.{ tr(s.language, "Push", "推送"), tr(s.language, "Pull", "拉取"), tr(s.language, "Fetch", "获取") }, .{ .push, .pull, .fetch }, .{ ids.push, ids.pull, ids.fetch }, 0..) |label, command, control, i| {
-        const tile = rect(r.right() - 8 - width * @as(f32, 3 - i), r.y + 5, width - 2, 30);
+        const tile = rect(r.right() - 8 - width * @as(f32, 3 - i), btn_y, width - 2, 26);
         if ((try w.button(c, control, tile, .{ .label = label, .variant = .ghost, .disabled = !s.log.is_git })).clicked)
             sink.emit(.{ .git_sync = command });
     }
@@ -920,7 +949,7 @@ fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
     var submitted = false;
     if (op.needs_input) {
         const label_w = @min(150, inner.w * 0.30);
-        try c.labelWeight(rect(inner.x, inner.y, label_w, inner.h), title_txt, 12, .semibold, p.text, false);
+        try c.labelWeight(rect(inner.x, inner.y, label_w, inner.h), title_txt, 12, .medium, p.text, false);
         const input_r = rect(inner.x + label_w + 6, inner.y, @max(60, confirm_r.x - inner.x - label_w - 12), inner.h);
         const res = try w.textInput(c, ids.op_input, input_r, &s.op_input, .{
             .placeholder = switch (op.op) {
@@ -935,7 +964,7 @@ fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
         submitted = res.submitted;
     } else {
         const msg = try std.fmt.allocPrint(c.temp(), "{s}: {s}?", .{ tr(s.language, "Confirm destructive action", "确认危险操作"), title_txt });
-        try c.labelWeight(rect(inner.x, inner.y, @max(0, confirm_r.x - inner.x - 8), inner.h), msg, 12, .semibold, p.danger, false);
+        try c.labelWeight(rect(inner.x, inner.y, @max(0, confirm_r.x - inner.x - 8), inner.h), msg, 12, .medium, p.danger, false);
     }
     const val = std.mem.trim(u8, s.op_input.text(), " \t\r\n");
     const can_confirm = !op.needs_input or val.len > 0;
@@ -945,7 +974,7 @@ fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
         .disabled = !can_confirm,
     });
     if ((confirm.clicked or submitted) and can_confirm) {
-        const target_copy = try c.temp().dupe(u8, if (op.op == .restore_file and val.len > 0) val else op.target);
+        const target_copy = try c.temp().dupe(u8, op.target);
         const name_copy = try c.temp().dupe(u8, val);
         const kind = op.op;
         s.clearPendingOp();
@@ -959,8 +988,7 @@ fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
 
 fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
-    try c.box(r, 0, p.sidebar);
-    try c.box(rect(r.right() - 1, r.y, 1, r.h), 0, p.border);
+    try c.box(rect(r.right() - 1, r.y, 1, r.h), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
     try c.labelWeight(rect(r.x + 10, r.y + 6, r.w - 20, 24), tr(s.language, "Branches", "分支列表"), 12.5, .semibold, p.text, false);
     const list_r = rect(r.x + 4, r.y + 34, r.w - 9, @max(0, r.h - 38));
     const branches = s.log.branches orelse &.{};
@@ -991,7 +1019,7 @@ fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
         const row = rect(list_r.x, y, list_r.w, 26);
         const hit = try c.control(if (i == 0) id("sidebar.all") else id("sidebar.head"), row, true);
         const selected = std.mem.eql(u8, branch, s.log.branch_filter);
-        if (selected or hit.hovered) try c.box(row, 8, if (selected) p.sidebar_row_selected else p.surface_hover);
+        if (selected or hit.hovered) try ui.glass.paintGlassRowHighlight(c, row, 7, if (selected) 1 else 0, 1);
         try c.label(row.inset(.symmetric(8, 0)), if (i == 0) tr(s.language, "All", "全部") else "HEAD", 12, if (selected) p.accent else p.text, false);
         if (hit.clicked) sink.emit(.{ .git_log_query = .{ .branch = branch, .query = s.log_search.text(), .first_parent = s.first_parent } });
         y += 26;
@@ -1000,7 +1028,7 @@ fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
         const header = rect(list_r.x, y, list_r.w, 24);
         if ((try c.control(w.childId(id("sidebar.group"), group), header, true)).clicked) s.branch_collapsed[group] = !s.branch_collapsed[group];
         try c.icon(if (s.branch_collapsed[group]) .chevron_right else .chevron_down, rect(header.x + 5, y + 6.5, 11, 11), p.icon_muted);
-        try c.labelWeight(rect(header.x + 21, y, header.w - 48, 24), if (group == 0) tr(s.language, "Local branches", "本地分支") else tr(s.language, "Remote branches", "远程分支"), 10.5, w.numericWeight(640), p.text_muted, false);
+        try c.labelWeight(rect(header.x + 21, y, header.w - 48, 24), if (group == 0) tr(s.language, "Local branches", "本地分支") else tr(s.language, "Remote branches", "远程分支"), 10.5, .medium, p.text_muted, false);
         try c.labelStyled(rect(header.right() - 25, y, 20, 24), try std.fmt.allocPrint(c.temp(), "{d}", .{count}), .{ .px = 10, .mono = true, .align_x = .right, .color = p.text_muted });
         y += 24;
         if (s.branch_collapsed[group]) continue;
@@ -1008,14 +1036,16 @@ fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
             if (@intFromBool(br.remote) != group) continue;
             const row = rect(list_r.x, y, list_r.w, 26);
             const selected = std.mem.eql(u8, s.log.branch_filter, br.name);
-            const hit = try c.control(w.childId(id("sidebar.branch"), bi), rect(row.x, row.y, row.w - 24, row.h), true);
-            if (selected or hit.hovered) try c.box(row, 6, if (selected) p.accent_surface else p.surface_hover);
-            try c.icon(if (br.remote) .globe else .git_branch, rect(row.x + 6, row.y + 6, 13, 13), if (br.current) p.accent else p.icon_muted);
-            try c.label(rect(row.x + 23, row.y, @max(0, row.w - 48), row.h), br.name, 12, if (br.current or selected) p.text else p.text_muted, false);
+            const can_delete = !br.current and !br.remote;
+            const hit = try c.control(w.childId(id("sidebar.branch"), bi), rect(row.x, row.y, row.w - (if (can_delete) @as(f32, 24) else 0), row.h), true);
+            if (selected or hit.hovered) try ui.glass.paintGlassRowHighlight(c, row, 7, if (selected) 1 else 0, 1);
+            try c.icon(if (br.remote) .globe else .git_branch, rect(row.x + 6, row.y + 6.5, 13, 13), if (br.current) p.accent else p.icon_muted);
+            try c.labelStyled(rect(row.x + 23, row.y, @max(0, row.w - (if (can_delete) @as(f32, 48) else 26)), row.h), br.name, .{ .px = 11.5, .mono = true, .color = if (br.current or selected) p.text else p.text_muted, .ellipsis = true });
             if (hit.clicked) {
-                sink.emit(.{ .git_log_query = .{ .branch = br.name, .query = s.log_search.text(), .skip = 0, .first_parent = s.first_parent } });
+                const next_branch = if (selected) "" else br.name;
+                sink.emit(.{ .git_log_query = .{ .branch = next_branch, .query = s.log_search.text(), .skip = 0, .first_parent = s.first_parent } });
             }
-            if (!br.current) {
+            if (can_delete) {
                 if ((try w.iconButton(c, w.childId(id("sidebar.del"), bi), rect(row.right() - 22, row.y + 2, 20, 22), .trash, .{ .tooltip = tr(s.language, "Delete branch", "删除分支") })).clicked) {
                     try s.beginGitOp(.delete_branch, br.name, "", sink);
                 }
@@ -1031,10 +1061,31 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     // Search commits + ahead/behind status bar
     const search_bar = rect(r.x + 8, top + 2, r.w - 16, 30);
     const search_w = @max(120, search_bar.w - (if (s.log.ahead > 0 or s.log.behind > 0) @as(f32, 92) else 0));
-    const search_res = try w.textInput(c, ids.log_search, rect(search_bar.x, search_bar.y, search_w, 28), &s.log_search, .{
+    const search_r = rect(search_bar.x, search_bar.y, search_w, 28);
+    const has_log_q = s.log_search.text().len > 0;
+    for (c.events.items) |ev| if (ev.target == ids.log_search and ev.input == .key and ev.input.key.code == .escape and has_log_q) {
+        try s.log_search.setText("");
+        sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = "", .skip = 0, .first_parent = s.first_parent } });
+        c.requestFrame();
+    };
+    const search_res = try w.textInput(c, ids.log_search, search_r, &s.log_search, .{
         .placeholder = tr(s.language, "Search commits, hash, author…", "搜索提交信息、哈希、作者…"),
         .font = .{ .px = 12 },
+        .leading_inset = 20,
+        .trailing_inset = if (has_log_q) 22 else 0,
     });
+    try c.icon(.search, rect(search_r.x + 9, search_r.y + 7.5, 13, 13), c.palette.icon_muted);
+    if (has_log_q) {
+        const clr = rect(search_r.right() - 23, search_r.y + 5, 18, 18);
+        const ch = try c.control(ids.log_search + 101, clr, true);
+        if (ch.hovered) try c.box(clr, 9, ui.glass.glassHoverBg(c.palette));
+        try c.icon(.x, clr.inset(.all(4)), if (ch.hovered) c.palette.text else c.palette.text_muted);
+        if (ch.clicked) {
+            try s.log_search.setText("");
+            sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = "", .skip = 0, .first_parent = s.first_parent } });
+            c.requestFrame();
+        }
+    }
     if (search_res.submitted) {
         sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
     }
@@ -1119,8 +1170,9 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
         }
         if (restore_w > 0) {
             const cur_file = file_names[@min(s.preview_file, file_names.len - 1)];
+            const commit_hash = if (s.commit_index < commits.len) commits[s.commit_index].hash else "";
             if ((try w.button(c, ids.restore_file, rect(panel.right() - restore_w - 8, panel.y + 4, restore_w, 27), .{ .variant = .ghost, .label = tr(s.language, "Restore", "恢复文件") })).clicked) {
-                try s.beginGitOp(.restore_file, cur_file, cur_file, sink);
+                try s.beginGitOp(.restore_file, commit_hash, cur_file, sink);
                 c.requestFrame();
             }
         }
@@ -1191,19 +1243,98 @@ fn hubRow(c: *C, index: usize, r: Rect) !void {
         c.requestFrame();
     }
     const selected = if (s.selected_item) |k| std.meta.eql(k, key) else false;
-    try rowSurface(c, r, hit, selected);
-    try w.badge(c, rect(r.x + 10, r.y + 11, 55, 18), item.status.label(s.language), item.status.tone());
-    try c.label(rect(r.x + 74, r.y + 6, @max(0, r.w - 90), 24), item.title, 14, c.palette.text, false);
-    if (item.author.len > 0) try paintAvatarPill(c, s, r.x + 74, r.y + 32, 18, item.author);
-    const meta_x = if (item.author.len > 0) r.x + 97 else r.x + 74;
-    const meta = try std.fmt.allocPrint(c.temp(), "#{d}  {s}  {s}", .{ item.number, item.author, item.updated_at });
-    try c.label(rect(meta_x, r.y + 30, @max(0, r.right() - meta_x - 10), 21), meta, 12, c.palette.text_muted, false);
+    try rowSurface(c, r, hit, selected or item.is_current_branch);
+    const p = c.palette;
+    const lang = s.language;
+    const is_pr = s.hub_tab == .pull_requests;
+    try w.badge(c, rect(r.x + 10, r.y + 8, 52, 18), item.status.label(lang), item.status.tone());
+
+    // Right-side status chips on row 1 (CI check summary + Current branch)
+    var right_x = r.right() - 10;
+    if (is_pr and item.check_summary.len > 0 and !std.ascii.eqlIgnoreCase(item.check_summary, "none")) {
+        const ci_fail = std.ascii.eqlIgnoreCase(item.check_summary, "fail") or std.ascii.eqlIgnoreCase(item.check_summary, "failure");
+        const ci_pass = std.ascii.eqlIgnoreCase(item.check_summary, "pass") or std.ascii.eqlIgnoreCase(item.check_summary, "success");
+        const ci_lbl = if (ci_fail) tr(lang, "Failed", "失败") else if (ci_pass) tr(lang, "Checks ✓", "检查 ✓") else tr(lang, "Pending", "进行中");
+        const ci_tone: w.Tone = if (ci_fail) .danger else if (ci_pass) .success else .warning;
+        const ci_w: f32 = @ceil((try c.text.measure(ci_lbl, .{ .px = 10.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 12;
+        if (right_x - ci_w > r.x + 140) {
+            right_x -= ci_w;
+            try w.badge(c, rect(right_x, r.y + 8, ci_w, 18), ci_lbl, ci_tone);
+            right_x -= 4;
+        }
+    }
+    if (is_pr and item.is_current_branch) {
+        const cur_lbl = tr(lang, "Current branch", "当前分支");
+        const cur_w: f32 = @ceil((try c.text.measure(cur_lbl, .{ .px = 10.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 12;
+        if (right_x - cur_w > r.x + 140) {
+            right_x -= cur_w;
+            try w.badge(c, rect(right_x, r.y + 8, cur_w, 18), cur_lbl, .accent);
+            right_x -= 6;
+        }
+    }
+
+    try c.labelStyled(rect(r.x + 68, r.y + 5, @max(0, right_x - (r.x + 68)), 22), item.title, .{ .px = 13, .weight = w.numericWeight(560), .color = p.text, .ellipsis = true });
+
+    // Row 2: PR branch + diff delta (or Issue labels)
+    const has_branch = is_pr and item.head_ref.len > 0;
+    const row2_y = r.y + 28;
+    if (has_branch) {
+        var delta_right = r.right() - 10;
+        if (item.deletions > 0) {
+            const d_str = try std.fmt.allocPrint(c.temp(), "-{d}", .{item.deletions});
+            const dw = @ceil((try c.text.measure(d_str, .{ .px = 10.5 * c.scale, .mono = true, .weight = .medium }, 0)).width / c.scale) + 2;
+            delta_right -= dw;
+            try c.labelStyled(rect(delta_right, row2_y, dw, 16), d_str, .{ .px = 10.5, .mono = true, .weight = .medium, .color = p.danger });
+            delta_right -= 5;
+        }
+        if (item.additions > 0) {
+            const a_str = try std.fmt.allocPrint(c.temp(), "+{d}", .{item.additions});
+            const aw = @ceil((try c.text.measure(a_str, .{ .px = 10.5 * c.scale, .mono = true, .weight = .medium }, 0)).width / c.scale) + 2;
+            delta_right -= aw;
+            try c.labelStyled(rect(delta_right, row2_y, aw, 16), a_str, .{ .px = 10.5, .mono = true, .weight = .medium, .color = p.success });
+            delta_right -= 8;
+        }
+        const br = if (item.base_ref.len > 0)
+            try std.fmt.allocPrint(c.temp(), "{s} → {s}", .{ item.head_ref, item.base_ref })
+        else
+            item.head_ref;
+        try c.labelStyled(rect(r.x + 68, row2_y, @max(0, delta_right - (r.x + 68)), 16), br, .{ .px = 10.5, .mono = true, .color = p.text_subtle, .ellipsis = true });
+    }
+
+    // Row 3: avatar + #number + author + review decision + comments + date
+    const row3_y = if (has_branch) r.y + 47 else r.y + 32;
+    if (item.author.len > 0) try paintAvatarPill(c, s, r.x + 68, row3_y, 18, item.author);
+    var meta_x = if (item.author.len > 0) r.x + 91 else r.x + 68;
+    var meta_right = r.right() - 10;
+    if (is_pr and item.review_decision.len > 0) {
+        const rev_ok = std.ascii.eqlIgnoreCase(item.review_decision, "APPROVED");
+        const rev_chg = std.ascii.eqlIgnoreCase(item.review_decision, "CHANGES_REQUESTED");
+        const rev_lbl = if (rev_ok) tr(lang, "Approved", "已批准") else if (rev_chg) tr(lang, "Changes requested", "需修改") else tr(lang, "Review needed", "待审查");
+        const rev_tone: w.Tone = if (rev_ok) .success else if (rev_chg) .danger else .neutral;
+        const rev_w: f32 = @ceil((try c.text.measure(rev_lbl, .{ .px = 10 * c.scale, .weight = .medium }, 0)).width / c.scale) + 10;
+        if (meta_right - rev_w > meta_x + 80) {
+            meta_right -= rev_w;
+            try w.badge(c, rect(meta_right, row3_y + 1, rev_w, 16), rev_lbl, rev_tone);
+            meta_right -= 6;
+        }
+    }
+    const meta = if (item.comments_count > 0)
+        try std.fmt.allocPrint(c.temp(), "#{d}  {s}  ·  {d} {s}  ·  {s}", .{ item.number, item.author, item.comments_count, tr(lang, "comments", "评论"), item.updated_at })
+    else
+        try std.fmt.allocPrint(c.temp(), "#{d}  {s}  {s}", .{ item.number, item.author, item.updated_at });
+    try c.labelStyled(rect(meta_x, row3_y, @max(0, meta_right - meta_x), 18), meta, .{ .px = 11.5, .color = p.text_muted, .ellipsis = true });
+    meta_x = meta_x; // keep clean
+    try c.box(rect(r.x + 10, r.bottom() - 1, @max(0, r.w - 20), 1), 0, ui.theme.withAlpha(p.border_subtle, 0.55));
 }
 
 fn checkIsFail(ch: protocol.GitHubCheck) bool {
     return std.ascii.eqlIgnoreCase(ch.Conclusion, "FAILURE") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "TIMED_OUT") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "ACTION_REQUIRED") or
+        std.ascii.eqlIgnoreCase(ch.Conclusion, "CANCELLED") or
+        std.ascii.eqlIgnoreCase(ch.Conclusion, "STARTUP_FAILURE") or
+        std.ascii.eqlIgnoreCase(ch.Conclusion, "STALE") or
+        std.ascii.eqlIgnoreCase(ch.Conclusion, "ERROR") or
         std.ascii.eqlIgnoreCase(ch.Status, "failed");
 }
 
@@ -1217,7 +1348,7 @@ fn checkIsPass(ch: protocol.GitHubCheck) bool {
 fn paintCreatePRForm(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
-    try c.border(r.inset(.all(6)), 10, p.panel_opaque, p.border_strong, 1);
+    try c.border(r.inset(.all(6)), 10, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
     const inner = r.inset(.all(14));
     try c.labelWeight(rect(inner.x, inner.y, inner.w - 30, 24), tr(lang, "Create Pull Request", "创建拉取请求"), 14.5, .semibold, p.text, false);
     if ((try w.iconButton(c, ids.pr_create_cancel, rect(inner.right() - 26, inner.y, 26, 26), .x, .{ .tooltip = tr(lang, "Close", "关闭") })).clicked) {
@@ -1279,7 +1410,7 @@ fn paintPRConversation(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail
         if (y + rev_h >= area.y and y <= area.bottom()) {
             try c.border(rect(area.x, y, area.w, rev_h), 8, p.surface, p.border_subtle, 1);
             try paintAvatarPill(c, s, area.x + 8, y + 5, 18, rev.Author);
-            try c.labelWeight(rect(area.x + 32, y + 4, 120, 20), rev.Author, 12, .semibold, p.text, false);
+            try c.labelWeight(rect(area.x + 32, y + 4, 120, 20), rev.Author, 12, .medium, p.text, false);
             const tone: w.Tone = if (std.ascii.eqlIgnoreCase(rev.State, "APPROVED")) .success else if (std.ascii.eqlIgnoreCase(rev.State, "CHANGES_REQUESTED")) .danger else .neutral;
             try w.badge(c, rect(area.right() - 124, y + 5, 116, 18), rev.State, tone);
             if (rev.Body.len > 0) {
@@ -1294,7 +1425,7 @@ fn paintPRConversation(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail
     for (comments) |cm| {
         if (y + 24 >= area.y and y <= area.bottom()) {
             try paintAvatarPill(c, s, area.x, y + 2, 18, cm.Author);
-            try c.labelWeight(rect(area.x + 24, y, area.w - 24, 22), cm.Author, 12.5, .semibold, p.text, false);
+            try c.labelWeight(rect(area.x + 24, y, area.w - 24, 22), cm.Author, 12.5, .medium, p.text, false);
         }
         y += 24;
         y += try md_preview.paintSnippet(c, rect(area.x + 6, area.y, area.w - 6, area.h), y, cm.Body, lang) + 8;
@@ -1331,9 +1462,11 @@ fn paintPRConversation(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail
                 }
                 for (th_comments) |tc| {
                     try paintAvatarPill(c, s, card.x + 8, ty + 2, 16, tc.Author);
-                    try c.labelWeight(rect(card.x + 28, ty, card.w - 36, 16), tc.Author, 11.5, .semibold, p.text, false);
-                    try c.label(rect(card.x + 28, ty + 16, card.w - 36, 18), tc.Body, 12, p.text_muted, false);
-                    ty += 38;
+                    try c.labelWeight(rect(card.x + 28, ty, card.w - 36, 16), tc.Author, 11.5, .medium, p.text, false);
+                    var body_l = try c.text.layoutLines(c.temp(), tc.Body, .{ .px = 12 * c.scale }, @max(1, (card.w - 36) * c.scale), .word, false);
+                    defer body_l.deinit();
+                    try body_l.emitGlyphs(c.scene, (card.x + 28) * c.scale, (ty + 17) * c.scale, p.text_muted);
+                    ty += @max(38, 19 + body_l.metrics.height / c.scale + 4);
                 }
                 const rep_ed = try s.threadReplyEditor(th.ID);
                 const rep_in = rect(card.x + 8, card.bottom() - 32, @max(40, card.w - 84), 26);
@@ -1375,7 +1508,7 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
             fail_count,
             tr(lang, "failed", "失败"),
         });
-        try c.labelWeight(rect(area.x, y + 4, @max(0, area.w - 154), 22), sum_txt, 12.5, .semibold, if (fail_count > 0) p.danger else p.success, false);
+        try c.labelWeight(rect(area.x, y + 4, @max(0, area.w - 154), 22), sum_txt, 12.5, .medium, if (fail_count > 0) p.danger else p.success, false);
         if (fail_count > 0) {
             if ((try w.button(c, ids.agent_fix_all, rect(area.right() - 148, y, 148, 26), .{ .variant = .primary, .leading = .sparkles, .label = tr(lang, "Fix with Agent", "智能体一键修复") })).clicked) {
                 sink.emit(.{ .github_agent_fix = .{ .pr_number = pr.Number, .kind = .check } });
@@ -1402,11 +1535,11 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
                 }
                 c.requestFrame();
             }
-            try c.border(card, 9, if (hit.hovered) p.surface_hover else p.surface, if (failed) ui.theme.withAlpha(p.danger, 0.45) else p.border_subtle, 1);
+            try c.border(card, 9, if (hit.hovered) ui.glass.glassHoverBg(p) else ui.glass.glassCardFill(p), if (failed) ui.theme.withAlpha(p.danger, 0.45) else ui.glass.glassCardBorder(p), 1);
             const tone: w.Tone = if (failed) .danger else if (passed) .success else .warning;
             const icon: w.IconId = if (failed) .circle_alert else if (passed) .check_circle else .clock;
             try c.icon(icon, rect(card.x + 10, card.y + 16, 16, 16), if (failed) p.danger else if (passed) p.success else p.warning);
-            try c.labelWeight(rect(card.x + 32, card.y + 6, @max(0, card.w - 172), 20), ch.Name, 12.5, .semibold, p.text, false);
+            try c.labelWeight(rect(card.x + 32, card.y + 6, @max(0, card.w - 172), 20), ch.Name, 12.5, .medium, p.text, false);
             const sub = if (ch.Workflow.len > 0) ch.Workflow else ch.Summary;
             try c.label(rect(card.x + 32, card.y + 26, @max(0, card.w - 172), 18), if (sub.len > 0) sub else ch.Status, 11, p.text_muted, false);
             if (failed) {
@@ -1424,7 +1557,15 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
                     (if (lr.Error.len > 0) lr.Error else if (lr.Log.len > 0) lr.Log else tr(lang, "Empty log output.", "日志输出为空。"))
                 else
                     tr(lang, "Loading check log…", "正在加载检查日志…");
-                try c.labelStyled(log_r.inset(.all(6)), text, .{ .px = 11, .mono = true, .color = p.text_muted });
+                const inner_log = log_r.inset(.all(6));
+                var log_l = try c.text.layoutLines(c.temp(), text, .{ .px = 11 * c.scale, .mono = true }, @max(1, inner_log.w * c.scale), .word, false);
+                defer log_l.deinit();
+                const old_c = c.layer.clip;
+                c.layer.clip = old_c.intersect(inner_log);
+                try c.scene.pushClip(c.pixels(inner_log), 0);
+                try log_l.emitGlyphs(c.scene, inner_log.x * c.scale, inner_log.y * c.scale, p.text_muted);
+                c.scene.popClip() catch unreachable;
+                c.layer.clip = old_c;
             }
         }
         y += card_h + 8;
@@ -1446,7 +1587,7 @@ fn paintPRFilesTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, si
         const row = rect(area.x, y, area.w, 34);
         if (row.bottom() >= area.y and row.y <= area.bottom()) {
             const hit = try c.control(w.childId(id("pr.file"), fi), row, true);
-            if (hit.hovered) try c.box(row, 6, p.surface_hover);
+            if (hit.hovered) try c.box(row, 6, ui.glass.glassHoverBg(p));
             if (hit.clicked) sink.emit(.{ .open_file = f.Path });
             const st = if (f.Status.len > 0) f.Status[0..1] else "M";
             const tone: w.Tone = switch (st[0]) {
@@ -1489,7 +1630,7 @@ fn legacyConversation(c: *C, region: Rect, s: *State, item: Item) !void {
     for (item.comments) |comment| {
         if (y + 22 >= area.y and y <= area.bottom()) {
             try paintAvatarPill(c, s, area.x, y + 2, 16, comment.author);
-            try c.labelWeight(rect(area.x + 22, y, area.w - 22, 20), comment.author, 12, .semibold, c.palette.text_muted, false);
+            try c.labelWeight(rect(area.x + 22, y, area.w - 22, 20), comment.author, 12, .medium, c.palette.text_muted, false);
         }
         y += 22;
         y += try md_preview.paintSnippet(c, area, y, comment.body, s.language) + 6;
@@ -1514,7 +1655,7 @@ fn detailNav(c: *C, r: Rect, s: *State, key: ItemKey) !?Rect {
     if (hit.hovered) try c.box(back, 7, ui.theme.withAlpha(c.palette.surface_hover, 0.6));
     try c.icon(.chevron_left, rect(back.x + 2, back.y + 5.25, 13.5, 13.5), c.palette.text_muted);
     if (back_w > 26) try c.labelWeight(back.inset(.{ .left = 18.5 }), label, 11.5, w.numericWeight(540), c.palette.text_muted, false);
-    try c.labelStyled(rect(back.right() + 6, nav.y, 48, 28), try std.fmt.allocPrint(c.temp(), "#{d}", .{key.number}), .{ .px = 11.5, .mono = true, .weight = .semibold, .color = c.palette.text_muted });
+    try c.labelStyled(rect(back.right() + 6, nav.y, 48, 28), try std.fmt.allocPrint(c.temp(), "#{d}", .{key.number}), .{ .px = 11.5, .mono = true, .weight = .medium, .color = c.palette.text_muted });
     if (hit.clicked) {
         s.selected_item = null;
         s.issue_more = false;
@@ -1526,8 +1667,6 @@ fn detailNav(c: *C, r: Rect, s: *State, key: ItemKey) !?Rect {
 fn prDetailDrawer(c: *C, r: Rect, s: *State, key: ItemKey, pr: protocol.GitHubPRDetail, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
-    try c.box(r, 0, p.panel_opaque);
-    try w.divider(c, rect(r.x, r.y, 1, r.h), true);
     const inner = try detailNav(c, r, s, key) orelse return;
 
     // Title + Watch PR + Close
@@ -1659,7 +1798,7 @@ fn prDetailDrawer(c: *C, r: Rect, s: *State, key: ItemKey, pr: protocol.GitHubPR
         if (bytes.len > 0) try edit.setText("");
         c.requestFrame();
     }
-    if ((try w.button(c, ids.request_changes, rect(inner.x + 2 * (b1w + 4), r1y, b1w, 26), .{ .label = tr(lang, "Changes", "要求修改"), .variant = .danger })).clicked) {
+    if ((try w.button(c, ids.request_changes, rect(inner.x + 2 * (b1w + 4), r1y, b1w, 26), .{ .label = tr(lang, "Changes", "要求修改"), .variant = .danger, .disabled = bytes.len == 0 })).clicked and bytes.len > 0) {
         sink.emit(.{ .github_review_pr = .{ .number = pr.Number, .event = .request_changes, .body = bytes } });
         if (bytes.len > 0) try edit.setText("");
         c.requestFrame();
@@ -1676,8 +1815,9 @@ fn prDetailDrawer(c: *C, r: Rect, s: *State, key: ItemKey, pr: protocol.GitHubPR
     const r3y = r2y + 31;
     const is_open = std.ascii.eqlIgnoreCase(pr.State, "OPEN");
     const is_merged = std.ascii.eqlIgnoreCase(pr.State, "MERGED");
+    const conflicting = std.ascii.eqlIgnoreCase(pr.Mergeable, "CONFLICTING");
     if (is_open) {
-        if ((try w.button(c, ids.merge, rect(inner.x, r3y, b1w, 26), .{ .label = tr(lang, "Merge", "合并"), .variant = .accent_pill, .disabled = pr.IsDraft })).clicked) {
+        if ((try w.button(c, ids.merge, rect(inner.x, r3y, b1w, 26), .{ .label = tr(lang, "Merge", "合并"), .variant = .accent_pill, .disabled = pr.IsDraft or conflicting })).clicked) {
             sink.emit(.{ .github_merge_pr_opts = .{ .number = pr.Number, .method = s.merge_method, .delete_branch = s.delete_branch } });
         }
         const rd_label = if (pr.IsDraft) tr(lang, "Ready", "转为就绪") else tr(lang, "To draft", "转为草稿");
@@ -1702,8 +1842,6 @@ fn drawer(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !void
             }
         }
     }
-    try c.box(r, 0, c.palette.panel_opaque);
-    try w.divider(c, rect(r.x, r.y, 1, r.h), true);
     const inner = try detailNav(c, r, s, key) orelse return;
     try c.labelWeight(rect(inner.x, inner.y, inner.w, 26), item.title, if (key.kind == .issues) 16.5 else 15, w.numericWeight(660), c.palette.text, false);
     try w.badge(c, rect(inner.x, inner.y + 32, 58, 20), item.status.label(s.language), item.status.tone());
@@ -1810,25 +1948,65 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
 
     // Row 2: State filter + Live search bar
     const f_top = r.y + 42;
-    const state_w: f32 = if (s.hub_tab != .checks) @min(220, r.w * 0.44) else 0;
+    const is_issues = s.hub_tab == .issues;
+    const state_w: f32 = if (s.hub_tab != .checks) @min(if (is_issues) @as(f32, 172) else 220, r.w * 0.44) else 0;
     if (state_w > 0) {
-        const st_pick = try w.segmentedControl(c, ids.hub_state, rect(r.x + 8, f_top, state_w, 28), &.{
-            tr(lang, "Open", "开放"),
-            tr(lang, "Closed", "关闭"),
-            tr(lang, "Merged", "合并"),
-            tr(lang, "All", "全部"),
-        }, @backingInt(s.hub_state));
-        if (st_pick.changed) {
-            s.hub_state = @fromBackingInt(@intCast(st_pick.index));
-            sink.emit(.{ .github_query = .{ .kind = s.hub_tab, .state = @tagName(s.hub_state), .query = std.mem.trim(u8, s.hub_search.text(), " \t\r\n") } });
-            c.requestFrame();
+        if (is_issues) {
+            if (s.hub_state == .merged) s.hub_state = .open;
+            const cur_i: usize = switch (s.hub_state) {
+                .open => 0,
+                .closed => 1,
+                else => 2,
+            };
+            const st_pick = try w.segmentedControl(c, ids.hub_state, rect(r.x + 8, f_top, state_w, 28), &.{
+                tr(lang, "Open", "开放"),
+                tr(lang, "Closed", "关闭"),
+                tr(lang, "All", "全部"),
+            }, cur_i);
+            if (st_pick.changed) {
+                s.hub_state = switch (st_pick.index) {
+                    0 => .open,
+                    1 => .closed,
+                    else => .all,
+                };
+                sink.emit(.{ .github_query = .{ .kind = s.hub_tab, .state = @tagName(s.hub_state), .query = std.mem.trim(u8, s.hub_search.text(), " \t\r\n") } });
+                c.requestFrame();
+            }
+        } else {
+            const st_pick = try w.segmentedControl(c, ids.hub_state, rect(r.x + 8, f_top, state_w, 28), &.{
+                tr(lang, "Open", "开放"),
+                tr(lang, "Closed", "关闭"),
+                tr(lang, "Merged", "合并"),
+                tr(lang, "All", "全部"),
+            }, @backingInt(s.hub_state));
+            if (st_pick.changed) {
+                s.hub_state = @fromBackingInt(@intCast(st_pick.index));
+                sink.emit(.{ .github_query = .{ .kind = s.hub_tab, .state = @tagName(s.hub_state), .query = std.mem.trim(u8, s.hub_search.text(), " \t\r\n") } });
+                c.requestFrame();
+            }
         }
     }
     const search_x = r.x + 8 + (if (state_w > 0) state_w + 6 else 0);
-    const search_res = try w.textInput(c, ids.hub_search, rect(search_x, f_top, @max(60, r.right() - search_x - 8), 28), &s.hub_search, .{
+    const hub_sr = rect(search_x, f_top, @max(60, r.right() - search_x - 8), 28);
+    const has_hub_q = s.hub_search.text().len > 0;
+    const search_res = try w.textInput(c, ids.hub_search, hub_sr, &s.hub_search, .{
         .placeholder = tr(lang, "Search title, author…", "搜索标题、作者…"),
         .font = .{ .px = 12 },
+        .leading_inset = 20,
+        .trailing_inset = if (has_hub_q) 22 else 0,
     });
+    try c.icon(.search, rect(hub_sr.x + 9, hub_sr.y + 7.5, 13, 13), c.palette.icon_muted);
+    if (has_hub_q) {
+        const clr = rect(hub_sr.right() - 23, hub_sr.y + 5, 18, 18);
+        const ch = try c.control(ids.hub_search + 101, clr, true);
+        if (ch.hovered) try c.box(clr, 9, ui.glass.glassHoverBg(c.palette));
+        try c.icon(.x, clr.inset(.all(4)), if (ch.hovered) c.palette.text else c.palette.text_muted);
+        if (ch.clicked) {
+            try s.hub_search.setText("");
+            sink.emit(.{ .github_query = .{ .kind = s.hub_tab, .state = @tagName(s.hub_state), .query = "" } });
+            c.requestFrame();
+        }
+    }
     if (search_res.submitted) {
         sink.emit(.{ .github_query = .{ .kind = s.hub_tab, .state = @tagName(s.hub_state), .query = std.mem.trim(u8, s.hub_search.text(), " \t\r\n") } });
     }

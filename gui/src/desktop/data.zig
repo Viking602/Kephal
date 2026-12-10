@@ -85,6 +85,7 @@ pub const Models = struct {
     terminal_label: Str = "",
     store_projection: root.settings.SettingsData = .{},
     projected_providers: std.ArrayList(p.ProviderConfig) = .empty,
+    thread_runs: std.ArrayList(p.Run) = .empty,
     rules: std.ArrayList(root.settings.Rule) = .empty,
     rules_dirty: bool = true,
     favorites_arena: ?std.heap.ArenaAllocator = null,
@@ -99,6 +100,7 @@ pub const Models = struct {
     fetched_models: []const p.CustomModelEntry = &.{},
     fetched_json: ?std.json.Value = null,
     sandbox_status: Str = "",
+    sandbox_test_result: ?p.SandboxTestResult = null,
     updater: ?p.AppUpdateState = null,
     computer: ?p.ComputerState = null,
     computer_tools: []const Str = &.{},
@@ -140,6 +142,7 @@ pub const Models = struct {
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
         if (m.surface) |s| s.close();
         m.projected_providers.deinit(a);
+        m.thread_runs.deinit(a);
         m.rules.deinit(a);
         if (m.favorites_arena) |*arena| arena.deinit();
         if (m.settings_json) |bytes| a.free(bytes);
@@ -237,6 +240,7 @@ pub fn project(d: *D) void {
     view.quotas = m.quotas;
     view.sandbox_backends = m.backends;
     view.sandbox_status = m.sandbox_status;
+    view.sandbox_test_result = m.sandbox_test_result;
     view.sandbox_policy_preview = m.sandbox_policy_preview;
     view.relay = m.relay;
     view.provider_status = m.provider_status;
@@ -275,7 +279,11 @@ pub fn project(d: *D) void {
     view.terminal = .{ .font = style.font, .size = style.size, .cursor = style.cursor, .theme = style.theme, .cli_mode = d.prefs.value.CLIMode };
     const prefs = d.prefs.value;
     const transparency = prefs.terminalPercent("BackgroundTransparency");
-    d.pane.terminal.font_size = @floatFromInt(style.size);
+    const pref_size: f32 = @floatFromInt(style.size);
+    if (d.pane.terminal.pref_font_size != pref_size) {
+        d.pane.terminal.pref_font_size = pref_size;
+        d.pane.terminal.font_size = pref_size;
+    }
     const term_dark = d.c.palette.dark;
     const raw_bg = prefs.terminalModeColor("Background", term_dark);
     const raw_fg = prefs.terminalModeColor("Foreground", term_dark);
@@ -301,10 +309,12 @@ pub fn project(d: *D) void {
     for (prefs.terminalModeAnsi(term_dark), 0..) |rgb_opt, i| {
         if (rgb_opt) |rgb| ansi_colors[i] = root.ui.theme.rgb(rgb[0], rgb[1], rgb[2]);
     }
+    const cur_opacity = prefs.terminalPercent("CursorOpacity");
     d.pane.terminal.appearance = .{
         .bg_transparency = transparency orelse 0,
         .bg_transparency_set = transparency != null,
-        .cursor_opacity = prefs.terminalPercent("CursorOpacity") orelse 100,
+        .cursor_opacity = cur_opacity orelse 100,
+        .cursor_opacity_set = cur_opacity != null,
         .cursor_shape = std.meta.stringToEnum(root.workspace.terminal_view.CursorShapePref, style.cursor) orelse .program,
         .fg_color = fg_opt,
         .bg_color = bg_opt,
@@ -367,7 +377,13 @@ pub fn project(d: *D) void {
     d.work.branches_loading = m.branches_loading;
     d.work.now_unix = @intCast(std.Io.Clock.real.now(d.io).toSeconds());
     if (store_changed) if (d.store.snapshot) |snap| {
-        d.pane.runs = snap.value.Runs orelse &.{};
+        m.thread_runs.clearRetainingCapacity();
+        for (snap.value.Runs orelse &.{}) |run| {
+            if (d.store.active_thread.len == 0 or same(run.ThreadID, d.store.active_thread)) {
+                m.thread_runs.append(d.a, run) catch break;
+            }
+        }
+        d.pane.runs = m.thread_runs.items;
         d.pane.tasks = snap.value.Tasks orelse &.{};
         d.studio.board.tasks = snap.value.Tasks orelse &.{};
         var needs_reconcile = false;
@@ -419,32 +435,53 @@ fn projectTerminalInfo(d: *D) void {
         return;
     }
     if (!d.terminalVisible()) return;
-    const snapshot = d.store.snapshot orelse return;
     const m = &d.catalog;
-    if (m.terminal_info_revision == d.store.dirty_any) {
-        term.cwd_hint = m.terminal_cwd;
-        term.host_label = m.terminal_label;
-        return;
+    if (d.store.snapshot) |snapshot| {
+        if (m.terminal_info_revision == d.store.dirty_any) {
+            term.cwd_hint = fallback(m.terminal_cwd, "~");
+            term.host_label = fallback(m.terminal_label, d.work.tr("Terminal", "终端"));
+            return;
+        }
+        var project_id = d.store.active_project;
+        for (snapshot.value.Threads orelse &.{}) |thread| if (same(thread.ID, d.store.active_thread)) {
+            term.cwd_hint = thread.Worktree;
+            term.host_label = thread.Title;
+            project_id = fallback(project_id, thread.ProjectID);
+            break;
+        };
+        for (snapshot.value.Projects orelse &.{}) |proj| if (same(proj.ID, project_id)) {
+            term.cwd_hint = fallback(term.cwd_hint, proj.Path);
+            term.host_label = fallback(term.host_label, proj.Name);
+            break;
+        };
+        m.terminal_info_revision = d.store.dirty_any;
+        m.terminal_cwd = term.cwd_hint;
+        m.terminal_label = term.host_label;
     }
-    var project_id = d.store.active_project;
-    for (snapshot.value.Threads orelse &.{}) |thread| if (same(thread.ID, d.store.active_thread)) {
-        term.cwd_hint = thread.Worktree;
-        term.host_label = thread.Title;
-        project_id = fallback(project_id, thread.ProjectID);
-        break;
-    };
-    for (snapshot.value.Projects orelse &.{}) |proj| if (same(proj.ID, project_id)) {
-        term.cwd_hint = fallback(term.cwd_hint, proj.Path);
-        term.host_label = fallback(term.host_label, proj.Name);
-        break;
-    };
-    m.terminal_info_revision = d.store.dirty_any;
-    m.terminal_cwd = term.cwd_hint;
-    m.terminal_label = term.host_label;
+    term.cwd_hint = fallback(term.cwd_hint, "~");
+    term.host_label = fallback(term.host_label, d.work.tr("Terminal", "终端"));
 }
 fn capture(ptr: ?*anyopaque, id: Str) void {
     const d: *D = @ptrCast(@alignCast(ptr.?));
     d.rpc("tern.capture", .{ .block_id = id, .scrollback = true }) catch |err| d.notice(@errorName(err));
+}
+pub fn extensionsQuery(d: *D) struct { worktree: Str = "", project_path: Str = "", include_host: bool = true } {
+    var wt: Str = "";
+    var pp: Str = "";
+    if (d.store.snapshot) |snap| {
+        var pid = d.store.active_project;
+        for (snap.value.Threads orelse &.{}) |th| if (same(th.ID, d.store.active_thread)) {
+            wt = th.Worktree;
+            pid = fallback(pid, th.ProjectID);
+            break;
+        };
+        for (snap.value.Projects orelse &.{}) |pr| if (same(pr.ID, pid)) {
+            pp = pr.Path;
+            if (wt.len == 0) wt = pr.Path;
+            break;
+        };
+    }
+    return .{ .worktree = wt, .project_path = pp, .include_host = true };
 }
 pub fn loadTab(d: *D, tab: root.settings.SettingsTab) !void {
     if (d.worker == null) return;
@@ -460,9 +497,10 @@ pub fn loadTab(d: *D, tab: root.settings.SettingsTab) !void {
             try d.rpc("providers.quotas", .{});
             try d.rpc("probe", .{ .CachedOnly = true });
         },
-        .extensions => try d.rpc("extensions.get", .{ .include_host = true }),
+        .extensions => try d.rpc("extensions.get", extensionsQuery(d)),
         .automation => {
             try d.rpc("computer.status", null);
+            try d.rpc("computer.check_update", .{ .force = false });
             try d.rpc("computer.list_tools", null);
         },
         .relay => try d.rpc("relay.status", null),
@@ -528,9 +566,20 @@ fn terminalSize(d: *D) struct { Cols: u16, Rows: u16 } {
     return .{ .Cols = term.cols, .Rows = term.rows };
 }
 
+pub const global_terminal_target: Str = "__global__";
+
+pub fn sessionTerminalTarget(d: *const D) Str {
+    if (d.store.active_thread.len != 0) return d.store.active_thread;
+    if (d.store.active_project.len != 0) return d.store.active_project;
+    return global_terminal_target;
+}
+
 fn openTerminalLibrary(d: *D) !void {
-    if (builtin.os.tag == .windows) return d.pane.terminal.open("ghostty-vt.dll");
-    const lib_name = if (builtin.os.tag == .macos) "libghostty-vt.dylib" else "libghostty-vt.so";
+    const lib_name = switch (builtin.os.tag) {
+        .windows => "ghostty-vt.dll",
+        .macos => "libghostty-vt.dylib",
+        else => "libghostty-vt.so",
+    };
     if (std.c.getenv("KEPHAL_GHOSTTY_VT_LIB")) |env_path| {
         const s = std.mem.span(env_path);
         if (s.len > 0) return d.pane.terminal.open(s);
@@ -540,15 +589,23 @@ fn openTerminalLibrary(d: *D) !void {
         const beside = try std.fs.path.join(d.a, &.{ exe_dir, lib_name });
         defer d.a.free(beside);
         if (d.pane.terminal.open(beside)) return else |_| {}
+        const repo_bin = try std.fs.path.join(d.a, &.{ exe_dir, "..", "..", "..", "bin", lib_name });
+        defer d.a.free(repo_bin);
+        if (d.pane.terminal.open(repo_bin)) return else |_| {}
     } else |_| {}
     if (d.pane.terminal.open(lib_name)) return else |_| {}
-    return d.pane.terminal.open(if (builtin.os.tag == .macos) "../bin/libghostty-vt.dylib" else "../bin/libghostty-vt.so");
+    const rel_bin = try std.fs.path.join(d.a, &.{ "bin", lib_name });
+    defer d.a.free(rel_bin);
+    if (d.pane.terminal.open(rel_bin)) return else |_| {}
+    const parent_bin = try std.fs.path.join(d.a, &.{ "..", "bin", lib_name });
+    defer d.a.free(parent_bin);
+    return d.pane.terminal.open(parent_bin);
 }
 
 pub fn syncTerminal(d: *D) !void {
     if (!d.terminalVisible()) return stopTerminal(d);
     const cli = d.activeCliPtyBlock();
-    const target = cli orelse d.store.active_thread;
+    const target = cli orelse sessionTerminalTarget(d);
     if (target.len == 0) return stopTerminal(d);
     if (!same(d.terminal_target, target) or d.terminal_is_cli != (cli != null)) {
         if (d.terminal_target.len != 0) stopTerminal(d);
@@ -577,7 +634,7 @@ pub fn loadPane(d: *D) !void {
     if (!d.work.workspace_open) return;
     if (d.worker == null) return;
     const target = p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread };
-    if (target.ProjectID.len == 0 and target.ThreadID.len == 0 and d.pane.tab != .browser) return;
+    if (target.ProjectID.len == 0 and target.ThreadID.len == 0 and d.pane.tab != .browser and d.pane.tab != .terminal) return;
     switch (d.pane.tab) {
         .files => try d.rpc("files", target),
         .changes => {
@@ -826,6 +883,9 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
         if (!prev_connected) {
             d.was_connected = true;
             d.rpc("updater.status", null) catch {};
+            d.rpc("computer.status", null) catch {};
+            d.rpc("computer.check_update", .{ .force = false }) catch {};
+            d.rpc("relay.status", null) catch {};
             d.rpc("extensions.plugin.badges", .{}) catch {};
             d.rpc("dag.run.list", .{ .limit = 20 }) catch {};
         }
@@ -1382,9 +1442,27 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "github.pr.check_log")) {
             const v = try parse(p.GitHubCheckLogResult, a, bytes);
-            const list = try a.alloc(p.GitHubCheckLogResult, 1);
-            list[0] = v;
-            m.check_logs = list;
+            const v_name = if (v.CheckName.len > 0) v.CheckName else v.Name;
+            var merged: std.ArrayList(p.GitHubCheckLogResult) = .empty;
+            var replaced = false;
+            for (m.check_logs) |old| {
+                const old_name = if (old.CheckName.len > 0) old.CheckName else old.Name;
+                if (same(old_name, v_name) and (v.RunID.len == 0 or same(old.RunID, v.RunID))) {
+                    try merged.append(a, v);
+                    replaced = true;
+                } else {
+                    try merged.append(a, .{
+                        .Name = try a.dupe(u8, old.Name),
+                        .CheckName = try a.dupe(u8, old.CheckName),
+                        .RunID = try a.dupe(u8, old.RunID),
+                        .Log = try a.dupe(u8, old.Log),
+                        .Truncated = old.Truncated,
+                        .Error = try a.dupe(u8, old.Error),
+                    });
+                }
+            }
+            if (!replaced) try merged.append(a, v);
+            m.check_logs = try merged.toOwnedSlice(a);
             break :out .check_logs;
         }
         if (same(method, "probe")) {
@@ -1414,7 +1492,7 @@ fn consume(d: *D, node: *const Item) !void {
             projectCliLabels(d);
             break :out .cli_config;
         }
-        if (same(method, "extensions.get")) {
+        if (same(method, "extensions.get") or same(method, "extensions.save")) {
             m.extensions = try parse(p.ExtensionsState, a, bytes);
             break :out .extensions;
         }
@@ -1461,6 +1539,7 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (std.mem.startsWith(u8, method, "relay.")) {
             m.relay = try parse(p.RelayStatus, a, bytes);
+            d.modal.relay_enabled_override = null;
             break :out .relay;
         }
         if (same(method, "sandbox.config.get")) {
@@ -1475,6 +1554,7 @@ fn consume(d: *D, node: *const Item) !void {
             const meters = try a.alloc(root.studio.hud_dashboard.Provider, quotas.len);
             for (meters, quotas) |*dst, v| {
                 const buckets = if (v.quota) |quota| (quota.buckets orelse &.{}) else &.{};
+                const is_builtin_rt = same(v.provider_id, "codex") or same(v.provider_id, "claude") or same(v.provider_id, "agy") or same(v.provider_id, "gemini") or same(v.provider_id, "pi") or same(v.provider_id, "dim");
                 dst.* = .{
                     .id = v.provider_id,
                     .name = v.provider_name,
@@ -1483,6 +1563,8 @@ fn consume(d: *D, node: *const Item) !void {
                     .bucket = if (buckets.len != 0) buckets[0] else null,
                     .buckets = buckets,
                     .note = v.balance,
+                    .model_provider = !is_builtin_rt,
+                    .settings_tab = if (is_builtin_rt) 1 else 10,
                 };
             }
             m.quotas = quotas;
@@ -1548,6 +1630,7 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "changes")) {
             const changes = (try parse(?[]const p.Change, a, bytes)) orelse &.{};
+            d.pane.files.refreshing = false;
             d.work.changes = .{ .files = changes.len };
             for (changes) |change| {
                 d.work.changes.added += change.Added;
@@ -1593,7 +1676,41 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "git.log")) {
-            d.pane.git.log = try parse(p.GitLogResult, a, bytes);
+            const LogReq = struct { Skip: i64 = 0 };
+            const req: LogReq = parse(LogReq, a, node.params_json) catch .{};
+            var incoming = try parse(p.GitLogResult, a, bytes);
+            if (req.Skip > 0) {
+                if (d.pane.git.log.commits) |prev| if (prev.len > 0) {
+                    const add = incoming.commits orelse &.{};
+                    var merged = try std.ArrayList(p.GitCommitInfo).initCapacity(a, prev.len + add.len);
+                    for (prev) |c_old| {
+                        var dup = c_old;
+                        dup.hash = try a.dupe(u8, c_old.hash);
+                        dup.short_hash = try a.dupe(u8, c_old.short_hash);
+                        dup.subject = try a.dupe(u8, c_old.subject);
+                        dup.author_name = try a.dupe(u8, c_old.author_name);
+                        dup.author_email = try a.dupe(u8, c_old.author_email);
+                        if (c_old.parents) |ps| {
+                            const ps_copy = try a.alloc(Str, ps.len);
+                            for (ps, ps_copy) |par, *pdst| pdst.* = try a.dupe(u8, par);
+                            dup.parents = ps_copy;
+                        }
+                        if (c_old.refs) |rs| {
+                            const rs_copy = try a.alloc(@TypeOf(rs[0]), rs.len);
+                            for (rs, rs_copy) |rb, *rdst| {
+                                rdst.* = rb;
+                                rdst.name = try a.dupe(u8, rb.name);
+                                rdst.kind = try a.dupe(u8, rb.kind);
+                            }
+                            dup.refs = rs_copy;
+                        }
+                        merged.appendAssumeCapacity(dup);
+                    }
+                    for (add) |c_new| merged.appendAssumeCapacity(c_new);
+                    incoming.commits = try merged.toOwnedSlice(a);
+                };
+            }
+            d.pane.git.log = incoming;
             break :out .log;
         }
         if (same(method, "git.commit.detail")) {
@@ -1639,12 +1756,45 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "github.pr.list") or same(method, "github.issue.list")) {
-            const Row = struct { Number: i64, Title: Str = "", State: Str = "", Author: Str = "", UpdatedAt: Str = "", IsDraft: bool = false };
+            const Row = struct {
+                Number: i64,
+                Title: Str = "",
+                State: Str = "",
+                Author: Str = "",
+                URL: Str = "",
+                UpdatedAt: Str = "",
+                IsDraft: bool = false,
+                HeadRef: Str = "",
+                BaseRef: Str = "",
+                Additions: i64 = 0,
+                Deletions: i64 = 0,
+                CommentsCount: i64 = 0,
+                ReviewDecision: Str = "",
+                CheckSummary: Str = "",
+                IsCurrentBranch: bool = false,
+                Labels: ?[]const Str = null,
+            };
             const v = try parse(struct { PRs: ?[]const Row = null, Issues: ?[]const Row = null }, a, bytes);
             const prs = same(method, "github.pr.list");
             const rows = (if (prs) v.PRs else v.Issues) orelse &.{};
             const items = try a.alloc(root.workspace.git_github.Item, rows.len);
-            for (rows, items) |row, *dst| dst.* = .{ .number = row.Number, .title = row.Title, .author = row.Author, .updated_at = row.UpdatedAt, .status = if (row.IsDraft) .draft else if (std.ascii.eqlIgnoreCase(row.State, "closed")) .closed else if (std.ascii.eqlIgnoreCase(row.State, "merged")) .merged else .open };
+            for (rows, items) |row, *dst| dst.* = .{
+                .number = row.Number,
+                .title = row.Title,
+                .author = row.Author,
+                .url = row.URL,
+                .updated_at = row.UpdatedAt,
+                .status = if (row.IsDraft) .draft else if (std.ascii.eqlIgnoreCase(row.State, "closed")) .closed else if (std.ascii.eqlIgnoreCase(row.State, "merged")) .merged else .open,
+                .head_ref = row.HeadRef,
+                .base_ref = row.BaseRef,
+                .additions = row.Additions,
+                .deletions = row.Deletions,
+                .comments_count = row.CommentsCount,
+                .review_decision = row.ReviewDecision,
+                .check_summary = row.CheckSummary,
+                .is_current_branch = row.IsCurrentBranch,
+                .labels = row.Labels orelse &.{},
+            };
             if (prs) d.pane.git.pull_requests = items else d.pane.git.issues = items;
             break :out if (prs) .prs else .issues;
         }
@@ -1707,7 +1857,7 @@ fn consume(d: *D, node: *const Item) !void {
                 const row = rows[0];
                 try d.rpc("dag.run.get", .{ .run_id = row.id });
                 d.studio.dag.run_id = row.id;
-                d.studio.dag.run_active = same(row.state, "running") or same(row.state, "waiting");
+                d.studio.dag.run_active = same(row.state, "running") or same(row.state, "waiting") or same(row.state, "waiting_human");
                 d.studio.dag.run_summary = row.summary;
             }
             break :out .dag_runs;
@@ -1725,10 +1875,20 @@ fn consume(d: *D, node: *const Item) !void {
                 command: Str = "",
                 output: Str = "",
                 @"error": Str = "",
+                checks: ?[]const Str = null,
                 duration_ms: i64 = 0,
                 diagnostic: Str = "",
                 message: Str = "",
             }, a, bytes);
+            m.sandbox_test_result = .{
+                .backend = v.backend,
+                .ok = v.ok,
+                .command = v.command,
+                .output = v.output,
+                .@"error" = root.wb.fallback(v.@"error", root.wb.fallback(v.message, v.diagnostic)),
+                .checks = v.checks,
+                .duration_ms = v.duration_ms,
+            };
             const detail = root.wb.fallback(v.@"error", root.wb.fallback(v.output, root.wb.fallback(v.message, v.diagnostic)));
             m.sandbox_status = if (detail.len > 0)
                 detail
@@ -1741,8 +1901,15 @@ fn consume(d: *D, node: *const Item) !void {
             break :out .sandbox_test;
         }
         if (same(method, "sandbox.config.save")) {
+            if (parse(p.SandboxCapabilities, a, bytes)) |v| {
+                m.backends = v.backends orelse &.{};
+                m.sandbox_policy_preview = v.policy_preview;
+            } else |_| {}
+            m.sandbox_test_result = null;
+            m.sandbox_status = "";
             d.store.refresh_settings = true;
-            return loadTab(d, .sandbox);
+            try d.rpc("settings.get", null);
+            break :out .sandbox;
         }
         if (same(method, "codex.quota.reset")) {
             m.codex_reset_busy = false;
@@ -1751,7 +1918,7 @@ fn consume(d: *D, node: *const Item) !void {
             return d.rpc("probe", .{ .Force = true, .ManualQuota = true });
         }
         if (std.mem.startsWith(u8, method, "runtime.")) return d.rpc("probe", .{ .Force = true });
-        if (std.mem.startsWith(u8, method, "extensions.") and !same(method, "extensions.get")) return d.rpc("extensions.get", .{ .include_host = true });
+        if (std.mem.startsWith(u8, method, "extensions.") and !same(method, "extensions.get") and !same(method, "extensions.save")) return d.rpc("extensions.get", extensionsQuery(d));
         if (same(method, "tern.status")) {
             try projectCliStatus(d, a, bytes);
             break :out .tern;
@@ -1815,7 +1982,7 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "terminal.stop")) {
             const req = try parse(struct { ThreadID: Str }, a, node.params_json);
-            if (d.activeCliPtyBlock() != null or !d.terminalVisible() or !same(d.store.active_thread, req.ThreadID)) return;
+            if (d.activeCliPtyBlock() != null or !d.terminalVisible() or !same(sessionTerminalTarget(d), req.ThreadID)) return;
             if (d.terminal_attach_ticket) |ticket| if (ticket > node.ticket) return;
             stopTerminal(d);
             return syncTerminal(d);

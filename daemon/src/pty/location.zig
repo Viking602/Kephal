@@ -1067,16 +1067,10 @@ fn formatForegroundCommand(cmdline: []const u8, out_buf: []u8) []const u8 {
 }
 
 fn nowMs() i64 {
-    var tv: std.c.timeval = undefined;
-    if (builtin.os.tag == .macos or builtin.os.tag == .linux or builtin.os.tag == .freebsd) {
-        _ = gettimeofday(&tv, null);
-        return @as(i64, tv.sec) * 1000 + @divTrunc(@as(i64, tv.usec), 1000);
-    }
-    return 0;
+    return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
 }
 
 extern "c" fn gethostname(name: [*]u8, namelen: usize) c_int;
-extern "c" fn gettimeofday(tv: *std.c.timeval, tz: ?*anyopaque) c_int;
 extern "c" fn tcgetpgrp(fd: std.c.fd_t) std.c.pid_t;
 
 fn queryForegroundPgid(master_fd: std.c.fd_t) i32 {
@@ -1103,7 +1097,7 @@ fn queryProcessCwd(pid: i32, out_buf: []u8) []const u8 {
         return out_buf[0..n];
     } else if (builtin.os.tag == .linux) {
         var path_z: [64]u8 = undefined;
-        const p = std.fmt.bufPrintZ(&path_z, "/proc/{d}/cwd", .{pid}) catch return "";
+        const p = std.mem.printSentinel(&path_z, "/proc/{d}/cwd", .{pid}, 0) catch return "";
         const n = std.c.readlink(p.ptr, out_buf.ptr, out_buf.len);
         return if (n > 0) out_buf[0..@intCast(n)] else "";
     }
@@ -1143,7 +1137,7 @@ fn queryProcessCommandLine(pid: i32, out_buf: []u8) []const u8 {
         return out_buf[0..out_len];
     } else if (builtin.os.tag == .linux) {
         var path_z: [64]u8 = undefined;
-        const p = std.fmt.bufPrintZ(&path_z, "/proc/{d}/cmdline", .{pid}) catch return "";
+        const p = std.mem.printSentinel(&path_z, "/proc/{d}/cmdline", .{pid}, 0) catch return "";
         const fd = std.c.open(p.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         if (fd < 0) return "";
         defer _ = std.c.close(fd);

@@ -134,7 +134,10 @@ test "sidebar scope filter, running-only, magnetic snap-to-rail, rail flyout, na
     try f.click(b.w.childId(b.id("side.scope.item"), 0));
     const filtered = f.hasAction(.filter_by_project) orelse return error.MissingFilterAction;
     try strings("p1", filtered.filter_by_project);
+    try expect(!f.state.side.scope_open);
+    try f.click(b.id("side.scope.open"));
     try f.click(b.id("side.scope.all"));
+    try f.click(b.id("side.scope.open"));
     try f.click(b.id("side.scope.add"));
     try expect(f.hasAction(.open_project_picker) != null);
 

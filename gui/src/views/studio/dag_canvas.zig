@@ -260,16 +260,16 @@ pub const State = struct {
     pub fn applyRunSnapshot(d: *State, a: std.mem.Allocator, snap: p.DAGRunSnapshot) !void {
         d.run_id = snap.run.id;
         d.run_summary = snap.run.summary;
-        d.run_active = std.ascii.eqlIgnoreCase(snap.run.state, "running") or std.ascii.eqlIgnoreCase(snap.run.state, "waiting");
+        d.run_active = std.ascii.eqlIgnoreCase(snap.run.state, "running") or std.ascii.eqlIgnoreCase(snap.run.state, "waiting") or std.ascii.eqlIgnoreCase(snap.run.state, "waiting_human");
         d.snapshot_runs.clearRetainingCapacity();
         for (snap.nodes orelse &.{}) |nr| {
-            const st: Status = if (std.ascii.eqlIgnoreCase(nr.state, "running"))
+            const st: Status = if (std.ascii.eqlIgnoreCase(nr.state, "running") or std.ascii.eqlIgnoreCase(nr.state, "ready"))
                 .active
-            else if (std.ascii.eqlIgnoreCase(nr.state, "succeeded") or std.ascii.eqlIgnoreCase(nr.state, "completed"))
+            else if (std.ascii.eqlIgnoreCase(nr.state, "succeeded") or std.ascii.eqlIgnoreCase(nr.state, "completed") or std.ascii.eqlIgnoreCase(nr.state, "done"))
                 .succeeded
             else if (std.ascii.eqlIgnoreCase(nr.state, "failed") or std.ascii.eqlIgnoreCase(nr.state, "error"))
                 .failed
-            else if (std.ascii.eqlIgnoreCase(nr.state, "waiting") or std.ascii.eqlIgnoreCase(nr.state, "blocked"))
+            else if (std.ascii.eqlIgnoreCase(nr.state, "waiting") or std.ascii.eqlIgnoreCase(nr.state, "waiting_human") or std.ascii.eqlIgnoreCase(nr.state, "blocked"))
                 .waiting
             else
                 .idle;
@@ -420,7 +420,7 @@ pub const State = struct {
         const kind_owned = try d.intern(a, kind_str);
         const runner_owned = try d.intern(a, runner_str);
         const plugin_owned = if (plugin_id.len > 0) try d.intern(a, plugin_id) else "";
-        const is_gate = eq(u8, kind_str, "human_gate");
+        const is_gate = eq(u8, kind_str, "human_gate") or eq(u8, kind_str, "gate");
         const node = p.DAGNode{
             .id = id_str,
             .plugin_id = plugin_owned,
@@ -778,7 +778,7 @@ pub const State = struct {
                         const dx = wpt.x - in_pt.x;
                         const dy = wpt.y - in_pt.y;
                         const nr = rect(@floatCast(node.x), @floatCast(node.y), width, nodeHeight(node));
-                        if (dx * dx + dy * dy <= 15 * 15 or nr.contains(wpt)) {
+                        if (dx * dx + dy * dy <= 34 * 34 or nr.contains(wpt)) {
                             _ = try d.addEdge(s.allocator, wire.from_node, wire.from_port, node.id);
                             break;
                         }
@@ -1177,7 +1177,12 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
                 d.synced_edge = ei;
             }
             var y = r.y + 12;
-            try c.labelWeight(rect(x, y, w, 24), tr(lang, "Edge inspector", "连线属性"), 13.5, .semibold, c.palette.text, false);
+            try c.labelWeight(rect(x, y, @max(0, w - 28), 24), tr(lang, "Edge inspector", "连线属性"), 13.5, .semibold, c.palette.text, false);
+            if (try g.iconButton(c, g.id("dag.insp.close"), rect(x + w - 24, y, 24, 24), .x, tr(lang, "Close", "关闭"))) {
+                d.selected_edge = null;
+                c.requestFrame();
+                return;
+            }
             y += 30;
             const route_txt = try std.fmt.allocPrint(c.temp(), "{s} → {s}", .{ e.from, e.to });
             try g.pill(c, rect(x, y, w, 24), route_txt, c.palette.accent, 11.5);
@@ -1211,7 +1216,12 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const content_h: f32 = if (d.inspector_tab == .edit) 580 else if (gate) 510 else 420;
     g.wheelOffset(c, owner, &d.inspector_scroll, content_h, r.h);
     var y = r.y + 10 - d.inspector_scroll;
-    try c.labelWeight(rect(x, y, w, 24), tr(lang, "Node inspector", "节点检查器"), 13.5, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(x, y, @max(0, w - 28), 24), tr(lang, "Node inspector", "节点检查器"), 13.5, .semibold, c.palette.text, false);
+    if (node != null and try g.iconButton(c, g.id("dag.insp.close"), rect(x + w - 24, y, 24, 24), .x, tr(lang, "Close", "关闭"))) {
+        d.selected = null;
+        c.requestFrame();
+        return;
+    }
     y += 28;
     const n_ptr = node orelse {
         try c.label(rect(x, y + 8, w, 24), tr(lang, "Select a workflow node or edge", "选择一个工作流节点或连线"), 12.5, c.palette.text_muted, false);
@@ -1247,7 +1257,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
                 0 => "agent",
                 1 => "shell",
                 2 => "judge",
-                else => "human_gate",
+                else => "gate",
             };
             if (k_res.index == 3 and (n_ptr.outputs == null or n_ptr.outputs.?.len < 2)) {
                 n_ptr.outputs = &.{ "approved", "rejected" };
@@ -1335,7 +1345,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     y += 36;
     try c.box(rect(x, y, w, 1), 0, c.palette.border);
     y += 8;
-    try c.labelWeight(rect(x, y, w, 22), tr(lang, "Run output", "运行输出"), 12.5, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(x, y, w, 22), tr(lang, "Run output", "运行输出"), 12.5, .medium, c.palette.text, false);
     y += 24;
     try c.label(rect(x, y, w, 18), statusLabel(lang, run.status), 12, statusColor(c, run.status), false);
     y += 22;
@@ -1370,8 +1380,8 @@ fn paintAddNodePalette(c: *g.C, r: Rect) !void {
         for (d.node_plugins, 0..) |plug, i| {
             const row = rect(inner.x, y, inner.w, 34);
             const hit = try c.control(g.w.childId(g.id("dag.plugin"), i), row, true);
-            if (hit.hovered) try c.box(row, 6, c.palette.surface_hover);
-            try c.labelWeight(rect(row.x + 8, row.y + 2, row.w - 16, 17), g.fallback(plug.name, plug.id), 12.5, .semibold, c.palette.text, false);
+            if (hit.hovered) try c.box(row, 6, g.w.glassHoverBg(c.palette));
+            try c.labelWeight(rect(row.x + 8, row.y + 2, row.w - 16, 17), g.fallback(plug.name, plug.id), 12.5, .medium, c.palette.text, false);
             try c.label(rect(row.x + 8, row.y + 18, row.w - 16, 14), g.fallback(plug.category, plug.runner.kind), 10.5, c.palette.text_muted, false);
             if (hit.clicked) {
                 const k_str = if (plug.runner.kind.len > 0) plug.runner.kind else "agent";
@@ -1386,12 +1396,12 @@ fn paintAddNodePalette(c: *g.C, r: Rect) !void {
             .{ .kind = "agent", .en = "Agent Task", .zh = "智能体任务", .runner = "codex", .icon = .bot },
             .{ .kind = "shell", .en = "Shell Command", .zh = "Shell 命令", .runner = "shell", .icon = .terminal },
             .{ .kind = "judge", .en = "Evaluator / Judge", .zh = "评审节点", .runner = "claude", .icon = .sparkles },
-            .{ .kind = "human_gate", .en = "Human Gate", .zh = "人工审批门", .runner = "human", .icon = .shield_check },
+            .{ .kind = "gate", .en = "Human Gate", .zh = "人工审批门", .runner = "human", .icon = .shield_check },
         };
         for (defaults, 0..) |item, i| {
             const row = rect(inner.x, y, inner.w, 32);
             const hit = try c.control(g.w.childId(g.id("dag.defnode"), i), row, true);
-            if (hit.hovered) try c.box(row, 6, c.palette.surface_hover);
+            if (hit.hovered) try c.box(row, 6, g.w.glassHoverBg(c.palette));
             try c.icon(item.icon, rect(row.x + 8, row.y + 8, 16, 16), c.palette.accent);
             try c.label(rect(row.x + 30, row.y, row.w - 36, row.h), tr(lang, item.en, item.zh), 12.5, c.palette.text, false);
             if (hit.clicked) {
@@ -1485,7 +1495,11 @@ fn paintDSLPane(c: *g.C, v: Rect, s: *studio.StudioState) !void {
                 cn.prompt = try d.intern(s.allocator, rn.prompt);
                 cn.desc = try d.intern(s.allocator, rn.desc);
                 cn.join = try d.intern(s.allocator, rn.join);
-                cn.outputs = null;
+                if (rn.outputs) |outs| {
+                    const out_copy = try c.temp().alloc([]const u8, outs.len);
+                    for (outs, out_copy) |o, *dst| dst.* = try d.intern(s.allocator, o);
+                    cn.outputs = out_copy;
+                } else cn.outputs = null;
             }
             const raw_edges = wf.edges orelse &.{};
             const copied_edges = try c.temp().alloc(p.DAGEdge, raw_edges.len);
@@ -1599,7 +1613,9 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     try c.box(rect(rail.x, rail.y + 41, rail.w, 1), 0, c.palette.border_subtle);
     if ((try g.w.button(c, g.id("dag.plugin.new"), rect(rail.right() - 65, rail.y + 7, 57, 27), .{ .leading = .plus, .label = tr(s.language, "New", "新建"), .variant = .primary, .disabled = d.plugin_command == null })).clicked) d.plugin_command.?(s.action_context, .create, .{});
     try c.labelWeight(rect(rail.x + 12, rail.y, lw - 24, 42), tr(s.language, "Node Plugins", "节点插件库"), 12.5, .semibold, c.palette.text, false);
-    _ = try g.w.textInput(c, g.id("dag.plugin.search"), rect(rail.x + 10, rail.y + 50, lw - 20, 27), &d.plugin_search, .{ .placeholder = tr(s.language, "Filter plugins…", "筛选节点插件…") });
+    const p_search_r = rect(rail.x + 10, rail.y + 50, lw - 20, 28);
+    _ = try g.w.textInput(c, g.id("dag.plugin.search"), p_search_r, &d.plugin_search, .{ .placeholder = tr(s.language, "Filter plugins…", "筛选节点插件…"), .font = .{ .px = 12 }, .leading_inset = 20 });
+    try c.icon(.search, rect(p_search_r.x + 8, p_search_r.y + 7.5, 13, 13), c.palette.icon_muted);
     const list = rail.inset(.{ .top = 84, .left = 8, .right = 8 });
     var selected: ?p.NodePlugin = null;
     var clicked: ?p.NodePlugin = null;
@@ -1617,7 +1633,8 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
             const row = rect(list.x, y, list.w, 35);
             const hit = try c.control(key, row, true);
             if (hit.clicked) clicked = plug;
-            if (d.plugin_selection == key or hit.hovered) try c.box(row, 7, c.palette.sidebar_row_selected);
+            const is_sel = d.plugin_selection == key;
+            if (is_sel or hit.hovered) try g.w.paintGlassRowHighlight(c, row, 7, if (is_sel) 1 else 0, 1);
             try c.labelWeight(row.inset(.symmetric(8, 0)), g.fallback(plug.name, plug.id), 12, .medium, c.palette.text, false);
             y += 38;
         }
@@ -1830,10 +1847,10 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
         for (d.nodes.items) |n| try drawNode(c, s, n);
         if (d.nodes.items.len == 0) try c.label(v, tr(lang, "No workflow nodes", "暂无工作流节点"), 16, c.palette.text_muted, true);
 
-        // Validation banner overlay inside viewport top
+        // Validation banner overlay inside viewport top (below floating canvasTools)
         if (d.validation_open) {
             const b_h: f32 = if (d.validation.ok) 34 else @min(96, 30 + g.num(d.validation.issues.items.len) * 18);
-            const vr = rect(v.x + 12, v.y + 10, @min(460, v.w - 24), b_h);
+            const vr = rect(v.x + 14, v.y + 56, @min(460, v.w - 28), b_h);
             const bg = if (d.validation.ok) c.palette.success_surface else c.palette.danger_surface;
             const bd = if (d.validation.ok) c.palette.success else c.palette.danger;
             try c.border(vr, 9, bg, g.theme.withAlpha(bd, 0.5), 1);
@@ -1841,7 +1858,7 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
                 tr(lang, "Workflow is valid", "工作流校验通过")
             else
                 try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(lang, "Validation issues", "校验发现问题"), d.validation.issues.items.len });
-            try c.labelWeight(rect(vr.x + 10, vr.y + 5, vr.w - 40, 22), hdr, 12.5, .semibold, bd, false);
+            try c.labelWeight(rect(vr.x + 10, vr.y + 5, vr.w - 40, 22), hdr, 12.5, .medium, bd, false);
             if (try g.iconButton(c, g.id("dag.val.close"), rect(vr.right() - 28, vr.y + 4, 24, 24), .x, tr(lang, "Dismiss", "关闭"))) {
                 d.validation_open = false;
                 c.requestFrame();
@@ -1885,21 +1902,24 @@ fn launchCapsule(c: *g.C, cap: Rect, s: *studio.StudioState) !void {
 fn canvasTools(c: *g.C, s: *studio.StudioState) !void {
     const d = &s.dag;
     const lang = s.language;
-    const bar = rect(d.viewport.x + 14, d.viewport.y + 12, @min(394, @max(0, d.viewport.w - 28)), 36);
-    try c.border(bar, 10, c.palette.panel_opaque, c.palette.border, 1);
+    const save_btn_w: f32 = 64;
+    const dsl_btn_w: f32 = 44;
+    const add_btn_w: f32 = if (lang == .zh_CN) 70 else 76;
+    const icon_s: f32 = 26;
+    // Exact width budget: 6 + add + 5 + 6*icon + 17 + 6 + dsl + 6 + save + 6
+    const needed_w: f32 = 12 + add_btn_w + 5 + icon_s * 6 + 17 + 6 + dsl_btn_w + 6 + save_btn_w;
+    const bar = rect(d.viewport.x + 14, d.viewport.y + 12, @min(needed_w, @max(0, d.viewport.w - 28)), 36);
+    try g.w.paintFloatingGlass(c, bar, 14, true);
     const right = bar.right() - 6;
-    const save_btn_w: f32 = 68;
-    const dsl_btn_w: f32 = 46;
-    const add_btn_w: f32 = if (lang == .zh_CN) 72 else 78;
-    const icon_s: f32 = 28;
     var rx = right;
-    const command_y = bar.y - 7;
+    const btn_y = bar.y + 4;
+    const icon_y = bar.y + 5;
 
-    const save_r = rect(rx - save_btn_w, command_y + 10, save_btn_w, 30);
+    const save_r = rect(rx - save_btn_w, btn_y, save_btn_w, 28);
     if (try g.button(c, g.id("dag.save"), save_r, tr(lang, "Save", "保存"), .secondary)) s.emit(.{ .dag_save_workflow = d.workflow });
     rx = save_r.x - 6;
 
-    const dsl_r = rect(rx - dsl_btn_w, command_y + 10, dsl_btn_w, 30);
+    const dsl_r = rect(rx - dsl_btn_w, btn_y, dsl_btn_w, 28);
     if ((try g.w.button(c, g.id("dag.dsl"), dsl_r, .{ .label = "DSL", .variant = if (d.dsl_mode) .accent_pill else .subtle })).clicked) {
         if (d.dsl_mode) d.dsl_mode = false else try openDSL(d, s.allocator);
         c.requestFrame();
@@ -1907,19 +1927,19 @@ fn canvasTools(c: *g.C, s: *studio.StudioState) !void {
     rx = dsl_r.x - 6;
 
     const center = Point{ .x = d.viewport.x + d.viewport.w / 2, .y = d.viewport.y + d.viewport.h / 2 };
-    const fit_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    const fit_r = rect(rx - icon_s, icon_y, icon_s, icon_s);
     if (try g.iconButton(c, g.id("dag.fit"), fit_r, .maximize, tr(lang, "Fit to view", "适应画布"))) d.animateFit(c);
     rx = fit_r.x - 3;
 
-    const zin_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    const zin_r = rect(rx - icon_s, icon_y, icon_s, icon_s);
     if (try g.iconButton(c, g.id("dag.zoom.in"), zin_r, .zoom_in, tr(lang, "Zoom in", "放大"))) d.animateZoomAt(c, center, 1.2);
     rx = zin_r.x - 3;
 
-    const zout_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    const zout_r = rect(rx - icon_s, icon_y, icon_s, icon_s);
     if (try g.iconButton(c, g.id("dag.zoom.out"), zout_r, .zoom_out, tr(lang, "Zoom out", "缩小"))) d.animateZoomAt(c, center, 1.0 / 1.2);
     rx = zout_r.x - 5;
 
-    const layout_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    const layout_r = rect(rx - icon_s, icon_y, icon_s, icon_s);
     if (try g.iconButton(c, g.id("dag.layout"), layout_r, .layers, tr(lang, "Auto-layout", "自动布局"))) {
         const prev_pan_x = d.pan_x;
         const prev_pan_y = d.pan_y;
@@ -1936,7 +1956,7 @@ fn canvasTools(c: *g.C, s: *studio.StudioState) !void {
     }
     rx = layout_r.x - 3;
 
-    const val_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    const val_r = rect(rx - icon_s, icon_y, icon_s, icon_s);
     if (try g.iconButton(c, g.id("dag.validate"), val_r, .shield_check, tr(lang, "Validate workflow", "校验工作流"))) {
         d.validation.deinit(s.allocator);
         d.validation = try d.validate(s.allocator);
@@ -1945,14 +1965,14 @@ fn canvasTools(c: *g.C, s: *studio.StudioState) !void {
     }
     rx = val_r.x - 3;
 
-    const ortho_r = rect(rx - icon_s, command_y + 11, icon_s, icon_s);
+    const ortho_r = rect(rx - icon_s, icon_y, icon_s, icon_s);
     if ((try g.w.iconButton(c, g.id("dag.ortho"), ortho_r, .git_fork, .{ .active = d.orthogonal_edges, .tooltip = tr(lang, "Orthogonal routing", "正交连线") })).clicked) {
         d.orthogonal_edges = !d.orthogonal_edges;
         c.requestFrame();
     }
     rx = ortho_r.x - 5;
 
-    const add_r = rect(rx - add_btn_w, command_y + 10, add_btn_w, 30);
+    const add_r = rect(rx - add_btn_w, btn_y, add_btn_w, 28);
     if ((try g.w.button(c, g.id("dag.add_node"), add_r, .{ .variant = if (d.add_palette_open) .accent_pill else .subtle, .leading = .plus, .label = tr(lang, "Node", "节点") })).clicked) {
         d.add_palette_open = !d.add_palette_open;
         c.requestFrame();
@@ -1964,6 +1984,6 @@ fn canvasTools(c: *g.C, s: *studio.StudioState) !void {
         c.user_data = &env;
         defer c.user_data = prev_ud;
         const count = if (d.node_plugins.len > 0) d.node_plugins.len else 4;
-        _ = try g.w.popover(c, g.id("dag.add_palette"), add_r, .{ .w = 220, .h = 40 + g.num(count) * 36 }, &d.add_palette_open, paintAddNodePalette);
+        _ = try g.w.popover(c, g.id("dag.add_palette"), add_r, .{ .w = 260, .h = 40 + g.num(count) * 36 }, &d.add_palette_open, paintAddNodePalette);
     }
 }

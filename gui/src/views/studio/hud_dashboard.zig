@@ -196,7 +196,13 @@ fn quota(c: *g.C, r: Rect, provider: Provider, index: usize, s: *studio.StudioSt
     try g.panel(c, r);
     try c.runtimeBrand(provider.id, rect(r.x + 12, r.y + 10, 18, 18), null);
     const name = if (std.mem.eql(u8, provider.id, "custom") and lang == .zh_CN) "自定义提供方" else provider.name;
-    try c.labelWeight(rect(r.x + 37, r.y + 5, @max(0, r.w - 82), 26), name, 13.5, .semibold, c.palette.text, false);
+    const plan_w: f32 = if (provider.plan.len > 0) @min(76, 12 + (try c.text.measure(provider.plan, .{ .px = 10 * c.scale, .weight = .medium }, 0)).width / c.scale) else 0;
+    const name_max_w = @max(0, r.w - 82 - (if (plan_w > 0) plan_w + 6 else 0));
+    const name_w = @min(name_max_w, (try c.text.measure(name, .{ .px = 13.5 * c.scale, .weight = .semibold }, 0)).width / c.scale + 2);
+    try c.labelWeight(rect(r.x + 37, r.y + 5, name_w, 26), name, 13.5, .semibold, c.palette.text, false);
+    if (plan_w > 0 and name_w + plan_w + 6 <= r.w - 78) {
+        try g.pill(c, rect(r.x + 37 + name_w + 6, r.y + 9, plan_w, 18), provider.plan, c.palette.text_muted, 10);
+    }
     if (try g.iconButton(c, g.itemId(g.id("hud.provider"), provider.id), rect(r.right() - 35, r.y + 5, 26, 25), .external_link, tr(lang, "Provider settings", "提供方设置"))) {
         s.emit(.{ .hud_open_settings_tab = provider.settings_tab });
     }
@@ -225,7 +231,7 @@ fn quota(c: *g.C, r: Rect, provider: Provider, index: usize, s: *studio.StudioSt
     for (list) |bucket| {
         const rem = remainingPercent(bucket.used_percent);
         const rem_int: u64 = @intFromFloat(@round(rem));
-        const tone: g.w.Tone = if (rem <= 10) .danger else if (rem <= 25) .warning else .success;
+        const tone: g.w.Tone = if (rem <= 5) .danger else if (rem <= 30) .warning else if (rem <= 60) .info else .success;
         const pct_str = if (lang == .zh_CN)
             try std.fmt.allocPrint(c.temp(), "剩余 {d}%", .{rem_int})
         else
@@ -319,7 +325,7 @@ fn usageChart(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     }
     try c.label(rect(plot.x, plot.bottom() + 4, 115, 20), data[0].first, 11, c.palette.text_muted, false);
     try c.label(rect(plot.x + 115, plot.bottom() + 4, @max(0, plot.w - 230), 20), tr(lang, "3-bucket average", "3 周期均值"), 11, c.palette.warning, true);
-    try c.label(rect(plot.right() - 89, plot.bottom() + 4, 89, 20), data[data.len - 1].last, 11, c.palette.text_muted, true);
+    try c.labelStyled(rect(plot.right() - 89, plot.bottom() + 4, 89, 20), data[data.len - 1].last, .{ .px = 11, .align_x = .right, .color = c.palette.text_muted });
     if (h.hovered_bucket) |ix| {
         const current = data[ix];
         const range = if (std.mem.eql(u8, current.first, current.last)) current.first else try std.fmt.allocPrint(c.temp(), "{s} – {s}", .{ current.first, current.last });
@@ -347,7 +353,13 @@ fn paintResetTimeline(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         try c.box(rect(tx, track.y - 2, 1, 12), 0, p_pal.border_strong);
         var dbuf: [12]u8 = undefined;
         const lbl = if (day == 0) tr(lang, "Now", "现在") else try std.fmt.bufPrint(&dbuf, "+{d}d", .{day});
-        try c.label(rect(tx - 16, track.bottom() + 4, 34, 16), lbl, 10, p_pal.text_muted, true);
+        if (day == 7) {
+            try c.labelStyled(rect(tx - 32, track.bottom() + 4, 34, 16), lbl, .{ .px = 10, .align_x = .right, .color = p_pal.text_muted });
+        } else if (day == 0) {
+            try c.labelStyled(rect(tx, track.bottom() + 4, 36, 16), lbl, .{ .px = 10, .align_x = .left, .color = p_pal.text_muted });
+        } else {
+            try c.label(rect(tx - 17, track.bottom() + 4, 34, 16), lbl, 10, p_pal.text_muted, true);
+        }
     }
     if (now <= 0) return;
 
@@ -405,8 +417,8 @@ fn paintActivityRhythm(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         if (hr >= count) continue;
         var hbuf: [8]u8 = undefined;
         const lbl = try std.fmt.bufPrint(&hbuf, "{d:0>2}h", .{hr});
-        const lx = plot.x + g.num(hr) * step;
-        try c.label(rect(lx - 10, plot.bottom() + 4, 28, 16), lbl, 10, p_pal.text_muted, true);
+        const lx = plot.x + (g.num(hr) + 0.5) * step;
+        try c.label(rect(std.math.clamp(lx - 14, plot.x, plot.right() - 28), plot.bottom() + 4, 28, 16), lbl, 10, p_pal.text_muted, true);
     }
 }
 
@@ -474,8 +486,8 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const heading = rect(r.x + 15, r.y + 8, @max(60, r.w - settings_w - refresh_w - 50), 35);
     try c.icon(.gauge, rect(heading.x, heading.y + (heading.h - 18) / 2, 18, 18), c.palette.accent);
     try c.labelWeight(heading.inset(.{ .left = 25 }), tr(lang, "Quota cockpit", "配额仪表盘"), 13.5, .semibold, c.palette.text, false);
-    if (try g.button(c, g.id("hud.settings"), rect(r.right() - refresh_w - settings_w - 22, r.y + 9, settings_w, 31), tr(lang, "Usage settings", "用量设置"), .subtle)) s.emit(.{ .hud_open_settings_tab = 4 });
-    if (try g.button(c, g.id("hud.refresh"), rect(r.right() - refresh_w - 14, r.y + 9, refresh_w, 31), tr(lang, "Refresh quotas", "刷新配额"), .secondary)) s.emit(.hud_refresh_quotas);
+    if ((try g.w.button(c, g.id("hud.settings"), rect(r.right() - refresh_w - settings_w - 22, r.y + 10.5, settings_w, 28), .{ .label = tr(lang, "Usage settings", "用量设置"), .variant = .subtle })).clicked) s.emit(.{ .hud_open_settings_tab = 4 });
+    if ((try g.w.button(c, g.id("hud.refresh"), rect(r.right() - refresh_w - 14, r.y + 10.5, refresh_w, 28), .{ .leading = .refresh, .label = tr(lang, "Refresh quotas", "刷新配额"), .variant = .secondary })).clicked) s.emit(.hud_refresh_quotas);
 
     const viewport = rect(r.x + 12, r.y + 52, r.w - 24, @max(0, r.h - 58));
     const owner = g.id("hud.scroll");
@@ -491,7 +503,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const mixed = subscriptions != 0 and subscriptions != source.len;
     if (!mixed) h.quota_filter = 0;
     const wrap = mixed and viewport.w < 432;
-    const controls_h: f32 = if (wrap) 68 else 36;
+    const controls_h: f32 = if (wrap) 72 else 40;
     var filtered: std.ArrayList(Provider) = .empty;
     for (source) |provider| {
         const model = provider.model_provider or provider.settings_tab == 10;
@@ -500,13 +512,14 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     }
     const providers = filtered.items;
     if (h.reveal_start == null) h.reveal_start = c.now;
-    const cols: usize = if (viewport.w >= 760 and providers.len != 4) 3 else if (viewport.w >= 440) 2 else 1;
+    const max_cols: usize = if (viewport.w >= 760 and providers.len != 4) 3 else if (viewport.w >= 440) 2 else 1;
+    const cols: usize = if (providers.len == 0) 1 else @min(providers.len, max_cols);
     const kpi_cols: usize = if (viewport.w >= 550) 4 else 2;
     const kpi_height = 84 * g.num(4 / kpi_cols);
 
     // Compute dynamic provider quota grid height per row
-    const quota_rows = (providers.len + cols - 1) / cols;
-    var quota_height: f32 = 0;
+    const quota_rows = if (providers.len == 0) 0 else (providers.len + cols - 1) / cols;
+    var quota_height: f32 = if (providers.len == 0) 96 else 0;
     for (0..quota_rows) |row_i| {
         var row_h: f32 = if (h.compact_quotas) 64 else 88;
         for (0..cols) |ci| {
@@ -524,16 +537,16 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const content = controls_h + kpi_height + 32 + quota_height + 198 + perf_height + 86 + 132 + breakdown_h + 12 + active_runs_h + 34 + g.num(health_rows) * 64 + 16;
     g.wheelOffset(c, owner, &h.scroll, content, viewport.h);
 
-    const controls_y = viewport.y - h.scroll;
+    const controls_y = viewport.y + 2 - h.scroll;
     if (mixed) {
-        const filter = try g.w.segmentedControl(c, g.id("hud.filter"), rect(viewport.x, controls_y, @min(272, viewport.w), 28), &.{ tr(lang, "All", "全部"), tr(lang, "Subscriptions", "订阅"), tr(lang, "Model providers", "模型提供方") }, h.quota_filter);
+        const filter = try g.w.segmentedControl(c, g.id("hud.filter"), rect(viewport.x, controls_y, @min(272, viewport.w), 30), &.{ tr(lang, "All", "全部"), tr(lang, "Subscriptions", "订阅"), tr(lang, "Model providers", "模型提供方") }, h.quota_filter);
         if (filter.changed) {
             h.quota_filter = filter.index;
             h.reveal_start = c.now;
             c.requestFrame();
         }
     }
-    const view = try g.w.segmentedControl(c, g.id("hud.layout"), rect(viewport.x + if (mixed and !wrap) @as(f32, 280) else 0, controls_y + if (wrap) @as(f32, 36) else 0, @min(148, viewport.w), 28), &.{ tr(lang, "Gauges", "仪表"), tr(lang, "Compact", "紧凑") }, @intFromBool(h.compact_quotas));
+    const view = try g.w.segmentedControl(c, g.id("hud.layout"), rect(viewport.x + if (mixed and !wrap) @as(f32, 280) else 0, controls_y + if (wrap) @as(f32, 36) else 0, @min(148, viewport.w), 30), &.{ tr(lang, "Gauges", "仪表"), tr(lang, "Compact", "紧凑") }, @intFromBool(h.compact_quotas));
     if (view.changed) {
         h.compact_quotas = view.index == 1;
         c.requestFrame();
@@ -543,6 +556,17 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const kpi_w = (viewport.w - g.num(kpi_cols - 1) * 9) / g.num(kpi_cols);
 
     const tile_w = (viewport.w - 9 * g.num(cols - 1)) / g.num(cols);
+    if (providers.len == 0) {
+        const empty_card = rect(x, y, viewport.w, 86);
+        try g.panel(c, empty_card);
+        try c.icon(.gauge, rect(empty_card.x + 16, empty_card.y + 31, 22, 22), c.palette.icon_muted);
+        try c.labelWeight(rect(empty_card.x + 48, empty_card.y + 18, @max(0, empty_card.w - 190), 22), tr(lang, "No provider quota synced yet", "尚未同步提供方配额数据"), 13, .semibold, c.palette.text, false);
+        try c.label(rect(empty_card.x + 48, empty_card.y + 42, @max(0, empty_card.w - 190), 20), tr(lang, "Connect a subscription agent or custom model provider, then refresh.", "连接订阅智能体或自定义模型提供方后点击刷新。"), 11.5, c.palette.text_muted, false);
+        if ((try g.w.button(c, g.id("hud.empty.refresh"), rect(empty_card.right() - 128, empty_card.y + 29, 114, 28), .{ .variant = .secondary, .leading = .refresh, .label = tr(lang, "Refresh quota", "刷新配额") })).clicked) {
+            s.emit(.hud_refresh_quotas);
+        }
+        y += 96;
+    }
     for (0..quota_rows) |row_i| {
         var row_h: f32 = if (h.compact_quotas) 64 else 88;
         for (0..cols) |ci| {
@@ -573,7 +597,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         const q = rect(x + g.num(i % kpi_cols) * (kpi_w + 9), y + g.num(i / kpi_cols) * 84, kpi_w, 76);
         try g.panel(c, q);
         try c.icon(icon, rect(q.x + 12, q.y + 10, 16, 16), c.palette.icon_muted);
-        try c.labelWeight(rect(q.x + 35, q.y + 6, q.w - 44, 22), label, 12.5, .semibold, c.palette.text_muted, false);
+        try c.labelWeight(rect(q.x + 35, q.y + 6, q.w - 44, 22), label, 12.5, .medium, c.palette.text_muted, false);
         try c.label(rect(q.x + 13, q.y + 30, q.w - 24, 30), try compact(c, n), 23, c.palette.text, false);
         if (i == 0 and n > 0 and !q.intersect(viewport).isEmpty()) {
             const phase: f32 = 0.5;
@@ -645,10 +669,11 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         const q = rect(x + g.num(i % kpi_cols) * (kpi_w + 9), y + g.num(i / kpi_cols) * 78, kpi_w, 70);
         try g.panel(c, q);
         try c.icon(pc.icon, rect(q.x + 12, q.y + 9, 15, 15), c.palette.accent);
-        try c.labelWeight(rect(q.x + 32, q.y + 6, q.w - 40, 20), pc.title, 12.5, .semibold, c.palette.text_muted, false);
+        try c.labelWeight(rect(q.x + 32, q.y + 6, q.w - 40, 20), pc.title, 12.5, .medium, c.palette.text_muted, false);
         try c.labelWeight(rect(q.x + 12, q.y + 26, q.w - 24, 24), pc.val, 18, .semibold, c.palette.text, false);
         if (pc.bar) |frac| {
-            try g.w.progressBar(c, rect(q.x + 12, q.bottom() - 10, q.w - 24, 4), frac, .success);
+            try c.label(rect(q.x + 12, q.bottom() - 22, q.w - 24, 13), pc.sub, 10, c.palette.text_muted, false);
+            try g.w.progressBar(c, rect(q.x + 12, q.bottom() - 8, q.w - 24, 4), frac, .success);
         } else {
             try c.label(rect(q.x + 12, q.bottom() - 18, q.w - 24, 15), pc.sub, 10.5, c.palette.text_muted, false);
         }

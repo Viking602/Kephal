@@ -92,9 +92,18 @@ pub const Listener = struct {
 
         // Create private 0700 socket parent directory if needed.
         _ = std.c.mkdir(dir_z.ptr, 0o700);
-        // Verify ownership and 0700 permissions via fstatat(SYMLINK_NOFOLLOW).
-        var st: std.c.Stat = undefined;
-        if (std.c.fstatat(std.c.AT.FDCWD, dir_z.ptr, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.SocketDirUnavailable;
+        // Verify ownership and 0700 permissions on the directory itself.
+        const st = if (builtin.os.tag == .linux) blk: {
+            const linux = std.os.linux;
+            var attrs: linux.Statx = undefined;
+            const rc = linux.statx(linux.AT.FDCWD, dir_z.ptr, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true }, &attrs);
+            if (linux.errno(rc) != .SUCCESS or !attrs.mask.TYPE or !attrs.mask.MODE or !attrs.mask.UID) return error.SocketDirUnavailable;
+            break :blk attrs;
+        } else blk: {
+            var attrs: std.c.Stat = undefined;
+            if (std.c.fstatat(std.c.AT.FDCWD, dir_z.ptr, &attrs, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.SocketDirUnavailable;
+            break :blk attrs;
+        };
         if ((st.mode & std.c.S.IFMT) != std.c.S.IFDIR or (st.mode & 0o777) != 0o700 or st.uid != uid) {
             return error.InsecureSocketDir;
         }
@@ -140,7 +149,7 @@ pub const Listener = struct {
             const client_fd = std.c.accept(self.fd, null, null);
             if (client_fd >= 0) return client_fd;
             const e = std.c._errno().*;
-            if (e == @intFromEnum(std.c.E.INTR)) continue;
+            if (e == @backingInt(std.c.E.INTR)) continue;
             return error.AcceptFailed;
         }
     }
@@ -183,7 +192,7 @@ pub fn readExact(fd: Fd, buf: []u8) !void {
         const rc = std.c.read(fd, buf[pos..].ptr, buf.len - pos);
         if (rc < 0) {
             const e = std.c._errno().*;
-            if (e == @intFromEnum(std.c.E.INTR)) continue;
+            if (e == @backingInt(std.c.E.INTR)) continue;
             return error.IoReadFailed;
         }
         if (rc == 0) return error.EndOfStream;
@@ -197,7 +206,7 @@ pub fn writeAll(fd: Fd, buf: []const u8) !void {
         const rc = std.c.write(fd, buf[pos..].ptr, buf.len - pos);
         if (rc < 0) {
             const e = std.c._errno().*;
-            if (e == @intFromEnum(std.c.E.INTR)) continue;
+            if (e == @backingInt(std.c.E.INTR)) continue;
             return error.IoWriteFailed;
         }
         if (rc == 0) return error.BrokenPipe;

@@ -62,6 +62,7 @@ fn isBackgroundMethod(method: []const u8) bool {
         "providers.quotas",
         "usage.stats",
         "updater.status",
+        "computer.check_update",
         "extensions.plugin.badges",
         "dag.run.list",
         "extensions.market",

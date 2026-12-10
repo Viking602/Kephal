@@ -6,6 +6,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const reg = @import("registry.zig");
+const discover = @import("discover.zig");
+const thread_lock = @import("thread_lock.zig");
 const core = reg.core;
 const Daemon = @import("../core/actor.zig").Daemon;
 const Allocator = std.mem.Allocator;
@@ -33,6 +35,8 @@ pub const ExecutionOutcome = struct {
 pub const LiveTurnSpec = struct {
     thread_id: []u8,
     run_id: []u8,
+    writer_id: []u8,
+    epoch: u64 = 0,
     runtime: []u8,
     model: []u8,
     effort: []u8,
@@ -47,6 +51,7 @@ pub const LiveTurnSpec = struct {
     pub fn deinit(self: *LiveTurnSpec, a: Allocator) void {
         a.free(self.thread_id);
         a.free(self.run_id);
+        a.free(self.writer_id);
         a.free(self.runtime);
         a.free(self.model);
         a.free(self.effort);
@@ -102,52 +107,13 @@ pub fn resolveRuntimeExeAlloc(a: Allocator, probe_json: []const u8, runtime_id: 
         } else |_| {}
     }
 
-    const exe_name = if (std.mem.eql(u8, runtime_id, "dim")) "dimcode" else runtime_id;
-    const io = std.Io.Threaded.global_single_threaded.io();
-
-    // 2. Check standard macOS/Unix install locations (critical when launched via Finder with minimal PATH!)
-    if (std.c.getenv("HOME")) |hc| {
-        const home = std.mem.span(hc);
-        const rel_paths = [_][]const u8{ ".local/bin", ".npm-global/bin", ".bun/bin", "bin" };
-        for (rel_paths) |sub| {
-            const cand = try std.fs.path.join(a, &.{ home, sub, exe_name });
-            if (std.Io.Dir.cwd().statFile(io, cand, .{})) |_| {
-                return cand;
-            } else |_| {
-                a.free(cand);
-            }
-        }
+    if (discover.findSpec(runtime_id)) |spec| {
+        if (try discover.findRuntimeExecutableAlloc(a, spec)) |path| return path;
     }
-    const sys_dirs = [_][]const u8{ "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin" };
-    for (sys_dirs) |dir| {
-        const cand = try std.fs.path.join(a, &.{ dir, exe_name });
-        if (std.Io.Dir.cwd().statFile(io, cand, .{})) |_| {
-            return cand;
-        } else |_| {
-            a.free(cand);
-        }
-    }
-    return a.dupe(u8, exe_name);
+    return a.dupe(u8, if (std.mem.eql(u8, runtime_id, "dim")) "dimcode" else runtime_id);
 }
 
-pub fn buildChildEnv(a: Allocator) !std.process.Environ.Map {
-    var env = try (std.process.Environ{
-        .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    }).createMap(a);
-    errdefer env.deinit();
-
-    if (builtin.os.tag != .windows) {
-        const cur_path = env.get("PATH") orelse "/usr/bin:/bin:/usr/sbin:/sbin";
-        const home = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "";
-        const enriched = if (home.len > 0)
-            try std.fmt.allocPrint(a, "{s}/.local/bin:/opt/homebrew/bin:/usr/local/bin:{s}", .{ home, cur_path })
-        else
-            try std.fmt.allocPrint(a, "/opt/homebrew/bin:/usr/local/bin:{s}", .{cur_path});
-        defer a.free(enriched);
-        try env.put("PATH", enriched);
-    }
-    return env;
-}
+pub const buildChildEnv = discover.childEnvAlloc;
 
 const LiveSink = struct {
     a: Allocator,
@@ -155,6 +121,7 @@ const LiveSink = struct {
     thread_id: []const u8,
     run_id: []const u8,
     runtime_id: []const u8,
+    epoch: u64 = 0,
     outcome: ExecutionOutcome = .{},
     assistant_seq: i64 = 0,
     assistant_id: [64]u8 = undefined,
@@ -284,13 +251,16 @@ const LiveSink = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.daemon.actor_mu.lockUncancelable(io);
         defer self.daemon.actor_mu.unlock(io);
+        if (!self.daemon.isCurrentWriterLocked(self.thread_id, self.run_id, self.epoch)) return 0;
         return self.daemon.store.nextTimelineSeq(self.thread_id);
     }
 
     fn upsertEntry(self: *LiveSink, eid: []const u8, seq: i64, kind: []const u8, title: []const u8, text: []const u8, status: []const u8) void {
+        if (seq <= 0) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.daemon.actor_mu.lockUncancelable(io);
         defer self.daemon.actor_mu.unlock(io);
+        if (!self.daemon.isCurrentWriterLocked(self.thread_id, self.run_id, self.epoch)) return;
 
         var rb: shared.json_raw.RawBuilder = .{};
         defer rb.deinit(self.a);
@@ -339,7 +309,14 @@ pub fn extractJsonErrorAlloc(a: Allocator, obj: std.json.ObjectMap) ?[]u8 {
 }
 
 /// Drive a live Codex `app-server --listen stdio://` turn via native JSON-RPC 2.0 handshake.
-fn runCodexLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
+fn runCodexLive(
+    a: Allocator,
+    daemon: *Daemon,
+    spec: *const LiveTurnSpec,
+    exe: []const u8,
+    sink: *LiveSink,
+    lock_guard: *thread_lock.TurnLockGuard,
+) !void {
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -377,7 +354,12 @@ fn runCodexLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: [
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
     defer {
+        daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
         child.kill(io);
     }
 
@@ -393,6 +375,8 @@ fn runCodexLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: [
     const State = struct {
         a: Allocator,
         io: std.Io,
+        daemon: *Daemon,
+        lock_guard: *thread_lock.TurnLockGuard,
         stdin_f: *std.Io.File,
         codex_rt: *reg.codex.CodexAdapter,
         spec: *const LiveTurnSpec,
@@ -480,6 +464,23 @@ fn runCodexLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: [
                         }
                     }
 
+                    // Capture turn ID from `turn/started` notification so live `turn/steer` & `turn/interrupt` work immediately.
+                    if (std.mem.eql(u8, mv.string, "turn/started")) {
+                        if (obj.get("params")) |pv| {
+                            if (pv == .object) {
+                                if (pv.object.get("turn")) |tv| {
+                                    if (tv == .object) {
+                                        if (tv.object.get("id")) |tid_v| {
+                                            if (tid_v == .string and tid_v.string.len > 0) {
+                                                st.daemon.updateCodexTurnId(st.spec.run_id, tid_v.string);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Fallback: capture final agentMessage text if Codex emitted item/completed without delta
                     if (std.mem.eql(u8, mv.string, "item/completed") and st.sink.assistant_buf.items.len == 0) {
                         if (obj.get("params")) |pv| {
@@ -556,6 +557,14 @@ fn runCodexLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: [
                     st.phase = .done;
                     return;
                 }
+                // Upgrade cross-process session lock BEFORE sending `turn/start` so newly bound rollouts are strictly locked.
+                st.lock_guard.upgradeSessionLock("codex", st.bound_thread_id, st.spec.writer_id, st.spec.thread_id, st.spec.run_id, st.spec.epoch) catch {
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = st.a.dupe(u8, "Another writer holds the lock for this Codex session; aborting before turn/start") catch &.{};
+                    st.phase = .done;
+                    return;
+                };
+                st.daemon.registerCodexControl(st.spec.run_id, st.spec.thread_id, st.spec.epoch, st.io, st.stdin_f, st.bound_thread_id);
                 st.phase = .wait_turn;
                 st.sendTurnStart();
                 return;
@@ -567,6 +576,19 @@ fn runCodexLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: [
                     st.phase = .done;
                     return;
                 }
+                if (obj.get("result")) |rv| {
+                    if (rv == .object) {
+                        if (rv.object.get("turn")) |tv| {
+                            if (tv == .object) {
+                                if (tv.object.get("id")) |tid_v| {
+                                    if (tid_v == .string and tid_v.string.len > 0) {
+                                        st.daemon.updateCodexTurnId(st.spec.run_id, tid_v.string);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     };
@@ -574,6 +596,8 @@ fn runCodexLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: [
     var st: State = .{
         .a = a,
         .io = io,
+        .daemon = daemon,
+        .lock_guard = lock_guard,
         .stdin_f = &stdin_f,
         .codex_rt = &codex_rt,
         .spec = spec,
@@ -585,11 +609,12 @@ fn runCodexLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: [
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
     var buf: [8192]u8 = undefined;
-    while (st.phase != .done) {
+    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id)) {
         const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
         if (n == 0) break;
         try scanner.feed(a, buf[0..n], &st, State.onLine);
     }
+    daemon.unregisterCodexControl(spec.run_id);
     stdin_f.close(io);
     child.stdin = null;
 }
@@ -613,7 +638,12 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
     defer {
+        daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
         child.kill(io);
     }
 
@@ -794,7 +824,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
     var buf: [8192]u8 = undefined;
-    while (st.phase != .done) {
+    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id)) {
         const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
         if (n == 0) break;
         try scanner.feed(a, buf[0..n], &st, State.onLine);
@@ -836,7 +866,12 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
     defer {
+        daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
         child.kill(io);
     }
 
@@ -860,7 +895,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     defer scanner.deinit(a);
     if (child.stdout) |*out_f| {
         var buf: [8192]u8 = undefined;
-        while (!sink.outcome.completed and !sink.outcome.failed) {
+        while (!sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
             const n = out_f.readStreaming(io, &.{&buf}) catch break;
             if (n == 0) break;
             try scanner.feed(a, buf[0..n], &cctx, struct {
@@ -899,7 +934,12 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
     defer {
+        daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
         child.kill(io);
     }
 
@@ -918,7 +958,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     defer scanner.deinit(a);
     if (child.stdout) |*out_f| {
         var buf: [8192]u8 = undefined;
-        while (!sink.outcome.completed and !sink.outcome.failed) {
+        while (!sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
             const n = out_f.readStreaming(io, &.{&buf}) catch break;
             if (n == 0) break;
             try scanner.feed(a, buf[0..n], &pctx, struct {
@@ -937,6 +977,8 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
 }
 
 /// Spawned on a detached worker thread by `run.send` so the IPC RPC returns immediately.
+/// Enforces single-writer ownership via cross-process `TurnLockGuard` + monotonic writer `epoch`,
+/// and NEVER releases the thread lease or drains queued runs until AFTER the child process exits.
 pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
     const a = daemon.allocator;
     defer {
@@ -951,6 +993,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         .thread_id = spec.thread_id,
         .run_id = spec.run_id,
         .runtime_id = spec.runtime,
+        .epoch = spec.epoch,
     };
     defer {
         sink.outcome.deinit(a);
@@ -958,45 +1001,87 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
     }
 
     const rt = if (spec.runtime.len > 0) spec.runtime else "codex";
-    const exe = blk: {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        daemon.actor_mu.lockUncancelable(io);
-        const pcopy = a.dupe(u8, daemon.probe_json) catch "";
-        daemon.actor_mu.unlock(io);
-        defer if (pcopy.len > 0) a.free(pcopy);
-        break :blk resolveRuntimeExeAlloc(a, pcopy, rt) catch a.dupe(u8, rt) catch return;
-    };
-    defer a.free(exe);
 
-    const run_err: ?anyerror = blk: {
-        if (std.mem.eql(u8, rt, "codex")) {
-            runCodexLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
-        } else if (std.mem.eql(u8, rt, "agy")) {
-            runAgyLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
-        } else if (std.mem.eql(u8, rt, "claude")) {
-            runClaudeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
-        } else if (std.mem.eql(u8, rt, "pi")) {
-            runPiLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
-        } else {
+    // Acquire cross-process thread + session lock BEFORE spawning any runtime subprocess.
+    var lock_guard: ?thread_lock.TurnLockGuard = null;
+    {
+        var attempts: usize = 0;
+        while (attempts < 60) : (attempts += 1) {
+            if (daemon.isRunCancelled(spec.run_id) or !daemon.isCurrentWriter(spec.thread_id, spec.run_id, spec.epoch)) {
+                sink.outcome.cancelled = true;
+                break;
+            }
+            if (thread_lock.TurnLockGuard.tryAcquire(
+                a,
+                daemon.data_dir,
+                spec.thread_id,
+                rt,
+                spec.provider_id,
+                spec.writer_id,
+                spec.run_id,
+                spec.epoch,
+            )) |g| {
+                lock_guard = g;
+                break;
+            } else |err| {
+                if (err != error.LockBusy) {
+                    sink.outcome.failed = true;
+                    sink.outcome.error_message = std.fmt.allocPrint(a, "Failed to acquire thread lock: {s}", .{@errorName(err)}) catch &.{};
+                    break;
+                }
+                const sleep_io = std.Io.Threaded.global_single_threaded.io();
+                std.Io.sleep(sleep_io, .fromMilliseconds(50), .awake) catch {};
+            }
+        }
+        if (lock_guard == null and !sink.outcome.cancelled and !sink.outcome.failed) {
             sink.outcome.failed = true;
-            sink.outcome.error_message = std.fmt.allocPrint(a, "Runtime '{s}' live runner is not active on this host yet.", .{rt}) catch &.{};
+            sink.outcome.error_message = a.dupe(u8, "Another writer holds the exclusive lock for this thread or Codex session.") catch &.{};
         }
-        break :blk null;
-    };
+    }
+    defer if (lock_guard) |*g| g.release();
 
-    if (run_err) |err| {
-        sink.outcome.failed = true;
-        if (sink.outcome.error_message.len == 0) {
-            sink.outcome.error_message = std.fmt.allocPrint(a, "Failed to run {s} ({s}): {s}", .{ rt, exe, @errorName(err) }) catch &.{};
-        }
-    } else if (!sink.outcome.completed and !sink.outcome.failed) {
+    if (!sink.outcome.cancelled and !sink.outcome.failed) {
+        const exe = blk: {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            daemon.actor_mu.lockUncancelable(io);
+            const pcopy = a.dupe(u8, daemon.probe_json) catch "";
+            daemon.actor_mu.unlock(io);
+            defer if (pcopy.len > 0) a.free(pcopy);
+            break :blk resolveRuntimeExeAlloc(a, pcopy, rt) catch a.dupe(u8, rt) catch return;
+        };
+        defer a.free(exe);
+
+        const run_err: ?anyerror = blk: {
+            if (std.mem.eql(u8, rt, "codex")) {
+                runCodexLive(a, daemon, spec, exe, &sink, &lock_guard.?) catch |err| break :blk err;
+            } else if (std.mem.eql(u8, rt, "agy")) {
+                runAgyLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+            } else if (std.mem.eql(u8, rt, "claude")) {
+                runClaudeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+            } else if (std.mem.eql(u8, rt, "pi")) {
+                runPiLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+            } else {
+                sink.outcome.failed = true;
+                sink.outcome.error_message = std.fmt.allocPrint(a, "Runtime '{s}' live runner is not active on this host yet.", .{rt}) catch &.{};
+            }
+            break :blk null;
+        };
+
         if (daemon.isRunCancelled(spec.run_id)) {
             sink.outcome.cancelled = true;
-        } else if (sink.outcome.text_bytes > 0) {
-            LiveSink.onEvent(&sink, .{ .kind = .completed });
-        } else {
+            sink.outcome.failed = false;
+        } else if (run_err) |err| {
             sink.outcome.failed = true;
-            sink.outcome.error_message = std.fmt.allocPrint(a, "{s} exited before returning a response.", .{rt}) catch &.{};
+            if (sink.outcome.error_message.len == 0) {
+                sink.outcome.error_message = std.fmt.allocPrint(a, "Failed to run {s} ({s}): {s}", .{ rt, exe, @errorName(err) }) catch &.{};
+            }
+        } else if (!sink.outcome.completed and !sink.outcome.failed) {
+            if (sink.outcome.text_bytes > 0) {
+                LiveSink.onEvent(&sink, .{ .kind = .completed });
+            } else {
+                sink.outcome.failed = true;
+                sink.outcome.error_message = std.fmt.allocPrint(a, "{s} exited before returning a response.", .{rt}) catch &.{};
+            }
         }
     }
 
@@ -1014,38 +1099,49 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         sink.upsertEntry(eid, seq, "result", final_state, msg, final_state);
     }
 
-    // Persist final Run state + bound ProviderID on thread + emit RunFinished
-    const io = std.Io.Threaded.global_single_threaded.io();
-    daemon.actor_mu.lockUncancelable(io);
-    defer daemon.actor_mu.unlock(io);
+    // Persist final Run state + bound ProviderID on thread + emit RunFinished (fenced by writer epoch!)
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        daemon.actor_mu.lockUncancelable(io);
+        defer daemon.actor_mu.unlock(io);
 
-    const finished_at = formatIsoNowAlloc(a) catch a.dupe(u8, "") catch return;
-    defer a.free(finished_at);
+        if (daemon.isCurrentWriterLocked(spec.thread_id, spec.run_id, spec.epoch)) {
+            const finished_at = formatIsoNowAlloc(a) catch a.dupe(u8, "") catch return;
+            defer a.free(finished_at);
 
-    var rrb: shared.json_raw.RawBuilder = .{};
-    defer rrb.deinit(a);
-    var rf = true;
-    rrb.beginObject(a) catch return;
-    rrb.fieldString(a, &rf, "ID", spec.run_id) catch return;
-    rrb.fieldString(a, &rf, "ThreadID", spec.thread_id) catch return;
-    rrb.fieldString(a, &rf, "Kind", "agent") catch return;
-    rrb.fieldString(a, &rf, "Input", spec.prompt) catch return;
-    rrb.fieldString(a, &rf, "ProviderID", if (sink.outcome.bound_session_id.len > 0) sink.outcome.bound_session_id else spec.provider_id) catch return;
-    rrb.fieldString(a, &rf, "Detail", sink.outcome.error_message) catch return;
-    rrb.fieldString(a, &rf, "State", final_state) catch return;
-    rrb.fieldInt(a, &rf, "Epoch", @as(i64, 1)) catch return;
-    rrb.fieldString(a, &rf, "CreatedAt", spec.created_at) catch return;
-    rrb.fieldString(a, &rf, "StartedAt", spec.started_at) catch return;
-    rrb.fieldString(a, &rf, "FinishedAt", finished_at) catch return;
-    rrb.endObject(a) catch return;
+            var rrb: shared.json_raw.RawBuilder = .{};
+            defer rrb.deinit(a);
+            var rf = true;
+            rrb.beginObject(a) catch return;
+            rrb.fieldString(a, &rf, "ID", spec.run_id) catch return;
+            rrb.fieldString(a, &rf, "ThreadID", spec.thread_id) catch return;
+            rrb.fieldString(a, &rf, "Kind", "agent") catch return;
+            rrb.fieldString(a, &rf, "Input", spec.prompt) catch return;
+            rrb.fieldString(a, &rf, "ProviderID", if (sink.outcome.bound_session_id.len > 0) sink.outcome.bound_session_id else spec.provider_id) catch return;
+            rrb.fieldString(a, &rf, "WriterID", spec.writer_id) catch return;
+            rrb.fieldString(a, &rf, "Detail", sink.outcome.error_message) catch return;
+            rrb.fieldString(a, &rf, "State", final_state) catch return;
+            rrb.fieldInt(a, &rf, "Epoch", @as(i64, @intCast(spec.epoch))) catch return;
+            rrb.fieldString(a, &rf, "CreatedAt", spec.created_at) catch return;
+            rrb.fieldString(a, &rf, "StartedAt", spec.started_at) catch return;
+            rrb.fieldString(a, &rf, "FinishedAt", finished_at) catch return;
+            rrb.endObject(a) catch return;
 
-    daemon.store.updateRunJson(spec.run_id, final_state, rrb.bytes()) catch {};
-    if (sink.outcome.bound_session_id.len > 0) {
-        daemon.updateThreadProviderIdLocked(spec.thread_id, sink.outcome.bound_session_id, finished_at);
+            daemon.store.updateRunJson(spec.run_id, final_state, rrb.bytes()) catch {};
+            if (sink.outcome.bound_session_id.len > 0) {
+                daemon.updateThreadProviderIdLocked(spec.thread_id, sink.outcome.bound_session_id, finished_at);
+            }
+            const ev_seq = daemon.store.emitEvent("RunFinished", rt, spec.thread_id, spec.run_id, @as(i64, @intCast(spec.epoch)), null) catch 0;
+            daemon.event_cv.broadcast(io);
+            daemon.broadcastDelta(ev_seq, .{ .runs = true, .threads = true }, spec.thread_id, .run_upsert, rrb.bytes());
+        }
     }
-    const ev_seq = daemon.store.emitEvent("RunFinished", rt, spec.thread_id, spec.run_id, 1, null) catch 0;
-    daemon.event_cv.broadcast(io);
-    daemon.broadcastDelta(ev_seq, .{ .runs = true, .threads = true }, spec.thread_id, .run_upsert, rrb.bytes());
+
+    // Release OS cross-process locks AFTER child has completely exited and DB finalized,
+    // THEN release thread lease and start the next queued run (if any).
+    if (lock_guard) |*g| g.release();
+    lock_guard = null;
+    daemon.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
 }
 
 /// Legacy single-command subprocess turn helper (retained for unit tests).
@@ -1149,12 +1245,19 @@ test "Live subprocess turn execution streams native Codex events straight into S
     const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
     defer parsed_t.deinit();
 
-    const script =
-        \\printf '%s\n' '{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"1","delta":"checking"}}'
-        \\printf '%s\n' '{"method":"item/agentMessage/delta","params":{"itemId":"2","delta":"Zig executor works!"}}'
-        \\printf '%s\n' '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
+    const events =
+        \\{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"1","delta":"checking"}}
+        \\{"method":"item/agentMessage/delta","params":{"itemId":"2","delta":"Zig executor works!"}}
+        \\{"method":"turn/completed","params":{"turn":{"status":"completed"}}}
+        \\
     ;
-    var outcome = try executeSubprocessTurn(a, d, &rts, "codex", &.{ "/bin/sh", "-c", script }, "/tmp", "", parsed_t.value.ID, "run-live-1");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "events.jsonl", .data = events });
+    const cwd = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(cwd);
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd.exe", "/d", "/c", "type events.jsonl" } else &.{ "/bin/cat", "events.jsonl" };
+    var outcome = try executeSubprocessTurn(a, d, &rts, "codex", argv, cwd, "", parsed_t.value.ID, "run-live-1");
     defer outcome.deinit(a);
     try std.testing.expect(outcome.completed);
     try std.testing.expectEqual(@as(usize, 19), outcome.text_bytes);

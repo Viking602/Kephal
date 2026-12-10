@@ -166,7 +166,7 @@ fn multi(q: Q) bool {
 fn customAllowed(q: Q) bool {
     const opts = q.options orelse &.{};
     for (opts) |opt| if (other(opt.label)) return true;
-    return opts.len == 0 or (q.allow_custom orelse q.isOther orelse q.is_other orelse true);
+    return opts.len == 0 or (q.allow_custom orelse q.isOther orelse q.is_other orelse false);
 }
 
 fn questions(a: A, raw: []const u8) ![]const Q {
@@ -259,24 +259,25 @@ fn toolApproval(f: *b.Frame, r: b.R, a: b.p.Approval, key: u64) !f32 {
     const box_h = if (edit_files.len == 0) lines.metrics.height / c.scale + 18 else 0;
     var body_bottom = box_y + box_h;
 
-    // Measure inline diff height if approval contains a file edit patch
+    // Reserve exact height matching paintInlineDiffForPath (header 34 + lines*22 + pad) to prevent overflow.
     var diff_h: f32 = 0;
     if (edit_files.len > 0) {
         const first = edit_files[0];
-        const line_count = std.mem.count(u8, first.diff, "\n") + 1;
-        diff_h = 20 + @min(220, @as(f32, @floatFromInt(@min(line_count, 12))) * 18 + 18);
+        const line_count = @min(std.mem.count(u8, first.diff, "\n") + 1, 12);
+        diff_h = 20 + @as(f32, @floatFromInt(line_count)) * 22 + 48;
         body_bottom = box_y + diff_h;
     }
 
+    const card_first = c.scene.items.items.len;
     const h = body_bottom - r.y + 49;
     const card = rect(r.x, r.y, r.w, h);
     try approvalGlass(c, card, 14, b.ui.theme.withAlpha(c.palette.warning, if (is_perm) 0.42 else 0.45));
 
-    // Header icon + title + expiry countdown + method badge
+    // Header icon + title + expiry countdown + method badge (Go: KeyRound 15px for perm, ShieldAlert 16px for tool)
     if (is_perm) {
-        try c.icon(.shield_alert, rect(r.x + 12, r.y + 10, 19, 19), c.palette.warning);
+        try c.icon(.key_round, rect(r.x + 12, r.y + 11.5, 15, 15), c.palette.warning);
     } else {
-        try c.icon(.shield_check, rect(r.x + 12, r.y + 10, 19, 19), c.palette.warning);
+        try c.icon(.shield_alert, rect(r.x + 12, r.y + 11, 16, 16), c.palette.warning);
     }
 
     var badge_edge = r.right() - 12;
@@ -294,7 +295,7 @@ fn toolApproval(f: *b.Frame, r: b.R, a: b.p.Approval, key: u64) !f32 {
     }
 
     const heading = if (is_perm) f.s.tr("Permission request", "权限请求") else f.s.tr("Approval required", "请求批准执行");
-    try c.labelWeight(rect(r.x + 40, r.y, @max(0, badge_edge - r.x - 44), 38), heading, 14, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(r.x + 36, r.y, @max(0, badge_edge - r.x - 40), 38), heading, 14, .semibold, c.palette.text, false);
 
     // Permission scope pills
     if (scopes.len > 0) {
@@ -313,6 +314,14 @@ fn toolApproval(f: *b.Frame, r: b.R, a: b.p.Approval, key: u64) !f32 {
         try c.labelStyled(rect(r.x + 14, box_y, r.w - 28, 18), b.fallback(first.path, f.s.tr("File edit", "文件修改")), .{ .px = 11.5, .mono = true, .color = c.palette.text_muted });
         const painted_diff_h = try diffs.paintInlineDiffForPath(f, b.keyId(key, "diff"), rect(r.x + 12, box_y + 20, r.w - 24, 0), first.path, first.diff, 12);
         body_bottom = box_y + 20 + painted_diff_h;
+        // Adjust painted card backdrop rect height to match actual rendered diff height without clipping buttons.
+        const actual_h = body_bottom - r.y + 49;
+        if (@abs(actual_h - h) > 0.5 and card_first < c.scene.items.items.len) {
+            const dh_px = (actual_h - h) * c.scale;
+            for (c.scene.items.items[card_first..@min(card_first + 8, c.scene.items.items.len)]) |*it| {
+                if (@abs(it.i.rect[3] - h * c.scale) < 4 * c.scale) it.i.rect[3] += dh_px;
+            }
+        }
     } else {
         const box = rect(r.x + 12, box_y, r.w - 24, box_h);
         try c.border(box, 8, c.palette.code_bg, c.palette.code_border, 1);
@@ -320,20 +329,32 @@ fn toolApproval(f: *b.Frame, r: b.R, a: b.p.Approval, key: u64) !f32 {
         body_bottom = box.bottom();
     }
 
-    // Action buttons: Approve, Allow for session (acceptForSession), Deny
+    // Action buttons (Go parity): [Check] Allow once (SendGrad h=30) + [ShieldCheck] Allow for session + right-aligned soft-danger [X] Decline
     const btn_y = body_bottom + 8;
+    const btn_h: f32 = if (is_perm) 28 else 30;
     var bx = r.x + 12;
-    const approve_w: f32 = 85;
-    if ((try b.w.button(c, b.keyId(key, "submit"), rect(bx, btn_y, approve_w, 30), .{ .label = f.s.tr("Approve", "批准"), .variant = .primary })).clicked) try decision(f, a, "accept");
+    const allow_lbl = if (is_perm) f.s.tr("Allow for turn", "本轮允许") else f.s.tr("Allow once", "允许一次");
+    const approve_w = @min(r.w * 0.42, 34 + try b.textWidth(c, allow_lbl, 12, b.weight(600)));
+    if ((try b.w.button(c, b.keyId(key, "submit"), rect(bx, btn_y, approve_w, btn_h), .{ .label = allow_lbl, .leading = .check, .variant = .primary })).clicked) try decision(f, a, "accept");
     bx += approve_w + 6;
 
+    const decline_lbl = f.s.tr("Decline", "拒绝");
+    const decline_w = @min(r.w * 0.30, 34 + try b.textWidth(c, decline_lbl, 12, b.weight(560)));
+    const decline_r = rect(r.right() - 12 - decline_w, btn_y, decline_w, btn_h);
+
     const session_lbl = f.s.tr("Allow for session", "本会话允许");
-    const session_w = @min(@max(96, r.w - bx + r.x - 90), 22 + try b.textWidth(c, session_lbl, 13, .medium));
-    if (bx + session_w + 78 <= r.right() - 8) {
-        if ((try b.w.button(c, b.keyId(key, "session"), rect(bx, btn_y, session_w, 30), .{ .label = session_lbl, .variant = .secondary })).clicked) try decision(f, a, "acceptForSession");
-        bx += session_w + 6;
+    const session_w = @min(@max(0, decline_r.x - bx - 8), 34 + try b.textWidth(c, session_lbl, 12, b.weight(560)));
+    if (session_w >= 80) {
+        if ((try b.w.button(c, b.keyId(key, "session"), rect(bx, btn_y, session_w, btn_h), .{ .label = session_lbl, .leading = .shield_check, .variant = .secondary })).clicked) try decision(f, a, "acceptForSession");
     }
-    if ((try b.w.button(c, b.keyId(key, "decline"), rect(bx, btn_y, 75, 30), .{ .label = f.s.tr("Deny", "拒绝"), .variant = .ghost })).clicked) try decision(f, a, "decline");
+    // Right-aligned soft-danger Decline button matching Go runtime_events.go:1716
+    const dec_hit = try c.control(b.keyId(key, "decline"), decline_r, true);
+    const dec_bg = b.ui.theme.withAlpha(c.palette.danger, if (dec_hit.pressed) 0.24 else if (dec_hit.hovered) 0.18 else 0.12);
+    const dec_rim = if (dec_hit.focused and c.focus_visible) c.palette.focus else b.ui.theme.withAlpha(c.palette.danger, if (dec_hit.hovered) 0.52 else 0.38);
+    try c.border(decline_r, 8, dec_bg, dec_rim, 1);
+    try c.icon(.x, rect(decline_r.x + 9, decline_r.y + (btn_h - 13) / 2, 13, 13), c.palette.danger);
+    try c.labelWeight(rect(decline_r.x + 25, decline_r.y, @max(0, decline_r.w - 32), btn_h), decline_lbl, 12, b.weight(560), c.palette.danger, false);
+    if (dec_hit.clicked) try decision(f, a, "decline");
     return body_bottom - r.y + 49;
 }
 
@@ -341,7 +362,7 @@ fn choiceHeight(f: *b.Frame, width: f32, label: []const u8, description: []const
     const c = f.c;
     const badge_label = f.s.tr("Recommended", "推荐");
     const badge_w = if (recommended) 14 + try b.textWidth(c, badge_label, 11, .regular) else 0;
-    var title = try wrapped(c, label, width - 48 - badge_w, 13, .semibold, false);
+    var title = try wrapped(c, label, width - 48 - badge_w, 13, .medium, false);
     defer title.deinit();
     var desc = try wrapped(c, description, width - 42, 12, .regular, false);
     defer desc.deinit();
@@ -354,7 +375,7 @@ fn choice(f: *b.Frame, r: b.R, key: u64, label: []const u8, description: []const
     const c = f.c;
     const badge_label = f.s.tr("Recommended", "推荐");
     const badge_w = if (recommended) 14 + try b.textWidth(c, badge_label, 11, .regular) else 0;
-    var title = try wrapped(c, label, r.w - 48 - badge_w, 13, .semibold, false);
+    var title = try wrapped(c, label, r.w - 48 - badge_w, 13, .medium, false);
     defer title.deinit();
     var desc = try wrapped(c, description, r.w - 42, 12, .regular, false);
     defer desc.deinit();
@@ -364,11 +385,20 @@ fn choice(f: *b.Frame, r: b.R, key: u64, label: []const u8, description: []const
     const row = rect(r.x, r.y, r.w, h);
     const v = try c.control(key, row, true);
     const p = c.palette;
-    try c.border(row, 9, if (v.pressed) p.surface_pressed else if (selected) p.accent_surface else if (v.hovered) p.surface_hover else p.surface, if (v.focused and c.focus_visible) p.focus else if (selected) p.accent else p.border, 1);
-    const mark = rect(r.x + 10, r.y + 7 + (th - 14) / 2, 14, 14);
-    try c.border(mark, if (is_multi) 4 else 7, if (selected and is_multi) p.accent_fill else @splat(0), if (selected) p.accent_fill else p.icon_muted, 1.4);
-    if (selected) {
-        if (is_multi) try c.icon(.check, mark.inset(.all(2)), p.accent_fg) else try c.box(mark.inset(.all(3.5)), 4, p.accent_fill);
+    const row_bg = if (v.pressed) p.surface_pressed else if (selected) p.accent_surface else if (v.hovered) b.ui.glass.glassHoverBg(p) else b.ui.glass.glassControlBg(p, false);
+    const row_bd = if (v.focused and c.focus_visible) p.focus else if (selected) b.ui.theme.withAlpha(p.accent, 0.55) else if (v.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.glassCardBorder(p);
+    try c.border(row, 8, row_bg, row_bd, 1);
+    const mark = rect(r.x + 10, r.y + 7 + (th - 15) / 2, 15, 15);
+    if (selected and is_multi) {
+        const mq = c.pixels(mark);
+        try c.scene.linearOklab(mq, 4 * c.scale, .{ mq[0], mq[1], mq[0] + mq[2], mq[1] + mq[3] }, &.{
+            .{ .at = 0, .color = p.send_grad[0] },
+            .{ .at = 1, .color = p.send_grad[1] },
+        });
+        try c.icon(.check, mark.inset(.all(2.5)), b.ui.theme.hex(0xffffff));
+    } else {
+        try c.border(mark, if (is_multi) 4 else 7.5, @splat(0), if (selected) p.accent_fill else p.icon_muted, 1.4);
+        if (selected) try c.box(mark.inset(.all(3.75)), 4, p.accent_fill);
     }
     try title.emitGlyphs(c.scene, (r.x + 33) * c.scale, (r.y + 7) * c.scale, p.text);
     if (description.len > 0) try desc.emitGlyphs(c.scene, (r.x + 33) * c.scale, (r.y + 10 + th) * c.scale, p.text_muted);

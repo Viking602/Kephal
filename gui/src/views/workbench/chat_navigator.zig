@@ -323,15 +323,46 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
         try c.box(rect(track.x, track.y + (track.h - thumb_h) * fraction, 2, thumb_h), 1, if (nav.dragging) c.palette.accent else b.ui.theme.withAlpha(if (rail_hovered) c.palette.text else c.palette.text_muted, if (rail_hovered) 0.78 else 0.55));
     }
     for (c.events.items) |ev| {
+        if (ev.input == .key and ev.input.key.mods.primary() and ev.input.key.mods.alt and markers.len > 0) {
+            if (ev.input.key.code == .up or ev.input.key.code == .down) {
+                const target_i: usize = if (ev.input.key.code == .up) (active -| 1) else @min(nav.markers.items.len - 1, active + 1);
+                jumpTo(f, nav.markers.items[target_i]);
+                continue;
+            }
+        }
         if (ev.target != rail_id) continue;
+        if (ev.input == .key and markers.len > 0) {
+            switch (ev.input.key.code) {
+                .up => jumpTo(f, nav.markers.items[active -| 1]),
+                .down => jumpTo(f, nav.markers.items[@min(nav.markers.items.len - 1, active + 1)]),
+                .home => jumpTo(f, nav.markers.items[0]),
+                .end => {
+                    jumpTo(f, nav.markers.items[nav.markers.items.len - 1]);
+                    s.list.following_bottom = true;
+                },
+                else => {},
+            }
+            continue;
+        }
         if (ev.input == .up or ev.input == .blur) nav.dragging = false;
         if (ev.input != .down and ev.input != .move) continue;
         if (ev.input == .down) nav.dragging = true;
         const y = if (ev.input == .down) ev.input.down.y else ev.input.move.y;
         if (!nav.dragging and !ev.dragging) continue;
-        if (markers.len == 0) {
-            s.list.scrollTo(std.math.clamp((y - rail.y - 8) / (rail.h - 16), 0, 1) * s.list.maxScroll());
-        } else jumpTo(f, markers[nearestMarkerIndex(rail, y, markers.len)]);
+        const frac = std.math.clamp((y - rail.y - 8) / @max(1, rail.h - 16), 0, 1);
+        if (ev.input == .move and nav.dragging) {
+            // Direct scrub during drag instead of restarting 220ms tween per pixel.
+            s.list.scrollTo(frac * s.list.maxScroll());
+            s.list.following_bottom = frac >= 0.995;
+            c.requestFrame();
+        } else if (markers.len == 0) {
+            s.list.scrollTo(frac * s.list.maxScroll());
+            s.list.following_bottom = frac >= 0.995;
+        } else {
+            const chosen = markers[nearestMarkerIndex(rail, y, markers.len)];
+            jumpTo(f, chosen);
+            if (chosen.list_index + 1 >= s.list.itemCount()) s.list.following_bottom = true;
+        }
     }
     nav.hovered = if ((rail_hovered or nav.dragging) and markers.len > 0) nearestMarkerIndex(rail, c.pointer.y, markers.len) else null;
     const active_idx = for (markers, 0..) |m, i| {
@@ -376,9 +407,9 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
         const pos_w = try b.textWidth(c, pos_lbl, 10.5, .medium) + 4;
         const dot_col = m.kind.color(c.palette, true);
         try c.box(rect(pop.x + 11, pop.y + 13, 6, 6), 3, dot_col);
-        try c.labelWeight(rect(pop.x + 22, pop.y + 7, pop.w - 34 - pos_w, 18), m.kind.label(f.s), 11, .semibold, if (m.kind.isPriority()) dot_col else c.palette.text_muted, false);
+        try c.labelWeight(rect(pop.x + 22, pop.y + 7, pop.w - 34 - pos_w, 18), m.kind.label(f.s), 11, .medium, if (m.kind.isPriority()) dot_col else c.palette.text_muted, false);
         try c.labelStyled(rect(pop.right() - pos_w - 10, pop.y + 7, pos_w, 18), pos_lbl, .{ .px = 10.5, .align_x = .right, .color = c.palette.text_subtle });
-        try c.labelWeight(rect(pop.x + 11, pop.y + 27, pop.w - 22, 20), m.title, 12.5, .semibold, c.palette.text, false);
+        try c.labelWeight(rect(pop.x + 11, pop.y + 27, pop.w - 22, 20), m.title, 12.5, .medium, c.palette.text, false);
         if (m.preview.len > 0) {
             try c.label(rect(pop.x + 11, pop.y + 48, pop.w - 22, 20), m.preview, 11.5, c.palette.text_muted, false);
         }

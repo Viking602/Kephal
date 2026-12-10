@@ -354,7 +354,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
         const body = rect(bubble.x + padx + inner, bubble.y + top + media_h + gap, @max(1, width - 2 * (padx + inner)), text_h);
         const id = b.keyId(key, "bubble.text");
         try c.registerSelectable(id, body, bytes, .{ .ctx = data, .hit = BubbleText.hit, .rects = BubbleText.rects });
-        try c.paintSelectionFor(id, p.highlight_bg);
+        try c.paintSelectionFor(id, p.selection_bg);
         try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, p.text);
     }
     paintLaunch(f, key, entry, bubble, first, clip);
@@ -991,7 +991,8 @@ fn liveStatus(f: *b.Frame, key: u64, head: b.R, standalone: bool) !void {
     if (waiting) try c.box(rect(head.x, head.y, 2, head.h), 0, c.palette.wait_accent);
     const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
     try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 14, glyph, !waiting);
-    const weight = if (standalone) b.weight(600) else b.weight(450);
+    _ = standalone;
+    const weight: w.FontWeight = .medium;
     const width = @min(@max(0, area.w - 28), 2 + try b.textWidth(c, item.verb, 12.5, weight));
     const lead = rect(area.x + 28, area.y, width, area.h);
     try traceText(f, key, lead, item.verb, 12.5, weight, if (waiting) c.palette.wait_accent else c.palette.text_muted, !waiting, true);
@@ -1237,7 +1238,8 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         }
         const parallel = (prior != null and overlaps(prior.?, e, g.live)) or (next < g.end and overlaps(e, f.store.timeline[next], g.live));
         const info = try tools.classifyIn(c.temp(), e);
-        const status = Status.from(e, g.live and s.latest == index);
+        const step_active = g.live and (s.latest == index or std.ascii.eqlIgnoreCase(e.Status, "running") or std.ascii.eqlIgnoreCase(e.Status, "in_progress") or std.ascii.eqlIgnoreCase(e.Status, "pending"));
+        const status = Status.from(e, step_active);
         const running = g.live and status == .running;
         if (visible) {
             const v: w.Interaction = if (interactive) try c.control(key, tile, true) else .{};
@@ -1686,7 +1688,7 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     var line = UsageLine{ .area = r, .x = r.x, .y = r.y };
     if (rate > 0) {
         const tps = if (rate >= 100) try std.fmt.allocPrint(a, "{d:.0} tok/s", .{rate}) else try std.fmt.allocPrint(a, "{d:.1} tok/s", .{rate});
-        try line.part(c, tps, 11, .semibold, p.text_muted, null, true);
+        try line.part(c, tps, 11, .medium, p.text_muted, null, true);
     }
     var parts: std.ArrayList([]const u8) = .empty;
     if (out_tok > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ f.s.tr("Output", "输出"), try tokenCount(a, out_tok) }));
@@ -1731,10 +1733,17 @@ fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, 
             if (count == 1) {
                 var aspect: f32 = 4.0 / 3.0;
                 if (f.s.images) |*cache| {
-                    if (try cache.get(c, path.*, .thumbnail)) |img| aspect = b.num(img.original_width) / b.num(img.original_height);
+                    if (try cache.get(c, path.*, .thumbnail)) |img| aspect = b.num(img.original_width) / @max(1, b.num(img.original_height));
                 }
-                width = std.math.clamp(180 * aspect, 80, 240);
-                height = std.math.clamp(240 / aspect, 64, 180);
+                const max_w: f32 = 312;
+                const max_h: f32 = 212;
+                if (aspect >= max_w / max_h) {
+                    width = max_w;
+                    height = @max(64, max_w / aspect);
+                } else {
+                    height = max_h;
+                    width = @max(80, max_h * aspect);
+                }
             } else {
                 width = if (count >= 4) 104 else 120;
                 height = width;
@@ -1792,7 +1801,7 @@ pub fn paintQueuedStack(f: *b.Frame, r: b.R) !void {
     try b.ui.glass.paintFloatingGlass(c, r, 14, true);
     try c.icon(.clock, rect(r.x + 11, r.y + 7, 13, 13), p.accent);
     const hdr = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("Queued", "排队中"), queued.items.len });
-    try c.labelWeight(rect(r.x + 28, r.y + 4, r.w - 40, 20), hdr, 11.5, .semibold, p.text_muted, false);
+    try c.labelWeight(rect(r.x + 28, r.y + 4, r.w - 40, 20), hdr, 11.5, .medium, p.text_muted, false);
 
     var y = r.y + 26;
     const shown = @min(queued.items.len, 3);
@@ -1849,7 +1858,7 @@ fn recoveryAction(c: *b.C, key: u64, r: b.R, icon: w.IconId, label: []const u8, 
     } else if (hit.hovered or (c.focus_visible and hit.focused)) try c.box(r, 5, p.surface_hover);
     const ink = if (tinted) p.accent else p.text_muted;
     try c.icon(icon, rect(r.x + 9, r.y + 5, 12, 12), ink);
-    try c.labelStyled(rect(r.x + 26, r.y, r.w - 34, 22), label, .{ .px = 11.5, .weight = .semibold, .color = ink, .ellipsis = false });
+    try c.labelStyled(rect(r.x + 26, r.y, r.w - 34, 22), label, .{ .px = 11.5, .weight = .medium, .color = ink, .ellipsis = false });
     return hit.clicked;
 }
 
@@ -1870,15 +1879,15 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, status: [
     var widths: [3]f32 = undefined;
     var actions_w: f32 = 0;
     for (labels[0..count], widths[0..count]) |label, *width| {
-        width.* = 12 + 5 + try b.textWidth(c, label, 11.5, .semibold) + 18;
+        width.* = 12 + 5 + try b.textWidth(c, label, 11.5, .medium) + 18;
         actions_w += width.* + 4;
     }
     actions_w -= 4;
-    const title_w = try b.textWidth(c, heading, 12.5, .semibold);
+    const title_w = try b.textWidth(c, heading, 12.5, .medium);
     const wrapped = left + 22 + title_w + 8 + actions_w > right;
     const label_edge = if (wrapped) right else right - actions_w - 8;
     try c.icon(if (interrupted) .circle_pause else .circle_alert, rect(left, r.y + 8, 14, 14), ink);
-    try c.labelWeight(rect(left + 22, r.y, @min(title_w, label_edge - left - 22), 30), heading, 12.5, .semibold, ink, false);
+    try c.labelWeight(rect(left + 22, r.y, @min(title_w, label_edge - left - 22), 30), heading, 12.5, .medium, ink, false);
     const msg = tools.trim(detail);
     const detail_x = left + 28 + title_w;
     if (interrupted and msg.len != 0 and detail_x < label_edge) {
@@ -1928,7 +1937,7 @@ fn paintDiagnosticBanner(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     try c.border(card, 9, b.ui.theme.withAlpha(accent, 0.08), b.ui.theme.withAlpha(accent, 0.24), 1);
     try c.box(rect(card.x, card.y + 1, 3, card.h - 2), 1.5, accent);
     try c.icon(if (is_err) .circle_alert else .alert_triangle, rect(card.x + 11, card.y + 8, 15, 15), accent);
-    try c.labelWeight(rect(card.x + 31, card.y + 6, card.w - 42, 18), title, 12, .semibold, accent, false);
+    try c.labelWeight(rect(card.x + 31, card.y + 6, card.w - 42, 18), title, 12, .medium, accent, false);
     try layout.emitGlyphs(c.scene, (card.x + 14) * c.scale, (card.y + 24) * c.scale, p.text_muted);
     return h;
 }
@@ -1968,16 +1977,57 @@ fn paintHookRow(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry) !f32 {
     return h;
 }
 
-fn checkAnnotationContextClick(f: *b.Frame, key: u64, row_rect: b.R, e: b.p.Entry) !void {
+fn blockRangeMeta(c: *const b.C, before: usize) struct { first: u64 = 0, last: u64 = 0, has_sel: bool = false } {
+    const blocks = c.selection.state.blocks.items;
+    if (before >= blocks.len) return .{};
+    var first: u64 = 0;
+    var last: u64 = 0;
+    var has_sel = false;
+    for (blocks[before..]) |blk| {
+        if (blk.id.len != @sizeOf(u64)) continue;
+        const bid = std.mem.bytesToValue(u64, blk.id[0..@sizeOf(u64)]);
+        if (first == 0) first = bid;
+        last = bid;
+        if (c.hasBlockInSelection(bid)) has_sel = true;
+    }
+    return .{ .first = first, .last = last, .has_sel = has_sel };
+}
+
+fn checkAnnotationContextClick(f: *b.Frame, key: u64, row_rect: b.R, e: b.p.Entry, full_text: []const u8, blocks_before: usize) !void {
     const c = f.c;
+    const range_meta = blockRangeMeta(c, blocks_before);
+    if (range_meta.has_sel) {
+        try f.s.timeline.annotations.recordSelectionOwner(f.s.allocator, c.serial, e.ID, key, row_rect);
+    }
+    if (c.has_modal) return;
+    const visible_row = row_rect.intersect(c.layer.clip);
+    if (visible_row.isEmpty()) return;
+    const dock_r = f.s.compose.dock_rect;
     for (c.events.items) |ev| {
         if (ev.input != .context) continue;
+        // Skip trap-dismiss synthetic events; only accept secondary clicks targeting the chat list/text.
+        if (ev.target) |tid| {
+            if (tid == c.layout.focus_trap) continue;
+            if (tid == b.id("composer.editor") or tid == b.id("composer.dock")) continue;
+        }
         const pt = ev.input.context;
-        if (!row_rect.contains(pt)) continue;
+        if (!visible_row.contains(pt)) continue;
+        if (!dock_r.isEmpty() and dock_r.contains(pt)) continue;
         const selected = (try c.selectedText(c.temp())) orelse "";
-        const quote = b.fallback(selected, b.fallback(e.Text, e.Title));
-        if (quote.len > 0) {
-            try f.s.timeline.annotations.openContext(f.s.allocator, pt, row_rect, e.ID, key, quote);
+        const full = b.fallback(full_text, b.fallback(e.Text, e.Title));
+        if (selected.len > 0 or full.len > 0) {
+            try f.s.timeline.annotations.openContext(
+                f.s.allocator,
+                c.serial,
+                pt,
+                row_rect,
+                e.ID,
+                key,
+                selected,
+                full,
+                range_meta.first,
+                range_meta.last,
+            );
             c.requestFrame();
         }
         return;
@@ -2017,16 +2067,32 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const r = rect(row_rect.x + (row_rect.w - width) / 2, row_rect.y + s.paint_offset + top_pad, width, row_rect.h - top_pad);
     if (s.history_slot and index == 0) {
         if (!f.store.has_older) return;
-        const text = if (f.store.loading_older) f.s.tr("Loading…", "正在加载…") else f.s.tr("Load earlier messages", "加载更早消息");
-        const width_pill = @as(f32, if (f.store.loading_older) 54 else 28) + try b.textWidth(c, text, 14, .medium);
-        const pill = rect(r.x + (r.w - width_pill) / 2, r.y + 4, width_pill, 30);
-        if ((try w.button(c, b.id("chat.history"), pill, .{ .label = text, .variant = .secondary, .disabled = f.store.loading_older })).clicked) {
+        const loading = f.store.loading_older;
+        const text = if (loading) f.s.tr("Loading…", "正在加载…") else f.s.tr("Load earlier messages", "加载更早消息");
+        const tw = try b.textWidth(c, text, 12.5, .medium);
+        const width_pill = 24 + 12.5 + 6 + tw;
+        const pill = rect(r.x + (r.w - width_pill) / 2, r.y + 5, width_pill, 28);
+        const line_col = b.ui.theme.withAlpha(p.border_subtle, 0.75);
+        const line_y = pill.y + pill.h / 2;
+        if (pill.x > r.x + 12) try c.box(rect(r.x, line_y, pill.x - r.x - 12, 1), 0, line_col);
+        if (r.right() > pill.right() + 12) try c.box(rect(pill.right() + 12, line_y, r.right() - pill.right() - 12, 1), 0, line_col);
+        const hit = try c.control(b.id("chat.history"), pill, !loading);
+        const bg = if (loading) p.accent_surface else if (hit.hovered) b.ui.glass.glassHoverBg(p) else p.surface_raised;
+        const rim = if (loading) b.ui.theme.withAlpha(p.accent, 0.40) else if (hit.hovered) b.ui.theme.withAlpha(p.accent, 0.42) else p.border;
+        const ink = if (loading) p.accent else if (hit.hovered) p.text else p.text_muted;
+        try c.border(pill, 14, bg, rim, 1);
+        const icon_r = rect(pill.x + 12, pill.y + (pill.h - 12.5) / 2, 12.5, 12.5);
+        if (loading)
+            try b.live_shimmer.paintSpinningLoader(f, icon_r, p.accent, f.store.connected)
+        else
+            try c.icon(.history, icon_r, ink);
+        try c.labelWeight(rect(icon_r.right() + 6, pill.y, tw + 2, pill.h), text, 12.5, .medium, ink, false);
+        if (hit.clicked) {
             // The desktop observes upward list input, including retries at the top.
             s.list.scrollTo(0);
             s.list.following_bottom = false;
             try c.events.append(c.input_arena.allocator(), .{ .target = b.id("chat.list"), .input = .{ .scroll = .{ .at = c.pointer, .dy = -1 } } });
         }
-        if (f.store.loading_older) try b.live_shimmer.paintSpinningLoader(f, rect(pill.x + 6, pill.y + 8, 14, 14), p.accent, f.store.connected);
         return;
     }
     const i = index - @intFromBool(s.history_slot);
@@ -2058,8 +2124,9 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         } else if (inputEntry(e)) {
             arrival_key = null;
             _ = s.arrival_times.remove(key);
+            const blocks_before = c.selection.state.blocks.items.len;
             h = try userBubble(f, key, r, e);
-            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e);
+            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, e.Text, blocks_before);
             try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         } else if (segment.kind == .plan) {
             if (try plans.parsePlan(c.temp(), planEntry(e))) |plan| {
@@ -2082,11 +2149,16 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         } else if (b.same(e.Kind, "result") and (b.contains(e.Status, "fail") or b.contains(e.Status, "err") or b.contains(e.Status, "interrupt") or b.contains(e.Status, "cancel"))) {
             h = try paintRecoveryBar(f, key, r, e.RunID, e.Status, e.Text);
         } else if (segment.kind == .reasoning) {
+            const blocks_before = c.selection.state.blocks.items.len;
             h = try paintReasoning(f, segment, r);
+            const src = try reasoningSource(f, segment);
+            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, src, blocks_before);
+            try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         } else if (segment.kind == .tools) {
             if (segment.live) arrival_key = null;
             h = if (segment.live) try unfoldStatus(f, r, segment) else try toolSegment(f, segment, r);
         } else if (!inputEntry(e)) {
+            const blocks_before = c.selection.state.blocks.items.len;
             const assistant = b.same(e.Kind, "assistant");
             const pstream = if (assistant) try paced(f, segment, e.Text) else null;
             const revealing = if (pstream) |pacer| pacer.active(c.now) else false;
@@ -2128,7 +2200,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                     try c.icon(if (copied) .check else .copy, rect(copy_rect.x + 5.5, copy_rect.y + 5.5, 13, 13), b.ui.theme.withAlpha(base_ink, base_ink[3] * copy_op));
                 }
             }
-            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e);
+            try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, b.fallback(e.Text, e.Title), blocks_before);
             try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         }
         if (segment.kind != .turn and !inputEntry(e)) if (e.Attachments) |files| {
@@ -2185,7 +2257,7 @@ fn installAgents(f: *b.Frame, card: b.R) !void {
     const settings = f.s.tr("Settings", "设置");
     const sw = 39 + try b.textWidth(c, settings, 12.5, .medium);
     if ((try w.button(c, b.id("welcome.settings"), rect(inner.right() - sw, inner.y, sw, 24), .{ .label = settings, .variant = .ghost, .leading = .settings })).clicked) try f.emit(.open_settings);
-    try c.labelWeight(rect(inner.x + 23, inner.y, @max(0, inner.w - 31 - sw), 24), f.s.tr("Install an Agent CLI directly inside Kephal", "无需手动下载，可直接在应用内一键安装 Agent CLI"), 13, b.weight(620), p.text, false);
+    try c.labelWeight(rect(inner.x + 23, inner.y, @max(0, inner.w - 31 - sw), 24), f.s.tr("Install an Agent CLI directly inside Kephal", "无需手动下载，可直接在应用内一键安装 Agent CLI"), 13, .medium, p.text, false);
     const registered = [_][]const u8{ "codex", "claude", "agy", "pi", "dim" };
     const tile_w = @max(1, (inner.w - 8 * b.num(registered.len - 1)) / b.num(registered.len));
     for (registered, 0..) |id, i| {
@@ -2223,8 +2295,21 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
         y += line_h;
     }
     const label = f.s.tr("Open project", "打开项目");
-    const button_w = @min(width, 48.5 + try b.textWidth(c, label, 13, b.weight(600)));
-    const button = rect(cx - button_w / 2, y + 22, button_w, 34);
+    const button_w = @min(width, 48.5 + try b.textWidth(c, label, 13, .medium));
+    const term_label = f.s.tr("Open terminal", "打开终端");
+    const term_w = @min(width, 46 + try b.textWidth(c, term_label, 13, .medium));
+    const gap: f32 = 10;
+    const side_by_side = button_w + gap + term_w <= width;
+    const total_w = button_w + gap + term_w;
+    const button = if (side_by_side)
+        rect(cx - total_w / 2, y + 22, button_w, 34)
+    else
+        rect(cx - button_w / 2, y + 22, button_w, 34);
+    const term_btn = if (side_by_side)
+        rect(button.right() + gap, y + 22, term_w, 34)
+    else
+        rect(cx - term_w / 2, button.bottom() + gap, term_w, 34);
+
     const hit = try c.control(b.id("empty.primary"), button, f.store.connected);
     const white = b.ui.theme.hex(0xffffff);
     const tone = if (hit.pressed) b.ui.theme.hex(0) else white;
@@ -2244,8 +2329,17 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
     if (hit.focused and c.focus_visible) try c.border(button, 10, @splat(0), p.focus, 1.5);
     const ink = b.ui.theme.withAlpha(white, alpha);
     try c.icon(.plus, rect(button.x + 14, button.y + 9.75, 14.5, 14.5), ink);
-    try c.labelWeight(rect(button.x + 34.5, button.y, @max(0, button.w - 48.5), 34), label, 13, b.weight(600), ink, false);
+    try c.labelWeight(rect(button.x + 34.5, button.y, @max(0, button.w - 48.5), 34), label, 13, .medium, ink, false);
     if (hit.clicked) try f.emit(.open_project_picker);
+
+    const thit = try c.control(b.id("empty.terminal"), term_btn, true);
+    const tbg = if (thit.hovered or thit.pressed) p.surface_hover else p.surface_raised;
+    const trim = if (thit.hovered or thit.pressed) p.border_strong else p.border_subtle;
+    try c.border(term_btn, 10, tbg, trim, 1);
+    if (thit.focused and c.focus_visible) try c.border(term_btn, 10, @splat(0), p.focus, 1.5);
+    try c.icon(.terminal, rect(term_btn.x + 13, term_btn.y + 9.75, 14.5, 14.5), if (thit.hovered) p.text else p.icon_muted);
+    try c.labelWeight(rect(term_btn.x + 33, term_btn.y, @max(0, term_btn.w - 46), 34), term_label, 13, .medium, p.text, false);
+    if (thit.clicked) try f.emit(.{ .set_cli_mode = true });
 }
 
 fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f32 {
@@ -2345,7 +2439,7 @@ fn starterCards(f: *b.Frame, area: b.R, existing: bool, draw: bool) !f32 {
             const badge = rect(card.x + 13, card.y + 12, 23, 23);
             try c.box(badge, 6, p.accent_surface);
             try c.icon(item.icon, badge.inset(.all(5)), p.accent);
-            try c.labelWeight(rect(badge.right() + 8, badge.y, @max(0, width - 57), 23), item.title, 12.5, .semibold, p.text, false);
+            try c.labelWeight(rect(badge.right() + 8, badge.y, @max(0, width - 57), 23), item.title, 12.5, .medium, p.text, false);
             try layouts[j].emitGlyphs(c.scene, (card.x + 13) * c.scale, (badge.bottom() + 7) * c.scale, p.text_muted);
             if (hit.clicked) {
                 const e = &f.s.compose.draft().editor;

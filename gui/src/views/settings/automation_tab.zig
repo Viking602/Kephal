@@ -26,7 +26,7 @@ fn permLabel(s: *const m.SettingsState, state: m.Str, stale: bool) m.Str {
 }
 
 fn pillWidth(c: *w.UiContext, text: m.Str, px: f32, pad_x: f32) !f32 {
-    const measured = try c.text.measure(text, .{ .px = px * c.scale, .weight = .semibold }, 0);
+    const measured = try c.text.measure(text, .{ .px = px * c.scale, .weight = w.numericWeight(580) }, 0);
     return @ceil(measured.width / c.scale) + 2 * pad_x;
 }
 
@@ -40,7 +40,7 @@ fn statusPill(c: *w.UiContext, r: w.Rect, text: m.Str, tone: w.Tone, px: f32) !v
         else => .{ .fg = pal.text_muted, .bg = alpha(pal.text_subtle, if (pal.dark) 0.16 else 0.10), .rim = pal.border_subtle },
     };
     try c.border(r, r.h / 2, colors.bg, colors.rim, 1 / c.scale);
-    try c.labelWeight(r, text, px, .semibold, colors.fg, true);
+    try c.labelWeight(r, text, px, w.numericWeight(580), colors.fg, true);
 }
 
 fn baseName(path: m.Str) m.Str {
@@ -91,14 +91,21 @@ pub fn paint(p: *Pane) !void {
     const master_r = try p.flatRow(
         s.local("Enable desktop automation", "启用桌面自动化"),
         s.local("Allow connected agents to view windows, click, type, and verify native desktop apps.", "允许已接入的智能体查看窗口画面、点击按钮、输入内容并验证桌面应用状态。"),
-        status_pw + 10 + 44,
+        status_pw + 10 + 32,
         28,
         true,
     );
     if (!master_r.intersect(p.view).isEmpty()) {
-        try statusPill(c, rect(master_r.right() - 44 - 10 - status_pw, master_r.y + 3, status_pw, 22), status_lbl, status_tone, 11);
-        if (try p.toggleAt(id("cua.enabled"), master_r, comp.config.enabled)) |next| {
-            try f.emit(.{ .computer_set_enabled = next });
+        try statusPill(c, rect(master_r.right() - 32 - 10 - status_pw, master_r.y + 3, status_pw, 22), status_lbl, status_tone, 11);
+        if (!installing) {
+            if (try p.toggleAt(id("cua.enabled"), master_r, comp.config.enabled)) |next| {
+                try f.emit(.{ .computer_set_enabled = next });
+            }
+        } else {
+            const first_item = c.scene.items.items.len;
+            const first_clip = c.scene.clips.items.len;
+            _ = try p.toggleAt(id("cua.enabled"), master_r, comp.config.enabled);
+            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, 0.42);
         }
     }
 
@@ -136,7 +143,7 @@ pub fn paint(p: *Pane) !void {
     const drv_row = try p.flatRow(s.local("Desktop automation driver", "桌面控制驱动"), ver_str, drv_ctrl_w, 28, true);
     if (!drv_row.intersect(p.view).isEmpty()) {
         if (installing) {
-            if (try l.dangerGlassButton(c, id("cua.install.cancel"), rect(drv_row.right() - prim_w, drv_row.y, prim_w, 28), cancel_lbl, .x, true))
+            if (try l.glassButton(c, id("cua.install.cancel"), rect(drv_row.right() - prim_w, drv_row.y, prim_w, 28), cancel_lbl, .x, true))
                 try f.emit(.computer_install_cancel);
         } else if (!drv.installed) {
             if (try l.accentButton(c, id("cua.install"), drv_row, inst_lbl, .download, true)) try f.emit(.computer_install);
@@ -168,7 +175,7 @@ pub fn paint(p: *Pane) !void {
     const auto_r = try p.flatRow(
         s.local("Auto-check driver updates", "自动检查驱动更新"),
         s.local("Automatically check GitHub for newer cua-driver releases at startup and when opening Automation.", "启动 Kephal 或打开自动化设置时自动静默检查 GitHub 上的桌面控制驱动更新。"),
-        44,
+        32,
         24,
         true,
     );
@@ -186,7 +193,7 @@ pub fn paint(p: *Pane) !void {
         const perm_hdr = p.spacedRow(20, 10);
         if (!perm_hdr.intersect(p.view).isEmpty()) {
             try c.icon(.shield_check, rect(perm_hdr.x, perm_hdr.y + 3, 14, 14), c.palette.accent);
-            try c.labelWeight(perm_hdr.inset(.{ .left = 20 }), platformPermsTitle(s, perm.platform), 13, .semibold, c.palette.text, false);
+            try c.labelWeight(perm_hdr.inset(.{ .left = 20 }), platformPermsTitle(s, perm.platform), 13, .medium, c.palette.text, false);
         }
 
         const sr_state = if (perm.screen_recording_capturable.len > 0 and !m.equal(perm.screen_recording_capturable, "unknown"))
@@ -218,14 +225,14 @@ pub fn paint(p: *Pane) !void {
             const inner = card.inset(.symmetric(13, 11));
             const plbl = permLabel(s, item.state, item.stale);
             const pw = @min(inner.w * 0.48, try pillWidth(c, plbl, 10.5, 7));
-            try c.labelWeight(rect(inner.x, inner.y, @max(1, inner.w - pw - 8), 20), item.title, 12.5, .semibold, c.palette.text, false);
+            try c.labelWeight(rect(inner.x, inner.y, @max(1, inner.w - pw - 8), 20), item.title, 12.5, .medium, c.palette.text, false);
             try statusPill(c, rect(inner.right() - pw, inner.y, pw, 20), plbl, permTone(item.state, item.stale), 10.5);
             var dlines = try c.text.layoutLines(c.temp(), item.desc, .{ .px = 11.5 * c.scale }, @max(1, inner.w * c.scale), .word, false);
             defer dlines.deinit();
             dlines.line_height = 11.5 * 1.45 * c.scale;
             try dlines.emitGlyphs(c.scene, inner.x * c.scale, (inner.y + 26) * c.scale, c.palette.text_muted);
             if (item.stale or !m.equal(item.state, "granted")) {
-                if (try l.glassButton(c, w.childId(id("cua.grant_perms"), i), rect(inner.x, inner.bottom() - 26, @min(inner.w, 160), 26), s.local("Open System Settings", "打开系统设置"), .external_link, true)) try f.emit(.computer_grant_permissions);
+                if (try l.glassButton(c, w.childId(id("cua.grant_perms"), i), rect(inner.x, inner.bottom() - 28, @min(inner.w, 168), 28), s.local("Open System Settings", "打开系统设置"), .external_link, true)) try f.emit(.computer_grant_permissions);
             }
         }
 
@@ -242,16 +249,21 @@ pub fn paint(p: *Pane) !void {
             if (try l.glassButton(c, id("cua.refresh_perms"), rect(pbtn_r.x, pbtn_r.y, rw, 28), ref_lbl, .refresh, true)) {
                 try f.emit(.computer_refresh);
             }
+            const guide_lbl = s.local("Open CuaDriver permission guide", "打开 CuaDriver 权限指南");
+            const gw = @min(@max(0, pbtn_r.w - rw - 8), try l.buttonWidth(c, guide_lbl, .external_link));
+            if (gw >= 80 and try l.glassButton(c, id("cua.perm_guide"), rect(pbtn_r.x + rw + 8, pbtn_r.y, gw, 28), guide_lbl, .external_link, true)) {
+                try f.emit(.{ .open_url = "https://github.com/trycua/cua" });
+            }
         }
 
-        const perm_div = p.spacedRow(1 / c.scale, 0);
-        if (!perm_div.intersect(p.view).isEmpty()) try w.divider(c, perm_div, false);
+        try p.cardDivider();
     }
 
     // Row 5: Collapsible Technical Details footer row (inside the same card)
     const auto_open_details = installing or (m.equal(job.status, "failed") and logs.len > 0);
-    const details_open = s.cua_details_open != auto_open_details;
-    const det_r = p.spacedRow(24, 0);
+    const details_open = s.cua_details_open or auto_open_details;
+    p.y += 4;
+    const det_r = p.spacedRow(32, if (details_open) 4 else 6);
     if (!det_r.intersect(p.view).isEmpty()) {
         const det_in = try c.control(id("cua.details.toggle"), det_r, true);
         const ink = if (det_in.hovered) c.palette.text else c.palette.text_muted;
@@ -336,7 +348,7 @@ pub fn paint(p: *Pane) !void {
             try f.fmt("{d} {s}", .{ tools_count, s.local("guarded desktop tools exposed to agents", "项受控桌面工具已暴露给智能体") })
         else
             s.local("Inspect available guarded tools exposed by cua-driver.", "查看 cua-driver 提供的受控桌面操作工具。");
-        const tools_r = p.row(30);
+        const tools_r = p.spacedRow(30, 12);
         if (!tools_r.intersect(p.view).isEmpty()) {
             const btn_lbl = s.local("Inspect tools", "查看工具");
             const bw = try l.buttonWidth(c, btn_lbl, .wrench);
@@ -347,7 +359,17 @@ pub fn paint(p: *Pane) !void {
         }
         if (s.data.computer_tools.len > 0) {
             try l.wrapNote(p, try std.mem.join(c.temp(), " · ", s.data.computer_tools), c.palette.text_muted);
+            p.pad(4);
         }
+        const gh_row = p.spacedRow(28, 8);
+        if (!gh_row.intersect(p.view).isEmpty()) {
+            const gh_lbl = s.local("View trycua/cua on GitHub", "在 GitHub 查看 trycua/cua");
+            const ghw = @min(gh_row.w, try l.buttonWidth(c, gh_lbl, .external_link));
+            if (try l.glassButton(c, id("cua.github"), rect(gh_row.x, gh_row.y, ghw, 28), gh_lbl, .external_link, true)) {
+                try f.emit(.{ .open_url = "https://github.com/trycua/cua" });
+            }
+        }
+        p.pad(4);
     }
 
     // 2. Built-in safety guardrails card (4 hairline-divided rows matching Screenshot 4 verbatim)

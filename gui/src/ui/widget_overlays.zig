@@ -30,7 +30,7 @@ fn escape(c: *C, trap: u64) bool {
     return false;
 }
 fn outside(c: *C, trap: u64) bool {
-    for (c.events.items) |e| if (e.target == trap and e.input == .down) return true;
+    for (c.events.items) |e| if (e.target == trap and (e.input == .down or e.input == .context)) return true;
     return false;
 }
 pub fn glassModal(c: *C, viewport: Rect, r: Rect, o: ModalOptions) !DismissResult {
@@ -258,6 +258,7 @@ pub fn popover(c: *C, id: u64, anchor: Rect, size: anytype, open: *bool, content
     c.layer.interactive = open.*;
     if (open.*) {
         try c.region(trap, c.viewport, false, .default);
+        c.layer.keep_selection = @hasField(@TypeOf(size), "keep_selection") and size.keep_selection;
         try c.region(id, r, false, .default);
     }
     const first_item = c.scene.items.items.len;
@@ -311,9 +312,34 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
     var result = w.IndexResult{ .index = selected, .changed = false };
     const trap = blocker(id);
     if (dropdown_icons) |icons| {
+        const disabled = options.len == 0;
+        const trig = try c.control(id, anchor, !disabled);
+        const pal = c.palette;
+        const hot = !disabled and (trig.hovered or open.*);
+        const bg = glass.glassControlBg(pal, hot);
+        const edge = if (open.* or (trig.focused and c.focus_visible))
+            theme.withAlpha(pal.accent, 0.75)
+        else if (hot)
+            pal.border_strong
+        else
+            glass.glassCardBorder(pal);
+        if (open.* or (trig.focused and c.focus_visible)) {
+            try c.border(anchor.inset(.all(-2)), 10, @splat(0), theme.withAlpha(pal.accent, 0.15), 2);
+        }
+        try c.border(anchor, 8, bg, edge, 1);
+        var content = anchor.inset(.symmetric(10, 0));
         const label = if (selected < options.len) options[selected] else "";
-        const pressed = try w.button(c, id, anchor, .{ .label = label, .mark = if (selected < options.len) icons.mark(selected, label) else null, .trailing = .chevron_down, .disabled = options.len == 0 });
-        if (pressed.clicked) open.* = !open.*;
+        if (selected < options.len) if (icons.mark(selected, label)) |mark| {
+            const side: f32 = 13;
+            try mark.paint(c, rect(content.x, anchor.y + (anchor.h - side) / 2, side, side));
+            content.x += side + 7;
+            content.w = @max(0, content.w - (side + 7));
+        };
+        const chev: f32 = 13;
+        try c.icon(.chevron_down, rect(anchor.right() - 10 - chev, anchor.y + (anchor.h - chev) / 2, chev, chev), if (disabled) pal.text_subtle else pal.icon_muted);
+        content.w = @max(0, content.w - (chev + 7));
+        try c.label(content, label, 13, if (disabled or selected >= options.len) pal.text_subtle else pal.text, false);
+        if (trig.clicked) open.* = !open.*;
         for (c.events.items) |e| if (e.target == id and e.input == .key and e.input.key.code == .down) {
             open.* = true;
         };
@@ -325,8 +351,13 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
     if (open.* and (escape(c, trap) or outside(c, trap))) open.* = false;
     if (!open.* and !CornerTransition.mounted(c, id)) return result;
     const m = try c.memory(trap);
-    const rows = @min(options.len, @as(usize, @intFromFloat(@max(1, @floor((c.viewport.h - 8) / 30)))));
-    const r = placePopover(c.viewport, anchor, @max(144, anchor.w), 8 + num(rows) * 30);
+    const row_h: f32 = 30;
+    const row_gap: f32 = 1.5;
+    const step_h = row_h + row_gap;
+    const rows = @min(options.len, @as(usize, @intFromFloat(@max(1, @floor((c.viewport.h - 10) / step_h)))));
+    const min_w: f32 = if (dropdown_icons != null) 188 else 152;
+    const panel_h = 8 + num(rows) * row_h + (if (rows > 1) num(rows - 1) * row_gap else 0);
+    const r = placePopover(c.viewport, anchor, @max(min_w, anchor.w), panel_h);
     if (open.* and c.layout.focus_trap != trap) {
         m.index = @min(selected, options.len - 1);
         m.first = m.index -| (rows - 1);
@@ -360,10 +391,10 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
                 else => {},
             },
             .move, .down => |p| if (r.inset(.all(4)).contains(p)) {
-                m.index = @min(options.len - 1, m.first + @as(usize, @intFromFloat((p.y - r.y - 4) / 30)));
+                m.index = @min(options.len - 1, m.first + @as(usize, @intFromFloat((p.y - r.y - 4) / step_h)));
             },
             .scroll => |s| if (r.contains(s.at)) {
-                const delta: usize = @intFromFloat(@max(1, @round(@abs(s.dy) / 30)));
+                const delta: usize = @intFromFloat(@max(1, @round(@abs(s.dy) / step_h)));
                 m.first = if (s.dy > 0) @min(options.len - rows, m.first +| delta) else m.first -| delta;
                 m.index = std.math.clamp(m.index, m.first, m.first + rows - 1);
             },
@@ -392,20 +423,23 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
     try glass.paintOverlayGlass(c, r, 14, .dropdown);
-    // Sliding menu highlight (MyGo `paintLiquidMenuHighlight`: translucent glass fill + subtle accent rim)
+    // Persistent selected-row glass pill (Go `glassOptionRowStyle(selected)`)
+    if (selected >= first and selected < first + rows) {
+        const sel_tile = rect(r.x + 4, r.y + 4 + num(selected - first) * step_h, r.w - 8, row_h);
+        try glass.paintGlassRowHighlight(c, sel_tile, 9, 1, 1);
+    }
+    // Sliding menu highlight (MyGo `paintLiquidMenuHighlight`: luminous glass + subtle accent rim + shadow)
     const active_tile: ?Rect = if ((c.focus_visible or r.inset(.all(4)).contains(c.pointer)) and index >= first and index < first + rows)
-        rect(4, 4 + num(index) * 30, r.w - 8, 30)
+        rect(4, 4 + num(index) * step_h, r.w - 8, row_h)
     else
         null;
     const hl = try c.slidingHighlight(w.childId(id, std.math.maxInt(usize) - 4), active_tile, c.focus_visible);
     if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
         const list_clip = r.inset(.all(4));
-        const hl_r = rect(r.x + hl.r.x, r.y + hl.r.y - num(first) * 30, hl.r.w, hl.r.h);
+        const hl_r = rect(r.x + hl.r.x, r.y + hl.r.y - num(first) * step_h, hl.r.w, hl.r.h);
         if (!hl_r.intersect(list_clip).isEmpty()) {
             try c.scene.pushClip(c.pixels(list_clip), 9 * c.scale);
-            const hl_fill = theme.withAlpha(c.palette.accent_surface, c.palette.accent_surface[3] * hl.alpha);
-            const hl_rim = theme.withAlpha(c.palette.accent, (if (c.palette.dark) @as(f32, 0.26) else 0.22) * hl.alpha);
-            try c.border(hl_r, 9, hl_fill, hl_rim, 1 / c.scale);
+            try glass.paintLiquidMenuHighlight(c, hl_r, 9, 0, hl.alpha);
             try c.scene.popClip();
         }
     }
@@ -415,19 +449,19 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
     if (stagger_active) c.animate();
     for (first..first + rows) |i| {
         const vis_idx = i - first;
-        const tile = rect(r.x + 4, r.y + 4 + num(vis_idx) * 30, r.w - 8, 30);
+        const tile = rect(r.x + 4, r.y + 4 + num(vis_idx) * step_h, r.w - 8, row_h);
         const row_id = w.childId(id, i);
         if (open.*) try c.region(row_id, tile, true, .pointer);
         const row_first = c.scene.items.items.len;
         const row_clip = c.scene.clips.items.len;
-        var label = rect(tile.x + 7, tile.y, tile.w - 32, tile.h);
+        var label = rect(tile.x + 9, tile.y, tile.w - 34, tile.h);
         const icons = dropdown_icons orelse DropdownIcons.plain;
         if (icons.mark(i, options[i])) |mark| {
-            try mark.paint(c, rect(label.x, tile.y + 7, 16, 16));
-            label = label.inset(.{ .left = 21 });
+            try mark.paint(c, rect(label.x, tile.y + (row_h - 14) / 2, 14, 14));
+            label = label.inset(.{ .left = 20 });
         }
         try c.label(label, options[i], 13, c.palette.text, false);
-        if (i == selected) try c.icon(.check, rect(tile.right() - 21, tile.y + 7, 16, 16), c.palette.accent);
+        if (i == selected) try c.icon(.check, rect(tile.right() - 22, tile.y + (row_h - 13) / 2, 13, 13), c.palette.accent);
         if (stagger_active) {
             const delay = 0.065 + 0.025 * @as(f64, @floatFromInt(@min(vis_idx, 7)));
             const u = std.math.clamp((elapsed_open - delay) / 0.110, 0, 1);
@@ -447,6 +481,194 @@ pub fn dropdownWithIcons(c: *C, id: u64, anchor: Rect, options: []const []const 
 /// The host opens at a context-click or keyboard menu anchor.
 pub fn contextMenu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usize, open: *bool) !w.IndexResult {
     return menu(c, id, anchor, options, selected, open, null);
+}
+
+pub const RichMenuItem = struct {
+    label: []const u8,
+    shortcut: []const u8 = "",
+    icon: ?w.IconId = null,
+    danger: bool = false,
+    enabled: bool = true,
+    separator_before: bool = false,
+};
+
+pub const RichMenuOptions = struct {
+    min_width: f32 = 152,
+    keep_selection: bool = false,
+    opened_this_frame: bool = false,
+};
+
+/// Liquid Glass context menu supporting section dividers, disabled rows, right-aligned
+/// shortcut labels, sliding hover/focus highlight, keyboard navigation, and selection preservation.
+pub fn richContextMenu(c: *C, id: u64, anchor: Rect, items: []const RichMenuItem, open: *bool, opts: RichMenuOptions) !w.IndexResult {
+    var result = w.IndexResult{ .index = items.len, .changed = false };
+    const trap = blocker(id);
+    if (open.* and (escape(c, trap) or (!opts.opened_this_frame and outside(c, trap)))) {
+        open.* = false;
+        c.requestFrame();
+    }
+    if (items.len == 0) {
+        open.* = false;
+        return result;
+    }
+    const row_h: f32 = 30;
+    const row_gap: f32 = 1.5;
+    const sep_h: f32 = 9;
+    const pad: f32 = 5;
+    var content_w: f32 = opts.min_width;
+    var total_h: f32 = pad * 2;
+    for (items, 0..) |it, i| {
+        if (i > 0) total_h += if (it.separator_before) sep_h else row_gap;
+        total_h += row_h;
+        const lw = (try c.text.measure(it.label, .{ .px = 13 * c.scale }, 0)).width / c.scale;
+        const iw: f32 = if (it.icon != null) 21 else 0;
+        const sw = if (it.shortcut.len > 0) (try c.text.measure(it.shortcut, .{ .px = 11.5 * c.scale }, 0)).width / c.scale + 24 else 0;
+        content_w = @max(content_w, iw + lw + sw + 22 + pad * 2);
+    }
+    const r = placePopover(c.viewport, anchor, @ceil(content_w), total_h);
+    const m = try c.memory(id);
+    if (open.*) {
+        if (m.index >= items.len or !items[m.index].enabled) {
+            m.index = items.len;
+            for (items, 0..) |it, i| {
+                if (it.enabled) {
+                    m.index = i;
+                    break;
+                }
+            }
+        }
+        for (c.events.items) |e| {
+            if (e.input == .key and c.layout.focus_trap == trap) switch (e.input.key.code) {
+                .down => {
+                    var step: usize = 0;
+                    var next = if (m.index < items.len) m.index else items.len - 1;
+                    while (step < items.len) : (step += 1) {
+                        next = (next + 1) % items.len;
+                        if (items[next].enabled) {
+                            m.index = next;
+                            _ = c.layout.setFocus(w.childId(id, next));
+                            break;
+                        }
+                    }
+                },
+                .up => {
+                    var step: usize = 0;
+                    var prev = if (m.index < items.len) m.index else 0;
+                    while (step < items.len) : (step += 1) {
+                        prev = (prev + items.len - 1) % items.len;
+                        if (items[prev].enabled) {
+                            m.index = prev;
+                            _ = c.layout.setFocus(w.childId(id, prev));
+                            break;
+                        }
+                    }
+                },
+                .enter, .space => if (m.index < items.len and items[m.index].enabled) {
+                    open.* = false;
+                    result = .{ .index = m.index, .changed = true };
+                    c.requestFrame();
+                    break;
+                },
+                else => {},
+            };
+            if (e.input == .up and e.clicked) for (items, 0..) |it, i| {
+                if (it.enabled and e.target == w.childId(id, i)) {
+                    open.* = false;
+                    result = .{ .index = i, .changed = true };
+                    c.requestFrame();
+                    break;
+                }
+            };
+            if (e.input == .move) for (items, 0..) |it, i| {
+                if (it.enabled and e.target == w.childId(id, i)) {
+                    m.index = i;
+                    break;
+                }
+            };
+        }
+    }
+    const t = try CornerTransition.sample(c, id, open.*) orelse return result;
+    const rm = c.scheduler.reduce_motion;
+    try c.pushOverlay(if (open.*) trap else null, false);
+    defer c.popOverlay();
+    c.layer.interactive = open.*;
+    if (open.*) {
+        if (m.index < items.len) c.layer.initial_focus = w.childId(id, m.index);
+        // Backdrop click outside dismisses (and may clear selection), while clicking inside preserves selection.
+        c.layer.keep_selection = false;
+        try c.region(trap, c.viewport, false, .default);
+        c.layer.keep_selection = opts.keep_selection;
+        try c.region(w.childId(trap, 0), r, false, .default);
+    }
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+    try glass.paintOverlayGlass(c, r, 14, .dropdown);
+
+    // Compute row rects once for both sliding highlight and item rendering.
+    var active_tile: ?Rect = null;
+    var active_danger: bool = false;
+    var y = r.y + pad;
+    for (items, 0..) |it, i| {
+        if (i > 0) y += if (it.separator_before) sep_h else row_gap;
+        const tile = rect(r.x + pad, y, r.w - pad * 2, row_h);
+        const row_id = w.childId(id, i);
+        if (open.*) try c.region(row_id, tile, it.enabled, if (it.enabled) .pointer else .default);
+        if (it.enabled and ((c.hovered == row_id) or (c.focus_visible and (c.layout.focused == row_id or m.index == i)))) {
+            active_tile = rect(pad, y - r.y, r.w - pad * 2, row_h);
+            active_danger = it.danger;
+        }
+        y += row_h;
+    }
+
+    const hl = try c.slidingHighlight(w.childId(id, std.math.maxInt(usize) - 4), active_tile, c.focus_visible);
+    if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
+        const hl_r = rect(r.x + hl.r.x, r.y + hl.r.y, hl.r.w, hl.r.h);
+        try glass.paintLiquidMenuHighlight(c, hl_r, 8, if (active_danger) 1 else 0, hl.alpha);
+    }
+
+    const elapsed_open = c.now - t.opened_at;
+    const stagger_end = 0.175 + 0.025 * @as(f64, @floatFromInt(@min(items.len -| 1, 7)));
+    const stagger_active = open.* and !rm and !c.instant_transition and !c.focus_visible and elapsed_open < stagger_end;
+    if (stagger_active) c.animate();
+
+    y = r.y + pad;
+    for (items, 0..) |it, i| {
+        if (i > 0) {
+            if (it.separator_before) {
+                try c.box(rect(r.x + 9, y + 4, @max(0, r.w - 18), 1), 0, c.palette.border_subtle);
+                y += sep_h;
+            } else {
+                y += row_gap;
+            }
+        }
+        const tile = rect(r.x + pad, y, r.w - pad * 2, row_h);
+        const row_first = c.scene.items.items.len;
+        const row_clip = c.scene.clips.items.len;
+        const base_ink = if (it.danger) c.palette.danger else c.palette.text;
+        const ink = if (it.enabled) base_ink else theme.withAlpha(base_ink, base_ink[3] * 0.45);
+        const icon_base = if (it.danger) c.palette.danger else c.palette.icon_muted;
+        const icon_ink = if (it.enabled) icon_base else theme.withAlpha(icon_base, icon_base[3] * 0.45);
+        var tx = tile.x + 9;
+        if (it.icon) |ic| {
+            try c.icon(ic, rect(tx, tile.y + (row_h - 13) / 2, 13, 13), icon_ink);
+            tx += 21;
+        }
+        const sc_w: f32 = if (it.shortcut.len > 0) 58 else 0;
+        try c.label(rect(tx, tile.y, @max(0, tile.right() - 9 - sc_w - tx), tile.h), it.label, 13, ink, false);
+        if (it.shortcut.len > 0) {
+            const sc_ink = if (it.enabled) c.palette.text_subtle else theme.withAlpha(c.palette.text_subtle, c.palette.text_subtle[3] * 0.45);
+            try c.labelStyled(rect(tile.right() - sc_w - 8, tile.y, sc_w, tile.h), it.shortcut, .{ .px = 11.5, .color = sc_ink, .align_x = .right });
+        }
+        if (stagger_active) {
+            const delay = 0.065 + 0.025 * @as(f64, @floatFromInt(@min(i, 7)));
+            const u = std.math.clamp((elapsed_open - delay) / 0.110, 0, 1);
+            const row_op: f32 = @floatCast(@import("core").motion.Easing.sample(.easeOutQuad, u));
+            if (row_op < 0.999) c.scene.applyPoseAndOpacity(row_first, row_clip, 0, 0, 1, 1, 0, 0, row_op);
+        }
+        y += row_h;
+    }
+    t.apply(c, r, anchor, first_item, first_clip);
+    return result;
 }
 pub fn tooltip(c: *C, anchor: Rect, s: []const u8) !void {
     if (s.len == 0) return;

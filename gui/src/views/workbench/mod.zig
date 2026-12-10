@@ -75,9 +75,10 @@ pub const WorkbenchAction = union(enum) {
     cli_close_tab: []const u8,
     cli_reopen_tab: []const u8,
     open_terminal_settings,
-    open_changes,
+    open_changes: []const u8,
     switch_studio_mode: StudioMode,
-    refresh_quotas,
+    refresh_quotas: bool,
+    set_context_window: struct { thread_id: []const u8 = "", tokens: i64 },
     restart_daemon,
     minimize,
     maximize,
@@ -154,17 +155,48 @@ pub fn textWidth(c: *C, label: []const u8, px: f32, face_weight: w.FontWeight) !
     return @ceil(line.metrics.width / c.scale);
 }
 
+/// Filter auto-worktree branches (e.g. `kephal/<tid>`, `wt-<tid>`) like Go's `displayThreadBranch`.
+pub fn displayThreadBranch(thread_branch: []const u8, thread_id: []const u8, project_branch: []const u8) []const u8 {
+    const b = std.mem.trim(u8, thread_branch, " \t\r\n");
+    if (b.len == 0) return std.mem.trim(u8, project_branch, " \t\r\n");
+    const is_auto = std.mem.startsWith(u8, b, "kephal/") or
+        std.mem.startsWith(u8, b, "kephal-") or
+        std.mem.startsWith(u8, b, "wt/") or
+        (thread_id.len >= 6 and std.mem.indexOf(u8, b, thread_id[0..@min(thread_id.len, 8)]) != null and
+        (std.mem.startsWith(u8, b, "wt-") or std.mem.startsWith(u8, b, "worktree/") or std.mem.startsWith(u8, b, "thread/")));
+    if (is_auto and project_branch.len > 0) return std.mem.trim(u8, project_branch, " \t\r\n");
+    return b;
+}
+
 pub fn searchField(c: *C, key: u64, r: R, editor: *core.editor_core.EditorCore, placeholder: []const u8, shortcut: bool) !w.EditorResult {
     const focused = c.layout.focused == key;
+    const hovered = c.hovered == key or r.contains(c.pointer);
+    const pal = c.palette;
     if (focused) {
-        try c.border(r.inset(.all(-2)), 11, @splat(0), ui.theme.withAlpha(c.palette.focus, if (c.palette.dark) 0.24 else 0.16), 2);
+        try c.border(r.inset(.all(-2)), 10, @splat(0), ui.theme.withAlpha(pal.focus, if (pal.dark) 0.24 else 0.15), 2);
     }
-    try c.border(r, 9, c.palette.surface, if (focused) c.palette.focus else c.palette.border_subtle, if (focused) 1.25 else 1 / c.scale);
-    try c.icon(.search, rect(r.x + 10, r.y + (r.h - 15) / 2, 15, 15), c.palette.icon_muted);
-    const badge_width: f32 = if (shortcut) 57 else 4;
-    const input = rect(r.x + 25, r.y, @max(0, r.w - 25 - badge_width), r.h);
-    if (shortcut) try w.keycap(c, rect(r.right() - 54, r.y + (r.h - 20) / 2, 47, 20), "Ctrl M");
-    return w.textInput(c, key, input, editor, .{ .borderless = true, .placeholder = placeholder });
+    const bg = ui.glass.glassControlBg(pal, hovered or focused);
+    const rim = if (focused) ui.theme.withAlpha(pal.accent, 0.75) else if (hovered) pal.border_strong else ui.glass.glassCardBorder(pal);
+    try c.border(r, 8, bg, rim, 1);
+    try c.icon(.search, rect(r.x + 10, r.y + (r.h - 13) / 2, 13, 13), pal.icon_muted);
+    const has_text = editor.text().len > 0;
+    const trail_w: f32 = if (has_text) 24 else if (shortcut) 57 else 6;
+    const input = rect(r.x + 24, r.y, @max(0, r.w - 24 - trail_w), r.h);
+    if (has_text) {
+        const clear_r = rect(r.right() - 22, r.y + (r.h - 18) / 2, 18, 18);
+        const clear_hit = try c.control(w.childId(key, 0xC1EA), clear_r, true);
+        if (clear_hit.hovered) try c.box(clear_r, 9, ui.glass.glassHoverBg(pal));
+        try c.icon(.x, clear_r.inset(.all(3.5)), if (clear_hit.hovered) pal.text else pal.icon_muted);
+        if (clear_hit.clicked) {
+            try editor.setText("");
+            _ = c.layout.setFocus(key);
+            c.requestFrame();
+            return .{ .changed = true, .focused = true };
+        }
+    } else if (shortcut) {
+        try w.keycap(c, rect(r.right() - 54, r.y + (r.h - 20) / 2, 47, 20), "Ctrl M");
+    }
+    return w.textInput(c, key, input, editor, .{ .borderless = true, .placeholder = placeholder, .font = .{ .px = 12.5 } });
 }
 
 pub const WorkbenchState = struct {
@@ -208,6 +240,8 @@ pub const WorkbenchState = struct {
     dag_runs: []const p.DAGRunRecord = &.{},
     plugin_badges: []const p.PluginBadge = &.{},
     update_state: ?p.AppUpdateState = null,
+    settings_open: bool = false,
+    palette_open: bool = false,
     branches: []const p.GitBranchInfo = &.{},
     branches_loading: bool = false,
     branches_error: []const u8 = "",
@@ -369,7 +403,7 @@ fn header(f: *Frame, r: R) !void {
             .models => s.tr("Models", "模型"),
             .chat => unreachable,
         };
-        try c.labelWeight(rect(r.x + 98, r.y, r.w - 114, r.h), label, 13, .semibold, p_pal.text, false);
+        try c.labelWeight(rect(r.x + 98, r.y, r.w - 114, r.h), label, 13, .medium, p_pal.text, false);
         return;
     }
     var failed = false;
@@ -418,7 +452,7 @@ fn header(f: *Frame, r: R) !void {
             try c.labelWeight(rect(x, pill.y, tw + 1, pill.h), label, 11, face_weight, text_ink, false);
             x += tw + 6;
         }
-        if (v.clicked) try f.emit(.open_changes);
+        if (v.clicked) try f.emit(.{ .open_changes = "" });
         edge = pill.x - 7;
     }
     const subagent_count = subagent_card.countForThread(f);
@@ -428,7 +462,7 @@ fn header(f: *Frame, r: R) !void {
         const sr = rect(edge - sw, r.y + 9, sw, 22);
         const hit = try c.control(id("header.subagents"), sr, true);
         const active = s.subagent_drawer.open;
-        try c.border(sr, 11, if (active) c.palette.accent_surface else if (hit.hovered) c.palette.surface_hover else c.palette.surface, if (active) c.palette.accent else c.palette.border_subtle, 1);
+        try c.border(sr, 11, if (active) c.palette.accent_surface else ui.glass.glassControlBg(c.palette, hit.hovered), if (active) c.palette.accent else if (hit.hovered) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1);
         try c.icon(.users, rect(sr.x + 7, sr.y + 4.5, 13, 13), if (active) c.palette.accent else c.palette.icon_muted);
         try c.labelWeight(rect(sr.x + 23, sr.y, sw - 28, sr.h), slbl, 11.5, .medium, if (active) c.palette.accent else c.palette.text_muted, false);
         if (hit.clicked) {
@@ -452,7 +486,7 @@ fn header(f: *Frame, r: R) !void {
         try w.badge(c, rect(edge, r.y + 10, bw, 20), lbl, .info);
         edge -= 6;
     }
-    try c.labelWeight(rect(dot.right() + 8, r.y, @max(0, edge - dot.right() - 18), r.h), fallback(f.thread.Title, s.tr("New thread", "新会话")), 13, .semibold, c.palette.text, false);
+    try c.labelWeight(rect(dot.right() + 8, r.y, @max(0, edge - dot.right() - 18), r.h), fallback(f.thread.Title, s.tr("New thread", "新会话")), 13, weight(620), c.palette.text, false);
 }
 
 /// Rectangles are in client DIPs. Apply them to caption candidates after
@@ -477,6 +511,7 @@ pub fn paintChecked(c: *C, s: *WorkbenchState, store: *const Store, viewport: R)
 pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport: R) ![]const WorkbenchAction {
     s.cli_terminal_rect = .{};
     s.last_error = null;
+    c.is_zh = s.language != .en;
     if (s.scheduler != &c.scheduler) s.detach();
     s.scheduler = &c.scheduler;
     // While a modal is mounted the scheduler parks this request. Dismissing
@@ -510,6 +545,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         if (s.workspace_open) try f.emit(.toggle_workspace_pane);
     }
     if (!s.workspace_open) ws_chrome.flag = false;
+    const ws_expanded = s.workspace_open and ws_chrome.flag;
 
     // Right Workspace Island Reveal: 280ms .workspaceOpen open / 175ms .softEase close.
     const ws_p = try c.tween(
@@ -520,7 +556,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     );
     const ws_exp = try c.tween(
         id("ws.expand"),
-        if (s.workspace_open and ws_chrome.flag) 1.0 else 0.0,
+        if (ws_expanded) 1.0 else 0.0,
         0.220,
         .softEase,
     );
@@ -640,6 +676,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
                 if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
             }
             try subagent_card.paintDrawer(&f, island);
+            try chat_annotations.paintSelectionPill(&f);
             try chat_annotations.paintContextMenu(&f);
         }
         if (stage_p < 0.999) {

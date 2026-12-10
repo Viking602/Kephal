@@ -79,7 +79,7 @@ pub fn isFinishedState(raw: []const u8) bool {
 pub fn isActiveState(raw: []const u8) bool {
     const s = std.mem.trim(u8, raw, " \t\r\n");
     if (s.len == 0) return false;
-    inline for (.{ "running", "in_progress", "in-progress", "active", "starting", "pending", "queued", "blocked", "waiting", "human_wait", "awaiting_human" }) |name| {
+    inline for (.{ "running", "in_progress", "in-progress", "active", "starting", "pending", "queued", "blocked", "waiting", "waiting_human", "human_wait", "awaiting_human", "interrupted" }) |name| {
         if (std.ascii.eqlIgnoreCase(s, name)) return true;
     }
     return false;
@@ -87,7 +87,7 @@ pub fn isActiveState(raw: []const u8) bool {
 
 pub fn isWaitingState(raw: []const u8) bool {
     const s = std.mem.trim(u8, raw, " \t\r\n");
-    inline for (.{ "blocked", "waiting", "human_wait", "awaiting_human", "pending", "queued" }) |name| {
+    inline for (.{ "blocked", "waiting", "waiting_human", "human_wait", "awaiting_human", "pending", "queued", "interrupted" }) |name| {
         if (std.ascii.eqlIgnoreCase(s, name)) return true;
     }
     return false;
@@ -114,6 +114,8 @@ pub fn stateColor(state: []const u8, pal: b.ui.theme.Palette) b.w.Color {
 }
 
 pub fn stateLabel(s: *const b.WorkbenchState, raw: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(raw, "waiting_human") or std.ascii.eqlIgnoreCase(raw, "human_wait") or std.ascii.eqlIgnoreCase(raw, "awaiting_human")) return s.tr("Waiting input", "等待输入");
+    if (std.ascii.eqlIgnoreCase(raw, "interrupted")) return s.tr("Interrupted", "已中断");
     if (isWaitingState(raw)) return s.tr("Waiting", "等待中");
     if (isActiveState(raw)) return s.tr("Running", "运行中");
     if (b.contains(raw, "fail") or b.contains(raw, "err")) return s.tr("Failed", "失败");
@@ -311,7 +313,7 @@ pub fn paintRow(f: *b.Frame, tree: *TreeState, item: DagRow, r: b.R) !void {
                 edge = cr.x - 6;
             }
             try c.icon(.git_fork, rect(tile.x + 6, tile.y + 9, 13, 13), p.icon_muted);
-            try c.labelWeight(rect(tile.x + 24, tile.y, @max(0, edge - tile.x - 24), tile.h), title, 11.5, .semibold, p.text_muted, false);
+            try c.labelWeight(rect(tile.x + 24, tile.y, @max(0, edge - tile.x - 24), tile.h), title, 11.5, .medium, p.text_muted, false);
         },
         .history_toggle => {
             if (rail) return;
@@ -365,17 +367,17 @@ pub fn paintRow(f: *b.Frame, tree: *TreeState, item: DagRow, r: b.R) !void {
             const cy = row_r.y + row_r.h / 2;
             try b.live_shimmer.paintPulseDot(f, row_r.x + 13, cy, 3, dot_ink, active);
             try c.icon(.terminal, rect(row_r.x + 22, cy - 6, 12, 12), p.icon_muted);
-            const close = rect(row_r.right() - 24, cy - 9, 18, 18);
+            const close = rect(row_r.right() - 24, cy - 10, 20, 20);
             const close_hit = try c.control(b.keyId(key, "close"), close, true);
-            if (close_hit.hovered) try c.box(close, 5, p.danger_surface);
-            try c.icon(.x, close.inset(.all(3.5)), if (close_hit.hovered) p.danger else b.ui.theme.withAlpha(p.text_subtle, if (hit.hovered) 1 else 0.55));
+            if (close_hit.hovered) try c.box(close, 6, p.danger_surface);
+            try c.icon(.x, close.inset(.all(4)), if (close_hit.hovered) p.danger else b.ui.theme.withAlpha(p.text_subtle, if (hit.hovered) 1 else 0.55));
             if (close_hit.clicked) try f.emit(.{ .close_dag_run = run.id });
             var end = close.x - 6;
             if ((row_r.contains(c.pointer) and c.layout.focus_trap == null) or hit.focused or c.layout.focused == b.keyId(key, "open")) {
-                const open = rect(end - 18, cy - 9, 18, 18);
+                const open = rect(end - 20, cy - 10, 20, 20);
                 const quick = try c.control(b.keyId(key, "open"), open, true);
-                if (quick.hovered) try c.box(open, 5, p.accent_surface);
-                try c.icon(.git_branch, open.inset(.all(3.5)), p.accent);
+                if (quick.hovered) try c.box(open, 6, p.accent_surface);
+                try c.icon(.git_branch, open.inset(.all(4)), p.accent);
                 if (quick.clicked) try f.emit(.{ .open_dag_run = .{ .run_id = run.id } });
                 if (quick.hovered) {
                     const elapsed = c.now - c.hover_since;
@@ -387,7 +389,7 @@ pub fn paintRow(f: *b.Frame, tree: *TreeState, item: DagRow, r: b.R) !void {
             const width = @max(0, end - x);
             const title = b.fallback(run.workflow_name, b.fallback(run.workflow_id, run.id));
             try c.labelWeight(rect(x, cy - 14.5, width, 16), title, 12, b.weight(540), p.text, false);
-            const detail = try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ run.id, run.state });
+            const detail = try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ run.id, stateLabel(f.s, run.state) });
             try c.labelStyled(rect(x, cy + 2.5, width, 12), detail, .{ .px = 9.5, .mono = true, .color = p.text_subtle });
         },
     }

@@ -12,7 +12,8 @@ const RuntimeRegistry = @import("../runtime/registry.zig").RuntimeRegistry;
 const providers = @import("../providers/providers.zig");
 const CollabHub = @import("../subagent/subagent.zig").CollabHub;
 const sandbox = @import("../sandbox/sandbox.zig");
-const ExtensionsStore = @import("../ext/ext.zig").ExtensionsStore;
+const ext_mod = @import("../ext/ext.zig");
+const ExtensionsStore = ext_mod.ExtensionsStore;
 const cua = @import("../cua/cua.zig");
 const github = @import("../github/github.zig");
 const judge = @import("../judge/judge.zig");
@@ -114,13 +115,21 @@ pub const Subsystems = struct {
 
         // Sandbox & Extensions (Skills/Hooks/MCP only)
         if (std.mem.eql(u8, method, "sandbox.test")) {
-            return try sandbox.runSelfTestJsonAlloc(a, "/tmp");
+            return try sandbox.runTestForConfigJsonAlloc(a, if (params_json.len > 0) params_json else "{}", "/tmp");
         }
         if (std.mem.eql(u8, method, "sandbox.config.get") or std.mem.eql(u8, method, "sandbox.config.save")) {
-            return try a.dupe(u8, "{\"config\":{},\"backends\":[{\"id\":\"seatbelt\",\"name\":\"Seatbelt\",\"name_zh\":\"Seatbelt\",\"kind\":\"os\",\"available\":true,\"implemented\":true}],\"policy_preview\":\"\"}");
+            return try sandbox.capabilitiesJsonAlloc(a, if (params_json.len > 0) params_json else "{}", true);
         }
-        if (std.mem.eql(u8, method, "extensions.get") or std.mem.eql(u8, method, "extensions.save")) {
-            return try a.dupe(u8, "{\"settings\":{\"version\":1},\"skills\":[],\"mcps\":[],\"plugins\":[],\"hooks\":[]}");
+        if (std.mem.eql(u8, method, "extensions.get")) {
+            return try ext_mod.getStateJsonAlloc(a, ":memory:", null, null, params_json);
+        }
+        if (std.mem.eql(u8, method, "extensions.save")) {
+            const res = try ext_mod.saveSettingsAlloc(a, ":memory:", null, params_json);
+            a.free(res.settings_json);
+            return res.state_json;
+        }
+        if (std.mem.eql(u8, method, "extensions.plugin.badges")) {
+            return try a.dupe(u8, "{\"badges\":[]}");
         }
 
         // Storage & Usage (live SQLite stats)
@@ -218,10 +227,7 @@ pub const Subsystems = struct {
             return try self.browser.stateJsonAlloc();
         }
 
-        // E2EE Relay
-        if (std.mem.eql(u8, method, "relay.status")) {
-            return try a.dupe(u8, "{\"config\":{},\"status\":\"stopped\",\"host_name\":\"\",\"host_fingerprint\":\"\",\"connected_count\":0,\"peers\":[],\"pairing\":{},\"client\":{}}");
-        }
+        // E2EE Relay QR SVG helper (all primary relay.* RPCs live in core/actor.zig)
         if (std.mem.eql(u8, method, "relay.qr")) {
             const P = struct { RelayURL: []const u8 = "https://relay.kephal.dev", Code: []const u8 = "TEST", HostName: []const u8 = "Kephal" };
             const p = try shared.protocol.parse(P, a, params_json);
@@ -238,9 +244,6 @@ pub const Subsystems = struct {
         }
 
         // Workspace MCP & Collab Tools
-        if (std.mem.eql(u8, method, "tool.list_agents")) {
-            return try a.dupe(u8, "{\"agents\":[\"codex\",\"claude\",\"pi\",\"dim\",\"agy\"]}");
-        }
         if (std.mem.eql(u8, method, "tool.session_claim_files")) {
             const P = struct { ThreadID: []const u8 = "", Paths: ?[]const []const u8 = null, Note: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);

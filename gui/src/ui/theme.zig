@@ -99,6 +99,7 @@ pub const Palette = struct {
     fail_accent: Color,
     wait_accent: Color,
     highlight_bg: Color,
+    selection_bg: Color = undefined,
     accent_surface: Color = undefined,
     success_surface: Color = undefined,
     warning_surface: Color = undefined,
@@ -139,6 +140,11 @@ pub fn palette(preset: Preset, dark: bool) Palette {
     p.inline_code_border = withAlpha(code_tint, 0.22);
     p.trace_bar_bg = withAlpha(trace_tint, if (dark) 0.08 else 0.065);
     p.trace_bar_border = withAlpha(trace_tint, 0.16);
+    p.selection_bg = switch (preset) {
+        .graphite => if (dark) rgba(110, 146, 200, 0.28) else rgba(56, 78, 112, 0.22),
+        .nebula => if (dark) rgba(96, 165, 250, 0.34) else rgba(79, 129, 255, 0.25),
+        .spring_missive => if (dark) rgba(96, 165, 250, 0.32) else rgba(59, 130, 246, 0.24),
+    };
     if (system_high_contrast) {
         p.border = mix(p.border, p.text, 0.40);
         p.border_subtle = mix(p.border_subtle, p.text, 0.30);

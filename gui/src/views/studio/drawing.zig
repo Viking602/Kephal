@@ -38,7 +38,10 @@ pub const Clip = struct {
 };
 
 pub fn panel(c: *C, r: Rect) !void {
-    try c.border(r, 12, c.palette.panel_opaque, c.palette.border_subtle, 1);
+    const p = c.palette;
+    const q = c.pixels(r);
+    try c.scene.shadow(.{ q[0], q[1] + 2 * c.scale, q[2], q[3] }, 12 * c.scale, ui.glass.glassCardShadow(p), 10 * c.scale, q, false);
+    try c.border(r, 12, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
 }
 
 pub fn title(c: *C, r: Rect, icon: w.IconId, name: []const u8) !void {
@@ -104,6 +107,7 @@ pub fn edge(c: *C, a: Point, end: Point, scale: f32, ink: Color) !void {
     }
     const tangent = end.sub(d);
     const len = @sqrt(tangent.x * tangent.x + tangent.y * tangent.y);
+    if (len < 0.001) return;
     const dx = tangent.x / len;
     const dy = tangent.y / len;
     const tip = Point{ .x = end.x - 5 * scale * dx, .y = end.y - 5 * scale * dy };
@@ -163,7 +167,8 @@ pub fn fallback(value: []const u8, other: []const u8) []const u8 {
 }
 
 pub fn pageSegments(c: *C, key: u64, r: Rect, labels: [2][]const u8, icons: ?[2]w.IconId, selected: usize) !usize {
-    try c.border(r, r.h / 2, c.palette.surface, c.palette.border_subtle, 1);
+    const trk = w.choiceTrackColors(c.palette);
+    try c.border(r, r.h / 2, trk.bg, trk.rim, 1);
     const width = (r.w - 7) / 2;
     var next = selected;
     var tiles: [2]Rect = undefined;
@@ -186,16 +191,19 @@ pub fn pageSegments(c: *C, key: u64, r: Rect, labels: [2][]const u8, icons: ?[2]
     }
     for (tiles, labels, 0..) |tile, label, i| {
         const active = next == i;
-        const hovered = c.hovered == w.childId(key, i);
-        if (!active and hovered) try c.box(tile, tile.h / 2, c.palette.surface_hover);
+        const btn_id = w.childId(key, i);
+        const hovered = c.hovered == btn_id;
+        const focused = c.focus_visible and c.layout.focused == btn_id;
+        if (!active and hovered) try c.box(tile, tile.h / 2, ui.glass.glassHoverBg(c.palette));
+        if (focused) try c.border(tile, tile.h / 2, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
         const ink = if (active or hovered) c.palette.text else c.palette.text_muted;
-        const weight = if (active) w.numericWeight(600) else w.numericWeight(520);
+        const weight: w.FontWeight = if (active) w.numericWeight(600) else w.numericWeight(500);
         if (icons) |glyphs| {
             const text_w = (try c.text.measure(label, .{ .px = 11.5 * c.scale, .weight = weight }, 0)).width / c.scale;
             const x = tile.x + @max(0, (tile.w - text_w - 16) / 2);
-            try c.icon(glyphs[i], rect(x, tile.y + (tile.h - 12) / 2, 12, 12), if (active) c.palette.accent else c.palette.icon_muted);
-            try c.labelWeight(rect(x + 16, tile.y, tile.right() - x - 16, tile.h), label, 11.5, weight, ink, false);
-        } else try c.labelWeight(tile, label, 11, w.numericWeight(570), ink, true);
+            try c.icon(glyphs[i], rect(x, tile.y + (tile.h - 12) / 2, 12, 12), if (active) c.palette.text else c.palette.icon_muted);
+            try c.labelWeight(rect(x + 16, tile.y, @max(0, tile.right() - x - 16), tile.h), label, 11.5, weight, ink, false);
+        } else try c.labelWeight(tile, label, 11, if (active) w.numericWeight(600) else w.numericWeight(540), ink, true);
     }
     if (next != selected) c.requestFrame();
     return next;

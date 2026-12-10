@@ -137,7 +137,7 @@ fn buildMarqueeStops(
     out_start_angle: *f32,
 ) [13]Stop {
     const k = std.math.clamp(intensity, 0, 1) * alpha_scale;
-    const base_col = theme.withAlpha(pal.base_rim, pal.base_rim[3] * std.math.clamp(intensity, 0, 1) * base_rim_scale);
+    const base_col = theme.withAlpha(pal.base_rim, std.math.clamp(intensity, 0, 1) * base_rim_scale);
     const base_ang = angleAt(path, phase - beam_len);
     out_start_angle.* = base_ang;
 

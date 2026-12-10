@@ -510,17 +510,12 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const opts = try Opts.parse(args[1..]);
-    const dir = if (opts.dir) |override| try std.fs.path.resolveAlloc(a, &.{ try std.process.currentPathAlloc(init.io, a), override }) else try app.daemon.resolveDataDir(a, init.io, init.environ_map.*);
-    const default_daemon = comptime "kephal" ++ builtin.target.exeFileExt();
-    const dev_daemon = comptime "kephal-dev" ++ builtin.target.exeFileExt();
-    const exe = opts.exe orelse blk: {
-        const exe_dir = try std.process.executableDirPathAlloc(init.io, a);
-        const prod = try std.fs.path.join(a, &.{ exe_dir, default_daemon });
-        if (std.Io.Dir.cwd().statFile(init.io, prod, .{})) |_| break :blk prod else |_| {}
-        const dev = try std.fs.path.join(a, &.{ exe_dir, dev_daemon });
-        if (std.Io.Dir.cwd().statFile(init.io, dev, .{})) |_| break :blk dev else |_| {}
-        break :blk prod;
-    };
+    const self_exe = try std.process.executablePathAlloc(init.io, a);
+    const dev_channel = app.daemon.devChannel(init.environ_map.*, self_exe);
+    const dir = if (opts.dir) |override| try std.fs.path.resolveAlloc(a, &.{ try std.process.currentPathAlloc(init.io, a), override }) else try app.daemon.channelDataDir(a, init.io, init.environ_map.*, dev_channel);
+    const exe_suffix = comptime builtin.target.exeFileExt();
+    const daemon_name = if (dev_channel) "kephal-dev" ++ exe_suffix else "kephal" ++ exe_suffix;
+    const exe = opts.exe orelse try std.fs.path.join(a, &.{ std.fs.path.dirname(self_exe) orelse ".", daemon_name });
     var host: Host = .{ .smoke_mode = opts.smoke };
     if (opts.smoke) if (init.environ_map.get("KEPHAL_SMOKE_SECONDS")) |raw| {
         const seconds = std.math.clamp(try std.fmt.parseInt(u32, raw, 10), 1, 120);
@@ -575,7 +570,7 @@ pub fn main(init: std.process.Init) !void {
             early_snapshot_ticket = w.submit("snapshot", "", snap_body, 10000) catch null;
             _ = w.submit("ping", "", "null", 3000) catch {};
             _ = w.submit("settings.get", "", "null", 5000) catch {};
-            _ = w.submit("probe", "", "{\"CachedOnly\":true}", 10000) catch {};
+            _ = w.submit("probe", "", "{\"CachedOnly\":true}", 20000) catch {};
         } else |_| {}
     }
 

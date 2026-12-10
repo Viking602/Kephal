@@ -25,11 +25,11 @@ const subtitles = [14][2]m.Str{
     .{ "Create, import, and manage local projects.", "创建、导入与管理本地项目。" },
     .{ "Manage cross-agent skills, MCP servers, plugins, and lifecycle hooks with clean startup isolation.", "统一管理各 Agent 的技能、MCP、插件与生命周期钩子，并以纯净启动隔离运行。" },
     .{ "Let connected agents inspect and interact with desktop apps safely.", "让智能体在安全护栏下查看并操作桌面应用。" },
-    .{ "Manage your relay connection and paired devices.", "管理中继连接与配对设备。" },
+    .{ "Zero-account end-to-end encrypted relay for mobile and peer PC access.", "零账号端到端加密中继，支持手机与远程电脑安全访问本机 Kephal。" },
     .{ "Choose a terminal host and default shell, and customize the built-in terminal.", "选择 CLI 使用的终端程序和默认 Shell，调整内置终端的外观。" },
     .{ "Connect custom or preset model providers, inspect capabilities in cards, and route to agents by protocol.", "接入任意自定义或预设模型供应商，以卡片直观查看模型能力，并按协议动态分配执行 Agent。" },
     .{ "Browse archived sessions grouped by project. Open any session to view its history or unarchive it back to the sidebar.", "按项目浏览已归档会话，可查看历史记录或恢复到侧边栏。" },
-    .{ "Run agents, CLI tabs and DAG nodes inside an OS-level sandbox. The project stays writable; the rest of your home is hidden.", "在系统级沙箱中运行智能体、CLI 标签页与 DAG 节点。项目目录保持可写，其余主目录默认隔离。" },
+    .{ "Run agents, CLI tabs and DAG nodes inside an OS-level sandbox. The project stays writable; the rest of your home is hidden.", "让 Agent、CLI 标签页与 DAG 节点运行在系统级沙箱中：项目保持可写，主目录其余内容被隐藏。" },
     .{ "Version, updates, and runtime environment.", "查看应用版本、更新与运行环境。" },
 };
 pub fn tabId(tab: m.SettingsTab) u64 {
@@ -76,8 +76,13 @@ fn railBase(pal: ui.theme.Palette) w.Color {
 
 pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState) ![]const m.SettingsAction {
     const host_colors = c.palette;
+    const host_zh = c.is_zh;
     c.palette = s.appearancePalette(host_colors.dark);
-    defer c.palette = host_colors;
+    c.is_zh = s.language() != .en;
+    defer {
+        c.palette = host_colors;
+        c.is_zh = host_zh;
+    }
     var frame = m.Frame{ .c = c, .s = s };
     const old = c.user_data;
     c.user_data = &frame;
@@ -91,6 +96,18 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
     const width = @max(viewport.w - 2 * side, if (narrow) @as(f32, 320) else 720);
     const height = @max(viewport.h - top - bottom, if (narrow) @as(f32, 420) else 500);
     const r = rect(viewport.x + (viewport.w - width) / 2, viewport.y + (viewport.h + top - bottom - height) / 2, width, height);
+    if (s.open) {
+        for (c.events.items) |ev| {
+            if (ev.input == .key and ev.input.key.mods.primary()) {
+                const code = @intFromEnum(ev.input.key.code);
+                if (code == ',' or code == 0xBC) {
+                    s.open = false;
+                    c.requestFrame();
+                    break;
+                }
+            }
+        }
+    }
     const result = try w.glassModal(c, viewport, r, .{
         .id = m.id("settings.modal"),
         .open = &s.open,
@@ -145,11 +162,13 @@ fn body(c: *w.UiContext, r: w.Rect) !void {
     if (compact) {
         try closeButton(f, header);
         if (s.tab == .agents) {
-            const rescan_lbl = s.local("Rescan", "重新检测");
+            const rescan_lbl = s.local("Refresh status", "刷新状态");
             const rescan_w = try layout.buttonWidth(c, rescan_lbl, .refresh);
-            if (try layout.glassButton(c, m.id("runtime.refresh"), rect(header.right() - 74 - rescan_w, header.y + 8, rescan_w, 28), rescan_lbl, .refresh, true)) try f.emit(.refresh_runtimes);
+            if (try layout.glassButton(c, m.id("runtime.refresh"), rect(header.right() - 74 - rescan_w, header.y + 8, rescan_w, 28), rescan_lbl, .refresh, s.data.connected)) try f.emit(.refresh_runtimes);
         }
+        try c.box(rect(r.x, header.bottom() - 1, r.w, 1), 0, c.palette.border_subtle);
         try compactTabs(f, rect(r.x, header.bottom(), r.w, 34));
+        try c.box(rect(r.x, header.bottom() + 33, r.w, 1), 0, c.palette.border_subtle);
         try settingsContent(f, r.inset(.{ .top = 78 }));
     } else {
         try navRail(f, rect(r.x, header.bottom(), rail_w, r.h - header.h), false);
@@ -260,10 +279,32 @@ fn railMeta(f: *m.Frame, tab: m.SettingsTab) !RailMeta {
             };
             break :blk .{};
         },
-        .sandbox => .{ .text = d.settings.sandbox.backend },
+        .sandbox => blk: {
+            const b = d.settings.sandbox.backend;
+            if (b.len == 0 or m.equal(b, "none")) break :blk .{};
+            const lbl: m.Str = if (m.equal(b, "bwrap"))
+                "Bubblewrap"
+            else if (m.equal(b, "firejail"))
+                "Firejail"
+            else if (m.equal(b, "systemd-run"))
+                "systemd-run"
+            else if (m.equal(b, "nsjail"))
+                "nsjail"
+            else if (m.equal(b, "landlock"))
+                "Landlock"
+            else if (m.equal(b, "podman"))
+                "Podman"
+            else if (m.equal(b, "docker"))
+                "Docker"
+            else if (m.equal(b, "sandbox-exec") or m.equal(b, "seatbelt"))
+                "Seatbelt"
+            else
+                b;
+            break :blk .{ .text = lbl };
+        },
         .relay => blk: {
             const r = d.relay orelse break :blk .{};
-            if (m.equal(r.status, "online") or m.equal(r.status, "connected") or r.connected_count > 0)
+            if (std.ascii.eqlIgnoreCase(r.status, "online") or std.ascii.eqlIgnoreCase(r.status, "connected") or r.connected_count > 0)
                 break :blk .{ .text = f.s.local("Online", "在线"), .tone = .online };
             break :blk .{};
         },
@@ -292,7 +333,7 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
                     if (found) nav.y += if (icons_only) @as(f32, 6) else 12;
                     if (!icons_only) {
                         const heading = nav.spacedRow(16, 5).inset(.symmetric(10, 0));
-                        try c.labelWeight(heading, s.local(group.en, group.zh), 11, .semibold, c.palette.text_subtle, false);
+                        try c.labelWeight(heading, s.local(group.en, group.zh), 11, .medium, c.palette.text_subtle, false);
                     }
                     found = true;
                     first = false;
@@ -333,7 +374,8 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
                     const measured = try c.text.measure(meta.text, .{ .px = 11 * c.scale, .mono = true, .weight = .medium, .tnum = true }, 0);
                     const bw = @min(row.w * 0.34, @max(18, 6 + measured.width / c.scale));
                     const badge = rect(row.right() - 8 - bw, row.y + 8, bw, 18);
-                    try c.labelStyled(badge, meta.text, .{ .px = 11, .mono = true, .weight = .medium, .color = if (active) pal.accent else pal.text_subtle, .align_x = .right });
+                    const badge_ink = if (active or meta.tone == .accent) pal.accent else if (meta.tone == .online) pal.success else pal.text_subtle;
+                    try c.labelStyled(badge, meta.text, .{ .px = 11, .mono = true, .weight = .medium, .color = badge_ink, .align_x = .right });
                     right += bw + 6;
                 }
                 try c.labelWeight(row.inset(.{ .left = 34, .right = right }), entry.tab.label(s.language()), 13, .medium, if (active) pal.text else pal.text_muted, false);
@@ -451,31 +493,36 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
     const first_clip = c.scene.clips.items.len;
     pane.y += 2;
     const header_button: ?struct { key: u64, label: m.Str, icon: w.IconId = .refresh, action: m.SettingsAction } = switch (s.tab) {
-        .agents => if (compact) null else .{ .key = m.id("runtime.refresh"), .label = s.local("Rescan", "重新检测"), .action = .refresh_runtimes },
+        .agents => if (compact) null else .{ .key = m.id("runtime.refresh"), .label = s.local("Refresh status", "刷新状态"), .action = .refresh_runtimes },
         .extensions => .{ .key = m.id("extensions.header.refresh"), .label = s.local("Refresh", "刷新"), .action = .extension_reload },
         .sandbox => .{ .key = m.id("sandbox.refresh"), .label = s.local("Rescan", "重新检测"), .action = .{ .select_tab = .sandbox } },
-        .relay => .{ .key = m.id("relay.refresh"), .label = s.local("Refresh", "刷新"), .action = .{ .select_tab = .relay } },
+        .relay => .{ .key = m.id("relay.refresh"), .label = s.local("Refresh", "刷新"), .action = .relay_refresh },
         .usage => .{ .key = m.id("usage.refresh"), .label = s.local("Refresh quota", "刷新配额"), .action = .refresh_usage },
         .automation => .{ .key = m.id("cua.refresh"), .label = s.local("Refresh", "刷新"), .action = .computer_refresh },
         .about => .{ .key = m.id("about.releases"), .label = "GitHub Releases", .icon = .external_link, .action = .open_releases },
         else => null,
     };
     const summary = if (s.tab == .archived) try archivedSummary(f) else null;
+    const collapse_lbl = s.local("Collapse all", "全部收起");
+    const has_expanded_archived = s.tab == .archived and s.archived_expanded.count() > 0;
+    const collapse_w: f32 = if (has_expanded_archived) try layout.buttonWidth(c, collapse_lbl, null) else 0;
     const desired_tool_w: f32 = if (header_button) |btn|
         try layout.buttonWidth(c, btn.label, btn.icon)
     else if (summary) |label|
-        @ceil((try c.text.measure(label, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 20
+        @ceil((try c.text.measure(label, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 20 + (if (collapse_w > 0) collapse_w + 8 else 0)
     else if (s.tab == .cli_terminal or s.tab == .model_providers) 248 else 0;
-    const tool_w = @min(desired_tool_w, pane.body.w * 0.52);
+    const tool_w = @min(desired_tool_w, pane.body.w * 0.56);
     const text_width = pane.body.w - (if (tool_w > 0) tool_w + 16 else 0);
-    const title = pane.spacedRow(25, 5);
+    const title = pane.spacedRow(25, if (s.tab == .about) @as(f32, 0) else 5);
     try c.labelWeight(rect(title.x, title.y, text_width, title.h), s.tab.label(s.language()), 20, w.numericWeight(650), c.palette.text, false);
-    const sub = subtitles[index];
-    var lines = try c.text.layoutLines(c.temp(), s.local(sub[0], sub[1]), .{ .px = 12.5 * c.scale }, @max(1, text_width * c.scale), .word, false);
-    defer lines.deinit();
-    lines.line_height = 12.5 * 1.5 * c.scale;
-    try lines.emitGlyphs(c.scene, pane.body.x * c.scale, pane.y * c.scale, c.palette.text_muted);
-    pane.y += layout.num(lines.metrics.line_count) * 12.5 * 1.5;
+    if (s.tab != .about) {
+        const sub = subtitles[index];
+        var lines = try c.text.layoutLines(c.temp(), s.local(sub[0], sub[1]), .{ .px = 12.5 * c.scale }, @max(1, text_width * c.scale), .word, false);
+        defer lines.deinit();
+        lines.line_height = 12.5 * 1.5 * c.scale;
+        try lines.emitGlyphs(c.scene, pane.body.x * c.scale, pane.y * c.scale, c.palette.text_muted);
+        pane.y += layout.num(lines.metrics.line_count) * 12.5 * 1.5;
+    }
     if (tool_w > 0) {
         const actions = rect(title.right() - tool_w, title.y, tool_w, 29);
         if (!actions.intersect(view).isEmpty()) {
@@ -495,7 +542,15 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
                     try f.emit(btn.action);
                 }
             } else if (summary) |label| {
-                const pill = rect(actions.x, actions.y, actions.w, 28);
+                const pill_w = @max(40, actions.w - (if (collapse_w > 0) collapse_w + 8 else 0));
+                if (collapse_w > 0) {
+                    const col_r = rect(actions.x, actions.y, collapse_w, 28);
+                    if (try layout.glassButton(c, m.id("archived.collapse_all"), col_r, collapse_lbl, null, true)) {
+                        s.archived_expanded.clearRetainingCapacity();
+                        c.requestFrame();
+                    }
+                }
+                const pill = rect(actions.right() - pill_w, actions.y, pill_w, 28);
                 try c.border(pill, 8, layout.glassTint(c.palette, 0.42, 0.34), c.palette.border_subtle, 1 / c.scale);
                 try c.labelWeight(pill, label, 11.5, .medium, c.palette.text_muted, true);
             } else switch (s.tab) {

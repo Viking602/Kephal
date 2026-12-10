@@ -54,6 +54,7 @@ pub const Appearance = struct {
     bg_transparency_set: bool = false,
     cursor_shape: CursorShapePref = .program,
     cursor_opacity: u8 = 100,
+    cursor_opacity_set: bool = false,
 };
 pub const CellPos = struct { col: u16, row: u16 };
 
@@ -297,7 +298,8 @@ pub const State = struct {
     rows: u16 = 0,
     cell_width: f32 = 0,
     cell_height: f32 = 0,
-    font_size: f32 = 15,
+    font_size: f32 = 13,
+    pref_font_size: f32 = 13,
     wheel_remainder: f32 = 0,
     find_open: bool = false,
     focus_find: bool = false,
@@ -310,11 +312,11 @@ pub const State = struct {
     }
 
     pub fn adjustFontSize(s: *State, delta: f32) void {
-        s.font_size = std.math.clamp(s.font_size + delta, 9, 28);
+        s.font_size = std.math.clamp(s.font_size + delta, 9, 32);
     }
 
     pub fn resetFontSize(s: *State) void {
-        s.font_size = 15;
+        s.font_size = s.pref_font_size;
     }
 
     /// Replace the active terminal only after the DLL and input encoder load.
@@ -594,6 +596,14 @@ fn handleInput(c: *w.UiContext, s: *State, sink: Sink) !void {
                 s.followOutput();
                 try driver.key(term, code, k.mods, sink);
             },
+            .context => |point| {
+                const mem = try c.memory(viewport_id);
+                mem.ctx_menu_open = true;
+                mem.ctx_menu_x = point.x;
+                mem.ctx_menu_y = point.y;
+                mem.ctx_menu_opened_serial = c.serial;
+                c.requestFrame();
+            },
             else => {},
         }
     }
@@ -702,7 +712,7 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
             if (bg) |ink| try c.box(cellRect(s, start, y, x - start), 0, ink);
         }
         if (selection) |range| {
-            if (range.span(y, row)) |span| try c.box(cellRect(s, span.start, y, span.end - span.start), 0, c.palette.highlight_bg);
+            if (range.span(y, row)) |span| try c.box(cellRect(s, span.start, y, span.end - span.start), 0, ui.theme.withAlpha(c.palette.accent, 0.24));
         }
         if (s.find_open and s.find_matches.items.len > 0) {
             for (s.find_matches.items, 0..) |m, mi| {
@@ -743,14 +753,20 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
         break :blk ui.theme.ensureCursorContrast(c.palette.terminal_cursor, colors.bg, colors.fg);
     };
     const stroke = @max(2, @round(2.0 * c.scale)) / c.scale;
-    const opacity = number(@min(s.appearance.cursor_opacity, 100)) / 100;
-    const ink = ui.theme.withAlpha(color, opacity);
     const cursor_shape: vt.CursorShape = switch (s.appearance.cursor_shape) {
         .program => cur.shape,
         .bar => .BAR,
         .underline => .UNDERLINE,
         .block => .BLOCK,
     };
+    const eff_opacity: u8 = if (s.appearance.cursor_opacity_set or s.appearance.cursor_opacity != 100)
+        s.appearance.cursor_opacity
+    else if (cursor_shape == .BLOCK)
+        40
+    else
+        100;
+    const opacity = number(@min(eff_opacity, 100)) / 100;
+    const ink = ui.theme.withAlpha(color, opacity);
     switch (cursor_shape) {
         .BAR => try c.box(w.rect(r.x, r.y, @min(stroke, r.w), r.h), 0, ink),
         .UNDERLINE => try c.box(w.rect(r.x, r.bottom() - @min(stroke, r.h), r.w, @min(stroke, r.h)), 0, ink),
@@ -830,8 +846,8 @@ fn updateFindMatches(s: *State, a: Allocator) !void {
 
 fn findBar(c: *w.UiContext, bar: w.Rect, s: *State) !void {
     const p = c.palette;
-    try c.box(bar, 0, p.toolbar);
-    try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, p.border_subtle);
+    try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
+    try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
     const row = bar.inset(.symmetric(6, 3));
     const bw: f32 = 26;
     const count_w: f32 = 60;
@@ -852,7 +868,9 @@ fn findBar(c: *w.UiContext, bar: w.Rect, s: *State) !void {
     const res = try w.textInput(c, find_input_id, w.rect(row.x, row.y, field_w, row.h), &s.find_editor, .{
         .placeholder = tr(s.language, "Find in terminal…", "在终端中查找…"),
         .font = .{ .px = 12 },
+        .leading_inset = 20,
     });
+    try c.icon(.search, w.rect(row.x + 8, row.y + (row.h - 13) / 2, 13, 13), p.icon_muted);
     if (res.changed) s.find_active = 0;
     if (res.submitted and s.find_matches.items.len > 0) {
         s.find_active = (s.find_active + 1) % s.find_matches.items.len;
@@ -880,16 +898,17 @@ fn findBar(c: *w.UiContext, bar: w.Rect, s: *State) !void {
 
 fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
-    try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.48, p.glass_level)));
+    try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
     try ui.glass.paintLiquidGlassBevel(c, bar, 0, false);
-    try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, p.border_subtle);
+    try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
 
     const has_multi = s.panes.len > 1;
     const show_extras = bar.w >= 420;
     const show_zoom = bar.w >= 520;
-    const bw: f32 = @min(28, bar.w / 10);
+    const bw: f32 = @min(26, bar.w / 10);
+    const btn_y = bar.y + (bar.h - 26) / 2;
     const btn_count: usize = 3 + (if (show_extras) @as(usize, 3) else 0) + (if (show_extras and has_multi) @as(usize, 1) else 0) + (if (show_zoom) @as(usize, 2) else 0);
-    const controls = bar.right() - 4 - bw * number(btn_count);
+    const controls = bar.right() - 6 - bw * number(btn_count);
 
     // Program status pill on the left
     const pill_w = @max(0, controls - bar.x - 10);
@@ -915,8 +934,8 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
         }
         const tx = pill_r.x + 37;
         const avail = @max(0, pill_r.right() - tx - exit_w - 8);
-        const title_w = if (location.len == 0) avail else @min(avail * 0.45, 4 + (try c.text.measure(title, .{ .px = 12.5 * c.scale, .weight = .semibold }, 0)).width / c.scale);
-        try c.labelStyled(w.rect(tx, pill_r.y, title_w, pill_r.h), title, .{ .px = 12.5, .weight = .semibold, .ellipsis = true });
+        const title_w = if (location.len == 0) avail else @min(avail * 0.45, 4 + (try c.text.measure(title, .{ .px = 12.5 * c.scale, .weight = .medium }, 0)).width / c.scale);
+        try c.labelStyled(w.rect(tx, pill_r.y, title_w, pill_r.h), title, .{ .px = 12.5, .weight = .medium, .ellipsis = true });
         if (location.len > 0 and avail > title_w + 16) {
             try c.labelStyled(w.rect(tx + title_w + 6, pill_r.y, avail - title_w - 6, pill_r.h), location, .{ .px = 11.5, .mono = true, .color = p.text_muted, .ellipsis = true });
         }
@@ -924,27 +943,27 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
 
     var cx = controls;
     if (show_extras) {
-        if ((try w.iconButton(c, split_h_id, w.rect(cx, bar.y + 3, bw, bar.h - 6), .columns_2, .{ .tooltip = tr(s.language, "Split right", "向右分屏") })).clicked) sink.emit(.terminal_split_h);
+        if ((try w.iconButton(c, split_h_id, w.rect(cx, btn_y, bw, 26), .panel_right, .{ .tooltip = tr(s.language, "Split right", "向右分屏") })).clicked) sink.emit(.terminal_split_h);
         cx += bw;
-        if ((try w.iconButton(c, split_v_id, w.rect(cx, bar.y + 3, bw, bar.h - 6), .panel_bottom, .{ .tooltip = tr(s.language, "Split down", "向下分屏") })).clicked) sink.emit(.terminal_split_v);
+        if ((try w.iconButton(c, split_v_id, w.rect(cx, btn_y, bw, 26), .panel_bottom, .{ .tooltip = tr(s.language, "Split below", "向下分屏") })).clicked) sink.emit(.terminal_split_v);
         cx += bw;
         if (has_multi) {
-            if ((try w.iconButton(c, close_pane_id, w.rect(cx, bar.y + 3, bw, bar.h - 6), .x, .{ .tooltip = tr(s.language, "Close pane", "关闭分屏") })).clicked) sink.emit(.{ .terminal_close_pane = s.pane_id });
+            if ((try w.iconButton(c, close_pane_id, w.rect(cx, btn_y, bw, 26), .x, .{ .tooltip = tr(s.language, "Close pane", "关闭分屏") })).clicked) sink.emit(.{ .terminal_close_pane = s.pane_id });
             cx += bw;
         }
         if (show_zoom) {
-            if ((try w.iconButton(c, zoom_out_id, w.rect(cx, bar.y + 3, bw, bar.h - 6), .zoom_out, .{ .tooltip = tr(s.language, "Decrease font size", "缩小字号") })).clicked) {
+            if ((try w.iconButton(c, zoom_out_id, w.rect(cx, btn_y, bw, 26), .zoom_out, .{ .tooltip = tr(s.language, "Decrease font size", "缩小字号") })).clicked) {
                 s.adjustFontSize(-1);
                 c.requestFrame();
             }
             cx += bw;
-            if ((try w.iconButton(c, zoom_in_id, w.rect(cx, bar.y + 3, bw, bar.h - 6), .zoom_in, .{ .tooltip = tr(s.language, "Increase font size", "放大字号") })).clicked) {
+            if ((try w.iconButton(c, zoom_in_id, w.rect(cx, btn_y, bw, 26), .zoom_in, .{ .tooltip = tr(s.language, "Increase font size", "放大字号") })).clicked) {
                 s.adjustFontSize(1);
                 c.requestFrame();
             }
             cx += bw;
         }
-        if ((try w.iconButton(c, find_toggle_id, w.rect(cx, bar.y + 3, bw, bar.h - 6), .search, .{ .active = s.find_open, .tooltip = tr(s.language, "Find in terminal", "在终端中查找"), .disabled = s.terminal == null })).clicked) {
+        if ((try w.iconButton(c, find_toggle_id, w.rect(cx, btn_y, bw, 26), .search, .{ .active = s.find_open, .tooltip = tr(s.language, "Find in terminal", "在终端中查找"), .disabled = s.terminal == null })).clicked) {
             s.find_open = !s.find_open;
             s.focus_find = s.find_open;
             c.requestFrame();
@@ -958,21 +977,21 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
         .{ .id = settings_id, .icon = .sliders_horizontal, .tip = tr(s.language, "Terminal settings", "终端设置"), .action = .terminal_open_settings, .disabled = false },
     };
     for (actions, 0..) |action, i| {
-        const tile = w.rect(cx + bw * number(i), bar.y + 3, bw, bar.h - 6);
+        const tile = w.rect(cx + bw * number(i), btn_y, bw, 26);
         if ((try w.iconButton(c, action.id, tile, action.icon, .{ .tooltip = action.tip, .disabled = action.disabled })).clicked) sink.emit(action.action);
     }
 }
 
 fn paneBar(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
-    try c.box(bar, 0, p.surface);
-    try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, p.border_subtle);
+    try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.36, p.glass_level)));
+    try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
     const tab_w = @min(140, (bar.w - 8) / number(s.panes.len));
     for (s.panes, 0..) |pane, i| {
         const tr_r = w.rect(bar.x + 4 + number(i) * tab_w, bar.y + 3, tab_w - 4, bar.h - 6);
         const pid = w.childId(pane_tab_base_id, i);
         const hit = try c.control(pid, tr_r, true);
-        if (pane.active) try c.box(tr_r, 6, p.accent_surface) else if (hit.hovered) try c.box(tr_r, 6, p.surface_hover);
+        if (pane.active or hit.hovered) try ui.glass.paintGlassRowHighlight(c, tr_r, 6, if (pane.active) 1 else 0, 1);
         try c.label(tr_r.inset(.symmetric(6, 0)), if (pane.title.len > 0) pane.title else pane.id, 11.5, if (pane.active) p.accent else p.text_muted, true);
         if (hit.clicked and !pane.active) sink.emit(.{ .terminal_focus_pane = pane.id });
     }
@@ -986,7 +1005,7 @@ fn emptyState(c: *w.UiContext, canvas: w.Rect, s: *State, sink: Sink) !void {
     const preferred_height = 136 + actions_height + @as(f32, if (s.status_note.len > 0) 20 else 0);
     const height = @min(preferred_height, canvas.h);
     const card = w.rect(canvas.x + (canvas.w - width) / 2, canvas.y + (canvas.h - height) / 2, width, height);
-    try c.border(card, 14, ui.theme.withAlpha(p.panel_opaque, 0.9), p.border, 1);
+    try c.border(card, 14, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
     const mid = card.x + width / 2;
     const bw = @max(0, @min(128, if (stacked) width - 16 else (width - 16) / 2 - 3));
     const action_y = @max(card.y, card.bottom() - actions_height - 12);
@@ -1009,7 +1028,7 @@ fn emptyState(c: *w.UiContext, canvas: w.Rect, s: *State, sink: Sink) !void {
     try c.labelStyled(w.rect(card.x + 10, y + title_h, width - 20, hint_h), hint, .{ .px = 12, .align_x = .center, .color = p.text_muted, .ellipsis = true });
     try c.labelStyled(w.rect(card.x + 10, y + title_h + hint_h, width - 20, note_h), s.status_note, .{ .px = 12, .align_x = .center, .color = p.text_muted, .ellipsis = true });
     const settings = w.rect(if (stacked) open.x else open.right() + 6, if (stacked) open.bottom() + 4 else open.y, bw, 30);
-    if ((try w.button(c, open_id, open, .{ .variant = .primary, .disabled = s.connecting, .label = if (s.exited) tr(s.language, "Reopen", "重新打开") else tr(s.language, "Open terminal", "打开终端") })).clicked) sink.emit(.terminal_restart);
+    if ((try w.button(c, open_id, open, .{ .variant = .primary, .leading = .terminal, .disabled = s.connecting, .label = if (s.exited) tr(s.language, "Reopen", "重新打开") else tr(s.language, "Open terminal", "打开终端") })).clicked) sink.emit(.terminal_restart);
     if ((try w.button(c, empty_settings_id, settings, .{ .variant = .ghost, .label = tr(s.language, "Terminal settings", "终端设置") })).clicked) sink.emit(.terminal_open_settings);
 }
 
@@ -1146,6 +1165,39 @@ fn paintTerminal(c: *w.UiContext, r: w.Rect, s: *State, sink: Sink, on_glass: bo
             try updateFindMatches(s, c.temp());
             if (!s.viewport.isEmpty()) try drawGrid(c, s, font, metrics.ascent);
             try scrollbar(c, canvas, &s.grid.?);
+            const term_mem = try c.memory(viewport_id);
+            var ctx_open = term_mem.ctx_menu_open;
+            const ctx_x = term_mem.ctx_menu_x;
+            const ctx_y = term_mem.ctx_menu_y;
+            const opened_now = term_mem.ctx_menu_opened_serial == c.serial;
+            const menu_id = w.childId(viewport_id, 0xCE71);
+            if (ctx_open or w.popoverMounted(c, menu_id)) {
+                const is_mac = builtin.os.tag == .macos;
+                const has_sel = CellRange.selected(s) != null;
+                const items = [_]w.RichMenuItem{
+                    .{ .label = tr(s.language, "Copy", "复制"), .shortcut = if (is_mac) "⌘C" else "Ctrl+C", .enabled = has_sel },
+                    .{ .label = tr(s.language, "Paste", "粘贴"), .shortcut = if (is_mac) "⌘V" else "Ctrl+Shift+V" },
+                    .{ .label = tr(s.language, "Clear", "清屏"), .separator_before = true },
+                };
+                const pick = try w.richContextMenu(c, menu_id, w.rect(ctx_x, ctx_y, 1, 1), &items, &ctx_open, .{
+                    .min_width = 160,
+                    .opened_this_frame = opened_now,
+                });
+                if (pick.changed) switch (pick.index) {
+                    0 => if (CellRange.selected(s)) |range| try copySelection(c, s, range),
+                    1 => if (s.driver) |driver| {
+                        s.clearSelection();
+                        s.followOutput();
+                        try driver.paste(term, c, sink);
+                    },
+                    2 => {
+                        s.clearSelection();
+                        sink.emit(.terminal_clear);
+                    },
+                    else => {},
+                };
+                (try c.memory(viewport_id)).ctx_menu_open = ctx_open;
+            }
         } else try emptyState(c, canvas, s, sink);
     }
     if (!find_r.isEmpty()) try findBar(c, find_r, s);

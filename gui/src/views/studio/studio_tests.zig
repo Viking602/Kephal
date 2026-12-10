@@ -232,7 +232,8 @@ test "Kanban Board quick add, column moves, filtering and launch actions" {
     const settled_px = try t.readbackBGRA(a);
     defer a.free(settled_px);
     const fill = t.ctx.palette.surface_raised;
-    const covered = coverage(t, settled_px, try bounds(t, key), g.theme.mix(t.ctx.palette.bg2, fill, fill[3]));
+    const col_bg = g.theme.mix(t.ctx.palette.canvas, t.ctx.palette.surface, if (t.ctx.palette.dark) 0.56 else 0.62);
+    const covered = coverage(t, settled_px, try bounds(t, key), g.theme.mix(col_bg, fill, fill[3]));
     try expect(covered > 500);
     try click(t, g.id("board.filter"));
     try t.textInput("SHIP");

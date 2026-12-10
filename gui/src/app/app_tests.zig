@@ -171,7 +171,11 @@ test "data directory follows channel, home and explicit override" {
     defer a.free(cwd);
     const home_var = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
     try env.put(home_var, cwd);
-    const resolve = @import("daemon.zig").resolveDataDir;
+    const daemon = @import("daemon.zig");
+    const suffix = comptime builtin.target.exeFileExt();
+    try t.expect(daemon.devChannel(env, "kephal-gui-dev" ++ suffix));
+    try t.expect(!daemon.devChannel(env, "kephal-gui" ++ suffix));
+    const resolve = daemon.resolveDataDir;
     const release = try resolve(a, io, env);
     defer a.free(release);
     try t.expectEqualStrings(".kephal", std.fs.path.basename(release));

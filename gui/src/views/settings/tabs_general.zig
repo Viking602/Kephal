@@ -78,7 +78,7 @@ fn appearance(p: *Pane) !void {
         s.local("Disable shimmer, animated status icons, and spring animations (follows system Reduce Motion).", "关闭流光、动态状态图标与面板弹性动画（跟随系统「减少动态效果」）。"),
         44,
         24,
-        true,
+        false,
     );
     if (try p.toggleAt(id("reduce.motion"), motion, pref.ReduceMotion)) |v| {
         pref.ReduceMotion = v;
@@ -299,14 +299,16 @@ const IconChoice = struct {
     label: m.Str,
     icon: ?w.IconId = null,
     icon_color: ?w.Color = null,
+    tint_fill: ?w.Color = null,
+    tint_rim: ?w.Color = null,
 };
 
 fn measureIconChoices(c: *w.UiContext, items: []const IconChoice) !f32 {
-    var total: f32 = 6;
+    var total: f32 = 5 + (if (items.len > 1) @as(f32, 2) * l.num(items.len - 1) else 0);
     for (items) |item| {
-        const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = .medium }, 0);
-        const icon_w: f32 = if (item.icon != null) 16 else 0;
-        total += @ceil(m_sz.width / c.scale) + icon_w + 18;
+        const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0);
+        const icon_w: f32 = if (item.icon != null) 18 else 0;
+        total += @ceil(m_sz.width / c.scale) + icon_w + 20;
     }
     return total;
 }
@@ -315,23 +317,27 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
     if (items.len == 0 or r.intersect(p.view).isEmpty()) return null;
     const c = p.f.c;
     const pal = c.palette;
-    const inner = r.inset(.all(3));
+    const track_h: f32 = 31;
+    const track = rect(r.x, r.y + (r.h - track_h) / 2, r.w, track_h);
+    const inner = track.inset(.all(2.5));
+    const gap: f32 = if (items.len > 1) 2 else 0;
+    const avail_w = @max(1, inner.w - gap * l.num(items.len - 1));
     const tiles = try c.temp().alloc(w.Rect, items.len);
     var natural: f32 = 0;
     for (items, tiles) |item, *tile| {
-        const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = .medium }, 0);
-        const icon_w: f32 = if (item.icon != null) 16 else 0;
+        const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0);
+        const icon_w: f32 = if (item.icon != null) 18 else 0;
         tile.* = inner;
-        tile.w = @ceil(m_sz.width / c.scale) + icon_w + 18;
+        tile.w = @ceil(m_sz.width / c.scale) + icon_w + 20;
         natural += tile.w;
     }
-    const extra = @max(0, inner.w - natural) / l.num(items.len);
-    const shrink = @min(1, inner.w / @max(1, natural));
+    const extra = @max(0, avail_w - natural) / l.num(items.len);
+    const shrink = @min(1, avail_w / @max(1, natural));
     var x = inner.x;
     for (tiles) |*tile| {
         tile.x = x;
         tile.w = tile.w * shrink + extra;
-        x = tile.right();
+        x = tile.right() + gap;
     }
 
     var next = @min(active, items.len - 1);
@@ -352,38 +358,37 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
         };
     }
 
-    const t = std.math.clamp(try c.spring(key, @floatFromInt(next)), 0, l.num(items.len - 1));
-    const first: usize = @intFromFloat(t);
-    const from = tiles[first];
-    const to = tiles[@min(first + 1, tiles.len - 1)];
-    const frac = t - l.num(first);
-    const pill = rect(std.math.lerp(from.x, to.x, frac), inner.y, std.math.lerp(from.w, to.w, frac), inner.h);
+    const sel = tiles[next];
+    var pill = try c.elasticPillFor(key, next, rect(sel.x - inner.x, sel.y - inner.y, sel.w, sel.h), true, 0.15, c.focus_visible);
+    pill.x += inner.x;
+    pill.y += inner.y;
 
-    const track_bg = ui.theme.withAlpha(pal.text_subtle, if (pal.dark) 0.14 else 0.08);
-    try c.border(r, r.h / 2, track_bg, pal.border_subtle, 1 / c.scale);
-
-    var sh = c.pixels(pill);
-    sh[1] += 1 * c.scale;
-    try c.scene.shadow(sh, (inner.h / 2) * c.scale, ui.theme.withAlpha(ui.theme.hex(0x0f172a), if (pal.dark) 0.28 else 0.08), 2 * c.scale, c.pixels(pill), false);
-    const pill_bg = if (pal.dark) pal.surface_raised else ui.theme.hex(0xffffff);
-    try c.border(pill, inner.h / 2, pill_bg, pal.border_subtle, 1 / c.scale);
+    const trk = ui.glass.choiceTrackColors(pal);
+    try c.border(track, track.h / 2, trk.bg, trk.rim, 1);
+    try ui.glass.paintLiquidActivePill(c, pill, inner.h / 2, 1);
+    if (items[next].tint_fill != null or items[next].tint_rim != null) {
+        try c.border(pill, inner.h / 2, items[next].tint_fill orelse @as(w.Color, @splat(0)), items[next].tint_rim orelse @as(w.Color, @splat(0)), 1);
+    }
 
     for (items, tiles, 0..) |item, tile, i| {
         const seg_id = w.childId(key, i);
-        const sel = i == next;
-        if (!sel and c.hovered == seg_id) try c.box(tile, tile.h / 2, pal.surface_hover);
+        const sel_i = i == next;
+        const hovered = c.hovered == seg_id;
+        if (!sel_i and hovered) {
+            try c.box(tile, tile.h / 2, ui.glass.glassHoverBg(pal));
+        }
         if (c.layout.focused == seg_id and c.focus_visible) try c.border(tile, tile.h / 2, @splat(0), pal.focus, 1 / c.scale);
-        const text_ink = if (sel) pal.text else pal.text_muted;
-        const icon_ink = item.icon_color orelse (if (sel) pal.text else pal.icon_muted);
+        const text_ink = if (sel_i) (item.icon_color orelse pal.text) else if (hovered) pal.text else pal.text_muted;
+        const icon_ink = if (sel_i) (item.icon_color orelse pal.text) else if (item.icon_color) |col| ui.theme.withAlpha(col, 0.75) else pal.icon_muted;
         if (item.icon) |ic| {
-            const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = .medium }, 0);
+            const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0);
             const lbl_w = @min(@max(0, tile.w - 22), @ceil(m_sz.width / c.scale));
-            const content_w = 12 + 4 + lbl_w;
+            const content_w = 13 + 5 + lbl_w;
             const cx = tile.x + @max(4, (tile.w - content_w) / 2);
-            try c.icon(ic, rect(cx, tile.y + (tile.h - 12) / 2, 12, 12), icon_ink);
-            try c.labelWeight(rect(cx + 16, tile.y, @max(0, tile.right() - (cx + 16) - 3), tile.h), item.label, 12, .medium, text_ink, false);
+            try c.icon(ic, rect(cx, tile.y + (tile.h - 13) / 2, 13, 13), icon_ink);
+            try c.labelWeight(rect(cx + 18, tile.y, @max(0, tile.right() - (cx + 18) - 3), tile.h), item.label, 12, w.numericWeight(540), text_ink, false);
         } else {
-            try c.labelWeight(tile.inset(.symmetric(6, 0)), item.label, 12, .medium, text_ink, true);
+            try c.labelWeight(tile.inset(.symmetric(6, 0)), item.label, 12, w.numericWeight(540), text_ink, true);
         }
     }
     return if (next != active) next else null;
@@ -624,7 +629,6 @@ fn agents(p: *Pane) !void {
         pill_r.y += p.start;
         if (!pill_r.intersect(p.view).isEmpty()) {
             try ui.glass.paintLiquidActivePill(c, pill_r, 12, 1);
-            try c.border(pill_r, 12, @splat(0), ui.theme.withAlpha(pal.accent, 0.28), 1 / c.scale);
         }
     }
     for (cards) |maybe_card| {
@@ -713,7 +717,7 @@ fn agents(p: *Pane) !void {
             const copy_r = rect(right_edge - 28, btn_y, 28, 28);
             const copy_in = try c.control(m.keyed(id("runtime.path.copy"), key), copy_r, true);
             if (copy_in.hovered or copy_in.pressed) {
-                try c.border(copy_r, 8, if (copy_in.pressed) pal.surface_pressed else pal.surface_hover, pal.border_subtle, 1 / c.scale);
+                try c.border(copy_r, 8, if (copy_in.pressed) pal.surface_pressed else ui.glass.glassHoverBg(pal), ui.glass.glassHoverBorder(pal), 1 / c.scale);
             }
             if (copy_in.focused and c.focus_visible) try c.border(copy_r, 8, @splat(0), pal.focus, 1 / c.scale);
             try c.icon(.copy, l.centered(copy_r, 14, 14), if (copy_in.hovered) pal.accent else pal.icon_muted);
@@ -755,9 +759,9 @@ fn agents(p: *Pane) !void {
         const max_x = @max(tx + 40, right_edge);
         var cx = tx;
 
-        const name_m = try c.text.measure(display_name, .{ .px = 13 * c.scale, .weight = .semibold }, 0);
+        const name_m = try c.text.measure(display_name, .{ .px = 16.5 * c.scale, .weight = w.numericWeight(660) }, 0);
         const name_w = @min(max_x - cx, @ceil(name_m.width / c.scale) + 2);
-        try c.labelWeight(rect(cx, inner.y, name_w, 22), display_name, 13, .semibold, pal.text, false);
+        try c.labelWeight(rect(cx, inner.y, name_w, 22), display_name, 16.5, w.numericWeight(660), pal.text, false);
         cx += name_w + 8;
 
         const ver = shortVersion(rt.Version);
@@ -772,18 +776,18 @@ fn agents(p: *Pane) !void {
         }
 
         const state_str = if (rt.Available) s.local("Ready", "已就绪") else s.local("Not installed", "未安装");
-        const st_m = try c.text.measure(state_str, .{ .px = 11 * c.scale, .weight = .semibold }, 0);
+        const st_m = try c.text.measure(state_str, .{ .px = 11 * c.scale, .weight = .medium }, 0);
         const st_w = @min(@max(0, max_x - cx), @ceil(st_m.width / c.scale) + 14);
         if (st_w >= 26) {
             const st_r = rect(cx, inner.y + 2, st_w, 18);
             const st_bg = if (rt.Available) pal.success_surface else pal.surface;
             const st_fg = if (rt.Available) pal.success else pal.text_subtle;
             try c.box(st_r, 9, st_bg);
-            try c.labelWeight(st_r, state_str, 11, .semibold, st_fg, true);
+            try c.labelWeight(st_r, state_str, 11, .medium, st_fg, true);
             cx += st_w + 8;
         }
 
-        if (rt.Available and !rt.UpdateAvailable and !inst_running and (rt.LatestVersion.len > 0 or ver.len > 0) and cx + 60 < max_x) {
+        if (rt.Available and !rt.UpdateAvailable and !inst_running and rt.LatestVersion.len > 0 and cx + 60 < max_x) {
             try c.icon(.check, rect(cx, inner.y + 5.5, 11, 11), pal.text_subtle);
             cx += 14;
             const utd_str = s.local("Up to date", "已是最新");
@@ -800,27 +804,59 @@ fn agents(p: *Pane) !void {
         try c.labelStyled(rect(tx, inner.y + 25, max_x - tx, 18), path_text, .{ .px = 12, .mono = true, .color = pal.text_subtle });
     }
 
-    if (rt.Account != null or rt.Quota != null) {
+    const supports_oauth_card = rt.Available and !m.equal(key, "pi") and (rt.Account != null or rt.Quota != null or m.equal(key, "codex") or m.equal(key, "claude") or m.equal(key, "agy") or m.equal(key, "dim"));
+    if (supports_oauth_card) {
         try p.section(s.local("Account & quota", "账户与配额"));
-        if (rt.Account != null) {
+        {
             const arow = p.spacedRow(60, 0).inset(.symmetric(2, 14));
             const ink = if (logged) pal.success else pal.warning;
             const tile = rect(arow.x, arow.y, 32, 32);
             try c.border(tile, 8, if (logged) pal.success_surface else pal.warning_surface, ui.theme.withAlpha(ink, 0.24), 1 / c.scale);
             try c.icon(if (logged) .user_check else .user_x, l.centered(tile, 15, 15), ink);
+            const act_lbl = if (logged) s.local("Sign out", "退出登录") else s.local("Sign in", "登录账号");
+            const act_w = try l.buttonWidth(c, act_lbl, null);
+            const sw_lbl = s.local("Switch", "切换账号");
+            const sw_w = if (logged) try l.buttonWidth(c, sw_lbl, null) else @as(f32, 0);
+            const right_w = act_w + (if (sw_w > 0) sw_w + 8 else 0);
             const title = if (logged) m.fallback(account.email, m.fallback(account.workspace, display_name)) else s.local("Signed out", "未登录");
             const detail = if (!logged) s.local("Sign in with local CLI credentials.", "请使用本地 CLI 凭据登录。") else if (account.endpoint.len > 0 and account.auth_method.len > 0) try f.fmt("{s} · {s}", .{ account.auth_method, account.endpoint }) else m.fallback(account.endpoint, m.fallback(account.auth_method, s.local("Signed in via local CLI credentials.", "已通过本地 CLI 凭据登录。")));
-            try c.labelWeight(rect(tile.right() + 11, arow.y, arow.w - 43, 17), title, 13.5, w.numericWeight(580), pal.text, false);
-            try c.label(rect(tile.right() + 11, arow.y + 17, arow.w - 43, 15), detail, 12, pal.text_muted, false);
+            try c.labelWeight(rect(tile.right() + 11, arow.y, @max(40, arow.w - 43 - right_w - 10), 17), title, 13.5, w.numericWeight(580), pal.text, false);
+            try c.label(rect(tile.right() + 11, arow.y + 17, @max(40, arow.w - 43 - right_w - 10), 15), detail, 12, pal.text_muted, false);
+            if (!arow.intersect(p.view).isEmpty()) {
+                if (sw_w > 0) {
+                    const sw_r = rect(arow.right() - act_w - 8 - sw_w, arow.y + 2, sw_w, 28);
+                    if (try l.glassButton(c, m.keyed(id("runtime.acct.switch"), key), sw_r, sw_lbl, null, true)) try f.emit(.{ .runtime_login = key });
+                }
+                const act_r = rect(arow.right() - act_w, arow.y + 2, act_w, 28);
+                if (logged) {
+                    if (try l.glassButton(c, m.keyed(id("runtime.acct.logout"), key), act_r, act_lbl, null, true)) try f.emit(.{ .runtime_logout = key });
+                } else {
+                    if (try l.accentButton(c, m.keyed(id("runtime.acct.login"), key), act_r, act_lbl, null, true)) try f.emit(.{ .runtime_login = key });
+                }
+            }
         }
         if (rt.Quota) |quota| {
             if (quota.unlimited or quota.credits.len > 0) try detailPair(p, s.local("Quota", "配额"), if (quota.unlimited) s.local("Unlimited", "无限制") else quota.credits);
-            for (quota.buckets orelse &.{}) |bucket| {
-                const bar = try p.flatRow(m.fallback(bucket.label, bucket.id), bucket.description, @min(180, p.body.w / 2), 24, true);
-                if (bar.intersect(p.view).isEmpty()) continue;
-                const used: f32 = std.math.clamp(@as(f32, @floatCast(bucket.used_percent)), 0, 100);
-                try w.progressBar(c, rect(bar.x, bar.y + 10, @max(1, bar.w - 47), 4), used / 100, .accent);
-                try c.labelStyled(rect(bar.right() - 44, bar.y, 44, 24), try f.fmt("{d}%", .{@as(u8, @intFromFloat(@round(used)))}), .{ .px = 12, .mono = true, .align_x = .right, .color = pal.text_muted });
+            const buckets = quota.buckets orelse &.{};
+            if (buckets.len > 0) {
+                const qcols: usize = if (p.body.w >= 460 and buckets.len >= 2) 2 else 1;
+                var qrow: w.Rect = undefined;
+                for (buckets, 0..) |bucket, bi| {
+                    if (bi % qcols == 0) qrow = p.spacedRow(64, 8);
+                    const cell = l.column(qrow, bi % qcols, qcols, 10);
+                    if (cell.intersect(p.view).isEmpty()) continue;
+                    try c.border(cell, 10, l.glassTint(pal, 0.42, 0.34), ui.glass.glassCardBorder(pal), 1 / c.scale);
+                    const ci = cell.inset(.symmetric(11, 9));
+                    const used: f32 = std.math.clamp(@as(f32, @floatCast(bucket.used_percent)), 0, 100);
+                    const rem: f32 = std.math.clamp(100 - used, 0, 100);
+                    const tone: w.Tone = if (rem <= 20) .danger else if (rem <= 45) .warning else .success;
+                    try c.labelWeight(rect(ci.x, ci.y, ci.w - 48, 17), m.fallback(bucket.label, bucket.id), 12, w.numericWeight(560), pal.text, false);
+                    try c.labelStyled(rect(ci.right() - 46, ci.y, 46, 17), try f.fmt("{d}%", .{@as(u8, @intFromFloat(@round(rem)))}), .{ .px = 12, .mono = true, .align_x = .right, .color = pal.text });
+                    try w.progressBar(c, rect(ci.x, ci.y + 23, ci.w, 6), rem / 100, tone);
+                    if (bucket.description.len > 0) {
+                        try c.label(rect(ci.x, ci.y + 33, ci.w, 14), bucket.description, 11, pal.text_subtle, false);
+                    }
+                }
             }
             if (quota.note.len > 0) try p.note(quota.note);
         }
@@ -940,22 +976,24 @@ fn agents(p: *Pane) !void {
                 const idx_kind = normalizeSpeedTierIndex(opt.tier);
                 const ic: w.IconId = if (idx_kind == 1) .zap else if (idx_kind == 2) .rocket else .gauge;
                 const ic_col: ?w.Color = if (idx_kind == 1) pal.accent else if (idx_kind == 2) ultra_purple else null;
+                const t_fill: ?w.Color = if (ic_col) |col| ui.theme.withAlpha(col, 0.14) else null;
+                const t_rim: ?w.Color = if (ic_col) |col| ui.theme.withAlpha(col, 0.36) else null;
                 try tier_ids.append(c.temp(), opt.tier);
                 try tier_descs.append(c.temp(), m.fallback(opt.description, s.local("Default speed", "默认速度")));
-                try tier_choices.append(c.temp(), .{ .label = m.fallback(opt.name, opt.tier), .icon = ic, .icon_color = ic_col });
+                try tier_choices.append(c.temp(), .{ .label = m.fallback(opt.name, opt.tier), .icon = ic, .icon_color = ic_col, .tint_fill = t_fill, .tint_rim = t_rim });
             }
         } else {
-            try tier_ids.append(c.temp(), "default");
+            try tier_ids.append(c.temp(), "standard");
             try tier_descs.append(c.temp(), s.local("Default speed", "默认速度"));
             try tier_choices.append(c.temp(), .{ .label = s.local("Standard", "标准"), .icon = .gauge });
 
             try tier_ids.append(c.temp(), "fast");
             try tier_descs.append(c.temp(), s.local("Faster priority response speed.", "优先加速响应速度。"));
-            try tier_choices.append(c.temp(), .{ .label = s.local("Fast", "快速"), .icon = .zap, .icon_color = pal.accent });
+            try tier_choices.append(c.temp(), .{ .label = s.local("Fast", "快速"), .icon = .zap, .icon_color = pal.accent, .tint_fill = ui.theme.withAlpha(pal.accent, 0.14), .tint_rim = ui.theme.withAlpha(pal.accent, 0.36) });
 
             try tier_ids.append(c.temp(), "ultrafast");
             try tier_descs.append(c.temp(), s.local("Ultra-fast low-latency inference.", "超快低延迟推理模式。"));
-            try tier_choices.append(c.temp(), .{ .label = s.local("Ultrafast", "超快"), .icon = .rocket, .icon_color = ultra_purple });
+            try tier_choices.append(c.temp(), .{ .label = s.local("Ultrafast", "极速"), .icon = .rocket, .icon_color = ultra_purple, .tint_fill = ui.theme.withAlpha(ultra_purple, 0.14), .tint_rim = ui.theme.withAlpha(ultra_purple, 0.38) });
         }
         const cur_ti: usize = if (advertised_tiers.len > 0)
             l.selected(tier_ids.items, cfg.service_tier)
@@ -970,19 +1008,24 @@ fn agents(p: *Pane) !void {
         }
     }
 
-    // Row 4: Thinking level segmented control (5 pills by default; full advertised ladder for AGY)
-    const track = m.keyed(id("runtime.effort"), key);
-    const draft = try s.editor(m.keyed(track, cfg.model), cfg.effort, false);
-    const advertised = if (active_model) |model| model.efforts orelse &.{} else &.{};
-    const fallback_levels = [_]m.Str{ "low", "medium", "high", "xhigh", cfg.effort };
-    const efforts = if (advertised.len == 0) &fallback_levels else advertised;
-    if (try @import("thinking_level.zig").controlResolved(p, track, efforts, draft.text(), if (active_model) |am| am.default_effort else "")) |value| {
-        try draft.setText(value);
-        try f.emit(.{ .runtime_set_default = .{ .runtime = key, .model = cfg.model, .effort = draft.text() } });
+    // Row 4: Thinking level segmented control (replaced by Orchestrator when model is orchestrator)
+    const orch_opts = if (active_model) |model| model.orchestrator else null;
+    const is_orch = m.equal(key, "agy") and orch_opts != null;
+    if (!is_orch) {
+        const track = m.keyed(id("runtime.effort"), key);
+        const draft = try s.editor(m.keyed(track, cfg.model), cfg.effort, false);
+        const advertised = if (active_model) |model| model.efforts orelse &.{} else &.{};
+        const fallback_levels = [_]m.Str{ "low", "medium", "high", "xhigh", cfg.effort };
+        const efforts = if (advertised.len == 0) &fallback_levels else advertised;
+        if (advertised.len > 0 or models.len == 0) {
+            if (try @import("thinking_level.zig").controlResolved(p, track, efforts, draft.text(), if (active_model) |am| am.default_effort else "")) |value| {
+                try draft.setText(value);
+                try f.emit(.{ .runtime_set_default = .{ .runtime = key, .model = cfg.model, .effort = draft.text() } });
+            }
+        }
     }
 
     // Optional AGY Orchestrator planner/executor rows inside Default configuration card
-    const orch_opts = if (active_model) |model| model.orchestrator else null;
     if (m.equal(key, "agy") and (orch_opts != null or cfg.orchestrator != null)) {
         var orch = cfg.orchestrator orelse m.protocol.OrchestratorConfig{};
         const planners = if (orch_opts) |o| o.planners orelse &.{} else &.{};
@@ -1159,11 +1202,15 @@ fn agents(p: *Pane) !void {
     }
 }
 
-pub fn compactEdit(p: *Pane, key: u64, label: m.Str, initial: m.Str, placeholder: m.Str) !*m.Editor {
+pub fn compactEditDivider(p: *Pane, key: u64, label: m.Str, initial: m.Str, placeholder: m.Str, divider: bool) !*m.Editor {
     const ed = try p.f.s.editor(key, initial, false);
-    const area = try p.flatRow(label, "", @min(280, p.body.w * 0.60), 30, true);
+    const area = try p.flatRow(label, "", @min(280, p.body.w * 0.60), 30, divider);
     if (!area.intersect(p.view).isEmpty()) _ = try w.textInput(p.f.c, key, area, ed, .{ .placeholder = placeholder, .font = .{ .px = 12.5 } });
     return ed;
+}
+
+pub fn compactEdit(p: *Pane, key: u64, label: m.Str, initial: m.Str, placeholder: m.Str) !*m.Editor {
+    return compactEditDivider(p, key, label, initial, placeholder, true);
 }
 
 fn detailLine(p: *Pane, title: m.Str, value_width: f32) !w.Rect {
@@ -1227,11 +1274,20 @@ fn storage(p: *Pane) !void {
         };
     }
     const agent_summary = try f.fmt("{d} / {d} {s}", .{ ready_agents, runtime_ids.len, s.local("ready", "就绪") });
-    const agents_row = try p.flatRow(s.local("Detected agents", "已检测的智能体"), "", 192, 28, true);
-    try c.labelStyled(agents_row.inset(.{ .right = 84 }), agent_summary, .{ .px = 12.5, .mono = true, .align_x = .right, .color = c.palette.text_subtle });
-    if (!agents_row.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("storage.manage_agents"), agents_row, s.local("Manage", "管理"), .chevron_right, true)) {
-        s.show(.agents);
-        try f.emit(.{ .select_tab = .agents });
+    const agents_row = try p.flatRow(s.local("Detected agents", "已检测的智能体"), s.local("Local agent CLIs detected on this machine.", "本机已检测到的智能体 CLI。"), 200, 28, true);
+    const manage_lbl = s.local("Manage", "管理");
+    const manage_w = @min(agents_row.w * 0.55, try l.buttonWidth(c, manage_lbl, .chevron_right));
+    try c.labelStyled(agents_row.inset(.{ .right = manage_w + 10 }), agent_summary, .{ .px = 12.5, .mono = true, .align_x = .right, .color = c.palette.text_subtle });
+    if (!agents_row.intersect(p.view).isEmpty()) {
+        const mr = rect(agents_row.right() - manage_w, agents_row.y, manage_w, 28);
+        const minput = try c.control(id("storage.manage_agents"), mr, true);
+        try c.border(mr, 8, ui.glass.glassControlBg(c.palette, minput.hovered), if (minput.hovered) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1 / c.scale);
+        try c.labelWeight(mr.inset(.{ .left = 10, .right = 22 }), manage_lbl, 12, w.numericWeight(540), c.palette.text, false);
+        try c.icon(.chevron_right, rect(mr.right() - 18, mr.y + 8, 12, 12), if (minput.hovered) c.palette.accent else c.palette.icon_muted);
+        if (minput.clicked) {
+            s.show(.agents);
+            try f.emit(.{ .select_tab = .agents });
+        }
     }
     const dir_display = m.fallback(data.data_dir, m.fallback(data.extensions.data_dir, "—"));
     const dir_has_path = data.data_dir.len > 0 or data.extensions.data_dir.len > 0;
@@ -1252,7 +1308,7 @@ fn storage(p: *Pane) !void {
     }
 
     const settings_file = if (dir_has_path) try std.fs.path.join(c.temp(), &.{ dir_display, "settings.json" }) else "—";
-    const file_row = try p.flatRow(s.local("Runtime settings file", "运行时设置文件"), "", @min(p.body.w, 280 + 8 + copy_w), 28, false);
+    const file_row = try p.flatRow(s.local("Runtime settings file", "运行时设置文件"), s.local("JSON file storing provider, runtime, and daemon configuration.", "保存供应商、运行时与后端配置的 JSON 文件。"), @min(p.body.w, 280 + 8 + copy_w), 28, false);
     if (!file_row.intersect(p.view).isEmpty()) {
         try c.labelStyled(file_row.inset(.{ .right = copy_w + 8 }), settings_file, .{ .px = 12, .mono = true, .align_x = .right, .color = c.palette.text_muted });
         if (try l.glassButton(c, id("storage.copy.settings"), rect(file_row.right() - copy_w, file_row.y, copy_w, 28), copy_lbl, .copy, dir_has_path)) try l.copyText(f, settings_file);
@@ -1273,13 +1329,14 @@ fn storage(p: *Pane) !void {
         cache += bytes;
     };
     for (fields, [_]i64{ stats.store.db_bytes, stats.store.wal_bytes, stats.store.archives_bytes, stats.store.artifacts_bytes, stats.store.backups_bytes, stats.attachments_bytes, cache, stats.total_managed_bytes }) |label, bytes| try detailPair(p, label, if (data.storage != null) try f.fmt("{Bi:.1}", .{@as(u64, @intCast(@max(0, bytes)))}) else "—");
-    if (try l.settingsGlassButton(c, id("storage.maintain"), p.row(32), s.local("Maintain / Vacuum", "维护并压缩数据库"), .database, true)) try f.emit(.storage_maintain);
+    try p.cardDivider();
+    if (try l.settingsGlassButton(c, id("storage.maintain"), p.actionRow(28), s.local("Maintain / Vacuum", "维护并压缩数据库"), .database, true)) try f.emit(.storage_maintain);
 
     // Danger Zone: explicit Stop daemon & quit
     try p.section(s.local("Danger zone", "危险操作"));
     const stop_row = try p.flatRow(s.local("Stop daemon & quit", "停止后端服务并退出"), s.local("Stop all active runs, terminals, and close the background daemon.", "停止所有运行中的任务与终端并彻底关闭后台服务。"), 184, 30, false);
     if (!stop_row.intersect(p.view).isEmpty()) {
-        if (try l.dangerGlassButton(c, id("daemon.shutdown"), stop_row, s.local("Stop daemon & quit", "停止服务并退出"), .power, true)) {
+        if (try l.dangerGlassButton(c, id("daemon.shutdown"), stop_row, s.local("Stop daemon & quit", "停止服务并退出"), .power, s.data.connected)) {
             s.confirm_shutdown = true;
             s.open = false;
             c.requestFrame();
@@ -1364,6 +1421,13 @@ fn appIcon(f: *m.Frame, r: w.Rect) !void {
     try c.scene.glyph(c.pixels(r), uv, @splat(1), true);
 }
 
+fn formatIsoShort(f: *m.Frame, raw: m.Str) !m.Str {
+    if (raw.len >= 16 and raw[4] == '-' and raw[7] == '-' and (raw[10] == 'T' or raw[10] == ' ')) {
+        return f.fmt("{s} {s}", .{ raw[0..10], raw[11..16] });
+    }
+    return raw;
+}
+
 fn about(p: *Pane) !void {
     const f = p.f;
     const s = f.s;
@@ -1375,6 +1439,7 @@ fn about(p: *Pane) !void {
     const downloading = m.equal(job.status, "downloading") or m.equal(job.status, "verifying") or m.equal(job.status, "installing");
     const ready_restart = m.equal(job.status, "ready_to_restart") or job.can_restart;
     const downloaded = m.equal(job.status, "downloaded") or job.downloaded_path.len > 0;
+    const show_restart_hero = upd == null or m.equal(check_info.status, "unsupported");
 
     try p.section(s.local("Application", "应用程序"));
     _ = p.spacedRow(12, 0);
@@ -1385,8 +1450,8 @@ fn about(p: *Pane) !void {
     const check_lbl = s.local("Check for updates", "检查更新");
     const restart_lbl = if (s.data.restarting) s.tr(.restarting) else s.tr(.restart_backend);
     const check_width = try l.buttonWidth(c, check_lbl, .refresh);
-    const restart_width = try l.buttonWidth(c, restart_lbl, .refresh);
-    const inline_actions_w = check_width + 8 + restart_width;
+    const restart_width = if (show_restart_hero) try l.buttonWidth(c, restart_lbl, .refresh) else @as(f32, 0);
+    const inline_actions_w = check_width + (if (restart_width > 0) 8 + restart_width else 0);
     const inline_actions = p.body.w >= 60 + tw + 8 + vw + 16 + inline_actions_w;
 
     const hero = p.spacedRow(48, 0);
@@ -1406,12 +1471,14 @@ fn about(p: *Pane) !void {
     const active_jobs = @max(0, s.data.active_jobs);
     if (inline_actions) {
         if (try l.settingsGlassButton(c, id("about.check"), rect(hero.right() - inline_actions_w, hero.y, check_width, hero.h), check_lbl, .refresh, !downloading)) try f.emit(.check_updates);
-        const busy = active_runs > 0 or active_terms > 0 or active_jobs > 0;
-        if (try l.settingsGlassButton(c, id("daemon.restart"), rect(hero.right() - restart_width, hero.y, restart_width, hero.h), restart_lbl, .refresh, !s.data.restarting)) {
-            if (busy) {
-                s.confirm_restart = true;
-                c.requestFrame();
-            } else try f.emit(.restart_backend_daemon);
+        if (show_restart_hero) {
+            const busy = active_runs > 0 or active_terms > 0 or active_jobs > 0;
+            if (try l.settingsGlassButton(c, id("daemon.restart"), rect(hero.right() - restart_width, hero.y, restart_width, hero.h), restart_lbl, .refresh, !s.data.restarting)) {
+                if (busy) {
+                    s.confirm_restart = true;
+                    c.requestFrame();
+                } else try f.emit(.restart_backend_daemon);
+            }
         }
         if (s.confirm_restart) {
             _ = p.spacedRow(10, 0);
@@ -1443,7 +1510,7 @@ fn about(p: *Pane) !void {
     if (check_info.checked_at.len > 0 or has_updater_status or has_progress or !inline_actions or has_update_actions) {
         _ = p.spacedRow(10, 0);
     }
-    if (check_info.checked_at.len > 0) try detailPair(p, s.local("Last checked", "上次检查"), check_info.checked_at);
+    if (check_info.checked_at.len > 0) try detailPair(p, s.local("Last checked", "上次检查"), try formatIsoShort(f, check_info.checked_at));
 
     // Live Updater status banner
     if (upd != null) {
@@ -1533,7 +1600,7 @@ fn about(p: *Pane) !void {
         const title = try f.fmt("{s} · {s}", .{ s.local("Release notes", "更新日志"), m.fallback(rel.name, m.fallback(rel.tag_name, rel.version)) });
         try p.section(title);
         if (rel.published_at.len > 0) {
-            try detailPair(p, s.local("Published", "发布时间"), rel.published_at);
+            try detailPair(p, s.local("Published", "发布时间"), try formatIsoShort(f, rel.published_at));
         } else {
             _ = p.spacedRow(12, 0);
         }
@@ -1541,34 +1608,42 @@ fn about(p: *Pane) !void {
         _ = p.spacedRow(4, 0);
     };
 
-    // Update preferences
+    // Update preferences (including merged Release source row)
     try p.section(s.local("Update preferences", "更新偏好"));
     var ucfg = s.data.settings.updater;
+    const is_dev_build = std.ascii.findIgnoreCase(version, "dev") != null;
     const auto_row = try p.flatRow(s.local("Check for updates on startup", "启动时自动检查更新"), s.local("Automatically query GitHub Releases in the background.", "在后台自动检查 GitHub Releases 更新。"), 44, 24, true);
     if (try p.toggleAt(id("updater.auto_check"), auto_row, !ucfg.disable_auto_check)) |v| {
         ucfg.disable_auto_check = !v;
         s.data.settings.updater = ucfg;
         try f.emit(.{ .set_updater_config = ucfg });
     }
-    const pre_row = try p.flatRow(s.local("Include pre-releases", "包含预发布版本"), s.local("Receive beta and release candidate builds.", "接收测试版与候选发布版本。"), 44, 24, false);
-    if (try p.toggleAt(id("updater.prerelease"), pre_row, ucfg.include_prerelease)) |v| {
-        ucfg.include_prerelease = v;
-        s.data.settings.updater = ucfg;
-        try f.emit(.{ .set_updater_config = ucfg });
+    const pre_desc = if (is_dev_build)
+        s.local("Locked on development builds.", "开发构建中默认锁定。")
+    else
+        s.local("Receive beta and release candidate builds.", "接收测试版与候选发布版本。");
+    const pre_row = try p.flatRow(s.local("Include pre-releases", "包含预发布版本"), pre_desc, 44, 24, check_info.releases_url.len > 0);
+    if (!is_dev_build) {
+        if (try p.toggleAt(id("updater.prerelease"), pre_row, ucfg.include_prerelease)) |v| {
+            ucfg.include_prerelease = v;
+            s.data.settings.updater = ucfg;
+            try f.emit(.{ .set_updater_config = ucfg });
+        }
+    } else if (!pre_row.intersect(p.view).isEmpty()) {
+        try w.badge(c, rect(pre_row.right() - 44, pre_row.y + 2, 44, 20), "DEV", .neutral);
     }
 
     if (check_info.releases_url.len > 0) {
-        try p.section(s.local("Release source", "发布来源"));
-        const card_r = p.spacedRow(32 + 24, 0);
-        const r = rect(card_r.x, card_r.y + 12, card_r.w, 32);
         const source = m.fallback(check_info.repo, check_info.releases_url);
         const copy_lbl = s.local("Copy", "复制");
         const open_lbl = s.local("Release page", "发布页面");
         const open_w = try l.buttonWidth(c, open_lbl, .external_link);
         const copy_w = try l.buttonWidth(c, copy_lbl, .copy);
         const buttons_w = copy_w + 8 + open_w;
-        try c.labelStyled(r.inset(.{ .right = @min(r.w * 0.55, buttons_w + 12) }), source, .{ .px = 12, .mono = true, .color = c.palette.text_muted });
-        if (try l.glassButton(c, id("about.source.copy"), rect(r.right() - buttons_w, r.y + 2, copy_w, 28), copy_lbl, .copy, true)) try l.copyText(f, source);
-        if (try l.glassButton(c, id("about.source.open"), rect(r.right() - open_w, r.y + 2, open_w, 28), open_lbl, .external_link, true)) try f.emit(.{ .open_url = check_info.releases_url });
+        const r = try p.flatRow(s.local("Release source", "发布来源"), source, buttons_w, 28, false);
+        if (!r.intersect(p.view).isEmpty()) {
+            if (try l.glassButton(c, id("about.source.copy"), rect(r.x, r.y, copy_w, 28), copy_lbl, .copy, true)) try l.copyText(f, source);
+            if (try l.glassButton(c, id("about.source.open"), rect(r.right() - open_w, r.y, open_w, 28), open_lbl, .external_link, true)) try f.emit(.{ .open_url = check_info.releases_url });
+        }
     }
 }

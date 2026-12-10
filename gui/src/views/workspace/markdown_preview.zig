@@ -64,7 +64,7 @@ fn alertColor(p: ui.theme.Palette, alert: md.Alert) Color {
     return switch (alert) {
         .note => p.info,
         .tip => p.success,
-        .important => p.accent,
+        .important => p.accent2,
         .warning => p.warning,
         .caution => p.danger,
     };
@@ -131,7 +131,7 @@ fn renderParagraph(c: *C, runs: []const ui.text.InlineSpan, area: Rect, top: f32
                 if (run.spec.mono) {
                     const spans = try line.selectionRects(c.temp(), offset, offset + run.text.len);
                     for (spans) |span| {
-                        try c.box(rect(area.x + span[0] / c.scale - 1, y + 2, span[2] / c.scale + 2, line_h - 4), 4, c.palette.code_bg);
+                        try c.box(rect(area.x + span[0] / c.scale - 1, y + 2, span[2] / c.scale + 2, line_h - 4), 4, c.palette.inline_code_bg);
                     }
                 }
                 offset += run.text.len;
@@ -162,7 +162,7 @@ fn renderSpans(c: *C, doc: *const md.Document, range: md.Range, area: Rect, clip
         try runs.append(c.temp(), .{
             .text = bytes,
             .spec = .{
-                .px = px * c.scale,
+                .px = (if (code) px * 0.875 else px) * c.scale,
                 .weight = if (span.style.strong or span.kind == .strong) .bold else weight,
                 .italic = span.style.emphasis or span.kind == .emphasis,
                 .mono = code,
@@ -216,16 +216,20 @@ pub fn paintDocumentWithDiagrams(c: *C, area: Rect, doc: *const md.Document, top
             .frontmatter => {
                 const raw = block.source.slice(doc.source);
                 if (raw.len == 0) continue;
-                const h = try paintWrapped(c, area, area.x + 10, y + 6, area.w - 20, raw, .{ .px = 11.5, .mono = true }, p.text_subtle);
+                var fm_layout = try c.text.layoutLines(c.temp(), raw, .{ .px = 11.5 * c.scale, .mono = true }, @max(1, (area.w - 20) * c.scale), .word, false);
+                defer fm_layout.deinit();
+                const h = fm_layout.metrics.height / c.scale;
                 if (y + h + 12 >= area.y and y <= area.bottom()) {
                     try c.border(rect(area.x, y, area.w, h + 12), 8, p.surface, p.border_subtle, 1);
-                    _ = try paintWrapped(c, area, area.x + 10, y + 6, area.w - 20, raw, .{ .px = 11.5, .mono = true }, p.text_subtle);
+                    try fm_layout.emitGlyphs(c.scene, (area.x + 10) * c.scale, (y + 6) * c.scale, p.text_subtle);
                 }
                 y += h + 20;
             },
             .heading => {
                 const sizes = [_]f32{ 18.225, 16.47, 14.985, 14.175, 13.5, 13.5 };
-                const px = sizes[std.math.clamp(block.level, 1, 6) - 1];
+                const lvl = std.math.clamp(block.level, 1, 6);
+                const px = sizes[lvl - 1];
+                if (y > top_y) y += if (lvl <= 2) @as(f32, 10) else 7;
                 const h = try renderSpans(c, doc, block.spans, rect(area.x, y, area.w, 0), area, px, if (block.level == 1) w.numericWeight(650) else w.numericWeight(620), p.text);
                 y += h + 8;
             },
@@ -295,19 +299,23 @@ pub fn paintDocumentWithDiagrams(c: *C, area: Rect, doc: *const md.Document, top
                     var diagram: Diagram = undefined;
                     const supported = try diagram.prepare(c, code);
                     const header = rect(area.x, y, area.w, 33);
-                    const copy = rect(header.right() - 34, y + 4, 28, 25);
-                    const track = rect(copy.x - 112, y + 4, 106, 24);
+                    const copy = rect(header.right() - 32, y + 4, 26, 25);
+                    const track_w: f32 = @min(106, @max(0, copy.x - header.x - 68));
+                    const track = rect(copy.x - track_w - 6, y + 4, track_w, 24);
                     if (!header.intersect(area).isEmpty()) {
                         try c.border(header, 8, p.surface, p.code_border, 1);
-                        try c.labelWeight(header.inset(.{ .left = 10, .right = 178 }), "Mermaid", 12, .medium, p.text, false);
-                        for ([_][]const u8{ tr(lang, "Diagram", "图表"), tr(lang, "Code", "源码") }, 0..) |label, i| {
-                            const segment = rect(track.x + 2 + num(i) * 51, track.y + 2, 51, 20);
-                            const hit = try c.control(w.childId(key, i), segment, true);
-                            if (source == (i == 1) or hit.hovered) try c.box(segment, 10, p.surface_raised);
-                            try c.labelWeight(segment, label, 11, .semibold, p.text, true);
-                            if (hit.clicked) {
-                                (try c.memory(key)).flag = i == 1;
-                                c.requestFrame();
+                        try c.labelWeight(header.inset(.{ .left = 10, .right = @min(header.w - 10, track_w + 46) }), "Mermaid", 12, .medium, p.text, false);
+                        if (track_w >= 64) {
+                            const seg_w = (track_w - 4) / 2;
+                            for ([_][]const u8{ tr(lang, "Diagram", "图表"), tr(lang, "Code", "源码") }, 0..) |label, i| {
+                                const segment = rect(track.x + 2 + num(i) * seg_w, track.y + 2, seg_w, 20);
+                                const hit = try c.control(w.childId(key, i), segment, true);
+                                if (source == (i == 1)) try ui.glass.paintLiquidActivePill(c, segment, 10, 1) else if (hit.hovered) try c.box(segment, 10, ui.glass.glassHoverBg(p));
+                                try c.labelWeight(segment, label, 11, .medium, p.text, true);
+                                if (hit.clicked) {
+                                    (try c.memory(key)).flag = i == 1;
+                                    c.requestFrame();
+                                }
                             }
                         }
                         if ((try w.iconButton(c, w.childId(key, 2), copy, .copy, .{ .tooltip = tr(lang, "Copy code", "复制代码") })).clicked) {
@@ -337,13 +345,20 @@ pub fn paintDocumentWithDiagrams(c: *C, area: Rect, doc: *const md.Document, top
                     line_count += 1;
                 };
                 const line_h: f32 = 18;
-                const header_h: f32 = if (!block.is_mermaid and lang_name.len > 0) 24 else 0;
+                const header_h: f32 = if (!block.is_mermaid) 26 else 0;
                 const box_h = header_h + num(line_count) * line_h + 12;
                 if (y + box_h >= area.y and y <= area.bottom()) {
                     try c.border(rect(area.x, y, area.w, box_h), 8, p.code_bg, p.code_border, 1);
                     if (header_h > 0) {
-                        try c.box(rect(area.x + 1, y + 1, area.w - 2, header_h), 7, p.surface);
-                        try c.labelStyled(rect(area.x + 10, y, area.w - 20, header_h), lang_name, .{ .px = 11, .mono = true, .color = p.text_muted });
+                        const code_key = std.hash.Wyhash.hash(block.raw_code.range.start, code);
+                        try c.box(rect(area.x + 1, y + 1, area.w - 2, header_h - 1), 7, p.surface);
+                        try c.box(rect(area.x + 1, y + header_h, area.w - 2, 1), 0, p.code_border);
+                        const hdr_lbl = if (lang_name.len > 0) lang_name else tr(lang, "Code", "代码");
+                        try c.labelStyled(rect(area.x + 10, y, @max(0, area.w - 46), header_h), hdr_lbl, .{ .px = 11, .mono = true, .color = p.text_muted });
+                        const cp_r = rect(area.right() - 28, y + 2, 22, 22);
+                        if ((try w.iconButton(c, w.childId(code_key, 9), cp_r, .copy, .{ .tooltip = tr(lang, "Copy code", "复制代码") })).clicked) {
+                            if (c.clipboard) |cb| cb.write(cb.context, code) catch {} else if (c.window) |win| win.clipboardWrite(code) catch {};
+                        }
                     }
                     var lines = std.mem.splitScalar(u8, code, '\n');
                     var carry: syntax.LineState = .{};

@@ -99,7 +99,7 @@ const viewport_id = g.id("tern.viewport");
 
 fn statusInk(c: *g.C, status: Status) g.Color {
     return switch (status) {
-        .running => c.palette.run_accent,
+        .running => c.palette.success,
         .idle => c.palette.success,
         .exited => c.palette.text_subtle,
     };
@@ -272,9 +272,12 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     try g.dot(c, .{ .x = r.x + 15.25, .y = r.y + 19 }, 3.25, tint);
     if (target) |pane| {
         const mark = rect(r.x + 26, r.y + 12.25, 13.5, 13.5);
-        if (pane.runtime.len > 0) try c.runtimeBrand(pane.runtime, mark, null) else try c.icon(.terminal, mark, c.palette.icon_muted);
+        if (pane.runtime.len > 0 and !std.ascii.eqlIgnoreCase(pane.runtime, "shell")) try c.runtimeBrand(pane.runtime, mark, null) else try c.icon(.terminal, mark, c.palette.icon_muted);
     }
-    const picker = rect(r.x + 47, r.y + 5, @max(0, @min(216, r.w - 174)), 28);
+    const dag = g.fallback(t.active_dag_run_id, s.dag.run_id);
+    const show_dag = dag.len > 0 and r.w >= 440;
+    const right_reserved: f32 = if (show_dag) 242 else 112;
+    const picker = rect(r.x + 47, r.y + 5, @max(0, @min(216, r.w - 47 - right_reserved)), 28);
     if (names.len > 0) {
         const pick = try g.w.dropdown(c, g.id("tern.panes"), picker, names, current, &t.pane_menu);
         if (pick.changed) {
@@ -284,18 +287,17 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
             c.requestFrame();
         }
     } else try c.labelWeight(picker, "Tern", 12.5, .semibold, c.palette.text, false);
-    const dag = g.fallback(t.active_dag_run_id, s.dag.run_id);
-    if (dag.len > 0 and r.w >= 440 and try g.button(c, g.id("tern.dag.badge"), rect(r.right() - 235, r.y + 5, 123, 28), g.fallback(t.active_dag_name, "DAG"), .subtle)) {
+    if (show_dag and try g.button(c, g.id("tern.dag.badge"), rect(r.right() - 235, r.y + 6, 123, 26), g.fallback(t.active_dag_name, "DAG"), .subtle)) {
         s.emit(.{ .tern_open_dag = dag });
         s.mode = .dag_canvas;
         c.requestFrame();
     }
-    if (try g.iconButton(c, g.id("tern.spawn"), rect(r.right() - 98, r.y + 5, 26, 28), .plus, tr(lang, "New terminal", "新建终端"))) s.emit(.{ .tern_spawn = .{ .parent_id = if (target != null) id else null } });
-    if (try g.iconButton(c, g.id("tern.capture"), rect(r.right() - 68, r.y + 5, 26, 28), .camera, tr(lang, "Capture", "捕获输出")) and target != null) {
+    if (try g.iconButton(c, g.id("tern.spawn"), rect(r.right() - 98, r.y + 6, 26, 26), .plus, tr(lang, "New terminal", "新建终端"))) s.emit(.{ .tern_spawn = .{ .parent_id = if (target != null) id else null } });
+    if (try g.iconButton(c, g.id("tern.capture"), rect(r.right() - 68, r.y + 6, 26, 26), .camera, tr(lang, "Capture", "捕获输出")) and target != null) {
         t.preview = key;
         if (t.request_capture) |capture| capture(t.capture_context, id);
     }
-    if (try g.iconButton(c, g.id("tern.tools"), rect(r.right() - 38, r.y + 5, 26, 28), .ellipsis, tr(lang, "Terminal actions", "终端操作"))) {
+    if (try g.iconButton(c, g.id("tern.tools"), rect(r.right() - 38, r.y + 6, 26, 26), .ellipsis, tr(lang, "Terminal actions", "终端操作"))) {
         t.tools_open = !t.tools_open;
         c.requestFrame();
     }
@@ -319,11 +321,15 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     if (external) return externalViewport(c, viewport, s, target.?);
     if (builtin) {
         const pane = target.?;
+        const bclip = try g.Clip.begin(c, viewport, viewport_id);
+        defer bclip.end(c);
+        try c.region(viewport_id, viewport, false, .default);
         try c.box(viewport, 0, c.palette.terminal_bg);
         var layout = try c.text.layoutLines(c.temp(), g.fallback(pane.capture, g.fallback(pane.title, id)), .{ .mono = true, .px = 12.5 * c.scale }, @max(1, (viewport.w - 36) * c.scale), .word, false);
         defer layout.deinit();
         layout.line_height = 18.75 * c.scale;
-        try layout.emitGlyphs(c.scene, (viewport.x + 18) * c.scale, (viewport.y + 16) * c.scale, c.palette.terminal_fg);
+        g.wheelOffset(c, viewport_id, &t.scroll_y, g.num(layout.lines.items.len) * 18.75 + 32, viewport.h);
+        try layout.emitGlyphs(c.scene, (viewport.x + 18) * c.scale, (viewport.y + 16 - t.scroll_y) * c.scale, c.palette.terminal_fg);
         return;
     }
     if (target) |pane| if (pane.portal_url.len > 0) if (t.paint_portal) |portal| {
@@ -371,7 +377,9 @@ fn externalViewport(c: *g.C, view: Rect, s: *studio.StudioState, pane: Pane) !vo
     try c.icon(.terminal, tile.inset(.all(11)), c.palette.accent);
     const title = if (lang == .zh_CN) try std.fmt.allocPrint(c.temp(), "已在 {s} 托管启动", .{host}) else try std.fmt.allocPrint(c.temp(), "Launched in {s}", .{host});
     try c.labelWeight(rect(tile.right() + 12, tile.y, content.w - 54, 22), title, 15.5, .semibold, c.palette.text, false);
-    try c.label(rect(tile.right() + 12, tile.y + 25, content.w - 54, 26), tr(lang, "This Agent CLI session is running inside your chosen external terminal program.", "当前 Agent CLI 会话已由你选择的外部终端程序托管运行。"), 12, c.palette.text_muted, false);
+    var sub_l = try c.text.layoutLines(c.temp(), tr(lang, "This Agent CLI session is running inside your chosen external terminal program.", "当前 Agent CLI 会话已由你选择的外部终端程序托管运行。"), .{ .px = 12 * c.scale }, @max(1, (content.w - 54) * c.scale), .word, false);
+    defer sub_l.deinit();
+    try sub_l.emitGlyphs(c.scene, (tile.right() + 12) * c.scale, (tile.y + 25) * c.scale, c.palette.text_muted);
     const meta = rect(content.x, content.y + 66, content.w, meta_h);
     try c.border(meta, 10, c.palette.surface_raised, c.palette.border_subtle, 1);
     var y = meta.y + 11;
@@ -381,7 +389,7 @@ fn externalViewport(c: *g.C, view: Rect, s: *studio.StudioState, pane: Pane) !vo
         try c.labelStyled(rect(meta.x + 109, y, @max(0, meta.w - 122), 16), value, .{ .px = 11.5, .mono = true, .color = c.palette.text_muted, .ellipsis = true });
         y += 22;
     }
-    const bw = @min(165, content.w);
-    if ((try g.w.button(c, g.id("tern.viewport.reopen"), rect(meta.x, meta.bottom() + 14, bw, 28), .{ .variant = .primary, .label = tr(lang, "Re-open Terminal Window", "重新打开外部终端"), .disabled = !t.host_connected })).clicked) s.emit(.{ .tern_relaunch = pane.id });
-    if (try g.button(c, g.id("tern.viewport.settings"), rect(if (stack) meta.x else meta.x + bw + 8, meta.bottom() + 14 + if (stack) @as(f32, 34) else 0, @min(content.w, 168), 28), tr(lang, "Terminal & Shell Settings", "终端与 Shell 设置"), .secondary)) s.emit(.{ .hud_open_settings_tab = 9 });
+    const bw = @min(178, content.w);
+    if ((try g.w.button(c, g.id("tern.viewport.reopen"), rect(meta.x, meta.bottom() + 14, bw, 28), .{ .variant = .primary, .leading = .external_link, .label = tr(lang, "Re-open Terminal Window", "重新打开外部终端"), .disabled = !t.host_connected })).clicked) s.emit(.{ .tern_relaunch = pane.id });
+    if ((try g.w.button(c, g.id("tern.viewport.settings"), rect(if (stack) meta.x else meta.x + bw + 8, meta.bottom() + 14 + if (stack) @as(f32, 34) else 0, @min(content.w, 182), 28), .{ .variant = .secondary, .leading = .sliders_horizontal, .label = tr(lang, "Terminal & Shell Settings", "终端与 Shell 设置") })).clicked) s.emit(.{ .hud_open_settings_tab = 9 });
 }

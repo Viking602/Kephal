@@ -42,7 +42,7 @@ pub const BrowserManager = struct {
     socket_path: []u8 = &.{},
     engine_pid: u32 = 0,
     child: ?std.process.Child = null,
-    control_fd: std.c.fd_t = -1,
+    control_fd: if (builtin.os.tag == .windows) i32 else std.c.fd_t = -1,
     reader_stop: std.atomic.Value(bool) = .init(false),
     reader_thread: ?std.Thread = null,
     revision: u64 = 0,
@@ -62,10 +62,12 @@ pub const BrowserManager = struct {
     pub fn deinit(self: *BrowserManager) void {
         const a = self.allocator;
         self.reader_stop.store(true, .release);
-        if (self.control_fd >= 0) {
-            self.sendControlLine("{\"type\":\"shutdown\"}");
-            _ = std.c.close(self.control_fd);
-            self.control_fd = -1;
+        if (comptime builtin.os.tag != .windows) {
+            if (self.control_fd >= 0) {
+                self.sendControlLine("{\"type\":\"shutdown\"}");
+                _ = std.c.close(self.control_fd);
+                self.control_fd = -1;
+            }
         }
         if (self.reader_thread) |th| {
             th.join();
@@ -120,8 +122,8 @@ pub const BrowserManager = struct {
         return error.NotFound;
     }
 
-    fn dialUnixPath(path: []const u8) !std.c.fd_t {
-        if (builtin.os.tag == .windows) return error.UnsupportedPlatform;
+    fn dialUnixPath(path: []const u8) !if (builtin.os.tag == .windows) i32 else std.c.fd_t {
+        if (comptime builtin.os.tag == .windows) return error.UnsupportedPlatform;
         const fd = std.c.socket(1, 1, 0);
         if (fd < 0) return error.SocketCreateFailed;
         errdefer _ = std.c.close(fd);
@@ -144,12 +146,14 @@ pub const BrowserManager = struct {
     }
 
     fn sendControlLine(self: *BrowserManager, line: []const u8) void {
+        if (comptime builtin.os.tag == .windows) return;
         if (self.control_fd < 0) return;
         _ = std.c.write(self.control_fd, line.ptr, line.len);
         _ = std.c.write(self.control_fd, "\n", 1);
     }
 
     fn controlReadLoop(self: *BrowserManager) void {
+        if (comptime builtin.os.tag == .windows) return;
         const a = self.allocator;
         var acc: std.ArrayList(u8) = .empty;
         defer acc.deinit(a);
@@ -254,8 +258,9 @@ pub const BrowserManager = struct {
 
     /// Ensure the bundled pure-Zig CEF 158 sidecar is running and connected over AF_UNIX NDJSON.
     pub fn ensureRunning(self: *BrowserManager) !void {
+        if (comptime builtin.os.tag == .windows) return;
         if (self.control_fd >= 0) return;
-        if (self.engine_bin.len == 0 or builtin.os.tag == .windows) return;
+        if (self.engine_bin.len == 0) return;
 
         const a = self.allocator;
         var threaded = std.Io.Threaded.init(a, .{});

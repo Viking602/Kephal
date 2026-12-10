@@ -173,7 +173,7 @@ const Draft = struct {
     }
 };
 
-const default_brands = [_][]const u8{ "gemini", "codex", "claude", "agy", "dim", "pi" };
+const default_brands = [_][]const u8{ "codex", "claude", "agy", "dim", "pi" };
 const default_orch_planners = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5" };
 const default_orch_executors = [_][]const u8{ "gemini-4-hydrogen", "claude-sonnet-5-5" };
 
@@ -789,7 +789,7 @@ fn acceptTrigger(f: *b.Frame, tr: b.core.editor_core.Trigger, choice: Choice) !v
             break;
         };
         if (!exists) try d.delegations.append(a, try OwnedMention.init(a, choice.name, "", ""));
-    } else if (choice.kind == .command) {
+    } else if (choice.kind == .command and choice.path.len > 0) {
         var exists = false;
         for (d.skills.items) |sk| if (b.same(sk.name, choice.name)) {
             exists = true;
@@ -881,6 +881,14 @@ fn textArea(f: *b.Frame, r: b.R) !void {
     const routed = c.events.items;
     defer c.events.items = routed;
     const editor_id = b.id("composer.editor");
+    // Forward secondary clicks anywhere in the upper composer dock padding into the editor context menu.
+    const dock_id = b.id("composer.dock");
+    for (routed) |*ev| {
+        if (ev.target == dock_id and ev.input == .context) {
+            const pt = ev.input.context;
+            if (pt.y < s.dock_rect.bottom() - 42) ev.target = editor_id;
+        }
+    }
     const options = w.EditorOptions{ .borderless = true, .placeholder = composerPlaceholder(f) };
     var start: usize = 0;
     for (routed, 0..) |ev, i| {
@@ -902,6 +910,7 @@ fn textArea(f: *b.Frame, r: b.R) !void {
     c.events.items = routed[start..];
     const d = s.draft();
     const result = try w.textArea(c, editor_id, r, &d.editor, options);
+    if (result.pasted_empty) _ = try tryClipboardImagePaste(f);
     if (result.changed) {
         d.dirty_draft = true;
         d.last_edit_time = c.now;
@@ -966,31 +975,17 @@ fn mentionMenu(f: *b.Frame, anchor: b.R) !void {
     const m_p: f32 = @floatCast(m_anim.tween.?.value);
     if (m_anim.tween.?.active) c.animate();
 
-    try w.glassCard(c, menu, .{});
-    var active_row_rel: ?b.R = null;
-    var active_is_selected = false;
-    for (opts[first .. first + n], first..) |_, i| {
-        const key = w.childId(menu_key, i);
-        if (c.hovered == key) {
-            active_row_rel = rect(4, 4 + 36 * b.num(i - first), menu.w - 8, 36);
-            active_is_selected = i == index;
-            break;
-        }
-    }
-    if (active_row_rel == null) {
-        active_row_rel = rect(4, 4 + 36 * b.num(index - first), menu.w - 8, 36);
-        active_is_selected = true;
-    }
-    const m_hl = try c.slidingHighlight(b.id("composer.suggestions.hl"), active_row_rel, true);
+    try w.paintOverlayGlass(c, menu, 14, .popover);
+    const sel_rel = rect(5, 5 + 36 * b.num(index - first), menu.w - 10, 36);
+    const m_hl = try c.slidingHighlight(b.id("composer.suggestions.hl"), sel_rel, true);
     if (m_hl.alpha > 0.01 and !m_hl.r.isEmpty()) {
         const hl_r = rect(menu.x + m_hl.r.x, menu.y + m_hl.r.y, m_hl.r.w, m_hl.r.h);
-        const col = if (active_is_selected) c.palette.accent_surface else c.palette.surface_hover;
-        try c.box(hl_r, 8, b.ui.theme.withAlpha(col, col[3] * m_hl.alpha));
+        try b.ui.glass.paintGlassRowHighlight(c, hl_r, 9, 1, m_hl.alpha);
     }
     for (opts[first .. first + n], first..) |choice, i| {
-        const row = rect(menu.x + 4, menu.y + 4 + 36 * b.num(i - first), menu.w - 8, 36);
+        const row = rect(menu.x + 5, menu.y + 5 + 36 * b.num(i - first), menu.w - 10, 36);
         const hit = try c.control(w.childId(menu_key, i), row, true);
-        if (i == index and !active_is_selected) try c.box(row, 8, c.palette.accent_surface);
+        if (hit.hovered and i != index) try c.box(row, 9, b.ui.glass.glassHoverBg(c.palette));
         const mark = rect(row.x + 9, row.y + 9, 18, 18);
         switch (choice.kind) {
             .agent => try c.runtimeBrand(choice.name, mark, null),
@@ -998,8 +993,8 @@ fn mentionMenu(f: *b.Frame, anchor: b.R) !void {
             .command => try c.icon(choice.icon, mark, c.palette.accent),
         }
         const label = try std.fmt.allocPrint(c.temp(), "{s}{s}", .{ if (tr.kind == .mention) "@" else "/", choice.name });
-        const label_w = @min(row.w * (if (choice.kind == .command) @as(f32, 0.46) else 0.74), 2 + try b.textWidth(c, label, 13, .semibold));
-        try c.labelWeight(rect(mark.right() + 8, row.y, label_w, row.h), label, 13, .semibold, c.palette.text, false);
+        const label_w = @min(row.w * (if (choice.kind == .command) @as(f32, 0.46) else 0.74), 2 + try b.textWidth(c, label, 13, .medium));
+        try c.labelWeight(rect(mark.right() + 8, row.y, label_w, row.h), label, 13, .medium, c.palette.text, false);
         const x = mark.right() + 16 + label_w;
         try c.labelStyled(rect(x, row.y, @max(0, row.right() - x - 8), row.h), choice.description, .{ .px = 12, .color = c.palette.text_muted, .align_x = if (choice.kind == .command) .left else .right });
         if (hit.clicked) try acceptTrigger(f, tr, choice);
@@ -1025,7 +1020,7 @@ fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
             try std.fmt.allocPrint(c.temp(), "@{s} · {s}", .{ m.agent, b.fallback(m.model, m.effort) })
         else
             try std.fmt.allocPrint(c.temp(), "@{s}", .{m.agent});
-        const cw = @min(r.right() - x, 46 + try b.textWidth(c, lbl, 11.5, .semibold));
+        const cw = @min(r.right() - x, 46 + try b.textWidth(c, lbl, 11.5, .medium));
         if (cw < 40) break;
         const chip = rect(x, r.y + 2, cw, 22);
         const key = w.childId(b.id("composer.chip.agent"), i);
@@ -1035,7 +1030,7 @@ fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
         const active = s.chip_config_open and s.chip_config_index == i;
         try c.border(chip, 11, if (active or hit.hovered) c.palette.accent_surface else c.palette.surface_raised, if (active) c.palette.accent else c.palette.border_subtle, 1);
         try c.runtimeBrand(m.agent, rect(chip.x + 6, chip.y + 4, 14, 14), null);
-        try c.labelWeight(rect(chip.x + 23, chip.y, @max(0, chip.w - 43), chip.h), lbl, 11.5, .semibold, c.palette.accent, false);
+        try c.labelWeight(rect(chip.x + 23, chip.y, @max(0, chip.w - 43), chip.h), lbl, 11.5, .medium, c.palette.accent, false);
         try c.icon(.x, rm_r.inset(.all(3)), if (rm_hit.hovered) c.palette.danger else c.palette.text_muted);
         if (rm_hit.clicked) remove_agent = i;
         if (hit.clicked) {
@@ -1048,7 +1043,7 @@ fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
     }
     for (d.skills.items, 0..) |sk, i| {
         const lbl = try std.fmt.allocPrint(c.temp(), "/{s}", .{sk.name});
-        const cw = @min(r.right() - x, 44 + try b.textWidth(c, lbl, 11.5, .semibold));
+        const cw = @min(r.right() - x, 44 + try b.textWidth(c, lbl, 11.5, .medium));
         if (cw < 36) break;
         const chip = rect(x, r.y + 2, cw, 22);
         const key = w.childId(b.id("composer.chip.skill"), i);
@@ -1056,7 +1051,7 @@ fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
         const rm_hit = try c.control(b.keyId(key, "x"), rm_r, true);
         try c.border(chip, 11, c.palette.surface_raised, c.palette.border_subtle, 1);
         try c.icon(.sparkles, rect(chip.x + 6, chip.y + 4, 13, 13), c.palette.accent2);
-        try c.labelWeight(rect(chip.x + 22, chip.y, @max(0, chip.w - 42), chip.h), lbl, 11.5, .semibold, c.palette.text, false);
+        try c.labelWeight(rect(chip.x + 22, chip.y, @max(0, chip.w - 42), chip.h), lbl, 11.5, .medium, c.palette.text, false);
         try c.icon(.x, rm_r.inset(.all(3)), if (rm_hit.hovered) c.palette.danger else c.palette.text_muted);
         if (rm_hit.clicked) remove_skill = i;
         x += cw + 5;
@@ -1088,7 +1083,7 @@ fn chipConfigContent(c: *b.C, r: b.R) !void {
     var y = r.y + 10;
     try c.runtimeBrand(m.agent, rect(r.x + 12, y, 16, 16), null);
     const title = try std.fmt.allocPrint(c.temp(), "@{s} · {s}", .{ m.agent, f.s.tr("Delegation config", "委派配置") });
-    try c.labelWeight(rect(r.x + 34, y - 2, r.w - 46, 20), title, 12.5, .semibold, p.text, false);
+    try c.labelWeight(rect(r.x + 34, y - 2, r.w - 46, 20), title, 12.5, .medium, p.text, false);
     y += 26;
 
     try c.labelWeight(rect(r.x + 12, y, r.w - 24, 18), f.s.tr("Thinking effort", "思考深度"), 11, .medium, p.text_muted, false);
@@ -1124,7 +1119,7 @@ fn chipConfigContent(c: *b.C, r: b.R) !void {
             const active = b.same(m.model, mi.id);
             const hit = try c.control(w.childId(b.id("chip.cfg.model"), k), mr, true);
             if (active) try c.box(mr, 6, p.accent_surface) else if (hit.hovered) try c.box(mr, 6, p.surface_hover);
-            try c.labelWeight(rect(mr.x + 8, mr.y, mr.w - 28, mr.h), b.fallback(mi.name, mi.id), 11.5, if (active) .semibold else .regular, p.text, false);
+            try c.labelWeight(rect(mr.x + 8, mr.y, mr.w - 28, mr.h), b.fallback(mi.name, mi.id), 11.5, if (active) .medium else .regular, p.text, false);
             if (active) try c.icon(.check, rect(mr.right() - 18, mr.y + 5, 13, 13), p.accent);
             if (hit.clicked) {
                 try m.setModel(d.editor.allocator, if (active) "" else mi.id);
@@ -1199,7 +1194,7 @@ fn orchPopoverContent(c: *b.C, r: b.R) !void {
         const mid = if (role.is_planner) &cfg.planner_model else &cfg.executor_model;
         const level = if (role.is_planner) &cfg.planner_effort else &cfg.executor_effort;
         const cur = roleRow(catalog, selected, mid.*);
-        try c.labelWeight(rect(r.x + 12, y, r.w - 24, 18), f.s.tr(role.title_en, role.title_zh), 11.5, .semibold, p.text_muted, false);
+        try c.labelWeight(rect(r.x + 12, y, r.w - 24, 18), f.s.tr(role.title_en, role.title_zh), 11.5, .medium, p.text_muted, false);
         y += 20;
 
         const selector = rect(r.x + 12, y, r.w - 24, 24);
@@ -1226,7 +1221,7 @@ fn orchPopoverContent(c: *b.C, r: b.R) !void {
             label_r.w = @max(0, center.w - pw - 8);
             try c.labelWeight(rect(center.right() - pw - 4, y, pw, center.h), position, 10.5, .medium, p.text_muted, true);
         }
-        try c.labelWeight(label_r, cur.label, 12, .semibold, p.text, true);
+        try c.labelWeight(label_r, cur.label, 12, .medium, p.text, true);
         if (delta) |previous| {
             mid.* = cycleRoleModel(role.list, mid.*, previous);
             changed = true;
@@ -1368,7 +1363,7 @@ fn paintRichMenu(
     const hl = try c.slidingHighlight(b.keyId(menu_id, "hl"), hover_target, c.focus_visible);
     if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
         const hl_r = rect(pop.x + hl.r.x, pop.y + hl.r.y, hl.r.w, hl.r.h);
-        try c.box(hl_r, 9, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * hl.alpha));
+        try b.ui.glass.paintGlassRowHighlight(c, hl_r, 9, 0, hl.alpha);
     }
 
     var chosen: ?usize = null;
@@ -1379,13 +1374,13 @@ fn paintRichMenu(
         const is_sel = i == selected;
         const accent = item.tint orelse p.accent;
         if (is_sel) {
-            try c.box(row_r, 9, b.ui.theme.withAlpha(accent, if (p.dark) 0.14 else 0.08));
+            try c.border(row_r, 9, b.ui.theme.withAlpha(accent, if (p.dark) 0.14 else 0.09), b.ui.theme.withAlpha(accent, 0.30), 1);
         }
         if (hit.focused and c.focus_visible) try c.border(row_r, 9, @splat(0), p.focus, 1);
         const icon_ink = if (item.tint) |t| t else if (is_sel) p.accent else p.icon_muted;
         const title_ink = if (item.tint) |t| t else if (is_sel) p.text else p.text;
         try c.icon(item.icon, rect(row_r.x + 9, row_r.y + 14, 14, 14), icon_ink);
-        try c.labelWeight(rect(row_r.x + 31, row_r.y + 5, @max(0, row_r.w - 56), 17), item.title, 12, if (is_sel) .semibold else .medium, title_ink, false);
+        try c.labelWeight(rect(row_r.x + 31, row_r.y + 5, @max(0, row_r.w - 56), 17), item.title, 12, .medium, title_ink, false);
         try c.label(rect(row_r.x + 31, row_r.y + 22, @max(0, row_r.w - 56), 15), item.subtitle, 10.5, p.text_subtle, false);
         if (is_sel) try c.icon(.check, rect(row_r.right() - 21, row_r.y + 14.5, 13, 13), accent);
         if (hit.clicked) {
@@ -1491,8 +1486,8 @@ fn paintUnifiedCapsule(
         .{ .at = 1, .color = grad_b },
     });
 
-    // Subtle zone hover highlight clipped inside the capsule pill.
-    const hover_wash = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.08) else b.ui.theme.rgba(18, 24, 34, 0.045);
+    // Subtle zone hover highlight clipped inside the capsule pill (white frosted wash in light mode).
+    const hover_wash = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.09) else b.ui.theme.rgba(255, 255, 255, 0.44);
     if (left_hit.hovered or s.picker_open or right_hit.hovered or s.effort_open or s.orch_open) {
         try c.scene.pushClip(q, rad);
         if (left_hit.hovered or s.picker_open) try c.box(r_left, 0, hover_wash);
@@ -1524,7 +1519,7 @@ fn paintUnifiedCapsule(
     if (!compact_left) {
         const text_x = r_left.x + 27;
         const chev_x = r_left.right() - 16;
-        try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .semibold, p.text, false);
+        try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, p.text, false);
         const model_chev = try c.tween(b.id("composer.model.chev"), if (s.picker_open) 1 else 0, 0.16, .easeOut);
         try b.live_shimmer.paintDownChevron(c, rect(chev_x, r_left.y + 8, 10, 10), model_chev, p.icon_muted);
     }
@@ -1588,7 +1583,7 @@ fn paintWorkspaceBranchStrip(f: *b.Frame, strip: b.R) !void {
     s.worktree_rect = wt_r;
 
     const wt_hit = try c.control(b.id("composer.worktree"), wt_r, true);
-    if (wt_hit.hovered or s.worktree_open) try c.box(wt_r, 7, p.surface_hover);
+    if (wt_hit.hovered or s.worktree_open) try c.box(wt_r, 7, b.ui.glass.glassHoverBg(p));
     if (wt_hit.focused and c.focus_visible) try c.border(wt_r, 7, @splat(0), p.focus, 1);
     const wt_ink = if (is_wt) p.accent else if (wt_hit.hovered) p.text else p.text_muted;
     try c.icon(if (is_wt) .git_fork else .folder, rect(wt_r.x + 6, wt_r.y + 5.75, 12.5, 12.5), wt_ink);
@@ -1601,7 +1596,7 @@ fn paintWorkspaceBranchStrip(f: *b.Frame, strip: b.R) !void {
         s.worktree_open = next_open;
     }
 
-    const branch = b.fallback(f.thread.Branch, f.project.Branch);
+    const branch = b.displayThreadBranch(f.thread.Branch, f.thread.ID, f.project.Branch);
     if (branch.len > 0) {
         const met = try c.text.measure(branch, .{ .px = 11.5 * c.scale, .mono = true }, @max(40, strip.w * 0.36) * c.scale);
         const bw = @min(@max(0, strip.right() - wt_r.right() - 12), 20 + @ceil(met.width / c.scale));
@@ -1760,51 +1755,67 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     // 4a. Bottom-RIGHT actions: Send circle (30x30 r=15), Stop circle (30x30 r=15) left of Send, optional Steer.
     var right_x = r.right() - side_pad;
-    const send_r = rect(right_x - 30, toolbar_y, 30, 30);
-    const send_hit = try c.control(b.id("send"), send_r, ready);
-    if (ready) {
-        const sq = c.pixels(send_r);
-        try c.scene.shadow(
-            .{ sq[0], sq[1] + 4 * c.scale, sq[2], sq[3] },
-            15 * c.scale,
-            b.ui.theme.withAlpha(p.primary_fill, 0.45),
-            7 * c.scale,
-            sq,
-            false,
-        );
-        try c.scene.linearOklab(sq, 15 * c.scale, .{ sq[0], sq[1], sq[0] + sq[2], sq[1] + sq[3] }, &.{
-            .{ .at = 0, .color = p.send_grad[0] },
-            .{ .at = 1, .color = p.send_grad[1] },
-        });
-        try b.ui.glass.paintGlassOpticalSheen(
-            c,
-            send_r,
-            15,
-            b.ui.theme.rgba(255, 255, 255, if (p.dark) 0.16 else 0.24),
-            b.ui.theme.rgba(255, 255, 255, 0.28),
-        );
-    } else {
-        const disabled_bg = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.08) else b.ui.theme.rgba(35, 41, 53, 0.08);
-        try c.box(send_r, 15, disabled_bg);
+    const hide_send = f.run != null and !ready;
+    if (!hide_send) {
+        const send_r = rect(right_x - 30, toolbar_y, 30, 30);
+        const send_hit = try c.control(b.id("send"), send_r, ready);
+        if (ready) {
+            const sq = c.pixels(send_r);
+            try c.scene.shadow(
+                .{ sq[0], sq[1] + 4 * c.scale, sq[2], sq[3] },
+                15 * c.scale,
+                b.ui.theme.withAlpha(p.primary_fill, 0.45),
+                7 * c.scale,
+                sq,
+                false,
+            );
+            const g0 = if (send_hit.pressed) b.ui.theme.mix(p.send_grad[0], b.ui.theme.hex(0x000000), 0.12) else if (send_hit.hovered) b.ui.theme.mix(p.send_grad[0], b.ui.theme.hex(0xffffff), 0.10) else p.send_grad[0];
+            const g1 = if (send_hit.pressed) b.ui.theme.mix(p.send_grad[1], b.ui.theme.hex(0x000000), 0.12) else if (send_hit.hovered) b.ui.theme.mix(p.send_grad[1], b.ui.theme.hex(0xffffff), 0.10) else p.send_grad[1];
+            try c.scene.linearOklab(sq, 15 * c.scale, .{ sq[0], sq[1], sq[0] + sq[2], sq[1] + sq[3] }, &.{
+                .{ .at = 0, .color = g0 },
+                .{ .at = 1, .color = g1 },
+            });
+            try b.ui.glass.paintGlassOpticalSheen(
+                c,
+                send_r,
+                15,
+                b.ui.theme.rgba(255, 255, 255, if (p.dark) 0.16 else 0.24),
+                b.ui.theme.rgba(255, 255, 255, 0.28),
+            );
+        } else {
+            const disabled_bg = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.08) else b.ui.theme.rgba(35, 41, 53, 0.08);
+            try c.box(send_r, 15, disabled_bg);
+        }
+        try c.icon(.arrow_up, rect(send_r.x + 7.5, send_r.y + 7.5, 15, 15), if (ready) b.ui.theme.hex(0xffffff) else p.text_subtle);
+        if (send_hit.focused and c.focus_visible) try c.border(send_r, 15, @splat(0), p.focus, 1.5);
+        if (send_hit.hovered and ready) {
+            const tip = if (canSteer(f.run, f.thread_model.runtime))
+                f.s.tr("Enter: Queue message · Alt+Enter: Steer", "Enter 排队发送 · Alt+Enter 立即插话")
+            else if (f.run != null)
+                f.s.tr("Queue message (Enter)", "排队发送 (Enter)")
+            else
+                f.s.tr("Send message (Enter)", "发送消息 (Enter)");
+            try tooltipDelayed(c, send_r, tip, 0.35);
+        }
+        if (send_hit.clicked) try submitMode(f, false);
+        right_x = send_r.x - 6;
     }
-    try c.icon(.arrow_up, rect(send_r.x + 7.5, send_r.y + 7.5, 15, 15), if (ready) p.primary_fg else p.text_subtle);
-    if (send_hit.focused) try c.border(send_r, 15, @splat(0), p.focus, 1.5);
-    if (send_hit.hovered and canSteer(f.run, f.thread_model.runtime) and ready) {
-        try tooltipDelayed(c, send_r, f.s.tr("Enter: Queue message · Alt+Enter: Steer", "Enter 排队发送 · Alt+Enter 立即插话"), 0.35);
-    }
-    if (send_hit.clicked) try submitMode(f, false);
-    right_x = send_r.x - 6;
 
     if (f.run) |run| {
+        const cancelling = b.same(run.State, "cancelling");
         const stop_r = rect(right_x - 30, toolbar_y, 30, 30);
-        const stop_hit = try c.control(b.id("stop"), stop_r, true);
-        const stop_bg = b.ui.theme.withAlpha(p.danger, if (stop_hit.hovered) 0.20 else 0.12);
+        const stop_hit = try c.control(b.id("stop"), stop_r, !cancelling);
+        const stop_bg = b.ui.theme.withAlpha(p.danger, if (stop_hit.pressed) 0.28 else if (stop_hit.hovered) 0.20 else 0.12);
         const stop_rim = b.ui.theme.withAlpha(p.danger, if (stop_hit.hovered) 0.48 else 0.34);
         try c.border(stop_r, 15, stop_bg, stop_rim, 1);
         if (stop_hit.focused and c.focus_visible) try c.border(stop_r, 15, @splat(0), p.focus, 1.5);
-        try c.box(rect(stop_r.x + 10.5, stop_r.y + 10.5, 9, 9), 2, p.danger);
-        if (stop_hit.hovered) try tooltipDelayed(c, stop_r, f.s.tr("Stop run (Esc)", "停止运行 (Esc)"), 0.35);
-        if (stop_hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
+        if (cancelling) {
+            try b.live_shimmer.paintSpinningLoader(f, rect(stop_r.x + 8, stop_r.y + 8, 14, 14), p.danger, f.store.connected);
+        } else {
+            try c.box(rect(stop_r.x + 10.5, stop_r.y + 10.5, 9, 9), 2, p.danger);
+        }
+        if (stop_hit.hovered) try tooltipDelayed(c, stop_r, if (cancelling) f.s.tr("Stopping…", "正在停止…") else f.s.tr("Stop run (Esc)", "停止运行 (Esc)"), 0.35);
+        if (stop_hit.clicked and !cancelling) try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
         right_x = stop_r.x - 6;
     }
 
@@ -1857,7 +1868,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         @min(max_capsule_w * 0.48, 32 + try b.textWidth(c, orch_label, 11, .medium))
     else
         0;
-    const natural_model_w = 46 + try b.textWidth(c, model_label, 11.5, .semibold);
+    const natural_model_w = 46 + try b.textWidth(c, model_label, 11.5, .medium);
     const max_model_w = @max(26, max_capsule_w - (if (has_effort or has_orch) right_zone_w + 1 else 0));
     const left_zone_w = @min(natural_model_w, @min(200, max_model_w));
     const capsule_w = left_zone_w + (if (has_effort or has_orch) right_zone_w + 1 else 0);
@@ -1945,7 +1956,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const opt = speedOption(current, cur_tier);
         const tier_lbl = localizedSpeedTitle(f.s, opt.tier, opt.name);
         const kind = classifySpeedTier(opt.tier, opt.name);
-        const t_weight: b.ui.text.FontWeight = if (kind == .ultra) .semibold else .medium;
+        const t_weight: b.ui.text.FontWeight = .medium;
         const tw = 45 + try b.textWidth(c, tier_lbl, 12, t_weight);
         if (left_x + tw <= right_x) {
             const tr_r = rect(left_x, pill_y, tw, 26);
@@ -2018,14 +2029,18 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         s.perm_rect = .{};
     }
 
-    // 5. Below-card Workspace Mode & Git Branch Strip (dock.bottom() + 8).
-    try paintWorkspaceBranchStrip(f, rect(r.x + 4, r.bottom() + 8, @max(0, r.w - 8), 24));
+    // 5. Below-card Workspace Mode & Git Branch Strip (New Session Canvas only, matching Go chat.go:259).
+    if (isNewSessionCanvas(f)) {
+        try paintWorkspaceBranchStrip(f, rect(r.x + 4, r.bottom() + 8, @max(0, r.w - 8), 24));
+    }
 
-    // 6. File drag-drop overlay banner (radius=14).
+    // 6. Compact inline file drag-drop banner + 1.5px accent rim (preserves draft visibility).
     if (f.s.dragging_files) {
-        try c.border(r, 14, b.ui.theme.withAlpha(p.accent_surface, 0.90), p.accent, 2);
-        try c.icon(.upload, rect(r.x + r.w / 2 - 12, r.y + r.h / 2 - 22, 24, 24), p.accent);
-        try c.labelWeight(rect(r.x + 12, r.y + r.h / 2 + 6, r.w - 24, 24), f.s.tr("Drop files to attach", "松开以添加附件"), 14, .semibold, p.accent, true);
+        try c.border(r, 14, b.ui.theme.withAlpha(p.accent, 0.06), p.accent, 1.5);
+        const ban = rect(r.x + side_pad, r.y + 8, @max(0, r.w - side_pad * 2), 26);
+        try c.border(ban, 8, b.ui.theme.withAlpha(p.accent_surface, 0.94), b.ui.theme.withAlpha(p.accent, 0.45), 1);
+        try c.icon(.upload, rect(ban.x + 10, ban.y + 6, 14, 14), p.accent);
+        try c.labelWeight(rect(ban.x + 28, ban.y, @max(0, ban.w - 36), ban.h), f.s.tr("Drop files to attach", "松开以添加附件"), 12, .semibold, p.accent, false);
     }
 
     // 7. Rich Glass Overlays: Permission, Speed tier, Workspace mode, Quick Config (effort), Orchestrator, @chip, Mentions, Model picker.

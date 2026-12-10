@@ -620,7 +620,7 @@ test "live Ghostty and RTX 5070 transparent terminal, cursor override and UTF-8 
     try expect(s.sel_active);
     const selected = try t.readbackBGRA(a);
     defer a.free(selected);
-    const selected_bg = over(sampledColor(f, pixels, row.x + 1, row.y + 1), t.ctx.palette.highlight_bg);
+    const selected_bg = over(sampledColor(f, pixels, row.x + 1, row.y + 1), ui.theme.withAlpha(t.ctx.palette.accent, 0.24));
     try expect(coverage(f, selected, row, selected_bg, 2) > 20);
     try t.mouseUp(end.x + 1, end.y + 1);
     try t.keyDown(.c, .{ .ctrl = true, .shift = true });
@@ -786,10 +786,15 @@ test "Files breadcrumb, Markdown preview toggle, image preview, unsaved guard & 
     try s.loadDocument(.{ .Path = "docs/README.md", .Text = "# Hello\n\n- [x] **Done**\n\n```zig\nconst x = 1;\n```\n", .Digest = "md1" });
     try expect(s.markdown_preview);
     try t.frame();
-    // Click breadcrumb folder segment "docs"
+    // Click breadcrumb folder segment "docs" returns to tree and opens dir
     try f.click(w.childId(files.ids.breadcrumb, 0));
     try strings("docs", (try f.last(.open_dir)).text());
-    // Reveal & open externally
+    try expect(s.file_list_visible);
+    try t.frame();
+    // Re-enter the already-selected file detail to test reveal & open externally
+    try f.click(treeId("docs/README.md"));
+    try t.frame();
+    try expect(!s.file_list_visible);
     try f.click(files.ids.reveal);
     try strings("docs/README.md", (try f.last(.reveal_file)).text());
     try f.click(files.ids.open_external);
@@ -1174,13 +1179,13 @@ test "Markdown preview shapes styled glyphs and wraps at body leading" {
     const h = try preview.paintSnippet(c, area, 0, raw, .en);
     try std.testing.expectApproxEqAbs(@as(f32, 13.5 * 1.68 + 8), h, 0.001);
     const actual_count = c.scene.items.items.len;
-    try eq(c.palette.code_bg, c.scene.items.items[0].i.color);
+    try eq(c.palette.inline_code_bg, c.scene.items.items[0].i.color);
     var expected = try c.text.shapeInline(&.{
         .{ .text = "Bold", .spec = .{ .px = 13.5, .weight = .bold } },
         .{ .text = " ", .spec = .{ .px = 13.5 } },
         .{ .text = "italic", .spec = .{ .px = 13.5, .italic = true } },
         .{ .text = " ", .spec = .{ .px = 13.5 } },
-        .{ .text = "x", .spec = .{ .px = 13.5, .mono = true }, .color = c.palette.inline_code_fg },
+        .{ .text = "x", .spec = .{ .px = 13.5 * 0.875, .mono = true }, .color = c.palette.inline_code_fg },
         .{ .text = " ", .spec = .{ .px = 13.5 } },
         .{ .text = "link", .spec = .{ .px = 13.5 }, .color = c.palette.accent },
     });
@@ -1277,7 +1282,7 @@ test "GitHub photo fills a circular cover crop and settles without a wake" {
     git_state.pull_requests = &.{.{ .number = 81, .author = "@ada", .title = "Preview an avatar", .status = .open }};
     try f.t.frame();
     const row = try f.region(git.itemId(.{ .kind = .pull_requests, .number = 81 }));
-    const avatar = w.rect(row.x + 74, row.y + 32, 18, 18);
+    const avatar = w.rect(row.x + 68, row.y + 32, 18, 18);
     const pixels = try f.t.readbackBGRA(a);
     defer a.free(pixels);
     try expect(coverage(f, pixels, avatar, ui.theme.rgb(36, 215, 71), 2) > 140);

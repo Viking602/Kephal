@@ -43,12 +43,12 @@ pub const ids = struct {
 
 pub fn isMarkdownPath(path: []const u8) bool {
     const ext = std.fs.path.extension(path);
-    return std.ascii.eqlIgnoreCase(ext, ".md") or std.ascii.eqlIgnoreCase(ext, ".markdown");
+    return std.ascii.eqlIgnoreCase(ext, ".md") or std.ascii.eqlIgnoreCase(ext, ".markdown") or std.ascii.eqlIgnoreCase(ext, ".mdx");
 }
 
 pub fn isImagePath(path: []const u8) bool {
     const ext = std.fs.path.extension(path);
-    inline for (.{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp" }) |cand| {
+    inline for (.{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".svg" }) |cand| {
         if (std.ascii.eqlIgnoreCase(ext, cand)) return true;
     }
     return false;
@@ -161,6 +161,7 @@ pub const State = struct {
     /// Lazy changed-file list from `changes` RPC; diffs are loaded on demand per selection.
     changes: []const protocol.Change = &.{},
     collapsed: std.StringHashMapUnmanaged(void) = .empty,
+    loaded_dirs: std.StringHashMapUnmanaged(void) = .empty,
     filter: Editor,
     editor: Editor,
     path: []const u8 = "",
@@ -227,6 +228,9 @@ pub const State = struct {
         var keys = self.collapsed.keyIterator();
         while (keys.next()) |key| a.free(key.*);
         self.collapsed.deinit(a);
+        var lkeys = self.loaded_dirs.keyIterator();
+        while (lkeys.next()) |key| a.free(key.*);
+        self.loaded_dirs.deinit(a);
         self.editor.deinit();
         self.filter.deinit();
         self.diff.deinit();
@@ -378,8 +382,26 @@ fn visibleRows(c: *C, r: Rect, id: u64, count: usize, height: f32, scroll: *f32)
 fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
     const inset = r.inset(.all(6));
-    const filter_rect = rect(inset.x, inset.y, inset.w, 29);
-    const result = try w.textInput(c, ids.filter, filter_rect, &s.filter, .{ .placeholder = tr(s.ui_language, "Filter files", "筛选文件") });
+    const filter_rect = rect(inset.x, inset.y, inset.w, 28);
+    const has_q = s.filter.text().len > 0;
+    const result = try w.textInput(c, ids.filter, filter_rect, &s.filter, .{
+        .placeholder = tr(s.ui_language, "Filter files…", "筛选文件…"),
+        .font = .{ .px = 12.5 },
+        .leading_inset = 20,
+        .trailing_inset = if (has_q) 22 else 0,
+    });
+    try c.icon(.search, rect(filter_rect.x + 9, filter_rect.y + 7.5, 13, 13), p.icon_muted);
+    if (has_q) {
+        const clr = rect(filter_rect.right() - 23, filter_rect.y + 5, 18, 18);
+        const ch = try c.control(ids.filter + 101, clr, true);
+        if (ch.hovered) try c.box(clr, 9, ui.glass.glassHoverBg(p));
+        try c.icon(.x, clr.inset(.all(4)), if (ch.hovered) p.text else p.text_muted);
+        if (ch.clicked) {
+            try s.filter.setText("");
+            s.tree_scroll = 0;
+            c.requestFrame();
+        }
+    }
     if (result.changed) s.tree_scroll = 0;
     const list = rect(r.x, filter_rect.bottom() + 5, r.w, r.bottom() - filter_rect.bottom() - 5);
     if (list.isEmpty()) return;
@@ -394,18 +416,25 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
         try c.label(list, if (s.filter.text().len == 0) tr(s.ui_language, "No files", "暂无文件") else tr(s.ui_language, "No matching files", "没有匹配的文件"), 12, p.text_subtle, true);
         return;
     }
-    const range = visibleRows(c, list, ids.tree, nodes.items.len, 29, &s.tree_scroll);
+    const row_pitch: f32 = 30;
+    const range = visibleRows(c, list, ids.tree, nodes.items.len, row_pitch, &s.tree_scroll);
     const tree_first = c.scene.items.items.len;
     for (nodes.items[range.first..range.last], 0..) |index, i| {
         const node = s.nodes[index];
-        const item = rect(list.x + 4, list.y + range.offset + n(i) * 29, list.w - 8, 28);
-        const hit = try c.control(std.hash.Wyhash.hash(ids.tree, node.Path), item, true);
+        const item = rect(list.x + 4, list.y + range.offset + n(i) * row_pitch, list.w - 8, row_pitch - 1);
+        const row_id = std.hash.Wyhash.hash(ids.tree, node.Path);
+        const cp_id = w.childId(row_id, 77);
+        const hit = try c.control(row_id, item, true);
         const selected = std.mem.eql(u8, node.Path, s.path);
-        if (!selected and hit.hovered) try c.box(item, 6, p.sidebar_row_hover);
+        const row_hot = hit.hovered or c.hovered == cp_id;
+        if (!selected and row_hot) try c.box(item, 7, ui.glass.glassHoverBg(p));
         if (hit.clicked) {
             if (node.Directory) {
-                if (!s.hasLoadedChildren(node.Path)) {
+                if (!s.hasLoadedChildren(node.Path) and !s.loaded_dirs.contains(node.Path)) {
                     if (s.collapsed.fetchRemove(node.Path)) |old| s.allocator.free(old.key);
+                    const kdup = try s.allocator.dupe(u8, node.Path);
+                    errdefer s.allocator.free(kdup);
+                    try s.loaded_dirs.put(s.allocator, kdup, {});
                     sink.emit(.{ .open_dir = node.Path });
                 } else {
                     _ = try s.toggleFolder(node.Path);
@@ -424,22 +453,30 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
             c.requestFrame();
         }
         const depth = std.mem.countScalar(u8, node.Path, '/') + std.mem.countScalar(u8, node.Path, '\\');
-        const x = item.x + @min(item.w * 0.5, 3 + 12 * n(depth));
-        const opened = !s.collapsed.contains(node.Path) and s.hasLoadedChildren(node.Path);
-        if (node.Directory) try c.icon(if (opened) .chevron_down else .chevron_right, rect(x, item.y + 8, 12, 12), p.icon_muted);
-        const mark = rect(x + 14, item.y + 6, 16, 16);
+        const x = item.x + @min(item.w * 0.5, 4 + 12 * n(depth));
+        const opened = !s.collapsed.contains(node.Path) and (s.hasLoadedChildren(node.Path) or s.loaded_dirs.contains(node.Path));
+        if (node.Directory) try c.icon(if (opened) .chevron_down else .chevron_right, rect(x, item.y + 8.5, 12, 12), p.icon_muted);
+        const mark = rect(x + 14, item.y + 7, 15, 15);
         if (node.Directory) try c.icons.drawFileIcon(c.scene, .file_folder, mark, p.dark, c.scale) else try c.fileIcon(node.Path, mark);
-        try c.label(rect(x + 35, item.y, item.right() - x - 38, item.h), if (node.Name.len > 0) node.Name else basename(node.Path), 12, p.text, false);
+        const trail_w: f32 = if (row_hot) 26 else 4;
+        try c.labelStyled(rect(x + 34, item.y, @max(0, item.right() - x - 34 - trail_w), item.h), if (node.Name.len > 0) node.Name else basename(node.Path), .{ .px = 12.5, .weight = if (node.Directory) w.numericWeight(520) else w.numericWeight(440), .color = p.text, .ellipsis = true });
+        if (row_hot) {
+            const cpr = rect(item.right() - 24, item.y + 3.5, 22, 22);
+            const cph = try w.iconButton(c, cp_id, cpr, .copy, .{ .tooltip = tr(s.ui_language, "Copy path", "复制路径") });
+            if (cph.clicked) {
+                if (c.clipboard) |cb| cb.write(cb.context, node.Path) catch {} else if (c.window) |win| win.clipboardWrite(node.Path) catch {};
+            }
+        }
     }
     if (s.path.len > 0) {
         for (nodes.items, 0..) |node_idx, row_i| {
             if (std.mem.eql(u8, s.nodes[node_idx].Path, s.path)) {
-                var pill = try c.elasticPillFor(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), rect(4, n(row_i) * 29, list.w - 8, 28), false, 0.06, c.focus_visible);
+                var pill = try c.elasticPillFor(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), rect(4, n(row_i) * row_pitch, list.w - 8, row_pitch - 1), false, 0.06, c.focus_visible);
                 pill.x += list.x;
                 pill.y += list.y - s.tree_scroll;
                 if (!pill.intersect(list).isEmpty()) {
                     const before_pill = c.scene.items.items.len;
-                    try c.box(pill, 6, p.sidebar_row_selected);
+                    try ui.glass.paintLiquidActivePill(c, pill, 7, 1);
                     const slice = c.scene.items.items[tree_first..];
                     std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - tree_first);
                 }
@@ -549,17 +586,18 @@ fn editKey(c: *C, s: *State, code: w.Key, mods: w.Mods, sink: Sink) !bool {
     }
     return code == .enter or code == .delete or code == .backspace;
 }
-fn placeCaret(c: *C, s: *State, r: Rect, p: core.geometry.Vec2, extend: bool) !void {
+fn placeCaret(c: *C, s: *State, r: Rect, p: core.geometry.Vec2, clicks: usize, extend: bool) !void {
     const e = &s.editor;
     const target: usize = @intFromFloat(std.math.clamp(@floor((p.y - r.y + e.scroll_y) / row_h), 0, n(e.lineCount() - 1)));
     var l = try shape(c, s.line(target));
     defer l.deinit();
     const offset = e.lineStart(target) + l.caretIndexForX(0, (p.x - r.x - gutter + s.horizontal) * c.scale);
-    e.click(offset, 1, extend);
+    e.click(offset, clicks, extend);
 }
 fn editorInput(c: *C, r: Rect, s: *State, sink: Sink) !bool {
     const e = &s.editor;
     e.setTime(@intFromFloat(@max(0, c.now) * 1000));
+    const mem = try c.memory(ids.editor);
     var follow = false;
     var had_interaction = false;
     for (c.events.items) |event| if (event.target == ids.editor) {
@@ -568,14 +606,38 @@ fn editorInput(c: *C, r: Rect, s: *State, sink: Sink) !bool {
         switch (event.input) {
             .down => |point| {
                 had_interaction = true;
-                try placeCaret(c, s, r, point, false);
+                mem.ctx_menu_open = false;
+                const now_ms: u64 = @as(u64, @intFromFloat(@max(0, c.now) * 1000)) + 1;
+                const repeat = mem.last_click_ms != 0 and now_ms > mem.last_click_ms and (now_ms - mem.last_click_ms) < 400 and @abs(point.x - mem.last_click_x) <= 6 and @abs(point.y - mem.last_click_y) <= 6;
+                mem.click_count = if (repeat) (mem.click_count % 3) + 1 else 1;
+                mem.last_click_ms = now_ms;
+                mem.last_click_x = point.x;
+                mem.last_click_y = point.y;
+                try placeCaret(c, s, r, point, mem.click_count, mem.click_count == 1 and c.shift_down);
+            },
+            .context => |point| {
+                _ = c.layout.setFocus(ids.editor);
+                mem.ctx_menu_open = true;
+                mem.ctx_menu_x = point.x;
+                mem.ctx_menu_y = point.y;
+                mem.ctx_menu_opened_serial = c.serial;
+                c.requestFrame();
             },
             .move => |point| if (event.dragging) {
                 had_interaction = true;
-                try placeCaret(c, s, r, point, true);
+                try placeCaret(c, s, r, point, 1, true);
             },
             .key => |key| {
                 had_interaction = true;
+                if (key.code == .context_menu or (key.code == .f10 and key.mods.shift and !key.mods.ctrl and !key.mods.alt and !key.mods.super)) {
+                    mem.ctx_menu_open = true;
+                    mem.ctx_menu_x = r.x + @min(r.w * 0.5, gutter + 40);
+                    mem.ctx_menu_y = r.y + 32;
+                    mem.ctx_menu_opened_serial = c.serial;
+                    c.requestFrame();
+                    continue;
+                }
+                if (key.code == .escape) mem.ctx_menu_open = false;
                 changed = try editKey(c, s, key.code, key.mods, sink);
                 follow = true;
             },
@@ -649,7 +711,7 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
         if (range.end > start and range.start <= e.lineEnd(i) and e.hasSelection()) {
             const left = l.xForCaretIndex(0, range.start -| start);
             const right = l.xForCaretIndex(0, range.end -| start);
-            try c.scene.box(.{ x + left, y * c.scale, @max(c.scale, right - left), row_h * c.scale }, 0, ui.theme.withAlpha(p.accent_fill, 0.42));
+            try c.scene.box(.{ x + left, y * c.scale, @max(c.scale, right - left), row_h * c.scale }, 0, p.selection_bg);
         }
         try coloredLine(c, l, x, top, tokens, code);
         if (editor_focused and i == e.offsetToLine(e.caret)) {
@@ -670,6 +732,14 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
             }
         }
     }
+    const ed_mem = try c.memory(ids.editor);
+    var ctx_open = ed_mem.ctx_menu_open;
+    const ctx_x = ed_mem.ctx_menu_x;
+    const ctx_y = ed_mem.ctx_menu_y;
+    const opened_now = ed_mem.ctx_menu_opened_serial == c.serial;
+    const menu_out = try w.paintEditContextMenu(c, w.childId(ids.editor, 0xCE71), rect(ctx_x, ctx_y, 1, 1), e, false, &ctx_open, opened_now);
+    if (menu_out.changed) s.states.clearRetainingCapacity();
+    (try c.memory(ids.editor)).ctx_menu_open = ctx_open;
 }
 
 fn paintMarkdownPane(c: *C, r: Rect, s: *State) !void {
@@ -775,13 +845,14 @@ fn backButton(c: *C, bar: Rect, id: u64, lang: ws.Language) !bool {
 
 fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool) !void {
     const p = c.palette;
-    try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, 0.72));
-    try c.box(rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, p.border_subtle);
+    try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
+    try c.box(rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
     var right_edge = bar.right() - 6;
     const icon_only = compact and bar.w < 480;
+    const btn_y = bar.y + (bar.h - 26) / 2;
     if (!s.binary) {
-        const save_w: f32 = if (icon_only) 28 else 58;
-        const save_r = rect(right_edge - save_w, bar.y + 6, save_w, 28);
+        const save_w: f32 = if (icon_only) 26 else 56;
+        const save_r = rect(right_edge - save_w, btn_y, save_w, 26);
         const save_label = tr(s.ui_language, "Save", "保存");
         const save = if (icon_only)
             try w.iconButton(c, ids.save, save_r, .save, .{ .disabled = !s.dirty(), .tooltip = save_label })
@@ -790,19 +861,19 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool)
         if (save.clicked) requestSave(s, sink);
         right_edge = save_r.x - 4;
     }
-    const ext_r = rect(right_edge - 28, bar.y + 6, 28, 28);
+    const ext_r = rect(right_edge - 26, btn_y, 26, 26);
     if ((try w.iconButton(c, ids.open_external, ext_r, .external_link, .{ .tooltip = tr(s.ui_language, "Open externally", "使用外部应用打开") })).clicked) {
         sink.emit(.{ .open_external_file = s.path });
     }
     right_edge = ext_r.x - 2;
-    const rev_r = rect(right_edge - 28, bar.y + 6, 28, 28);
+    const rev_r = rect(right_edge - 26, btn_y, 26, 26);
     if ((try w.iconButton(c, ids.reveal, rev_r, .folder_open, .{ .tooltip = tr(s.ui_language, "Reveal in folder", "在文件夹中显示") })).clicked) {
         sink.emit(.{ .reveal_file = s.path });
     }
     right_edge = rev_r.x - 4;
     if (!s.binary and isMarkdownPath(s.path)) {
-        const toggle_w: f32 = if (icon_only) 28 else if (s.ui_language == .zh_CN) 72 else 82;
-        const toggle_r = rect(right_edge - toggle_w, bar.y + 6, toggle_w, 28);
+        const toggle_w: f32 = if (icon_only) 26 else if (s.ui_language == .zh_CN) 72 else 82;
+        const toggle_r = rect(right_edge - toggle_w, btn_y, toggle_w, 26);
         const toggle_label = if (s.markdown_preview) tr(s.ui_language, "Source", "源码") else tr(s.ui_language, "Preview", "预览");
         const toggle_icon: w.IconId = if (s.markdown_preview) .code else .eye;
         const toggle = if (icon_only)
@@ -848,8 +919,8 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool)
         if (at_end) {
             try c.fileIcon(s.path, rect(x, bar.y + 12, 16, 16));
             x += 20;
-            const label_w = @min(crumb_area.right() - x - (if (s.dirty()) @as(f32, 14) else 0), 10 + (try c.text.measure(seg, .{ .px = 13 * c.scale, .weight = .semibold }, 0)).width / c.scale);
-            try c.labelWeight(rect(x, bar.y, @max(0, label_w), bar.h), seg, 13, .semibold, p.text, false);
+            const label_w = @min(crumb_area.right() - x - (if (s.dirty()) @as(f32, 14) else 0), 10 + (try c.text.measure(seg, .{ .px = 13 * c.scale, .weight = .medium }, 0)).width / c.scale);
+            try c.labelWeight(rect(x, bar.y, @max(0, label_w), bar.h), seg, 13, .medium, p.text, false);
             x += label_w;
             if (s.dirty() and x + 8 <= crumb_area.right()) {
                 try c.box(rect(x + 2, bar.y + 17, 6, 6), 3, p.warning);
@@ -864,9 +935,10 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool)
             }
             const seg_r = rect(x, bar.y + 7, seg_w, 26);
             const hit = try c.control(w.childId(ids.breadcrumb, seg_idx), seg_r, true);
-            if (hit.hovered) try c.box(seg_r, 6, p.surface_hover);
+            if (hit.hovered) try c.box(seg_r, 6, ui.glass.glassHoverBg(p));
             try c.label(seg_r.inset(.symmetric(4, 0)), seg, 12, if (hit.hovered) p.text else p.text_muted, true);
             if (hit.clicked) {
+                s.file_list_visible = true;
                 sink.emit(.{ .open_dir = prefix });
                 c.requestFrame();
             }
@@ -931,7 +1003,6 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     defer pagePose(c, first, clips, progress, detail);
     const right = r;
     if (!detail) {
-        try c.box(r, 0, p.sidebar);
         try paintTree(c, r, s, sink);
         return;
     }
@@ -976,7 +1047,7 @@ fn diffLine(c: *C, r: Rect, row: rich.diff.UnifiedRow, syntax: DiffView.RowSynta
     const ink = if (row.kind == .add) p.diff_add else p.diff_del;
     const scope = try Scope.begin(c, r, c.layer.wheel);
     defer scope.end(c);
-    const number_width: f32 = if (mode == .unified) 76 else 39;
+    const number_width: f32 = if (mode == .unified) 76 else 44;
     if (change) {
         try c.box(r, 0, ui.theme.withAlpha(ink, if (p.dark) 0.14 else 0.11));
         try c.box(rect(r.x, r.y, number_width - 2, r.h), 0, ui.theme.withAlpha(ink, 0.18));
@@ -997,8 +1068,8 @@ fn diffLine(c: *C, r: Rect, row: rich.diff.UnifiedRow, syntax: DiffView.RowSynta
         .before => old_num,
         .after => new_num,
     };
-    try c.label(rect(r.x, r.y, number_width - 12, r.h), caption, 11, if (change) ink else p.text_subtle, true);
-    if (change) try c.label(rect(r.x + number_width - 13, r.y, 12, r.h), if (row.kind == .add) "+" else "−", 12, ink, true);
+    try c.labelStyled(rect(r.x + 2, r.y, number_width - 16, r.h), caption, .{ .px = 11, .mono = true, .align_x = .right, .color = if (change) ink else p.text_subtle });
+    if (change) try c.labelStyled(rect(r.x + number_width - 13, r.y, 12, r.h), if (row.kind == .add) "+" else "−", .{ .px = 12, .mono = true, .align_x = .center, .color = ink });
     const x = (r.x + number_width) * c.scale;
     var l = try shape(c, row.text);
     defer l.deinit();
@@ -1069,7 +1140,7 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
             s.diff.scroll = 0;
             c.requestFrame();
         }
-        if (i != s.selected_change and hit.hovered) try c.box(bounds, 8, p.sidebar_row_hover);
+        if (i != s.selected_change and hit.hovered) try c.box(bounds, 7, ui.glass.glassHoverBg(p));
         const badge = rect(bounds.x + 4, bounds.y + 11, 19, 19);
         const status = switch (file.kind) {
             .modified => "M",
@@ -1086,7 +1157,7 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
         });
         try c.fileIcon(path, rect(bounds.x + 28, bounds.y + 12, 16, 16));
         const name = basename(path);
-        try c.labelWeight(rect(bounds.x + 50, bounds.y, bounds.w - 54, 22), name, 12.5, .semibold, p.text, false);
+        try c.labelWeight(rect(bounds.x + 50, bounds.y, bounds.w - 54, 22), name, 12.5, .medium, p.text, false);
         const delta = s.diff.counts[i];
         var count: [64]u8 = undefined;
         const added = try std.fmt.bufPrint(&count, "+{d}", .{delta.added});
@@ -1094,11 +1165,14 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
         if (file.binary) {
             try c.label(rect(x, bounds.y + 21, bounds.w - 54, 17), tr(s.ui_language, "Binary", "二进制"), 11, p.text_subtle, false);
         } else {
-            const count_w = try drawCount(c, x, bounds.y + 21, added, p.diff_add);
-            const deleted = try std.fmt.bufPrint(&count, "-{d}", .{delta.removed});
-            const del_w = try drawCount(c, x + count_w, bounds.y + 21, deleted, p.diff_del);
+            var cx = x;
+            if (delta.added > 0) cx += try drawCount(c, cx, bounds.y + 21, added, p.diff_add);
+            if (delta.removed > 0) {
+                const deleted = try std.fmt.bufPrint(&count, "-{d}", .{delta.removed});
+                cx += try drawCount(c, cx, bounds.y + 21, deleted, p.diff_del);
+            }
             const dir_end = path.len - name.len;
-            if (dir_end > 1) try c.label(rect(x + count_w + del_w + 2, bounds.y + 21, bounds.right() - x - count_w - del_w - 6, 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
+            if (dir_end > 1) try c.label(rect(cx + 2, bounds.y + 21, @max(0, bounds.right() - cx - 6), 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
         }
     }
     if (s.selected_change < files.len) {
@@ -1133,7 +1207,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
             sink.emit(.{ .select_change = path });
             c.requestFrame();
         }
-        if (i != s.selected_change and hit.hovered) try c.box(bounds, 8, p.sidebar_row_hover);
+        if (i != s.selected_change and hit.hovered) try c.box(bounds, 7, ui.glass.glassHoverBg(p));
         const badge = rect(bounds.x + 4, bounds.y + 11, 19, 19);
         const st = if (ch.Status.len > 0) ch.Status[0] else 'M';
         const status_str = if (ch.Status.len > 0) ch.Status[0..1] else "M";
@@ -1146,18 +1220,23 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
         try w.badge(c, badge, status_str, tone);
         try c.fileIcon(path, rect(bounds.x + 28, bounds.y + 12, 16, 16));
         const name = basename(path);
-        try c.labelWeight(rect(bounds.x + 50, bounds.y, bounds.w - 54, 22), name, 12.5, .semibold, p.text, false);
+        try c.labelWeight(rect(bounds.x + 50, bounds.y, bounds.w - 54, 22), name, 12.5, .medium, p.text, false);
         var count: [64]u8 = undefined;
         const x = bounds.x + 50;
         if (ch.Binary) {
             try c.label(rect(x, bounds.y + 21, bounds.w - 54, 17), tr(s.ui_language, "Binary", "二进制"), 11, p.text_subtle, false);
         } else {
-            const added = try std.fmt.bufPrint(&count, "+{d}", .{ch.Added});
-            const count_w = try drawCount(c, x, bounds.y + 21, added, p.diff_add);
-            const deleted = try std.fmt.bufPrint(&count, "-{d}", .{ch.Removed});
-            const del_w = try drawCount(c, x + count_w, bounds.y + 21, deleted, p.diff_del);
+            var cx = x;
+            if (ch.Added > 0) {
+                const added = try std.fmt.bufPrint(&count, "+{d}", .{ch.Added});
+                cx += try drawCount(c, cx, bounds.y + 21, added, p.diff_add);
+            }
+            if (ch.Removed > 0) {
+                const deleted = try std.fmt.bufPrint(&count, "-{d}", .{ch.Removed});
+                cx += try drawCount(c, cx, bounds.y + 21, deleted, p.diff_del);
+            }
             const dir_end = path.len - name.len;
-            if (dir_end > 1) try c.label(rect(x + count_w + del_w + 2, bounds.y + 21, bounds.right() - x - count_w - del_w - 6, 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
+            if (dir_end > 1) try c.label(rect(cx + 2, bounds.y + 21, @max(0, bounds.right() - cx - 6), 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
         }
     }
     if (s.selected_change < s.changes.len) {
@@ -1185,14 +1264,13 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
         return;
     }
     s.selected_change = @min(s.selected_change, count - 1);
-    const detail = s.change_detail orelse (files.len != 0);
+    const detail = s.change_detail orelse (!lazy and files.len != 0);
     const progress = s.changes_nav.sample(c, r, detail);
     const first = c.scene.items.items.len;
     const clips = c.scene.clips.items.len;
     defer pagePose(c, first, clips, progress, detail);
     const main = r;
     if (!detail) {
-        try c.box(r, 0, c.palette.sidebar);
         var added: i64 = 0;
         var removed: i64 = 0;
         if (lazy) {
@@ -1246,7 +1324,7 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const title = rect(title_x, main.y, main.right() - selector_w - title_x - 10, 40);
     if (title.w >= 18) {
         try c.fileIcon(path, rect(title.x, title.y + 12, 16, 16));
-        try c.labelWeight(title.inset(.{ .left = 22 }), basename(path), 12.5, .semibold, c.palette.text, false);
+        try c.labelWeight(title.inset(.{ .left = 22 }), basename(path), 12.5, .medium, c.palette.text, false);
     }
     const selector = try w.segmentedControl(c, ids.layout, rect(main.right() - selector_w - 4, main.y + 6, selector_w, 28), &.{ tr(s.ui_language, "Unified", "统一视图"), tr(s.ui_language, "Split", "分栏视图") }, @intFromBool(s.split));
     if (selector.changed) {
@@ -1265,6 +1343,8 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
     defer detailPose(c, body_first, body_clips, progress, false);
     if (index) |i| {
         try paintDiff(c, body, &s.diff, i, s.split, ids.diff, s.ui_language);
+    } else if (lazy and s.changes[s.selected_change].Binary) {
+        try c.label(body, tr(s.ui_language, "Binary file changed", "二进制文件已更改"), 13, c.palette.text_subtle, true);
     } else {
         try c.label(body, tr(s.ui_language, "Loading diff…", "正在加载差异…"), 13, c.palette.text_subtle, true);
     }

@@ -21,6 +21,10 @@ pub const router = @import("core/router.zig");
 pub const mcp_bridge = @import("mcp/bridge.zig");
 pub const runtime = @import("runtime/registry.zig");
 pub const runtime_executor = @import("runtime/executor.zig");
+pub const runtime_thread_lock = @import("runtime/thread_lock.zig");
+pub const runtime_discover = @import("runtime/discover.zig");
+pub const runtime_version = @import("runtime/version.zig");
+pub const runtime_auth = @import("runtime/auth.zig");
 pub const runtime_title = @import("runtime/title.zig");
 pub const providers = @import("providers/providers.zig");
 pub const subagent = @import("subagent/subagent.zig");
@@ -49,7 +53,8 @@ pub fn computeBuildIdAlloc(a: std.mem.Allocator, exe_path: []const u8) ![]u8 {
 }
 
 fn writeOut(s: []const u8) void {
-    _ = std.c.write(1, s.ptr, s.len);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.File.stdout().writeStreamingAll(io, s) catch {};
 }
 
 fn resolveDataDir(a: std.mem.Allocator, exe_path: []const u8, override: []const u8) ![]u8 {
@@ -61,14 +66,19 @@ fn resolveDataDir(a: std.mem.Allocator, exe_path: []const u8, override: []const 
     const home_key = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
     const home_c = std.c.getenv(home_key) orelse return error.NoHomeDirectory;
     const home = std.mem.span(home_c);
-    const base_name = std.fs.path.basename(exe_path);
-    const is_dev = std.mem.indexOf(u8, base_name, "dev") != null or blk: {
-        if (std.c.getenv("KEPHAL_CHANNEL")) |ch| {
-            break :blk std.ascii.eqlIgnoreCase(std.mem.span(ch), "dev");
-        }
-        break :blk false;
-    };
-    return std.fs.path.join(a, &.{ home, if (is_dev) ".kephal-dev" else ".kephal" });
+    return std.fs.path.join(a, &.{ home, if (devChannel(exe_path)) ".kephal-dev" else ".kephal" });
+}
+
+fn devChannel(exe: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(std.fs.path.stem(std.fs.path.basename(exe)), "kephal-dev")) return true;
+    if (std.c.getenv("KEPHAL_CHANNEL")) |ch| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, std.mem.span(ch), " \t\r\n"), "dev")) return true;
+    }
+    if (std.c.getenv("KEPHAL_DEV")) |v| {
+        const flag = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+        inline for (.{ "1", "yes", "true", "dev" }) |yes| if (std.ascii.eqlIgnoreCase(flag, yes)) return true;
+    }
+    return false;
 }
 
 fn findSiblingGuiAlloc(a: std.mem.Allocator, self_exe: []const u8) ![]u8 {
@@ -79,15 +89,11 @@ fn findSiblingGuiAlloc(a: std.mem.Allocator, self_exe: []const u8) ![]u8 {
     }
     const dir = std.fs.path.dirname(self_exe) orelse ".";
     const suffix = if (builtin.os.tag == .windows) ".exe" else "";
-    inline for (.{ "kephal-gui-dev", "kephal-gui" }) |name| {
-        const cand = try std.fs.path.join(a, &.{ dir, name ++ suffix });
-        if (std.Io.Dir.cwd().statFile(io, cand, .{})) |_| {
-            return cand;
-        } else |_| {
-            a.free(cand);
-        }
-    }
-    return error.GuiBinaryNotFound;
+    const name = if (devChannel(self_exe)) "kephal-gui-dev" ++ suffix else "kephal-gui" ++ suffix;
+    const path = try std.fs.path.join(a, &.{ dir, name });
+    errdefer a.free(path);
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return error.GuiBinaryNotFound;
+    return path;
 }
 
 fn launchNativeGui(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const u8) !void {
@@ -217,7 +223,11 @@ pub fn main(init: std.process.Init) !void {
         defer a.free(cs);
         const up = try updater.statusJsonAlloc(a, version, "stable");
         defer a.free(up);
-        const out = try std.fmt.allocPrint(a, "{{\"version\":\"{s}\",\"sandbox\":{s},\"computer\":{s},\"updater\":{s}}}\n", .{ version, sb, cs, up });
+        const settings = actor.Daemon.loadSettingsStateJsonAlloc(a, data_dir) catch try a.dupe(u8, "{}");
+        defer a.free(settings);
+        const rts = try runtime_discover.probeAllJsonAlloc(a, data_dir, "{}", settings, "", 8_000);
+        defer a.free(rts);
+        const out = try std.fmt.allocPrint(a, "{{\"version\":\"{s}\",\"sandbox\":{s},\"computer\":{s},\"updater\":{s},\"runtimes\":{s}}}\n", .{ version, sb, cs, up, rts });
         defer a.free(out);
         writeOut(out);
         return;
@@ -284,6 +294,10 @@ test {
     _ = runtime.acp;
     _ = runtime;
     _ = runtime_executor;
+    _ = runtime_thread_lock;
+    _ = runtime_discover;
+    _ = runtime_version;
+    _ = runtime_auth;
     _ = runtime_title;
     _ = providers;
     _ = subagent;

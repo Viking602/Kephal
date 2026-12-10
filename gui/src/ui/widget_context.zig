@@ -28,7 +28,7 @@ pub fn viewFn(comptime f: anytype) View {
         }
     }.paint;
 }
-pub const Key = enum(u32) { backspace = 8, tab = 9, enter = 13, escape = 27, space = 32, page_up = 33, page_down = 34, end = 35, home = 36, left = 37, up = 38, right = 39, down = 40, delete = 46, a = 65, c = 67, v = 86, x = 88, y = 89, z = 90, _ };
+pub const Key = enum(u32) { backspace = 8, tab = 9, enter = 13, escape = 27, space = 32, page_up = 33, page_down = 34, end = 35, home = 36, left = 37, up = 38, right = 39, down = 40, delete = 46, a = 65, c = 67, v = 86, x = 88, y = 89, z = 90, context_menu = 93, f10 = 121, _ };
 pub const Mods = struct {
     ctrl: bool = false,
     shift: bool = false,
@@ -62,7 +62,7 @@ pub const Clipboard = struct {
     read: *const fn (*anyopaque, std.mem.Allocator) anyerror![]u8,
     write: *const fn (*anyopaque, []const u8) anyerror!void,
 };
-const Region = struct { hit: core.layout.HitRegion, wheel: ?u64, track_pointer: bool = false };
+const Region = struct { hit: core.layout.HitRegion, wheel: ?u64, track_pointer: bool = false, keep_selection: bool = false };
 const FocusScope = struct { id: u64, opener: ?u64 };
 pub const Layer = struct {
     scene: draw.Scene,
@@ -74,6 +74,7 @@ pub const Layer = struct {
     modal: bool = false,
     topmost: bool = false,
     interactive: bool = true,
+    keep_selection: bool = false,
     opacity: f32 = 1,
     offset_x: f32 = 0,
     offset_y: f32 = 0,
@@ -115,6 +116,11 @@ pub const Memory = struct {
     ctx_menu_open: bool = false,
     ctx_menu_x: f32 = 0,
     ctx_menu_y: f32 = 0,
+    ctx_menu_opened_serial: u64 = 0,
+    last_click_ms: u64 = 0,
+    last_click_x: f32 = 0,
+    last_click_y: f32 = 0,
+    click_count: u8 = 0,
     caret_blink_origin: ?f64 = null,
     caret_focused: bool = false,
     caret_last: usize = 0,
@@ -162,7 +168,10 @@ pub const UiContext = struct {
     active: [2]bool = .{ false, false },
     next_wake_at: f64 = 0,
     pointer_tracks: std.ArrayList(bool) = .empty,
+    keep_selections: std.ArrayList(bool) = .empty,
     instant_transition: bool = false,
+    is_zh: bool = false,
+    shift_down: bool = false,
     foremost_trap: ?*Layer = null,
     has_modal: bool = false,
     caret_screen_rect: ?draw.Rect = null,
@@ -197,6 +206,7 @@ pub const UiContext = struct {
         while (memories.next()) |m| if (m.effort) |s| c.a.destroy(s);
         c.state.deinit(c.a);
         c.pointer_tracks.deinit(c.a);
+        c.keep_selections.deinit(c.a);
         c.wheels.deinit(c.a);
         c.focus_stack.deinit(c.a);
         c.input_arena.deinit();
@@ -511,6 +521,30 @@ pub const UiContext = struct {
     pub fn hitIdAt(c: *const UiContext, x: f32, y: f32) ?u64 {
         return if (c.layout.hitTest(x, y)) |h| h.id else null;
     }
+    fn hitIdBeneathTrap(c: *const UiContext, x: f32, y: f32, trap_id: u64) ?u64 {
+        var trap_start: usize = std.math.maxInt(usize);
+        var trap_end: usize = 0;
+        for (c.layout.regions.items) |reg| {
+            if (reg.id == trap_id) {
+                trap_start = reg.document_index;
+                trap_end = reg.subtree_end;
+                break;
+            }
+        }
+        var i = c.layout.regions.items.len;
+        while (i > 0) {
+            i -= 1;
+            const reg = c.layout.regions.items[i];
+            if (reg.document_index >= trap_start and reg.document_index < trap_end) continue;
+            const vis = reg.rect.intersect(reg.clip);
+            if (!vis.isEmpty() and vis.contains(.{ .x = x, .y = y })) return reg.id;
+        }
+        return null;
+    }
+    fn regionKeepsSelection(c: *const UiContext, p: Point) bool {
+        const hit = c.layout.hitTest(p.x, p.y) orelse return false;
+        return hit.document_index < c.keep_selections.items.len and c.keep_selections.items[hit.document_index];
+    }
     fn pointAt(c: *UiContext, p: Point) ?u64 {
         c.pointer = p;
         const hit = c.hitIdAt(p.x, p.y);
@@ -545,17 +579,24 @@ pub const UiContext = struct {
         const a = c.input_arena.allocator();
         var e = Routed{ .input = event, .target = c.layout.focused };
         switch (event) {
-            .context => |p| e.target = c.pointAt(p),
+            .context => |p| {
+                e.target = c.pointAt(p);
+                if (!c.has_modal) if (c.layout.focus_trap) |trap_id| if (e.target == trap_id) {
+                    try c.events.append(a, .{ .input = event, .target = trap_id });
+                    e.target = c.hitIdBeneathTrap(p.x, p.y, trap_id);
+                };
+            },
             .move => |p| {
                 _ = c.pointAt(p);
-                if (c.selection.state.pointerDrag(.{ p.x, p.y })) return;
+                if (c.selection.drag(p)) return;
                 e.target = c.pressed orelse c.hovered;
                 e.dragging = c.pressed != null;
             },
             .down => |p| {
                 c.focus_visible = false;
+                const keep_sel = c.regionKeepsSelection(p);
                 e.target = c.pointAt(p);
-                if (c.selection.press(e.target, p, ms)) {
+                if (c.selection.press(e.target, p, ms, keep_sel)) {
                     c.pressed = null;
                     try c.changeFocus(null);
                     return;
@@ -566,8 +607,7 @@ pub const UiContext = struct {
             .up => |p| {
                 const under = c.pointAt(p);
                 if (c.selection.state.dragging) {
-                    _ = c.selection.state.pointerDrag(.{ p.x, p.y });
-                    c.selection.state.pointerUp();
+                    c.selection.release(p);
                     return;
                 }
                 e.target = c.pressed;
@@ -638,9 +678,18 @@ pub const UiContext = struct {
                 else => {},
             },
             .pointer_leave => c.feed(.leave),
-            .focus_change => |focused| if (!focused) c.feed(.blur),
+            .focus_change => |focused| if (!focused) {
+                c.shift_down = false;
+                try c.feed(.blur);
+            },
             .scroll => |s| c.feed(.{ .scroll = .{ .at = c.logical(s.at), .dy = -s.dy * 40 } }),
-            .key_down => |k| c.feed(.{ .key = .{ .code = @fromBackingInt(@intCast(k.code)), .mods = .{ .ctrl = k.ctrl, .shift = k.shift, .alt = k.alt, .super = k.super } } }),
+            .key_down => |k| {
+                c.shift_down = k.shift;
+                return c.feed(.{ .key = .{ .code = @fromBackingInt(@intCast(k.code)), .mods = .{ .ctrl = k.ctrl, .shift = k.shift, .alt = k.alt, .super = k.super } } });
+            },
+            .key_up => |k| {
+                c.shift_down = k.shift;
+            },
             .ime_composition => |p| c.feed(.{ .preedit = .{ .bytes = p.text, .caret = p.caret } }),
             .ime_end => c.feed(.cancel_ime),
             .ime_commit => |s| c.feed(.{ .commit = s }),
@@ -713,7 +762,7 @@ pub const UiContext = struct {
                 var h = registered.hit;
                 h.document_index = regions.items.len;
                 h.subtree_end = h.document_index + 1;
-                try regions.append(c.temp(), .{ .hit = h, .wheel = registered.wheel, .track_pointer = registered.track_pointer });
+                try regions.append(c.temp(), .{ .hit = h, .wheel = registered.wheel, .track_pointer = registered.track_pointer, .keep_selection = registered.keep_selection });
             }
         }
         for ([_]bool{ false, true }) |modal| for (l.children.items) |child| {
@@ -765,6 +814,7 @@ pub const UiContext = struct {
         try c.focus_stack.ensureTotalCapacity(c.a, scopes.items.len);
         try c.layout.regions.ensureTotalCapacity(c.a, regions.items.len);
         try c.pointer_tracks.ensureTotalCapacity(c.a, regions.items.len);
+        try c.keep_selections.ensureTotalCapacity(c.a, regions.items.len);
         try c.wheels.ensureTotalCapacity(c.a, regions.items.len);
         const mode = if (c.renderer) |r| blk: {
             try c.text.prepare(r, c.scene);
@@ -773,11 +823,13 @@ pub const UiContext = struct {
         } else draw.Mode.unchanged;
         c.layout.regions.clearRetainingCapacity();
         c.pointer_tracks.clearRetainingCapacity();
+        c.keep_selections.clearRetainingCapacity();
         c.wheels.clearRetainingCapacity();
         for (regions.items) |v| {
             c.layout.regions.appendAssumeCapacity(v.hit);
             c.wheels.appendAssumeCapacity(v.wheel);
             c.pointer_tracks.appendAssumeCapacity(v.track_pointer);
+            c.keep_selections.appendAssumeCapacity(v.keep_selection);
         }
         const old_focus = c.layout.focused;
         c.restoreScopes(scopes.items);
@@ -832,10 +884,31 @@ pub const UiContext = struct {
         for (try c.selection.rects(c.temp(), id)) |q| try c.box(rect(q.x, q.y, q.w, q.h).intersect(c.layer.clip), 0, color);
     }
     pub fn hasReadOnlySelection(c: *const UiContext) bool {
-        return c.selection.state.hasSelection();
+        return c.selection.hasSelection();
+    }
+    pub fn isSelecting(c: *const UiContext) bool {
+        return c.selection.state.dragging;
     }
     pub fn selectedText(c: *const UiContext, a: std.mem.Allocator) !?[]u8 {
         return c.selection.selectedText(a);
+    }
+    pub fn selectionBounds(c: *const UiContext, a: std.mem.Allocator) !?Rect {
+        return c.selection.selectionBounds(a);
+    }
+    pub fn selectionAnchorEnd(c: *const UiContext, a: std.mem.Allocator) !?Point {
+        return c.selection.selectionAnchorEnd(a);
+    }
+    pub fn selectionRevision(c: *const UiContext) u64 {
+        return c.selection.revision;
+    }
+    pub fn clearSelection(c: *UiContext) void {
+        c.selection.clear();
+    }
+    pub fn hasBlockInSelection(c: *const UiContext, id: u64) bool {
+        return c.selection.hasBlockInSelection(id);
+    }
+    pub fn selectBlockRange(c: *UiContext, first_id: u64, last_id: u64) bool {
+        return c.selection.selectBlockRange(first_id, last_id);
     }
     fn editorFocused(c: *const UiContext) bool {
         const focused = c.layout.focused orelse return false;
@@ -843,7 +916,7 @@ pub const UiContext = struct {
         return false;
     }
     pub fn region(c: *UiContext, id: u64, r: Rect, focusable: bool, cursor: core.layout.CursorKind) !void {
-        try c.layer.regions.append(c.temp(), .{ .hit = .{ .id = id, .rect = r, .clip = c.layer.clip, .focusable = focusable, .cursor = cursor }, .wheel = c.layer.wheel, .track_pointer = cursor != .forbidden and (focusable or cursor != .default) });
+        try c.layer.regions.append(c.temp(), .{ .hit = .{ .id = id, .rect = r, .clip = c.layer.clip, .focusable = focusable, .cursor = cursor }, .wheel = c.layer.wheel, .track_pointer = cursor != .forbidden and (focusable or cursor != .default), .keep_selection = c.layer.keep_selection });
     }
     pub fn control(c: *UiContext, id: u64, r: Rect, enabled: bool) !Interaction {
         try c.region(id, r, enabled, if (enabled) .pointer else .forbidden);

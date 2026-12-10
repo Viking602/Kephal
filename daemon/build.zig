@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{ "advapi32", "ws2_32", "winhttp", "shell32", "ole32" }) |lib| {
             daemon_mod.linkSystemLibrary(lib, .{});
         }
-    } else if (os_tag == .macos) {
+    } else if (os_tag == .macos or os_tag == .linux) {
         daemon_mod.linkSystemLibrary("curl", .{});
     }
 

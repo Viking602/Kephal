@@ -1,0 +1,989 @@
+//! Runtime CLI discovery + probing (`probe` RPC), ported from Go
+//! `internal/platform.ResolveExecutable` / `FreshPathDirs` and the per-adapter `Probe`.
+//!
+//! - Reads the process environment as WTF-16 on Windows (case-insensitive keys) instead of
+//!   `getenv("HOME")`, which does not exist on Windows.
+//! - Searches PATH, the live Windows User/System registry PATH (so freshly installed CLIs are
+//!   found without restarting), and well-known agent install folders (npm global shims,
+//!   `~/.local/bin`, Codex/Claude/AGY/Pi install dirs, WinGet links, Homebrew ...).
+//! - On Windows a native `<name>.exe` always wins over `.cmd`/`.bat` shims; PATHEXT entries
+//!   that cannot be spawned directly (`.ps1`, `.js`, `.vbs` ...) are ignored.
+//! - Each found CLI is verified with `<cli> --version` (bounded by a timeout) and reported in
+//!   the Go `agent.Info` JSON shape the GUI decodes as `RuntimeInfo`.
+const std = @import("std");
+const builtin = @import("builtin");
+const shared = @import("shared");
+const version_check = @import("version.zig");
+const auth_probe = @import("auth.zig");
+const Allocator = std.mem.Allocator;
+
+const is_windows = builtin.os.tag == .windows;
+
+pub const RuntimeSpec = struct {
+    id: []const u8,
+    name: []const u8,
+    /// Bare executable names tried in order (Go `defaultCandidates`).
+    candidates: []const []const u8,
+    /// Static capability map (JSON object) mirroring the Go adapters.
+    capabilities: []const u8,
+    diagnostic: []const u8 = "CLI detected.",
+};
+
+pub const runtime_specs = [_]RuntimeSpec{
+    .{
+        .id = "agy",
+        .name = "AGY",
+        .candidates = &.{"agy"},
+        .capabilities = "{\"approval\":{\"State\":\"supported\",\"Reason\":\"\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"\"},\"interrupt\":{\"State\":\"supported\",\"Reason\":\"Sends ACP session/cancel and waits for the turn to stop.\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"reasoning\":{\"State\":\"supported\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"\"},\"steer\":{\"State\":\"supported\",\"Reason\":\"Injects mid-turn guidance via concurrent ACP session/prompt without cancelling the active turn.\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"\"}}",
+        .diagnostic = "CLI detected. Supports supervised, auto-accept edits, auto, and full-access modes.",
+    },
+    .{
+        .id = "claude",
+        .name = "Claude Code",
+        .candidates = &.{"claude"},
+        .capabilities = "{\"approval\":{\"State\":\"unsupported\",\"Reason\":\"Supports supervised plan, auto-accept edits, auto, and full-access modes.\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"\"},\"interrupt\":{\"State\":\"host_managed\",\"Reason\":\"Stops the managed process and waits for exit.\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"\"},\"steer\":{\"State\":\"unsupported\",\"Reason\":\"\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"\"}}",
+        .diagnostic = "CLI detected. Supports supervised plan, auto-accept edits, auto, and full-access modes.",
+    },
+    .{
+        .id = "codex",
+        .name = "Codex",
+        .candidates = &.{"codex"},
+        .capabilities = "{\"approval\":{\"State\":\"supported\",\"Reason\":\"\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"\"},\"interrupt\":{\"State\":\"supported\",\"Reason\":\"\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"\"},\"steer\":{\"State\":\"supported\",\"Reason\":\"\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"\"}}",
+    },
+    .{
+        .id = "dim",
+        .name = "DimAgent",
+        .candidates = &.{ "dima", "dimcode", "dim-nightly", "dimn", "dim", "dim-app-server" },
+        .capabilities = "{\"approval\":{\"State\":\"supported\",\"Reason\":\"\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"\"},\"interrupt\":{\"State\":\"supported\",\"Reason\":\"\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"\"},\"steer\":{\"State\":\"supported\",\"Reason\":\"\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"\"}}",
+    },
+    .{
+        .id = "pi",
+        .name = "Pi",
+        .candidates = &.{"pi"},
+        .capabilities = "{\"approvals\":{\"State\":\"supported\",\"Reason\":\"Extension UI confirm/select/input dialogs\"},\"multiProvider\":{\"State\":\"supported\",\"Reason\":\"Multi-provider model catalog via pi-ai\"},\"steer\":{\"State\":\"supported\",\"Reason\":\"Native mid-turn steer RPC command\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"Pi headless JSONL RPC streaming\"},\"thinking\":{\"State\":\"supported\",\"Reason\":\"Thinking deltas and set_thinking_level RPC\"}}",
+    },
+};
+
+pub fn findSpec(id: []const u8) ?*const RuntimeSpec {
+    for (&runtime_specs) |*s| {
+        if (std.mem.eql(u8, s.id, id)) return s;
+    }
+    return null;
+}
+
+// ── Environment ──────────────────────────────────────────────────────────────
+
+/// Snapshot of the process environment. On Windows keys are case-insensitive and values are
+/// decoded from the native WTF-16 block (so non-ASCII user profile paths survive).
+pub const Env = struct {
+    map: std.process.Environ.Map,
+    /// Also consult the live Windows User/System registry PATH (disabled for hermetic tests).
+    use_registry: bool = true,
+    /// Also query upstream release endpoints for `LatestVersion` / `UpdateAvailable` (disabled for hermetic tests).
+    probe_network: bool = true,
+    /// Also invoke per-runtime auth status CLIs during probe (disabled for hermetic tests without real CLIs).
+    probe_auth_cli: bool = true,
+
+    pub fn initProcess(a: Allocator) !Env {
+        const map = try (std.process.Environ{
+            .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+        }).createMap(a);
+        return .{ .map = map };
+    }
+
+    pub fn initEmpty(a: Allocator) Env {
+        return .{
+            .map = std.process.Environ.Map.init(a),
+            .use_registry = false,
+            .probe_network = false,
+            .probe_auth_cli = false,
+        };
+    }
+
+    pub fn deinit(self: *Env) void {
+        self.map.deinit();
+    }
+
+    pub fn get(self: *const Env, key: []const u8) ?[]const u8 {
+        const v = self.map.get(key) orelse return null;
+        const t = std.mem.trim(u8, v, " \t\r\n");
+        return if (t.len == 0) null else t;
+    }
+};
+
+const list_sep: u8 = if (is_windows) ';' else ':';
+
+fn eqlPath(x: []const u8, y: []const u8) bool {
+    const xt = std.mem.trimEnd(u8, x, "/\\");
+    const yt = std.mem.trimEnd(u8, y, "/\\");
+    return if (is_windows) std.ascii.eqlIgnoreCase(xt, yt) else std.mem.eql(u8, xt, yt);
+}
+
+fn appendDir(a: Allocator, dirs: *std.ArrayList([]u8), raw: []const u8) !void {
+    var d = std.mem.trim(u8, raw, " \t\r\n");
+    if (d.len >= 2 and d[0] == '"' and d[d.len - 1] == '"') d = d[1 .. d.len - 1];
+    if (d.len == 0) return;
+    for (dirs.items) |existing| {
+        if (eqlPath(existing, d)) return;
+    }
+    const owned = try a.dupe(u8, d);
+    errdefer a.free(owned);
+    try dirs.append(a, owned);
+}
+
+fn appendPathList(a: Allocator, dirs: *std.ArrayList([]u8), list: []const u8) !void {
+    var it = std.mem.splitScalar(u8, list, list_sep);
+    while (it.next()) |d| try appendDir(a, dirs, d);
+}
+
+fn appendJoined(a: Allocator, dirs: *std.ArrayList([]u8), base: ?[]const u8, parts: []const []const u8) !void {
+    const b = base orelse return;
+    var buf: std.ArrayList([]const u8) = .empty;
+    defer buf.deinit(a);
+    try buf.append(a, b);
+    try buf.appendSlice(a, parts);
+    const joined = try std.fs.path.join(a, buf.items);
+    defer a.free(joined);
+    try appendDir(a, dirs, joined);
+}
+
+pub fn freeDirs(a: Allocator, dirs: [][]u8) void {
+    for (dirs) |d| a.free(d);
+    a.free(dirs);
+}
+
+/// PATH + live registry PATH (Windows) + well-known agent CLI install folders, deduplicated.
+pub fn searchDirsAlloc(a: Allocator, env: *const Env) ![][]u8 {
+    var dirs: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (dirs.items) |d| a.free(d);
+        dirs.deinit(a);
+    }
+    if (env.get("PATH")) |p| try appendPathList(a, &dirs, p);
+
+    if (is_windows and env.use_registry) {
+        if (registryPathAlloc(a, std.os.windows.HKEY_CURRENT_USER, "Environment")) |v| {
+            defer a.free(v);
+            try appendPathList(a, &dirs, v);
+        }
+        if (registryPathAlloc(a, std.os.windows.HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")) |v| {
+            defer a.free(v);
+            try appendPathList(a, &dirs, v);
+        }
+    }
+    if (is_windows) {
+        const home = env.get("USERPROFILE") orelse env.get("HOME");
+        const local = env.get("LOCALAPPDATA");
+        const roaming = env.get("APPDATA");
+        try appendJoined(a, &dirs, roaming, &.{"npm"});
+        try appendJoined(a, &dirs, home, &.{ ".local", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".antigravity", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".gemini", "antigravity-cli", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".pi", "agent", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".claude", "local" });
+        try appendJoined(a, &dirs, home, &.{ ".bun", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".cargo", "bin" });
+        try appendJoined(a, &dirs, home, &.{ "scoop", "shims" });
+        try appendJoined(a, &dirs, local, &.{ "Programs", "OpenAI", "Codex", "bin" });
+        try appendJoined(a, &dirs, local, &.{ "Programs", "Claude" });
+        try appendJoined(a, &dirs, local, &.{ "Programs", "Antigravity", "bin" });
+        try appendJoined(a, &dirs, local, &.{ "antigravity", "bin" });
+        try appendJoined(a, &dirs, local, &.{ "agy", "bin" });
+        try appendJoined(a, &dirs, local, &.{"pnpm"});
+        try appendJoined(a, &dirs, local, &.{ "Microsoft", "WinGet", "Links" });
+    } else {
+        const home = env.get("HOME");
+        try appendJoined(a, &dirs, home, &.{ ".local", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".npm-global", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".bun", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".cargo", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".antigravity", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".gemini", "antigravity-cli", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".pi", "agent", "bin" });
+        try appendJoined(a, &dirs, home, &.{ ".claude", "local" });
+        try appendJoined(a, &dirs, home, &.{"bin"});
+        for ([_][]const u8{ "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin" }) |d| try appendDir(a, &dirs, d);
+    }
+    return dirs.toOwnedSlice(a);
+}
+
+extern "advapi32" fn RegGetValueW(
+    hkey: std.os.windows.HKEY,
+    lpSubKey: ?[*:0]const u16,
+    lpValue: ?[*:0]const u16,
+    dwFlags: u32,
+    pdwType: ?*u32,
+    pvData: ?*anyopaque,
+    pcbData: ?*u32,
+) callconv(.winapi) i32;
+
+/// Reads (and expands) a `Path` REG_SZ / REG_EXPAND_SZ value. Returns null on any failure.
+fn registryPathAlloc(a: Allocator, root: std.os.windows.HKEY, comptime sub_key: []const u8) ?[]u8 {
+    if (!is_windows) return null;
+    const sub_w = std.unicode.utf8ToUtf16LeStringLiteral(sub_key);
+    const val_w = std.unicode.utf8ToUtf16LeStringLiteral("Path");
+    const flags: u32 = 0x00000002 | 0x00000004; // RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ (auto-expanded)
+    var cb: u32 = 0;
+    if (RegGetValueW(root, sub_w, val_w, flags, null, null, &cb) != 0 or cb < 2) return null;
+    const buf = a.alloc(u16, cb / 2 + 2) catch return null;
+    defer a.free(buf);
+    var cb2: u32 = @intCast(buf.len * 2);
+    if (RegGetValueW(root, sub_w, val_w, flags, null, buf.ptr, &cb2) != 0) return null;
+    // For REG_EXPAND_SZ the returned byte count can include unused space
+    // after the terminator when the expanded value is shorter than the source.
+    const value = std.mem.sliceTo(buf[0..@min(cb2 / 2, buf.len)], 0);
+    return std.unicode.wtf16LeToWtf8Alloc(a, value) catch null;
+}
+
+// ── Executable resolution ────────────────────────────────────────────────────
+
+fn isRegularFile(path: []const u8) bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    if (st.kind != .file) return false;
+    if (!is_windows) {
+        std.Io.Dir.cwd().access(io, path, .{ .execute = true }) catch return false;
+    }
+    return true;
+}
+
+/// Extensions that CreateProcess (via Zig's spawn) can launch directly, in PATHEXT order.
+/// `.exe` is handled separately (always preferred).
+fn spawnableExtsAlloc(a: Allocator, pathext: ?[]const u8) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(a);
+    const list = pathext orelse ".COM;.EXE;.BAT;.CMD";
+    var it = std.mem.splitScalar(u8, list, ';');
+    while (it.next()) |raw| {
+        const e = std.mem.trim(u8, raw, " \t");
+        inline for (.{ ".com", ".cmd", ".bat" }) |ok| {
+            if (std.ascii.eqlIgnoreCase(e, ok)) {
+                var dup = false;
+                for (out.items) |x| {
+                    if (std.mem.eql(u8, x, ok)) dup = true;
+                }
+                if (!dup) try out.append(a, ok);
+            }
+        }
+    }
+    // Always accept npm-style `.cmd` shims even with an unusual PATHEXT.
+    for ([_][]const u8{ ".cmd", ".bat" }) |e| {
+        var have = false;
+        for (out.items) |x| {
+            if (std.mem.eql(u8, x, e)) have = true;
+        }
+        if (!have) try out.append(a, e);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn hasSpawnableExt(name: []const u8) bool {
+    const ext = std.fs.path.extension(name);
+    inline for (.{ ".exe", ".com", ".cmd", ".bat" }) |ok| {
+        if (std.ascii.eqlIgnoreCase(ext, ok)) return true;
+    }
+    return false;
+}
+
+/// Resolve `name` against explicit search `dirs`. Explicit paths (containing a separator)
+/// are checked directly. Returns an owned absolute-or-as-given path, or null.
+pub fn resolveInDirsAlloc(a: Allocator, name_in: []const u8, dirs: []const []const u8, pathext: ?[]const u8) !?[]u8 {
+    const name = std.mem.trim(u8, name_in, " \t\r\n\"");
+    if (name.len == 0) return null;
+    const has_sep = std.mem.indexOfAny(u8, name, if (is_windows) "/\\" else "/") != null;
+
+    if (!is_windows) {
+        if (has_sep) return if (isRegularFile(name)) try a.dupe(u8, name) else null;
+        for (dirs) |d| {
+            const cand = try std.fs.path.join(a, &.{ d, name });
+            if (isRegularFile(cand)) return cand;
+            a.free(cand);
+        }
+        return null;
+    }
+
+    const exts = try spawnableExtsAlloc(a, pathext);
+    defer a.free(exts);
+
+    if (has_sep) {
+        if (hasSpawnableExt(name)) return if (isRegularFile(name)) try a.dupe(u8, name) else null;
+        const exe = try std.fmt.allocPrint(a, "{s}.exe", .{name});
+        if (isRegularFile(exe)) return exe;
+        a.free(exe);
+        for (exts) |e| {
+            const cand = try std.fmt.allocPrint(a, "{s}{s}", .{ name, e });
+            if (isRegularFile(cand)) return cand;
+            a.free(cand);
+        }
+        return null;
+    }
+
+    if (hasSpawnableExt(name)) {
+        for (dirs) |d| {
+            const cand = try std.fs.path.join(a, &.{ d, name });
+            if (isRegularFile(cand)) return cand;
+            a.free(cand);
+        }
+        return null;
+    }
+
+    // Pass 1: a native `<name>.exe` anywhere wins over shims earlier in PATH.
+    const exe_name = try std.fmt.allocPrint(a, "{s}.exe", .{name});
+    defer a.free(exe_name);
+    for (dirs) |d| {
+        const cand = try std.fs.path.join(a, &.{ d, exe_name });
+        if (isRegularFile(cand)) return cand;
+        a.free(cand);
+    }
+    // Pass 2: directly spawnable shims (`.cmd`/`.bat`/`.com`) in PATH order.
+    for (dirs) |d| {
+        for (exts) |e| {
+            const file = try std.fmt.allocPrint(a, "{s}{s}", .{ name, e });
+            defer a.free(file);
+            const cand = try std.fs.path.join(a, &.{ d, file });
+            if (isRegularFile(cand)) return cand;
+            a.free(cand);
+        }
+    }
+    return null;
+}
+
+fn resolveRuntimeAlloc(a: Allocator, spec: *const RuntimeSpec, configured: []const u8, dirs: []const []const u8, pathext: ?[]const u8) !?[]u8 {
+    const cfg = std.mem.trim(u8, configured, " \t\r\n");
+    if (cfg.len > 0) return resolveInDirsAlloc(a, cfg, dirs, pathext);
+    for (spec.candidates) |c| {
+        if (try resolveInDirsAlloc(a, c, dirs, pathext)) |p| return p;
+    }
+    return null;
+}
+
+pub fn findRuntimeExecutableAlloc(a: Allocator, spec: *const RuntimeSpec) !?[]u8 {
+    var env = try Env.initProcess(a);
+    defer env.deinit();
+    const dirs = try searchDirsAlloc(a, &env);
+    defer freeDirs(a, dirs);
+    return resolveRuntimeAlloc(a, spec, "", dirs, env.get("PATHEXT"));
+}
+
+fn setSearchPath(a: Allocator, map: *std.process.Environ.Map, dirs: []const []const u8) !void {
+    const joined = try std.mem.join(a, &.{list_sep}, dirs);
+    defer a.free(joined);
+    try map.put("PATH", joined);
+}
+
+/// A wrapper found through npm, Homebrew or the Windows registry can rely on a
+/// sibling interpreter. Use the same search path for discovery and execution.
+pub fn childEnvAlloc(a: Allocator) !std.process.Environ.Map {
+    var env = try Env.initProcess(a);
+    errdefer env.deinit();
+    const dirs = try searchDirsAlloc(a, &env);
+    defer freeDirs(a, dirs);
+    try setSearchPath(a, &env.map, dirs);
+    return env.map;
+}
+
+// ── Probing ──────────────────────────────────────────────────────────────────
+
+pub const ProbeResult = struct {
+    path: []u8 = &.{},
+    version: []u8 = &.{},
+    latest_version: []u8 = &.{},
+    update_available: bool = false,
+    account: ?auth_probe.AccountInfo = null,
+    quota: ?auth_probe.QuotaInfo = null,
+    diagnostic: []u8 = &.{},
+    available: bool = false,
+
+    pub fn deinit(self: *ProbeResult, a: Allocator) void {
+        if (self.path.len > 0) a.free(self.path);
+        if (self.version.len > 0) a.free(self.version);
+        if (self.latest_version.len > 0) a.free(self.latest_version);
+        if (self.account) |*acc| acc.deinit(a);
+        if (self.quota) |*q| q.deinit(a);
+        if (self.diagnostic.len > 0) a.free(self.diagnostic);
+        self.* = .{};
+    }
+};
+
+fn firstLine(s: []const u8) []const u8 {
+    var it = std.mem.splitScalar(u8, s, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len > 0) return t[0..@min(t.len, 160)];
+    }
+    return "";
+}
+
+/// CLI output on Windows may be in the console code page (e.g. GBK); JSON needs UTF-8.
+fn dupeUtf8Sanitized(a: Allocator, s: []const u8) ![]u8 {
+    const out = try a.dupe(u8, s);
+    if (std.unicode.utf8ValidateSlice(out)) return out;
+    var i: usize = 0;
+    while (i < out.len) {
+        const n = std.unicode.utf8ByteSequenceLength(out[i]) catch {
+            out[i] = '?';
+            i += 1;
+            continue;
+        };
+        if (i + n > out.len or !std.unicode.utf8ValidateSlice(out[i .. i + n])) {
+            out[i] = '?';
+            i += 1;
+            continue;
+        }
+        i += n;
+    }
+    return out;
+}
+
+/// Run `<path> --version` (bounded) and classify availability.
+pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, environ_map: *const std.process.Environ.Map) !ProbeResult {
+    var res: ProbeResult = .{ .path = try a.dupe(u8, path) };
+    errdefer res.deinit(a);
+
+    // Inherit the daemon environment: `Threaded.init(.{})` would hand the child an empty one,
+    // so npm `.cmd` shims could not even find `node` (no PATH/PATHEXT).
+    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
+        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+    } });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
+    // Invoke a batch shim through the system command interpreter for this fixed
+    // command. Keeping the quoted path in the environment also supports spaces,
+    // literal percent signs and shell metacharacters in install directories.
+    var batch_env: ?std.process.Environ.Map = null;
+    defer if (batch_env) |*e| e.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    const ext = std.fs.path.extension(path);
+    const argv: []const []const u8 = if (is_windows and (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"))) blk: {
+        batch_env = try environ_map.clone(a);
+        try batch_env.?.put("KEPHAL_PROBE_CLI", try std.fmt.allocPrint(temp, "\"{s}\"", .{path}));
+        const system = try std.unicode.wtf16LeToWtf8Alloc(temp, std.os.windows.getSystemDirectoryWtf16Le());
+        const cmd = try std.fs.path.join(temp, &.{ system, "cmd.exe" });
+        break :blk &.{ cmd, "/d", "/v:off", "/c", "%KEPHAL_PROBE_CLI%", "--version" };
+    } else &.{ path, "--version" };
+    const run = std.process.run(a, io, .{
+        .argv = argv,
+        .environ_map = if (batch_env) |*e| e else environ_map,
+        .stdout_limit = .limited(256 << 10),
+        .stderr_limit = .limited(256 << 10),
+        .timeout = timeout.toDeadline(io),
+    }) catch |err| {
+        res.diagnostic = try std.fmt.allocPrint(a, "CLI found at {s} but `--version` failed: {s}", .{ path, @errorName(err) });
+        return res;
+    };
+    defer a.free(run.stdout);
+    defer a.free(run.stderr);
+    const code: u32 = switch (run.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    const line = firstLine(run.stdout);
+    const ver_raw = if (line.len > 0) line else firstLine(run.stderr);
+    const ver = try dupeUtf8Sanitized(a, ver_raw);
+    defer a.free(ver);
+    if (code == 0) {
+        res.available = true;
+        if (ver.len > 0) res.version = try a.dupe(u8, ver);
+    } else {
+        res.diagnostic = try std.fmt.allocPrint(a, "CLI found at {s} but `--version` exited with code {d}: {s}", .{ path, code, ver });
+    }
+    return res;
+}
+
+fn probeRuntimeAlloc(
+    a: Allocator,
+    spec: *const RuntimeSpec,
+    configured: []const u8,
+    dirs: []const []const u8,
+    child_env: *const std.process.Environ.Map,
+    settings: ?std.json.Value,
+    data_dir: []const u8,
+    timeout_ms: i64,
+    probe_network: bool,
+    probe_auth_cli: bool,
+) !ProbeResult {
+    const path = (try resolveRuntimeAlloc(a, spec, configured, dirs, child_env.get("PATHEXT"))) orelse {
+        const cfg = std.mem.trim(u8, configured, " \t\r\n");
+        return .{
+            .diagnostic = if (cfg.len > 0)
+                try std.fmt.allocPrint(a, "{s} CLI executable was not found: {s}", .{ spec.name, cfg })
+            else
+                try std.fmt.allocPrint(a, "{s} CLI executable was not found in PATH (tried: {s}).", .{ spec.name, spec.candidates[0] }),
+        };
+    };
+    defer a.free(path);
+
+    // Run `<cli> --version`, upstream latest-version check, and per-runtime login/quota probe
+    // concurrently so total wall-clock latency stays bounded by the slowest single check.
+    const LatestJob = struct {
+        a: Allocator,
+        id: []const u8,
+        home: ?[]const u8,
+        codex_home: ?[]const u8,
+        timeout_ms: u32,
+        out: version_check.VersionCheckResult = .{},
+
+        fn run(self: *@This()) void {
+            self.out = version_check.checkLatestVersionAlloc(self.a, self.id, "", self.home, self.codex_home, self.timeout_ms) catch .{};
+        }
+    };
+    const AuthJob = struct {
+        a: Allocator,
+        id: []const u8,
+        path: []const u8,
+        env: *const std.process.Environ.Map,
+        settings: ?std.json.Value,
+        data_dir: []const u8,
+        timeout_ms: i64,
+        allow_cli: bool,
+        out: auth_probe.StatusProbeResult = .{},
+
+        fn run(self: *@This()) void {
+            self.out = auth_probe.probeRuntimeStatusAlloc(self.a, self.id, self.path, self.env, self.settings, self.data_dir, self.timeout_ms, self.allow_cli) catch .{};
+        }
+    };
+
+    var latest_job: LatestJob = .{
+        .a = a,
+        .id = spec.id,
+        .home = auth_probe.homeDirFromEnv(child_env),
+        .codex_home = child_env.get("CODEX_HOME"),
+        .timeout_ms = @intCast(@min(@max(timeout_ms, 1000), 3500)),
+    };
+    var auth_job: AuthJob = .{
+        .a = a,
+        .id = spec.id,
+        .path = path,
+        .env = child_env,
+        .settings = settings,
+        .data_dir = data_dir,
+        .timeout_ms = timeout_ms,
+        .allow_cli = probe_auth_cli,
+    };
+
+    const latest_th = if (probe_network) std.Thread.spawn(.{}, LatestJob.run, .{&latest_job}) catch null else null;
+    const auth_th = std.Thread.spawn(.{}, AuthJob.run, .{&auth_job}) catch null;
+
+    var res = try verifyExecutableAlloc(a, path, timeout_ms, child_env);
+    errdefer res.deinit(a);
+
+    if (latest_th) |th| {
+        th.join();
+    } else if (probe_network and res.available) {
+        latest_job.run();
+    }
+    defer latest_job.out.deinit(a);
+
+    if (auth_th) |th| {
+        th.join();
+    } else if (res.available) {
+        auth_job.run();
+    }
+    defer auth_job.out.deinit(a);
+
+    if (res.available) {
+        if (latest_job.out.latest.len > 0) {
+            res.latest_version = latest_job.out.latest;
+            latest_job.out.latest = &.{};
+            res.update_available = version_check.isNewerVersion(res.version, res.latest_version);
+        }
+        if (auth_job.out.account != null) {
+            res.account = auth_job.out.account;
+            auth_job.out.account = null;
+        }
+        if (auth_job.out.quota != null) {
+            res.quota = auth_job.out.quota;
+            auth_job.out.quota = null;
+        }
+    }
+    return res;
+}
+
+/// Serialize one runtime entry in the Go `agent.Info` / GUI `RuntimeInfo` shape.
+/// `extra` (optional) is a previously cached Info object whose rich catalog fields
+/// (Models, Commands, Launch, and fallback Account/Quota/LatestVersion when live checks fail)
+/// are preserved when the runtime is still available.
+pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResult, extra: ?std.json.Value) ![]u8 {
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &f, "ID", spec.id);
+    try rb.fieldString(a, &f, "Name", spec.name);
+    try rb.fieldString(a, &f, "Path", r.path);
+    try rb.fieldString(a, &f, "Version", r.version);
+    try rb.fieldString(a, &f, "Diagnostic", if (r.available) spec.diagnostic else r.diagnostic);
+    try rb.fieldBool(a, &f, "Available", r.available);
+    try rb.fieldRaw(a, &f, "Capabilities", spec.capabilities);
+    if (r.available) {
+        const extra_obj: ?std.json.ObjectMap = if (extra) |ev| (if (ev == .object) ev.object else null) else null;
+
+        // LatestVersion + UpdateAvailable: prefer live result; if offline, recompute UpdateAvailable
+        // against cached LatestVersion rather than trusting a stale boolean.
+        const latest_ver: []const u8 = if (r.latest_version.len > 0)
+            r.latest_version
+        else if (extra_obj) |eo| blk: {
+            if (eo.get("LatestVersion")) |lv| if (lv == .string) break :blk std.mem.trim(u8, lv.string, " \t\r\n");
+            break :blk "";
+        } else "";
+        if (latest_ver.len > 0) {
+            const upd = if (r.latest_version.len > 0) r.update_available else version_check.isNewerVersion(r.version, latest_ver);
+            try rb.fieldString(a, &f, "LatestVersion", latest_ver);
+            try rb.fieldBool(a, &f, "UpdateAvailable", upd);
+        }
+
+        // Account: prefer fresh probe; fall back to cached entry only when live status was inconclusive.
+        var account_logged_in = false;
+        if (r.account) |*acc| {
+            account_logged_in = acc.logged_in;
+            const acc_raw = try acc.toJsonAlloc(a);
+            defer a.free(acc_raw);
+            try rb.fieldRaw(a, &f, "Account", acc_raw);
+        } else if (extra_obj) |eo| {
+            if (eo.get("Account")) |v| if (v != .null) {
+                if (v == .object) {
+                    if (v.object.get("logged_in")) |li| if (li == .bool) {
+                        account_logged_in = li.bool;
+                    };
+                }
+                const raw = try std.json.Stringify.valueAlloc(a, v, .{});
+                defer a.free(raw);
+                try rb.fieldRaw(a, &f, "Account", raw);
+            };
+        }
+
+        // Quota: prefer fresh probe; preserve cached quota only while still logged in.
+        if (r.quota) |*q| {
+            const q_raw = try q.toJsonAlloc(a);
+            defer a.free(q_raw);
+            try rb.fieldRaw(a, &f, "Quota", q_raw);
+        } else if (account_logged_in) {
+            if (extra_obj) |eo| {
+                if (eo.get("Quota")) |v| if (v != .null) {
+                    const raw = try std.json.Stringify.valueAlloc(a, v, .{});
+                    defer a.free(raw);
+                    try rb.fieldRaw(a, &f, "Quota", raw);
+                };
+            }
+        }
+
+        if (extra_obj) |eo| {
+            inline for (.{ "Models", "Commands", "Launch" }) |k| {
+                if (eo.get(k)) |v| {
+                    if (v != .null) {
+                        const raw = try std.json.Stringify.valueAlloc(a, v, .{});
+                        defer a.free(raw);
+                        try rb.fieldRaw(a, &f, k, raw);
+                    }
+                }
+            }
+        }
+    }
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+const ProbeJob = struct {
+    a: Allocator,
+    spec: *const RuntimeSpec,
+    configured: []const u8,
+    dirs: []const []const u8,
+    child_env: *const std.process.Environ.Map,
+    settings: ?std.json.Value,
+    data_dir: []const u8,
+    timeout_ms: i64,
+    probe_network: bool,
+    probe_auth_cli: bool,
+    result: ProbeResult = .{},
+    failure: ?anyerror = null,
+
+    fn run(job: *ProbeJob) void {
+        job.result = probeRuntimeAlloc(
+            job.a,
+            job.spec,
+            job.configured,
+            job.dirs,
+            job.child_env,
+            job.settings,
+            job.data_dir,
+            job.timeout_ms,
+            job.probe_network,
+            job.probe_auth_cli,
+        ) catch |err| {
+            job.failure = err;
+            return;
+        };
+    }
+};
+
+fn configuredExecutable(settings: ?std.json.Value, id: []const u8) []const u8 {
+    const root = settings orelse return "";
+    if (root != .object) return "";
+    const s = root.object.get("settings") orelse root;
+    if (s != .object) return "";
+    const rts = s.object.get("runtimes") orelse return "";
+    if (rts != .object) return "";
+    const rt = rts.object.get(id) orelse return "";
+    if (rt != .object) return "";
+    const exe = rt.object.get("executable") orelse return "";
+    return if (exe == .string) exe.string else "";
+}
+
+/// Probe every runtime (concurrently) and return the `probe` RPC map
+/// `{ "<id>": RuntimeInfo, ... }`. `only` restricts re-probing to one runtime (others are
+/// copied from `previous_json`). `settings_json` supplies per-runtime `executable` overrides.
+pub fn probeAllJsonAlloc(a: Allocator, data_dir: []const u8, previous_json: []const u8, settings_json: []const u8, only: []const u8, timeout_ms: i64) ![]u8 {
+    var env = try Env.initProcess(a);
+    defer env.deinit();
+    return probeAllWithEnvJsonAlloc(a, &env, data_dir, previous_json, settings_json, only, timeout_ms);
+}
+
+pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const u8, previous_json: []const u8, settings_json: []const u8, only: []const u8, timeout_ms: i64) ![]u8 {
+    var prev = std.json.parseFromSlice(std.json.Value, a, if (previous_json.len > 0) previous_json else "{}", .{}) catch null;
+    defer if (prev) |*p| p.deinit();
+    var settings = std.json.parseFromSlice(std.json.Value, a, if (settings_json.len > 0) settings_json else "{}", .{}) catch null;
+    defer if (settings) |*s| s.deinit();
+    const settings_v: ?std.json.Value = if (settings) |s| s.value else null;
+
+    const dirs = try searchDirsAlloc(a, env);
+    defer freeDirs(a, dirs);
+    var child_env = try env.map.clone(a);
+    defer child_env.deinit();
+    try setSearchPath(a, &child_env, dirs);
+
+    var jobs: [runtime_specs.len]ProbeJob = undefined;
+    var threads: [runtime_specs.len]?std.Thread = @splat(null);
+    var cached: [runtime_specs.len]?std.json.Value = @splat(null);
+    for (&runtime_specs, 0..) |*spec, i| {
+        jobs[i] = .{
+            .a = a,
+            .spec = spec,
+            .configured = configuredExecutable(settings_v, spec.id),
+            .dirs = dirs,
+            .child_env = &child_env,
+            .settings = settings_v,
+            .data_dir = data_dir,
+            .timeout_ms = timeout_ms,
+            .probe_network = env.probe_network,
+            .probe_auth_cli = env.probe_auth_cli,
+        };
+        if (prev) |p| {
+            if (p.value == .object) cached[i] = p.value.object.get(spec.id);
+        }
+        if (only.len > 0 and !std.mem.eql(u8, only, spec.id) and cached[i] != null) continue;
+        threads[i] = std.Thread.spawn(.{}, ProbeJob.run, .{&jobs[i]}) catch blk: {
+            jobs[i].run();
+            break :blk null;
+        };
+    }
+    for (threads) |t| if (t) |th| th.join();
+    defer for (&jobs) |*j| j.result.deinit(a);
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    for (&runtime_specs, 0..) |*spec, i| {
+        if (jobs[i].failure) |err| return err;
+        const prev_entry = cached[i];
+        if (only.len > 0 and !std.mem.eql(u8, only, spec.id)) {
+            if (prev_entry) |entry| {
+                const raw = try std.json.Stringify.valueAlloc(a, entry, .{});
+                defer a.free(raw);
+                try rb.fieldRaw(a, &f, spec.id, raw);
+                continue;
+            }
+        }
+        const info = try infoJsonAlloc(a, spec, &jobs[i].result, prev_entry);
+        defer a.free(info);
+        try rb.fieldRaw(a, &f, spec.id, info);
+    }
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// Keep the list_agents wire format while exposing only verified installations.
+pub fn availableAgentsJsonAlloc(a: Allocator, catalog: []const u8) ![]u8 {
+    const parsed = try shared.protocol.parse(std.json.ArrayHashMap(struct { Available: bool = false }), a, catalog);
+    defer parsed.deinit();
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer ids.deinit(a);
+    for ([_][]const u8{ "codex", "claude", "pi", "dim", "agy" }) |id| {
+        if (parsed.value.map.get(id)) |info| {
+            if (info.Available) try ids.append(a, id);
+        }
+    }
+    return std.json.Stringify.valueAlloc(a, .{ .agents = ids.items }, .{});
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+test "Env reads process environment with case-insensitive keys on Windows" {
+    var env = try Env.initProcess(testing.allocator);
+    defer env.deinit();
+    try testing.expect(env.get("PATH") != null);
+    if (is_windows) {
+        try testing.expect(env.get("path") != null);
+        try testing.expect(env.get("USERPROFILE") != null);
+    }
+}
+
+test "resolveInDirs prefers native .exe over earlier .cmd shim and skips .ps1" {
+    if (!is_windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDir(io, "one", .default_dir);
+    try tmp.dir.createDir(io, "two", .default_dir);
+    const d1 = try tmp.dir.realPathFileAlloc(io, "one", a);
+    defer a.free(d1);
+    const d2 = try tmp.dir.realPathFileAlloc(io, "two", a);
+    defer a.free(d2);
+    try tmp.dir.writeFile(io, .{ .sub_path = "one/fakeagent.ps1", .data = "Write-Output hi" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "one/fakeagent.cmd", .data = "@echo off\r\necho 9.9.9\r\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "two/fakeagent.exe", .data = "MZ" });
+    const dirs = [_][]const u8{ d1, d2 };
+    const got = (try resolveInDirsAlloc(a, "fakeagent", &dirs, ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.PS1")).?;
+    defer a.free(got);
+    try testing.expect(std.mem.endsWith(u8, got, "fakeagent.exe"));
+    try testing.expect(std.mem.startsWith(u8, got, d2));
+
+    // Only a .ps1 => not spawnable => not found; with a .cmd shim => found.
+    try tmp.dir.writeFile(io, .{ .sub_path = "one/onlyps.ps1", .data = "x" });
+    try testing.expect((try resolveInDirsAlloc(a, "onlyps", &dirs, ".COM;.EXE;.PS1")) == null);
+    const shim = (try resolveInDirsAlloc(a, "fakeagent", &[_][]const u8{d1}, ".COM;.EXE;.BAT;.CMD")).?;
+    defer a.free(shim);
+    try testing.expect(std.ascii.endsWithIgnoreCase(shim, "fakeagent.cmd"));
+    // Missing entirely.
+    try testing.expect((try resolveInDirsAlloc(a, "definitely-not-a-cli-xyz", &dirs, null)) == null);
+}
+
+test "searchDirs includes PATH entries and npm global shim folder" {
+    const a = testing.allocator;
+    var env = Env.initEmpty(a);
+    defer env.deinit();
+    if (is_windows) {
+        try env.map.put("Path", "C:\\one;\"C:\\two\";;C:\\ONE\\");
+        try env.map.put("APPDATA", "C:\\Users\\u\\AppData\\Roaming");
+        try env.map.put("USERPROFILE", "C:\\Users\\u");
+    } else {
+        try env.map.put("PATH", "/one:/two::/one/");
+        try env.map.put("HOME", "/home/u");
+    }
+    const dirs = try searchDirsAlloc(a, &env);
+    defer freeDirs(a, dirs);
+    try testing.expect(dirs.len >= 3);
+    try testing.expectEqualStrings(if (is_windows) "C:\\one" else "/one", dirs[0]);
+    try testing.expectEqualStrings(if (is_windows) "C:\\two" else "/two", dirs[1]);
+    var saw_npm = false;
+    var saw_local = false;
+    for (dirs) |d| {
+        if (is_windows and std.mem.eql(u8, d, "C:\\Users\\u\\AppData\\Roaming\\npm")) saw_npm = true;
+        if (std.mem.endsWith(u8, d, if (is_windows) "\\.local\\bin" else "/.local/bin")) saw_local = true;
+    }
+    if (is_windows) try testing.expect(saw_npm);
+    try testing.expect(saw_local);
+    // ";C:\ONE\" deduplicated against "C:\one" (case-insensitive on Windows).
+    var ones: usize = 0;
+    for (dirs) |d| {
+        if (eqlPath(d, if (is_windows) "C:\\one" else "/one")) ones += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), ones);
+}
+
+test "probe reports available runtime with path+version and unavailable runtime with diagnostic" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "agent tools & %TEMP%", .default_dir);
+    const d = try tmp.dir.realPathFileAlloc(io, "agent tools & %TEMP%", a);
+    defer a.free(d);
+    const name = if (is_windows) "codex.cmd" else "codex";
+    const path = try std.fs.path.join(a, &.{ d, name });
+    defer a.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = if (is_windows) "@echo off\r\necho codex-cli 9.8.7\r\n" else "#!/bin/sh\necho codex-cli 9.8.7\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    var env = Env.initEmpty(a);
+    defer env.deinit();
+    try env.map.put("PATH", d);
+    try env.map.put("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    var penv = try Env.initProcess(a);
+    defer penv.deinit();
+    if (penv.get("SystemRoot")) |sr| try env.map.put("SystemRoot", sr);
+    if (penv.get("ComSpec")) |cs| try env.map.put("ComSpec", cs);
+
+    const spec = findSpec("codex").?;
+    var r = try probeRuntimeAlloc(a, spec, "", &.{d}, &env.map, null, "", 5000, false, false);
+    defer r.deinit(a);
+    try testing.expect(r.available);
+    try testing.expectEqualStrings(path, r.path);
+    try testing.expectEqualStrings("codex-cli 9.8.7", r.version);
+
+    const info = try infoJsonAlloc(a, spec, &r, null);
+    defer a.free(info);
+    const P = struct { ID: []const u8 = "", Name: []const u8 = "", Path: []const u8 = "", Version: []const u8 = "", Available: bool = false };
+    const parsed = try std.json.parseFromSlice(P, a, info, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try testing.expect(parsed.value.Available);
+    try testing.expectEqualStrings("Codex", parsed.value.Name);
+    try testing.expectEqualStrings("codex-cli 9.8.7", parsed.value.Version);
+
+    var missing = try probeRuntimeAlloc(a, findSpec("claude").?, "", &.{d}, &env.map, null, "", 5000, false, false);
+    defer missing.deinit(a);
+    try testing.expect(!missing.available);
+    try testing.expect(missing.diagnostic.len > 0);
+}
+
+test "infoJson recomputes UpdateAvailable against cached LatestVersion when version changes" {
+    const a = testing.allocator;
+    const spec = findSpec("codex").?;
+    var extra = try std.json.parseFromSlice(std.json.Value, a, "{\"LatestVersion\":\"0.175.0\",\"UpdateAvailable\":false}", .{});
+    defer extra.deinit();
+
+    var r: ProbeResult = .{
+        .path = try a.dupe(u8, "/usr/bin/codex"),
+        .version = try a.dupe(u8, "codex-cli 0.174.0"),
+        .available = true,
+    };
+    defer r.deinit(a);
+    const info = try infoJsonAlloc(a, spec, &r, extra.value);
+    defer a.free(info);
+    const P = struct { LatestVersion: []const u8 = "", UpdateAvailable: bool = false };
+    const parsed = try std.json.parseFromSlice(P, a, info, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try testing.expectEqualStrings("0.175.0", parsed.value.LatestVersion);
+    try testing.expect(parsed.value.UpdateAvailable);
+}
+
+test "probeAll preserves cached catalog fields and skips non-selected runtimes" {
+    const a = testing.allocator;
+    var env = Env.initEmpty(a);
+    defer env.deinit();
+    try env.map.put("PATH", if (is_windows) "C:\\definitely\\missing" else "/definitely/missing");
+    const prev =
+        \\{"pi":{"ID":"pi","Name":"Pi","Available":true,"Path":"/x/pi","Models":[{"ID":"m1"}]}}
+    ;
+    const out = try probeAllWithEnvJsonAlloc(a, &env, "", prev, "{\"runtimes\":{\"codex\":{\"executable\":\"/missing/kephal-test-agent\"}}}", "codex", 1000);
+    defer a.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out, .{});
+    defer parsed.deinit();
+    for (runtime_specs) |s| try testing.expect(parsed.value.object.get(s.id) != null);
+    // pi untouched (not selected), codex re-probed and missing.
+    try testing.expect(parsed.value.object.get("pi").?.object.get("Models") != null);
+    try testing.expect(!parsed.value.object.get("codex").?.object.get("Available").?.bool);
+    const agents = try availableAgentsJsonAlloc(a, out);
+    defer a.free(agents);
+    try testing.expect(std.mem.indexOf(u8, agents, "\"pi\"") != null);
+    try testing.expect(std.mem.indexOf(u8, agents, "\"codex\"") == null);
+}

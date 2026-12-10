@@ -16,11 +16,13 @@ pub const cef_backend = @import("cef_backend.zig");
 pub const server = @import("server.zig");
 
 fn writeStdout(s: []const u8) void {
-    _ = std.c.write(1, s.ptr, s.len);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.File.stdout().writeStreamingAll(io, s) catch {};
 }
 
 fn writeStderr(s: []const u8) void {
-    _ = std.c.write(2, s.ptr, s.len);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.File.stderr().writeStreamingAll(io, s) catch {};
 }
 
 pub fn main(init: std.process.Init) void {

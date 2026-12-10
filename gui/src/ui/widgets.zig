@@ -11,11 +11,24 @@ pub const paintLiquidGlassBevel = glass.paintLiquidGlassBevel;
 pub const paintIslandGlass = glass.paintIslandGlass;
 pub const paintFloatingGlass = glass.paintFloatingGlass;
 pub const paintLiquidActivePill = glass.paintLiquidActivePill;
+pub const choiceTrackColors = glass.choiceTrackColors;
 pub const liquidGlassBorder = glass.liquidGlassBorder;
 pub const liquidGlassShadow = glass.liquidGlassShadow;
+pub const glassCardFill = glass.glassCardFill;
+pub const glassCardBorder = glass.glassCardBorder;
+pub const glassCardShadow = glass.glassCardShadow;
+pub const glassControlBg = glass.glassControlBg;
+pub const glassHoverBg = glass.glassHoverBg;
+pub const glassHoverBorder = glass.glassHoverBorder;
+pub const glassTrackBg = glass.glassTrackBg;
+pub const glassActivePillBg = glass.glassActivePillBg;
+pub const paintGlassRowHighlight = glass.paintGlassRowHighlight;
+pub const paintLiquidMenuHighlight = glass.paintLiquidMenuHighlight;
+pub const paintFloatingDockTopCatchlight = glass.paintFloatingDockTopCatchlight;
 pub const IslandKind = glass.IslandKind;
 pub const OverlayKind = glass.OverlayKind;
 pub const paintOverlayGlass = glass.paintOverlayGlass;
+pub const paintOverlayGlassMinOpacity = glass.paintOverlayGlassMinOpacity;
 pub const floatingDockGlassTint = glass.floatingDockGlassTint;
 pub const floatingDockGlassBorder = glass.floatingDockGlassBorder;
 pub const floatingDockGlassShadow = glass.floatingDockGlassShadow;
@@ -49,7 +62,7 @@ pub fn systemReducesTransparency() bool {
 }
 pub fn numericWeight(comptime value: u16) FontWeight {
     if (@hasDecl(FontWeight, "fromNumeric")) return FontWeight.fromNumeric(value);
-    return if (value < 450) .regular else if (value < 550) .medium else if (value < 650) .semibold else .bold;
+    return if (value < 450) .regular else if (value < 600) .medium else if (value < 650) .semibold else .bold;
 }
 pub const LabelOptions = ctx.LabelOptions;
 pub const IconId = @import("icon_renderer.zig").IconId;
@@ -125,7 +138,7 @@ fn surface(c: *UiContext, v: Interaction, base: Color) Color {
     return if (v.pressed) theme.mix(base, c.palette.surface_pressed, 0.6) else if (v.hovered) theme.mix(base, c.palette.surface_hover, 0.45) else base;
 }
 fn ring(c: *UiContext, v: Interaction, r: Rect, radius: f32) !void {
-    if (v.focused) try c.border(r, radius, clear, c.palette.focus, 1.5);
+    if (v.focused and c.focus_visible) try c.border(r, radius, clear, c.palette.focus, 1.5);
 }
 fn square(r: Rect, size: f32) Rect {
     return rect(r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size, size);
@@ -144,47 +157,191 @@ fn spinner(c: *UiContext, r: Rect, ink: Color) !void {
 pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
     const v = try c.control(id, r, !p.disabled and !p.loading);
     const pal = &c.palette;
-    const base = switch (p.variant) {
-        .primary => pal.primary_fill,
-        .secondary => pal.surface_raised,
-        .danger => pal.danger,
-        .ghost => clear,
-        .subtle => pal.surface,
-        .accent_pill => pal.accent_surface,
+    const white = theme.hex(0xffffff);
+    const black = theme.hex(0x000000);
+    const radius: f32 = if (p.variant == .accent_pill)
+        r.h / 2
+    else if (r.h <= 26)
+        6
+    else if (r.h >= 34)
+        10
+    else
+        8;
+    const font_px: f32 = if (r.h <= 26) 11.5 else if (r.h >= 34) 13 else if (p.variant == .primary) 12.5 else 12;
+    const weight: FontWeight = switch (p.variant) {
+        .primary, .danger => numericWeight(600),
+        else => numericWeight(560),
     };
-    const ink = if (p.disabled) pal.text_subtle else switch (p.variant) {
-        .primary, .danger => pal.primary_fg,
+    const alpha_mul: f32 = if (p.disabled) 0.42 else 1.0;
+    const ink_base = switch (p.variant) {
+        .primary, .danger => white,
         .accent_pill => pal.accent,
         else => pal.text,
     };
-    const radius = if (p.variant == .accent_pill) r.h / 2 else @min(9, r.h / 3);
-    try c.border(r, radius, if (p.disabled) pal.surface else surface(c, v, base), if (p.variant == .secondary) pal.border else clear, 1);
+    const ink = if (p.disabled) theme.withAlpha(ink_base, ink_base[3] * alpha_mul) else ink_base;
+    const icon_ink_base = switch (p.variant) {
+        .primary, .danger => white,
+        .accent_pill => pal.accent,
+        .secondary, .ghost, .subtle => if (v.hovered or v.pressed) pal.text else pal.icon_muted,
+    };
+    const icon_ink = if (p.disabled) theme.withAlpha(icon_ink_base, icon_ink_base[3] * alpha_mul) else icon_ink_base;
+
+    switch (p.variant) {
+        .primary => {
+            var c0 = pal.send_grad[0];
+            var c1 = pal.send_grad[1];
+            if (!p.disabled) {
+                if (v.pressed) {
+                    c0 = theme.mix(c0, black, 0.08);
+                    c1 = theme.mix(c1, black, 0.08);
+                } else if (v.hovered) {
+                    c0 = theme.mix(c0, white, 0.08);
+                    c1 = theme.mix(c1, white, 0.08);
+                }
+                const q = c.pixels(r);
+                var sh = q;
+                sh[1] += 2 * c.scale;
+                try c.scene.shadow(sh, radius * c.scale, theme.withAlpha(pal.send_grad[0], 0.32), 7 * c.scale, q, false);
+            } else {
+                c0 = theme.withAlpha(c0, alpha_mul);
+                c1 = theme.withAlpha(c1, alpha_mul);
+            }
+            const q = c.pixels(r);
+            const dx = @sin(135.0 * std.math.pi / 180.0);
+            const dy = -@cos(135.0 * std.math.pi / 180.0);
+            const half = (@abs(q[2] * dx) + @abs(q[3] * dy)) / 2;
+            const cx = q[0] + q[2] / 2;
+            const cy = q[1] + q[3] / 2;
+            try c.scene.gradient(q, radius * c.scale, false, .{ cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half }, &.{
+                .{ .at = 0, .color = c0 },
+                .{ .at = 1, .color = c1 },
+            });
+            if (r.w > 4) try c.box(rect(r.x + 2, r.y + 0.5, r.w - 4, 1), 0.5, theme.withAlpha(white, 0.24 * alpha_mul));
+        },
+        .danger => {
+            var fill = pal.danger;
+            if (!p.disabled) {
+                if (v.pressed) {
+                    fill = theme.mix(fill, black, 0.12);
+                } else if (v.hovered) {
+                    fill = theme.mix(fill, white, 0.08);
+                }
+                const q = c.pixels(r);
+                var sh = q;
+                sh[1] += 2 * c.scale;
+                try c.scene.shadow(sh, radius * c.scale, theme.withAlpha(pal.danger, 0.32), 6 * c.scale, q, false);
+            } else {
+                fill = theme.withAlpha(fill, alpha_mul);
+            }
+            try c.box(r, radius, fill);
+        },
+        .secondary => {
+            const fill = if (p.disabled)
+                theme.withAlpha(pal.surface, pal.surface[3] * alpha_mul)
+            else if (v.pressed)
+                pal.surface_pressed
+            else if (v.hovered)
+                pal.surface_hover
+            else
+                pal.surface_raised;
+            const edge = if (p.disabled)
+                theme.withAlpha(pal.border, pal.border[3] * alpha_mul)
+            else if (v.hovered or v.pressed)
+                pal.border_strong
+            else
+                pal.border;
+            try c.border(r, radius, fill, edge, 1);
+        },
+        .ghost => {
+            const fill = if (p.disabled)
+                clear
+            else if (v.pressed)
+                pal.surface_pressed
+            else if (v.hovered)
+                glass.glassHoverBg(pal.*)
+            else
+                clear;
+            const edge = if (!p.disabled and v.hovered) glass.glassHoverBorder(pal.*) else clear;
+            if (fill[3] > 0.001 or edge[3] > 0.001) try c.border(r, radius, fill, edge, 1);
+        },
+        .subtle => {
+            const fill = if (p.disabled)
+                theme.withAlpha(pal.surface, pal.surface[3] * alpha_mul)
+            else if (v.pressed)
+                pal.surface_pressed
+            else
+                glass.glassControlBg(pal.*, v.hovered);
+            const edge = if (!p.disabled and (v.hovered or v.pressed)) glass.glassHoverBorder(pal.*) else clear;
+            try c.border(r, radius, fill, edge, 1);
+        },
+        .accent_pill => {
+            const base = pal.accent_surface;
+            const fill = if (p.disabled) theme.withAlpha(base, base[3] * alpha_mul) else surface(c, v, base);
+            try c.border(r, radius, fill, clear, 1);
+        },
+    }
     try ring(c, v, r, radius);
-    const size = @min(18, @max(0, r.h - 6));
-    var label_rect = r.inset(.symmetric(8, 0));
-    if (p.leading != null or p.mark != null or p.loading) {
-        const slot = if (p.label.len == 0 and p.trailing == null) square(r, size) else rect(label_rect.x, r.y + (r.h - size) / 2, size, size);
+    const size = if (r.h <= 26) @as(f32, 12) else if (r.h >= 34) @as(f32, 14.5) else 13.5;
+    const icon_side = @min(size, @max(0, r.h - 6));
+    const pad_x: f32 = if (r.h <= 26) 9 else 10;
+    var label_rect = r.inset(.symmetric(@min(pad_x, r.w * 0.25), 0));
+    const has_leading = p.leading != null or p.mark != null or p.loading;
+    if (has_leading and p.trailing == null and p.label.len > 0) {
+        const gap: f32 = 5.5;
+        const avail_w = @max(0, label_rect.w - icon_side - gap);
+        const tw = @min(avail_w, try labelWidth(c, p.label, font_px, weight));
+        const start_x = label_rect.x + @max(0, (label_rect.w - (icon_side + gap + tw)) / 2);
+        const slot = rect(start_x, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
         if (p.loading) {
             try spinner(c, slot, ink);
-        } else if (p.mark) |mark| try mark.paint(c, slot) else try c.icon(p.leading.?, slot, ink);
-        label_rect.x += size + 5;
-        label_rect.w -= size + 5;
+        } else if (p.mark) |mark| try mark.paint(c, slot) else try c.icon(p.leading.?, slot, icon_ink);
+        const text_r = rect(start_x + icon_side + gap, label_rect.y, @max(0, label_rect.right() - (start_x + icon_side + gap)), label_rect.h);
+        try c.labelWeight(text_r, p.label, font_px, weight, ink, false);
+        return v;
+    }
+    if (has_leading) {
+        const slot = if (p.label.len == 0 and p.trailing == null) square(r, icon_side) else rect(label_rect.x, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
+        if (p.loading) {
+            try spinner(c, slot, ink);
+        } else if (p.mark) |mark| try mark.paint(c, slot) else try c.icon(p.leading.?, slot, icon_ink);
+        label_rect.x += icon_side + 5.5;
+        label_rect.w = @max(0, label_rect.w - (icon_side + 5.5));
     }
     if (p.trailing) |icon| {
-        try c.icon(icon, rect(r.right() - 8 - size, r.y + (r.h - size) / 2, size, size), ink);
-        label_rect.w -= size + 5;
+        try c.icon(icon, rect(r.right() - 8 - icon_side, r.y + (r.h - icon_side) / 2, icon_side, icon_side), icon_ink);
+        label_rect.w = @max(0, label_rect.w - (icon_side + 5.5));
     }
-    if (v.pressed) label_rect.y += 1;
-    try c.labelWeight(label_rect, p.label, 12.5, .medium, ink, true);
+    try c.labelWeight(label_rect, p.label, font_px, weight, ink, true);
     return v;
 }
 pub fn iconButton(c: *UiContext, id: u64, r: Rect, icon: IconId, opts: IconButtonOptions) !Interaction {
     const v = try c.control(id, r, !opts.disabled);
+    const p = c.palette;
     const radius = if (opts.pill) r.h / 2 else @min(8, r.h / 3);
-    try c.box(r, radius, surface(c, v, if (opts.active) c.palette.accent_surface else clear));
+    if (!opts.disabled) {
+        if (opts.active) {
+            try c.border(r, radius, glass.glassActivePillBg(p), theme.withAlpha(p.accent, 0.28), 1);
+        } else if (v.pressed) {
+            try c.border(r, radius, p.surface_pressed, glass.glassHoverBorder(p), 1);
+        } else if (v.hovered) {
+            try c.border(r, radius, glass.glassHoverBg(p), glass.glassHoverBorder(p), 1);
+        }
+    } else if (opts.active) {
+        const bg = glass.glassActivePillBg(p);
+        try c.border(r, radius, theme.withAlpha(bg, bg[3] * 0.42), theme.withAlpha(p.accent, 0.14), 1);
+    }
     try ring(c, v, r, radius);
-    const icon_side = opts.icon_size orelse @min(18, @min(r.w, r.h));
-    const icon_ink = if (opts.disabled) c.palette.text_subtle else if (opts.icon_color) |col| col else if (opts.active) c.palette.accent else c.palette.text;
+    const icon_side = opts.icon_size orelse std.math.clamp(@min(r.w, r.h) * 0.50, 12, 15);
+    const icon_ink = if (opts.disabled)
+        theme.withAlpha(p.icon_muted, p.icon_muted[3] * 0.42)
+    else if (opts.icon_color) |col|
+        col
+    else if (opts.active)
+        p.accent
+    else if (v.hovered or v.pressed)
+        p.text
+    else
+        p.icon_muted;
     try c.icon(icon, square(r, icon_side), icon_ink);
     if (v.hovered and opts.tooltip.len > 0) {
         const elapsed = c.now - c.hover_since;
@@ -341,16 +498,19 @@ pub fn switchToggle(c: *UiContext, id: u64, r: Rect, checked: bool) !ToggleResul
     const v = try c.control(id, r, true);
     const next = checked != v.clicked;
     const t = try c.springWith(id, 0.20, 0.12, 0.0005, if (next) 1 else 0);
+    const pos = std.math.clamp(t, 0, 1);
     const p = c.palette;
     const track = rect(r.x + (r.w - 32) / 2, r.y + (r.h - 18) / 2, 32, 18);
-    const off = if (p.dark) theme.rgba(255, 255, 255, 0.16) else theme.rgba(30, 36, 48, 0.14);
-    try c.border(track, 9, off, p.border_subtle, 1);
+    const trk = glass.choiceTrackColors(p);
+    const base_border = if (v.hovered) p.border_strong else trk.rim;
+    try c.box(track, 9, trk.bg);
     const q = c.pixels(track);
-    if (t > 0) try c.scene.gradient(q, 9 * c.scale, false, .{ q[0], q[1], q[0] + q[2], q[1] }, &.{
-        .{ .at = 0, .color = theme.withAlpha(p.send_grad[0], @min(1, t)) },
-        .{ .at = 1, .color = theme.withAlpha(p.send_grad[1], @min(1, t)) },
+    if (pos > 0) try c.scene.gradient(q, 9 * c.scale, false, .{ q[0], q[1], q[0] + q[2], q[1] }, &.{
+        .{ .at = 0, .color = theme.withAlpha(p.send_grad[0], pos) },
+        .{ .at = 1, .color = theme.withAlpha(p.send_grad[1], pos) },
     });
-    const knob = rect(track.x + 3 + 14 * t, track.y + 3, 12, 12);
+    try c.border(track, 9, clear, theme.mix(base_border, theme.withAlpha(p.accent, 0.55), pos), 1);
+    const knob = rect(track.x + 3 + 14 * pos, track.y + 3, 12, 12);
     const kq = c.pixels(knob);
     try c.scene.shadow(.{ kq[0], kq[1] + c.scale, kq[2], kq[3] }, 6 * c.scale, theme.rgba(0, 0, 0, 0.28), 1.5 * c.scale, kq, false);
     try c.box(knob, 6, theme.hex(0xffffff));
@@ -360,12 +520,25 @@ pub fn switchToggle(c: *UiContext, id: u64, r: Rect, checked: bool) !ToggleResul
 pub fn checkbox(c: *UiContext, id: u64, r: Rect, checked: bool, label: []const u8) !ToggleResult {
     const v = try c.control(id, r, true);
     const next = checked != v.clicked;
-    const d = @min(19, @min(r.w, r.h));
+    const d = @min(15, @min(r.w, r.h));
     const tile = rect(r.x, r.y + (r.h - d) / 2, d, d);
-    try c.border(tile, 4, surface(c, v, if (next) c.palette.accent_fill else c.palette.surface), c.palette.border_strong, 1);
-    if (next) try c.icon(.check, tile.inset(.all(2)), c.palette.accent_fg);
+    if (next) {
+        const q = c.pixels(tile);
+        const dx = @sin(135.0 * std.math.pi / 180.0);
+        const dy = -@cos(135.0 * std.math.pi / 180.0);
+        const half = (@abs(q[2] * dx) + @abs(q[3] * dy)) / 2;
+        const cx = q[0] + q[2] / 2;
+        const cy = q[1] + q[3] / 2;
+        try c.scene.gradient(q, 4 * c.scale, false, .{ cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half }, &.{
+            .{ .at = 0, .color = c.palette.send_grad[0] },
+            .{ .at = 1, .color = c.palette.send_grad[1] },
+        });
+        try c.icon(.check, square(tile, @min(10, d - 2)), theme.hex(0xffffff));
+    } else {
+        try c.border(tile, 4, if (v.hovered) glass.glassHoverBg(c.palette) else clear, c.palette.border_strong, 1.5);
+    }
     try ring(c, v, tile, 4);
-    try c.label(rect(tile.right() + 7, r.y, r.w - d - 7, r.h), label, 12.5, c.palette.text, false);
+    try c.label(rect(tile.right() + 7, r.y, @max(0, r.w - d - 7), r.h), label, 12, c.palette.text, false);
     return .{ .changed = v.clicked, .checked = next };
 }
 pub fn slider(c: *UiContext, id: u64, r: Rect, value: f32, o: SliderOptions) !SliderResult {
@@ -391,11 +564,15 @@ pub fn slider(c: *UiContext, id: u64, r: Rect, value: f32, o: SliderOptions) !Sl
         }
     };
     const y = r.y + r.h / 2;
-    try c.box(rect(start, y - 2, width, 4), 2, c.palette.surface_raised);
+    const trk = glass.choiceTrackColors(c.palette);
+    try c.box(rect(start, y - 2, width, 4), 2, trk.bg);
     try c.box(rect(start, y - 2, width * next, 4), 2, c.palette.accent_fill);
-    const thumb = rect(start + next * width - 7, y - 7, 14, 14);
-    try c.border(thumb, 7, surface(c, v, c.palette.accent_fill), c.palette.accent, 1);
-    try ring(c, v, thumb, 7);
+    const thumb_d: f32 = if (v.pressed) 15.6 else if (v.hovered) 14.8 else 14.0;
+    const thumb = rect(start + next * width - thumb_d / 2, y - thumb_d / 2, thumb_d, thumb_d);
+    const tq = c.pixels(thumb);
+    try c.scene.shadow(.{ tq[0], tq[1] + 1.5 * c.scale, tq[2], tq[3] }, (thumb_d / 2) * c.scale, theme.rgba(0, 0, 0, if (c.palette.dark) 0.42 else 0.22), 3 * c.scale, tq, false);
+    try c.border(thumb, thumb_d / 2, theme.hex(0xffffff), if (v.hovered or v.pressed) c.palette.accent else c.palette.border, 1);
+    try ring(c, v, thumb, thumb_d / 2);
     if (o.show_value) {
         var buf: [12]u8 = undefined;
         try badge(c, rect(r.right() - label_w, y - 10, label_w, 20), try std.fmt.bufPrint(&buf, "{d}%", .{@as(u32, @intFromFloat(@round(100 * next)))}), .accent);
@@ -431,75 +608,97 @@ fn labelWidth(c: *UiContext, text: []const u8, px: f32, weight: FontWeight) !f32
     return line.metrics.width / c.scale;
 }
 fn itemSurface(c: *UiContext, id: u64, r: Rect, selected: bool) !void {
-    if (c.pressed == id or (c.hovered == id and !selected)) try c.box(r, 8, if (c.pressed == id) c.palette.surface_pressed else c.palette.surface_hover);
-    if (c.layout.focused == id) try c.border(r, 8, clear, c.palette.focus, 1);
+    if (c.pressed == id) {
+        try c.box(r, r.h / 2, c.palette.surface_pressed);
+    } else if (c.hovered == id and !selected) {
+        try c.box(r, r.h / 2, glass.glassHoverBg(c.palette));
+    }
+    if (c.layout.focused == id and c.focus_visible) try c.border(r, r.h / 2, clear, c.palette.focus, 1);
 }
 pub fn segmentedControl(c: *UiContext, id: u64, r: Rect, labels: []const []const u8, active: usize) !IndexResult {
     if (labels.len == 0) return .{ .index = active, .changed = false };
-    const track = rect(r.x, r.y + (r.h - 31) / 2, r.w, 31);
-    const inner = track.inset(.all(2.5));
+    const track_h: f32 = if (r.h < 30.5) r.h else 31;
+    const inset_pad: f32 = if (track_h < 28) 2.0 else 2.5;
+    const track = rect(r.x, r.y + (r.h - track_h) / 2, r.w, track_h);
+    const inner = track.inset(.all(inset_pad));
+    const gap: f32 = if (labels.len > 1) 2 else 0;
+    const total_gap = gap * num(labels.len - 1);
+    const avail_w = @max(1, inner.w - total_gap);
     const pad_x: f32 = 10;
     const tiles = try c.temp().alloc(Rect, labels.len);
+    const label_ws = try c.temp().alloc(f32, labels.len);
     var natural: f32 = 0;
-    for (labels, tiles) |label, *tile| {
+    for (labels, tiles, label_ws) |label, *tile, *lw| {
         tile.* = inner;
-        tile.w = 2 * pad_x + try labelWidth(c, label, 12, numericWeight(540));
+        lw.* = try labelWidth(c, label, 12, numericWeight(540));
+        tile.w = 2 * pad_x + lw.*;
         natural += tile.w;
     }
-    const extra = @max(0, inner.w - natural) / num(labels.len);
-    const shrink = @min(1, inner.w / natural);
+    const extra = @max(0, avail_w - natural) / num(labels.len);
+    const shrink = @min(1, avail_w / @max(1, natural));
     var x = inner.x;
     for (tiles) |*tile| {
         tile.x = x;
         tile.w = tile.w * shrink + extra;
-        x = tile.right();
+        x = tile.right() + gap;
     }
     const result = try selection(c, id, tiles, active, false);
     const sel = tiles[result.index];
     var pill = try c.elasticPillFor(id, result.index, rect(sel.x - inner.x, sel.y - inner.y, sel.w, sel.h), true, 0.15, c.focus_visible);
     pill.x += inner.x;
     pill.y += inner.y;
-    try c.border(track, track.h / 2, c.palette.surface, c.palette.border_subtle, 1 / c.scale);
+    const trk = glass.choiceTrackColors(c.palette);
+    try c.border(track, track.h / 2, trk.bg, trk.rim, 1);
     try glass.paintLiquidActivePill(c, pill, inner.h / 2, 1);
-    for (labels, tiles, 0..) |label, tile, i| {
+    for (labels, tiles, label_ws, 0..) |label, tile, lw, i| {
         const key = childId(id, i);
         const selected = i == result.index;
-        if (!selected and c.hovered == key) try c.box(tile, tile.h / 2, c.palette.surface_hover);
+        const hovered = c.hovered == key;
+        if (!selected and hovered) {
+            try c.box(tile, tile.h / 2, glass.glassHoverBg(c.palette));
+        }
         try ring(c, .{ .focused = c.layout.focused == key }, tile, tile.h / 2);
-        try c.labelWeight(tile.inset(.symmetric(pad_x * shrink, 0)), label, 12, numericWeight(540), if (selected) c.palette.text else c.palette.text_muted, true);
+        const eff_pad = @min(pad_x, @max(@as(f32, 3), (tile.w - lw) * 0.5));
+        try c.labelWeight(tile.inset(.symmetric(eff_pad, 0)), label, 12, numericWeight(540), if (selected or hovered) c.palette.text else c.palette.text_muted, true);
     }
     return result;
 }
 pub fn tabs(c: *UiContext, id: u64, r: Rect, items: []const Tab, active: usize, orientation: Orientation) !IndexResult {
     if (items.len == 0) return .{ .index = active, .changed = false };
     const vertical = orientation == .vertical;
+    const track_rad = if (vertical) @as(f32, 12) else r.h / 2;
+    const trk = glass.choiceTrackColors(c.palette);
+    try c.border(r, track_rad, trk.bg, trk.rim, 1);
+    const inner = r.inset(.all(2.5));
     const tiles = try c.temp().alloc(Rect, items.len);
-    for (tiles, 0..) |*tile, i| tile.* = segment(r, num(i), items.len, vertical);
+    for (tiles, 0..) |*tile, i| tile.* = segment(inner, num(i), items.len, vertical);
     const result = try selection(c, id, tiles, active, vertical);
-    const sel_tile = tiles[result.index].inset(.all(2));
-    var pill = try c.elasticPillFor(id, result.index, rect(sel_tile.x - r.x, sel_tile.y - r.y, sel_tile.w, sel_tile.h), !vertical, 0.10, c.focus_visible);
-    pill.x += r.x;
-    pill.y += r.y;
-    try c.box(pill, 8, c.palette.accent_surface);
-    for (items, tiles, 0..) |item, bounds, i| {
-        const tile = bounds.inset(.all(2));
+    const sel_tile = tiles[result.index];
+    var pill = try c.elasticPillFor(id, result.index, rect(sel_tile.x - inner.x, sel_tile.y - inner.y, sel_tile.w, sel_tile.h), !vertical, 0.15, c.focus_visible);
+    pill.x += inner.x;
+    pill.y += inner.y;
+    try glass.paintLiquidActivePill(c, pill, if (vertical) 9 else inner.h / 2, 1);
+    for (items, tiles, 0..) |item, tile, i| {
+        const key = childId(id, i);
         const selected = i == result.index;
-        try itemSurface(c, childId(id, i), tile, selected);
-        const ink = if (selected) c.palette.accent else c.palette.text_muted;
+        const hovered = c.hovered == key;
+        try itemSurface(c, key, tile, selected);
+        const ink = if (selected or hovered) c.palette.text else c.palette.text_muted;
+        const icon_ink = if (selected) c.palette.text else c.palette.icon_muted;
         var content = tile.inset(.symmetric(8, 0));
         if (item.icon) |icon| {
-            try c.icon(icon, rect(content.x, tile.y + (tile.h - 16) / 2, 16, 16), ink);
-            content.x += 22;
-            content.w -= 22;
+            try c.icon(icon, rect(content.x, tile.y + (tile.h - 13) / 2, 13, 13), icon_ink);
+            content.x += 18;
+            content.w = @max(0, content.w - 18);
         }
         if (item.badge_count) |count| {
             var buf: [24]u8 = undefined;
             const s = try std.fmt.bufPrint(&buf, "{d}", .{count});
             const bw = num(s.len) * 7 + 12;
             try badge(c, rect(content.right() - bw, tile.y + (tile.h - 18) / 2, bw, 18), s, .neutral);
-            content.w -= bw + 4;
+            content.w = @max(0, content.w - (bw + 4));
         }
-        try c.label(content, item.label, 13, ink, !vertical and item.icon == null);
+        try c.labelWeight(content, item.label, 12, numericWeight(540), ink, !vertical and item.icon == null);
     }
     return result;
 }
@@ -552,6 +751,9 @@ pub const dropdown = @import("widget_overlays.zig").dropdown;
 pub const DropdownIcons = @import("widget_overlays.zig").DropdownIcons;
 pub const dropdownWithIcons = @import("widget_overlays.zig").dropdownWithIcons;
 pub const contextMenu = @import("widget_overlays.zig").contextMenu;
+pub const RichMenuItem = @import("widget_overlays.zig").RichMenuItem;
+pub const RichMenuOptions = @import("widget_overlays.zig").RichMenuOptions;
+pub const richContextMenu = @import("widget_overlays.zig").richContextMenu;
 pub const placePopover = @import("widget_overlays.zig").placePopover;
 pub const popover = @import("widget_overlays.zig").popover;
 pub const popoverMounted = @import("widget_overlays.zig").popoverMounted;
@@ -561,6 +763,7 @@ pub const toastOverlay = @import("widget_overlays.zig").toastOverlay;
 pub const Toast = @import("widget_overlays.zig").Toast;
 pub const textInput = @import("widget_editor.zig").textInput;
 pub const textArea = @import("widget_editor.zig").textArea;
+pub const paintEditContextMenu = @import("widget_editor.zig").paintEditContextMenu;
 pub const EditorOptions = @import("widget_editor.zig").Options;
 pub const EditorResult = @import("widget_editor.zig").Result;
 pub const RowView = *const fn (*UiContext, usize, Rect) anyerror!void;

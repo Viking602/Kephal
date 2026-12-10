@@ -138,7 +138,7 @@ test "preference controls update the resolved material and localized rail filter
     h.s.show(.appearance);
     a.setView(Harness.paint, &h);
     try a.frame();
-    try expectLabel(a, "Appearance", .{ .px = 12, .weight = .semibold });
+    try expectLabel(a, "Appearance", .{ .px = 12, .weight = .medium });
     try click(a, w.childId(m.id("theme"), 1));
     try t.expectEqual(m.Theme.nebula, h.last.?.set_theme_preset);
     for ([_]@import("app").prefs.AppearanceMode{ .system, .light, .dark }, 0..) |mode, i| {
@@ -175,7 +175,7 @@ test "localized shell keeps the two rail groups and breadcrumb around a centered
             [2]m.Str{ "App", "Agents" }
         else
             [2]m.Str{ "应用", "Agent" };
-        for (group_names) |label| try expectLabel(a, label, .{ .px = 11, .weight = .semibold });
+        for (group_names) |label| try expectLabel(a, label, .{ .px = 11, .weight = .medium });
         try expectLabel(a, h.s.tr(.settings), .{ .px = 14.5, .weight = w.numericWeight(650) });
         try expectLabel(a, h.s.tr(.settings), .{ .px = 12, .weight = .medium });
         try expectLabel(a, h.s.tr(.general_appearance), .{ .px = 12, .weight = w.numericWeight(580) });
@@ -335,11 +335,15 @@ test "provider and sandbox edits survive independent snapshot refreshes" {
     try t.expect(wsl.x > host.right() and docker.y > host.bottom());
     try t.expectEqual(host.x, docker.x);
     try click(a, wsl_id);
+    try click(a, m.id("sandbox.network"));
+    h.s.pages[@backingInt(m.SettingsTab.sandbox)].offset = 320;
+    try a.frame();
     try click(a, m.id("sandbox.roots"));
     try a.textInput("/build");
     try a.keyDown(.enter, .{});
     try a.frame();
-    try click(a, m.id("sandbox.network"));
+    h.s.pages[@backingInt(m.SettingsTab.sandbox)].offset = 700;
+    try a.frame();
     try click(a, w.childId(m.id("sandbox.actions"), 0));
     const config = h.last.?.sandbox_test;
     try t.expectEqualStrings("wsl", config.backend);
@@ -350,6 +354,7 @@ test "provider and sandbox edits survive independent snapshot refreshes" {
     try t.expectEqualStrings("/build", config.extra_binds.?[2].path);
     try click(a, w.childId(m.id("sandbox.actions"), 1));
     try t.expect(h.last.? == .sandbox_save);
+    try t.expectEqualStrings("none", h.last.?.sandbox_save.backend);
 }
 
 test "archived sessions expand and collapse independently by project" {
@@ -531,10 +536,16 @@ test "Command Palette and Project Picker fuzzy navigation, activation, dismissal
     try t.expectEqual(@as(f32, 560), picker.w);
     try t.expectEqual(@as(f32, 84), picker.y);
     for (1..5) |page| try t.expectEqual(@as(f32, 52), (try bounds(a, w.childId(m.id("picker.tabs"), page))).h);
+    // Hovering a different source row must NOT hijack keyboard Up/Down selection.
+    const row_clone = try bounds(a, w.childId(m.id("picker.tabs"), 3));
+    try a.moveMouse(row_clone.x + row_clone.w / 2, row_clone.y + row_clone.h / 2);
+    try a.frame();
     try a.keyDown(.down, .{});
+    try a.frame();
+    try t.expectEqual(@as(usize, 1), h.s.picker.selected);
     try a.keyDown(.enter, .{});
     try a.frame();
-    try t.expectEqual(@as(u8, 2), h.s.picker_tab);
+    try t.expectEqual(@as(u8, 1), h.s.picker_tab);
     try a.frame();
     try click(a, m.id("picker.back"));
     try a.frame();
@@ -548,6 +559,45 @@ test "Command Palette and Project Picker fuzzy navigation, activation, dismissal
     try a.frame();
     try t.expect(h.last.? == .close_project_picker);
     try t.expectEqual(@as(?u64, opener), a.ctx.layout.focused);
+
+    // Local folder fast directory browser: typing directory path, Up/Down selection, Tab/Enter browse & submit.
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(t.io, "alpha-app");
+    try tmp_dir.dir.createDirPath(t.io, "beta-lib");
+    const tmp_abs = try tmp_dir.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(tmp_abs);
+    const tmp_slash = try t.allocator.dupe(u8, tmp_abs);
+    defer t.allocator.free(tmp_slash);
+    for (tmp_slash) |*ch| if (ch.* == '\\') {
+        ch.* = '/';
+    };
+
+    try h.s.showProjectPicker();
+    try a.frame();
+    // Typing a filesystem path directly on Sources jumps straight into Local folder with that path.
+    const partial_query = try std.fmt.allocPrint(t.allocator, "{s}/alp", .{tmp_slash});
+    defer t.allocator.free(partial_query);
+    try a.textInput(partial_query);
+    try a.frame();
+    try a.keyDown(.enter, .{});
+    try a.frame();
+    try t.expectEqual(@as(u8, 1), h.s.picker_tab);
+    // Down selects the matching directory row ("alpha-app"), Tab enters it.
+    try a.keyDown(.down, .{});
+    try a.frame();
+    try t.expectEqual(@as(isize, 0), h.s.picker_dir_index);
+    try a.keyDown(.tab, .{});
+    try a.frame();
+    try t.expectEqual(@as(isize, -1), h.s.picker_dir_index);
+    const path_ed = try h.s.editor(m.id("picker.import.path"), "", false);
+    try t.expect(std.mem.endsWith(u8, path_ed.text(), "alpha-app/"));
+    // Enter on exact valid folder submits project_import_path.
+    try a.keyDown(.enter, .{});
+    try a.frame();
+    try t.expect(!h.s.picker.open);
+    try t.expect(h.last.? == .project_import_path);
+    try t.expect(std.mem.endsWith(u8, h.last.?.project_import_path.path, "alpha-app"));
     try h.s.showPalette();
     try a.frame();
     try a.keyDown(.escape, .{});
@@ -1109,7 +1159,7 @@ test "RTX 5070 Agents have a compact runtime strip and segmented thinking levels
     _ = try bounds(a, w.childId(m.keyed(m.id("runtime.effort"), "codex"), 4));
     try click(a, w.childId(m.id("agents"), 1));
     try a.advance(250);
-    try expectLabel(a, "思考等级", .{ .px = 13.5, .weight = .semibold });
+    try expectLabel(a, "思考等级", .{ .px = 13.5, .weight = .medium });
     for ([_]m.Str{ "默认", "低", "中", "高", "极高", "最大", "极致" }) |name|
         try expectLabel(a, name, .{ .px = 12, .weight = .medium });
     const key = m.keyed(m.id("runtime.effort"), "agy");
@@ -1153,7 +1203,7 @@ test "Usage merges provider quotas into logged-in runtime cards and hides empty 
     a.setView(Harness.paint, &h);
     try a.frame();
     for (0..30) |_| try a.advance(16);
-    for ([_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "pi" }) |name| try expectLabel(a, name, .{ .px = 13, .weight = .semibold });
+    for ([_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "pi" }) |name| try expectLabel(a, name, .{ .px = 13.5, .weight = w.numericWeight(650) });
 
     h.s.data.quotas = &.{
         .{ .provider_id = "CODEX", .plan = "Plus", .quota = .{ .reset_credits = 1, .buckets = &.{.{ .label = "Requests", .used_percent = 20 }} } },
@@ -1184,11 +1234,11 @@ test "Usage merges provider quotas into logged-in runtime cards and hides empty 
     }
     try t.expectEqual(@as(usize, 3), tracks);
     try t.expectEqual(@as(usize, 3), fills);
-    const heading = try labelBounds(a, "Quota cockpit", .{ .px = 14, .weight = .semibold }, null);
-    _ = try labelBounds(a, "3", .{ .px = 10.5, .weight = .medium }, rect(heading.right(), heading.y - 6, 40, 24));
-    for ([_]m.Str{ "Codex", "AGY", "Claude Code" }) |name| try expectLabel(a, name, .{ .px = 13, .weight = .semibold });
-    for ([_]m.Str{ "Requests", "24h", "7d" }) |label| try expectLabel(a, label, .{ .px = 10 });
-    try expectLabel(a, "Plus", .{ .px = 11.5 });
+    const heading = try labelBounds(a, "Quota overview", .{ .px = 14.5, .weight = w.numericWeight(640) }, null);
+    _ = try labelBounds(a, "3", .{ .px = 10.5, .mono = true, .weight = w.numericWeight(540) }, rect(heading.right(), heading.y - 6, 40, 24));
+    for ([_]m.Str{ "Codex", "AGY", "Claude Code" }) |name| try expectLabel(a, name, .{ .px = 13.5, .weight = w.numericWeight(650) });
+    for ([_]m.Str{ "Requests", "24h", "7d" }) |label| try expectLabel(a, label, .{ .px = 10.5 });
+    try expectLabel(a, "Plus", .{ .px = 11 });
     try expectLabel(a, "40 credits", .{ .px = 10.5, .weight = .medium });
     for ([_]m.Str{ "Prepaid", "Refresh delayed" }) |note| try expectLabel(a, note, .{ .px = 11.5 });
     try expectLabel(a, "Agent composition", .{ .px = 13.5, .weight = w.numericWeight(650) });
@@ -1225,8 +1275,8 @@ test "RTX 5070 Usage renders quota dials, a seven-day reset schedule, telemetry 
     const bytes = try a.readbackBGRA(t.allocator);
     defer t.allocator.free(bytes);
     const pal = h.s.appearancePalette(false);
-    try expectLabel(a, "配额驾驶舱", .{ .px = 14, .weight = .semibold });
-    try expectLabel(a, "恢复周期日程", .{ .px = 14, .weight = .semibold });
+    try expectLabel(a, "配额驾驶舱", .{ .px = 14.5, .weight = w.numericWeight(640) });
+    try expectLabel(a, "恢复周期日程", .{ .px = 14.5, .weight = w.numericWeight(640) });
     try expectLabel(a, "可用 1 次", .{ .px = 10.5, .weight = .medium });
     const labels = [_]m.Str{ "68%", "50%", "75%", "20%", "19%" };
     const percents = [_]f32{ 68, 50, 75, 20, 19 };
@@ -1243,14 +1293,14 @@ test "RTX 5070 Usage renders quota dials, a seven-day reset schedule, telemetry 
         }
         try t.expect(gauges < labels.len);
         const small = gauges < 3;
-        const diameter: f32 = if (small) 64 else 74;
+        const diameter: f32 = if (small) 74 else 96;
         const q = item.i.rect;
         const gauge = rect(q[0], q[1], q[2], q[3]);
         try t.expectEqual(diameter - 3, gauge.w); // Arc has a 1.5 DIP inset on each side.
         try t.expectEqual(gauge.w, gauge.h);
         try t.expectEqual(inks[gauges], stops[0].color);
         try t.expectApproxEqAbs(percents[gauges] * 0.0075, stops[1].at, 0.0001);
-        try expectNumber(a, labels[gauges], if (small) 15 else 17, .bold, gauge);
+        try expectNumber(a, labels[gauges], if (small) 15.5 else 19, .bold, gauge);
         try t.expect(distance(pixel(a, bytes, gauge.x + 2.5, gauge.y + gauge.h / 2), rgb(inks[gauges])) < 8);
         try t.expect(distance(pixel(a, bytes, gauge.x + gauge.w / 2, gauge.bottom() - 2.5), rgb(inks[gauges])) > 30);
         gauges += 1;
@@ -1269,14 +1319,14 @@ test "RTX 5070 Usage renders quota dials, a seven-day reset schedule, telemetry 
         last = day;
     }
     try t.expectError(error.ControlNotVisible, bounds(a, w.childId(day_id, 7)));
-    const weekly = try labelBounds(a, "Codex · 周额度", .{ .px = 12, .weight = .medium }, null);
-    const rolling = try labelBounds(a, "Codex · 5h 窗口", .{ .px = 12, .weight = .medium }, null);
+    const weekly = try labelBounds(a, "周额度", .{ .px = 12, .weight = .medium }, null);
+    const rolling = try labelBounds(a, "5h 窗口", .{ .px = 12, .weight = .medium }, null);
     try t.expect(weekly.y > today.bottom() and rolling.y > weekly.bottom());
     const titles = [_]m.Str{ "累计令牌", "已完成回合", "平均速率", "活跃项目" };
     const values = [_]m.Str{ "12.3K", "30", "42.5 tok/s", "3" };
     var prev_x: f32 = 0;
     for (titles, values) |title, value| {
-        const heading = try labelBounds(a, title, .{ .px = 11.5, .weight = .medium }, null);
+        const heading = try labelBounds(a, title, .{ .px = 11.5, .weight = w.numericWeight(540) }, null);
         try t.expect(heading.x > prev_x);
         try expectNumber(a, value, 22, w.numericWeight(680), rect(heading.x - 2, heading.bottom(), 160, 36));
         prev_x = heading.x;
@@ -1292,9 +1342,9 @@ test "RTX 5070 Usage renders quota dials, a seven-day reset schedule, telemetry 
     defer narrow.deinit();
     narrow.setView(Harness.paint, &h);
     try narrow.frame();
-    const first = try labelBounds(narrow, "Codex", .{ .px = 13, .weight = .semibold }, null);
-    const second = try labelBounds(narrow, "Antigravity", .{ .px = 13, .weight = .semibold }, null);
-    const third = try labelBounds(narrow, "Claude", .{ .px = 13, .weight = .semibold }, null);
+    const first = try labelBounds(narrow, "Codex", .{ .px = 13.5, .weight = w.numericWeight(650) }, null);
+    const second = try labelBounds(narrow, "Antigravity", .{ .px = 13.5, .weight = w.numericWeight(650) }, null);
+    const third = try labelBounds(narrow, "Claude", .{ .px = 13.5, .weight = w.numericWeight(650) }, null);
     try t.expectApproxEqAbs(first.y, second.y, 3);
     try t.expect(second.x > first.right() and third.y > first.bottom());
     try t.expectApproxEqAbs(first.x, third.x, 2);
@@ -1353,7 +1403,7 @@ test "Computer Use (cua-driver) console manages driver, permissions, guardrails,
     h.s.show(.automation);
     a.setView(Harness.paint, &h);
     try a.frame();
-    try expectLabel(a, "Enable desktop automation", .{ .px = 13.5, .weight = .semibold });
+    try expectLabel(a, "Enable desktop automation", .{ .px = 13.5, .weight = .medium });
     try expectLabel(a, "Checksum verified.", .{ .px = 11, .mono = true });
     try click(a, m.id("cua.enabled"));
     try t.expectEqual(true, h.last.?.computer_set_enabled);
@@ -1379,9 +1429,9 @@ test "Computer Use (cua-driver) console manages driver, permissions, guardrails,
     try a.wheel(page.x + 40, page.y + 80, 4000);
     try a.frame();
     for ([_]m.Str{ "统一安全入口", "防绕过拦截", "密码与系统热键保护", "人工操作优先" }) |name| {
-        const title = try labelBounds(a, name, .{ .px = 13.5, .weight = .semibold }, page);
+        const title = try labelBounds(a, name, .{ .px = 13.5, .weight = .medium }, page);
         const actions = rect(page.x + page.w / 2, title.y - 4, page.w / 2, 35);
-        _ = try labelBounds(a, "运行中", .{ .px = 10.5, .weight = .semibold }, actions);
+        _ = try labelBounds(a, "运行中", .{ .px = 10.5, .weight = .medium }, actions);
     }
     // Running install switches button to Cancel
     h.s.data.computer.?.install.status = "running";
@@ -1658,6 +1708,7 @@ test "agent authentication, relay client, storage shutdown, project icon and ter
     try t.expectEqualStrings("host-1", h.last.?.relay_client_connect);
 
     // Data directory and shutdown confirmation
+    h.s.data.connected = true;
     h.s.data.data_dir = "/Users/test/.kephal";
     h.s.prefs.Language = "zh";
     h.s.show(.data_storage);
@@ -1669,7 +1720,7 @@ test "agent authentication, relay client, storage shutdown, project icon and ter
     try click(a, m.id("storage.reveal_dir"));
     try t.expect(h.last.? == .reveal_data_dir);
     const storage_page = try bounds(a, w.childId(m.id("settings.page"), @backingInt(m.SettingsTab.data_storage)));
-    try a.wheel(storage_page.x + 40, storage_page.y + 80, 800);
+    try a.wheel(storage_page.x + 40, storage_page.y + 80, 1200);
     try a.frame();
     try click(a, m.id("daemon.shutdown"));
     try t.expect(h.s.confirm_shutdown and !h.s.open);
@@ -1835,4 +1886,93 @@ test "switch track and thumb keep their dimensions inside a larger hit target an
     try t.expect(f.checked);
     for (0..50) |_| try a.advance(16);
     try t.expect(Fixture.painted(a, rect(41, 24, 12, 12)));
+}
+
+test "Agents hero only shows Up to date when LatestVersion is known and not outdated" {
+    const a = try Tester.init(t.allocator, 1400, 900, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.agents);
+    h.s.runtime_index = 0; // codex
+    a.setView(Harness.paint, &h);
+
+    // 1. Version known, LatestVersion missing => must NOT claim "Up to date".
+    h.s.data.runtimes = &.{.{
+        .ID = "codex",
+        .Available = true,
+        .Path = "C:\\codex.exe",
+        .Version = "codex-cli 0.174.0",
+        .LatestVersion = "",
+        .UpdateAvailable = false,
+    }};
+    try a.frame();
+    try t.expectError(error.MissingLabel, expectLabel(a, "Up to date", .{ .px = 11.5 }));
+
+    // 2. Outdated => shows upgrade action button and does NOT show "Up to date".
+    h.s.data.runtimes = &.{.{
+        .ID = "codex",
+        .Available = true,
+        .Path = "C:\\codex.exe",
+        .Version = "codex-cli 0.174.0",
+        .LatestVersion = "0.175.0",
+        .UpdateAvailable = true,
+    }};
+    try a.frame();
+    _ = try bounds(a, m.keyed(m.id("runtime.upgrade"), "codex"));
+    try t.expectError(error.MissingLabel, expectLabel(a, "Up to date", .{ .px = 11.5 }));
+
+    // 3. Verified latest => shows "Up to date".
+    h.s.data.runtimes = &.{.{
+        .ID = "codex",
+        .Available = true,
+        .Path = "C:\\codex.exe",
+        .Version = "codex-cli 0.175.0",
+        .LatestVersion = "0.175.0",
+        .UpdateAvailable = false,
+    }};
+    try a.frame();
+    try expectLabel(a, "Up to date", .{ .px = 11.5 });
+}
+
+test "Sandbox rail hides none badge and page renders badges, sections and test panel" {
+    const a = try Tester.init(t.allocator, 1440, 900, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.sandbox);
+    h.s.data.settings.sandbox.backend = "none";
+    h.s.data.sandbox_backends = &.{
+        .{ .id = "none", .name = "None (host)", .kind = "none", .available = true, .implemented = true },
+        .{ .id = "wsl", .name = "WSL", .kind = "vm", .available = true, .implemented = false, .path = "C:\\WINDOWS\\system32\\wsl.exe", .reason = "Detected; not supported yet" },
+        .{ .id = "docker", .name = "Docker", .kind = "container", .available = false, .implemented = false, .reason = "Not installed" },
+        .{ .id = "bwrap", .name = "bubblewrap (bwrap)", .kind = "namespace", .available = true, .implemented = true, .path = "/usr/bin/bwrap" },
+    };
+    h.s.data.sandbox_policy_preview = "No sandbox: processes run on the host with your full user rights.";
+    h.s.data.sandbox_test_result = .{ .backend = "none", .ok = true, .output = "No sandbox selected: commands run on the host." };
+    a.setView(Harness.paint, &h);
+    try a.frame();
+
+    // Sidebar rail must hide "none" when host mode is selected
+    try t.expectError(error.MissingLabel, expectLabel(a, "none", .{ .px = 11, .mono = true, .weight = .medium }));
+
+    // Backend badges and WSL path meta
+    try expectLabel(a, "Default", .{ .px = 10, .weight = w.numericWeight(580) });
+    try expectLabel(a, "Not supported yet", .{ .px = 10, .weight = w.numericWeight(580) });
+    try expectLabel(a, "Not found", .{ .px = 10, .weight = w.numericWeight(580) });
+    try expectLabel(a, "Detected", .{ .px = 10, .weight = w.numericWeight(580) });
+    try expectLabel(a, "C:\\WINDOWS\\system32\\wsl.exe", .{ .px = 10.5, .mono = true });
+    try expectLabel(a, "Policy", .{ .px = 12, .weight = .medium });
+
+    // Scroll to Effective policy & test result card
+    h.s.pages[@backingInt(m.SettingsTab.sandbox)].offset = 650;
+    try a.frame();
+    try expectLabel(a, "Effective policy", .{ .px = 12, .weight = .medium });
+    try expectLabel(a, "Sandbox works", .{ .px = 13, .weight = w.numericWeight(620) });
+
+    // Non-none backend shows friendly label in sidebar rail
+    h.s.data.settings.sandbox.backend = "bwrap";
+    h.s.pages[@backingInt(m.SettingsTab.sandbox)].offset = 0;
+    try a.frame();
+    try expectLabel(a, "Bubblewrap", .{ .px = 11, .mono = true, .weight = .medium });
 }

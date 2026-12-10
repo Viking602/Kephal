@@ -227,6 +227,13 @@ pub fn paint(f: *b.Frame, r: b.R, runtime: []const u8, running: bool) !void {
 }
 
 pub fn paintPhase(f: *b.Frame, r: b.R, runtime: []const u8, phase: OrbPhase, running: bool) !void {
+    const rw: usize = @intFromFloat(@max(0, @round(r.w)));
+    const orb_key = b.keyId(b.keyId(b.w.childId(b.id("orb.state"), rw), f.thread.ID), runtime);
+    return paintPhaseKeyed(f, orb_key, r, runtime, phase, running);
+}
+
+pub fn paintPhaseKeyed(f: *b.Frame, orb_key: u64, r: b.R, runtime: []const u8, phase: OrbPhase, running: bool) !void {
+    _ = runtime;
     const c = f.c;
     const clip = r.intersect(c.layer.clip);
     if (clip.isEmpty()) return;
@@ -236,11 +243,6 @@ pub fn paintPhase(f: *b.Frame, r: b.R, runtime: []const u8, phase: OrbPhase, run
     const paused = c.paused();
     const animate_now = live and !paused and !rm;
 
-    // Stable per-orb memory key based on location/size/runtime.
-    const rx: usize = @intFromFloat(@max(0, @round(r.x)));
-    const ry: usize = @intFromFloat(@max(0, @round(r.y)));
-    const rw: usize = @intFromFloat(@max(0, @round(r.w)));
-    const orb_key = b.keyId(b.w.childId(b.id("orb.state"), (rx *% 65537 +% ry) *% 31 +% rw), runtime);
     const mem = try c.memory(orb_key);
 
     const cur_tag: usize = @backingInt(phase);

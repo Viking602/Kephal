@@ -208,6 +208,7 @@ pub const IconId = enum {
     magpie,
     opencode,
     restore,
+    window_close,
     sidebar_collapse,
     star_filled,
     sparkles_filled,
@@ -425,10 +426,11 @@ const shapes = struct {
     const loader = [_]Command{ move(12, 3), cubic(17, 3, 21, 7, 21, 12), cubic(21, 17, 17, 21, 12, 21), cubic(7, 21, 3, 17, 3, 12) };
     const locate_fixed = [_]Command{ circle(12, 12, 6), circle(12, 12, 2), move(12, 2), line(12, 6), move(12, 18), line(12, 22), move(2, 12), line(6, 12), move(18, 12), line(22, 12) };
     const lock = [_]Command{ rect(5, 11, 14, 10), move(8, 11), line(8, 7), cubic(8, 1, 16, 1, 16, 7), line(16, 11), move(12, 15), line(12, 17) };
-    const maximize = [_]Command{ width(1.5), rect(7, 7, 10, 10) };
-    const restore = [_]Command{ width(1.5), rect(6, 9, 9, 9), move(9, 9), line(9, 6), line(18, 6), line(18, 15), line(15, 15) };
+    const maximize = [_]Command{ width(2.3), rect(3.5, 3.5, 17, 17) };
+    const restore = [_]Command{ width(2.3), rect(3.5, 7, 13.5, 13.5), move(7.5, 7), line(7.5, 3.5), line(20.5, 3.5), line(20.5, 16.5), line(17, 16.5) };
     const message_square = [_]Command{ move(3, 3), line(21, 3), line(21, 17), line(10, 17), line(4, 21), line(4, 17), line(3, 17), line(3, 3) };
-    const minimize = [_]Command{ move(6, 12), line(18, 12) };
+    const minimize = [_]Command{ width(2.4), move(3, 12), line(21, 12) };
+    const window_close = [_]Command{ width(2.4), move(4.5, 4.5), line(19.5, 19.5), move(19.5, 4.5), line(4.5, 19.5) };
     const mouse_pointer_click = [_]Command{ move(7, 6), line(11, 21), line(14, 15), line(21, 13), line(7, 6), move(2, 7), line(4, 8), move(8, 2), line(9, 4), move(3, 2), line(5, 4) };
     const palette = [_]Command{ move(20, 14), quad(15, 13, 15, 17), quad(16, 22, 11, 21), cubic(0, 20, 0, 5, 10, 3), cubic(20, 0, 24, 12, 20, 14), circle(7, 11, 1), circle(10, 7, 1), circle(15, 7, 1) };
     const panel_bottom = [_]Command{ rect(3, 4, 18, 16), move(3, 14), line(21, 14) };
@@ -680,14 +682,15 @@ pub fn brandIcon(name: []const u8) ?IconId {
     return brands.get(std.mem.trim(u8, name, " \t\r\n"));
 }
 
-const caption_start = "<svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.35'>";
+const caption_svg_start = "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'>";
 const zig_file = "<svg viewBox='0 0 24 24'><path fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' d='M3 6h9l-4 5 10-5h3l-5 8h5l-3 4h-8l4-5-10 5H2l5-8H3z'/></svg>";
 fn iconSvg(comptime id: IconId) []const u8 {
     if (@hasField(file_icons.FileIconId, @tagName(id))) return file_icons.svgForFileIcon(@field(file_icons.FileIconId, @tagName(id)));
     return switch (id) {
-        .minimize => caption_start ++ "<path d='M6 12h12'/></svg>",
-        .maximize => caption_start ++ "<rect x='7' y='7' width='10' height='10'/></svg>",
-        .restore => caption_start ++ "<path d='M6 9h9v9H6z M9 9V6h9v9h-3'/></svg>",
+        .minimize => caption_svg_start ++ "<path d='M1.5 6H10.5' fill='none' stroke='currentColor' stroke-width='1.2' stroke-linecap='round'/></svg>",
+        .maximize => caption_svg_start ++ "<path d='M3.25 1.75H8.75A1.5 1.5 0 0 1 10.25 3.25V8.75A1.5 1.5 0 0 1 8.75 10.25H3.25A1.5 1.5 0 0 1 1.75 8.75V3.25A1.5 1.5 0 0 1 3.25 1.75Z' fill='none' stroke='currentColor' stroke-width='1.15' stroke-linejoin='round'/></svg>",
+        .restore => caption_svg_start ++ "<path d='M3 3.5H7.25A1.25 1.25 0 0 1 8.5 4.75V9A1.25 1.25 0 0 1 7.25 10.25H3A1.25 1.25 0 0 1 1.75 9V4.75A1.25 1.25 0 0 1 3 3.5Z' fill='none' stroke='currentColor' stroke-width='1.15' stroke-linejoin='round'/><path d='M3.75 3.5V3A1.25 1.25 0 0 1 5 1.75H9A1.25 1.25 0 0 1 10.25 3V7A1.25 1.25 0 0 1 9 8.25H8.5' fill='none' stroke='currentColor' stroke-width='1.15' stroke-linecap='round' stroke-linejoin='round'/></svg>",
+        .window_close => caption_svg_start ++ "<path d='M2.25 2.25L9.75 9.75M9.75 2.25L2.25 9.75' fill='none' stroke='currentColor' stroke-width='1.2' stroke-linecap='round'/></svg>",
         .star_filled => filled(.star),
         .sparkles_filled => filled(.sparkles),
         .file_zig => zig_file,

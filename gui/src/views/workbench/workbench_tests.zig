@@ -436,11 +436,9 @@ test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 39
     try f.apply(&.{}, false, &.{});
     try f.start();
     const pill_id = b.id("hud.open");
-    try f.click(pill_id);
-    try expect((try f.one()) == .refresh_quotas);
-    try expectLabel(&f, try f.region(b.id("quota.pop")), "暂无已同步的配额数据，点击右上角刷新", 12, .regular);
-    try f.escape();
-    f.state.runtimes = &.{.{ .ID = "codex", .Account = .{ .plan = "Pro" }, .Quota = .{ .buckets = &.{
+    // Go headerQuotaPill hides when no provider quota buckets exist.
+    try std.testing.expectError(error.MissingVisibleControl, f.region(pill_id));
+    f.state.runtimes = &.{.{ .ID = "codex", .Available = true, .Account = .{ .plan = "Pro", .logged_in = true }, .Quota = .{ .buckets = &.{
         .{ .window_minutes = 300, .used_percent = 22, .resets_at = 1700008040 },
         .{ .window_minutes = 10080, .used_percent = 31, .resets_at = 1700086400000 },
     } } }};
@@ -470,7 +468,7 @@ test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 39
     try expect(pixelCount(f.t, pixels, bar, f.t.ctx.palette.warning, 4) >= 10);
     try expect(pixelCount(f.t, pixels, rect(fuel_x + 9, bar.y, 27, bar.h), f.t.ctx.palette.warning, 4) == 0);
     try f.click(pill_id);
-    try eq(@as(usize, 0), f.actions.len);
+    try expect(!(try f.one()).refresh_quotas);
     try f.t.advance(210);
     const pop = try f.region(b.id("quota.pop"));
     try eq(@as(f32, 392), pop.w);
@@ -478,7 +476,7 @@ test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 39
     const list = try f.region(b.id("quota.list"));
     try expectLabel(&f, list, "Codex", 12.5, .semibold);
     try expectLabel(&f, list, "Pro", 11, .regular);
-    try expectLabel(&f, list, "充裕", 10.5, .semibold);
+    try expectLabel(&f, list, "充裕", 10.5, .medium);
     try expectLabel(&f, list, "5h 窗口", 11.5, .medium);
     try expectLabel(&f, list, "周额度", 11.5, .medium);
     try expectLabel(&f, list, "Gemini 模型 · 月额度", 11.5, .medium);
@@ -505,7 +503,7 @@ test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 39
     try expect(b.num(pixelCount(f.t, open, rect(list.x, first_y, first_full, 6), success, 6)) > 4 * first_full);
     try expect(try signature(f.t, open, pop) != try signature(f.t, pixels, pop));
     try f.click(b.id("quota.refresh"));
-    try expect((try f.one()) == .refresh_quotas);
+    try expect((try f.one()).refresh_quotas);
     f.store.connected = true;
     f.state.quotas_loading = true;
     try f.t.frame();
@@ -641,7 +639,7 @@ test "RTX 5070 flow capsule renders recessed detents, inset grip, drag tooltip a
         if (it.i.rect[3] == 19 and std.meta.eql(it.i.color, f.t.ctx.palette.accent2_fill)) {
             const tip = rect(it.i.rect[0], it.i.rect[1], it.i.rect[2], 19);
             try expect(tip.x >= r.x and tip.right() <= r.right() and tip.bottom() == track.y - 4);
-            try expectLabel(&f, tip, "极致", 11, .semibold);
+            try expectLabel(&f, tip, "极致", 11, .medium);
             break;
         }
     } else return error.MissingDragTooltip;
@@ -690,7 +688,7 @@ test "RTX 5070 flow capsule renders recessed detents, inset grip, drag tooltip a
     try expectFlowShape(&f, rect(r.right() - 8 - 5.5, r.y + 13 - 5.5, 11, 11), white);
     probe.count = 0;
     try f.t.frame();
-    try expectLabel(&f, r, "默认深度", 12, .semibold);
+    try expectLabel(&f, r, "默认深度", 12, .medium);
     try std.testing.expectError(error.MissingVisibleControl, f.region(FlowProbe.id));
     try f.t.advance(100);
     try expect(!f.t.frameRequested());
@@ -720,7 +718,7 @@ test "RTX 5070 quick config stages a shared model's agent and effort, cancels or
     try expect(f.state.compose.picker_open and f.state.compose.picker.row_effort == null);
     try f.click(badge);
     const card = try f.region(b.keyId(menu, "popover"));
-    try expectLabel(&f, card, "OpenAI (Codex)", 10.5, .semibold);
+    try expectLabel(&f, card, "OpenAI (Codex)", 10.5, .medium);
     try expectLabel(&f, card, "深度推理，适合架构设计与跨文件复杂重构。", 11, .regular);
     // The anchored card can overlap its parent on a narrow display.
     f.t.scale = 2;
@@ -760,7 +758,7 @@ test "RTX 5070 composer effort popover commits drag, ticks and arrows, then sett
     const id = b.id("effort.menu");
     const popup = try f.region(b.keyId(id, "popover"));
     try eq(@as(f32, 276), popup.w);
-    try expectLabel(&f, popup, "思考深度", 10.5, .semibold);
+    try expectLabel(&f, popup, "思考深度", 10.5, .medium);
     try expect(popup.bottom() <= pill.y);
     try expect(hasGlass(&f, popup));
     try f.click(b.id("composer.effort"));
@@ -806,6 +804,7 @@ test "titlebar quota and plugin visibility use the window width and reserve the 
     var f = try Fixture.init();
     defer f.deinit();
     f.state.plugin_badges = &.{.{ .plugin_id = "test", .label = "OK", .command = "details" }};
+    f.state.quotas = &.{.{ .provider_id = "codex", .quota = .{ .buckets = &.{.{ .window_minutes = 300, .used_percent = 22 }} } }};
     try f.apply(&.{}, false, &.{});
     try f.start();
     const plugin = b.w.childId(b.id("plugin.badge"), 0);
@@ -834,6 +833,7 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     f.store.outdated_version = true;
     f.store.daemon = try b.p.parse(b.p.ConnectInfo, a, "{\"Backend\":\"kephal\",\"BuildID\":\"daemon:1:2\"}");
     f.state.language = .zh_CN;
+    f.state.quotas = &.{.{ .provider_id = "codex", .quota = .{ .buckets = &.{.{ .window_minutes = 300, .used_percent = 22 }} } }};
     try f.apply(&view_rows, false, &.{});
     try f.start();
     f.t.scale = 1.5;
@@ -858,7 +858,7 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     try eq(rect(1392, 16, 32, 28), try f.region(b.id("close")));
     const bar = rect(10, 10, 1420, 40);
     try expectLabel(&f, bar, "Kephal", 14, b.weight(660));
-    try expectFontLabel(&f, bar, "main", 11.5, .medium, true);
+    try expectFontLabel(&f, bar, "main", 11.5, b.weight(560), true);
     try f.click(b.id("branch.picker"));
     try expect((try f.one()) == .refresh_branches);
     try f.t.advance(200);
@@ -873,7 +873,7 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     try f.applyData(.{ .Projects = &.{branchless}, .Threads = &threads, .CutoffSeq = 4 });
     f.state.changes = .{ .files = 3, .added = 12, .removed = 7 };
     try f.t.frame();
-    try std.testing.expectError(error.MissingRenderedGlyph, expectFontLabel(&f, bar, "main", 11.5, .medium, true));
+    try std.testing.expectError(error.MissingRenderedGlyph, expectFontLabel(&f, bar, "main", 11.5, b.weight(560), true));
     const diff = try f.region(b.id("header.changes"));
     try expectLabel(&f, diff, "3 个文件", 11, .medium);
     try expectLabel(&f, diff, "+12", 11, .semibold);
@@ -1123,7 +1123,7 @@ test "provider rail, canonical thread selection, real efforts and custom models 
     try f.applyData(.{ .Projects = &projects, .Threads = &.{thread} });
     try f.start();
     const dock = try f.region(b.id("model.open"));
-    try expectLabel(&f, dock, "Gemini 4 Neon", 11.5, .semibold);
+    try expectLabel(&f, dock, "Gemini 4 Neon", 11.5, .medium);
     try f.t.keyDown(@fromBackingInt('M'), .{ .ctrl = true });
     try f.t.frame();
     try f.t.advance(260);
@@ -1154,7 +1154,7 @@ test "provider rail, canonical thread selection, real efforts and custom models 
     try expectLabel(&f, card, "Gemini 4 Neon", 12, b.weight(640));
     try expectLabel(&f, card, "AGY", 10, .regular);
     try expectLabel(&f, card, "当前生效", 10.5, .medium);
-    try expectLabel(&f, card, "完成", 11, .semibold);
+    try expectLabel(&f, card, "完成", 11, .medium);
     for (levels, [_][]const u8{ "低", "中", "高", "极高" }, 0..) |level, zh, i| {
         try strings(zh, models.effortLabel(&f.state, level));
         const option = try f.region(b.w.childId(menu, i));
@@ -1176,7 +1176,7 @@ test "provider rail, canonical thread selection, real efforts and custom models 
     try f.click(b.w.childId(dim, 1));
     const dim_menu = b.w.childId(dim, b.id("effort.menu"));
     const apply_button = b.keyId(dim_menu, "apply");
-    try expectLabel(&f, try f.region(apply_button), "使用此配置", 11, .semibold);
+    try expectLabel(&f, try f.region(apply_button), "使用此配置", 11, .medium);
     try f.click(b.w.childId(dim_menu, 2));
     try eq(@as(usize, 0), f.actions.len);
     try f.click(b.w.childId(dim_menu, 1));
@@ -1374,7 +1374,7 @@ test "RTX 5070 top plan shade shares progress with the latest inline card and pr
     const first_header = try f.region(first);
     const badge_font = b.ui.text.FontSpec{ .px = 11, .weight = .medium, .tnum = true };
     try eq(@as(f32, 38), first_header.h);
-    try expectLabel(&f, first_header, "Execution plan", 12.5, .semibold);
+    try expectLabel(&f, first_header, "Execution plan", 12.5, .medium);
     try expectShapedLabel(&f, first_header, "0/2", badge_font);
     try expectShapedLabel(&f, first_header, "1 skipped", badge_font);
     try expectLabel(&f, first_header, "…", 12, .regular);
@@ -1442,7 +1442,7 @@ test "RTX 5070 plan shade follows the dragged tab, renders the shared orbital ch
     const tab = try f.region(key);
     const inline_card = try f.region(b.chat.entryKey("t", entry));
     const badge_font = b.ui.text.FontSpec{ .px = 11, .weight = .medium, .tnum = true };
-    try expectLabel(&f, inline_card, "执行计划", 12.5, .semibold);
+    try expectLabel(&f, inline_card, "执行计划", 12.5, .medium);
     try expectShapedLabel(&f, inline_card, "1/4", badge_font);
     try std.testing.expectError(error.MissingRenderedGlyph, expectShapedLabel(&f, inline_card, "任务进度 1/4", badge_font));
     try expectShapedLabel(&f, inline_card, "1 失败", badge_font);
@@ -1787,7 +1787,7 @@ test "chat drag across styled Chinese, inline code and a nested list copies exac
         const r = rect(q.x, q.y, q.w, q.h);
         try expect(try signature(f.t, before, r) != try signature(f.t, after, r));
         for (c.scene.items.items) |item| {
-            if (std.meta.eql(item.i.color, c.palette.highlight_bg) and std.meta.eql(item.i.rect, c.pixels(r))) break;
+            if (std.meta.eql(item.i.color, c.palette.selection_bg) and std.meta.eql(item.i.rect, c.pixels(r))) break;
         } else return error.MissingSelectionHighlight;
     }
     const doc = &f.state.timeline.docs.getPtr(body).?.doc;
@@ -1934,7 +1934,7 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     rows[5].Status = "completed";
     try f.apply(&rows, true, &.{});
     try f.t.frame();
-    try expectLabel(&f, try f.region(now), "正在回复", 12.5, b.weight(600));
+    try expectLabel(&f, try f.region(now), "正在回复", 12.5, .medium);
     try f.escape();
     try strings("run", (try f.one()).cancel_run.RunID);
 }
@@ -2100,7 +2100,7 @@ test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host 
     var cards: [6]b.R = undefined;
     for ([_][]const u8{ "claude", "codex", "agy", "pi", "dim", "shell" }, 0..) |kind, i| {
         cards[i] = try f.region(b.keyId(b.id("cli.agent"), kind));
-        try expectLabel(&f, cards[i], b.cli_stage.displayName(&f.state, kind), 13, b.weight(620));
+        try expectLabel(&f, cards[i], b.cli_stage.displayName(&f.state, kind), 13, .medium);
     }
     try eq(cards[0].y, cards[2].y);
     try eq(cards[0].x, cards[3].x);
@@ -2133,7 +2133,7 @@ test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host 
     try eq(stage.w, vt.w);
     try eq(stage.bottom(), vt.bottom());
     try expect(!vt.isEmpty());
-    try expectLabel(&f, head, "Parser review", 12.5, .semibold);
+    try expectLabel(&f, head, "Parser review", 12.5, .medium);
     try expectShapedLabel(&f, head, "nu", .{ .px = 11, .mono = true, .weight = b.weight(520) });
     try expectLabel(&f, head, "Tern", 11, .medium);
     const tab = b.keyId(b.id("cli.tab"), "beta");
@@ -2144,8 +2144,14 @@ test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host 
     try strings("beta", (try f.one()).cli_select_tab);
     try f.click(b.keyId(tab, "close"));
     try strings("beta", (try f.one()).cli_close_tab);
+    // Live CLI tabs hide Reopen; exited tabs expose it (Go parity).
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("cli.reopen")));
+    f.state.active_cli_block = "beta";
+    try f.t.frame();
     try f.click(b.id("cli.reopen"));
-    try strings("alpha", (try f.one()).cli_reopen_tab);
+    try strings("beta", (try f.one()).cli_reopen_tab);
+    f.state.active_cli_block = "alpha";
+    try f.t.frame();
     try f.click(b.id("cli.settings"));
     try expect((try f.one()) == .open_terminal_settings);
     try f.click(b.id("cli.close"));
@@ -2201,6 +2207,18 @@ test "an empty workbench opens a project before composing a session" {
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("welcome.project")));
     try f.click(b.id("empty.primary"));
     try expect((try f.one()) == .open_project_picker);
+    const term_btn = try f.region(b.id("empty.terminal"));
+    try eq(@as(f32, 34), term_btn.h);
+    _ = try f.region(b.id("workspace.toggle"));
+    try f.click(b.id("empty.terminal"));
+    try expect((try f.one()).set_cli_mode);
+    f.state.cli_mode = true;
+    f.state.cli_composing = true;
+    try f.t.frame();
+    _ = try f.region(b.id("cli.launchpad"));
+    try f.click(b.id("cli.launch"));
+    const spawn = (try f.one()).cli_spawn;
+    try strings("", spawn.project_id);
 }
 
 test "RTX 5070 reasoning slot and three-subagent live row keep MyGo geometry" {
@@ -2237,7 +2255,7 @@ test "RTX 5070 reasoning slot and three-subagent live row keep MyGo geometry" {
     }
     try expect(found);
     const now = try f.region(b.keyId(b.id("trace.now"), "run"));
-    try expectShapedLabel(&f, now, "等待 3 个子智能体", .{ .px = 12.5, .weight = b.weight(600), .tnum = true });
+    try expectShapedLabel(&f, now, "等待 3 个子智能体", .{ .px = 12.5, .weight = .medium, .tnum = true });
     try expectLabel(&f, now, "·", 11.5, .regular);
     try expectLabel(&f, now, "Track A 第 2 步", 12, .regular);
     // The live segment and the standalone line each own a chip; check the latter's bounds.
@@ -2363,13 +2381,16 @@ test "sidebar splitter grabber pill persists in rail mode and restores via drag,
         }
     }.check;
 
-    // 1. Expanded mode shows centered 3x44 floating grabber pill in the 10px gutter.
+    // 1. Expanded mode stays clean at rest and reveals centered 3x44 floating grabber pill on hover.
     const grip0 = try f.region(b.id("side.resize"));
     try eq(@as(f32, 274), grip0.x);
     try eq(@as(f32, 10), grip0.w);
+    try expect(!hasGrabberPill(&f, grip0));
+    try f.t.moveMouse(grip0.x + 5, 250);
+    try f.t.frame();
     try expect(hasGrabberPill(&f, grip0));
 
-    // 2. Drag left below 148px snaps into 48px icon rail; resize region and pill stay present.
+    // 2. Drag left below 148px snaps into 48px icon rail; resize region and hover pill stay present.
     try f.t.mouseDown(grip0.x + 5, 250);
     try f.t.moveMouse(110, 250);
     try f.t.mouseUp(110, 250);
@@ -2379,6 +2400,8 @@ test "sidebar splitter grabber pill persists in rail mode and restores via drag,
     const rail_grip = try f.region(b.id("side.resize"));
     try eq(@as(f32, 58), rail_grip.x);
     try eq(@as(f32, 10), rail_grip.w);
+    try f.t.moveMouse(rail_grip.x + 5, 250);
+    try f.t.frame();
     try expect(hasGrabberPill(&f, rail_grip));
 
     // 3. Drag right from rail past 108px magnetically restores expanded sidebar.

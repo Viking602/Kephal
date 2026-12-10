@@ -171,6 +171,97 @@ pub const qr = struct {
         try out.appendSlice(a, "\" fill=\"#000\"/></svg>");
         return out.toOwnedSlice(a);
     }
+
+    fn appendPngChunk(a: Allocator, out: *std.ArrayList(u8), tag: *const [4]u8, data: []const u8) !void {
+        var len_be: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_be, @intCast(data.len), .big);
+        try out.appendSlice(a, &len_be);
+        try out.appendSlice(a, tag);
+        try out.appendSlice(a, data);
+        var crc = std.hash.Crc32.init();
+        crc.update(tag);
+        crc.update(data);
+        var crc_be: [4]u8 = undefined;
+        std.mem.writeInt(u32, &crc_be, crc.final(), .big);
+        try out.appendSlice(a, &crc_be);
+    }
+
+    /// Render a crisp grayscale 8-bit PNG (RFC 2083, stored zlib) and return standard Base64.
+    pub fn renderPngBase64Alloc(a: Allocator, text: []const u8, target_px: usize) ![]u8 {
+        const z = try a.dupeSentinel(u8, text, 0);
+        defer a.free(z);
+        var tmp: [buffer_len_max]u8 = undefined;
+        var code: [buffer_len_max]u8 = undefined;
+        if (!qrcodegen_encodeText(z.ptr, &tmp, &code, .medium, 1, 40, .auto, true)) {
+            return error.QrEncodeFailed;
+        }
+        const size: usize = @intCast(qrcodegen_getSize(&code));
+        const border: usize = 2;
+        const total_mods = size + border * 2;
+        const px_scale: usize = @max(1, target_px / total_mods);
+        const dim = total_mods * px_scale;
+        const row_stride = 1 + dim;
+        const raw = try a.alloc(u8, dim * row_stride);
+        defer a.free(raw);
+
+        var py: usize = 0;
+        while (py < dim) : (py += 1) {
+            const row = raw[py * row_stride ..][0..row_stride];
+            row[0] = 0; // PNG filter: None
+            const my_full = py / px_scale;
+            const in_y = my_full >= border and my_full < border + size;
+            var px: usize = 0;
+            while (px < dim) : (px += 1) {
+                const mx_full = px / px_scale;
+                const dark = in_y and mx_full >= border and mx_full < border + size and
+                    qrcodegen_getModule(&code, @intCast(mx_full - border), @intCast(my_full - border));
+                row[1 + px] = if (dark) 0x00 else 0xFF;
+            }
+        }
+
+        // Wrap raw scanlines in valid RFC 1950 zlib stream using stored deflate blocks (max 65535B/block).
+        var zlib: std.ArrayList(u8) = .empty;
+        defer zlib.deinit(a);
+        try zlib.appendSlice(a, &.{ 0x78, 0x01 });
+        var off: usize = 0;
+        while (off < raw.len) {
+            const chunk_len = @min(@as(usize, 65535), raw.len - off);
+            const final: u8 = if (off + chunk_len >= raw.len) 1 else 0;
+            const len16: u16 = @intCast(chunk_len);
+            const nlen16: u16 = ~len16;
+            var hdr: [5]u8 = undefined;
+            hdr[0] = final;
+            std.mem.writeInt(u16, hdr[1..3], len16, .little);
+            std.mem.writeInt(u16, hdr[3..5], nlen16, .little);
+            try zlib.appendSlice(a, &hdr);
+            try zlib.appendSlice(a, raw[off..][0..chunk_len]);
+            off += chunk_len;
+        }
+        const adler = std.hash.Adler32.hash(raw);
+        var adler_be: [4]u8 = undefined;
+        std.mem.writeInt(u32, &adler_be, adler, .big);
+        try zlib.appendSlice(a, &adler_be);
+
+        var png: std.ArrayList(u8) = .empty;
+        defer png.deinit(a);
+        try png.appendSlice(a, "\x89PNG\r\n\x1a\n");
+        var ihdr: [13]u8 = undefined;
+        std.mem.writeInt(u32, ihdr[0..4], @intCast(dim), .big);
+        std.mem.writeInt(u32, ihdr[4..8], @intCast(dim), .big);
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 0; // grayscale
+        ihdr[10] = 0; // compression
+        ihdr[11] = 0; // filter
+        ihdr[12] = 0; // interlace
+        try appendPngChunk(a, &png, "IHDR", &ihdr);
+        try appendPngChunk(a, &png, "IDAT", zlib.items);
+        try appendPngChunk(a, &png, "IEND", "");
+
+        const enc = std.base64.standard.Encoder;
+        const b64 = try a.alloc(u8, enc.calcSize(png.items.len));
+        _ = enc.encode(b64, png.items);
+        return b64;
+    }
 };
 
 test "c_libs sqlite3 JSON1+WAL, zstd roundtrip, and QR SVG generation" {
@@ -196,9 +287,18 @@ test "c_libs sqlite3 JSON1+WAL, zstd roundtrip, and QR SVG generation" {
     defer a.free(restored);
     try std.testing.expectEqualStrings(orig, restored);
 
-    // 3. QR SVG generation
+    // 3. QR SVG & PNG Base64 generation
     const svg = try qr.renderSvgAlloc(a, "kephal-relay://pair?v=1&r=https://relay.example&c=ABCD", 2);
     defer a.free(svg);
     try std.testing.expect(std.mem.startsWith(u8, svg, "<svg "));
     try std.testing.expect(std.mem.endsWith(u8, svg, "</svg>"));
+
+    const png_b64 = try qr.renderPngBase64Alloc(a, "kephal-relay://pair?v=1&r=https://relay.example&c=ABCD", 160);
+    defer a.free(png_b64);
+    try std.testing.expect(png_b64.len > 64);
+    const png_len = try std.base64.standard.Decoder.calcSizeForSlice(png_b64);
+    const png_raw = try a.alloc(u8, png_len);
+    defer a.free(png_raw);
+    try std.base64.standard.Decoder.decode(png_raw, png_b64);
+    try std.testing.expect(std.mem.startsWith(u8, png_raw, "\x89PNG\r\n\x1a\n"));
 }

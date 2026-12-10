@@ -245,7 +245,7 @@ pub fn glassSearchInput(c: *w.UiContext, key: u64, r: w.Rect, ed: *m.Editor, pla
     if (has_text) {
         const clear_r = rect(r.right() - 22, r.y + (r.h - 20) / 2, 20, 20);
         const clr = try c.control(w.childId(key, 98), clear_r, true);
-        if (clr.hovered) try c.box(clear_r, 5, pal.surface_hover);
+        if (clr.hovered) try c.box(clear_r, 5, ui.glass.glassHoverBg(pal));
         try c.icon(.x, rect(clear_r.x + 4, clear_r.y + 4, 12, 12), if (clr.hovered) pal.text else pal.text_subtle);
         if (clr.clicked) {
             try ed.setText("");
@@ -276,14 +276,14 @@ fn statusDotPill(c: *w.UiContext, x: f32, y: f32, label: m.Str, active: bool) !f
 
 fn quietBadge(c: *w.UiContext, x: f32, y: f32, label: m.Str, accent_tone: bool) !f32 {
     const pal = c.palette;
-    const tw = try textWidth(c, label, 10.5, .semibold);
+    const tw = try textWidth(c, label, 10.5, .medium);
     const pw = tw + 12;
     const pill = rect(x, y, pw, 19);
     const fill = if (accent_tone) pal.accent_surface else (if (pal.dark) alpha(white, 0.06) else alpha(pal.surface, 0.75));
     const edge = if (accent_tone) alpha(pal.accent, 0.28) else pal.border_subtle;
     const ink = if (accent_tone) pal.accent else pal.text_muted;
     try c.border(pill, 6, fill, edge, 1 / c.scale);
-    try c.labelWeight(pill, label, 10.5, .semibold, ink, true);
+    try c.labelWeight(pill, label, 10.5, .medium, ink, true);
     return pw;
 }
 
@@ -412,7 +412,7 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
     };
     const focused = c.layout.focused == key;
     const show_caret = try c.caretBlink(key, focused, e.caret, had_interaction, false);
-    try c.border(input_r, 8, if (c.hovered == key) c.palette.surface_hover else c.palette.surface, if (focused) c.palette.accent else c.palette.border, 1);
+    try c.border(input_r, 8, ui.glass.glassControlBg(c.palette, c.hovered == key or focused), if (focused) alpha(c.palette.accent, 0.75) else if (c.hovered == key) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1);
     const inner = input_r.inset(.symmetric(8, 1));
     if (inner.isEmpty()) return e.text();
     try c.scene.pushClip(c.pixels(inner), 0);
@@ -482,8 +482,8 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
     const c = f.c;
     const pal = c.palette;
     if (r.intersect(p.view).isEmpty()) return false;
-    const active = prov.key == current;
     const input = try c.control(prov.key, r, true);
+    const active = prov.key == current or input.clicked;
     const ht = try c.tween(w.childId(prov.key, 777), if (!active and input.hovered) 1.0 else 0.0, 0.14, .softEase);
     if (active) {
         if (paint_active_bg) try ui.glass.paintLiquidActivePill(c, r, 9, 1);
@@ -513,7 +513,7 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
     const dot_r = rect(r.right() - 14, r.y + 13, 6, 6);
     const title_w = @max(10, dot_r.x - text_x - 6);
     const title_color = if (active or input.hovered) pal.text else pal.text_muted;
-    try c.labelWeight(rect(text_x, r.y + 6, title_w, 18), title, 12.5, if (active) .semibold else .medium, title_color, false);
+    try c.labelWeight(rect(text_x, r.y + 6, title_w, 18), title, 12.5, if (active) .medium else .regular, title_color, false);
     try c.box(dot_r, 3, dot_color);
 
     // Subtitle line (email for logged-in subscription, or protocol · N models for custom)
@@ -645,7 +645,7 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     if (visible_builtins > 0 or query.len == 0) {
         const sec1 = p.spacedRow(20, 4).inset(.{ .left = 6, .right = 6 });
         if (!sec1.intersect(p.view).isEmpty()) {
-            try c.labelWeight(sec1, s.local("Subscriptions & logins", "订阅与登录"), 11, .semibold, pal.text_subtle, false);
+            try c.labelWeight(sec1, s.local("Subscriptions & logins", "订阅与登录"), 11, .medium, pal.text_subtle, false);
         }
     }
 
@@ -679,7 +679,7 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
             try f.fmt("{s} ({d})", .{ s.local("Custom providers", "自定义供应商"), saved.len })
         else
             s.local("Custom providers", "自定义供应商");
-        try c.labelWeight(rect(sec2.x + 6, sec2.y, @max(10, sec2.w - 30), sec2.h), hdr, 11, .semibold, pal.text_subtle, false);
+        try c.labelWeight(rect(sec2.x + 6, sec2.y, @max(10, sec2.w - 30), sec2.h), hdr, 11, .medium, pal.text_subtle, false);
         const add_btn = rect(sec2.right() - 22, sec2.y + 1, 20, 20);
         const add_in = try c.control(id("provider.rail_quick_add"), add_btn, true);
         if (add_in.hovered) try c.border(add_btn, 5, pal.accent_surface, alpha(pal.accent, 0.35), 1 / c.scale);
@@ -781,7 +781,7 @@ fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
 
     const title_r = p.spacedRow(18, 4);
     if (!title_r.intersect(p.view).isEmpty()) {
-        try c.labelWeight(title_r, s.local("Provider OAuth", "供应商 OAuth 认证"), 11.5, .semibold, c.palette.text_subtle, false);
+        try c.labelWeight(title_r, s.local("Provider OAuth", "供应商 OAuth 认证"), 11.5, .medium, c.palette.text_subtle, false);
     }
     const desc = if (st.connected)
         m.fallback(st.email, m.fallback(st.org_name, s.local("Connected via OAuth", "已通过 OAuth 连接")))
@@ -925,7 +925,7 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
             c.requestFrame();
         }
         const active = category == cat;
-        try c.border(pill, pill.h / 2, if (active) c.palette.accent_surface else if (hit.hovered) c.palette.surface_hover else c.palette.surface, if (active) c.palette.accent else c.palette.border_subtle, 1 / c.scale);
+        try c.border(pill, pill.h / 2, if (active) c.palette.accent_surface else if (hit.hovered) ui.glass.glassHoverBg(c.palette) else ui.glass.glassControlBg(c.palette, false), if (active) c.palette.accent else if (hit.hovered) ui.glass.glassHoverBorder(c.palette) else c.palette.border_subtle, 1 / c.scale);
         try c.labelWeight(pill, label, 11, .medium, if (active) c.palette.accent else c.palette.text_muted, true);
     }
 
@@ -946,7 +946,7 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
         if (card.intersect(p.view).isEmpty()) continue;
         const hit = try c.control(w.childId(id("provider.preset"), i), card, true);
         const pal = c.palette;
-        try c.border(card, 10, if (hit.hovered) pal.surface_hover else pal.surface, if (hit.hovered or (hit.focused and c.focus_visible)) pal.accent else pal.border_subtle, 1 / c.scale);
+        try c.border(card, 10, if (hit.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false), if (hit.hovered or (hit.focused and c.focus_visible)) pal.accent else ui.glass.glassCardBorder(pal), 1 / c.scale);
         const running = m.equal(pre.id, "magpie") and s.data.magpie_base_url.len != 0;
         try brandTile(c, pre.id, label, rect(card.x + 8, card.y + 9, 26, 26), if (running) .success else .neutral);
         try c.labelWeight(rect(card.x + 40, card.y + 6, card.w - 48, 30), label, 12.5, .semibold, pal.text, false);
@@ -1044,27 +1044,36 @@ fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.S
         s.provider_draft_agents_key = key;
         s.provider_draft_agents = maskFromAgents(cfg.agents orelse &.{}, cfg.api);
     }
-    const head_r = p.spacedRow(28, 6);
+    const compat = protocolRuntimes(cfg.api);
+    const head_r = p.spacedRow(30, 6);
     if (!head_r.intersect(p.view).isEmpty()) {
         const lbl_w: f32 = @min(96, head_r.w * 0.25);
-        try c.label(rect(head_r.x, head_r.y, lbl_w, 26), s.local("Agents", "绑定智能体"), 12.5, c.palette.text_muted, false);
+        try c.label(rect(head_r.x, head_r.y, lbl_w, 30), s.local("Agents", "绑定智能体"), 12.5, c.palette.text_muted, false);
         var x = head_r.x + lbl_w + 4;
         var y = head_r.y;
-        for (g.runtime_ids, g.runtime_names, 0..) |_, name, i| {
+        for (g.runtime_ids, g.runtime_names, 0..) |rid, name, i| {
             const bit: u8 = @as(u8, 1) << @intCast(i);
-            const on = (s.provider_draft_agents & bit) != 0;
-            const bw = @min(head_r.right() - head_r.x, (try textWidth(c, name, 11.5, .medium)) + 18);
+            const supported = compat.len == 0 or hasAgent(compat, rid);
+            const on = supported and (s.provider_draft_agents & bit) != 0;
+            const bw = @min(head_r.right() - head_r.x, 13 + 5 + (try textWidth(c, name, 11.5, .medium)) + 18);
             if (x > head_r.x + lbl_w + 4 and x + bw > head_r.right()) {
-                const next_r = p.spacedRow(26, 4);
+                const next_r = p.spacedRow(30, 4);
                 x = next_r.x;
                 y = next_r.y;
             }
-            const chip = rect(x, y, bw, 24);
-            x += bw + 4;
-            const act = try c.control(w.childId(w.childId(key, 50), i), chip, true);
-            if (on) try ui.glass.paintLiquidActivePill(c, chip, 12, 1) else try l.choiceSurface(c, chip, act, false);
-            try c.labelWeight(chip, name, 11.5, .medium, if (on) c.palette.accent else c.palette.text_muted, true);
-            if (act.clicked) {
+            const chip = rect(x, y, bw, 30);
+            x += bw + 6;
+            const act = try c.control(w.childId(w.childId(key, 50), i), chip, supported);
+            if (!supported) {
+                try c.border(chip, 9, l.glassTint(c.palette, 0.30, 0.22), c.palette.border_subtle, 1 / c.scale);
+            } else if (on) {
+                try ui.glass.paintLiquidActivePill(c, chip, 9, 1);
+            } else {
+                try l.choiceSurface(c, chip, act, false);
+            }
+            try c.runtimeBrand(rid, rect(chip.x + 8, chip.y + 8.5, 13, 13), if (!supported) c.palette.text_subtle else null);
+            try c.labelWeight(chip.inset(.{ .left = 26, .right = 6 }), name, 11.5, .medium, if (!supported) c.palette.text_subtle else if (on) c.palette.text else c.palette.text_muted, false);
+            if (act.clicked and supported) {
                 s.provider_draft_agents ^= bit;
                 c.requestFrame();
             }
@@ -1689,7 +1698,7 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
     // Top-right badges (laid out right-to-left)
     var top_right_x = star_r.x - 4;
     if (item.fav or hovered or star_in.hovered or star_in.focused) {
-        if (star_in.hovered or star_in.pressed) try c.box(star_r, 6, pal.surface_hover);
+        if (star_in.hovered or star_in.pressed) try c.box(star_r, 6, ui.glass.glassHoverBg(pal));
         try c.icon(
             if (item.fav) .star_filled else .star,
             rect(star_r.x + 3.5, star_r.y + 3.5, 13, 13),
@@ -1698,7 +1707,7 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
     }
     if (item.selected) {
         const def_lbl = s.local("Default", "默认");
-        const dw = (try textWidth(c, def_lbl, 10.5, .semibold)) + 12;
+        const dw = (try textWidth(c, def_lbl, 10.5, .medium)) + 12;
         if (top_right_x - dw > icon_r.right() + 40) {
             _ = try quietBadge(c, top_right_x - dw, card_r.y + 12, def_lbl, true);
             top_right_x -= dw + 6;
@@ -1931,7 +1940,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
             1 => model.reasoning,
             2 => model.vision,
             3 => model.tools,
-            4 => model.tokens >= 128_000,
+            4 => model.tokens >= 200_000,
             5 => model.fast or model.ultrafast,
             else => true,
         };
@@ -2169,7 +2178,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     }
     if (!prov.builtin and bx + 64 <= actions_left) {
         const proto_lbl = protocolShortLabel(s, prov.config.api);
-        if (bx + (try textWidth(c, proto_lbl, 10.5, .semibold)) + 14 <= actions_left) {
+        if (bx + (try textWidth(c, proto_lbl, 10.5, .medium)) + 14 <= actions_left) {
             _ = try quietBadge(c, bx, card.y + 13.5, proto_lbl, false);
         }
     }
@@ -2187,11 +2196,18 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
             break :blk m.fallback(prov.config.base_url, protocolShortLabel(s, prov.config.api));
         }
     };
-    try c.labelStyled(rect(text_x, card.y + 35, avail_w, 16), sub, .{
+    const show_copy_url = !prov.builtin and prov.config.base_url.len > 0 and avail_w > 60;
+    try c.labelStyled(rect(text_x, card.y + 35, if (show_copy_url) avail_w - 22 else avail_w, 16), sub, .{
         .px = 11.5,
         .mono = !prov.builtin and prov.config.base_url.len > 0,
         .color = pal.text_muted,
     });
+    if (show_copy_url) {
+        const copy_r = rect(text_x + avail_w - 18, card.y + 34, 18, 18);
+        if ((try w.iconButton(c, w.childId(prov.key, 19), copy_r, .copy, .{ .icon_size = 11.5, .tooltip = s.local("Copy base URL", "复制地址") })).clicked) {
+            try l.copyText(f, prov.config.base_url);
+        }
+    }
 
     return out;
 }

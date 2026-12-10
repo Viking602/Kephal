@@ -377,18 +377,18 @@ pub const Scene = struct {
         defer s.popClip() catch unreachable;
         const empty = theme.withAlpha(edge, 0);
         const h = @min(q[3] * 0.44, 72 * scale);
-        if (sheen[3] > 0 and h > 4 * scale) try s.gradient(.{ q[0], q[1], q[2], h }, 0, false, .{ q[0], q[1], q[0], q[1] + h }, &.{ .{ .at = 0, .color = sheen }, .{ .at = 0.45, .color = theme.withAlpha(sheen, sheen[3] * sheen[3] * 0.42) }, .{ .at = 1, .color = theme.withAlpha(sheen, 0) } });
+        if (sheen[3] > 0 and h > 4 * scale) try s.gradient(.{ q[0], q[1], q[2], h }, 0, false, .{ q[0], q[1], q[0], q[1] + h }, &.{ .{ .at = 0, .color = sheen }, .{ .at = 0.45, .color = theme.withAlpha(sheen, sheen[3] * 0.42) }, .{ .at = 1, .color = theme.withAlpha(sheen, 0) } });
         if (edge[3] == 0) return;
         const inset = @min(radius * 0.52, 10 * scale);
         const left = q[0] + inset;
         const right = q[0] + q[2] - inset;
         if (right - left > 8 * scale) {
-            try s.gradient(.{ left, q[1] + 0.5 * scale, right - left, scale }, 0.5 * scale, false, .{ left, 0, right, 0 }, &.{ .{ .at = 0, .color = empty }, .{ .at = 0.14, .color = edge }, .{ .at = 0.58, .color = theme.withAlpha(edge, edge[3] * edge[3] * 0.82) }, .{ .at = 0.88, .color = theme.withAlpha(edge, edge[3] * edge[3] * 0.52) }, .{ .at = 1, .color = empty } });
-            if (q[3] > 26 * scale) try s.gradient(.{ left, q[1] + q[3] - 1.3 * scale, right - left, 0.8 * scale }, 0.4 * scale, false, .{ left, 0, right, 0 }, &.{ .{ .at = 0, .color = empty }, .{ .at = 0.24, .color = theme.withAlpha(edge, edge[3] * edge[3] * 0.30 * 0.65) }, .{ .at = 0.72, .color = theme.withAlpha(edge, edge[3] * edge[3] * 0.30) }, .{ .at = 1, .color = empty } });
+            try s.gradient(.{ left, q[1] + 0.5 * scale, right - left, scale }, 0.5 * scale, false, .{ left, 0, right, 0 }, &.{ .{ .at = 0, .color = empty }, .{ .at = 0.14, .color = edge }, .{ .at = 0.58, .color = theme.withAlpha(edge, edge[3] * 0.82) }, .{ .at = 0.88, .color = theme.withAlpha(edge, edge[3] * 0.52) }, .{ .at = 1, .color = empty } });
+            if (q[3] > 26 * scale) try s.gradient(.{ left, q[1] + q[3] - 1.3 * scale, right - left, 0.8 * scale }, 0.4 * scale, false, .{ left, 0, right, 0 }, &.{ .{ .at = 0, .color = empty }, .{ .at = 0.24, .color = theme.withAlpha(edge, edge[3] * 0.30 * 0.65) }, .{ .at = 0.72, .color = theme.withAlpha(edge, edge[3] * 0.30) }, .{ .at = 1, .color = empty } });
         }
         const side = @min(q[3] - 2 * inset, @max(0.64 * q[3], 24 * scale));
         const top = q[1] + inset;
-        if (side > 10 * scale and q[2] > 24 * scale) try s.gradient(.{ q[0] + 0.5 * scale, top, scale, side }, 0.5 * scale, false, .{ 0, top, 0, top + side }, &.{ .{ .at = 0, .color = empty }, .{ .at = 0.14, .color = theme.withAlpha(edge, edge[3] * edge[3] * 0.68) }, .{ .at = 0.62, .color = theme.withAlpha(edge, edge[3] * edge[3] * 0.68 * 0.38) }, .{ .at = 1, .color = empty } });
+        if (side > 10 * scale and q[2] > 24 * scale) try s.gradient(.{ q[0] + 0.5 * scale, top, scale, side }, 0.5 * scale, false, .{ 0, top, 0, top + side }, &.{ .{ .at = 0, .color = empty }, .{ .at = 0.14, .color = theme.withAlpha(edge, edge[3] * 0.68) }, .{ .at = 0.62, .color = theme.withAlpha(edge, edge[3] * 0.68 * 0.38) }, .{ .at = 1, .color = empty } });
     }
     pub fn backdropBlur(s: *Scene, q: Rect, radius: f32, sigma: f32) !void {
         const it = try s.item(q, radius, .{ 1, 1, 0, 1 }, 1);

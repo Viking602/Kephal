@@ -187,9 +187,10 @@ pub const Engine = struct {
         if (e.cache.get(key)) |g| return g;
         const face = e.faces.items[key.face].ptr;
         const scale = try setSize(face, key.quarter);
-        // Native hinted outlines keep the YaHei strokes grayscale even at sizes
-        // where its TTC offers a monochrome strike. Keep color emoji strikes.
-        const flags: c_int = if (face.*.face_flags & ft.FT_FACE_FLAG_SCALABLE != 0 and face.*.face_flags & ft.FT_FACE_FLAG_COLOR == 0) ft.FT_LOAD_NO_BITMAP else ft.FT_LOAD_COLOR;
+        // Light-hinted outlines preserve natural stem proportions without TrueType
+        // horizontal grid-snapping bloat, while keeping color emoji strikes intact.
+        const scalable_gray = (face.*.face_flags & ft.FT_FACE_FLAG_SCALABLE != 0) and (face.*.face_flags & ft.FT_FACE_FLAG_COLOR == 0);
+        const flags: c_int = if (scalable_gray) (ft.FT_LOAD_NO_BITMAP | ft.FT_LOAD_TARGET_LIGHT) else ft.FT_LOAD_COLOR;
         // Apply the shear to outlines before native antialiasing. Real italic
         // siblings and subsequent upright glyphs use the identity transform.
         var shear: ft.FT_Matrix = .{ .xx = 65536, .xy = 13930, .yx = 0, .yy = 65536 };
@@ -197,7 +198,7 @@ pub const Engine = struct {
         if (ft.FT_Load_Glyph(face, key.glyph, flags) != 0) return error.LoadGlyph;
         const slot = face.*.glyph;
         if (key.synth) ft.FT_GlyphSlot_Embolden(slot);
-        if (ft.FT_Render_Glyph(slot, ft.FT_RENDER_MODE_NORMAL) != 0) return error.Rasterize;
+        if (ft.FT_Render_Glyph(slot, if (scalable_gray) ft.FT_RENDER_MODE_LIGHT else ft.FT_RENDER_MODE_NORMAL) != 0) return error.Rasterize;
         const bmp = slot.*.bitmap;
         const color = bmp.pixel_mode == ft.FT_PIXEL_MODE_BGRA;
         const at = if (color) &e.color else &e.mask;

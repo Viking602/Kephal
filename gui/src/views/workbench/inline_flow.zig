@@ -391,7 +391,7 @@ pub const Flow = struct {
         if (!flow.draw) return;
         const c = flow.f.c;
         const bounds = b.rect(flow.area.x, flow.area.y, flow.area.w, flow.height);
-        if (bounds.isEmpty()) return;
+        if (bounds.isEmpty() or flow.rows.items.len == 0 or flow.bytes.items.len == 0) return;
         const geom = try c.temp().create(Geometry);
         geom.* = .{ .fragments = flow.fragments.items, .rows = flow.rows.items, .bounds = bounds, .scale = c.scale, .height = flow.line };
         try c.registerSelectable(flow.selection_id, bounds, flow.bytes.items, .{ .ctx = geom, .hit = Geometry.hit, .rects = Geometry.rects });
@@ -421,7 +421,7 @@ pub const Flow = struct {
             }
             if (s.capsule()) flow.fadeDecoration(frag, first);
         }
-        try c.paintSelectionFor(flow.selection_id, c.palette.highlight_bg);
+        try c.paintSelectionFor(flow.selection_id, c.palette.selection_bg);
         for (flow.fragments.items) |frag| {
             if (frag.box.intersect(c.layer.clip).isEmpty()) continue;
             const s = frag.run.style;

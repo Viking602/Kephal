@@ -38,8 +38,18 @@ pub const AnnotationState = struct {
     context_entry_id: std.ArrayList(u8) = .empty,
     context_entry_key: u64 = 0,
     context_quote: std.ArrayList(u8) = .empty,
+    context_full_text: std.ArrayList(u8) = .empty,
+    context_has_selection: bool = false,
+    context_first_block_id: u64 = 0,
+    context_last_block_id: u64 = 0,
+    context_opened_serial: u64 = 0,
     context_rel_x: f32 = 8,
     context_rel_y: f32 = 6,
+    sel_entry_id: std.ArrayList(u8) = .empty,
+    sel_entry_key: u64 = 0,
+    sel_row_rect: b.R = .{},
+    sel_seen_serial: u64 = 0,
+    dismissed_sel_revision: u64 = std.math.maxInt(u64),
 
     pub fn deinit(self: *AnnotationState, a: A) void {
         self.clear(a);
@@ -48,6 +58,8 @@ pub const AnnotationState = struct {
         if (self.note_editor) |*ed| ed.deinit();
         self.context_entry_id.deinit(a);
         self.context_quote.deinit(a);
+        self.context_full_text.deinit(a);
+        self.sel_entry_id.deinit(a);
         self.* = .{};
     }
 
@@ -114,20 +126,44 @@ pub const AnnotationState = struct {
         }
     }
 
-    pub fn openContext(self: *AnnotationState, a: A, pt: b.Point, row_rect: b.R, entry_id: []const u8, entry_key: u64, quote: []const u8) !void {
-        const trimmed = std.mem.trim(u8, quote, " \t\r\n");
-        if (trimmed.len == 0) return;
+    pub fn recordSelectionOwner(self: *AnnotationState, a: A, serial: u64, entry_id: []const u8, entry_key: u64, row_rect: b.R) !void {
+        self.sel_entry_id.clearRetainingCapacity();
+        try self.sel_entry_id.appendSlice(a, entry_id);
+        self.sel_entry_key = entry_key;
+        self.sel_row_rect = row_rect;
+        self.sel_seen_serial = serial;
+    }
+
+    pub fn openContext(
+        self: *AnnotationState,
+        a: A,
+        serial: u64,
+        pt: b.Point,
+        row_rect: b.R,
+        entry_id: []const u8,
+        entry_key: u64,
+        selected_text: []const u8,
+        full_text: []const u8,
+        first_block_id: u64,
+        last_block_id: u64,
+    ) !void {
+        const trimmed_sel = std.mem.trim(u8, selected_text, " \t\r\n");
+        const trimmed_full = std.mem.trim(u8, full_text, " \t\r\n");
+        if (trimmed_sel.len == 0 and trimmed_full.len == 0) return;
         self.context_entry_id.clearRetainingCapacity();
         try self.context_entry_id.appendSlice(a, entry_id);
         self.context_quote.clearRetainingCapacity();
-        const max_len = @min(trimmed.len, 600);
-        var valid_len = max_len;
-        while (valid_len > 0 and valid_len < trimmed.len and (trimmed[valid_len] & 0xc0) == 0x80) valid_len -= 1;
-        try self.context_quote.appendSlice(a, trimmed[0..valid_len]);
+        try self.context_quote.appendSlice(a, trimmed_sel);
+        self.context_full_text.clearRetainingCapacity();
+        try self.context_full_text.appendSlice(a, trimmed_full);
+        self.context_has_selection = trimmed_sel.len > 0;
+        self.context_first_block_id = first_block_id;
+        self.context_last_block_id = last_block_id;
         self.context_entry_key = entry_key;
         self.context_anchor = rect(pt.x, pt.y, 1, 1);
         self.context_rel_x = @max(4, pt.x - row_rect.x);
         self.context_rel_y = @max(4, pt.y - row_rect.y);
+        self.context_opened_serial = serial;
         self.context_open = true;
     }
 };
@@ -204,7 +240,6 @@ pub fn paintMessagePins(f: *b.Frame, entry_key: u64, row_rect: b.R) !void {
         c.scene.items.items[c.scene.items.items.len - 1].i.radii[3] = 3 * c.scale;
         c.scene.items.items[c.scene.items.items.len - 1].i.inner[3] = 3 * c.scale;
         try numberedPin(c, pin_r, 3, if (raised) pin_blue_hover else pin_blue, idx + 1, 11);
-        const num_lbl = try std.fmt.allocPrint(c.temp(), "{d}", .{idx + 1});
         if (hit.clicked) {
             if (is_open) {
                 st.active_pin_id = null;
@@ -216,24 +251,51 @@ pub fn paintMessagePins(f: *b.Frame, entry_key: u64, row_rect: b.R) !void {
             c.requestFrame();
         }
         if (is_open) {
-            const pop = w.placePopover(c.viewport, pin_r, 300, 128);
-            try c.pushOverlay(null, false);
-            defer c.popOverlay();
-            try b.ui.glass.paintOverlayGlass(c, pop, 12, .popover);
-            try c.box(rect(pop.x + 10, pop.y + 10, 18, 18), 9, pin_blue);
-            try c.labelWeight(rect(pop.x + 10, pop.y + 10, 18, 18), num_lbl, 10, .bold, .{ 1, 1, 1, 1 }, true);
-            try c.labelWeight(rect(pop.x + 34, pop.y + 9, pop.w - 110, 20), f.s.tr("Annotation", "引用批注"), 12, .semibold, c.palette.text, false);
-            const rm = try w.button(c, b.keyId(pin_key, "rm"), rect(pop.right() - 68, pop.y + 7, 58, 24), .{ .label = f.s.tr("Remove", "移除"), .variant = .ghost });
-            if (rm.clicked) remove_id = ann.id;
-            // Quote preview bar
-            try c.box(rect(pop.x + 10, pop.y + 36, 2.5, 34), 1, pin_blue);
-            try c.label(rect(pop.x + 18, pop.y + 36, pop.w - 28, 34), ann.quote_text, 11.5, c.palette.text_muted, false);
-            if (st.note_editor == null) st.note_editor = try Editor.init(f.s.allocator, .{ .multiline = false });
-            const ed = try w.textInput(c, b.keyId(pin_key, "note"), rect(pop.x + 10, pop.bottom() - 40, pop.w - 20, 30), &st.note_editor.?, .{
-                .placeholder = f.s.tr("Add a note (optional)…", "添加批注说明（可选）…"),
-            });
-            if (ed.changed) try st.updateNote(f.s.allocator, ann.id, st.note_editor.?.text());
-            if (ed.submitted) st.active_pin_id = null;
+            const trap = b.keyId(pin_key, "backdrop");
+            var dismiss = false;
+            for (c.events.items) |ev| {
+                if ((ev.target == trap and ev.input == .down) or
+                    (c.layout.focus_trap == trap and ev.input == .key and ev.input.key.code == .escape))
+                {
+                    dismiss = true;
+                    break;
+                }
+            }
+            if (dismiss) {
+                st.active_pin_id = null;
+                c.requestFrame();
+            } else {
+                var qlines = try c.text.layoutLines(c.temp(), ann.quote_text, .{ .px = 11.5 * c.scale }, 268 * c.scale, .word, false);
+                defer qlines.deinit();
+                const q_rows = @min(@as(usize, 3), @max(@as(usize, 1), qlines.lines.items.len));
+                const q_lh: f32 = 11.5 * 1.42;
+                const q_h: f32 = b.num(q_rows) * q_lh + 6;
+                const pop_h: f32 = 36 + q_h + 12 + 30 + 12;
+                const pop = w.placePopover(c.viewport, pin_r, 300, pop_h);
+                try c.pushOverlay(trap, false);
+                defer c.popOverlay();
+                try c.region(trap, c.viewport, false, .default);
+                try c.region(b.keyId(pin_key, "pop"), pop, false, .default);
+                try b.ui.glass.paintOverlayGlass(c, pop, 12, .popover);
+                try numberedPin(c, rect(pop.x + 10, pop.y + 10, 18, 18), 2, pin_blue, idx + 1, 10);
+                try c.labelWeight(rect(pop.x + 34, pop.y + 9, pop.w - 110, 20), f.s.tr("Annotation", "引用批注"), 12, b.weight(600), c.palette.text, false);
+                const rm_r = rect(pop.right() - 64, pop.y + 8, 54, 22);
+                const rm = try c.control(b.keyId(pin_key, "rm"), rm_r, true);
+                if (rm.hovered) try c.box(rm_r, 6, c.palette.danger_surface);
+                try c.labelWeight(rm_r, f.s.tr("Remove", "移除"), 11.5, .medium, if (rm.hovered) c.palette.danger else c.palette.text_muted, true);
+                if (rm.clicked) remove_id = ann.id;
+                // Auto-height 3-line quote preview
+                try c.box(rect(pop.x + 10, pop.y + 36, 2, q_h), 1, b.ui.theme.withAlpha(pin_blue, 0.75));
+                for (qlines.lines.items[0..q_rows], 0..) |ln, li| {
+                    try c.label(rect(pop.x + 18, pop.y + 38 + b.num(li) * q_lh, pop.w - 28, q_lh), ann.quote_text[ln.from..ln.to], 11.5, c.palette.text_muted, false);
+                }
+                if (st.note_editor == null) st.note_editor = try Editor.init(f.s.allocator, .{ .multiline = false });
+                const ed = try w.textInput(c, b.keyId(pin_key, "note"), rect(pop.x + 10, pop.bottom() - 40, pop.w - 20, 30), &st.note_editor.?, .{
+                    .placeholder = f.s.tr("Add a note (optional)…", "添加批注说明（可选）…"),
+                });
+                if (ed.changed) try st.updateNote(f.s.allocator, ann.id, st.note_editor.?.text());
+                if (ed.submitted) st.active_pin_id = null;
+            }
         }
     }
     if (remove_id) |rid| {
@@ -315,7 +377,7 @@ fn paintQuotes(c: *b.C, r: b.R) !void {
     const clear_r = rect(r.right() - 12 - clear_w, r.y + 10, clear_w, 22);
     try c.icon(.message_square, rect(r.x + 12, r.y + 14.5, 13, 13), b.ui.theme.hex(0x0A84FF));
     const title = try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ f.s.tr("Quoted comments", "已添加的注释"), st.items.items.len });
-    try c.labelWeight(rect(r.x + 31, r.y + 10, @max(0, clear_r.x - r.x - 37), 22), title, 12.5, b.weight(620), c.palette.text, false);
+    try c.labelWeight(rect(r.x + 31, r.y + 10, @max(0, clear_r.x - r.x - 37), 22), title, 12.5, .medium, c.palette.text, false);
     const clear = try c.control(b.id("ann.strip.clear"), clear_r, true);
     if (clear.hovered) try c.box(clear_r, 6, c.palette.surface_hover);
     try c.labelWeight(clear_r, clear_text, 11, b.weight(540), c.palette.text_muted, true);
@@ -369,33 +431,211 @@ test "quoted comment popup reserves the header and caps the scroll region at 260
     try std.testing.expectEqual(@as(f32, 310), quotePanelHeight(8));
 }
 
-/// Paints the message right-click context menu ("Quote & Annotate", "Copy").
+/// Paints the floating Liquid Glass selection action pill ("Add to conversation | Copy")
+/// directly above selected text once the pointer drag releases, matching MyGo 1:1.
+pub fn paintSelectionPill(f: *b.Frame) !void {
+    const c = f.c;
+    const st = &f.s.timeline.annotations;
+    const pill_id = b.id("chat.sel.pill");
+    const raw_sel = if (c.hasReadOnlySelection()) (try c.selectedText(c.temp())) orelse "" else "";
+    const sel_text = std.mem.trim(u8, raw_sel, " \t\r\n");
+    const sel_bounds = if (sel_text.len > 0) try c.selectionBounds(c.temp()) else null;
+    const rev = c.selectionRevision();
+    const show = !c.isSelecting() and
+        !st.context_open and
+        c.layout.focus_trap == null and
+        sel_text.len > 0 and
+        rev != st.dismissed_sel_revision and
+        sel_bounds != null and
+        !sel_bounds.?.intersect(f.s.content_rect).isEmpty();
+
+    const trans = try w.CornerTransition.sample(c, pill_id, show) orelse return;
+    const anchor_bounds = sel_bounds orelse return;
+    const can_add = f.thread.ID.len > 0;
+    const add_lbl = f.s.tr("Add to conversation", "添加到对话");
+    const copy_lbl = f.s.tr("Copy", "复制");
+    const add_w: f32 = if (can_add) 22 + @ceil(try b.textWidth(c, add_lbl, 12.5, b.weight(540))) else 0;
+    const copy_w: f32 = 22 + @ceil(try b.textWidth(c, copy_lbl, 12.5, b.weight(540)));
+    const pad: f32 = 3;
+    const sep_w: f32 = if (can_add) 5 else 0;
+    const pill_w = pad * 2 + add_w + sep_w + copy_w;
+    const pill_h: f32 = 34;
+
+    const min_x = c.viewport.x + 8;
+    const max_x = @max(min_x, c.viewport.right() - pill_w - 8);
+    const px = std.math.clamp(anchor_bounds.x + (anchor_bounds.w - pill_w) * 0.5, min_x, max_x);
+    const above_y = anchor_bounds.y - pill_h - 8;
+    const below_y = anchor_bounds.bottom() + 8;
+    const clip_top = @max(c.viewport.y + 8, f.s.content_rect.y + 4);
+    const py = if (above_y >= clip_top) above_y else std.math.clamp(below_y, c.viewport.y + 8, @max(c.viewport.y + 8, c.viewport.bottom() - pill_h - 8));
+    const pill = rect(px, py, pill_w, pill_h);
+
+    try c.pushOverlay(null, false);
+    defer c.popOverlay();
+    c.layer.topmost = true;
+    c.layer.interactive = show;
+    c.layer.keep_selection = true;
+
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+
+    // Soft elevated Liquid Glass capsule (radius 12, Y=6 Blur=20 shadow) matching MyGo selection pill.
+    const q = c.pixels(pill);
+    try c.scene.shadow(.{ q[0], q[1] + 6 * c.scale, q[2], q[3] }, 12 * c.scale, b.ui.glass.liquidGlassShadow(c.palette), 10 * c.scale, q, false);
+    try b.ui.glass.paintOverlayGlass(c, pill, 12, .popover);
+
+    var x = pill.x + pad;
+    if (can_add) {
+        const add_r = rect(x, pill.y + pad, add_w, 28);
+        const add_hit = try c.control(b.id("chat.sel.pill.add"), add_r, show);
+        if (add_hit.hovered or (add_hit.focused and c.focus_visible)) {
+            try c.box(add_r, 8, c.palette.surface_hover);
+        }
+        try c.labelWeight(add_r, add_lbl, 12.5, b.weight(540), c.palette.text, true);
+        if (add_hit.clicked) {
+            var pin_x: f32 = 8;
+            var pin_y: f32 = 6;
+            const owner_key = if (st.sel_seen_serial == c.serial) st.sel_entry_key else 0;
+            const owner_id = if (st.sel_seen_serial == c.serial) st.sel_entry_id.items else "";
+            if (st.sel_seen_serial == c.serial) {
+                if (try c.selectionAnchorEnd(c.temp())) |end_pt| {
+                    pin_x = @max(4, end_pt.x - st.sel_row_rect.x + 6);
+                    pin_y = @max(0, end_pt.y - st.sel_row_rect.y - 10);
+                }
+            }
+            _ = try st.add(f.s.allocator, owner_id, owner_key, sel_text, "", pin_x, pin_y);
+            st.dismissed_sel_revision = rev;
+            _ = c.layout.setFocus(b.id("composer.editor"));
+            c.requestFrame();
+        }
+        x += add_w;
+        try c.box(rect(x + 2, pill.y + 9, 1, 16), 0, c.palette.border_subtle);
+        x += sep_w;
+    }
+
+    const copy_r = rect(x, pill.y + pad, copy_w, 28);
+    const copy_hit = try c.control(b.id("chat.sel.pill.copy"), copy_r, show);
+    if (copy_hit.hovered or (copy_hit.focused and c.focus_visible)) {
+        try c.box(copy_r, 8, c.palette.surface_hover);
+    }
+    try c.labelWeight(copy_r, copy_lbl, 12.5, b.weight(540), c.palette.text, true);
+    if (copy_hit.clicked) {
+        try f.emit(.{ .copy_text = try c.temp().dupe(u8, sel_text) });
+        st.dismissed_sel_revision = rev;
+        c.requestFrame();
+    }
+
+    trans.apply(c, pill, anchor_bounds, first_item, first_clip);
+}
+
+/// Paints the message right-click Liquid Glass context menu matching MyGo 1:1:
+/// - With selection: "Add to conversation" | "Copy  Ctrl+C" | "Copy full text"
+/// - Without selection: "Copy (disabled)  Ctrl+C", "Select all" | "Copy full text"
 pub fn paintContextMenu(f: *b.Frame) !void {
+    const c = f.c;
     const st = &f.s.timeline.annotations;
     const menu_id = b.id("chat.ann.menu");
-    if (!st.context_open and !w.popoverMounted(f.c, menu_id)) return;
-    const choice = try w.contextMenu(
-        f.c,
-        menu_id,
-        st.context_anchor,
-        &.{ f.s.tr("Quote & Annotate", "引用并批注"), f.s.tr("Copy", "复制") },
-        std.math.maxInt(usize),
-        &st.context_open,
-    );
-    if (!choice.changed) return;
-    if (choice.index == 0) {
-        _ = try st.add(
-            f.s.allocator,
-            st.context_entry_id.items,
-            st.context_entry_key,
-            st.context_quote.items,
-            "",
-            st.context_rel_x,
-            st.context_rel_y,
-        );
-        _ = f.c.layout.setFocus(b.id("composer.editor"));
-        f.c.requestFrame();
-    } else if (choice.index == 1) {
-        try f.emit(.{ .copy_text = try f.c.temp().dupe(u8, st.context_quote.items) });
+    if (!st.context_open and !w.popoverMounted(c, menu_id)) return;
+
+    const Action = enum { add_to_chat, copy_sel, select_all, copy_full };
+    var items_buf: [4]w.RichMenuItem = undefined;
+    var actions_buf: [4]Action = undefined;
+    var count: usize = 0;
+
+    const copy_shortcut = if (@import("builtin").os.tag == .macos) "⌘C" else "Ctrl+C";
+    const can_add = f.thread.ID.len > 0;
+    const has_full = st.context_full_text.items.len > 0;
+
+    if (st.context_has_selection) {
+        if (can_add) {
+            items_buf[count] = .{ .label = f.s.tr("Add to conversation", "添加到对话") };
+            actions_buf[count] = .add_to_chat;
+            count += 1;
+        }
+        items_buf[count] = .{
+            .label = f.s.tr("Copy", "复制"),
+            .shortcut = copy_shortcut,
+            .separator_before = count > 0,
+        };
+        actions_buf[count] = .copy_sel;
+        count += 1;
+
+        if (has_full and !b.same(st.context_full_text.items, st.context_quote.items)) {
+            items_buf[count] = .{
+                .label = f.s.tr("Copy full text", "复制全文"),
+                .separator_before = true,
+            };
+            actions_buf[count] = .copy_full;
+            count += 1;
+        }
+    } else {
+        items_buf[count] = .{
+            .label = f.s.tr("Copy", "复制"),
+            .shortcut = copy_shortcut,
+            .enabled = false,
+        };
+        actions_buf[count] = .copy_sel;
+        count += 1;
+
+        items_buf[count] = .{
+            .label = f.s.tr("Select all", "全选"),
+            .enabled = st.context_first_block_id != 0 and st.context_last_block_id != 0,
+        };
+        actions_buf[count] = .select_all;
+        count += 1;
+
+        if (has_full) {
+            items_buf[count] = .{
+                .label = f.s.tr("Copy full text", "复制全文"),
+                .separator_before = true,
+            };
+            actions_buf[count] = .copy_full;
+            count += 1;
+        }
+    }
+
+    const choice = try w.richContextMenu(c, menu_id, st.context_anchor, items_buf[0..count], &st.context_open, .{
+        .min_width = 160,
+        .keep_selection = true,
+        .opened_this_frame = st.context_opened_serial == c.serial,
+    });
+    if (!choice.changed or choice.index >= count) return;
+    switch (actions_buf[choice.index]) {
+        .add_to_chat => {
+            var pin_x = st.context_rel_x;
+            var pin_y = st.context_rel_y;
+            if (try c.selectionAnchorEnd(c.temp())) |end_pt| {
+                if (st.sel_seen_serial == c.serial and st.sel_entry_key == st.context_entry_key) {
+                    pin_x = @max(4, end_pt.x - st.sel_row_rect.x + 6);
+                    pin_y = @max(0, end_pt.y - st.sel_row_rect.y - 10);
+                }
+            }
+            _ = try st.add(
+                f.s.allocator,
+                st.context_entry_id.items,
+                st.context_entry_key,
+                st.context_quote.items,
+                "",
+                pin_x,
+                pin_y,
+            );
+            st.dismissed_sel_revision = c.selectionRevision();
+            _ = c.layout.setFocus(b.id("composer.editor"));
+            c.requestFrame();
+        },
+        .copy_sel => {
+            try f.emit(.{ .copy_text = try c.temp().dupe(u8, st.context_quote.items) });
+            st.dismissed_sel_revision = c.selectionRevision();
+            c.requestFrame();
+        },
+        .select_all => {
+            _ = c.selectBlockRange(st.context_first_block_id, st.context_last_block_id);
+            c.requestFrame();
+        },
+        .copy_full => {
+            try f.emit(.{ .copy_text = try c.temp().dupe(u8, st.context_full_text.items) });
+            if (c.hasReadOnlySelection()) st.dismissed_sel_revision = c.selectionRevision();
+            c.requestFrame();
+        },
     }
 }

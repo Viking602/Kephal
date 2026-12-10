@@ -21,6 +21,8 @@ pub const RequestOptions = struct {
     body: []const u8 = "",
     timeout_ms: u32 = 30_000,
     follow_redirects: bool = true,
+    /// Optional cap on buffered response body bytes (`0` = uncapped).
+    max_body_bytes: usize = 0,
 };
 
 pub const Response = struct {
@@ -57,6 +59,7 @@ const curl = if (!is_windows) struct {
     pub const CURLOPT_TIMEOUT_MS: c_int = 155;
     pub const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
     pub const CURLOPT_FOLLOWLOCATION: c_int = 52;
+    pub const CURLOPT_NOBODY: c_int = 44;
     pub const CURLOPT_NOSIGNAL: c_int = 99;
     pub const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
 
@@ -72,13 +75,16 @@ const curl = if (!is_windows) struct {
 const BufCollect = struct {
     a: Allocator,
     list: std.ArrayList(u8) = .empty,
+    max_bytes: usize = 0,
     failed: bool = false,
 };
 
 fn curlWriteBuf(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyopaque) callconv(.c) usize {
     const total = size * nmemb;
     const col: *BufCollect = @ptrCast(@alignCast(userdata.?));
-    col.list.appendSlice(col.a, ptr[0..total]) catch {
+    if (col.max_bytes > 0 and col.list.items.len >= col.max_bytes) return total;
+    const take = if (col.max_bytes > 0) @min(total, col.max_bytes - col.list.items.len) else total;
+    col.list.appendSlice(col.a, ptr[0..take]) catch {
         col.failed = true;
         return 0;
     };
@@ -124,6 +130,9 @@ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
     const method_z = try a.dupeSentinel(u8, opts.method, 0);
     defer a.free(method_z);
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_CUSTOMREQUEST, method_z.ptr);
+    if (std.ascii.eqlIgnoreCase(opts.method, "HEAD")) {
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_NOBODY, @as(c_long, 1));
+    }
 
     if (opts.body.len > 0) {
         _ = curl.curl_easy_setopt(h, curl.CURLOPT_POSTFIELDS, opts.body.ptr);
@@ -141,9 +150,9 @@ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
     }
     if (slist) |s| _ = curl.curl_easy_setopt(h, curl.CURLOPT_HTTPHEADER, s);
 
-    var body_col: BufCollect = .{ .a = a };
+    var body_col: BufCollect = .{ .a = a, .max_bytes = opts.max_body_bytes };
     errdefer body_col.list.deinit(a);
-    var hdr_col: BufCollect = .{ .a = a };
+    var hdr_col: BufCollect = .{ .a = a, .max_bytes = 64 << 10 };
     errdefer hdr_col.list.deinit(a);
 
     var sink_copy = sink;
@@ -183,7 +192,42 @@ const winhttp = if (is_windows) struct {
     pub extern "winhttp" fn WinHttpReadData(HINTERNET, [*]u8, u32, *u32) callconv(.winapi) i32;
     pub extern "winhttp" fn WinHttpCloseHandle(HINTERNET) callconv(.winapi) i32;
     pub extern "winhttp" fn WinHttpSetTimeouts(HINTERNET, i32, i32, i32, i32) callconv(.winapi) i32;
+    pub extern "winhttp" fn WinHttpSetOption(HINTERNET, u32, ?*const anyopaque, u32) callconv(.winapi) i32;
+    pub extern "winhttp" fn WinHttpWebSocketCompleteUpgrade(HINTERNET, usize) callconv(.winapi) ?HINTERNET;
+    pub extern "winhttp" fn WinHttpWebSocketSend(HINTERNET, u32, ?*const anyopaque, u32) callconv(.winapi) u32;
+    pub extern "winhttp" fn WinHttpWebSocketReceive(HINTERNET, *anyopaque, u32, *u32, *u32) callconv(.winapi) u32;
+    pub extern "winhttp" fn WinHttpWebSocketClose(HINTERNET, u16, ?*const anyopaque, u32) callconv(.winapi) u32;
+
+    pub const OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114;
+    pub const WS_BINARY_MESSAGE: u32 = 0;
+    pub const WS_BINARY_FRAGMENT: u32 = 1;
+    pub const WS_UTF8_MESSAGE: u32 = 2;
+    pub const WS_UTF8_FRAGMENT: u32 = 3;
+    pub const WS_CLOSE: u32 = 4;
 } else struct {};
+
+fn isLoopbackHost(host: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "127.0.0.1") or
+        std.mem.eql(u8, host, "::1") or
+        std.mem.eql(u8, host, "[::1]");
+}
+
+fn envProxyWinHttpAlloc(a: Allocator, is_https: bool) ?[:0]u16 {
+    if (!is_windows) return null;
+    var env = (std.process.Environ{ .block = .global }).createMap(a) catch return null;
+    defer env.deinit();
+    const raw = (if (is_https) env.get("HTTPS_PROXY") else env.get("HTTP_PROXY")) orelse
+        env.get("HTTP_PROXY") orelse
+        env.get("ALL_PROXY") orelse
+        return null;
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return null;
+    if (std.mem.indexOf(u8, s, "://")) |idx| s = s[idx + 3 ..];
+    s = std.mem.trimEnd(u8, s, "/");
+    if (s.len == 0) return null;
+    return std.unicode.utf8ToUtf16LeAllocZ(a, s) catch null;
+}
 
 fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
     if (!is_windows) return error.UnsupportedPlatform;
@@ -206,7 +250,12 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
 
     const ua = try std.unicode.utf8ToUtf16LeAllocZ(a, "Kephal/0.2");
     defer a.free(ua);
-    const sess = winhttp.WinHttpOpen(ua.ptr, 4, null, null, 0) orelse return error.HttpInitFailed;
+    const env_proxy = if (isLoopbackHost(host_str)) null else envProxyWinHttpAlloc(a, is_https);
+    defer if (env_proxy) |p| a.free(p);
+    // WINHTTP_ACCESS_TYPE_NO_PROXY = 1, NAMED_PROXY = 3, AUTOMATIC_PROXY = 4
+    const access_type: u32 = if (isLoopbackHost(host_str)) 1 else if (env_proxy != null) 3 else 4;
+    const proxy_ptr: ?[*:0]const u16 = if (env_proxy) |p| p.ptr else null;
+    const sess = winhttp.WinHttpOpen(ua.ptr, access_type, proxy_ptr, null, 0) orelse return error.HttpInitFailed;
     defer _ = winhttp.WinHttpCloseHandle(sess);
     const t: i32 = @intCast(opts.timeout_ms);
     _ = winhttp.WinHttpSetTimeouts(sess, t, t, t, t);
@@ -228,7 +277,8 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
         defer a.free(line);
         const lw = try std.unicode.utf8ToUtf16LeAllocZ(a, line);
         defer a.free(lw);
-        _ = winhttp.WinHttpAddRequestHeaders(req, lw.ptr, @intCast(lw.len), 0x20000000);
+        // WINHTTP_ADDREQ_FLAG_ADD (0x20000000) | WINHTTP_ADDREQ_FLAG_REPLACE (0x80000000)
+        _ = winhttp.WinHttpAddRequestHeaders(req, lw.ptr, @intCast(lw.len), 0xA0000000);
     }
 
     const body_ptr: ?*const anyopaque = if (opts.body.len > 0) opts.body.ptr else null;
@@ -251,7 +301,14 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
         if (sink) |s| {
             if (!s.on_chunk(s.ctx, buf[0..read_n])) break;
         } else {
-            try out.appendSlice(a, buf[0..read_n]);
+            if (opts.max_body_bytes > 0) {
+                const rem = opts.max_body_bytes -| out.items.len;
+                if (rem == 0) break;
+                try out.appendSlice(a, buf[0..@min(read_n, rem)]);
+                if (out.items.len >= opts.max_body_bytes) break;
+            } else {
+                try out.appendSlice(a, buf[0..read_n]);
+            }
         }
     }
     return .{
@@ -260,6 +317,162 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
         .headers = try a.alloc(u8, 0),
     };
 }
+
+// ── Outbound WebSocket Client (Windows WinHTTP WebSocket) ────────────────────
+
+pub const WsMessage = struct {
+    is_binary: bool,
+    data: []u8,
+
+    pub fn deinit(self: WsMessage, a: Allocator) void {
+        a.free(self.data);
+    }
+};
+
+pub const WsConn = struct {
+    sess: if (is_windows) ?winhttp.HINTERNET else ?*anyopaque = null,
+    conn: if (is_windows) ?winhttp.HINTERNET else ?*anyopaque = null,
+    ws: if (is_windows) ?winhttp.HINTERNET else ?*anyopaque = null,
+    closed: std.atomic.Value(bool) = .init(false),
+    send_mu: std.Io.Mutex = .init,
+
+    pub fn connect(a: Allocator, ws_url: []const u8, headers: []const HeaderKV, timeout_ms: u32) !*WsConn {
+        if (!is_windows) return error.UnsupportedPlatform;
+        const uri = try std.Uri.parse(ws_url);
+        const is_tls = std.ascii.eqlIgnoreCase(uri.scheme, "wss") or std.ascii.eqlIgnoreCase(uri.scheme, "https");
+        if (!is_tls and !std.ascii.eqlIgnoreCase(uri.scheme, "ws") and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
+            return error.InvalidUrl;
+        }
+        const host_str = switch (uri.host orelse return error.InvalidUrl) {
+            .raw => |s| s,
+            .percent_encoded => |s| s,
+        };
+        const port: u16 = uri.port orelse (if (is_tls) @as(u16, 443) else 80);
+        const path_raw = switch (uri.path) {
+            .raw => |s| if (s.len == 0) "/" else s,
+            .percent_encoded => |s| if (s.len == 0) "/" else s,
+        };
+        const path_full = if (uri.query) |q| switch (q) {
+            .raw => |qs| try std.fmt.allocPrint(a, "{s}?{s}", .{ path_raw, qs }),
+            .percent_encoded => |qs| try std.fmt.allocPrint(a, "{s}?{s}", .{ path_raw, qs }),
+        } else try a.dupe(u8, path_raw);
+        defer a.free(path_full);
+
+        const ua = try std.unicode.utf8ToUtf16LeAllocZ(a, "Kephal/0.2");
+        defer a.free(ua);
+        const env_proxy = if (isLoopbackHost(host_str)) null else envProxyWinHttpAlloc(a, is_tls);
+        defer if (env_proxy) |p| a.free(p);
+        const access_type: u32 = if (isLoopbackHost(host_str)) 1 else if (env_proxy != null) 3 else 4;
+        const proxy_ptr: ?[*:0]const u16 = if (env_proxy) |p| p.ptr else null;
+
+        const sess = winhttp.WinHttpOpen(ua.ptr, access_type, proxy_ptr, null, 0) orelse return error.HttpInitFailed;
+        errdefer _ = winhttp.WinHttpCloseHandle(sess);
+        const t: i32 = @intCast(timeout_ms);
+        _ = winhttp.WinHttpSetTimeouts(sess, t, t, t, t);
+
+        const host_w = try std.unicode.utf8ToUtf16LeAllocZ(a, host_str);
+        defer a.free(host_w);
+        const conn = winhttp.WinHttpConnect(sess, host_w.ptr, port, 0) orelse return error.HttpConnectFailed;
+        errdefer _ = winhttp.WinHttpCloseHandle(conn);
+
+        const meth_w = try std.unicode.utf8ToUtf16LeAllocZ(a, "GET");
+        defer a.free(meth_w);
+        const path_w = try std.unicode.utf8ToUtf16LeAllocZ(a, path_full);
+        defer a.free(path_w);
+        const req = winhttp.WinHttpOpenRequest(conn, meth_w.ptr, path_w.ptr, null, null, null, if (is_tls) 0x00800000 else 0) orelse return error.HttpRequestFailed;
+        defer _ = winhttp.WinHttpCloseHandle(req);
+
+        if (winhttp.WinHttpSetOption(req, winhttp.OPTION_UPGRADE_TO_WEB_SOCKET, null, 0) == 0) {
+            return error.WsUpgradeFailed;
+        }
+        for (headers) |hdr| {
+            const line = try std.fmt.allocPrint(a, "{s}: {s}\r\n", .{ hdr.name, hdr.value });
+            defer a.free(line);
+            const lw = try std.unicode.utf8ToUtf16LeAllocZ(a, line);
+            defer a.free(lw);
+            _ = winhttp.WinHttpAddRequestHeaders(req, lw.ptr, @intCast(lw.len), 0xA0000000);
+        }
+
+        if (winhttp.WinHttpSendRequest(req, null, 0, null, 0, 0, 0) == 0) return error.HttpRequestFailed;
+        if (winhttp.WinHttpReceiveResponse(req, null) == 0) return error.HttpRequestFailed;
+
+        var status_code: u32 = 0;
+        var status_sz: u32 = @sizeOf(u32);
+        _ = winhttp.WinHttpQueryHeaders(req, 19 | 0x20000000, null, &status_code, &status_sz, null);
+        if (status_code != 101) return error.WsHandshakeRejected;
+
+        const ws = winhttp.WinHttpWebSocketCompleteUpgrade(req, 0) orelse return error.WsUpgradeFailed;
+        errdefer _ = winhttp.WinHttpCloseHandle(ws);
+        // Use 25s receive timeout so idle ticks cleanly send relay keepalive pings.
+        _ = winhttp.WinHttpSetTimeouts(ws, t, t, t, 25_000);
+
+        const self = try a.create(WsConn);
+        self.* = .{ .sess = sess, .conn = conn, .ws = ws };
+        return self;
+    }
+
+    pub fn sendText(self: *WsConn, text: []const u8) !void {
+        if (!is_windows) return error.UnsupportedPlatform;
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.send_mu.lockUncancelable(io);
+        defer self.send_mu.unlock(io);
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        const ws = self.ws orelse return error.ConnectionClosed;
+        const ptr: ?*const anyopaque = if (text.len > 0) text.ptr else null;
+        if (winhttp.WinHttpWebSocketSend(ws, winhttp.WS_UTF8_MESSAGE, ptr, @intCast(text.len)) != 0) {
+            return error.WsSendFailed;
+        }
+    }
+
+    pub fn recvAlloc(self: *WsConn, a: Allocator, max_bytes: usize) !WsMessage {
+        if (!is_windows) return error.UnsupportedPlatform;
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        const ws = self.ws orelse return error.ConnectionClosed;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        var buf: [8192]u8 = undefined;
+        var is_binary = false;
+        while (true) {
+            var read_n: u32 = 0;
+            var btype: u32 = 0;
+            const rc = winhttp.WinHttpWebSocketReceive(ws, &buf, buf.len, &read_n, &btype);
+            if (rc != 0) {
+                if (rc == 12002) return error.Timeout; // ERROR_WINHTTP_TIMEOUT
+                return error.WsReceiveFailed;
+            }
+            if (btype == winhttp.WS_CLOSE) return error.ConnectionClosed;
+            if (btype == winhttp.WS_BINARY_MESSAGE or btype == winhttp.WS_BINARY_FRAGMENT) is_binary = true;
+            if (out.items.len + read_n > max_bytes) return error.MessageTooLarge;
+            try out.appendSlice(a, buf[0..read_n]);
+            if (btype == winhttp.WS_UTF8_MESSAGE or btype == winhttp.WS_BINARY_MESSAGE) {
+                return .{ .is_binary = is_binary, .data = try out.toOwnedSlice(a) };
+            }
+        }
+    }
+
+    /// Signals close to unblock any pending receiver. Safe to call from another thread.
+    pub fn signalClose(self: *WsConn) void {
+        if (!is_windows) return;
+        if (self.closed.swap(true, .acq_rel)) return;
+        if (self.ws) |ws| {
+            _ = winhttp.WinHttpWebSocketClose(ws, 1000, null, 0);
+        }
+    }
+
+    pub fn destroy(self: *WsConn, a: Allocator) void {
+        if (is_windows) {
+            self.signalClose();
+            if (self.ws) |ws| _ = winhttp.WinHttpCloseHandle(ws);
+            if (self.conn) |c| _ = winhttp.WinHttpCloseHandle(c);
+            if (self.sess) |s| _ = winhttp.WinHttpCloseHandle(s);
+            self.ws = null;
+            self.conn = null;
+            self.sess = null;
+        }
+        a.destroy(self);
+    }
+};
 
 // ── Minimal Loopback HTTP/1.1 Server (127.0.0.1:0) for provider_proxy & portal
 

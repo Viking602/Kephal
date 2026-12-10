@@ -187,7 +187,15 @@ pub const IconAtlas = struct {
         const h = try pixelSize(height, scale);
         var accent = [3]u8{ 0, 0, 0 };
         if (ink == null) {
-            for (&accent, p.accent[0..3]) |*out, ch| out.* = @intFromFloat(std.math.clamp(ch * 255, 0, 255));
+            const brand_col = if (p.preset == .spring_missive)
+                (if (p.dark) p.primary else p.primary_fill)
+            else if (p.primary_fill[3] > 0)
+                p.primary_fill
+            else if (p.primary[3] > 0)
+                p.primary
+            else
+                p.accent;
+            for (&accent, brand_col[0..3]) |*out, ch| out.* = @intFromFloat(std.math.clamp(ch * 255, 0, 255));
         }
         const key = Key{ .mark = .{ .w = w, .h = h, .accent = accent, .variant = if (ink != null) .mask else if (p.dark) .dark else .light } };
         const uv = self.entries.get(key) orelse blk: {

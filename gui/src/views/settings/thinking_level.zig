@@ -50,8 +50,9 @@ pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: 
     }
     const labels = try c.temp().alloc(m.Str, n);
     for (values[0..n], labels) |key, *name| name.* = label(s, key);
+    const gap: f32 = 2;
     const widths = try c.temp().alloc(f32, n);
-    var natural: f32 = 5;
+    var natural: f32 = 5 + (if (n > 1) gap * l.num(n - 1) else 0);
     for (labels, widths) |name, *width| {
         const metrics = try c.text.measure(name, .{ .px = 12 * c.scale, .weight = ui.widgets.numericWeight(540) }, 0);
         width.* = @ceil(metrics.width / c.scale) + 20;
@@ -62,14 +63,16 @@ pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: 
     var lines: usize = 1;
     for (widths) |*slot| {
         slot.* = @min(slot.*, @max(0, width - 5));
-        if (used > 0 and used + slot.* > width - 5) {
+        const next_used = if (used > 0) used + gap + slot.* else slot.*;
+        if (used > 0 and next_used > width - 5 + 0.01) {
             lines += 1;
-            used = 0;
+            used = slot.*;
+        } else {
+            used = next_used;
         }
-        used += slot.*;
     }
     const selected = l.selected(values[0..n], canonical(current));
-    const description = if (selected == 0 and resolved.len > 0) try p.f.fmt("{s} · {s}", .{ s.local(levels[0].description, levels[0].description_zh), label(s, resolved) }) else if (info(values[selected])) |level| s.local(level.description, level.description_zh) else s.local("Model-specific thinking level.", "模型提供的思考深度。");
+    const description = if (selected == 0 and resolved.len > 0) try p.f.fmt("{s} ({s})", .{ s.local(levels[0].description, levels[0].description_zh), label(s, resolved) }) else if (info(values[selected])) |level| s.local(level.description, level.description_zh) else s.local("Model-specific thinking level.", "模型提供的思考深度。");
     p.y += 14;
     const title = s.local("Thinking level", "思考等级");
     const title_size = try c.text.measure(title, .{ .px = 13.5 * c.scale, .weight = ui.widgets.numericWeight(580) }, 0);
@@ -88,36 +91,27 @@ pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: 
     const desc = p.spacedRow(l.num(wrapped.metrics.line_count) * 12 * 1.45, 14);
     try wrapped.emitGlyphs(c.scene, (desc.x + 2) * c.scale, desc.y * c.scale, c.palette.text_muted);
     if (area.intersect(p.view).isEmpty()) return null;
-    try c.border(area, 14, ui.theme.withAlpha(c.palette.text_subtle, 0.09), c.palette.border_subtle, 1 / c.scale);
+    const trk = ui.glass.choiceTrackColors(c.palette);
+    try c.border(area, 16.5, trk.bg, trk.rim, 1);
     var x = area.x + 2.5;
     var y = area.y + 2.5;
     const tiles = try c.temp().alloc(ui.widgets.Rect, n);
-    for (widths, tiles) |slot, *tile| {
+    const hits = try c.temp().alloc(ui.widgets.Interaction, n);
+    var next_selected = selected;
+    var changed: ?m.Str = null;
+    for (widths, tiles, values[0..n], 0..) |slot, *tile, key, i| {
         if (x > area.x + 2.5 and x + slot > area.right() - 2.5 + 0.01) {
             x = area.x + 2.5;
             y += 26;
         }
         tile.* = ui.widgets.rect(x, y, slot, 26);
-        x += slot;
-    }
-    const sel = tiles[selected];
-    var pill = try c.elasticPillFor(ui.widgets.childId(id, 899), selected, ui.widgets.rect(sel.x - area.x, sel.y - area.y, sel.w, sel.h), true, 0.15, c.focus_visible);
-    pill.x += area.x;
-    pill.y += area.y;
-    try ui.glass.paintLiquidActivePill(c, pill, 13, 1);
-    const tint = try c.tween(ui.widgets.childId(id, 898), if (m.equal(values[selected], "ultra")) 1 else 0, 0.15, .easeInOut);
-    const pink = ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d);
-    if (tint > 0) try c.border(pill, 13, ui.theme.withAlpha(pink, 0.14 * tint), ui.theme.withAlpha(pink, 0.38 * tint), 1);
-    var changed: ?m.Str = null;
-    for (tiles, labels, values[0..n], 0..) |tile, name, key, i| {
+        x += slot + gap;
         const key_id = ui.widgets.childId(id, i);
-        const input = try c.control(key_id, tile, true);
-        const ultra = m.equal(key, "ultra");
-        const ink = if (ultra) ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d) else c.palette.text;
-        if (i != selected and input.hovered) try l.hoverGlass(c, tile, 13);
-        if (input.focused and c.focus_visible) try c.border(tile, 13, @splat(0), c.palette.focus, 1 / c.scale);
-        try c.labelWeight(tile, name, 12, ui.widgets.numericWeight(540), if (i == selected) ink else if (input.hovered) c.palette.text else c.palette.text_muted, true);
-        if (input.clicked and i != selected) changed = key;
+        hits[i] = try c.control(key_id, tile.*, true);
+        if (hits[i].clicked and i != selected) {
+            next_selected = i;
+            changed = key;
+        }
         for (c.events.items) |event| {
             if (event.target != key_id or event.input != .key) continue;
             const next = switch (event.input.key.code) {
@@ -128,8 +122,26 @@ pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: 
                 else => continue,
             };
             _ = c.layout.setFocus(ui.widgets.childId(id, next));
-            if (next != selected) changed = values[next];
+            if (next != selected) {
+                next_selected = next;
+                changed = values[next];
+            }
         }
+    }
+    const sel = tiles[next_selected];
+    var pill = try c.elasticPillFor(ui.widgets.childId(id, 899), next_selected, ui.widgets.rect(sel.x - area.x, sel.y - area.y, sel.w, sel.h), true, 0.15, c.focus_visible);
+    pill.x += area.x;
+    pill.y += area.y;
+    try ui.glass.paintLiquidActivePill(c, pill, 13, 1);
+    const tint = try c.tween(ui.widgets.childId(id, 898), if (m.equal(values[next_selected], "ultra")) 1 else 0, 0.15, .easeInOut);
+    const pink = ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d);
+    if (tint > 0) try c.border(pill, 13, ui.theme.withAlpha(pink, 0.14 * tint), ui.theme.withAlpha(pink, 0.38 * tint), 1);
+    for (tiles, hits, labels, values[0..n], 0..) |tile, input, name, key, i| {
+        const ultra = m.equal(key, "ultra");
+        const ink = if (ultra) ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d) else c.palette.text;
+        if (i != next_selected and input.hovered) try l.hoverGlass(c, tile, 13);
+        if (input.focused and c.focus_visible) try c.border(tile, 13, @splat(0), c.palette.focus, 1 / c.scale);
+        try c.labelWeight(tile, name, 12, ui.widgets.numericWeight(540), if (i == next_selected) ink else if (input.hovered) c.palette.text else c.palette.text_muted, true);
     }
     return changed;
 }

@@ -39,9 +39,7 @@ fn maskSample(stops: *const [17]f32, x: f32) f32 {
 }
 
 pub fn paintShimmerLabel(f: *b.Frame, r: b.R, text: []const u8, px: f32, weight: b.w.FontWeight, base_ink: b.w.Color, highlight_ink: b.w.Color, active: bool) !void {
-    const rx: usize = @intFromFloat(@max(0, @round(r.x)));
-    const ry: usize = @intFromFloat(@max(0, @round(r.y)));
-    const key = b.keyId(b.w.childId(b.id("shimmer.fade"), rx *% 65537 +% ry), text);
+    const key = b.keyId(b.keyId(b.id("shimmer.fade"), f.thread.ID), text);
     return paintShimmerLabelKeyed(f, key, r, text, px, weight, base_ink, highlight_ink, active);
 }
 

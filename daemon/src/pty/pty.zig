@@ -79,6 +79,78 @@ const unix_pty = if (!is_windows) struct {
     pub const TIOCSCTTY: c_ulong = if (builtin.os.tag == .macos) 0x20007461 else 0x540E;
 } else struct {};
 
+const win_pty = if (is_windows) struct {
+    pub const HANDLE = *anyopaque;
+    pub const HPCON = HANDLE;
+    pub const BOOL = i32;
+    pub const DWORD = u32;
+
+    pub const COORD = extern struct {
+        X: i16,
+        Y: i16,
+    };
+
+    pub const SECURITY_ATTRIBUTES = extern struct {
+        nLength: DWORD = @sizeOf(SECURITY_ATTRIBUTES),
+        lpSecurityDescriptor: ?*anyopaque = null,
+        bInheritHandle: BOOL = 0,
+    };
+
+    pub const STARTUPINFOW = extern struct {
+        cb: DWORD = @sizeOf(STARTUPINFOW),
+        lpReserved: ?[*:0]u16 = null,
+        lpDesktop: ?[*:0]u16 = null,
+        lpTitle: ?[*:0]u16 = null,
+        dwX: DWORD = 0,
+        dwY: DWORD = 0,
+        dwXSize: DWORD = 0,
+        dwYSize: DWORD = 0,
+        dwXCountChars: DWORD = 0,
+        dwYCountChars: DWORD = 0,
+        dwFillAttribute: DWORD = 0,
+        dwFlags: DWORD = 0,
+        wShowWindow: u16 = 0,
+        cbReserved2: u16 = 0,
+        lpReserved2: ?[*]u8 = null,
+        hStdInput: ?HANDLE = null,
+        hStdOutput: ?HANDLE = null,
+        hStdError: ?HANDLE = null,
+    };
+
+    pub const STARTUPINFOEXW = extern struct {
+        StartupInfo: STARTUPINFOW = .{ .cb = @sizeOf(STARTUPINFOEXW) },
+        lpAttributeList: ?*anyopaque = null,
+    };
+
+    pub const PROCESS_INFORMATION = extern struct {
+        hProcess: ?HANDLE = null,
+        hThread: ?HANDLE = null,
+        dwProcessId: DWORD = 0,
+        dwThreadId: DWORD = 0,
+    };
+
+    pub const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+    pub const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x00080000;
+    pub const STARTF_USESTDHANDLES: DWORD = 0x00000100;
+    pub const INFINITE: DWORD = 0xFFFFFFFF;
+
+    pub extern "kernel32" fn CreatePipe(hReadPipe: *?HANDLE, hWritePipe: *?HANDLE, lpPipeAttributes: ?*const SECURITY_ATTRIBUTES, nSize: DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn CreatePseudoConsole(size: COORD, hInput: HANDLE, hOutput: HANDLE, dwFlags: DWORD, phPC: *?HPCON) callconv(.winapi) i32;
+    pub extern "kernel32" fn ResizePseudoConsole(hPC: HPCON, size: COORD) callconv(.winapi) i32;
+    pub extern "kernel32" fn ClosePseudoConsole(hPC: HPCON) callconv(.winapi) void;
+    pub extern "kernel32" fn InitializeProcThreadAttributeList(lpAttributeList: ?*anyopaque, dwAttributeCount: DWORD, dwFlags: DWORD, lpSize: *usize) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn UpdateProcThreadAttribute(lpAttributeList: *anyopaque, dwFlags: DWORD, Attribute: usize, lpValue: ?*anyopaque, cbSize: usize, lpPreviousValue: ?*anyopaque, lpReturnSize: ?*usize) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn DeleteProcThreadAttributeList(lpAttributeList: *anyopaque) callconv(.winapi) void;
+    pub extern "kernel32" fn CreateProcessW(lpApplicationName: ?[*:0]const u16, lpCommandLine: ?[*:0]u16, lpProcessAttributes: ?*const SECURITY_ATTRIBUTES, lpThreadAttributes: ?*const SECURITY_ATTRIBUTES, bInheritHandles: BOOL, dwCreationFlags: DWORD, lpEnvironment: ?*anyopaque, lpCurrentDirectory: ?[*:0]const u16, lpStartupInfo: *const STARTUPINFOW, lpProcessInformation: *PROCESS_INFORMATION) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: [*]u8, nNumberOfBytesToRead: DWORD, lpNumberOfBytesRead: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn WriteFile(hFile: HANDLE, lpBuffer: [*]const u8, nNumberOfBytesToWrite: DWORD, lpNumberOfBytesWritten: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
+    pub extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn SearchPathW(lpPath: ?[*:0]const u16, lpFileName: [*:0]const u16, lpExtension: ?[*:0]const u16, nBufferLength: DWORD, lpBuffer: [*]u16, lpFilePart: ?*?[*:0]u16) callconv(.winapi) DWORD;
+} else struct {};
+
 pub const OutputCallback = *const fn (ctx: *anyopaque, session_id: []const u8, chunk: []const u8) void;
 
 pub const SpawnOptions = struct {
@@ -111,6 +183,11 @@ pub const PtySession = struct {
     title: []u8,
     master_fd: if (is_windows) ?*anyopaque else std.c.fd_t,
     child_pid: if (is_windows) u32 else std.c.pid_t,
+    win_mu: std.Io.Mutex = .init,
+    win_hpc: if (is_windows) ?win_pty.HPCON else void = if (is_windows) null else {},
+    win_in_write: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
+    win_out_read: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
+    win_proc: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
     cols: u16,
     rows: u16,
     ring: RingBuffer,
@@ -132,12 +209,41 @@ pub const PtySession = struct {
 
     pub fn release(self: *PtySession) void {
         if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            if (is_windows) {
+                if (self.win_hpc) |h| win_pty.ClosePseudoConsole(h);
+                if (self.win_in_write) |h| _ = win_pty.CloseHandle(h);
+                if (self.win_out_read) |h| _ = win_pty.CloseHandle(h);
+                if (self.win_proc) |h| _ = win_pty.CloseHandle(h);
+            }
             self.ring.deinit(self.allocator);
             self.allocator.free(self.id);
             self.allocator.free(self.cwd);
             self.allocator.free(self.title);
             self.allocator.destroy(self);
         }
+    }
+
+    fn closeWinHpc(self: *PtySession) void {
+        if (!is_windows) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.win_mu.lockUncancelable(io);
+        const hpc = self.win_hpc;
+        self.win_hpc = null;
+        self.win_mu.unlock(io);
+        if (hpc) |h| win_pty.ClosePseudoConsole(h);
+    }
+
+    fn winWaitLoop(self: *PtySession) void {
+        defer self.release();
+        if (!is_windows) return;
+        if (self.win_proc) |proc| {
+            _ = win_pty.WaitForSingleObject(proc, win_pty.INFINITE);
+            var code: win_pty.DWORD = 0;
+            if (win_pty.GetExitCodeProcess(proc, &code) != 0) {
+                self.exit_code.store(@bitCast(code), .release);
+            }
+        }
+        self.closeWinHpc();
     }
 
     /// Backwards-compatible simple spawn signature used by existing tests.
@@ -155,7 +261,7 @@ pub const PtySession = struct {
     }
 
     pub fn spawnEx(a: Allocator, id: []const u8, opts: SpawnOptions) !*PtySession {
-        if (is_windows) return error.UnsupportedPlatform;
+        if (is_windows) return spawnExWindows(a, id, opts);
         var master: c_int = -1;
         var slave: c_int = -1;
         var ws: WinSize = .{
@@ -295,15 +401,191 @@ pub const PtySession = struct {
         return self;
     }
 
+    fn spawnExWindows(a: Allocator, id: []const u8, opts: SpawnOptions) !*PtySession {
+        if (!is_windows) return error.UnsupportedPlatform;
+        const cols: u16 = @max(@as(u16, 2), if (opts.cols > 0) opts.cols else 80);
+        const rows: u16 = @max(@as(u16, 2), if (opts.rows > 0) opts.rows else 24);
+
+        const owned_def_shell: ?[]u8 = if (opts.shell_path.len == 0) try defaultShellAlloc(a) else null;
+        defer if (owned_def_shell) |s| a.free(s);
+        const shell_str = if (opts.shell_path.len > 0) opts.shell_path else owned_def_shell.?;
+
+        const resolved_cwd = if (opts.cwd.len > 0) opts.cwd else homeDir();
+        const is_shell = opts.agent_kind.len == 0 or std.ascii.eqlIgnoreCase(opts.agent_kind, "shell");
+
+        const cmdline_utf8 = try buildWindowsCommandLineAlloc(a, shell_str, opts.agent_kind, opts.initial_prompt, opts.custom_args);
+        defer a.free(cmdline_utf8);
+        const cmdline_w = try std.unicode.wtf8ToWtf16LeAllocZ(a, cmdline_utf8);
+        defer a.free(cmdline_w);
+
+        const cwd_w: ?[:0]u16 = if (resolved_cwd.len > 0) try std.unicode.wtf8ToWtf16LeAllocZ(a, resolved_cwd) else null;
+        defer if (cwd_w) |c| a.free(c);
+
+        var pty_in_read: ?win_pty.HANDLE = null;
+        var pty_in_write: ?win_pty.HANDLE = null;
+        var pty_out_read: ?win_pty.HANDLE = null;
+        var pty_out_write: ?win_pty.HANDLE = null;
+
+        if (win_pty.CreatePipe(&pty_in_read, &pty_in_write, null, 0) == 0) return error.OpenPtyFailed;
+        errdefer {
+            if (pty_in_read) |h| _ = win_pty.CloseHandle(h);
+            if (pty_in_write) |h| _ = win_pty.CloseHandle(h);
+        }
+        if (win_pty.CreatePipe(&pty_out_read, &pty_out_write, null, 0) == 0) return error.OpenPtyFailed;
+        errdefer {
+            if (pty_out_read) |h| _ = win_pty.CloseHandle(h);
+            if (pty_out_write) |h| _ = win_pty.CloseHandle(h);
+        }
+
+        var hpc: ?win_pty.HPCON = null;
+        const hr = win_pty.CreatePseudoConsole(
+            .{ .X = @intCast(cols), .Y = @intCast(rows) },
+            pty_in_read.?,
+            pty_out_write.?,
+            0,
+            &hpc,
+        );
+        if (hr < 0 or hpc == null) return error.OpenPtyFailed;
+        errdefer if (hpc) |h| win_pty.ClosePseudoConsole(h);
+
+        // ConPTY duplicated its pipe ends; close ours immediately so ReadFile observes EOF on close.
+        _ = win_pty.CloseHandle(pty_in_read.?);
+        pty_in_read = null;
+        _ = win_pty.CloseHandle(pty_out_write.?);
+        pty_out_write = null;
+
+        var attr_size: usize = 0;
+        _ = win_pty.InitializeProcThreadAttributeList(null, 1, 0, &attr_size);
+        if (attr_size == 0) return error.OpenPtyFailed;
+        const attr_buf = try a.alignedAlloc(u8, .@"8", attr_size);
+        defer a.free(attr_buf);
+        if (win_pty.InitializeProcThreadAttributeList(attr_buf.ptr, 1, 0, &attr_size) == 0) return error.OpenPtyFailed;
+        defer win_pty.DeleteProcThreadAttributeList(attr_buf.ptr);
+
+        if (win_pty.UpdateProcThreadAttribute(
+            attr_buf.ptr,
+            0,
+            win_pty.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            hpc.?,
+            @sizeOf(win_pty.HPCON),
+            null,
+            null,
+        ) == 0) return error.OpenPtyFailed;
+
+        var si_ex: win_pty.STARTUPINFOEXW = .{
+            .StartupInfo = .{
+                .cb = @sizeOf(win_pty.STARTUPINFOEXW),
+                .dwFlags = win_pty.STARTF_USESTDHANDLES,
+                .hStdInput = null,
+                .hStdOutput = null,
+                .hStdError = null,
+            },
+            .lpAttributeList = attr_buf.ptr,
+        };
+        var pi: win_pty.PROCESS_INFORMATION = .{};
+        if (win_pty.CreateProcessW(
+            null,
+            cmdline_w.ptr,
+            null,
+            null,
+            0,
+            win_pty.EXTENDED_STARTUPINFO_PRESENT,
+            null,
+            if (cwd_w) |c| c.ptr else null,
+            &si_ex.StartupInfo,
+            &pi,
+        ) == 0) return error.ForkFailed;
+        if (pi.hThread) |th| _ = win_pty.CloseHandle(th);
+        errdefer if (pi.hProcess) |ph| {
+            _ = win_pty.TerminateProcess(ph, 1);
+            _ = win_pty.CloseHandle(ph);
+        };
+
+        const self = try a.create(PtySession);
+        errdefer a.destroy(self);
+        const id_copy = try a.dupe(u8, id);
+        errdefer a.free(id_copy);
+        const cwd_copy = try a.dupe(u8, resolved_cwd);
+        errdefer a.free(cwd_copy);
+        const title_src = if (opts.title.len > 0) opts.title else std.fs.path.basename(shell_str);
+        const title_copy = try a.dupe(u8, title_src);
+        errdefer a.free(title_copy);
+        var ring = try RingBuffer.init(a, default_ring_bytes);
+        errdefer ring.deinit(a);
+
+        // Ownership of hpc, pty_in_write, pty_out_read, pi.hProcess transfers into PtySession.
+        const owned_hpc = hpc.?;
+        const owned_in_write = pty_in_write.?;
+        const owned_out_read = pty_out_read.?;
+        const owned_proc = pi.hProcess.?;
+        hpc = null;
+        pty_in_write = null;
+        pty_out_read = null;
+        pi.hProcess = null;
+
+        self.* = .{
+            .allocator = a,
+            .id = id_copy,
+            .cwd = cwd_copy,
+            .title = title_copy,
+            .master_fd = null,
+            .child_pid = pi.dwProcessId,
+            .win_hpc = owned_hpc,
+            .win_in_write = owned_in_write,
+            .win_out_read = owned_out_read,
+            .win_proc = owned_proc,
+            .cols = cols,
+            .rows = rows,
+            .ring = ring,
+            .loc = location.LocationTracker.init(title_copy, cwd_copy),
+            .on_output = opts.on_output,
+            .on_output_ctx = opts.on_output_ctx,
+        };
+
+        // Reader thread drains ConPTY output pipe; watcher thread closes ConPTY when child exits.
+        self.retain();
+        const reader = std.Thread.spawn(.{}, readLoop, .{self}) catch |err| {
+            self.release();
+            self.stop(true);
+            return err;
+        };
+        reader.detach();
+
+        self.retain();
+        const watcher = std.Thread.spawn(.{}, winWaitLoop, .{self}) catch |err| {
+            self.release();
+            self.stop(true);
+            return err;
+        };
+        watcher.detach();
+
+        if (is_shell and opts.initial_prompt.len > 0) {
+            self.write(opts.initial_prompt) catch {};
+            self.write("\r") catch {};
+        }
+
+        return self;
+    }
+
     fn readLoop(self: *PtySession) void {
         defer self.release();
         const io = std.Io.Threaded.global_single_threaded.io();
         var buf: [8192]u8 = undefined;
-        while (!self.closed.load(.acquire)) {
-            if (is_windows) break;
-            const n = std.c.read(self.master_fd, &buf, buf.len);
-            if (n <= 0) break;
-            const chunk = buf[0..@intCast(n)];
+        while (if (is_windows) true else !self.closed.load(.acquire)) {
+            const n_bytes: usize = if (is_windows) blk: {
+                const h = self.win_out_read orelse break;
+                var n_read: win_pty.DWORD = 0;
+                const ok = win_pty.ReadFile(h, &buf, @intCast(buf.len), &n_read, null);
+                if (ok == 0 or n_read == 0) break;
+                break :blk @intCast(n_read);
+            } else blk: {
+                const n = std.c.read(self.master_fd, &buf, buf.len);
+                if (n <= 0) break;
+                break :blk @intCast(n);
+            };
+            // On Windows, keep draining ConPTY pipe until EOF even after stop() so ClosePseudoConsole never blocks.
+            if (self.closed.load(.acquire)) continue;
+            const chunk = buf[0..n_bytes];
             self.mu.lockUncancelable(io);
             self.ring.append(chunk);
             self.loc.feedOutput(chunk);
@@ -332,16 +614,28 @@ pub const PtySession = struct {
     }
 
     pub fn write(self: *PtySession, data: []const u8) !void {
-        if (is_windows) return error.UnsupportedPlatform;
         if (self.closed.load(.acquire) or self.exited.load(.acquire)) return error.Closed;
-        const fd = self.master_fd;
-        if (fd < 0) return error.Closed;
         {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mu.lockUncancelable(io);
             self.loc.noteInput(data);
             self.mu.unlock(io);
         }
+        if (is_windows) {
+            const h = self.win_in_write orelse return error.Closed;
+            var pos: usize = 0;
+            while (pos < data.len) {
+                const chunk_len: win_pty.DWORD = @intCast(@min(data.len - pos, 65536));
+                var written: win_pty.DWORD = 0;
+                if (win_pty.WriteFile(h, data[pos..].ptr, chunk_len, &written, null) == 0 or written == 0) {
+                    return error.IoWriteFailed;
+                }
+                pos += @intCast(written);
+            }
+            return;
+        }
+        const fd = self.master_fd;
+        if (fd < 0) return error.Closed;
         var pos: usize = 0;
         while (pos < data.len) {
             const n = std.c.write(fd, data[pos..].ptr, data.len - pos);
@@ -361,14 +655,22 @@ pub const PtySession = struct {
     }
 
     pub fn resize(self: *PtySession, cols: u16, rows: u16) !void {
-        if (is_windows) return error.UnsupportedPlatform;
         if (self.closed.load(.acquire) or self.exited.load(.acquire)) return;
-        const fd = self.master_fd;
-        if (fd < 0) return;
         const c_clamped: u16 = @max(@as(u16, 2), cols);
         const r_clamped: u16 = @max(@as(u16, 2), rows);
         self.cols = c_clamped;
         self.rows = r_clamped;
+        if (is_windows) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.win_mu.lockUncancelable(io);
+            defer self.win_mu.unlock(io);
+            if (self.win_hpc) |h| {
+                _ = win_pty.ResizePseudoConsole(h, .{ .X = @intCast(c_clamped), .Y = @intCast(r_clamped) });
+            }
+            return;
+        }
+        const fd = self.master_fd;
+        if (fd < 0) return;
         var ws: WinSize = .{ .ws_row = r_clamped, .ws_col = c_clamped };
         _ = unix_pty.ioctl(fd, unix_pty.TIOCSWINSZ, &ws);
     }
@@ -414,7 +716,19 @@ pub const PtySession = struct {
     pub fn stop(self: *PtySession, force_kill: bool) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         const was_closed = self.closed.swap(true, .acq_rel);
-        if (!is_windows) {
+        if (is_windows) {
+            const hpc = blk: {
+                self.win_mu.lockUncancelable(io);
+                defer self.win_mu.unlock(io);
+                if (self.win_proc) |proc| {
+                    _ = win_pty.TerminateProcess(proc, if (force_kill) 1 else 0);
+                }
+                const h = self.win_hpc;
+                self.win_hpc = null;
+                break :blk h;
+            };
+            if (hpc) |h| win_pty.ClosePseudoConsole(h);
+        } else {
             if (!was_closed) {
                 _ = unix_pty.kill(-self.child_pid, 1); // SIGHUP process group
                 _ = unix_pty.kill(self.child_pid, 15); // SIGTERM
@@ -447,9 +761,52 @@ fn defaultUnixShell() []const u8 {
     return "/bin/sh";
 }
 
+fn searchWindowsPathAlloc(a: Allocator, exe_name: []const u8) ?[]u8 {
+    if (!is_windows or exe_name.len == 0) return null;
+    const name_w = std.unicode.wtf8ToWtf16LeAllocZ(a, exe_name) catch return null;
+    defer a.free(name_w);
+    var out_w: [512]u16 = undefined;
+    const len = win_pty.SearchPathW(null, name_w.ptr, null, out_w.len, &out_w, null);
+    if (len == 0 or len >= out_w.len) return null;
+    return std.unicode.wtf16LeToWtf8Alloc(a, out_w[0..len]) catch null;
+}
+
+fn defaultShellAlloc(a: Allocator) ![]u8 {
+    if (!is_windows) return try a.dupe(u8, defaultUnixShell());
+    for ([_][]const u8{ "pwsh.exe", "powershell.exe" }) |exe| {
+        if (searchWindowsPathAlloc(a, exe)) |p| return p;
+    }
+    for ([_][]const u8{
+        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "C:\\Windows\\System32\\cmd.exe",
+    }) |p| {
+        if (pathExists(p)) return try a.dupe(u8, p);
+    }
+    if (std.c.getenv("COMSPEC")) |c| {
+        const s = std.mem.span(c);
+        if (s.len > 0) return try a.dupe(u8, s);
+    }
+    return try a.dupe(u8, "cmd.exe");
+}
+
 fn homeDir() []const u8 {
-    const key = if (is_windows) "USERPROFILE" else "HOME";
-    if (std.c.getenv(key)) |h| {
+    if (is_windows) {
+        if (std.c.getenv("USERPROFILE")) |h| {
+            const s = std.mem.span(h);
+            if (s.len > 0) return s;
+        }
+        if (std.c.getenv("TEMP")) |t| {
+            const s = std.mem.span(t);
+            if (s.len > 0) return s;
+        }
+        if (std.c.getenv("TMP")) |t| {
+            const s = std.mem.span(t);
+            if (s.len > 0) return s;
+        }
+        return "C:\\";
+    }
+    if (std.c.getenv("HOME")) |h| {
         const s = std.mem.span(h);
         if (s.len > 0) return s;
     }
@@ -502,19 +859,17 @@ fn appendShellSingleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8)
     try out.append(a, '\'');
 }
 
+fn resolveAgentBinary(agent_kind: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(agent_kind, "antigravity") or std.ascii.eqlIgnoreCase(agent_kind, "agy")) return "agy";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "claude")) return "claude";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "codex")) return "codex";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "pi")) return "pi";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "dim")) return "dim";
+    return agent_kind;
+}
+
 fn buildAgentCommandZ(a: Allocator, agent_kind: []const u8, initial_prompt: []const u8) ![:0]u8 {
-    const bin: []const u8 = if (std.ascii.eqlIgnoreCase(agent_kind, "antigravity") or std.ascii.eqlIgnoreCase(agent_kind, "agy"))
-        "agy"
-    else if (std.ascii.eqlIgnoreCase(agent_kind, "claude"))
-        "claude"
-    else if (std.ascii.eqlIgnoreCase(agent_kind, "codex"))
-        "codex"
-    else if (std.ascii.eqlIgnoreCase(agent_kind, "pi"))
-        "pi"
-    else if (std.ascii.eqlIgnoreCase(agent_kind, "dim"))
-        "dim"
-    else
-        agent_kind;
+    const bin = resolveAgentBinary(agent_kind);
 
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
@@ -526,6 +881,103 @@ fn buildAgentCommandZ(a: Allocator, agent_kind: []const u8, initial_prompt: []co
         try appendShellSingleQuoted(a, &buf, trimmed);
     }
     return try a.dupeSentinel(u8, buf.items, 0);
+}
+
+fn appendWinDoubleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    const needs_quotes = s.len == 0 or std.mem.indexOfAny(u8, s, " \t\"") != null;
+    if (!needs_quotes) {
+        try out.appendSlice(a, s);
+        return;
+    }
+    try out.append(a, '"');
+    var backslashes: usize = 0;
+    for (s) |ch| {
+        if (ch == '\\') {
+            backslashes += 1;
+            try out.append(a, '\\');
+        } else if (ch == '"') {
+            for (0..backslashes) |_| try out.append(a, '\\');
+            backslashes = 0;
+            try out.appendSlice(a, "\\\"");
+        } else {
+            backslashes = 0;
+            try out.append(a, ch);
+        }
+    }
+    for (0..backslashes) |_| try out.append(a, '\\');
+    try out.append(a, '"');
+}
+
+fn appendPowerShellSingleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(a, '\'');
+    for (s) |ch| {
+        if (ch == '\'') {
+            try out.appendSlice(a, "''");
+        } else {
+            try out.append(a, ch);
+        }
+    }
+    try out.append(a, '\'');
+}
+
+fn buildWindowsCommandLineAlloc(
+    a: Allocator,
+    shell_str: []const u8,
+    agent_kind: []const u8,
+    initial_prompt: []const u8,
+    custom_args: []const u8,
+) ![]u8 {
+    const base = std.fs.path.basename(shell_str);
+    const is_pwsh = std.ascii.eqlIgnoreCase(base, "pwsh.exe") or std.ascii.eqlIgnoreCase(base, "pwsh") or
+        std.ascii.eqlIgnoreCase(base, "powershell.exe") or std.ascii.eqlIgnoreCase(base, "powershell");
+    const is_bash = std.ascii.eqlIgnoreCase(base, "bash.exe") or std.ascii.eqlIgnoreCase(base, "bash");
+    const is_shell = agent_kind.len == 0 or std.ascii.eqlIgnoreCase(agent_kind, "shell");
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try appendWinDoubleQuoted(a, &out, shell_str);
+
+    if (is_shell) {
+        const trimmed_args = std.mem.trim(u8, custom_args, " \t");
+        if (trimmed_args.len > 0) {
+            try out.append(a, ' ');
+            try out.appendSlice(a, trimmed_args);
+        } else if (is_pwsh) {
+            try out.appendSlice(a, " -NoLogo");
+        }
+        return try out.toOwnedSlice(a);
+    }
+
+    const bin = resolveAgentBinary(agent_kind);
+    const trimmed_prompt = std.mem.trim(u8, initial_prompt, " \t\r\n");
+    if (is_bash) {
+        const cmd_z = try buildAgentCommandZ(a, agent_kind, trimmed_prompt);
+        defer a.free(cmd_z);
+        try out.appendSlice(a, " -lc ");
+        try appendWinDoubleQuoted(a, &out, cmd_z);
+        return try out.toOwnedSlice(a);
+    }
+    if (is_pwsh) {
+        var ps_cmd: std.ArrayList(u8) = .empty;
+        defer ps_cmd.deinit(a);
+        try ps_cmd.appendSlice(a, "& ");
+        try ps_cmd.appendSlice(a, bin);
+        if (trimmed_prompt.len > 0) {
+            try ps_cmd.append(a, ' ');
+            try appendPowerShellSingleQuoted(a, &ps_cmd, trimmed_prompt);
+        }
+        try out.appendSlice(a, " -NoLogo -Command ");
+        try appendWinDoubleQuoted(a, &out, ps_cmd.items);
+        return try out.toOwnedSlice(a);
+    }
+    // cmd.exe or generic shell fallback
+    try out.appendSlice(a, " /c ");
+    try out.appendSlice(a, bin);
+    if (trimmed_prompt.len > 0) {
+        try out.append(a, ' ');
+        try appendWinDoubleQuoted(a, &out, trimmed_prompt);
+    }
+    return try out.toOwnedSlice(a);
 }
 
 pub const CliConfig = struct {
@@ -599,6 +1051,7 @@ const ShellCandidate = struct {
     id: []const u8,
     name: []const u8,
     name_zh: []const u8,
+    exe: []const u8 = "",
     paths: []const []const u8,
 };
 
@@ -610,10 +1063,35 @@ const unix_shell_candidates = [_]ShellCandidate{
     .{ .id = "sh", .name = "POSIX sh", .name_zh = "POSIX sh", .paths = &.{"/bin/sh"} },
 };
 
-fn firstExisting(paths: []const []const u8) []const u8 {
-    for (paths) |p| if (pathExists(p)) return p;
-    return "";
+const win_shell_candidates = [_]ShellCandidate{
+    .{ .id = "pwsh", .name = "PowerShell 7 (pwsh)", .name_zh = "PowerShell 7 (pwsh)", .exe = "pwsh.exe", .paths = &.{"C:\\Program Files\\PowerShell\\7\\pwsh.exe"} },
+    .{ .id = "powershell", .name = "Windows PowerShell", .name_zh = "Windows PowerShell", .exe = "powershell.exe", .paths = &.{"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"} },
+    .{ .id = "nu", .name = "Nushell (nu)", .name_zh = "Nushell (nu)", .exe = "nu.exe", .paths = &.{} },
+    .{ .id = "git-bash", .name = "Git Bash", .name_zh = "Git Bash", .paths = &.{ "C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe" } },
+    .{ .id = "cmd", .name = "Command Prompt (cmd)", .name_zh = "命令提示符 (cmd)", .exe = "cmd.exe", .paths = &.{"C:\\Windows\\System32\\cmd.exe"} },
+};
+
+const platform_shell_candidates: []const ShellCandidate = if (is_windows) &win_shell_candidates else &unix_shell_candidates;
+
+fn findCandidatePathAlloc(a: Allocator, cand: ShellCandidate) ![]u8 {
+    if (is_windows and cand.exe.len > 0) {
+        if (searchWindowsPathAlloc(a, cand.exe)) |p| return p;
+    }
+    for (cand.paths) |p| if (pathExists(p)) return try a.dupe(u8, p);
+    return try a.dupe(u8, "");
 }
+
+const ResolvedShell = struct {
+    path: []u8,
+    label: []u8,
+    custom_args: []u8,
+
+    fn deinit(self: ResolvedShell, a: Allocator) void {
+        a.free(self.path);
+        a.free(self.label);
+        a.free(self.custom_args);
+    }
+};
 
 fn defaultTitleForKind(agent_kind: []const u8, shell_label: []const u8) []const u8 {
     if (agent_kind.len == 0 or std.ascii.eqlIgnoreCase(agent_kind, "shell")) {
@@ -647,16 +1125,16 @@ pub const PtyManager = struct {
             if (tab.session) |s| s.stop(true);
         }
 
-        // Wait up to 500ms for all reader threads to observe exit & release.
+        // Wait up to 1s for all reader/watcher threads to observe exit & drop their refs.
         var wait_iters: usize = 0;
-        while (wait_iters < 50) : (wait_iters += 1) {
+        while (wait_iters < 100) : (wait_iters += 1) {
             var any_alive = false;
             var it2 = self.sessions.valueIterator();
             while (it2.next()) |s| {
-                if (!s.*.exited.load(.acquire)) any_alive = true;
+                if (!s.*.exited.load(.acquire) or s.*.ref_count.load(.acquire) > 1) any_alive = true;
             }
             for (self.cli_tabs.items) |tab| {
-                if (tab.session) |s| if (!s.exited.load(.acquire)) {
+                if (tab.session) |s| if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > 1) {
                     any_alive = true;
                 };
             }
@@ -685,25 +1163,38 @@ pub const PtyManager = struct {
         return &self.config.?;
     }
 
-    fn resolvedShellLocked(self: *PtyManager) !struct { path: []const u8, label: []const u8, custom_args: []const u8 } {
+    fn resolvedShellLocked(self: *PtyManager, a: Allocator) !ResolvedShell {
         const cfg = try self.ensureConfigLocked();
         if (std.ascii.eqlIgnoreCase(cfg.shell, "custom") and cfg.custom_shell_path.len > 0) {
             return .{
-                .path = cfg.custom_shell_path,
-                .label = std.fs.path.basename(cfg.custom_shell_path),
-                .custom_args = cfg.custom_shell_args,
+                .path = try a.dupe(u8, cfg.custom_shell_path),
+                .label = try a.dupe(u8, std.fs.path.basename(cfg.custom_shell_path)),
+                .custom_args = try a.dupe(u8, cfg.custom_shell_args),
             };
         }
         if (!std.ascii.eqlIgnoreCase(cfg.shell, "auto") and cfg.shell.len > 0) {
-            for (unix_shell_candidates) |cand| {
+            for (platform_shell_candidates) |cand| {
                 if (std.ascii.eqlIgnoreCase(cand.id, cfg.shell)) {
-                    const p = firstExisting(cand.paths);
-                    if (p.len > 0) return .{ .path = p, .label = std.fs.path.basename(p), .custom_args = "" };
+                    const p = try findCandidatePathAlloc(a, cand);
+                    if (p.len > 0) {
+                        errdefer a.free(p);
+                        return .{
+                            .path = p,
+                            .label = try a.dupe(u8, std.fs.path.basename(p)),
+                            .custom_args = try a.dupe(u8, ""),
+                        };
+                    }
+                    a.free(p);
                 }
             }
         }
-        const def = defaultUnixShell();
-        return .{ .path = def, .label = std.fs.path.basename(def), .custom_args = "" };
+        const def = try defaultShellAlloc(a);
+        errdefer a.free(def);
+        return .{
+            .path = def,
+            .label = try a.dupe(u8, std.fs.path.basename(def)),
+            .custom_args = try a.dupe(u8, ""),
+        };
     }
 
     // ── Legacy / Direct Session API ─────────────────────────────────────────
@@ -774,7 +1265,8 @@ pub const PtyManager = struct {
             existing.release();
         }
 
-        const sh = try self.resolvedShellLocked();
+        const sh = try self.resolvedShellLocked(self.allocator);
+        defer sh.deinit(self.allocator);
         const sess = try PtySession.spawnEx(self.allocator, thread_id, .{
             .shell_path = sh.path,
             .cwd = cwd,
@@ -816,7 +1308,8 @@ pub const PtyManager = struct {
         defer self.mu.unlock(io);
 
         const a = self.allocator;
-        const sh = try self.resolvedShellLocked();
+        const sh = try self.resolvedShellLocked(a);
+        defer sh.deinit(a);
         const agent_kind = if (agent_kind_in.len > 0) agent_kind_in else "shell";
         const block_id = try std.fmt.allocPrint(a, "vpty-{d}", .{self.next_block_seq});
         self.next_block_seq += 1;
@@ -911,7 +1404,8 @@ pub const PtyManager = struct {
                 old.release();
                 tab.session = null;
             }
-            const sh = try self.resolvedShellLocked();
+            const sh = try self.resolvedShellLocked(self.allocator);
+            defer sh.deinit(self.allocator);
             tab.session = try PtySession.spawnEx(self.allocator, tab.block_id, .{
                 .shell_path = sh.path,
                 .cwd = tab.cwd,
@@ -937,7 +1431,8 @@ pub const PtyManager = struct {
                 s.resize(cols, rows) catch {};
                 return true;
             }
-            const sh = try self.resolvedShellLocked();
+            const sh = try self.resolvedShellLocked(self.allocator);
+            defer sh.deinit(self.allocator);
             tab.session = try PtySession.spawnEx(self.allocator, tab.block_id, .{
                 .shell_path = sh.path,
                 .cwd = tab.cwd,
@@ -975,8 +1470,10 @@ pub const PtyManager = struct {
 
     fn writeCapabilitiesLocked(self: *PtyManager, a: Allocator, rb: *shared.json_raw.RawBuilder) !void {
         const cfg = try self.ensureConfigLocked();
-        const sh = try self.resolvedShellLocked();
-        const def_shell = defaultUnixShell();
+        const sh = try self.resolvedShellLocked(a);
+        defer sh.deinit(a);
+        const def_shell = try defaultShellAlloc(a);
+        defer a.free(def_shell);
 
         var f = true;
         try rb.beginObject(a);
@@ -1031,8 +1528,9 @@ pub const PtyManager = struct {
                 try rb.fieldBool(a, &sf, "available", true);
                 try rb.endObject(a);
             }
-            for (unix_shell_candidates) |cand| {
-                const found_path = firstExisting(cand.paths);
+            for (platform_shell_candidates) |cand| {
+                const found_path = try findCandidatePathAlloc(a, cand);
+                defer a.free(found_path);
                 try rb.appendArrayRawItem(a, &af, "");
                 var sf = true;
                 try rb.beginObject(a);
@@ -1176,7 +1674,7 @@ pub const PtyManager = struct {
     }
 };
 
-test "RingBuffer wrap-around, live Unix PTY echo roundtrip, and CLI tab lifecycle" {
+test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-project CLI tab lifecycle" {
     _ = location;
     const a = std.testing.allocator;
     var rb = try RingBuffer.init(a, 8);
@@ -1190,33 +1688,37 @@ test "RingBuffer wrap-around, live Unix PTY echo roundtrip, and CLI tab lifecycl
     defer a.free(tail);
     try std.testing.expectEqualStrings("345", tail);
 
-    if (is_windows) return;
     var mgr: PtyManager = .{ .allocator = a };
     defer mgr.deinit();
-    const sess = try mgr.spawn("pty-test-1", "/bin/sh", "/tmp", 80, 24, null, null);
-    try sess.write("echo KEPHAL_PTY_OK\nexit\n");
     const io = std.Io.Threaded.global_single_threaded.io();
+
+    const direct_shell = if (is_windows) "cmd.exe" else "/bin/sh";
+    const direct_cwd = if (is_windows) "" else "/tmp";
+    const sess = try mgr.spawn("pty-test-1", direct_shell, direct_cwd, 80, 24, null, null);
+    try sess.resize(100, 30);
+    try sess.write(if (is_windows) "echo KEPHAL_PTY_OK\r\nexit\r\n" else "echo KEPHAL_PTY_OK\nexit\n");
     var waits: usize = 0;
-    while (waits < 40 and !sess.exited.load(.acquire)) : (waits += 1) {
+    while (waits < 120 and !sess.exited.load(.acquire)) : (waits += 1) {
         io.sleep(.fromMilliseconds(25), .awake) catch break;
     }
     const out = try sess.replayAlloc(a);
     defer a.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "KEPHAL_PTY_OK") != null);
 
-    // Verify CLI tab spawn, delta read, input, resize, status JSON, and close.
-    const bid = try mgr.spawnCliTab("proj-1", "/tmp", "shell", "echo KEPHAL_CLI_SHELL_OK", "");
+    // Verify CLI tab spawn with NO project_id and NO cwd (defaults to user home dir),
+    // plus delta read, input, resize, status JSON, and clean close.
+    const bid = try mgr.spawnCliTab("", "", "shell", "echo KEPHAL_NO_PROJECT_CLI_OK", "");
     defer a.free(bid);
     try std.testing.expect(std.mem.startsWith(u8, bid, "vpty-"));
     const tab_sess = mgr.retainCliSession(bid).?;
     defer tab_sess.release();
     var saw_marker = false;
     var cursor: u64 = 0;
-    for (0..40) |_| {
+    for (0..120) |_| {
         const delta = try tab_sess.readDeltaAlloc(a, cursor, 50);
         defer a.free(delta.bytes);
         cursor = delta.next_cursor;
-        if (std.mem.indexOf(u8, delta.bytes, "KEPHAL_CLI_SHELL_OK") != null) {
+        if (std.mem.indexOf(u8, delta.bytes, "KEPHAL_NO_PROJECT_CLI_OK") != null) {
             saw_marker = true;
             break;
         }
@@ -1226,4 +1728,19 @@ test "RingBuffer wrap-around, live Unix PTY echo roundtrip, and CLI tab lifecycl
     defer a.free(status_json);
     try std.testing.expect(std.mem.indexOf(u8, status_json, bid) != null);
     try std.testing.expect(mgr.closeCliTab(bid));
+    for (0..100) |_| {
+        if (tab_sess.exited.load(.acquire) and tab_sess.ref_count.load(.acquire) == 1) break;
+        io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
+
+    // Verify global (no-project / no-thread) session terminal attach in home directory.
+    try mgr.attachThreadTerminal("__global__", "", 80, 24, true);
+    const global_sess = mgr.retainThreadSession("__global__").?;
+    defer global_sess.release();
+    try std.testing.expect(global_sess.cwd.len > 0);
+    try std.testing.expect(mgr.closeSession("__global__"));
+    for (0..100) |_| {
+        if (global_sess.exited.load(.acquire) and global_sess.ref_count.load(.acquire) == 1) break;
+        io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
 }

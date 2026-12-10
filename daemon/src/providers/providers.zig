@@ -228,6 +228,441 @@ pub const ProviderProxy = struct {
     }
 };
 
+// ── Custom Model Provider Quotas (`providers.quotas`) ────────────────────────
+
+const ProviderQuotaCache = struct {
+    mu: std.Io.Mutex = .init,
+    cached_at_ms: i64 = 0,
+    cfg_hash: u64 = 0,
+    json: ?[]u8 = null,
+};
+var g_quota_cache = ProviderQuotaCache{};
+
+fn qJsonStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const v = obj.get(key) orelse return "";
+    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
+}
+
+fn qJsonFloat(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        .string => |s| std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t\r\n")) catch null,
+        else => null,
+    };
+}
+
+fn qJsonInt(v: std.json.Value) ?i64 {
+    return switch (v) {
+        .integer => |i| i,
+        .float => |f| @intFromFloat(f),
+        .string => |s| std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch null,
+        else => null,
+    };
+}
+
+fn qDaysFromCivil(y_in: i32, mo: u8, d: u8) i64 {
+    const y: i64 = @as(i64, y_in) - @as(i64, @intFromBool(mo <= 2));
+    const era = @divFloor(y, 400);
+    const yoe: u64 = @intCast(y - era * 400);
+    const m_adj: u64 = if (mo > 2) @as(u64, mo) - 3 else @as(u64, mo) + 9;
+    const doy = (153 * m_adj + 2) / 5 + @as(u64, d) - 1;
+    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
+}
+
+fn parseQuotaTimestamp(v: std.json.Value) i64 {
+    switch (v) {
+        .integer => |i| return if (i >= 1_000_000_000_000) @divTrunc(i, 1000) else i,
+        .float => |f| {
+            const i: i64 = @intFromFloat(f);
+            return if (i >= 1_000_000_000_000) @divTrunc(i, 1000) else i;
+        },
+        .string => |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (s.len == 0) return 0;
+            if (std.fmt.parseInt(i64, s, 10)) |i| {
+                return if (i >= 1_000_000_000_000) @divTrunc(i, 1000) else i;
+            } else |_| {}
+            if (s.len < 19 or s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != ' ') or s[13] != ':' or s[16] != ':') return 0;
+            const yr = std.fmt.parseInt(i32, s[0..4], 10) catch return 0;
+            const mo = std.fmt.parseInt(u8, s[5..7], 10) catch return 0;
+            const da = std.fmt.parseInt(u8, s[8..10], 10) catch return 0;
+            const hh = std.fmt.parseInt(i64, s[11..13], 10) catch return 0;
+            const mm = std.fmt.parseInt(i64, s[14..16], 10) catch return 0;
+            const ss = std.fmt.parseInt(i64, s[17..19], 10) catch return 0;
+            if (mo < 1 or mo > 12 or da < 1 or da > 31 or yr < 1970) return 0;
+            var i: usize = 19;
+            if (i < s.len and s[i] == '.') {
+                i += 1;
+                while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+            }
+            var tz_off: i64 = 0;
+            if (i < s.len and (s[i] == '+' or s[i] == '-')) {
+                const sign: i64 = if (s[i] == '-') -1 else 1;
+                const rem = s[i + 1 ..];
+                if (rem.len >= 5 and rem[2] == ':') {
+                    const tzh = std.fmt.parseInt(i64, rem[0..2], 10) catch 0;
+                    const tzm = std.fmt.parseInt(i64, rem[3..5], 10) catch 0;
+                    tz_off = sign * (tzh * 3600 + tzm * 60);
+                }
+            }
+            return qDaysFromCivil(yr, mo, da) * 86400 + hh * 3600 + mm * 60 + ss - tz_off;
+        },
+        else => return 0,
+    }
+}
+
+fn openCodeGoRootAlloc(a: Allocator, base_url: []const u8) !?[]u8 {
+    const trimmed = std.mem.trimEnd(u8, std.mem.trim(u8, base_url, " \t\r\n"), "/");
+    if (trimmed.len == 0) return null;
+    if (std.ascii.endsWithIgnoreCase(trimmed, "/v1")) {
+        return try a.dupe(u8, trimmed[0 .. trimmed.len - 3]);
+    }
+    return try a.dupe(u8, trimmed);
+}
+
+fn detectQuotaAdapter(id: []const u8, base_url: []const u8) []const u8 {
+    const uri = std.Uri.parse(std.mem.trim(u8, base_url, " \t\r\n")) catch return "";
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return "";
+    const host = switch (uri.host orelse return "") {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    const path = switch (uri.path) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    if (std.ascii.endsWithIgnoreCase(host, "opencode.ai") or
+        std.ascii.startsWithIgnoreCase(path, "/inference/go") or
+        std.ascii.startsWithIgnoreCase(path, "/zen/go") or
+        std.ascii.eqlIgnoreCase(id, "opencode-go"))
+    {
+        return "opencode-go";
+    }
+    if (std.ascii.eqlIgnoreCase(host, "openrouter.ai") or std.ascii.endsWithIgnoreCase(host, ".openrouter.ai")) return "openrouter";
+    if (std.ascii.eqlIgnoreCase(host, "api.deepseek.com") or std.ascii.endsWithIgnoreCase(host, ".deepseek.com")) return "deepseek";
+    if (std.ascii.endsWithIgnoreCase(host, "siliconflow.cn") or std.ascii.endsWithIgnoreCase(host, "siliconflow.com")) return "siliconflow";
+    if (std.ascii.endsWithIgnoreCase(host, "moonshot.cn") or std.ascii.endsWithIgnoreCase(host, "moonshot.ai")) return "moonshot";
+    if (std.ascii.endsWithIgnoreCase(host, "minimax.io") or std.ascii.endsWithIgnoreCase(host, "minimaxi.com")) return "minimax";
+    return "";
+}
+
+fn resolveApiKeyRefAlloc(a: Allocator, raw: []const u8, env: *const std.process.Environ.Map) ![]u8 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return &.{};
+    if (std.mem.startsWith(u8, s, "$")) {
+        const key_name = std.mem.trim(u8, s[1..], "{} ");
+        if (env.get(key_name)) |v| return a.dupe(u8, std.mem.trim(u8, v, " \t\r\n"));
+        return &.{};
+    }
+    if (std.ascii.startsWithIgnoreCase(s, "env:")) {
+        const key_name = std.mem.trim(u8, s[4..], " \t");
+        if (env.get(key_name)) |v| return a.dupe(u8, std.mem.trim(u8, v, " \t\r\n"));
+        return &.{};
+    }
+    return a.dupe(u8, s);
+}
+
+const OAuthDiskToken = struct {
+    access: []u8 = &.{},
+    org_id: []u8 = &.{},
+    needs_auth: bool = false,
+
+    fn deinit(self: *OAuthDiskToken, a: Allocator) void {
+        if (self.access.len > 0) a.free(self.access);
+        if (self.org_id.len > 0) a.free(self.org_id);
+        self.* = .{};
+    }
+};
+
+fn loadOpenCodeOAuthTokenAlloc(a: Allocator, data_dir: []const u8, provider_id: []const u8) ?OAuthDiskToken {
+    if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return null;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const p = std.fs.path.join(a, &.{ data_dir, "opencode-oauth.json" }) catch return null;
+    defer a.free(p);
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(256 << 10)) catch return null;
+    defer a.free(raw);
+    const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const pv = parsed.value.object.get("providers") orelse return null;
+    if (pv != .object) return null;
+    const tv = pv.object.get(provider_id) orelse return null;
+    if (tv != .object) return null;
+    const acc = qJsonStr(tv.object, "access");
+    const org = qJsonStr(tv.object, "org_id");
+    const needs = if (tv.object.get("needs_auth")) |nb| (nb == .bool and nb.bool) else false;
+    if (acc.len == 0 and !needs) return null;
+    return .{
+        .access = if (acc.len > 0) (a.dupe(u8, acc) catch &.{}) else &.{},
+        .org_id = if (org.len > 0) (a.dupe(u8, org) catch &.{}) else &.{},
+        .needs_auth = needs,
+    };
+}
+
+fn fetchProviderQuotaEntryJsonAlloc(
+    a: Allocator,
+    data_dir: []const u8,
+    prov_obj: std.json.ObjectMap,
+    env: *const std.process.Environ.Map,
+    now_sec: i64,
+) !?[]u8 {
+    if (prov_obj.get("enabled")) |ev| if (ev == .bool and !ev.bool) return null;
+    const pid = qJsonStr(prov_obj, "id");
+    const pname_raw = qJsonStr(prov_obj, "name");
+    const pname = if (pname_raw.len > 0) pname_raw else pid;
+    const base_url = qJsonStr(prov_obj, "base_url");
+    if (pid.len == 0 or base_url.len == 0) return null;
+    const adapter = detectQuotaAdapter(pid, base_url);
+    if (adapter.len == 0) return null;
+
+    const auth_mode = qJsonStr(prov_obj, "auth_mode");
+    const is_oauth = std.ascii.eqlIgnoreCase(auth_mode, "oauth");
+
+    var bearer: []u8 = &.{};
+    defer if (bearer.len > 0) a.free(bearer);
+    var org_id: []u8 = &.{};
+    defer if (org_id.len > 0) a.free(org_id);
+
+    if (is_oauth and std.mem.eql(u8, adapter, "opencode-go")) {
+        var tok = loadOpenCodeOAuthTokenAlloc(a, data_dir, pid) orelse return null;
+        defer tok.deinit(a);
+        if (tok.needs_auth or tok.access.len == 0) {
+            var rb: shared.json_raw.RawBuilder = .{};
+            errdefer rb.deinit(a);
+            var f = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &f, "provider_id", pid);
+            try rb.fieldString(a, &f, "provider_name", pname);
+            try rb.fieldString(a, &f, "kind", "buckets");
+            try rb.fieldString(a, &f, "plan", "Go");
+            try rb.fieldString(a, &f, "error", "OAuth sign-in required");
+            try rb.fieldInt(a, &f, "updated_at", now_sec);
+            try rb.endObject(a);
+            return try rb.buf.toOwnedSlice(a);
+        }
+        bearer = try a.dupe(u8, tok.access);
+        if (tok.org_id.len > 0) org_id = try a.dupe(u8, tok.org_id);
+    } else {
+        bearer = try resolveApiKeyRefAlloc(a, qJsonStr(prov_obj, "api_key"), env);
+        if (bearer.len == 0) return null;
+    }
+
+    var hdrs: std.ArrayList(http.HeaderKV) = .empty;
+    defer hdrs.deinit(a);
+    try hdrs.append(a, .{ .name = "Accept", .value = "application/json" });
+    const auth_val = try std.fmt.allocPrint(a, "Bearer {s}", .{bearer});
+    defer a.free(auth_val);
+    try hdrs.append(a, .{ .name = "Authorization", .value = auth_val });
+    if (org_id.len > 0) {
+        try hdrs.append(a, .{ .name = "x-opencode-org-id", .value = org_id });
+    }
+
+    if (std.mem.eql(u8, adapter, "opencode-go")) {
+        const root = (try openCodeGoRootAlloc(a, base_url)) orelse return null;
+        defer a.free(root);
+        const endpoint = try std.fmt.allocPrint(a, "{s}/v1/usage", .{root});
+        defer a.free(endpoint);
+        const resp = http.fetch(a, .{ .url = endpoint, .headers = hdrs.items, .timeout_ms = 7_000 }) catch return null;
+        defer resp.deinit(a);
+        if (resp.status == 401 or resp.status == 403 or resp.status < 200 or resp.status >= 300) {
+            var rb: shared.json_raw.RawBuilder = .{};
+            errdefer rb.deinit(a);
+            var f = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &f, "provider_id", pid);
+            try rb.fieldString(a, &f, "provider_name", pname);
+            try rb.fieldString(a, &f, "kind", "buckets");
+            try rb.fieldString(a, &f, "plan", "Go");
+            const emsg = if (resp.status == 401) (if (is_oauth) "OAuth session expired" else "Invalid API key") else if (resp.status == 403) "No active Go subscription" else "Usage request failed";
+            try rb.fieldString(a, &f, "error", emsg);
+            try rb.fieldInt(a, &f, "updated_at", now_sec);
+            try rb.endObject(a);
+            return try rb.buf.toOwnedSlice(a);
+        }
+        const parsed = std.json.parseFromSlice(std.json.Value, a, resp.body, .{}) catch return null;
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const uobj = if (parsed.value.object.get("usage")) |uv| (if (uv == .object) uv.object else parsed.value.object) else parsed.value.object;
+        const specs = [_]struct { key: []const u8, label: []const u8, mins: i64 }{
+            .{ .key = "rolling", .label = "5h window", .mins = 300 },
+            .{ .key = "weekly", .label = "Weekly", .mins = 10080 },
+            .{ .key = "monthly", .label = "Monthly", .mins = 43200 },
+        };
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "provider_id", pid);
+        try rb.fieldString(a, &f, "provider_name", pname);
+        try rb.fieldString(a, &f, "kind", "buckets");
+        try rb.fieldString(a, &f, "plan", "Go");
+        try rb.fieldKey(a, &f, "quota");
+        var fq = true;
+        try rb.beginObject(a);
+        try rb.fieldKey(a, &fq, "buckets");
+        try rb.beginArray(a);
+        var bcount: usize = 0;
+        for (specs) |sp| {
+            const wv = uobj.get(sp.key) orelse continue;
+            if (wv != .object) continue;
+            if (bcount > 0) try rb.appendByte(a, ',');
+            bcount += 1;
+            const used = std.math.clamp(if (wv.object.get("percent")) |pv| (qJsonFloat(pv) orelse 0) else 0, 0.0, 100.0);
+            const resets = if (wv.object.get("resetsAt")) |rv| parseQuotaTimestamp(rv) else 0;
+            var bf = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &bf, "id", sp.key);
+            try rb.fieldString(a, &bf, "label", sp.label);
+            try rb.fieldKey(a, &bf, "used_percent");
+            const pct_s = try std.fmt.allocPrint(a, "{d:.2}", .{used});
+            defer a.free(pct_s);
+            try rb.appendRaw(a, pct_s);
+            if (resets > 0) try rb.fieldInt(a, &bf, "resets_at", resets);
+            try rb.fieldInt(a, &bf, "window_minutes", sp.mins);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+        try rb.fieldInt(a, &fq, "updated_at", now_sec);
+        try rb.endObject(a);
+        try rb.fieldInt(a, &f, "updated_at", now_sec);
+        try rb.endObject(a);
+        if (bcount == 0) {
+            rb.deinit(a);
+            return null;
+        }
+        return try rb.buf.toOwnedSlice(a);
+    }
+
+    if (std.mem.eql(u8, adapter, "deepseek") or std.mem.eql(u8, adapter, "siliconflow") or std.mem.eql(u8, adapter, "moonshot")) {
+        const uri = std.Uri.parse(base_url) catch return null;
+        const host = switch (uri.host orelse return null) {
+            .raw => |s| s,
+            .percent_encoded => |s| s,
+        };
+        const path = if (std.mem.eql(u8, adapter, "deepseek"))
+            "/user/balance"
+        else if (std.mem.eql(u8, adapter, "siliconflow"))
+            "/v1/user/info"
+        else
+            "/v1/users/me/balance";
+        const endpoint = try std.fmt.allocPrint(a, "{s}://{s}{s}", .{ uri.scheme, host, path });
+        defer a.free(endpoint);
+        const resp = http.fetch(a, .{ .url = endpoint, .headers = hdrs.items, .timeout_ms = 7_000 }) catch return null;
+        defer resp.deinit(a);
+        if (resp.status < 200 or resp.status >= 300) return null;
+        const parsed = std.json.parseFromSlice(std.json.Value, a, resp.body, .{}) catch return null;
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+
+        var total_val: ?f64 = null;
+        var sym: []const u8 = "¥";
+        if (std.mem.eql(u8, adapter, "deepseek")) {
+            if (parsed.value.object.get("balance_infos")) |arr| if (arr == .array and arr.array.items.len > 0) {
+                const b0 = arr.array.items[0];
+                if (b0 == .object) {
+                    if (b0.object.get("total_balance")) |tb| total_val = qJsonFloat(tb);
+                    if (std.ascii.eqlIgnoreCase(qJsonStr(b0.object, "currency"), "USD")) sym = "$";
+                }
+            };
+        } else if (std.mem.eql(u8, adapter, "siliconflow")) {
+            if (std.ascii.endsWithIgnoreCase(host, ".com")) sym = "$";
+            if (parsed.value.object.get("data")) |dv| if (dv == .object) {
+                if (dv.object.get("totalBalance")) |tb| total_val = qJsonFloat(tb);
+                if (total_val == null) if (dv.object.get("balance")) |tb| {
+                    total_val = qJsonFloat(tb);
+                };
+            };
+        } else {
+            if (std.ascii.endsWithIgnoreCase(host, ".ai")) sym = "$";
+            if (parsed.value.object.get("data")) |dv| if (dv == .object) {
+                if (dv.object.get("available_balance")) |tb| total_val = qJsonFloat(tb);
+            };
+        }
+        const val = total_val orelse return null;
+        const bal_str = try std.fmt.allocPrint(a, "{s}{d:.2}", .{ sym, val });
+        defer a.free(bal_str);
+        const bal_status = if (val <= 0) "empty" else if (val < 5) "low" else "ok";
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "provider_id", pid);
+        try rb.fieldString(a, &f, "provider_name", pname);
+        try rb.fieldString(a, &f, "kind", "balance");
+        try rb.fieldString(a, &f, "balance", bal_str);
+        try rb.fieldString(a, &f, "balance_status", bal_status);
+        try rb.fieldInt(a, &f, "updated_at", now_sec);
+        try rb.endObject(a);
+        return try rb.buf.toOwnedSlice(a);
+    }
+
+    return null;
+}
+
+/// Fetches live quota/balance telemetry for enabled custom model providers (60s cache unless `force`).
+pub fn fetchProviderQuotasJsonAlloc(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8, force: bool) ![]u8 {
+    if (std.mem.eql(u8, data_dir, ":memory:")) {
+        return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    const now_sec = std.Io.Clock.real.now(io).toSeconds();
+    const cfg_hash = std.hash.Wyhash.hash(0, settings_wrapper_json);
+
+    if (!force) {
+        g_quota_cache.mu.lockUncancelable(io);
+        defer g_quota_cache.mu.unlock(io);
+        if (g_quota_cache.json) |cached| {
+            if (g_quota_cache.cfg_hash == cfg_hash and (now_ms - g_quota_cache.cached_at_ms) < 60_000) {
+                return a.dupe(u8, cached);
+            }
+        }
+    }
+
+    const parsed = std.json.parseFromSlice(std.json.Value, a, std.mem.trim(u8, settings_wrapper_json, " \t\r\n"), .{}) catch {
+        return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
+    const root_obj = if (parsed.value.object.get("settings")) |sv| (if (sv == .object) sv.object else parsed.value.object) else parsed.value.object;
+    const mp_v = root_obj.get("model_providers") orelse return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
+    if (mp_v != .array or mp_v.array.items.len == 0) return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
+
+    var env = (std.process.Environ{ .block = .global }).createMap(a) catch return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
+    defer env.deinit();
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldKey(a, &f, "providers");
+    var fp = true;
+    try rb.beginObject(a);
+    for (mp_v.array.items) |item| {
+        if (item != .object) continue;
+        const pid = qJsonStr(item.object, "id");
+        if (pid.len == 0) continue;
+        if (try fetchProviderQuotaEntryJsonAlloc(a, data_dir, item.object, &env, now_sec)) |entry_json| {
+            defer a.free(entry_json);
+            try rb.fieldRaw(a, &fp, pid, entry_json);
+        }
+    }
+    try rb.endObject(a);
+    try rb.fieldInt(a, &f, "updated_at", now_sec);
+    try rb.endObject(a);
+
+    const out = try rb.buf.toOwnedSlice(a);
+    g_quota_cache.mu.lockUncancelable(io);
+    if (g_quota_cache.json) |old| std.heap.page_allocator.free(old);
+    g_quota_cache.json = std.heap.page_allocator.dupe(u8, out) catch null;
+    g_quota_cache.cfg_hash = cfg_hash;
+    g_quota_cache.cached_at_ms = now_ms;
+    g_quota_cache.mu.unlock(io);
+    return out;
+}
+
 test "providers catalog @embedFile, Responses<->Chat translation, and authenticated loopback proxy" {
     const a = std.testing.allocator;
     try std.testing.expect(std.mem.indexOf(u8, builtinPresetsJson(), "\"openai\"") != null);

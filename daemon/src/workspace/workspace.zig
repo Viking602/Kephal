@@ -4,6 +4,11 @@ const std = @import("std");
 const shared = @import("shared");
 const Allocator = std.mem.Allocator;
 
+/// The current process environment, for `std.Io.Threaded.init(.{ .environ = ... })`.
+pub fn processEnviron() std.process.Environ {
+    return .{ .block = if (@import("builtin").os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) } };
+}
+
 pub const CommandOutput = struct {
     exit_code: u8,
     stdout: []u8,
@@ -16,7 +21,9 @@ pub const CommandOutput = struct {
 };
 
 pub fn runCommand(a: Allocator, cwd: []const u8, argv: []const []const u8) !CommandOutput {
-    var threaded = std.Io.Threaded.init(a, .{});
+    // `Threaded.init(.{})` defaults to an EMPTY child environment; git then runs without
+    // HOME/USERPROFILE (no global excludesFile, safe.directory, autocrlf ...). Inherit ours.
+    var threaded = std.Io.Threaded.init(a, .{ .environ = processEnviron() });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -173,72 +180,156 @@ pub fn gitWorktreeRemove(a: Allocator, repo_root: []const u8, worktree_path: []c
     if (out.exit_code != 0) return error.GitWorktreeFailed;
 }
 
-/// Format git status changes as JSON array matching Kephal `changes` RPC (`[]const p.Change`).
+const Change = struct {
+    Path: []const u8,
+    Status: []const u8,
+    Added: i64 = 0,
+    Removed: i64 = 0,
+    Binary: bool = false,
+};
+
+/// Count untracked additions without following a link out of the worktree or
+/// allocating the entire file. Match Git's first-8000-bytes binary check.
+fn countWorkingFile(root: std.Io.Dir, change: *Change) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const stat = root.statFile(io, change.Path, .{ .follow_symlinks = false }) catch return;
+    if (stat.kind == .sym_link) {
+        var link: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = root.readLink(io, change.Path, &link) catch return;
+        change.Added = @intCast(std.mem.count(u8, link[0..len], "\n") + @intFromBool(len > 0 and link[len - 1] != '\n'));
+        return;
+    }
+    if (stat.kind != .file) return;
+    const file = root.openFile(io, change.Path, .{ .follow_symlinks = false, .resolve_beneath = true }) catch return;
+    defer file.close(io);
+    var buf: [32 * 1024]u8 = undefined;
+    var sniff: usize = 8000;
+    var lines: i64 = 0;
+    var unterminated = false;
+    while (true) {
+        const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return,
+        };
+        if (n == 0) continue;
+        const head = @min(n, sniff);
+        if (std.mem.indexOfScalar(u8, buf[0..head], 0) != null) {
+            change.Binary = true;
+            return;
+        }
+        sniff -= head;
+        lines += @intCast(std.mem.count(u8, buf[0..n], "\n"));
+        unterminated = buf[n - 1] != '\n';
+    }
+    change.Added = lines + @intFromBool(unterminated);
+}
+
+fn applyNumstat(a: Allocator, root: []const u8, paths: []const []const u8, changes: []Change, by_path: *const std.StringHashMapUnmanaged(usize)) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try argv.appendSlice(a, &.{ "git", "--literal-pathspecs", "diff", "--numstat", "-z", "--find-renames", "--no-ext-diff", "HEAD", "--" });
+    try argv.appendSlice(a, paths);
+    const diff = try runCommand(a, root, argv.items);
+    defer diff.deinit(a);
+    if (diff.exit_code != 0) return error.GitFailed;
+
+    var records = std.mem.splitScalar(u8, diff.stdout, 0);
+    while (records.next()) |record| {
+        var cols = std.mem.splitScalar(u8, record, '\t');
+        const added = cols.next() orelse continue;
+        const removed = cols.next() orelse continue;
+        var path = cols.rest();
+        if (path.len == 0) {
+            _ = records.next() orelse break; // rename source
+            path = records.next() orelse break;
+        }
+        const change = &changes[by_path.get(path) orelse continue];
+        change.Binary = std.mem.eql(u8, added, "-");
+        if (!change.Binary) {
+            change.Added = try std.fmt.parseInt(i64, added, 10);
+            change.Removed = try std.fmt.parseInt(i64, removed, 10);
+        }
+    }
+}
+
+/// Both the title bar and Changes panel use this list. Let Git evaluate its
+/// standard excludes, including nested ignore files, negations and user config.
 pub fn changesJsonAlloc(a: Allocator, dir: []const u8) ![]u8 {
     if (dir.len == 0) return a.dupe(u8, "[]");
-    const raw = gitStatusPorcelain(a, dir) catch return a.dupe(u8, "[]");
-    defer a.free(raw);
+    const root = gitRoot(a, dir) catch return a.dupe(u8, "[]");
+    defer a.free(root);
+    const status = try runCommand(a, root, &.{ "git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no", "--renames" });
+    defer status.deinit(a);
+    if (status.exit_code != 0) return error.GitFailed;
+    if (status.stdout.len == 0) return a.dupe(u8, "[]");
 
-    // Optional numstat lookup for added/removed line counts
-    const Stats = struct { added: i64 = 0, removed: i64 = 0, binary: bool = false };
-    var stats_map: std.StringHashMapUnmanaged(Stats) = .empty;
-    defer {
-        var kit = stats_map.keyIterator();
-        while (kit.next()) |k| a.free(k.*);
-        stats_map.deinit(a);
+    // --with-tree also checks staged deletions, whose names have left the index.
+    const ls_args = [_][]const u8{ "git", "ls-files", "-z", "--cached", "--ignored", "--exclude-standard", "--with-tree=HEAD" };
+    var excluded = try runCommand(a, root, &ls_args);
+    const has_head = excluded.exit_code == 0;
+    if (!has_head) {
+        excluded.deinit(a);
+        excluded = try runCommand(a, root, ls_args[0 .. ls_args.len - 1]);
     }
-    if (runCommand(a, dir, &.{ "git", "diff", "--numstat", "HEAD" })) |ns| {
-        defer ns.deinit(a);
-        if (ns.exit_code == 0) {
-            var nit = std.mem.splitScalar(u8, ns.stdout, '\n');
-            while (nit.next()) |line| {
-                const tr = std.mem.trim(u8, line, "\r");
-                if (tr.len == 0) continue;
-                var cols = std.mem.splitScalar(u8, tr, '\t');
-                const add_s = cols.next() orelse continue;
-                const rem_s = cols.next() orelse continue;
-                const p = cols.next() orelse continue;
-                const is_bin = std.mem.eql(u8, add_s, "-") or std.mem.eql(u8, rem_s, "-");
-                const st: Stats = .{
-                    .added = if (is_bin) 0 else std.fmt.parseInt(i64, add_s, 10) catch 0,
-                    .removed = if (is_bin) 0 else std.fmt.parseInt(i64, rem_s, 10) catch 0,
-                    .binary = is_bin,
-                };
-                if (stats_map.getPtr(p)) |existing| {
-                    existing.* = st;
-                } else {
-                    const k = a.dupe(u8, p) catch continue;
-                    stats_map.put(a, k, st) catch a.free(k);
+    defer excluded.deinit(a);
+    if (excluded.exit_code != 0) return error.GitFailed;
+    var ignored: std.StringHashMapUnmanaged(void) = .empty;
+    defer ignored.deinit(a);
+    var excluded_paths = std.mem.tokenizeScalar(u8, excluded.stdout, 0);
+    while (excluded_paths.next()) |path| try ignored.put(a, path, {});
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const worktree = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer worktree.close(io);
+    var changes: std.ArrayList(Change) = .empty;
+    defer changes.deinit(a);
+    var tracked: std.StringHashMapUnmanaged(usize) = .empty;
+    defer tracked.deinit(a);
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(a);
+    var batch_bytes: usize = 0;
+    var records = std.mem.splitScalar(u8, status.stdout, 0);
+    while (records.next()) |record| {
+        if (record.len < 4) continue;
+        var code = std.mem.trim(u8, record[0..2], " ");
+        var path = record[3..];
+        if (std.mem.indexOfAny(u8, code, "RC") != null) {
+            const source = records.next() orelse return error.InvalidGitStatus;
+            if (ignored.contains(path)) {
+                if (ignored.contains(source) or code[0] == 'C') continue;
+                path = source;
+                code = "D";
+            } else if (ignored.contains(source)) {
+                code = "A";
+            } else if (ignored.count() > 0) {
+                try paths.append(a, source);
+                batch_bytes += source.len + 3;
+            }
+        }
+        if (ignored.contains(path) or std.mem.endsWith(u8, path, "/")) continue;
+        const untracked = std.mem.eql(u8, code, "??");
+        const index = changes.items.len;
+        try changes.append(a, .{ .Path = path, .Status = if (untracked) "?" else code });
+        if (untracked or !has_head) {
+            countWorkingFile(worktree, &changes.items[index]);
+        } else {
+            try tracked.put(a, path, index);
+            if (ignored.count() > 0) {
+                // Only diff visible files. Keep a rename pair in the same batch
+                // and leave room under the Windows command-line limit.
+                try paths.append(a, path);
+                batch_bytes += path.len + 3;
+                if (batch_bytes >= 10_000) {
+                    try applyNumstat(a, root, paths.items, changes.items, &tracked);
+                    paths.clearRetainingCapacity();
+                    batch_bytes = 0;
                 }
             }
         }
-    } else |_| {}
-
-    var rb: shared.json_raw.RawBuilder = .{};
-    errdefer rb.deinit(a);
-    try rb.beginArray(a);
-    var af = true;
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |line| {
-        if (line.len < 4) continue;
-        const xy = std.mem.trim(u8, line[0..2], " ");
-        var path = std.mem.trim(u8, line[3..], " \r");
-        if (std.mem.indexOf(u8, path, " -> ")) |arrow| path = path[arrow + 4 ..];
-        if (path.len >= 2 and path[0] == '"' and path[path.len - 1] == '"') path = path[1 .. path.len - 1];
-        if (path.len == 0) continue;
-        const st = stats_map.get(path) orelse Stats{};
-        if (!af) try rb.appendByte(a, ',') else af = false;
-        var f = true;
-        try rb.beginObject(a);
-        try rb.fieldString(a, &f, "Path", path);
-        try rb.fieldString(a, &f, "Status", if (xy.len > 0) xy else "M");
-        try rb.fieldInt(a, &f, "Added", st.added);
-        try rb.fieldInt(a, &f, "Removed", st.removed);
-        try rb.fieldBool(a, &f, "Binary", st.binary);
-        try rb.endObject(a);
     }
-    try rb.endArray(a);
-    return rb.buf.toOwnedSlice(a);
+    if (tracked.count() > 0 and (ignored.count() == 0 or paths.items.len > 0))
+        try applyNumstat(a, root, paths.items, changes.items, &tracked);
+    return std.json.Stringify.valueAlloc(a, changes.items, .{});
 }
 
 /// File diff JSON matching `p.FileDiff` (`Path`, `Before`, `After`, `Status`, `Binary`).
@@ -246,18 +337,20 @@ pub fn fileDiffJsonAlloc(a: Allocator, dir: []const u8, rel_path: []const u8) ![
     if (dir.len == 0 or rel_path.len == 0) {
         return a.dupe(u8, "{\"Path\":\"\",\"Before\":\"\",\"After\":\"\",\"Status\":\"\",\"Binary\":false}");
     }
+    const root = gitRoot(a, dir) catch try a.dupe(u8, dir);
+    defer a.free(root);
     var before: []u8 = &.{};
     defer if (before.len > 0) a.free(before);
     const spec = try std.fmt.allocPrint(a, "HEAD:{s}", .{rel_path});
     defer a.free(spec);
-    if (runCommand(a, dir, &.{ "git", "show", spec })) |res| {
+    if (runCommand(a, root, &.{ "git", "show", spec })) |res| {
         defer res.deinit(a);
         if (res.exit_code == 0) before = try a.dupe(u8, res.stdout);
     } else |_| {}
 
     var after: []u8 = &.{};
     defer if (after.len > 0) a.free(after);
-    if (readFileChecked(a, dir, rel_path)) |fc| {
+    if (readFileChecked(a, root, rel_path)) |fc| {
         defer fc.deinit(a);
         after = try a.dupe(u8, fc.text);
     } else |_| {}
@@ -552,9 +645,105 @@ test "workspace path jail, SHA-256 optimistic lock, and turn attribution diff" {
     try std.testing.expectError(error.PathEscapesRoot, resolveJailedPath(a, "/tmp/proj", "../../etc/passwd"));
     const safe = try resolveJailedPath(a, "/tmp/proj", "src/main.zig");
     defer a.free(safe);
-    try std.testing.expectEqualStrings("/tmp/proj/src/main.zig", safe);
+    const expected = try std.fs.path.resolveAlloc(a, &.{ "/tmp/proj", "src", "main.zig" });
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, safe);
 
     const attr = try diffTurnAttributionAlloc(a, " M a.go\n", " M a.go\n?? b.zig\n M c.zig\n");
     defer a.free(attr);
     try std.testing.expectEqualStrings("[\"b.zig\",\"c.zig\"]", attr);
+}
+
+test "changes summary excludes git-ignored files (untracked and tracked-but-ignored)" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const repo = try temp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(repo);
+
+    const W = struct {
+        fn file(al: Allocator, root: []const u8, rel: []const u8, data: []const u8) !void {
+            const p = try std.fs.path.join(al, &.{ root, rel });
+            defer al.free(p);
+            if (std.fs.path.dirname(p)) |d| try std.Io.Dir.cwd().createDirPath(std.Io.Threaded.global_single_threaded.io(), d);
+            try std.Io.Dir.cwd().writeFile(std.Io.Threaded.global_single_threaded.io(), .{ .sub_path = p, .data = data });
+        }
+        fn git(al: Allocator, root: []const u8, args: []const []const u8) !void {
+            var argv: std.ArrayList([]const u8) = .empty;
+            defer argv.deinit(al);
+            try argv.appendSlice(al, &.{ "git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false" });
+            try argv.appendSlice(al, args);
+            const out = try runCommand(al, root, argv.items);
+            defer out.deinit(al);
+            if (out.exit_code != 0) return error.GitFailed;
+        }
+    };
+
+    try W.git(a, repo, &.{ "init", "-q" });
+    try W.file(a, repo, ".gitignore", "zig-out/\nnode_modules/\nbin/\n*.log\nbuild/\n");
+    try W.file(a, repo, "src/.gitignore", "dist/*\n!dist/keep.txt\n");
+    try W.file(a, repo, ".git/info/exclude", "local-only/\n");
+    const global_excludes = try std.fs.path.join(a, &.{ repo, ".git", "global-ignore" });
+    defer a.free(global_excludes);
+    try W.file(a, repo, ".git/global-ignore", "*.user\n");
+    try W.git(a, repo, &.{ "config", "core.excludesFile", global_excludes });
+    try W.file(a, repo, "a.txt", "one\ntwo\n");
+    try W.file(a, repo, "build/gen.txt", "generated\n");
+    try W.file(a, repo, "old.log", "tracked once\n");
+    try W.git(a, repo, &.{ "add", "-f", "old.log" });
+    try W.git(a, repo, &.{ "add", ".gitignore", "a.txt", "src/.gitignore" });
+    try W.git(a, repo, &.{ "add", "-f", "build/gen.txt" }); // tracked, but matches an ignore rule
+    try W.git(a, repo, &.{ "commit", "-q", "-m", "init" });
+
+    try W.git(a, repo, &.{ "rm", "-q", "old.log" });
+    try W.file(a, repo, "src/dist/generated.txt", "noise\n");
+    try W.file(a, repo, "local-only/dev", "noise\n");
+    try W.file(a, repo, "sample.user", "noise\n");
+    try W.file(a, repo, "src/dist/keep.txt", "explicitly included");
+
+    // Real edits that must be counted.
+    try W.file(a, repo, "a.txt", "one\nTWO\nthree\n");
+    try W.file(a, repo, "src/new.zig", "const a = 1;\nconst b = 2;\nconst c = 3;\n");
+    // Ignored noise that must never be counted.
+    try W.file(a, repo, "zig-out/bin/app.exe", "MZ\x00\x00binary");
+    try W.file(a, repo, "node_modules/pkg/index.js", "module.exports = 1;\nmodule.exports = 2;\n");
+    try W.file(a, repo, "bin/tool.txt", "x\ny\nz\n");
+    try W.file(a, repo, "debug.log", "log\nlog\nlog\nlog\n");
+    try W.file(a, repo, "build/gen.txt", "generated\nmore\nmore\nmore\n");
+
+    const subdir = try std.fs.path.join(a, &.{ repo, "src" });
+    defer a.free(subdir);
+    const json = try changesJsonAlloc(a, subdir);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice([]const Change, a, json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), parsed.value.len);
+    var total_add: i64 = 0;
+    var total_rem: i64 = 0;
+    var saw_a = false;
+    var saw_new = false;
+    for (parsed.value) |c| {
+        total_add += c.Added;
+        total_rem += c.Removed;
+        if (std.mem.eql(u8, c.Path, "a.txt")) {
+            saw_a = true;
+            try std.testing.expectEqualStrings("M", c.Status);
+            try std.testing.expectEqual(@as(i64, 2), c.Added);
+            try std.testing.expectEqual(@as(i64, 1), c.Removed);
+        } else if (std.mem.eql(u8, c.Path, "src/new.zig")) {
+            saw_new = true;
+            try std.testing.expectEqualStrings("?", c.Status);
+            try std.testing.expectEqual(@as(i64, 3), c.Added);
+        } else if (std.mem.eql(u8, c.Path, "src/dist/keep.txt")) {
+            try std.testing.expectEqual(@as(i64, 1), c.Added);
+        } else {
+            std.debug.print("unexpected change entry: {s}\n", .{c.Path});
+            return error.UnexpectedChange;
+        }
+    }
+    try std.testing.expect(saw_a and saw_new);
+    try std.testing.expectEqual(@as(i64, 6), total_add);
+    try std.testing.expectEqual(@as(i64, 1), total_rem);
 }

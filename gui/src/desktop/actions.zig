@@ -217,15 +217,39 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .cli_reopen_tab => |id| try d.rpc("tern.reopen", .{ .block_id = id }),
         .open_terminal_settings => try d.settingsTab(.cli_terminal),
         .toggle_drawer => try d.toggleDrawer(),
-        .open_changes => {
-            d.pane.tab = .changes;
-            pref.WorkspacePage = @backingInt(d.pane.tab);
-            if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
+        .open_changes => |file_path| {
+            if (file_path.len > 0) {
+                d.pane.tab = .changes;
+                for (d.pane.files.changes, 0..) |ch, idx| {
+                    if (same(ch.Path, file_path)) {
+                        d.pane.files.selected_change = idx;
+                        break;
+                    }
+                }
+                d.pane.files.change_detail = true;
+                pref.WorkspacePage = @backingInt(d.pane.tab);
+                if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
+                if (d.catalog.diffs.get(file_path)) |cached| {
+                    try d.pane.files.diff.setPatch(cached);
+                } else {
+                    try d.rpc("diff", p.FileParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .Path = file_path });
+                }
+            } else if (d.work.workspace_open and d.pane.tab == .changes) {
+                try d.togglePane();
+            } else {
+                d.pane.tab = .changes;
+                pref.WorkspacePage = @backingInt(d.pane.tab);
+                if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
+            }
             d.changed();
         },
         .toggle_workspace_pane => try d.togglePane(),
         .switch_studio_mode => |v| try d.switchMode(v),
-        .refresh_quotas => try d.rpc("providers.quotas", p.ProviderQuotasParams{ .force = true }),
+        .refresh_quotas => |force| try d.rpc("providers.quotas", p.ProviderQuotasParams{ .force = force }),
+        .set_context_window => |v| {
+            const tid = wb.fallback(v.thread_id, d.store.active_thread);
+            if (tid.len > 0) try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = tid, .ContextWindow = .{ .Tokens = v.tokens } });
+        },
         .restart_daemon => try restart(d),
         .minimize, .maximize, .close => if (d.window) |wnd| wnd.caption(switch (action) {
             .minimize => .minimize,
@@ -256,28 +280,45 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             if (pid.len > 0) try projectSelect(d, pid);
             try d.settingsTab(.projects);
         },
-        .filter_by_project => |pid| {
-            if (pid.len > 0) try projectSelect(d, pid);
-        },
+        .filter_by_project => {},
         .checkout_branch => |v| try d.rpc("git.checkout", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project), .Branch = v.branch, .Remote = v.remote }),
-        .create_branch => |v| try d.rpc("git.action", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project), .Action = "create_branch", .Name = v.branch }),
+        .create_branch => |v| try d.rpc("git.checkout", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project), .Branch = v.branch, .Create = true, .Remote = false }),
         .refresh_branches => |v| {
             d.catalog.branches_loading = true;
             try d.rpc("git.branches", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project) });
         },
         .invoke_plugin_command => |v| try d.rpc("extensions.plugin.invoke", .{ .plugin_id = v.plugin_id, .command = v.command }),
-        .open_updater => try d.settingsTab(.about),
+        .open_updater => {
+            if (d.catalog.updater) |upd| {
+                const status = upd.job.status;
+                if (upd.job.can_restart or same(status, "ready_to_restart") or same(status, "ready")) {
+                    try d.rpc("updater.apply", .{});
+                } else if (same(status, "downloaded")) {
+                    try d.rpc("updater.open", .{ .reveal = false });
+                } else if (upd.check.update_available and !same(status, "downloading") and !same(status, "verifying") and !same(status, "installing")) {
+                    try d.rpc("updater.download", .{});
+                } else {
+                    try d.settingsTab(.about);
+                }
+            } else try d.settingsTab(.about);
+        },
         .open_usage_settings => try d.settingsTab(.usage),
         .open_dag_run => |v| {
-            try d.switchMode(.dag);
-            d.studio.dag.run_id = try d.own(v.run_id);
-            try d.rpc("dag.run.get", .{ .run_id = v.run_id });
+            if (v.open_logs) {
+                try d.switchMode(.tern);
+                d.studio.tern.active_dag_run_id = try d.own(v.run_id);
+                try d.rpc("dag.run.get", .{ .run_id = v.run_id });
+            } else {
+                try d.switchMode(.dag);
+                d.studio.dag.run_id = try d.own(v.run_id);
+                try d.rpc("dag.run.get", .{ .run_id = v.run_id });
+            }
         },
         .cancel_dag_run => |id| try d.rpc("dag.run.cancel", .{ .run_id = id }),
         .close_dag_run => |id| try d.rpc("dag.run.delete", .{ .run_id = id }),
         .clear_dag_history => {
             for (d.catalog.dag_runs) |run| {
-                if (!same(run.state, "running") and !same(run.state, "waiting")) {
+                if (wb.sidebar_dag_tree.isFinishedState(run.state)) {
                     d.rpc("dag.run.delete", .{ .run_id = run.id }) catch {};
                 }
             }
@@ -324,7 +365,17 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .promote_queued_run => |v| try d.rpc("run.promote", v),
         .retry_turn => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
-            if (tid.len > 0) try d.send(d.store.active_project, .{ .ThreadID = tid, .Text = "Please retry the last step." }, false);
+            if (tid.len > 0) {
+                var original: []const u8 = "";
+                if (d.store.snapshot) |snap| {
+                    for (snap.value.Runs orelse &.{}) |run| {
+                        if ((v.run_id.len > 0 and same(run.ID, v.run_id)) or (v.run_id.len == 0 and same(run.ThreadID, tid))) {
+                            if (run.Input.len > 0) original = run.Input;
+                        }
+                    }
+                }
+                try d.send(d.store.active_project, .{ .ThreadID = tid, .Text = wb.fallback(original, "Please retry the last step.") }, false);
+            }
         },
         .continue_turn => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
@@ -360,7 +411,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             try d.rpc("browser.open", .{ .thread_id = d.store.active_thread, .url = url, .focused = true });
         },
         .invoke_host_command => |v| {
-            if (same(v.action, "settings")) try d.settingsTab(.appearance) else if (same(v.action, "refresh_runtimes")) try d.rpc("probe", .{}) else if (same(v.action, "clear") or same(v.action, "new")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(v.action, "changes")) try workAction(d, .open_changes) else if (same(v.action, "dag")) try d.switchMode(.dag) else if (same(v.action, "board")) try d.switchMode(.board) else if (same(v.action, "hud")) try d.switchMode(.hud) else d.noticeKind(.info, v.action);
+            if (same(v.action, "settings")) try d.settingsTab(.appearance) else if (same(v.action, "refresh_runtimes")) try d.rpc("probe", .{}) else if (same(v.action, "clear") or same(v.action, "new")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(v.action, "changes")) try workAction(d, .{ .open_changes = "" }) else if (same(v.action, "dag")) try d.switchMode(.dag) else if (same(v.action, "board")) try d.switchMode(.board) else if (same(v.action, "hud")) try d.switchMode(.hud) else d.noticeKind(.info, v.action);
         },
         .request_mermaid_bitmap => |v| {
             // Hybrid sidecar cache lookup: if already cached on disk, populate work.mermaid_bitmaps immediately.
@@ -777,11 +828,25 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             defer if (v.parent_dir.len == 0) d.a.free(dir);
             return d.rpc("project.clone", .{ .URL = v.url, .ParentDir = dir });
         },
+        .project_browse_parent => |editor_key| {
+            const path = try platform.selectPath(d.a, d.window, .directory) orelse return;
+            defer d.a.free(path);
+            const slash = try d.a.dupe(u8, path);
+            defer d.a.free(slash);
+            for (slash) |*ch| if (ch.* == '\\') {
+                ch.* = '/';
+            };
+            const ed = try d.modal.editor(editor_key, "", false);
+            try ed.setText(slash);
+            ed.moveDocEnd(false);
+            d.c.requestFrame();
+            return;
+        },
         .project_update => |v| return d.rpc("project.update", v),
         .project_pin => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Pinned = v.enabled }),
         .project_archive => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Archived = v.enabled }),
         .project_remove => |id| return d.rpc("project.remove", .{ .ProjectID = id }),
-        .extension_reload => return d.rpc("extensions.get", .{ .include_host = true }),
+        .extension_reload => return d.rpc("extensions.get", data.extensionsQuery(d)),
         .extensions_save_settings => |v| return d.rpc("extensions.save", .{ .settings = v }),
         .extension_create_skill => |v| return d.rpc("extensions.skill.create", .{ .name = v.name, .description = v.description, .content = v.content }),
         .extension_read_skill => |key| return d.rpc("extensions.skill.read", .{ .key = key }),
@@ -848,7 +913,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .extension_import_host => |v| switch (v.kind) {
             .skill => return d.rpc("extensions.skill.import", .{ .key = v.key }),
             .plugin => return d.rpc("extensions.plugin.import", .{ .key = v.key }),
-            .mcp, .hook => return d.rpc("extensions.get", .{ .include_host = true }),
+            .mcp, .hook => return d.rpc("extensions.get", data.extensionsQuery(d)),
         },
         .extension_probe => |key| {
             for (d.modal.data.extensions.mcps orelse &.{}) |item| if (same(key, item.key)) return d.rpc("extensions.probe_mcp", item.config);
@@ -860,13 +925,14 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         },
         .computer_refresh => {
             try d.rpc("computer.status", null);
+            try d.rpc("computer.check_update", .{ .force = false });
             return d.rpc("computer.list_tools", null);
         },
         .computer_set_enabled => |en| return d.rpc("computer.set_enabled", .{ .enabled = en }),
         .computer_set_config => |cfg| return d.rpc("computer.set_config", cfg),
-        .computer_check_update => return d.rpc("computer.check_update", null),
+        .computer_check_update => return d.rpc("computer.check_update", .{ .force = true }),
         .computer_install => return d.rpc("computer.install", .{}),
-        .computer_update => return d.rpc("computer.update", .{}),
+        .computer_update => return d.rpc("computer.update", .{ .target_version = if (d.catalog.computer) |comp| comp.update.latest_version else "" }),
         .computer_install_cancel => return d.rpc("computer.install.cancel", null),
         .computer_grant_permissions => return d.rpc("computer.grant_permissions", .{}),
         .computer_list_tools => return d.rpc("computer.list_tools", null),
@@ -875,6 +941,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             try pref.AutomationEnabled.?.map.put(d.prefs.arena.allocator(), try d.own(v.id), v.enabled);
             d.catalog.rules_dirty = true;
         },
+        .relay_refresh => return d.rpc("relay.status", .{}),
         .relay_save_config => |cfg| return d.rpc("relay.config", cfg),
         .relay_pair_start => return d.rpc("relay.pair.start", .{}),
         .relay_pair_cancel => return d.rpc("relay.pair.cancel", .{}),
@@ -974,16 +1041,28 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
                 }
             }
         },
-        .task_accept => |task_id| try d.rpc("task.accept", .{ .TaskID = task_id }),
-        .task_request_revision => |task_id| try d.rpc("task.delegate", .{ .TaskID = task_id, .Action = "request_revision" }),
-        .task_cancel => |task_id| try d.rpc("run.cancel", .{ .TaskID = task_id }),
+        .task_accept => |task_id| try d.rpc("task.accept", .{ .ID = task_id }),
+        .task_request_revision => |task_id| try d.rpc("task.delegate", .{ .ID = task_id, .Action = "request_revision" }),
+        .task_cancel => |task_id| {
+            var run_id: []const u8 = task_id;
+            if (d.store.snapshot) |snap| for (snap.value.Tasks orelse &.{}) |task| {
+                if (same(task.ID, task_id)) {
+                    const rid = if (task.ReviewRunID.len > 0) task.ReviewRunID else if (task.CheckRunID.len > 0) task.CheckRunID else task.WorkerRunID;
+                    if (rid.len > 0) {
+                        run_id = rid;
+                        break;
+                    }
+                }
+            };
+            try d.rpc("run.cancel", .{ .RunID = run_id });
+        },
         .task_open_worker => |thread_id| {
             if (thread_id.len > 0) {
                 try d.switchMode(.chat);
                 try d.select(pid, thread_id);
             }
         },
-        .task_open_review => |review_id| try d.rpc("review.get", .{ .ReviewID = review_id }),
+        .task_open_review => |review_id| try d.rpc("review.get", .{ .ID = review_id }),
         .select_change => |path| {
             if (d.catalog.diffs.get(path)) |cached| {
                 try d.pane.files.diff.setPatch(cached);
@@ -998,28 +1077,79 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             d.prefs.value.DiffSplit = v;
             d.changed();
         },
-        .git_checkout => |v| try d.rpc("git.checkout", .{ .ThreadID = tid, .ProjectID = pid, .Branch = v.name, .Remote = v.remote }),
-        .git_sync => |v| try d.rpc("git.sync", .{ .ThreadID = tid, .ProjectID = pid, .Action = @tagName(v) }),
+        .git_checkout => |v| {
+            try d.rpc("git.checkout", .{ .ThreadID = tid, .ProjectID = pid, .Branch = v.name, .Remote = v.remote });
+            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .IncludeBranches = true });
+        },
+        .git_sync => |v| {
+            if (v == .pull) {
+                try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "pull" });
+            } else {
+                try d.rpc("git.sync", .{ .ThreadID = tid, .ProjectID = pid, .Action = @tagName(v) });
+            }
+            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .IncludeBranches = true });
+        },
         .git_action => |v| try d.rpc("git.commit.detail", .{ .ThreadID = tid, .ProjectID = pid, .Hash = v.inspect_commit }),
         .git_log_query => |v| try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Branch = v.branch, .Query = v.query, .Skip = v.skip, .FirstParent = v.first_parent, .IncludeBranches = true }),
-        .git_op => |v| try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = @tagName(v.op), .Target = v.target, .Name = v.name }),
+        .git_op => |v| {
+            switch (v.op) {
+                .create_branch => try d.rpc("git.checkout", .{ .ThreadID = tid, .ProjectID = pid, .Branch = v.name, .Create = true, .Remote = false }),
+                .rename_branch => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "rename_branch", .Target = v.target, .NewName = v.name }),
+                .create_tag => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "create_tag", .Target = v.target, .NewName = v.name }),
+                .delete_tag => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "delete_tag", .Target = wb.fallback(v.name, v.target) }),
+                .reset_soft => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "reset", .Target = v.target, .Mode = "soft" }),
+                .reset_mixed => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "reset", .Target = v.target, .Mode = "mixed" }),
+                .reset_hard => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "reset", .Target = v.target, .Mode = "hard" }),
+                .amend => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "amend", .Message = v.name }),
+                .restore_file => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "restore_file", .Target = v.target, .Path = v.name }),
+                else => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = @tagName(v.op), .Target = v.target, .Name = v.name }),
+            }
+            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .IncludeBranches = true });
+        },
         .github_query => |v| try d.rpc(if (v.kind == .issues) "github.issue.list" else "github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = v.state, .Query = v.query }),
-        .github_refresh => |kind| try d.rpc(if (kind == .issues) "github.issue.list" else "github.pr.list", .{ .ProjectID = pid, .ThreadID = tid }),
+        .github_refresh => |kind| try d.rpc(if (kind == .issues) "github.issue.list" else "github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = @tagName(d.pane.git.hub_state) }),
         .github_select_pr => |num| try d.rpc("github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = num }),
-        .github_create_pr => |v| try d.rpc("github.pr.create", .{ .ProjectID = pid, .ThreadID = tid, .Title = v.title, .Body = v.body, .Base = v.base, .Head = v.head, .Draft = v.draft }),
-        .github_comment => |v| try d.rpc(if (v.item.kind == .issues) "github.issue.comment" else "github.pr.comment", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.item.number, .Body = v.text }),
-        .github_merge_pr => |n| try d.rpc("github.pr.merge", .{ .ProjectID = pid, .ThreadID = tid, .Number = n, .Method = "merge" }),
-        .github_merge_pr_opts => |v| try d.rpc("github.pr.merge", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .Method = @tagName(v.method), .DeleteBranch = v.delete_branch }),
-        .github_approve_pr => |n| try d.rpc("github.pr.review", .{ .ProjectID = pid, .ThreadID = tid, .Number = n, .Event = "APPROVE" }),
-        .github_review_pr => |v| try d.rpc("github.pr.review", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .Event = switch (v.event) {
-            .approve => "APPROVE",
-            .request_changes => "REQUEST_CHANGES",
-            .comment => "COMMENT",
-        }, .Body = v.body }),
-        .github_pr_action => |v| try d.rpc("github.pr.action", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .Action = @tagName(v.action) }),
-        .github_reply_thread => |v| try d.rpc("github.pr.comment", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .ThreadIDRef = v.thread_id, .Body = v.body }),
-        .github_resolve_thread => |v| try d.rpc("github.pr.resolve_thread", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .ThreadIDRef = v.thread_id, .Resolved = v.resolved }),
-        .github_check_log => |v| try d.rpc("github.pr.check_log", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.pr_number, .Name = v.name, .RunID = v.run_id }),
+        .github_create_pr => |v| {
+            try d.rpc("github.pr.create", .{ .ProjectID = pid, .ThreadID = tid, .Title = v.title, .Body = v.body, .Base = v.base, .Head = v.head, .Draft = v.draft });
+            try d.rpc("github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = @tagName(d.pane.git.hub_state) });
+        },
+        .github_comment => |v| {
+            try d.rpc(if (v.item.kind == .issues) "github.issue.comment" else "github.pr.comment", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.item.number, .Body = v.text });
+            try d.rpc(if (v.item.kind == .issues) "github.issue.detail" else "github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.item.number });
+        },
+        .github_merge_pr => |n| {
+            try d.rpc("github.pr.merge", .{ .ProjectID = pid, .ThreadID = tid, .Number = n, .Method = "merge" });
+            try d.rpc("github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = n });
+        },
+        .github_merge_pr_opts => |v| {
+            try d.rpc("github.pr.merge", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .Method = @tagName(v.method), .DeleteBranch = v.delete_branch });
+            try d.rpc("github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number });
+        },
+        .github_approve_pr => |n| {
+            try d.rpc("github.pr.review", .{ .ProjectID = pid, .ThreadID = tid, .Number = n, .Event = "APPROVE" });
+            try d.rpc("github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = n });
+        },
+        .github_review_pr => |v| {
+            try d.rpc("github.pr.review", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .Event = switch (v.event) {
+                .approve => "APPROVE",
+                .request_changes => "REQUEST_CHANGES",
+                .comment => "COMMENT",
+            }, .Body = v.body });
+            try d.rpc("github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number });
+        },
+        .github_pr_action => |v| {
+            try d.rpc("github.pr.action", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .Action = @tagName(v.action) });
+            try d.rpc("github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number });
+        },
+        .github_reply_thread => |v| {
+            try d.rpc("github.pr.comment", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .ReplyThreadID = v.thread_id, .Body = v.body });
+            try d.rpc("github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number });
+        },
+        .github_resolve_thread => |v| {
+            try d.rpc("github.pr.resolve_thread", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number, .ReviewThreadID = v.thread_id, .Resolve = v.resolved });
+            try d.rpc("github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.number });
+        },
+        .github_check_log => |v| try d.rpc("github.pr.check_log", .{ .ProjectID = pid, .ThreadID = tid, .Number = v.pr_number, .CheckName = v.name, .RunID = v.run_id }),
         .github_agent_fix => |v| {
             const prompt = try std.fmt.allocPrint(d.c.temp(), "Please investigate and fix GitHub PR #{d} ({s}: {s}).", .{ v.pr_number, @tagName(v.kind), wb.fallback(v.check_name, "PR feedback") });
             try d.switchMode(.chat);
@@ -1036,43 +1166,49 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             const input = enc.encode(buf, v);
             if (d.activeCliPtyBlock()) |id| {
                 try d.rpc("tern.pty.input", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .input = input });
-            } else if (tid.len != 0) try d.rpc("terminal.input", .{ .ThreadID = tid, .Attachment = &d.attachment, .pane = d.terminal_pane, .input = input });
+            } else try d.rpc("terminal.input", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .input = input });
         },
         .terminal_resize => |v| {
             if (!d.terminal_ready or !d.terminalVisible()) return;
             const size = .{ .Cols = v.cols, .Rows = v.rows };
             if (d.activeCliPtyBlock()) |id| {
                 try d.rpc("tern.pty.resize", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .size = size });
-            } else if (tid.len != 0) try d.rpc("terminal.resize", .{ .ThreadID = tid, .Attachment = &d.attachment, .pane = d.terminal_pane, .size = size });
+            } else try d.rpc("terminal.resize", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .size = size });
         },
         .terminal_split_h, .terminal_split_v => {
-            const dir = if (a == .terminal_split_v) "vertical" else "horizontal";
+            const vertical = a == .terminal_split_v;
+            const dir = if (vertical) "vertical" else "horizontal";
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.pty.split", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .direction = dir });
-            } else if (tid.len != 0) try d.rpc("terminal.split", .{ .ThreadID = tid, .Attachment = &d.attachment, .pane = d.terminal_pane, .direction = dir });
+                try d.rpc("tern.pty.split", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .vertical = vertical, .Vertical = vertical, .direction = dir });
+            } else try d.rpc("terminal.split", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .Vertical = vertical, .direction = dir });
         },
         .terminal_close_pane => |pane_str| {
             const pane_num = std.fmt.parseInt(i32, pane_str, 10) catch d.terminal_pane;
             if (d.activeCliPtyBlock()) |id| {
                 try d.rpc("tern.pty.closePane", .{ .block_id = id, .attachment = &d.attachment, .pane = pane_num });
-            } else if (tid.len != 0) try d.rpc("terminal.closePane", .{ .ThreadID = tid, .Attachment = &d.attachment, .pane = pane_num });
+            } else try d.rpc("terminal.closePane", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = pane_num });
         },
         .terminal_focus_pane => |pane_str| {
             const pane_num = std.fmt.parseInt(i32, pane_str, 10) catch d.terminal_pane;
             if (d.activeCliPtyBlock()) |id| {
                 try d.rpc("tern.pty.focus", .{ .block_id = id, .attachment = &d.attachment, .pane = pane_num });
-            } else if (tid.len != 0) try d.rpc("terminal.focus", .{ .ThreadID = tid, .Attachment = &d.attachment, .pane = pane_num });
+            } else try d.rpc("terminal.focus", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = pane_num });
         },
         .terminal_restart => {
             if (d.activeCliPtyBlock()) |id| {
                 try d.rpc("tern.reopen", .{ .block_id = id });
             } else if (d.terminalVisible() and d.terminal_ready) {
-                try d.rpc("terminal.stop", .{ .ThreadID = tid, .Attachment = &d.attachment });
+                try d.rpc("terminal.stop", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment });
             } else try data.syncTerminal(d);
+        },
+        .terminal_close => {
+            if (d.terminal_ready) {
+                try d.rpc("terminal.stop", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment });
+            }
         },
         .terminal_open_settings => try d.settingsTab(.cli_terminal),
         .terminal_clear => if (d.pane.terminal.terminal != null) {
-            try d.pane.terminal.feed("\x1b[2J\x1b[H");
+            try d.pane.terminal.feed("\x1b[3J\x1b[2J\x1b[H");
             d.c.requestFrame();
         },
         .browser_navigate => |v| try d.rpc("browser.navigate", v),
@@ -1106,19 +1242,25 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             .install => try d.rpc("browser.install", .{}),
             .retry, .restart => try d.rpc("browser.ensure", .{ .force = true }),
         },
-        .browser_clear_data => |v| try d.rpc("browser.clear_site_data", .{ .tab_id = v.tab_id, .cache = v.cache, .cookies = v.cookies }),
+        .browser_clear_data => |v| {
+            const kind: Str = if (v.cache and v.cookies) "all" else if (v.cookies) "cookies" else "cache";
+            const origin = if (d.pane.browser.record(v.tab_id)) |rec| rec.snapshot.url else "";
+            try d.rpc("browser.clear_site_data", .{ .tab_id = v.tab_id, .origin = origin, .kind = kind, .cache = v.cache, .cookies = v.cookies });
+        },
         .browser_command => |v| switch (v.command) {
             .open_external => if (v.url.len > 0) try platform.openUrl(d.a, v.url),
             .open_link_new_tab => try d.rpc("browser.open", .{ .thread_id = tid, .url = wb.fallback(v.url, "about:blank"), .focused = true }),
-            .incognito => try d.rpc("browser.open", .{ .thread_id = tid, .url = "about:blank", .focused = true, .incognito = true }),
+            .incognito => try d.rpc("browser.open", .{ .thread_id = tid, .url = "about:blank", .focused = true, .private = true }),
             .pin, .unpin => try d.rpc("browser.pin_tab", .{ .tab_id = v.tab_id, .pinned = v.command == .pin }),
             .save_pdf => try d.rpc("browser.save_pdf", .{ .tab_id = v.tab_id }),
             .open_download, .reveal_download, .cancel_download => try d.rpc("browser.download_action", .{ .id = v.extra, .action = @tagName(v.command) }),
             .delete_bookmark => try d.rpc("browser.set_bookmark", .{ .url = v.url, .saved = false }),
             .clear_history => try d.rpc("browser.remove_history", .{ .all = true }),
+            .devtools => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "dev_tools" }),
+            .mute, .unmute => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "set_muted", .muted = v.command == .mute }),
             else => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = @tagName(v.command) }),
         },
-        .browser_dialog_reply => |v| try d.rpc("browser.dialog", .{ .tab_id = v.tab_id, .dialog_id = v.dialog_id, .accept = v.accept, .text = v.text }),
+        .browser_dialog_reply => |v| try d.rpc("browser.dialog", .{ .tab_id = v.tab_id, .id = v.dialog_id, .accept = v.accept, .text = v.text }),
         .browser_permission_reply => |v| try d.rpc("browser.permission", .{ .tab_id = v.tab_id, .id = v.request_id, .allow = v.allow, .persist = v.persist }),
         .browser_pointer, .browser_wheel, .browser_key, .browser_frame_read, .browser_resize => try data.surfaceAction(d, a),
     }
@@ -1146,11 +1288,21 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
             item.project_id = pid;
             try d.rpc("board.create", item);
         },
-        .board_update_card => |v| try d.rpc("board.update", v),
+        .board_update_card => |v| try d.rpc("board.update", .{
+            .id = v.id,
+            .project_id = wb.fallback(v.project_id, pid),
+            .title = v.title,
+            .description = v.description,
+            .desc_set = true,
+            .column = v.column,
+            .assigned_agent = v.assigned_agent,
+            .workflow = v.workflow,
+            .labels = v.labels,
+        }),
         .board_move_card => |v| try d.rpc("board.update", .{ .id = v.id, .column = @tagName(v.column) }),
         .board_delete_card => |id| try d.rpc("board.delete", .{ .id = id }),
         .board_sync_github => try d.rpc("board.sync_github", .{ .project_id = pid }),
-        .board_generate => |v| try d.rpc("board.generate", .{ .project_id = wb.fallback(v.project_id, pid), .prompt = v.prompt }),
+        .board_generate => |v| try d.rpc("board.generate", .{ .project_id = wb.fallback(v.project_id, pid), .prompt = v.prompt, .runtime = wb.fallback(d.prefs.value.LastRuntime, "codex") }),
         .board_import_issue => |iss| try d.rpc("board.create", p.BoardItem{
             .project_id = pid,
             .title = iss.title,
@@ -1159,15 +1311,25 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
             .issue_number = iss.number,
             .issue_url = iss.url,
             .column = "backlog",
+            .assigned_agent = wb.fallback(d.prefs.value.LastRuntime, "codex"),
+            .labels = iss.labels,
         }),
         .board_launch_dag => |id| {
             for (d.studio.board.cards.items) |card| if (same(card.item.id, id)) return d.rpc("board.launch_dag", .{ .project_id = pid, .template = card.item.workflow, .goal = card.item.title, .runtime = card.item.assigned_agent });
             return error.CardNotFound;
         },
         .board_launch_tern => |id| try d.rpc("board.launch_tern", .{ .id = id }),
-        .handoff_accept => |id| try d.rpc("task.accept", .{ .TaskID = id }),
-        .handoff_request_revision => |id| try d.rpc("task.delegate", .{ .TaskID = id, .Action = "request_revision" }),
-        .handoff_cancel => |id| try d.rpc("run.cancel", .{ .TaskID = id }),
+        .handoff_accept => |id| try d.rpc("task.accept", .{ .ID = id }),
+        .handoff_request_revision => |id| try d.rpc("task.delegate", .{ .ID = id, .Action = "request_revision" }),
+        .handoff_cancel => |id| {
+            const run_id = for (d.pane.tasks) |task| {
+                if (same(task.ID, id)) {
+                    const rid = if (task.ReviewRunID.len > 0) task.ReviewRunID else if (task.CheckRunID.len > 0) task.CheckRunID else task.WorkerRunID;
+                    if (rid.len > 0) break rid;
+                }
+            } else id;
+            try d.rpc("run.cancel", .{ .RunID = run_id });
+        },
         .handoff_open_worker => |thread_id| {
             if (thread_id.len > 0) {
                 try d.switchMode(.chat);
@@ -1188,7 +1350,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
             defer d.a.free(buf);
             try d.rpc("tern.pty.input", .{ .block_id = v.pane_id, .attachment = &d.attachment, .input = enc.encode(buf, v.data) });
         },
-        .tern_split => |v| try d.rpc("tern.pty.split", .{ .block_id = v.pane_id, .attachment = &d.attachment, .direction = if (v.vertical) "vertical" else "horizontal" }),
+        .tern_split => |v| try d.rpc("tern.pty.split", .{ .block_id = v.pane_id, .attachment = &d.attachment, .vertical = v.vertical, .Vertical = v.vertical, .direction = if (v.vertical) "vertical" else "horizontal" }),
         .tern_open_dag => |run_id| {
             try d.switchMode(.dag);
             if (run_id.len > 0) {

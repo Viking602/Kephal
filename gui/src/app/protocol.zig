@@ -1263,6 +1263,16 @@ pub const SandboxBackendOption = struct {
     reason_zh: String = "",
 };
 
+pub const SandboxTestResult = struct {
+    backend: String = "",
+    ok: bool = false,
+    command: String = "",
+    output: String = "",
+    @"error": String = "",
+    checks: ?[]const String = null,
+    duration_ms: i64 = 0,
+};
+
 pub const FileParams = struct {
     ThreadID: String = "",
     ProjectID: String = "",
@@ -1831,6 +1841,7 @@ pub const GitHubPRDetail = struct {
 
 pub const GitHubCheckLogResult = struct {
     Name: String = "",
+    CheckName: String = "",
     RunID: String = "",
     Log: String = "",
     Truncated: bool = false,

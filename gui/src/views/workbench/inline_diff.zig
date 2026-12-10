@@ -682,7 +682,7 @@ fn layoutTree(f: *b.Frame, r: b.R, depth: usize, nodes: []*Node, toggles: *Toggl
     for (nodes) |n| {
         if (activated(f.c, n.id)) {
             if (n.file != null and n.file.?.diff.len == 0) {
-                try f.emit(.open_changes);
+                try f.emit(.{ .open_changes = n.file.?.path });
             } else if (!toggles.remove(n.id)) try toggles.put(f.s.allocator, n.id, {});
             f.c.requestFrame();
         }
@@ -830,7 +830,7 @@ pub fn paintTurnSummary(f: *b.Frame, key: u64, r: b.R, files: []const FileChange
         c.requestFrame();
     }
     const view_id = b.keyId(key, "view");
-    if ((try c.control(view_id, view, true)).clicked) try f.emit(.open_changes);
+    if ((try c.control(view_id, view, true)).clicked) try f.emit(.{ .open_changes = "" });
 
     const body = rect(head.x, view.bottom() + 6, head.w, 0);
     const height = body.y - r.y + try layoutTree(f, body, 0, tree.children.items, expanded_files) + 6;

@@ -78,49 +78,54 @@ fn columns(width: f32, min_width: f32) usize {
     return @intFromFloat(std.math.clamp(@floor((width + 8) / (min_width + 8)), 1, 3));
 }
 
-fn hostTile(f: *m.Frame, r: w.Rect, opt: Host, active: bool, probed: bool) !bool {
+fn hostEnabled(opt: Host) bool {
+    return m.equal(opt.id, "builtin") or m.equal(opt.id, "custom") or opt.available;
+}
+
+fn shellEnabled(opt: Shell) bool {
+    return opt.available or m.equal(opt.id, "auto") or m.equal(opt.id, "custom");
+}
+
+fn hostTileContent(f: *m.Frame, r: w.Rect, opt: Host, active: bool, dimmed: bool, focused: bool, probed: bool) !void {
     const c = f.c;
     const s = f.s;
+    const pal = c.palette;
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+    defer if (dimmed) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, 0.56);
+
     const builtin = m.equal(opt.id, "builtin");
     const custom = m.equal(opt.id, "custom");
-    const enabled = builtin or custom or opt.available;
-    const input = try c.control(m.keyed(m.id("cli.host"), opt.id), r, enabled);
-    if (!active) {
-        try l.choiceSurface(c, r, input, false);
-    } else if (input.focused and c.focus_visible) {
-        try c.border(r, 10, @splat(0), c.palette.focus, 1 / c.scale);
-    }
-    const status = if (builtin) s.local("Built-in", "内置") else if (custom) s.local("Custom", "自定义") else if (opt.available) s.local("Detected", "已检测") else if (probed) s.local("Missing", "未安装") else s.local("Unprobed", "未检测");
+    if (focused and c.focus_visible) try c.border(r, 12, @splat(0), pal.focus, 1.5);
+    const status = if (builtin) s.local("Built-in", "内置") else if (custom) s.local("Custom", "自定义") else if (opt.available) s.local("Detected", "已检测") else if (probed) s.local("Not found", "未安装") else s.local("Unprobed", "未检测");
     const box = r.inset(.symmetric(13, 11));
     const measured_st = try c.text.measure(status, .{ .px = 10 * c.scale, .weight = w.numericWeight(580) }, 0);
     const pill_width = @min(box.w * 0.42, @max(42, @ceil(measured_st.width / c.scale) + 14));
     const badge = rect(box.right() - pill_width, box.y + 1, pill_width, 19);
-    const ink = if (builtin or opt.available) c.palette.success else c.palette.text_muted;
-    try c.border(badge, badge.h / 2, ui.theme.withAlpha(ink, 0.12), ui.theme.withAlpha(ink, 0.24), 1 / c.scale);
-    try c.labelWeight(badge, status, 10, w.numericWeight(580), ink, true);
-    try c.icon(if (active) .check else if (m.equal(opt.id, "tern")) .layers else .square_terminal, rect(box.x, box.y + 3, 14, 14), if (active) c.palette.accent else c.palette.icon_muted);
-    try c.labelWeight(rect(box.x + 21, box.y, box.w - 25 - pill_width, 22), name(s, opt), 13, w.numericWeight(620), if (enabled or active) c.palette.text else c.palette.text_muted, false);
-    try c.label(rect(box.x, box.y + 25, box.w, 19), s.local(opt.desc, m.fallback(opt.desc_zh, opt.desc)), 11.5, c.palette.text_muted, false);
-    if (opt.path.len > 0) try c.labelStyled(rect(box.x, box.y + 45, box.w, 17), opt.path, .{ .px = 11, .mono = true, .color = c.palette.text_muted });
-    return input.clicked;
+    const badge_fg = if (builtin) pal.accent else if (opt.available) pal.success else if (custom) pal.text_muted else pal.text_subtle;
+    const badge_bg = if (builtin) pal.accent_surface else if (opt.available) pal.success_surface else pal.surface;
+    try c.border(badge, badge.h / 2, badge_bg, ui.theme.withAlpha(badge_fg, 0.28), 1 / c.scale);
+    try c.labelWeight(badge, status, 10, w.numericWeight(580), badge_fg, true);
+    try c.icon(if (m.equal(opt.id, "tern")) .layers else .square_terminal, rect(box.x, box.y + 3, 14, 14), if (active) pal.accent else if (dimmed) pal.text_subtle else pal.icon_muted);
+    try c.labelWeight(rect(box.x + 21, box.y, @max(0, box.w - 25 - pill_width), 22), name(s, opt), 13, w.numericWeight(620), if (dimmed) pal.text_muted else pal.text, false);
+    try c.label(rect(box.x, box.y + 25, box.w, 19), s.local(opt.desc, m.fallback(opt.desc_zh, opt.desc)), 11.5, if (dimmed) pal.text_subtle else pal.text_muted, false);
+    if (opt.path.len > 0) try c.labelStyled(rect(box.x, box.y + 45, box.w, 17), opt.path, .{ .px = 10.5, .mono = true, .color = pal.text_subtle });
 }
 
-fn shellTile(f: *m.Frame, r: w.Rect, opt: Shell, active: bool, probed: bool) !bool {
+fn shellTileContent(f: *m.Frame, r: w.Rect, opt: Shell, active: bool, dimmed: bool, focused: bool, probed: bool) !void {
     const s = f.s;
     const c = f.c;
-    const custom = m.equal(opt.id, "custom");
-    const enabled = opt.available or m.equal(opt.id, "auto") or custom;
-    const input = try c.control(m.keyed(m.id("cli.shell"), opt.id), r, enabled);
-    if (!active) {
-        try l.choiceSurface(c, r, input, false);
-    } else if (input.focused and c.focus_visible) {
-        try c.border(r, 10, @splat(0), c.palette.focus, 1 / c.scale);
-    }
-    try c.box(rect(r.x + 10, r.y + r.h / 2 - 3, 6, 6), 3, if (enabled) c.palette.success else c.palette.text_subtle);
+    const pal = c.palette;
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+    defer if (dimmed) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, 0.56);
+
+    const enabled = shellEnabled(opt);
+    if (focused and c.focus_visible) try c.border(r, 8, @splat(0), pal.focus, 1 / c.scale);
+    try c.box(rect(r.x + 10, r.y + r.h / 2 - 3, 6, 6), 3, if (!enabled) pal.text_subtle else if (active) pal.accent else pal.success);
     const missing_width: f32 = if (enabled) 0 else if (s.language() == .en) 65 else 45;
-    try c.labelWeight(rect(r.x + 23, r.y, r.w - 31 - missing_width, r.h), name(s, opt), 13, .medium, if (enabled or active) c.palette.text else c.palette.text_muted, false);
-    if (!enabled) try c.labelStyled(rect(r.right() - missing_width - 8, r.y, missing_width, r.h), if (probed) s.local("Missing", "未安装") else s.local("Unprobed", "未检测"), .{ .px = 11, .color = c.palette.text_muted, .align_x = .right });
-    return input.clicked;
+    try c.labelWeight(rect(r.x + 23, r.y, @max(0, r.w - 31 - missing_width), r.h), name(s, opt), 13, .medium, if (dimmed) pal.text_muted else pal.text, false);
+    if (!enabled) try c.labelStyled(rect(r.right() - missing_width - 8, r.y, missing_width, r.h), if (probed) s.local("Missing", "未安装") else s.local("Unprobed", "未检测"), .{ .px = 11, .color = pal.text_subtle, .align_x = .right });
 }
 
 fn pathBox(p: *l.Pane, label: m.Str, value: m.Str) !void {
@@ -131,7 +136,7 @@ fn pathBox(p: *l.Pane, label: m.Str, value: m.Str) !void {
     var box = r.inset(.symmetric(11, 0));
     if (label.len > 0) {
         const width = if (p.f.s.language() == .en) @as(f32, 96) else 84;
-        try c.labelWeight(rect(box.x, box.y, width, box.h), label, 12, .semibold, c.palette.text_muted, false);
+        try c.labelWeight(rect(box.x, box.y, width, box.h), label, 12, .medium, c.palette.text_muted, false);
         box = box.inset(.{ .left = width });
     }
     try c.labelStyled(box, value, .{ .px = 12, .mono = true });
@@ -157,7 +162,7 @@ fn customFields(p: *l.Pane, cfg: *Config, host: bool) !void {
     const path_key = w.childId(key, 0);
     const args_key = w.childId(key, 1);
     _ = try compactEdit(p, path_key, s.local("Executable", "可执行文件"), if (host) source.custom_host_path else source.custom_shell_path, s.local("Path to executable", "可执行文件路径"));
-    _ = try compactEdit(p, args_key, s.local("Arguments", "启动参数"), if (host) source.custom_host_args else source.custom_shell_args, if (host) "{cwd} {shell} {command}" else "");
+    _ = try @import("tabs_general.zig").compactEditDivider(p, args_key, s.local("Arguments", "启动参数"), if (host) source.custom_host_args else source.custom_shell_args, if (host) "{cwd} {shell} {command}" else "", false);
     // Inserting another editor may reallocate the editor table.
     const path = s.editors.get(path_key).?.value.text();
     const args = s.editors.get(args_key).?.value.text();
@@ -168,10 +173,10 @@ fn customFields(p: *l.Pane, cfg: *Config, host: bool) !void {
         cfg.custom_shell_path = path;
         cfg.custom_shell_args = args;
     }
-    const r = p.row(30);
+    const r = p.actionRow(28);
     if (!r.intersect(p.view).isEmpty()) {
         const bw = @min(r.w, @max(88, try l.buttonWidth(f.c, s.tr(.save), .save)));
-        if (try l.accentButton(f.c, w.childId(key, 2), rect(r.right() - bw, r.y + 1, bw, 28), s.tr(.save), .save, true)) try f.emit(.{ .save_cli_terminal = cfg.* });
+        if (try l.accentButton(f.c, w.childId(key, 2), rect(r.right() - bw, r.y, bw, 28), s.tr(.save), .save, true)) try f.emit(.{ .save_cli_terminal = cfg.* });
     }
 }
 
@@ -204,89 +209,153 @@ pub fn paint(p: *l.Pane) !void {
     defer if (sub_op < 0.999) f.c.scene.applyPoseAndOpacity(sub_first, sub_clips, 0, 0, 1, 1, 0, 0, sub_op);
     if (s.terminal_appearance_open) return terminal.paint(p);
     try p.section(s.local("Managed terminal program", "托管启动终端程序"));
-    const hc: usize = if (f.c.viewport.w < 840) 1 else if (p.body.w >= 940) 4 else if (p.body.w >= 720) 3 else 2;
+    p.pad(12);
+    const c = f.c;
+    const pal = c.palette;
+    const hc: usize = if (c.viewport.w < 840) 1 else if (p.body.w >= 940) 4 else if (p.body.w >= 720) 3 else 2;
     var row: w.Rect = undefined;
     var host_name = cfg.host;
-    const hosts_first = f.c.scene.items.items.len;
-    var active_host_rel: ?w.Rect = null;
-    var active_host_key: u64 = m.id(cfg.host);
+    const host_rects = try c.temp().alloc(w.Rect, hosts.len);
+    const host_inputs = try c.temp().alloc(w.Interaction, hosts.len);
     for (hosts, 0..) |opt, i| {
         if (i % hc == 0) row = p.spacedRow(94, 10);
         const r = l.column(row, i % hc, hc, 10);
-        var is_sel = m.equal(opt.id, cfg.host);
-        if (!r.intersect(p.view).isEmpty() and try hostTile(f, r, opt, is_sel, scanned_hosts.len != 0)) {
-            cfg.host = opt.id;
-            s.pending_host = m.id(opt.id);
-            is_sel = true;
-            try f.emit(.{ .save_cli_terminal = cfg });
+        host_rects[i] = r;
+        const enabled = hostEnabled(opt);
+        if (!r.intersect(p.view).isEmpty()) {
+            host_inputs[i] = try c.control(m.keyed(m.id("cli.host"), opt.id), r, enabled);
+            if (host_inputs[i].clicked and enabled) {
+                cfg.host = opt.id;
+                s.pending_host = m.id(opt.id);
+                if (!m.equal(opt.id, "custom") or std.mem.trim(u8, cfg.custom_host_path, " \t").len > 0) {
+                    try f.emit(.{ .save_cli_terminal = cfg });
+                } else {
+                    c.requestFrame();
+                }
+            }
+        } else {
+            host_inputs[i] = .{};
         }
+    }
+    var active_host_rel: ?w.Rect = null;
+    var active_host_key: u64 = m.id(cfg.host);
+    for (hosts, host_rects, host_inputs) |opt, r, input| {
+        const is_sel = m.equal(opt.id, cfg.host);
         if (is_sel) {
             host_name = name(s, opt);
             active_host_rel = rect(r.x - p.body.x, r.y - p.start, r.w, r.h);
             active_host_key = m.id(opt.id);
+            continue;
+        }
+        if (r.intersect(p.view).isEmpty()) continue;
+        if (!hostEnabled(opt)) {
+            const bg_first = c.scene.items.items.len;
+            const bg_clips = c.scene.clips.items.len;
+            try c.border(r, 12, l.glassTint(pal, 0.34, 0.28), pal.border_subtle, 1 / c.scale);
+            c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56);
+        } else {
+            const ht = try c.tween(w.childId(m.keyed(m.id("cli.host"), opt.id), 777), if (input.hovered) 1.0 else 0.0, 0.15, .softEase);
+            const bg = ui.theme.mix(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
+            const edge = ui.theme.mix(pal.border_subtle, ui.glass.glassHoverBorder(pal), ht);
+            try c.border(r, 12, bg, edge, 1 / c.scale);
         }
     }
     if (active_host_rel) |rel| {
-        var pill = try f.c.elasticPillFor(m.id("cli.host.pill"), active_host_key, rel, true, 0.05, f.c.focus_visible);
+        var pill = try c.elasticPillFor(m.id("cli.host.pill"), active_host_key, rel, true, 0.05, c.focus_visible);
         pill.x += p.body.x;
         pill.y += p.start;
         if (!pill.intersect(p.view).isEmpty()) {
-            const before_pill = f.c.scene.items.items.len;
-            try l.choiceSurface(f.c, pill, .{}, true);
-            const slice = f.c.scene.items.items[hosts_first..];
-            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - hosts_first);
+            try ui.glass.paintLiquidActivePill(c, pill, 12, 1);
         }
     }
+    for (hosts, host_rects, host_inputs) |opt, r, input| {
+        if (r.intersect(p.view).isEmpty()) continue;
+        const is_sel = m.equal(opt.id, cfg.host);
+        const dimmed = !hostEnabled(opt) and !is_sel;
+        try hostTileContent(f, r, opt, is_sel, dimmed, input.focused, scanned_hosts.len != 0);
+    }
     if (m.equal(cfg.host, "tern")) {
-        const path = try compactEdit(p, m.id("cli.tern.path"), s.local("Tern executable", "Tern 可执行文件"), cfg.tern_path, "tern");
-        if (!m.equal(path.text(), cfg.tern_path) and try l.settingsGlassButton(f.c, m.id("cli.tern.save"), p.row(28), s.tr(.save), .save, true)) {
+        const path = try @import("tabs_general.zig").compactEditDivider(p, m.id("cli.tern.path"), s.local("Tern executable", "Tern 可执行文件"), cfg.tern_path, "tern", false);
+        if (!m.equal(path.text(), cfg.tern_path) and try l.settingsGlassButton(f.c, m.id("cli.tern.save"), p.actionRow(28), s.tr(.save), .save, true)) {
             cfg.tern_path = path.text();
             try f.emit(.{ .save_cli_terminal = cfg });
         }
     }
-    if (m.equal(cfg.host, "custom")) try customFields(p, &cfg, true);
+    if (m.equal(cfg.host, "custom")) try customFields(p, &cfg, true) else p.pad(2);
     try p.section(s.local("Terminal shell", "终端启动 Shell"));
-    try l.wrapNote(p, s.local("Used by new agent tabs, local shell tabs, and session terminals.", "适用于新建的 Agent 标签页、本地 Shell 标签页，以及会话底部的终端。"), f.c.palette.text_muted);
-    const sc: usize = if (f.c.viewport.w < 840) 2 else 3;
+    p.pad(10);
+    try l.wrapNote(p, s.local("Used by new agent tabs, local shell tabs, and session terminals.", "适用于新建的 Agent 标签页、本地 Shell 标签页，以及会话底部的终端。"), pal.text_muted);
+    const sc: usize = if (c.viewport.w < 840) 2 else 3;
     var shell_name = cfg.shell;
     var path: m.Str = "";
-    const shells_first = f.c.scene.items.items.len;
-    var active_shell_rel: ?w.Rect = null;
-    var active_shell_key: u64 = m.id(cfg.shell);
+    const shell_rects = try c.temp().alloc(w.Rect, shells.len);
+    const shell_inputs = try c.temp().alloc(w.Interaction, shells.len);
     for (shells, 0..) |opt, i| {
         if (i % sc == 0) row = p.row(38);
         const r = l.column(row, i % sc, sc, 8);
-        var is_sel = m.equal(opt.id, cfg.shell);
-        if (!r.intersect(p.view).isEmpty() and try shellTile(f, r, opt, is_sel, scanned_shells.len != 0)) {
-            cfg.shell = opt.id;
-            s.pending_shell = m.id(opt.id);
-            is_sel = true;
-            try f.emit(.{ .save_cli_terminal = cfg });
+        shell_rects[i] = r;
+        const enabled = shellEnabled(opt);
+        if (!r.intersect(p.view).isEmpty()) {
+            shell_inputs[i] = try c.control(m.keyed(m.id("cli.shell"), opt.id), r, enabled);
+            if (shell_inputs[i].clicked and enabled) {
+                cfg.shell = opt.id;
+                s.pending_shell = m.id(opt.id);
+                if (!m.equal(opt.id, "custom") or std.mem.trim(u8, cfg.custom_shell_path, " \t").len > 0) {
+                    try f.emit(.{ .save_cli_terminal = cfg });
+                } else {
+                    c.requestFrame();
+                }
+            }
+        } else {
+            shell_inputs[i] = .{};
         }
+    }
+    var active_shell_rel: ?w.Rect = null;
+    var active_shell_key: u64 = m.id(cfg.shell);
+    for (shells, shell_rects, shell_inputs) |opt, r, input| {
+        const is_sel = m.equal(opt.id, cfg.shell);
         if (is_sel) {
             shell_name = name(s, opt);
             path = opt.path;
             active_shell_rel = rect(r.x - p.body.x, r.y - p.start, r.w, r.h);
             active_shell_key = m.id(opt.id);
+            continue;
+        }
+        if (r.intersect(p.view).isEmpty()) continue;
+        if (!shellEnabled(opt)) {
+            const bg_first = c.scene.items.items.len;
+            const bg_clips = c.scene.clips.items.len;
+            try c.border(r, 8, l.glassTint(pal, 0.34, 0.28), pal.border_subtle, 1 / c.scale);
+            c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56);
+        } else {
+            const ht = try c.tween(w.childId(m.keyed(m.id("cli.shell"), opt.id), 777), if (input.hovered) 1.0 else 0.0, 0.15, .softEase);
+            const bg = ui.theme.mix(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
+            const edge = ui.theme.mix(pal.border_subtle, ui.glass.glassHoverBorder(pal), ht);
+            try c.border(r, 8, bg, edge, 1 / c.scale);
         }
     }
     if (active_shell_rel) |rel| {
-        var pill = try f.c.elasticPillFor(m.id("cli.shell.pill"), active_shell_key, rel, true, 0.06, f.c.focus_visible);
+        var pill = try c.elasticPillFor(m.id("cli.shell.pill"), active_shell_key, rel, true, 0.06, c.focus_visible);
         pill.x += p.body.x;
         pill.y += p.start;
         if (!pill.intersect(p.view).isEmpty()) {
-            const before_pill = f.c.scene.items.items.len;
-            try l.choiceSurface(f.c, pill, .{}, true);
-            const slice = f.c.scene.items.items[shells_first..];
-            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - shells_first);
+            try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
         }
+    }
+    for (shells, shell_rects, shell_inputs) |opt, r, input| {
+        if (r.intersect(p.view).isEmpty()) continue;
+        const is_sel = m.equal(opt.id, cfg.shell);
+        const dimmed = !shellEnabled(opt) and !is_sel;
+        try shellTileContent(f, r, opt, is_sel, dimmed, input.focused, scanned_shells.len != 0);
     }
     if (m.equal(cfg.shell, "custom")) {
         try customFields(p, &cfg, false);
         path = cfg.custom_shell_path;
     }
     try pathBox(p, s.local("Resolved path", "当前解析路径"), m.fallback(path, "—"));
+    p.pad(4);
     try p.section(s.local("Launch command preview", "启动命令预览"));
+    p.pad(12);
     const resolved = m.fallback(path, shell_name);
     const snapshot = m.equal(cfg.host, m.fallback(caps.config.host, "builtin")) and m.equal(cfg.shell, m.fallback(caps.config.shell, "auto")) and m.equal(cfg.custom_host_path, caps.config.custom_host_path) and m.equal(cfg.custom_host_args, caps.config.custom_host_args) and m.equal(cfg.custom_shell_path, caps.config.custom_shell_path) and m.equal(cfg.custom_shell_args, caps.config.custom_shell_args);
     const preview = if (snapshot and caps.launch_preview.len > 0) caps.launch_preview else if (m.equal(cfg.host, "custom"))
@@ -294,7 +363,7 @@ pub fn paint(p: *l.Pane) !void {
     else
         try f.fmt("[{s}] {s} ({s})", .{ host_name, shell_name, resolved });
     try pathBox(p, "", preview);
-    const r = p.row(30);
+    const r = p.spacedRow(30, 12);
     const reset_label = s.local("Restore defaults (built-in terminal + system shell)", "恢复默认（内置终端 + 系统默认 Shell）");
     const reset_width = @min(r.w, try l.buttonWidth(f.c, reset_label, .refresh));
     if (!r.intersect(p.view).isEmpty() and try l.glassButton(f.c, m.id("cli.reset"), rect(r.x, r.y + 1, reset_width, 28), reset_label, .refresh, true)) {

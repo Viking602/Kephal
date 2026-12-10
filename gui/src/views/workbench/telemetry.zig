@@ -403,6 +403,7 @@ fn ring(c: *b.C, r: b.R, pct: f32) !void {
 fn percent(a: A, st: SessionTelemetry, precise: bool) ![]const u8 {
     if (st.context_legacy) return "—";
     if (st.context_tokens == 0) return "0%";
+    if (st.context_percent > 0 and st.context_percent < 1.0) return "<1%";
     if (precise) return std.fmt.allocPrint(a, "{d:.1}%", .{st.context_percent});
     return std.fmt.allocPrint(a, "{d:.0}%", .{st.context_percent});
 }
@@ -410,14 +411,14 @@ fn percent(a: A, st: SessionTelemetry, precise: bool) ![]const u8 {
 fn usageTip(f: *b.Frame, st: SessionTelemetry) ![]const u8 {
     const a = f.c.temp();
     const limit = try formatCompactContext(a, st.context_window);
-    if (st.context_legacy) return std.fmt.allocPrint(a, "{s} · {s} {s}", .{ f.s.tr("Context pending next turn", "待下一轮更新上下文"), f.s.tr("Model window", "模型窗口"), limit });
+    if (st.context_legacy) return std.fmt.allocPrint(a, "{s} · {s} {s}", .{ f.s.tr("Context pending next turn", "待下一轮更新上下文"), f.s.tr("Model limit", "模型窗口上限"), limit });
     return std.fmt.allocPrint(a, "{s} {s} / {s} ({s}) · {s} {s}", .{
         f.s.tr("Context", "当前上下文"),
         try formatCompactContext(a, st.context_tokens),
         limit,
         try percent(a, st, true),
         f.s.tr("Remaining", "剩余"),
-        try formatCompactContext(a, st.context_window - st.context_tokens),
+        try formatCompactContext(a, @max(@as(i64, 0), st.context_window - st.context_tokens)),
     });
 }
 
@@ -440,8 +441,8 @@ pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
         c.requestFrame();
     }
     if (hit.hovered or s.ctx_pop_open or (hit.focused and c.focus_visible)) {
-        const ink = if (hit.focused and c.focus_visible) c.palette.focus else if (s.ctx_pop_open) c.palette.border_strong else c.palette.border;
-        try c.border(r, 8, if (s.ctx_pop_open) c.palette.surface_hover else c.palette.surface, ink, 1);
+        const ink = if (hit.focused and c.focus_visible) c.palette.focus else if (s.ctx_pop_open) c.palette.border_strong else b.ui.glass.glassHoverBorder(c.palette);
+        try c.border(r, 8, b.ui.glass.glassHoverBg(c.palette), ink, 1);
     }
     const gauge = rect(r.x + 7, r.y + (r.h - 14) / 2, 14, 14);
     try ring(c, gauge, st.context_percent);
@@ -488,14 +489,14 @@ fn contextContent(c: *b.C, panel: b.R) !void {
     try c.labelStyled(br, badge, .{ .px = 11.5, .mono = true, .weight = .semibold, .align_x = .center, .color = ink });
 
     const card = rect(r.x, r.y + 30, r.w, 102);
-    try c.border(card, 11, p.surface_raised, p.border_subtle, 1);
+    try c.border(card, 11, b.ui.glass.glassCardFill(p), b.ui.glass.glassCardBorder(p), 1);
     const inner = card.inset(.symmetric(12, 10));
     const used = if (st.context_legacy) "—" else try formatCompactContext(a, st.context_tokens);
     const limit = try formatCompactContext(a, st.context_window);
     const used_metrics = try c.text.measure(used, .{ .px = 18 * c.scale, .weight = .bold, .mono = true, .tnum = true }, inner.w * c.scale);
     const uw = @ceil(used_metrics.width / c.scale) + 1;
     try b.composer.drawTnumLabel(c, rect(inner.x, inner.y, uw, 23), used, 18, .bold, true, p.text);
-    const rem = if (st.context_legacy) "" else try std.fmt.allocPrint(a, "{s} {s}", .{ s.tr("Remaining", "剩余"), try formatCompactContext(a, st.context_window - st.context_tokens) });
+    const rem = if (st.context_legacy) "" else try std.fmt.allocPrint(a, "{s} {s}", .{ s.tr("Remaining", "剩余"), try formatCompactContext(a, @max(@as(i64, 0), st.context_window - st.context_tokens)) });
     const rem_measure = try c.text.measure(rem, .{ .px = 11 * c.scale, .mono = true }, inner.w * c.scale);
     const rw = @ceil(rem_measure.width / c.scale) + 1;
     try c.labelStyled(rect(inner.x + uw + 4, inner.y + 3, @max(0, inner.w - uw - rw - 7), 20), try std.fmt.allocPrint(a, "/ {s} tokens", .{limit}), .{ .px = 11.5, .mono = true, .color = p.text_subtle });
@@ -505,7 +506,7 @@ fn contextContent(c: *b.C, panel: b.R) !void {
     const progress = try c.tween(b.keyId(b.id("ctx.progress"), f.thread.ID), st.context_percent / 100, 0.2, .easeOut);
     if (progress > 0.001 and !st.context_legacy) {
         const fill = rect(bar.x, bar.y, @min(bar.w, @max(bar.h, bar.w * progress)), bar.h);
-        if (st.context_percent >= 60) {
+        if (st.context_percent >= 70) {
             try c.box(fill, 3.25, ink);
         } else {
             const q = c.pixels(fill);
@@ -520,7 +521,24 @@ fn contextContent(c: *b.C, panel: b.R) !void {
     try c.label(rect(inner.x, sub.bottom() + 5, inner.w, 17), status, 11, if (st.context_percent >= 60) ink else if (st.context_tokens > 0 or st.context_legacy) p.text_muted else p.text_subtle, false);
 
     var row = rect(r.x, card.bottom() + 10, r.w, 20);
-    try keyValue(c, row, s.tr("Model window", "模型窗口"), limit);
+    // Interactive Model limit switcher (cycles common context window sizes wired to thread.config)
+    const limit_btn = rect(row.right() - 74, row.y - 2, 74, 24);
+    const limit_hit = try c.control(b.id("ctx.model_limit"), limit_btn, f.thread.ID.len > 0);
+    try c.label(rect(row.x, row.y, @max(0, limit_btn.x - row.x - 6), row.h), s.tr("Model limit", "模型窗口上限"), 12, p.text_muted, false);
+    if (limit_hit.hovered and f.thread.ID.len > 0) try c.border(limit_btn, 6, b.ui.glass.glassHoverBg(p), b.ui.glass.glassHoverBorder(p), 1);
+    try c.labelStyled(rect(limit_btn.x, row.y, limit_btn.w - (if (f.thread.ID.len > 0) @as(f32, 16) else 0), row.h), limit, .{ .px = 11.5, .weight = .medium, .mono = true, .align_x = .right, .color = p.text });
+    if (f.thread.ID.len > 0) try c.icon(.chevron_down, rect(limit_btn.right() - 14, row.y + 4.5, 11, 11), p.icon_muted);
+    if (limit_hit.clicked and f.thread.ID.len > 0) {
+        const presets = [_]i64{ 128_000, 200_000, 400_000, 1_000_000 };
+        var next_tok: i64 = presets[0];
+        for (presets, 0..) |pv, pi| {
+            if (st.context_window <= pv) {
+                next_tok = presets[(pi + 1) % presets.len];
+                break;
+            }
+        }
+        try f.emit(.{ .set_context_window = .{ .thread_id = f.thread.ID, .tokens = next_tok } });
+    }
     if (st.compact_count > 0) {
         row.y += 24;
         try keyValue(c, row, s.tr("Compactions", "自动压缩"), try std.fmt.allocPrint(a, "{d}{s}", .{ st.compact_count, s.tr("", " 次") }));
@@ -595,7 +613,7 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
         c.requestFrame();
     }
     if (hit.hovered or s.stats_pop_open or (hit.focused and c.focus_visible))
-        try c.border(pill, 8, p.surface_hover, if (hit.focused and c.focus_visible) p.focus else p.border_subtle, 1);
+        try c.border(pill, 8, b.ui.glass.glassHoverBg(p), if (hit.focused and c.focus_visible) p.focus else b.ui.glass.glassHoverBorder(p), 1);
     const mark = rect(pill.x + 7, pill.y + 5, 14, 14);
     if (st.running and b.isAnimatingRun(f, f.run)) try b.thinking_orb.paint(f, mark, f.thread_model.runtime, true) else try c.icon(.activity, mark, p.icon_muted);
     try b.composer.drawTnumLabel(c, rect(mark.right() + 5, pill.y, @max(0, @min(text_w + 1, pill.w - 42)), pill.h), label, 11, .medium, !st.running, p.text_muted);
@@ -726,7 +744,7 @@ const SessionPanel = struct {
         const divider = row.bottom() + 7;
         try c.box(rect(r.x, divider, r.w, 1), 0, p.border_subtle);
         row.y = divider + 8;
-        try c.labelWeight(row, s.tr("Current turn", "当前回合"), 12, .semibold, p.text, false);
+        try c.labelWeight(row, s.tr("Current turn", "当前回合"), 12, .medium, p.text, false);
         for (view.rows) |detail| {
             row.y += 22;
             try keyValue(c, row, detail.key, detail.value);

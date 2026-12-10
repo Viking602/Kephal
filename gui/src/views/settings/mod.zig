@@ -291,6 +291,7 @@ pub const SettingsAction = union(enum) {
     project_import_path: ProjectImportPathParams,
     project_create_named: ProjectCreateNamedParams,
     project_clone_repo: ProjectCloneRepoParams,
+    project_browse_parent: u64,
     project_update: protocol.ProjectUpdateParams,
     project_pin: Toggle,
     project_archive: Toggle,
@@ -328,6 +329,7 @@ pub const SettingsAction = union(enum) {
     computer_install_cancel,
     computer_grant_permissions,
     computer_list_tools,
+    relay_refresh,
     relay_save_config: protocol.RelayConfig,
     relay_pair_start,
     relay_pair_cancel,
@@ -455,6 +457,7 @@ pub const SettingsData = struct {
     custom_wallpapers: []const CustomWallpaper = &.{},
     provider_status: Str = "",
     sandbox_status: Str = "",
+    sandbox_test_result: ?protocol.SandboxTestResult = null,
     /// Refresh borrowed store projections after a store update and before painting.
     pub fn fromStore(store: *const app.AppStore) SettingsData {
         const snap = if (store.snapshot) |parsed| parsed.value else protocol.Snapshot{};
@@ -491,6 +494,10 @@ pub const PaletteRow = struct { key: u64, y: f32 };
 pub const OverlayState = struct { open: bool = false, selected: usize = 0, first: usize = 0 };
 pub const Editor = core.editor_core.EditorCore;
 const BoundEditor = struct { value: Editor, source_hash: u64 };
+pub const PickerDirEntry = struct {
+    name: []u8,
+    hidden: bool = false,
+};
 pub const SettingsState = struct {
     allocator: std.mem.Allocator,
     open: bool = false,
@@ -509,9 +516,13 @@ pub const SettingsState = struct {
     picker_focus_page: ?u8 = null,
     picker_tab: u8 = 0,
     picker_dir_scroll: Scroll = .{},
+    picker_dir_index: isize = -1,
+    picker_dir_initialized: bool = false,
+    picker_dir_truncated: bool = false,
+    picker_dir_cache_valid: bool = false,
     picker_dir_cache_path: [512]u8 = @splat(0),
     picker_dir_cache_len: usize = 0,
-    picker_dir_entries: std.ArrayListUnmanaged([]u8) = .empty,
+    picker_dir_entries: std.ArrayListUnmanaged(PickerDirEntry) = .empty,
     rail_filter_open: bool = false,
     rail_scroll: Scroll = .{},
     pages: [14]Scroll = @splat(.{}),
@@ -591,6 +602,7 @@ pub const SettingsState = struct {
     updater_notes_scroll: Scroll = .{},
     release_document: ?@import("rich").markdown.Document = null,
     relay_enabled_override: ?bool = null,
+    relay_reg_key_visible: bool = false,
     relay_refresh_deadline: f64 = 0,
     relay_refresh_snapshot: usize = 0,
     relay_client_pair_mode: usize = 0,
@@ -629,6 +641,7 @@ pub const SettingsState = struct {
     sandbox_project_idx: usize = 0,
     sandbox_project_backend: ?u64 = null,
     sandbox_project_read: ?bool = null,
+    sandbox_new_access: usize = 0,
     editors: std.AutoHashMapUnmanaged(u64, *BoundEditor) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) SettingsState {
@@ -646,7 +659,7 @@ pub const SettingsState = struct {
         if (s.provider_models_arena) |*arena| arena.deinit();
         s.wp_thumb_cache.deinit(s.allocator);
         s.archived_expanded.deinit(s.allocator);
-        for (s.picker_dir_entries.items) |entry| s.allocator.free(entry);
+        for (s.picker_dir_entries.items) |entry| s.allocator.free(entry.name);
         s.picker_dir_entries.deinit(s.allocator);
     }
     pub fn editor(s: *SettingsState, key: u64, initial: Str, multi: bool) !*Editor {
@@ -743,6 +756,11 @@ pub const SettingsState = struct {
         s.picker_tab = 0;
         s.picker_focus_page = null;
         s.picker_dir_scroll = .{};
+        s.picker_dir_index = -1;
+        s.picker_dir_initialized = false;
+        s.picker_dir_cache_len = 0;
+        s.picker_dir_cache_valid = false;
+        s.picker_dir_truncated = false;
         try s.resetOverlay(&s.picker, "picker.search");
     }
     fn resetOverlay(s: *SettingsState, overlay: *OverlayState, name: Str) !void {

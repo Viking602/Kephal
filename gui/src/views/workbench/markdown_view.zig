@@ -442,7 +442,7 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
             const v = try c.control(id, item, true);
             const selected = source == (i == 1);
             if (selected or v.hovered) try c.box(item, 10, if (selected) c.palette.surface_raised else c.palette.surface_hover);
-            try c.labelWeight(item, title, 11, .semibold, if (selected) c.palette.text else c.palette.text_muted, true);
+            try c.labelWeight(item, title, 11, .medium, if (selected) c.palette.text else c.palette.text_muted, true);
         }
         // Click-to-lightbox zoom button on rendered diagrams
         if ((diagram or bmp_tex != null) and controls_x - header.x > 110) {
@@ -1157,7 +1157,7 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
                     const hit = try c.control(head_id, head_r, true);
                     if (hit.hovered or hit.focused) try c.box(head_r, 9, c.palette.surface_hover);
                     try b.live_shimmer.paintChevron(c, rect(head_r.x + 10, head_r.y + 11, 12, 12), if (is_open) 1 else 0);
-                    try c.labelWeight(rect(head_r.x + 28, head_r.y, @max(0, head_r.w - 38), head_r.h), seg.summary, 13, .semibold, c.palette.text, false);
+                    try c.labelWeight(rect(head_r.x + 28, head_r.y, @max(0, head_r.w - 38), head_r.h), seg.summary, 13, .medium, c.palette.text, false);
                     if (is_open) {
                         if (sub_doc) |sd| {
                             try c.box(rect(card.x + 10, card.y + header_h, card.w - 20, 1), 0, c.palette.border_subtle);

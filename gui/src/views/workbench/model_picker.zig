@@ -30,6 +30,7 @@ pub const State = struct {
     items: []const Item = &.{},
     effort_anchor: ?b.R = null,
     hovered_row_key: ?u64 = null,
+    focused_index: ?usize = null,
 
     pub fn init(a: std.mem.Allocator) State {
         var rail = b.core.virtual_list.VirtualList.init(a);
@@ -360,7 +361,7 @@ const ConfigCard = struct {
         try c.label(rect(tx, inner.y + 15, close.x - tx - 5, 13), provider, 10, p.text_subtle, false);
         if ((try w.iconButton(c, b.keyId(card.key, "close"), close, .x, .{ .icon_size = 11 })).clicked) card.open = false;
         try c.box(rect(inner.x, inner.y + 33, inner.w, 1), 0, p.border_subtle);
-        try c.labelWeight(rect(inner.x, inner.y + 39, inner.w, 15), f.s.tr("Execution agent", "执行 Agent"), 10.5, .semibold, p.text_subtle, false);
+        try c.labelWeight(rect(inner.x, inner.y + 39, inner.w, 15), f.s.tr("Execution agent", "执行 Agent"), 10.5, .medium, p.text_subtle, false);
         var active_chip_tile: ?b.R = null;
         for (card.chips) |chip| {
             const chip_rt = chip.row.choice.runtime;
@@ -384,7 +385,7 @@ const ConfigCard = struct {
             const hit = chip.hit;
             if (hit.focused and c.focus_visible) try c.border(tile, 7, @splat(0), p.focus, 1);
             try c.runtimeBrand(chip_rt, rect(tile.x + 6, tile.y + 5.5, 12, 12), null);
-            try c.labelWeight(rect(tile.x + 22, tile.y, tile.w - 28, tile.h), agentLabel(chip_rt, card.chips.len), 10.5, if (cur) .semibold else .medium, if (cur) p.text else p.text_muted, false);
+            try c.labelWeight(rect(tile.x + 22, tile.y, tile.w - 28, tile.h), agentLabel(chip_rt, card.chips.len), 10.5, .medium, if (cur) p.text else p.text_muted, false);
         }
 
         const steps = try Steps.init(f, card.row, false);
@@ -396,28 +397,39 @@ const ConfigCard = struct {
             };
         };
         const y = inner.y + card.agents_bottom + 8;
-        const slider = rect(inner.x, y + 19, inner.w, effort.flowCapsuleHeight(false));
-        const result = try effort.flowCapsuleSlider(c, card.key, slider, .{
-            .levels = steps.levels,
-            .labels = steps.labels,
-            .runtime = rt,
-            .current_index = index,
-            .default_index = steps.index(card.row.builtinEffort()),
-            .default_label = f.s.tr("Effort default", "默认深度"),
-        });
-        const level = if (steps.levels.len == 0) "" else steps.levels[result.index];
-        if (result.changed) {
-            config.config_effort = b.keyId(card.key, level);
-            if (active) try composer.chooseEffort(f, level);
+        var level: Str = "";
+        var line_y: f32 = y;
+        if (card.row.orchestrator != null) {
+            const orch_r = rect(inner.x, y, inner.w, 42);
+            try c.border(orch_r, 8, b.ui.glass.glassControlBg(p, false), b.ui.glass.glassCardBorder(p), 1);
+            try c.icon(.layers, rect(orch_r.x + 10, orch_r.y + 13, 15, 15), p.accent);
+            try c.labelWeight(rect(orch_r.x + 31, orch_r.y + 5, orch_r.w - 40, 16), f.s.tr("Orchestrator Dual-Model", "编排器双模型配置"), 11.5, .semibold, p.text, false);
+            try c.label(rect(orch_r.x + 31, orch_r.y + 21, orch_r.w - 40, 15), f.s.tr("Configure Planner & Executor from the capsule bar.", "请在输入框胶囊右侧配置 Planner 与 Executor 模型。"), 10.5, p.text_subtle, false);
+            line_y = orch_r.bottom() + 8;
+        } else {
+            const slider = rect(inner.x, y + 19, inner.w, effort.flowCapsuleHeight(false));
+            const result = try effort.flowCapsuleSlider(c, card.key, slider, .{
+                .levels = steps.levels,
+                .labels = steps.labels,
+                .runtime = rt,
+                .current_index = index,
+                .default_index = steps.index(card.row.builtinEffort()),
+                .default_label = f.s.tr("Effort default", "默认深度"),
+            });
+            level = if (steps.levels.len == 0) "" else steps.levels[result.index];
+            if (result.changed) {
+                config.config_effort = b.keyId(card.key, level);
+                if (active) try composer.chooseEffort(f, level);
+            }
+            try c.labelWeight(rect(inner.x, y, inner.w, 16), f.s.tr("Thinking level", "思考深度"), 10.5, .medium, p.text_subtle, false);
+            try c.labelStyled(rect(inner.x, y, inner.w, 16), models.effortLabel(f.s, level), .{ .px = 11, .weight = .medium, .align_x = .right, .color = if (b.same(level, "ultra")) p.accent2 else p.accent });
+            const desc = rect(inner.x, slider.bottom() + 2, inner.w, card.desc_h);
+            try effort.drawEffortDescription(c, desc, models.effortDescription(f.s, level));
+            line_y = desc.bottom() + 6;
         }
-        try c.labelWeight(rect(inner.x, y, inner.w, 16), f.s.tr("Thinking level", "思考深度"), 10.5, .semibold, p.text_subtle, false);
-        try c.labelStyled(rect(inner.x, y, inner.w, 16), models.effortLabel(f.s, level), .{ .px = 11, .weight = .semibold, .align_x = .right, .color = if (b.same(level, "ultra")) p.accent2 else p.accent });
-        const desc = rect(inner.x, slider.bottom() + 2, inner.w, card.desc_h);
-        try effort.drawEffortDescription(c, desc, models.effortDescription(f.s, level));
-        const line_y = desc.bottom() + 6;
         try c.box(rect(inner.x, line_y, inner.w, 1), 0, p.border_subtle);
         const name = if (active) f.s.tr("Done", "完成") else f.s.tr("Use this config", "使用此配置");
-        const width = @min(inner.w, try b.textWidth(c, name, 11, .semibold) + @as(f32, if (active) 20 else 38));
+        const width = @min(inner.w, try b.textWidth(c, name, 11, .medium) + @as(f32, if (active) 20 else 38));
         const btn = rect(inner.right() - width, line_y + 7, width, 25);
         const hit = try c.control(b.keyId(card.key, if (active) "done" else "apply"), btn, true);
         if (active) {
@@ -428,7 +440,7 @@ const ConfigCard = struct {
         const bg = if (active) (if (hit.hovered) p.surface_hover else p.surface) else if (hit.hovered) p.primary_hover else p.primary_fill;
         try c.border(btn, 7, bg, if (hit.focused and c.focus_visible) p.focus else if (active) p.border_subtle else bg, 1);
         if (!active) try c.icon(.check, rect(btn.x + 10, btn.y + 7, 11, 11), p.primary_fg);
-        try c.labelWeight(btn.inset(.{ .left = if (active) 0 else 15 }), name, 11, .semibold, if (active) p.text else p.primary_fg, true);
+        try c.labelWeight(btn.inset(.{ .left = if (active) 0 else 15 }), name, 11, .medium, if (active) p.text else p.primary_fg, true);
         if (hit.clicked) {
             if (!active) {
                 try composer.selectRow(f, card.row, if (steps.levels.len > 0) level else null);
@@ -474,7 +486,7 @@ fn renderQuickConfig(
     var y: f32 = 57;
     for (chips.items) |*chip| {
         const rt = chip.row.choice.runtime;
-        const chip_w = @min(@max(0, width - 22), 30 + try b.textWidth(c, agentLabel(rt, chips.items.len), 10.5, .semibold));
+        const chip_w = @min(@max(0, width - 22), 30 + try b.textWidth(c, agentLabel(rt, chips.items.len), 10.5, .medium));
         if (x > 0 and x + chip_w > width - 22) {
             x = 0;
             y += 27;
@@ -638,18 +650,18 @@ fn paintListHoverBg(c: *b.C, area: b.R) !void {
             }
             content_y += hh;
         }
+        if (hover_target == null) if (s.picker.focused_index) |fi| if (fi < items.len and items[fi] != .header) {
+            const fy = s.model_list.rowOffset(fi);
+            const fh = s.model_list.rowHeight(fi);
+            hover_target = rect(0, @floatCast(fy), @max(0, area.w - row_right_inset), @max(0, @as(f32, @floatCast(fh)) - 2));
+            if (items[fi] == .model) s.picker.hovered_row_key = composer.modelKey(items[fi].model.row.choice);
+        };
     }
     const hl = try c.slidingHighlight(b.id("model.list.hl"), hover_target, c.focus_visible);
     if (hl.alpha > 0.01 and !hl.r.isEmpty() and area.h > 0) {
         const hl_r = rect(area.x + hl.r.x, area.y + hl.r.y - @as(f32, @floatCast(s.model_list.scroll_y)), hl.r.w, hl.r.h);
         if (!hl_r.intersect(area).isEmpty()) {
-            const pal = c.palette;
-            const fill = if (pal.dark)
-                b.ui.theme.rgba(255, 255, 255, 0.068 * hl.alpha)
-            else
-                b.ui.theme.withAlpha(b.ui.theme.mix(pal.surface_raised, pal.surface_hover, 0.24), 0.90 * hl.alpha);
-            const rim = b.ui.theme.withAlpha(pal.border_subtle, (if (pal.dark) @as(f32, 0.85) else 0.95) * hl.alpha);
-            try c.border(hl_r, 8, fill, rim, 1);
+            try b.ui.glass.paintGlassRowHighlight(c, hl_r, 8, 0, hl.alpha);
         }
     }
 }
@@ -667,8 +679,8 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
             var digits = try c.text.layoutLines(c.temp(), count, .{ .px = 11 * c.scale, .tnum = true }, 0, .none, false);
             defer digits.deinit();
             const name_x = mark.right() + 6;
-            const name_w = @min(try b.textWidth(c, group.group.name, 12, b.weight(620)), @max(0, row_r.right() - name_x - 12 - digits.metrics.width / c.scale));
-            try c.labelWeight(rect(name_x, mark.y, name_w, 15), group.group.name, 12, b.weight(620), c.palette.text_muted, false);
+            const name_w = @min(try b.textWidth(c, group.group.name, 12, .medium), @max(0, row_r.right() - name_x - 12 - digits.metrics.width / c.scale));
+            try c.labelWeight(rect(name_x, mark.y, name_w, 15), group.group.name, 12, .medium, c.palette.text_muted, false);
             try digits.emitGlyphs(c.scene, (name_x + name_w + 6) * c.scale, (mark.y + 7.5) * c.scale - digits.line_height / 2, c.palette.text_subtle);
         },
         .custom => |choice| {
@@ -770,7 +782,7 @@ fn emptyProviderAction(f: *b.Frame, key: u64, r: b.R, text: []const u8, open: bo
     try c.border(r, 7, fill, if (hit.focused and c.focus_visible) p.focus else if (open) b.ui.theme.withAlpha(p.accent, 0.35) else p.border, 1);
     const text_x = if (open) r.x + 11 else r.x + 26;
     if (!open) try c.icon(.refresh_cw, rect(r.x + 11, r.y + 8.5, 11, 11), p.text_muted);
-    try c.labelWeight(rect(text_x, r.y, @max(0, r.right() - text_x - 11), r.h), text, 11.5, if (open) b.weight(600) else .regular, if (open) p.accent else p.text, true);
+    try c.labelWeight(rect(text_x, r.y, @max(0, r.right() - text_x - 11), r.h), text, 11.5, if (open) .medium else .regular, if (open) p.accent else p.text, true);
     return hit.clicked;
 }
 
@@ -780,7 +792,7 @@ fn disconnected(f: *b.Frame, area: b.R) !void {
     const inner = area.inset(.symmetric(14, 28));
     const center = area.x + area.w / 2;
     try c.icon(.key_round, rect(center - 10, inner.y, 20, 20), p.text_subtle);
-    try c.labelWeight(rect(inner.x, inner.y + 30, inner.w, 18), f.s.tr("No connected model providers", "暂无已连接的模型供应商"), 13, b.weight(600), p.text, true);
+    try c.labelWeight(rect(inner.x, inner.y + 30, inner.w, 18), f.s.tr("No connected model providers", "暂无已连接的模型供应商"), 13, .medium, p.text, true);
     const description = f.s.tr("Sign in to an official CLI account (Codex, Claude Code, AGY) or add any custom API provider to inspect and use models here.", "请先登录官方 CLI 账号（Codex / Claude Code / AGY），或添加任意自定义 API 供应商以在此管理与使用模型。");
     var lines = try c.text.layoutLines(c.temp(), description, .{ .px = 11.5 * c.scale }, @max(1, inner.w) * c.scale, .word, false);
     defer lines.deinit();
@@ -792,7 +804,7 @@ fn disconnected(f: *b.Frame, area: b.R) !void {
     if (f.thread.TaskID.len != 0) return;
     const providers = f.s.tr("Model Providers", "模型与供应商");
     const detect = f.s.tr("Re-detect", "重新检测");
-    const providers_w = 22 + try b.textWidth(c, providers, 11.5, b.weight(600));
+    const providers_w = 22 + try b.textWidth(c, providers, 11.5, .medium);
     const detect_w = 37 + try b.textWidth(c, detect, 11.5, .regular);
     const left = center - (providers_w + detect_w + 6) / 2;
     y += 10;
@@ -837,10 +849,11 @@ fn content(c: *b.C, r: b.R) !void {
         const header = items.items.len;
         try items.append(c.temp(), .{ .header = .{ .group = g, .count = 0 } });
         const by_provider = b.contains(g.name, query);
+        const active_sel = composer.selection(f);
         for (g.rows.items) |row| {
             const key = composer.modelKey(row.choice);
-            if (read_only and !b.same(row.choice.runtime, composer.selection(f).runtime)) continue;
-            if (recent and !row.matches(composer.selection(f)) and std.mem.indexOfScalar(u64, p.recent[0..p.recent_len], key) == null) continue;
+            if (read_only and !b.same(row.choice.runtime, active_sel.runtime)) continue;
+            if (recent and !row.matches(active_sel) and std.mem.indexOfScalar(u64, p.recent[0..p.recent_len], key) == null) continue;
             if (fav and !s.favorites.contains(key)) continue;
             var matches_id = std.ascii.eqlIgnoreCase(row.choice.model, query) or (row.resolved.len > 0 and std.ascii.eqlIgnoreCase(row.resolved, query));
             var matches_text = by_provider or b.contains(row.label, query) or b.contains(row.choice.model, query) or b.contains(row.resolved, query) or b.contains(row.choice.runtime, query);
@@ -850,7 +863,18 @@ fn content(c: *b.C, r: b.R) !void {
             }
             if (!matches_text) continue;
             exact = exact or matches_id;
-            try items.append(c.temp(), .{ .model = .{ .row = row, .group_name = g.name, .show_provider = show_provider } });
+            // Deduplicate multi-agent custom provider deployments in list display (keep active agent if matched).
+            var deduped = false;
+            if (g.custom) {
+                for (items.items[header + 1 ..]) |*existing| {
+                    if (existing.* == .model and existing.model.row.sameDeployment(row)) {
+                        if (row.matches(active_sel)) existing.model.row = row;
+                        deduped = true;
+                        break;
+                    }
+                }
+            }
+            if (!deduped) try items.append(c.temp(), .{ .model = .{ .row = row, .group_name = g.name, .show_provider = show_provider } });
         }
         const count = items.items.len - header - 1;
         if (count == 0 and (recent or fav or !by_provider)) {
@@ -860,6 +884,9 @@ fn content(c: *b.C, r: b.R) !void {
     if (!read_only and query.len > 0 and !exact) try items.append(c.temp(), .{ .custom = .{ .runtime = try c.temp().dupe(u8, custom_runtime), .model = try c.temp().dupe(u8, query) } });
     p.items = items.items;
     defer p.items = &.{};
+    if (p.focused_index) |fi| {
+        if (fi >= items.items.len or items.items[fi] == .header) p.focused_index = null;
+    }
     const area = rect(right_x + 6, r.y + 46, @max(0, right_w - 8), @max(0, r.h - 52));
     try s.model_list.setItemCount(items.items.len);
     for (items.items, 0..) |item, i| s.model_list.updateItemHeight(i, switch (item) {
@@ -868,6 +895,68 @@ fn content(c: *b.C, r: b.R) !void {
         .custom => 42,
     });
     s.model_list.setViewportHeight(area.h);
+    // Keyboard navigation: Up/Down across selectable rows, Enter to select, Tab/Shift+Tab across rail filters.
+    if (!read_only and p.row_effort == null) {
+        for (c.events.items) |ev| {
+            if (ev.input != .key) continue;
+            const k = ev.input.key;
+            if (k.code == .down or k.code == .up) {
+                if (items.items.len > 0) {
+                    const step_dir: isize = if (k.code == .down) 1 else -1;
+                    var idx: isize = if (p.focused_index) |fi| @intCast(fi) else if (step_dir > 0) -1 else @intCast(items.items.len);
+                    var tries: usize = 0;
+                    while (tries < items.items.len) : (tries += 1) {
+                        idx = @mod(idx + step_dir, @as(isize, @intCast(items.items.len)));
+                        const ui_idx: usize = @intCast(idx);
+                        if (items.items[ui_idx] != .header) {
+                            p.focused_index = ui_idx;
+                            const row_top = s.model_list.rowOffset(ui_idx);
+                            const row_bot = s.model_list.rowOffset(ui_idx + 1);
+                            if (row_top < s.model_list.scroll_y) s.model_list.scrollTo(row_top) else if (row_bot > s.model_list.scroll_y + area.h) s.model_list.scrollTo(row_bot - area.h);
+                            c.requestFrame();
+                            break;
+                        }
+                    }
+                }
+            } else if (k.code == .enter) {
+                const target_idx: ?usize = p.focused_index orelse blk: {
+                    for (items.items, 0..) |it, i| if (it != .header) break :blk i;
+                    break :blk null;
+                };
+                if (target_idx) |ti| {
+                    switch (items.items[ti]) {
+                        .model => |m| {
+                            try composer.selectRow(f, m.row, null);
+                            s.picker_open = false;
+                            c.requestFrame();
+                        },
+                        .custom => |choice| {
+                            try composer.selectRow(f, .{ .choice = choice, .label = choice.model }, null);
+                            try s.search.setText("");
+                            s.picker_open = false;
+                            c.requestFrame();
+                        },
+                        .header => {},
+                    }
+                }
+            } else if (k.code == .tab and show_rail) {
+                const groups = p.catalog.?.groups.items;
+                const total_filters = 3 + groups.len;
+                var cur_fi: usize = 0;
+                if (p.filter == b.id("rail.recent")) cur_fi = 1 else if (p.filter == b.id("rail.favorites")) cur_fi = 2 else {
+                    for (groups, 0..) |g, gi| if (g.key == p.filter) {
+                        cur_fi = 3 + gi;
+                        break;
+                    };
+                }
+                const next_fi = if (k.mods.shift) (cur_fi + total_filters - 1) % total_filters else (cur_fi + 1) % total_filters;
+                p.filter = if (next_fi == 0) b.id("rail.all") else if (next_fi == 1) b.id("rail.recent") else if (next_fi == 2) b.id("rail.favorites") else groups[next_fi - 3].key;
+                p.focused_index = null;
+                s.model_list.scrollTo(0);
+                c.requestFrame();
+            }
+        }
+    }
     if (p.reveal_selected) {
         p.reveal_selected = false;
         for (items.items, 0..) |item, i| {
@@ -956,6 +1045,9 @@ pub fn paint(f: *b.Frame, catalog: models.Catalog) !void {
     s.picker.catalog = visible;
     defer s.picker.catalog = null;
     const size = panelSize(f.c.viewport, f.thread.TaskID.len == 0, s.picker.model_only);
-    _ = try w.popover(f.c, b.id("model.pop"), s.model_rect, size, &s.picker_open, content);
-    if (!s.picker_open) s.picker.row_effort = null;
+    _ = try w.popover(f.c, b.id("model.pop"), s.model_rect, .{ .w = size.w, .h = size.h, .align_end = true }, &s.picker_open, content);
+    if (!s.picker_open) {
+        s.picker.row_effort = null;
+        s.picker.focused_index = null;
+    }
 }

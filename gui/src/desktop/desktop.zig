@@ -276,11 +276,16 @@ pub const Desktop = struct {
         d.store.on_result = data.completion;
         d.store.result_context = d;
         d.pane.sink = .{ .context = d, .dispatch = workspaceSink };
+        d.pane.files.refresh_changes = refreshChanges;
+        d.pane.git.refresh_issue = refreshIssue;
         d.pane.git.reopen_issue = reopenIssue;
         d.pane.browser.remember_media = rememberMedia;
         d.studio.action_context = d;
         d.studio.on_action = studioSink;
         d.studio.tern.on_launch = launchPane;
+        d.studio.dag.launch_flow = launchDagFlow;
+        d.studio.dag.plugin_command = dagPluginCommand;
+        d.studio.dag.save_plugin = saveDagPlugin;
         d.work.mermaid_bitmap_ctx = d;
         d.work.mermaid_bitmap_lookup = lookupMermaidBitmap;
     }
@@ -292,6 +297,18 @@ pub const Desktop = struct {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
         actions.workspaceAction(d, action) catch |err| d.notice(@errorName(err));
     }
+    fn refreshChanges(ptr: ?*anyopaque) void {
+        const d: *Desktop = @ptrCast(@alignCast(ptr.?));
+        d.pane.files.refreshing = true;
+        d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| {
+            d.pane.files.refreshing = false;
+            d.notice(@errorName(err));
+        };
+    }
+    fn refreshIssue(ptr: ?*anyopaque, number: i64) void {
+        const d: *Desktop = @ptrCast(@alignCast(ptr.?));
+        d.rpc("github.issue.detail", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Number = number }) catch |err| d.notice(@errorName(err));
+    }
     fn reopenIssue(ptr: ?*anyopaque, number: i64) void {
         workspaceSink(ptr, .{ .github_reopen_issue = number });
     }
@@ -300,6 +317,35 @@ pub const Desktop = struct {
     }
     fn launchPane(ptr: ?*anyopaque, request: studio.tern_dag.LaunchRequest) void {
         studioSink(ptr, .{ .tern_launch = request });
+    }
+    fn launchDagFlow(ptr: ?*anyopaque, wf: app.protocol.DagWorkflow, agent: []const u8, goal: []const u8) void {
+        const d: *Desktop = @ptrCast(@alignCast(ptr.?));
+        d.rpc("dag.run.start", .{
+            .project_id = d.store.active_project,
+            .target = wf.id,
+            .kind = "flow",
+            .lead_agent = agent,
+            .goal = goal,
+            .caller_thread_id = d.store.active_thread,
+        }) catch |err| d.notice(@errorName(err));
+    }
+    fn dagPluginCommand(ptr: ?*anyopaque, cmd: studio.dag_canvas.PluginCommand, plug: app.protocol.NodePlugin) void {
+        const d: *Desktop = @ptrCast(@alignCast(ptr.?));
+        switch (cmd) {
+            .create => d.rpc("dag.node.save", .{
+                .id = "custom_node",
+                .name = "Custom Node",
+                .category = "custom",
+                .version = "0.1.0",
+                .description = "",
+            }) catch |err| d.notice(@errorName(err)),
+            .test_run => d.rpc("dag.node.test", plug) catch |err| d.notice(@errorName(err)),
+            .delete => d.rpc("dag.node.delete", .{ .id = plug.id }) catch |err| d.notice(@errorName(err)),
+        }
+    }
+    fn saveDagPlugin(ptr: ?*anyopaque, plug: app.protocol.NodePlugin) void {
+        const d: *Desktop = @ptrCast(@alignCast(ptr.?));
+        d.rpc("dag.node.save", plug) catch |err| d.notice(@errorName(err));
     }
     fn studioSink(ptr: ?*anyopaque, action: studio.StudioAction) void {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
@@ -798,7 +844,7 @@ pub const Desktop = struct {
         d.work.active_cli_block = d.prefs.value.ActiveCLIBlockID;
     }
     pub fn terminalVisible(d: *const Desktop) bool {
-        return d.activeCliPtyBlock() != null or d.work.drawer_open or (d.work.workspace_open and d.pane.tab == .terminal);
+        return d.activeCliPtyBlock() != null or (d.work.workspace_open and d.pane.tab == .terminal);
     }
     // All terminal surfaces share one session, stream and native input region.
     fn releaseWorkspaceTerminal(d: *Desktop) bool {
@@ -826,12 +872,11 @@ pub const Desktop = struct {
         d.work.drawer_open = !d.work.drawer_open;
         d.prefs.value.ShowChecks = d.work.drawer_open;
         if (d.work.drawer_open) {
-            _ = d.releaseWorkspaceTerminal();
             d.work.cli_mode = false;
             d.prefs.value.CLIMode = false;
+            if (d.worker != null) try d.rpc("git.log", app.protocol.GitLogParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .IncludeBranches = true });
         }
         d.changed();
-        try data.loadPane(d);
     }
     pub fn togglePane(d: *Desktop) !void {
         d.work.workspace_open = !d.work.workspace_open;
@@ -1017,7 +1062,7 @@ pub const Desktop = struct {
             if (ph > 0) try c.box(w.rect(strip.x + (strip.w - thick) / 2, strip.y + (strip.h - ph) / 2, thick, ph), thick / 2, col);
         }
     }
-    fn paintSurface(d: *Desktop, bounds: wb.R, clip: wb.R, surface: enum { studio, terminal, workspace }) !void {
+    fn paintSurface(d: *Desktop, bounds: wb.R, clip: wb.R, surface: enum { studio, terminal, workspace, git_log }) !void {
         if (bounds.isEmpty()) return;
         const c = d.c;
         const previous_clip = c.layer.clip;
@@ -1027,11 +1072,12 @@ pub const Desktop = struct {
         defer c.scene.popClip() catch unreachable;
         const canvas = c.palette.canvas;
         if (surface == .studio) c.palette.canvas = wb.stageColor(c.palette);
-        if (surface == .workspace) c.palette.canvas = .{ 0, 0, 0, 0 };
+        if (surface == .workspace or surface == .git_log) c.palette.canvas = .{ 0, 0, 0, 0 };
         defer c.palette.canvas = canvas;
         switch (surface) {
             .studio => try studio.paint(c, bounds, &d.studio),
             .workspace => try workspace.paintOnGlass(c, bounds, &d.pane),
+            .git_log => try workspace.git_github.paintLog(c, bounds, &d.pane.git, d.pane.sink),
             .terminal => {
                 workspace.terminal_view.captureTabs(c);
                 try workspace.terminal_view.paintOnGlass(c, bounds, &d.pane.terminal, d.pane.sink);
@@ -1100,6 +1146,7 @@ pub const Desktop = struct {
         d.pane.language = d.modal.language();
         d.pane.terminal.language = d.modal.language();
         d.studio.language = d.modal.language();
+        c.is_zh = d.modal.language() != .en;
         d.work.chat_font_size = num(d.prefs.value.chatFontSize());
         c.text.preferred_sans = c.text.familyIndex(d.prefs.value.UIFont);
         c.text.preferred_mono = c.text.familyIndex(d.prefs.value.CodeFont);
@@ -1123,6 +1170,8 @@ pub const Desktop = struct {
         }
         d.backdrop_items = c.scene.items.items.len;
         d.work.wallpaper_visible = d.wallpaper != 0 or std.mem.startsWith(u8, d.prefs.value.Wallpaper, "preset:");
+        d.work.settings_open = d.modal.open;
+        d.work.palette_open = d.modal.palette.open;
         c.wallpaper_visible = d.work.wallpaper_visible;
         const work_jobs = try wb.paintOnBackdrop(c, &d.work, &d.store, c.viewport);
         if (d.terminal_is_cli and d.activeCliPtyBlock() == null) try data.syncTerminal(d);
@@ -1142,8 +1191,8 @@ pub const Desktop = struct {
         d.pane.terminal.hide_header = d.stageTerminal() and !d.work.cli_terminal_rect.isEmpty();
         if (d.pane.terminal.hide_header and d.activeCliPtyBlock() != null)
             try d.paintSurface(d.work.cli_terminal_rect, d.work.stage_rect, .terminal);
-        if (!d.work.drawer_rect.isEmpty() or d.pane.tab == .terminal) d.pane.terminal.hide_header = false;
-        if (!d.work.drawer_rect.isEmpty()) try d.paintSurface(d.work.drawer_rect, d.work.stage_rect, .terminal);
+        if (d.pane.tab == .terminal) d.pane.terminal.hide_header = false;
+        if (!d.work.drawer_rect.isEmpty()) try d.paintSurface(d.work.drawer_rect, d.work.stage_rect, .git_log);
         const old_tab = d.pane.tab;
         const old_item = d.pane.git.selected_item;
         if (!d.work.workspace_rect.isEmpty()) {
@@ -1180,6 +1229,7 @@ pub const Desktop = struct {
             wnd.setBackgroundDark(c.palette.dark);
             d.syncAppIcon(wnd, c.palette);
             wnd.caption_exclusions = wb.titlebarExclusions(&d.work);
+            if (@hasField(Window, "maximize_rect")) wnd.maximize_rect = d.work.chrome.maximize_rect;
             wnd.title_height = 10 + wb.titlebar.height;
             wnd.caption_buttons_width = 0;
             wnd.modal = d.overlay();
@@ -1198,13 +1248,14 @@ pub const Desktop = struct {
             d.store.refresh_snapshot = true;
             d.ensure(false) catch |err| d.notice(@errorName(err));
         }
-        if (!std.meta.eql(old_item, d.pane.git.selected_item)) if (d.pane.git.selected_item) |item| data.gitHubDetail(d, item) catch |err| d.notice(@errorName(err));
+        if (!std.meta.eql(old_item, d.pane.git.selected_item)) if (d.pane.git.selected_item) |item| {
+            // PR clicks already emit .github_select_pr; only trigger detail fetch for Issues here.
+            if (item.kind == .issues) data.gitHubDetail(d, item) catch |err| d.notice(@errorName(err));
+        };
         if (workspace_navigation) {
             if (d.pane.tab == .terminal) {
                 d.work.cli_mode = false;
-                d.work.drawer_open = false;
                 d.prefs.value.CLIMode = false;
-                d.prefs.value.ShowChecks = false;
             }
             d.prefs.value.WorkspacePage = @backingInt(d.pane.tab);
             d.changed();
