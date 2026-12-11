@@ -1188,4 +1188,5 @@ pub fn view(c: *w.UiContext, bounds: w.Rect) !void {
 
 comptime {
     if (@import("builtin").is_test) _ = @import("workspace_tests.zig");
+    if (@import("builtin").is_test) _ = @import("terminal_focus_tests.zig");
 }
