@@ -5,7 +5,8 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/common.sh"
 go_tree internal/cli
 ( cd "$TMP/internal/cli" && "$AWK" -f "$HERE/go-cli.awk" cli.go commands.go relay.go flow.go flow_subcommands.go history.go ) | sort -t "$(printf '\t')" -k1,1 -u > "$OUT/go-cli.tsv"
-"$AWK" -f "$HERE/zig-cli.awk" "$REPO/daemon/src/main.zig" | sort -t "$(printf '\t')" -k1,1 -u > "$OUT/zig-cli.tsv"
+mapfile -t cli_files < <(zig_files cli)
+"$AWK" -f "$HERE/zig-cli.awk" "$REPO/daemon/src/main.zig" "${cli_files[@]}" | sort -t "$(printf '\t')" -k1,1 -u > "$OUT/zig-cli.tsv"
 cut -f1 "$OUT/go-cli.tsv" > "$OUT/go-cli.txt"
 cut -f1 "$OUT/zig-cli.tsv" > "$OUT/zig-cli.txt"
 comm -23 "$OUT/go-cli.txt" "$OUT/zig-cli.txt" > "$OUT/cli-go-only.txt"

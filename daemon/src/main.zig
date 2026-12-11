@@ -18,6 +18,7 @@ pub const pty = @import("pty/pty.zig");
 pub const workspace = @import("workspace/workspace.zig");
 pub const actor = @import("core/actor.zig");
 pub const router = @import("core/router.zig");
+pub const cli = @import("cli/registry.zig");
 pub const mcp_bridge = @import("mcp/bridge.zig");
 pub const runtime = @import("runtime/registry.zig");
 pub const runtime_executor = @import("runtime/executor.zig");
@@ -192,7 +193,7 @@ pub fn main(init: std.process.Init) !void {
         defer d.deinit();
         const subs = try router.Subsystems.init(a, version, data_dir, self_exe, &d.store);
         defer subs.deinit();
-        d.setExtraRouter(subs, router.Subsystems.route);
+        subs.attach(d);
         try d.serve();
         return;
     }
@@ -210,20 +211,13 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, cmd, "ping")) {
-        var v2 = shared.transport.V2Client.connect(a, data_dir) catch {
-            const v1 = try shared.transport.callV1(a, data_dir, "ping", "", "null", 3000);
-            defer v1.deinit();
-            writeOut(v1.value.result.bytes);
-            writeOut("\n");
-            return;
-        };
-        defer v2.close();
-        const reply = try v2.call("ping", "", "null", 3000);
-        defer reply.deinit(a);
-        writeOut(reply.body);
-        writeOut("\n");
-        return;
+    {
+        var buf: [4096]u8 = undefined;
+        var w = std.Io.File.stdout().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buf);
+        const ctx: cli.Ctx = .{ .a = a, .self_exe = self_exe, .data_dir = data_dir, .token = token_opt, .thread_id = thread_opt, .args = raw_args[arg_start..], .out = &w.interface };
+        const ran = try cli.dispatch(cmd, &ctx);
+        try w.interface.flush();
+        if (ran) return;
     }
 
     if (std.mem.eql(u8, cmd, "doctor")) {
@@ -252,7 +246,7 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
     defer d.deinit();
     const subs = try router.Subsystems.init(a, version, ":memory:", "", &d.store);
     defer subs.deinit();
-    d.setExtraRouter(subs, router.Subsystems.route);
+    subs.attach(d);
     // Keep unit tests fast and hermetic: pre-warm probe cache timestamp so
     // `tool.list_agents` exercises JSON parsing without spawning 5 live CLIs.
     d.last_full_probe_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
@@ -299,6 +293,9 @@ test {
     _ = workspace;
     _ = actor;
     _ = mcp_bridge;
+    _ = cli;
+    _ = @import("core/rpc/registry.zig");
+    _ = @import("mcp/tools/registry.zig");
     _ = runtime.core;
     _ = runtime.codex;
     _ = runtime.claude;

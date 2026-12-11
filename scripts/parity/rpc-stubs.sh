@@ -6,7 +6,9 @@
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/common.sh"
 bash "$HERE/rpc-diff.sh" "$REPO" "$REF" > /dev/null || [ $? = 1 ]
-"$AWK" -f "$HERE/zig-rpc-stubs.awk" "$REPO/daemon/src/core/actor.zig" "$REPO/daemon/src/core/router.zig" > "$OUT/zig-rpc-handlers.tsv"
+# Order = dispatch order: actor.zig, then core/rpc/*.zig (router.route checks them first), then router.zig.
+mapfile -t rpc_files < <(zig_files core/rpc)
+"$AWK" -f "$HERE/zig-rpc-stubs.awk" "$REPO/daemon/src/core/actor.zig" "${rpc_files[@]}" "$REPO/daemon/src/core/router.zig" > "$OUT/zig-rpc-handlers.tsv"
 # Effective handler: the first actor entry, else the first router entry.
 "$AWK" -F'\t' '$1 !~ /^PREFIX:/ { if (!($1 in loc) || (loc[$1] ~ /^core\/router/ && $2 ~ /^core\/actor/)) { loc[$1]=$2; fl[$1]=$4 } }
   END { for (m in loc) print m "\t" loc[m] "\t" fl[m] }' "$OUT/zig-rpc-handlers.tsv" | sort > "$OUT/zig-rpc-effective.tsv"

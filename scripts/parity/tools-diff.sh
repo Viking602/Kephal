@@ -8,7 +8,8 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 bash "$HERE/rpc-diff.sh" "$REPO" "$REF" > /dev/null || [ $? = 1 ]
 go_tree internal/tools
 ( cd "$TMP/internal/tools" && ls *.go | grep -v '_test\.go$' | xargs "$AWK" -f "$HERE/go-tools.awk" ) | sort -u > "$OUT/go-tools.tsv"
-"$AWK" -f "$HERE/zig-tools.awk" "$REPO/daemon/src/mcp/bridge.zig" | sort -u > "$OUT/zig-tools.tsv"
+mapfile -t tool_files < <(zig_files mcp/tools)
+"$AWK" -f "$HERE/zig-tools.awk" "$REPO/daemon/src/mcp/bridge.zig" "${tool_files[@]}" | sort -u > "$OUT/zig-tools.tsv"
 # Go merges the external flow_* tools into the session server (mcp.go registerExternalGenericTools).
 cut -f1 "$OUT/go-tools.tsv" | sed 's/^external:/session:/' | sort -u > "$OUT/go-tools.txt"
 cut -f1 "$OUT/zig-tools.tsv" | sort -u > "$OUT/zig-tools.txt"

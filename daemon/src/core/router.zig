@@ -20,6 +20,8 @@ const updater = @import("../updater/updater.zig");
 const BrowserManager = @import("../browser/browser.zig").BrowserManager;
 const relay = @import("../relay/relay.zig");
 const workspace = @import("../workspace/workspace.zig");
+const Daemon = @import("actor.zig").Daemon;
+const rpc = @import("rpc/registry.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Subsystems = struct {
@@ -31,6 +33,8 @@ pub const Subsystems = struct {
     ext: ExtensionsStore,
     browser: BrowserManager,
     proxy: ?*providers.ProviderProxy = null,
+    /// Set by `attach`; handlers in core/rpc/ get it as `rpc.Ctx.daemon`.
+    daemon: ?*Daemon = null,
 
     pub fn init(a: Allocator, version: []const u8, data_dir: []const u8, self_exe: []const u8, store: *Store) !*Subsystems {
         const self = try a.create(Subsystems);
@@ -56,9 +60,19 @@ pub const Subsystems = struct {
         self.allocator.destroy(self);
     }
 
-    pub fn route(ctx: *anyopaque, method: []const u8, _: []const u8, params_json: []const u8) anyerror!?[]u8 {
+    /// Install this router as the fallback of `d.dispatchRpc`.
+    pub fn attach(self: *Subsystems, d: *Daemon) void {
+        self.daemon = d;
+        d.setExtraRouter(self, route);
+    }
+
+    pub fn route(ctx: *anyopaque, method: []const u8, command_id: []const u8, params_json: []const u8) anyerror!?[]u8 {
         const self: *Subsystems = @ptrCast(@alignCast(ctx));
         const a = self.allocator;
+        if (rpc.find(method)) |handle| {
+            const d = self.daemon orelse return error.RouterNotAttached;
+            return try handle(&.{ .a = a, .daemon = d, .subs = self, .command_id = command_id, .params_json = params_json });
+        }
 
         // Passive GUI polls for removed plugins return empty collections silently;
         // active plugin mutations/invocations/installs are explicitly rejected!
@@ -157,12 +171,6 @@ pub const Subsystems = struct {
         // Board / DAG (tern.* & terminal.* handled directly in Core Actor with live PtyManager)
         if (std.mem.eql(u8, method, "board.list")) {
             return try a.dupe(u8, "{\"project_id\":\"\",\"repo_slug\":\"\",\"gh_available\":true,\"items\":[],\"issues\":[]}");
-        }
-        if (std.mem.eql(u8, method, "dag.studio.get")) {
-            return try a.dupe(u8, "{\"workflow\":{},\"workflows\":[],\"nodes\":[]}");
-        }
-        if (std.mem.eql(u8, method, "dag.run.list")) {
-            return try a.dupe(u8, "{\"runs\":[]}");
         }
 
         // Updater
