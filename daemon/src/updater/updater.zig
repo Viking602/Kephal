@@ -165,13 +165,12 @@ pub fn checkStatusJsonAlloc(a: Allocator, base_url: []const u8, repo: []const u8
 var g_mu: std.Io.Mutex = .init;
 var g_last: ?[]u8 = null;
 
-/// Handles every updater.* method. Runs without the core lock: `updater.check`
-/// waits on the network. Returns null for a method that is not updater.*.
 /// GitHub API base. Tests point it at a local fake release server.
 pub var api_base: []const u8 = github_api;
 
-pub fn rpcAlloc(a: Allocator, method: []const u8, current_version: []const u8) !?[]u8 {
-    if (!std.mem.startsWith(u8, method, "updater.")) return null;
+/// Handles one updater.* method. Runs without the core lock: `updater.check`
+/// waits on the network.
+pub fn rpcAlloc(a: Allocator, method: []const u8, current_version: []const u8) ![]u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
     if (std.mem.eql(u8, method, "updater.check")) {
         const body = try checkStatusJsonAlloc(a, api_base, default_repo, current_version, "stable");

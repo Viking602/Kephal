@@ -1877,7 +1877,16 @@ pub const Daemon = struct {
         }
 
         // ── 2. Slow subprocess / network / filesystem RPCs (short lock only to snapshot config/paths) ──
-        if (try updater_mod.rpcAlloc(a, method, self.version)) |body| return .{ .codec = .json, .body = body };
+        if (std.mem.eql(u8, method, "updater.status") or
+            std.mem.eql(u8, method, "updater.check") or
+            std.mem.eql(u8, method, "updater.download") or
+            std.mem.eql(u8, method, "updater.cancel") or
+            std.mem.eql(u8, method, "updater.apply") or
+            std.mem.eql(u8, method, "updater.open") or
+            std.mem.eql(u8, method, "updater.open_downloaded"))
+        {
+            return .{ .codec = .json, .body = try updater_mod.rpcAlloc(a, method, self.version) };
+        }
         // `thread.generate_title` invokes an external LLM CLI (up to 30s), so it manages
         // its own short lock phases around SQLite reads/writes instead of blocking actor_mu.
         if (std.mem.eql(u8, method, "thread.generate_title")) {
