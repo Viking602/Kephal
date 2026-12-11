@@ -941,6 +941,7 @@ pub const Desktop = struct {
                 d.awakened = true;
                 return;
             },
+            .move => return,
             .resize, .dpi_change => {
                 c.requestFrame();
                 return;
