@@ -1884,6 +1884,19 @@ pub const PtyManager = struct {
     }
 };
 
+/// Wait until the caller holds the last reference to `sess`. After stop, the
+/// reader thread still owns one reference until it reads EOF and exits. On a
+/// loaded host that can take seconds. A silent timeout would end the test while
+/// the reader still runs: its allocations show as leaks and its exit callback
+/// reaches a manager that is out of scope.
+fn expectSoleOwner(io: std.Io, sess: *PtySession, need_exit: bool) !void {
+    for (0..1000) |_| {
+        if ((!need_exit or sess.exited.load(.acquire)) and sess.ref_count.load(.acquire) == 1) return;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    return error.SessionStillReferenced;
+}
+
 test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-project CLI tab lifecycle" {
     _ = location;
     const a = std.testing.allocator;
@@ -1938,10 +1951,7 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
     defer a.free(status_json);
     try std.testing.expect(std.mem.indexOf(u8, status_json, bid) != null);
     try std.testing.expect(mgr.closeCliTab(bid));
-    for (0..100) |_| {
-        if (tab_sess.exited.load(.acquire) and tab_sess.ref_count.load(.acquire) == 1) break;
-        io.sleep(.fromMilliseconds(10), .awake) catch break;
-    }
+    try expectSoleOwner(io, tab_sess, true);
 
     // Verify global (no-project / no-thread) session terminal attach in home directory.
     try mgr.attachThreadTerminal("__global__", "", 80, 24, true);
@@ -1949,10 +1959,7 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
     defer global_sess.release();
     try std.testing.expect(global_sess.cwd.len > 0);
     try std.testing.expect(mgr.closeSession("__global__"));
-    for (0..100) |_| {
-        if (global_sess.exited.load(.acquire) and global_sess.ref_count.load(.acquire) == 1) break;
-        io.sleep(.fromMilliseconds(10), .awake) catch break;
-    }
+    try expectSoleOwner(io, global_sess, true);
 }
 
 test "PtySession width-segmented replay preserves exact historical cols across resizes" {
@@ -2038,12 +2045,7 @@ test "CLI terminal tab automatically closes and notifies callback when shell exi
         io.sleep(.fromMilliseconds(20), .awake) catch break;
     }
     try std.testing.expect(sink.fired.load(.acquire));
-    if (sess) |s| {
-        for (0..100) |_| {
-            if (s.ref_count.load(.acquire) == 1) break;
-            io.sleep(.fromMilliseconds(10), .awake) catch break;
-        }
-    }
+    if (sess) |s| try expectSoleOwner(io, s, false);
 
     const status_json = try mgr.statusJsonAlloc(a);
     defer a.free(status_json);
