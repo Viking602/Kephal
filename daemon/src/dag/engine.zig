@@ -134,6 +134,8 @@ pub const Run = struct {
     goal: []const u8,
     run_dir: []const u8,
     lead_agent: []const u8,
+    /// Nesting depth of this run (KEPHAL_DAG_DEPTH of its shell nodes).
+    depth: i64 = 0,
     wf: model.Workflow,
     g: sched.Graph,
     nodes: []sched.NodeRun,
@@ -213,7 +215,19 @@ pub const Engine = struct {
         lead_agent: []const u8 = "",
         caller_kind: []const u8 = "gui",
         caller_pane_id: []const u8 = "",
+        /// JSON object of run properties (string values). They override the
+        /// prop_values of every node (same rule as Go mergeAttemptProps).
+        props_json: []const u8 = "",
+        /// Nesting depth: 1 for a run started by a person or an agent, +1 for
+        /// each run that a DAG node starts (KEPHAL_DAG_DEPTH).
+        depth: i64 = 0,
+        /// Refuse the run when a node cannot run isolated. The engine applies
+        /// no node sandbox, so every node that starts a process fails this check.
+        require_isolation: bool = false,
     };
+
+    /// Deepest allowed nesting of runs that start runs.
+    pub const max_depth: i64 = 4;
 
     /// Create, persist and start a run. Returns the run id, allocated with `ra`.
     pub fn start(self: *Engine, ra: Allocator, spec: StartSpec) ![]u8 {
@@ -226,9 +240,19 @@ pub const Engine = struct {
             const aa = arena.allocator();
             var wf = std.json.parseFromSliceLeaky(model.Workflow, aa, spec.workflow_json, parse_opts) catch return error.InvalidParams;
             // Resolve plugin nodes now, so a resume after restart runs the same code.
+            if (spec.depth > max_depth) return error.NestingTooDeep;
+            const run_props: ?std.json.Value = if (spec.props_json.len > 0) blk: {
+                const v = std.json.parseFromSliceLeaky(std.json.Value, aa, spec.props_json, parse_opts) catch return error.InvalidParams;
+                if (v != .object) return error.InvalidParams;
+                break :blk v;
+            } else null;
             if (wf.nodes) |nodes| {
                 const copy = try aa.dupe(model.Node, nodes);
-                for (copy) |*n| try self.resolvePlugin(aa, n);
+                for (copy) |*n| {
+                    try self.resolvePlugin(aa, n);
+                    if (run_props) |rp| n.prop_values = try mergeProps(aa, n.prop_values, rp);
+                    if (spec.require_isolation and model.execOf(n.*) != .human) return error.IsolationUnavailable;
+                }
                 wf.nodes = copy;
             }
             _ = sched.Graph.build(aa, wf) catch return error.InvalidParams;
@@ -240,7 +264,7 @@ pub const Engine = struct {
             std.Io.Dir.cwd().createDirPath(gio(), run_dir) catch return error.RunDirFailed;
             const cwd = if (spec.cwd.len > 0) spec.cwd else (try self.projectPathAlloc(aa, spec.project_id)) orelse run_dir;
             const snapshot = try std.json.Stringify.valueAlloc(aa, wf, model.stringify_options);
-            const props = try std.json.Stringify.valueAlloc(aa, .{ .lead_agent = spec.lead_agent }, .{});
+            const props = try std.json.Stringify.valueAlloc(aa, .{ .lead_agent = spec.lead_agent, .depth = spec.depth, .props = run_props }, .{});
             const now = nowSec();
             const st = self.store();
             dagstore.begin(st);
@@ -333,7 +357,7 @@ pub const Engine = struct {
             };
             extra[i] = .{ .summary = nr.last_summary, .run_ref = nr.last_run_id, .output_rel = nr.last_output_rel, .blocked_since = nr.blocked_since };
         }
-        const Props = struct { lead_agent: []const u8 = "" };
+        const Props = struct { lead_agent: []const u8 = "", depth: i64 = 0 };
         const props = std.json.parseFromSliceLeaky(Props, aa, row.props_json, parse_opts) catch Props{};
         r.* = .{
             .arena = r.arena,
@@ -343,6 +367,7 @@ pub const Engine = struct {
             .goal = row.goal,
             .run_dir = row.run_dir,
             .lead_agent = props.lead_agent,
+            .depth = props.depth,
             .wf = wf,
             .g = g,
             .nodes = nodes,
@@ -367,11 +392,13 @@ pub const Engine = struct {
 
     // ── transitions (all under actor_mu) ───────────────────────────────
 
-    pub fn cancel(self: *Engine, id: []const u8) !void {
+    pub fn cancel(self: *Engine, id: []const u8, reason: []const u8) !void {
         const r = try self.get(id);
         defer self.gc(r);
         r.s.cancel() catch return error.InvalidState;
-        if (r.err_text.len == 0) r.err_text = "cancelled";
+        if (reason.len > 0) {
+            r.err_text = try r.arena.allocator().dupe(u8, reason);
+        } else if (r.err_text.len == 0) r.err_text = "cancelled";
         for (r.nodes, 0..) |n, i| if (n.state == .cancelled and r.g.exec[i] == .human and r.extra[i].blocked_since != null) {
             r.extra[i].blocked_since = null;
             dagstore.finishAttempt(self.store(), r.id, r.g.ids[i], n.attempts, .{ .state = "cancelled" }, nowSec()) catch {};
@@ -393,7 +420,7 @@ pub const Engine = struct {
 
     /// Resolve a human gate. `decision` is a port name of the gate, or
     /// approve/reject words that map to its first/second port.
-    pub fn resolve(self: *Engine, id: []const u8, node_id: []const u8, decision: []const u8) !void {
+    pub fn resolve(self: *Engine, id: []const u8, node_id: []const u8, decision: []const u8, note: []const u8) !void {
         const r = try self.get(id);
         defer self.gc(r);
         const i = if (node_id.len > 0)
@@ -410,7 +437,10 @@ pub const Engine = struct {
         const ra = r.arena.allocator();
         const chosen = r.nodes[i].port orelse "";
         r.extra[i].blocked_since = null;
-        r.extra[i].summary = try std.fmt.allocPrint(ra, "resolved: {s}", .{chosen});
+        r.extra[i].summary = if (note.len > 0)
+            try std.fmt.allocPrint(ra, "resolved: {s}: {s}", .{ chosen, note })
+        else
+            try std.fmt.allocPrint(ra, "resolved: {s}", .{chosen});
         const ports = try std.json.Stringify.valueAlloc(ra, &[_][]const u8{chosen}, .{});
         dagstore.finishAttempt(self.store(), r.id, r.g.ids[i], r.nodes[i].attempts, .{ .state = "done", .selected_ports_json = ports, .summary = r.extra[i].summary }, nowSec()) catch {};
         self.pump(r);
@@ -562,6 +592,7 @@ pub const Engine = struct {
                     .{ "KEPHAL_DAG_NODE_ID", n.id },
                     .{ "KEPHAL_DAG_GOAL", r.goal },
                     .{ "KEPHAL_NODE_PROPS_JSON", props },
+                    .{ "KEPHAL_DAG_DEPTH", try std.fmt.allocPrint(ja, "{d}", .{r.depth}) },
                 });
             },
             .agent, .judge => {
@@ -666,6 +697,18 @@ pub const Engine = struct {
         const P = struct { Path: []const u8 = "" };
         const p = std.json.parseFromSliceLeaky(P, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
         return if (p.Path.len > 0) p.Path else null;
+    }
+
+    /// Node prop_values with the run properties on top (run wins, as in Go).
+    fn mergeProps(a: Allocator, node_props: ?std.json.Value, run_props: std.json.Value) !std.json.Value {
+        var out: std.json.ObjectMap = .empty;
+        if (node_props) |np| if (np == .object) {
+            var it = np.object.iterator();
+            while (it.next()) |kv| try out.put(a, kv.key_ptr.*, kv.value_ptr.*);
+        };
+        var it = run_props.object.iterator();
+        while (it.next()) |kv| try out.put(a, kv.key_ptr.*, kv.value_ptr.*);
+        return .{ .object = out };
     }
 
     /// Copy the plugin runner of a node into the node itself.
