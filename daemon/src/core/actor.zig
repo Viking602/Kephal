@@ -170,6 +170,7 @@ pub const Daemon = struct {
             .probe_json = def_probe,
         };
         self.pty.setExitCallback(self, onCliTabExited);
+        self.pty.applySettingsJson(a, def_settings) catch {};
         self.auth_mgr.setNotify(self, onRuntimeAuthChanged);
         return self;
     }
@@ -2268,6 +2269,7 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "snapshot")) {
             var thread_id: []const u8 = "";
             var after_seq: i64 = 0;
+            var cursor: i64 = 0;
             var known_revs: ?[6]u64 = null;
             var parsed_opt: ?std.json.Parsed(shared.protocol.ThreadParams) = null;
             defer if (parsed_opt) |p| p.deinit();
@@ -2276,6 +2278,7 @@ pub const Daemon = struct {
                 if (parsed_opt) |p| {
                     thread_id = p.value.ThreadID;
                     after_seq = p.value.AfterSeq;
+                    if (p.value.TimelineCursors) |cursors| cursor = cursors.map.get(thread_id) orelse 0;
                     known_revs = p.value.KnownRevs;
                 }
             }
@@ -2283,7 +2286,7 @@ pub const Daemon = struct {
                 const segs = try self.store.buildSnapshotV2SegmentsAlloc(thread_id, after_seq, known_revs.?);
                 return .{ .codec = .raw_segments, .body = segs };
             }
-            const json_snap = try self.store.buildSnapshotV1JsonAlloc(thread_id, after_seq);
+            const json_snap = try self.store.buildSnapshotV1JsonAlloc(thread_id, after_seq, cursor);
             return .{ .codec = .json, .body = json_snap };
         }
 
@@ -2761,6 +2764,9 @@ pub const Daemon = struct {
             try parsed.value.object.put(arena, "Draft", .{ .string = try arena.dupe(u8, p.value.Text) });
             const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
             try self.store.updateThreadJson(p.value.ThreadID, updated);
+            // The event wakes "events" waiters so other clients refresh the thread draft.
+            _ = try self.store.emitEvent("DraftSaved", "host", p.value.ThreadID, "", 0, null);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
             return .{ .codec = .json, .body = updated };
         }
 
@@ -3199,6 +3205,7 @@ pub const Daemon = struct {
             a.free(self.settings_json);
             self.settings_json = next;
             saveSettingsJsonToDisk(a, self.data_dir, raw_settings);
+            self.pty.applySettingsJson(a, raw_settings) catch {};
             self.last_full_probe_ms = null;
             _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
@@ -3401,7 +3408,19 @@ pub const Daemon = struct {
 
         // ── CLI Terminal (`tern.*` / `terminal.*` lifecycle mutations; hot I/O runs lock-free above) ──
         if (std.mem.eql(u8, method, "tern.config.save")) {
-            return .{ .codec = .json, .body = try self.pty.saveConfigJsonAlloc(a, params_json) };
+            const caps = try self.pty.saveConfigJsonAlloc(a, params_json);
+            errdefer a.free(caps);
+            // settings.cli_terminal is the durable copy: a restart and settings.get read it.
+            const cfg_json = try self.pty.configObjectJsonAlloc(a);
+            defer a.free(cfg_json);
+            const merged = try mergeSettingsFieldAlloc(a, self.settings_json, self.data_dir, "cli_terminal", cfg_json);
+            defer a.free(merged.settings_obj);
+            a.free(self.settings_json);
+            self.settings_json = merged.wrapper;
+            saveSettingsJsonToDisk(a, self.data_dir, merged.settings_obj);
+            _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            return .{ .codec = .json, .body = caps };
         }
         if (std.mem.eql(u8, method, "tern.spawn")) {
             const P = struct {
@@ -4214,6 +4233,30 @@ test "Issue #13: startup orphan reconciliation clears crashed running runs so th
     defer a.free(raw);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"interrupted\"") != null);
     try std.testing.expect((try d.store.getActiveRunJsonForThreadAlloc("t1")) == null);
+}
+
+test "tern.config.save persists settings.cli_terminal and a restarted daemon applies it" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir);
+    {
+        const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+        defer d.deinit();
+        const saved = try d.dispatchRpc("tern.config.save", "cli-save", "{\"host\":\"builtin\",\"shell\":\"auto\",\"program_resume\":false}", false);
+        defer saved.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, saved.body, "\"program_resume\":false") != null);
+        const state = try d.dispatchRpc("settings.get", "", "null", false);
+        defer state.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, state.body, "\"cli_terminal\":{") != null);
+        try std.testing.expect(std.mem.indexOf(u8, state.body, "\"program_resume\":false") != null);
+    }
+    const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    const caps = try d.dispatchRpc("tern.config.get", "", "null", false);
+    defer caps.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, caps.body, "\"program_resume\":false") != null);
 }
 
 test "PTY input/resize and health RPCs bypass actor_mu and skip SQLite command receipt fsync" {

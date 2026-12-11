@@ -154,8 +154,9 @@ pub const Client = struct {
         return self.typed(p.Run, a, "run.steer", command_id, params, default_timeout_ms);
     }
 
-    pub fn draftSave(self: Client, a: Allocator, command_id: []const u8, params: p.TextParams) !std.json.Parsed(bool) {
-        return self.typed(bool, a, "draft.save", command_id, params, default_timeout_ms);
+    /// The daemon replies with the updated thread.
+    pub fn draftSave(self: Client, a: Allocator, command_id: []const u8, params: p.TextParams) !std.json.Parsed(p.Thread) {
+        return self.typed(p.Thread, a, "draft.save", command_id, params, default_timeout_ms);
     }
 
     pub fn history(self: Client, a: Allocator, params: p.HistoryParams) !std.json.Parsed(p.History) {
