@@ -569,6 +569,8 @@ const Host = struct {
     ;
     fn smoke(h: *Host) !void {
         const d = h.desktop.?;
+        // The built-in terminal needs libghostty-vt: the smoke run fails when it does not load.
+        try @import("desktop/data.zig").openTerminalLibrary(d);
         std.debug.print("desktop monitor refresh_hz {d}\n", .{h.window.refreshRate()});
         d.store.connected = true;
         try d.store.select("p", "view");

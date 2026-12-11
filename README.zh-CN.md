@@ -57,6 +57,8 @@
 
 ### 从源码构建与运行
 
+内置终端在运行时加载 `libghostty-vt` 库。构建脚本从 `scripts/ghostty-vt.pin` 下载固定版本，校验 SHA-256，并放在 `kephal-gui` 旁边。要使用本地构建的库，请把 `KEPHAL_GHOSTTY_VT_LIB` 设为该库的路径。
+
 #### Windows（PowerShell）
 
 ```powershell
