@@ -808,77 +808,80 @@ pub const HttpRequest = struct {
 
 pub const LoopbackServer = struct {
     allocator: Allocator,
-    fd: std.c.fd_t,
+    server: std.Io.net.Server,
     port: u16,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
 
+    /// Client socket handle. It is `std.c.fd_t` on every target: an fd on POSIX, a HANDLE on Windows.
     pub const HandlerFn = *const fn (ctx: *anyopaque, req: HttpRequest, client_fd: std.c.fd_t) void;
 
+    comptime {
+        std.debug.assert(std.c.fd_t == std.Io.net.Socket.Handle);
+    }
+
     pub fn start(a: Allocator, ctx: *anyopaque, handler: HandlerFn) !*LoopbackServer {
-        if (is_windows) return error.UnsupportedPlatform; // Windows uses ws2_32 binding
+        const io = std.Io.Threaded.global_single_threaded.io();
         const self = try a.create(LoopbackServer);
         errdefer a.destroy(self);
 
-        const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-        if (fd < 0) return error.SocketCreateFailed;
-        errdefer _ = std.c.close(fd);
-
-        var opt: c_int = 1;
-        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &opt, @sizeOf(c_int));
-
-        var addr: std.c.sockaddr.in = .{
-            .family = std.c.AF.INET,
-            .port = 0,
-            .addr = std.mem.nativeToBig(u32, 0x7F000001), // 127.0.0.1
-        };
-        if (std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.SocketBindFailed;
-        if (std.c.listen(fd, 64) != 0) return error.SocketListenFailed;
-
-        var bound: std.c.sockaddr.in = undefined;
-        var blen: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
-        if (std.c.getsockname(fd, @ptrCast(&bound), &blen) != 0) return error.GetSockNameFailed;
+        const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var server = addr.listen(io, .{}) catch return error.SocketListenFailed;
+        errdefer server.deinit(io);
 
         self.* = .{
             .allocator = a,
-            .fd = fd,
-            .port = std.mem.bigToNative(u16, bound.port),
+            .server = server,
+            .port = server.socket.address.getPort(),
         };
         self.thread = try std.Thread.spawn(.{}, acceptLoop, .{ self, ctx, handler });
         return self;
     }
 
     pub fn stop(self: *LoopbackServer) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         self.stopping.store(true, .release);
+        // Wake the blocked accept. POSIX can shut the listener down; Windows needs a connection.
         if (!is_windows) {
-            _ = std.c.shutdown(self.fd, 2);
-            _ = std.c.close(self.fd);
+            _ = std.c.shutdown(self.server.socket.handle, 2);
+        } else {
+            const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(self.port) };
+            if (addr.connect(io, .{ .mode = .stream })) |wake| wake.close(io) else |_| {}
         }
         if (self.thread) |t| t.join();
+        self.server.deinit(io);
         self.allocator.destroy(self);
     }
 
     fn acceptLoop(self: *LoopbackServer, ctx: *anyopaque, handler: HandlerFn) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         while (!self.stopping.load(.acquire)) {
-            const cfd = std.c.accept(self.fd, null, null);
-            if (cfd < 0) {
+            const stream = self.server.accept(io) catch {
                 if (self.stopping.load(.acquire)) return;
                 continue;
-            }
-            defer _ = std.c.close(cfd);
-            handleOne(self.allocator, cfd, ctx, handler);
+            };
+            defer stream.close(io);
+            if (self.stopping.load(.acquire)) return;
+            handleOne(self.allocator, stream, ctx, handler);
         }
     }
 
-    fn handleOne(a: Allocator, cfd: std.c.fd_t, ctx: *anyopaque, handler: HandlerFn) void {
+    /// One read call; 0 means the peer closed or the read failed.
+    fn readSome(stream: std.Io.net.Stream, buf: []u8) usize {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var data = [_][]u8{buf};
+        return stream.read(io, &data) catch 0;
+    }
+
+    fn handleOne(a: Allocator, stream: std.Io.net.Stream, ctx: *anyopaque, handler: HandlerFn) void {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         var tmp: [4096]u8 = undefined;
         var header_end: ?usize = null;
         while (header_end == null and buf.items.len < 65536) {
-            const n = std.c.read(cfd, &tmp, tmp.len);
-            if (n <= 0) return;
-            buf.appendSlice(a, tmp[0..@intCast(n)]) catch return;
+            const n = readSome(stream, &tmp);
+            if (n == 0) return;
+            buf.appendSlice(a, tmp[0..n]) catch return;
             header_end = std.mem.indexOf(u8, buf.items, "\r\n\r\n");
         }
         const hend = header_end orelse return;
@@ -897,9 +900,9 @@ pub const LoopbackServer = struct {
         }
         const body_start = hend + 4;
         while (buf.items.len < body_start + content_len and buf.items.len < (32 << 20)) {
-            const n = std.c.read(cfd, &tmp, tmp.len);
-            if (n <= 0) break;
-            buf.appendSlice(a, tmp[0..@intCast(n)]) catch return;
+            const n = readSome(stream, &tmp);
+            if (n == 0) break;
+            buf.appendSlice(a, tmp[0..n]) catch return;
         }
         const body = if (buf.items.len >= body_start) buf.items[body_start..@min(buf.items.len, body_start + content_len)] else "";
         handler(ctx, .{
@@ -907,14 +910,19 @@ pub const LoopbackServer = struct {
             .target = target,
             .headers_raw = headers_raw,
             .body = body,
-        }, cfd);
+        }, stream.socket.handle);
     }
 
     pub fn writeResponse(a: Allocator, cfd: std.c.fd_t, status: u16, content_type: []const u8, body: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         const hdr = std.fmt.allocPrint(a, "HTTP/1.1 {d} OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len }) catch return;
         defer a.free(hdr);
-        _ = std.c.write(cfd, hdr.ptr, hdr.len);
-        if (body.len > 0) _ = std.c.write(cfd, body.ptr, body.len);
+        const stream: std.Io.net.Stream = .{ .socket = .{ .handle = cfd, .address = .{ .ip4 = .loopback(0) } } };
+        var wbuf: [4096]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        w.interface.writeAll(hdr) catch return;
+        w.interface.writeAll(body) catch return;
+        w.interface.flush() catch return;
     }
 };
 

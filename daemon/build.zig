@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
 
     if (os_tag == .windows) {
         for ([_][]const u8{ "advapi32", "ws2_32", "winhttp", "shell32", "ole32" }) |lib| {
-            daemon_mod.linkSystemLibrary(lib, .{});
+            daemon_mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
         }
     } else if (os_tag == .macos or os_tag == .linux) {
         daemon_mod.linkSystemLibrary("curl", .{});
