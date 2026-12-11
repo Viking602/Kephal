@@ -985,3 +985,7 @@ test "CUA config extraction from settings wrapper JSON preserves fields" {
     try std.testing.expectEqualStrings("C:\\bin\\cua.exe", ex.cfg.driver_path);
     try std.testing.expect(ex.cfg.disable_auto_check);
 }
+
+test {
+    _ = @import("driver_mcp.zig");
+}
