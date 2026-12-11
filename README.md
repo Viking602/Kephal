@@ -44,6 +44,7 @@
 | **Antigravity (AGY)** | ACP (`agy acp`), fallback `stream-json` | Native CLI OAuth; per-session model, effort & mode control | `KEPHAL_AGY` |
 | **Pi** | Headless JSONL RPC (`pi --mode rpc`) | Multi-provider OAuth / API keys; `--agent-dir` isolation | `KEPHAL_PI` |
 | **DimAgent** | Multiplexed `dim-app-server` JSON-RPC 2.0 NDJSON | Native CLI OAuth / isolated home daemon | `KEPHAL_DIM` |
+| **OpenCode** | ACP (`opencode acp`) | `opencode auth login` sign-in; XDG config, data and cache dirs in the Kephal profile; per-session `provider/model` | `KEPHAL_OPENCODE` |
 
 ## Getting Started
 
@@ -224,6 +225,7 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 | `KEPHAL_DATA_DIR` | Custom directory for SQLite DB, worktrees, and artifacts. |
 | `KEPHAL_DEV` / `KEPHAL_CHANNEL` | Set `KEPHAL_DEV=1` or `KEPHAL_CHANNEL=dev` to run against the isolated Dev edition data dir. |
 | `KEPHAL_CODEX`, `KEPHAL_CLAUDE`, `KEPHAL_AGY`, `KEPHAL_PI`, `KEPHAL_DIM` | Explicit executable paths for each agent runtime CLI. |
+| `KEPHAL_OPENCODE` | Explicit `opencode` executable path. A `runtimes.opencode.executable` setting takes priority. |
 | `KEPHAL_AGY_TRANSPORT` | Set to `stream-json` to fall back from `agy acp` to legacy print mode. |
 | `KEPHAL_CHROME` | Custom Chrome / Chromium binary path for web verification checks. |
 | `KEPHAL_TERN` | Custom `tern` CLI binary path for persistent CLI workbench tabs. |

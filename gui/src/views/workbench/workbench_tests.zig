@@ -1007,7 +1007,11 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
                 try strings("新会话", (try f.one()).rename_thread.Title);
             },
             1 => try strings("t", (try f.one()).archive_thread.ThreadID),
-            else => try strings("t", (try f.one()).delete_thread.ThreadID),
+            else => {
+                try eq(@as(usize, 0), f.actions.len);
+                try f.click(b.id("delete.confirm"));
+                try strings("t", (try f.one()).delete_thread.ThreadID);
+            },
         }
     }
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.archives")));
@@ -1016,6 +1020,53 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.archives")));
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(b.id("sidebar.row"), "arch")));
     _ = try f.region(thread);
+}
+test "thread menu Delete asks first, sends thread.delete only on confirm and refuses a thread with an active run" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const two = [_]b.p.Thread{ threads[0], .{ .ID = "busy", .ProjectID = "p", .Title = "Busy thread", .Runtime = "codex" } };
+    const busy_run = [_]b.p.Run{.{ .ID = "busy-run", .ThreadID = "busy", .State = "running" }};
+    try f.applyData(.{ .Projects = &projects, .Threads = &two, .Runs = &busy_run });
+    try f.start();
+    const openMenu = struct {
+        fn at(fx: *Fixture, thread_id: []const u8) !void {
+            const tile = try fx.region(b.keyId(b.id("sidebar.row"), thread_id));
+            try fx.t.ctx.feed(.{ .context = .{ .x = tile.x + 20, .y = tile.y + 8 } });
+            try fx.t.frame();
+        }
+    }.at;
+    // The menu shows Delete. A click opens the dialog and sends nothing.
+    try openMenu(&f, "t");
+    try expectShapedLabel(&f, try f.region(b.w.childId(b.id("thread.menu"), 2)), "Delete", .{ .px = 13 });
+    try f.click(b.w.childId(b.id("thread.menu"), 2));
+    try eq(@as(usize, 0), f.actions.len);
+    try expect(f.state.side.delete_confirm_open);
+    const dialog = try f.region(b.id("delete.confirm.pop"));
+    try expectLabel(&f, dialog, "Permanently delete this session?", 13, .semibold);
+    try expectLabel(&f, dialog, "Its messages and history cannot be restored.", 12, .regular);
+    // Cancel closes the dialog and sends nothing.
+    try f.click(b.id("delete.cancel"));
+    try eq(@as(usize, 0), f.actions.len);
+    try expect(!f.state.side.delete_confirm_open);
+    try f.t.frame();
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("delete.confirm")));
+    // Confirm sends thread.delete with the thread id, once.
+    try openMenu(&f, "t");
+    try f.click(b.w.childId(b.id("thread.menu"), 2));
+    try f.click(b.id("delete.confirm"));
+    try strings("t", (try f.one()).delete_thread.ThreadID);
+    try expect(!f.state.side.delete_confirm_open);
+    try f.t.frame();
+    try eq(@as(usize, 0), f.actions.len);
+    // A thread with an active run gets the stop-first message, no Delete button, and nothing is sent.
+    try openMenu(&f, "busy");
+    try f.click(b.w.childId(b.id("thread.menu"), 2));
+    try eq(@as(usize, 0), f.actions.len);
+    try expectLabel(&f, try f.region(b.id("delete.confirm.pop")), "Stop the run before you delete this session.", 12, .regular);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("delete.confirm")));
+    try f.click(b.id("delete.close"));
+    try eq(@as(usize, 0), f.actions.len);
+    try expect(!f.state.side.delete_confirm_open);
 }
 test "ask_user submits every selected option with the original approval digest, steer and stop use the current run" {
     var f = try Fixture.init();
@@ -2676,4 +2727,36 @@ test "chrome table row for each surface" {
     try eq(b.Chrome{ .project_chip = true, .branch_chip = true, .drawer = true, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = true, .launchpad = false, .sidebar_slot = .shared, .plain_ctrl_to_pty = false }, b.Surface.desktop.chrome());
     try eq(b.Chrome{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false }, b.Surface.cli.chrome());
     try eq(b.Chrome{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .plugin_badges = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true }, b.Surface.terminal.chrome());
+}
+
+test "model picker shows OpenCode only when the runtime probe reports it" {
+    const models = @import("model_catalog.zig");
+    for ([_]bool{ true, false }) |installed| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        // The two probe shapes the daemon sends: a found CLI with its model list, and a missing CLI.
+        const oc: b.p.RuntimeInfo = if (installed)
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = true, .Version = "2.4.5", .Models = &.{.{ .id = "opencode/big-pickle", .name = "opencode/big-pickle" }} }
+        else
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = false, .Diagnostic = "OpenCode CLI executable was not found in PATH (tried: opencode)." };
+        const providers = [_]b.p.RuntimeInfo{
+            .{ .ID = "codex", .Name = "OpenAI", .Available = true, .Models = &.{.{ .id = "core-model", .name = "Core" }} },
+            oc,
+        };
+        f.state.runtimes = &providers;
+        try f.applyData(.{ .Projects = &projects, .Threads = &threads });
+        try f.start();
+        try f.t.keyDown(@fromBackingInt('M'), .{ .ctrl = true });
+        try f.t.frame();
+        try f.t.advance(260);
+        _ = try f.region(b.id("model.pop"));
+        _ = try f.region(models.Catalog.groupKey("codex", false));
+        const rail_key = models.Catalog.groupKey("opencode", false);
+        if (installed) {
+            try f.click(rail_key);
+            _ = try f.region(modelId("opencode", "opencode/big-pickle", ""));
+        } else {
+            try std.testing.expectError(error.MissingVisibleControl, f.region(rail_key));
+        }
+    }
 }

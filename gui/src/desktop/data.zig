@@ -1406,6 +1406,10 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "shutdown")) d.restarting = false;
         if (attach) stopTerminal(d);
         if (cli_mutation) try refreshCli(d);
+        if (same(method, "thread.delete") and same(err.code, "conflict")) {
+            d.notice(root.app.i18n.tr(d.modal.language(), .delete_session_running));
+            return;
+        }
         if (same(err.message, "MethodNotFound") and d.store.outdated_version) {
             d.notice(d.modal.local("Backend is outdated — click Restart in the top bar.", "后端版本较旧，请点击顶部重启图标更新后端。"));
         } else {
@@ -1460,6 +1464,13 @@ fn consume(d: *D, node: *const Item) !void {
     var arena = std.heap.ArenaAllocator.init(d.a);
     defer arena.deinit();
     const a = arena.allocator();
+    if (same(method, "thread.delete")) {
+        const params = try parse(p.DeleteThreadParams, a, node.params_json);
+        try d.store.dropThread(params.ThreadID);
+        // A deleted selection moves like an archived one: to the next thread of the project.
+        if (same(params.ThreadID, d.store.active_thread)) try @import("actions.zig").projectSelect(d, d.store.active_project);
+        return;
+    }
     if (same(method, "thread.create")) {
         const t = try parse(p.Thread, a, bytes);
         return d.select(t.ProjectID, t.ID);

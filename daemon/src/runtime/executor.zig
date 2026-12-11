@@ -11,7 +11,9 @@ const build_info = @import("../build_info.zig");
 const reg = @import("registry.zig");
 const discover = @import("discover.zig");
 const thread_lock = @import("thread_lock.zig");
+const providers = @import("../providers/providers.zig");
 const core = reg.core;
+const opencode = reg.opencode;
 const Daemon = @import("../core/actor.zig").Daemon;
 const Allocator = std.mem.Allocator;
 
@@ -728,6 +730,12 @@ fn runCodexLive(
         try argv.appendSlice(a, &.{ "-c", "features.ultrafast_mode=true", "-c", "service_tier=ultrafast" });
     }
 
+    // A custom Chat Completions model goes through the daemon provider proxy.
+    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+    defer daemon.allocator.free(settings_snap);
+    const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model);
+    defer if (route) |r| r.deinit(a);
+    if (route) |r| try argv.appendSlice(a, r.args);
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
@@ -735,6 +743,7 @@ fn runCodexLive(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -751,7 +760,9 @@ fn runCodexLive(
             in_f.close(io);
             child.stdin = null;
         }
+        const group_pid = child.id;
         child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         if (stderr_cap) |*cap| {
             cap.finish();
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
@@ -1323,6 +1334,7 @@ fn runtimeDisplayName(rt: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(rt, "claude")) return "Claude Code";
     if (std.ascii.eqlIgnoreCase(rt, "pi")) return "Pi";
     if (std.ascii.eqlIgnoreCase(rt, "dim")) return "DimAgent";
+    if (std.ascii.eqlIgnoreCase(rt, "opencode")) return "OpenCode";
     return if (rt.len > 0) rt else "Agent";
 }
 
@@ -1604,6 +1616,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -1620,7 +1633,9 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
             in_f.close(io);
             child.stdin = null;
         }
+        const group_pid = child.id;
         child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         if (stderr_cap) |*cap| {
             cap.finish();
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
@@ -1978,6 +1993,499 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     child.stdin = null;
 }
 
+/// Drive a live OpenCode turn over `opencode acp` (ACP JSON-RPC 2.0 on stdin and stdout).
+/// Requests in order: initialize (1); session/resume (2) when the thread has a bound
+/// session, else session/new (20); session/set_config_option for the model (30) when
+/// the run names one; session/set_config_option for the effort (31) when the run names
+/// one and the session offers a config option of category `thought_level`; session/prompt (5). If the resume fails, the driver opens a new
+/// session and sends the Kephal history handoff with the prompt.
+/// A session/request_permission becomes a Kephal approval card, unless the permission
+/// mode answers it (see `opencode.autoDecision`).
+fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try buildChildEnv(a);
+    defer env.deinit();
+    _ = env.swapRemove("CLAUDECODE");
+    _ = env.swapRemove("CODEX_THREAD_ID");
+    try opencode.applyProfileEnv(a, io, daemon.data_dir, &env);
+
+    // Per-turn grant for the Kephal MCP bridges. It goes to the bridges through their
+    // environment, so it does not show in the process list.
+    var grant_raw: [32]u8 = undefined;
+    try io.randomSecure(&grant_raw);
+    const grant = std.fmt.bytesToHex(grant_raw, .lower);
+    const mcp_json = try opencode.mcpServersJsonAlloc(a, daemon.self_exe, daemon.data_dir, spec.thread_id, &grant);
+    defer a.free(mcp_json);
+
+    var child = try std.process.spawn(io, .{
+        .argv = &[_][]const u8{ exe, "acp" },
+        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
+    });
+    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
+    var stderr_cap: ?StderrCapture = null;
+    if (child.stderr) |err_f| {
+        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+        child.stderr = null;
+        stderr_cap.?.start();
+    }
+    defer {
+        daemon.unregisterCodexControl(spec.run_id);
+        daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        child.kill(io);
+        if (stderr_cap) |*cap| {
+            cap.finish();
+            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
+                const detail = cap.trimmedSummary();
+                if (detail.len > 0) sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+            }
+            cap.deinit();
+        }
+    }
+
+    var acp_rt = try reg.acp.AcpAdapter.init(a, exe);
+    defer acp_rt.deinit();
+
+    var stdin_f = child.stdin orelse return error.MissingStdin;
+    var stdout_f = child.stdout orelse return error.MissingStdout;
+
+    try writeJsonLine(io, &stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"kephal\",\"title\":\"Kephal\"}}}");
+
+    const State = struct {
+        a: Allocator,
+        io: std.Io,
+        daemon: *Daemon,
+        stdin_f: *std.Io.File,
+        acp_rt: *reg.acp.AcpAdapter,
+        spec: *const LiveTurnSpec,
+        sink: *LiveSink,
+        mcp_json: []const u8,
+        phase: enum { wait_init, wait_session, wait_config, wait_prompt, done } = .wait_init,
+        in_flight: std.atomic.Value(i32) = .init(0),
+        session_id: []u8 = &.{},
+        tried_fresh: bool = false,
+        use_handoff: bool = false,
+        /// Id of the session config option of category thought_level, or empty.
+        effort_config_id: []u8 = &.{},
+        model_sent: bool = false,
+        effort_sent: bool = false,
+
+        const resume_rpc_id: i64 = 2;
+        const new_rpc_id: i64 = 20;
+        const model_rpc_id: i64 = 30;
+        const effort_rpc_id: i64 = 31;
+        const prompt_rpc_id: i64 = 5;
+        const approval_ttl_ms: i64 = 5 * 60 * 1000;
+
+        fn deinit(st: *@This()) void {
+            if (st.session_id.len > 0) st.a.free(st.session_id);
+            if (st.effort_config_id.len > 0) st.a.free(st.effort_config_id);
+        }
+
+        /// Ends the turn as failed. Takes ownership of `msg`.
+        fn failOwned(st: *@This(), msg: []u8) void {
+            st.sink.outcome.failed = true;
+            if (st.sink.outcome.error_message.len > 0) st.a.free(st.sink.outcome.error_message);
+            st.sink.outcome.error_message = msg;
+            st.phase = .done;
+        }
+
+        fn fail(st: *@This(), msg: []const u8) void {
+            st.failOwned(st.a.dupe(u8, msg) catch &.{});
+        }
+
+        fn sendSessionOpen(st: *@This(), method: []const u8, rpc_id: i64, include_sid: bool) void {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(st.a);
+            var f = true;
+            rb.beginObject(st.a) catch return st.fail("OpenCode request build failed");
+            rb.fieldString(st.a, &f, "jsonrpc", "2.0") catch return;
+            rb.fieldInt(st.a, &f, "id", rpc_id) catch return;
+            rb.fieldString(st.a, &f, "method", method) catch return;
+            rb.fieldKey(st.a, &f, "params") catch return;
+            var pf = true;
+            rb.beginObject(st.a) catch return;
+            if (include_sid) rb.fieldString(st.a, &pf, "sessionId", st.spec.provider_id) catch return;
+            // ACP requires an absolute cwd. The Kephal data dir is absolute on every OS.
+            rb.fieldString(st.a, &pf, "cwd", if (st.spec.cwd.len > 0) st.spec.cwd else st.daemon.data_dir) catch return;
+            rb.fieldRaw(st.a, &pf, "mcpServers", st.mcp_json) catch return;
+            rb.endObject(st.a) catch return;
+            rb.endObject(st.a) catch return;
+            st.phase = .wait_session;
+            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+        }
+
+        fn sendConfig(st: *@This(), rpc_id: i64, config_id: []const u8, value: []const u8) void {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(st.a);
+            var f = true;
+            rb.beginObject(st.a) catch return st.fail("OpenCode request build failed");
+            rb.fieldString(st.a, &f, "jsonrpc", "2.0") catch return;
+            rb.fieldInt(st.a, &f, "id", rpc_id) catch return;
+            rb.fieldString(st.a, &f, "method", "session/set_config_option") catch return;
+            rb.fieldKey(st.a, &f, "params") catch return;
+            var pf = true;
+            rb.beginObject(st.a) catch return;
+            rb.fieldString(st.a, &pf, "sessionId", st.session_id) catch return;
+            rb.fieldString(st.a, &pf, "configId", config_id) catch return;
+            rb.fieldString(st.a, &pf, "value", value) catch return;
+            rb.endObject(st.a) catch return;
+            rb.endObject(st.a) catch return;
+            st.phase = .wait_config;
+            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+        }
+
+        /// Sends the next session setting, or the prompt when no setting is left.
+        /// A rejected setting leaves the session default in place; the turn still runs.
+        fn configureOrPrompt(st: *@This()) void {
+            if (!st.model_sent and st.spec.model.len > 0) {
+                st.model_sent = true;
+                return st.sendConfig(model_rpc_id, "model", st.spec.model);
+            }
+            if (!st.effort_sent and st.spec.effort.len > 0 and st.effort_config_id.len > 0) {
+                st.effort_sent = true;
+                return st.sendConfig(effort_rpc_id, st.effort_config_id, st.spec.effort);
+            }
+            st.sendPrompt();
+        }
+
+        /// Remembers the id of the reasoning-level option that session/new or session/resume offers.
+        fn noteConfigOptions(st: *@This(), result: std.json.ObjectMap) void {
+            const opts = result.get("configOptions") orelse return;
+            if (opts != .array) return;
+            for (opts.array.items) |o| {
+                if (o != .object) continue;
+                const cat = jsonObjStr(o.object, "category");
+                const id = jsonObjStr(o.object, "id");
+                if (std.mem.eql(u8, cat, "thought_level") and id.len > 0) {
+                    if (st.effort_config_id.len > 0) st.a.free(st.effort_config_id);
+                    st.effort_config_id = st.a.dupe(u8, id) catch &.{};
+                    return;
+                }
+            }
+        }
+
+        fn sendPrompt(st: *@This()) void {
+            const base_text = if (std.mem.trim(u8, st.spec.prompt, " \t\r\n").len == 0 and st.spec.attachments.len > 0)
+                "Please inspect the attachments."
+            else
+                st.spec.prompt;
+            const full_prompt = core.appendAttachmentPathsAlloc(st.a, base_text, st.spec.attachments) catch return st.fail("OpenCode prompt build failed");
+            defer st.a.free(full_prompt);
+            var handoff_owned: ?[]u8 = null;
+            defer if (handoff_owned) |h| st.a.free(h);
+            const final_prompt: []const u8 = if (st.use_handoff) blk: {
+                handoff_owned = buildSessionHandoffPromptAlloc(st.a, st.daemon, st.spec, full_prompt) catch null;
+                break :blk handoff_owned orelse full_prompt;
+            } else full_prompt;
+            const req = buildOpenCodePromptAlloc(st.a, st.io, prompt_rpc_id, st.session_id, final_prompt, st.spec.attachments) catch return st.fail("OpenCode prompt build failed");
+            defer st.a.free(req);
+            st.in_flight.store(1, .release);
+            // ACP control: run.steer sends another session/prompt, run.cancel sends session/cancel.
+            st.daemon.registerAgyControl(st.spec.run_id, st.spec.thread_id, st.spec.epoch, st.io, st.stdin_f, st.session_id, &st.in_flight, &st.sink.pending_steer_split);
+            st.phase = .wait_prompt;
+            writeJsonLine(st.io, st.stdin_f, req) catch {};
+        }
+
+        fn reply(st: *@This(), id_v: std.json.Value, result_json: []const u8) void {
+            const id_json = std.json.Stringify.valueAlloc(st.a, id_v, .{}) catch return;
+            defer st.a.free(id_json);
+            const line = std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},{s}}}", .{ id_json, result_json }) catch return;
+            defer st.a.free(line);
+            writeJsonLine(st.io, st.stdin_f, line) catch {};
+        }
+
+        fn answerPermission(st: *@This(), obj: std.json.ObjectMap, id_v: std.json.Value) void {
+            const params: ?std.json.ObjectMap = if (obj.get("params")) |pv| (if (pv == .object) pv.object else null) else null;
+            const tool: ?std.json.ObjectMap = if (params) |p| (if (p.get("toolCall")) |tv| (if (tv == .object) tv.object else null) else null) else null;
+            const options: ?std.json.Value = if (params) |p| p.get("options") else null;
+            const kind = jsonObjStr(tool, "kind");
+            const decision = opencode.autoDecision(st.spec.permission_mode, kind) orelse st.askUser(obj, tool);
+            const option_id = opencode.pickPermissionOption(options, decision);
+            if (option_id.len == 0 or decision == .timeout) {
+                st.reply(id_v, "\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}");
+                return;
+            }
+            const opt_json = std.json.Stringify.valueAlloc(st.a, option_id, .{}) catch return;
+            defer st.a.free(opt_json);
+            const result = std.fmt.allocPrint(st.a, "\"result\":{{\"outcome\":{{\"outcome\":\"selected\",\"optionId\":{s}}}}}", .{opt_json}) catch return;
+            defer st.a.free(result);
+            st.reply(id_v, result);
+        }
+
+        /// Shows the request as a timeline entry and an approval card, then waits for
+        /// `approval.decide`, run cancellation, or the TTL.
+        fn askUser(st: *@This(), obj: std.json.ObjectMap, tool: ?std.json.ObjectMap) core.ApprovalDecision {
+            const gate_a = opencode.approvals_allocator;
+            const uuid = core.newUuidV4();
+            const approval_id: []const u8 = &uuid;
+            opencode.approvals.register(gate_a, approval_id) catch return .deny;
+
+            const title_raw = jsonObjStr(tool, "title");
+            const title = if (title_raw.len > 0) title_raw else "OpenCode asks for permission";
+            var raw_input: []u8 = &.{};
+            defer if (raw_input.len > 0) st.a.free(raw_input);
+            if (tool) |t| if (t.get("rawInput")) |ri| {
+                raw_input = std.json.Stringify.valueAlloc(st.a, ri, .{}) catch &.{};
+            };
+            const detail = truncateUtf8(raw_input, 3000);
+            var digest_hex: [32]u8 = undefined;
+            {
+                const params_json = if (obj.get("params")) |pv| std.json.Stringify.valueAlloc(st.a, pv, .{}) catch null else null;
+                defer if (params_json) |pj| st.a.free(pj);
+                var sum: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(params_json orelse "", &sum, .{});
+                digest_hex = std.fmt.bytesToHex(sum[0..16].*, .lower);
+            }
+
+            // Close open text so the card sorts after the text and the tool call before it.
+            st.sink.finishReasoningIfOpen();
+            st.sink.finishAssistantIfOpen();
+            const seq = st.sink.allocSeq();
+            var eid_buf: [96]u8 = undefined;
+            const eid = std.fmt.bufPrint(&eid_buf, "{s}-approval-{d}", .{ st.spec.run_id, seq }) catch "approval";
+            var ts_buf: [32]u8 = undefined;
+            const ts = formatIsoNowBuf(&ts_buf);
+            st.sink.upsertEntry(eid, seq, "approval", title, detail, "pending", ts, "", null);
+            publishOpenCodeApproval(st.a, st.daemon, st.spec, approval_id, "pending", title, detail, &digest_hex, "", ts);
+
+            const clock_io = std.Io.Threaded.global_single_threaded.io();
+            const deadline = std.Io.Clock.awake.now(clock_io).toMilliseconds() + approval_ttl_ms;
+            var decision: core.ApprovalDecision = .pending;
+            while (true) {
+                decision = opencode.approvals.waitSlice(gate_a, approval_id, 250);
+                if (decision != .pending) break;
+                if (st.daemon.isRunCancelled(st.spec.run_id)) {
+                    opencode.approvals.forget(gate_a, approval_id);
+                    decision = .deny;
+                    break;
+                }
+                if (std.Io.Clock.awake.now(clock_io).toMilliseconds() >= deadline) {
+                    opencode.approvals.forget(gate_a, approval_id);
+                    decision = .timeout;
+                    break;
+                }
+            }
+            const state: []const u8 = switch (decision) {
+                .allow_once, .allow_always => "approved",
+                .timeout => "expired",
+                else => "declined",
+            };
+            var end_buf: [32]u8 = undefined;
+            const ended = formatIsoNowBuf(&end_buf);
+            publishOpenCodeApproval(st.a, st.daemon, st.spec, approval_id, state, title, detail, &digest_hex, @tagName(decision), ended);
+            st.sink.upsertEntry(eid, seq, "approval", title, detail, state, ts, ended, null);
+            return decision;
+        }
+
+        fn onLine(ptr: *anyopaque, line: []const u8) void {
+            const st: *@This() = @ptrCast(@alignCast(ptr));
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0 or trimmed[0] != '{') return;
+            const parsed = std.json.parseFromSlice(std.json.Value, st.a, trimmed, .{}) catch return;
+            defer parsed.deinit();
+            if (parsed.value != .object) return;
+            const obj = parsed.value.object;
+
+            if (obj.get("method")) |mv| {
+                if (mv != .string) return;
+                if (std.mem.eql(u8, mv.string, "session/request_permission")) {
+                    if (obj.get("id")) |id_v| st.answerPermission(obj, id_v);
+                    return;
+                }
+                if (std.mem.eql(u8, mv.string, "session/update")) {
+                    // History that session/resume replays is already in the Kephal timeline.
+                    if (st.phase != .wait_prompt) return;
+                    const turn_sink: core.TurnSink = .{ .ctx = st.sink, .emit_fn = LiveSink.onEvent };
+                    st.acp_rt.handleAcpLine(trimmed, turn_sink) catch {};
+                    return;
+                }
+                // Kephal offers no client methods (fs, terminal). Refuse other requests so OpenCode does not wait.
+                if (obj.get("id")) |id_v| st.reply(id_v, "\"error\":{\"code\":-32601,\"message\":\"method not supported by Kephal\"}");
+                return;
+            }
+
+            const id_val = obj.get("id") orelse return;
+            switch (st.phase) {
+                .wait_init => {
+                    if (!jsonIdEquals(id_val, 1)) return;
+                    if (extractJsonErrorAlloc(st.a, obj)) |emsg| return st.failOwned(emsg);
+                    if (st.spec.provider_id.len > 0) {
+                        st.sendSessionOpen("session/resume", resume_rpc_id, true);
+                    } else {
+                        st.tried_fresh = true;
+                        st.sendSessionOpen("session/new", new_rpc_id, false);
+                    }
+                },
+                .wait_session => {
+                    if (!jsonIdEquals(id_val, resume_rpc_id) and !jsonIdEquals(id_val, new_rpc_id)) return;
+                    if (extractJsonErrorAlloc(st.a, obj)) |emsg| {
+                        if (st.tried_fresh) return st.failOwned(emsg);
+                        // The bound session is gone: continue on a new session with the Kephal history.
+                        st.a.free(emsg);
+                        st.tried_fresh = true;
+                        st.use_handoff = true;
+                        st.sendSessionOpen("session/new", new_rpc_id, false);
+                        return;
+                    }
+                    var sid: []const u8 = "";
+                    if (obj.get("result")) |rv| {
+                        if (rv == .object) {
+                            if (rv.object.get("sessionId")) |sv| {
+                                if (sv == .string) sid = sv.string;
+                            }
+                            st.noteConfigOptions(rv.object);
+                        }
+                    }
+                    // session/resume answers without a sessionId: the session is the one we sent.
+                    if (sid.len == 0 and jsonIdEquals(id_val, resume_rpc_id)) sid = st.spec.provider_id;
+                    if (sid.len == 0) return st.fail("OpenCode returned an empty sessionId");
+                    st.session_id = st.a.dupe(u8, sid) catch return st.fail("out of memory");
+                    LiveSink.onEvent(st.sink, .{ .kind = .session_bound, .id = st.session_id });
+                    st.configureOrPrompt();
+                },
+                .wait_config => {
+                    if (jsonIdEquals(id_val, model_rpc_id) or jsonIdEquals(id_val, effort_rpc_id)) st.configureOrPrompt();
+                },
+                .wait_prompt => {
+                    if (!isAgyPromptResponseId(id_val, prompt_rpc_id)) return;
+                    const remaining = st.in_flight.fetchSub(1, .acq_rel) - 1;
+                    const err_msg = extractJsonErrorAlloc(st.a, obj);
+                    if (remaining > 0) {
+                        // A steer prompt is still running. The turn ends when the last prompt ends.
+                        if (err_msg) |m| st.a.free(m);
+                        return;
+                    }
+                    if (err_msg) |emsg| return st.failOwned(emsg);
+                    LiveSink.onEvent(st.sink, .{ .kind = .completed });
+                    st.phase = .done;
+                },
+                .done => {},
+            }
+        }
+    };
+
+    var st: State = .{ .a = a, .io = io, .daemon = daemon, .stdin_f = &stdin_f, .acp_rt = &acp_rt, .spec = spec, .sink = sink, .mcp_json = mcp_json };
+    defer st.deinit();
+    var scanner: core.NdjsonScanner = .{};
+    defer scanner.deinit(a);
+    var buf: [8192]u8 = undefined;
+    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id)) {
+        const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
+        if (n == 0) break;
+        try scanner.feed(a, buf[0..n], &st, State.onLine);
+    }
+    stdin_f.close(io);
+    child.stdin = null;
+}
+
+/// ACP session/prompt with one text block, then one block per attachment: an image block
+/// (base64) for a readable image, else a resource_link to the file. The text also names
+/// every attachment path, so a model that ignores the blocks can still read the files.
+fn buildOpenCodePromptAlloc(a: Allocator, io: std.Io, rpc_id: i64, session_id: []const u8, text: []const u8, attachments: []const core.OwnedAttachment) ![]u8 {
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &f, "jsonrpc", "2.0");
+    try rb.fieldInt(a, &f, "id", rpc_id);
+    try rb.fieldString(a, &f, "method", "session/prompt");
+    try rb.fieldKey(a, &f, "params");
+    var pf = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &pf, "sessionId", session_id);
+    try rb.fieldKey(a, &pf, "prompt");
+    try rb.appendRaw(a, "[{\"type\":\"text\",\"text\":");
+    try rb.appendQuoted(a, text);
+    try rb.appendRaw(a, "}");
+    for (attachments) |att| {
+        const p = std.mem.trim(u8, att.path, " \t\r\n");
+        if (p.len == 0) continue;
+        const name = if (att.name.len > 0) att.name else std.fs.path.basename(p);
+        const mime = core.imageMimeFor(att.mime_type, p, name);
+        if (mime.len > 0) {
+            if (try readBase64ImageAlloc(a, io, p)) |b64| {
+                defer a.free(b64);
+                try rb.appendRaw(a, ",{\"type\":\"image\",\"mimeType\":");
+                try rb.appendQuoted(a, mime);
+                try rb.appendRaw(a, ",\"data\":");
+                try rb.appendQuoted(a, b64);
+                try rb.appendRaw(a, "}");
+                continue;
+            }
+        }
+        const uri = try std.fmt.allocPrint(a, "file://{s}", .{p});
+        defer a.free(uri);
+        try rb.appendRaw(a, ",{\"type\":\"resource_link\",\"uri\":");
+        try rb.appendQuoted(a, uri);
+        try rb.appendRaw(a, ",\"name\":");
+        try rb.appendQuoted(a, name);
+        try rb.appendRaw(a, "}");
+    }
+    try rb.appendRaw(a, "]");
+    try rb.endObject(a);
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+fn jsonObjStr(obj: ?std.json.ObjectMap, key: []const u8) []const u8 {
+    const o = obj orelse return "";
+    const v = o.get(key) orelse return "";
+    return if (v == .string) v.string else "";
+}
+
+/// Writes one approval row (protocol.Approval shape) and pushes it to subscribers.
+fn publishOpenCodeApproval(
+    a: Allocator,
+    daemon: *Daemon,
+    spec: *const LiveTurnSpec,
+    id: []const u8,
+    state: []const u8,
+    title: []const u8,
+    detail: []const u8,
+    digest: []const u8,
+    decision: []const u8,
+    at: []const u8,
+) void {
+    var rb: shared.json_raw.RawBuilder = .{};
+    defer rb.deinit(a);
+    var f = true;
+    rb.beginObject(a) catch return;
+    rb.fieldString(a, &f, "ID", id) catch return;
+    rb.fieldString(a, &f, "RunID", spec.run_id) catch return;
+    rb.fieldString(a, &f, "ThreadID", spec.thread_id) catch return;
+    rb.fieldString(a, &f, "State", state) catch return;
+    rb.fieldString(a, &f, "Kind", "permission") catch return;
+    rb.fieldString(a, &f, "Title", title) catch return;
+    rb.fieldString(a, &f, "Detail", detail) catch return;
+    rb.fieldString(a, &f, "Digest", digest) catch return;
+    rb.fieldString(a, &f, "Decision", decision) catch return;
+    rb.fieldString(a, &f, "At", at) catch return;
+    rb.endObject(a) catch return;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    daemon.actor_mu.lockUncancelable(io);
+    defer daemon.actor_mu.unlock(io);
+    if (!daemon.isCurrentWriterLocked(spec.thread_id, spec.run_id, spec.epoch)) return;
+    daemon.store.upsertApproval(id, spec.run_id, state, rb.bytes()) catch return;
+    const kind = if (std.mem.eql(u8, state, "pending")) "ApprovalRequested" else "ApprovalResolved";
+    const ev_seq = daemon.store.emitEvent(kind, opencode.runtime_id, spec.thread_id, spec.run_id, @as(i64, @intCast(spec.epoch)), null) catch 0;
+    daemon.event_cv.broadcast(io);
+    daemon.broadcastDelta(ev_seq, .{ .approvals = true }, spec.thread_id, .approval_upsert, rb.bytes());
+}
+
 /// Drive a live Claude Code (`claude -p --input-format stream-json --output-format stream-json`) turn.
 fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     var threaded = std.Io.Threaded.init(a, .{});
@@ -2008,6 +2516,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -2024,7 +2533,9 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             in_f.close(io);
             child.stdin = null;
         }
+        const group_pid = child.id;
         child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         if (stderr_cap) |*cap| {
             cap.finish();
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
@@ -2134,6 +2645,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -2150,7 +2662,9 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
             in_f.close(io);
             child.stdin = null;
         }
+        const group_pid = child.id;
         child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         if (stderr_cap) |*cap| {
             cap.finish();
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
@@ -2373,6 +2887,8 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 runClaudeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
             } else if (std.mem.eql(u8, rt, "pi")) {
                 runPiLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+            } else if (std.mem.eql(u8, rt, opencode.runtime_id)) {
+                runOpenCodeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
             } else {
                 sink.outcome.failed = true;
                 sink.outcome.error_message = std.fmt.allocPrint(a, "Runtime '{s}' live runner is not active on this host yet.", .{rt}) catch &.{};
@@ -2802,4 +3318,251 @@ test "runAgyLive recovers historical messages via session/load replay suppressio
     try std.testing.expect(std.mem.indexOf(u8, tl, "Recovered history alpha-42!") != null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "STALE_REPLAY_MUST_NOT_DUPLICATE") == null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "thought_signature mismatch") == null);
+}
+
+
+test "run cancel terminates the runtime process group, including grandchildren" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/agy-cancel-test\",\"Name\":\"AgyCancel\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+    const tc_params = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"AGY Cancel\",\"Runtime\":\"agy\"}}", .{parsed_p.value.ID});
+    defer a.free(tc_params);
+    const t = try d.dispatchRpc("thread.create", "", tc_params, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+
+    // Mock AGY binary: on session/prompt it starts a grandchild that holds no
+    // pipe of the turn, records the grandchild pid, and then waits for input.
+    const pid_path = try std.fs.path.join(a, &.{ cwd, "grandchild.pid" });
+    defer a.free(pid_path);
+    const script = try std.mem.concat(a, u8, &.{
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  rest=${line#*\"id\":}; id=${rest%%[!0-9]*}
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+        \\    *'"method":"session/new"'*)
+        \\      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"cancel-sid\"}}" ;;
+        \\    *'"method":"session/prompt"'*)
+        \\      sleep 300 </dev/null >/dev/null 2>&1 &
+        \\      echo $! > '
+        ,
+        pid_path,
+        \\.tmp'
+        \\      mv '
+        ,
+        pid_path,
+        \\.tmp' '
+        ,
+        pid_path,
+        \\'
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    });
+    defer a.free(script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-agy", .data = script });
+    const mock_exe = try std.fs.path.join(a, &.{ cwd, "mock-agy" });
+    defer a.free(mock_exe);
+    const mock_z = try a.dupeSentinel(u8, mock_exe, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast(parsed_t.value.ID),
+        .run_id = @constCast("run-cancel-tree"),
+        .writer_id = @constCast("w-cancel"),
+        .epoch = 1,
+        .runtime = @constCast("agy"),
+        .model = @constCast(""),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast(cwd),
+        .prompt = @constCast("start a grandchild"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = spec.thread_id,
+        .run_id = spec.run_id,
+        .runtime_id = "agy",
+        .epoch = 0,
+    };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+    const Runner = struct {
+        fn run(ra: Allocator, rd: *Daemon, rspec: *const LiveTurnSpec, exe: []const u8, rsink: *LiveSink) void {
+            runAgyLive(ra, rd, rspec, exe, rsink) catch {};
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Runner.run, .{ a, d, &spec, mock_exe, &sink });
+
+    var gpid: std.c.pid_t = 0;
+    var spin: usize = 0;
+    while (spin < 1000 and gpid <= 0) : (spin += 1) {
+        if (tmp.dir.readFileAlloc(io, "grandchild.pid", a, .limited(64))) |raw| {
+            defer a.free(raw);
+            gpid = std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, raw, " \r\n"), 10) catch 0;
+        } else |_| {}
+        if (gpid <= 0) std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    if (gpid <= 0) {
+        d.cancelActiveRun(spec.run_id);
+        th.join();
+        return error.GrandchildNotStarted;
+    }
+    try std.testing.expect(std.c.kill(gpid, @enumFromInt(0)) == 0);
+
+    d.cancelActiveRun(spec.run_id);
+    th.join();
+
+    var gone = false;
+    spin = 0;
+    while (spin < 300) : (spin += 1) {
+        if (!processAlive(gpid)) {
+            gone = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    if (!gone) _ = std.c.kill(gpid, std.c.SIG.KILL);
+    try std.testing.expect(gone);
+}
+
+/// True while pid names a process that is not a zombie. A killed grandchild is
+/// reparented to init, so it can stay a zombie for a short time.
+fn processAlive(pid: std.c.pid_t) bool {
+    if (std.c.kill(pid, @enumFromInt(0)) != 0) return false;
+    if (builtin.os.tag != .linux) return true;
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return true;
+    var stat_buf: [512]u8 = undefined;
+    const stat = std.Io.Dir.cwd().readFile(std.testing.io, path, &stat_buf) catch return false;
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return true;
+    if (close + 2 >= stat.len) return true;
+    const state = stat[close + 2];
+    return state != 'Z' and state != 'X';
+}
+
+test "codex turn with a custom chat provider reaches the upstream through the daemon proxy" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const http = @import("../net/http.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Fake Chat Completions upstream. It records the auth headers it gets.
+    const Upstream = struct {
+        auth_buf: [64]u8 = undefined,
+        auth_len: usize = 0,
+        saw_proxy_token: bool = false,
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const auth = req.header("Authorization") orelse "";
+            const n = @min(auth.len, self.auth_buf.len);
+            @memcpy(self.auth_buf[0..n], auth[0..n]);
+            self.auth_len = n;
+            self.saw_proxy_token = req.header(providers.proxy_token_header) != null;
+            http.LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 200, "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"hello from upstream\"}}]}\n\ndata: [DONE]\n\n");
+        }
+    };
+    var upstream: Upstream = .{};
+    const up_srv = try http.LoopbackServer.start(a, &upstream, Upstream.handle);
+    defer up_srv.stop();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    defer providers.stopSharedProxy();
+    const settings = try std.fmt.allocPrint(a, "{{\"settings\":{{\"model_providers\":[{{\"id\":\"fake\",\"api\":\"openai-completions\",\"base_url\":\"http://127.0.0.1:{d}/v1\",\"api_key\":\"sk-upstream\",\"enabled\":true,\"models\":[{{\"id\":\"fake-chat\",\"enabled\":true}}]}}]}}}}", .{up_srv.port});
+    d.allocator.free(d.settings_json);
+    d.settings_json = settings;
+
+    // Mock Codex: record argv, read the initialize request, then exit.
+    const args_path = try std.fs.path.join(a, &.{ cwd, "codex-args.txt" });
+    defer a.free(args_path);
+    const script = try std.fmt.allocPrint(a, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{s}'\nread -r line\nexit 0\n", .{args_path});
+    defer a.free(script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-codex", .data = script });
+    const mock_exe = try std.fs.path.join(a, &.{ cwd, "mock-codex" });
+    defer a.free(mock_exe);
+    const mock_z = try a.dupeSentinel(u8, mock_exe, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast("t-proxy"),
+        .run_id = @constCast("run-proxy"),
+        .writer_id = @constCast("w-proxy"),
+        .epoch = 1,
+        .runtime = @constCast("codex"),
+        .model = @constCast("fake-chat"),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast(cwd),
+        .prompt = @constCast("hi"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    var sink: LiveSink = .{ .a = a, .daemon = d, .thread_id = spec.thread_id, .run_id = spec.run_id, .runtime_id = "codex", .epoch = 0 };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+    var guard: thread_lock.TurnLockGuard = .{ .allocator = a, .lock_dir = &.{} };
+    defer guard.release();
+    runCodexLive(a, d, &spec, mock_exe, &sink, &guard) catch {};
+
+    // The daemon pointed Codex at its proxy.
+    const args = try tmp.dir.readFileAlloc(io, "codex-args.txt", a, .limited(1 << 16));
+    defer a.free(args);
+    const url_key = "model_providers.kephal-fake.base_url=\"";
+    const url_at = (std.mem.indexOf(u8, args, url_key) orelse return error.NoProxyRoute) + url_key.len;
+    const url_end = std.mem.indexOfScalarPos(u8, args, url_at, '"') orelse return error.NoProxyRoute;
+    const tok_key = "\" = \"";
+    const tok_at = (std.mem.indexOf(u8, args, tok_key) orelse return error.NoProxyToken) + tok_key.len;
+    const tok_end = std.mem.indexOfScalarPos(u8, args, tok_at, '"') orelse return error.NoProxyToken;
+    try std.testing.expect(std.mem.indexOf(u8, args, "model_provider=\"kephal-fake\"") != null);
+
+    // A Codex Responses request to that URL reaches the upstream with the key swapped in.
+    const req_url = try std.fmt.allocPrint(a, "{s}/responses", .{args[url_at..url_end]});
+    defer a.free(req_url);
+    var resp = try http.fetch(a, .{
+        .method = "POST",
+        .url = req_url,
+        .headers = &.{.{ .name = providers.proxy_token_header, .value = args[tok_at..tok_end] }},
+        .body = "{\"model\":\"fake-chat\",\"input\":\"hi\",\"stream\":true}",
+        .timeout_ms = 5000,
+    });
+    defer resp.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "hello from upstream") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "response.completed") != null);
+    try std.testing.expectEqualStrings("Bearer sk-upstream", upstream.auth_buf[0..upstream.auth_len]);
+    try std.testing.expect(!upstream.saw_proxy_token);
 }

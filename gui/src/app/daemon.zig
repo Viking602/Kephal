@@ -101,7 +101,8 @@ pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []con
         if (!should_replace) return;
 
         // Gracefully shut down the idle outdated daemon before launching the newer binary.
-        if (client.typed(bool, a, "shutdown", "", null, 1500)) |stopped| {
+        // prepare_restart checks for work and stops in one locked step; it refuses a busy daemon.
+        if (client.typed(bool, a, "daemon.prepare_restart", "", null, 1500)) |stopped| {
             stopped.deinit();
             const wait_end = std.Io.Clock.awake.now(io).toMilliseconds() + 4000;
             var exited = false;

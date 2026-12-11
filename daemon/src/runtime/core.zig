@@ -237,6 +237,34 @@ pub const ApprovalGate = struct {
             self.cv.waitTimeout(io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(@min(deadline - now, 100)), .clock = .awake } }) catch {};
         }
     }
+    /// Same as `waitDecision`, but when `slice_ms` passes with no decision it
+    /// returns `.pending` and keeps the entry. A caller that must also watch
+    /// for run cancellation waits in short slices, and calls `forget` when it
+    /// stops waiting.
+    pub fn waitSlice(self: *ApprovalGate, a: Allocator, id: []const u8, slice_ms: i64) ApprovalDecision {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + slice_ms;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (true) {
+            const cur = self.pending.get(id) orelse return .deny;
+            if (cur != .pending) {
+                if (self.pending.fetchRemove(id)) |kv| a.free(kv.key);
+                return cur;
+            }
+            const now = std.Io.Clock.awake.now(io).toMilliseconds();
+            if (now >= deadline) return .pending;
+            self.cv.waitTimeout(io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(@min(deadline - now, 100)), .clock = .awake } }) catch {};
+        }
+    }
+
+    /// Remove `id` without a decision. A later `resolve` for `id` returns false.
+    pub fn forget(self: *ApprovalGate, a: Allocator, id: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.pending.fetchRemove(id)) |kv| a.free(kv.key);
+    }
 };
 
 // ── Reusable Warm Process Pool (shared across Codex, Claude, Pi, ACP) ────────
@@ -417,4 +445,18 @@ test "runtime core: UUIDv4, ApprovalGate, NdjsonScanner, and ProfileMaterializer
     var env = try materializeProfileEnv(a, "codex", "/tmp/d", "t1", "tok", "http://127.0.0.1:9999", "pt");
     defer env.deinit(a);
     try std.testing.expectEqualStrings("codex", env.env.get("KEPHAL_RUNTIME").?);
+}
+
+test "ApprovalGate.waitSlice keeps an undecided entry, and forget removes it" {
+    const a = std.testing.allocator;
+    var gate: ApprovalGate = .{};
+    defer gate.deinit(a);
+    try gate.register(a, "apr-2");
+    try std.testing.expectEqual(ApprovalDecision.pending, gate.waitSlice(a, "apr-2", 10));
+    // The entry survived the empty slice, so a late decision still arrives.
+    try std.testing.expect(gate.resolve("apr-2", .allow_always));
+    try std.testing.expectEqual(ApprovalDecision.allow_always, gate.waitSlice(a, "apr-2", 10));
+    try gate.register(a, "apr-3");
+    gate.forget(a, "apr-3");
+    try std.testing.expect(!gate.resolve("apr-3", .deny));
 }
