@@ -139,6 +139,23 @@ pub const Scene = struct {
         if (s.active_clip == none) return error.ClipUnderflow;
         s.active_clip = s.clips.items[s.active_clip].parent;
     }
+    /// Update a previously pushed clip rectangle and refresh derived bounds/keys
+    /// for it and any descendant clips pushed after `clip_idx`.
+    pub fn updateClipRect(s: *Scene, clip_idx: usize, q: Rect) void {
+        if (clip_idx >= s.clips.items.len) return;
+        const full = Box.full(s.width, s.height);
+        const root_clip = &s.clips.items[clip_idx];
+        root_clip.rect = q;
+        root_clip.key = hash(hash(if (root_clip.parent == none) 0 else s.clips.items[root_clip.parent].key, q), root_clip.radius);
+        const root_parent = if (root_clip.parent == none) full else s.clips.items[root_clip.parent].bounds;
+        root_clip.bounds = root_parent.intersect(bounds(q, 0));
+        for (s.clips.items[clip_idx + 1 ..]) |*child| {
+            const p_bounds = if (child.parent == none) full else s.clips.items[child.parent].bounds;
+            const p_key = if (child.parent == none) 0 else s.clips.items[child.parent].key;
+            child.bounds = p_bounds.intersect(bounds(child.rect, 0));
+            child.key = hash(hash(p_key, child.rect), child.radius);
+        }
+    }
     /// Append an independent overlay in paint order after the workbench.
     pub fn appendScene(s: *Scene, overlay: *const Scene) !void {
         const item_base = s.items.items.len;

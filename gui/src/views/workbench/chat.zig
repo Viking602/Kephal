@@ -47,11 +47,16 @@ const AgentSummary = struct {
         if (status == .failed) summary.failed += 1;
     }
 };
+const TurnFold = struct {
+    tween: b.core.motion.Tween,
+    open: bool,
+};
 const Segment = struct {
     kind: Kind = .entry,
     start: usize,
     end: usize,
     key: u64,
+    parent_turn: u64 = 0,
     calls: usize = 0,
     edits: usize = 0,
     subagents: AgentSummary = .{},
@@ -311,6 +316,11 @@ pub const State = struct {
     known_entries: Set = .empty,
     arrival_times: std.AutoHashMapUnmanaged(u64, f64) = .empty,
     disclosure_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
+    turn_folds: std.AutoHashMapUnmanaged(u64, TurnFold) = .empty,
+    fn turnFoldProgress(s: *const State, key: u64, want_open: bool) f32 {
+        if (s.turn_folds.get(key)) |tf| return std.math.clamp(@as(f32, @floatCast(tf.tween.value)), 0, 1);
+        return if (want_open) 1 else 0;
+    }
     pub fn init(a: std.mem.Allocator) !State {
         var list = b.core.virtual_list.VirtualList.init(a);
         list.setEstimatedHeight(44);
@@ -389,6 +399,7 @@ pub const State = struct {
         s.row_heights.deinit(a);
         s.arrival_times.deinit(a);
         s.disclosure_heights.deinit(a);
+        s.turn_folds.deinit(a);
     }
 };
 pub fn entryKey(thread: []const u8, e: b.p.Entry) u64 {
@@ -759,8 +770,14 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             if (tail.live and tail.kind != .tools) s.markdown.streaming_key = tail.key;
             s.show_now = !tail.live or s.live_collapsed.contains(header.key);
         } else s.show_now = true;
-        if (!s.live_collapsed.contains(header.key)) {
-            try s.segments.appendSlice(a, body);
+        const want_open = !s.live_collapsed.contains(header.key);
+        const fold_p = s.turnFoldProgress(header.key, want_open);
+        if (want_open or fold_p > 0.001) {
+            for (body) |g| {
+                var child = g;
+                child.parent_turn = header.key;
+                try s.segments.append(a, child);
+            }
         }
         return;
     }
@@ -805,8 +822,14 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     }
     if (has_receipt) {
         try s.segments.append(a, header);
-        if (s.expanded.contains(header.key)) for (body, 0..) |g, i| {
-            if (!outsideReceipt(entries[g.start], i, first_reply, steered)) try s.segments.append(a, g);
+        const want_open = s.expanded.contains(header.key);
+        const fold_p = s.turnFoldProgress(header.key, want_open);
+        if (want_open or fold_p > 0.001) for (body, 0..) |g, i| {
+            if (!outsideReceipt(entries[g.start], i, first_reply, steered)) {
+                var child = g;
+                child.parent_turn = header.key;
+                try s.segments.append(a, child);
+            }
         };
     }
     for (body, 0..) |g, i| if (outsideReceipt(entries[g.start], i, first_reply, steered)) try s.segments.append(a, g);
@@ -1272,6 +1295,53 @@ fn timeLabel(f: *b.Frame, seconds: i64, en: []const u8, zh: []const u8) ![]const
     return if (f.s.language == .en) std.fmt.allocPrint(f.c.temp(), "{s} {d} second{s}", .{ en, seconds, if (seconds == 1) "" else "s" }) else std.fmt.allocPrint(f.c.temp(), "{s} {d} 秒", .{ zh, seconds });
 }
 
+fn startTurnFold(f: *b.Frame, key: u64, open: bool) !void {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const target: f64 = if (open) 1 else 0;
+    const cur: f64 = s.turnFoldProgress(key, !open);
+    const snap = c.paused() or c.instant_transition or c.scheduler.reduce_motion;
+    const dur: f64 = if (snap) 0 else if (open) 0.24 else 0.19;
+    const ease: b.core.motion.Easing = if (open) .disclosureOpen else .easeInOut;
+    const tw = b.core.motion.Tween.init(if (snap) target else cur, target, dur, ease);
+    try s.turn_folds.put(f.s.allocator, key, .{ .tween = tw, .open = open });
+    if (tw.active and !c.paused()) c.animate();
+}
+
+fn stepTurnFolds(f: *b.Frame) void {
+    const c = f.c;
+    const s = &f.s.timeline;
+    if (s.turn_folds.count() == 0) return;
+    var done_closed: [16]u64 = undefined;
+    var done_count: usize = 0;
+    var done_open: [16]u64 = undefined;
+    var done_open_count: usize = 0;
+    var it = s.turn_folds.iterator();
+    while (it.next()) |entry| {
+        const tf = entry.value_ptr;
+        const was_active = tf.tween.active;
+        if (c.paused() or c.instant_transition or c.scheduler.reduce_motion) {
+            tf.tween.snap();
+        } else {
+            _ = tf.tween.step(c.dt);
+        }
+        if (tf.tween.active) {
+            if (!c.paused()) c.animate();
+        } else if (!tf.open and done_count < done_closed.len) {
+            done_closed[done_count] = entry.key_ptr.*;
+            done_count += 1;
+        } else if (tf.open and !was_active and done_open_count < done_open.len) {
+            done_open[done_open_count] = entry.key_ptr.*;
+            done_open_count += 1;
+        }
+    }
+    for (done_open[0..done_open_count]) |k| _ = s.turn_folds.remove(k);
+    if (done_count > 0) {
+        for (done_closed[0..done_count]) |k| _ = s.turn_folds.remove(k);
+        s.revision = null;
+    }
+}
+
 fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const c = f.c;
     const p = c.palette;
@@ -1280,8 +1350,10 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
         if ((try c.control(g.key, head, true)).clicked) {
             if (g.live) {
                 try toggle(&f.s.timeline.live_collapsed, f, g.key);
+                try startTurnFold(f, g.key, !f.s.timeline.live_collapsed.contains(g.key));
             } else {
                 try toggle(&f.s.timeline.expanded, f, g.key);
+                try startTurnFold(f, g.key, f.s.timeline.expanded.contains(g.key));
             }
             f.s.timeline.revision = null;
         }
@@ -1325,13 +1397,16 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     if (g.live) {
         if (g.expandable) {
             const open = !f.s.timeline.live_collapsed.contains(g.key);
-            try b.live_shimmer.paintChevron(c, rect(x + 3, r.y + 7, 12, 12), try c.spring(b.keyId(g.key, "live.fold"), if (open) 1 else 0));
+            try b.live_shimmer.paintChevron(c, rect(x + 3, r.y + 7, 12, 12), f.s.timeline.turnFoldProgress(g.key, open));
         }
     } else {
         if (timed and g.calls > 0) try meta(f, &x, bar, try countLabel(f, .tools, g.calls), p.text_muted);
         if (g.edits > 0) try meta(f, &x, bar, try countLabel(f, .edits, g.edits), p.text_muted);
         if ((timed or g.calls > 0) and g.notes > 0) try meta(f, &x, bar, try countLabel(f, .thoughts, g.notes), p.text_muted);
-        if (g.expandable) try b.live_shimmer.paintChevron(c, rect(x + 3, r.y + 7, 12, 12), try c.spring(b.keyId(g.key, "fold"), if (f.s.timeline.expanded.contains(g.key)) 1 else 0));
+        if (g.expandable) {
+            const open = f.s.timeline.expanded.contains(g.key);
+            try b.live_shimmer.paintChevron(c, rect(x + 3, r.y + 7, 12, 12), f.s.timeline.turnFoldProgress(g.key, open));
+        }
     }
     const ink = if (!p.dark and p.preset == .spring_missive) b.ui.theme.withAlpha(b.ui.theme.hex(0xE5E0D3), 0.82) else b.ui.theme.withAlpha(p.border, 0.62);
     try c.box(rect(r.x, r.y + 31, r.w, 1), 0, ink);
@@ -2814,6 +2889,17 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         s.rows_painted -= 1;
         return; // End padding inside the clipped timeline.
     }
+    const turn_fold_p: f32 = if (i < total and s.segments.items[i].parent_turn != 0)
+        s.turnFoldProgress(s.segments.items[i].parent_turn, true)
+    else
+        1.0;
+    const folding_turn = turn_fold_p < 0.999;
+    var fold_clip_idx: ?usize = null;
+    if (folding_turn) {
+        fold_clip_idx = c.scene.clips.items.len;
+        try c.scene.pushClip(c.pixels(rect(row_rect.x, r.y, row_rect.w, 100000)), 0);
+    }
+    defer if (fold_clip_idx != null) c.scene.popClip() catch {};
     const row_first_item = c.scene.items.items.len;
     const row_first_clip = c.scene.clips.items.len;
     var arrival_key: ?u64 = null;
@@ -2942,7 +3028,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     }
 
     // Incoming rows rise four DIP while fading in.
-    if (arrival_key) |ak| {
+    if (!folding_turn) if (arrival_key) |ak| {
         if (s.arrival_times.get(ak)) |started| {
             const dt_arr = c.now - started;
             if (dt_arr < 0.18 and motionAllowed(f)) {
@@ -2953,7 +3039,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 _ = s.arrival_times.remove(ak);
             }
         }
-    }
+    };
 
     const row_gap: f32 = if (i >= now_end and i < queue_end)
         (if (i + 1 < queue_end) @as(f32, 10) else @as(f32, 6))
@@ -2962,7 +3048,18 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const content_h = h + row_gap;
     const rk = rowKeyFor(f, s, failed_run, has_recovery, index, total, approval_end, recovery_end, now_end, queue_end);
     try s.row_heights.put(f.s.allocator, rk, content_h);
-    h = content_h + top_pad;
+    if (folding_turn) {
+        const anim_content_h = content_h * turn_fold_p;
+        const slide_y = -(1 - turn_fold_p) * 8 * c.scale;
+        const op = std.math.clamp(turn_fold_p * 1.15, 0, 1);
+        c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, slide_y, 1, 1, 0, 0, op);
+        if (fold_clip_idx) |ci| {
+            c.scene.updateClipRect(ci, c.pixels(rect(row_rect.x, r.y, row_rect.w, @max(0, anim_content_h))));
+        }
+        h = anim_content_h + top_pad;
+    } else {
+        h = content_h + top_pad;
+    }
     if (@abs(row_rect.h - h) > 0.1) {
         s.paint_offset += h - row_rect.h;
         try s.measurements.append(f.s.allocator, .{ .index = index, .height = h });
@@ -3336,6 +3433,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.known_entries.clearRetainingCapacity();
         s.arrival_times.clearRetainingCapacity();
         s.disclosure_heights.clearRetainingCapacity();
+        s.turn_folds.clearRetainingCapacity();
         s.revision = null;
         s.first_seq = null;
         s.measured_tail = @splat(null);
@@ -3385,6 +3483,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.run_key = active_key;
         s.revision = null;
     }
+    stepTurnFolds(f);
     if (s.revision != f.store.dirty_chat) {
         s.approvals.clearRetainingCapacity();
         for (f.snap.Approvals orelse &.{}, 0..) |a, i| {
@@ -3499,22 +3598,30 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
         const k = rowKeyFor(f, s, failed_run, has_recovery, idx, total, approval_end, recovery_end, now_end, queue_end);
         const row_top: f32 = if (idx == 0) top_pad else 0;
         const slot_changed = idx >= old_len or s.row_keys.items[idx] != k;
+        const hist_off: usize = @intFromBool(s.history_slot);
+        const i = idx -| hist_off;
+        const parent_turn: u64 = if (idx >= hist_off and i < total) s.segments.items[i].parent_turn else 0;
+        const has_turn_fold = parent_turn != 0 and s.turn_folds.contains(parent_turn);
+        const turn_fp: f32 = if (has_turn_fold) s.turnFoldProgress(parent_turn, true) else 1.0;
         if (idx == tail) {
             s.list.updateItemHeight(idx, 8);
         } else if (s.history_slot and idx == 0) {
             s.list.updateItemHeight(0, top_pad + @as(f32, if (f.store.has_older) 44 else 0));
         } else if (slot_changed) {
             if (s.row_heights.get(k)) |known| {
-                s.list.updateItemHeight(idx, known + row_top);
+                s.list.updateItemHeight(idx, known * turn_fp + row_top);
             } else {
-                const i = idx - @intFromBool(s.history_slot);
                 const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
                     26 + semanticGap(f, s, i, total)
                 else if (s.show_now and i >= recovery_end and i < now_end)
                     32 + 14
                 else
                     44;
-                s.list.updateItemHeight(idx, est + row_top);
+                s.list.updateItemHeight(idx, est * turn_fp + row_top);
+            }
+        } else if (has_turn_fold) {
+            if (s.row_heights.get(k)) |known| {
+                s.list.updateItemHeight(idx, known * turn_fp + row_top);
             }
         } else if (idx == 0 and old_top_pad != top_pad) {
             if (s.row_heights.get(k)) |known| {
@@ -3977,4 +4084,108 @@ test "queued bubble stays pixel-locked with zero paint_offset while reasoning, t
             try std.testing.expectApproxEqAbs(base_y, cur_y, 0.5);
         }
     }
+}
+
+test "completed turn progress header animates smoothly on both expand and collapse" {
+    const a = std.testing.allocator;
+    const t_inst = try b.ui.tester.Tester.init(a, 1000, 700, false);
+    defer t_inst.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .zh_CN;
+    work.chat_font_size = 14;
+
+    const snap =
+        \\{"CutoffSeq":10,"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t1","ProjectID":"p1","Title":"Done Turn"}],"Timeline":[
+        \\  {"ID":"u1","Seq":1,"RunID":"run-1","Kind":"input","Text":"Fix it"},
+        \\  {"ID":"r1","Seq":2,"RunID":"run-1","Kind":"reasoning","StartedAt":"2026-12-10T23:50:00Z","EndedAt":"2026-12-10T23:50:03Z","Text":"Detailed reasoning paragraph explaining the root cause and design."},
+        \\  {"ID":"tl1","Seq":3,"RunID":"run-1","Kind":"tool","Title":"read","Status":"completed","Text":"{\"path\":\"gui/src/main.zig\"}"},
+        \\  {"ID":"a1","Seq":4,"RunID":"run-1","Kind":"assistant","Title":"pi","StartedAt":"2026-12-10T23:50:04Z","EndedAt":"2026-12-10T23:50:05Z","Text":"All fixed!"}
+        \\]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap), "t1");
+
+    const viewport = rect(0, 0, 1000, 700);
+    var now: f64 = 1.0;
+    const tk = turnKey("t1", "run-1");
+    for (0..3) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    // Collapsed initially: [input, turn header, assistant reply] = 3 segments
+    try std.testing.expectEqual(@as(usize, 3), work.timeline.segments.items.len);
+
+    // Click turnHeader to expand!
+    const hdr = for (t_inst.ctx.layout.regions.items) |reg| {
+        if (reg.id == tk) break reg.rect;
+    } else return error.MissingTurnHeader;
+    const cx: i32 = @intFromFloat(hdr.x + 40);
+    const cy: i32 = @intFromFloat(hdr.y + 12);
+    try t_inst.ctx.platformEvent(.{ .pointer_down = .{ .at = .{ .x = cx, .y = cy }, .button = .left } });
+    try t_inst.ctx.platformEvent(.{ .pointer_up = .{ .at = .{ .x = cx, .y = cy }, .button = .left } });
+    now += 1.0 / 60.0;
+    try t_inst.ctx.beginFrame(1000, 700, 1, now);
+    _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+    _ = try t_inst.ctx.finishFrame(false);
+    try std.testing.expect(work.timeline.expanded.contains(tk));
+    try std.testing.expect(work.timeline.turn_folds.contains(tk));
+
+    // Mid-expand (3 frames = ~50ms of 240ms): child rows are mounted and strictly between 0 and full height!
+    for (0..3) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    try std.testing.expectEqual(@as(usize, 5), work.timeline.segments.items.len);
+    const mid_p = work.timeline.turnFoldProgress(tk, true);
+    try std.testing.expect(mid_p > 0.1 and mid_p < 0.90);
+    const mid_h = work.timeline.list.rowHeight(2);
+    try std.testing.expect(t_inst.ctx.needsFrame());
+
+    // Complete expand (~300ms): reaches full natural height (larger than mid_h) and settles.
+    for (0..20) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    const full_h = work.timeline.list.rowHeight(2);
+    try std.testing.expect(full_h > mid_h + 5);
+
+    // Click turnHeader again to collapse: animates back down smoothly before unmounting!
+    try t_inst.ctx.platformEvent(.{ .pointer_down = .{ .at = .{ .x = cx, .y = cy }, .button = .left } });
+    try t_inst.ctx.platformEvent(.{ .pointer_up = .{ .at = .{ .x = cx, .y = cy }, .button = .left } });
+    now += 1.0 / 60.0;
+    try t_inst.ctx.beginFrame(1000, 700, 1, now);
+    _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+    _ = try t_inst.ctx.finishFrame(false);
+    try std.testing.expect(!work.timeline.expanded.contains(tk));
+
+    // Mid-collapse (5 frames = ~83ms of 190ms): rows remain mounted while shrinking!
+    for (0..5) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    try std.testing.expectEqual(@as(usize, 5), work.timeline.segments.items.len);
+    const col_p = work.timeline.turnFoldProgress(tk, false);
+    try std.testing.expect(col_p > 0.05 and col_p < 0.95);
+    try std.testing.expect(work.timeline.list.rowHeight(2) < full_h - 5);
+
+    // Finish collapse (~250ms): child rows unmount cleanly back to 3 segments.
+    for (0..18) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    try std.testing.expectEqual(@as(usize, 3), work.timeline.segments.items.len);
 }
