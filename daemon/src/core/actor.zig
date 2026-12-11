@@ -2663,7 +2663,11 @@ pub const Daemon = struct {
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
             if (p.value.ThreadID.len == 0) return error.InvalidParams;
+            // A live writer lease also counts: the run of another client's turn may not be in SQLite yet.
+            if (self.thread_leases.contains(p.value.ThreadID)) return error.ThreadRunning;
             try self.store.deleteThread(p.value.ThreadID);
+            _ = self.pty.closeSession(p.value.ThreadID);
+            deleteThreadLockFile(a, self.data_dir, p.value.ThreadID);
             const seq = try self.store.emitEvent("ThreadDeleted", "host", p.value.ThreadID, "", 0, null);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
             self.broadcastDelta(seq, .{ .threads = true }, p.value.ThreadID, .event_meta, p.value.ThreadID);
@@ -3540,9 +3544,19 @@ pub const Daemon = struct {
         write_mu: std.Io.Mutex = .init,
     };
 
+    /// The per-thread turn lock file that `thread_lock` leaves in `<data_dir>/locks` after a run.
+    fn deleteThreadLockFile(a: Allocator, data_dir: []const u8, thread_id: []const u8) void {
+        if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return;
+        var name_buf: [64]u8 = undefined;
+        const name = thread_lock.hashKeyHex("thread", thread_id, &name_buf);
+        const path = std.fs.path.join(a, &.{ data_dir, "locks", name }) catch return;
+        defer a.free(path);
+        std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
+    }
+
     fn rpcErrorCode(err: anyerror) []const u8 {
         return switch (err) {
-            error.Conflict => "conflict",
+            error.Conflict, error.ThreadRunning => "conflict",
             error.InvalidParams => "invalid_params",
             error.NotFound => "not_found",
             else => "operation_failed",
@@ -4334,6 +4348,172 @@ test "Image-only run.send persists attachments on run/timeline and global run or
     try std.testing.expect(std.mem.indexOf(u8, snap.body, pr.value.ID) != null);
     try std.testing.expect(std.mem.indexOf(u8, snap.body, "\"mimeType\":\"image/png\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, snap.body, "\"path\":\"/tmp/shot.png\"") != null);
+}
+
+const c_sqlite = @import("../c_libs.zig").sqlite;
+
+/// Rows that name the thread in any table with a `*thread_id` column, rows that name one of its runs
+/// (captured in `temp.owned_runs` before the delete) in any table with a `*run_id` column, and its
+/// `threads` row. The `ThreadDeleted` event is the tombstone that clients replay, so it is not counted.
+fn issue16OwnedRows(a: Allocator, db: *c_sqlite.Db, thread_id: []const u8) !i64 {
+    var pairs: std.ArrayList([2][]u8) = .empty;
+    defer {
+        for (pairs.items) |pair| for (pair) |s| a.free(s);
+        pairs.deinit(a);
+    }
+    {
+        const sql = "SELECT m.name, p.name FROM sqlite_master m JOIN pragma_table_info(m.name) p " ++
+            "WHERE m.type='table' AND (p.name LIKE '%thread_id' OR p.name LIKE '%run_id')";
+        var stmt: ?*c_sqlite.Stmt = null;
+        if (c_sqlite.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != c_sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = c_sqlite.sqlite3_finalize(stmt.?);
+        while (c_sqlite.sqlite3_step(stmt.?) == c_sqlite.ROW) {
+            const table = try a.dupe(u8, c_sqlite.columnSlice(stmt.?, 0));
+            errdefer a.free(table);
+            try pairs.append(a, .{ table, try a.dupe(u8, c_sqlite.columnSlice(stmt.?, 1)) });
+        }
+    }
+    try std.testing.expect(pairs.items.len >= 18);
+    var total = try issue16Scalar(db, "SELECT COUNT(*) FROM threads WHERE id=?1", thread_id);
+    for (pairs.items) |pair| {
+        const by_thread = std.mem.endsWith(u8, pair[1], "thread_id");
+        const sql = try std.fmt.allocPrint(a, "SELECT COUNT(*) FROM \"{s}\" WHERE \"{s}\" {s}{s}", .{
+            pair[0],
+            pair[1],
+            if (by_thread) "=?1" else "IN (SELECT run_id FROM temp.owned_runs WHERE thread_id=?1)",
+            if (std.mem.eql(u8, pair[0], "events")) " AND kind<>'ThreadDeleted'" else "",
+        });
+        defer a.free(sql);
+        total += try issue16Scalar(db, sql, thread_id);
+    }
+    return total;
+}
+
+fn issue16Scalar(db: *c_sqlite.Db, sql: []const u8, bind: []const u8) !i64 {
+    var stmt: ?*c_sqlite.Stmt = null;
+    if (c_sqlite.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != c_sqlite.OK) return error.SqlitePrepareFailed;
+    defer _ = c_sqlite.sqlite3_finalize(stmt.?);
+    try c_sqlite.bindText(stmt.?, 1, bind);
+    if (c_sqlite.sqlite3_step(stmt.?) != c_sqlite.ROW) return error.SqliteStepFailed;
+    return c_sqlite.sqlite3_column_int64(stmt.?, 0);
+}
+
+test "Issue #16: thread.delete removes every row of a stopped thread and refuses a thread with an active run" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", ":memory:");
+    defer d.deinit();
+    const db = d.store.db;
+
+    const pr = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/issue16\",\"Name\":\"Issue16\"}", false);
+    defer pr.deinit(a);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, pr.body);
+    defer pp.deinit();
+
+    // gone: deleted. kept: has an active run, is refused, and must stay complete.
+    // worker: the subagent child of a task of gone; it stays as a thread of its own.
+    var ids: [3][]u8 = undefined;
+    for (&ids, [_][]const u8{ "Gone", "Kept", "Worker" }) |*id, title| {
+        const tc = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"{s}\",\"Runtime\":\"codex\"}}", .{ pp.value.ID, title });
+        defer a.free(tc);
+        const t = try d.dispatchRpc("thread.create", "", tc, false);
+        defer t.deinit(a);
+        const pt = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+        defer pt.deinit();
+        id.* = try a.dupe(u8, pt.value.ID);
+    }
+    defer for (ids) |id| a.free(id);
+    const gone, const kept, const worker = ids;
+
+    // The first send starts a run; the second send to gone waits as a queued message. Both carry an attachment.
+    for ([_][]const u8{ gone, gone, kept }, 0..) |tid, i| {
+        const sp = try std.fmt.allocPrint(a,
+            \\{{"ThreadID":"{s}","Text":"message {d}","Attachments":[{{"name":"shot.png","path":"/tmp/shot.png","sizeBytes":1234}}]}}
+        , .{ tid, i });
+        defer a.free(sp);
+        const sr = try d.dispatchRpc("run.send", "", sp, false);
+        sr.deinit(a);
+    }
+    try std.testing.expectEqual(@as(i64, 1), try issue16Scalar(db, "SELECT COUNT(*) FROM runs WHERE thread_id=?1 AND state='queued'", gone));
+
+    // Rows in every other thread-keyed table, as a database upgraded from the Go app holds them.
+    for ([_][]const u8{ gone, kept }, [_][]const u8{ worker, kept }) |tid, task_worker| {
+        const seed_run = try std.fmt.allocPrint(a, "seed-{s}", .{tid});
+        defer a.free(seed_run);
+        try d.store.upsertRun(seed_run, tid, "completed", 1, "{}", "{}");
+        try d.store.upsertTimelineEntry(seed_run, tid, seed_run, 1, "{\"Kind\":\"user\",\"Text\":\"seed\"}");
+        const sql = try std.fmt.allocPrintSentinel(a,
+            \\INSERT INTO tasks(id,source_thread_id,target_thread_id,worker_thread_id,ordinal,data) VALUES('task-{[t]s}','{[t]s}','{[t]s}','{[w]s}',1,'{{}}');
+            \\INSERT INTO messages(id,task_id,sender_thread_id,target_thread_id,kind) VALUES('msg-{[t]s}','task-{[t]s}','{[t]s}','{[t]s}','request');
+            \\INSERT INTO mailbox_notes(id,task_id,sender_thread_id,target_thread_id) VALUES('note-{[t]s}','task-{[t]s}','{[t]s}','{[t]s}');
+            \\INSERT INTO reviews(id,task_id,run_id,attempt,data) VALUES('rev-{[t]s}','task-{[t]s}','seed-{[t]s}',1,'{{}}');
+            \\INSERT INTO artifacts(id,run_id,data) VALUES('art-{[t]s}','seed-{[t]s}','{{}}');
+            \\INSERT INTO published_artifacts(thread_id,name,revision,artifact_id,data) VALUES('{[t]s}','out',1,'art-{[t]s}','{{}}');
+            \\INSERT INTO approvals(id,run_id,state,data) VALUES('appr-{[t]s}','seed-{[t]s}','resolved','{{}}');
+            \\INSERT INTO outbox(run_id,state,ordinal) VALUES('seed-{[t]s}','done',1);
+            \\INSERT INTO leases(thread_id,run_id) VALUES('{[t]s}','seed-{[t]s}');
+            \\INSERT INTO run_usage(run_id,thread_id) VALUES('seed-{[t]s}','{[t]s}');
+            \\INSERT INTO timeline_chunks(thread_id,run_id,min_seq,max_seq,entry_count,raw_bytes,payload) VALUES('{[t]s}','seed-{[t]s}',1,1,1,1,x'00');
+            \\INSERT INTO blobs(digest,kind,created_at) VALUES('blob-{[t]s}','image','now');
+            \\INSERT INTO thread_blobs(thread_id,digest) VALUES('{[t]s}','blob-{[t]s}');
+            \\INSERT OR IGNORE INTO dag_runs(id,workflow_id,workflow_name,snapshot_json,state,created_at,updated_at) VALUES('dag-16','wf','WF','{{}}','done',0,0);
+            \\INSERT INTO dag_node_states(dag_run_id,node_id,state,last_run_id,updated_at) VALUES('dag-16','node-{[t]s}','done','seed-{[t]s}',0);
+            \\INSERT INTO dag_node_attempts(dag_run_id,node_id,attempt,thread_id,run_id,state,started_at) VALUES('dag-16','node-{[t]s}',1,'{[t]s}','seed-{[t]s}','done',0);
+        , .{ .t = tid, .w = task_worker }, 0);
+        defer a.free(sql);
+        try c_sqlite.exec(db, sql);
+    }
+    try c_sqlite.exec(db, "CREATE TEMP TABLE owned_runs AS SELECT thread_id, id AS run_id FROM runs");
+    const gone_before = try issue16OwnedRows(a, db, gone);
+    const kept_before = try issue16OwnedRows(a, db, kept);
+    try std.testing.expect(gone_before >= 25);
+
+    const del_gone = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\"}}", .{gone});
+    defer a.free(del_gone);
+    const del_kept = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\"}}", .{kept});
+    defer a.free(del_kept);
+
+    // A live writer lease refuses the delete; the GUI shows the "conflict" error.
+    try std.testing.expectError(error.ThreadRunning, d.dispatchRpc("thread.delete", "", del_kept, false));
+    try std.testing.expectError(error.ThreadRunning, d.dispatchRpc("thread.delete", "", del_gone, false));
+    try std.testing.expectEqualStrings("conflict", Daemon.rpcErrorCode(error.ThreadRunning));
+
+    // Without the lease, the running row in SQLite still refuses it (another client's run).
+    const lease = d.thread_leases.get(gone).?;
+    const active_run = try a.dupe(u8, lease.run_id);
+    defer a.free(active_run);
+    try std.testing.expect(d.releaseThreadLeaseLocked(gone, active_run, lease.epoch));
+    try std.testing.expectError(error.ThreadRunning, d.dispatchRpc("thread.delete", "", del_gone, false));
+    try std.testing.expectEqual(gone_before, try issue16OwnedRows(a, db, gone));
+    try std.testing.expectEqual(kept_before, try issue16OwnedRows(a, db, kept));
+
+    // The run ends. The queued message still waits, and the delete removes all of it.
+    try d.store.updateRunJson(active_run, "completed", "{}");
+    const ok = try d.dispatchRpc("thread.delete", "", del_gone, false);
+    defer ok.deinit(a);
+    try std.testing.expectEqualStrings("true", ok.body);
+
+    try std.testing.expectEqual(@as(i64, 0), try issue16OwnedRows(a, db, gone));
+    try std.testing.expectEqual(@as(i64, 1), try issue16Scalar(db, "SELECT COUNT(*) FROM events WHERE thread_id=?1 AND kind='ThreadDeleted'", gone));
+    try std.testing.expectEqual(kept_before, try issue16OwnedRows(a, db, kept));
+    // DAG history and shared blobs stay; only their link to the deleted thread goes.
+    try std.testing.expectEqual(@as(i64, 2), try issue16Scalar(db, "SELECT COUNT(*) FROM dag_node_attempts WHERE dag_run_id=?1", "dag-16"));
+    const gone_blob = try std.fmt.allocPrint(a, "blob-{s}", .{gone});
+    defer a.free(gone_blob);
+    try std.testing.expectEqual(@as(i64, 1), try issue16Scalar(db, "SELECT COUNT(*) FROM blobs WHERE digest=?1", gone_blob));
+
+    const snap = try d.dispatchRpc("snapshot", "", "{}", false);
+    defer snap.deinit(a);
+    const ps = try shared.protocol.parse(shared.protocol.Snapshot, a, snap.body);
+    defer ps.deinit();
+    var listed_kept = false;
+    var listed_worker = false;
+    for (ps.value.Threads orelse &.{}) |t| {
+        try std.testing.expect(!std.mem.eql(u8, t.ID, gone));
+        listed_kept = listed_kept or std.mem.eql(u8, t.ID, kept);
+        listed_worker = listed_worker or std.mem.eql(u8, t.ID, worker);
+    }
+    try std.testing.expect(listed_kept and listed_worker);
+    try std.testing.expectError(error.NotFound, d.dispatchRpc("thread.delete", "", del_gone, false));
 }
 
 test "AGY & Pi live steering, run.promote default steer, and run.edit image attachments" {

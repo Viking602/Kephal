@@ -190,6 +190,22 @@ pub const AppStore = struct {
         self.mark(.{ .sidebar = true, .chat = true, .workspace = true });
     }
 
+    /// Removes a thread that the daemon deleted from the current snapshot, so its row goes at once.
+    /// The snapshot that the `ThreadDeleted` event asks for confirms the removal.
+    pub fn dropThread(self: *AppStore, id: []const u8) !void {
+        const snap = if (self.snapshot) |*s| s else return;
+        const threads = snap.value.Threads orelse return;
+        const kept = try snap.arena.allocator().alloc(p.Thread, threads.len);
+        var n: usize = 0;
+        for (threads) |t| if (!same(t.ID, id)) {
+            kept[n] = t;
+            n += 1;
+        };
+        if (n == threads.len) return;
+        snap.value.Threads = kept[0..n];
+        self.mark(.{ .sidebar = true });
+    }
+
     /// Takes ownership even when the snapshot is stale or merging fails.
     pub fn applySnapshot(self: *AppStore, parsed: Parsed(p.Snapshot), thread: []const u8) !void {
         var next = parsed;

@@ -1007,7 +1007,11 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
                 try strings("新会话", (try f.one()).rename_thread.Title);
             },
             1 => try strings("t", (try f.one()).archive_thread.ThreadID),
-            else => try strings("t", (try f.one()).delete_thread.ThreadID),
+            else => {
+                try eq(@as(usize, 0), f.actions.len);
+                try f.click(b.id("delete.confirm"));
+                try strings("t", (try f.one()).delete_thread.ThreadID);
+            },
         }
     }
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.archives")));
@@ -1018,6 +1022,53 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
     try expect(f.state.side.archived);
     _ = try f.region(thread);
     _ = try f.region(b.keyId(b.id("sidebar.row"), "arch"));
+}
+test "thread menu Delete asks first, sends thread.delete only on confirm and refuses a thread with an active run" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const two = [_]b.p.Thread{ threads[0], .{ .ID = "busy", .ProjectID = "p", .Title = "Busy thread", .Runtime = "codex" } };
+    const busy_run = [_]b.p.Run{.{ .ID = "busy-run", .ThreadID = "busy", .State = "running" }};
+    try f.applyData(.{ .Projects = &projects, .Threads = &two, .Runs = &busy_run });
+    try f.start();
+    const openMenu = struct {
+        fn at(fx: *Fixture, thread_id: []const u8) !void {
+            const tile = try fx.region(b.keyId(b.id("sidebar.row"), thread_id));
+            try fx.t.ctx.feed(.{ .context = .{ .x = tile.x + 20, .y = tile.y + 8 } });
+            try fx.t.frame();
+        }
+    }.at;
+    // The menu shows Delete. A click opens the dialog and sends nothing.
+    try openMenu(&f, "t");
+    try expectShapedLabel(&f, try f.region(b.w.childId(b.id("thread.menu"), 2)), "Delete", .{ .px = 13 });
+    try f.click(b.w.childId(b.id("thread.menu"), 2));
+    try eq(@as(usize, 0), f.actions.len);
+    try expect(f.state.side.delete_confirm_open);
+    const dialog = try f.region(b.id("delete.confirm.pop"));
+    try expectLabel(&f, dialog, "Permanently delete this session?", 13, .semibold);
+    try expectLabel(&f, dialog, "Its messages and history cannot be restored.", 12, .regular);
+    // Cancel closes the dialog and sends nothing.
+    try f.click(b.id("delete.cancel"));
+    try eq(@as(usize, 0), f.actions.len);
+    try expect(!f.state.side.delete_confirm_open);
+    try f.t.frame();
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("delete.confirm")));
+    // Confirm sends thread.delete with the thread id, once.
+    try openMenu(&f, "t");
+    try f.click(b.w.childId(b.id("thread.menu"), 2));
+    try f.click(b.id("delete.confirm"));
+    try strings("t", (try f.one()).delete_thread.ThreadID);
+    try expect(!f.state.side.delete_confirm_open);
+    try f.t.frame();
+    try eq(@as(usize, 0), f.actions.len);
+    // A thread with an active run gets the stop-first message, no Delete button, and nothing is sent.
+    try openMenu(&f, "busy");
+    try f.click(b.w.childId(b.id("thread.menu"), 2));
+    try eq(@as(usize, 0), f.actions.len);
+    try expectLabel(&f, try f.region(b.id("delete.confirm.pop")), "Stop the run before you delete this session.", 12, .regular);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("delete.confirm")));
+    try f.click(b.id("delete.close"));
+    try eq(@as(usize, 0), f.actions.len);
+    try expect(!f.state.side.delete_confirm_open);
 }
 test "ask_user submits every selected option with the original approval digest, steer and stop use the current run" {
     var f = try Fixture.init();
