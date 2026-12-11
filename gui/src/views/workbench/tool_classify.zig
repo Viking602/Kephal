@@ -625,11 +625,39 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
             if (result.target.len == 0 and steps == .array and steps.array.items.len > 0) result.target = string(steps.array.items[0], &.{ "step", "title", "content", "text" });
         },
         .reasoning => result.target = b.fallback(string(args, &.{ "summary", "text" }), doc.trailing),
-        .other => result.target = b.fallback(string(args, &.{ "description", "name", "target", "path", "query", "url" }), hint),
+        .other => {
+            // An unclassified tool shows its own name in place of the generic verb.
+            const name = displayName(title, sep, tool);
+            if (name.len > 0) {
+                result.verb_en = name;
+                result.verb_zh = name;
+            }
+            result.target = b.fallback(string(args, &.{ "description", "name", "target", "path", "query", "url" }), b.fallback(hint, argSummary(args)));
+            if (name.len > 0 and std.mem.indexOf(u8, name, trim(result.target)) != null) result.target = "";
+        },
     }
     if (result.category == .edit and result.target.len == 0 and args == .null) result.target = try partialPath(a, e.Text);
     result.target = preview(b.fallback(result.target, b.fallback(hint, if (doc.root == .null and result.category != .shell) preview(e.Text) else "")));
     return result;
+}
+
+/// The name of an unclassified tool, or "" when the runtime sent none.
+/// The daemon stores the title "tool" for a nameless runtime event, so that title means "no name".
+/// A human title (ACP) contains spaces and is kept whole. An identifier keeps its last namespace segment.
+fn displayName(title: []const u8, sep: ?usize, tool: []const u8) []const u8 {
+    const raw = trim(if (sep) |s| title[0..s] else title);
+    if (raw.len == 0) return "";
+    const name = preview(if (std.mem.indexOfScalar(u8, raw, ' ') != null) raw else tool);
+    return if (name.len == 0 or nameIs(name, "tool")) "" else name;
+}
+
+/// The first non-empty string argument, as a short summary for an unclassified tool.
+fn argSummary(args: V) []const u8 {
+    if (args != .object) return "";
+    for (args.object.values()) |item| {
+        if (item == .string and trim(item.string).len > 0) return item.string;
+    }
+    return "";
 }
 
 /// Standalone convenience. Call deinit when finished. For batched painting use classifyIn.
