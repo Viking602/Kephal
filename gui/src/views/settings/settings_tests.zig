@@ -2024,3 +2024,55 @@ test "interactive OAuth flow card clears on completion and hides stale URL on fa
     try click(a, m.keyed(m.id("runtime.auth.cancel"), "codex"));
     try t.expectEqualStrings("codex", h.last.?.runtime_auth_cancel);
 }
+
+// Go: TestCodexToolImageCompatSettingsControl.
+test "Codex image tool output setting shows for a Codex Responses provider and saves the chosen mode" {
+    const a = try Tester.init(t.allocator, 1400, 900, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.model_providers);
+    h.s.data.runtimes = &.{};
+    h.s.data.settings.model_providers = &.{
+        .{ .id = "opencode-go", .name = "OpenCode Go", .api = "multi", .base_url = "https://opencode.ai/inference/go", .api_key = "oc_sk_test", .enabled = true, .agents = &.{ "codex", "pi" } },
+        .{ .id = "anthro", .name = "Anthro", .api = "anthropic-messages", .base_url = "https://example.test", .enabled = true },
+    };
+    a.setView(Harness.paint, &h);
+    const pid = studio.providerId("opencode-go", false);
+    h.s.provider = pid;
+    h.s.provider_config_open = true;
+    try a.frame();
+    try a.frame();
+
+    const seg = w.childId(pid, 44);
+    _ = try bounds(a, w.childId(seg, 0));
+    try click(a, w.childId(seg, 1));
+    try a.frame();
+    try click(a, w.childId(pid, 5));
+    try t.expectEqualStrings("user_message", h.last.?.provider_save.codex_tool_image_compat);
+
+    try click(a, w.childId(seg, 2));
+    try a.frame();
+    try click(a, w.childId(pid, 5));
+    try t.expectEqualStrings("native", h.last.?.provider_save.codex_tool_image_compat);
+
+    // The mode is per provider and only for Codex over the Responses wire.
+    const other = studio.providerId("anthro", false);
+    h.s.provider = other;
+    try a.frame();
+    try a.frame();
+    try t.expectError(error.ControlNotVisible, bounds(a, w.childId(w.childId(other, 44), 0)));
+}
+
+test "Codex image tool output mode normalizes stored spellings" {
+    const M = @import("model_studio.zig").ImageCompat;
+    try t.expectEqual(M.user_message, M.fromConfig(" Lift "));
+    try t.expectEqual(M.native, M.fromConfig("passthrough"));
+    try t.expectEqual(M.auto, M.fromConfig("bogus"));
+    try t.expectEqualStrings("", M.auto.wire());
+    const show = @import("model_studio.zig").showsCodexToolImageCompat;
+    try t.expect(show(.{ .api = "openai-responses", .enabled = true }));
+    try t.expect(!show(.{ .api = "openai-completions", .enabled = true }));
+    try t.expect(!show(.{ .api = "multi", .enabled = true, .agents = &.{"pi"} }));
+    try t.expect(!show(.{ .api = "openai-responses", .enabled = false }));
+}

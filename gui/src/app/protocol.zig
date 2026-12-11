@@ -512,6 +512,8 @@ pub const ProviderConfig = struct {
     protocol_urls: ?Map(String) = null,
     api_key: String = "",
     headers: ?Map(String) = null,
+    /// Codex image tool output handling for Responses gateways: "" (auto), "user_message" or "native".
+    codex_tool_image_compat: String = "",
     enabled: bool = false,
     agents: ?[]const String = null,
     models: ?[]const CustomModelEntry = null,

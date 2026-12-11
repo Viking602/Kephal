@@ -1263,6 +1263,79 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
     cfg.models = s.provider_models_draft.items;
 }
 
+/// How Kephal sends Codex image tool output (view_image) to a Responses gateway.
+/// Go: domain.CodexToolImageCompatMode.
+pub const ImageCompat = enum {
+    /// Lift image parts on known strict gateways (OpenCode Go), and retry with a lift
+    /// when another gateway rejects the native schema.
+    auto,
+    /// Always lift function_call_output images into a following user message.
+    user_message,
+    /// Always forward the native function_call_output payload.
+    native,
+
+    /// Canonical mode of a stored value. Unknown values mean auto.
+    pub fn fromConfig(raw: m.Str) ImageCompat {
+        const v = std.mem.trim(u8, raw, " \t\r\n");
+        inline for (.{ "user_message", "user-message", "compat", "lift" }) |k| if (std.ascii.eqlIgnoreCase(v, k)) return .user_message;
+        inline for (.{ "native", "off", "passthrough", "disabled" }) |k| if (std.ascii.eqlIgnoreCase(v, k)) return .native;
+        return .auto;
+    }
+
+    /// Stored value. Auto is the empty default, as in the Go settings file.
+    pub fn wire(self: ImageCompat) m.Str {
+        return switch (self) {
+            .auto => "",
+            .user_message => "user_message",
+            .native => "native",
+        };
+    }
+};
+
+/// Reports whether the provider editor shows the Codex image tool output setting:
+/// the provider is enabled, Codex is one of its agents, and Codex reaches it over
+/// the OpenAI Responses wire (Responses API, multi-protocol or Magpie gateways).
+/// Go: settings_model_providers_detail.go showCodexToolImgCompat.
+pub fn showsCodexToolImageCompat(cfg: pcol.ProviderConfig) bool {
+    if (!cfg.enabled) return false;
+    const api = m.fallback(cfg.api, "openai-responses");
+    if (!(m.equal(api, "openai-responses") or m.equal(api, "multi") or m.equal(api, "magpie"))) return false;
+    const agents = cfg.agents orelse &.{};
+    return hasAgent(if (agents.len > 0) agents else protocolRuntimes(api), "codex");
+}
+
+/// Segmented Auto / User image / Native control for the Codex image tool output mode.
+fn toolImageCompatRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) !m.Str {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    if (s.provider_draft_image_compat_key != key) {
+        s.provider_draft_image_compat_key = key;
+        s.provider_draft_image_compat = ImageCompat.fromConfig(cfg.codex_tool_image_compat);
+    }
+    const current = s.provider_draft_image_compat orelse ImageCompat.fromConfig(cfg.codex_tool_image_compat);
+    const text_r = p.spacedRow(34, 4);
+    if (!text_r.intersect(p.view).isEmpty()) {
+        try c.labelWeight(rect(text_r.x, text_r.y, text_r.w, 16), s.local("Codex image tool output", "Codex 图片工具输出兼容"), 12, .semibold, c.palette.text, false);
+        try c.labelStyled(rect(text_r.x, text_r.y + 17, text_r.w, 16), s.local(
+            "Lift view_image tool outputs into a user image message for Responses gateways that need a string function_call_output.",
+            "为要求 function_call_output 为字符串的 Responses 网关，把 view_image 工具输出转为用户图片消息。",
+        ), .{ .px = 11, .color = c.palette.text_muted });
+    }
+    const row = p.spacedRow(30, 10);
+    var mode = current;
+    if (!row.intersect(p.view).isEmpty()) {
+        const labels = [_]m.Str{ s.local("Auto", "自动"), s.local("User image", "转为消息图片"), s.local("Native", "原生") };
+        const res = try w.segmentedControl(c, w.childId(key, 44), rect(row.x, row.y, @min(row.w, 360), 30), &labels, @intFromEnum(current));
+        if (res.changed) {
+            mode = @enumFromInt(res.index);
+            s.provider_draft_image_compat = mode;
+            c.requestFrame();
+        }
+    }
+    return mode.wire();
+}
+
 fn readDraftConfig(s: *m.SettingsState, c: *w.UiContext, prov: Provider) !pcol.ProviderConfig {
     var cfg = prov.config;
     const key = prov.key;
@@ -1276,6 +1349,9 @@ fn readDraftConfig(s: *m.SettingsState, c: *w.UiContext, prov: Provider) !pcol.P
     cfg.base_url = url_ed.text();
     cfg.api_key = key_ed.text();
     if (s.provider_draft_enabled_key == key) cfg.enabled = s.provider_draft_enabled orelse cfg.enabled;
+    if (s.provider_draft_image_compat_key == key) if (s.provider_draft_image_compat) |mode| {
+        cfg.codex_tool_image_compat = mode.wire();
+    };
     if (s.provider_draft_agents_key == key) cfg.agents = try agentsFromMask(c, s.provider_draft_agents);
     if (s.provider_models_key == key and s.provider_models_draft.items.len > 0) cfg.models = s.provider_models_draft.items;
     return cfg;
@@ -1404,6 +1480,7 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
         try providerOAuthSection(p, prov, cfg.base_url);
         cfg.headers = try headersEditor(p, key, cfg.headers);
         cfg.agents = try agentBindingsRow(p, key, cfg);
+        if (showsCodexToolImageCompat(cfg)) cfg.codex_tool_image_compat = try toolImageCompatRow(p, key, cfg);
     } else {
         cfg.agents = try agentsFromMask(c, if (s.provider_draft_agents_key == key) s.provider_draft_agents else maskFromAgents(cfg.agents orelse &.{}, cfg.api));
     }
@@ -2217,7 +2294,8 @@ fn providerFooter(p: *l.Pane, prov: Provider, cfg: pcol.ProviderConfig) !void {
     const s = f.s;
     const key = prov.key;
     const old = prov.config;
-    const dirty = !m.equal(old.name, cfg.name) or !m.equal(m.fallback(old.api, "openai-responses"), cfg.api) or !m.equal(old.base_url, cfg.base_url) or !m.equal(old.api_key, cfg.api_key) or old.enabled != cfg.enabled or !sameHeaders(old.headers, cfg.headers) or maskFromAgents(old.agents orelse &.{}, old.api) != maskFromAgents(cfg.agents orelse &.{}, cfg.api);
+    const dirty = !m.equal(old.name, cfg.name) or !m.equal(m.fallback(old.api, "openai-responses"), cfg.api) or !m.equal(old.base_url, cfg.base_url) or !m.equal(old.api_key, cfg.api_key) or old.enabled != cfg.enabled or !sameHeaders(old.headers, cfg.headers) or maskFromAgents(old.agents orelse &.{}, old.api) != maskFromAgents(cfg.agents orelse &.{}, cfg.api) or
+        ImageCompat.fromConfig(old.codex_tool_image_compat) != ImageCompat.fromConfig(cfg.codex_tool_image_compat);
     if (!dirty) {
         if (s.saving_provider == key) s.saving_provider = null;
         return;
@@ -2241,6 +2319,7 @@ fn providerFooter(p: *l.Pane, prov: Provider, cfg: pcol.ProviderConfig) !void {
             s.provider_header_rows = headers.map.count();
             s.provider_draft_agents = maskFromAgents(old.agents orelse &.{}, old.api);
             s.provider_draft_enabled = old.enabled;
+            s.provider_draft_image_compat = ImageCompat.fromConfig(old.codex_tool_image_compat);
             s.saving_provider = null;
             f.c.requestFrame();
         },
