@@ -20,6 +20,7 @@ const sandbox = @import("../sandbox/sandbox.zig");
 const ext = @import("../ext/ext.zig");
 const cua = @import("../cua/cua.zig");
 const providers_mod = @import("../providers/providers.zig");
+const updater_mod = @import("../updater/updater.zig");
 const relay_mod = @import("../relay/relay.zig");
 const github_mod = @import("../github/github.zig");
 const Allocator = std.mem.Allocator;
@@ -1876,6 +1877,7 @@ pub const Daemon = struct {
         }
 
         // ── 2. Slow subprocess / network / filesystem RPCs (short lock only to snapshot config/paths) ──
+        if (try updater_mod.rpcAlloc(a, method, self.version)) |body| return .{ .codec = .json, .body = body };
         // `thread.generate_title` invokes an external LLM CLI (up to 30s), so it manages
         // its own short lock phases around SQLite reads/writes instead of blocking actor_mu.
         if (std.mem.eql(u8, method, "thread.generate_title")) {
