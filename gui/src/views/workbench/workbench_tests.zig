@@ -2967,3 +2967,23 @@ test "terminal + menu asks for the runtime list when no probe reply exists" {
     try f.t.advance(300);
     _ = try f.region(b.keyId(b.id("cli.spawn.option"), "shell"));
 }
+
+test "thread row menu keeps Delete in Desktop and is absent in terminal mode" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.applyData(.{ .Projects = &projects, .Threads = &threads });
+    try f.start();
+    const tile = try f.region(b.keyId(b.id("sidebar.row"), "t"));
+    try f.t.ctx.feed(.{ .context = .{ .x = tile.x + 20, .y = tile.y + 8 } });
+    try f.t.frame();
+    try expect(f.state.side.menu);
+    _ = try f.region(b.w.childId(b.id("thread.menu"), 2)); // Delete
+    f.state.surface = .terminal;
+    f.state.side.terminal_open = true;
+    try f.t.advance(300);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(b.id("sidebar.row"), "t")));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(b.id("thread.menu"), 2)));
+    f.state.surface = .desktop;
+    try f.t.advance(300);
+    _ = try f.region(b.keyId(b.id("sidebar.row"), "t"));
+}
