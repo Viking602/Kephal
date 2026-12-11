@@ -583,7 +583,8 @@ const Host = struct {
         try d.store.select("p", "view");
         try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, d.a, bench_snapshot ++ "}"), "view");
         try h.measure("workbench", false);
-        try h.measureSpinner();
+        // The spinner sample is a thread row of the sidebar. TUI and terminal mode show sessions, not threads.
+        if (d.work.surface.chrome().thread_list) try h.measureSpinner() else std.debug.print("desktop sidebar spinner | skipped: surface {s} has no thread list\n", .{d.work.surface.name()});
         try d.settingsTab(.appearance);
         try h.measure("settings", false);
         // Start the hover measurement from a known position outside the tab.
