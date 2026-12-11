@@ -383,9 +383,63 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-linux-arch:
+    name: Build Linux Omarchy/Arch Package (x86_64)
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install Linux GUI & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libvulkan-dev \
+            vulkan-headers \
+            pkg-config \
+            bzip2 \
+            curl \
+            librsvg2-bin
+
+      - name: Cache Spotify CEF 158 (Linux amd64)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/kephal/cef
+          key: cef-158.0.8127.89-linux-amd64-v1
+
+      # makepkg runs in the archlinux:base-devel container (docker is on ubuntu-latest).
+      - name: Build Omarchy / Arch Linux pacman package
+        run: |
+          bash packaging/linux/package-linux-arch.sh \
+            --version "${{ needs.meta.outputs.version }}" \
+            --arch amd64
+
+      - name: Verify Arch Linux package artifact
+        run: |
+          set -euo pipefail
+          OUT="dist/kephal-${{ needs.meta.outputs.pkgver }}-1-x86_64.pkg.tar.zst"
+          test -s "$OUT"
+          sha256sum "$OUT"
+
+      - name: Upload Linux Omarchy/Arch artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kephal-linux-arch-x86_64
+          path: dist/kephal-${{ needs.meta.outputs.pkgver }}-1-x86_64.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish GitHub Release
-    needs: [meta, build-windows, build-macos, build-linux]
+    needs: [meta, build-windows, build-macos, build-linux, build-linux-arch]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -419,6 +473,7 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
           PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+          PKGVER: ${{ needs.meta.outputs.pkgver }}
         run: |
           set -euo pipefail
           NOTES_FILE="$(mktemp)"
@@ -439,6 +494,11 @@ jobs:
           ./install.sh
           \`\`\`
           Or run directly via \`./AppRun\` / \`./kephal\`.
+
+          ### Linux (Omarchy / Arch Linux x86_64)
+          \`\`\`bash
+          sudo pacman -U kephal-${PKGVER}-1-x86_64.pkg.tar.zst
+          \`\`\`
 
           All releases are 100% pure-Zig (GUI, daemon, CEF 158 browser sidecar, and installer) with SHA-256 checksums in \`SHA256SUMS.txt\`.
           EOF
