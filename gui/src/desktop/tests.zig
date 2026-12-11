@@ -525,6 +525,51 @@ test "default runtime and composer effort reach active threads and both new-thre
     try t.expect(std.mem.indexOf(u8, manual_req.params_json, "\"Force\":true") != null);
 }
 
+test "new session canvas displays saved LastRuntime/Model and sends the exact model/agent shown in composer" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    try reply(&d, 0, "snapshot", "{\"ThreadID\":\"\"}",
+        \\{"CutoffSeq":1,"Projects":[{"ID":"p1","Name":"shark-cmdb","Path":"/tmp/shark-cmdb"}],"Threads":[]}
+    );
+    try d.store.select("p1", "");
+    d.prefs.value.LastRuntime = "pi";
+    d.prefs.value.LastModel = "google-ai-ultra/gemini-4-neon";
+    d.prefs.value.LastEffort = "xhigh";
+
+    // 1. Rendering New Session Canvas reflects saved prefs (pi / gemini-4-neon), not hardcoded codex.
+    _ = try d.frame(1200, 800, 1, 1.0, false);
+    try t.expect(d.work.compose.has_resolved);
+    try t.expectEqualStrings("pi", d.work.compose.resolvedRuntime());
+    try t.expectEqualStrings("google-ai-ultra/gemini-4-neon", d.work.compose.resolvedModel());
+
+    // 2. If the new-session draft selects Codex / gpt-6.2-sol while prefs still hold pi,
+    //    sending from the composer MUST create the thread with Codex / gpt-6.2-sol (exact UI match).
+    try d.work.compose.draft().setModel(.{ .runtime = "codex", .model = "gpt-6.2-sol" });
+    try d.work.compose.draft().editor.setText("hi from shark-cmdb");
+    _ = try d.frame(1200, 800, 1, 1.016, false);
+    try t.expectEqualStrings("codex", d.work.compose.resolvedRuntime());
+    try t.expectEqualStrings("gpt-6.2-sol", d.work.compose.resolvedModel());
+
+    // Click Send button / trigger Enter on the composer editor.
+    _ = d.c.layout.setFocus(root.wb.id("composer.editor"));
+    try d.event(.{ .key_down = .{ .code = 13, .scan = 0, .extended = false, .repeated = false, .shift = false, .ctrl = false, .alt = false } });
+    _ = try d.frame(1200, 800, 1, 1.032, false);
+
+    const req = try takeRequest(&d, "thread.create");
+    defer req.deinit();
+    const create = try protocol.parse(protocol.CreateParams, t.allocator, req.params_json);
+    defer create.deinit();
+    try t.expectEqualStrings("p1", create.value.ProjectID);
+    try t.expectEqualStrings("codex", create.value.Runtime);
+    try t.expectEqualStrings("gpt-6.2-sol", create.value.Model);
+    try t.expectEqualStrings("", create.value.Effort);
+    try t.expectEqualStrings("codex", d.prefs.value.LastRuntime);
+    try t.expectEqualStrings("gpt-6.2-sol", d.prefs.value.LastModel);
+}
+
 test "workbench quota refresh tracks overlapping requests through success and failure" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1619,4 +1664,65 @@ test "corrupt layout.json does not prevent Desktop init or prefs save recovery" 
     const recovered = try root.app.prefs.load(a, io, dir);
     defer recovered.deinit();
     try t.expectEqualStrings("spring-missive", recovered.value.Theme);
+}
+
+test "macOS openConfigured restores exact bounds without edge shifting, emits move, and preserves normal bounds when zoomed" {
+    if (@import("builtin").os.tag != .macos) return;
+    const Probe = struct {
+        window: root.ui.platform.Window = undefined,
+        moves: usize = 0,
+        fn onEvent(ptr: *anyopaque, ev: root.ui.platform.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (ev == .move) self.moves += 1;
+        }
+    };
+    var probe = Probe{};
+    // First open to discover the primary screen's active DPI scale.
+    try probe.window.openConfigured(&probe, Probe.onEvent, true, .{ .width = 1600, .height = 1120 });
+    const dpi = probe.window.dpi;
+    const scale_num: i32 = @intCast(@max(@as(u32, 1), (dpi + 48) / 96));
+    probe.window.close();
+
+    // Open at left edge (x=0, y=100pt) — Stage Manager must NOT shift x right on cold start.
+    const want_x: i32 = 0;
+    const want_y: i32 = 100 * scale_num;
+    const want_w: u32 = @intCast(900 * scale_num);
+    const want_h: u32 = @intCast(640 * scale_num);
+    probe = .{};
+    try probe.window.openConfigured(&probe, Probe.onEvent, true, .{
+        .width = want_w,
+        .height = want_h,
+        .x = want_x,
+        .y = want_y,
+        .dpi = dpi,
+    });
+    defer probe.window.close();
+    probe.window.pump();
+
+    const restored = probe.window.bounds() orelse return error.MissingBounds;
+    try t.expectEqual(want_x, restored.x);
+    try t.expectEqual(want_y, restored.y);
+    try t.expectEqual(@as(i32, @intCast(want_w)), restored.w);
+    try t.expectEqual(@as(i32, @intCast(want_h)), restored.h);
+
+    // Moving the window emits .move and updates bounds().
+    const moved_x: i32 = 120 * scale_num;
+    const moved_y: i32 = 140 * scale_num;
+    probe.moves = 0;
+    probe.window.setPosition(moved_x, moved_y);
+    probe.window.pump();
+    try t.expect(probe.moves > 0);
+    const after_move = probe.window.bounds() orelse return error.MissingBounds;
+    try t.expectEqual(moved_x, after_move.x);
+    try t.expectEqual(moved_y, after_move.y);
+
+    // Zooming marks isMaximized() true while preserving the normal (pre-zoom) bounds.
+    probe.window.caption(.maximize);
+    probe.window.pump();
+    try t.expect(probe.window.isMaximized());
+    const while_max = probe.window.bounds() orelse return error.MissingBounds;
+    try t.expectEqual(moved_x, while_max.x);
+    try t.expectEqual(moved_y, while_max.y);
+    try t.expectEqual(@as(i32, @intCast(want_w)), while_max.w);
+    try t.expectEqual(@as(i32, @intCast(want_h)), while_max.h);
 }

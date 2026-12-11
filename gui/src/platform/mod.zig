@@ -16,6 +16,7 @@ pub const InitialWindow = struct {
     height: ?u32 = null,
     x: ?i32 = null,
     y: ?i32 = null,
+    dpi: ?u32 = null,
     maximized: bool = false,
     dark: ?bool = null,
 };
@@ -65,6 +66,7 @@ pub const Event = union(enum) {
     ime_commit: []const u8,
     ime_end,
     resize: Size,
+    move,
     dpi_change: u32,
     focus_change: bool,
     file_drop: []const []const u8,

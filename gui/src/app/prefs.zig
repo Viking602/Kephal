@@ -61,6 +61,7 @@ pub const Prefs = struct {
     WindowHeight: i32 = 0,
     WindowX: ?i32 = null,
     WindowY: ?i32 = null,
+    WindowDPI: ?i32 = null,
     WindowMaximized: bool = false,
     WindowCustomSize: bool = false,
     Project: []const u8 = "",

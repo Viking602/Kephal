@@ -1,6 +1,6 @@
-//! Right-edge vertical scroll navigator for the chat timeline.
-//! Maps user prompts, steering messages, approvals, errors, interruptions, and tool
-//! milestones with fisheye hover zoom, drag-to-scrub, preview tooltip popover, and
+//! Left-edge vertical scroll navigator for the chat timeline.
+//! Maps each user-initiated message (prompt or steering message) to one node
+//! with fisheye hover zoom, drag-to-scrub, preview tooltip popover, and
 //! arrival flash highlight.
 const std = @import("std");
 const b = @import("mod.zig");
@@ -111,7 +111,7 @@ fn splitHeadline(raw: []const u8, fallback_title: []const u8) struct { title: []
     return .{ .title = trimmed, .preview = "" };
 }
 
-/// Scans timeline segments and pending approvals to extract chronological navigation markers.
+/// Scans timeline segments to extract one chronological navigation node per user-initiated message.
 pub fn extractMarkers(f: *b.Frame) !void {
     const s = &f.s.timeline;
     const nav = &s.navigator;
@@ -121,21 +121,9 @@ pub fn extractMarkers(f: *b.Frame) !void {
     const history_offset: usize = @intFromBool(s.history_slot);
 
     for (s.segments.items, 0..) |seg, si| {
-        const list_idx = si + history_offset;
-        if (seg.kind == .turn) {
-            if (seg.calls >= 3) {
-                const title = try std.fmt.allocPrint(f.c.temp(), "{d} {s}", .{ seg.calls, f.s.tr("tool calls", "次工具调用") });
-                try nav.markers.append(a, .{
-                    .list_index = list_idx,
-                    .segment_key = seg.key,
-                    .kind = .milestone,
-                    .title = title,
-                });
-            }
-            continue;
-        }
-        if (seg.start >= entries.len) continue;
+        if (seg.kind != .entry or seg.start >= entries.len) continue;
         const e = entries[seg.start];
+        const list_idx = si + history_offset;
         if (b.same(e.Kind, "input") or b.same(e.Kind, "user")) {
             const sp = splitHeadline(e.Text, f.s.tr("User message", "用户消息"));
             try nav.markers.append(a, .{
@@ -154,58 +142,7 @@ pub fn extractMarkers(f: *b.Frame) !void {
                 .title = sp.title,
                 .preview = sp.preview,
             });
-        } else if (b.same(e.Kind, "result") and (b.contains(e.Status, "fail") or b.contains(e.Status, "err"))) {
-            const sp = splitHeadline(e.Text, f.s.tr("Turn failed", "本轮失败"));
-            try nav.markers.append(a, .{
-                .list_index = list_idx,
-                .segment_key = seg.key,
-                .kind = .error_item,
-                .title = sp.title,
-                .preview = sp.preview,
-            });
-        } else if (b.same(e.Kind, "result") and (b.contains(e.Status, "interrupt") or b.contains(e.Status, "cancel"))) {
-            const sp = splitHeadline(e.Text, f.s.tr("Turn interrupted", "本轮已中断"));
-            try nav.markers.append(a, .{
-                .list_index = list_idx,
-                .segment_key = seg.key,
-                .kind = .interrupted,
-                .title = sp.title,
-                .preview = sp.preview,
-            });
-        } else if (b.same(e.Kind, "diagnostic") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, e.Title, " "), "error")) {
-            const sp = splitHeadline(e.Text, f.s.tr("Runtime error", "运行时错误"));
-            try nav.markers.append(a, .{
-                .list_index = list_idx,
-                .segment_key = seg.key,
-                .kind = .error_item,
-                .title = sp.title,
-                .preview = sp.preview,
-            });
-        } else if (seg.kind == .tools and seg.calls >= 2) {
-            const title = try std.fmt.allocPrint(f.c.temp(), "{d} {s}", .{ seg.calls, f.s.tr("tool steps", "个工具步骤") });
-            try nav.markers.append(a, .{
-                .list_index = list_idx,
-                .segment_key = seg.key,
-                .kind = .milestone,
-                .title = title,
-            });
         }
-    }
-
-    const base_approval = s.segments.items.len + history_offset;
-    const approvals = f.snap.Approvals orelse &.{};
-    for (s.approvals.items, 0..) |ai, idx| {
-        if (ai >= approvals.len) continue;
-        const appr = approvals[ai];
-        const sp = splitHeadline(b.fallback(appr.Summary, appr.Method), f.s.tr("Waiting for approval", "等待批准"));
-        try nav.markers.append(a, .{
-            .list_index = base_approval + idx,
-            .segment_key = b.keyId(b.id("ask"), appr.ID),
-            .kind = .approval,
-            .title = sp.title,
-            .preview = sp.preview,
-            .pending = true,
-        });
     }
 }
 
@@ -341,12 +278,13 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     const range = s.list.visibleRange(s.list.viewport_h, 0);
     const mid = (range.first + range.last) / 2;
     var active: usize = 0;
-    var best: usize = std.math.maxInt(usize);
+    var found_visible = false;
     for (nav.markers.items, 0..) |m, i| {
-        const distance = if (m.list_index > mid) m.list_index - mid else mid - m.list_index;
-        if (distance < best) {
+        if (m.list_index >= range.first and m.list_index < range.last) {
             active = i;
-            best = distance;
+            found_visible = true;
+        } else if (!found_visible and m.list_index <= mid) {
+            active = i;
         }
     }
     const max_slots: usize = @max(3, 1 + @as(usize, @intFromFloat(@max(@as(f32, 0), (rail.h - 16) / 8.5))));

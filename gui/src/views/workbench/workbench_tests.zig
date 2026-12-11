@@ -1013,11 +1013,9 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.archives")));
     try f.applyData(.{ .Projects = &projects, .Threads = &.{ threads[0], .{ .ID = "arch", .ProjectID = "p", .Archived = true, .Title = "Archived thread" } } });
     try f.t.frame();
-    try f.click(b.id("side.archives"));
-    try f.t.frame();
-    try expect(f.state.side.archived);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.archives")));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(b.id("sidebar.row"), "arch")));
     _ = try f.region(thread);
-    _ = try f.region(b.keyId(b.id("sidebar.row"), "arch"));
 }
 test "ask_user submits every selected option with the original approval digest, steer and stop use the current run" {
     var f = try Fixture.init();
