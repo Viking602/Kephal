@@ -2076,3 +2076,75 @@ test "Codex image tool output mode normalizes stored spellings" {
     try t.expect(!show(.{ .api = "multi", .enabled = true, .agents = &.{"pi"} }));
     try t.expect(!show(.{ .api = "openai-responses", .enabled = false }));
 }
+
+fn fetchedModels(comptime n: usize) [n]m.protocol.CustomModelEntry {
+    var out: [n]m.protocol.CustomModelEntry = undefined;
+    inline for (0..n) |i| out[i] = .{ .id = std.fmt.comptimePrint("model-{d:0>2}", .{i + 1}), .name = std.fmt.comptimePrint("Model {d:0>2}", .{i + 1}), .enabled = true };
+    return out;
+}
+
+// Go: TestModelProvidersNoNestedScrollbars (0fae05a).
+test "provider wizard step 3 pins Back and Save on desktop and the fetched drawer expands inline" {
+    const a = try Tester.init(t.allocator, 1360, 860, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.model_providers);
+    h.s.data.runtimes = &.{};
+    h.s.data.settings.model_providers = &.{.{ .id = "custom-1", .name = "Local" }};
+    const fetched = fetchedModels(25);
+    h.s.data.fetched_models = &fetched;
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    try click(a, m.id("provider.add"));
+    const pid = studio.providerId("custom-2", false);
+    try click(a, w.childId(pid, 33));
+    try click(a, w.childId(pid, 33));
+    try a.frame();
+
+    // The drawer shows 8 fetched models, then a toggle expands all 25 in place.
+    try click(a, w.childId(pid, 63));
+    try a.frame();
+    _ = try bounds(a, w.childId(w.childId(pid, 76), 7));
+    try t.expectError(error.ControlNotVisible, bounds(a, w.childId(w.childId(pid, 76), 8)));
+    try click(a, w.childId(pid, 77));
+    try a.frame();
+    _ = try bounds(a, w.childId(w.childId(pid, 76), 8));
+    try t.expect(h.s.provider_fetch_show_all);
+
+    // Save stays at the same place inside the window while the step scrolls.
+    const save_before = try bounds(a, w.childId(pid, 5));
+    try t.expect(save_before.bottom() <= 860);
+    const first_before = try bounds(a, w.childId(w.childId(pid, 76), 0));
+    try a.wheel(save_before.x + 40, save_before.y - 200, 400);
+    try a.frame();
+    try a.advance(400);
+    try a.frame();
+    const save_after = try bounds(a, w.childId(pid, 5));
+    try t.expectEqual(save_before.y, save_after.y);
+    const first_after = bounds(a, w.childId(w.childId(pid, 76), 0)) catch w.rect(0, -1000, 0, 0);
+    try t.expect(first_after.y < first_before.y);
+}
+
+test "provider wizard step 3 keeps Back and Save inline on a short pane" {
+    const a = try Tester.init(t.allocator, 1360, 400, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.model_providers);
+    h.s.data.runtimes = &.{};
+    h.s.data.settings.model_providers = &.{.{ .id = "custom-1", .name = "Local" }};
+    const fetched = fetchedModels(25);
+    h.s.data.fetched_models = &fetched;
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    try click(a, m.id("provider.add"));
+    const pid = studio.providerId("custom-2", false);
+    h.s.provider_wizard_step = 2;
+    h.s.provider_fetch_drawer_open = true;
+    h.s.provider_fetch_show_all = true;
+    try a.frame();
+    try a.frame();
+    // All 25 rows push Save below the fold: on a short pane it is not pinned.
+    try t.expectError(error.ControlNotVisible, bounds(a, w.childId(pid, 5)));
+}

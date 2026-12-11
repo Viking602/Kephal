@@ -544,6 +544,7 @@ pub const SettingsState = struct {
     provider_header_synced: u64 = 0,
     provider_add_model_open: bool = false,
     provider_fetch_drawer_open: bool = false,
+    provider_fetch_show_all: bool = false,
     provider_editing_model: ?u64 = null,
     provider_draft_agents: u8 = 0,
     provider_draft_agents_key: u64 = 0,

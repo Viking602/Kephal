@@ -465,6 +465,7 @@ fn startNewProvider(f: *m.Frame) !void {
             s.provider_wizard_step = 0;
             s.provider_add_model_open = false;
             s.provider_fetch_drawer_open = false;
+            s.provider_fetch_show_all = false;
             s.provider_editing_model = null;
             s.model_scroll = .{};
             break;
@@ -551,6 +552,7 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
         s.provider_wizard_step = 0;
         s.provider_add_model_open = false;
         s.provider_fetch_drawer_open = false;
+        s.provider_fetch_show_all = false;
         s.provider_editing_model = null;
         s.new_provider = null;
         s.menu = null;
@@ -1085,6 +1087,9 @@ fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.S
     return agentsFromMask(c, s.provider_draft_agents);
 }
 
+/// Fetched models shown before the drawer's Show all toggle.
+const fetched_preview: usize = 8;
+
 fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig) !void {
     const f = p.f;
     const c = f.c;
@@ -1190,12 +1195,17 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
                 }
             }
             s.provider_fetch_drawer_open = false;
+            s.provider_fetch_show_all = false;
             cfg.models = s.provider_models_draft.items;
             try f.emit(.{ .provider_save = cfg.* });
         }
         const imp_lbl = s.local("Import", "导入");
         const imp_w = try l.buttonWidth(c, imp_lbl, .plus);
-        for (s.data.fetched_models[0..@min(s.data.fetched_models.len, 8)], 0..) |fm, fi| {
+        // The drawer lists the first fetched_preview models inline. A toggle expands the
+        // rest in place, so provider detail never nests a second scroll list.
+        const fetched = s.data.fetched_models;
+        const shown = if (s.provider_fetch_show_all) fetched.len else @min(fetched.len, fetched_preview);
+        for (fetched[0..shown], 0..) |fm, fi| {
             const fr = p.row(28);
             if (fr.intersect(p.view).isEmpty()) continue;
             try c.label(rect(fr.x, fr.y, @max(40, fr.w - imp_w - 8), 28), m.fallback(fm.name, fm.id), 12, c.palette.text, false);
@@ -1208,6 +1218,20 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
                 try s.provider_models_draft.append(s.allocator, cp);
                 cfg.models = s.provider_models_draft.items;
                 try f.emit(.{ .provider_save = cfg.* });
+            }
+        }
+        if (fetched.len > fetched_preview) {
+            const tr = p.row(28);
+            if (!tr.intersect(p.view).isEmpty()) {
+                const lbl = if (s.provider_fetch_show_all)
+                    s.local("Collapse", "收起更多")
+                else
+                    try f.fmt("{s} ({d})", .{ s.local("Show all", "显示全部"), fetched.len });
+                const tw = try l.buttonWidth(c, lbl, null);
+                if (try l.glassButton(c, w.childId(key, 77), rect(tr.x, tr.y, @min(tr.w, tw), 26), lbl, null, true)) {
+                    s.provider_fetch_show_all = !s.provider_fetch_show_all;
+                    c.requestFrame();
+                }
             }
         }
     }
@@ -1493,7 +1517,18 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     }
 
     // Wizard navigation + Save / Delete row
-    const action_r = p.spacedRow(30, 2);
+    // On a desktop-size pane, the last wizard step pins Back and Save to the bottom
+    // edge, so they stay in view while the model list scrolls. Narrow panes keep
+    // the row inline.
+    const pin_footer = prov.creating and s.provider_wizard_step == 2 and p.view.h >= 420 and p.view.w >= 560;
+    const action_r = if (pin_footer) blk: {
+        const footer_h: f32 = 44;
+        _ = p.spacedRow(footer_h, 0);
+        const bar = rect(p.view.x, p.view.bottom() - footer_h, p.view.w, footer_h);
+        try c.box(bar, 0, c.palette.surface);
+        try c.box(rect(bar.x, bar.y, bar.w, 1), 0, c.palette.border_subtle);
+        break :blk rect(p.body.x, bar.y + 8, p.body.w, 28);
+    } else p.spacedRow(30, 2);
     if (!action_r.intersect(p.view).isEmpty()) {
         if (prov.creating) {
             if (s.provider_wizard_step > 0 and try l.glassButton(c, w.childId(key, 32), rect(action_r.x, action_r.y, 82, 28), s.local("Back", "上一步"), .arrow_left, true)) {
