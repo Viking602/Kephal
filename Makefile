@@ -1,4 +1,5 @@
-SHELL := /bin/bash
+# NixOS has no /bin/bash; take bash from PATH (macOS: /bin/bash 3.2, Ubuntu: /usr/bin/bash).
+SHELL := $(shell command -v bash)
 UNAME_S := $(shell uname -s)
 
 ifeq ($(UNAME_S),Darwin)
