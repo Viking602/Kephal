@@ -471,6 +471,8 @@ pub const SettingsState = struct {
     previews: ?Map(LaunchPreview) = null,
     data_dir: String = "",
     codex_auth: ?AccountInfo = null,
+    /// The proxy the daemon uses now. Set by the daemon, never saved.
+    proxy_status: ?ProxyStatus = null,
 };
 
 pub const Settings = struct {
@@ -483,6 +485,7 @@ pub const Settings = struct {
     computer_use: ComputerUseConfig = .{},
     updater: UpdaterConfig = .{},
     relay: RelayConfig = .{},
+    proxy: ProxyConfig = .{},
     cli_terminal: CliTerminal = .{},
     storage: StorageConfig = .{},
     sandbox: SandboxConfig = .{},
@@ -562,6 +565,25 @@ pub const UpdaterConfig = struct {
     include_prerelease: bool = false,
 };
 
+/// settings.proxy. mode is "inherit" (empty), "manual" or "direct".
+pub const ProxyConfig = struct {
+    mode: String = "",
+    url: String = "",
+    no_proxy: String = "",
+    pac_url: String = "",
+};
+/// settings.get proxy_status: the proxy the daemon resolved from ProxyConfig
+/// and the environment.
+pub const ProxyStatus = struct {
+    mode: String = "",
+    source: String = "",
+    http: String = "",
+    https: String = "",
+    no_proxy: String = "",
+    pac_url: String = "",
+    problem: String = "",
+    browser_restart_required: bool = false,
+};
 pub const RelayConfig = struct {
     enabled: bool = false,
     relay_url: String = "",

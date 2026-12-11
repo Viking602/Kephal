@@ -263,6 +263,7 @@ pub const SettingsAction = union(enum) {
     copy_text: Str,
     check_updates,
     set_updater_config: protocol.UpdaterConfig,
+    set_proxy_config: protocol.ProxyConfig,
     updater_download: Str,
     updater_cancel,
     updater_open_downloaded: UpdaterOpenParams,
@@ -458,6 +459,7 @@ pub const SettingsData = struct {
     provider_status: Str = "",
     sandbox_status: Str = "",
     sandbox_test_result: ?protocol.SandboxTestResult = null,
+    proxy_status: ?protocol.ProxyStatus = null,
     /// Refresh borrowed store projections after a store update and before painting.
     pub fn fromStore(store: *const app.AppStore) SettingsData {
         const snap = if (store.snapshot) |parsed| parsed.value else protocol.Snapshot{};
@@ -470,6 +472,7 @@ pub const SettingsData = struct {
             .threads = snap.Threads orelse &.{},
             .settings = if (store.settings) |v| v.value.settings else .{},
             .data_dir = if (store.settings) |v| v.value.data_dir else "",
+            .proxy_status = if (store.settings) |v| v.value.proxy_status else null,
             .usage_stats = if (store.usage) |v| v.value else null,
             .storage = if (store.storage) |v| v.value else null,
             .daemon = if (store.daemon) |v| v.value else null,

@@ -3,8 +3,10 @@
 //!    - macOS/Linux: system libcurl C-ABI (native HTTP/2, TLS certs, system proxy, SSE callbacks)
 //!    - Windows: native WinHTTP (HTTP/2, Schannel, WinINET proxy, streaming read)
 //! 2. Loopback HTTP/1.1 + chunked SSE server (`127.0.0.1:0`) for `provider_proxy` and `tern/portal`.
+//! Outbound requests follow the application proxy (proxy.zig) when the daemon installed one.
 const std = @import("std");
 const builtin = @import("builtin");
+const app_proxy = @import("proxy.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -23,7 +25,40 @@ pub const RequestOptions = struct {
     follow_redirects: bool = true,
     /// Optional cap on buffered response body bytes (`0` = uncapped).
     max_body_bytes: usize = 0,
+    /// Skip the application proxy. For a PAC download, which CEF also fetches directly.
+    direct: bool = false,
 };
+
+/// How one request reaches its host.
+const ProxyChoice = union(enum) {
+    /// No application proxy is installed (tools, tests): keep the platform default.
+    default,
+    direct,
+    /// Owned proxy URL.
+    via: []u8,
+
+    fn deinit(self: *ProxyChoice, a: Allocator) void {
+        if (self.* == .via) a.free(self.via);
+    }
+};
+
+/// Loopback hosts always go direct. With a broken proxy configuration a remote host
+/// gets error.ProxyMisconfigured, not a silent direct connection.
+fn chooseProxyAlloc(a: Allocator, host: []const u8, is_https: bool, direct: bool) !ProxyChoice {
+    if (direct or isLoopbackHost(host)) return .direct;
+    var cur = (try app_proxy.currentAlloc(a)) orelse return .default;
+    defer cur.deinit(a);
+    const p = try cur.proxyForHost(host, is_https);
+    return if (p.len == 0) .direct else .{ .via = try a.dupe(u8, p) };
+}
+
+fn uriHost(u: std.Uri) []const u8 {
+    const hc = u.host orelse return "";
+    return switch (hc) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+}
 
 pub const Response = struct {
     status: u16,
@@ -62,6 +97,9 @@ const curl = if (!is_windows) struct {
     pub const CURLOPT_NOBODY: c_int = 44;
     pub const CURLOPT_NOSIGNAL: c_int = 99;
     pub const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
+    pub const CURLINFO_HTTP_CONNECTCODE: c_int = 0x200016;
+    pub const CURLOPT_PROXY: c_int = 10004;
+    pub const CURLOPT_NOPROXY: c_int = 10177;
 
     pub extern "c" fn curl_easy_init() ?*CURL;
     pub extern "c" fn curl_easy_cleanup(handle: *CURL) void;
@@ -123,6 +161,24 @@ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
     defer a.free(url_z);
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_URL, url_z.ptr);
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_NOSIGNAL, @as(c_long, 1));
+
+    const target = std.Uri.parse(opts.url) catch null;
+    const is_https = if (target) |u| std.ascii.eqlIgnoreCase(u.scheme, "https") else false;
+    var choice = try chooseProxyAlloc(a, if (target) |u| uriHost(u) else "", is_https, opts.direct);
+    defer choice.deinit(a);
+    var proxy_z: ?[:0]u8 = null;
+    defer if (proxy_z) |z| a.free(z);
+    switch (choice) {
+        .default => {},
+        // An empty proxy string also stops libcurl from reading the proxy variables.
+        .direct => _ = curl.curl_easy_setopt(h, curl.CURLOPT_PROXY, @as([*:0]const u8, "")),
+        .via => |p| {
+            proxy_z = try a.dupeSentinel(u8, p, 0);
+            _ = curl.curl_easy_setopt(h, curl.CURLOPT_PROXY, proxy_z.?.ptr);
+            // The bypass decision is made above; do not let NO_PROXY change it.
+            _ = curl.curl_easy_setopt(h, curl.CURLOPT_NOPROXY, @as([*:0]const u8, ""));
+        },
+    }
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_TIMEOUT_MS, @as(c_long, opts.timeout_ms));
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, @min(opts.timeout_ms, 15_000)));
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_FOLLOWLOCATION, @as(c_long, if (opts.follow_redirects) 1 else 0));
@@ -167,11 +223,21 @@ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_HEADERDATA, &hdr_col);
 
     const rc = curl.curl_easy_perform(h);
-    if (rc != 0) return error.HttpRequestFailed;
+    if (rc != 0) {
+        if (choice == .via) {
+            var connect_code: c_long = 0;
+            _ = curl.curl_easy_getinfo(h, curl.CURLINFO_HTTP_CONNECTCODE, &connect_code);
+            if (connect_code == 407) return error.ProxyAuthFailed;
+            // CURLE_COULDNT_RESOLVE_PROXY, CURLE_COULDNT_CONNECT (to the proxy), CURLE_PROXY.
+            if (rc == 5 or rc == 7 or rc == 97) return error.ProxyUnavailable;
+        }
+        return error.HttpRequestFailed;
+    }
     if (body_col.failed or hdr_col.failed) return error.OutOfMemory;
 
     var code: c_long = 0;
     _ = curl.curl_easy_getinfo(h, curl.CURLINFO_RESPONSE_CODE, &code);
+    if (choice == .via and code == 407) return error.ProxyAuthFailed;
     return .{
         .status = @intCast(@max(0, @min(code, 999))),
         .body = try body_col.list.toOwnedSlice(a),
@@ -206,12 +272,7 @@ const winhttp = if (is_windows) struct {
     pub const WS_CLOSE: u32 = 4;
 } else struct {};
 
-fn isLoopbackHost(host: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.mem.eql(u8, host, "127.0.0.1") or
-        std.mem.eql(u8, host, "::1") or
-        std.mem.eql(u8, host, "[::1]");
-}
+const isLoopbackHost = app_proxy.isLoopbackHost;
 
 fn envProxyWinHttpAlloc(a: Allocator, is_https: bool) ?[:0]u16 {
     if (!is_windows) return null;
@@ -221,12 +282,33 @@ fn envProxyWinHttpAlloc(a: Allocator, is_https: bool) ?[:0]u16 {
         env.get("HTTP_PROXY") orelse
         env.get("ALL_PROXY") orelse
         return null;
+    return winHttpProxyNameAlloc(a, raw);
+}
+
+/// WinHTTP takes "host:port" without a scheme.
+fn winHttpProxyNameAlloc(a: Allocator, raw: []const u8) ?[:0]u16 {
     var s = std.mem.trim(u8, raw, " \t\r\n");
     if (s.len == 0) return null;
     if (std.mem.indexOf(u8, s, "://")) |idx| s = s[idx + 3 ..];
     s = std.mem.trimEnd(u8, s, "/");
     if (s.len == 0) return null;
     return std.unicode.utf8ToUtf16LeAllocZ(a, s) catch null;
+}
+
+/// WinHTTP access type and proxy name for one request.
+/// WINHTTP_ACCESS_TYPE_NO_PROXY = 1, NAMED_PROXY = 3, AUTOMATIC_PROXY = 4
+fn winHttpAccess(a: Allocator, choice: ProxyChoice, is_https: bool) struct { access_type: u32, name: ?[:0]u16 } {
+    return switch (choice) {
+        .direct => .{ .access_type = 1, .name = null },
+        .via => |p| blk: {
+            const name = winHttpProxyNameAlloc(a, p);
+            break :blk .{ .access_type = if (name != null) 3 else 1, .name = name };
+        },
+        .default => blk: {
+            const name = envProxyWinHttpAlloc(a, is_https);
+            break :blk .{ .access_type = if (name != null) 3 else 4, .name = name };
+        },
+    };
 }
 
 fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
@@ -250,11 +332,12 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
 
     const ua = try std.unicode.utf8ToUtf16LeAllocZ(a, "Kephal/0.2");
     defer a.free(ua);
-    const env_proxy = if (isLoopbackHost(host_str)) null else envProxyWinHttpAlloc(a, is_https);
-    defer if (env_proxy) |p| a.free(p);
-    // WINHTTP_ACCESS_TYPE_NO_PROXY = 1, NAMED_PROXY = 3, AUTOMATIC_PROXY = 4
-    const access_type: u32 = if (isLoopbackHost(host_str)) 1 else if (env_proxy != null) 3 else 4;
-    const proxy_ptr: ?[*:0]const u16 = if (env_proxy) |p| p.ptr else null;
+    var choice = try chooseProxyAlloc(a, host_str, is_https, opts.direct);
+    defer choice.deinit(a);
+    const access = winHttpAccess(a, choice, is_https);
+    defer if (access.name) |p| a.free(p);
+    const access_type = access.access_type;
+    const proxy_ptr: ?[*:0]const u16 = if (access.name) |p| p.ptr else null;
     const sess = winhttp.WinHttpOpen(ua.ptr, access_type, proxy_ptr, null, 0) orelse return error.HttpInitFailed;
     defer _ = winhttp.WinHttpCloseHandle(sess);
     const t: i32 = @intCast(opts.timeout_ms);
@@ -283,13 +366,14 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
 
     const body_ptr: ?*const anyopaque = if (opts.body.len > 0) opts.body.ptr else null;
     if (winhttp.WinHttpSendRequest(req, null, 0, body_ptr, @intCast(opts.body.len), @intCast(opts.body.len), 0) == 0)
-        return error.HttpRequestFailed;
+        return if (choice == .via) error.ProxyUnavailable else error.HttpRequestFailed;
     if (winhttp.WinHttpReceiveResponse(req, null) == 0)
         return error.HttpRequestFailed;
 
     var status_code: u32 = 0;
     var status_sz: u32 = @sizeOf(u32);
     _ = winhttp.WinHttpQueryHeaders(req, 19 | 0x20000000, null, &status_code, &status_sz, null);
+    if (choice == .via and status_code == 407) return error.ProxyAuthFailed;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -405,7 +489,14 @@ const UnixWs = struct {
         var dial_host: []const u8 = host_str;
         var dial_port: u16 = port;
         var proxied = false;
-        if (!isLoopbackHost(host_str)) if (proxyFromEnv(is_tls)) |p| {
+        var choice = try chooseProxyAlloc(a, host_str, is_tls, false);
+        defer choice.deinit(a);
+        const proxy_url: ?[]const u8 = switch (choice) {
+            .direct => null,
+            .via => |p| p,
+            .default => proxyFromEnv(is_tls),
+        };
+        if (proxy_url) |p| {
             const with_scheme = std.mem.indexOf(u8, p, "://") != null;
             const purl = if (with_scheme) p else try std.fmt.allocPrint(a, "http://{s}", .{p});
             defer if (!with_scheme) a.free(purl);
@@ -417,7 +508,7 @@ const UnixWs = struct {
             };
             dial_port = pu.port orelse 80;
             proxied = true;
-        };
+        }
         // dial_host may point into the environment block, which stays alive.
         const hn = std.Io.net.HostName.init(dial_host) catch return error.InvalidUrl;
         const stream = hn.connect(io, dial_port, .{ .mode = .stream }) catch return error.HttpConnectFailed;
@@ -655,10 +746,12 @@ pub const WsConn = struct {
 
         const ua = try std.unicode.utf8ToUtf16LeAllocZ(a, "Kephal/0.2");
         defer a.free(ua);
-        const env_proxy = if (isLoopbackHost(host_str)) null else envProxyWinHttpAlloc(a, is_tls);
-        defer if (env_proxy) |p| a.free(p);
-        const access_type: u32 = if (isLoopbackHost(host_str)) 1 else if (env_proxy != null) 3 else 4;
-        const proxy_ptr: ?[*:0]const u16 = if (env_proxy) |p| p.ptr else null;
+        var choice = try chooseProxyAlloc(a, host_str, is_tls, false);
+        defer choice.deinit(a);
+        const access = winHttpAccess(a, choice, is_tls);
+        defer if (access.name) |p| a.free(p);
+        const access_type = access.access_type;
+        const proxy_ptr: ?[*:0]const u16 = if (access.name) |p| p.ptr else null;
 
         const sess = winhttp.WinHttpOpen(ua.ptr, access_type, proxy_ptr, null, 0) orelse return error.HttpInitFailed;
         errdefer _ = winhttp.WinHttpCloseHandle(sess);

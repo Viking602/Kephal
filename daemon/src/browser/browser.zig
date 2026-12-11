@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
+const app_proxy = @import("../net/proxy.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ResidencyPhase = enum { active, hidden, frozen, hibernated };
@@ -360,6 +361,7 @@ pub const BrowserManager = struct {
         if (self.child) |*ch| {
             ch.kill(std.Io.Threaded.global_single_threaded.io());
             self.child = null;
+            app_proxy.noteEngineStopped();
         }
         for (self.cdp_replies.items) |r| a.free(r.result);
         self.cdp_replies.deinit(a);
@@ -1024,6 +1026,7 @@ pub const BrowserManager = struct {
         if (self.child) |*old| {
             old.kill(io0);
             self.child = null;
+            app_proxy.noteEngineStopped();
         }
 
         const a = self.allocator;
@@ -1045,8 +1048,19 @@ pub const BrowserManager = struct {
         defer a.free(profile);
         std.Io.Dir.cwd().createDirPath(io, profile) catch {};
 
+        // Proxy switches go in as --proxy-switch=<switch>; the engine hands
+        // them to CEF before its own defaults.
+        const proxy_sw = try app_proxy.engineSwitchesAlloc(a);
+        defer app_proxy.freeSwitches(a, proxy_sw);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (argv.items[5..]) |s| a.free(s);
+            argv.deinit(a);
+        }
+        try argv.appendSlice(a, &.{ self.engine_bin, "--socket", sock, "--profile", profile });
+        for (proxy_sw) |sw| try argv.append(a, try std.fmt.allocPrint(a, "--proxy-switch={s}", .{sw}));
         var child = try std.process.spawn(io, .{
-            .argv = &.{ self.engine_bin, "--socket", sock, "--profile", profile },
+            .argv = argv.items,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,

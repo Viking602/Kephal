@@ -321,6 +321,7 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
 test {
     _ = c_libs;
     _ = http;
+    _ = @import("net/proxy.zig");
     _ = store_archive;
     _ = store_db;
     _ = pty;
