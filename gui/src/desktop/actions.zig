@@ -50,7 +50,8 @@ pub fn attachToQueueEdit(d: *D, path: Str) !void {
     });
     d.c.requestFrame();
 }
-fn projectSelect(d: *D, id: Str) !void {
+/// Selects the first thread of the project that is not archived, or a new blank session.
+pub fn projectSelect(d: *D, id: Str) !void {
     if (d.store.snapshot) |snap| for (snap.value.Threads orelse &.{}) |thread| if (same(thread.ProjectID, id) and !thread.Archived) return d.select(id, thread.ID);
     try d.select(id, "");
 }

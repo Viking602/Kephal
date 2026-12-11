@@ -95,6 +95,7 @@ pub const State = struct {
     renaming: bool = false,
     archive_confirm_open: bool = false,
     confirm_archive_from_menu: bool = false,
+    delete_confirm_open: bool = false,
     target: u64 = 0,
     anchor: b.R = .{},
     sel_row_index: ?usize = null,
@@ -929,6 +930,46 @@ fn archiveConfirmContent(c: *b.C, r: b.R) !void {
     }
 }
 
+/// Delete asks first. The daemon refuses to delete a thread with an active run, so for such a
+/// thread the dialog shows the stop-first message and has no Delete button.
+fn deleteConfirmContent(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    const s = &f.s.side;
+    const i = s.threads.get(s.target) orelse {
+        s.delete_confirm_open = false;
+        return;
+    };
+    const t = f.snap.Threads.?[i];
+    const tr = b.app.i18n.tr;
+    const lang = f.s.language;
+    const blocked = if (s.runs.get(s.target)) |run_index| runBlocksDelete(f.store.active_runs[run_index].State) else false;
+    try c.icon(.trash, rect(r.x + 12, r.y + 12, 16, 16), if (blocked) c.palette.warning else c.palette.danger);
+    try c.labelWeight(rect(r.x + 34, r.y + 10, r.w - 46, 20), tr(lang, .delete_session_title), 13, .semibold, c.palette.text, false);
+    try c.label(rect(r.x + 12, r.y + 34, r.w - 24, 22), tr(lang, if (blocked) .delete_session_running else .delete_session_body), 12, c.palette.text_muted, false);
+    if (blocked) {
+        if ((try w.button(c, b.id("delete.close"), rect(r.right() - 86, r.bottom() - 38, 76, 28), .{ .label = tr(lang, .close), .variant = .ghost })).clicked) {
+            s.delete_confirm_open = false;
+            c.requestFrame();
+        }
+        return;
+    }
+    if ((try w.button(c, b.id("delete.cancel"), rect(r.right() - 168, r.bottom() - 38, 76, 28), .{ .label = tr(lang, .cancel), .variant = .ghost })).clicked) {
+        s.delete_confirm_open = false;
+        c.requestFrame();
+    }
+    if ((try w.button(c, b.id("delete.confirm"), rect(r.right() - 86, r.bottom() - 38, 76, 28), .{ .label = tr(lang, .delete), .variant = .danger })).clicked) {
+        try f.emit(.{ .delete_thread = .{ .ThreadID = t.ID } });
+        s.delete_confirm_open = false;
+        c.requestFrame();
+    }
+}
+
+/// The run states for which the daemon refuses `thread.delete`.
+fn runBlocksDelete(state: []const u8) bool {
+    for ([_][]const u8{ "dispatching", "running", "cancelling", "needs_reconcile" }) |blocking| if (b.same(state, blocking)) return true;
+    return false;
+}
+
 fn scopePopoverContent(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
     const s = &f.s.side;
@@ -1719,7 +1760,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
             } else {
                 try f.emit(.{ .archive_thread = .{ .ThreadID = t.ID } });
             },
-            2 => try f.emit(.{ .delete_thread = .{ .ThreadID = t.ID } }),
+            2 => s.delete_confirm_open = true,
             3 => try f.emit(.{ .generate_thread_title = t.ID }),
             4 => {
                 const pk = hash(t.ProjectID);
@@ -1746,10 +1787,12 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
         };
         _ = try w.popover(c, b.id("rename.pop"), s.anchor, .{ .w = 260, .h = 84 }, &s.renaming, renameContent);
         _ = try w.popover(c, b.id("archive.confirm.pop"), s.anchor, .{ .w = 260, .h = 104 }, &s.archive_confirm_open, archiveConfirmContent);
+        _ = try w.popover(c, b.id("delete.confirm.pop"), s.anchor, .{ .w = 320, .h = 104 }, &s.delete_confirm_open, deleteConfirmContent);
     } else {
         s.menu = false;
         s.renaming = false;
         s.archive_confirm_open = false;
+        s.delete_confirm_open = false;
     }
     return width;
 }
