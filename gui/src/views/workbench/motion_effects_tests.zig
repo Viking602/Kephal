@@ -211,7 +211,9 @@ test "RTX 5070 raised-cosine shimmer crosses CJK and Latin glyphs on the shared 
         defer a.free(pixels);
         const items = t.ctx.scene.items.items;
         try expect(items.len >= 10);
-        const measured = try t.ctx.text.measure("思考中 Thinking…", .{ .px = 24, .weight = .semibold }, 0);
+        // paintShimmerLabel lays the text out with tabular figures; measure
+        // with the same spec so the mask positions agree with the product.
+        const measured = try t.ctx.text.measure("思考中 Thinking…", .{ .px = 24, .weight = .semibold, .tnum = true }, 0);
         const center = shimmer.shimmerCenter(if (j == 0) 0.1 else 0.5);
         // Verify the shader ink at device-pixel centers against interpolation
         // between the two surrounding design stops.
