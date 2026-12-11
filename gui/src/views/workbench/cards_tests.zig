@@ -114,6 +114,39 @@ test "unclassified tool rows keep the runtime tool name and a short argument sum
     try strings("alpha", empty.target);
 }
 
+test "Claude tool rows read their target from the stored input and keep the output" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // The exact entry text the daemon stores for a Claude tool: "<input JSON>\n<tool_result text>".
+    const read = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "Read", .Text = "{\"file_path\": \"/repo/src/main.zig\"}\n     1\tconst std = @import(\"std\");" });
+    try eq(tools.ToolCategory.read, read.category);
+    try strings("main.zig", read.target);
+    const bash = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "Bash", .Text = "{\"command\": \"zig build test\", \"description\": \"Run tests\"}\nExit code 1\nerror: test failed" });
+    try eq(tools.ToolCategory.shell, bash.category);
+    try strings("zig build test", bash.target);
+    try strings("Exit code 1\nerror: test failed", try tools.outputPreview(alloc, .{ .Kind = "tool", .Title = "Bash", .Text = "{\"command\": \"zig build test\", \"description\": \"Run tests\"}\nExit code 1\nerror: test failed" }));
+    const edit = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "Edit", .Text = "{\"file_path\":\"/repo/src/view.zig\",\"old_string\":\"old\",\"new_string\":\"new\"}\nThe file /repo/src/view.zig has been updated." });
+    try eq(tools.ToolCategory.edit, edit.category);
+    try strings("view.zig", edit.target);
+    // A partial input while the tool still streams keeps the path once the path is complete.
+    try strings("main.zig", (try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "Read", .Text = "{\"file_path\": \"/repo/src/main.zig\", \"offs" })).target);
+    // A tool with no input stores "{}", so its output is not read as arguments.
+    try strings("- /repo/", try tools.outputPreview(alloc, .{ .Kind = "tool", .Title = "LS", .Text = "{}\n- /repo/" }));
+}
+
+test "Pi and Codex tool rows read their target from the stored entry text" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Pi stores "<compact args JSON>\n<result text>" under the lower-case tool name. A relative path is shown whole.
+    try strings("src/main.zig", (try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "read", .Text = "{\"path\":\"src/main.zig\"}\nconst std = @import(\"std\");" })).target);
+    try strings("zig build test", (try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "bash", .Text = "{\"command\":\"zig build test\"}\nAll 3 tests passed." })).target);
+    try strings("src/view.zig", (try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "edit", .Text = "{\"path\":\"src/view.zig\",\"oldText\":\"a\",\"newText\":\"b\"}\nSuccessfully replaced text in src/view.zig." })).target);
+    // Codex puts the command in the title and stores only the aggregated output.
+    try strings("zig build test", (try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "Shell · zig build test", .Text = "All 3 tests passed." })).target);
+}
+
 test "plan wire and markdown formats retain order, terminal states, nested wrappers and invalid input" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
