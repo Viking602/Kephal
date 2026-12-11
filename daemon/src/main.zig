@@ -131,12 +131,18 @@ fn launchNativeGui(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const
     _ = try child.wait(io);
 }
 
+/// executablePathAlloc returns a sentinel slice. Keep the sentinel in the type so
+/// that free() releases the full allocation (len + 1).
+fn selfExePathAlloc(a: std.mem.Allocator, argv0: []const u8) ![:0]u8 {
+    return std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), a) catch
+        try a.dupeSentinel(u8, argv0, 0);
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
 
-    const self_exe = std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), a) catch
-        try a.dupe(u8, if (raw_args.len > 0) raw_args[0] else "kephal-zig");
+    const self_exe = try selfExePathAlloc(a, if (raw_args.len > 0) raw_args[0] else "kephal-zig");
     defer a.free(self_exe);
 
     // Strip macOS Finder `-psn_*` argument just like Go `stripLaunchArgs`
@@ -282,6 +288,13 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
         try std.testing.expect(res.body.len >= 2);
     }
     try std.testing.expectError(error.PluginsRemoved, d.dispatchRpc("extensions.plugin.invoke", "", "{}", false));
+}
+
+test "self exe path frees with the allocation length (Debug exit panic regression)" {
+    const p = try selfExePathAlloc(std.testing.allocator, "kephal-test");
+    defer std.testing.allocator.free(p);
+    try std.testing.expect(p.len > 0);
+    try std.testing.expectEqual(@as(u8, 0), p.ptr[p.len]);
 }
 
 test {
