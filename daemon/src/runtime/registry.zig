@@ -1,5 +1,5 @@
 //! Runtime Registry managing all 5 independent protocol adapters (`codex`, `claude`, `pi`, `dim`,
-//! plus standalone fallback `acp` serving `agy`).
+//! plus standalone fallback `acp` serving `agy`), and `opencode`, which reuses the ACP parser.
 const std = @import("std");
 pub const core = @import("core.zig");
 pub const codex = @import("codex.zig");
@@ -7,6 +7,7 @@ pub const claude = @import("claude.zig");
 pub const pi = @import("pi.zig");
 pub const dim = @import("dim.zig");
 pub const acp = @import("acp.zig");
+pub const opencode = @import("opencode.zig");
 const Allocator = std.mem.Allocator;
 
 pub const RuntimeRegistry = struct {
@@ -45,7 +46,7 @@ pub const RuntimeRegistry = struct {
     }
 
     pub fn isSupported(id: []const u8) bool {
-        inline for (.{ "codex", "claude", "pi", "dim", "agy" }) |rt| {
+        inline for (.{ "codex", "claude", "pi", "dim", "agy", opencode.runtime_id }) |rt| {
             if (std.mem.eql(u8, id, rt)) return true;
         }
         return false;
@@ -57,6 +58,8 @@ pub const RuntimeRegistry = struct {
         if (self.pi_rt.approvals.resolve(id, decision)) return true;
         if (self.dim_rt.approvals.resolve(id, decision)) return true;
         if (self.acp_rt.approvals.resolve(id, decision)) return true;
+        // Live OpenCode turns run outside this registry, so they share one process-wide gate.
+        if (opencode.approvals.resolve(id, decision)) return true;
         return false;
     }
 };

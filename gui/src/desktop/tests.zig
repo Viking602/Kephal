@@ -1877,3 +1877,43 @@ test "terminal mode gives plain Ctrl chords to the shell and keeps the app chord
     // Ctrl+Shift+N in terminal mode starts a shell at once, with no launchpad.
     (try takeUntil(&d, "tern.spawn", &.{})).deinit();
 }
+
+test "thread.delete reply removes the row, moves a deleted selection by the archive rule and maps a refusal to the stop-first notice" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p", "gone");
+    try reply(&d, 1, "snapshot", "{\"ThreadID\":\"gone\"}",
+        \\{"Projects":[{"ID":"p","Name":"P"}],"Threads":[{"ID":"gone","ProjectID":"p"},{"ID":"old","ProjectID":"p","Archived":true},{"ID":"next","ProjectID":"p"},{"ID":"other","ProjectID":"p"}]}
+    );
+    const hasThread = struct {
+        fn in(dd: *D, id: []const u8) bool {
+            for (dd.store.snapshot.?.value.Threads orelse &.{}) |th| if (std.mem.eql(u8, th.ID, id)) return true;
+            return false;
+        }
+    }.in;
+    try t.expect(hasThread(&d, "gone"));
+    d.worker.?.flushPending();
+    while (d.worker.?.take()) |req| req.deinit();
+    // The selected thread: its row goes and the selection moves to the first thread of the project that is not archived.
+    try actions.workAction(&d, .{ .delete_thread = .{ .ThreadID = "gone" } });
+    const del = try expectRequest(&d, "thread.delete", .{ .ThreadID = "gone" });
+    try reply(&d, del, "thread.delete", "{\"ThreadID\":\"gone\"}", "true");
+    try t.expect(!hasThread(&d, "gone"));
+    try t.expectEqualStrings("next", d.store.active_thread);
+    try t.expectEqualStrings("p", d.store.active_project);
+    // A thread that is not selected: its row goes and the selection stays.
+    try reply(&d, del + 1, "thread.delete", "{\"ThreadID\":\"other\"}", "true");
+    try t.expect(!hasThread(&d, "other"));
+    try t.expectEqualStrings("next", d.store.active_thread);
+    // The daemon refuses a thread with an active run: the row stays and the notice tells the user to stop it first.
+    const refused = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"conflict","message":"ThreadRunning"}}
+    , "mock");
+    defer refused.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = del + 2, .method = "thread.delete", .params_json = "{\"ThreadID\":\"next\"}", .outcome = .{ .rpc = refused } });
+    try t.expect(hasThread(&d, "next"));
+    try t.expectEqualStrings(root.app.i18n.tr(d.modal.language(), .delete_session_running), d.toast[0..d.toast_len]);
+    try t.expect(std.mem.indexOf(u8, d.toast[0..d.toast_len], "ThreadRunning") == null);
+}

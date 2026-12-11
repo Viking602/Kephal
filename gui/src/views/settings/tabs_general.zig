@@ -9,8 +9,8 @@ const rect = w.rect;
 const id = m.id;
 pub const presets = [_]m.Theme{ .spring_missive, .nebula, .graphite };
 pub const theme_names = [_]m.Str{ "spring-missive", "nebula-glass", "graphite" };
-pub const runtime_ids = [_]m.Str{ "codex", "agy", "claude", "dim", "pi" };
-pub const runtime_names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "pi" };
+pub const runtime_ids = [_]m.Str{ "codex", "agy", "claude", "dim", "pi", "opencode" };
+pub const runtime_names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "pi", "OpenCode" };
 pub fn runtime(data: *const m.SettingsData, name: m.Str) ?m.protocol.RuntimeInfo {
     for (data.runtimes) |rt| {
         if (m.equal(m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name)), name)) return rt;
@@ -121,6 +121,11 @@ fn appearance(p: *Pane) !void {
     if (try p.segmentAt(id("chat.size"), size_r, &chat_labels, sz_idx)) |i| {
         pref.ChatFontSize = chat_sizes[i];
         try f.emit(.{ .set_chat_font_size = chat_sizes[i] });
+    }
+    const fold = try p.flatRow(s.tr(.auto_fold_steps), s.tr(.auto_fold_steps_note), 44, 24, false);
+    if (try p.toggleAt(id("chat.auto_fold"), fold, pref.AutoFoldSteps)) |v| {
+        pref.AutoFoldSteps = v;
+        try f.emit(.{ .set_auto_fold = v });
     }
     try previews.typographyPreview(p);
 
@@ -766,7 +771,7 @@ fn agents(p: *Pane) !void {
     const pal = c.palette;
 
     // ── 1. Top 5-Card Horizontal Runtime Selector ──
-    const cols: usize = if (c.viewport.w < 840) @min(2, runtime_ids.len) else if (runtime_ids.len > 5) 4 else runtime_ids.len;
+    const cols: usize = if (c.viewport.w < 840) @min(2, runtime_ids.len) else runtime_ids.len;
     var strip_row: w.Rect = undefined;
     const Card = struct { ridx: usize, tile: w.Rect, input: w.Interaction };
     var cards: [runtime_ids.len]?Card = @splat(null);

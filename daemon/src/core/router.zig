@@ -4,7 +4,7 @@
 //! - tool.* (collab claims, sibling messages, subagents, ask_user)
 //! - sandbox.* / extensions.* (Skills/Hooks/MCP ONLY; plugins explicitly removed!)
 //! - computer.* (CUA) / browser.* / github.* / judge.* / relay.* / dag.* / tern.* / board.*
-//! - updater.* / storage.* / usage.* / workspace file/diff/git
+//! - storage.* / usage.* / workspace file/diff/git
 const std = @import("std");
 const shared = @import("shared");
 const Store = @import("../store/db.zig").Store;
@@ -16,13 +16,13 @@ const ext_mod = @import("../ext/ext.zig");
 const ExtensionsStore = ext_mod.ExtensionsStore;
 const github = @import("../github/github.zig");
 const judge = @import("../judge/judge.zig");
-const updater = @import("../updater/updater.zig");
 const BrowserManager = @import("../browser/browser.zig").BrowserManager;
 const relay = @import("../relay/relay.zig");
 const workspace = @import("../workspace/workspace.zig");
 const Daemon = @import("actor.zig").Daemon;
 const rpc = @import("rpc/registry.zig");
 const DagEngine = @import("../dag/engine.zig").Engine;
+const tool_rpc = @import("rpc/tool.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Subsystems = struct {
@@ -33,7 +33,6 @@ pub const Subsystems = struct {
     collab: CollabHub,
     ext: ExtensionsStore,
     browser: BrowserManager,
-    proxy: ?*providers.ProviderProxy = null,
     /// Set by `attach`; handlers in core/rpc/ get it as `rpc.Ctx.daemon`.
     daemon: ?*Daemon = null,
     dag: DagEngine,
@@ -56,7 +55,7 @@ pub const Subsystems = struct {
 
     pub fn deinit(self: *Subsystems) void {
         self.dag.deinit();
-        if (self.proxy) |p| p.stop();
+        providers.stopSharedProxy();
         self.browser.deinit();
         self.ext.deinit();
         self.collab.deinit();
@@ -69,6 +68,16 @@ pub const Subsystems = struct {
         self.daemon = d;
         self.dag.attach(d);
         d.setExtraRouter(self, route);
+        d.setBlockingRouter(routeBlocking);
+    }
+
+    /// Runs a registry method marked `.blocking` without `actor_mu`. Returns null for
+    /// every other method, so the actor continues with its locked path.
+    pub fn routeBlocking(ctx: *anyopaque, method: []const u8, command_id: []const u8, params_json: []const u8) anyerror!?[]u8 {
+        const self: *Subsystems = @ptrCast(@alignCast(ctx));
+        const handle = rpc.findBlocking(method) orelse return null;
+        const d = self.daemon orelse return error.RouterNotAttached;
+        return try handle(&.{ .a = self.allocator, .daemon = d, .subs = self, .command_id = command_id, .params_json = params_json });
     }
 
     pub fn route(ctx: *anyopaque, method: []const u8, command_id: []const u8, params_json: []const u8) anyerror!?[]u8 {
@@ -109,14 +118,18 @@ pub const Subsystems = struct {
             const P = struct { ID: []const u8 = "", Decision: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
-            const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always"))
+            // A question from the ask_user agent tool keeps the full decision text
+            // ("answer:{...}" or "decline"); runtime approvals map it to an enum.
+            if (try tool_rpc.decideAsk(self, a, p.value.ID, p.value.Decision)) |body| return body;
+            const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always") or std.mem.eql(u8, p.value.Decision, "acceptForSession"))
                 .allow_always
-            else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once"))
+            else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once") or std.mem.eql(u8, p.value.Decision, "accept"))
                 .allow_once
             else
                 .deny;
-            const resolved = self.runtimes.resolveApproval(p.value.ID, dec);
-            return try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"{s}\",\"Resolved\":{s}}}", .{ p.value.ID, p.value.Decision, if (resolved) "true" else "false" });
+            // An id that no runtime gate holds (unknown, already decided, or expired) is an error.
+            if (!self.runtimes.resolveApproval(p.value.ID, dec)) return error.NotFound;
+            return try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"{s}\",\"Resolved\":true}}", .{ p.value.ID, p.value.Decision });
         }
 
         // Providers / Quotas / Proxy
@@ -176,18 +189,6 @@ pub const Subsystems = struct {
         // Board / DAG (tern.* & terminal.* handled directly in Core Actor with live PtyManager)
         if (std.mem.eql(u8, method, "board.list")) {
             return try a.dupe(u8, "{\"project_id\":\"\",\"repo_slug\":\"\",\"gh_available\":true,\"items\":[],\"issues\":[]}");
-        }
-
-        // Updater
-        if (std.mem.eql(u8, method, "updater.status") or
-            std.mem.eql(u8, method, "updater.check") or
-            std.mem.eql(u8, method, "updater.download") or
-            std.mem.eql(u8, method, "updater.cancel") or
-            std.mem.eql(u8, method, "updater.apply") or
-            std.mem.eql(u8, method, "updater.open") or
-            std.mem.eql(u8, method, "updater.open_downloaded"))
-        {
-            return try updater.statusJsonAlloc(a, self.version, "stable");
         }
 
         // Browser Coordinator (accepts both lowercase GUI params and PascalCase legacy params)

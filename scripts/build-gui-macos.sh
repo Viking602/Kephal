@@ -89,24 +89,24 @@ if [ "${KEPHAL_SKIP_CODESIGN:-0}" != "1" ]; then
         [ -f "$bundled" ] && codesign --force --sign - "$bundled"
     done
 fi
-# Bundle libghostty-vt.dylib beside kephal-gui when available so the built-in
-# terminal works out of the box.
+# Bundle libghostty-vt.dylib beside kephal-gui: the built-in terminal loads it
+# from there. KEPHAL_GHOSTTY_VT_LIB names a local build; else use the pinned
+# build (scripts/ghostty-vt.pin) for the target of KEPHAL_ZIG_TARGET or this host.
 ghostty_lib="${KEPHAL_GHOSTTY_VT_LIB:-}"
-if [ -z "$ghostty_lib" ] && [ -f "$root/bin/libghostty-vt.dylib" ]; then
-    ghostty_lib="$root/bin/libghostty-vt.dylib"
+if [ -z "$ghostty_lib" ]; then
+    ghostty_lib=$(/bin/sh "$root/scripts/fetch-ghostty-vt.sh")
 fi
-if [ -z "$ghostty_lib" ] && [ -f "$root/bin/Kephal Zig Dev.app/Contents/MacOS/libghostty-vt.dylib" ]; then
-    ghostty_lib="$root/bin/Kephal Zig Dev.app/Contents/MacOS/libghostty-vt.dylib"
+if [ ! -f "$ghostty_lib" ]; then
+    echo "error: libghostty-vt not found at $ghostty_lib" >&2
+    exit 1
 fi
-if [ -n "$ghostty_lib" ] && [ -f "$ghostty_lib" ]; then
-    if [ "$ghostty_lib" != "$destination/libghostty-vt.dylib" ]; then
-        cp -f "$ghostty_lib" "$destination/libghostty-vt.dylib"
-    fi
-    chmod u+w "$destination/libghostty-vt.dylib"
-    install_name_tool -id @executable_path/libghostty-vt.dylib "$destination/libghostty-vt.dylib"
-    if [ "${KEPHAL_SKIP_CODESIGN:-0}" != "1" ]; then
-        codesign --force --sign - "$destination/libghostty-vt.dylib"
-    fi
+if [ "$ghostty_lib" != "$destination/libghostty-vt.dylib" ]; then
+    cp -f "$ghostty_lib" "$destination/libghostty-vt.dylib"
+fi
+chmod u+w "$destination/libghostty-vt.dylib"
+install_name_tool -id @executable_path/libghostty-vt.dylib "$destination/libghostty-vt.dylib"
+if [ "${KEPHAL_SKIP_CODESIGN:-0}" != "1" ]; then
+    codesign --force --sign - "$destination/libghostty-vt.dylib"
 fi
 if [ "${KEPHAL_SKIP_CODESIGN:-0}" != "1" ]; then
     codesign --force --sign - "$destination/kephal-gui"

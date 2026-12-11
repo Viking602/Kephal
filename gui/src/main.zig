@@ -10,15 +10,22 @@ const Opts = struct {
     exe: ?[]const u8 = null,
     offline: bool = false,
     smoke: bool = false,
+    /// `--mode`: wins over the saved surface for this window only.
+    surface: ?root.wb.Surface = null,
+    const usage = "usage: kephal-gui [--data-dir <dir>] [--daemon-exe <path>] [--mode desktop|tui|terminal] [--no-daemon] [--smoke-test]\n";
     fn parse(args: []const []const u8) !Opts {
         var o: Opts = .{};
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
-            if (std.mem.eql(u8, arg, "--no-daemon")) o.offline = true else if (std.mem.eql(u8, arg, "--smoke-test")) o.smoke = true else if (std.mem.eql(u8, arg, "--data-dir") or std.mem.eql(u8, arg, "--daemon-exe")) {
+            if (std.mem.eql(u8, arg, "--no-daemon")) o.offline = true else if (std.mem.eql(u8, arg, "--smoke-test")) o.smoke = true else if (std.mem.eql(u8, arg, "--data-dir") or std.mem.eql(u8, arg, "--daemon-exe") or std.mem.eql(u8, arg, "--mode")) {
                 i += 1;
                 if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) return error.MissingFlagValue;
-                if (std.mem.eql(u8, arg, "--data-dir")) o.dir = args[i] else o.exe = args[i];
+                if (std.mem.eql(u8, arg, "--data-dir")) {
+                    o.dir = args[i];
+                } else if (std.mem.eql(u8, arg, "--daemon-exe")) {
+                    o.exe = args[i];
+                } else o.surface = root.wb.Surface.parse(args[i]) orelse return error.UnknownMode;
             } else return error.UnknownFlag;
         }
         return o;
@@ -569,6 +576,8 @@ const Host = struct {
     ;
     fn smoke(h: *Host) !void {
         const d = h.desktop.?;
+        // The built-in terminal needs libghostty-vt: the smoke run fails when it does not load.
+        try @import("desktop/data.zig").openTerminalLibrary(d);
         std.debug.print("desktop monitor refresh_hz {d}\n", .{h.window.refreshRate()});
         d.store.connected = true;
         try d.store.select("p", "view");
@@ -605,10 +614,29 @@ const Host = struct {
 var profile_enabled: bool = false;
 var profile_t0: i64 = 0;
 
+var profile_freq: i64 = 1;
+var first_terminal_output = std.atomic.Value(bool).init(false);
+
 fn profMark(freq: i64, label: []const u8) void {
     if (!profile_enabled) return;
     const ms = @as(f64, @floatFromInt(kit.platform.now() - profile_t0)) * 1000.0 / @as(f64, @floatFromInt(freq));
     std.debug.print("[startup +{d:6.1}ms] {s}\n", .{ ms, label });
+}
+
+/// Prints the `terminal.first_output` mark once: the first PTY bytes in terminal mode.
+fn markFirstTerminalOutput() void {
+    if (first_terminal_output.swap(true, .monotonic)) return;
+    profMark(profile_freq, "terminal.first_output");
+}
+
+fn desktopConfig(opts: Opts, dir: []const u8, exe: []const u8) root.Config {
+    var config: root.Config = .{ .dir = dir, .daemon_exe = exe, .persist = !opts.smoke, .surface = opts.surface };
+    // The design's Config.on_first_terminal_output hook. Desktop calls it after the
+    // first terminal feed in desktop/data.zig; until that field lands this is a no-op.
+    if (comptime @hasField(root.Config, "on_first_terminal_output")) {
+        if (profile_enabled) config.on_first_terminal_output = markFirstTerminalOutput;
+    }
+    return config;
 }
 
 fn initialWindowFromPrefs(saved: app.prefs.Prefs, system_dark: bool) kit.platform.InitialWindow {
@@ -642,7 +670,10 @@ pub fn main(init: std.process.Init) !void {
     profile_t0 = kit.platform.now();
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    const opts = try Opts.parse(args[1..]);
+    const opts = Opts.parse(args[1..]) catch |err| {
+        std.debug.print("kephal-gui: {s}\n" ++ Opts.usage, .{@errorName(err)});
+        return err;
+    };
     const self_exe = try std.process.executablePathAlloc(init.io, a);
     const dev_channel = app.daemon.devChannel(init.environ_map.*, self_exe);
     const dir = if (opts.dir) |override| try std.fs.path.resolveAlloc(a, &.{ try std.process.currentPathAlloc(init.io, a), override }) else try app.daemon.channelDataDir(a, init.io, init.environ_map.*, dev_channel);
@@ -711,6 +742,7 @@ pub fn main(init: std.process.Init) !void {
         host.wake_ready.store(false, .release);
         host.window.close();
     }
+    profile_freq = host.window.frequency;
     profMark(host.window.frequency, "window.openConfigured");
     const size = host.window.size();
     const renderer = kit.vk_renderer.Renderer.openWithCache(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96, pipeline_cache_bytes) catch |err| {
@@ -723,7 +755,7 @@ pub fn main(init: std.process.Init) !void {
         renderer.backend.target.mailbox = std.mem.eql(u8, value, "MAILBOX");
         renderer.backend.target.stale = true;
     };
-    var d = root.Desktop.init(std.heap.c_allocator, init.io, .{ .dir = dir, .daemon_exe = exe, .persist = !opts.smoke }, renderer) catch |err| {
+    var d = root.Desktop.init(std.heap.c_allocator, init.io, desktopConfig(opts, dir, exe), renderer) catch |err| {
         logGuiError(init.io, dir, "startup.desktop_init", err);
         return err;
     };
@@ -772,6 +804,55 @@ test "desktop flags validate missing paths and support offline mode" {
     try std.testing.expectEqualStrings("custom", opts.dir.?);
     try std.testing.expect(opts.offline);
     try std.testing.expectError(error.MissingFlagValue, Opts.parse(&.{ "--daemon-exe", "--no-daemon" }));
+}
+
+test "kephal-gui --mode maps to the window surface, and a bad or missing value is an error" {
+    const t = std.testing;
+    const Surface = root.wb.Surface;
+    try t.expectEqual(@as(?Surface, .desktop), (try Opts.parse(&.{ "--mode", "desktop" })).surface);
+    try t.expectEqual(@as(?Surface, .cli), (try Opts.parse(&.{ "--mode", "tui" })).surface);
+    try t.expectEqual(@as(?Surface, .terminal), (try Opts.parse(&.{ "--mode", "terminal" })).surface);
+    try t.expectEqual(@as(?Surface, null), (try Opts.parse(&.{})).surface);
+    try t.expectError(error.UnknownMode, Opts.parse(&.{ "--mode", "x" }));
+    try t.expectError(error.UnknownMode, Opts.parse(&.{ "--mode", "cli" }));
+    try t.expectError(error.MissingFlagValue, Opts.parse(&.{"--mode"}));
+    try t.expectError(error.MissingFlagValue, Opts.parse(&.{ "--mode", "--no-daemon" }));
+}
+
+test "kephal-gui --mode wins over the saved surface for this window and is never saved" {
+    const t = std.testing;
+    const Case = struct { mode: []const u8, saved: []const u8, want: root.wb.Surface };
+    for ([_]Case{
+        .{ .mode = "terminal", .saved = "desktop", .want = .terminal },
+        .{ .mode = "tui", .saved = "terminal", .want = .cli },
+        .{ .mode = "desktop", .saved = "tui", .want = .desktop },
+    }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const json = try std.fmt.allocPrint(t.allocator, "{{\"Surface\":\"{s}\"}}", .{case.saved});
+        defer t.allocator.free(json);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "layout.json", .data = json });
+        const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(path);
+        {
+            var d = try root.Desktop.init(t.allocator, t.io, desktopConfig(try Opts.parse(&.{ "--mode", case.mode }), path, ""), null);
+            defer d.deinit();
+            try t.expectEqual(case.want, d.work.surface);
+            d.changed();
+            try d.flush();
+        }
+        const saved = try app.prefs.load(t.allocator, t.io, path);
+        defer saved.deinit();
+        try t.expectEqualStrings(case.saved, saved.value.Surface);
+    }
+}
+
+test "terminal.first_output mark latches after the first call" {
+    first_terminal_output.store(false, .monotonic);
+    defer first_terminal_output.store(false, .monotonic);
+    markFirstTerminalOutput();
+    try std.testing.expect(first_terminal_output.load(.monotonic));
+    markFirstTerminalOutput();
 }
 test "embedded theme wave SPIR-V and uniform buffer interface" {
     try std.testing.expectEqual(@as(u32, 0x07230203), std.mem.readInt(u32, kit.vk_renderer.theme_wave_shader[0..4], .little));

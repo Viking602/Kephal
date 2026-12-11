@@ -627,6 +627,12 @@ pub fn sessionTerminalTarget(d: *const D) Str {
     return global_terminal_target;
 }
 
+/// Loads libghostty-vt for the built-in terminal. KEPHAL_GHOSTTY_VT_LIB wins when
+/// it is set. Else the first library that loads of: beside the executable (the
+/// release layout), the repo bin/ of a gui/zig-out/bin build, the system search
+/// path, ./bin and ../bin. A library that is found but does not load (wrong ABI,
+/// missing symbol) stops the search. When no library loads, stderr names each
+/// path that was tried.
 pub fn openTerminalLibrary(d: *D) !void {
     const lib_name = switch (builtin.os.tag) {
         .windows => "ghostty-vt.dll",
@@ -635,24 +641,39 @@ pub fn openTerminalLibrary(d: *D) !void {
     };
     if (std.c.getenv("KEPHAL_GHOSTTY_VT_LIB")) |env_path| {
         const s = std.mem.span(env_path);
-        if (s.len > 0) return d.pane.terminal.open(s);
+        if (s.len > 0) return openTerminalAt(d, s);
     }
+    var paths: [5][]const u8 = undefined;
+    var n: usize = 0;
+    defer for (paths[0..n]) |path| d.a.free(path);
     if (std.process.executableDirPathAlloc(d.io, d.a)) |exe_dir| {
         defer d.a.free(exe_dir);
-        const beside = try std.fs.path.join(d.a, &.{ exe_dir, lib_name });
-        defer d.a.free(beside);
-        if (d.pane.terminal.open(beside)) return else |_| {}
-        const repo_bin = try std.fs.path.join(d.a, &.{ exe_dir, "..", "..", "..", "bin", lib_name });
-        defer d.a.free(repo_bin);
-        if (d.pane.terminal.open(repo_bin)) return else |_| {}
+        paths[n] = try std.fs.path.join(d.a, &.{ exe_dir, lib_name });
+        n += 1;
+        paths[n] = try std.fs.path.join(d.a, &.{ exe_dir, "..", "..", "..", "bin", lib_name });
+        n += 1;
     } else |_| {}
-    if (d.pane.terminal.open(lib_name)) return else |_| {}
-    const rel_bin = try std.fs.path.join(d.a, &.{ "bin", lib_name });
-    defer d.a.free(rel_bin);
-    if (d.pane.terminal.open(rel_bin)) return else |_| {}
-    const parent_bin = try std.fs.path.join(d.a, &.{ "..", "bin", lib_name });
-    defer d.a.free(parent_bin);
-    return d.pane.terminal.open(parent_bin);
+    paths[n] = try d.a.dupe(u8, lib_name);
+    n += 1;
+    paths[n] = try std.fs.path.join(d.a, &.{ "bin", lib_name });
+    n += 1;
+    paths[n] = try std.fs.path.join(d.a, &.{ "..", "bin", lib_name });
+    n += 1;
+    for (paths[0..n]) |path| {
+        if (openTerminalAt(d, path)) return else |err| if (err != error.LibraryNotFound) return err;
+    }
+    std.debug.print("[kephal-gui] terminal library {s} did not load. Paths tried:\n", .{lib_name});
+    for (paths[0..n]) |path| std.debug.print("[kephal-gui]   {s}\n", .{path});
+    std.debug.print("[kephal-gui] Put {s} beside kephal-gui (scripts/fetch-ghostty-vt.sh downloads the pinned build) or set KEPHAL_GHOSTTY_VT_LIB.\n", .{lib_name});
+    return error.LibraryNotFound;
+}
+
+fn openTerminalAt(d: *D, path: []const u8) !void {
+    d.pane.terminal.open(path) catch |err| {
+        if (err != error.LibraryNotFound) std.debug.print("[kephal-gui] terminal library {s}: {s}\n", .{ path, @errorName(err) });
+        return err;
+    };
+    std.debug.print("[kephal-gui] terminal library loaded: {s}\n", .{path});
 }
 
 pub fn syncTerminal(d: *D) !void {
@@ -1389,6 +1410,10 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "shutdown")) d.restarting = false;
         if (attach) stopTerminal(d);
         if (cli_mutation) try refreshCli(d);
+        if (same(method, "thread.delete") and same(err.code, "conflict")) {
+            d.notice(root.app.i18n.tr(d.modal.language(), .delete_session_running));
+            return;
+        }
         if (same(err.message, "MethodNotFound") and d.store.outdated_version) {
             d.notice(d.modal.local("Backend is outdated — click Restart in the top bar.", "后端版本较旧，请点击顶部重启图标更新后端。"));
         } else {
@@ -1443,6 +1468,13 @@ fn consume(d: *D, node: *const Item) !void {
     var arena = std.heap.ArenaAllocator.init(d.a);
     defer arena.deinit();
     const a = arena.allocator();
+    if (same(method, "thread.delete")) {
+        const params = try parse(p.DeleteThreadParams, a, node.params_json);
+        try d.store.dropThread(params.ThreadID);
+        // A deleted selection moves like an archived one: to the next thread of the project.
+        if (same(params.ThreadID, d.store.active_thread)) try @import("actions.zig").projectSelect(d, d.store.active_project);
+        return;
+    }
     if (same(method, "thread.create")) {
         const t = try parse(p.Thread, a, bytes);
         return d.select(t.ProjectID, t.ID);

@@ -44,6 +44,7 @@
 | **Antigravity (AGY)** | ACP (`agy acp`), fallback `stream-json` | Native CLI OAuth; per-session model, effort & mode control | `KEPHAL_AGY` |
 | **Pi** | Headless JSONL RPC (`pi --mode rpc`) | Multi-provider OAuth / API keys; `--agent-dir` isolation | `KEPHAL_PI` |
 | **DimAgent** | Multiplexed `dim-app-server` JSON-RPC 2.0 NDJSON | Native CLI OAuth / isolated home daemon | `KEPHAL_DIM` |
+| **OpenCode** | ACP (`opencode acp`) | `opencode auth login` sign-in; XDG config, data and cache dirs in the Kephal profile; per-session `provider/model` | `KEPHAL_OPENCODE` |
 
 ## Getting Started
 
@@ -56,6 +57,8 @@
 - *(Optional)* Chrome or Chromium for external web verification checks
 
 ### Build & Run from Source
+
+The built-in terminal loads the `libghostty-vt` library at run time. The build scripts download the pinned build from `scripts/ghostty-vt.pin`, check its SHA-256, and put it beside `kephal-gui`. To use a local build of the library, set `KEPHAL_GHOSTTY_VT_LIB` to its path.
 
 #### Windows (PowerShell)
 
@@ -123,6 +126,7 @@ The single `kephal` binary serves all desktop, daemon, diagnostic, relay, and MC
 | Command | Description |
 | --- | --- |
 | `kephal` / `kephal gui` | Launch the native desktop workbench (single-instance per data directory, pure IPC client to the detached daemon). |
+| `kephal --mode <desktop\|tui\|terminal>` | Open the window in one mode for this launch: Desktop, TUI, or Pure Terminal. The flag also works after `kephal gui`. The saved mode does not change. |
 | `kephal daemon` | Run the persistent background daemon independently of the GUI (auto-exits after 10m idle). |
 | `kephal flow <ls\|inspect\|run\|wait\|status\|resolve\|resume\|cancel\|shim\|trust>` | Run, observe, and control headless DAG workflows (alias: `kephal dag`); auto-spawns the detached daemon. |
 | `kephal node <ls\|inspect\|run>` | Discover and execute single reusable node plugins directly from the CLI (Agents-as-CLI). |
@@ -222,6 +226,7 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 | `KEPHAL_DATA_DIR` | Custom directory for SQLite DB, worktrees, and artifacts. |
 | `KEPHAL_DEV` / `KEPHAL_CHANNEL` | Set `KEPHAL_DEV=1` or `KEPHAL_CHANNEL=dev` to run against the isolated Dev edition data dir. |
 | `KEPHAL_CODEX`, `KEPHAL_CLAUDE`, `KEPHAL_AGY`, `KEPHAL_PI`, `KEPHAL_DIM` | Explicit executable paths for each agent runtime CLI. |
+| `KEPHAL_OPENCODE` | Explicit `opencode` executable path. A `runtimes.opencode.executable` setting takes priority. |
 | `KEPHAL_AGY_TRANSPORT` | Set to `stream-json` to fall back from `agy acp` to legacy print mode. |
 | `KEPHAL_CHROME` | Custom Chrome / Chromium binary path for web verification checks. |
 | `KEPHAL_TERN` | Custom `tern` CLI binary path for persistent CLI workbench tabs. |

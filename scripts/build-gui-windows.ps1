@@ -42,6 +42,17 @@ try {
     $env:ZUI_VULKAN_INCLUDE = $previousInclude
 }
 
+# Put ghostty-vt.dll beside kephal-gui.exe: the built-in terminal loads it from
+# there. KEPHAL_GHOSTTY_VT_LIB names a local build; else use the pinned build
+# (scripts/ghostty-vt.pin) for windows-amd64, the target of this script.
+$ghosttyLib = $env:KEPHAL_GHOSTTY_VT_LIB
+if (-not $ghosttyLib) { $ghosttyLib = & (Join-Path $root 'scripts\fetch-ghostty-vt.ps1') -Platform 'windows-amd64' }
+if (-not (Test-Path -LiteralPath $ghosttyLib -PathType Leaf)) { throw "libghostty-vt not found at $ghosttyLib" }
+$destGhostty = Join-Path $destination 'ghostty-vt.dll'
+if ((Resolve-Path -LiteralPath $ghosttyLib).Path -ne $destGhostty) {
+    Copy-Item -LiteralPath $ghosttyLib -Destination $destGhostty -Force
+}
+
 # Walk the PE import table so a prefix with shared zlib, PNG or Brotli ships
 # the matching runtime libraries alongside FreeType.
 $prefixBin = Join-Path $prefix 'bin'

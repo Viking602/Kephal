@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const shared = @import("shared");
 const version_check = @import("version.zig");
 const auth_probe = @import("auth.zig");
+const opencode = @import("opencode.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -27,6 +28,15 @@ pub const RuntimeSpec = struct {
     /// Static capability map (JSON object) mirroring the Go adapters.
     capabilities: []const u8,
     diagnostic: []const u8 = "CLI detected.",
+    /// Environment variable that names the executable. It takes effect when
+    /// `settings.runtimes.<id>.executable` is empty. Empty means none.
+    env_override: []const u8 = "",
+    /// Arguments that make the CLI print one model id per line (for example
+    /// `opencode models`). Empty means the probe lists no models this way.
+    models_argv: []const []const u8 = &.{},
+    /// Sets the profile environment (config, data, and cache directories) of a child
+    /// process of this runtime. Null means the child keeps the parent environment.
+    profile_env: ?*const fn (Allocator, std.Io, []const u8, *std.process.Environ.Map) anyerror!void = null,
 };
 
 pub const runtime_specs = [_]RuntimeSpec{
@@ -61,6 +71,15 @@ pub const runtime_specs = [_]RuntimeSpec{
         .name = "Pi",
         .candidates = &.{"pi"},
         .capabilities = "{\"approvals\":{\"State\":\"supported\",\"Reason\":\"Extension UI confirm/select/input dialogs\"},\"multiProvider\":{\"State\":\"supported\",\"Reason\":\"Multi-provider model catalog via pi-ai\"},\"steer\":{\"State\":\"supported\",\"Reason\":\"Native mid-turn steer RPC command\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"Pi headless JSONL RPC streaming\"},\"thinking\":{\"State\":\"supported\",\"Reason\":\"Thinking deltas and set_thinking_level RPC\"}}",
+    },
+    .{
+        .id = "opencode",
+        .name = "OpenCode",
+        .candidates = &.{"opencode"},
+        .env_override = "KEPHAL_OPENCODE",
+        .models_argv = &.{"models"},
+        .profile_env = opencode.applyProfileEnv,
+        .capabilities = "{\"approval\":{\"State\":\"supported\",\"Reason\":\"ACP session/request_permission\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"full-access answers permission requests automatically\"},\"interrupt\":{\"State\":\"supported\",\"Reason\":\"Sends ACP session/cancel and stops the process.\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"ACP session/resume\"},\"steer\":{\"State\":\"supported\",\"Reason\":\"Concurrent ACP session/prompt\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"opencode acp\"}}",
     },
 };
 
@@ -362,7 +381,7 @@ pub fn findRuntimeExecutableAlloc(a: Allocator, spec: *const RuntimeSpec) !?[]u8
     defer env.deinit();
     const dirs = try searchDirsAlloc(a, &env);
     defer freeDirs(a, dirs);
-    return resolveRuntimeAlloc(a, spec, "", dirs, env.get("PATHEXT"));
+    return resolveRuntimeAlloc(a, spec, envOverrideExecutable(&env, spec), dirs, env.get("PATHEXT"));
 }
 
 fn setSearchPath(a: Allocator, map: *std.process.Environ.Map, dirs: []const []const u8) !void {
@@ -739,6 +758,91 @@ fn probePiModelsJsonAlloc(
     return parsePiRpcModelsJsonAlloc(a, out.items);
 }
 
+/// Run `<cli> <spec.models_argv...>` in the runtime profile environment and turn its
+/// stdout (one `provider/model` id per line) into the `Models` JSON array.
+fn probeListModelsJsonAlloc(
+    a: Allocator,
+    spec: *const RuntimeSpec,
+    path: []const u8,
+    base_env: *const std.process.Environ.Map,
+    data_dir: []const u8,
+    timeout_ms: i64,
+) ![]u8 {
+    var threaded = std.Io.Threaded.init(a, .{
+        .environ = .{ .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) } },
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try base_env.clone(a);
+    defer env.deinit();
+    if (spec.profile_env) |apply| try apply(a, io, data_dir, &env);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try argv.append(a, path);
+    try argv.appendSlice(a, spec.models_argv);
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer {
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        child.kill(io);
+    }
+    if (child.stdin) |*in_f| {
+        in_f.close(io);
+        child.stdin = null;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    const limit: usize = 2 << 20;
+    const budget_ms: i64 = @max(timeout_ms, 2500);
+    const deadline_ms: i64 = std.Io.Clock.awake.now(io).toMilliseconds() + budget_ms;
+    if (child.stdout) |out_f| {
+        var buf: [8192]u8 = undefined;
+        while (out.items.len < limit) {
+            if (!is_windows) {
+                const rem = deadline_ms - std.Io.Clock.awake.now(io).toMilliseconds();
+                if (rem <= 0) break;
+                var fds = [_]std.posix.pollfd{.{ .fd = out_f.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                const ready = std.posix.poll(&fds, @intCast(@min(rem, 5000))) catch break;
+                if (ready == 0) break;
+            }
+            const n = out_f.readStreaming(io, &.{&buf}) catch break;
+            if (n == 0) break;
+            try out.appendSlice(a, buf[0..n]);
+        }
+    }
+    return parseModelListJsonAlloc(a, out.items);
+}
+
+/// Lines of the form `provider/model` become `{"id":..,"name":..}` entries. Other lines
+/// (banners, warnings, empty lines) are skipped.
+pub fn parseModelListJsonAlloc(a: Allocator, stdout: []const u8) ![]u8 {
+    const Model = struct { id: []const u8, name: []const u8 };
+    var models: std.ArrayList(Model) = .empty;
+    defer models.deinit(a);
+    var it = std.mem.splitScalar(u8, stdout, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        const slash = std.mem.indexOfScalar(u8, line, '/') orelse continue;
+        if (slash == 0 or slash + 1 == line.len) continue;
+        if (std.mem.indexOfAny(u8, line, " \t\"") != null) continue;
+        try models.append(a, .{ .id = line, .name = line });
+    }
+    if (models.items.len == 0) return error.NoModelsListed;
+    return std.json.Stringify.valueAlloc(a, models.items, .{});
+}
+
 fn probeRuntimeAlloc(
     a: Allocator,
     spec: *const RuntimeSpec,
@@ -792,6 +896,19 @@ fn probeRuntimeAlloc(
         }
     };
 
+    const ListModelsJob = struct {
+        a: Allocator,
+        spec: *const RuntimeSpec,
+        path: []const u8,
+        env: *const std.process.Environ.Map,
+        data_dir: []const u8,
+        timeout_ms: i64,
+        out: []u8 = &.{},
+
+        fn run(self: *@This()) void {
+            self.out = probeListModelsJsonAlloc(self.a, self.spec, self.path, self.env, self.data_dir, self.timeout_ms) catch &.{};
+        }
+    };
     const PiModelsJob = struct {
         a: Allocator,
         path: []const u8,
@@ -829,11 +946,21 @@ fn probeRuntimeAlloc(
         .settings = settings,
         .timeout_ms = @min(@max(timeout_ms, 2500), 4000),
     };
+    var list_models_job: ListModelsJob = .{
+        .a = a,
+        .spec = spec,
+        .path = path,
+        .env = child_env,
+        .data_dir = data_dir,
+        .timeout_ms = @min(@max(timeout_ms, 2500), 4000),
+    };
 
     const want_pi_models = probe_auth_cli and std.mem.eql(u8, spec.id, "pi");
     const latest_th = if (probe_network) std.Thread.spawn(.{}, LatestJob.run, .{&latest_job}) catch null else null;
     const auth_th = std.Thread.spawn(.{}, AuthJob.run, .{&auth_job}) catch null;
     const pi_models_th = if (want_pi_models) std.Thread.spawn(.{}, PiModelsJob.run, .{&pi_models_job}) catch null else null;
+    const want_list_models = probe_auth_cli and spec.models_argv.len > 0;
+    const list_models_th = if (want_list_models) std.Thread.spawn(.{}, ListModelsJob.run, .{&list_models_job}) catch null else null;
 
     var res = try verifyExecutableAlloc(a, path, timeout_ms, child_env);
     errdefer res.deinit(a);
@@ -859,6 +986,13 @@ fn probeRuntimeAlloc(
     }
     defer if (pi_models_job.out.len > 0) a.free(pi_models_job.out);
 
+    if (list_models_th) |th| {
+        th.join();
+    } else if (want_list_models and res.available) {
+        list_models_job.run();
+    }
+    defer if (list_models_job.out.len > 0) a.free(list_models_job.out);
+
     if (res.available) {
         if (latest_job.out.latest.len > 0) {
             res.latest_version = latest_job.out.latest;
@@ -876,6 +1010,9 @@ fn probeRuntimeAlloc(
         if (pi_models_job.out.len > 0) {
             res.models_json = pi_models_job.out;
             pi_models_job.out = &.{};
+        } else if (list_models_job.out.len > 0) {
+            res.models_json = list_models_job.out;
+            list_models_job.out = &.{};
         }
     }
     return res;
@@ -1008,6 +1145,19 @@ const ProbeJob = struct {
     }
 };
 
+/// `spec.env_override` value, or "" when the spec has none or it is unset.
+fn envOverrideExecutable(env: *const Env, spec: *const RuntimeSpec) []const u8 {
+    if (spec.env_override.len == 0) return "";
+    return env.get(spec.env_override) orelse "";
+}
+
+/// Settings executable first, then the spec's environment override.
+fn configuredOrEnvExecutable(env: *const Env, settings: ?std.json.Value, spec: *const RuntimeSpec) []const u8 {
+    const cfg = configuredExecutable(settings, spec.id);
+    if (cfg.len > 0) return cfg;
+    return envOverrideExecutable(env, spec);
+}
+
 fn configuredExecutable(settings: ?std.json.Value, id: []const u8) []const u8 {
     const root = settings orelse return "";
     if (root != .object) return "";
@@ -1050,7 +1200,7 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
         jobs[i] = .{
             .a = a,
             .spec = spec,
-            .configured = configuredExecutable(settings_v, spec.id),
+            .configured = configuredOrEnvExecutable(env, settings_v, spec),
             .dirs = dirs,
             .child_env = &child_env,
             .settings = settings_v,
@@ -1100,7 +1250,7 @@ pub fn availableAgentsJsonAlloc(a: Allocator, catalog: []const u8) ![]u8 {
     defer parsed.deinit();
     var ids: std.ArrayList([]const u8) = .empty;
     defer ids.deinit(a);
-    for ([_][]const u8{ "codex", "claude", "pi", "dim", "agy" }) |id| {
+    for ([_][]const u8{ "codex", "claude", "pi", "dim", "agy", "opencode" }) |id| {
         if (parsed.value.map.get(id)) |info| {
             if (info.Available) try ids.append(a, id);
         }
@@ -1312,4 +1462,12 @@ test "parsePiRpcModelsJsonAlloc parses Google AI Ultra and OpenAI Codex models w
     const c = parsed.value.array.items[1].object;
     try testing.expectEqualStrings("openai-codex/gpt-5.6-sol", c.get("id").?.string);
     try testing.expectEqual(@as(usize, 6), c.get("efforts").?.array.items.len); // minimal..max
+}
+
+test "parseModelListJsonAlloc keeps provider/model lines only" {
+    const a = std.testing.allocator;
+    const out = try parseModelListJsonAlloc(a, "Warning: banner\nopencode/big-pickle\r\n\nanthropic/claude-x\nnot a model\n/bad\n");
+    defer a.free(out);
+    try testing.expectEqualStrings("[{\"id\":\"opencode/big-pickle\",\"name\":\"opencode/big-pickle\"},{\"id\":\"anthropic/claude-x\",\"name\":\"anthropic/claude-x\"}]", out);
+    try testing.expectError(error.NoModelsListed, parseModelListJsonAlloc(a, "no models\n"));
 }

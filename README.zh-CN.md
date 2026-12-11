@@ -44,6 +44,7 @@
 | **Antigravity (AGY)** | ACP（`agy acp`），可回退 `stream-json` | 原生 CLI OAuth；按会话下发模型、思考强度与模式 | `KEPHAL_AGY` |
 | **Pi** | 原生无头 JSONL RPC（`pi --mode rpc`） | 多供应商 OAuth / API Key；`--agent-dir` 零侵入隔离 | `KEPHAL_PI` |
 | **DimAgent** | 多路复用 `dim-app-server` JSON-RPC 2.0 NDJSON | 原生 CLI OAuth / 独立主目录 daemon | `KEPHAL_DIM` |
+| **OpenCode** | ACP（`opencode acp`） | 使用 `opencode auth login` 登录；XDG 配置、数据与缓存目录位于 Kephal 配置档目录；按会话选择 `provider/model` | `KEPHAL_OPENCODE` |
 
 ## 快速开始
 
@@ -56,6 +57,8 @@
 - *（可选）* Chrome 或 Chromium（用于外部 Web 验证任务）
 
 ### 从源码构建与运行
+
+内置终端在运行时加载 `libghostty-vt` 库。构建脚本从 `scripts/ghostty-vt.pin` 下载固定版本，校验 SHA-256，并放在 `kephal-gui` 旁边。要使用本地构建的库，请把 `KEPHAL_GHOSTTY_VT_LIB` 设为该库的路径。
 
 #### Windows（PowerShell）
 
@@ -123,6 +126,7 @@ bash packaging/linux/package-linux-arch.sh   # -> dist/kephal-<version>-1-<arch>
 | 命令 | 说明 |
 | --- | --- |
 | `kephal` / `kephal gui` | 启动原生桌面工作台（每个数据目录严格单实例，作为独立常驻后台的纯 IPC 客户端）。 |
+| `kephal --mode <desktop\|tui\|terminal>` | 本次启动以指定模式打开窗口：桌面、TUI 或纯终端。`kephal gui` 后也可使用该参数。已保存的模式不变。 |
 | `kephal daemon` | 独立运行常驻后台 daemon（连续空闲 10 分钟后自动退出）。 |
 | `kephal flow <ls\|inspect\|run\|wait\|status\|resolve\|resume\|cancel\|shim\|trust>` | 无头执行、观测与控制 DAG 工作流（别名 `kephal dag`），自动按需脱离拉起后台 daemon。 |
 | `kephal node <ls\|inspect\|run>` | 发现并从命令行直接运行单个可复用节点插件（Agents-as-CLI）。 |
@@ -220,6 +224,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 | `KEPHAL_DATA_DIR` | 指定 SQLite 数据库、worktree 与工件存储目录。 |
 | `KEPHAL_DEV` / `KEPHAL_CHANNEL` | 设置 `KEPHAL_DEV=1` 或 `KEPHAL_CHANNEL=dev` 切换至隔离的 Dev 数据目录。 |
 | `KEPHAL_CODEX`、`KEPHAL_CLAUDE`、`KEPHAL_AGY`、`KEPHAL_PI`、`KEPHAL_DIM` | 手动指定各 Agent 运行时 CLI 可执行文件路径。 |
+| `KEPHAL_OPENCODE` | 指定 `opencode` 可执行文件路径。设置项 `runtimes.opencode.executable` 优先。 |
 | `KEPHAL_AGY_TRANSPORT` | 设为 `stream-json` 可从 `agy acp` 回退到旧版 print 模式。 |
 | `KEPHAL_CHROME` | 指定外部 Web 验证使用的 Chrome / Chromium 可执行文件路径。 |
 | `KEPHAL_TERN` | 指定 CLI 工作台使用的 `tern` 可执行文件路径。 |

@@ -275,7 +275,7 @@ pub const DaemonEvent = struct {
 /// Empty means that the input does not identify a built-in runtime.
 pub fn canonicalRuntimeId(raw: String) String {
     const name = std.mem.trim(u8, raw, " \t\r\n");
-    inline for (.{ .{ "agy", "antigravity", "gemini" }, .{ "claude", "claude code" }, .{ "codex", "openai" }, .{ "dim", "dimagent" }, .{ "pi", "pi coding agent" } }) |aliases| {
+    inline for (.{ .{ "agy", "antigravity", "gemini" }, .{ "claude", "claude code" }, .{ "codex", "openai" }, .{ "dim", "dimagent" }, .{ "pi", "pi coding agent" }, .{ "opencode", "oc" } }) |aliases| {
         inline for (aliases) |alias| if (std.ascii.eqlIgnoreCase(name, alias)) return aliases[0];
     }
     return "";
