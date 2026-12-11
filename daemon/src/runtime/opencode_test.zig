@@ -12,7 +12,9 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 // Turn PROMPT_ONE: reasoning, text, tool call, permission request, tool result, text.
-// Turn PROMPT_TWO: one text segment. Turn PROMPT_HANG: no answer, so only cancel ends it.
+// Turn PROMPT_TWO: one text segment. Turn PROMPT_HANG: starts a grandchild that holds no
+// pipe of the fake and writes its pid to grandchild.pid, then gives no answer, so only
+// cancel ends it.
 const fake_opencode =
     \\#!/bin/sh
     \\if [ "$1" = "--version" ]; then echo "9.8.7"; exit 0; fi
@@ -46,6 +48,9 @@ const fake_opencode =
     \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed"}}}'
     \\    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"after tool %s"}}}}\n' "$OUT"
     \\    printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}' ;;
+    \\  *'"method":"session/prompt"'*PROMPT_HANG*)
+    \\    sleep 300 </dev/null >/dev/null 2>&1 &
+    \\    echo $! > "$LOG/grandchild.pid" ;;
     \\  *'"method":"session/prompt"'*PROMPT_TWO*)
     \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second answer"}}}}'
     \\    printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}' ;;
@@ -176,6 +181,13 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     const subs = try router.Subsystems.init(a, "0.2.0-zig", data_dir, self_exe, &d.store);
     defer subs.deinit();
     subs.attach(d);
+    // Runs on worker threads use the daemon. Let them end before the daemon is freed,
+    // also when a step fails, so the failure shows instead of a crash.
+    defer {
+        var i: usize = 0;
+        while (i < 400 and (d.active_runs.load(.acquire) != 0 or d.active_dag_runs.load(.acquire) != 0)) : (i += 1) sleepMs(50);
+        if (i == 400) std.debug.print("runs still active: {d} {d}\n", .{ d.active_runs.load(.acquire), d.active_dag_runs.load(.acquire) });
+    }
 
     // 1. runtime.probe finds the executable through KEPHAL_OPENCODE and reports its version.
     {
@@ -396,6 +408,11 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     const proc_path = try std.fmt.allocPrint(a, "/proc/{s}", .{std.mem.trim(u8, pid_txt, " \n")});
     defer a.free(proc_path);
     _ = try std.Io.Dir.cwd().statFile(io, proc_path, .{});
+    const grandchild = try waitGrandchildPid(a, log_dir);
+    try std.testing.expect(pidAlive(a, grandchild));
+    // A running OpenCode turn is active work, so the restart guard refuses to drain.
+    try std.testing.expectError(error.DaemonBusy, d.dispatchRpc("daemon.prepare_restart", "", "", false));
+    try std.testing.expect(!d.draining.load(.acquire));
     {
         const can_p = try std.fmt.allocPrint(a, "{{\"RunID\":\"{s}\"}}", .{r3.value.ID});
         defer a.free(can_p);
@@ -404,4 +421,47 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     }
     try waitRunState(a, d, r3.value.ID, "cancelled");
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, proc_path, .{}));
+    // The child leads its own process group, so the cancel also ends the grandchild.
+    try std.testing.expect(waitPidGone(a, grandchild));
+}
+
+/// Pid of the grandchild that the fake starts on PROMPT_HANG.
+fn waitGrandchildPid(a: std.mem.Allocator, dir: []const u8) !std.posix.pid_t {
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        const t = try readLogAlloc(a, dir, "grandchild.pid");
+        defer a.free(t);
+        const s = std.mem.trim(u8, t, " \n");
+        if (s.len > 0) return std.fmt.parseInt(std.posix.pid_t, s, 10);
+        sleepMs(50);
+    }
+    return error.TestTimeout;
+}
+
+/// True while pid names a process that is not a zombie. /proc files report size 0,
+/// so the stat line is read with one plain read call.
+fn pidAlive(a: std.mem.Allocator, pid: std.posix.pid_t) bool {
+    _ = a;
+    var path_buf: [32]u8 = undefined;
+    const len = (std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/proc/{d}/stat", .{pid}) catch return false).len;
+    path_buf[len] = 0;
+    const path = path_buf[0..len :0];
+    const fd = std.c.open(path, .{});
+    if (fd < 0) return false;
+    defer _ = std.c.close(fd);
+    var buf: [512]u8 = undefined;
+    const n = std.c.read(fd, &buf, buf.len);
+    if (n <= 0) return false;
+    const stat = buf[0..@intCast(n)];
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
+    return close + 2 < stat.len and stat[close + 2] != 'Z';
+}
+
+fn waitPidGone(a: std.mem.Allocator, pid: std.posix.pid_t) bool {
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        if (!pidAlive(a, pid)) return true;
+        sleepMs(20);
+    }
+    return false;
 }

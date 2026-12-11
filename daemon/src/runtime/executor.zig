@@ -2027,6 +2027,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
