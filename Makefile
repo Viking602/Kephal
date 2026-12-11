@@ -95,14 +95,24 @@ test-browser-engine:
 test-installer:
 	cd installer && zig build test --test-timeout $(TEST_TIMEOUT)
 
-# The rich terminal tests load libghostty-vt from KEPHAL_GHOSTTY_VT_LIB, else
-# the pinned build that scripts/fetch-ghostty-vt.sh downloads.
-test-gui:
-	@set -euo pipefail; \
+# Every GUI test module has its own build step (gui/build.zig moduleTestStep).
+# They run one after another from one build cache, and a failed module does not
+# stop the next one. The rich and desktop tests load libghostty-vt from
+# KEPHAL_GHOSTTY_VT_LIB, else the pinned build that scripts/fetch-ghostty-vt.sh
+# downloads. The app IPC and desktop tests start the daemon that build-daemon
+# stages in bin/.
+GUI_TEST_MODULES := vk core rich app platform workbench settings workspace studio ui desktop
+
+test-gui: build-daemon
+	@set -uo pipefail; \
 	KEPHAL_GHOSTTY_VT_LIB="$${KEPHAL_GHOSTTY_VT_LIB:-$$(/bin/sh scripts/fetch-ghostty-vt.sh)}"; export KEPHAL_GHOSTTY_VT_LIB; \
-	(cd gui && $(ZIG_ENV) zig build view-test -Dview-test=src/core/mod.zig $(ZIG_FLAGS) --test-timeout $(TEST_TIMEOUT)) & p1=$$!; \
-	(cd gui && $(ZIG_ENV) zig build view-test -Dview-test=src/rich/mod.zig $(ZIG_FLAGS) --test-timeout $(TEST_TIMEOUT)) & p2=$$!; \
-	rc=0; wait $$p1 || rc=1; wait $$p2 || rc=1; exit $$rc
+	failed=""; \
+	for m in $(GUI_TEST_MODULES); do \
+		echo "==> gui test-$$m"; \
+		(cd gui && $(ZIG_ENV) zig build test-$$m -Ddaemon-exe="$(CURDIR)/bin/kephal" $(ZIG_FLAGS) --test-timeout $(TEST_TIMEOUT)) || failed="$$failed $$m"; \
+	done; \
+	if [ -n "$$failed" ]; then echo "GUI test modules failed:$$failed"; exit 1; fi; \
+	echo "GUI test modules passed: $(GUI_TEST_MODULES)"
 
 smoke-gui:
 	cd gui && $(ZIG_ENV) zig build smoke-test $(ZIG_FLAGS)

@@ -131,6 +131,7 @@ jobs:
             libfreetype-dev \
             libharfbuzz-dev \
             libvulkan-dev \
+            mesa-vulkan-drivers \
             vulkan-headers \
             pkg-config \
             desktop-file-utils
@@ -163,44 +164,137 @@ jobs:
             done < <(find "$dir/src" -name '*.zig' -print0)
           done
 
-      - name: Build GUI and run headless unit tests (Linux)
+      - name: Build daemon and GUI (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            BREW_PREFIX="$(brew --prefix)"
+            ZUI_VULKAN_INCLUDE="$(brew --prefix vulkan-headers)/include"
+            flags=(--search-prefix "$BREW_PREFIX")
+          else
+            ZUI_VULKAN_INCLUDE=/usr/include
+          fi
+          export ZUI_VULKAN_INCLUDE
+          # The rich and desktop tests load the pinned libghostty-vt build.
+          KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
+          # The app IPC and desktop tests start this daemon.
+          (cd daemon && zig build -Doptimize=ReleaseSmall)
+          {
+            echo "ZUI_VULKAN_INCLUDE=$ZUI_VULKAN_INCLUDE"
+            echo "KEPHAL_GHOSTTY_VT_LIB=$KEPHAL_GHOSTTY_VT_LIB"
+            echo "KEPHAL_DAEMON_EXE=$GITHUB_WORKSPACE/daemon/zig-out/bin/kephal"
+            echo "GUI_ZIG_FLAGS=${flags[*]}"
+          } >> "$GITHUB_ENV"
+          cd gui
+          zig build gui -Doptimize=ReleaseSafe "${flags[@]}"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            zig test src/rich/image_decode.zig -lc -framework ImageIO -framework CoreGraphics -framework CoreFoundation
+          else
+            zig test src/rich/image_decode.zig -lc
+          fi
+
+      # One step per GUI test module (gui/build.zig moduleTestStep). Each step
+      # runs even when an earlier one failed, so one module cannot hide another.
+      - name: GUI tests vk (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-vk "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests core (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-core "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests rich (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-rich "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests app (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-app "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests platform (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-platform "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests workbench (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-workbench "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests settings (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-settings "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests workspace (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-workspace "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests studio (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-studio "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests ui (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-ui "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests desktop (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-desktop "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: Check Linux packaging scripts
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          export ZUI_VULKAN_INCLUDE=/usr/include
-          # The rich terminal tests load the pinned libghostty-vt build.
-          KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
-          export KEPHAL_GHOSTTY_VT_LIB
-          (
-            cd gui
-            zig build gui -Doptimize=ReleaseSafe
-            zig build view-test -Dview-test=src/core/mod.zig
-            zig build view-test -Dview-test=src/rich/mod.zig
-            zig test src/rich/image_decode.zig -lc
-            zig build view-test -Dview-test=src/platform/mod.zig
-          )
           bash -n packaging/linux/package-linux.sh
           bash -n scripts/build-gui-linux.sh
           bash -n scripts/fetch-ghostty-vt.sh
           desktop-file-validate packaging/linux/kephal.desktop
-
-      - name: Build GUI and run headless unit tests (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          BREW_PREFIX="$(brew --prefix)"
-          ZUI_VULKAN_INCLUDE="$(brew --prefix vulkan-headers)/include"
-          export ZUI_VULKAN_INCLUDE
-          # The rich terminal tests load the pinned libghostty-vt build.
-          KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
-          export KEPHAL_GHOSTTY_VT_LIB
-          cd gui
-          zig build gui -Doptimize=ReleaseSafe --search-prefix "$BREW_PREFIX"
-          zig build view-test -Dview-test=src/core/mod.zig --search-prefix "$BREW_PREFIX"
-          zig build view-test -Dview-test=src/rich/mod.zig --search-prefix "$BREW_PREFIX"
-          zig test src/rich/image_decode.zig -lc -framework ImageIO -framework CoreGraphics -framework CoreFoundation
 
       - name: Build GUI (Windows)
         if: runner.os == 'Windows'
