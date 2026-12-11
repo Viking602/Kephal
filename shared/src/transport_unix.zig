@@ -32,6 +32,13 @@ const LOCK_NB: c_int = 4;
 
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 
+/// The daemon spawns runtimes, probes and git. Without close-on-exec each child
+/// inherits these fds: a child that outlives the daemon then keeps the instance
+/// flock, and the next daemon exits with AlreadyRunning.
+fn setCloexec(fd: Fd) void {
+    _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+}
+
 const SockAddrUn = if (builtin.os.tag == .macos) extern struct {
     len: u8,
     family: u8,
@@ -120,6 +127,7 @@ pub const Listener = struct {
         const lock_fd = std.c.open(lock_z.ptr, lock_flags, @as(c_uint, 0o600));
         if (lock_fd < 0) return error.LockOpenFailed;
         errdefer _ = std.c.close(lock_fd);
+        setCloexec(lock_fd);
 
         if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) return error.AlreadyRunning;
 
@@ -130,6 +138,7 @@ pub const Listener = struct {
         const fd = std.c.socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) return error.SocketCreateFailed;
         errdefer _ = std.c.close(fd);
+        setCloexec(fd);
 
         const sa = try makeSockAddr(sock_path);
         if (std.c.bind(fd, @ptrCast(&sa.addr), sa.len) != 0) return error.SocketBindFailed;
@@ -147,7 +156,10 @@ pub const Listener = struct {
     pub fn accept(self: *const Listener) !Fd {
         while (true) {
             const client_fd = std.c.accept(self.fd, null, null);
-            if (client_fd >= 0) return client_fd;
+            if (client_fd >= 0) {
+                setCloexec(client_fd);
+                return client_fd;
+            }
             const e = std.c._errno().*;
             if (e == @backingInt(std.c.E.INTR)) continue;
             return error.AcceptFailed;
@@ -178,6 +190,7 @@ pub fn dial(a: Allocator, data_dir: []const u8) !Fd {
     const fd = std.c.socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return error.SocketCreateFailed;
     errdefer _ = std.c.close(fd);
+    setCloexec(fd);
 
     const sa = try makeSockAddr(sock_path);
     if (std.c.connect(fd, @ptrCast(&sa.addr), sa.len) != 0) {
@@ -220,6 +233,20 @@ pub fn closeFd(fd: Fd) void {
 
 pub fn shutdownReadWrite(fd: Fd) void {
     if (fd >= 0) _ = std.c.shutdown(fd, 2);
+}
+
+test "listener, lock and connection fds close on exec so a child never keeps the daemon lock" {
+    if (!is_supported) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ln = try Listener.bind(a, "/tmp/kephal-cloexec-unit-test");
+    defer ln.close();
+    const client = try dial(a, "/tmp/kephal-cloexec-unit-test");
+    defer _ = std.c.close(client);
+    const server = try ln.accept();
+    defer _ = std.c.close(server);
+    for ([_]Fd{ ln.lock_fd, ln.fd, client, server }) |fd| {
+        try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+    }
 }
 
 test "Unix AF_UNIX listener + dial + peer PID + readExact/writeAll" {
