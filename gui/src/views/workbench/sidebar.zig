@@ -49,6 +49,8 @@ const Index = std.AutoHashMapUnmanaged(u64, usize);
 
 pub const State = struct {
     mode: enum { expanded, rail, hidden } = .expanded,
+    /// Sidebar of the terminal surface. Separate from `mode`, so Desktop and TUI keep their own sidebar state.
+    terminal_open: bool = false,
     width: f32 = 264,
     drag_active: bool = false,
     drag_start_collapsed: bool = false,
@@ -1173,13 +1175,15 @@ fn rebuildCliRows(f: *b.Frame) !void {
     const temp = f.c.temp();
     s.cli_rows.clearRetainingCapacity();
 
-    const dag_runs = f.s.dag_runs;
+    // The terminal surface shows one flat list: no DAG rows, no project scope, no running filter.
+    const term = f.s.surface.chrome().sidebar_slot == .terminal;
+    const dag_runs = if (term) &.{} else f.s.dag_runs;
     const placed_dags = try temp.alloc(bool, dag_runs.len);
     @memset(placed_dags, false);
 
     for (f.s.cli_tabs, 0..) |tab, i| {
-        if (s.running_only and (!tab.live or tab.exited)) continue;
-        if (tab.project_id.len > 0 and !projectMatchesScope(s, tab.project_id)) continue;
+        if (!term and s.running_only and (!tab.live or tab.exited)) continue;
+        if (!term and tab.project_id.len > 0 and !projectMatchesScope(s, tab.project_id)) continue;
         // Skip DAG node terminals when their parent run exists in dag_runs.
         const maybe_run_id = dag_tree.runIdFromTabTitle(tab.title);
         if (maybe_run_id.len > 0) {
@@ -1446,8 +1450,37 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     return y;
 }
 
+/// True when the sidebar of the current surface takes no width.
+pub fn isHidden(s: *const b.WorkbenchState) bool {
+    return switch (s.surface.chrome().sidebar_slot) {
+        .shared => s.side.mode == .hidden,
+        .terminal => !s.side.terminal_open,
+    };
+}
+
+/// Opens the sidebar of the current surface. The terminal surface leaves the shared state as it is.
+pub fn show(s: *b.WorkbenchState) void {
+    switch (s.surface.chrome().sidebar_slot) {
+        .shared => s.side.mode = .expanded,
+        .terminal => s.side.terminal_open = true,
+    }
+}
+
+/// Sidebar of the terminal surface: absent until opened, fixed width, no rail and no resize grip.
+fn paintTerminalSide(f: *b.Frame, r: b.R) !f32 {
+    if (!f.s.side.terminal_open) return 0;
+    const width = @min(terminal_side_w, @max(0, r.w - 220));
+    if (width < 1) return 0;
+    const area = rect(r.x, r.y, width, r.h);
+    try b.ui.glass.paintIslandGlass(f.c, area, 14, .sidebar);
+    try paintShelf(f, area);
+    return width;
+}
+const terminal_side_w: f32 = 264;
+
 pub fn paint(f: *b.Frame, r: b.R) !f32 {
     const s = &f.s.side;
+    if (f.s.surface.chrome().sidebar_slot == .terminal) return paintTerminalSide(f, r);
     const c = f.c;
     if (c.layout.focus_trap == null) for (c.events.items) |e| {
         if (e.input != .key) continue;
@@ -1739,18 +1772,22 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
 fn paintShelf(f: *b.Frame, area: b.R) !void {
     const c = f.c;
     const s = &f.s.side;
+    const chrome = f.s.surface.chrome();
+    const term = chrome.sidebar_slot == .terminal;
     const width = area.w;
     var y = area.y + 10;
 
     // Right controls: Back / Forward history (when history > 1) + Sidebar collapse toggle (.panel_left_close 32×32 r=8.5)
     var right_edge = area.right() - 10;
     const toggle = rect(right_edge - 32, y + 1, 32, 32);
-    if ((try utilityIconButton(c, b.id("sidebar.toggle"), toggle, .panel_left_close, false, false, f.s.tr("Collapse sidebar", "收起侧栏"))).clicked) {
-        s.mode = .rail;
+    // The terminal sidebar opens in the same frame as the title bar "Show sidebar" click, so its
+    // collapse button needs its own id: a shared id would read that click as a collapse.
+    if ((try utilityIconButton(c, if (term) b.id("side.collapse") else b.id("sidebar.toggle"), toggle, .panel_left_close, false, false, f.s.tr("Collapse sidebar", "收起侧栏"))).clicked) {
+        if (term) s.terminal_open = false else s.mode = .rail;
         c.requestFrame();
     }
     right_edge = toggle.x - 2;
-    if (s.nav_history.items.len > 1 and width >= 220) {
+    if (chrome.thread_list and s.nav_history.items.len > 1 and width >= 220) {
         const fwd_r = rect(right_edge - 24, y + 5, 24, 24);
         if ((try w.iconButton(c, b.id("side.nav.forward"), fwd_r, .arrow_right, .{ .disabled = !s.canGoForward(), .tooltip = f.s.tr("Forward", "前进") })).clicked and s.canGoForward()) {
             s.nav_index += 1;
@@ -1771,11 +1808,15 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     }
 
     const new = rect(area.x + 10, y, @max(0, right_edge - area.x - 14), 34);
-    const shortcut_lbl = if (@import("builtin").os.tag == .macos) "⌘N" else "Ctrl+N";
-    const shortcut_w: f32 = if (@import("builtin").os.tag == .macos) 28 else 46;
-    const show_shortcut = new.w >= 145;
+    const shortcut_lbl = if (term) (if (@import("builtin").os.tag == .macos) "⇧⌘N" else "Ctrl+Shift+N") else if (@import("builtin").os.tag == .macos) "⌘N" else "Ctrl+N";
+    // App chords need Shift in the terminal surface, because a plain Ctrl chord goes to the shell.
+    const shortcut_w: f32 = if (term) (if (@import("builtin").os.tag == .macos) 38 else 78) else if (@import("builtin").os.tag == .macos) 28 else 46;
+    const show_shortcut = new.w >= (if (term) @as(f32, 175) else 145);
     if (try flatRow(f, b.id("new.thread"), new, if (f.s.surface.usesSessions()) .plus else .square_pen, if (f.s.surface.usesSessions()) f.s.tr("New terminal", "新建终端") else f.s.tr("New session", "新建会话"), false, if (show_shortcut) shortcut_w + 6 else 4)) {
-        if (f.s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project });
+        if (term) {
+            // The terminal surface has no launchpad: the row starts a shell at once.
+            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.store.active_project) } });
+        } else if (f.s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project });
     }
     if (show_shortcut) try c.labelStyled(rect(new.right() - shortcut_w - 7, new.y, shortcut_w, 34), shortcut_lbl, .{
         .px = 10.5,
@@ -1798,8 +1839,8 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         }
         y += 36;
     }
-    y = try modeNav(f, area, y);
-    y = try paintScopeAndFilterBar(f, area, y);
+    if (chrome.studio_nav) y = try modeNav(f, area, y);
+    if (!term) y = try paintScopeAndFilterBar(f, area, y);
     if (f.s.surface.usesSessions()) {
         const hdr = rect(area.x + 12, y, area.w - 22, 28);
         var live_terms: usize = 0;
@@ -1818,7 +1859,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         }
         rx -= 28;
         if ((try w.iconButton(c, b.id("cli.side.shell"), rect(rx - 26, hdr.y + 1, 26, 26), .plus, .{ .tooltip = f.s.tr("Quick local shell", "快速打开本地 Shell"), .icon_size = 13.5 })).clicked) {
-            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.project.ID } });
+            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.project.ID) } });
         }
         rx -= 30;
         try c.labelWeight(rect(tx, hdr.y, @max(0, rx - tx), hdr.h), term_lbl, 12, .medium, c.palette.text_muted, false);
@@ -1831,7 +1872,9 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     try c.box(rect(area.x, dock_y, width, 1), 0, sidebarSectionDividerColor(c.palette));
     const settings_lbl = f.s.tr("Settings", "设置");
     const settings_tw = try b.textWidth(c, settings_lbl, 13, .medium);
-    const right_group_w: f32 = 4 * 32 + 3 * 2; // 134px
+    // The terminal surface keeps only the theme button: no command palette, workspace or subagents.
+    const utility = !term;
+    const right_group_w: f32 = if (utility) 4 * 32 + 3 * 2 else 32; // 134px or 32px
     const settings_max_w = @max(36, width - 20 - right_group_w - 6);
     const settings_w = @min(settings_max_w, 38 + settings_tw);
     const settings_r = rect(area.x + 10, dock_y + 6, settings_w, 32);
@@ -1855,7 +1898,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     const icons = [_]w.IconId{ .search, .folder, .sparkles };
     const tips = [_][]const u8{ f.s.tr("Command palette (Ctrl+K)", "命令面板 (Ctrl+K)"), f.s.tr("Workspace (Ctrl+\\)", "工作区 (Ctrl+\\)"), f.s.tr("Subagents", "子智能体") };
     const util_start_x = area.right() - 10 - right_group_w;
-    for (icons, 0..) |icon, i| {
+    if (utility) for (icons, 0..) |icon, i| {
         const slot = rect(util_start_x + 34 * b.num(i), dock_y + 6, 32, 32);
         const id = w.childId(b.id("side.utility"), i);
         const active = (i == 0 and f.s.palette_open) or (i == 1 and f.s.workspace_open) or (i == 2 and f.s.subagent_drawer.open);
@@ -1869,8 +1912,8 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
                 c.requestFrame();
             },
         };
-    }
-    try themeButton(f, rect(util_start_x + 34 * 3, dock_y + 6, 32, 32));
+    };
+    try themeButton(f, rect(util_start_x + @as(f32, if (utility) 34 * 3 else 0), dock_y + 6, 32, 32));
 }
 
 test "sidebar activity phases gate wakes and report live duration" {

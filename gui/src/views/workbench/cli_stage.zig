@@ -344,32 +344,51 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
     if (!open) (try c.memory(target_key)).flag = false;
 }
 
-fn targetMenu(c: *b.C, r: b.R) !void {
+/// Agent rows of the launchpad target menu and of the terminal "+" menu.
+/// Returns the kind of the clicked row.
+fn agentRows(c: *b.C, r: b.R, title: []const u8, option_id: u64, selected: []const u8) !?[]const u8 {
     const f = b.Frame.get(c);
-    try c.labelWeight(rect(r.x + 10, r.y + 5, r.w - 20, 22), f.s.tr("Target CLI Agent", "选择命令行目标"), 11, .medium, c.palette.text_subtle, false);
+    try c.labelWeight(rect(r.x + 10, r.y + 5, r.w - 20, 22), title, 11, .medium, c.palette.text_subtle, false);
     var hover_rel: ?b.R = null;
     for (launch_order, 0..) |kind, i| {
-        if (c.hovered == b.keyId(b.id("cli.target.option"), kind)) {
+        if (c.hovered == b.keyId(option_id, kind)) {
             hover_rel = rect(6, 30 + b.num(i) * 32, r.w - 12, 31);
             break;
         }
     }
-    const hl = try c.slidingHighlight(b.id("cli.target.menu.hl"), hover_rel, c.focus_visible);
+    const hl = try c.slidingHighlight(b.keyId(option_id, "hl"), hover_rel, c.focus_visible);
     if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
         const hl_r = rect(r.x + hl.r.x, r.y + hl.r.y, hl.r.w, hl.r.h);
         try c.box(hl_r, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * hl.alpha));
     }
+    var picked: ?[]const u8 = null;
     for (launch_order, 0..) |kind, i| {
         const row = rect(r.x + 6, r.y + 30 + b.num(i) * 32, r.w - 12, 31);
-        const hit = try c.control(b.keyId(b.id("cli.target.option"), kind), row, true);
+        const hit = try c.control(b.keyId(option_id, kind), row, true);
         try mark(c, kind, rect(row.x + 8, row.y + 7, 17, 17), false);
         try c.labelWeight(rect(row.x + 34, row.y, row.w - 65, row.h), displayName(f.s, kind), 12.5, .medium, c.palette.text, false);
-        if (b.same(f.s.cli_agent, kind)) try c.icon(.check, rect(row.right() - 22, row.y + 9, 13, 13), c.palette.accent);
-        if (hit.clicked) {
-            f.s.cli_agent = kind;
-            (try c.memory(b.id("cli.target"))).flag = false;
-            c.requestFrame();
-        }
+        if (b.same(selected, kind)) try c.icon(.check, rect(row.right() - 22, row.y + 9, 13, 13), c.palette.accent);
+        if (hit.clicked) picked = kind;
+    }
+    return picked;
+}
+
+fn targetMenu(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    if (try agentRows(c, r, f.s.tr("Target CLI Agent", "选择命令行目标"), b.id("cli.target.option"), f.s.cli_agent)) |kind| {
+        f.s.cli_agent = kind;
+        (try c.memory(b.id("cli.target"))).flag = false;
+        c.requestFrame();
+    }
+}
+
+/// The "+" menu of the terminal surface. A row starts that harness at once, without the launchpad.
+fn spawnMenu(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    if (try agentRows(c, r, f.s.tr("New session", "新建会话"), b.id("cli.spawn.option"), "")) |kind| {
+        (try c.memory(b.id("cli.spawn"))).flag = false;
+        try f.emit(.{ .cli_spawn = .{ .agent = kind, .prompt = "", .project_id = f.s.surface.spawnProject(f.store.active_project) } });
+        c.requestFrame();
     }
 }
 
@@ -410,8 +429,18 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
     {
         edge -= 26;
         const new_r = rect(edge, btn_y, 26, 26);
-        if ((try w.iconButton(c, b.id("cli.new"), new_r, .plus, .{ .tooltip = s.tr("New terminal", "新建终端"), .icon_size = 14 })).clicked) {
-            try newSession(f);
+        if (s.surface.chrome().launchpad) {
+            if ((try w.iconButton(c, b.id("cli.new"), new_r, .plus, .{ .tooltip = s.tr("New terminal", "新建终端"), .icon_size = 14 })).clicked) {
+                try newSession(f);
+            }
+        } else {
+            // The terminal surface has no launchpad, so "+" opens the target rows as a menu.
+            const spawn_key = b.id("cli.spawn");
+            var open = (try c.memory(spawn_key)).flag;
+            if ((try w.iconButton(c, b.id("cli.new"), new_r, .plus, .{ .tooltip = s.tr("New session", "新建会话"), .icon_size = 14 })).clicked) open = !open;
+            (try c.memory(spawn_key)).flag = open;
+            _ = try w.popover(c, b.id("cli.spawn.menu"), new_r, .{ .w = 268, .h = 226, .align_end = true }, &open, spawnMenu);
+            if (!open) (try c.memory(spawn_key)).flag = false;
         }
         edge -= 6;
     }
@@ -454,11 +483,38 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
 }
 
 pub fn paint(f: *b.Frame, pane: b.R) !void {
+    if (!f.s.surface.chrome().launchpad) {
+        if (activeTab(f.s)) |tab| return terminal(f, pane, tab);
+        return emptyState(f, pane);
+    }
     if (!f.s.cli_composing) if (activeTab(f.s)) |tab| return terminal(f, pane, tab);
     const list = &f.s.cli_launch_list;
     if (list.itemCount() == 0) try list.setItemCount(1);
     list.updateItemHeight(0, @max(pane.h, @max(460, LaunchLayout.init(f.s, pane.w).height + 24 + 68)));
     try w.virtualListView(f.c, b.id("cli.launchpad"), pane, list, 1, launchpad);
+}
+
+/// The terminal surface with no session. The card offers a new shell; a shell never starts by itself here.
+fn emptyState(f: *b.Frame, pane: b.R) !void {
+    const c = f.c;
+    const s = f.s;
+    const p = c.palette;
+    const width = @min(390, @max(0, pane.w - 32));
+    const height: f32 = 172;
+    if (width < 160 or pane.h < height) return;
+    const card = rect(pane.x + (pane.w - width) / 2, pane.y + (pane.h - height) / 2, width, height);
+    try c.border(card, 14, b.ui.glass.glassCardFill(p), b.ui.glass.glassCardBorder(p), 1);
+    const badge = rect(card.x + (width - 40) / 2, card.y + 18, 40, 40);
+    try c.border(badge, 12, p.accent_surface, p.border_subtle, 1);
+    try c.icon(.terminal, badge.inset(.all(10)), p.accent);
+    try c.labelWeight(rect(card.x + 8, card.y + 66, width - 16, 24), s.tr("No terminal session", "没有终端会话"), 16, .semibold, p.text, true);
+    try c.labelStyled(rect(card.x + 10, card.y + 92, width - 20, 20), s.tr("A new shell starts in your home directory.", "新的 Shell 在主目录中启动。"), .{ .px = 12, .align_x = .center, .color = p.text_muted, .ellipsis = true });
+    const bw = (width - 40) / 2;
+    const open_r = rect(card.x + 16, card.bottom() - 46, bw, 30);
+    if ((try w.button(c, b.id("cli.empty.open"), open_r, .{ .label = s.tr("Open terminal", "打开终端"), .variant = .primary, .leading = .terminal, .disabled = !f.store.connected })).clicked)
+        try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = s.surface.spawnProject(f.store.active_project) } });
+    if ((try w.button(c, b.id("cli.empty.settings"), rect(open_r.right() + 8, open_r.y, bw, 30), .{ .label = s.tr("Terminal settings", "终端设置"), .variant = .ghost })).clicked)
+        try f.emit(.open_terminal_settings);
 }
 
 test "launchpad column width and quick-launch wrap respect reference breakpoints" {
