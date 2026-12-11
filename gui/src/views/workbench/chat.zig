@@ -565,7 +565,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
 }
 
 fn assistantName(id: []const u8) ?[]const u8 {
-    inline for (.{ .{ "agy", "AGY" }, .{ "codex", "Codex" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "Pi" } }) |pair| {
+    inline for (.{ .{ "agy", "AGY" }, .{ "codex", "Codex" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "Pi" }, .{ "opencode", "OpenCode" } }) |pair| {
         if (b.same(id, pair[0])) return pair[1];
     }
     return null;

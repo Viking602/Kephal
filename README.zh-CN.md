@@ -44,6 +44,7 @@
 | **Antigravity (AGY)** | ACP（`agy acp`），可回退 `stream-json` | 原生 CLI OAuth；按会话下发模型、思考强度与模式 | `KEPHAL_AGY` |
 | **Pi** | 原生无头 JSONL RPC（`pi --mode rpc`） | 多供应商 OAuth / API Key；`--agent-dir` 零侵入隔离 | `KEPHAL_PI` |
 | **DimAgent** | 多路复用 `dim-app-server` JSON-RPC 2.0 NDJSON | 原生 CLI OAuth / 独立主目录 daemon | `KEPHAL_DIM` |
+| **OpenCode** | ACP（`opencode acp`） | 使用 `opencode auth login` 登录；XDG 配置、数据与缓存目录位于 Kephal 配置档目录；按会话选择 `provider/model` | `KEPHAL_OPENCODE` |
 
 ## 快速开始
 
@@ -210,6 +211,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 | `KEPHAL_DATA_DIR` | 指定 SQLite 数据库、worktree 与工件存储目录。 |
 | `KEPHAL_DEV` / `KEPHAL_CHANNEL` | 设置 `KEPHAL_DEV=1` 或 `KEPHAL_CHANNEL=dev` 切换至隔离的 Dev 数据目录。 |
 | `KEPHAL_CODEX`、`KEPHAL_CLAUDE`、`KEPHAL_AGY`、`KEPHAL_PI`、`KEPHAL_DIM` | 手动指定各 Agent 运行时 CLI 可执行文件路径。 |
+| `KEPHAL_OPENCODE` | 指定 `opencode` 可执行文件路径。设置项 `runtimes.opencode.executable` 优先。 |
 | `KEPHAL_AGY_TRANSPORT` | 设为 `stream-json` 可从 `agy acp` 回退到旧版 print 模式。 |
 | `KEPHAL_CHROME` | 指定外部 Web 验证使用的 Chrome / Chromium 可执行文件路径。 |
 | `KEPHAL_TERN` | 指定 CLI 工作台使用的 `tern` 可执行文件路径。 |

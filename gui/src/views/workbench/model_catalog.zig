@@ -11,7 +11,7 @@ pub fn runtimeID(rt: b.p.RuntimeInfo) Str {
 }
 
 pub fn runtimeName(id: Str) Str {
-    inline for (.{ .{ "codex", "OpenAI (Codex)" }, .{ "agy", "AGY" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "pi" } }) |pair| {
+    inline for (.{ .{ "codex", "OpenAI (Codex)" }, .{ "agy", "AGY" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "pi" }, .{ "opencode", "OpenCode" } }) |pair| {
         if (b.same(id, pair[0])) return pair[1];
     }
     return id;
@@ -177,7 +177,7 @@ pub const Catalog = struct {
         var cat = Catalog{ .a = f.c.temp() };
         var known: std.AutoHashMapUnmanaged(u64, void) = .empty;
         // Keep discovery order deterministic even when the daemon returns a map.
-        if (full) for ([_]Str{ "codex", "agy", "claude", "dim", "pi" }) |id| {
+        if (full) for ([_]Str{ "codex", "agy", "claude", "dim", "pi", "opencode" }) |id| {
             for (f.s.runtimes) |rt| if (b.same(runtimeID(rt), id)) {
                 _ = try cat.group(id, false, runtimeName(id));
                 break;

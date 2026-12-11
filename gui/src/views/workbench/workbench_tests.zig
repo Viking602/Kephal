@@ -2455,3 +2455,35 @@ test "sidebar splitter grabber pill persists in rail mode and restores via drag,
     try f.t.frame();
     try expect(!f.t.frameRequested() and f.t.ctx.next_wake_at == 0);
 }
+
+test "model picker shows OpenCode only when the runtime probe reports it" {
+    const models = @import("model_catalog.zig");
+    for ([_]bool{ true, false }) |installed| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        // The two probe shapes the daemon sends: a found CLI with its model list, and a missing CLI.
+        const oc: b.p.RuntimeInfo = if (installed)
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = true, .Version = "2.4.5", .Models = &.{.{ .id = "opencode/big-pickle", .name = "opencode/big-pickle" }} }
+        else
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = false, .Diagnostic = "OpenCode CLI executable was not found in PATH (tried: opencode)." };
+        const providers = [_]b.p.RuntimeInfo{
+            .{ .ID = "codex", .Name = "OpenAI", .Available = true, .Models = &.{.{ .id = "core-model", .name = "Core" }} },
+            oc,
+        };
+        f.state.runtimes = &providers;
+        try f.applyData(.{ .Projects = &projects, .Threads = &threads });
+        try f.start();
+        try f.t.keyDown(@fromBackingInt('M'), .{ .ctrl = true });
+        try f.t.frame();
+        try f.t.advance(260);
+        _ = try f.region(b.id("model.pop"));
+        _ = try f.region(models.Catalog.groupKey("codex", false));
+        const rail_key = models.Catalog.groupKey("opencode", false);
+        if (installed) {
+            try f.click(rail_key);
+            _ = try f.region(modelId("opencode", "opencode/big-pickle", ""));
+        } else {
+            try std.testing.expectError(error.MissingVisibleControl, f.region(rail_key));
+        }
+    }
+}

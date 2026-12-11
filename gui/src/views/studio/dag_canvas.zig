@@ -1879,8 +1879,8 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
 fn launchCapsule(c: *g.C, cap: Rect, s: *studio.StudioState) !void {
     const d = &s.dag;
     const lang = s.language;
-    const agents = [_][]const u8{ "claude", "codex", "agy", "pi", "dim" };
-    const names = [_][]const u8{ "Claude", "Codex", "AGY", "Pi", "DimAgent" };
+    const agents = [_][]const u8{ "claude", "codex", "agy", "pi", "dim", "opencode" };
+    const names = [_][]const u8{ "Claude", "Codex", "AGY", "Pi", "DimAgent", "OpenCode" };
     try c.border(cap, 9, c.palette.surface, c.palette.border, 1);
     const runner = rect(cap.x + 6, cap.y + 3, @min(89, cap.w * 0.27), 24);
     if (d.launch_flow != null) {
