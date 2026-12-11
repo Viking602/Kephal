@@ -22,6 +22,7 @@ const workspace = @import("../workspace/workspace.zig");
 const Daemon = @import("actor.zig").Daemon;
 const rpc = @import("rpc/registry.zig");
 const DagEngine = @import("../dag/engine.zig").Engine;
+const tool_rpc = @import("rpc/tool.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Subsystems = struct {
@@ -67,6 +68,16 @@ pub const Subsystems = struct {
         self.daemon = d;
         self.dag.attach(d);
         d.setExtraRouter(self, route);
+        d.setBlockingRouter(routeBlocking);
+    }
+
+    /// Runs a registry method marked `.blocking` without `actor_mu`. Returns null for
+    /// every other method, so the actor continues with its locked path.
+    pub fn routeBlocking(ctx: *anyopaque, method: []const u8, command_id: []const u8, params_json: []const u8) anyerror!?[]u8 {
+        const self: *Subsystems = @ptrCast(@alignCast(ctx));
+        const handle = rpc.findBlocking(method) orelse return null;
+        const d = self.daemon orelse return error.RouterNotAttached;
+        return try handle(&.{ .a = self.allocator, .daemon = d, .subs = self, .command_id = command_id, .params_json = params_json });
     }
 
     pub fn route(ctx: *anyopaque, method: []const u8, command_id: []const u8, params_json: []const u8) anyerror!?[]u8 {
@@ -107,6 +118,9 @@ pub const Subsystems = struct {
             const P = struct { ID: []const u8 = "", Decision: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
+            // A question from the ask_user agent tool keeps the full decision text
+            // ("answer:{...}" or "decline"); runtime approvals map it to an enum.
+            if (try tool_rpc.decideAsk(self, a, p.value.ID, p.value.Decision)) |body| return body;
             const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always"))
                 .allow_always
             else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once"))

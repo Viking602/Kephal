@@ -2,13 +2,18 @@
 //! prefix (dag.zig owns dag.*) and exports `pub const methods = [_]Method{ ... }`.
 //! `router.Subsystems.route` looks up the exact method name here before its own
 //! if-chain, so a method registered here needs no edit in actor.zig or router.zig.
+//! A method marked `.blocking = true` waits for a person or another run. The actor
+//! dispatches it through `router.Subsystems.routeBlocking` before it takes
+//! `actor_mu`, so the wait does not stop other RPCs.
 const std = @import("std");
 const shared = @import("shared");
 const Daemon = @import("../actor.zig").Daemon;
 const Subsystems = @import("../router.zig").Subsystems;
 
-/// Everything a handler can reach. Handlers run inside `Daemon.handleCoreLocked`,
-/// so `daemon.actor_mu` is held: never lock it again and never call `dispatchRpc`.
+/// Everything a handler can reach. A normal handler runs inside
+/// `Daemon.handleCoreLocked`, so `daemon.actor_mu` is held: never lock it again and
+/// never call `dispatchRpc`. A blocking handler runs without `actor_mu`: it locks
+/// `actor_mu` itself for each short store access and never waits while it holds it.
 pub const Ctx = struct {
     /// Allocator for the reply body. The caller owns and frees the returned slice.
     a: std.mem.Allocator,
@@ -29,17 +34,32 @@ pub const Ctx = struct {
 /// Returns the JSON reply body.
 pub const Handler = *const fn (ctx: *const Ctx) anyerror![]u8;
 
-pub const Method = struct { method: []const u8, handle: Handler };
+pub const Method = struct {
+    method: []const u8,
+    handle: Handler,
+    /// True when the handler waits (for a person or a child run). See the file doc.
+    blocking: bool = false,
+};
 
 /// Add one line per new domain file.
 const domains = .{
     @import("dag.zig"),
+    @import("tool.zig"),
+    @import("computer.zig"),
+    @import("browser.zig"),
 };
 
 pub const methods: []const Method = &collect();
 
+/// Finds a handler that runs with `actor_mu` held.
 pub fn find(method: []const u8) ?Handler {
-    for (methods) |m| if (std.mem.eql(u8, m.method, method)) return m.handle;
+    for (methods) |m| if (!m.blocking and std.mem.eql(u8, m.method, method)) return m.handle;
+    return null;
+}
+
+/// Finds a handler that runs without `actor_mu`.
+pub fn findBlocking(method: []const u8) ?Handler {
+    for (methods) |m| if (m.blocking and std.mem.eql(u8, m.method, method)) return m.handle;
     return null;
 }
 

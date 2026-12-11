@@ -107,6 +107,9 @@ pub const Daemon = struct {
     subscribers: std.ArrayList(Subscriber) = .empty,
     extra_router: ?ExtraRpcFn = null,
     extra_router_ctx: ?*anyopaque = null,
+    /// Routes RPCs that wait (tool.ask_user, tool.subagent_wait). `dispatchRpc` calls it
+    /// before it takes `actor_mu`; the router returns null for every other method.
+    blocking_router: ?ExtraRpcFn = null,
     listener: ?shared.transport.Listener = null,
     pid_mu: std.Io.Mutex = .init,
     /// Serializes live runtime CLI probes (`probe` RPC) so concurrent GUI refreshes share one pass.
@@ -452,6 +455,11 @@ pub const Daemon = struct {
     pub fn setExtraRouter(self: *Daemon, ctx: *anyopaque, router: ExtraRpcFn) void {
         self.extra_router_ctx = ctx;
         self.extra_router = router;
+    }
+
+    /// Installs the router for blocking RPCs. It shares `extra_router_ctx`.
+    pub fn setBlockingRouter(self: *Daemon, router: ExtraRpcFn) void {
+        self.blocking_router = router;
     }
 
     pub fn registerActivePid(self: *Daemon, run_id: []const u8, pid: std.process.Child.Id) void {
@@ -2277,6 +2285,14 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = try github_mod.listIssuesJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit) };
         }
 
+        // Blocking agent tools wait for a person or a child run. They lock actor_mu
+        // only for short store accesses, so they run before the lock below.
+        if (self.blocking_router) |router| {
+            if (try router(self.extra_router_ctx.?, method, command_id, params_json)) |body| {
+                return .{ .codec = .json, .body = body };
+            }
+        }
+
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
         // Checked again under actor_mu: prepare_restart may have run while this call waited.
@@ -2300,7 +2316,7 @@ pub const Daemon = struct {
         return result;
     }
 
-    fn handleCoreLocked(self: *Daemon, method: []const u8, command_id: []const u8, params_json: []const u8, is_v2: bool) !RpcResult {
+    pub fn handleCoreLocked(self: *Daemon, method: []const u8, command_id: []const u8, params_json: []const u8, is_v2: bool) !RpcResult {
         const a = self.allocator;
 
         if (std.mem.eql(u8, method, "snapshot")) {
@@ -4685,4 +4701,34 @@ test "prepare_restart refuses a busy daemon, then drains and stops in one step" 
     try std.testing.expectError(error.DaemonRestarting, d.dispatchRpc("runtime.auth.login", "", "{}", false));
     const ping2 = try d.dispatchRpc("ping", "", "", false);
     defer ping2.deinit(a);
+}
+
+test "blocking router runs before actor_mu and falls through on null" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    const Probe = struct {
+        fn route(ctx: *anyopaque, method: []const u8, _: []const u8, _: []const u8) anyerror!?[]u8 {
+            const dd: *Daemon = @ptrCast(@alignCast(ctx));
+            if (!std.mem.eql(u8, method, "test.wait")) return null;
+            // actor_mu is free here, so a blocking handler can take it for short store work.
+            if (!dd.actor_mu.tryLock()) return error.ActorMuHeld;
+            dd.actor_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            return try dd.allocator.dupe(u8, "{\"waited\":true}");
+        }
+        fn none(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    d.setExtraRouter(d, Probe.none);
+    d.setBlockingRouter(Probe.route);
+
+    const res = try d.dispatchRpc("test.wait", "", "{}", false);
+    defer res.deinit(a);
+    try std.testing.expectEqualStrings("{\"waited\":true}", res.body);
+
+    // A null from the blocking router keeps the normal locked path.
+    const ping = try d.dispatchRpc("ping", "", "null", false);
+    defer ping.deinit(a);
+    try std.testing.expect(ping.body.len > 0);
 }

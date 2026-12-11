@@ -15,6 +15,9 @@ pub const ToolSpec = struct {
     input_schema: []const u8,
     /// Sets the MCP readOnlyHint annotation.
     read_only: bool = false,
+    /// IPC timeout of the daemon call. A tool that waits for a person or a run sets
+    /// a value above its longest daemon-side wait.
+    timeout_ms: u32 = 120_000,
 };
 
 /// Add one line per new tool file.
