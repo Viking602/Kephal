@@ -173,6 +173,8 @@ fi
 APP_VERSION="${APP_VERSION#v}"
 APP_VERSION="${APP_VERSION#V}"
 APP_VERSION="${APP_VERSION:-0.2.0}"
+# scripts/build-gui-*.sh read KEPHAL_VERSION and pass it as -Dversion.
+export KEPHAL_VERSION="$APP_VERSION"
 
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 rm -f "$MACOS_DIR/kephal-browser-engine"
@@ -198,7 +200,7 @@ PIDS+=($!)
 if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
   (
     cd "$ROOT/browser-engine"
-    "${ZIG:-zig}" build -Doptimize=ReleaseFast ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+    "${ZIG:-zig}" build -Doptimize=ReleaseFast "-Dversion=$APP_VERSION" ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
   ) &
   PIDS+=($!)
 fi

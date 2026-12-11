@@ -50,20 +50,20 @@ build-daemon:
 
 build-browser-engine:
 	mkdir -p bin
-	cd browser-engine && zig build -Doptimize=ReleaseFast
+	cd browser-engine && zig build -Doptimize=ReleaseFast $(VERSION_FLAG)
 	cp -f browser-engine/zig-out/bin/kephal-browser-engine bin/kephal-browser-engine
 	cp -f browser-engine/zig-out/bin/kephal-browser-engine-helper bin/kephal-browser-engine-helper
 
 build-installer:
 	mkdir -p bin
-	cd installer && zig build -Doptimize=ReleaseFast
+	cd installer && zig build -Doptimize=ReleaseFast $(VERSION_FLAG)
 	cp -f installer/zig-out/bin/kephal-installer bin/kephal-installer
 
 build-gui:
 ifeq ($(UNAME_S),Darwin)
-	$(GUI_BUILD_ENV) /bin/sh scripts/build-gui-macos.sh --gui-only bin
+	$(GUI_BUILD_ENV) KEPHAL_VERSION=$(VERSION) /bin/sh scripts/build-gui-macos.sh --gui-only bin
 else ifeq ($(UNAME_S),Linux)
-	$(GUI_BUILD_ENV) /bin/sh scripts/build-gui-linux.sh --gui-only bin
+	$(GUI_BUILD_ENV) KEPHAL_VERSION=$(VERSION) /bin/sh scripts/build-gui-linux.sh --gui-only bin
 else
 	@echo "On Windows run: pwsh scripts/build-gui-windows.ps1"
 endif

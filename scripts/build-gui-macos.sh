@@ -39,6 +39,9 @@ esac
     if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
         set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
     fi
+    if [ -n "${KEPHAL_VERSION:-}" ]; then
+        set -- "$@" "-Dversion=${KEPHAL_VERSION#v}"
+    fi
     "${ZIG:-zig}" "$@"
     cp -f zig-out/bin/kephal-gui "$destination/kephal-gui"
 )
@@ -117,6 +120,9 @@ if [ "$gui_only" = false ]; then
         set -- build "-Doptimize=${KEPHAL_DAEMON_OPTIMIZE:-${KEPHAL_OPTIMIZE:-ReleaseFast}}"
         if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
             set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
+        fi
+        if [ -n "${KEPHAL_VERSION:-}" ]; then
+            set -- "$@" "-Dversion=${KEPHAL_VERSION#v}"
         fi
         "${ZIG:-zig}" "$@"
         cp -f zig-out/bin/kephal "$destination/kephal"

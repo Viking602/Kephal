@@ -29,6 +29,7 @@ try {
     if ($VulkanInclude) { $env:ZUI_VULKAN_INCLUDE = (Resolve-Path -LiteralPath $VulkanInclude).Path }
     $argsForZig = @('build', $guiStep, '-Doptimize=ReleaseSafe', '-Dtarget=x86_64-windows-gnu', '--search-prefix', $prefix)
     if ($hbPrefix) { $argsForZig += "-Dharfbuzz-prefix=$hbPrefix" }
+    if ($env:KEPHAL_VERSION) { $argsForZig += "-Dversion=$($env:KEPHAL_VERSION -replace '^[vV]', '')" }
     $importLib = Join-Path $prefix 'lib/libfreetype.dll.a'
     if (-not $staticFreeType -and (Test-Path -LiteralPath $importLib -PathType Leaf)) {
         $argsForZig += "-Dfreetype-import-lib=$importLib"
@@ -90,6 +91,7 @@ if (-not $GuiOnly) {
     try {
         $daemonArgs = @('build', '-Doptimize=ReleaseFast', '-Dtarget=x86_64-windows-gnu', '-Dwindows-gui=true')
         if ($Dev) { $daemonArgs += '-Ddev=true' }
+        if ($env:KEPHAL_VERSION) { $daemonArgs += "-Dversion=$($env:KEPHAL_VERSION -replace '^[vV]', '')" }
         & $zig @daemonArgs
         if ($LASTEXITCODE -ne 0) { throw 'Zig launcher and daemon build failed.' }
         Copy-Item -LiteralPath "zig-out/bin/$launcherExe" -Destination $destination -Force

@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
 
     const is_dev = b.option(bool, "dev", "Build isolated dev-channel daemon binary (kephal-dev)") orelse false;
     const windows_gui = b.option(bool, "windows-gui", "Use Windows GUI subsystem (no console window)") orelse false;
+    addWindowsResource(b, daemon_mod, version, if (is_dev) "Kephal Dev" else "Kephal", if (is_dev) "kephal-dev.exe" else "kephal.exe");
 
     const exe = b.addExecutable(.{
         .name = if (is_dev) "kephal-dev" else "kephal",
@@ -57,4 +58,27 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run daemon unit & integration tests");
     test_step.dependOn(&run_tests.step);
+}
+
+/// Adds packaging/windows/kephal.rc (version info and icon). Non-Windows targets ignore it.
+fn addWindowsResource(b: *std.Build, mod: *std.Build.Module, version: []const u8, description: []const u8, file_name: []const u8) void {
+    var num = [4]u16{ 0, 0, 0, 0 };
+    var parts = std.mem.splitScalar(u8, version, '.');
+    for (&num) |*n| {
+        const part = parts.next() orelse break;
+        const end = std.mem.indexOfNone(u8, part, "0123456789") orelse part.len;
+        n.* = std.fmt.parseInt(u16, part[0..end], 10) catch 0;
+        if (end < part.len) break;
+    }
+    mod.addWin32ResourceFile(.{
+        .file = b.path("../packaging/windows/kephal.rc"),
+        .include_paths = &.{b.path("../packaging/windows")},
+        .flags = &.{
+            b.fmt("/dKEPHAL_VERSION_NUM={d},{d},{d},{d}", .{ num[0], num[1], num[2], num[3] }),
+            b.fmt("/dKEPHAL_FILE_VERSION_STR=\"{d}.{d}.{d}.{d}\"", .{ num[0], num[1], num[2], num[3] }),
+            b.fmt("/dKEPHAL_VERSION_STR=\"{s}\"", .{version}),
+            b.fmt("/dKEPHAL_FILE_DESCRIPTION=\"{s}\"", .{description}),
+            b.fmt("/dKEPHAL_ORIGINAL_FILENAME=\"{s}\"", .{file_name}),
+        },
+    });
 }
