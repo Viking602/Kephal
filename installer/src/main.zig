@@ -186,8 +186,8 @@ pub fn verifyAndExtract(a: Allocator, io: std.Io, exe_path: []const u8, dest_dir
     return count;
 }
 
-fn writeOut(s: []const u8) void {
-    _ = std.c.write(1, s.ptr, s.len);
+fn writeOut(io: std.Io, s: []const u8) void {
+    std.Io.File.stdout().writeStreamingAll(io, s) catch {};
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -230,7 +230,7 @@ pub fn main(init: std.process.Init) !void {
         const st = try pack(a, io, stub_path, src_dir, out_path);
         const line = try std.fmt.allocPrint(a, "Packed {s}: files={d} raw={d} compressed={d}\n", .{ out_path, st.files, st.raw, st.compressed });
         defer a.free(line);
-        writeOut(line);
+        writeOut(io, line);
         return;
     }
 
@@ -241,7 +241,7 @@ pub fn main(init: std.process.Init) !void {
         const tr = try verifyPayload(a, io, self_exe);
         const line = try std.fmt.allocPrint(a, "OK offset={d} compressed={d} raw={d}\n", .{ tr.payload_offset, tr.payload_len, tr.uncompressed_bytes });
         defer a.free(line);
-        writeOut(line);
+        writeOut(io, line);
         return;
     }
 
@@ -249,7 +249,7 @@ pub fn main(init: std.process.Init) !void {
     const n = try verifyAndExtract(a, io, self_exe, target_dir);
     const line = try std.fmt.allocPrint(a, "Installed {d} files to {s}\n", .{ n, target_dir });
     defer a.free(line);
-    writeOut(line);
+    writeOut(io, line);
 }
 
 test "installer pack -> verify -> extract roundtrip with Zstd and SHA-256" {
