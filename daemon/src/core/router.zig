@@ -32,7 +32,6 @@ pub const Subsystems = struct {
     collab: CollabHub,
     ext: ExtensionsStore,
     browser: BrowserManager,
-    proxy: ?*providers.ProviderProxy = null,
     /// Set by `attach`; handlers in core/rpc/ get it as `rpc.Ctx.daemon`.
     daemon: ?*Daemon = null,
 
@@ -52,7 +51,7 @@ pub const Subsystems = struct {
     }
 
     pub fn deinit(self: *Subsystems) void {
-        if (self.proxy) |p| p.stop();
+        providers.stopSharedProxy();
         self.browser.deinit();
         self.ext.deinit();
         self.collab.deinit();

@@ -1627,7 +1627,7 @@ pub const Daemon = struct {
         return false;
     }
 
-    fn snapshotSettingsJsonAlloc(self: *Daemon) ![]u8 {
+    pub fn snapshotSettingsJsonAlloc(self: *Daemon) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
