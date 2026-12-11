@@ -741,7 +741,7 @@ pub const Daemon = struct {
         }
     }
 
-    fn cancelActiveRun(self: *Daemon, run_id: []const u8) void {
+    pub fn cancelActiveRun(self: *Daemon, run_id: []const u8) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.pid_mu.lockUncancelable(io);
         defer self.pid_mu.unlock(io);
