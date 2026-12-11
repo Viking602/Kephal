@@ -249,22 +249,10 @@ fn liveFixture(tmp: *t.TmpDir) !void {
     const exe = try std.fs.path.join(a, &.{ base, dst_name });
     defer a.free(exe);
     const prebuilt = resolveTestDaemonExe() orelse if (builtin.os.tag == .windows) "../bin/kephal.exe" else "../bin/kephal";
-    if (std.Io.Dir.cwd().copyFile(prebuilt, tmp.dir, dst_name, io, .{})) |_| {} else |_| {
-        if (builtin.os.tag == .windows) return error.DaemonBinaryNotFound;
-        // Build from ../backend when no prebuilt daemon binary is staged in ../bin.
-        const build = try std.process.run(a, io, .{
-            .argv = &.{ "go", "build", "-o", exe, "./cmd/kephal" },
-            .cwd = .{ .path = "../backend" },
-            .stderr_limit = .limited(512 << 10),
-            .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(600000) } },
-        });
-        defer a.free(build.stdout);
-        defer a.free(build.stderr);
-        if (!build.term.success()) {
-            std.debug.print("\nGo fixture build failed ({f})\n{s}\n", .{ build.term, build.stderr });
-            return error.DaemonBuildFailed;
-        }
-    }
+    std.Io.Dir.cwd().copyFile(prebuilt, tmp.dir, dst_name, io, .{}) catch |err| {
+        std.debug.print("\nDaemon fixture {s} is missing ({s}). Run make build-daemon or set KEPHAL_TEST_DAEMON_EXE.\n", .{ prebuilt, @errorName(err) });
+        return error.DaemonBinaryNotFound;
+    };
     const dir = try std.fs.path.join(a, &.{ base, "daemon data İΣ" });
     defer a.free(dir);
     const home_dir = try std.fs.path.join(a, &.{ base, "home" });
@@ -316,7 +304,18 @@ fn liveFixture(tmp: *t.TmpDir) !void {
     const settings = try client.settingsGet(a);
     defer settings.deinit();
     try t.expectEqualStrings(dir, settings.value.data_dir);
-    try t.expect(settings.value.settings.runtimes != null);
+    // A fresh data dir has no saved runtimes; every GUI reader treats null as
+    // the default RuntimeConfig. A saved runtime must round trip.
+    try t.expect(settings.value.settings.runtimes == null);
+    const saved_settings = try client.typed(p.SettingsState, a, "settings.save", "fixture-settings-save", .{ .runtimes = .{ .codex = .{ .model = "fixture-model" } } }, 10000);
+    defer saved_settings.deinit();
+    const reread = try client.settingsGet(a);
+    defer reread.deinit();
+    for ([_]p.SettingsState{ saved_settings.value, reread.value }) |state| {
+        const rts = state.settings.runtimes orelse return error.MissingRuntimes;
+        const codex = rts.map.get("codex") orelse return error.MissingRuntimes;
+        try t.expectEqualStrings("fixture-model", codex.model);
+    }
     const storage = try client.storageStats(a);
     defer storage.deinit();
     try t.expect(storage.value.store.db_bytes > 0);
@@ -376,7 +375,7 @@ fn liveFixture(tmp: *t.TmpDir) !void {
         }
         const saved = try client.draftSave(a, "fixture-save-draft", .{ .ThreadID = thread.value.ID, .Text = "draft from IPC" });
         defer saved.deinit();
-        try t.expect(saved.value);
+        try t.expectEqualStrings("draft from IPC", saved.value.Draft);
         const draft_until = std.Io.Clock.awake.now(io).toMilliseconds() + 8000;
         while (true) {
             _ = try state.drainAsyncResults(w);
@@ -390,7 +389,9 @@ fn liveFixture(tmp: *t.TmpDir) !void {
     const shutdown = try client.shutdown(a);
     defer shutdown.deinit();
     try t.expect(shutdown.value);
-    try t.expect((try child.wait(io)).success());
+    const term = try child.wait(io);
+    if (!term.success()) std.debug.print("\nfixture daemon ended with {any}\n", .{term});
+    try t.expect(term.success());
     if (client.call(a, "ping", "", "null", 100)) |unexpected| {
         unexpected.deinit();
         return error.EndpointStillOnline;
