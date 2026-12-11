@@ -104,9 +104,9 @@ pub const Subsystems = struct {
             const P = struct { ID: []const u8 = "", Decision: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
-            const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always"))
+            const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always") or std.mem.eql(u8, p.value.Decision, "acceptForSession"))
                 .allow_always
-            else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once"))
+            else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once") or std.mem.eql(u8, p.value.Decision, "accept"))
                 .allow_once
             else
                 .deny;

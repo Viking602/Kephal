@@ -22,7 +22,7 @@ pub const derive_title_max_runes: usize = 36;
 pub const title_gen_developer_instructions =
     "You are generating a concise session title. Reply with ONLY the plain title text on a single line. Do not use quotes, markdown, prefixes, or trailing punctuation. Do not run any commands, inspect files, or invoke tools.";
 
-pub const known_runtimes = [_][]const u8{ "codex", "claude", "agy", "pi", "dim" };
+pub const known_runtimes = [_][]const u8{ "codex", "claude", "agy", "pi", "dim", "opencode" };
 
 pub fn isKnownRuntime(id: []const u8) bool {
     for (known_runtimes) |rt| {
