@@ -1917,3 +1917,28 @@ test "thread.delete reply removes the row, moves a deleted selection by the arch
     try t.expectEqualStrings(root.app.i18n.tr(d.modal.language(), .delete_session_running), d.toast[0..d.toast_len]);
     try t.expect(std.mem.indexOf(u8, d.toast[0..d.toast_len], "ThreadRunning") == null);
 }
+
+var first_output_calls: usize = 0;
+fn countFirstOutput() void {
+    first_output_calls += 1;
+}
+
+test "the first terminal output fires the start mark once, only in terminal mode" {
+    for ([_]root.wb.Surface{ .terminal, .cli, .desktop }) |surface| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var d = try queuedDesktopOn(tmp.dir, surface);
+        defer d.deinit();
+        d.config.on_first_terminal_output = countFirstOutput;
+        first_output_calls = 0;
+        data.openTerminalLibrary(&d) catch |err| return if (err == error.LibraryNotFound) error.SkipZigTest else err;
+        for ([_][]const u8{ "1", "2" }) |seq| {
+            const json = try std.fmt.allocPrint(t.allocator, "{{\"version\":1,\"request_id\":\"mock\",\"result\":{{\"raw\":\"aGk=\",\"seq\":{s}}}}}", .{seq});
+            defer t.allocator.free(json);
+            const result = try root.app.ipc_client.framing.decodeResponse(t.allocator, json, "mock");
+            defer result.deinit();
+            _ = try data.applyTerminalUpdate(&d, result);
+        }
+        try t.expectEqual(@as(usize, @intFromBool(surface == .terminal)), first_output_calls);
+    }
+}

@@ -782,7 +782,7 @@ pub fn drainTerminal(d: *D) !void {
         if (done) return;
     }
 }
-fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
+pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
         const update = try result.decode(struct {
             frame: ?TerminalFrame = null,
             raw: ?Str = null,
@@ -856,6 +856,10 @@ fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
                             // libghostty-vt; paintTerminal's refreshGrid snapshots once in-place
                             // instead of allocating & diffing the full grid on every chunk.
                             try d.pane.terminal.feed(decoded);
+                            if (d.work.surface == .terminal) if (d.config.on_first_terminal_output) |f| {
+                                d.config.on_first_terminal_output = null;
+                                f();
+                            };
                             grid_changed = true;
                         }
                     } else |_| {}

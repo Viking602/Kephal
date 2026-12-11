@@ -24,7 +24,14 @@ pub const Config = struct {
     persist: bool = true,
     /// Launch override for this window. It wins over prefs and is never written to prefs.
     surface: ?wb.Surface = null,
+    /// Called once, at the first terminal output in `.terminal` (the `terminal.first_output` start mark).
+    on_first_terminal_output: ?*const fn () void = null,
 };
+
+/// The surface of a new window: the launch override, then `Prefs.Surface`, then the `CLIMode` fallback.
+pub fn startSurface(launch: ?wb.Surface, prefs: app.prefs.Prefs) wb.Surface {
+    return launch orelse wb.Surface.parse(prefs.Surface) orelse if (prefs.CLIMode) .cli else .desktop;
+}
 const Wave = struct { old: u64, new: u64 = 0, new_canvas: u64 = 2, start: f64, origin: [2]f32 };
 const Appearance = @import("kit_appearance").Appearance;
 
@@ -136,7 +143,7 @@ pub const Desktop = struct {
         if (renderer != null) work.images = wb.image_lightbox.ImageCache.init(a, io);
         work.side.width = std.math.clamp(prefs.value.Sidebar, 160, 640);
         work.side.mode = if (prefs.value.SidebarHidden or prefs.value.SidebarRail) .rail else .expanded;
-        work.surface = config.surface orelse wb.Surface.parse(prefs.value.Surface) orelse if (prefs.value.CLIMode) .cli else .desktop;
+        work.surface = startSurface(config.surface, prefs.value);
         if (config.surface == null) {
             prefs.value.Surface = work.surface.name();
             prefs.value.CLIMode = work.surface.usesSessions();

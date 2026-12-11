@@ -639,6 +639,16 @@ fn desktopConfig(opts: Opts, dir: []const u8, exe: []const u8) root.Config {
     return config;
 }
 
+/// Queues the bootstrap RPCs before the window opens. Terminal mode shows no
+/// provider state, so it sends no probe before its first prompt (design decision f).
+fn submitEarly(w: *app.worker.AsyncWorker, surface: root.wb.Surface, snap_body: []const u8) ?u64 {
+    const ticket = w.submit("snapshot", "", snap_body, 10000) catch null;
+    _ = w.submit("ping", "", "null", 3000) catch {};
+    _ = w.submit("settings.get", "", "null", 5000) catch {};
+    if (surface != .terminal) _ = w.submit("probe", "", "{\"CachedOnly\":true}", 20000) catch {};
+    return ticket;
+}
+
 fn initialWindowFromPrefs(saved: app.prefs.Prefs, system_dark: bool) kit.platform.InitialWindow {
     var initial_win: kit.platform.InitialWindow = .{};
     if ((saved.WindowCustomSize or (saved.WindowWidth > 0 and saved.WindowHeight > 0)) and
@@ -718,10 +728,8 @@ pub fn main(init: std.process.Init) !void {
             // Pre-enqueue the home-screen bootstrap RPCs right now so they complete
             // in parallel while the OS creates the window and Vulkan initializes.
             const snap_body = std.json.Stringify.valueAlloc(a, app.protocol.ThreadParams{ .ThreadID = saved_thread }, .{ .emit_null_optional_fields = false }) catch "{\"ThreadID\":\"\"}";
-            early_snapshot_ticket = w.submit("snapshot", "", snap_body, 10000) catch null;
-            _ = w.submit("ping", "", "null", 3000) catch {};
-            _ = w.submit("settings.get", "", "null", 5000) catch {};
-            _ = w.submit("probe", "", "{\"CachedOnly\":true}", 20000) catch {};
+            const launch = root.startSurface(opts.surface, if (saved_prefs) |sp| sp.value else .{});
+            early_snapshot_ticket = submitEarly(w, launch, snap_body);
         } else |_| {}
     }
 
@@ -844,6 +852,29 @@ test "kephal-gui --mode wins over the saved surface for this window and is never
         const saved = try app.prefs.load(t.allocator, t.io, path);
         defer saved.deinit();
         try t.expectEqualStrings(case.saved, saved.value.Surface);
+    }
+}
+
+test "the early worker sends no probe before a terminal window opens" {
+    const t = std.testing;
+    for ([_]root.wb.Surface{ .desktop, .cli, .terminal }) |surface| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(path);
+        const w = try app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = path, .io = t.io }, null, null);
+        defer w.destroy();
+        _ = submitEarly(w, surface, "{}");
+        w.flushPending();
+        var methods: usize = 0;
+        var probes: usize = 0;
+        while (w.take()) |req| {
+            defer req.deinit();
+            methods += 1;
+            if (std.mem.eql(u8, req.method, "probe")) probes += 1;
+        }
+        try t.expectEqual(@as(usize, if (surface == .terminal) 3 else 4), methods);
+        try t.expectEqual(@as(usize, @intFromBool(surface != .terminal)), probes);
     }
 }
 
