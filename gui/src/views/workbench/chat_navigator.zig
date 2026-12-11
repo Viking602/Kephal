@@ -535,6 +535,43 @@ fn sampledMarkers(a: A, markers: []const Marker, slots: usize, active: usize) ![
     return result.items;
 }
 
+/// Reports whether a timeline row paints its arrival highlight on its own message bubble.
+/// User prompts and steering messages do. Folded receipts, errors, interruptions and other
+/// full-width rows use the row-wide highlight of paintArrivalHighlight.
+pub fn isSelfHighlightedRow(kind: anytype, e: b.p.Entry) bool {
+    return kind == .entry and (b.same(e.Kind, "input") or b.same(e.Kind, "user") or b.same(e.Kind, "steer"));
+}
+
+/// Paints the arrival highlight strictly inside a message bubble contour: a translucent accent
+/// fill, an inner glow, and a 2 px accent ring inset by 1 px. The corner radii follow the bubble,
+/// including its smaller bottom-right tail corner, so no edge escapes the bubble and the
+/// layout does not move.
+pub fn paintBubbleHighlight(f: *b.Frame, key: u64, bubble: b.R, radius: f32, tail: f32) !void {
+    const strength = f.s.timeline.navigator.flashStrength(key, f.c.workbench_time);
+    if (strength <= 0.01 or bubble.w <= 2 or bubble.h <= 2) return;
+    const c = f.c;
+    if (!c.scheduler.reduce_motion and !c.paused()) c.animate();
+    const p = c.palette;
+    const hl = if (p.preset == .graphite) p.text else p.accent;
+    const fill_alpha: f32 = if (p.dark) 0.16 else 0.11;
+    const glow_alpha: f32 = if (p.dark) 0.34 else 0.24;
+    const ring_alpha: f32 = if (p.dark) 0.94 else 0.90;
+    const q = c.pixels(bubble);
+    const rad = @min(radius, bubble.w / 2, bubble.h / 2) * c.scale;
+    const tail_px = @min(tail, bubble.w / 2, bubble.h / 2) * c.scale;
+    const first = c.scene.items.items.len;
+    try c.scene.box(q, rad, b.ui.theme.withAlpha(hl, fill_alpha * strength));
+    try c.scene.shadow(q, rad, b.ui.theme.withAlpha(hl, glow_alpha * strength), 12 * c.scale, q, true);
+    for (c.scene.items.items[first..]) |*item| item.i.radii[2] = tail_px;
+    const ring = rect(bubble.x + 1, bubble.y + 1, @max(0, bubble.w - 2), @max(0, bubble.h - 2));
+    const ring_first = c.scene.items.items.len;
+    try c.scene.border(c.pixels(ring), @max(0, rad - c.scale), @splat(0), b.ui.theme.withAlpha(hl, ring_alpha * strength), @splat(2 * c.scale), false);
+    for (c.scene.items.items[ring_first..]) |*item| {
+        item.i.radii[2] = @max(0, tail_px - c.scale);
+        item.i.inner[2] = @max(0, tail_px - 3 * c.scale);
+    }
+}
+
 pub fn paintArrivalHighlight(f: *b.Frame, key: u64, row_rect: b.R) !void {
     const strength = f.s.timeline.navigator.flashStrength(key, f.c.workbench_time);
     if (strength <= 0.01 or row_rect.w <= 4 or row_rect.h <= 4) return;

@@ -533,6 +533,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
     const first = c.scene.items.items.len;
     const clip = c.scene.clips.items.len;
     try bubbleMaterial(c, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
+    try b.chat_navigator.paintBubbleHighlight(f, key, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
     if (media) _ = try attachmentGrid(f, att_key, rect(bubble.x + padx, bubble.y + top, width - 2 * padx, 0), files, false, true, null);
     if (bytes.len > 0) {
         const body = rect(bubble.x + padx + inner, bubble.y + top + media_h + gap, @max(1, width - 2 * (padx + inner)), text_h);
@@ -2885,7 +2886,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         if (segment.kind != .turn and !inputEntry(e)) if (e.Attachments) |files| {
             h += try attachments(f, b.keyId(key, "attachments"), rect(r.x, r.y + h, r.w, 0), files, false, true);
         };
-        try b.chat_navigator.paintArrivalHighlight(f, key, rect(r.x, r.y, r.w, h));
+        if (!b.chat_navigator.isSelfHighlightedRow(segment.kind, e)) try b.chat_navigator.paintArrivalHighlight(f, key, rect(r.x, r.y, r.w, h));
     } else if (i < approval_end) {
         h = try ask_card.paintApproval(f, &s.ask, r, f.snap.Approvals.?[s.approvals.items[i - total]]);
     } else if (has_recovery and i < recovery_end) {
