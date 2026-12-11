@@ -6,11 +6,11 @@
   <img alt="Kephal" src="assets/brand/lockup-horizontal-dark.svg" height="56">
 </picture>
 
-<p><strong>基于 Go 与 MyGo 构建的原生本地多 Agent 开发工作台。</strong></p>
+<p><strong>使用纯 Zig 构建的原生本地多 Agent 开发工作台。</strong></p>
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-38BE9A.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8.svg?logo=go&logoColor=white" alt="Go 1.27.4">
+  <img src="https://img.shields.io/badge/Zig-0.17.1-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.17.1">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-555555.svg" alt="Platform: Windows | macOS | Linux">
 </p>
 
@@ -29,11 +29,11 @@
 - **多运行时统一编排** — 在同一工作台中并行调度 **Codex**、**Claude Code**、**Antigravity (AGY)**、**Pi** 与 **DimAgent**，支持常驻进程池、零侵入配置隔离、应用内原生 OAuth 登录、按会话选择模型与思考强度、实时执行轨迹、回合中引导（steer）与配额监控。
 - **跨 Agent 委派与自动化审查** — 支持通过 `@agent` 或内置 MCP 工具（`delegate_task`、`subagent_wait`、`subagent_followup`）跨运行时委派子任务；同项目并行会话可通过文件锁（`session_claim_files`）与双向消息协作；支持跨项目契约交接，以及最多三轮自动修正的 **Claude 审查**闭环。
 - **隔离 Git Worktree 与 GitHub 工作区** — 每个会话均可运行在独立分支与 Git worktree 中（同时支持纯目录模式）。内置单栏 / 并排回合差异对比、Git Log 与分支管理，以及右侧工作区停靠栏中的 PR / Issue / CI 状态视图。
-- **原生 VT 终端与 CLI 工作台** — 内置纯 Go 实现的 VT 终端内核与 MyGo 原生渲染控件，支持分屏、滚动历史、**OSC 7501** 程序状态协议（实时运行/等待审批/进度/完成/异常状态展示）与 daemon 续接；同时提供 **CLI 工作台**模式，内置任务看板、持久化 **Tern** 终端标签页与原生 **DAG 工作流**编排画布。
-- **纯 Go 内嵌浏览器与桌面自动化** — 集成 **100% 纯 Go（`CGO_ENABLED=0`）的 CEF 158** 独立进程浏览器引擎（`sidecar/browser-engine`），通过 `purego` 与零拷贝共享内存渲染；支持基于 Chrome 的 Web 断言与截图取证，以及带密码框 / 安全输入拦截保护的渐进式 **Computer Use (CUA)**。
+- **原生 VT 终端与 CLI 工作台** — 内置 `libghostty-vt` 终端内核，由 Zig Vulkan 渲染器原生绘制，支持分屏、滚动历史、**OSC 7501** 程序状态协议（实时运行/等待审批/进度/完成/异常状态展示）与 daemon 续接；同时提供 **CLI 工作台**模式，内置任务看板、持久化 **Tern** 终端标签页与原生 **DAG 工作流**编排画布。
+- **纯 Zig 内嵌浏览器与桌面自动化** — 集成**纯 Zig 实现的 CEF 158** 独立进程浏览器引擎（`browser-engine/`），在运行时加载 CEF C API（`dlopen` / `LoadLibraryExW`）并通过零拷贝共享内存传帧；支持基于 Chrome 的 Web 断言与截图取证，以及带密码框 / 安全输入拦截保护的渐进式 **Computer Use (CUA)**。
 - **内置 MCP、自定义模型供应商与扩展体系** — 提供绑定活跃回合权限的三大内置 MCP 服务（`kephal`、`kephal_browser`、`kephal_computer`），支持自定义 OpenAI / Anthropic / Magpie 模型供应商路由，以及生命周期 Hook（`hook-shim`；由 Kephal 统一管理的一套 Hook 会写入每个 Agent 的隔离环境并强制生效，同时沿用项目自带的 `.claude` / `.codex` Hook 文件，详见 [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)）、**moejs** JS/TS 脚本插件与 Pi 市场兼容。
 - **端到端加密远程中继（E2EE Relay）** — 通过二维码或 SPAKE2 配对（`kephal relay`），无需暴露本地端口即可从远端设备加密连接并调用本机 daemon。
-- **Atelier 悬浮岛屿原生界面** — 基于 [MyGo](https://mygo.run/docs/ui) 打造，具备光学校准的 Liquid Glass 玻璃材质、FireFly / Nebula Glass / Graphite 多主题、明暗模式切换、中英双语界面，以及严格的**静息 0 FPS** GPU 性能控制。
+- **Atelier 悬浮岛屿原生界面** — 基于项目自研的 Zig Vulkan 渲染器（`gui/src/gpu/`、`gui/src/ui/`）打造，具备光学校准的 Liquid Glass 玻璃材质、FireFly / Nebula Glass / Graphite 多主题、明暗模式切换、中英双语界面，以及严格的**静息 0 FPS** GPU 性能控制。
 
 ## 支持的 Agent 运行时
 
@@ -49,7 +49,8 @@
 
 ### 环境要求
 
-- **Go 1.27.4+**
+- **Zig 0.17.1**
+- **GUI 构建依赖** — Vulkan 头文件与 loader、FreeType、HarfBuzz、fontconfig（NixOS 上请在 `nix develop` 中执行全部构建命令）
 - **Git**
 - 至少安装并登录一个受支持的 Agent CLI（Codex、Claude Code、AGY、Pi 或 DimAgent）
 - *（可选）* Chrome 或 Chromium（用于外部 Web 验证任务）
@@ -61,16 +62,17 @@
 ```powershell
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-.\scripts\gen-windows-rsrc.ps1
-go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/kephal
+pwsh scripts\build-gui-windows.ps1                                   # -> bin\kephal-gui.exe
+cd daemon; zig build -Doptimize=ReleaseFast -Dwindows-gui=true; cd ..
+Copy-Item daemon\zig-out\bin\kephal.exe bin\kephal.exe
 .\bin\kephal.exe
 ```
 
 生成 Windows 便携压缩包（自动包含 `LICENSE`、`README.md` 与第三方依赖许可）：
 
 ```powershell
-.\scripts\package-windows.ps1         # -> dist/Kephal-Setup-windows-amd64.exe（单文件安装包，内含 CEF 158 浏览器引擎）
-.\scripts\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
+.\packaging\windows\package-windows.ps1         # -> dist/Kephal-Setup-windows-amd64.exe（单文件安装包，内含 CEF 158 浏览器引擎）
+.\packaging\windows\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
 ```
 
 #### macOS
@@ -78,14 +80,15 @@ go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/kephal
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-bash scripts/package-macos.sh         # -> bin/Kephal.app + dist/Kephal-darwin-<arch>.dmg（内置 CEF 158 浏览器引擎）
+bash packaging/macos/package-macos.sh  # -> bin/Kephal.app + dist/Kephal-darwin-<arch>.dmg（内置 CEF 158 浏览器引擎）
 # 加上 --dev 可构建 Kephal Dev，加上 --no-dmg 仅生成 .app 包
 ```
 
 也可直接从源码启动而无需打包 `.app`：
 
 ```bash
-go run ./cmd/kephal gui
+make build          # -> bin/kephal、bin/kephal-gui、bin/kephal-browser-engine
+./bin/kephal gui
 ```
 
 > **macOS 打包选项：** 设置 `KEPHAL_SKIP_BROWSER_BUNDLE=1` 可跳过将 Spotify CEF 158 打包进 `Contents/Helpers`。如需正式分发签名，可设置 `KEPHAL_SIGN_IDENTITY`（及可选的 `KEPHAL_HARDENED_RUNTIME=1`、`KEPHAL_ENTITLEMENTS`）。
@@ -95,8 +98,15 @@ go run ./cmd/kephal gui
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-go build -o bin/kephal ./cmd/kephal
+make build          # -> bin/kephal、bin/kephal-gui、bin/kephal-browser-engine
 ./bin/kephal gui
+```
+
+构建 Linux 发布产物：
+
+```bash
+bash packaging/linux/package-linux.sh        # -> dist/kephal-linux-<arch>.tar.gz（加 --keep-appdir 另存 AppDir 目录）
+bash packaging/linux/package-linux-arch.sh   # -> dist/kephal-<version>-1-<arch>.pkg.tar.zst（pacman 软件包，需要 makepkg 或 docker）
 ```
 
 ### 基本使用流程
@@ -123,7 +133,7 @@ go build -o bin/kephal ./cmd/kephal
 | `kephal mcp --external` | 免令牌外部 DAG MCP 服务，提供通用流程工具、受信任且声明 `mcp_tool: true` 的动态工具，以及 MCP Tasks 扩展（`io.modelcontextprotocol/tasks`）。 |
 | `kephal browser-mcp` | `kephal_browser` 内嵌 CEF 158 浏览器控制 MCP 服务（stdio）。 |
 | `kephal computer-mcp` | `kephal_computer` 桌面自动化 MCP 服务（stdio，含安全输入防护）。 |
-| `kephal browser-engine` | 独立进程纯 Go CEF 158 浏览器渲染引擎入口。 |
+| `kephal-browser-engine` | 独立的纯 Zig CEF 158 浏览器渲染引擎可执行文件（位于 `bin/`，由 daemon 按需拉起）。 |
 | `kephal hook-shim` | 执行 Agent 生命周期 Shell 或 **moejs** JS/TS 脚本 Hook。 |
 
 ```bash
@@ -200,7 +210,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 ## 配置与数据目录
 
 - **Release 版本**默认使用 `~/.kephal`（Windows 下为 `%USERPROFILE%\.kephal`）存放 SQLite 数据库、worktree、日志、浏览器资料与工件。
-- **Dev 版本**（使用 `-tags dev` 构建，或运行时设置 `KEPHAL_DEV=1` / `KEPHAL_CHANNEL=dev`）使用 `~/.kephal-dev` 与正式版完全隔离，同时可只读复用正式版已下载的 CEF 浏览器运行时。
+- **Dev 版本**（在 `daemon/` 中使用 `zig build -Ddev=true` 构建，或给打包脚本传 `--dev` / `-Dev`，或运行时设置 `KEPHAL_DEV=1` / `KEPHAL_CHANNEL=dev`）使用 `~/.kephal-dev` 与正式版完全隔离，同时可只读复用正式版已下载的 CEF 浏览器运行时。
 - 随时可通过 `--data-dir <PATH>` 或环境变量 `KEPHAL_DATA_DIR` 指定自定义数据目录。
 
 ### 常用环境变量
@@ -222,25 +232,42 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 
 ```text
 .
-├── cmd/kephal/              # 桌面、后台、CLI、MCP 与 CEF 子进程统一入口
-├── internal/
-│   ├── app/                 # 核心 daemon 编排、RPC 处理、任务、审查、供应商与中继管理
-│   ├── ui/                  # MyGo 原生桌面界面、Atelier Liquid Glass 设计系统、看板与 DAG 画布
-│   ├── runtime/             # Agent 适配器：codex、claude、agy、pi、dim 及公共协议层
-│   ├── store/               # SQLite 持久化、时间线索引与嵌入式 SQL 迁移
-│   ├── terminal/            # 纯 Go VT 终端仿真器、重排、PTY 与流引擎
-│   ├── browser/             # 内嵌浏览器管理器、共享内存帧平面、CDP/AXTree 代理与策略
-│   ├── cua/                 # Computer Use (CUA) 驱动门面与系统级安全输入守卫
-│   ├── tools/               # 内置 MCP 服务（kephal、kephal_browser、kephal_computer）
-│   ├── workspace/           # Git worktree、分支/日志工作流、Diff、验证与 Web 检查
-│   ├── extensions/          # Hook、MCP 探测、moejs 插件与 Pi 市场兼容
-│   ├── tern/                # 持久化 Tern 终端会话管理与可视化 DAG 工作流存储
-│   ├── relay/               # SPAKE2 配对与端到端加密中继客户端/服务端
-│   ├── ipc/                 # GUI、CLI、MCP 与 daemon 之间的本地 IPC 传输
-│   └── domain/              # 公共领域模型与状态定义
-├── sidecar/browser-engine/  # 100% 纯 Go（CGO_ENABLED=0）CEF 158 浏览器渲染引擎
-├── assets/brand/            # 品牌标识、横版 Logo 与各平台应用图标
-├── scripts/                 # Windows / macOS 打包脚本与资源生成脚本
+├── daemon/src/              # 纯 Zig `kephal` 可执行文件：后台 daemon、CLI 与 MCP stdio 桥
+│   ├── core/                # 单线程 Core Actor 中枢与领域 RPC 路由（IPC v1 + v2）
+│   ├── runtime/             # Agent 适配器：codex、claude、acp/agy、pi、dim 及探测与认证
+│   ├── store/               # SQLite WAL 存储、六域分段缓存、迁移与 .karc 归档
+│   ├── pty/                 # 跨平台 PTY 宿主（openpty / ConPTY）与续接环形缓冲
+│   ├── workspace/           # Git worktree、Diff、回合归属与路径隔离文件读写
+│   ├── browser/             # 浏览器引擎 sidecar 协调、CDP/AXTree 代理与策略
+│   ├── cua/                 # Computer Use (CUA) 驱动发现与状态探测
+│   ├── tern_dag/            # Tern 终端标签、DAG 工作流引擎、看板与 Studio 门户
+│   ├── subagent/            # 子 Agent 协调、文件锁、同级消息与工件发布
+│   ├── ext/                 # Skills、MCP 服务与生命周期 Hook（只读探测宿主 CLI 目录）
+│   ├── providers/           # 模型供应商目录、本地回环代理与 OAuth
+│   ├── relay/               # SPAKE2 配对与端到端加密中继
+│   ├── github/              # 基于 `gh` CLI 的 PR 与 Issue 面板
+│   ├── sandbox/             # 操作系统沙箱探测、策略预览与自检
+│   ├── judge/               # System-1 判断 HTTP 客户端
+│   ├── net/                 # 出站 HTTP / HTTP2 / SSE 客户端（libcurl / WinHTTP）
+│   ├── mcp/                 # MCP stdio 与本地 IPC 之间的桥（`mcp`、`browser-mcp`、`computer-mcp`）
+│   └── updater/             # GitHub 发布检查、SHA-256 校验与原子自替换
+├── gui/src/                 # 纯 Zig `kephal-gui` 桌面应用（Vulkan 渲染，无 Web 技术栈）
+│   ├── gpu/                 # Vulkan 渲染器、SPIR-V 管线与 GPU 资源管理
+│   ├── ui/                  # Atelier Liquid Glass 控件、主题、文本排版与场景编译
+│   ├── views/               # workbench、workspace、studio（看板与 DAG 画布）与设置页
+│   ├── core/                # 布局引擎、几何、动效弹簧与虚拟列表
+│   ├── rich/                # Kubai 图标、SVG、Markdown、语法高亮、图像与 `libghostty-vt` 终端
+│   ├── app/                 # Daemon IPC 客户端、协议类型、偏好设置与异步工作线程
+│   ├── desktop/             # 窗口壳层、动作分发、壁纸与通知
+│   └── platform/            # Windows (win32)、macOS 与 Linux (Wayland) 窗口后端
+├── browser-engine/src/      # 纯 Zig 独立进程 CEF 158 引擎（`kephal-browser-engine`）
+├── installer/src/           # 纯 Zig 单文件自解压 Windows 安装器
+├── shared/src/              # 共享 IPC 传输、分帧、协议类型与共享内存环形缓冲
+├── protocol/                # IPC 线协议契约与 RPC 黄金样例
+├── assets/                  # 品牌标识、图标、供应商目录与 Tern Studio 页面
+├── third_party/             # 内置 C 源码：sqlite3、zstd、qrcodegen
+├── packaging/               # Linux（tar.gz / AppDir / pacman）、macOS（.app / DMG）与 Windows 安装包
+├── scripts/                 # 各平台 GUI 构建脚本与 Go→Zig 对齐检查脚本
 ├── design.md                # Atelier UI 设计语言与 GPU 性能工程规范
 └── docs/acceptance.md       # V1 实施验收记录
 ```
@@ -248,13 +275,15 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 ## 开发与测试
 
 ```bash
-go test ./...
-go vet ./...
+make build          # 全部二进制产物输出到 bin/（可单独执行 build-daemon、build-gui、build-browser-engine、build-installer）
+make test           # 全部测试套件（可单独执行 test-shared、test-daemon、test-browser-engine、test-installer、test-gui）
 ```
+
+设置 `KEPHAL_VERSION=<semver>`（或在精确 git tag 上构建）即可写入发布版本号；单个组件可用 `zig build -Dversion=<semver>`。
 
 更多工程文档：
 - [Atelier UI 设计语言与工程规范（`design.md`）](design.md)
-- [纯 Go CEF 158 浏览器引擎说明（`sidecar/browser-engine/README.md`）](sidecar/browser-engine/README.md)
+- [IPC 与线协议契约（`protocol/README.md`）](protocol/README.md)
 - [V1 实施验收记录（`docs/acceptance.md`）](docs/acceptance.md)
 
 ## 开源协议

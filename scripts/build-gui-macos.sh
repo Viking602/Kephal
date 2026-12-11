@@ -98,9 +98,6 @@ fi
 if [ -z "$ghostty_lib" ] && [ -f "$root/bin/Kephal Zig Dev.app/Contents/MacOS/libghostty-vt.dylib" ]; then
     ghostty_lib="$root/bin/Kephal Zig Dev.app/Contents/MacOS/libghostty-vt.dylib"
 fi
-if [ -z "$ghostty_lib" ] && [ -d "$HOME/Library/Caches/mygo/natives" ]; then
-    ghostty_lib=$(find "$HOME/Library/Caches/mygo/natives" -name 'libghostty-vt.dylib' 2>/dev/null | head -n 1 || true)
-fi
 if [ -n "$ghostty_lib" ] && [ -f "$ghostty_lib" ]; then
     if [ "$ghostty_lib" != "$destination/libghostty-vt.dylib" ]; then
         cp -f "$ghostty_lib" "$destination/libghostty-vt.dylib"

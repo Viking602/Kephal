@@ -1,7 +1,7 @@
 # Kephal UI 设计语言与工程规范（Design System & Requirements）
 
-> **适用范围**：Kephal 原生桌面多 Agent 开发工作台（基于 Go + `github.com/egoist/mygo` 原生 GPU 渲染引擎 + `github.com/lobehub/lobe-mygo` 组件基元 + `internal/ui/kubai` 双色线框图标库）。
-> **定位**：本文档是 `internal/ui/` 全部视觉设计语言、空间布局、色彩令牌、光学玻璃材质、动效连续性、无障碍交互及 GPU 渲染性能红线的唯一权威规范（Single Source of Truth）。所有新界面、组件重构与视觉修复必须严格遵循本规范。
+> **适用范围**：Kephal 原生桌面多 Agent 开发工作台（基于 Zig 0.17.1 + `zui` GPU UI 库 + 项目自研 Vulkan 渲染后端 `gui/src/gpu/` + `gui/src/rich/kubai.zig` 双色线框图标库）。
+> **定位**：本文档是 `gui/src/`（`ui/`、`views/`、`core/`、`rich/`、`gpu/`）全部视觉设计语言、空间布局、色彩令牌、光学玻璃材质、动效连续性、无障碍交互及 GPU 渲染性能红线的唯一权威规范（Single Source of Truth）。所有新界面、组件重构与视觉修复必须严格遵循本规范。
 
 ---
 
@@ -31,7 +31,7 @@ Kephal 的界面定位为 **Atelier 悬浮岛屿工作台（Atelier Floating Isl
 
 ## 2. 空间布局与响应式架构
 
-### 2.1 三区悬浮壳层几何（`internal/ui/spring_layout.go`, `window_size.go`）
+### 2.1 三区悬浮壳层几何（`gui/src/desktop/desktop.zig`, `gui/src/views/workbench/mod.zig`, `gui/src/views/workbench/titlebar.zig`, `gui/src/views/workbench/sidebar.zig`）
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -54,7 +54,9 @@ Kephal 的界面定位为 **Atelier 悬浮岛屿工作台（Atelier Floating Isl
 
 ### 2.2 核心尺寸与保护下限常量表
 
-| 常量标识 | 数值（DIP） | 所属文件 | 设计语义与硬性约束 |
+> 下表的常量标识与「所属文件」沿用已移除的 Go/MyGo 实现。纯 Zig 实现中这些下限的归属为：窗口最小尺寸在 `gui/src/main.zig` 与 `gui/src/platform/`（win32 / linux 均为 `740 × 560`）；顶栏高度 `40` 与 `10px` 边距在 `gui/src/views/workbench/titlebar.zig`；侧栏 `48 / 216 / 264 / 380`、磁吸阈值 `148`、展开阈值 `108` 在 `gui/src/views/workbench/sidebar.zig`（紧凑判定已改为 `r.w < 590`）；主舞台与右侧面板的让渡在 `gui/src/views/workbench/mod.zig`。其余数值尚未在 Zig 实现中复测。
+
+| 常量标识 | 数值（DIP） | 所属文件（Go/MyGo 时期） | 设计语义与硬性约束 |
 | --- | --- | --- | --- |
 | `windowMinW` / `windowMinH` | `740` / `560` | `window_size.go` | 窗口硬性最小尺寸；740px 宽时可完整呈现 `48px 图标轨 + 30px 通道 + 662px 主舞台` |
 | `fallbackDefaultW` / `H` | `1600` / `1020` | `window_size.go` | 自适应默认窗口回退尺寸（运行时按屏幕工作区自适应缩放） |
@@ -87,7 +89,7 @@ Kephal 的界面定位为 **Atelier 悬浮岛屿工作台（Atelier Floating Isl
    - Subagent 面板同理，舞台不足以同时容纳左侧主栏 + `340px` 时自动切为底部停靠抽屉。
    - 若舞台激活了原生 WebView（内嵌浏览器），停靠切换时一次性提交布局尺寸（跳过逐帧插值），防止 OS 原生窗口句柄高频重绘抖动。
 
-### 2.4 跨平台窗口标题栏与窗口控制规范（`ui.go`, `spring_layout.go`, `window_controls.go`）
+### 2.4 跨平台窗口标题栏与窗口控制规范（`gui/src/views/workbench/titlebar.zig`, `gui/src/platform/win32.zig`, `gui/src/platform/macos.zig`）
 
 - **macOS 原生红黄绿交通灯对齐**：
   - 窗口配置固定 `TrafficLightPosition: {X: 24, Y: 23}`，对应系统标题栏高度 `bar.Height = 60`。
@@ -105,7 +107,7 @@ Kephal 的界面定位为 **Atelier 悬浮岛屿工作台（Atelier Floating Isl
 
 Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留 preset 均通过 `normalizeThemeName` 自动映射到 `spring-missive`）。每套主题均完整提供 **浅色（Light）** 与 **深色（Dark）** 两套经对比度校准的色板，全部运行于统一 Atelier 壳层（`p.Nebula = true`）。
 
-### 3.1 官方主题目录（`internal/ui/theme.go`）
+### 3.1 官方主题目录（`gui/src/ui/theme.zig`）
 
 | 主题 ID | 展示名称（EN / 中文） | 代表色标 | 美学定位与特征 |
 | --- | --- | --- | --- |
@@ -184,7 +186,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 
 ## 4. 材质层级、壁纸与三轴光学玻璃引擎（Liquid Glass）
 
-### 4.1 三正交光学调控轴（`internal/ui/wallpaper.go`, `frosted_glass.go`）
+### 4.1 三正交光学调控轴（`gui/src/desktop/wallpapers.zig`, `gui/src/ui/glass.zig`）
 
 用户可以完全独立地调节三条互不干扰的视觉轴：
 
@@ -221,7 +223,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 
 ## 5. 圆角、分割线、滚动条与阴影规范
 
-### 5.1 四级同心圆角阶梯（`internal/ui/theme.go`）
+### 5.1 四级同心圆角阶梯（`gui/src/ui/widgets.zig`, `gui/src/ui/scene.zig`）
 
 | 层级 | 常量名 | 数值（DIP） | 适用组件 |
 | --- | --- | --- | --- |
@@ -264,7 +266,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 
 ## 6. 字体排印、数值排版与图标视觉体系
 
-### 6.1 字体栈与阅读字号（`internal/ui/fonts.go`）
+### 6.1 字体栈与阅读字号（`gui/src/ui/font_catalog.zig`, `gui/src/ui/text.zig`）
 
 - **默认 UI 字体栈（`defaultUIFont`）**：`system-ui, Microsoft YaHei UI, PingFang SC, Noto Sans CJK SC`
   - macOS 自动落至 SF Pro + 苹方（PingFang SC）；
@@ -282,20 +284,20 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 - **等宽数字强约束（Tabular Figures）**：
   - 所有动态变化的数值指标——耗时计时器、Token 计数、上下文占用百分比、配额进度、Diff 增删行数——**必须开启 `FontFeatures("tnum")`**，杜绝数字刷新时文本左右抖动。
 
-### 6.2 图标系统与动态状态视觉（`kubai`, `kubai_motion.go`, `thinking_orb.go`）
+### 6.2 图标系统与动态状态视觉（`gui/src/rich/kubai.zig`, `gui/src/ui/kubai_motion.zig`, `gui/src/views/workbench/thinking_orb.zig`）
 
-1. **静态线框图标（`internal/ui/kubai`）**：
+1. **静态线框图标（`gui/src/rich/kubai.zig`）**：
    - 全站统一采用 MIT 授权的 **Kubai Line** `24×24` 矢量线框图标集，标准常规尺寸 `13–16 DIP`，继承前景文字或 `IconMuted` 语义色。
-2. **主题自适应双色微动效图标（`kubai_motion.go`）**：
+2. **主题自适应双色微动效图标（`gui/src/ui/kubai_motion.zig`）**：
    - 16 类状态图符（Sparkles / Brain / Terminal / Radar / PencilLine / Flask / Globe / Hurricane / BellRing / Hourglass / ListChecks / ListTodo / Loader / CircleCheck / CircleAlert / CirclePause），由 `Primary` 外描边、`Secondary` 内点亮描边、`Tint` 微透底色三层构成，直接映射当前主题配色（FireFly 翡翠青+金、Nebula 紫罗兰+青、Graphite 碳黑/银灰）及等待/完成/错误/中断语义色。
-3. **Thinking Logos 3D 品牌粒子球（`thinking_orb.go`）**：
+3. **Thinking Logos 3D 品牌粒子球（`gui/src/views/workbench/thinking_orb.zig`）**：
    - 最多 `340` 颗点云（`maxLogoDots = 340`），形态跨态渐变时长 `520ms`（`logoCrossMorphDur`），支持按推理强度（`EffortLevel` Low..Ultra）调节律动节拍：
      - 7 种运行形态：`orbWorking`（3D 环面结）、`orbThinking`（涌动球体+外环）、`orbSearching`（13 臂经线雷达球）、`orbSolving`（90° 旋转 3D 魔方）、`orbGenerating`（切面水晶）、`orbListening`（谐波场）、`orbWaiting`（9 层呼吸手风琴环）；
      - 1 种静息形态：`orbIdle`（**严格 0 FPS** 静止品牌点云穹顶，仅在鼠标悬停时触发轻量光标引力）。
    - 品牌专属辨识色（明/暗校准）：
      - OpenAI：`#0B785D` / `#7EE0C3`；Claude：`#C2522D` / `#E4825F`；Gemini：`#5B4CE6` / `#A58BF5`；Antigravity：`#2157E2` / `#68AEFF`；Pi：`#7E22CE` / `#C084FC`；Dim：`#15803D` / `#4ADE80`。
 
-### 6.3 内嵌终端外观契约（`internal/ui/terminal_appearance.go`）
+### 6.3 内嵌终端外观契约（`gui/src/views/settings/terminal_appearance.zig`, `gui/src/app/prefs.zig`）
 
 - 继承代码字体栈，默认字号 **`13 DIP`**（可调范围 **`9..32 DIP`**）；
 - 支持独立覆写前景色、背景色、背景透明度（`0..100%`，区分“未设置继承主题”与“显式 `0%`”）、16 色 ANSI 调色板、光标形状（跟随程序 / 方块 / 竖线 / 下划线）、光标颜色与透明度；
@@ -305,7 +307,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 
 ## 7. 动效语言与连续性规范（Desktop Motion Continuity）
 
-### 7.1 时长与缓动基线（`internal/ui/ui_motion.go`）
+### 7.1 时长与缓动基线（`gui/src/core/motion.zig`, `gui/src/ui/theme.zig`）
 
 桌面端交互追求干脆利落且有质感，**所有标准过渡时长为移动端参考值（350–450ms）的约 `2/3`（180–280ms）**；键盘触发（热键、方向键）再缩短 **25%–30%**。
 
@@ -476,17 +478,17 @@ Kephal 是全天常驻的桌面开发工具，以下性能规范属于**不可�
 1. **消除隐藏全屏根节点覆盖（Zero Hidden Root Overdraw）**：
    - 只要 `workbench-backdrop` 已不透明铺满窗口，**必须调用 `c.Root().Background(ui.Transparent)`**，省去每帧一次隐藏的 5.18MP+（Retina 2880×1800）全窗实心填充 Pass。
 2. **严禁对大区域 / 全屏使用 `MaskRadialGradient` 或动态渐变 `ClipMask`**：
-   - `mygo` 的 `MaskRadialGradient` 会在 CPU 逐帧光栅化数十 MB 的 `raster.ClipMask` 并上传至 GPU（2880×1800 下高达 ~20.7 MB/帧、~388ms CPU 编码耗时）。
-   - 全屏或大尺寸动态遮罩混合**必须使用编译期 `mygo/ui/shader` `Fragment` 着色器**（自动编译至 MSL / HLSL / GLSL），将单帧 CPU 编码压至 `< 2.5ms`、`maskedClipOps == 0`。
+   - 已移除的 Go/MyGo 管线中，`MaskRadialGradient` 会在 CPU 逐帧光栅化数十 MB 的 `raster.ClipMask` 并上传至 GPU（2880×1800 下高达 ~20.7 MB/帧、~388ms CPU 编码耗时）。
+   - 全屏或大尺寸动态遮罩混合**必须走 SPIR-V 片元着色器**：圆角、裁切与渐变由 `gui/src/gpu/vk_shaders.zig` 的特化常量管线在 GPU 上求值（实例字段 `clip` / `clip_radii` 与 `theme_wave.spv` 见 `gui/src/gpu/vk_renderer.zig`，场景编译见 `gui/src/ui/scene.zig`）。单帧 CPU 编码 `< 2.5ms` 与 `maskedClipOps == 0` 两项实测基线尚未在 Zig 管线上复测。
 3. **严禁对含内部 `.Clip()` / `ui.Scroll` / `ui.List` 的浮层使用 `Scale` 进出场动画，大列表必须使用 `ui.List` 虚拟化**：
-   - `mygo` 渲染管线中任何非平移变换（如 `Scale: 0.92`）都会触发子级裁切 `c.moved = true`，绕过 GPU `analyticClip()` 退回 CPU `raster.(*clipMasker).row` 逐像素蒙版光栅化（实测在 M3 Max 上使模型菜单掉至 ~22 FPS、`45–65ms/帧`）。
+   - 已移除的 Go/MyGo 渲染管线中，任何非平移变换（如 `Scale: 0.92`）都会触发子级裁切 `c.moved = true`，绕过 GPU 解析裁切退回 CPU 逐像素蒙版光栅化（实测在 M3 Max 上使模型菜单掉至 ~22 FPS、`45–65ms/帧`）。纯 Zig 管线把每个实例的仿射 / 投影变换写入 `Instance.transform0..2` 交由 GPU 求值（`gui/src/gpu/vk_renderer.zig`），该 CPU 回退不再存在；浮层仍按下一条的纯平移 + 不透明度规则实现。
    - 浮层与下拉菜单（`panelCornerOpenTransition`）统一使用**纯平移 + 不透明度**（`Opacity: 0` + `Y: ±7`），并通过兄弟 `ZIndex(-1)` 玻璃背景与无外层圆角 `.Clip()` 分离内部 `ui.List` 滚动区；模型选择器等多条目目录必须使用 `ui.List` 虚拟化（仅构建当前可见行）。
    - **Apple M3 Max（`2880×1800` Retina 120Hz，75 模型）模型菜单展开基线**：`avgEnc = 0.28ms`（较旧方案 `16.71ms` 下降 **98.3%**）、`avgGPU = 0.97ms`、`maskedClips = 0`。
 4. **显式设备像素级 `ui.Canvas` 缓存底图**：
    - 全屏无文字背景（主题极光渐变 / 预折叠模糊壁纸）必须绘制进按设备物理像素（`pixW × pixH`）建键的双缓冲 `ui.Canvas`（`backdropCur` / `backdropOld`），避免 Affine 缩放管线开销，且免疫新图标载入 `MaskAtlas` 扩容引发的 `.Cache()` 误失效。
 5. **控制 Metal TBDR Backdrop Blur 渲染通道拆分**：
    - L1 静态悬浮壳层（顶栏、侧栏、左右中岛屿、会话子顶栏）与小尺寸浮动胶囊（回到底部按钮）**严禁使用实时 `glass.Glass` 背景模糊**，统一使用零拆分 `translucentGlassMaterial` + 预折叠模糊底图。
-   - L2 悬浮 Composer 保留真实实时玻璃模糊，通过 **`MinHeight(115)`** 确保 1x 缩放下模糊半径 `>= 4.025px`，使 `mygo` 启用 `down=2`/`down=4` 下采样（约减少 **7.7×** 纹理采样次数，Retina 2x 仅 `0.74M` taps）；在 `themeWave` 期间保持同一 `liquidDockMaterial` 不降级切换，杜绝波纹结束时的二次渲染跳变。
+   - L2 悬浮 Composer 保留真实实时玻璃模糊，通过 **`MinHeight(115)`** 确保 1x 缩放下模糊半径 `>= 4.025px`，使模糊走降采样通道（纯 Zig 管线由 `gui/src/gpu/vk_renderer.zig` 的 `VkBackdrop.down` 降采样加 `blur_h` / `blur_v` 两趟高斯实现；`7.7×` 采样削减与 `0.74M` taps 为 Go/MyGo 时期实测，尚未在 Zig 管线复测）；在 `themeWave` 期间保持同一 `liquidDockMaterial` 不降级切换，杜绝波纹结束时的二次渲染跳变。
 6. **静态前景离屏缓存纪律（`.Cache()`）**：
    - 顶栏、侧栏、中央主岛屿与右侧岛屿的外阴影 + 径向光晕 + 丝绒底色 + 1px 边框在静止态合并至各自的持久化 `.Cache()` GPU 纹理；
    - `themeWave` 播放期间直接复用上述 L1 持久化缓存（不在 `atelier-shell-root` 叠加临时整窗 `.Cache()`），避免触发子画布坐标偏移重绘、20.7MB 瞬时显存峰值、Windows 字体灰阶抗锯齿切换以及对 L2 实时玻璃背景采样的遮断。
@@ -497,9 +499,11 @@ Kephal 是全天常驻的桌面开发工具，以下性能规范属于**不可�
      - 稳态 `steadyTapsAvg`：`0.59–0.74M`（仅单个 `down=4` 悬浮 Composer 液态玻璃通道）；
      - 总 GPU 耗时（完整 380ms 动画累计）：`~7.6–8.1 ms`（GPU 占空比 `~2.0%`）。
    - **核心回归测试套件**（每次改动玻璃、主题、动效或布局前必须通过）：
-     - `internal/ui/frosted_glass_test.go`（验证会话子顶栏零垂直割裂、零不透明闪白、透光一致性）
-     - `internal/ui/theme_wave_*` / `internal/mygoimage/gpu_probe*.go`（验证 `CPUEncode`、`MaskedClipCount`、稳态 GPU 采样数与占空比）
-     - `internal/ui/ui_test.go`（验证布局保护下限、快捷键、动效观察器、并发运行时更新无竞态 `-race`）
+     - `gui/src/gpu/vk_tests.zig`（验证玻璃采样模糊底图、边缘折射与轮廓高光、1920×1080 离屏底图缓存命中跳过模糊、图像高斯模糊与增量呈现）
+     - `gui/src/ui/tests.zig`（验证自动末次底图拆分、缓存命中 BGRA 一致与零提交、新旧画布纹理喂入 `theme_wave.spv`、GPU 时间戳）
+     - `gui/src/ui/ui_kit_tests.zig`（验证四种壳层材质与六套色板的实时覆盖、下拉与右键菜单复用玻璃底图、Kubai 图标零热分配且在减少动效下静止）
+     - `gui/src/desktop/tests.zig`（验证整窗底图每帧只绘制一次、Settings 模态 0 FPS 遮挡与 RTX 5070 底图命中、全局快捷键与 ThemeWave 切换）
+     - 运行方式：`cd gui && zig build test`（GPU、core、rich、app、view、UI 与 desktop 全套）；单个视图用 `zig build view-test -Dview-test=src/<module>/mod.zig`
 
 ---
 

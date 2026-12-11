@@ -6,11 +6,11 @@
   <img alt="Kephal" src="assets/brand/lockup-horizontal-dark.svg" height="56">
 </picture>
 
-<p><strong>A native, local-first multi-agent engineering workbench built with Go and MyGo.</strong></p>
+<p><strong>A native, local-first multi-agent engineering workbench written in pure Zig.</strong></p>
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-38BE9A.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8.svg?logo=go&logoColor=white" alt="Go 1.27.4">
+  <img src="https://img.shields.io/badge/Zig-0.17.1-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.17.1">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-555555.svg" alt="Platform: Windows | macOS | Linux">
 </p>
 
@@ -29,11 +29,11 @@
 - **Multi-Runtime Agent Orchestration** — Run **Codex**, **Claude Code**, **Antigravity (AGY)**, **Pi**, and **DimAgent** in one unified workbench with warm process pooling, zero-intrusion profile isolation, native in-app OAuth sign-in, per-session model & thinking-effort selection, live execution traces, mid-turn steering, and quota tracking.
 - **Cross-Agent Delegation & Automated Review** — Delegate subtasks across runtimes via `@agent` mentions or built-in MCP tools (`delegate_task`, `subagent_wait`, `subagent_followup`), coordinate sibling sessions with file-claim locks and bilateral messaging, hand off work across projects with frozen contracts, and run structured **Claude Review** loops (up to three revision rounds before delivery acceptance).
 - **Isolated Git Worktrees & GitHub Dock** — Every session can run in its own branch and Git worktree (plain directories are also supported). Inspect inline and side-by-side per-turn diffs, browse Git Log & branch workflows, and track Pull Requests, Issues, and CI status directly inside the workspace dock.
-- **Native VT Terminal & CLI Workbench** — Built-in Go VT terminal engine rendered natively in MyGo with split panes, scrollback, **OSC 7501** Program Status Protocol (live working/blocked/done/error badges & progress), and daemon-backed reconnection — alongside a **CLI Workbench** featuring a task board, persistent **Tern** terminal tabs, and a visual **DAG workflow** canvas.
-- **Pure-Go Embedded Browser & Computer Use** — Includes a **100% pure-Go (`CGO_ENABLED=0`) CEF 158** out-of-process browser engine (`sidecar/browser-engine`) powered by `purego` and shared-memory zero-copy frames, Chrome-based web verification with DOM assertions and screenshots, and progressive-disclosure **Computer Use (CUA)** with automatic password and secure-input guards.
+- **Native VT Terminal & CLI Workbench** — Built-in `libghostty-vt` VT engine rendered natively by the Zig Vulkan renderer with split panes, scrollback, **OSC 7501** Program Status Protocol (live working/blocked/done/error badges & progress), and daemon-backed reconnection — alongside a **CLI Workbench** featuring a task board, persistent **Tern** terminal tabs, and a visual **DAG workflow** canvas.
+- **Pure-Zig Embedded Browser & Computer Use** — Includes a **pure-Zig CEF 158** out-of-process browser engine (`browser-engine/`) that loads the CEF C API at runtime (`dlopen` / `LoadLibraryExW`) and delivers shared-memory zero-copy frames, Chrome-based web verification with DOM assertions and screenshots, and progressive-disclosure **Computer Use (CUA)** with automatic password and secure-input guards.
 - **Built-in MCP Servers, Custom Providers & Plugins** — Exposes session-scoped stdio MCP servers (`kephal`, `kephal_browser`, `kephal_computer`), routes custom OpenAI / Anthropic / Magpie model providers, and supports lifecycle hooks (`hook-shim`; one Kephal-managed hook set enforced in every agent's isolated profile, plus the project's own `.claude` / `.codex` hook files — see [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)), **moejs** JS/TS script plugins, and Pi marketplace extensions.
 - **End-to-End Encrypted Remote Relay** — Pair remote machines via QR code or SPAKE2 (`kephal relay`) to send RPCs and proxy sessions over E2EE without opening inbound ports.
-- **Atelier Floating Island UI** — Native desktop interface built on [MyGo](https://mygo.run/docs/ui) with calibrated Liquid Glass materials, multiple themes (FireFly, Nebula Glass, Graphite), light/dark modes, bilingual UI (English / Chinese), and strict **0 FPS at rest** GPU efficiency.
+- **Atelier Floating Island UI** — Native desktop interface built on the project's own Zig Vulkan renderer (`gui/src/gpu/`, `gui/src/ui/`) with calibrated Liquid Glass materials, multiple themes (FireFly, Nebula Glass, Graphite), light/dark modes, bilingual UI (English / Chinese), and strict **0 FPS at rest** GPU efficiency.
 
 ## Supported Agent Runtimes
 
@@ -49,7 +49,8 @@
 
 ### Prerequisites
 
-- **Go 1.27.4+**
+- **Zig 0.17.1**
+- **GUI build dependencies** — Vulkan headers and loader, FreeType, HarfBuzz, fontconfig (on NixOS run every build command inside `nix develop`)
 - **Git**
 - At least one supported agent CLI installed and authenticated (Codex, Claude Code, AGY, Pi, or DimAgent)
 - *(Optional)* Chrome or Chromium for external web verification checks
@@ -61,16 +62,17 @@
 ```powershell
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-.\scripts\gen-windows-rsrc.ps1
-go build -ldflags="-H windowsgui" -o bin/kephal.exe ./cmd/kephal
+pwsh scripts\build-gui-windows.ps1                                   # -> bin\kephal-gui.exe
+cd daemon; zig build -Doptimize=ReleaseFast -Dwindows-gui=true; cd ..
+Copy-Item daemon\zig-out\bin\kephal.exe bin\kephal.exe
 .\bin\kephal.exe
 ```
 
 To build a portable Windows archive (including `LICENSE`, `README.md`, and third-party dependency licenses):
 
 ```powershell
-.\scripts\package-windows.ps1         # -> dist/Kephal-Setup-windows-amd64.exe (all-in-one installer with bundled CEF 158 browser engine)
-.\scripts\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
+.\packaging\windows\package-windows.ps1         # -> dist/Kephal-Setup-windows-amd64.exe (all-in-one installer with bundled CEF 158 browser engine)
+.\packaging\windows\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
 ```
 
 #### macOS
@@ -78,14 +80,15 @@ To build a portable Windows archive (including `LICENSE`, `README.md`, and third
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-bash scripts/package-macos.sh         # -> bin/Kephal.app + dist/Kephal-darwin-<arch>.dmg (bundled CEF 158 browser engine)
+bash packaging/macos/package-macos.sh  # -> bin/Kephal.app + dist/Kephal-darwin-<arch>.dmg (bundled CEF 158 browser engine)
 # Pass --dev for Kephal Dev, or --no-dmg to build only the .app bundle
 ```
 
 You can also launch directly from source without creating an `.app` bundle:
 
 ```bash
-go run ./cmd/kephal gui
+make build          # -> bin/kephal, bin/kephal-gui, bin/kephal-browser-engine
+./bin/kephal gui
 ```
 
 > **macOS packaging options:** Set `KEPHAL_SKIP_BROWSER_BUNDLE=1` to skip bundling Spotify CEF 158 into `Contents/Helpers`. For distribution builds, set `KEPHAL_SIGN_IDENTITY` (and optionally `KEPHAL_HARDENED_RUNTIME=1` and `KEPHAL_ENTITLEMENTS`) to sign with a Developer ID certificate.
@@ -95,8 +98,15 @@ go run ./cmd/kephal gui
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-go build -o bin/kephal ./cmd/kephal
+make build          # -> bin/kephal, bin/kephal-gui, bin/kephal-browser-engine
 ./bin/kephal gui
+```
+
+To build the Linux release artifacts:
+
+```bash
+bash packaging/linux/package-linux.sh        # -> dist/kephal-linux-<arch>.tar.gz (add --keep-appdir for the AppDir layout)
+bash packaging/linux/package-linux-arch.sh   # -> dist/kephal-<version>-1-<arch>.pkg.tar.zst (pacman package; needs makepkg or docker)
 ```
 
 ### Basic Workflow
@@ -123,7 +133,7 @@ The single `kephal` binary serves all desktop, daemon, diagnostic, relay, and MC
 | `kephal mcp --external` | Token-free external DAG MCP server exposing generic flow tools, trusted `mcp_tool: true` dynamic tools, and the MCP Tasks extension (`io.modelcontextprotocol/tasks`). |
 | `kephal browser-mcp` | Stdio MCP server for `kephal_browser` (embedded CEF 158 browser control). |
 | `kephal computer-mcp` | Stdio MCP server for `kephal_computer` (desktop automation with secure-input guards). |
-| `kephal browser-engine` | Out-of-process pure-Go CEF 158 rendering engine entrypoint. |
+| `kephal-browser-engine` | Separate out-of-process pure-Zig CEF 158 rendering engine binary in `bin/`, spawned by the daemon. |
 | `kephal hook-shim` | Execute shell or **moejs** JS/TS lifecycle hooks for agent events. |
 
 ```bash
@@ -202,7 +212,7 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 ## Configuration & Data Directories
 
 - **Release edition** stores its SQLite database, worktrees, logs, browser profiles, and artifacts in `~/.kephal` (`%USERPROFILE%\.kephal` on Windows).
-- **Dev edition** (built with `-tags dev`, or run with `KEPHAL_DEV=1` / `KEPHAL_CHANNEL=dev`) uses `~/.kephal-dev` for full side-by-side isolation while optionally reusing the Release CEF browser runtime read-only.
+- **Dev edition** (built with `zig build -Ddev=true` in `daemon/` or the packaging scripts' `--dev` / `-Dev` flag, or run with `KEPHAL_DEV=1` / `KEPHAL_CHANNEL=dev`) uses `~/.kephal-dev` for full side-by-side isolation while optionally reusing the Release CEF browser runtime read-only.
 - Override the data directory at any time with `--data-dir <PATH>` or `KEPHAL_DATA_DIR`.
 
 ### Key Environment Variables
@@ -224,25 +234,42 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 
 ```text
 .
-├── cmd/kephal/              # Unified desktop, daemon, CLI, MCP & CEF subprocess entrypoint
-├── internal/
-│   ├── app/                 # Core daemon orchestration, RPC handlers, tasks, reviews, providers, relay
-│   ├── ui/                  # Native MyGo desktop UI, Atelier Liquid Glass design system, DAG & board views
-│   ├── runtime/             # Agent adapters: codex, claude, agy, pi, dim + shared protocol utilities
-│   ├── store/               # SQLite persistence, timeline indexing & embedded SQL migrations
-│   ├── terminal/            # Pure-Go VT terminal emulator, reflow, PTY & stream engine
-│   ├── browser/             # Embedded browser manager, SHM frame surface, CDP/AXTree agent & policy
-│   ├── cua/                 # Computer Use (CUA) driver facade & OS secure-input guards
-│   ├── tools/               # Built-in MCP servers (kephal, kephal_browser, kephal_computer)
-│   ├── workspace/           # Git worktrees, branch/log workflows, diffs, verification & webcheck
-│   ├── extensions/          # Hooks, MCP probing, moejs plugins & Pi marketplace compatibility
-│   ├── tern/                # Persistent Tern terminal session manager & visual DAG workflow storage
-│   ├── relay/               # SPAKE2 pairing & end-to-end encrypted relay client/host
-│   ├── ipc/                 # Local IPC transport between GUI, CLI, MCP servers & daemon
-│   └── domain/              # Shared domain models and state definitions
-├── sidecar/browser-engine/  # 100% pure-Go (CGO_ENABLED=0) CEF 158 browser engine sidecar
-├── assets/brand/            # Brand marks, lockups & platform application icons
-├── scripts/                 # Windows & macOS packaging and icon resource generation scripts
+├── daemon/src/              # Pure-Zig `kephal` binary: daemon, CLI & MCP stdio bridges
+│   ├── core/                # Single-thread Core Actor hub & domain RPC router (IPC v1 + v2)
+│   ├── runtime/             # Agent adapters: codex, claude, acp/agy, pi, dim + discovery & auth
+│   ├── store/               # SQLite WAL store, 6-domain segment cache, migrations & .karc archives
+│   ├── pty/                 # Cross-platform PTY host (openpty / ConPTY) with reconnect ring buffer
+│   ├── workspace/           # Git worktrees, diffs, turn attribution & path-jailed file I/O
+│   ├── browser/             # Browser engine sidecar coordinator, CDP/AXTree agent & policy
+│   ├── cua/                 # Computer Use (CUA) driver discovery & status probing
+│   ├── tern_dag/            # Tern terminal tabs, DAG workflow engine, board & studio portal
+│   ├── subagent/            # Subagent coordination, file claims, sibling messages & artifacts
+│   ├── ext/                 # Skills, MCP servers & lifecycle hooks (read-only host CLI probing)
+│   ├── providers/           # Model provider catalog, loopback proxy & OAuth
+│   ├── relay/               # SPAKE2 pairing & end-to-end encrypted relay
+│   ├── github/              # PR & Issue panels backed by `gh` CLI queries
+│   ├── sandbox/             # OS sandbox detection, policy preview & self-test
+│   ├── judge/               # System-1 judgment HTTP client
+│   ├── net/                 # Outbound HTTP/HTTP2/SSE client (libcurl / WinHTTP)
+│   ├── mcp/                 # MCP stdio <-> IPC bridge (`mcp`, `browser-mcp`, `computer-mcp`)
+│   └── updater/             # GitHub release check, SHA-256 verification & atomic self-replace
+├── gui/src/                 # Pure-Zig `kephal-gui` desktop app (Vulkan renderer, no web stack)
+│   ├── gpu/                 # Vulkan renderer, SPIR-V pipelines & GPU resource management
+│   ├── ui/                  # Atelier Liquid Glass widgets, themes, text shaping & scene compiler
+│   ├── views/               # workbench, workspace, studio (board & DAG canvas) and settings views
+│   ├── core/                # Layout engine, geometry, motion springs & virtual lists
+│   ├── rich/                # Kubai icons, SVG, Markdown, syntax, images & `libghostty-vt` terminal
+│   ├── app/                 # Daemon IPC client, protocol types, preferences & async worker
+│   ├── desktop/             # Window shell, actions, wallpapers & notifications
+│   └── platform/            # Windows (win32), macOS & Linux (Wayland) window backends
+├── browser-engine/src/      # Pure-Zig out-of-process CEF 158 engine (`kephal-browser-engine`)
+├── installer/src/           # Pure-Zig single-file self-extracting Windows installer
+├── shared/src/              # Shared IPC transport, framing, protocol types & SHM ring buffer
+├── protocol/                # IPC wire contract & RPC golden fixtures
+├── assets/                  # Brand marks, icons, provider catalog & Tern studio page
+├── third_party/             # Vendored C sources: sqlite3, zstd & qrcodegen
+├── packaging/               # Linux (tar.gz / AppDir / pacman), macOS (.app / DMG) & Windows Setup
+├── scripts/                 # Per-platform GUI build scripts & Go-to-Zig parity checks
 ├── design.md                # Atelier UI design language & GPU performance specification (zh-CN)
 └── docs/acceptance.md       # V1 implementation acceptance notes (zh-CN)
 ```
@@ -250,13 +277,15 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 ## Development & Testing
 
 ```bash
-go test ./...
-go vet ./...
+make build          # all binaries into bin/ (targets: build-daemon, build-gui, build-browser-engine, build-installer)
+make test           # all test suites (targets: test-shared, test-daemon, test-browser-engine, test-installer, test-gui)
 ```
+
+Set `KEPHAL_VERSION=<semver>` (or build an exact git tag) to stamp the release version; a single component takes `zig build -Dversion=<semver>`.
 
 Additional technical documentation:
 - [UI Design System & Engineering Spec (`design.md`)](design.md)
-- [Pure-Go CEF 158 Browser Engine (`sidecar/browser-engine/README.md`)](sidecar/browser-engine/README.md)
+- [IPC & Wire Protocol Contract (`protocol/README.md`)](protocol/README.md)
 - [Acceptance Notes (`docs/acceptance.md`)](docs/acceptance.md)
 
 ## License
