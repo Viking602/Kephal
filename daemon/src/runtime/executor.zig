@@ -11,6 +11,7 @@ const build_info = @import("../build_info.zig");
 const reg = @import("registry.zig");
 const discover = @import("discover.zig");
 const thread_lock = @import("thread_lock.zig");
+const providers = @import("../providers/providers.zig");
 const core = reg.core;
 const Daemon = @import("../core/actor.zig").Daemon;
 const Allocator = std.mem.Allocator;
@@ -728,6 +729,12 @@ fn runCodexLive(
         try argv.appendSlice(a, &.{ "-c", "features.ultrafast_mode=true", "-c", "service_tier=ultrafast" });
     }
 
+    // A custom Chat Completions model goes through the daemon provider proxy.
+    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+    defer daemon.allocator.free(settings_snap);
+    const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model);
+    defer if (route) |r| r.deinit(a);
+    if (route) |r| try argv.appendSlice(a, r.args);
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
@@ -735,6 +742,7 @@ fn runCodexLive(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -751,7 +759,9 @@ fn runCodexLive(
             in_f.close(io);
             child.stdin = null;
         }
+        const group_pid = child.id;
         child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         if (stderr_cap) |*cap| {
             cap.finish();
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
@@ -1604,6 +1614,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -1620,7 +1631,9 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
             in_f.close(io);
             child.stdin = null;
         }
+        const group_pid = child.id;
         child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         if (stderr_cap) |*cap| {
             cap.finish();
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
@@ -2008,6 +2021,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -2024,7 +2038,9 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             in_f.close(io);
             child.stdin = null;
         }
+        const group_pid = child.id;
         child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         if (stderr_cap) |*cap| {
             cap.finish();
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
@@ -2134,6 +2150,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -2150,7 +2167,9 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
             in_f.close(io);
             child.stdin = null;
         }
+        const group_pid = child.id;
         child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         if (stderr_cap) |*cap| {
             cap.finish();
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
@@ -2802,4 +2821,251 @@ test "runAgyLive recovers historical messages via session/load replay suppressio
     try std.testing.expect(std.mem.indexOf(u8, tl, "Recovered history alpha-42!") != null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "STALE_REPLAY_MUST_NOT_DUPLICATE") == null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "thought_signature mismatch") == null);
+}
+
+
+test "run cancel terminates the runtime process group, including grandchildren" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/agy-cancel-test\",\"Name\":\"AgyCancel\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+    const tc_params = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"AGY Cancel\",\"Runtime\":\"agy\"}}", .{parsed_p.value.ID});
+    defer a.free(tc_params);
+    const t = try d.dispatchRpc("thread.create", "", tc_params, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+
+    // Mock AGY binary: on session/prompt it starts a grandchild that holds no
+    // pipe of the turn, records the grandchild pid, and then waits for input.
+    const pid_path = try std.fs.path.join(a, &.{ cwd, "grandchild.pid" });
+    defer a.free(pid_path);
+    const script = try std.mem.concat(a, u8, &.{
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  rest=${line#*\"id\":}; id=${rest%%[!0-9]*}
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+        \\    *'"method":"session/new"'*)
+        \\      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"cancel-sid\"}}" ;;
+        \\    *'"method":"session/prompt"'*)
+        \\      sleep 300 </dev/null >/dev/null 2>&1 &
+        \\      echo $! > '
+        ,
+        pid_path,
+        \\.tmp'
+        \\      mv '
+        ,
+        pid_path,
+        \\.tmp' '
+        ,
+        pid_path,
+        \\'
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    });
+    defer a.free(script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-agy", .data = script });
+    const mock_exe = try std.fs.path.join(a, &.{ cwd, "mock-agy" });
+    defer a.free(mock_exe);
+    const mock_z = try a.dupeSentinel(u8, mock_exe, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast(parsed_t.value.ID),
+        .run_id = @constCast("run-cancel-tree"),
+        .writer_id = @constCast("w-cancel"),
+        .epoch = 1,
+        .runtime = @constCast("agy"),
+        .model = @constCast(""),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast(cwd),
+        .prompt = @constCast("start a grandchild"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = spec.thread_id,
+        .run_id = spec.run_id,
+        .runtime_id = "agy",
+        .epoch = 0,
+    };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+    const Runner = struct {
+        fn run(ra: Allocator, rd: *Daemon, rspec: *const LiveTurnSpec, exe: []const u8, rsink: *LiveSink) void {
+            runAgyLive(ra, rd, rspec, exe, rsink) catch {};
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Runner.run, .{ a, d, &spec, mock_exe, &sink });
+
+    var gpid: std.c.pid_t = 0;
+    var spin: usize = 0;
+    while (spin < 1000 and gpid <= 0) : (spin += 1) {
+        if (tmp.dir.readFileAlloc(io, "grandchild.pid", a, .limited(64))) |raw| {
+            defer a.free(raw);
+            gpid = std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, raw, " \r\n"), 10) catch 0;
+        } else |_| {}
+        if (gpid <= 0) std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    if (gpid <= 0) {
+        d.cancelActiveRun(spec.run_id);
+        th.join();
+        return error.GrandchildNotStarted;
+    }
+    try std.testing.expect(std.c.kill(gpid, @enumFromInt(0)) == 0);
+
+    d.cancelActiveRun(spec.run_id);
+    th.join();
+
+    var gone = false;
+    spin = 0;
+    while (spin < 300) : (spin += 1) {
+        if (!processAlive(gpid)) {
+            gone = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    if (!gone) _ = std.c.kill(gpid, std.c.SIG.KILL);
+    try std.testing.expect(gone);
+}
+
+/// True while pid names a process that is not a zombie. A killed grandchild is
+/// reparented to init, so it can stay a zombie for a short time.
+fn processAlive(pid: std.c.pid_t) bool {
+    if (std.c.kill(pid, @enumFromInt(0)) != 0) return false;
+    if (builtin.os.tag != .linux) return true;
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return true;
+    var stat_buf: [512]u8 = undefined;
+    const stat = std.Io.Dir.cwd().readFile(std.testing.io, path, &stat_buf) catch return false;
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return true;
+    if (close + 2 >= stat.len) return true;
+    const state = stat[close + 2];
+    return state != 'Z' and state != 'X';
+}
+
+test "codex turn with a custom chat provider reaches the upstream through the daemon proxy" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const http = @import("../net/http.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Fake Chat Completions upstream. It records the auth headers it gets.
+    const Upstream = struct {
+        auth_buf: [64]u8 = undefined,
+        auth_len: usize = 0,
+        saw_proxy_token: bool = false,
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const auth = req.header("Authorization") orelse "";
+            const n = @min(auth.len, self.auth_buf.len);
+            @memcpy(self.auth_buf[0..n], auth[0..n]);
+            self.auth_len = n;
+            self.saw_proxy_token = req.header(providers.proxy_token_header) != null;
+            http.LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 200, "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"hello from upstream\"}}]}\n\ndata: [DONE]\n\n");
+        }
+    };
+    var upstream: Upstream = .{};
+    const up_srv = try http.LoopbackServer.start(a, &upstream, Upstream.handle);
+    defer up_srv.stop();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    defer providers.stopSharedProxy();
+    const settings = try std.fmt.allocPrint(a, "{{\"settings\":{{\"model_providers\":[{{\"id\":\"fake\",\"api\":\"openai-completions\",\"base_url\":\"http://127.0.0.1:{d}/v1\",\"api_key\":\"sk-upstream\",\"enabled\":true,\"models\":[{{\"id\":\"fake-chat\",\"enabled\":true}}]}}]}}}}", .{up_srv.port});
+    d.allocator.free(d.settings_json);
+    d.settings_json = settings;
+
+    // Mock Codex: record argv, read the initialize request, then exit.
+    const args_path = try std.fs.path.join(a, &.{ cwd, "codex-args.txt" });
+    defer a.free(args_path);
+    const script = try std.fmt.allocPrint(a, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{s}'\nread -r line\nexit 0\n", .{args_path});
+    defer a.free(script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-codex", .data = script });
+    const mock_exe = try std.fs.path.join(a, &.{ cwd, "mock-codex" });
+    defer a.free(mock_exe);
+    const mock_z = try a.dupeSentinel(u8, mock_exe, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast("t-proxy"),
+        .run_id = @constCast("run-proxy"),
+        .writer_id = @constCast("w-proxy"),
+        .epoch = 1,
+        .runtime = @constCast("codex"),
+        .model = @constCast("fake-chat"),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast(cwd),
+        .prompt = @constCast("hi"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    var sink: LiveSink = .{ .a = a, .daemon = d, .thread_id = spec.thread_id, .run_id = spec.run_id, .runtime_id = "codex", .epoch = 0 };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+    var guard: thread_lock.TurnLockGuard = .{ .allocator = a, .lock_dir = &.{} };
+    defer guard.release();
+    runCodexLive(a, d, &spec, mock_exe, &sink, &guard) catch {};
+
+    // The daemon pointed Codex at its proxy.
+    const args = try tmp.dir.readFileAlloc(io, "codex-args.txt", a, .limited(1 << 16));
+    defer a.free(args);
+    const url_key = "model_providers.kephal-fake.base_url=\"";
+    const url_at = (std.mem.indexOf(u8, args, url_key) orelse return error.NoProxyRoute) + url_key.len;
+    const url_end = std.mem.indexOfScalarPos(u8, args, url_at, '"') orelse return error.NoProxyRoute;
+    const tok_key = "\" = \"";
+    const tok_at = (std.mem.indexOf(u8, args, tok_key) orelse return error.NoProxyToken) + tok_key.len;
+    const tok_end = std.mem.indexOfScalarPos(u8, args, tok_at, '"') orelse return error.NoProxyToken;
+    try std.testing.expect(std.mem.indexOf(u8, args, "model_provider=\"kephal-fake\"") != null);
+
+    // A Codex Responses request to that URL reaches the upstream with the key swapped in.
+    const req_url = try std.fmt.allocPrint(a, "{s}/responses", .{args[url_at..url_end]});
+    defer a.free(req_url);
+    var resp = try http.fetch(a, .{
+        .method = "POST",
+        .url = req_url,
+        .headers = &.{.{ .name = providers.proxy_token_header, .value = args[tok_at..tok_end] }},
+        .body = "{\"model\":\"fake-chat\",\"input\":\"hi\",\"stream\":true}",
+        .timeout_ms = 5000,
+    });
+    defer resp.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "hello from upstream") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "response.completed") != null);
+    try std.testing.expectEqualStrings("Bearer sk-upstream", upstream.auth_buf[0..upstream.auth_len]);
+    try std.testing.expect(!upstream.saw_proxy_token);
 }
