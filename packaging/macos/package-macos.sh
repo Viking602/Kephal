@@ -10,6 +10,7 @@ BUILD_DMG=1
 DMG_OUT=""
 APP_DIR=""
 TARGET_ARCH="${KEPHAL_ARCH:-}"
+APP_VERSION="${KEPHAL_VERSION:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,6 +40,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --arch)
       TARGET_ARCH="${2:-}"
+      shift 2
+      ;;
+    --version)
+      APP_VERSION="${2:-}"
+      if [[ -z "$APP_VERSION" ]]; then
+        echo "error: --version requires a semantic version" >&2
+        exit 1
+      fi
       shift 2
       ;;
     --dmg)
@@ -157,6 +166,13 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
     USE_HARDENED_RUNTIME=1
   fi
 fi
+
+if [[ -z "$APP_VERSION" ]]; then
+  APP_VERSION="$(git -C "$ROOT" describe --tags --exact-match 2>/dev/null || true)"
+fi
+APP_VERSION="${APP_VERSION#v}"
+APP_VERSION="${APP_VERSION#V}"
+APP_VERSION="${APP_VERSION:-0.2.0}"
 
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 rm -f "$MACOS_DIR/kephal-browser-engine"
@@ -334,7 +350,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>${APP_VERSION}</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
@@ -397,12 +413,16 @@ HENTPLIST
   codesign "${SIGN_FLAGS[@]}" ${MAIN_ENT_FLAGS[@]+"${MAIN_ENT_FLAGS[@]}"} "$MACOS_DIR/kephal-gui" >/dev/null
   if [[ "$SKIP_CEF_RESIGN" -eq 0 && ${#BUNDLED_HELPERS[@]} -gt 0 ]]; then
     CEF_FW="$CONTENTS/Helpers/Kephal Browser Engine.app/Contents/Frameworks/Chromium Embedded Framework.framework"
-    if [[ -d "$CEF_FW/Libraries" ]]; then
-      for cef_lib in "$CEF_FW/Libraries"/*.dylib; do
-        [[ -f "$cef_lib" ]] && codesign "${SIGN_FLAGS[@]}" "$cef_lib" >/dev/null
-      done
-    fi
     if [[ -d "$CEF_FW" ]]; then
+      # Sign every nested Mach-O binary/library inside Chromium Embedded Framework.framework
+      # (Libraries/*.dylib, Helpers/chrome_crashpad_handler, etc.) before signing the
+      # framework bundle itself, as required by Apple Hardened Runtime & notarization.
+      while IFS= read -r -d '' nested_bin; do
+        [[ "$nested_bin" == "$CEF_FW/Chromium Embedded Framework" ]] && continue
+        if file -b "$nested_bin" | grep -q 'Mach-O'; then
+          codesign "${SIGN_FLAGS[@]}" "$nested_bin" >/dev/null
+        fi
+      done < <(find "$CEF_FW" -type f -print0)
       codesign "${SIGN_FLAGS[@]}" "$CEF_FW" >/dev/null
     fi
     for helper_app in "${BUNDLED_HELPERS[@]}"; do
@@ -445,13 +465,24 @@ if [[ "$BUILD_DMG" -eq 1 ]]; then
 
   TMP_DMG="${DMG_OUT}.tmp.dmg"
   rm -f "$TMP_DMG" "$DMG_OUT"
-  hdiutil create \
-    -volname "$DISPLAY_NAME" \
-    -srcfolder "$DMG_STAGE" \
-    -ov \
-    -format UDZO \
-    -imagekey zlib-level=9 \
-    "$TMP_DMG" >/dev/null
+  for attempt in 1 2 3; do
+    rm -f "$TMP_DMG"
+    if hdiutil create \
+      -volname "$DISPLAY_NAME" \
+      -srcfolder "$DMG_STAGE" \
+      -ov \
+      -format UDZO \
+      -imagekey zlib-level=9 \
+      "$TMP_DMG" >/dev/null; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then
+      echo "error: hdiutil create failed after 3 attempts" >&2
+      exit 1
+    fi
+    echo "hdiutil create failed (attempt ${attempt}/3), retrying..." >&2
+    sleep 2
+  done
   mv -f "$TMP_DMG" "$DMG_OUT"
 
   if command -v codesign >/dev/null 2>&1 && [[ "${KEPHAL_SIGN_IDENTITY:-}" != "" ]] && [[ "${KEPHAL_SIGN_IDENTITY:-}" != "-" ]]; then

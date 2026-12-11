@@ -87,6 +87,7 @@ jobs:
             echo "prerelease=${PRERELEASE}"
             echo "should_publish=${SHOULD_PUBLISH}"
           } >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: tag=${TAG} version=${VERSION} pkgver=${PKGVER} prerelease=${PRERELEASE} publish=${SHOULD_PUBLISH}"
 
   build-windows:
     name: Build Windows Setup Installer (amd64)
@@ -259,7 +260,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${MACOS_CERT_P12_BASE64:-}" || -z "${MACOS_SIGN_IDENTITY:-}" ]]; then
-            echo "error: MACOS_CERT_P12_BASE64 and MACOS_SIGN_IDENTITY secrets are required" >&2
+            echo "error: MACOS_CERT_P12_BASE64 and MACOS_SIGN_IDENTITY secrets are required for signed macOS DMG builds" >&2
             exit 1
           fi
           KEYCHAIN_PATH="${RUNNER_TEMP}/kephal-signing.keychain-db"
@@ -280,6 +281,12 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
           security default-keychain -s "$KEYCHAIN_PATH"
+          IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          echo "$IDENTITIES"
+          if echo "$IDENTITIES" | grep -q '0 valid identities found'; then
+            echo "error: no valid codesigning identity found after importing MACOS_CERT_P12_BASE64" >&2
+            exit 1
+          fi
           rm -f "$CERT_P12"
 
       - name: Build and Developer ID sign macOS app & DMG
@@ -314,7 +321,7 @@ jobs:
           ASC_KEY_ID="$(printf '%s' "${ASC_KEY_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           ASC_ISSUER_ID="$(printf '%s' "${ASC_ISSUER_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           if [[ -z "$ASC_KEY_ID" || -z "$ASC_ISSUER_ID" || -z "${ASC_KEY_P8_BASE64:-}" ]]; then
-            echo "error: ASC_KEY_ID, ASC_ISSUER_ID, and ASC_KEY_P8_BASE64 secrets are required" >&2
+            echo "error: ASC_KEY_ID, ASC_ISSUER_ID, and ASC_KEY_P8_BASE64 secrets are required for Apple notarization" >&2
             exit 1
           fi
 
