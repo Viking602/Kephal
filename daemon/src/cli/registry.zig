@@ -1,8 +1,9 @@
 //! CLI command registry. Each file in cli/ owns one subcommand (ping.zig owns
 //! `kephal ping`) and exports `pub const commands = [_]Command{ ... }`.
-//! `main` calls `dispatch` after it parses --data-dir, --token and --thread-id,
-//! so a command registered here needs no edit in main.zig.
+//! `main` calls `dispatch` after it parses the global flags (args.global_value_flags and
+//! args.global_bool_flags), so a command registered here needs no edit in main.zig.
 const std = @import("std");
+pub const args = @import("args.zig");
 
 pub const Ctx = struct {
     a: std.mem.Allocator,
@@ -13,6 +14,8 @@ pub const Ctx = struct {
     token: []const u8,
     /// --thread-id value, or "".
     thread_id: []const u8,
+    /// --command-id value, or "". The daemon stores one receipt per ID, so a retried mutation runs once.
+    command_id: []const u8 = "",
     /// Arguments after the command name, flags included.
     args: []const [:0]const u8,
     /// Standard output. Tests pass a std.Io.Writer.Allocating.
@@ -57,4 +60,6 @@ fn collect() [count()]Command {
 
 test {
     inline for (files) |f| _ = f;
+    _ = args;
+    _ = @import("e2e.zig");
 }

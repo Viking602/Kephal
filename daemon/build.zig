@@ -19,29 +19,18 @@ pub fn build(b: *std.Build) void {
     const zstd_lib = tp_dep.artifact("kephal_zstd");
     const qr_lib = tp_dep.artifact("kephal_qrcodegen");
 
-    const daemon_mod = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    daemon_mod.addImport("shared", shared_mod);
-    daemon_mod.addImport("assets", assets_mod);
     const version = b.option([]const u8, "version", "Application version stamped into the binary") orelse "0.2.0-zig";
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
-    daemon_mod.addOptions("build_options", build_options);
-    daemon_mod.linkLibrary(sqlite_lib);
-    daemon_mod.linkLibrary(zstd_lib);
-    daemon_mod.linkLibrary(qr_lib);
-
-    if (os_tag == .windows) {
-        for ([_][]const u8{ "advapi32", "ws2_32", "winhttp", "shell32", "ole32" }) |lib| {
-            daemon_mod.linkSystemLibrary(lib, .{});
-        }
-    } else if (os_tag == .macos or os_tag == .linux) {
-        daemon_mod.linkSystemLibrary("curl", .{});
-    }
+    const deps: ModuleDeps = .{
+        .target = target,
+        .optimize = optimize,
+        .shared = shared_mod,
+        .assets = assets_mod,
+        .build_options = build_options,
+        .libs = &.{ sqlite_lib, zstd_lib, qr_lib },
+    };
+    const daemon_mod = daemonModule(b, deps);
 
     const is_dev = b.option(bool, "dev", "Build isolated dev-channel daemon binary (kephal-dev)") orelse false;
     const windows_gui = b.option(bool, "windows-gui", "Use Windows GUI subsystem (no console window)") orelse false;
@@ -54,10 +43,48 @@ pub fn build(b: *std.Build) void {
     if (os_tag == .windows and windows_gui) exe.subsystem = .windows;
     b.installArtifact(exe);
 
-    const tests = b.addTest(.{ .root_module = daemon_mod });
+    // The tests get their own module: the CLI end-to-end tests in src/cli/ read the path of the built
+    // binary from test_options, and that path depends on the exe, which is built from daemon_mod.
+    const test_mod = daemonModule(b, deps);
+    const test_options = b.addOptions();
+    test_options.addOptionPath("kephal_exe", exe.getEmittedBin());
+    test_mod.addOptions("test_options", test_options);
+    const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run daemon unit & integration tests");
     test_step.dependOn(&run_tests.step);
+}
+
+const ModuleDeps = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    shared: *std.Build.Module,
+    assets: *std.Build.Module,
+    build_options: *std.Build.Step.Options,
+    libs: []const *std.Build.Step.Compile,
+};
+
+/// The daemon root module (src/main.zig) with its imports and libraries.
+fn daemonModule(b: *std.Build, deps: ModuleDeps) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+        .link_libc = true,
+    });
+    mod.addImport("shared", deps.shared);
+    mod.addImport("assets", deps.assets);
+    mod.addOptions("build_options", deps.build_options);
+    for (deps.libs) |lib| mod.linkLibrary(lib);
+    const os_tag = deps.target.result.os.tag;
+    if (os_tag == .windows) {
+        for ([_][]const u8{ "advapi32", "ws2_32", "winhttp", "shell32", "ole32" }) |lib| {
+            mod.linkSystemLibrary(lib, .{});
+        }
+    } else if (os_tag == .macos or os_tag == .linux) {
+        mod.linkSystemLibrary("curl", .{});
+    }
+    return mod;
 }
 
 /// Adds packaging/windows/kephal.rc (version info and icon). Non-Windows targets ignore it.
