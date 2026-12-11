@@ -6,6 +6,11 @@
 //! the flags of each subcommand as rows of a `[_]Flag` table. The parser uses
 //! only these tables, and scripts/parity/zig-cli.awk reads the same tables, so
 //! the parity gate sees what the parser accepts. Keep one Sub row per line.
+//!
+//! Commands outside a group (`kephal ctl`, `kephal history`) run one Sub with runSub.
+//! A Sub can ask for Go CLI error text (Sub.errors), so ported commands keep the
+//! messages and exit codes of the Go reference. The second half of this file holds the
+//! daemon helpers of those commands: one RPC, ping, wait, spawn and --exit-with-parent.
 const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
@@ -42,10 +47,35 @@ pub const Sub = struct {
     min_args: usize = 0,
     max_args: usize = 1,
     help: []const u8 = "",
+    /// Error text of parse for this Sub.
+    errors: Errors = .kephal,
+    /// The Go usage line, printed by the Go error styles.
+    usage: []const u8 = "",
 };
 
-/// Global flags that main.zig reads from any position. The parser skips them.
-const global_value_flags = [_][]const u8{ "--data-dir", "--token", "--thread-id" };
+pub const Errors = enum {
+    /// "error: <reason>" and the usage line.
+    kephal,
+    /// The Go flag package: "flag provided but not defined: -x", then the usage line.
+    go_flag,
+    /// Go parseHistoryArgs: unknown flag "--x", --limit requires a positive integer.
+    go_history,
+};
+
+/// Global flags that main.zig reads from any position. The parser skips them and their values.
+pub const global_value_flags = [_][]const u8{ "--data-dir", "--token", "--thread-id", "--command-id" };
+/// Global flags without a value that main.zig reads from any position. The parser skips them.
+pub const global_bool_flags = [_][]const u8{"--exit-with-parent"};
+
+const GlobalKind = enum { none, value, boolean };
+
+/// Kind of a global flag argument, also in the "--data-dir=x" form.
+fn globalKind(arg: []const u8) GlobalKind {
+    const name = arg[0 .. std.mem.indexOfScalar(u8, arg, '=') orelse arg.len];
+    for (global_value_flags) |g| if (std.mem.eql(u8, name, g)) return .value;
+    for (global_bool_flags) |g| if (std.mem.eql(u8, name, g)) return .boolean;
+    return .none;
+}
 
 pub const Parsed = struct {
     names: std.ArrayList([]const u8) = .empty,
@@ -88,13 +118,13 @@ pub fn parse(c: *Call, sub: Sub, args: []const []const u8) !Parsed {
             try p.positionals.append(a, x);
             continue;
         }
-        var global = false;
-        for (global_value_flags) |g| if (std.mem.eql(u8, x, g)) {
-            global = true;
-        };
-        if (global) {
-            i += 1;
-            continue;
+        switch (globalKind(x)) {
+            .value => {
+                if (std.mem.indexOfScalar(u8, x, '=') == null) i += 1;
+                continue;
+            },
+            .boolean => continue,
+            .none => {},
         }
         if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "--help")) {
             try p.names.append(a, "--help");
@@ -105,24 +135,101 @@ pub fn parse(c: *Call, sub: Sub, args: []const []const u8) !Parsed {
         const name = if (eq) |e| x[0..e] else x;
         const f = for (sub.flags) |f| {
             if (std.mem.eql(u8, name, f.flag) or (f.short.len > 0 and std.mem.eql(u8, name, f.short))) break f;
-        } else return c.usage(sub, "unknown flag {s}", .{name});
+        } else return badFlag(c, sub, .unknown, x, name);
         var val: []const u8 = "";
         if (f.value) {
             if (eq) |e| {
                 val = x[e + 1 ..];
             } else {
-                if (i + 1 >= args.len) return c.usage(sub, "{s} requires a value", .{f.flag});
+                // A global flag in the value position leaves the flag without a value, as in Go,
+                // where the global flags are removed before the command flags are parsed.
+                if (i + 1 >= args.len or globalKind(args[i + 1]) != .none) return badFlag(c, sub, .needs_value, x, f.flag);
                 i += 1;
                 val = args[i];
             }
-        } else if (eq != null) return c.usage(sub, "{s} takes no value", .{f.flag});
+        } else if (eq != null) return badFlag(c, sub, .no_value, x, f.flag);
         try p.names.append(a, f.flag);
         try p.values.append(a, val);
     }
     if (p.has("--help")) return p;
-    if (p.positionals.items.len < sub.min_args) return c.usage(sub, "missing argument: {s}", .{sub.args});
-    if (p.positionals.items.len > sub.max_args) return c.usage(sub, "unexpected argument: {s}", .{p.positionals.items[sub.max_args]});
+    const pos = p.positionals.items;
+    if (pos.len < sub.min_args) return switch (sub.errors) {
+        .kephal => c.usage(sub, "missing argument: {s}", .{sub.args}),
+        .go_flag, .go_history => c.plain("{s}", .{sub.usage}),
+    };
+    if (pos.len > sub.max_args) return switch (sub.errors) {
+        .kephal => c.usage(sub, "unexpected argument: {s}", .{pos[sub.max_args]}),
+        .go_flag => c.plain("{s}", .{sub.usage}),
+        .go_history => c.plain("unexpected extra arguments: [{s}]", .{try std.mem.join(a, " ", pos[sub.max_args..])}),
+    };
     return p;
+}
+
+const BadFlag = enum { unknown, needs_value, no_value };
+
+/// A bad flag in the error style of sub. arg is the argument as typed, flag the flag name.
+fn badFlag(c: *Call, sub: Sub, kind: BadFlag, arg: []const u8, flag: []const u8) error{Usage} {
+    const bare = std.mem.trimStart(u8, flag, "-");
+    return switch (sub.errors) {
+        .kephal => switch (kind) {
+            .unknown => c.usage(sub, "unknown flag {s}", .{flag}),
+            .needs_value => c.usage(sub, "{s} requires a value", .{flag}),
+            .no_value => c.usage(sub, "{s} takes no value", .{flag}),
+        },
+        // The Go flag package names a flag with one dash.
+        .go_flag => switch (kind) {
+            .unknown => c.plain("flag provided but not defined: -{s}\n{s}", .{ bare, sub.usage }),
+            .needs_value => c.plain("flag needs an argument: -{s}\n{s}", .{ bare, sub.usage }),
+            .no_value => c.plain("invalid boolean flag -{s}\n{s}", .{ bare, sub.usage }),
+        },
+        .go_history => switch (kind) {
+            .needs_value => c.plain("{s} requires a positive integer", .{arg}),
+            .unknown, .no_value => c.plain("unknown flag \"{s}\"", .{arg}),
+        },
+    };
+}
+
+/// The first argument that is not a flag and not the value of a global flag, or "".
+pub fn firstPositional(argv: []const []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const x = argv[i];
+        if (std.mem.eql(u8, x, "--")) return if (i + 1 < argv.len) argv[i + 1] else "";
+        if (x.len < 2 or x[0] != '-') return x;
+        if (globalKind(x) == .value and std.mem.indexOfScalar(u8, x, '=') == null) i += 1;
+    }
+    return "";
+}
+
+/// Run one Sub that no subcommand word selects (kephal ctl, kephal history).
+/// argv holds all arguments after the command name.
+pub fn runSub(ctx: *const cli.Ctx, sub: Sub, argv: []const []const u8) anyerror!u8 {
+    var arena = std.heap.ArenaAllocator.init(ctx.a);
+    defer arena.deinit();
+    var err_buf: [4096]u8 = undefined;
+    var err_w = std.Io.File.stderr().writerStreaming(io(), &err_buf);
+    var c: Call = .{ .a = arena.allocator(), .ctx = ctx, .out = ctx.out, .err = &err_w.interface };
+    defer c.deinit();
+    const code = runIn(&c, sub, argv) catch |e| switch (e) {
+        error.Usage, error.Reported => exit_error,
+        else => blk: {
+            c.err.print("error: {s}\n", .{@errorName(e)}) catch {};
+            break :blk exit_error;
+        },
+    };
+    c.out.flush() catch {};
+    c.err.flush() catch {};
+    return code;
+}
+
+fn runIn(c: *Call, sub: Sub, argv: []const []const u8) !u8 {
+    c.sub = sub;
+    c.p = try parse(c, sub, argv);
+    if (c.p.has("--help")) {
+        try printSubUsage(c.out, sub);
+        return exit_ok;
+    }
+    return sub.run(c);
 }
 
 /// Run the subcommand of a group. `group` is the word the user typed ("flow"
@@ -210,6 +317,19 @@ pub const Call = struct {
         return error.Usage;
     }
 
+    /// Print a message as is, without "error: " (Go CLI style), and return error.Usage.
+    pub fn plain(c: *Call, comptime fmt: []const u8, args: anytype) error{Usage} {
+        c.err.print(fmt ++ "\n", args) catch {};
+        return error.Usage;
+    }
+
+    /// Print a message as is, without "error: " (Go CLI style), and return error.Reported.
+    pub fn failPlain(c: *Call, comptime fmt: []const u8, args: anytype) error{Reported} {
+        c.err.print(fmt ++ "\n", args) catch {};
+        c.err.flush() catch {};
+        return error.Reported;
+    }
+
     /// Print an error line and return error.Reported.
     pub fn fail(c: *Call, comptime fmt: []const u8, args: anytype) error{Reported} {
         c.err.print("error: " ++ fmt ++ "\n", args) catch {};
@@ -268,25 +388,9 @@ fn explain(name: []const u8) []const u8 {
     return "";
 }
 
-/// Start `kephal daemon` for the data dir as a detached process. Its output
-/// goes to <data_dir>/logs/daemon.log.
+/// Start `kephal daemon` for the data dir as a detached process (see spawnDaemon).
 fn startDaemon(c: *Call) !void {
-    const a = c.a;
-    const dir = c.ctx.data_dir;
-    const logs = try std.fs.path.join(a, &.{ dir, "logs" });
-    try std.Io.Dir.cwd().createDirPath(io(), logs);
-    const log_path = try std.fs.path.join(a, &.{ logs, "daemon.log" });
-    const log = try std.Io.Dir.cwd().createFile(io(), log_path, .{ .truncate = false });
-    defer log.close(io());
-    var threaded = std.Io.Threaded.init(a, .{ .environ = .{ .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) } } });
-    defer threaded.deinit();
-    _ = try std.process.spawn(threaded.io(), .{
-        .argv = &.{ c.ctx.self_exe, "daemon", "--data-dir", dir },
-        .stdin = .ignore,
-        .stdout = .{ .file = log },
-        .stderr = .{ .file = log },
-        .pgid = if (builtin.os.tag == .windows) null else 0,
-    });
+    try spawnDaemon(c.a, c.ctx.self_exe, c.ctx.data_dir);
 }
 
 pub fn io() std.Io {
@@ -401,6 +505,218 @@ pub fn catchSignals() void {
     std.posix.sigaction(.HUP, &act, null);
 }
 
+// -- daemon helpers of ctl, history and relay ------------------------------
+
+/// Writes one line to stderr and exits 1, like the Go CLI on any error.
+pub fn fail(comptime fmt: []const u8, fmt_args: anytype) noreturn {
+    const tio = io();
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.File.stderr().writerStreaming(tio, &buf);
+    w.interface.print(fmt ++ "\n", fmt_args) catch {};
+    w.interface.flush() catch {};
+    std.process.exit(1);
+}
+
+/// Writes a JSON document indented by two spaces, like Go `printJSON`. Non-JSON is written as is.
+pub fn printJson(a: std.mem.Allocator, out: *std.Io.Writer, body: []const u8) !void {
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch {
+        try out.writeAll(body);
+        try out.writeAll("\n");
+        return;
+    };
+    defer parsed.deinit();
+    try std.json.Stringify.value(parsed.value, .{ .whitespace = .indent_2 }, out);
+    try out.writeAll("\n");
+}
+
+// ── daemon calls ──────────────────────────────────────────────────────
+
+pub const CallError = struct {
+    code: []const u8,
+    message: []const u8,
+};
+
+pub const Reply = union(enum) {
+    ok: []u8,
+    err: CallError,
+};
+
+/// One RPC over a fresh v2 connection. A daemon error comes back as Reply.err (body owned by the caller
+/// through the returned buffer). Connection errors are returned.
+pub fn call(a: std.mem.Allocator, data_dir: []const u8, method: []const u8, command_id: []const u8, params: []const u8, buf_out: *?[]u8) !Reply {
+    var c = try shared.transport.V2Client.connect(a, data_dir);
+    defer c.close();
+    const r = try c.call(method, command_id, params, 600_000);
+    buf_out.* = r.body;
+    if (!r.is_error) return .{ .ok = r.body };
+    const e = shared.frame.V2Error.decode(r.body) catch return .{ .err = .{ .code = "error", .message = r.body } };
+    return .{ .err = .{ .code = e.code, .message = e.message } };
+}
+
+/// One RPC that must succeed: on any error it writes "method: message" to stderr and exits 1.
+/// The caller owns the returned JSON body.
+pub fn callOrExit(ctx: *const cli.Ctx, method: []const u8, params: []const u8) []u8 {
+    var body: ?[]u8 = null;
+    const r = call(ctx.a, ctx.data_dir, method, ctx.command_id, params, &body) catch |err|
+        fail("{s}: daemon at {s} is not reachable: {s}", .{ method, ctx.data_dir, @errorName(err) });
+    switch (r) {
+        .ok => |b| return b,
+        .err => |e| fail("{s}: {s}", .{ method, if (e.message.len > 0) e.message else e.code }),
+    }
+}
+
+/// The fields of the ping reply that the CLI reads.
+pub const PingInfo = struct {
+    Backend: []const u8 = "",
+    BuildID: []const u8 = "",
+    PID: i64 = 0,
+    ActiveJobs: i64 = 0,
+    ActiveRuns: i64 = 0,
+    ActiveDAGRuns: i64 = 0,
+    ActiveTerminals: i64 = 0,
+};
+
+/// Pings the daemon. Returns null when no daemon answers on data_dir. The caller owns raw.
+pub fn ping(a: std.mem.Allocator, data_dir: []const u8, raw: *?[]u8) ?PingInfo {
+    var body: ?[]u8 = null;
+    const r = call(a, data_dir, "ping", "", "null", &body) catch return null;
+    switch (r) {
+        .ok => |b| {
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            var p = std.json.parseFromSliceLeaky(PingInfo, arena.allocator(), b, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
+                a.free(b);
+                return null;
+            };
+            if (!std.mem.eql(u8, p.Backend, "kephal")) {
+                a.free(b);
+                return null;
+            }
+            // The caller owns raw only when ping returns info.
+            raw.* = b;
+            // The strings live in the arena. Callers read the counters and the PID only.
+            p.Backend = "";
+            p.BuildID = "";
+            return p;
+        },
+        .err => {
+            if (body) |b| a.free(b);
+            return null;
+        },
+    }
+}
+
+pub fn sleepMs(ms: u64) void {
+    const tio = io();
+    tio.sleep(.fromMilliseconds(@intCast(ms)), .awake) catch {};
+}
+
+fn nowMs() i64 {
+    const tio = io();
+    return std.Io.Clock.awake.now(tio).toMilliseconds();
+}
+
+/// Waits until a daemon answers ping on data_dir. Returns its info, or null at the deadline.
+pub fn waitReady(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i64, not_pid: i64) ?PingInfo {
+    const deadline = nowMs() + timeout_ms;
+    while (true) {
+        var raw: ?[]u8 = null;
+        const got = ping(a, data_dir, &raw);
+        if (raw) |r| a.free(r);
+        if (got) |info| {
+            if (info.PID != not_pid) return info;
+        }
+        if (nowMs() >= deadline) return null;
+        sleepMs(50);
+    }
+}
+
+/// Waits until no daemon answers ping on data_dir. Returns false at the deadline.
+pub fn waitGone(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i64) bool {
+    const deadline = nowMs() + timeout_ms;
+    while (true) {
+        var raw: ?[]u8 = null;
+        const alive = ping(a, data_dir, &raw) != null;
+        if (raw) |r| a.free(r);
+        if (!alive) return true;
+        if (nowMs() >= deadline) return false;
+        sleepMs(50);
+    }
+}
+
+/// Starts `<self_exe> daemon --data-dir <dir>` detached in its own process group.
+/// Output goes to <dir>/logs/daemon.log (rotated at 10 MiB), like the GUI launcher.
+pub fn spawnDaemon(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const u8) !void {
+    // Process spawn needs an Io with an allocator; global_single_threaded has none.
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const tio = threaded.io();
+    try std.Io.Dir.cwd().createDirPath(tio, data_dir);
+    const logs_path = try std.fs.path.join(a, &.{ data_dir, "logs" });
+    defer a.free(logs_path);
+    var logs = try std.Io.Dir.cwd().createDirPathOpen(tio, logs_path, .{});
+    defer logs.close(tio);
+    if (logs.statFile(tio, "daemon.log", .{})) |st| {
+        if (st.size > 10 << 20) try logs.rename("daemon.log", logs, "daemon.log.1", tio);
+    } else |err| if (err != error.FileNotFound) return err;
+    const log_file = try logs.createFile(tio, "daemon.log", .{ .truncate = false });
+    defer log_file.close(tio);
+    var w = log_file.writerStreaming(tio, &.{});
+    try w.seekTo(try log_file.length(tio));
+
+    var environ = try (std.process.Environ{ .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) } }).createMap(a);
+    defer environ.deinit();
+    for ([_][]const u8{ "CLAUDECODE", "CODEX_THREAD_ID", "KEPHAL_WORKSPACE_TOKEN", "KEPHAL_THREAD_ID", "OSC7577_TOKEN" }) |key| _ = environ.swapRemove(key);
+    _ = try std.process.spawn(tio, .{
+        .argv = &.{ self_exe, "daemon", "--data-dir", data_dir },
+        .environ_map = &environ,
+        .stdin = .ignore,
+        .stdout = .{ .file = log_file },
+        .stderr = .{ .file = log_file },
+        .create_no_window = true,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
+    });
+}
+
+/// --exit-with-parent (Go runDaemon parentPipe). A thread reads stdin until EOF or a read error.
+/// Then it asks the daemon of data_dir to shut down. The parent holds the write end of the pipe,
+/// so the daemon stops when the parent process exits, also after a crash.
+pub fn exitWithParent(data_dir: []const u8) !void {
+    const dir = try std.heap.smp_allocator.dupe(u8, data_dir);
+    const t = try std.Thread.spawn(.{}, watchParent, .{dir});
+    t.detach();
+}
+
+fn watchParent(data_dir: []const u8) void {
+    const a = std.heap.smp_allocator;
+    const tio = io();
+    var buf: [512]u8 = undefined;
+    var r = std.Io.File.stdin().readerStreaming(tio, &buf);
+    _ = r.interface.discardRemaining() catch {};
+    // stdin can close before the daemon binds its listener. Retry until the daemon answers.
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        var body: ?[]u8 = null;
+        const reply = call(a, data_dir, "shutdown", "", "null", &body);
+        if (body) |b| a.free(b);
+        if (reply) |_| return else |_| sleepMs(50);
+    }
+}
+
+/// Returns the running daemon, or starts one and waits up to 8 s for it (Go `EnsureDaemon`).
+pub fn ensureDaemon(ctx: *const cli.Ctx) void {
+    var raw: ?[]u8 = null;
+    if (ping(ctx.a, ctx.data_dir, &raw)) |_| {
+        if (raw) |r| ctx.a.free(r);
+        return;
+    }
+    if (raw) |r| ctx.a.free(r);
+    spawnDaemon(ctx.a, ctx.self_exe, ctx.data_dir) catch |err|
+        fail("spawn detached kephal daemon: {s}", .{@errorName(err)});
+    if (waitReady(ctx.a, ctx.data_dir, 8_000, -1) == null)
+        fail("timed out waiting for kephal daemon at {s}", .{ctx.data_dir});
+}
+
 test "parse durations" {
     try std.testing.expectEqual(@as(?i64, 100_000), parseDuration("100s", true));
     try std.testing.expectEqual(@as(?i64, 300_000), parseDuration("5m", false));
@@ -413,3 +729,47 @@ test "parse durations" {
     try std.testing.expectEqual(@as(?i64, null), parseDuration("5x", false));
     try std.testing.expectEqual(@as(?i64, null), parseDuration("", false));
 }
+
+fn testRun(_: *Call) anyerror!u8 {
+    return exit_ok;
+}
+
+test "args.parse: value, bool, inline, global and positional arguments" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(a);
+    defer err.deinit();
+    const ctx: cli.Ctx = .{ .a = a, .self_exe = "", .data_dir = "", .token = "", .thread_id = "", .args = &.{}, .out = &out.writer };
+    var c: Call = .{ .a = arena.allocator(), .ctx = &ctx, .out = &out.writer, .err = &err.writer };
+    const flags = [_]Flag{ .{ .flag = "--limit", .value = true }, .{ .flag = "--json" } };
+    const sub: Sub = .{ .path = "t", .flags = &flags, .run = testRun, .max_args = 2 };
+
+    const p = try parse(&c, sub, &.{ "abc", "--data-dir", "/x", "--exit-with-parent", "--limit", "7", "--json", "--command-id=c1", "--", "--json" });
+    try std.testing.expectEqualStrings("7", p.get("--limit"));
+    try std.testing.expect(p.has("--json"));
+    try std.testing.expectEqual(@as(usize, 2), p.positionals.items.len);
+    try std.testing.expectEqualStrings("--json", p.positionals.items[1]);
+    try std.testing.expectEqualStrings("abc", firstPositional(&.{ "--data-dir", "/x", "abc" }));
+
+    try std.testing.expectError(error.Usage, parse(&c, sub, &.{"--bogus"}));
+    try std.testing.expect(std.mem.startsWith(u8, err.written(), "error: unknown flag --bogus\n"));
+    err.clearRetainingCapacity();
+    // A global flag in the value position leaves --limit without a value.
+    try std.testing.expectError(error.Usage, parse(&c, sub, &.{ "--limit", "--data-dir", "/x" }));
+    try std.testing.expect(std.mem.startsWith(u8, err.written(), "error: --limit requires a value\n"));
+    err.clearRetainingCapacity();
+
+    var go = sub;
+    go.errors = .go_flag;
+    go.usage = "usage: kephal t";
+    try std.testing.expectError(error.Usage, parse(&c, go, &.{"--bogus"}));
+    try std.testing.expectEqualStrings("flag provided but not defined: -bogus\nusage: kephal t\n", err.written());
+    err.clearRetainingCapacity();
+    go.errors = .go_history;
+    try std.testing.expectError(error.Usage, parse(&c, go, &.{"--limit"}));
+    try std.testing.expectEqualStrings("--limit requires a positive integer\n", err.written());
+}
+

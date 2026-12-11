@@ -171,6 +171,8 @@ pub fn main(init: std.process.Init) !void {
     var data_dir_opt: []const u8 = "";
     var token_opt: []const u8 = "";
     var thread_opt: []const u8 = "";
+    var command_id_opt: []const u8 = "";
+    var exit_with_parent = false;
     var mode_opt: ?[]const u8 = null;
     var i: usize = arg_start;
     while (i < raw_args.len) : (i += 1) {
@@ -183,6 +185,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, raw_args[i], "--thread-id") and i + 1 < raw_args.len) {
             i += 1;
             thread_opt = raw_args[i];
+        } else if (std.mem.eql(u8, raw_args[i], "--command-id") and i + 1 < raw_args.len) {
+            i += 1;
+            command_id_opt = raw_args[i];
+        } else if (std.mem.eql(u8, raw_args[i], "--exit-with-parent")) {
+            exit_with_parent = true;
         } else if (std.mem.eql(u8, raw_args[i], "--mode")) {
             i += 1;
             mode_opt = if (i < raw_args.len) raw_args[i] else "";
@@ -213,6 +220,7 @@ pub fn main(init: std.process.Init) !void {
         const subs = try router.Subsystems.init(a, version, data_dir, self_exe, &d.store);
         defer subs.deinit();
         subs.attach(d);
+        if (exit_with_parent) try cli.args.exitWithParent(data_dir);
         try d.serve();
         return;
     }
@@ -233,7 +241,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var buf: [4096]u8 = undefined;
         var w = std.Io.File.stdout().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buf);
-        const ctx: cli.Ctx = .{ .a = a, .self_exe = self_exe, .data_dir = data_dir, .token = token_opt, .thread_id = thread_opt, .args = raw_args[arg_start..], .out = &w.interface };
+        const ctx: cli.Ctx = .{ .a = a, .self_exe = self_exe, .data_dir = data_dir, .token = token_opt, .thread_id = thread_opt, .command_id = command_id_opt, .args = raw_args[arg_start..], .out = &w.interface };
         const ran = try cli.dispatch(cmd, &ctx);
         try w.interface.flush();
         if (ran) return;
@@ -256,7 +264,14 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    writeOut("unknown command\n");
+    var ebuf: [256]u8 = undefined;
+    var ew = std.Io.File.stderr().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &ebuf);
+    // Go: `unknown mode %q. Use gui, daemon, ...`; the list here is the modes this binary has.
+    ew.interface.print("unknown mode \"{s}\". Use gui, daemon, mcp, browser-mcp, computer-mcp, doctor, version", .{cmd}) catch {};
+    for (cli.commands) |c| ew.interface.print(", {s}", .{c.command}) catch {};
+    ew.interface.writeAll("\n") catch {};
+    ew.interface.flush() catch {};
+    std.process.exit(1);
 }
 
 test "end-to-end Core Actor + full Subsystems router covers all golden fixtures" {

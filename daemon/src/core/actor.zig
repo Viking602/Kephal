@@ -369,10 +369,24 @@ pub const Daemon = struct {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.pid_mu.lockUncancelable(io);
             var pit = self.active_pids.iterator();
-            while (pit.next()) |kv| {
-                thread_lock.terminateChild(kv.value_ptr.*, false);
-                self.allocator.free(kv.key_ptr.*);
+            while (pit.next()) |kv| thread_lock.terminateChild(kv.value_ptr.*, false);
+            self.pid_mu.unlock(io);
+        }
+        {
+            // Run workers are detached threads. They still use active_pids, active_controls and the
+            // store until their last step. Their children are terminated above, so they end soon.
+            // Wait for them, so that "shutdown" with an active run does not free state under a worker.
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+            while (self.active_runs.load(.acquire) > 0 and std.Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+                io.sleep(.fromMilliseconds(20), .awake) catch break;
             }
+        }
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.pid_mu.lockUncancelable(io);
+            var pit = self.active_pids.iterator();
+            while (pit.next()) |kv| self.allocator.free(kv.key_ptr.*);
             self.active_pids.deinit(self.allocator);
             var cit = self.cancelled_runs.keyIterator();
             while (cit.next()) |k| self.allocator.free(k.*);

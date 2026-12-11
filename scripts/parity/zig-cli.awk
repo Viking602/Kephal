@@ -10,8 +10,9 @@ intest { next }
   # A command group (cli/args.zig) declares subcommands as Sub rows and their
   # flags in named Flag tables: .{ .path = "flow run", .flags = &run_flags, ... }
   # and pub const run_flags = [_]Flag{ .{ .flag = "--goal", ... }, };
-  # Every Sub also accepts --help (args.zig parse).
-  if (match($0, /\.path = "[a-z -]+", \.flags = &[a-z.]*[a-z_]+/)) {
+  # Every Sub also accepts --help (args.zig parse). A path can hold the Go usage words,
+  # for example "ctl <METHOD> [JSON|-]". Flag table names are global over all files.
+  if (match($0, /\.path = "[^"]+", \.flags = &[a-z.]*[a-z_]+/)) {
     m=substr($0,RSTART,RLENGTH); p=m; sub(/^[^"]*"/,"",p); sub(/".*/,"",p)
     tb=m; sub(/.*&/,"",tb); sub(/.*\./,"",tb)
     nsub++; subp[nsub]=p; subt[nsub]=tb; subw[nsub]=base ":" FNR

@@ -127,18 +127,21 @@ bash packaging/linux/package-linux-arch.sh   # -> dist/kephal-<version>-1-<arch>
 | --- | --- |
 | `kephal` / `kephal gui` | 启动原生桌面工作台（每个数据目录严格单实例，作为独立常驻后台的纯 IPC 客户端）。 |
 | `kephal --mode <desktop\|tui\|terminal>` | 本次启动以指定模式打开窗口：桌面、TUI 或纯终端。`kephal gui` 后也可使用该参数。已保存的模式不变。 |
-| `kephal daemon` | 独立运行常驻后台 daemon（连续空闲 10 分钟后自动退出）。 |
+| `kephal daemon [--exit-with-parent]` | 独立运行常驻后台 daemon。使用 `--exit-with-parent` 时，标准输入关闭后 daemon 停止。 |
 | `kephal flow <ls\|inspect\|run\|wait\|status\|resolve\|resume\|cancel\|shim\|trust>` | 无头执行、观测与控制 DAG 工作流（别名 `kephal dag`），自动按需脱离拉起后台 daemon。 |
 | `kephal node <ls\|inspect\|run>` | 发现并从命令行直接运行单个可复用节点插件（Agents-as-CLI）。 |
-| `kephal doctor` | 以 JSON 输出运行时、Git、Chrome、Computer Use 驱动与后台连通性诊断结果。 |
-| `kephal ctl <METHOD> [JSON]` | 直接调用后台 IPC 方法（支持 `--command-id` 实现幂等重试）。 |
-| `kephal relay <status\|host\|pair\|connect\|revoke\|ctl>` | 管理 E2EE 远程中继托管、二维码 / SPAKE2 配对与远端 RPC 调用。 |
-| `kephal mcp` | `kephal` 工作区协作、提问、子 Agent 与插件 MCP 服务（stdio）。 |
-| `kephal mcp --external` | 免令牌外部 DAG MCP 服务，提供通用流程工具、受信任且声明 `mcp_tool: true` 的动态工具，以及 MCP Tasks 扩展（`io.modelcontextprotocol/tasks`）。 |
+| `kephal doctor` | 以 JSON 输出沙箱、Computer Use 驱动、更新器与已检测运行时的诊断结果。 |
+| `kephal version` / `kephal --version` | 输出版本号与构建指纹。 |
+| `kephal ping` | 向运行中的 daemon 发送 ping 并输出回复。 |
+| `kephal ctl <METHOD> [JSON\|-]` | 调用一个 daemon IPC 方法并输出 JSON 回复。`-` 表示从标准输入读取 JSON 参数。`--command-id` 使重试的变更只执行一次。 |
+| `kephal ctl restart [--force]` | 重启该数据目录的 daemon。daemon 有进行中的工作时拒绝重启。使用 `--force` 时，daemon 取消进行中的工作并停止，然后启动新的 daemon。 |
+| `kephal history [THREAD] [--list] [--limit N] [--markers] [--plain] [--json] [--top]` | 以文本、关键标记表或 JSON 输出会话内容。`--list` 列出全部会话。 |
+| `kephal relay <status\|pair\|revoke>` | 显示中继状态；将本机配对为对端客户端（`--qr`，或 `--relay` 与 `--code`；可选 `--name`、`--connect`、`--out FILE`）；撤销已配对的对端（`--peer`）。 |
+| `kephal mcp` | `kephal` 工作区协作、提问与子 Agent MCP 服务（stdio）。 |
 | `kephal browser-mcp` | `kephal_browser` 内嵌 CEF 158 浏览器控制 MCP 服务（stdio）。 |
 | `kephal computer-mcp` | `kephal_computer` 桌面自动化 MCP 服务（stdio，含安全输入防护）。 |
-| `kephal-browser-engine` | 独立的纯 Zig CEF 158 浏览器渲染引擎可执行文件（位于 `bin/`，由 daemon 按需拉起）。 |
-| `kephal hook-shim` | 执行 Agent 生命周期 Shell 或 **moejs** JS/TS 脚本 Hook。 |
+
+全部命令支持 `--data-dir DIR`。MCP 模式另外读取 `--token` 与 `--thread-id`。浏览器引擎是独立的可执行文件 `kephal-browser-engine`（位于 `bin/`），由 daemon 启动。
 
 ```bash
 # 运行环境诊断与状态快照
