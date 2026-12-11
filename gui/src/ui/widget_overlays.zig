@@ -588,13 +588,15 @@ pub fn richContextMenu(c: *C, id: u64, anchor: Rect, items: []const RichMenuItem
             };
         }
     }
+    // Copy the index before `sample`: it adds a memory entry, which can move `m`.
+    const sel_index = m.index;
     const t = try CornerTransition.sample(c, id, open.*) orelse return result;
     const rm = c.scheduler.reduce_motion;
     try c.pushOverlay(if (open.*) trap else null, false);
     defer c.popOverlay();
     c.layer.interactive = open.*;
     if (open.*) {
-        if (m.index < items.len) c.layer.initial_focus = w.childId(id, m.index);
+        if (sel_index < items.len) c.layer.initial_focus = w.childId(id, sel_index);
         // Backdrop click outside dismisses (and may clear selection), while clicking inside preserves selection.
         c.layer.keep_selection = false;
         try c.region(trap, c.viewport, false, .default);
@@ -614,7 +616,7 @@ pub fn richContextMenu(c: *C, id: u64, anchor: Rect, items: []const RichMenuItem
         const tile = rect(r.x + pad, y, r.w - pad * 2, row_h);
         const row_id = w.childId(id, i);
         if (open.*) try c.region(row_id, tile, it.enabled, if (it.enabled) .pointer else .default);
-        if (it.enabled and ((c.hovered == row_id) or (c.focus_visible and (c.layout.focused == row_id or m.index == i)))) {
+        if (it.enabled and ((c.hovered == row_id) or (c.focus_visible and (c.layout.focused == row_id or sel_index == i)))) {
             active_tile = rect(pad, y - r.y, r.w - pad * 2, row_h);
             active_danger = it.danger;
         }
@@ -761,5 +763,28 @@ test "corner overlays release input on close and replay their entrance after set
             try t.advance(160);
             try expect(t.ctx.root.children.items.len == 0 and !t.frameRequested());
         }
+    }
+}
+
+test "rich context menu focuses its first row when sampling its entrance grows the memory map" {
+    const Fixture = struct {
+        fillers: usize,
+        open: bool = true,
+        fn paint(c: *C, _: Rect) !void {
+            const f: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            // Fill the memory map so that the entrance sample of the menu is the insert that grows it.
+            for (0..f.fillers) |i| _ = try c.memory(w.childId(77, i));
+            const items = [_]RichMenuItem{ .{ .label = "First" }, .{ .label = "Second" } };
+            _ = try richContextMenu(c, 42, rect(20, 20, 90, 24), &items, &f.open, .{ .opened_this_frame = true });
+        }
+    };
+    for (0..48) |fillers| {
+        const t = try @import("tester.zig").Tester.init(std.testing.allocator, 300, 220, false);
+        defer t.deinit();
+        var f = Fixture{ .fillers = fillers };
+        t.setView(Fixture.paint, &f);
+        try t.frame();
+        const layer = t.ctx.root.children.items[0];
+        try std.testing.expectEqual(@as(?u64, w.childId(42, 0)), layer.initial_focus);
     }
 }

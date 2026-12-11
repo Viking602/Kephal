@@ -279,6 +279,8 @@ pub const WorkbenchState = struct {
     cli_tabs: []const CliTab = &.{},
     active_cli_block: []const u8 = "",
     cli_composing: bool = false,
+    /// A `tern.spawn` is sent and its session is not in `cli_tabs` yet. The terminal empty card waits.
+    cli_starting: bool = false,
     cli_agent: []const u8 = "shell",
     cli_host_label: []const u8 = "",
     cli_shell_label: []const u8 = "",

@@ -166,7 +166,7 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
         const md = rowRect(&f, 2);
         const trace = rowRect(&f, 3);
         const orb = rowRect(&f, 3);
-        const areas = [_]b.R{ rect(10, 10, 1420, 40), rect(10, 60, 264, 830), rect(md.x, md.y, md.w, 90), rect(md.x, md.bottom() - 89, md.w, 70), rect(trace.x, trace.y, trace.w, 38), rect(orb.x + 9, orb.y + 5, 24, 24), f.state.compose.dock_rect, rect(0, 0, 1420, 5), try f.region(b.w.childId(b.id("cli.switch"), 0)), try f.region(b.keyId(b.id("sidebar.row"), "t")) };
+        const areas = [_]b.R{ rect(10, 10, 1420, 40), rect(10, 60, 264, 830), rect(md.x, md.y, md.w, 90), rect(md.x, md.bottom() - 89, md.w, 70), rect(trace.x, trace.y, trace.w, 38), rect(orb.x + 9, orb.y + 5, 24, 24), f.state.compose.dock_rect, rect(0, 0, 1420, 5), try f.region(b.id("mode.chip")), try f.region(b.keyId(b.id("sidebar.row"), "t")) };
         for (areas, 0..) |area, j| {
             const hash = try signature(f.t, px, area);
             for (previous[0..i]) |older| try expect(older[j] != hash);
@@ -843,12 +843,12 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     try f.start();
     f.t.scale = 1.5;
     try f.t.frame();
-    for ([_][]const u8{ "桌面", "终端" }, 0..) |label, i| {
-        const r = try f.region(b.w.childId(b.id("cli.switch"), i));
-        try expectLabel(&f, r, label, 11.5, if (i == 0) b.weight(640) else b.weight(520));
-        try expect(r.h == 23);
-    }
-    try f.click(b.w.childId(b.id("cli.switch"), 1));
+    const chip = try f.region(b.id("mode.chip"));
+    try expectLabel(&f, chip, "桌面", 11.5, b.weight(600));
+    try expect(chip.h == 26);
+    try f.click(b.id("mode.chip"));
+    try f.t.advance(300);
+    try f.click(b.w.childId(b.id("mode.menu"), 1));
     try eq(b.Surface.cli, (try f.one()).set_surface);
     try f.click(b.id("hud.open"));
     try expect((try f.one()) == .refresh_quotas);
@@ -2505,7 +2505,6 @@ test "sidebar splitter grabber pill persists in rail mode and restores via drag,
     try expect(!f.t.frameRequested() and f.t.ctx.next_wake_at == 0);
 }
 
-
 const FoldStage = enum { thinking, tool, reply };
 
 /// One streamed turn, event by event: reasoning 1, then tool 1, then the reply text.
@@ -2729,6 +2728,148 @@ test "chrome table row for each surface" {
     try eq(b.Chrome{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .plugin_badges = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true }, b.Surface.terminal.chrome());
 }
 
+// Pure terminal mode chrome (design decisions b and c). Controls are found by region id, because
+// shaped labels hit the known MissingRenderedGlyph helper problem in this module.
+fn expectControl(f: *Fixture, id: u64, shown: bool) !void {
+    if (shown) {
+        _ = try f.region(id);
+    } else try std.testing.expectError(error.MissingVisibleControl, f.region(id));
+}
+
+/// A named project chip is a plain label. An unnamed project paints the
+/// interactive "Open project" chip, which has the `project.picker` region.
+fn applyUnnamedProject(f: *Fixture) !void {
+    var unnamed = projects[0];
+    unnamed.Name = "";
+    try f.applyData(.{ .Projects = &.{unnamed}, .Threads = &threads, .CutoffSeq = 4 });
+    try f.t.frame();
+}
+
+test "painted chrome of each surface matches the Chrome table" {
+    for (std.enums.values(b.Surface)) |surface| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        f.store.connected = true;
+        f.state.surface = surface;
+        f.state.side.terminal_open = true; // An open terminal sidebar must still hide studio nav and threads.
+        f.state.plugin_badges = &.{.{ .plugin_id = "test", .label = "OK", .command = "details" }};
+        f.state.quotas = &.{.{ .provider_id = "codex", .quota = .{ .buckets = &.{.{ .window_minutes = 300, .used_percent = 22 }} } }};
+        try f.apply(&.{}, false, &.{});
+        try f.start();
+        try applyUnnamedProject(&f);
+        try f.t.advance(300);
+        const chrome = surface.chrome();
+        _ = try f.region(b.id("mode.chip"));
+        try expectControl(&f, b.id("project.picker"), chrome.project_chip);
+        try expectControl(&f, b.id("branch.picker"), chrome.branch_chip);
+        try expectControl(&f, b.id("drawer.toggle"), chrome.drawer);
+        try expectControl(&f, b.id("workspace.toggle"), chrome.workspace_pane);
+        try expectControl(&f, b.id("hud.open"), chrome.quota_pill);
+        try expectControl(&f, b.w.childId(b.id("plugin.badge"), 0), chrome.plugin_badges);
+        try expectControl(&f, b.id("side.board"), chrome.studio_nav);
+        try expectControl(&f, b.id("side.dag"), chrome.studio_nav);
+        try expectControl(&f, b.id("side.list"), chrome.thread_list);
+        try expectControl(&f, b.id("cli.launchpad"), chrome.launchpad);
+        try expectControl(&f, b.id("side.resize"), chrome.sidebar_slot == .shared);
+    }
+}
+
+test "mode menu has one row for each surface and row 3 selects the terminal surface" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+    try f.click(b.id("mode.chip"));
+    try f.t.advance(300);
+    try expect(f.state.chrome.mode_open);
+    const menu = b.id("mode.menu");
+    for (0..3) |i| _ = try f.region(b.w.childId(menu, i));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(menu, 3)));
+    try f.click(b.w.childId(menu, 2));
+    try eq(b.Surface.terminal, (try f.one()).set_surface);
+    try expect(!f.state.chrome.mode_open);
+    try f.t.advance(300);
+    // The view does not read the chord: Desktop.shortcut consumes it and calls openModeMenu (one path).
+    try f.t.keyDown(@fromBackingInt(@intCast('M')), .{ .ctrl = true, .shift = true });
+    try f.t.frame();
+    try expect(!f.state.chrome.mode_open);
+    b.titlebar.openModeMenu(&f.state);
+    try f.t.advance(300);
+    try expect(f.state.chrome.mode_open);
+    _ = try f.region(b.w.childId(menu, 0));
+}
+
+test "terminal surface has no project chip or launchpad and the + menu starts codex without a project" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.surface = .terminal;
+    f.state.cli_tabs = &.{.{ .block_id = "vpty-1", .title = "zsh", .live = true }};
+    f.state.active_cli_block = "vpty-1";
+    const probe = [_]b.p.RuntimeInfo{.{ .ID = "codex", .Name = "OpenAI", .Available = true }};
+    f.state.runtimes = &probe;
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+    try applyUnnamedProject(&f);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("project.picker")));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("cli.launchpad")));
+    try expect(!f.state.cli_terminal_rect.isEmpty());
+    try f.click(b.id("cli.new"));
+    try f.t.advance(300);
+    try f.click(b.keyId(b.id("cli.spawn.option"), "codex"));
+    const spawn = (try f.one()).cli_spawn;
+    try strings("codex", spawn.agent);
+    try strings("", spawn.project_id);
+    try strings("", spawn.prompt);
+    try expect(!f.state.cli_composing);
+}
+
+test "terminal surface with no session shows the empty card and the card starts a shell" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.surface = .terminal;
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("cli.launchpad")));
+    try expect(f.state.cli_terminal_rect.isEmpty());
+    try f.click(b.id("cli.empty.open"));
+    const spawn = (try f.one()).cli_spawn;
+    try strings("shell", spawn.agent);
+    try strings("", spawn.project_id);
+}
+
+test "terminal sidebar is absent until opened and keeps the Desktop sidebar state" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.surface = .terminal;
+    f.state.side.mode = .rail; // Desktop state that the terminal sidebar must not change.
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("new.thread")));
+    try f.click(b.id("sidebar.toggle"));
+    try f.t.advance(300);
+    try expect(f.state.side.terminal_open);
+    _ = try f.region(b.id("new.thread"));
+    _ = try f.region(b.id("cli.side.shell"));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.resize")));
+    try expect(f.state.side.mode == .rail);
+    try eq(@as(f32, 264), f.state.side.width);
+    try f.click(b.id("new.thread"));
+    const spawn = (try f.one()).cli_spawn;
+    try strings("shell", spawn.agent);
+    try strings("", spawn.project_id);
+    try f.click(b.id("side.collapse"));
+    try f.t.advance(300);
+    try expect(!f.state.side.terminal_open);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("new.thread")));
+    try expect(f.state.side.mode == .rail);
+    f.state.surface = .desktop;
+    try f.t.frame();
+    try expect(f.state.side.mode == .rail and !f.state.side.terminal_open);
+}
+
 test "model picker shows OpenCode only when the runtime probe reports it" {
     const models = @import("model_catalog.zig");
     for ([_]bool{ true, false }) |installed| {
@@ -2759,4 +2900,90 @@ test "model picker shows OpenCode only when the runtime probe reports it" {
             try std.testing.expectError(error.MissingVisibleControl, f.region(rail_key));
         }
     }
+}
+
+test "terminal empty card waits while a session start is in flight" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.surface = .terminal;
+    f.state.cli_starting = true;
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+    try f.click(b.id("cli.empty.open"));
+    try eq(@as(usize, 0), f.actions.len);
+    f.state.cli_starting = false;
+    try f.t.frame();
+    try f.click(b.id("cli.empty.open"));
+    try strings("shell", (try f.one()).cli_spawn.agent);
+}
+
+test "terminal + menu lists the runtimes that the probe reports, OpenCode included" {
+    const option = b.id("cli.spawn.option");
+    for ([_]bool{ true, false }) |installed| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        f.store.connected = true;
+        f.state.surface = .terminal;
+        f.state.cli_tabs = &.{.{ .block_id = "vpty-1", .title = "zsh", .live = true }};
+        f.state.active_cli_block = "vpty-1";
+        const probe = [_]b.p.RuntimeInfo{
+            .{ .ID = "codex", .Name = "OpenAI", .Available = true },
+            .{ .ID = "claude", .Name = "Claude Code", .Available = false },
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = installed },
+        };
+        f.state.runtimes = &probe;
+        try f.apply(&.{}, false, &.{});
+        try f.start();
+        try f.click(b.id("cli.new"));
+        try f.t.advance(300);
+        try eq(@as(usize, 0), f.actions.len);
+        _ = try f.region(b.keyId(option, "shell"));
+        _ = try f.region(b.keyId(option, "codex"));
+        try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(option, "claude")));
+        if (installed) {
+            try expectLabel(&f, try f.region(b.keyId(option, "opencode")), "OpenCode", 12.5, .medium);
+            try f.click(b.keyId(option, "opencode"));
+            const spawn = (try f.one()).cli_spawn;
+            try strings("opencode", spawn.agent);
+            try strings("", spawn.project_id);
+        } else {
+            try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(option, "opencode")));
+        }
+    }
+}
+
+test "terminal + menu asks for the runtime list when no probe reply exists" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.surface = .terminal;
+    f.state.cli_tabs = &.{.{ .block_id = "vpty-1", .title = "zsh", .live = true }};
+    f.state.active_cli_block = "vpty-1";
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+    try f.click(b.id("cli.new"));
+    try strings("refresh_runtimes", (try f.one()).invoke_host_command.action);
+    try f.t.advance(300);
+    _ = try f.region(b.keyId(b.id("cli.spawn.option"), "shell"));
+}
+
+test "thread row menu keeps Delete in Desktop and is absent in terminal mode" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.applyData(.{ .Projects = &projects, .Threads = &threads });
+    try f.start();
+    const tile = try f.region(b.keyId(b.id("sidebar.row"), "t"));
+    try f.t.ctx.feed(.{ .context = .{ .x = tile.x + 20, .y = tile.y + 8 } });
+    try f.t.frame();
+    try expect(f.state.side.menu);
+    _ = try f.region(b.w.childId(b.id("thread.menu"), 2)); // Delete
+    f.state.surface = .terminal;
+    f.state.side.terminal_open = true;
+    try f.t.advance(300);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(b.id("sidebar.row"), "t")));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(b.id("thread.menu"), 2)));
+    f.state.surface = .desktop;
+    try f.t.advance(300);
+    _ = try f.region(b.keyId(b.id("sidebar.row"), "t"));
 }
