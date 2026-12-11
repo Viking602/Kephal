@@ -138,7 +138,7 @@ mkdir -p "$USR_BIN" "$APPS_DIR" "$ICON_SCALABLE_DIR" "$LICENSES_DIR" "$DOCS_DIR"
 echo "Building pure-Zig ${BIN_NAME} (${APP_VERSION}, linux/${TARGET_ARCH})..."
 (
   cd "$ROOT/daemon"
-  "${ZIG:-zig}" build -Doptimize=ReleaseFast ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+  "${ZIG:-zig}" build -Doptimize=ReleaseFast "-Dversion=$APP_VERSION" ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
   cp -f "zig-out/bin/$BIN_NAME" "$USR_BIN/$BIN_NAME"
 )
 chmod 0755 "$USR_BIN/$BIN_NAME"

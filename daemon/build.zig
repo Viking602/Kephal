@@ -27,6 +27,10 @@ pub fn build(b: *std.Build) void {
     });
     daemon_mod.addImport("shared", shared_mod);
     daemon_mod.addImport("assets", assets_mod);
+    const version = b.option([]const u8, "version", "Application version stamped into the binary") orelse "0.2.0-zig";
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", version);
+    daemon_mod.addOptions("build_options", build_options);
     daemon_mod.linkLibrary(sqlite_lib);
     daemon_mod.linkLibrary(zstd_lib);
     daemon_mod.linkLibrary(qr_lib);

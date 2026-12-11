@@ -38,7 +38,7 @@ pub const judge = @import("judge/judge.zig");
 pub const updater = @import("updater/updater.zig");
 pub const browser = @import("browser/browser.zig");
 
-pub const version = "0.2.0-zig";
+pub const version = @import("build_info.zig").version;
 
 /// Matches `gui/src/desktop/desktop.zig` build fingerprint (`release:<size>:<mtime_ns>`)
 /// so `kephal-gui` recognizes the running Zig daemon as up-to-date.

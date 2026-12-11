@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
+const build_info = @import("../build_info.zig");
 const pty_mod = @import("../pty/pty.zig");
 const Allocator = std.mem.Allocator;
 
@@ -771,7 +772,7 @@ fn probeCodexRateLimitsAlloc(
         if (wthread) |wt| wt.join();
     }
 
-    const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"0.2.0\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
+    const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
     const req2 = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n";
 
     var stdin_file = child.stdin orelse return null;

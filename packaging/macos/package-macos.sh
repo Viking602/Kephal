@@ -189,7 +189,7 @@ PIDS+=($!)
 
 (
   cd "$ROOT/daemon"
-  "${ZIG:-zig}" build "-Doptimize=${DAEMON_OPT}" ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+  "${ZIG:-zig}" build "-Doptimize=${DAEMON_OPT}" "-Dversion=$APP_VERSION" ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
   cp -f "zig-out/bin/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
   chmod 0755 "$MACOS_DIR/$BIN_NAME"
 ) &
