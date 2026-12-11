@@ -432,6 +432,79 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
         defer a.free(stale);
         try std.testing.expectError(error.NotFound, d.dispatchRpc("approval.decide", "", stale, false));
     }
+
+    // 8. A subagent with agent "opencode" runs its child turn through the OpenCode driver.
+    {
+        const sub_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"agent\":\"opencode\",\"prompt\":\"PROMPT_TWO\",\"timeout_seconds\":30}}", .{tid});
+        defer a.free(sub_p);
+        const body = try rpc(a, d, "tool.subagent_start", sub_p);
+        defer a.free(body);
+        if (std.mem.indexOf(u8, body, "\"Done\":true") == null or std.mem.indexOf(u8, body, "second answer") == null) {
+            std.debug.print("tool.subagent_start: {s}\n", .{body});
+            return error.SubagentNotDone;
+        }
+    }
+
+    // 9. A DAG agent node with runner "opencode" runs through the same driver.
+    {
+        const saved = try rpc(a, d, "dag.workflow.save",
+            \\{"id":"oc","nodes":[{"id":"plan","kind":"agent","runner":"opencode","prompt":"PROMPT_TWO","outputs":["next"]}],"edges":[]}
+        );
+        a.free(saved);
+        const started = try rpc(a, d, "dag.run.start", "{\"target\":\"oc\",\"kind\":\"flow\"}");
+        defer a.free(started);
+        const sp = try std.json.parseFromSlice(std.json.Value, a, started, .{});
+        defer sp.deinit();
+        const dag_run = sp.value.object.get("run").?.object.get("id").?.string;
+        const wait_p = try std.fmt.allocPrint(a, "{{\"run_id\":\"{s}\",\"timeout_seconds\":30}}", .{dag_run});
+        defer a.free(wait_p);
+        const snap = try rpc(a, d, "dag.run.wait", wait_p);
+        defer a.free(snap);
+        const wp = try std.json.parseFromSlice(std.json.Value, a, snap, .{});
+        defer wp.deinit();
+        const state = wp.value.object.get("run").?.object.get("state").?.string;
+        if (!std.mem.eql(u8, state, "completed") or std.mem.indexOf(u8, snap, "second answer") == null) {
+            std.debug.print("dag.run.wait: {s}\n", .{snap});
+            return error.DagNodeNotDone;
+        }
+    }
+
+    // 10. thread.delete of the OpenCode thread also deletes its approval rows.
+    {
+        const sql = "SELECT data FROM approvals WHERE run_id=?";
+        const before = blk: {
+            d.actor_mu.lockUncancelable(io);
+            defer d.actor_mu.unlock(io);
+            break :blk try d.store.queryRawJsonArray(sql, &.{r1.value.ID});
+        };
+        defer a.free(before);
+        try std.testing.expect(std.mem.indexOf(u8, before, approval_id) != null);
+        const del_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\"}}", .{tid});
+        defer a.free(del_p);
+        a.free(try rpc(a, d, "thread.delete", del_p));
+        const after = blk: {
+            d.actor_mu.lockUncancelable(io);
+            defer d.actor_mu.unlock(io);
+            break :blk try d.store.queryRawJsonArray(sql, &.{r1.value.ID});
+        };
+        defer a.free(after);
+        try std.testing.expectEqualStrings("[]", after);
+    }
+
+    // 11. A draining daemon refuses a new OpenCode turn.
+    {
+        const tc2 = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"OC2\",\"Runtime\":\"opencode\"}}", .{pp.value.ID});
+        defer a.free(tc2);
+        const t2_body = try rpc(a, d, "thread.create", tc2);
+        defer a.free(t2_body);
+        const t2 = try shared.protocol.parse(shared.protocol.Thread, a, t2_body);
+        defer t2.deinit();
+        a.free(try rpc(a, d, "daemon.prepare_restart", ""));
+        try std.testing.expect(d.draining.load(.acquire));
+        const s4_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"PROMPT_TWO\"}}", .{t2.value.ID});
+        defer a.free(s4_p);
+        try std.testing.expectError(error.DaemonRestarting, d.dispatchRpc("run.send", "", s4_p, false));
+    }
 }
 
 /// Pid of the grandchild that the fake starts on PROMPT_HANG.
