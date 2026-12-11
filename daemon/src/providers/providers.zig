@@ -84,7 +84,7 @@ pub fn translateResponsesToChatRequestAlloc(a: Allocator, responses_body: []cons
 /// Translates a Chat Completions SSE `data: {...}` chunk into a Responses API SSE event.
 pub fn translateChatSseLineToResponsesAlloc(a: Allocator, sse_json: []const u8) !?[]u8 {
     if (std.mem.eql(u8, sse_json, "[DONE]")) {
-        return try a.dupe(u8, "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n");
+        return try a.dupe(u8, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"kephal-proxy\"}}\n\n");
     }
     const parsed = std.json.parseFromSlice(std.json.Value, a, sse_json, .{}) catch return null;
     defer parsed.deinit();
@@ -222,12 +222,153 @@ pub const ProviderProxy = struct {
                 return;
             };
             defer resp.deinit(a);
+            // Codex asks for a stream; answer with Responses API events.
+            if (resp.status == 200 and std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
+                const sse = translateChatSseBodyAlloc(a, resp.body) catch {
+                    http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"invalid upstream stream\"}");
+                    return;
+                };
+                defer a.free(sse);
+                http.LoopbackServer.writeResponse(a, cfd, 200, "text/event-stream", sse);
+                return;
+            }
             http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", resp.body);
             return;
         }
         http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"not found\"}");
     }
 };
+
+
+/// Translate a whole Chat Completions SSE body into Responses API SSE events.
+/// The output always ends with `response.completed`.
+fn translateChatSseBodyAlloc(a: Allocator, body: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var done = false;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, "data:")) continue;
+        const data = std.mem.trim(u8, line["data:".len..], " \t");
+        if (std.mem.eql(u8, data, "[DONE]")) done = true;
+        if (try translateChatSseLineToResponsesAlloc(a, data)) |ev| {
+            defer a.free(ev);
+            try out.appendSlice(a, ev);
+        }
+    }
+    if (!done) {
+        if (try translateChatSseLineToResponsesAlloc(a, "[DONE]")) |ev| {
+            defer a.free(ev);
+            try out.appendSlice(a, ev);
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+// -- Shared proxy for custom providers ---------------------------------------
+// One proxy serves the whole daemon. It starts on the first Codex turn that
+// uses a custom Chat Completions provider. `stopSharedProxy` ends it at
+// daemon shutdown.
+
+var g_proxy_mu: std.Io.Mutex = .init;
+var g_proxy: ?*ProviderProxy = null;
+
+fn sharedProxy(home_dir: []const u8) !*ProviderProxy {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    g_proxy_mu.lockUncancelable(io);
+    defer g_proxy_mu.unlock(io);
+    if (g_proxy) |p| return p;
+    const p = try ProviderProxy.start(std.heap.page_allocator, home_dir);
+    g_proxy = p;
+    return p;
+}
+
+/// Stop the shared proxy if it runs. Safe to call more than once.
+pub fn stopSharedProxy() void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    g_proxy_mu.lockUncancelable(io);
+    defer g_proxy_mu.unlock(io);
+    if (g_proxy) |p| p.stop();
+    g_proxy = null;
+}
+
+/// Codex `-c` overrides that send one turn to the shared proxy.
+pub const CodexRoute = struct {
+    args: []const []const u8,
+
+    pub fn deinit(self: CodexRoute, a: Allocator) void {
+        for (self.args) |s| a.free(s);
+        a.free(self.args);
+    }
+};
+
+fn jsonEnabled(obj: std.json.ObjectMap) bool {
+    const v = obj.get("enabled") orelse return true;
+    return v != .bool or v.bool;
+}
+
+fn safeProviderKey(id: []const u8) bool {
+    if (id.len == 0) return false;
+    for (id) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+    }
+    return true;
+}
+
+/// Find the enabled custom provider that serves `model` through Chat
+/// Completions (api "openai-completions" or "multi"). Register it with the
+/// shared proxy and return the Codex overrides that point the turn at the
+/// proxy. Returns null when no such provider serves `model`.
+/// `settings_json` is the daemon settings, with or without the "settings" wrapper.
+pub fn codexRouteAlloc(a: Allocator, home_dir: []const u8, settings_json: []const u8, model: []const u8) !?CodexRoute {
+    if (model.len == 0) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, std.mem.trim(u8, settings_json, " \t\r\n"), .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const root_obj = if (parsed.value.object.get("settings")) |sv| (if (sv == .object) sv.object else parsed.value.object) else parsed.value.object;
+    const mp_v = root_obj.get("model_providers") orelse return null;
+    if (mp_v != .array) return null;
+
+    for (mp_v.array.items) |item| {
+        if (item != .object or !jsonEnabled(item.object)) continue;
+        const pid = qJsonStr(item.object, "id");
+        const api = qJsonStr(item.object, "api");
+        const base_url = qJsonStr(item.object, "base_url");
+        if (!safeProviderKey(pid) or base_url.len == 0) continue;
+        if (!std.mem.eql(u8, api, "openai-completions") and !std.mem.eql(u8, api, "multi")) continue;
+        const models = item.object.get("models") orelse continue;
+        if (models != .array) continue;
+        const serves = for (models.array.items) |m| {
+            if (m == .object and jsonEnabled(m.object) and std.mem.eql(u8, qJsonStr(m.object, "id"), model)) break true;
+        } else false;
+        if (!serves) continue;
+
+        const proxy = try sharedProxy(home_dir);
+        try proxy.registerProvider(pid, base_url, qJsonStr(item.object, "api_key"));
+        const base = try proxy.baseUrlAlloc(a);
+        defer a.free(base);
+
+        var args: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (args.items) |s| a.free(s);
+            args.deinit(a);
+        }
+        const values = [_][]u8{
+            try std.fmt.allocPrint(a, "model_provider=\"kephal-{s}\"", .{pid}),
+            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.name=\"{s}\"", .{ pid, pid }),
+            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.base_url=\"{s}/_kephal/codex-chat/{s}\"", .{ pid, base, pid }),
+            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.wire_api=\"responses\"", .{pid}),
+            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.http_headers={{ \"{s}\" = \"{s}\" }}", .{ pid, proxy_token_header, @as([]const u8, &proxy.token) }),
+        };
+        for (values) |v| {
+            try args.append(a, try a.dupe(u8, "-c"));
+            try args.append(a, v);
+        }
+        return .{ .args = try args.toOwnedSlice(a) };
+    }
+    return null;
+}
 
 // ── Custom Model Provider Quotas (`providers.quotas`) ────────────────────────
 

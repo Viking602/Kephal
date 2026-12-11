@@ -65,6 +65,8 @@ const Segment = struct {
     live: bool = false,
     expandable: bool = false,
     omit_avatar: bool = false,
+    /// A later item of the same live turn exists, so the auto rule folds this step.
+    superseded: bool = false,
 };
 
 pub const QueueEdit = struct {
@@ -244,7 +246,12 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
 pub const State = struct {
     segments: std.ArrayList(Segment) = .empty,
     inspected: Set = .empty,
-    reason_collapsed: Set = .empty,
+    /// The person's fold choice per reasoning or tool step: true is open, false is folded.
+    /// A step without a choice follows the default in stepOpen.
+    step_choice: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    /// Steps that a later item of their live turn followed. They stay superseded after
+    /// the turn completes, so a reopened turn shows the same fold state as the run.
+    superseded_steps: Set = .empty,
     show_now: bool = false,
     queued_runs: std.ArrayList(usize) = .empty,
     queued_revision: ?u64 = null,
@@ -377,7 +384,8 @@ pub const State = struct {
         s.tool_cache_arena.deinit();
         s.segments.deinit(a);
         s.inspected.deinit(a);
-        s.reason_collapsed.deinit(a);
+        s.step_choice.deinit(a);
+        s.superseded_steps.deinit(a);
         s.usage.deinit(a);
         s.list.deinit();
         s.ask.deinit();
@@ -602,7 +610,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
 }
 
 fn assistantName(id: []const u8) ?[]const u8 {
-    inline for (.{ .{ "agy", "AGY" }, .{ "codex", "Codex" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "Pi" } }) |pair| {
+    inline for (.{ .{ "agy", "AGY" }, .{ "codex", "Codex" }, .{ "claude", "Claude Code" }, .{ "dim", "DimAgent" }, .{ "pi", "Pi" }, .{ "opencode", "OpenCode" } }) |pair| {
         if (b.same(id, pair[0])) return pair[1];
     }
     return null;
@@ -771,12 +779,19 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             if (tail.live and tail.kind != .tools) s.markdown.streaming_key = tail.key;
             s.show_now = !tail.live or s.live_collapsed.contains(header.key);
         } else s.show_now = true;
+        for (body[0..body.len -| 1]) |g| {
+            const old = try s.superseded_steps.getOrPut(a, g.key);
+            // A step that the person saw open folds with the turn fold animation.
+            if (!old.found_existing and f.s.auto_fold and s.known_entries.contains(g.key) and !s.step_choice.contains(g.key))
+                try startTurnFold(f, g.key, false);
+        }
         const want_open = !s.live_collapsed.contains(header.key);
         const fold_p = s.turnFoldProgress(header.key, want_open);
         if (want_open or fold_p > 0.001) {
             for (body) |g| {
                 var child = g;
                 child.parent_turn = header.key;
+                child.superseded = s.superseded_steps.contains(g.key);
                 try s.segments.append(a, child);
             }
         }
@@ -829,6 +844,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             if (!outsideReceipt(entries[g.start], i, first_reply, steered)) {
                 var child = g;
                 child.parent_turn = header.key;
+                child.superseded = s.superseded_steps.contains(g.key);
                 try s.segments.append(a, child);
             }
         };
@@ -967,7 +983,11 @@ fn segments(f: *b.Frame) !usize {
         if (entries.len > 0 and entries[0].Seq < prev) for (s.segments.items, 0..) |group, i| {
             if (group.start < group.end and prev >= entries[group.start].Seq and prev <= entries[group.end - 1].Seq) {
                 prepended = i;
-                if (old_key) |key| if (key != group.key and s.expanded.remove(key)) try s.expanded.put(f.s.allocator, group.key, {});
+                if (old_key) |key| if (key != group.key) {
+                    if (s.expanded.remove(key)) try s.expanded.put(f.s.allocator, group.key, {});
+                    if (s.step_choice.fetchRemove(key)) |kv| try s.step_choice.put(f.s.allocator, group.key, kv.value);
+                    if (s.superseded_steps.remove(key)) try s.superseded_steps.put(f.s.allocator, group.key, {});
+                };
                 break;
             }
         };
@@ -1002,6 +1022,28 @@ fn toggle(set: *Set, f: *b.Frame, key: u64) !void {
         try set.put(f.s.allocator, key, {});
         f.s.timeline.list.following_bottom = false;
     }
+    f.c.requestFrame();
+}
+
+/// Open state of a reasoning or tool step. A click of the person always wins.
+/// Without a click and with auto fold on, a step of a live turn folds when a later
+/// item of that turn exists, and the step that runs now stays open.
+/// Without auto fold, reasoning is open and tools are folded.
+/// The rule changes only the display. It never changes the timeline entries.
+pub fn stepOpen(f: *b.Frame, g: Segment) bool {
+    if (f.s.timeline.step_choice.get(g.key)) |open| return open;
+    if (f.s.auto_fold) {
+        if (g.superseded) return false;
+        if (g.live) return true;
+    }
+    return g.kind == .reasoning;
+}
+
+fn chooseStep(f: *b.Frame, g: Segment) !void {
+    const open = !stepOpen(f, g);
+    try f.s.timeline.step_choice.put(f.s.allocator, g.key, open);
+    try startTurnFold(f, g.key, open);
+    if (open) f.s.timeline.list.following_bottom = false;
     f.c.requestFrame();
 }
 
@@ -1241,7 +1283,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
     const duration: f64 = if (group != null) 0.28 else 0.24;
     const raw = std.math.clamp((c.now - at) / duration, 0, 1);
     const inherited = group != null and s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
-    if (raw >= 1 or !motionAllowed(f) or inherited or (group != null and s.expanded.contains(group.?.key))) {
+    if (raw >= 1 or !motionAllowed(f) or inherited or (group != null and (s.step_choice.get(group.?.key) orelse false))) {
         if (group) |g| _ = s.arrival_times.remove(g.key);
         return if (group) |g| toolSegment(f, g, r) else nowLine(f, r);
     }
@@ -1428,14 +1470,10 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     if (g.subagents.total > 0 and (!g.live or g.subagents.total != s.live_agents.total))
         head = try subagentChip(f, b.keyId(g.key, "subagents"), head, g.subagents);
     const hit = try c.control(g.key, head, true);
-    if (hit.clicked) try toggle(&s.expanded, f, g.key);
-    const open = s.expanded.contains(g.key);
-    const progress = std.math.clamp(try c.tween(
-        b.keyId(g.key, "fold"),
-        if (open) 1 else 0,
-        if (open) 0.24 else 0.19,
-        if (open) .disclosureOpen else .easeInOut,
-    ), 0, 1);
+    if (hit.clicked) try chooseStep(f, g);
+    const open = stepOpen(f, g);
+    // prepare() steps the fold tween, so the paint and the tail measure read the same value.
+    const progress = s.turnFoldProgress(g.key, open);
     const icon = rect(r.x + 2, r.y + 3, 20, 20);
     const count = try countLabel(f, .tools, g.calls);
     const item: Activity = if (g.live) try tailActivity(f) else .{ .phase = .tool_shell, .verb = count };
@@ -1870,14 +1908,10 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const strip = rect(r.x, r.y, r.w, 24);
     const head = if (g.live) try liveActions(f, strip) else strip;
     const hit = try c.control(g.key, head, true);
-    if (hit.clicked) try toggle(&s.reason_collapsed, f, g.key);
-    const open = !s.reason_collapsed.contains(g.key);
-    const progress = std.math.clamp(try c.tween(
-        b.keyId(g.key, "reason.fold"),
-        if (open) 1 else 0,
-        if (open) 0.24 else 0.19,
-        if (open) .disclosureOpen else .easeInOut,
-    ), 0, 1);
+    if (hit.clicked) try chooseStep(f, g);
+    const open = stepOpen(f, g);
+    // prepare() steps the fold tween, so the paint and the tail measure read the same value.
+    const progress = s.turnFoldProgress(g.key, open);
     const label = if (g.live) f.s.tr("Thinking…", "思考中") else if (g.duration_us >= 1000000) try timeLabel(f, @divTrunc(g.duration_us, 1000000), "Thought for", "思考了") else f.s.tr("Thought", "已思考");
     const caption = if (g.notes > 1) try std.fmt.allocPrint(c.temp(), "{s} · {d} {s}", .{ label, g.notes, f.s.tr("notes", "段") }) else label;
     if (hit.hovered or (c.focus_visible and hit.focused)) try c.box(head, 6, b.ui.theme.withAlpha(c.palette.text, 0.035));
@@ -3459,7 +3493,8 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.expanded.clearRetainingCapacity();
         s.inspected.clearRetainingCapacity();
         s.clearDiffLists();
-        s.reason_collapsed.clearRetainingCapacity();
+        s.step_choice.clearRetainingCapacity();
+        s.superseded_steps.clearRetainingCapacity();
         s.dock_drag = null;
         s.segments.clearRetainingCapacity();
         s.queued_runs.clearRetainingCapacity();
@@ -3494,9 +3529,16 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.ask.retainPending(f.snap.Approvals orelse &.{}, s.approvals.items);
         const anchor = @max(@as(usize, @intFromBool(s.history_slot)), s.list.visibleRange(s.list.viewport_h, 0).first);
         const offset = s.list.rowOffset(anchor) - s.list.scroll_y;
+        const old_len = s.segments.items.len;
+        const slot: usize = @intFromBool(s.history_slot);
+        const anchor_key: ?u64 = if (anchor - slot < old_len) s.segments.items[anchor - slot].key else null;
         const prepended = try segments(f);
         try b.chat_navigator.extractMarkers(f);
-        if (prepended != 0 and !s.list.following_bottom) history_anchor = .{ .index = anchor + prepended, .offset = offset };
+        if (prepended != 0 and !s.list.following_bottom) {
+            history_anchor = .{ .index = anchor + prepended, .offset = offset };
+        } else if (!s.list.following_bottom) {
+            if (movedAnchor(s, anchor, anchor_key, old_len)) |index| history_anchor = .{ .index = index, .offset = offset };
+        }
         s.revision = f.store.dirty_chat;
     }
     if (s.queued_revision != f.store.dirty_any) {
@@ -3521,6 +3563,18 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.queued_revision = f.store.dirty_any;
     }
     return history_anchor;
+}
+
+/// New list index of the row at the top of the viewport after a rebuild of the segments.
+/// A segment row keeps its key. A row after the segments keeps its distance from their end.
+/// Returns null when the row did not move, so a new step or a fold above the reader
+/// does not push the rows that the person reads.
+fn movedAnchor(s: *const State, old: usize, key: ?u64, old_len: usize) ?usize {
+    const slot: usize = @intFromBool(s.history_slot);
+    const new = if (key) |k| for (s.segments.items, 0..) |g, i| {
+        if (g.key == k) break i + slot;
+    } else return null else old - old_len + s.segments.items.len;
+    return if (new == old) null else new;
 }
 
 fn rowKeyFor(f: *const b.Frame, s: *const State, failed_run: ?b.p.Run, has_recovery: bool, index: usize, total: usize, approval_end: usize, recovery_end: usize, now_end: usize, queue_end: usize) u64 {
@@ -3653,24 +3707,26 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
             const entry = f.store.timeline[g.start];
             const is_reasoning = g.kind == .reasoning;
             const is_assistant = g.kind == .entry and b.same(entry.Kind, "assistant");
-            const is_collapsed_tools = g.kind == .tools and !s.expanded.contains(g.key);
-            if (!is_reasoning and !is_assistant and !is_collapsed_tools) continue;
+            const is_tools = g.kind == .tools;
+            if (!is_reasoning and !is_assistant and !is_tools) continue;
             if (is_assistant and !g.live and g.key != s.markdown.streaming_key and !s.streams.contains(g.key)) continue;
 
             const list_idx = seg_idx + hist_off;
             const row_top: f32 = if (list_idx == 0) top_pad else 0;
             const gap = semanticGap(f, s, seg_idx, total);
 
-            if (is_collapsed_tools) {
-                const th: f32 = if (!g.live) 26 else blk: {
-                    const at = s.arrival_times.get(g.key) orelse -10;
-                    const raw = std.math.clamp((c.now - at) / 0.28, 0, 1);
-                    const inherited = s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
-                    break :blk if (raw >= 1 or !motionAllowed(f) or inherited)
-                        26
-                    else
-                        26 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)));
-                };
+            if (is_tools) {
+                // Same rule as unfoldStatus: a live step that arrives grows its 26 DIP header.
+                const at = s.arrival_times.get(g.key) orelse -10;
+                const raw = std.math.clamp((c.now - at) / 0.28, 0, 1);
+                const inherited = s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
+                const unfolding = g.live and !(raw >= 1 or !motionAllowed(f) or inherited or (s.step_choice.get(g.key) orelse false));
+                // Same rule as toolSegment: the header plus the step rows scaled by the fold.
+                const progress = s.turnFoldProgress(g.key, stepOpen(f, g));
+                const rows_h: f32 = @max(s.disclosure_heights.get(g.key) orelse 0, 28 * b.num(g.calls));
+                const th: f32 = if (unfolding)
+                    26 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)))
+                else if (progress > 0.001) 26 + rows_h * progress else 26;
                 const content_h = th + gap;
                 try s.row_heights.put(f.s.allocator, g.key, content_h);
                 s.list.updateItemHeight(list_idx, content_h + row_top);
@@ -3678,12 +3734,12 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
             }
 
             if (is_reasoning) {
-                const open = !s.reason_collapsed.contains(g.key);
-                if (c.state.get(b.keyId(g.key, "reason.fold"))) |mem| {
-                    if (mem.tween) |tw| if (tw.active and tw.value > 0.001 and tw.value < 0.999) continue;
-                }
-                const src = if (open) try reasoningSource(f, g) else "";
-                const pacer_shown: usize = if (open) (try paced(f, g, src)).shown else 0;
+                const open = stepOpen(f, g);
+                const progress = s.turnFoldProgress(g.key, open);
+                const folding = s.turn_folds.contains(g.key);
+                const shows_body = progress > 0.001;
+                const src = if (shows_body) try reasoningSource(f, g) else "";
+                const pacer_shown: usize = if (shows_body) (try paced(f, g, src)).shown else 0;
                 const stamp = ReplyMeasure{
                     .shown = pacer_shown,
                     .revision = f.store.dirty_chat,
@@ -3700,14 +3756,14 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                     .has_usage = false,
                     .kind = .reasoning,
                 };
-                if (s.measured_tail[slot_i]) |old| if (std.meta.eql(old, stamp)) continue;
+                if (!folding) if (s.measured_tail[slot_i]) |old| if (std.meta.eql(old, stamp)) continue;
                 var h: f32 = 24;
-                if (open) {
+                if (shows_body) {
                     const doc = try document(f, g.key, src[0..pacer_shown]);
                     const body_w = @max(1, width - 32.75);
                     const font = @max(12, f.s.chat_font_size - 1.5);
                     const prose_h = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
-                    h = 24 + 2 + prose_h;
+                    h = 24 + 2 + prose_h * progress;
                 }
                 if (entry.Attachments) |files| {
                     h += try attachments(f, b.keyId(g.key, "attachments"), rect(0, 0, width, 0), files, false, false);

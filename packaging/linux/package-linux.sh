@@ -46,7 +46,7 @@ Usage: packaging/linux/package-linux.sh [options]
 
 Build a self-contained pure-Zig Linux release archive (.tar.gz) and AppDir-ready
 layout bundling the pure-Zig daemon (kephal), Vulkan 1.3 Wayland GUI (kephal-gui),
-optional libghostty-vt.so, pure-Zig CEF 158 browser sidecar, XDG desktop entry,
+the pinned libghostty-vt.so, pure-Zig CEF 158 browser sidecar, XDG desktop entry,
 and brand icons.
 USAGE
       exit 0
@@ -165,15 +165,21 @@ else
 fi
 chmod 0755 "$USR_BIN/$GUI_BIN_NAME"
 
-# 3. Bundle libghostty-vt.so beside kephal-gui when available.
+# 3. Bundle libghostty-vt.so beside kephal-gui. The built-in terminal loads it
+# from there. KEPHAL_GHOSTTY_VT_LIB names a local build; else use the pinned
+# build (scripts/ghostty-vt.pin) for the target architecture.
 GHOSTTY_LIB="${KEPHAL_GHOSTTY_VT_LIB:-}"
-if [[ -z "$GHOSTTY_LIB" && -f "$ROOT/bin/libghostty-vt.so" ]]; then
-  GHOSTTY_LIB="$ROOT/bin/libghostty-vt.so"
+if [[ -z "$GHOSTTY_LIB" ]]; then
+  GHOSTTY_LIB="$(/bin/sh "$ROOT/scripts/fetch-ghostty-vt.sh" --platform "linux-$TARGET_ARCH")"
 fi
-if [[ -n "$GHOSTTY_LIB" && -f "$GHOSTTY_LIB" ]]; then
+if [[ ! -f "$GHOSTTY_LIB" ]]; then
+  echo "error: libghostty-vt not found at $GHOSTTY_LIB" >&2
+  exit 1
+fi
+if [[ "$GHOSTTY_LIB" != "$USR_BIN/libghostty-vt.so" ]]; then
   cp -fL "$GHOSTTY_LIB" "$USR_BIN/libghostty-vt.so"
-  chmod 0755 "$USR_BIN/libghostty-vt.so"
 fi
+chmod 0755 "$USR_BIN/libghostty-vt.so"
 
 # 4. Bundle pure-Zig CEF 158 browser sidecar + Spotify CEF runtime.
 if [[ "$SKIP_BROWSER_BUNDLE" != "1" ]]; then

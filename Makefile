@@ -95,8 +95,11 @@ test-browser-engine:
 test-installer:
 	cd installer && zig build test --test-timeout $(TEST_TIMEOUT)
 
+# The rich terminal tests load libghostty-vt from KEPHAL_GHOSTTY_VT_LIB, else
+# the pinned build that scripts/fetch-ghostty-vt.sh downloads.
 test-gui:
 	@set -euo pipefail; \
+	KEPHAL_GHOSTTY_VT_LIB="$${KEPHAL_GHOSTTY_VT_LIB:-$$(/bin/sh scripts/fetch-ghostty-vt.sh)}"; export KEPHAL_GHOSTTY_VT_LIB; \
 	(cd gui && $(ZIG_ENV) zig build view-test -Dview-test=src/core/mod.zig $(ZIG_FLAGS) --test-timeout $(TEST_TIMEOUT)) & p1=$$!; \
 	(cd gui && $(ZIG_ENV) zig build view-test -Dview-test=src/rich/mod.zig $(ZIG_FLAGS) --test-timeout $(TEST_TIMEOUT)) & p2=$$!; \
 	rc=0; wait $$p1 || rc=1; wait $$p2 || rc=1; exit $$rc

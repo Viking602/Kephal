@@ -215,10 +215,10 @@ test "240 mixed entries only paint visible rows, preserve the reader, copy code,
     const old_height = list.rowHeight(1);
     try f.click(trace);
     try f.t.advance(260);
-    try expect(f.state.timeline.expanded.contains(trace));
+    try eq(true, f.state.timeline.step_choice.get(trace).?);
     try expect(list.rowHeight(1) > old_height + 20);
     try f.click(trace);
-    try expect(!f.state.timeline.expanded.contains(trace));
+    try eq(false, f.state.timeline.step_choice.get(trace).?);
     try f.apply(&rows, false, &approvals);
     try f.t.frame();
     try expect(list.scroll_y == 0 and !list.following_bottom);
@@ -1007,7 +1007,11 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
                 try strings("新会话", (try f.one()).rename_thread.Title);
             },
             1 => try strings("t", (try f.one()).archive_thread.ThreadID),
-            else => try strings("t", (try f.one()).delete_thread.ThreadID),
+            else => {
+                try eq(@as(usize, 0), f.actions.len);
+                try f.click(b.id("delete.confirm"));
+                try strings("t", (try f.one()).delete_thread.ThreadID);
+            },
         }
     }
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.archives")));
@@ -1016,6 +1020,53 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.archives")));
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(b.id("sidebar.row"), "arch")));
     _ = try f.region(thread);
+}
+test "thread menu Delete asks first, sends thread.delete only on confirm and refuses a thread with an active run" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const two = [_]b.p.Thread{ threads[0], .{ .ID = "busy", .ProjectID = "p", .Title = "Busy thread", .Runtime = "codex" } };
+    const busy_run = [_]b.p.Run{.{ .ID = "busy-run", .ThreadID = "busy", .State = "running" }};
+    try f.applyData(.{ .Projects = &projects, .Threads = &two, .Runs = &busy_run });
+    try f.start();
+    const openMenu = struct {
+        fn at(fx: *Fixture, thread_id: []const u8) !void {
+            const tile = try fx.region(b.keyId(b.id("sidebar.row"), thread_id));
+            try fx.t.ctx.feed(.{ .context = .{ .x = tile.x + 20, .y = tile.y + 8 } });
+            try fx.t.frame();
+        }
+    }.at;
+    // The menu shows Delete. A click opens the dialog and sends nothing.
+    try openMenu(&f, "t");
+    try expectShapedLabel(&f, try f.region(b.w.childId(b.id("thread.menu"), 2)), "Delete", .{ .px = 13 });
+    try f.click(b.w.childId(b.id("thread.menu"), 2));
+    try eq(@as(usize, 0), f.actions.len);
+    try expect(f.state.side.delete_confirm_open);
+    const dialog = try f.region(b.id("delete.confirm.pop"));
+    try expectLabel(&f, dialog, "Permanently delete this session?", 13, .semibold);
+    try expectLabel(&f, dialog, "Its messages and history cannot be restored.", 12, .regular);
+    // Cancel closes the dialog and sends nothing.
+    try f.click(b.id("delete.cancel"));
+    try eq(@as(usize, 0), f.actions.len);
+    try expect(!f.state.side.delete_confirm_open);
+    try f.t.frame();
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("delete.confirm")));
+    // Confirm sends thread.delete with the thread id, once.
+    try openMenu(&f, "t");
+    try f.click(b.w.childId(b.id("thread.menu"), 2));
+    try f.click(b.id("delete.confirm"));
+    try strings("t", (try f.one()).delete_thread.ThreadID);
+    try expect(!f.state.side.delete_confirm_open);
+    try f.t.frame();
+    try eq(@as(usize, 0), f.actions.len);
+    // A thread with an active run gets the stop-first message, no Delete button, and nothing is sent.
+    try openMenu(&f, "busy");
+    try f.click(b.w.childId(b.id("thread.menu"), 2));
+    try eq(@as(usize, 0), f.actions.len);
+    try expectLabel(&f, try f.region(b.id("delete.confirm.pop")), "Stop the run before you delete this session.", 12, .regular);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("delete.confirm")));
+    try f.click(b.id("delete.close"));
+    try eq(@as(usize, 0), f.actions.len);
+    try expect(!f.state.side.delete_confirm_open);
 }
 test "ask_user submits every selected option with the original approval digest, steer and stop use the current run" {
     var f = try Fixture.init();
@@ -1923,7 +1974,7 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     try eq(@as(f32, 26), active.h);
     try expectLabel(&f, active, "正在读取", 12.5, .medium);
     try expectShapedLabel(&f, active, "调用了 1 个工具", .{ .px = 11.5, .weight = .medium, .tnum = true });
-    try expect(f.state.timeline.reason_collapsed.contains(notes));
+    try eq(false, f.state.timeline.step_choice.get(notes).?);
     try f.click(first_tool);
     _ = try f.region(b.w.childId(first_tool, b.id("trace.step")));
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(second_tool, b.id("trace.step"))));
@@ -1976,7 +2027,7 @@ test "RTX 5070 settled receipt reveals default-open reasoning and separate tool 
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(first, b.id("trace.step"))));
     const notes = b.chat.entryKey("t", interleaved[0]);
     try f.click(notes);
-    try expect(f.state.timeline.reason_collapsed.contains(notes));
+    try eq(false, f.state.timeline.step_choice.get(notes).?);
     try eq(@as(f64, 30), f.state.timeline.list.rowHeight(1));
     var untimed = interleaved;
     for (&untimed) |*entry| {
@@ -2454,6 +2505,211 @@ test "sidebar splitter grabber pill persists in rail mode and restores via drag,
     try expect(!f.t.frameRequested() and f.t.ctx.next_wake_at == 0);
 }
 
+const FoldStage = enum { thinking, tool, reply };
+
+/// One streamed turn, event by event: reasoning 1, then tool 1, then the reply text.
+fn foldRows(stage: FoldStage, buf: *[3]b.p.Entry) []const b.p.Entry {
+    buf[0] = .{ .Seq = 1, .ID = "fold.r1", .RunID = "run", .Kind = "reasoning", .Text = "Read the parser first.", .Status = "streaming", .StartedAt = "2026-12-01T01:00:00Z" };
+    if (stage == .thinking) return buf[0..1];
+    buf[0].Status = "completed";
+    buf[0].EndedAt = "2026-12-01T01:00:02Z";
+    buf[1] = .{ .Seq = 2, .ID = "fold.t1", .RunID = "run", .Kind = "tool", .Title = "read_file", .Text = "{\"path\":\"src/parser.zig\"}", .Status = "running", .StartedAt = "2026-12-01T01:00:02Z" };
+    if (stage == .tool) return buf[0..2];
+    buf[1].Status = "completed";
+    buf[1].EndedAt = "2026-12-01T01:00:03Z";
+    buf[2] = .{ .Seq = 3, .ID = "fold.a1", .RunID = "run", .Kind = "assistant", .Title = "agy", .Text = "Parser fixed.", .EndedAt = "" };
+    return buf[0..3];
+}
+
+fn foldEvent(f: *Fixture, rows: []const b.p.Entry) !void {
+    try f.apply(rows, true, &.{});
+    try f.t.advance(600);
+}
+
+/// The reasoning body text is on screen at body size, not only as the folded title.
+fn reasoningOpen(f: *Fixture) bool {
+    expectLabel(f, rowRect(f, 1), "Read the parser first.", 13.5, .regular) catch return false;
+    return true;
+}
+
+fn toolOpen(f: *Fixture) bool {
+    _ = f.region(b.w.childId(b.chat.entryKey("t", .{ .ID = "fold.t1" }), b.id("trace.step"))) catch return false;
+    return true;
+}
+
+fn replyVisible(f: *Fixture) bool {
+    expectLabel(f, rowRect(f, 3), "Parser fixed.", 15, .regular) catch return false;
+    return true;
+}
+
+fn timelineJson(f: *Fixture) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, f.store.timeline, .{});
+}
+
+test "auto fold folds each finished step when the next item starts and keeps the reply visible" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.thinking, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try expect(reasoningOpen(&f));
+
+    try foldEvent(&f, foldRows(.tool, &buf));
+    try expect(!reasoningOpen(&f));
+    try eq(@as(f32, 30), f.state.timeline.list.rowHeight(1));
+    try expect(toolOpen(&f));
+
+    try f.apply(foldRows(.reply, &buf), true, &.{});
+    const before = try timelineJson(&f);
+    defer a.free(before);
+    try f.t.advance(600);
+    try expect(!reasoningOpen(&f));
+    try expect(!toolOpen(&f));
+    try expect(replyVisible(&f));
+    const after = try timelineJson(&f);
+    defer a.free(after);
+    try strings(before, after);
+}
+
+test "auto fold keeps a step open after the person opens it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.tool, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try expect(!reasoningOpen(&f));
+    try f.click(b.chat.entryKey("t", buf[0]));
+    try f.t.advance(600);
+    try expect(reasoningOpen(&f));
+
+    try foldEvent(&f, foldRows(.reply, &buf));
+    try expect(reasoningOpen(&f));
+    try expect(!toolOpen(&f));
+    try expect(replyVisible(&f));
+}
+
+test "auto fold keeps a running step folded after the person folds it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.tool, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try expect(toolOpen(&f));
+    try f.click(b.chat.entryKey("t", buf[1]));
+    try f.t.advance(600);
+    try expect(!toolOpen(&f));
+
+    var rows = buf;
+    rows[1].OutputHead = "pub fn parse";
+    try foldEvent(&f, rows[0..2]);
+    try expect(!toolOpen(&f));
+    try foldEvent(&f, foldRows(.reply, &buf));
+    try expect(!toolOpen(&f));
+}
+
+test "with auto fold off no step folds automatically" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    f.state.auto_fold = false;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.thinking, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try expect(reasoningOpen(&f));
+    try foldEvent(&f, foldRows(.tool, &buf));
+    try expect(reasoningOpen(&f));
+    try foldEvent(&f, foldRows(.reply, &buf));
+    try expect(reasoningOpen(&f));
+    try expect(replyVisible(&f));
+}
+
+test "auto fold above the viewport keeps the rows the person reads in place" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var approvals: [12]b.p.Approval = undefined;
+    var ids: [12][8]u8 = undefined;
+    for (&approvals, &ids, 0..) |*ap, *slot, i| {
+        ap.* = .{ .ThreadID = "t", .ID = try std.fmt.bufPrint(slot, "ask{d}", .{i}), .Digest = "d", .State = "pending", .Method = "shell", .Summary = "Allow this command?" };
+    }
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.thinking, &buf), true, &approvals);
+    try f.start();
+    try f.t.advance(600);
+    const list = &f.state.timeline.list;
+    try f.t.trackpad(820, 320, -360);
+    try f.t.endTrackpad(false);
+    try f.t.advance(600);
+    try expect(!list.following_bottom);
+    try expect(list.rowOffset(2) <= list.scroll_y);
+    const open_h = list.rowHeight(1);
+    // The reader looks at the lowest approval that is on screen.
+    var anchor: u64 = 0;
+    for (approvals) |ap| {
+        const key = b.keyId(b.keyId(b.keyId(b.id("ask"), ap.ID), "d"), "submit");
+        if (f.region(key)) |_| anchor = key else |_| {}
+    }
+    try expect(anchor != 0);
+    const y = (try f.region(anchor)).y;
+
+    try f.apply(foldRows(.tool, &buf), true, &approvals);
+    try f.t.frame();
+    try f.t.frame();
+    try eq(y, (try f.region(anchor)).y);
+    try f.t.advance(600);
+    try eq(y, (try f.region(anchor)).y);
+    // Rows above the viewport keep their old height until they paint again.
+    // Scroll back up: the reasoning step that folded off screen shows folded.
+    try f.t.trackpad(820, 320, -5000);
+    try f.t.endTrackpad(false);
+    try f.t.advance(600);
+    try expect(list.scroll_y == 0);
+    try expect(!reasoningOpen(&f));
+    try expect(list.rowHeight(1) < open_h);
+}
+
+test "auto fold keeps step state when the person opens the completed turn again" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.thinking, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try foldEvent(&f, foldRows(.tool, &buf));
+    try foldEvent(&f, foldRows(.reply, &buf));
+    try expect(!reasoningOpen(&f));
+    try expect(!toolOpen(&f));
+    // The person opens tool 1 while the reply streams. Reasoning 1 stays auto-folded.
+    try f.click(b.chat.entryKey("t", buf[1]));
+    try f.t.advance(600);
+    try expect(toolOpen(&f));
+
+    // The turn completes. The turn fold of the completed turn hides its steps.
+    var rows = buf;
+    rows[2].EndedAt = "2026-12-01T01:00:04Z";
+    try f.apply(&rows, false, &.{});
+    try f.t.advance(600);
+    const turn = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
+    try expect(!f.state.timeline.expanded.contains(turn));
+    try expect(!toolOpen(&f));
+
+    // The person opens the turn again. Each step keeps the state it had during the run.
+    try f.click(turn);
+    try f.t.advance(600);
+    try expect(f.state.timeline.expanded.contains(turn));
+    try expect(!reasoningOpen(&f));
+    try expect(toolOpen(&f));
+    try expect(replyVisible(&f));
+}
+
 test "surface names round trip and a terminal session never takes a project" {
     for (std.enums.values(b.Surface)) |s| try eq(s, b.Surface.parse(s.name()).?);
     try eq(@as(?b.Surface, null), b.Surface.parse("cli"));
@@ -2605,4 +2861,36 @@ test "terminal sidebar is absent until opened and keeps the Desktop sidebar stat
     f.state.surface = .desktop;
     try f.t.frame();
     try expect(f.state.side.mode == .rail and !f.state.side.terminal_open);
+}
+
+test "model picker shows OpenCode only when the runtime probe reports it" {
+    const models = @import("model_catalog.zig");
+    for ([_]bool{ true, false }) |installed| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        // The two probe shapes the daemon sends: a found CLI with its model list, and a missing CLI.
+        const oc: b.p.RuntimeInfo = if (installed)
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = true, .Version = "2.4.5", .Models = &.{.{ .id = "opencode/big-pickle", .name = "opencode/big-pickle" }} }
+        else
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = false, .Diagnostic = "OpenCode CLI executable was not found in PATH (tried: opencode)." };
+        const providers = [_]b.p.RuntimeInfo{
+            .{ .ID = "codex", .Name = "OpenAI", .Available = true, .Models = &.{.{ .id = "core-model", .name = "Core" }} },
+            oc,
+        };
+        f.state.runtimes = &providers;
+        try f.applyData(.{ .Projects = &projects, .Threads = &threads });
+        try f.start();
+        try f.t.keyDown(@fromBackingInt('M'), .{ .ctrl = true });
+        try f.t.frame();
+        try f.t.advance(260);
+        _ = try f.region(b.id("model.pop"));
+        _ = try f.region(models.Catalog.groupKey("codex", false));
+        const rail_key = models.Catalog.groupKey("opencode", false);
+        if (installed) {
+            try f.click(rail_key);
+            _ = try f.region(modelId("opencode", "opencode/big-pickle", ""));
+        } else {
+            try std.testing.expectError(error.MissingVisibleControl, f.region(rail_key));
+        }
+    }
 }

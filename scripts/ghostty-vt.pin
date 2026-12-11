@@ -1,0 +1,17 @@
+# libghostty-vt pin. The built-in terminal of kephal-gui loads this library at run
+# time (gui/src/rich/terminal_vt.zig). scripts/fetch-ghostty-vt.sh and
+# scripts/fetch-ghostty-vt.ps1 download one file from this list and check its SHA-256.
+#
+# Source: the Ghostty commit below. Builds: MyGo release libghostty-vt-befcdfd2c3a1,
+# the same files that github.com/egoist/mygo v1.0.0-beta.2 pins in
+# plugins/terminal/mygo-plugin.json.
+# To update: change the version, the source and every platform line together.
+version befcdfd2c3a1cb24d9ec886e93c95b2b5daa7028
+source https://github.com/ghostty-org/ghostty/tree/befcdfd2c3a1cb24d9ec886e93c95b2b5daa7028
+# platform file-name sha256 url
+linux-amd64 libghostty-vt.so 9dcd8af0de67778a561f436cb673a9fb1738be8fa00849dad49606baed1e57d7 https://github.com/egoist/mygo/releases/download/libghostty-vt-befcdfd2c3a1/libghostty-vt-linux-amd64.so
+linux-arm64 libghostty-vt.so fb163f8f123206956751f1c4f0303b40899513b7dc171a8ab8d85ba7cd541bc0 https://github.com/egoist/mygo/releases/download/libghostty-vt-befcdfd2c3a1/libghostty-vt-linux-arm64.so
+darwin-amd64 libghostty-vt.dylib 421e98d2683b39555209c59395655b4a217da0382e7669c92f6dff3949832664 https://github.com/egoist/mygo/releases/download/libghostty-vt-befcdfd2c3a1/libghostty-vt-darwin-amd64.dylib
+darwin-arm64 libghostty-vt.dylib 6f385d3221f8c776ba40530db9baf8c71478907897959849896eeb0ddbf16b41 https://github.com/egoist/mygo/releases/download/libghostty-vt-befcdfd2c3a1/libghostty-vt-darwin-arm64.dylib
+windows-amd64 ghostty-vt.dll 53e8e2dd979702e8f2c48107af19be5a76efc2e88eb7cf1097218e899665da41 https://github.com/egoist/mygo/releases/download/libghostty-vt-befcdfd2c3a1/libghostty-vt-windows-amd64.dll
+windows-arm64 ghostty-vt.dll de56a362f12cce8be38e883ffc8aec90a890e0574eb73aac6e833a60fda26064 https://github.com/egoist/mygo/releases/download/libghostty-vt-befcdfd2c3a1/libghostty-vt-windows-arm64.dll

@@ -258,7 +258,7 @@ pub const Store = struct {
 
     /// Raw-JSON array query helper: reads single BLOB/TEXT column straight into `[]u8`
     /// with ZERO JSON unmarshal and ZERO reflection marshal!
-    fn queryRawJsonArray(self: *Store, sql: []const u8, binds: []const []const u8) ![]u8 {
+    pub fn queryRawJsonArray(self: *Store, sql: []const u8, binds: []const []const u8) ![]u8 {
         var stmt: ?*sqlite.Stmt = null;
         if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
         defer _ = sqlite.sqlite3_finalize(stmt.?);
@@ -355,6 +355,55 @@ pub const Store = struct {
         _ = sqlite.sqlite3_bind_int64(stmt.?, 3, seq);
         try sqlite.bindBlob(stmt.?, 4, json_data);
         try sqlite.bindText(stmt.?, 5, run_id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// Insert or update one approval row. `cachedApprovals` lists the rows whose
+    /// state is `pending`; any other state takes the row off the approval cards.
+    pub fn upsertApproval(self: *Store, id: []const u8, run_id: []const u8, state: []const u8, json_data: []const u8) !void {
+        const sql = "INSERT INTO approvals(id,run_id,state,data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, data=excluded.data";
+        try self.execWrite(sql, &.{ id, run_id, state }, json_data);
+        self.cache.approvals.invalidate(self.allocator);
+    }
+
+    /// Store an artifact body that belongs to a run.
+    pub fn insertArtifact(self: *Store, id: []const u8, run_id: []const u8, json_data: []const u8) !void {
+        try self.execWrite("INSERT INTO artifacts(id,run_id,data) VALUES(?,?,?)", &.{ id, run_id }, json_data);
+    }
+
+    /// The next free revision number of a published artifact name in a thread.
+    pub fn nextArtifactRevision(self: *Store, thread_id: []const u8, name: []const u8) !i64 {
+        const sql = "SELECT COALESCE(MAX(revision),0)+1 FROM published_artifacts WHERE thread_id=? AND name=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        try sqlite.bindText(stmt.?, 2, name);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return error.SqliteStepFailed;
+        return sqlite.sqlite3_column_int64(stmt.?, 0);
+    }
+
+    /// Publish an artifact as revision `revision` of `name` in `thread_id`.
+    pub fn insertPublishedArtifact(self: *Store, thread_id: []const u8, name: []const u8, revision: i64, artifact_id: []const u8, json_data: []const u8) !void {
+        const sql = "INSERT INTO published_artifacts(thread_id,name,revision,artifact_id,data) VALUES(?,?,?,?,?)";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        try sqlite.bindText(stmt.?, 2, name);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 3, revision);
+        try sqlite.bindText(stmt.?, 4, artifact_id);
+        try sqlite.bindBlob(stmt.?, 5, json_data);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// Run one write statement: `texts` bind to the first parameters, `blob` to the last.
+    fn execWrite(self: *Store, sql: []const u8, texts: []const []const u8, blob: []const u8) !void {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        for (texts, 0..) |t, i| try sqlite.bindText(stmt.?, @intCast(i + 1), t);
+        try sqlite.bindBlob(stmt.?, @intCast(texts.len + 1), blob);
         if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
     }
 
@@ -575,31 +624,79 @@ pub const Store = struct {
         _ = sqlite.sqlite3_step(stmt.?);
     }
 
-    /// Remove a single thread and all its child SQLite records (matching Go `DeleteThread`).
-    pub fn deleteThread(self: *Store, id: []const u8) !void {
-        const exists = try self.getThreadJsonAlloc(id);
-        if (exists) |buf| self.allocator.free(buf) else return error.NotFound;
+    /// Every row a thread owns, children before parents so each statement holds under
+    /// `foreign_keys=ON`. Each statement binds the thread id once, as `?1`.
+    /// Rows of other threads that point at this thread's tasks, runs or artifacts go too.
+    /// `blobs` rows stay: they are content-addressed and shared; only the `thread_blobs` links go.
+    /// DAG history stays: an attempt or node state that used the thread loses the link instead.
+    const thread_owned_rows = [_][]const u8{
+        "DELETE FROM mailbox_notes WHERE sender_thread_id=?1 OR target_thread_id=?1 OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1)",
+        "DELETE FROM messages WHERE sender_thread_id=?1 OR target_thread_id=?1 OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1)",
+        "DELETE FROM reviews WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1) OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1)",
+        "DELETE FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1",
+        "DELETE FROM published_artifacts WHERE thread_id=?1 OR artifact_id IN (SELECT id FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1))",
+        "DELETE FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM outbox WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM leases WHERE thread_id=?1 OR run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM run_usage WHERE thread_id=?1 OR run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "UPDATE dag_node_states SET last_run_id='' WHERE last_run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "UPDATE dag_node_attempts SET thread_id='', run_id='' WHERE thread_id=?1 OR run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM events WHERE thread_id=?1",
+        "DELETE FROM timeline WHERE thread_id=?1",
+        "DELETE FROM timeline_chunks WHERE thread_id=?1",
+        "DELETE FROM thread_blobs WHERE thread_id=?1",
+        "DELETE FROM runs WHERE thread_id=?1",
+        "DELETE FROM threads WHERE id=?1",
+    };
 
-        self.execDeleteBind("DELETE FROM mailbox_notes WHERE sender_thread_id=? OR target_thread_id=?", &.{ id, id });
-        self.execDeleteBind("DELETE FROM messages WHERE sender_thread_id=? OR target_thread_id=?", &.{ id, id });
-        self.execDeleteBind("DELETE FROM reviews WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{id});
-        self.execDeleteBind("DELETE FROM tasks WHERE source_thread_id=? OR target_thread_id=? OR worker_thread_id=?", &.{ id, id, id });
-        self.execDeleteBind("DELETE FROM published_artifacts WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{id});
-        self.execDeleteBind("DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{id});
-        self.execDeleteBind("DELETE FROM outbox WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{id});
-        self.execDeleteBind("DELETE FROM leases WHERE thread_id=? OR run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{ id, id });
-        self.execDeleteBind("DELETE FROM timeline WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM timeline_chunks WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM run_usage WHERE thread_id=? OR run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{ id, id });
-        self.execDeleteBind("DELETE FROM thread_blobs WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM runs WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM threads WHERE id=?", &.{id});
+    /// Permanently delete one thread and every row it owns, in one transaction.
+    /// A thread with an active run is refused with `error.ThreadRunning` and stays complete.
+    /// Subagent worker threads stay: they are threads of their own in the list.
+    pub fn deleteThread(self: *Store, id: []const u8) !void {
+        try sqlite.exec(self.db, "BEGIN IMMEDIATE");
+        errdefer sqlite.exec(self.db, "ROLLBACK") catch {};
+        if (!try self.hasRow("SELECT 1 FROM threads WHERE id=?1", id)) return error.NotFound;
+        if (try self.hasRow("SELECT 1 FROM runs WHERE thread_id=?1 AND state IN ('dispatching','running','cancelling','needs_reconcile')", id))
+            return error.ThreadRunning;
+        for (thread_owned_rows) |sql| try self.stepBound(sql, id);
+        try sqlite.exec(self.db, "COMMIT");
 
         self.cache.threads.invalidate(self.allocator);
         self.cache.runs.invalidate(self.allocator);
         self.cache.approvals.invalidate(self.allocator);
         self.cache.tasks.invalidate(self.allocator);
+        self.deleteArchiveFile(id);
+    }
+
+    fn hasRow(self: *Store, sql: []const u8, id: []const u8) !bool {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        return switch (sqlite.sqlite3_step(stmt.?)) {
+            sqlite.ROW => true,
+            sqlite.DONE => false,
+            else => error.SqliteStepFailed,
+        };
+    }
+
+    fn stepBound(self: *Store, sql: []const u8, id: []const u8) !void {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// The cold-tier `.karc` copy of a deleted thread's timeline (read by `readArchiveBytesAlloc`).
+    fn deleteArchiveFile(self: *Store, thread_id: []const u8) void {
+        if (self.dir.len == 0 or std.mem.eql(u8, self.dir, ":memory:") or !isSafeArchiveThreadId(thread_id)) return;
+        const fname = std.fmt.allocPrint(self.allocator, "{s}.karc", .{thread_id}) catch return;
+        defer self.allocator.free(fname);
+        const path = std.fs.path.join(self.allocator, &.{ self.dir, "archives", fname }) catch return;
+        defer self.allocator.free(path);
+        std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
     }
 
     /// Remove a project and all its associated threads from SQLite (never touches files on disk).
@@ -749,7 +846,7 @@ pub const Store = struct {
                 \\SELECT COALESCE(t.summary_json, t.data) FROM threads t
                 \\WHERE COALESCE(json_extract(CAST(t.data AS TEXT),'$.Role'),'') NOT IN ('dag-node','dag-node-readonly')
                 \\ORDER BY t.ordinal DESC
-                ,
+            ,
                 &.{},
             );
             self.cache.threads.valid = true;
@@ -764,7 +861,7 @@ pub const Store = struct {
                 \\WHERE state IN ('dispatching','running','cancelling','needs_reconcile','queued')
                 \\   OR id IN (SELECT id FROM runs ORDER BY ordinal DESC LIMIT 256)
                 \\ORDER BY ordinal DESC
-                ,
+            ,
                 &.{},
             );
             self.cache.runs.valid = true;
@@ -1183,7 +1280,17 @@ pub const Store = struct {
 
         const now_sec = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
         const today_lt = UsageLocalTime.from(now_sec) orelse UsageLocalTime{
-            .second = 0, .minute = 0, .hour = 0, .day = 1, .month = 0, .year = 126, .weekday = 4, .yearday = 0, .dst = 0, .offset = 0, .zone = null,
+            .second = 0,
+            .minute = 0,
+            .hour = 0,
+            .day = 1,
+            .month = 0,
+            .year = 126,
+            .weekday = 4,
+            .yearday = 0,
+            .dst = 0,
+            .offset = 0,
+            .zone = null,
         };
         const today_civil = daysFromCivil(today_lt.year + 1900, @intCast(today_lt.month + 1), @intCast(today_lt.day));
         const start_civil = today_civil - 29;

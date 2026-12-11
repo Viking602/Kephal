@@ -43,6 +43,7 @@ pub const Prefs = struct {
     SettledCollapsed: bool = true,
     ProjectsCollapsed: bool = false,
     ReduceMotion: bool = false,
+    AutoFoldSteps: bool = true,
     ReduceTransparency: bool = false,
     GlassTransparency: ?i32 = null,
     Wallpaper: []const u8 = "",

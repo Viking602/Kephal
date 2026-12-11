@@ -23,6 +23,7 @@ const sched = @import("sched.zig");
 const catalog = @import("catalog.zig");
 const dagstore = @import("../store/dag.zig");
 const workspace = @import("../workspace/workspace.zig");
+const thread_lock = @import("../runtime/thread_lock.zig");
 const Daemon = @import("../core/actor.zig").Daemon;
 const Store = @import("../store/db.zig").Store;
 const Allocator = std.mem.Allocator;
@@ -110,11 +111,11 @@ pub const Job = struct {
     }
 };
 
-/// POSIX only. On Windows a node has no process group (see report: open item).
+/// SIGKILL the process group of a shell node through the same helper that
+/// run.cancel uses for runtime children. POSIX only: on Windows a node has no
+/// process group (see report: open item), and Child.Id is a handle there.
 fn killGroup(pgid: i32) void {
-    if (builtin.os.tag == .windows) return;
-    if (pgid <= 0) return;
-    _ = std.c.kill(-pgid, std.c.SIG.KILL);
+    if (builtin.os.tag != .windows) thread_lock.killCancelledGroup(pgid);
 }
 
 const NodeExtra = struct {
@@ -851,7 +852,7 @@ fn runShell(j: *Job) Outcome {
         .stdin = .ignore,
         .stdout = .{ .file = log },
         .stderr = .{ .file = log },
-        .pgid = if (builtin.os.tag == .windows) null else 0,
+        .pgid = thread_lock.child_pgid,
     }) catch |e| {
         log.close(io);
         return fail(ja, "spawn", e);

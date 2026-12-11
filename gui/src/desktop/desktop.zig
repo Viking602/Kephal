@@ -24,7 +24,14 @@ pub const Config = struct {
     persist: bool = true,
     /// Launch override for this window. It wins over prefs and is never written to prefs.
     surface: ?wb.Surface = null,
+    /// Called once, at the first terminal output in `.terminal` (the `terminal.first_output` start mark).
+    on_first_terminal_output: ?*const fn () void = null,
 };
+
+/// The surface of a new window: the launch override, then `Prefs.Surface`, then the `CLIMode` fallback.
+pub fn startSurface(launch: ?wb.Surface, prefs: app.prefs.Prefs) wb.Surface {
+    return launch orelse wb.Surface.parse(prefs.Surface) orelse if (prefs.CLIMode) .cli else .desktop;
+}
 const Wave = struct { old: u64, new: u64 = 0, new_canvas: u64 = 2, start: f64, origin: [2]f32 };
 const Appearance = @import("kit_appearance").Appearance;
 
@@ -87,6 +94,9 @@ pub const Desktop = struct {
     os_fonts_pending: []const Str = &.{},
     custom_wallpapers: []settings.CustomWallpaper = &.{},
     was_connected: bool = false,
+    /// Set at each entry to `.terminal` and at each connection in `.terminal`.
+    /// The next `tern.status` reply clears it (see `ensureTerminalSession`).
+    terminal_ensure: bool = false,
     disconnect_retry_clicked: bool = false,
     toast: [384]u8 = undefined,
     toast_len: usize = 0,
@@ -133,7 +143,7 @@ pub const Desktop = struct {
         if (renderer != null) work.images = wb.image_lightbox.ImageCache.init(a, io);
         work.side.width = std.math.clamp(prefs.value.Sidebar, 160, 640);
         work.side.mode = if (prefs.value.SidebarHidden or prefs.value.SidebarRail) .rail else .expanded;
-        work.surface = config.surface orelse wb.Surface.parse(prefs.value.Surface) orelse if (prefs.value.CLIMode) .cli else .desktop;
+        work.surface = startSurface(config.surface, prefs.value);
         if (config.surface == null) {
             prefs.value.Surface = work.surface.name();
             prefs.value.CLIMode = work.surface.usesSessions();
@@ -172,6 +182,7 @@ pub const Desktop = struct {
             .system_dark = appearance.dark,
             .system_reduce_motion = appearance.reduce_motion,
             .attachment = std.fmt.bytesToHex(nonce, .lower),
+            .terminal_ensure = work.surface == .terminal,
             .notifications = notifications.Engine.init(a),
             .mermaid_cache = mermaid_cache,
         };
@@ -930,6 +941,7 @@ pub const Desktop = struct {
     pub fn setSurface(d: *Desktop, next: wb.Surface) !void {
         const cli = next.usesSessions();
         const reload_files = cli and d.releaseWorkspaceTerminal();
+        d.terminal_ensure = next == .terminal and (d.terminal_ensure or d.work.surface != .terminal);
         if (cli) {
             d.work.drawer_open = false;
             d.prefs.value.ShowChecks = false;
@@ -939,6 +951,16 @@ pub const Desktop = struct {
         if (cli) try data.refreshCli(d);
         try d.switchMode(.chat);
         if (reload_files) try data.loadPane(d);
+    }
+    /// Starts 1 shell when terminal mode has no session. Only an armed `terminal_ensure`
+    /// starts it, so a shell exit that leaves 0 tabs shows the empty state.
+    pub fn ensureTerminalSession(d: *Desktop) !void {
+        if (!d.terminal_ensure) return;
+        d.terminal_ensure = false;
+        if (d.work.surface == .terminal and d.work.cli_tabs.len == 0) try d.spawnShell();
+    }
+    fn spawnShell(d: *Desktop) !void {
+        try actions.workAction(d, .{ .cli_spawn = .{ .project_id = "", .agent = "shell", .prompt = "" } });
     }
     pub fn toggleDrawer(d: *Desktop) !void {
         d.work.drawer_open = !d.work.drawer_open;
@@ -955,6 +977,9 @@ pub const Desktop = struct {
         d.changed();
         try data.loadPane(d);
     }
+    fn appChord(key: ui.platform.Key) bool {
+        return if (@import("builtin").os.tag == .macos) key.super else key.shift;
+    }
     pub fn shortcut(d: *Desktop, key: ui.platform.Key) !bool {
         if (key.code == 27) {
             if (d.work.lightbox.open) d.work.lightbox.close() else if (d.modal.picker.open) d.modal.picker.open = false else if (d.modal.palette.open) d.modal.palette.open = false else if (d.modal.menu != null) d.modal.menu = null else if (d.modal.open) {
@@ -963,6 +988,12 @@ pub const Desktop = struct {
             } else return false;
         } else if (key.primary() and !key.alt and !d.work.lightbox.open) {
             if (key.repeated) return false;
+            // Terminal mode gives a plain Ctrl chord to the shell. App chords need Shift (Cmd on macOS).
+            const pty_keys = d.work.surface.chrome().plain_ctrl_to_pty;
+            if (pty_keys and !appChord(key)) switch (key.code) {
+                'K', 'B', 'J', 'N', 0xdc => return false,
+                else => {},
+            };
             switch (key.code) {
                 'K' => try d.modal.showPalette(),
                 0xbc => try d.settingsTab(.appearance),
@@ -971,9 +1002,10 @@ pub const Desktop = struct {
                     d.work.side.expand_in_compact = d.work.side.mode == .expanded;
                     d.work.side.rail_flyout_project = null;
                 },
-                'J' => try d.toggleDrawer(),
-                0xdc => try d.togglePane(),
-                'N' => if (d.work.surface.usesSessions()) return false else try actions.workAction(d, .{ .new_thread = d.store.active_project }),
+                // Terminal mode has no drawer and no workspace pane.
+                'J' => if (!pty_keys) try d.toggleDrawer(),
+                0xdc => if (!pty_keys) try d.togglePane(),
+                'N' => if (pty_keys) try d.spawnShell() else if (d.work.surface.usesSessions()) return false else try actions.workAction(d, .{ .new_thread = d.store.active_project }),
                 else => return false,
             }
         } else return false;
@@ -1224,6 +1256,7 @@ pub const Desktop = struct {
         d.studio.language = d.modal.language();
         c.is_zh = d.modal.language() != .en;
         d.work.chat_font_size = num(d.prefs.value.chatFontSize());
+        d.work.auto_fold = d.prefs.value.AutoFoldSteps;
         c.text.preferred_sans = c.text.familyIndex(d.prefs.value.UIFont);
         c.text.preferred_mono = c.text.familyIndex(d.prefs.value.CodeFont);
         c.scheduler.reduce_motion = reduce_motion;

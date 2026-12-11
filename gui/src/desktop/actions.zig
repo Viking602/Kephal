@@ -58,7 +58,8 @@ pub fn attachToQueueEditNamed(d: *D, path: Str, name: Str) !void {
     });
     d.c.requestFrame();
 }
-fn projectSelect(d: *D, id: Str) !void {
+/// Selects the first thread of the project that is not archived, or a new blank session.
+pub fn projectSelect(d: *D, id: Str) !void {
     if (d.store.snapshot) |snap| for (snap.value.Threads orelse &.{}) |thread| if (same(thread.ProjectID, id) and !thread.Archived) return d.select(id, thread.ID);
     try d.select(id, "");
 }
@@ -775,6 +776,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .set_reduce_motion => |v| pref.ReduceMotion = v,
         .set_reduce_transparency => |v| pref.ReduceTransparency = v,
         .set_chat_font_size => |v| pref.ChatFontSize = v,
+        .set_auto_fold => |v| pref.AutoFoldSteps = v,
         .set_ui_font => |v| pref.UIFont = try d.own(v),
         .set_code_font => |v| pref.CodeFont = try d.own(v),
         .set_diff_split => |v| {
