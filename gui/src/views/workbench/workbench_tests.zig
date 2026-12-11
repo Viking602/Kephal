@@ -166,7 +166,7 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
         const md = rowRect(&f, 2);
         const trace = rowRect(&f, 3);
         const orb = rowRect(&f, 3);
-        const areas = [_]b.R{ rect(10, 10, 1420, 40), rect(10, 60, 264, 830), rect(md.x, md.y, md.w, 90), rect(md.x, md.bottom() - 89, md.w, 70), rect(trace.x, trace.y, trace.w, 38), rect(orb.x + 9, orb.y + 5, 24, 24), f.state.compose.dock_rect, rect(0, 0, 1420, 5), try f.region(b.w.childId(b.id("cli.switch"), 0)), try f.region(b.keyId(b.id("sidebar.row"), "t")) };
+        const areas = [_]b.R{ rect(10, 10, 1420, 40), rect(10, 60, 264, 830), rect(md.x, md.y, md.w, 90), rect(md.x, md.bottom() - 89, md.w, 70), rect(trace.x, trace.y, trace.w, 38), rect(orb.x + 9, orb.y + 5, 24, 24), f.state.compose.dock_rect, rect(0, 0, 1420, 5), try f.region(b.id("mode.chip")), try f.region(b.keyId(b.id("sidebar.row"), "t")) };
         for (areas, 0..) |area, j| {
             const hash = try signature(f.t, px, area);
             for (previous[0..i]) |older| try expect(older[j] != hash);
@@ -843,12 +843,12 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     try f.start();
     f.t.scale = 1.5;
     try f.t.frame();
-    for ([_][]const u8{ "桌面", "终端" }, 0..) |label, i| {
-        const r = try f.region(b.w.childId(b.id("cli.switch"), i));
-        try expectLabel(&f, r, label, 11.5, if (i == 0) b.weight(640) else b.weight(520));
-        try expect(r.h == 23);
-    }
-    try f.click(b.w.childId(b.id("cli.switch"), 1));
+    const chip = try f.region(b.id("mode.chip"));
+    try expectLabel(&f, chip, "桌面", 11.5, b.weight(600));
+    try expect(chip.h == 26);
+    try f.click(b.id("mode.chip"));
+    try f.t.advance(300);
+    try f.click(b.w.childId(b.id("mode.menu"), 1));
     try eq(b.Surface.cli, (try f.one()).set_surface);
     try f.click(b.id("hud.open"));
     try expect((try f.one()) == .refresh_quotas);
