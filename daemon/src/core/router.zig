@@ -64,6 +64,16 @@ pub const Subsystems = struct {
     pub fn attach(self: *Subsystems, d: *Daemon) void {
         self.daemon = d;
         d.setExtraRouter(self, route);
+        d.setBlockingRouter(routeBlocking);
+    }
+
+    /// Runs a registry method marked `.blocking` without `actor_mu`. Returns null for
+    /// every other method, so the actor continues with its locked path.
+    pub fn routeBlocking(ctx: *anyopaque, method: []const u8, command_id: []const u8, params_json: []const u8) anyerror!?[]u8 {
+        const self: *Subsystems = @ptrCast(@alignCast(ctx));
+        const handle = rpc.findBlocking(method) orelse return null;
+        const d = self.daemon orelse return error.RouterNotAttached;
+        return try handle(&.{ .a = self.allocator, .daemon = d, .subs = self, .command_id = command_id, .params_json = params_json });
     }
 
     pub fn route(ctx: *anyopaque, method: []const u8, command_id: []const u8, params_json: []const u8) anyerror!?[]u8 {
