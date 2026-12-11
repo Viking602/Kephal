@@ -26,7 +26,7 @@ fn runtimeFrom(e: b.p.Entry, model: []const u8) []const u8 {
     if (b.contains(e.Title, "invoke_subagent")) return "agy";
     if (b.contains(model, "gemini")) return "gemini";
     if (t.oneOf(e.Title, &.{ "agent", "task" })) return "claude";
-    if (t.oneOf(e.Title, &.{ "codex", "agy", "dim", "pi", "claude", "research" })) return e.Title;
+    if (t.oneOf(e.Title, &.{ "codex", "agy", "dim", "pi", "opencode", "claude", "research" })) return e.Title;
     return "";
 }
 
@@ -235,7 +235,7 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expand
     return height;
 }
 
-pub const RunnerFilter = enum { all, claude, codex, agy, pi, dim };
+pub const RunnerFilter = enum { all, claude, codex, agy, pi, dim, opencode };
 pub const StatusFilter = enum { all, running, completed, failed };
 
 pub const DrawerState = struct {
@@ -315,6 +315,7 @@ fn matchesRunner(filter: RunnerFilter, runtime: []const u8) bool {
         .agy => b.same(canon, "agy"),
         .pi => b.same(canon, "pi"),
         .dim => b.same(canon, "dim"),
+        .opencode => b.same(canon, "opencode"),
     };
 }
 
@@ -449,6 +450,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
         .{ .f = .agy, .en = "AGY", .zh = "AGY" },
         .{ .f = .pi, .en = "Pi", .zh = "Pi" },
         .{ .f = .dim, .en = "Dim", .zh = "Dim" },
+        .{ .f = .opencode, .en = "OpenCode", .zh = "OpenCode" },
     };
     var fx = panel.x + 12;
     var runner_rects: [runner_opts.len]?b.R = @splat(null);
@@ -650,4 +652,11 @@ test "subagent drawer reserves the conversation and slides by its own size" {
     try std.testing.expect(!dock.bottom);
     try std.testing.expectEqual(@as(f32, 652), dock.conversation.w);
     try std.testing.expectEqual(@as(f32, 340), dock.panel.w);
+}
+
+test "subagent runner filter and runtime name include OpenCode" {
+    try std.testing.expect(matchesRunner(.opencode, "opencode"));
+    try std.testing.expect(matchesRunner(.opencode, "oc"));
+    try std.testing.expect(!matchesRunner(.opencode, "codex"));
+    try std.testing.expectEqualStrings("opencode", runtimeFrom(.{ .Title = "opencode" }, ""));
 }
