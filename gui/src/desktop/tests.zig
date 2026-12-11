@@ -94,7 +94,7 @@ test "GUI and CLI, bottom terminal and changes route to distinct island surfaces
         \\{"Projects":[{"ID":"p","Path":"repo","Branch":"main"}],"Threads":[{"ID":"t","ProjectID":"p","Title":"Pull latest","Worktree":"worktree"}]}
     ), "t");
     _ = try f.frame();
-    try actions.workAction(d, .{ .set_cli_mode = true });
+    try actions.workAction(d, .{ .set_surface = .cli });
     _ = try f.frame();
     try t.expect(d.prefs.value.CLIMode and d.stageTerminal());
     try t.expect(!d.work.workspace_open and d.work.cli_terminal_rect.isEmpty() and d.pane.terminal.viewport.isEmpty());
@@ -149,7 +149,7 @@ test "GUI and CLI, bottom terminal and changes route to distinct island surfaces
     }
     try t.expectEqual(@as(usize, 1), island_blurs);
 
-    try d.setCLIMode(true);
+    try d.setSurface(.cli);
     try actions.workAction(d, .{ .cli_select_tab = "vpty-1" });
     _ = try f.frame();
     try t.expect(d.terminal_is_cli and d.pane.terminal.hide_header);
@@ -800,7 +800,7 @@ test "desktop terminal slider and font edits preserve the full saved transparenc
     defer t.allocator.free(path);
     var d = try D.init(t.allocator, t.io, .{ .dir = path, .persist = true }, null);
     defer d.deinit();
-    var terminal: root.settings.Terminal = .{ .background_transparency = 0, .cli_mode = true };
+    var terminal: root.settings.Terminal = .{ .background_transparency = 0 };
     try actions.settingsAction(&d, .{ .set_terminal = terminal });
     try d.flush();
     terminal.background_transparency = null;
@@ -816,7 +816,6 @@ test "desktop terminal slider and font edits preserve the full saved transparenc
     try t.expectEqual(9, percent.get("future").?.integer);
     try t.expectEqual(37, style.get("CursorOpacity").?.object.get("Value").?.integer);
     try t.expectEqual(18, saved.value.terminalStyle().size);
-    try t.expect(saved.value.CLIMode);
 }
 
 test "terminal appearance projects Go and legacy JSON into the live terminal" {
@@ -914,7 +913,7 @@ test "desktop routes CLI and GUI terminal attach, stream, input, resize and rest
     var d = try queuedDesktop(tmp.dir);
     defer d.deinit();
     try d.store.select("project", "gui");
-    try d.setCLIMode(true);
+    try d.setSurface(.cli);
     const status = try expectRequest(&d, "tern.status", null);
     _ = try expectRequest(&d, "tern.config.get", .{ .force = false });
     try reply(&d, status, "tern.status", "null", cli_status);
@@ -949,7 +948,7 @@ test "desktop routes CLI and GUI terminal attach, stream, input, resize and rest
     try actions.workAction(&d, .{ .cli_select_tab = "ext-1" });
     _ = try expectRequest(&d, "tern.focus", .{ .block_id = "ext-1" });
     try t.expect(!d.terminalVisible() and d.pane.terminal.terminal == null);
-    d.work.cli_mode = false;
+    d.work.surface = .desktop;
     d.work.workspace_open = true;
     d.pane.tab = .terminal;
     try actions.workspaceAction(&d, .terminal_restart);
@@ -983,7 +982,7 @@ test "CLI launch, mutation replies and events refresh status and terminal contro
     defer tmp.cleanup();
     var d = try queuedDesktop(tmp.dir);
     defer d.deinit();
-    d.work.cli_mode = true;
+    d.work.surface = .cli;
     d.scope_start = 100;
     try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
     _ = try expectRequest(&d, "tern.status", null);
@@ -1268,7 +1267,7 @@ test "Isolated desktop daemon round trips and active backend replacement" {
     try waitFor(&d, .cli_and_provider_saved, 0);
     try actions.deleteProvider(&d, "desktop-fixture");
     try waitFor(&d, .provider_deleted, 0);
-    try d.setCLIMode(true);
+    try d.setSurface(.cli);
     try actions.workAction(&d, .{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = d.store.active_project } });
     try waitFor(&d, .cli_stream, 0);
     try actions.workspaceAction(&d, .{ .terminal_input = "echo WAVE2-PTY\r" });
@@ -1527,7 +1526,7 @@ test "desktop notifications report OS denied state, localized test toasts, and c
 
     // 4. Deferred click before snapshot arrives resolves once snapshot hydrates the thread.
     d.modal.open = true;
-    d.work.cli_mode = true;
+    d.work.surface = .cli;
     d.notifications.recordClick("kephal-notify|t-target|completed|run-77");
     d.drainNotifications();
     try t.expectEqualStrings("t-target", d.notifications.peekPendingThread().?);
@@ -1537,7 +1536,7 @@ test "desktop notifications report OS denied state, localized test toasts, and c
     ), "");
     d.consumePendingNotifiedThread();
     try t.expect(d.notifications.peekPendingThread() == null);
-    try t.expect(!d.modal.open and !d.work.cli_mode);
+    try t.expect(!d.modal.open and d.work.surface == .desktop);
     try t.expectEqualStrings("t-target", d.store.active_thread);
 }
 
@@ -1551,8 +1550,8 @@ test "terminal can open in CLI mode and Workspace panel even with zero projects"
     try t.expectEqualStrings("", d.store.active_thread);
 
     // 1. CLI mode with zero projects enters launchpad and spawns in home directory (project_id="").
-    try actions.workAction(&d, .{ .set_cli_mode = true });
-    try t.expect(d.work.cli_mode);
+    try actions.workAction(&d, .{ .set_surface = .cli });
+    try t.expectEqual(root.wb.Surface.cli, d.work.surface);
     const cli_status_req = try expectRequest(&d, "tern.status", null);
     _ = try expectRequest(&d, "tern.config.get", .{ .force = false });
     try reply(&d, cli_status_req, "tern.status", "null", "{\"tabs\":[]}");
@@ -1563,7 +1562,7 @@ test "terminal can open in CLI mode and Workspace panel even with zero projects"
     // 2. Right Workspace panel Terminal with zero projects attaches to "__global__" and forwards I/O.
     const owner = d.attachment[0..];
     const initial = .{ .Cols = @as(u16, 80), .Rows = @as(u16, 24) };
-    d.work.cli_mode = false;
+    d.work.surface = .desktop;
     d.work.workspace_open = true;
     d.pane.tab = .terminal;
     try data.loadPane(&d);
@@ -1725,4 +1724,35 @@ test "macOS openConfigured restores exact bounds without edge shifting, emits mo
     try t.expectEqual(moved_y, while_max.y);
     try t.expectEqual(@as(i32, @intCast(want_w)), while_max.w);
     try t.expectEqual(@as(i32, @intCast(want_h)), while_max.h);
+}
+
+test "start surface comes from Config.surface, then Prefs.Surface, then CLIMode, and the launch override is never saved" {
+    const Surface = root.wb.Surface;
+    const Case = struct { json: []const u8, override: ?Surface = null, want: Surface, saved_surface: []const u8, saved_cli: bool };
+    const cases = [_]Case{
+        // A file from before Surface existed.
+        .{ .json = "{\"CLIMode\":true}", .want = .cli, .saved_surface = "tui", .saved_cli = true },
+        .{ .json = "{\"Surface\":\"terminal\"}", .want = .terminal, .saved_surface = "terminal", .saved_cli = true },
+        .{ .json = "{\"Surface\":\"desktop\",\"CLIMode\":true}", .want = .desktop, .saved_surface = "desktop", .saved_cli = false },
+        .{ .json = "{\"Surface\":\"tmux\",\"CLIMode\":true}", .want = .cli, .saved_surface = "tui", .saved_cli = true },
+        .{ .json = "{\"Surface\":\"desktop\"}", .override = .terminal, .want = .terminal, .saved_surface = "desktop", .saved_cli = false },
+    };
+    for (cases) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "layout.json", .data = case.json });
+        const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(path);
+        {
+            var d = try D.init(t.allocator, t.io, .{ .dir = path, .persist = true, .surface = case.override }, null);
+            defer d.deinit();
+            try t.expectEqual(case.want, d.work.surface);
+            d.changed();
+            try d.flush();
+        }
+        const saved = try root.app.prefs.load(t.allocator, t.io, path);
+        defer saved.deinit();
+        try t.expectEqualStrings(case.saved_surface, saved.value.Surface);
+        try t.expectEqual(case.saved_cli, saved.value.CLIMode);
+    }
 }

@@ -542,7 +542,7 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
     {
         const slot = rect(edge - 56, bar.y + (bar.h - 28) / 2, 56, 28);
         const show_right = workspaceTarget(f);
-        if (f.thread.ID.len != 0 and s.mode == .chat and !s.cli_mode) {
+        if (f.thread.ID.len != 0 and s.mode == .chat and s.surface.chrome().drawer) {
             const drawer_r = s.chrome.hit(rect(if (show_right) slot.x else slot.right() - 26, slot.y + 1, 26, 26));
             if ((try dockToggleButton(c, b.id("drawer.toggle"), drawer_r, .panel_bottom, s.drawer_open, s.tr("Toggle Git log (Ctrl+J)", "切换 Git 提交记录 (Ctrl+J)"))).clicked) try f.emit(.toggle_drawer);
         }
@@ -580,8 +580,8 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             rect(track.x + pad_x, tile_y, segment, seg_h),
             rect(track.x + pad_x + segment + gap, tile_y, segment, seg_h),
         };
-        const target_tile = tiles[@intFromBool(s.cli_mode)];
-        var pill_r = try c.elasticPillFor(b.id("cli.slide"), @intFromBool(s.cli_mode), rect(target_tile.x - track.x, target_tile.y - track.y, target_tile.w, target_tile.h), true, 0.08, c.focus_visible);
+        const target_tile = tiles[@intFromBool(s.surface.usesSessions())];
+        var pill_r = try c.elasticPillFor(b.id("cli.slide"), @intFromBool(s.surface.usesSessions()), rect(target_tile.x - track.x, target_tile.y - track.y, target_tile.w, target_tile.h), true, 0.08, c.focus_visible);
         pill_r.x += track.x;
         pill_r.y += track.y;
         const in_base = s.mode == .chat;
@@ -596,12 +596,12 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             cli_live = true;
             if (tab.program_status_color) |color| cli_ink = color;
         };
-        const dot_p = try c.tween(b.id("cli.live_dot"), if (!s.cli_mode and cli_live) 1.0 else 0.0, 0.20, .softEase);
+        const dot_p = try c.tween(b.id("cli.live_dot"), if (!s.surface.usesSessions() and cli_live) 1.0 else 0.0, 0.20, .softEase);
 
         const labels = [_][]const u8{ s.tr("Desktop", "桌面"), s.tr("Terminal", "终端") };
         for (labels, tiles, 0..) |label, tile, i| {
             const v = try c.control(w.childId(b.id("cli.switch"), i), tile, true);
-            const active = in_base and (s.cli_mode == (i == 1));
+            const active = in_base and (s.surface.usesSessions() == (i == 1));
             const weight: w.FontWeight = if (active) b.weight(640) else b.weight(520);
             const ink = if (active or v.hovered or v.focused) c.palette.text else c.palette.text_muted;
             if (i == 1 and dot_p > 0.01) {
@@ -621,7 +621,7 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             } else {
                 try c.labelWeight(tile, label, 11.5, weight, ink, true);
             }
-            if (v.clicked) try f.emit(.{ .set_cli_mode = i == 1 });
+            if (v.clicked) try f.emit(.{ .set_surface = if (i == 1) .cli else .desktop });
         }
     }
 

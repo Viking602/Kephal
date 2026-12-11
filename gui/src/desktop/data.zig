@@ -277,7 +277,7 @@ pub fn project(d: *D) void {
     view.restarting = d.restarting;
     view.selected_model = .{ .provider = d.prefs.value.LastProvider, .model = d.prefs.value.LastModel, .effort = d.prefs.value.LastEffort };
     const style = d.prefs.value.terminalStyle();
-    view.terminal = .{ .font = style.font, .size = style.size, .cursor = style.cursor, .theme = style.theme, .cli_mode = d.prefs.value.CLIMode };
+    view.terminal = .{ .font = style.font, .size = style.size, .cursor = style.cursor, .theme = style.theme };
     const prefs = d.prefs.value;
     const transparency = prefs.terminalPercent("BackgroundTransparency");
     const pref_size: f32 = @floatFromInt(style.size);
@@ -1022,7 +1022,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             .window_minimized = if (d.window) |wnd| wnd.isMinimized() else false,
             .settings_open = d.modal.open,
             .in_chat_mode = d.work.mode == .chat,
-            .cli_mode = d.work.cli_mode,
+            .uses_sessions = d.work.surface.usesSessions(),
             .live_window = d.window != null,
         }, d.modal.data.settings.notifications);
     };
@@ -1445,7 +1445,7 @@ fn consume(d: *D, node: *const Item) !void {
         };
         if (m.first_snapshot and d.store.snapshot != null) {
             m.first_snapshot = false;
-            if (d.work.cli_mode) try refreshCli(d);
+            if (d.work.surface.usesSessions()) try refreshCli(d);
             const snap = if (d.store.snapshot) |s| s.value else return;
             if (d.store.active_project.len == 0 and snap.Projects != null and snap.Projects.?.len != 0) {
                 const id = snap.Projects.?[0].ID;
@@ -2267,7 +2267,7 @@ fn consume(d: *D, node: *const Item) !void {
             }
         },
     }
-    if (slot == .tern and d.work.cli_mode) try syncTerminal(d);
+    if (slot == .tern and d.work.surface.usesSessions()) try syncTerminal(d);
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {
     return rich.diff.generateUnifiedDiff(a, v.Path, v.Before, v.After);

@@ -68,6 +68,9 @@ pub const Prefs = struct {
     Project: []const u8 = "",
     AutomationEnabled: ?p.Map(bool) = null,
     LastProvider: []const u8 = "",
+    /// "desktop", "tui" or "terminal". "" means: read CLIMode.
+    Surface: []const u8 = "",
+    /// Read fallback for files without Surface. Written as Surface.usesSessions().
     CLIMode: bool = false,
     ActiveCLIBlockID: []const u8 = "",
     WorkspaceTabs: ?[]const i32 = null,
@@ -221,7 +224,6 @@ pub const Prefs = struct {
             try obj.put(a, "Theme", .{ .string = try a.dupe(u8, style.theme) });
             _ = obj.orderedRemove("theme");
         }
-        _ = obj.orderedRemove("cli_mode");
     }
 };
 

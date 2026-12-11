@@ -3203,7 +3203,7 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
     if (thit.focused and c.focus_visible) try c.border(term_btn, 10, @splat(0), p.focus, 1.5);
     try c.icon(.terminal, rect(term_btn.x + 13, term_btn.y + 9.75, 14.5, 14.5), if (thit.hovered) p.text else p.icon_muted);
     try c.labelWeight(rect(term_btn.x + 33, term_btn.y, @max(0, term_btn.w - 46), 34), term_label, 13, .medium, p.text, false);
-    if (thit.clicked) try f.emit(.{ .set_cli_mode = true });
+    if (thit.clicked) try f.emit(.{ .set_surface = .cli });
 }
 
 fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f32 {
