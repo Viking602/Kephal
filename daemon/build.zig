@@ -58,6 +58,20 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run daemon unit & integration tests");
     test_step.dependOn(&run_tests.step);
+
+    // End-to-end CLI tests: the built kephal binary against a real daemon.
+    // The test runs in the directory of the binary and finds it by name.
+    const e2e_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/flow_e2e_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    e2e_mod.addImport("shared", shared_mod);
+    const run_e2e = b.addRunArtifact(b.addTest(.{ .root_module = e2e_mod }));
+    run_e2e.setCwd(exe.getEmittedBinDirectory());
+    run_e2e.setEnvironmentVariable("KEPHAL_E2E_EXE", if (os_tag == .windows) "kephal.exe" else exe.name);
+    test_step.dependOn(&run_e2e.step);
 }
 
 /// Adds packaging/windows/kephal.rc (version info and icon). Non-Windows targets ignore it.
