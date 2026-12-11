@@ -10,8 +10,23 @@ const args = @import("args.zig");
 const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 
+const Flag = args.Flag;
+
 pub const commands = [_]cli.Command{
     .{ .command = "history", .run = run },
+};
+
+pub const subs = [_]args.Sub{
+    .{ .path = "history", .flags = &history_flags, .run = cmdHistory, .args = "[thread_id]", .max_args = 1, .errors = .go_history, .usage = usage_text, .help = "Print the conversation of a thread (default: the most recent one)." },
+};
+
+pub const history_flags = [_]Flag{
+    .{ .flag = "--list" },
+    .{ .flag = "--limit", .value = true },
+    .{ .flag = "--markers" },
+    .{ .flag = "--plain" },
+    .{ .flag = "--json" },
+    .{ .flag = "--top" },
 };
 
 const usage_text =
@@ -24,33 +39,20 @@ const usage_text =
     \\  --top       accepted for compatibility; the transcript always prints from the start
 ;
 
-const spec = args.Spec{
-    .path = "history",
-    .usage = usage_text,
-    .errors = .go_history,
-    .flags = &.{
-        .{ .flag = "--list" },
-        .{ .flag = "--limit", .value = true },
-        .{ .flag = "--markers" },
-        .{ .flag = "--plain" },
-        .{ .flag = "--json" },
-        .{ .flag = "--top" },
-    },
-};
-
 /// Go history_tty_*.go: 80 columns when the output is not a terminal.
 const view_width = 80;
 /// The snapshot and history RPCs return at most this many entries per page.
 const page_limit = 300;
 
-fn run(ctx: *const cli.Ctx) anyerror!void {
+fn run(ctx: *const cli.Ctx) anyerror!u8 {
+    return args.runSub(ctx, subs[0], ctx.args);
+}
+
+fn cmdHistory(c: *args.Call) anyerror!u8 {
+    const ctx = c.ctx;
     const a = ctx.a;
-    var p = args.parseOrExit(ctx, &spec, ctx.args);
-    defer p.deinit(a);
-    const limit = parseLimit(p.get("--limit"));
-    if (p.positionals.items.len > 1) {
-        args.fail("unexpected extra arguments: [{s}]", .{try std.mem.join(a, " ", p.positionals.items[1..])});
-    }
+    const p = &c.p;
+    const limit = parseLimit(if (p.has("--limit")) p.get("--limit") else null);
     const query = if (p.positionals.items.len == 1) std.mem.trim(u8, p.positionals.items[0], " \t\r\n") else "";
 
     args.ensureDaemon(ctx);
@@ -60,7 +62,10 @@ fn run(ctx: *const cli.Ctx) anyerror!void {
 
     const overview = try callJson(ctx, arena, "snapshot", "{\"SkipExtras\":true}");
     const threads = arrayField(overview, "Threads");
-    if (p.has("--list")) return renderThreadList(arena, ctx.out, threads, p.has("--json"));
+    if (p.has("--list")) {
+        try renderThreadList(arena, ctx.out, threads, p.has("--json"));
+        return args.exit_ok;
+    }
 
     const thread = resolveThread(arena, threads, query) catch |err| switch (err) {
         error.NoThreads => args.fail("no conversation threads found", .{}),
@@ -89,10 +94,10 @@ fn run(ctx: *const cli.Ctx) anyerror!void {
         try obj.put(arena, "approvals", .{ .array = approvalsArray(arena, approvals) });
         try std.json.Stringify.value(Value{ .object = obj }, .{ .whitespace = .indent_2 }, ctx.out);
         try ctx.out.writeAll("\n");
-        return;
+        return args.exit_ok;
     }
-    if (p.has("--markers")) return v.renderMarkersTable(ctx.out);
-    return v.renderPlain(ctx.out);
+    if (p.has("--markers")) try v.renderMarkersTable(ctx.out) else try v.renderPlain(ctx.out);
+    return args.exit_ok;
 }
 
 fn parseLimit(raw: ?[]const u8) usize {

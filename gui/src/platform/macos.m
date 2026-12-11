@@ -27,6 +27,7 @@ typedef struct KephalMacCallbacks {
     void (*on_ime_commit)(void *ctx, const uint8_t *bytes, size_t len);
     void (*on_ime_end)(void *ctx);
     void (*on_resize)(void *ctx, uint32_t w, uint32_t h);
+    void (*on_move)(void *ctx);
     void (*on_dpi_change)(void *ctx, uint32_t dpi);
     void (*on_focus_change)(void *ctx, bool focused);
     void (*on_file_drop)(void *ctx, const char *const *paths, size_t count);
@@ -35,24 +36,29 @@ typedef struct KephalMacCallbacks {
     bool (*is_caption_point)(void *ctx, float dip_x, float dip_y);
 } KephalMacCallbacks;
 
+@class KephalNSWindow;
 @class KephalContentView;
 @class KephalWindowDelegate;
 
 typedef struct KephalMacWindow {
-    NSWindow *window;
+    KephalNSWindow *window;
     KephalContentView *view;
     KephalWindowDelegate *delegate;
     CAMetalLayer *metal_layer;
     KephalMacCallbacks cb;
     NSRect ime_caret_px;
     bool has_ime_caret;
+    NSRect normal_frame;
+    bool has_normal_frame;
     uint32_t dpi;
     uint32_t refresh_hz;
     _Atomic(bool) closed;
     bool close_requested;
     bool ready;
     bool in_live_resize;
+    bool in_fullscreen_transition;
     bool in_resize_paint;
+    bool in_pump;
     int8_t bg_dark;
     bool timer_fired;
     bool appearance_changed;
@@ -62,6 +68,57 @@ typedef struct KephalMacWindow {
     id appearance_observer;
     id visible_activity;
 } KephalMacWindow;
+
+@interface KephalNSWindow : NSWindow
+@property (nonatomic, assign) BOOL allowUnconstrainedFrame;
+@property (nonatomic, assign) BOOL hasRestoreFrame;
+@property (nonatomic, assign) NSRect restoreFrame;
+@end
+
+@implementation KephalNSWindow
+
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    if (self.allowUnconstrainedFrame) {
+        return frameRect;
+    }
+    return [super constrainFrameRect:frameRect toScreen:screen];
+}
+
+- (void)zoom:(id)sender {
+    if (self.isZoomed && self.hasRestoreFrame &&
+        self.restoreFrame.size.width >= 740.0 && self.restoreFrame.size.height >= 560.0) {
+        NSRect target = self.restoreFrame;
+        self.hasRestoreFrame = NO;
+        [self setFrame:target display:YES animate:YES];
+        return;
+    }
+    self.hasRestoreFrame = NO;
+    [super zoom:sender];
+}
+
+@end
+
+static bool isWindowMaximizedOrFullscreen(NSWindow *win) {
+    if (!win) return false;
+    return win.isZoomed || ((win.styleMask & NSWindowStyleMaskFullScreen) != 0);
+}
+
+static bool rectIntersectsScreen(NSRect rect, NSScreen *scr) {
+    if (!scr) return false;
+    NSRect inter = NSIntersectionRect(rect, scr.frame);
+    return !NSIsEmptyRect(inter) && inter.size.width >= 32.0 && inter.size.height >= 32.0;
+}
+
+static void recordNormalFrameIfStable(KephalMacWindow *w) {
+    if (!w || w->closed || !w->window || !w->ready) return;
+    if (w->in_live_resize || w->window.inLiveResize || w->in_fullscreen_transition) return;
+    if (w->window.isMiniaturized || isWindowMaximizedOrFullscreen(w->window)) return;
+    NSRect f = w->window.frame;
+    if (f.size.width >= 200.0 && f.size.height >= 200.0) {
+        w->normal_frame = f;
+        w->has_normal_frame = true;
+    }
+}
 
 static NSInteger g_next_window_id = 1;
 static KephalMacWindow *g_notify_window = NULL;
@@ -644,7 +701,16 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 - (void)windowWillStartLiveResize:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
-    if (w && !w->closed) w->in_live_resize = true;
+    if (!w || w->closed) return;
+    if (w->ready && !w->in_live_resize && !w->in_fullscreen_transition &&
+        w->window && !w->window.isMiniaturized && !isWindowMaximizedOrFullscreen(w->window)) {
+        NSRect f = w->window.frame;
+        if (f.size.width >= 200.0 && f.size.height >= 200.0) {
+            w->normal_frame = f;
+            w->has_normal_frame = true;
+        }
+    }
+    w->in_live_resize = true;
 }
 
 - (void)windowDidResize:(NSNotification *)notification {
@@ -652,6 +718,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     KephalMacWindow *w = self.owner;
     if (!w || w->closed) return;
     positionTrafficLights(w);
+    recordNormalFrameIfStable(w);
     presentSynchronouslyForResize(w);
 }
 
@@ -661,21 +728,37 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     if (!w || w->closed) return;
     w->in_live_resize = false;
     positionTrafficLights(w);
+    recordNormalFrameIfStable(w);
     presentSynchronouslyForResize(w);
     w->cb.on_wake(w->cb.ctx);
+}
+
+- (void)windowDidMove:(NSNotification *)notification {
+    (void)notification;
+    KephalMacWindow *w = self.owner;
+    if (!w || w->closed || !w->ready) return;
+    recordNormalFrameIfStable(w);
+    if (w->cb.on_move) w->cb.on_move(w->cb.ctx);
+    if (!w->in_pump) kephal_macos_window_post_wake(w);
 }
 
 - (void)windowWillEnterFullScreen:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
-    if (w && !w->closed) syncMetalLayer(w);
+    if (w && !w->closed) {
+        recordNormalFrameIfStable(w);
+        w->in_fullscreen_transition = true;
+        syncMetalLayer(w);
+    }
 }
 
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
+        w->in_fullscreen_transition = false;
         positionTrafficLights(w);
+        recordNormalFrameIfStable(w);
         presentSynchronouslyForResize(w);
         w->cb.on_wake(w->cb.ctx);
     }
@@ -684,13 +767,17 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 - (void)windowWillExitFullScreen:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
-    if (w && !w->closed) syncMetalLayer(w);
+    if (w && !w->closed) {
+        w->in_fullscreen_transition = true;
+        syncMetalLayer(w);
+    }
 }
 
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
+        w->in_fullscreen_transition = false;
         presentSynchronouslyForResize(w);
         w->cb.on_wake(w->cb.ctx);
     }
@@ -702,6 +789,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     if (!w || w->closed) return;
     uint32_t old_dpi = w->dpi;
     syncMetalLayer(w);
+    recordNormalFrameIfStable(w);
     if (w->dpi != old_dpi) w->cb.on_dpi_change(w->cb.ctx, w->dpi);
     presentSynchronouslyForResize(w);
 }
@@ -710,7 +798,14 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (!w || w->closed) return;
+    uint32_t old_dpi = w->dpi;
     syncMetalLayer(w);
+    if (w->ready) {
+        recordNormalFrameIfStable(w);
+        if (w->dpi != old_dpi) w->cb.on_dpi_change(w->cb.ctx, w->dpi);
+        if (w->cb.on_move) w->cb.on_move(w->cb.ctx);
+        if (!w->in_pump) kephal_macos_window_post_wake(w);
+    }
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
@@ -846,7 +941,7 @@ void kephal_macos_window_post_wake(KephalMacWindow *w) {
 KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool smoke,
                                              uint32_t init_w_px, uint32_t init_h_px,
                                              bool has_pos, int32_t init_x_px, int32_t init_y_px,
-                                             bool maximized, int8_t bg_dark,
+                                             uint32_t saved_dpi, bool maximized, int8_t bg_dark,
                                              uint32_t *out_dpi, uint32_t *out_hz) {
     @autoreleasepool {
         ensureAppInitialized(smoke);
@@ -855,23 +950,129 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
         w->cb = *cb;
         w->window_id = g_next_window_id++;
 
-        NSScreen *targetScreen = NSScreen.mainScreen;
+        NSScreen *primaryScreen = NSScreen.screens.count > 0 ? NSScreen.screens.firstObject : NSScreen.mainScreen;
+        NSScreen *targetScreen = NSScreen.mainScreen ? NSScreen.mainScreen : primaryScreen;
         CGFloat scale = (targetScreen && targetScreen.backingScaleFactor > 0.0) ? targetScreen.backingScaleFactor : 2.0;
+        CGFloat savedScale = saved_dpi >= 48 ? ((CGFloat)saved_dpi / 96.0) : 0.0;
         bool validPos = false;
-        NSPoint targetOrigin = NSZeroPoint;
-        if (has_pos) {
-            // Find the screen matching the saved physical pixel origin so multi-monitor
-            // launches open directly on the right display without a post-open move.
-            for (NSScreen *scr in NSScreen.screens) {
-                CGFloat s = scr.backingScaleFactor > 0.0 ? scr.backingScaleFactor : scale;
-                NSPoint cand = NSMakePoint((CGFloat)init_x_px / s, (CGFloat)init_y_px / s);
-                if (NSPointInRect(cand, NSInsetRect(scr.visibleFrame, -100, -100))) {
-                    targetScreen = scr;
-                    scale = s;
-                    targetOrigin = cand;
-                    validPos = true;
-                    break;
+        NSRect restoredNormalFrame = NSZeroRect;
+        bool hasRestoredNormal = false;
+
+        if (has_pos && NSScreen.screens.count > 0) {
+            // Find the screen with the largest intersection with the saved window rect.
+            // Never inflate screen frames across display boundaries so adjacent displays
+            // cannot hijack each other's saved coordinates.
+            CGFloat bestScore = 0.0;
+            NSScreen *bestScreen = nil;
+            NSRect bestRect = NSZeroRect;
+            CGFloat bestScale = scale;
+
+            if (savedScale > 0.0) {
+                CGFloat cw = init_w_px > 0 ? (smoke ? (CGFloat)init_w_px / savedScale : fmax(740.0, (CGFloat)init_w_px / savedScale)) : (smoke ? 800.0 : 1200.0);
+                CGFloat ch = init_h_px > 0 ? (smoke ? (CGFloat)init_h_px / savedScale : fmax(560.0, (CGFloat)init_h_px / savedScale)) : (smoke ? 570.0 : 800.0);
+                NSRect cand = NSMakeRect((CGFloat)init_x_px / savedScale, (CGFloat)init_y_px / savedScale, cw, ch);
+                for (NSScreen *scr in NSScreen.screens) {
+                    NSRect inter = NSIntersectionRect(cand, scr.visibleFrame);
+                    if (NSIsEmptyRect(inter)) inter = NSIntersectionRect(cand, scr.frame);
+                    CGFloat area = NSIsEmptyRect(inter) ? 0.0 : (inter.size.width * inter.size.height);
+                    if (area > bestScore) {
+                        bestScore = area;
+                        bestScreen = scr;
+                        bestRect = cand;
+                        bestScale = savedScale;
+                    }
                 }
+            } else {
+                for (NSScreen *scr in NSScreen.screens) {
+                    CGFloat s = scr.backingScaleFactor > 0.0 ? scr.backingScaleFactor : scale;
+                    CGFloat cw = init_w_px > 0 ? (smoke ? (CGFloat)init_w_px / s : fmax(740.0, (CGFloat)init_w_px / s)) : (smoke ? 800.0 : 1200.0);
+                    CGFloat ch = init_h_px > 0 ? (smoke ? (CGFloat)init_h_px / s : fmax(560.0, (CGFloat)init_h_px / s)) : (smoke ? 570.0 : 800.0);
+                    NSRect cand = NSMakeRect((CGFloat)init_x_px / s, (CGFloat)init_y_px / s, cw, ch);
+                    NSRect inter = NSIntersectionRect(cand, scr.visibleFrame);
+                    if (NSIsEmptyRect(inter)) inter = NSIntersectionRect(cand, scr.frame);
+                    CGFloat area = NSIsEmptyRect(inter) ? 0.0 : (inter.size.width * inter.size.height);
+                    if (area > 0.0 && NSPointInRect(cand.origin, scr.frame)) {
+                        area *= 1.5;
+                    }
+                    if (area > bestScore) {
+                        bestScore = area;
+                        bestScreen = scr;
+                        bestRect = cand;
+                        bestScale = s;
+                    }
+                }
+            }
+
+            if (bestScreen && bestScore >= 64.0 * 64.0) {
+                targetScreen = bestScreen;
+                scale = bestScale;
+                restoredNormalFrame = bestRect;
+                validPos = true;
+                hasRestoredNormal = (init_w_px > 0 && init_h_px > 0);
+            }
+        }
+
+        NSRect normalFrame;
+        if (validPos) {
+            normalFrame = restoredNormalFrame;
+            if (!hasRestoredNormal) {
+                CGFloat initW = smoke ? 800.0 : 1600.0;
+                CGFloat initH = smoke ? 570.0 : 1020.0;
+                if (!smoke && targetScreen) {
+                    NSRect vis = targetScreen.visibleFrame;
+                    if (vis.size.width > 0 && vis.size.height > 0) {
+                        initW = fmax(740.0, fmin(initW, floor(vis.size.width * 0.92)));
+                        initH = fmax(560.0, fmin(initH, floor(vis.size.height * 0.90)));
+                    }
+                }
+                normalFrame.size.width = initW;
+                normalFrame.size.height = initH;
+            }
+            if (!smoke && targetScreen) {
+                NSRect vis = targetScreen.visibleFrame;
+                if (vis.size.width > 0 && vis.size.height > 0) {
+                    if (normalFrame.size.width > vis.size.width) normalFrame.size.width = fmax(740.0, vis.size.width);
+                    if (normalFrame.size.height > vis.size.height) normalFrame.size.height = fmax(560.0, vis.size.height);
+                    CGFloat maxTop = NSMaxY(vis);
+                    CGFloat minTop = NSMinY(vis) + 64.0;
+                    if (NSMaxY(normalFrame) > maxTop) normalFrame.origin.y -= (NSMaxY(normalFrame) - maxTop);
+                    if (NSMaxY(normalFrame) < minTop) normalFrame.origin.y = minTop - normalFrame.size.height;
+                    CGFloat minVisW = fmin(normalFrame.size.width, 160.0);
+                    if (NSMaxX(normalFrame) < NSMinX(vis) + minVisW) normalFrame.origin.x = NSMinX(vis) + minVisW - normalFrame.size.width;
+                    if (NSMinX(normalFrame) > NSMaxX(vis) - minVisW) normalFrame.origin.x = NSMaxX(vis) - minVisW;
+                }
+            }
+        } else {
+            CGFloat sizeScale = savedScale > 0.0 ? savedScale : scale;
+            CGFloat initW = smoke ? 800.0 : 1600.0;
+            CGFloat initH = smoke ? 570.0 : 1020.0;
+            if (init_w_px > 0 && init_h_px > 0) {
+                initW = smoke ? (CGFloat)init_w_px / sizeScale : fmax(740.0, (CGFloat)init_w_px / sizeScale);
+                initH = smoke ? (CGFloat)init_h_px / sizeScale : fmax(560.0, (CGFloat)init_h_px / sizeScale);
+                if (!smoke && targetScreen) {
+                    NSRect vis = targetScreen.visibleFrame;
+                    if (vis.size.width > 0 && vis.size.height > 0) {
+                        initW = fmax(740.0, fmin(initW, vis.size.width));
+                        initH = fmax(560.0, fmin(initH, vis.size.height));
+                    }
+                }
+                hasRestoredNormal = true;
+            } else if (!smoke && targetScreen) {
+                NSRect vis = targetScreen.visibleFrame;
+                if (vis.size.width > 0 && vis.size.height > 0) {
+                    initW = fmax(740.0, fmin(initW, floor(vis.size.width * 0.92)));
+                    initH = fmax(560.0, fmin(initH, floor(vis.size.height * 0.90)));
+                }
+            }
+            if (targetScreen && targetScreen.visibleFrame.size.width > 0 && targetScreen.visibleFrame.size.height > 0) {
+                NSRect vis = targetScreen.visibleFrame;
+                normalFrame = NSMakeRect(
+                    floor(vis.origin.x + (vis.size.width - initW) * 0.5),
+                    floor(vis.origin.y + (vis.size.height - initH) * 0.5),
+                    initW,
+                    initH);
+            } else {
+                normalFrame = NSMakeRect(0, 0, initW, initH);
             }
         }
 
@@ -883,19 +1084,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
             frame = targetScreen.visibleFrame;
             positioned = true;
         } else {
-            CGFloat initW = smoke ? 800.0 : 1600.0;
-            CGFloat initH = smoke ? 570.0 : 1020.0;
-            if (init_w_px > 0 && init_h_px > 0) {
-                initW = smoke ? (CGFloat)init_w_px / scale : fmax(740.0, (CGFloat)init_w_px / scale);
-                initH = smoke ? (CGFloat)init_h_px / scale : fmax(560.0, (CGFloat)init_h_px / scale);
-            } else if (!smoke && targetScreen) {
-                NSRect vis = targetScreen.visibleFrame;
-                if (vis.size.width > 0 && vis.size.height > 0) {
-                    initW = fmax(740.0, fmin(initW, floor(vis.size.width * 0.92)));
-                    initH = fmax(560.0, fmin(initH, floor(vis.size.height * 0.90)));
-                }
-            }
-            frame = NSMakeRect(validPos ? targetOrigin.x : 0, validPos ? targetOrigin.y : 0, initW, initH);
+            frame = normalFrame;
             positioned = validPos;
         }
         NSWindowStyleMask style = NSWindowStyleMaskTitled |
@@ -903,13 +1092,20 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                                   NSWindowStyleMaskMiniaturizable |
                                   NSWindowStyleMaskResizable |
                                   NSWindowStyleMaskFullSizeContentView;
-        NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
-                                                    styleMask:style
-                                                      backing:NSBackingStoreBuffered
-                                                        defer:NO];
+        KephalNSWindow *win = [[KephalNSWindow alloc] initWithContentRect:frame
+                                                                styleMask:style
+                                                                  backing:NSBackingStoreBuffered
+                                                                    defer:NO];
         if (!win) {
             free(w);
             return NULL;
+        }
+        win.restorable = NO;
+        if (positioned) {
+            // Bypass AppKit's automatic Stage Manager / screen-edge constraint during
+            // initial placement so restored saved/maximized frames open at the exact
+            // persisted coordinates instead of shifting or shrinking on every cold start.
+            win.allowUnconstrainedFrame = YES;
         }
         win.title = @"Kephal";
         if (bg_dark > 0) {
@@ -978,6 +1174,22 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
             [win makeKeyAndOrderFront:nil];
             [NSApp activateIgnoringOtherApps:YES];
         }
+        if (positioned) {
+            if (!NSEqualRects(win.frame, frame)) {
+                [win setFrame:frame display:YES animate:NO];
+            }
+            win.allowUnconstrainedFrame = NO;
+        }
+        if (maximized && !smoke && targetScreen && hasRestoredNormal) {
+            NSRect vis = targetScreen.visibleFrame;
+            if (fabs(normalFrame.size.width - vis.size.width) > 24.0 ||
+                fabs(normalFrame.size.height - vis.size.height) > 24.0) {
+                win.restoreFrame = normalFrame;
+                win.hasRestoreFrame = YES;
+            }
+        }
+        w->normal_frame = (maximized && hasRestoredNormal) ? normalFrame : win.frame;
+        w->has_normal_frame = (w->normal_frame.size.width >= 200.0 && w->normal_frame.size.height >= 200.0);
         [win makeFirstResponder:view];
         positionTrafficLights(w);
         syncMetalLayer(w);
@@ -991,7 +1203,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
 }
 
 KephalMacWindow *kephal_macos_window_open(const KephalMacCallbacks *cb, bool smoke, uint32_t *out_dpi, uint32_t *out_hz) {
-    return kephal_macos_window_open_ex(cb, smoke, 0, 0, false, 0, 0, false, -1, out_dpi, out_hz);
+    return kephal_macos_window_open_ex(cb, smoke, 0, 0, false, 0, 0, 0, false, -1, out_dpi, out_hz);
 }
 
 void kephal_macos_window_close(KephalMacWindow *w) {
@@ -1053,7 +1265,7 @@ void kephal_macos_window_size(const KephalMacWindow *w, uint32_t *out_w, uint32_
 }
 
 bool kephal_macos_window_in_live_resize(const KephalMacWindow *w) {
-    return w && (w->in_live_resize || (w->window && w->window.inLiveResize));
+    return w && (w->in_live_resize || w->in_fullscreen_transition || (w->window && w->window.inLiveResize));
 }
 
 void kephal_macos_window_set_background_dark(KephalMacWindow *w, bool dark) {
@@ -1102,6 +1314,7 @@ void kephal_macos_window_resize(KephalMacWindow *w, uint32_t width_px, uint32_t 
         NSSize content = NSMakeSize((CGFloat)width_px / scale, (CGFloat)height_px / scale);
         [w->window setContentSize:content];
         syncMetalLayer(w);
+        recordNormalFrameIfStable(w);
     }
 }
 
@@ -1161,8 +1374,27 @@ bool kephal_macos_window_is_fullscreen(const KephalMacWindow *w) {
 
 bool kephal_macos_window_bounds(const KephalMacWindow *w, int32_t *ox, int32_t *oy, int32_t *ow, int32_t *oh) {
     if (!w || !w->window) return false;
+    NSWindow *win = w->window;
     CGFloat scale = windowScale((KephalMacWindow *)w);
-    NSRect frame = w->window.frame;
+    NSRect frame = win.frame;
+    if (isWindowMaximizedOrFullscreen(win)) {
+        NSScreen *cur = win.screen ? win.screen : NSScreen.mainScreen;
+        if (w->has_normal_frame && w->normal_frame.size.width > 0 && w->normal_frame.size.height > 0 &&
+            (!cur || rectIntersectsScreen(w->normal_frame, cur))) {
+            frame = w->normal_frame;
+        } else if (cur) {
+            NSRect vis = cur.visibleFrame;
+            CGFloat nw = (w->has_normal_frame && w->normal_frame.size.width >= 740.0)
+                ? fmin(w->normal_frame.size.width, vis.size.width)
+                : fmax(740.0, fmin(1600.0, floor(vis.size.width * 0.92)));
+            CGFloat nh = (w->has_normal_frame && w->normal_frame.size.height >= 560.0)
+                ? fmin(w->normal_frame.size.height, vis.size.height)
+                : fmax(560.0, fmin(1020.0, floor(vis.size.height * 0.90)));
+            CGFloat nx = floor(vis.origin.x + (vis.size.width - nw) * 0.5);
+            CGFloat ny = floor(vis.origin.y + (vis.size.height - nh) * 0.5);
+            frame = NSMakeRect(nx, ny, nw, nh);
+        }
+    }
     if (frame.size.width <= 0 || frame.size.height <= 0) return false;
     if (ox) *ox = (int32_t)llround(frame.origin.x * scale);
     if (oy) *oy = (int32_t)llround(frame.origin.y * scale);
@@ -1176,14 +1408,20 @@ void kephal_macos_window_set_position(KephalMacWindow *w, int32_t x_px, int32_t 
     @autoreleasepool {
         CGFloat scale = windowScale(w);
         NSPoint pt = NSMakePoint((CGFloat)x_px / scale, (CGFloat)y_px / scale);
+        NSRect cand = NSMakeRect(pt.x, pt.y, w->window.frame.size.width, w->window.frame.size.height);
         bool on_screen = false;
         for (NSScreen *scr in NSScreen.screens) {
-            if (NSPointInRect(pt, NSInsetRect(scr.visibleFrame, -100, -100))) {
+            if (!NSIsEmptyRect(NSIntersectionRect(cand, scr.frame))) {
                 on_screen = true;
                 break;
             }
         }
-        if (on_screen) [w->window setFrameOrigin:pt];
+        if (on_screen) {
+            w->window.allowUnconstrainedFrame = YES;
+            [w->window setFrameOrigin:pt];
+            w->window.allowUnconstrainedFrame = NO;
+            recordNormalFrameIfStable(w);
+        }
     }
 }
 
@@ -1221,6 +1459,7 @@ void kephal_macos_window_set_ime_caret(KephalMacWindow *w, int32_t x, int32_t y,
 
 void kephal_macos_window_pump(KephalMacWindow *w) {
     if (!w || w->closed) return;
+    w->in_pump = true;
     @autoreleasepool {
         if (w->timer_deadline_ns != 0 && (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= w->timer_deadline_ns) {
             w->timer_deadline_ns = 0;
@@ -1248,10 +1487,14 @@ void kephal_macos_window_pump(KephalMacWindow *w) {
                 continue;
             }
             [NSApp sendEvent:ev];
-            if (w->closed || w->close_requested) return;
+            if (w->closed || w->close_requested) {
+                w->in_pump = false;
+                return;
+            }
         }
         [NSApp updateWindows];
     }
+    w->in_pump = false;
 }
 
 bool kephal_macos_window_take_timer_fired(KephalMacWindow *w) {

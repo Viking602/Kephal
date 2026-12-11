@@ -1,5 +1,6 @@
 //! Kephal Pure-Zig Unified Binary (`kephal-zig`):
 //! Subcommands:
+//!   gui [--mode desktop|tui|terminal]  Open kephal-gui (default when no subcommand)
 //!   daemon [--data-dir <dir>]     Run persistent v1+v2 IPC daemon + Core Actor
 //!   mcp / browser-mcp / computer-mcp  Ultralight stdio<->IPC MCP bridge (~2-4 MB RSS!)
 //!   ping [--data-dir <dir>]       Check live daemon via IPC v2/v1
@@ -104,10 +105,16 @@ fn findSiblingGuiAlloc(a: std.mem.Allocator, self_exe: []const u8) ![]u8 {
     return path;
 }
 
-fn launchNativeGui(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const u8) !void {
-    const gui_exe = try findSiblingGuiAlloc(a, self_exe);
-    defer a.free(gui_exe);
+/// `kephal --mode` values. kephal-gui maps each one to its window surface.
+const gui_modes = [_][]const u8{ "desktop", "tui", "terminal" };
+const gui_mode_usage = "kephal: --mode needs one of: desktop, tui, terminal\n";
 
+fn isGuiMode(value: []const u8) bool {
+    for (gui_modes) |m| if (std.mem.eql(u8, value, m)) return true;
+    return false;
+}
+
+fn launchNativeGui(a: std.mem.Allocator, gui_exe: []const u8, self_exe: []const u8, data_dir: []const u8, mode: ?[]const u8) !void {
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -121,8 +128,9 @@ fn launchNativeGui(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const
         try env.put("KEPHAL_CHANNEL", "dev");
     }
 
+    const argv = [_][]const u8{ gui_exe, "--data-dir", data_dir, "--daemon-exe", self_exe, "--mode", mode orelse "" };
     var child = try std.process.spawn(io, .{
-        .argv = &.{ gui_exe, "--data-dir", data_dir, "--daemon-exe", self_exe },
+        .argv = if (mode != null) &argv else argv[0..5],
         .environ_map = &env,
         .stdin = .inherit,
         .stdout = .inherit,
@@ -165,6 +173,7 @@ pub fn main(init: std.process.Init) !void {
     var thread_opt: []const u8 = "";
     var command_id_opt: []const u8 = "";
     var exit_with_parent = false;
+    var mode_opt: ?[]const u8 = null;
     var i: usize = arg_start;
     while (i < raw_args.len) : (i += 1) {
         if (std.mem.eql(u8, raw_args[i], "--data-dir") and i + 1 < raw_args.len) {
@@ -181,6 +190,9 @@ pub fn main(init: std.process.Init) !void {
             command_id_opt = raw_args[i];
         } else if (std.mem.eql(u8, raw_args[i], "--exit-with-parent")) {
             exit_with_parent = true;
+        } else if (std.mem.eql(u8, raw_args[i], "--mode")) {
+            i += 1;
+            mode_opt = if (i < raw_args.len) raw_args[i] else "";
         }
     }
 
@@ -188,7 +200,13 @@ pub fn main(init: std.process.Init) !void {
     defer a.free(data_dir);
 
     if (std.mem.eql(u8, cmd, "gui")) {
-        try launchNativeGui(a, self_exe, data_dir);
+        if (mode_opt) |m| if (!isGuiMode(m)) {
+            std.Io.File.stderr().writeStreamingAll(std.Io.Threaded.global_single_threaded.io(), gui_mode_usage) catch {};
+            std.process.exit(2);
+        };
+        const gui_exe = try findSiblingGuiAlloc(a, self_exe);
+        defer a.free(gui_exe);
+        try launchNativeGui(a, gui_exe, self_exe, data_dir, mode_opt);
         return;
     }
 
@@ -318,6 +336,8 @@ test {
     _ = runtime.pi;
     _ = runtime.dim;
     _ = runtime.acp;
+    _ = runtime.opencode;
+    _ = @import("runtime/opencode_test.zig");
     _ = runtime;
     _ = runtime_executor;
     _ = runtime_thread_lock;
@@ -334,4 +354,40 @@ test {
     _ = cua;
     _ = updater;
     _ = browser;
+}
+
+test "kephal --mode accepts desktop, tui and terminal only" {
+    for (gui_modes) |m| try std.testing.expect(isGuiMode(m));
+    try std.testing.expect(!isGuiMode("x"));
+    try std.testing.expect(!isGuiMode(""));
+    try std.testing.expect(!isGuiMode("cli"));
+}
+
+test "kephal --mode passes the mode to kephal-gui, and no --mode passes none" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const gui = try std.fs.path.join(a, &.{ dir, "fake-gui" });
+    defer a.free(gui);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = gui,
+        .data = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$KEPHAL_DATA_DIR/argv\"\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+
+    try launchNativeGui(a, gui, "/opt/kephal/kephal", dir, "terminal");
+    const with_mode = try tmp.dir.readFileAlloc(io, "argv", a, .limited(4096));
+    defer a.free(with_mode);
+    const want_mode = try std.fmt.allocPrint(a, "--data-dir\n{s}\n--daemon-exe\n/opt/kephal/kephal\n--mode\nterminal\n", .{dir});
+    defer a.free(want_mode);
+    try std.testing.expectEqualStrings(want_mode, with_mode);
+
+    try launchNativeGui(a, gui, "/opt/kephal/kephal", dir, null);
+    const without = try tmp.dir.readFileAlloc(io, "argv", a, .limited(4096));
+    defer a.free(without);
+    try std.testing.expectEqualStrings(want_mode[0 .. want_mode.len - "--mode\nterminal\n".len], without);
 }

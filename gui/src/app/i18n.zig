@@ -41,6 +41,8 @@ const catalog = .{
     .ui_font = Pair{ .en = "Interface font", .zh_CN = "界面字体" },
     .code_font = Pair{ .en = "Code font", .zh_CN = "代码字体" },
     .chat_font_size = Pair{ .en = "Chat font size", .zh_CN = "对话字号" },
+    .auto_fold_steps = Pair{ .en = "Fold finished steps", .zh_CN = "自动折叠已完成步骤" },
+    .auto_fold_steps_note = Pair{ .en = "While a turn runs, fold each reasoning or tool step when the next item starts. Steps you open or fold stay as you set them.", .zh_CN = "回合进行中，下一项开始时折叠上一个思考或工具步骤。您手动展开或折叠的步骤保持您的选择。" },
     .reduce_motion = Pair{ .en = "Reduce motion", .zh_CN = "减少动态效果" },
     .glass_transparency = Pair{ .en = "Glass transparency", .zh_CN = "玻璃透明度" },
     .wallpaper = Pair{ .en = "Wallpaper", .zh_CN = "壁纸" },

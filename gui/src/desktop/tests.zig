@@ -94,7 +94,7 @@ test "GUI and CLI, bottom terminal and changes route to distinct island surfaces
         \\{"Projects":[{"ID":"p","Path":"repo","Branch":"main"}],"Threads":[{"ID":"t","ProjectID":"p","Title":"Pull latest","Worktree":"worktree"}]}
     ), "t");
     _ = try f.frame();
-    try actions.workAction(d, .{ .set_cli_mode = true });
+    try actions.workAction(d, .{ .set_surface = .cli });
     _ = try f.frame();
     try t.expect(d.prefs.value.CLIMode and d.stageTerminal());
     try t.expect(!d.work.workspace_open and d.work.cli_terminal_rect.isEmpty() and d.pane.terminal.viewport.isEmpty());
@@ -149,7 +149,7 @@ test "GUI and CLI, bottom terminal and changes route to distinct island surfaces
     }
     try t.expectEqual(@as(usize, 1), island_blurs);
 
-    try d.setCLIMode(true);
+    try d.setSurface(.cli);
     try actions.workAction(d, .{ .cli_select_tab = "vpty-1" });
     _ = try f.frame();
     try t.expect(d.terminal_is_cli and d.pane.terminal.hide_header);
@@ -271,9 +271,13 @@ const protocol = root.app.protocol;
 const data = @import("data.zig");
 
 fn queuedDesktop(dir: std.Io.Dir) !D {
+    return queuedDesktopOn(dir, null);
+}
+
+fn queuedDesktopOn(dir: std.Io.Dir, surface: ?root.wb.Surface) !D {
     const path = try dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(path);
-    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    var d = try D.init(t.allocator, t.io, .{ .persist = false, .surface = surface }, null);
     errdefer d.deinit();
     d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = path, .io = t.io }, null, null);
     return d;
@@ -525,6 +529,51 @@ test "default runtime and composer effort reach active threads and both new-thre
     try t.expect(std.mem.indexOf(u8, manual_req.params_json, "\"Force\":true") != null);
 }
 
+test "new session canvas displays saved LastRuntime/Model and sends the exact model/agent shown in composer" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    try reply(&d, 0, "snapshot", "{\"ThreadID\":\"\"}",
+        \\{"CutoffSeq":1,"Projects":[{"ID":"p1","Name":"shark-cmdb","Path":"/tmp/shark-cmdb"}],"Threads":[]}
+    );
+    try d.store.select("p1", "");
+    d.prefs.value.LastRuntime = "pi";
+    d.prefs.value.LastModel = "google-ai-ultra/gemini-4-neon";
+    d.prefs.value.LastEffort = "xhigh";
+
+    // 1. Rendering New Session Canvas reflects saved prefs (pi / gemini-4-neon), not hardcoded codex.
+    _ = try d.frame(1200, 800, 1, 1.0, false);
+    try t.expect(d.work.compose.has_resolved);
+    try t.expectEqualStrings("pi", d.work.compose.resolvedRuntime());
+    try t.expectEqualStrings("google-ai-ultra/gemini-4-neon", d.work.compose.resolvedModel());
+
+    // 2. If the new-session draft selects Codex / gpt-6.2-sol while prefs still hold pi,
+    //    sending from the composer MUST create the thread with Codex / gpt-6.2-sol (exact UI match).
+    try d.work.compose.draft().setModel(.{ .runtime = "codex", .model = "gpt-6.2-sol" });
+    try d.work.compose.draft().editor.setText("hi from shark-cmdb");
+    _ = try d.frame(1200, 800, 1, 1.016, false);
+    try t.expectEqualStrings("codex", d.work.compose.resolvedRuntime());
+    try t.expectEqualStrings("gpt-6.2-sol", d.work.compose.resolvedModel());
+
+    // Click Send button / trigger Enter on the composer editor.
+    _ = d.c.layout.setFocus(root.wb.id("composer.editor"));
+    try d.event(.{ .key_down = .{ .code = 13, .scan = 0, .extended = false, .repeated = false, .shift = false, .ctrl = false, .alt = false } });
+    _ = try d.frame(1200, 800, 1, 1.032, false);
+
+    const req = try takeRequest(&d, "thread.create");
+    defer req.deinit();
+    const create = try protocol.parse(protocol.CreateParams, t.allocator, req.params_json);
+    defer create.deinit();
+    try t.expectEqualStrings("p1", create.value.ProjectID);
+    try t.expectEqualStrings("codex", create.value.Runtime);
+    try t.expectEqualStrings("gpt-6.2-sol", create.value.Model);
+    try t.expectEqualStrings("", create.value.Effort);
+    try t.expectEqualStrings("codex", d.prefs.value.LastRuntime);
+    try t.expectEqualStrings("gpt-6.2-sol", d.prefs.value.LastModel);
+}
+
 test "workbench quota refresh tracks overlapping requests through success and failure" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -755,7 +804,7 @@ test "desktop terminal slider and font edits preserve the full saved transparenc
     defer t.allocator.free(path);
     var d = try D.init(t.allocator, t.io, .{ .dir = path, .persist = true }, null);
     defer d.deinit();
-    var terminal: root.settings.Terminal = .{ .background_transparency = 0, .cli_mode = true };
+    var terminal: root.settings.Terminal = .{ .background_transparency = 0 };
     try actions.settingsAction(&d, .{ .set_terminal = terminal });
     try d.flush();
     terminal.background_transparency = null;
@@ -771,7 +820,6 @@ test "desktop terminal slider and font edits preserve the full saved transparenc
     try t.expectEqual(9, percent.get("future").?.integer);
     try t.expectEqual(37, style.get("CursorOpacity").?.object.get("Value").?.integer);
     try t.expectEqual(18, saved.value.terminalStyle().size);
-    try t.expect(saved.value.CLIMode);
 }
 
 test "terminal appearance projects Go and legacy JSON into the live terminal" {
@@ -869,7 +917,7 @@ test "desktop routes CLI and GUI terminal attach, stream, input, resize and rest
     var d = try queuedDesktop(tmp.dir);
     defer d.deinit();
     try d.store.select("project", "gui");
-    try d.setCLIMode(true);
+    try d.setSurface(.cli);
     const status = try expectRequest(&d, "tern.status", null);
     _ = try expectRequest(&d, "tern.config.get", .{ .force = false });
     try reply(&d, status, "tern.status", "null", cli_status);
@@ -904,7 +952,7 @@ test "desktop routes CLI and GUI terminal attach, stream, input, resize and rest
     try actions.workAction(&d, .{ .cli_select_tab = "ext-1" });
     _ = try expectRequest(&d, "tern.focus", .{ .block_id = "ext-1" });
     try t.expect(!d.terminalVisible() and d.pane.terminal.terminal == null);
-    d.work.cli_mode = false;
+    d.work.surface = .desktop;
     d.work.workspace_open = true;
     d.pane.tab = .terminal;
     try actions.workspaceAction(&d, .terminal_restart);
@@ -938,7 +986,7 @@ test "CLI launch, mutation replies and events refresh status and terminal contro
     defer tmp.cleanup();
     var d = try queuedDesktop(tmp.dir);
     defer d.deinit();
-    d.work.cli_mode = true;
+    d.work.surface = .cli;
     d.scope_start = 100;
     try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
     _ = try expectRequest(&d, "tern.status", null);
@@ -1223,7 +1271,7 @@ test "Isolated desktop daemon round trips and active backend replacement" {
     try waitFor(&d, .cli_and_provider_saved, 0);
     try actions.deleteProvider(&d, "desktop-fixture");
     try waitFor(&d, .provider_deleted, 0);
-    try d.setCLIMode(true);
+    try d.setSurface(.cli);
     try actions.workAction(&d, .{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = d.store.active_project } });
     try waitFor(&d, .cli_stream, 0);
     try actions.workspaceAction(&d, .{ .terminal_input = "echo WAVE2-PTY\r" });
@@ -1482,7 +1530,7 @@ test "desktop notifications report OS denied state, localized test toasts, and c
 
     // 4. Deferred click before snapshot arrives resolves once snapshot hydrates the thread.
     d.modal.open = true;
-    d.work.cli_mode = true;
+    d.work.surface = .cli;
     d.notifications.recordClick("kephal-notify|t-target|completed|run-77");
     d.drainNotifications();
     try t.expectEqualStrings("t-target", d.notifications.peekPendingThread().?);
@@ -1492,7 +1540,7 @@ test "desktop notifications report OS denied state, localized test toasts, and c
     ), "");
     d.consumePendingNotifiedThread();
     try t.expect(d.notifications.peekPendingThread() == null);
-    try t.expect(!d.modal.open and !d.work.cli_mode);
+    try t.expect(!d.modal.open and d.work.surface == .desktop);
     try t.expectEqualStrings("t-target", d.store.active_thread);
 }
 
@@ -1506,8 +1554,8 @@ test "terminal can open in CLI mode and Workspace panel even with zero projects"
     try t.expectEqualStrings("", d.store.active_thread);
 
     // 1. CLI mode with zero projects enters launchpad and spawns in home directory (project_id="").
-    try actions.workAction(&d, .{ .set_cli_mode = true });
-    try t.expect(d.work.cli_mode);
+    try actions.workAction(&d, .{ .set_surface = .cli });
+    try t.expectEqual(root.wb.Surface.cli, d.work.surface);
     const cli_status_req = try expectRequest(&d, "tern.status", null);
     _ = try expectRequest(&d, "tern.config.get", .{ .force = false });
     try reply(&d, cli_status_req, "tern.status", "null", "{\"tabs\":[]}");
@@ -1518,7 +1566,7 @@ test "terminal can open in CLI mode and Workspace panel even with zero projects"
     // 2. Right Workspace panel Terminal with zero projects attaches to "__global__" and forwards I/O.
     const owner = d.attachment[0..];
     const initial = .{ .Cols = @as(u16, 80), .Rows = @as(u16, 24) };
-    d.work.cli_mode = false;
+    d.work.surface = .desktop;
     d.work.workspace_open = true;
     d.pane.tab = .terminal;
     try data.loadPane(&d);
@@ -1621,6 +1669,215 @@ test "corrupt layout.json does not prevent Desktop init or prefs save recovery" 
     try t.expectEqualStrings("spring-missive", recovered.value.Theme);
 }
 
+test "macOS openConfigured restores exact bounds without edge shifting, emits move, and preserves normal bounds when zoomed" {
+    if (@import("builtin").os.tag != .macos) return;
+    const Probe = struct {
+        window: root.ui.platform.Window = undefined,
+        moves: usize = 0,
+        fn onEvent(ptr: *anyopaque, ev: root.ui.platform.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (ev == .move) self.moves += 1;
+        }
+    };
+    var probe = Probe{};
+    // First open to discover the primary screen's active DPI scale.
+    try probe.window.openConfigured(&probe, Probe.onEvent, true, .{ .width = 1600, .height = 1120 });
+    const dpi = probe.window.dpi;
+    const scale_num: i32 = @intCast(@max(@as(u32, 1), (dpi + 48) / 96));
+    probe.window.close();
+
+    // Open at left edge (x=0, y=100pt) — Stage Manager must NOT shift x right on cold start.
+    const want_x: i32 = 0;
+    const want_y: i32 = 100 * scale_num;
+    const want_w: u32 = @intCast(900 * scale_num);
+    const want_h: u32 = @intCast(640 * scale_num);
+    probe = .{};
+    try probe.window.openConfigured(&probe, Probe.onEvent, true, .{
+        .width = want_w,
+        .height = want_h,
+        .x = want_x,
+        .y = want_y,
+        .dpi = dpi,
+    });
+    defer probe.window.close();
+    probe.window.pump();
+
+    const restored = probe.window.bounds() orelse return error.MissingBounds;
+    try t.expectEqual(want_x, restored.x);
+    try t.expectEqual(want_y, restored.y);
+    try t.expectEqual(@as(i32, @intCast(want_w)), restored.w);
+    try t.expectEqual(@as(i32, @intCast(want_h)), restored.h);
+
+    // Moving the window emits .move and updates bounds().
+    const moved_x: i32 = 120 * scale_num;
+    const moved_y: i32 = 140 * scale_num;
+    probe.moves = 0;
+    probe.window.setPosition(moved_x, moved_y);
+    probe.window.pump();
+    try t.expect(probe.moves > 0);
+    const after_move = probe.window.bounds() orelse return error.MissingBounds;
+    try t.expectEqual(moved_x, after_move.x);
+    try t.expectEqual(moved_y, after_move.y);
+
+    // Zooming marks isMaximized() true while preserving the normal (pre-zoom) bounds.
+    probe.window.caption(.maximize);
+    probe.window.pump();
+    try t.expect(probe.window.isMaximized());
+    const while_max = probe.window.bounds() orelse return error.MissingBounds;
+    try t.expectEqual(moved_x, while_max.x);
+    try t.expectEqual(moved_y, while_max.y);
+    try t.expectEqual(@as(i32, @intCast(want_w)), while_max.w);
+    try t.expectEqual(@as(i32, @intCast(want_h)), while_max.h);
+}
+
+test "start surface comes from Config.surface, then Prefs.Surface, then CLIMode, and the launch override is never saved" {
+    const Surface = root.wb.Surface;
+    const Case = struct { json: []const u8, override: ?Surface = null, want: Surface, saved_surface: []const u8, saved_cli: bool };
+    const cases = [_]Case{
+        // A file from before Surface existed.
+        .{ .json = "{\"CLIMode\":true}", .want = .cli, .saved_surface = "tui", .saved_cli = true },
+        .{ .json = "{\"Surface\":\"terminal\"}", .want = .terminal, .saved_surface = "terminal", .saved_cli = true },
+        .{ .json = "{\"Surface\":\"desktop\",\"CLIMode\":true}", .want = .desktop, .saved_surface = "desktop", .saved_cli = false },
+        .{ .json = "{\"Surface\":\"tmux\",\"CLIMode\":true}", .want = .cli, .saved_surface = "tui", .saved_cli = true },
+        .{ .json = "{\"Surface\":\"desktop\"}", .override = .terminal, .want = .terminal, .saved_surface = "desktop", .saved_cli = false },
+    };
+    for (cases) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "layout.json", .data = case.json });
+        const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(path);
+        {
+            var d = try D.init(t.allocator, t.io, .{ .dir = path, .persist = true, .surface = case.override }, null);
+            defer d.deinit();
+            try t.expectEqual(case.want, d.work.surface);
+            d.changed();
+            try d.flush();
+        }
+        const saved = try root.app.prefs.load(t.allocator, t.io, path);
+        defer saved.deinit();
+        try t.expectEqualStrings(case.saved_surface, saved.value.Surface);
+        try t.expectEqual(case.saved_cli, saved.value.CLIMode);
+    }
+}
+
+/// Takes queued requests up to the first one named `method`. A request in `banned` before it fails the test.
+fn takeUntil(d: *D, method: []const u8, banned: []const []const u8) !*root.app.worker.Completion {
+    d.worker.?.flushPending();
+    while (d.worker.?.take()) |req| {
+        if (std.mem.eql(u8, req.method, method)) return req;
+        defer req.deinit();
+        for (banned) |name| if (std.mem.eql(u8, req.method, name)) {
+            std.debug.print("request {s} came before {s}\n", .{ req.method, method });
+            return error.UnexpectedRequest;
+        };
+    }
+    return error.MissingRequest;
+}
+
+/// Takes all queued requests. A request in `banned` fails the test.
+fn expectNoRequest(d: *D, banned: []const []const u8) !void {
+    d.worker.?.flushPending();
+    while (d.worker.?.take()) |req| {
+        defer req.deinit();
+        for (banned) |name| if (std.mem.eql(u8, req.method, name)) {
+            std.debug.print("unexpected request {s}\n", .{req.method});
+            return error.UnexpectedRequest;
+        };
+    }
+}
+
+fn replyTo(d: *D, req: *root.app.worker.Completion, result: []const u8) !void {
+    defer req.deinit();
+    try reply(d, req.ticket, req.method, req.params_json, result);
+}
+
+const pane_rpcs = [_][]const u8{ "probe", "git.log", "providers.quotas" };
+
+test "terminal mode with zero projects starts one shell, attaches it, and starts no shell after the exit" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktopOn(tmp.dir, .terminal);
+    defer d.deinit();
+    d.work.workspace_open = true;
+    d.pane.tab = .git_log;
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    const before_spawn = pane_rpcs ++ [_][]const u8{ "tern.spawn", "tern.pty.attach" };
+    try replyTo(&d, try takeUntil(&d, "tern.status", &before_spawn), "{\"tabs\":[]}");
+    const spawn = try takeUntil(&d, "tern.spawn", &(pane_rpcs ++ [_][]const u8{"tern.pty.attach"}));
+    try t.expectEqualStrings("{\"project_id\":\"\",\"agent_kind\":\"shell\"}", spawn.params_json);
+    try replyTo(&d, spawn, "{\"block_id\":\"vpty-1\"}");
+    const status = try takeUntil(&d, "tern.status", &(pane_rpcs ++ [_][]const u8{ "tern.spawn", "tern.pty.attach" }));
+    // The attach needs libghostty-vt (KEPHAL_GHOSTTY_VT_LIB or the library path of the build).
+    data.openTerminalLibrary(&d) catch |err| {
+        status.deinit();
+        return if (err == error.LibraryNotFound) error.SkipZigTest else err;
+    };
+    try replyTo(&d, status, "{\"tabs\":[{\"block_id\":\"vpty-1\",\"agent_kind\":\"shell\",\"live\":true}]}");
+    const attach = try takeUntil(&d, "tern.pty.attach", &(pane_rpcs ++ [_][]const u8{"tern.spawn"}));
+    defer attach.deinit();
+    const params = try protocol.parse(struct { block_id: []const u8 }, t.allocator, attach.params_json);
+    defer params.deinit();
+    try t.expectEqualStrings("vpty-1", params.value.block_id);
+
+    // The shell exits: the daemon drops the tab and the next status has 0 tabs.
+    try data.refreshCli(&d);
+    try replyTo(&d, try takeUntil(&d, "tern.status", &.{"tern.spawn"}), "{\"tabs\":[]}");
+    try expectNoRequest(&d, &.{"tern.spawn"});
+    try t.expect(d.work.cli_composing and d.work.cli_tabs.len == 0);
+}
+
+test "terminal mode keeps an existing session at start and through a mode change" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktopOn(tmp.dir, .terminal);
+    defer d.deinit();
+    // A live session attaches, and the attach needs libghostty-vt.
+    data.openTerminalLibrary(&d) catch |err| return if (err == error.LibraryNotFound) error.SkipZigTest else err;
+    const one_tab = "{\"tabs\":[{\"block_id\":\"vpty-7\",\"agent_kind\":\"shell\",\"live\":true}]}";
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    try replyTo(&d, try takeUntil(&d, "tern.status", &.{"tern.spawn"}), one_tab);
+    try expectNoRequest(&d, &.{"tern.spawn"});
+    try t.expectEqualStrings("vpty-7", d.work.active_cli_block);
+
+    const lifecycle = [_][]const u8{ "tern.spawn", "tern.close" };
+    try actions.workAction(&d, .{ .set_surface = .desktop });
+    try expectNoRequest(&d, &lifecycle);
+    try actions.workAction(&d, .{ .set_surface = .terminal });
+    try replyTo(&d, try takeUntil(&d, "tern.status", &lifecycle), one_tab);
+    try expectNoRequest(&d, &lifecycle);
+    try t.expectEqual(root.wb.Surface.terminal, d.work.surface);
+    try t.expectEqualStrings("vpty-7", d.work.active_cli_block);
+}
+
+test "terminal mode gives plain Ctrl chords to the shell and keeps the app chords" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    const macos = builtin.os.tag == .macos;
+    for ([_]root.wb.Surface{ .desktop, .cli, .terminal }) |surface| {
+        for ([_]u32{ 'K', 'B', 'J', 'N', 0xdc }) |code| {
+            for ([_]bool{ false, true }) |app| {
+                d.work.surface = surface;
+                d.modal.palette.open = false;
+                const key: root.ui.platform.Key = .{ .code = code, .scan = 0, .extended = false, .repeated = false, .shift = app and !macos, .ctrl = true, .alt = false, .super = app and macos };
+                const want = switch (surface) {
+                    .terminal => app,
+                    .cli => code != 'N',
+                    .desktop => true,
+                };
+                t.expectEqual(want, try d.shortcut(key)) catch |err| {
+                    std.debug.print("surface {s} key {c} app {}\n", .{ surface.name(), @as(u8, @intCast(code & 0x7f)), app });
+                    return err;
+                };
+            }
+        }
+    }
+    // Ctrl+Shift+N in terminal mode starts a shell at once, with no launchpad.
+    (try takeUntil(&d, "tern.spawn", &.{})).deinit();
+}
+
 test "thread.delete reply removes the row, moves a deleted selection by the archive rule and maps a refusal to the stop-first notice" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1659,4 +1916,84 @@ test "thread.delete reply removes the row, moves a deleted selection by the arch
     try t.expect(hasThread(&d, "next"));
     try t.expectEqualStrings(root.app.i18n.tr(d.modal.language(), .delete_session_running), d.toast[0..d.toast_len]);
     try t.expect(std.mem.indexOf(u8, d.toast[0..d.toast_len], "ThreadRunning") == null);
+}
+
+var first_output_calls: usize = 0;
+fn countFirstOutput() void {
+    first_output_calls += 1;
+}
+
+test "the first terminal output fires the start mark once, only in terminal mode" {
+    for ([_]root.wb.Surface{ .terminal, .cli, .desktop }) |surface| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var d = try queuedDesktopOn(tmp.dir, surface);
+        defer d.deinit();
+        d.config.on_first_terminal_output = countFirstOutput;
+        first_output_calls = 0;
+        data.openTerminalLibrary(&d) catch |err| return if (err == error.LibraryNotFound) error.SkipZigTest else err;
+        for ([_][]const u8{ "1", "2" }) |seq| {
+            const json = try std.fmt.allocPrint(t.allocator, "{{\"version\":1,\"request_id\":\"mock\",\"result\":{{\"raw\":\"aGk=\",\"seq\":{s}}}}}", .{seq});
+            defer t.allocator.free(json);
+            const result = try root.app.ipc_client.framing.decodeResponse(t.allocator, json, "mock");
+            defer result.deinit();
+            _ = try data.applyTerminalUpdate(&d, result);
+        }
+        try t.expectEqual(@as(usize, @intFromBool(surface == .terminal)), first_output_calls);
+    }
+}
+
+test "Ctrl+Shift+M opens the mode menu in every surface and plain Ctrl+M stays with the view" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    const macos = builtin.os.tag == .macos;
+    for ([_]root.wb.Surface{ .desktop, .cli, .terminal }) |surface| {
+        d.work.surface = surface;
+        d.work.chrome.mode_open = false;
+        const plain: root.ui.platform.Key = .{ .code = 'M', .scan = 0, .extended = false, .repeated = false, .shift = false, .ctrl = !macos, .alt = false, .super = macos };
+        try t.expect(!try d.shortcut(plain));
+        try t.expect(!d.work.chrome.mode_open);
+        var chord = plain;
+        chord.shift = true;
+        // The shortcut consumes the chord, so the terminal and the composer do not get it.
+        try t.expect(try d.shortcut(chord));
+        try t.expect(d.work.chrome.mode_open);
+    }
+}
+
+test "terminal mode starts one shell when the empty card is clicked before the first status reply" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktopOn(tmp.dir, .terminal);
+    defer d.deinit();
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    const status = try takeUntil(&d, "tern.status", &.{"tern.spawn"});
+    // The person clicks "Open terminal" while the automatic start waits for tern.status.
+    try actions.workAction(&d, .{ .cli_spawn = .{ .project_id = "", .agent = "shell", .prompt = "" } });
+    try t.expect(d.work.cli_starting);
+    const spawn = try takeUntil(&d, "tern.spawn", &.{});
+    // The status reply left before the spawn: it shows 0 tabs, and the armed start must not add a 2nd shell.
+    try replyTo(&d, status, "{\"tabs\":[]}");
+    try expectNoRequest(&d, &.{"tern.spawn"});
+    try t.expect(d.work.cli_starting);
+    try replyTo(&d, spawn, "{\"block_id\":\"vpty-1\"}");
+    try replyTo(&d, try takeUntil(&d, "tern.status", &.{"tern.spawn"}), "{\"tabs\":[{\"block_id\":\"vpty-1\",\"agent_kind\":\"shell\",\"live\":true}]}");
+    try t.expect(!d.work.cli_starting and d.work.cli_tabs.len == 1);
+    try expectNoRequest(&d, &.{"tern.spawn"});
+}
+
+test "a failed session start lets the empty card start a shell again" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktopOn(tmp.dir, .terminal);
+    defer d.deinit();
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    try replyTo(&d, try takeUntil(&d, "tern.status", &.{"tern.spawn"}), "{\"tabs\":[]}");
+    const spawn = try takeUntil(&d, "tern.spawn", &.{});
+    defer spawn.deinit();
+    try t.expect(d.work.cli_starting and d.cli_spawn_in_flight);
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = spawn.ticket, .method = spawn.method, .outcome = .{ .rpc = error.Canceled } });
+    try t.expect(!d.work.cli_starting and !d.cli_spawn_in_flight);
 }

@@ -22,7 +22,8 @@ pub const Ctx = struct {
     out: *std.Io.Writer,
 };
 
-pub const Command = struct { command: []const u8, run: *const fn (ctx: *const Ctx) anyerror!void };
+/// `run` returns the process exit code (0 for success).
+pub const Command = struct { command: []const u8, run: *const fn (ctx: *const Ctx) anyerror!u8 };
 
 /// Add one line per new command file.
 const files = .{
@@ -30,14 +31,22 @@ const files = .{
     @import("ctl.zig"),
     @import("relay.zig"),
     @import("history.zig"),
+    @import("flow.zig"),
+    @import("dag.zig"),
+    @import("node.zig"),
 };
 
 pub const commands: []const Command = &collect();
 
 /// Runs `cmd` when a command file registers it. Returns false for unknown names.
+/// A non-zero exit code flushes `ctx.out` and ends the process with that code.
 pub fn dispatch(cmd: []const u8, ctx: *const Ctx) !bool {
     for (commands) |c| if (std.mem.eql(u8, c.command, cmd)) {
-        try c.run(ctx);
+        const code = try c.run(ctx);
+        if (code != 0) {
+            ctx.out.flush() catch {};
+            std.process.exit(code);
+        }
         return true;
     };
     return false;

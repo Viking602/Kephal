@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
     addWindowsResource(b, engine_mod, version, "Kephal Browser Engine", "kephal-browser-engine.exe");
     if (os_tag == .windows) {
         for ([_][]const u8{ "kernel32", "user32", "winmm", "ws2_32" }) |lib| {
-            engine_mod.linkSystemLibrary(lib, .{});
+            engine_mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
         }
     }
 
@@ -39,7 +39,7 @@ pub fn build(b: *std.Build) void {
     addWindowsResource(b, helper_mod, version, "Kephal Browser Engine Helper", "kephal-browser-engine-helper.exe");
     if (os_tag == .windows) {
         for ([_][]const u8{ "kernel32", "user32" }) |lib| {
-            helper_mod.linkSystemLibrary(lib, .{});
+            helper_mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
         }
     }
 

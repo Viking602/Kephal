@@ -8,89 +8,80 @@ const cli = @import("registry.zig");
 const args = @import("args.zig");
 const relay_mod = @import("../relay/relay.zig");
 
+const Flag = args.Flag;
+
 pub const commands = [_]cli.Command{
     .{ .command = "relay", .run = run },
 };
 
-const usage = "usage: kephal relay <status|pair|revoke> [flags]";
-
-const status_spec = args.Spec{ .path = "relay status", .usage = "usage: kephal relay status" };
-
-const revoke_spec = args.Spec{
-    .path = "relay revoke",
-    .usage = "usage: kephal relay revoke --peer <peerId>",
-    .flags = &.{.{ .flag = "--peer", .value = true }},
+pub const subs = [_]args.Sub{
+    .{ .path = "relay status", .flags = &relay_status_flags, .run = cmdStatus, .max_args = 0, .errors = .go_flag, .usage = "usage: kephal relay status", .help = "Print the relay state of the daemon (relay.status)." },
+    .{ .path = "relay pair", .flags = &relay_pair_flags, .run = cmdPair, .max_args = 0, .errors = .go_flag, .usage = pair_usage, .help = "Pair this machine as a peer client of a remote host." },
+    .{ .path = "relay revoke", .flags = &relay_revoke_flags, .run = cmdRevoke, .args = "[peerId]", .max_args = 1, .errors = .go_flag, .usage = revoke_usage, .help = "Revoke a paired peer." },
 };
 
-const pair_spec = args.Spec{
-    .path = "relay pair",
-    .usage = "usage: kephal relay pair (--qr <kephal-relay://...> | --relay <url> --code <code>) [--name <device>] [--connect] [--out <file>]",
-    .flags = &.{
-        .{ .flag = "--relay", .value = true },
-        .{ .flag = "--code", .value = true },
-        .{ .flag = "--qr", .value = true },
-        .{ .flag = "--name", .value = true },
-        .{ .flag = "--out", .value = true },
-        .{ .flag = "--connect" },
-    },
+const pair_usage = "usage: kephal relay pair (--qr <kephal-relay://...> | --relay <url> --code <code>) [--name <device>] [--connect] [--out <file>]";
+const revoke_usage = "usage: kephal relay revoke --peer <peerId>";
+
+pub const relay_status_flags = [_]Flag{
 };
 
-fn run(ctx: *const cli.Ctx) anyerror!void {
-    const sub = args.firstPositional(ctx.args) orelse args.fail("{s}", .{usage});
-    const rest = afterFirstPositional(ctx.args);
-    var sub_ctx = ctx.*;
-    sub_ctx.args = rest;
-    if (std.mem.eql(u8, sub, "status")) return status(&sub_ctx);
-    if (std.mem.eql(u8, sub, "revoke")) return revoke(&sub_ctx);
-    if (std.mem.eql(u8, sub, "pair")) return pair(&sub_ctx);
-    args.fail("unknown relay subcommand \"{s}\" (expected status, pair or revoke)", .{sub});
+pub const relay_pair_flags = [_]Flag{
+    .{ .flag = "--relay", .value = true },
+    .{ .flag = "--code", .value = true },
+    .{ .flag = "--qr", .value = true },
+    .{ .flag = "--name", .value = true },
+    .{ .flag = "--out", .value = true },
+    .{ .flag = "--connect" },
+};
+
+pub const relay_revoke_flags = [_]Flag{
+    .{ .flag = "--peer", .value = true },
+};
+
+fn run(ctx: *const cli.Ctx) anyerror!u8 {
+    return args.dispatchGroup(ctx, "relay", &subs);
 }
 
-fn afterFirstPositional(argv: []const [:0]const u8) []const [:0]const u8 {
-    const first = args.firstPositional(argv) orelse return argv[argv.len..];
-    for (argv, 0..) |arg, i| if (arg.ptr == first.ptr) return argv[i + 1 ..];
-    return argv[argv.len..];
-}
-
-fn status(ctx: *const cli.Ctx) anyerror!void {
-    var p = args.parseOrExit(ctx, &status_spec, ctx.args);
-    defer p.deinit(ctx.a);
+fn cmdStatus(c: *args.Call) anyerror!u8 {
+    const ctx = c.ctx;
     const body = args.callOrExit(ctx, "relay.status", "null");
     defer ctx.a.free(body);
     try args.printJson(ctx.a, ctx.out, body);
+    return args.exit_ok;
 }
 
-fn revoke(ctx: *const cli.Ctx) anyerror!void {
+fn cmdRevoke(c: *args.Call) anyerror!u8 {
+    const ctx = c.ctx;
     const a = ctx.a;
-    var p = args.parseOrExit(ctx, &revoke_spec, ctx.args);
-    defer p.deinit(a);
-    var pid = std.mem.trim(u8, p.get("--peer") orelse "", " \t\r\n");
-    if (pid.len == 0 and p.positionals.items.len > 0) pid = std.mem.trim(u8, p.positionals.items[0], " \t\r\n");
-    if (pid.len == 0) args.fail("usage: kephal relay revoke --peer <peerId>", .{});
+    var pid = std.mem.trim(u8, c.p.get("--peer"), " \t\r\n");
+    if (pid.len == 0) pid = std.mem.trim(u8, c.p.arg(0), " \t\r\n");
+    if (pid.len == 0) return c.failPlain("{s}", .{revoke_usage});
     const params = try std.json.Stringify.valueAlloc(a, .{ .peer_id = pid }, .{});
     defer a.free(params);
     const body = args.callOrExit(ctx, "relay.peer.revoke", params);
     defer a.free(body);
     try args.printJson(a, ctx.out, body);
+    return args.exit_ok;
 }
 
 /// Without --out, the daemon pairs and saves the remote host (relay.client.pair); the client state is printed.
 /// With --out, the credential of a direct-credential QR URI is written to that file (mode 0600).
-fn pair(ctx: *const cli.Ctx) anyerror!void {
+fn cmdPair(c: *args.Call) anyerror!u8 {
+    const ctx = c.ctx;
     const a = ctx.a;
-    var p = args.parseOrExit(ctx, &pair_spec, ctx.args);
-    defer p.deinit(a);
-    const qr = std.mem.trim(u8, p.get("--qr") orelse "", " \t\r\n");
-    const relay_url = std.mem.trim(u8, p.get("--relay") orelse "", " \t\r\n");
-    const code = std.mem.trim(u8, p.get("--code") orelse "", " \t\r\n");
-    const out_path = std.mem.trim(u8, p.get("--out") orelse "", " \t\r\n");
+    const p = &c.p;
+    const qr = std.mem.trim(u8, p.get("--qr"), " \t\r\n");
+    const relay_url = std.mem.trim(u8, p.get("--relay"), " \t\r\n");
+    const code = std.mem.trim(u8, p.get("--code"), " \t\r\n");
+    const out_path = std.mem.trim(u8, p.get("--out"), " \t\r\n");
 
     if (out_path.len == 0) {
         const params = try std.json.Stringify.valueAlloc(a, .{
             .qr_uri = qr,
             .relay_url = relay_url,
             .pairing_code = code,
-            .device_name = p.get("--name") orelse "",
+            .device_name = p.get("--name"),
             .connect_now = p.has("--connect"),
         }, .{});
         defer a.free(params);
@@ -104,33 +95,36 @@ fn pair(ctx: *const cli.Ctx) anyerror!void {
                 const cp = try std.json.Stringify.valueAlloc(arena.allocator(), .{ .host_id = host_id }, .{});
                 const connected = args.callOrExit(ctx, "relay.client.connect", cp);
                 defer a.free(connected);
-                return printClient(a, ctx.out, connected);
+                try printClient(a, ctx.out, connected);
+                return args.exit_ok;
             }
         }
-        return printClient(a, ctx.out, body);
+        try printClient(a, ctx.out, body);
+        return args.exit_ok;
     }
 
     if (qr.len == 0) {
-        if (relay_url.len == 0 or code.len == 0) args.fail("provide --qr or both --relay and --code", .{});
+        if (relay_url.len == 0 or code.len == 0) return c.failPlain("provide --qr or both --relay and --code", .{});
         // The daemon answers code pairing the same way (relay.zig clientPairAlloc).
-        args.fail("interactive peer client pairing requires an active remote host session", .{});
+        return c.failPlain("interactive peer client pairing requires an active remote host session", .{});
     }
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
-    const cred = parseCredQr(arena.allocator(), qr) catch |err| switch (err) {
-        error.UnsupportedQr => args.fail("unsupported QR URI: only kephal-relay://cred? credential URIs pair without a relay session", .{}),
-        error.MissingFields => args.fail("credential QR URI missing rt/pid/ps", .{}),
-        error.MissingRelay => args.fail("QR URI missing relay URL (r)", .{}),
-        error.UnsupportedVersion => args.fail("unsupported QR version", .{}),
-        else => args.fail("invalid QR URI: {s}", .{@errorName(err)}),
+    const cred = parseCredQr(arena.allocator(), qr) catch |err| return switch (err) {
+        error.UnsupportedQr => c.failPlain("unsupported QR URI: only kephal-relay://cred? credential URIs pair without a relay session", .{}),
+        error.MissingFields => c.failPlain("credential QR URI missing rt/pid/ps", .{}),
+        error.MissingRelay => c.failPlain("QR URI missing relay URL (r)", .{}),
+        error.UnsupportedVersion => c.failPlain("unsupported QR version", .{}),
+        else => c.failPlain("invalid QR URI: {s}", .{@errorName(err)}),
     };
     const result = .{ .credential = cred };
     const json = try std.json.Stringify.valueAlloc(a, result, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
     defer a.free(json);
-    writePrivateFile(a, out_path, try std.json.Stringify.valueAlloc(arena.allocator(), cred, .{ .whitespace = .indent_2, .emit_null_optional_fields = false })) catch |err|
-        args.fail("write {s}: {s}", .{ out_path, @errorName(err) });
+    const file_json = try std.json.Stringify.valueAlloc(arena.allocator(), cred, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    writePrivateFile(a, out_path, file_json) catch |err| return c.failPlain("write {s}: {s}", .{ out_path, @errorName(err) });
     try ctx.out.writeAll(json);
     try ctx.out.writeAll("\n");
+    return args.exit_ok;
 }
 
 /// Prints the "client" object of a relay.status reply (Go prints RelayState.Client).

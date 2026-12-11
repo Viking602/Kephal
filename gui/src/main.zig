@@ -10,15 +10,22 @@ const Opts = struct {
     exe: ?[]const u8 = null,
     offline: bool = false,
     smoke: bool = false,
+    /// `--mode`: wins over the saved surface for this window only.
+    surface: ?root.wb.Surface = null,
+    const usage = "usage: kephal-gui [--data-dir <dir>] [--daemon-exe <path>] [--mode desktop|tui|terminal] [--no-daemon] [--smoke-test]\n";
     fn parse(args: []const []const u8) !Opts {
         var o: Opts = .{};
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
-            if (std.mem.eql(u8, arg, "--no-daemon")) o.offline = true else if (std.mem.eql(u8, arg, "--smoke-test")) o.smoke = true else if (std.mem.eql(u8, arg, "--data-dir") or std.mem.eql(u8, arg, "--daemon-exe")) {
+            if (std.mem.eql(u8, arg, "--no-daemon")) o.offline = true else if (std.mem.eql(u8, arg, "--smoke-test")) o.smoke = true else if (std.mem.eql(u8, arg, "--data-dir") or std.mem.eql(u8, arg, "--daemon-exe") or std.mem.eql(u8, arg, "--mode")) {
                 i += 1;
                 if (i >= args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "--")) return error.MissingFlagValue;
-                if (std.mem.eql(u8, arg, "--data-dir")) o.dir = args[i] else o.exe = args[i];
+                if (std.mem.eql(u8, arg, "--data-dir")) {
+                    o.dir = args[i];
+                } else if (std.mem.eql(u8, arg, "--daemon-exe")) {
+                    o.exe = args[i];
+                } else o.surface = root.wb.Surface.parse(args[i]) orelse return error.UnknownMode;
             } else return error.UnknownFlag;
         }
         return o;
@@ -74,15 +81,19 @@ const Host = struct {
         if (host.wake_ready.load(.acquire)) host.window.postWake();
     }
     fn captureWindowBounds(host: *Host, d: *root.Desktop) void {
+        if (host.window.isMinimized() or host.window.inLiveResize()) return;
         const p = &d.prefs.value;
         p.WindowMaximized = host.window.isMaximized();
-        if (!p.WindowMaximized) if (host.window.bounds()) |bounds| {
+        if (host.window.bounds()) |bounds| {
             p.WindowX = bounds.x;
             p.WindowY = bounds.y;
             p.WindowWidth = bounds.w;
             p.WindowHeight = bounds.h;
+            if (host.window.dpi >= 48 and host.window.dpi <= 960) {
+                p.WindowDPI = @intCast(host.window.dpi);
+            }
             p.WindowCustomSize = true;
-        };
+        }
     }
     fn paintLiveResize(h: *Host) void {
         if (h.smoke_mode or h.in_live_paint or h.frame_start == 0) return;
@@ -124,10 +135,11 @@ const Host = struct {
         const host: *Host = @ptrCast(@alignCast(ptr));
         const d = host.desktop orelse return;
         if (ev != .wake) host.input_serial +%= 1;
-        if (ev == .resize and d.config.persist and !host.window.isMinimized()) {
-            // Defer atomic layout.json fsync until live resize settles so dragging
-            // or zooming never stalls the GPU thread on disk I/O.
-            host.captureWindowBounds(d);
+        if ((ev == .resize or ev == .move or ev == .dpi_change) and d.config.persist and !host.window.isMinimized()) {
+            // Defer atomic layout.json fsync until live drag/resize/zoom settles so
+            // moving or zooming never stalls the GPU thread on disk I/O or saves
+            // transient animation frames.
+            if (!host.window.inLiveResize()) host.captureWindowBounds(d);
             host.bounds_dirty = true;
             host.bounds_dirty_at = kit.platform.now();
         } else if (ev == .close_requested and d.config.persist and !host.window.isMinimized()) {
@@ -202,6 +214,7 @@ const Host = struct {
             const now_ticks = kit.platform.now();
             const quiet_ticks = @divTrunc(h.window.frequency * 3, 10);
             if (now_ticks - h.bounds_dirty_at >= quiet_ticks) {
+                h.captureWindowBounds(d);
                 h.bounds_dirty = false;
                 d.prefs_dirty = true;
                 d.flush() catch |err| {
@@ -243,7 +256,7 @@ const Host = struct {
             loop.was_visible = false;
             loop.was_idle = true;
             loop.last_unchanged = false;
-            h.window.cancelWake();
+            if (!h.bounds_dirty) h.window.cancelWake();
             return 0;
         }
         const became_visible = !loop.was_visible;
@@ -363,6 +376,7 @@ const Host = struct {
             }
         }
         if (h.bounds_dirty) {
+            h.captureWindowBounds(d);
             h.bounds_dirty = false;
             d.prefs_dirty = true;
         }
@@ -562,12 +576,15 @@ const Host = struct {
     ;
     fn smoke(h: *Host) !void {
         const d = h.desktop.?;
+        // The built-in terminal needs libghostty-vt: the smoke run fails when it does not load.
+        try @import("desktop/data.zig").openTerminalLibrary(d);
         std.debug.print("desktop monitor refresh_hz {d}\n", .{h.window.refreshRate()});
         d.store.connected = true;
         try d.store.select("p", "view");
         try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, d.a, bench_snapshot ++ "}"), "view");
         try h.measure("workbench", false);
-        try h.measureSpinner();
+        // The spinner sample is a thread row of the sidebar. TUI and terminal mode show sessions, not threads.
+        if (d.work.surface.chrome().thread_list) try h.measureSpinner() else std.debug.print("desktop sidebar spinner | skipped: surface {s} has no thread list\n", .{d.work.surface.name()});
         try d.settingsTab(.appearance);
         try h.measure("settings", false);
         // Start the hover measurement from a known position outside the tab.
@@ -598,10 +615,65 @@ const Host = struct {
 var profile_enabled: bool = false;
 var profile_t0: i64 = 0;
 
+var profile_freq: i64 = 1;
+var first_terminal_output = std.atomic.Value(bool).init(false);
+
 fn profMark(freq: i64, label: []const u8) void {
     if (!profile_enabled) return;
     const ms = @as(f64, @floatFromInt(kit.platform.now() - profile_t0)) * 1000.0 / @as(f64, @floatFromInt(freq));
     std.debug.print("[startup +{d:6.1}ms] {s}\n", .{ ms, label });
+}
+
+/// Prints the `terminal.first_output` mark once: the first PTY bytes in terminal mode.
+fn markFirstTerminalOutput() void {
+    if (first_terminal_output.swap(true, .monotonic)) return;
+    profMark(profile_freq, "terminal.first_output");
+}
+
+fn desktopConfig(opts: Opts, dir: []const u8, exe: []const u8) root.Config {
+    var config: root.Config = .{ .dir = dir, .daemon_exe = exe, .persist = !opts.smoke, .surface = opts.surface };
+    // The design's Config.on_first_terminal_output hook. Desktop calls it after the
+    // first terminal feed in desktop/data.zig; until that field lands this is a no-op.
+    if (comptime @hasField(root.Config, "on_first_terminal_output")) {
+        if (profile_enabled) config.on_first_terminal_output = markFirstTerminalOutput;
+    }
+    return config;
+}
+
+/// Queues the bootstrap RPCs before the window opens. Terminal mode shows no
+/// provider state, so it sends no probe before its first prompt (design decision f).
+fn submitEarly(w: *app.worker.AsyncWorker, surface: root.wb.Surface, snap_body: []const u8) ?u64 {
+    const ticket = w.submit("snapshot", "", snap_body, 10000) catch null;
+    _ = w.submit("ping", "", "null", 3000) catch {};
+    _ = w.submit("settings.get", "", "null", 5000) catch {};
+    if (surface != .terminal) _ = w.submit("probe", "", "{\"CachedOnly\":true}", 20000) catch {};
+    return ticket;
+}
+
+fn initialWindowFromPrefs(saved: app.prefs.Prefs, system_dark: bool) kit.platform.InitialWindow {
+    var initial_win: kit.platform.InitialWindow = .{};
+    if ((saved.WindowCustomSize or (saved.WindowWidth > 0 and saved.WindowHeight > 0)) and
+        saved.WindowWidth > 0 and saved.WindowHeight > 0)
+    {
+        initial_win.width = @intCast(std.math.clamp(saved.WindowWidth, 740, 16384));
+        initial_win.height = @intCast(std.math.clamp(saved.WindowHeight, 560, 16384));
+    }
+    if (saved.WindowX) |x| if (saved.WindowY) |y| {
+        initial_win.x = x;
+        initial_win.y = y;
+    };
+    if (saved.WindowDPI) |dpi| {
+        if (dpi >= 48 and dpi <= 960) initial_win.dpi = @intCast(dpi);
+    }
+    initial_win.maximized = saved.WindowMaximized;
+    if (std.mem.eql(u8, saved.Appearance, "dark")) {
+        initial_win.dark = true;
+    } else if (std.mem.eql(u8, saved.Appearance, "light")) {
+        initial_win.dark = false;
+    } else {
+        initial_win.dark = system_dark;
+    }
+    return initial_win;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -609,7 +681,10 @@ pub fn main(init: std.process.Init) !void {
     profile_t0 = kit.platform.now();
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    const opts = try Opts.parse(args[1..]);
+    const opts = Opts.parse(args[1..]) catch |err| {
+        std.debug.print("kephal-gui: {s}\n" ++ Opts.usage, .{@errorName(err)});
+        return err;
+    };
     const self_exe = try std.process.executablePathAlloc(init.io, a);
     const dev_channel = app.daemon.devChannel(init.environ_map.*, self_exe);
     const dir = if (opts.dir) |override| try std.fs.path.resolveAlloc(a, &.{ try std.process.currentPathAlloc(init.io, a), override }) else try app.daemon.channelDataDir(a, init.io, init.environ_map.*, dev_channel);
@@ -640,23 +715,10 @@ pub fn main(init: std.process.Init) !void {
     } else if (app.prefs.load(a, init.io, dir)) |saved| {
         saved_prefs = saved;
         saved_thread = saved.value.Thread;
-        if (saved.value.WindowCustomSize) {
-            initial_win.width = @intCast(std.math.clamp(saved.value.WindowWidth, 740, 16384));
-            initial_win.height = @intCast(std.math.clamp(saved.value.WindowHeight, 560, 16384));
-        }
-        if (saved.value.WindowX) |x| if (saved.value.WindowY) |y| {
-            initial_win.x = x;
-            initial_win.y = y;
-        };
-        initial_win.maximized = saved.value.WindowMaximized;
-        if (std.mem.eql(u8, saved.value.Appearance, "dark")) {
-            initial_win.dark = true;
-        } else if (std.mem.eql(u8, saved.value.Appearance, "light")) {
-            initial_win.dark = false;
-        } else {
-            initial_win.dark = kit.platform.systemPrefersDark();
-        }
-    } else |_| {}
+        initial_win = initialWindowFromPrefs(saved.value, kit.platform.systemPrefersDark());
+    } else |err| {
+        logGuiError(init.io, dir, "startup.prefs_load", err);
+    }
 
     var early_worker: ?*app.worker.AsyncWorker = null;
     var early_snapshot_ticket: ?u64 = null;
@@ -667,10 +729,8 @@ pub fn main(init: std.process.Init) !void {
             // Pre-enqueue the home-screen bootstrap RPCs right now so they complete
             // in parallel while the OS creates the window and Vulkan initializes.
             const snap_body = std.json.Stringify.valueAlloc(a, app.protocol.ThreadParams{ .ThreadID = saved_thread }, .{ .emit_null_optional_fields = false }) catch "{\"ThreadID\":\"\"}";
-            early_snapshot_ticket = w.submit("snapshot", "", snap_body, 10000) catch null;
-            _ = w.submit("ping", "", "null", 3000) catch {};
-            _ = w.submit("settings.get", "", "null", 5000) catch {};
-            _ = w.submit("probe", "", "{\"CachedOnly\":true}", 20000) catch {};
+            const launch = root.startSurface(opts.surface, if (saved_prefs) |sp| sp.value else .{});
+            early_snapshot_ticket = submitEarly(w, launch, snap_body);
         } else |_| {}
     }
 
@@ -691,6 +751,7 @@ pub fn main(init: std.process.Init) !void {
         host.wake_ready.store(false, .release);
         host.window.close();
     }
+    profile_freq = host.window.frequency;
     profMark(host.window.frequency, "window.openConfigured");
     const size = host.window.size();
     const renderer = kit.vk_renderer.Renderer.openWithCache(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96, pipeline_cache_bytes) catch |err| {
@@ -703,7 +764,7 @@ pub fn main(init: std.process.Init) !void {
         renderer.backend.target.mailbox = std.mem.eql(u8, value, "MAILBOX");
         renderer.backend.target.stale = true;
     };
-    var d = root.Desktop.init(std.heap.c_allocator, init.io, .{ .dir = dir, .daemon_exe = exe, .persist = !opts.smoke }, renderer) catch |err| {
+    var d = root.Desktop.init(std.heap.c_allocator, init.io, desktopConfig(opts, dir, exe), renderer) catch |err| {
         logGuiError(init.io, dir, "startup.desktop_init", err);
         return err;
     };
@@ -753,8 +814,117 @@ test "desktop flags validate missing paths and support offline mode" {
     try std.testing.expect(opts.offline);
     try std.testing.expectError(error.MissingFlagValue, Opts.parse(&.{ "--daemon-exe", "--no-daemon" }));
 }
+
+test "kephal-gui --mode maps to the window surface, and a bad or missing value is an error" {
+    const t = std.testing;
+    const Surface = root.wb.Surface;
+    try t.expectEqual(@as(?Surface, .desktop), (try Opts.parse(&.{ "--mode", "desktop" })).surface);
+    try t.expectEqual(@as(?Surface, .cli), (try Opts.parse(&.{ "--mode", "tui" })).surface);
+    try t.expectEqual(@as(?Surface, .terminal), (try Opts.parse(&.{ "--mode", "terminal" })).surface);
+    try t.expectEqual(@as(?Surface, null), (try Opts.parse(&.{})).surface);
+    try t.expectError(error.UnknownMode, Opts.parse(&.{ "--mode", "x" }));
+    try t.expectError(error.UnknownMode, Opts.parse(&.{ "--mode", "cli" }));
+    try t.expectError(error.MissingFlagValue, Opts.parse(&.{"--mode"}));
+    try t.expectError(error.MissingFlagValue, Opts.parse(&.{ "--mode", "--no-daemon" }));
+}
+
+test "kephal-gui --mode wins over the saved surface for this window and is never saved" {
+    const t = std.testing;
+    const Case = struct { mode: []const u8, saved: []const u8, want: root.wb.Surface };
+    for ([_]Case{
+        .{ .mode = "terminal", .saved = "desktop", .want = .terminal },
+        .{ .mode = "tui", .saved = "terminal", .want = .cli },
+        .{ .mode = "desktop", .saved = "tui", .want = .desktop },
+    }) |case| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const json = try std.fmt.allocPrint(t.allocator, "{{\"Surface\":\"{s}\"}}", .{case.saved});
+        defer t.allocator.free(json);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "layout.json", .data = json });
+        const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(path);
+        {
+            var d = try root.Desktop.init(t.allocator, t.io, desktopConfig(try Opts.parse(&.{ "--mode", case.mode }), path, ""), null);
+            defer d.deinit();
+            try t.expectEqual(case.want, d.work.surface);
+            d.changed();
+            try d.flush();
+        }
+        const saved = try app.prefs.load(t.allocator, t.io, path);
+        defer saved.deinit();
+        try t.expectEqualStrings(case.saved, saved.value.Surface);
+    }
+}
+
+test "the early worker sends no probe before a terminal window opens" {
+    const t = std.testing;
+    for ([_]root.wb.Surface{ .desktop, .cli, .terminal }) |surface| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(path);
+        const w = try app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = path, .io = t.io }, null, null);
+        defer w.destroy();
+        _ = submitEarly(w, surface, "{}");
+        w.flushPending();
+        var methods: usize = 0;
+        var probes: usize = 0;
+        while (w.take()) |req| {
+            defer req.deinit();
+            methods += 1;
+            if (std.mem.eql(u8, req.method, "probe")) probes += 1;
+        }
+        try t.expectEqual(@as(usize, if (surface == .terminal) 3 else 4), methods);
+        try t.expectEqual(@as(usize, @intFromBool(surface != .terminal)), probes);
+    }
+}
+
+test "terminal.first_output mark latches after the first call" {
+    first_terminal_output.store(false, .monotonic);
+    defer first_terminal_output.store(false, .monotonic);
+    markFirstTerminalOutput();
+    try std.testing.expect(first_terminal_output.load(.monotonic));
+    markFirstTerminalOutput();
+}
 test "embedded theme wave SPIR-V and uniform buffer interface" {
     try std.testing.expectEqual(@as(u32, 0x07230203), std.mem.readInt(u32, kit.vk_renderer.theme_wave_shader[0..4], .little));
     try std.testing.expectEqual(@as(usize, 272), @sizeOf(kit.scene.WaveUniforms));
     _ = root;
+}
+test "initialWindowFromPrefs restores saved bounds, negative multi-monitor coords, DPI, and maximized state" {
+    const saved = app.prefs.Prefs{
+        .WindowWidth = 3546,
+        .WindowHeight = 2298,
+        .WindowX = -3718,
+        .WindowY = 186,
+        .WindowDPI = 192,
+        .WindowMaximized = true,
+        .WindowCustomSize = true,
+        .Appearance = "dark",
+    };
+    const init_win = initialWindowFromPrefs(saved, false);
+    try std.testing.expectEqual(@as(?u32, 3546), init_win.width);
+    try std.testing.expectEqual(@as(?u32, 2298), init_win.height);
+    try std.testing.expectEqual(@as(?i32, -3718), init_win.x);
+    try std.testing.expectEqual(@as(?i32, 186), init_win.y);
+    try std.testing.expectEqual(@as(?u32, 192), init_win.dpi);
+    try std.testing.expect(init_win.maximized);
+    try std.testing.expectEqual(@as(?bool, true), init_win.dark);
+
+    // Positive dimensions without explicit WindowCustomSize or WindowDPI still restore cleanly.
+    const legacy = app.prefs.Prefs{
+        .WindowWidth = 1400,
+        .WindowHeight = 900,
+        .WindowX = 0,
+        .WindowY = 40,
+        .WindowCustomSize = false,
+        .Appearance = "system",
+    };
+    const legacy_win = initialWindowFromPrefs(legacy, true);
+    try std.testing.expectEqual(@as(?u32, 1400), legacy_win.width);
+    try std.testing.expectEqual(@as(?u32, 900), legacy_win.height);
+    try std.testing.expectEqual(@as(?i32, 0), legacy_win.x);
+    try std.testing.expectEqual(@as(?i32, 40), legacy_win.y);
+    try std.testing.expectEqual(@as(?u32, null), legacy_win.dpi);
+    try std.testing.expectEqual(@as(?bool, true), legacy_win.dark);
 }

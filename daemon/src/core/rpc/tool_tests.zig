@@ -727,6 +727,8 @@ fn setSettings(env: *Env, json: []const u8) !void {
 }
 
 test "bridge computer call_tool runs one tool on the driver" {
+    // The fake driver is a /bin/sh script. Windows cannot run it as a driver process.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const env = try Env.create(a, "/tmp/kephal-b1-computer-call");
     defer env.destroy();
@@ -899,4 +901,11 @@ test "seam: thread.delete of a subagent parent keeps the child; a deleted child 
     defer st.deinit(a);
     try std.testing.expect(!st.is_error);
     try std.testing.expect(st.has("\"State\":\"missing\""));
+    // A missing child has ended, so subagent_wait returns at once.
+    const w_args = try std.fmt.allocPrint(a, "{{\"ids\":[\"{s}\"],\"timeout_seconds\":30}}", .{id});
+    defer a.free(w_args);
+    const w = try callTool(&b, "subagent_wait", w_args);
+    defer w.deinit(a);
+    try std.testing.expect(w.has("\"Done\":true"));
+    try std.testing.expect(w.has("\"TimedOut\":false"));
 }

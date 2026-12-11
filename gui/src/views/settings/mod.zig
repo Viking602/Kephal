@@ -67,7 +67,6 @@ pub const Terminal = struct {
     size: u8 = 13,
     cursor: Str = "program",
     theme: Str = "system",
-    cli_mode: bool = false,
     color_mode_dark: ?bool = null,
     background_transparency: ?u8 = null,
     cursor_opacity: ?u8 = null,
@@ -82,7 +81,6 @@ pub const Terminal = struct {
     pub fn apply(v: Terminal, prefs: *app.prefs.Prefs, a: std.mem.Allocator) !void {
         if (v.reset_defaults) {
             prefs.TerminalAppearance = .{ .object = .empty };
-            prefs.CLIMode = v.cli_mode;
             return;
         }
         try prefs.setTerminalStyle(a, .{ .font = v.font, .size = v.size, .cursor = v.cursor, .theme = v.theme });
@@ -135,7 +133,6 @@ pub const Terminal = struct {
             try col.put(a, "A", .{ .integer = 255 });
             entry.value_ptr.array.items[idx] = .{ .object = col };
         };
-        prefs.CLIMode = v.cli_mode;
     }
 };
 pub const Rule = struct { id: Str, name: Str, schedule: Str, enabled: bool };
@@ -253,6 +250,7 @@ pub const SettingsAction = union(enum) {
     set_language: Language,
     set_reduce_motion: bool,
     set_chat_font_size: u8,
+    set_auto_fold: bool,
     set_ui_font: Str,
     set_code_font: Str,
     set_diff_split: bool,

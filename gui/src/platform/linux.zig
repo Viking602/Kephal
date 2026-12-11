@@ -1068,6 +1068,8 @@ pub const Window = struct {
     logical_height: u32 = 1020,
     width: u32 = 1600,
     height: u32 = 1020,
+    normal_width: u32 = 1600,
+    normal_height: u32 = 1020,
     pending_width: i32 = 0,
     pending_height: i32 = 0,
     pending_maximized: bool = false,
@@ -1171,16 +1173,14 @@ pub const Window = struct {
         .close = onXdgToplevelClose,
     };
 
-    pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, initial: ui.InitialWindow) !void {
-        try self.open(ctx, cb, smoke);
-        if (initial.width) |width| if (initial.height) |height| self.resize(width, height);
-        if (initial.x) |x| if (initial.y) |y| self.setPosition(x, y);
-        if (initial.maximized) self.caption(.maximize);
+    pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
+        return self.openConfigured(ctx, cb, smoke, .{});
     }
 
-    pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
-        const init_w: u32 = if (smoke) 800 else 1600;
-        const init_h: u32 = if (smoke) 570 else 1020;
+    pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, initial: ui.InitialWindow) !void {
+        const saved_scale: u32 = if (initial.dpi) |d| @max(1, (d + 48) / 96) else 1;
+        const init_w: u32 = if (initial.width) |w_px| @max(if (smoke) @as(u32, 1) else 740, (w_px + saved_scale - 1) / saved_scale) else if (smoke) 800 else 1600;
+        const init_h: u32 = if (initial.height) |h_px| @max(if (smoke) @as(u32, 1) else 560, (h_px + saved_scale - 1) / saved_scale) else if (smoke) 570 else 1020;
         self.* = .{
             .context = ctx,
             .handler = cb,
@@ -1188,6 +1188,8 @@ pub const Window = struct {
             .logical_height = init_h,
             .width = init_w,
             .height = init_h,
+            .normal_width = initial.width orelse init_w,
+            .normal_height = initial.height orelse init_h,
         };
         errdefer self.close();
 
@@ -1241,6 +1243,10 @@ pub const Window = struct {
         api.marshal(xdg_toplevel, 3, &app_id_args); // xdg_toplevel.set_app_id
         var min_args = [_]WlArgument{ .{ .i = 740 }, .{ .i = 560 } };
         api.marshal(xdg_toplevel, 8, &min_args); // xdg_toplevel.set_min_size
+        if (initial.maximized and !smoke) {
+            self.maximized = true;
+            api.marshal(xdg_toplevel, 9, null); // xdg_toplevel.set_maximized
+        }
 
         // Initial empty commit triggers compositor's first xdg_surface.configure.
         api.marshal(wl_surface, 6, null); // wl_surface.commit
@@ -1422,6 +1428,9 @@ pub const Window = struct {
     }
 
     pub fn bounds(self: *const Window) ?ui.Bounds {
+        if (self.maximized or self.fullscreen) {
+            return .{ .x = 0, .y = 0, .w = @intCast(self.normal_width), .h = @intCast(self.normal_height) };
+        }
         return .{ .x = 0, .y = 0, .w = @intCast(self.width), .h = @intCast(self.height) };
     }
 
@@ -1913,6 +1922,10 @@ pub const Window = struct {
         self.logical_height = next_lh;
         self.width = next_w;
         self.height = next_h;
+        if (!self.maximized and !self.fullscreen) {
+            self.normal_width = next_w;
+            self.normal_height = next_h;
+        }
         self.configured = true;
         self.updateOutputs();
 

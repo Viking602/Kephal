@@ -30,10 +30,10 @@ pub fn build(b: *std.Build) void {
     const fast_build = b.option(
         bool,
         "fast-build",
-        "Optimize GPU/rendering/rich/UI hot modules at ReleaseFast while keeping view glue at Debug (~18s builds)",
+        "Optimize GPU/rendering/rich/UI/workbench at ReleaseFast and view glue at ReleaseSmall (fast local builds without Debug -O0 slowdown)",
     ) orelse false;
     const hot_opt: std.builtin.OptimizeMode = if (fast_build) .ReleaseFast else optimize;
-    const view_opt: std.builtin.OptimizeMode = if (fast_build) .Debug else optimize;
+    const view_opt: std.builtin.OptimizeMode = if (fast_build) .ReleaseSmall else optimize;
     const os_tag = target.result.os.tag;
 
     const dep = b.dependency("zui", .{ .target = target, .optimize = hot_opt });
@@ -228,7 +228,7 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{
             "user32", "gdi32", "dwmapi", "imm32", "shell32", "comdlg32", "ole32", "advapi32", "ws2_32",
         }) |lib_name| {
-            platform.linkSystemLibrary(lib_name, .{});
+            platform.linkSystemLibrary(lib_name, .{ .use_pkg_config = .no });
         }
     } else if (os_tag == .macos) {
         platform.addCSourceFile(.{
@@ -298,7 +298,7 @@ pub fn build(b: *std.Build) void {
         });
         ui.addImport("kit_com", kit_com);
         app_mod.addImport("kit_com", kit_com);
-        ui.linkSystemLibrary("dwrite", .{});
+        ui.linkSystemLibrary("dwrite", .{ .use_pkg_config = .no });
         if (dynamic_ft) ui.addObjectFile(.{ .cwd_relative = import_lib });
         if (hb_prefix) |dir| ui.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dir, "lib", "libharfbuzz.a" }) });
     } else {
@@ -341,7 +341,7 @@ pub fn build(b: *std.Build) void {
             const view = b.createModule(.{
                 .root_source_file = b.path(view_test_path),
                 .target = target,
-                .optimize = optimize,
+                .optimize = view_opt,
                 .link_libc = true,
             });
             var imports = app_mod.import_table.iterator();

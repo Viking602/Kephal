@@ -48,7 +48,7 @@ pub const VkScissor = extern struct {
     fn combine(a: VkScissor, b: VkScissor) VkScissor {
         return .{ .left = @min(a.left, b.left), .top = @min(a.top, b.top), .right = @max(a.right, b.right), .bottom = @max(a.bottom, b.bottom) };
     }
-    fn enclosing(boxes: []const VkScissor, limit: VkScissor) VkScissor {
+    pub fn enclosing(boxes: []const VkScissor, limit: VkScissor) VkScissor {
         var bounds = std.mem.zeroes(VkScissor);
         for (boxes) |box| {
             const clipped = box.intersect(limit);

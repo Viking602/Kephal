@@ -67,6 +67,7 @@ pub const Subsystems = struct {
     pub fn attach(self: *Subsystems, d: *Daemon) void {
         self.daemon = d;
         self.dag.attach(d);
+        self.browser.setNotify(d, @import("rpc/browser.zig").notifyGui);
         d.setExtraRouter(self, route);
         d.setBlockingRouter(routeBlocking);
     }
@@ -121,14 +122,15 @@ pub const Subsystems = struct {
             // A question from the ask_user agent tool keeps the full decision text
             // ("answer:{...}" or "decline"); runtime approvals map it to an enum.
             if (try tool_rpc.decideAsk(self, a, p.value.ID, p.value.Decision)) |body| return body;
-            const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always"))
+            const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always") or std.mem.eql(u8, p.value.Decision, "acceptForSession"))
                 .allow_always
-            else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once"))
+            else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once") or std.mem.eql(u8, p.value.Decision, "accept"))
                 .allow_once
             else
                 .deny;
-            const resolved = self.runtimes.resolveApproval(p.value.ID, dec);
-            return try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"{s}\",\"Resolved\":{s}}}", .{ p.value.ID, p.value.Decision, if (resolved) "true" else "false" });
+            // An id that no runtime gate holds (unknown, already decided, or expired) is an error.
+            if (!self.runtimes.resolveApproval(p.value.ID, dec)) return error.NotFound;
+            return try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"{s}\",\"Resolved\":true}}", .{ p.value.ID, p.value.Decision });
         }
 
         // Providers / Quotas / Proxy
@@ -241,12 +243,8 @@ pub const Subsystems = struct {
             self.browser.actionTab(p.value.tab_id, p.value.action);
             return try self.browser.stateJsonAlloc();
         }
-        if (std.mem.eql(u8, method, "browser.bookmarks") or std.mem.eql(u8, method, "browser.history") or std.mem.eql(u8, method, "browser.downloads")) {
-            return try a.dupe(u8, "[]");
-        }
-        if (std.mem.startsWith(u8, method, "browser.")) {
-            return try self.browser.stateJsonAlloc();
-        }
+        // Other browser.* methods live in rpc/browser.zig. An unknown one falls through
+        // to MethodNotFound.
 
         // E2EE Relay QR SVG helper (all primary relay.* RPCs live in core/actor.zig)
         if (std.mem.eql(u8, method, "relay.qr")) {

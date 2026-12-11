@@ -277,7 +277,7 @@ pub fn project(d: *D) void {
     view.restarting = d.restarting;
     view.selected_model = .{ .provider = d.prefs.value.LastProvider, .model = d.prefs.value.LastModel, .effort = d.prefs.value.LastEffort };
     const style = d.prefs.value.terminalStyle();
-    view.terminal = .{ .font = style.font, .size = style.size, .cursor = style.cursor, .theme = style.theme, .cli_mode = d.prefs.value.CLIMode };
+    view.terminal = .{ .font = style.font, .size = style.size, .cursor = style.cursor, .theme = style.theme };
     const prefs = d.prefs.value;
     const transparency = prefs.terminalPercent("BackgroundTransparency");
     const pref_size: f32 = @floatFromInt(style.size);
@@ -369,6 +369,10 @@ pub fn project(d: *D) void {
     }
     view.favorites = m.favorites;
     d.modal.data = view;
+    d.work.last_runtime = d.prefs.value.LastRuntime;
+    d.work.last_model = d.prefs.value.LastModel;
+    d.work.last_provider = d.prefs.value.LastProvider;
+    d.work.last_effort = d.prefs.value.LastEffort;
     d.work.runtimes = m.runtimes;
     d.work.quotas = m.quotas;
     d.work.quotas_loading = m.quota_requests > 0;
@@ -623,7 +627,13 @@ pub fn sessionTerminalTarget(d: *const D) Str {
     return global_terminal_target;
 }
 
-fn openTerminalLibrary(d: *D) !void {
+/// Loads libghostty-vt for the built-in terminal. KEPHAL_GHOSTTY_VT_LIB wins when
+/// it is set. Else the first library that loads of: beside the executable (the
+/// release layout), the repo bin/ of a gui/zig-out/bin build, the system search
+/// path, ./bin and ../bin. A library that is found but does not load (wrong ABI,
+/// missing symbol) stops the search. When no library loads, stderr names each
+/// path that was tried.
+pub fn openTerminalLibrary(d: *D) !void {
     const lib_name = switch (builtin.os.tag) {
         .windows => "ghostty-vt.dll",
         .macos => "libghostty-vt.dylib",
@@ -631,24 +641,39 @@ fn openTerminalLibrary(d: *D) !void {
     };
     if (std.c.getenv("KEPHAL_GHOSTTY_VT_LIB")) |env_path| {
         const s = std.mem.span(env_path);
-        if (s.len > 0) return d.pane.terminal.open(s);
+        if (s.len > 0) return openTerminalAt(d, s);
     }
+    var paths: [5][]const u8 = undefined;
+    var n: usize = 0;
+    defer for (paths[0..n]) |path| d.a.free(path);
     if (std.process.executableDirPathAlloc(d.io, d.a)) |exe_dir| {
         defer d.a.free(exe_dir);
-        const beside = try std.fs.path.join(d.a, &.{ exe_dir, lib_name });
-        defer d.a.free(beside);
-        if (d.pane.terminal.open(beside)) return else |_| {}
-        const repo_bin = try std.fs.path.join(d.a, &.{ exe_dir, "..", "..", "..", "bin", lib_name });
-        defer d.a.free(repo_bin);
-        if (d.pane.terminal.open(repo_bin)) return else |_| {}
+        paths[n] = try std.fs.path.join(d.a, &.{ exe_dir, lib_name });
+        n += 1;
+        paths[n] = try std.fs.path.join(d.a, &.{ exe_dir, "..", "..", "..", "bin", lib_name });
+        n += 1;
     } else |_| {}
-    if (d.pane.terminal.open(lib_name)) return else |_| {}
-    const rel_bin = try std.fs.path.join(d.a, &.{ "bin", lib_name });
-    defer d.a.free(rel_bin);
-    if (d.pane.terminal.open(rel_bin)) return else |_| {}
-    const parent_bin = try std.fs.path.join(d.a, &.{ "..", "bin", lib_name });
-    defer d.a.free(parent_bin);
-    return d.pane.terminal.open(parent_bin);
+    paths[n] = try d.a.dupe(u8, lib_name);
+    n += 1;
+    paths[n] = try std.fs.path.join(d.a, &.{ "bin", lib_name });
+    n += 1;
+    paths[n] = try std.fs.path.join(d.a, &.{ "..", "bin", lib_name });
+    n += 1;
+    for (paths[0..n]) |path| {
+        if (openTerminalAt(d, path)) return else |err| if (err != error.LibraryNotFound) return err;
+    }
+    std.debug.print("[kephal-gui] terminal library {s} did not load. Paths tried:\n", .{lib_name});
+    for (paths[0..n]) |path| std.debug.print("[kephal-gui]   {s}\n", .{path});
+    std.debug.print("[kephal-gui] Put {s} beside kephal-gui (scripts/fetch-ghostty-vt.sh downloads the pinned build) or set KEPHAL_GHOSTTY_VT_LIB.\n", .{lib_name});
+    return error.LibraryNotFound;
+}
+
+fn openTerminalAt(d: *D, path: []const u8) !void {
+    d.pane.terminal.open(path) catch |err| {
+        if (err != error.LibraryNotFound) std.debug.print("[kephal-gui] terminal library {s}: {s}\n", .{ path, @errorName(err) });
+        return err;
+    };
+    std.debug.print("[kephal-gui] terminal library loaded: {s}\n", .{path});
 }
 
 pub fn syncTerminal(d: *D) !void {
@@ -678,13 +703,15 @@ pub fn syncTerminal(d: *D) !void {
 
 pub fn loadPane(d: *D) !void {
     try syncTerminal(d);
-    if (!d.work.workspace_open or d.pane.tab != .browser) {
+    // Terminal mode has no workspace pane, so it loads no pane data (git.log, files, browser).
+    const pane_shown = d.work.workspace_open and d.work.surface.chrome().workspace_pane;
+    if (!pane_shown or d.pane.tab != .browser) {
         if (d.catalog.surface) |s| {
             s.close();
             d.catalog.surface = null;
         }
     }
-    if (!d.work.workspace_open) return;
+    if (!pane_shown) return;
     if (d.worker == null) return;
     const target = p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread };
     if (target.ProjectID.len == 0 and target.ThreadID.len == 0 and d.pane.tab != .browser and d.pane.tab != .terminal) return;
@@ -755,7 +782,7 @@ pub fn drainTerminal(d: *D) !void {
         if (done) return;
     }
 }
-fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
+pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
         const update = try result.decode(struct {
             frame: ?TerminalFrame = null,
             raw: ?Str = null,
@@ -829,6 +856,10 @@ fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
                             // libghostty-vt; paintTerminal's refreshGrid snapshots once in-place
                             // instead of allocating & diffing the full grid on every chunk.
                             try d.pane.terminal.feed(decoded);
+                            if (d.work.surface == .terminal) if (d.config.on_first_terminal_output) |f| {
+                                d.config.on_first_terminal_output = null;
+                                f();
+                            };
                             grid_changed = true;
                         }
                     } else |_| {}
@@ -977,6 +1008,11 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     if (d.store.connected) {
         if (!prev_connected and d.was_connected) {
             d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
+            // A daemon restart drops all sessions, so terminal mode checks the list again.
+            if (d.work.surface == .terminal) d.terminal_ensure = true;
+            // A spawn sent before the drop gets no reply.
+            d.cli_spawn_in_flight = false;
+            d.work.cli_starting = false;
         }
         if (!prev_connected) {
             d.was_connected = true;
@@ -997,7 +1033,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             .window_minimized = if (d.window) |wnd| wnd.isMinimized() else false,
             .settings_open = d.modal.open,
             .in_chat_mode = d.work.mode == .chat,
-            .cli_mode = d.work.cli_mode,
+            .uses_sessions = d.work.surface.usesSessions(),
             .live_window = d.window != null,
         }, d.modal.data.settings.notifications);
     };
@@ -1229,6 +1265,8 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     try d.setActiveCliBlock(selected);
     if (tabs.len == 0) d.work.cli_composing = true;
     d.work.cli_tabs = tabs;
+    // A status reply that left before the spawn reply can still show 0 tabs.
+    if (tabs.len != 0 or !d.cli_spawn_in_flight) d.work.cli_starting = false;
     d.studio.tern.panes = panes;
     d.studio.tern.focused = if (focused.len != 0) root.studio.tern_dag.paneId(focused) else null;
     d.catalog.status_caps = status.capabilities orelse .{};
@@ -1337,6 +1375,10 @@ fn consume(d: *D, node: *const Item) !void {
         d.work.quotas_loading = m.quota_requests > 0;
     }
     if (same(method, "git.branches")) m.branches_loading = false;
+    if (same(method, "tern.spawn")) {
+        d.cli_spawn_in_flight = false;
+        if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
+    }
     const result = node.outcome.rpc catch |err| {
         if (same(method, "updater.check")) {
             showUpdateHint(d);
@@ -1424,7 +1466,7 @@ fn consume(d: *D, node: *const Item) !void {
         };
         if (m.first_snapshot and d.store.snapshot != null) {
             m.first_snapshot = false;
-            if (d.work.cli_mode) try refreshCli(d);
+            if (d.work.surface.usesSessions()) try refreshCli(d);
             const snap = if (d.store.snapshot) |s| s.value else return;
             if (d.store.active_project.len == 0 and snap.Projects != null and snap.Projects.?.len != 0) {
                 const id = snap.Projects.?[0].ID;
@@ -2118,6 +2160,7 @@ fn consume(d: *D, node: *const Item) !void {
         if (std.mem.startsWith(u8, method, "extensions.") and !same(method, "extensions.get") and !same(method, "extensions.save")) return d.rpc("extensions.get", extensionsQuery(d));
         if (same(method, "tern.status")) {
             try projectCliStatus(d, a, bytes);
+            try d.ensureTerminalSession();
             break :out .tern;
         }
         if (same(method, "tern.spawn")) {
@@ -2253,7 +2296,7 @@ fn consume(d: *D, node: *const Item) !void {
             }
         },
     }
-    if (slot == .tern and d.work.cli_mode) try syncTerminal(d);
+    if (slot == .tern and d.work.surface.usesSessions()) try syncTerminal(d);
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {
     return rich.diff.generateUnifiedDiff(a, v.Path, v.Before, v.After);

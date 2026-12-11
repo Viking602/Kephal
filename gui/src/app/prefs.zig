@@ -43,6 +43,7 @@ pub const Prefs = struct {
     SettledCollapsed: bool = true,
     ProjectsCollapsed: bool = false,
     ReduceMotion: bool = false,
+    AutoFoldSteps: bool = true,
     ReduceTransparency: bool = false,
     GlassTransparency: ?i32 = null,
     Wallpaper: []const u8 = "",
@@ -61,11 +62,15 @@ pub const Prefs = struct {
     WindowHeight: i32 = 0,
     WindowX: ?i32 = null,
     WindowY: ?i32 = null,
+    WindowDPI: ?i32 = null,
     WindowMaximized: bool = false,
     WindowCustomSize: bool = false,
     Project: []const u8 = "",
     AutomationEnabled: ?p.Map(bool) = null,
     LastProvider: []const u8 = "",
+    /// "desktop", "tui" or "terminal". "" means: read CLIMode.
+    Surface: []const u8 = "",
+    /// Read fallback for files without Surface. Written as Surface.usesSessions().
     CLIMode: bool = false,
     ActiveCLIBlockID: []const u8 = "",
     WorkspaceTabs: ?[]const i32 = null,
@@ -219,7 +224,6 @@ pub const Prefs = struct {
             try obj.put(a, "Theme", .{ .string = try a.dupe(u8, style.theme) });
             _ = obj.orderedRemove("theme");
         }
-        _ = obj.orderedRemove("cli_mode");
     }
 };
 

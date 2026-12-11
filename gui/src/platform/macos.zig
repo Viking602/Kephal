@@ -15,6 +15,7 @@ const Callbacks = extern struct {
     on_ime_commit: *const fn (*anyopaque, [*]const u8, usize) callconv(.c) void,
     on_ime_end: *const fn (*anyopaque) callconv(.c) void,
     on_resize: *const fn (*anyopaque, u32, u32) callconv(.c) void,
+    on_move: *const fn (*anyopaque) callconv(.c) void,
     on_dpi_change: *const fn (*anyopaque, u32) callconv(.c) void,
     on_focus_change: *const fn (*anyopaque, bool) callconv(.c) void,
     on_file_drop: *const fn (*anyopaque, [*]const [*:0]const u8, usize) callconv(.c) void,
@@ -24,7 +25,7 @@ const Callbacks = extern struct {
 };
 
 extern "c" fn kephal_macos_window_open(*const Callbacks, bool, *u32, *u32) ?*Handle;
-extern "c" fn kephal_macos_window_open_ex(*const Callbacks, bool, u32, u32, bool, i32, i32, bool, i8, *u32, *u32) ?*Handle;
+extern "c" fn kephal_macos_window_open_ex(*const Callbacks, bool, u32, u32, bool, i32, i32, u32, bool, i8, *u32, *u32) ?*Handle;
 extern "c" fn kephal_macos_window_close(?*Handle) void;
 extern "c" fn kephal_macos_window_layer(?*const Handle) ?*anyopaque;
 extern "c" fn kephal_macos_window_size(?*const Handle, *u32, *u32) void;
@@ -272,6 +273,7 @@ pub const Window = struct {
             .on_ime_commit = onImeCommit,
             .on_ime_end = onImeEnd,
             .on_resize = onResize,
+            .on_move = onMove,
             .on_dpi_change = onDpiChange,
             .on_focus_change = onFocusChange,
             .on_file_drop = onFileDrop,
@@ -286,8 +288,9 @@ pub const Window = struct {
         const has_pos = initial.x != null and initial.y != null;
         const init_x: i32 = initial.x orelse 0;
         const init_y: i32 = initial.y orelse 0;
+        const saved_dpi: u32 = initial.dpi orelse 0;
         const bg_dark: i8 = if (initial.dark) |d| (if (d) 1 else 0) else -1;
-        self.handle = kephal_macos_window_open_ex(&callbacks, smoke, init_w, init_h, has_pos, init_x, init_y, initial.maximized, bg_dark, &dpi, &hz) orelse return error.CreateWindow;
+        self.handle = kephal_macos_window_open_ex(&callbacks, smoke, init_w, init_h, has_pos, init_x, init_y, saved_dpi, initial.maximized, bg_dark, &dpi, &hz) orelse return error.CreateWindow;
         self.dpi = dpi;
         self.refresh_hz = hz;
     }
@@ -504,6 +507,14 @@ pub const Window = struct {
             self.refresh_hz = self.monitorRefreshRate();
         }
         self.send(.{ .resize = .{ .w = w, .h = h } });
+    }
+    fn onMove(ptr: *anyopaque) callconv(.c) void {
+        const self = fromCtx(ptr);
+        if (self.handle != null) {
+            self.dpi = kephal_macos_window_dpi(self.handle);
+            self.refresh_hz = self.monitorRefreshRate();
+        }
+        self.send(.move);
     }
     fn onDpiChange(ptr: *anyopaque, dpi: u32) callconv(.c) void {
         const self = fromCtx(ptr);

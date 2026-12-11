@@ -199,6 +199,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 d.new_perm_mode = "";
                 d.new_service_tier = "";
                 d.new_orchestrator = null;
+                d.work.compose.has_resolved = false;
                 if (d.store.snapshot) |snap| {
                     for (snap.value.Projects orelse &.{}) |proj| {
                         if (same(proj.ID, target)) {
@@ -222,12 +223,14 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             pref.LastRuntime = rt;
             pref.LastModel = try d.own(v.model);
             pref.LastProvider = try d.own(v.provider);
+            d.work.compose.has_resolved = false;
             d.changed();
         },
         .set_favorite_model => |v| try favorite(d, v.model, v.favorite),
         .select_effort => |v| {
             if (d.store.active_thread.len != 0) try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = d.store.active_thread, .Effort = v });
             pref.LastEffort = try d.own(v);
+            d.work.compose.has_resolved = false;
             d.changed();
         },
         .decide_approval, .answer_ask_user => |v| try d.rpc("approval.decide", v),
@@ -236,18 +239,20 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .open_project_picker => try d.modal.showProjectPicker(),
         .toggle_theme_dark => |pt| appearance(d, null, !d.c.palette.dark, pt),
         .switch_theme_preset => |v| appearance(d, v, null, null),
-        .set_cli_mode => |cli| try d.setCLIMode(cli),
+        .set_surface => |next| try d.setSurface(next),
         .cli_spawn => |v| {
             const known = data.hasKnownTerminalSize(d);
             const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
             try d.rpc("tern.spawn", .{
-                .project_id = v.project_id,
+                .project_id = d.work.surface.spawnProject(v.project_id),
                 .agent_kind = v.agent,
                 .initial_prompt = if (v.prompt.len != 0) v.prompt else null,
                 .cols = if (known) @as(?u16, sz.Cols) else null,
                 .rows = if (known) @as(?u16, sz.Rows) else null,
             });
             d.work.cli_composing = false;
+            d.work.cli_starting = true;
+            d.cli_spawn_in_flight = true;
         },
         .cli_select_tab => |id| {
             d.work.cli_composing = false;
@@ -773,6 +778,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .set_reduce_motion => |v| pref.ReduceMotion = v,
         .set_reduce_transparency => |v| pref.ReduceTransparency = v,
         .set_chat_font_size => |v| pref.ChatFontSize = v,
+        .set_auto_fold => |v| pref.AutoFoldSteps = v,
         .set_ui_font => |v| pref.UIFont = try d.own(v),
         .set_code_font => |v| pref.CodeFont = try d.own(v),
         .set_diff_split => |v| {
@@ -846,6 +852,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             pref.LastRuntime = try runtimeId(v.runtime);
             pref.LastModel = try d.own(v.model);
             pref.LastEffort = try d.own(v.effort);
+            d.work.compose.has_resolved = false;
         },
         .storage_maintain => return d.rpc("storage.maintain", p.StorageMaintainParams{ .PruneNonTaskSnapshots = true, .CompactLegacyTimelines = true, .RunAutoArchive = true, .RunNativeCacheGC = true }),
         .reveal_data_dir => {
@@ -1045,7 +1052,6 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .set_terminal => |v| {
             try v.apply(pref, d.prefs.arena.allocator());
             d.pane.terminal.font_size = @floatFromInt(v.size);
-            if (d.work.cli_mode != v.cli_mode) try d.setCLIMode(v.cli_mode);
         },
         .select_model_default => |v| {
             const rt = try runtimeForDefault(d, v);
@@ -1053,6 +1059,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             pref.LastRuntime = rt.runtime;
             pref.LastProvider = try d.own(v.provider);
             pref.LastModel = try d.own(rt.model);
+            d.work.compose.has_resolved = false;
             pref.LastEffort = try d.own(v.effort);
         },
         .toggle_favorite_model => |v| try favorite(d, .{ .model = v.model, .provider = v.provider, .runtime = pref.LastRuntime }, null),
@@ -1431,7 +1438,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
         .tern_spawn => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(d.prefs.value.LastRuntime, "codex"), .parent_id = v.parent_id }),
         .tern_launch => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(v.agent_kind, wb.fallback(d.prefs.value.LastRuntime, "codex")), .initial_prompt = if (v.initial_prompt.len > 0) v.initial_prompt else null }),
         .tern_attach => |id| {
-            try d.setCLIMode(true);
+            try d.setSurface(if (d.work.surface.usesSessions()) d.work.surface else .cli);
             try d.setActiveCliBlock(id);
             try data.syncTerminal(d);
         },

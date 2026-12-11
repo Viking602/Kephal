@@ -38,7 +38,6 @@ const Row = union(enum) {
     date_header: DateBucket,
     project_overflow: struct { project_index: usize, hidden_count: usize, expanded: bool },
     dag: dag_tree.DagRow,
-    archives,
 };
 
 const CliRow = union(enum) {
@@ -50,6 +49,8 @@ const Index = std.AutoHashMapUnmanaged(u64, usize);
 
 pub const State = struct {
     mode: enum { expanded, rail, hidden } = .expanded,
+    /// Sidebar of the terminal surface. Separate from `mode`, so Desktop and TUI keep their own sidebar state.
+    terminal_open: bool = false,
     width: f32 = 264,
     drag_active: bool = false,
     drag_start_collapsed: bool = false,
@@ -57,7 +58,6 @@ pub const State = struct {
     drag_raw_w: f32 = 264,
     last_grip_click: f64 = -10,
     expand_in_compact: bool = false,
-    archived: bool = false,
     search_open: bool = false,
     focus_search: bool = false,
     presets_open: bool = false,
@@ -362,7 +362,7 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
 fn prepareThreadGlide(f: *b.Frame, list_r: b.R) void {
     const s = &f.s.side;
     var active_idx: ?usize = null;
-    if (!f.s.cli_mode and f.s.mode == .chat and f.store.active_thread.len > 0) {
+    if (!f.s.surface.usesSessions() and f.s.mode == .chat and f.store.active_thread.len > 0) {
         const threads = f.snap.Threads orelse &.{};
         for (s.rows.items, 0..) |item, idx| {
             switch (item) {
@@ -438,7 +438,6 @@ fn syncRowHeights(f: *b.Frame) !void {
             .date_header => 26,
             .project_overflow => 28,
             .dag => 36,
-            .archives => 34,
         };
         s.list.updateItemHeight(i, h);
     }
@@ -508,7 +507,6 @@ fn projectMatchesScope(s: *const State, project_id: []const u8) bool {
 fn filterFingerprint(f: *const b.Frame) u64 {
     const s = &f.s.side;
     var h = std.hash.Wyhash.init(0x51deba2);
-    h.update(std.mem.asBytes(&s.archived));
     h.update(std.mem.asBytes(&s.running_only));
     h.update(s.search.text());
     const fcount = s.project_filter_ids.count();
@@ -544,15 +542,15 @@ fn rebuild(f: *b.Frame) !void {
     const threads = f.snap.Threads orelse &.{};
     const groups = try a.alloc(std.ArrayList(usize), projects.len + 1);
     @memset(groups, .empty);
-    var archived: std.ArrayList(usize) = .empty;
     for (threads, 0..) |t, i| {
+        if (t.Archived) continue;
         if (std.ascii.eqlIgnoreCase(t.Role, "dag_node") or std.ascii.eqlIgnoreCase(t.Role, "dag-node") or std.ascii.eqlIgnoreCase(t.Role, "dag")) continue;
         const pi = s.projects.get(hash(t.ProjectID)) orelse projects.len;
-        if (pi < projects.len and projects[pi].Archived and !t.Archived) continue;
-        if (!t.Archived and !projectMatchesScope(s, t.ProjectID)) continue;
+        if (pi < projects.len and projects[pi].Archived) continue;
+        if (!projectMatchesScope(s, t.ProjectID)) continue;
         if (s.running_only and !s.runs.contains(hash(t.ID))) continue;
         if (query.len > 0 and !b.contains(t.Title, query) and !b.contains(t.Branch, query) and !b.contains(t.Model, query) and !b.contains(t.Runtime, query) and !(pi < projects.len and b.contains(projects[pi].Name, query))) continue;
-        if (t.Archived) try archived.append(a, i) else try groups[pi].append(a, i);
+        try groups[pi].append(a, i);
     }
 
     const dag_runs = f.s.dag_runs;
@@ -626,10 +624,6 @@ fn rebuild(f: *b.Frame) !void {
         for (orphan_rows.items) |dr| try s.rows.append(alloc, .{ .dag = dr });
     }
 
-    if (archived.items.len != 0) {
-        try s.rows.append(alloc, .archives);
-        if (s.archived) for (archived.items) |ti| try s.rows.append(alloc, .{ .thread = ti });
-    }
     s.filter_hash = stamp;
 }
 
@@ -659,16 +653,6 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
     const tile = r.inset(.symmetric(if (rail) 1 else 6, 1));
     const query = s.search.text();
     switch (s.rows.items[index]) {
-        .archives => {
-            const v = try c.control(b.id("side.archives"), tile, true);
-            if (v.clicked) {
-                s.archived = !s.archived;
-                c.requestFrame();
-            }
-            if (v.hovered or v.focused) try c.box(tile, 8.5, c.palette.sidebar_row_hover);
-            try c.icon(if (s.archived) .chevron_down else .chevron_right, rect(tile.x + 6, tile.y + (tile.h - 14) / 2, 14, 14), c.palette.icon_muted);
-            if (!rail) try c.label(rect(tile.x + 26, tile.y, tile.w - 32, tile.h), f.s.tr("Archived threads", "已归档会话"), 13, c.palette.text_muted, false);
-        },
         .date_header => |bucket| {
             if (rail) return;
             try c.labelWeight(rect(tile.x + 16, tile.y + 4, tile.w - 24, tile.h - 4), bucket.label(f.s), 11, .medium, c.palette.text_subtle, false);
@@ -1232,13 +1216,15 @@ fn rebuildCliRows(f: *b.Frame) !void {
     const temp = f.c.temp();
     s.cli_rows.clearRetainingCapacity();
 
-    const dag_runs = f.s.dag_runs;
+    // The terminal surface shows one flat list: no DAG rows, no project scope, no running filter.
+    const term = f.s.surface.chrome().sidebar_slot == .terminal;
+    const dag_runs = if (term) &.{} else f.s.dag_runs;
     const placed_dags = try temp.alloc(bool, dag_runs.len);
     @memset(placed_dags, false);
 
     for (f.s.cli_tabs, 0..) |tab, i| {
-        if (s.running_only and (!tab.live or tab.exited)) continue;
-        if (tab.project_id.len > 0 and !projectMatchesScope(s, tab.project_id)) continue;
+        if (!term and s.running_only and (!tab.live or tab.exited)) continue;
+        if (!term and tab.project_id.len > 0 and !projectMatchesScope(s, tab.project_id)) continue;
         // Skip DAG node terminals when their parent run exists in dag_runs.
         const maybe_run_id = dag_tree.runIdFromTabTitle(tab.title);
         if (maybe_run_id.len > 0) {
@@ -1274,7 +1260,7 @@ fn cliRow(c: *b.C, index: usize, r: b.R) !void {
 }
 
 fn threadList(f: *b.Frame, r: b.R) !void {
-    if (f.s.cli_mode) {
+    if (!f.s.surface.chrome().thread_list) {
         if (r.isEmpty()) return;
         try rebuildCliRows(f);
         if (f.s.side.cli_rows.items.len == 0) {
@@ -1343,14 +1329,14 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
     try c.border(rect(well_x, top, 40, 240), 11, c.palette.sidebar_control, c.palette.border_subtle, 1);
     const icons = [_]w.IconId{ .plus, .message_square, .layers, .terminal, .git_fork, .folder, .sparkles };
     const keys = [_]u64{ b.id("new.thread"), b.id("sidebar.toggle"), b.id("side.board"), b.id("rail.cli"), b.id("side.dag"), w.childId(b.id("side.utility"), 1), w.childId(b.id("side.utility"), 2) };
-    const tips = [_][]const u8{ if (s.cli_mode) s.tr("New terminal", "新建终端") else s.tr("New session", "新建会话"), s.tr("Show sidebar", "展开侧栏"), s.tr("Task Board", "任务看板"), s.tr("Terminal", "终端"), s.tr("DAG Studio", "DAG 编排"), s.tr("Workspace", "工作区"), s.tr("Subagents", "子智能体") };
+    const tips = [_][]const u8{ if (s.surface.usesSessions()) s.tr("New terminal", "新建终端") else s.tr("New session", "新建会话"), s.tr("Show sidebar", "展开侧栏"), s.tr("Task Board", "任务看板"), s.tr("Terminal", "终端"), s.tr("DAG Studio", "DAG 编排"), s.tr("Workspace", "工作区"), s.tr("Subagents", "子智能体") };
     for (icons, keys, tips, 0..) |icon, key, tip, i| {
         const y = top + 5 + 33 * b.num(i);
         const slot = rect(btn_x, y, 32, 32);
         const active = switch (i) {
-            1 => s.mode == .chat and !s.cli_mode,
+            1 => s.mode == .chat and !s.surface.usesSessions(),
             2 => s.mode == .board,
-            3 => s.mode == .chat and s.cli_mode,
+            3 => s.mode == .chat and s.surface.usesSessions(),
             4 => s.mode == .dag,
             5 => s.workspace_open,
             6 => s.subagent_drawer.open,
@@ -1359,17 +1345,17 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
         const dot = (i == 5 and has_changes) or (i == 6 and has_subagents);
         if (i == 0) try c.border(slot, 8.5, c.palette.surface_raised, c.palette.border_subtle, 1);
         if ((try utilityIconButton(c, key, slot, icon, active, dot, tip)).clicked) switch (i) {
-            0 => if (s.cli_mode) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project }),
+            0 => if (s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project }),
             1 => {
                 if (s.mode != .chat) try f.emit(.{ .switch_studio_mode = .chat });
-                if (s.cli_mode) try f.emit(.{ .set_cli_mode = false });
+                if (s.surface.usesSessions()) try f.emit(.{ .set_surface = .desktop });
                 s.side.mode = .expanded;
                 s.side.expand_in_compact = true;
                 s.side.rail_flyout_project = null;
                 c.requestFrame();
             },
             2 => try f.emit(.{ .switch_studio_mode = if (active) .chat else .board }),
-            3 => try f.emit(.{ .set_cli_mode = !active }),
+            3 => try f.emit(.{ .set_surface = if (active) .desktop else .cli }),
             4 => try f.emit(.{ .switch_studio_mode = if (active) .chat else .dag }),
             5 => try f.emit(.toggle_workspace_pane),
             else => {
@@ -1457,7 +1443,7 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     }
 
     // Always render "In progress · N" & borderless "Running only" toggle (h=24, r=7)
-    const live_count: usize = if (f.s.cli_mode) blk: {
+    const live_count: usize = if (f.s.surface.usesSessions()) blk: {
         var n: usize = 0;
         for (f.s.cli_tabs) |tab| if (tab.live and !tab.exited) {
             n += 1;
@@ -1505,14 +1491,43 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     return y;
 }
 
+/// True when the sidebar of the current surface takes no width.
+pub fn isHidden(s: *const b.WorkbenchState) bool {
+    return switch (s.surface.chrome().sidebar_slot) {
+        .shared => s.side.mode == .hidden,
+        .terminal => !s.side.terminal_open,
+    };
+}
+
+/// Opens the sidebar of the current surface. The terminal surface leaves the shared state as it is.
+pub fn show(s: *b.WorkbenchState) void {
+    switch (s.surface.chrome().sidebar_slot) {
+        .shared => s.side.mode = .expanded,
+        .terminal => s.side.terminal_open = true,
+    }
+}
+
+/// Sidebar of the terminal surface: absent until opened, fixed width, no rail and no resize grip.
+fn paintTerminalSide(f: *b.Frame, r: b.R) !f32 {
+    if (!f.s.side.terminal_open) return 0;
+    const width = @min(terminal_side_w, @max(0, r.w - 220));
+    if (width < 1) return 0;
+    const area = rect(r.x, r.y, width, r.h);
+    try b.ui.glass.paintIslandGlass(f.c, area, 14, .sidebar);
+    try paintShelf(f, area);
+    return width;
+}
+const terminal_side_w: f32 = 264;
+
 pub fn paint(f: *b.Frame, r: b.R) !f32 {
     const s = &f.s.side;
+    if (f.s.surface.chrome().sidebar_slot == .terminal) return paintTerminalSide(f, r);
     const c = f.c;
     if (c.layout.focus_trap == null) for (c.events.items) |e| {
         if (e.input != .key) continue;
-        if (f.s.cli_mode and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'N') {
+        if (f.s.surface.usesSessions() and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'N') {
             try b.cli_stage.newSession(f);
-        } else if (!f.s.cli_mode and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'F') {
+        } else if (!f.s.surface.usesSessions() and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'F') {
             s.showSearch();
         } else if (e.target == b.id("side.search") and e.input.key.code == .escape) {
             try s.search.setText("");
@@ -1800,18 +1815,22 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
 fn paintShelf(f: *b.Frame, area: b.R) !void {
     const c = f.c;
     const s = &f.s.side;
+    const chrome = f.s.surface.chrome();
+    const term = chrome.sidebar_slot == .terminal;
     const width = area.w;
     var y = area.y + 10;
 
     // Right controls: Back / Forward history (when history > 1) + Sidebar collapse toggle (.panel_left_close 32×32 r=8.5)
     var right_edge = area.right() - 10;
     const toggle = rect(right_edge - 32, y + 1, 32, 32);
-    if ((try utilityIconButton(c, b.id("sidebar.toggle"), toggle, .panel_left_close, false, false, f.s.tr("Collapse sidebar", "收起侧栏"))).clicked) {
-        s.mode = .rail;
+    // The terminal sidebar opens in the same frame as the title bar "Show sidebar" click, so its
+    // collapse button needs its own id: a shared id would read that click as a collapse.
+    if ((try utilityIconButton(c, if (term) b.id("side.collapse") else b.id("sidebar.toggle"), toggle, .panel_left_close, false, false, f.s.tr("Collapse sidebar", "收起侧栏"))).clicked) {
+        if (term) s.terminal_open = false else s.mode = .rail;
         c.requestFrame();
     }
     right_edge = toggle.x - 2;
-    if (s.nav_history.items.len > 1 and width >= 220) {
+    if (chrome.thread_list and s.nav_history.items.len > 1 and width >= 220) {
         const fwd_r = rect(right_edge - 24, y + 5, 24, 24);
         if ((try w.iconButton(c, b.id("side.nav.forward"), fwd_r, .arrow_right, .{ .disabled = !s.canGoForward(), .tooltip = f.s.tr("Forward", "前进") })).clicked and s.canGoForward()) {
             s.nav_index += 1;
@@ -1832,11 +1851,15 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     }
 
     const new = rect(area.x + 10, y, @max(0, right_edge - area.x - 14), 34);
-    const shortcut_lbl = if (@import("builtin").os.tag == .macos) "⌘N" else "Ctrl+N";
-    const shortcut_w: f32 = if (@import("builtin").os.tag == .macos) 28 else 46;
-    const show_shortcut = new.w >= 145;
-    if (try flatRow(f, b.id("new.thread"), new, if (f.s.cli_mode) .plus else .square_pen, if (f.s.cli_mode) f.s.tr("New terminal", "新建终端") else f.s.tr("New session", "新建会话"), false, if (show_shortcut) shortcut_w + 6 else 4)) {
-        if (f.s.cli_mode) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project });
+    const shortcut_lbl = if (term) (if (@import("builtin").os.tag == .macos) "⇧⌘N" else "Ctrl+Shift+N") else if (@import("builtin").os.tag == .macos) "⌘N" else "Ctrl+N";
+    // App chords need Shift in the terminal surface, because a plain Ctrl chord goes to the shell.
+    const shortcut_w: f32 = if (term) (if (@import("builtin").os.tag == .macos) 38 else 78) else if (@import("builtin").os.tag == .macos) 28 else 46;
+    const show_shortcut = new.w >= (if (term) @as(f32, 175) else 145);
+    if (try flatRow(f, b.id("new.thread"), new, if (f.s.surface.usesSessions()) .plus else .square_pen, if (f.s.surface.usesSessions()) f.s.tr("New terminal", "新建终端") else f.s.tr("New session", "新建会话"), false, if (show_shortcut) shortcut_w + 6 else 4)) {
+        if (term) {
+            // The terminal surface has no launchpad: the row starts a shell at once.
+            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.store.active_project) } });
+        } else if (f.s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project });
     }
     if (show_shortcut) try c.labelStyled(rect(new.right() - shortcut_w - 7, new.y, shortcut_w, 34), shortcut_lbl, .{
         .px = 10.5,
@@ -1845,7 +1868,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         .color = b.ui.theme.withAlpha(c.palette.text_subtle, 0.68),
     });
     y += 36;
-    if (!f.s.cli_mode and (s.search_open or s.search.text().len != 0)) {
+    if (!f.s.surface.usesSessions() and (s.search_open or s.search.text().len != 0)) {
         const search_id = b.id("side.search");
         const focused = c.layout.focused == search_id;
         const field = rect(area.x + 10, y, width - 20, 32);
@@ -1859,9 +1882,9 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         }
         y += 36;
     }
-    y = try modeNav(f, area, y);
-    y = try paintScopeAndFilterBar(f, area, y);
-    if (f.s.cli_mode) {
+    if (chrome.studio_nav) y = try modeNav(f, area, y);
+    if (!term) y = try paintScopeAndFilterBar(f, area, y);
+    if (f.s.surface.usesSessions()) {
         const hdr = rect(area.x + 12, y, area.w - 22, 28);
         var live_terms: usize = 0;
         for (f.s.cli_tabs) |tab| if (tab.live and !tab.exited) {
@@ -1879,7 +1902,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         }
         rx -= 28;
         if ((try w.iconButton(c, b.id("cli.side.shell"), rect(rx - 26, hdr.y + 1, 26, 26), .plus, .{ .tooltip = f.s.tr("Quick local shell", "快速打开本地 Shell"), .icon_size = 13.5 })).clicked) {
-            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.project.ID } });
+            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.project.ID) } });
         }
         rx -= 30;
         try c.labelWeight(rect(tx, hdr.y, @max(0, rx - tx), hdr.h), term_lbl, 12, .medium, c.palette.text_muted, false);
@@ -1892,7 +1915,9 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     try c.box(rect(area.x, dock_y, width, 1), 0, sidebarSectionDividerColor(c.palette));
     const settings_lbl = f.s.tr("Settings", "设置");
     const settings_tw = try b.textWidth(c, settings_lbl, 13, .medium);
-    const right_group_w: f32 = 4 * 32 + 3 * 2; // 134px
+    // The terminal surface keeps only the theme button: no command palette, workspace or subagents.
+    const utility = !term;
+    const right_group_w: f32 = if (utility) 4 * 32 + 3 * 2 else 32; // 134px or 32px
     const settings_max_w = @max(36, width - 20 - right_group_w - 6);
     const settings_w = @min(settings_max_w, 38 + settings_tw);
     const settings_r = rect(area.x + 10, dock_y + 6, settings_w, 32);
@@ -1916,7 +1941,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     const icons = [_]w.IconId{ .search, .folder, .sparkles };
     const tips = [_][]const u8{ f.s.tr("Command palette (Ctrl+K)", "命令面板 (Ctrl+K)"), f.s.tr("Workspace (Ctrl+\\)", "工作区 (Ctrl+\\)"), f.s.tr("Subagents", "子智能体") };
     const util_start_x = area.right() - 10 - right_group_w;
-    for (icons, 0..) |icon, i| {
+    if (utility) for (icons, 0..) |icon, i| {
         const slot = rect(util_start_x + 34 * b.num(i), dock_y + 6, 32, 32);
         const id = w.childId(b.id("side.utility"), i);
         const active = (i == 0 and f.s.palette_open) or (i == 1 and f.s.workspace_open) or (i == 2 and f.s.subagent_drawer.open);
@@ -1930,8 +1955,8 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
                 c.requestFrame();
             },
         };
-    }
-    try themeButton(f, rect(util_start_x + 34 * 3, dock_y + 6, 32, 32));
+    };
+    try themeButton(f, rect(util_start_x + @as(f32, if (utility) 34 * 3 else 0), dock_y + 6, 32, 32));
 }
 
 test "sidebar activity phases gate wakes and report live duration" {

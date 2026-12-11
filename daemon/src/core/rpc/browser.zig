@@ -1,20 +1,183 @@
-//! browser.* RPC methods for agents (the browser MCP bridge, `kephal browser-mcp`).
-//! This file holds only browser.list_tools and browser.call_tool. The GUI browser
-//! actions stay in router.zig. Agent tools drive the bundled engine through
-//! BrowserManager: tab state for open/navigate/close and CDP for page access.
-//! browser.call_tool is a blocking method (registry.zig): a CDP reply can take
-//! seconds, so it runs without actor_mu. BrowserManager has its own lock.
+//! browser.* RPC methods.
+//! - For agents (the browser MCP bridge, `kephal browser-mcp`): browser.list_tools and
+//!   browser.call_tool. Agent tools drive the bundled engine through BrowserManager:
+//!   tab state for open/navigate/close and CDP for page access.
+//! - For the GUI browser pane: the library (bookmarks, history, downloads), tab
+//!   commands (pin, zoom, find, prompts, page commands, downloads), engine start,
+//!   save as PDF, and clear site data. browser.status/open/navigate/close/action/ensure
+//!   stay in router.zig. A tab command replies with the browser state (the reply of
+//!   browser.status); a library method replies with its updated list.
+//! Methods that wait for a CDP reply (browser.call_tool, browser.save_pdf,
+//! browser.clear_site_data) are blocking (registry.zig): they run without actor_mu.
+//! BrowserManager has its own lock.
 const std = @import("std");
 const shared = @import("shared");
 const rpc = @import("registry.zig");
 const BrowserManager = @import("../../browser/browser.zig").BrowserManager;
+const Daemon = @import("../actor.zig").Daemon;
 const Allocator = std.mem.Allocator;
 const RawBuilder = shared.json_raw.RawBuilder;
 
 pub const methods = [_]rpc.Method{
     .{ .method = "browser.list_tools", .handle = listTools },
     .{ .method = "browser.call_tool", .handle = callTool, .blocking = true },
+    .{ .method = "browser.bookmarks", .handle = bookmarks },
+    .{ .method = "browser.history", .handle = history },
+    .{ .method = "browser.downloads", .handle = downloads },
+    .{ .method = "browser.set_bookmark", .handle = setBookmark },
+    .{ .method = "browser.remove_history", .handle = removeHistory },
+    .{ .method = "browser.pin_tab", .handle = pinTab },
+    .{ .method = "browser.zoom", .handle = zoom },
+    .{ .method = "browser.find", .handle = find },
+    .{ .method = "browser.dialog", .handle = dialog },
+    .{ .method = "browser.permission", .handle = permission },
+    .{ .method = "browser.native_action", .handle = nativeAction },
+    .{ .method = "browser.download_action", .handle = downloadAction },
+    .{ .method = "browser.install", .handle = install },
+    .{ .method = "browser.save_pdf", .handle = savePdf, .blocking = true },
+    .{ .method = "browser.clear_site_data", .handle = clearSiteData, .blocking = true },
 };
+
+// ── GUI browser pane ─────────────────────────────────────────────────────────
+
+/// BrowserManager notify hook (set by Subsystems.attach). Runs on the engine reader
+/// thread after an engine event changed the browser state: the GUI reloads
+/// browser.status on "browser.updated" (gui/src/desktop/data.zig).
+pub fn notifyGui(ctx: *anyopaque) void {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    if (d.stopping.load(.acquire)) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    d.actor_mu.lockUncancelable(io);
+    defer d.actor_mu.unlock(io);
+    if (d.stopping.load(.acquire)) return;
+    _ = d.store.emitEvent("browser.updated", "browser", "", "", 0, null) catch return;
+    d.event_cv.broadcast(io);
+}
+
+fn stateReply(ctx: *const rpc.Ctx) ![]u8 {
+    const st = try ctx.subs.browser.stateJsonAlloc();
+    defer ctx.subs.browser.allocator.free(st);
+    return ctx.a.dupe(u8, st);
+}
+
+fn bookmarks(ctx: *const rpc.Ctx) ![]u8 {
+    return ctx.subs.browser.bookmarksJsonAlloc(ctx.a);
+}
+
+fn history(ctx: *const rpc.Ctx) ![]u8 {
+    return ctx.subs.browser.historyJsonAlloc(ctx.a);
+}
+
+fn downloads(ctx: *const rpc.Ctx) ![]u8 {
+    return ctx.subs.browser.downloadsJsonAlloc(ctx.a);
+}
+
+fn setBookmark(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { url: []const u8 = "", title: []const u8 = "", saved: bool = true };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.setBookmark(p.value.url, p.value.title, p.value.saved);
+    return ctx.subs.browser.bookmarksJsonAlloc(ctx.a);
+}
+
+fn removeHistory(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { url: []const u8 = "", all: bool = false };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    if (!p.value.all and p.value.url.len == 0) return error.InvalidParams;
+    _ = ctx.subs.browser.removeHistory(p.value.url, p.value.all);
+    return ctx.subs.browser.historyJsonAlloc(ctx.a);
+}
+
+fn pinTab(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, pinned: bool = true };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.setPinned(p.value.tab_id, p.value.pinned);
+    return stateReply(ctx);
+}
+
+fn zoom(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, dir: i32 = 0 };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    _ = try ctx.subs.browser.zoomTab(p.value.tab_id, p.value.dir);
+    return stateReply(ctx);
+}
+
+fn find(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, query: []const u8 = "", forward: bool = true, find_next: bool = false };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.findInTab(p.value.tab_id, p.value.query, p.value.forward, p.value.find_next);
+    return stateReply(ctx);
+}
+
+fn dialog(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, id: u64 = 0, accept: bool = false, text: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.answerDialog(p.value.tab_id, p.value.id, p.value.accept, p.value.text);
+    return stateReply(ctx);
+}
+
+fn permission(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, id: u64 = 0, allow: bool = false, persist: bool = false };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.answerPermission(p.value.tab_id, p.value.id, p.value.allow, p.value.persist);
+    return stateReply(ctx);
+}
+
+fn nativeAction(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, action: []const u8 = "", muted: bool = false };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.nativeAction(p.value.tab_id, p.value.action, p.value.muted);
+    return stateReply(ctx);
+}
+
+fn downloadAction(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { id: []const u8 = "", action: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.downloadAction(p.value.id, p.value.action);
+    return ctx.subs.browser.downloadsJsonAlloc(ctx.a);
+}
+
+/// The engine ships with the app, so "install" starts the bundled engine. A build
+/// without the engine reports that, instead of a success.
+fn install(ctx: *const rpc.Ctx) ![]u8 {
+    const bm = &ctx.subs.browser;
+    if (bm.engine_bin.len == 0) return error.BrowserEngineNotBundled;
+    try bm.ensureRunning();
+    return stateReply(ctx);
+}
+
+fn savePdf(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0 };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    const bm = &ctx.subs.browser;
+    const path = try bm.savePdf(p.value.tab_id);
+    defer bm.allocator.free(path);
+    var rb: RawBuilder = .{};
+    errdefer rb.deinit(ctx.a);
+    var f = true;
+    try rb.beginObject(ctx.a);
+    try rb.fieldString(ctx.a, &f, "path", path);
+    try rb.endObject(ctx.a);
+    return rb.buf.toOwnedSlice(ctx.a);
+}
+
+fn clearSiteData(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, origin: []const u8 = "", kind: []const u8 = "", cache: bool = false, cookies: bool = false };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    const all = std.mem.eql(u8, p.value.kind, "all");
+    try ctx.subs.browser.clearSiteData(p.value.tab_id, p.value.origin, all or p.value.cookies, all or p.value.cache);
+    return ctx.a.dupe(u8, "{\"ok\":true}");
+}
 
 const cdp_timeout_ms: i64 = 20_000;
 
@@ -308,4 +471,8 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
         }
     }
     return failAlloc(a, name, "UNKNOWN_TOOL", "Unknown browser tool. Call list_tools first.");
+}
+
+test {
+    _ = @import("browser_tests.zig");
 }

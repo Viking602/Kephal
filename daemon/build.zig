@@ -51,8 +51,25 @@ pub fn build(b: *std.Build) void {
     test_mod.addOptions("test_options", test_options);
     const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);
+    // No desktop notification for the human gates of test runs.
+    run_tests.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
     const test_step = b.step("test", "Run daemon unit & integration tests");
     test_step.dependOn(&run_tests.step);
+
+    // End-to-end CLI tests: the built kephal binary against a real daemon.
+    // The test runs in the directory of the binary and finds it by name.
+    const e2e_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/flow_e2e_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    e2e_mod.addImport("shared", shared_mod);
+    const run_e2e = b.addRunArtifact(b.addTest(.{ .root_module = e2e_mod }));
+    run_e2e.setCwd(exe.getEmittedBinDirectory());
+    run_e2e.setEnvironmentVariable("KEPHAL_E2E_EXE", if (os_tag == .windows) "kephal.exe" else exe.name);
+    run_e2e.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
+    test_step.dependOn(&run_e2e.step);
 }
 
 const ModuleDeps = struct {
@@ -79,7 +96,7 @@ fn daemonModule(b: *std.Build, deps: ModuleDeps) *std.Build.Module {
     const os_tag = deps.target.result.os.tag;
     if (os_tag == .windows) {
         for ([_][]const u8{ "advapi32", "ws2_32", "winhttp", "shell32", "ole32" }) |lib| {
-            mod.linkSystemLibrary(lib, .{});
+            mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
         }
     } else if (os_tag == .macos or os_tag == .linux) {
         mod.linkSystemLibrary("curl", .{});

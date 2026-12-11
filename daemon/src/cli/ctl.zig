@@ -3,32 +3,37 @@ const std = @import("std");
 const cli = @import("registry.zig");
 const args = @import("args.zig");
 
+const Flag = args.Flag;
+
 pub const commands = [_]cli.Command{
     .{ .command = "ctl", .run = run },
 };
 
-const call_spec = args.Spec{
-    .path = "ctl <METHOD> [JSON|-]",
-    .usage = "usage: kephal ctl [--data-dir DIR] [--command-id ID] METHOD [JSON]",
+/// "ctl restart" when the first positional argument is "restart", else "ctl <METHOD>".
+pub const subs = [_]args.Sub{
+    .{ .path = "ctl <METHOD> [JSON|-]", .flags = &ctl_call_flags, .run = cmdCall, .args = "", .min_args = 1, .max_args = 2, .errors = .go_flag, .usage = "usage: kephal ctl [--data-dir DIR] [--command-id ID] METHOD [JSON]", .help = "Call one daemon RPC method and print its JSON reply. - reads the JSON from stdin." },
+    .{ .path = "ctl restart", .flags = &ctl_restart_flags, .run = cmdRestart, .args = "", .min_args = 1, .max_args = 1, .errors = .go_flag, .usage = "usage: kephal ctl [--data-dir DIR] restart [--force]", .help = "Restart the daemon. A daemon with active work refuses; --force stops it anyway." },
 };
 
-const restart_spec = args.Spec{
-    .path = "ctl restart",
-    .usage = "usage: kephal ctl [--data-dir DIR] restart [--force]",
-    .flags = &.{.{ .flag = "--force" }},
+pub const ctl_call_flags = [_]Flag{
+};
+
+pub const ctl_restart_flags = [_]Flag{
+    .{ .flag = "--force" },
 };
 
 /// Go reads at most 2 MiB of params from stdin.
 const stdin_limit = 2 << 20;
 
-fn run(ctx: *const cli.Ctx) anyerror!void {
-    const a = ctx.a;
-    if (args.firstPositional(ctx.args)) |m| if (std.mem.eql(u8, m, "restart")) return restart(ctx);
+fn run(ctx: *const cli.Ctx) anyerror!u8 {
+    const restart = std.mem.eql(u8, args.firstPositional(ctx.args), "restart");
+    return args.runSub(ctx, subs[if (restart) 1 else 0], ctx.args);
+}
 
-    var p = args.parseOrExit(ctx, &call_spec, ctx.args);
-    defer p.deinit(a);
-    const pos = p.positionals.items;
-    if (pos.len < 1 or pos.len > 2) args.fail("{s}", .{call_spec.usage});
+fn cmdCall(c: *args.Call) anyerror!u8 {
+    const ctx = c.ctx;
+    const a = ctx.a;
+    const pos = c.p.positionals.items;
 
     var stdin_buf: ?[]u8 = null;
     defer if (stdin_buf) |b| a.free(b);
@@ -54,6 +59,7 @@ fn run(ctx: *const cli.Ctx) anyerror!void {
     const body = args.callOrExit(&sub, pos[0], params);
     defer a.free(body);
     try args.printJson(a, ctx.out, body);
+    return args.exit_ok;
 }
 
 fn readStdin(a: std.mem.Allocator) ![]u8 {
@@ -74,12 +80,10 @@ fn newCommandId(buf: *[32]u8) []const u8 {
 /// Restarts the daemon of data_dir. Without --force, a daemon with active work refuses (daemon.prepare_restart).
 /// With --force, the daemon stops through "shutdown" even with active work. Then a new daemon starts from
 /// this executable and its ping reply is printed.
-fn restart(ctx: *const cli.Ctx) anyerror!void {
+fn cmdRestart(c: *args.Call) anyerror!u8 {
+    const ctx = c.ctx;
     const a = ctx.a;
-    var p = args.parseOrExit(ctx, &restart_spec, ctx.args);
-    defer p.deinit(a);
-    if (p.positionals.items.len != 1) args.fail("{s}", .{restart_spec.usage});
-    const force = p.has("--force");
+    const force = c.p.has("--force");
 
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
@@ -115,6 +119,7 @@ fn restart(ctx: *const cli.Ctx) anyerror!void {
     var info_raw: ?[]u8 = null;
     _ = args.ping(aa, ctx.data_dir, &info_raw);
     try args.printJson(a, ctx.out, info_raw orelse "{}");
+    return args.exit_ok;
 }
 
 test "e2e: ctl sends a JSON argument, and JSON from stdin with -" {

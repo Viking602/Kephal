@@ -44,7 +44,7 @@ pub const ViewContext = struct {
     window_minimized: bool = false,
     settings_open: bool = false,
     in_chat_mode: bool = true,
-    cli_mode: bool = false,
+    uses_sessions: bool = false,
     live_window: bool = false,
 };
 
@@ -671,7 +671,7 @@ pub fn allowsKind(cfg: protocol.NotificationConfig, kind: EventKind) bool {
 
 pub fn isViewingThreadInForeground(ctx: ViewContext, thread_id: []const u8) bool {
     if (thread_id.len == 0 or !ctx.window_focused or ctx.window_minimized) return false;
-    if (ctx.settings_open or !ctx.in_chat_mode or ctx.cli_mode or ctx.active_thread.len == 0) return false;
+    if (ctx.settings_open or !ctx.in_chat_mode or ctx.uses_sessions or ctx.active_thread.len == 0) return false;
     return std.mem.eql(u8, ctx.active_thread, thread_id);
 }
 

@@ -7,20 +7,21 @@ pub const commands = [_]cli.Command{
     .{ .command = "ping", .run = run },
 };
 
-fn run(ctx: *const cli.Ctx) anyerror!void {
+fn run(ctx: *const cli.Ctx) anyerror!u8 {
     const a = ctx.a;
     var v2 = shared.transport.V2Client.connect(a, ctx.data_dir) catch {
         const v1 = try shared.transport.callV1(a, ctx.data_dir, "ping", "", "null", 3000);
         defer v1.deinit();
         try ctx.out.writeAll(v1.value.result.bytes);
         try ctx.out.writeAll("\n");
-        return;
+        return 0;
     };
     defer v2.close();
     const reply = try v2.call("ping", "", "null", 3000);
     defer reply.deinit(a);
     try ctx.out.writeAll(reply.body);
     try ctx.out.writeAll("\n");
+    return 0;
 }
 
 test "cli seam: ping registered only in cli/ping.zig runs through cli.dispatch" {

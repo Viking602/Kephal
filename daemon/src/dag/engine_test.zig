@@ -10,6 +10,23 @@ const dagstore = @import("../store/dag.zig");
 
 const a = std.testing.allocator;
 
+/// Gate notices of the test engine (no desktop popups in tests).
+var gate_notices: usize = 0;
+var last_gate_buf: [64]u8 = undefined;
+var last_gate_len: usize = 0;
+
+fn recordGate(_: *engine.Engine, gate: engine.GateNotice) void {
+    gate_notices += 1;
+    last_gate_len = @min(gate.run_id.len, last_gate_buf.len);
+    @memcpy(last_gate_buf[0..last_gate_len], gate.run_id[0..last_gate_len]);
+}
+
+/// One shell step in the shell of the platform: POSIX sh, or PowerShell on
+/// Windows (engine.zig shellArgv). Both strings are JSON string content.
+fn sh(comptime posix: []const u8, comptime ps: []const u8) []const u8 {
+    return if (builtin.os.tag == .windows) ps else posix;
+}
+
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
@@ -22,6 +39,7 @@ const Env = struct {
         const d = try actor.Daemon.init(a, dir, "test", "release:1:2", "/tmp/kephal-zig");
         errdefer d.deinit();
         const subs = try router.Subsystems.init(a, "test", dir, "", &d.store);
+        subs.dag.notify_fn = recordGate;
         subs.attach(d);
         return .{ .d = d, .subs = subs };
     }
@@ -122,13 +140,11 @@ test "dag: 3-node shell workflow with dependencies runs to completion" {
     defer a.free(root);
     const e = try Env.open(root);
     defer e.close();
-    try e.saveWorkflow(
-        \\{"id":"chain","name":"Chain","nodes":[
-        \\ {"id":"a","kind":"shell","prompt":"echo one > f.txt","outputs":["next"]},
-        \\ {"id":"b","kind":"shell","prompt":"cat f.txt >/dev/null && echo two >> f.txt","outputs":["next"]},
-        \\ {"id":"c","kind":"shell","prompt":"cat f.txt","outputs":["next"]}],
-        \\ "edges":[{"from":"a","fromPort":"next","to":"b"},{"from":"b","fromPort":"next","to":"c"}]}
-    );
+    try e.saveWorkflow("{\"id\":\"chain\",\"name\":\"Chain\",\"nodes\":[" ++
+        "{\"id\":\"a\",\"kind\":\"shell\",\"prompt\":\"" ++ comptime sh("echo one > f.txt", "Set-Content -Path f.txt -Value one") ++ "\",\"outputs\":[\"next\"]}," ++
+        "{\"id\":\"b\",\"kind\":\"shell\",\"prompt\":\"" ++ sh("cat f.txt >/dev/null && echo two >> f.txt", "Get-Content f.txt | Out-Null; Add-Content -Path f.txt -Value two") ++ "\",\"outputs\":[\"next\"]}," ++
+        "{\"id\":\"c\",\"kind\":\"shell\",\"prompt\":\"cat f.txt\",\"outputs\":[\"next\"]}]," ++
+        "\"edges\":[{\"from\":\"a\",\"fromPort\":\"next\",\"to\":\"b\"},{\"from\":\"b\",\"fromPort\":\"next\",\"to\":\"c\"}]}");
     const s0 = try e.start("chain");
     defer s0.deinit();
     const s = try e.wait(s0.run().id, 30);
@@ -147,6 +163,87 @@ test "dag: 3-node shell workflow with dependencies runs to completion" {
     try std.testing.expect(std.mem.indexOf(u8, studio, "\"workflows\":[{\"id\":\"chain\",\"name\":\"Chain\",\"builtin\":false}]") != null);
 }
 
+test "dag: CLI-facing daemon behavior: human wait, node log, isolation, trust, props, cancel reason" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+
+    // Run props override node prop_values; shell nodes see them and the depth.
+    try e.saveWorkflow("{\"id\":\"props\",\"nodes\":[{\"id\":\"a\",\"kind\":\"shell\",\"prompt\":\"" ++
+        comptime sh("echo \\\"$KEPHAL_NODE_PROPS_JSON depth=$KEPHAL_DAG_DEPTH\\\"", "Write-Output \\\"$env:KEPHAL_NODE_PROPS_JSON depth=$env:KEPHAL_DAG_DEPTH\\\"") ++
+            "\",\"prop_values\":{\"k\":\"node\",\"n\":\"1\"},\"outputs\":[\"next\"]}]}");
+    const s0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"props\",\"props\":{{\"k\":\"run\"}},\"depth\":2}}", .{}));
+    defer s0.deinit();
+    const s1 = try e.wait(s0.run().id, 30);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("completed", s1.run().state);
+    const log = try e.callf("dag.run.log", "{{\"run_id\":\"{s}\"}}", .{s0.run().id});
+    defer a.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\\\"k\\\":\\\"run\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\\\"n\\\":\\\"1\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "depth=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"exec\":\"shell\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"done\":true") != null);
+    try std.testing.expectError(error.NestingTooDeep, e.callf("dag.run.start", "{{\"target\":\"props\",\"depth\":5}}", .{}));
+
+    // --require-isolation fails closed: the engine applies no node sandbox.
+    try std.testing.expectError(error.IsolationUnavailable, e.callf("dag.run.start", "{{\"target\":\"props\",\"require_isolation\":true}}", .{}));
+
+    // A human gate: the wait goes on until the gate waited human_timeout_sec.
+    try e.saveWorkflow(
+        \\{"id":"gate","nodes":[{"id":"g","kind":"human_gate","outputs":["approved","rejected"]}]}
+    );
+    const notices_before = gate_notices;
+    const g0 = try e.start("gate");
+    defer g0.deinit();
+    // The gate notified once (docs section 7, scheme A).
+    try std.testing.expectEqual(notices_before + 1, gate_notices);
+    try std.testing.expectEqualStrings(g0.run().id, last_gate_buf[0..last_gate_len]);
+    const t0 = std.Io.Clock.awake.now(io()).toMilliseconds();
+    const g1 = try Snap.parse(try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":20,\"human_timeout_sec\":1}}", .{g0.run().id}));
+    defer g1.deinit();
+    try std.testing.expectEqualStrings("waiting_human", g1.run().state);
+    // It ended for the human timeout (1 s), not for the 20 s wait timeout.
+    try std.testing.expect(std.Io.Clock.awake.now(io()).toMilliseconds() - t0 < 5000);
+    const g2 = try Snap.parse(try e.callf("dag.run.resolve", "{{\"run_id\":\"{s}\",\"node_id\":\"g\",\"port\":\"approved\",\"note\":\"looks good\"}}", .{g0.run().id}));
+    defer g2.deinit();
+    try std.testing.expectEqualStrings("resolved: approved: looks good", g2.node("g").last_summary);
+
+    // Cancel keeps the reason as the run error.
+    try e.saveWorkflow(
+        \\{"id":"slow","nodes":[{"id":"s","kind":"shell","prompt":"sleep 30","outputs":["next"]}]}
+    );
+    const c0 = try e.start("slow");
+    defer c0.deinit();
+    const c1 = try Snap.parse(try e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\",\"reason\":\"stop now\"}}", .{c0.run().id}));
+    defer c1.deinit();
+    try std.testing.expectEqualStrings("cancelled", c1.run().state);
+    try std.testing.expectEqualStrings("stop now", c1.run().@"error");
+
+    // A project package runs only after a person trusts it, and only unchanged.
+    try tmp.dir.createDirPath(io(), "proj/.kephal/flows");
+    const pkg = "{\"id\":\"p\",\"nodes\":[{\"id\":\"a\",\"kind\":\"shell\",\"prompt\":\"" ++ comptime sh("true", "exit 0") ++ "\",\"outputs\":[\"next\"]}]}";
+    try tmp.dir.writeFile(io(), .{ .sub_path = "proj/.kephal/flows/p.json", .data = pkg });
+    const cwd = try std.fs.path.join(a, &.{ root, "proj" });
+    defer a.free(cwd);
+    try std.testing.expectError(error.UntrustedProjectPackage, e.callf("dag.run.start", "{{\"target\":\"p\",\"cwd\":\"{s}\"}}", .{cwd}));
+    const listed = try e.callf("dag.trust.list", "{{\"cwd\":\"{s}\"}}", .{cwd});
+    defer a.free(listed);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"state\":\"untrusted\"") != null);
+    const set = try e.callf("dag.trust.set", "{{\"path\":\"p\",\"cwd\":\"{s}\"}}", .{cwd});
+    defer a.free(set);
+    const p0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"p\",\"cwd\":\"{s}\"}}", .{cwd}));
+    defer p0.deinit();
+    const p1 = try e.wait(p0.run().id, 30);
+    defer p1.deinit();
+    try std.testing.expectEqualStrings("completed", p1.run().state);
+    try tmp.dir.writeFile(io(), .{ .sub_path = "proj/.kephal/flows/p.json", .data = "{\"id\":\"p\",\"nodes\":[]}" });
+    try std.testing.expectError(error.PackageChangedAfterTrust, e.callf("dag.run.start", "{{\"target\":\"p\",\"cwd\":\"{s}\"}}", .{cwd}));
+}
+
 test "dag: a failing node stops its dependents" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -156,7 +253,9 @@ test "dag: a failing node stops its dependents" {
     defer e.close();
     try e.saveWorkflow(
         \\{"id":"bad","nodes":[{"id":"a","kind":"shell","prompt":"echo broken; exit 3","outputs":["next"]},
-        \\ {"id":"b","kind":"shell","prompt":"touch ran-b","outputs":["next"]}],"edges":[{"from":"a","to":"b"}]}
+        \\ {"id":"b","kind":"shell","prompt":"
+    ++ comptime sh("touch ran-b", "New-Item -ItemType File ran-b | Out-Null") ++
+        \\","outputs":["next"]}],"edges":[{"from":"a","to":"b"}]}
     );
     const s0 = try e.start("bad");
     defer s0.deinit();
@@ -261,7 +360,9 @@ test "dag: a daemon restart parks the run as interrupted and resume finishes it"
         defer e.close();
         try e.saveWorkflow(
             \\{"id":"slow","nodes":[
-            \\ {"id":"a","kind":"shell","prompt":"if [ -f second ]; then echo resumed; else touch second; sleep 300; fi","outputs":["next"]},
+            \\ {"id":"a","kind":"shell","prompt":"
+        ++ comptime sh("if [ -f second ]; then echo resumed; else touch second; sleep 300; fi", "if (Test-Path second) { echo resumed } else { New-Item -ItemType File second | Out-Null; Start-Sleep 300 }") ++
+            \\","outputs":["next"]},
             \\ {"id":"b","kind":"shell","prompt":"echo after","outputs":["next"]}],"edges":[{"from":"a","to":"b"}]}
         );
         const s0 = try e.start("slow");
@@ -383,7 +484,9 @@ test "dag: node launch and open_terminal open terminal blocks" {
     const e = try Env.open(root);
     defer e.close();
     try e.saveWorkflow(
-        \\{"id":"one","nodes":[{"id":"a","kind":"shell","prompt":"true","outputs":["next"]}],"edges":[]}
+        \\{"id":"one","nodes":[{"id":"a","kind":"shell","prompt":"
+    ++ comptime sh("true", "exit 0") ++
+        \\","outputs":["next"]}],"edges":[]}
     );
     const s0 = try e.start("one");
     defer s0.deinit();

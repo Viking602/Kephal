@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     addWindowsResource(b, mod, version, "Kephal Setup", "kephal-installer.exe");
     if (os_tag == .windows) {
         for ([_][]const u8{ "user32", "kernel32", "comctl32", "shell32", "ole32" }) |lib| {
-            mod.linkSystemLibrary(lib, .{});
+            mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
         }
     }
 

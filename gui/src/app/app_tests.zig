@@ -89,6 +89,44 @@ test "preferences round trip using atomic replacement and both client filenames"
     try t.expectEqualStrings("mono", go_layout.value.Theme);
 }
 
+test "window bounds and DPI persist across cold-start layout.json reloads" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+
+    var initial = prefs.Prefs{
+        .WindowWidth = 3546,
+        .WindowHeight = 2298,
+        .WindowX = -3718,
+        .WindowY = 186,
+        .WindowDPI = 192,
+        .WindowMaximized = true,
+        .WindowCustomSize = true,
+    };
+    try prefs.save(a, io, path, initial);
+    const loaded = try prefs.load(a, io, path);
+    defer loaded.deinit();
+    try t.expectEqual(@as(i32, 3546), loaded.value.WindowWidth);
+    try t.expectEqual(@as(i32, 2298), loaded.value.WindowHeight);
+    try t.expectEqual(@as(?i32, -3718), loaded.value.WindowX);
+    try t.expectEqual(@as(?i32, 186), loaded.value.WindowY);
+    try t.expectEqual(@as(?i32, 192), loaded.value.WindowDPI);
+    try t.expect(loaded.value.WindowMaximized);
+    try t.expect(loaded.value.WindowCustomSize);
+
+    // Legacy layout without WindowDPI still loads cleanly with WindowDPI == null.
+    initial.WindowDPI = null;
+    try tmp.dir.writeFile(io, .{ .sub_path = "layout.json", .data = "{\"WindowWidth\":2400,\"WindowHeight\":1600,\"WindowX\":0,\"WindowY\":120,\"WindowCustomSize\":true}" });
+    const legacy = try prefs.load(a, io, path);
+    defer legacy.deinit();
+    try t.expectEqual(@as(i32, 2400), legacy.value.WindowWidth);
+    try t.expectEqual(@as(i32, 1600), legacy.value.WindowHeight);
+    try t.expectEqual(@as(?i32, 0), legacy.value.WindowX);
+    try t.expectEqual(@as(?i32, 120), legacy.value.WindowY);
+    try t.expectEqual(@as(?i32, null), legacy.value.WindowDPI);
+}
+
 test "every localization key has both translations" {
     for (std.enums.values(i18n.Key)) |key| {
         const en = i18n.tr(.en, key);

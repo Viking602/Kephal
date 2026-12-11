@@ -96,6 +96,12 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Install Linux daemon build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+
       - name: Test shared, daemon, browser-engine, and installer
         shell: bash
         run: |
@@ -131,7 +137,6 @@ jobs:
             libfreetype-dev \
             libharfbuzz-dev \
             libvulkan-dev \
-            vulkan-headers \
             pkg-config \
             desktop-file-utils
 
@@ -145,6 +150,8 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
+          # Use the runner image MSYS2 in C:\msys64; the build steps read C:\msys64\mingw64.
+          release: false
           update: true
           install: >-
             mingw-w64-x86_64-freetype
@@ -169,6 +176,9 @@ jobs:
         run: |
           set -euo pipefail
           export ZUI_VULKAN_INCLUDE=/usr/include
+          # The rich terminal tests load the pinned libghostty-vt build.
+          KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
+          export KEPHAL_GHOSTTY_VT_LIB
           (
             cd gui
             zig build gui -Doptimize=ReleaseSafe
@@ -179,6 +189,7 @@ jobs:
           )
           bash -n packaging/linux/package-linux.sh
           bash -n scripts/build-gui-linux.sh
+          bash -n scripts/fetch-ghostty-vt.sh
           desktop-file-validate packaging/linux/kephal.desktop
 
       - name: Build GUI and run headless unit tests (macOS)
@@ -189,6 +200,9 @@ jobs:
           BREW_PREFIX="$(brew --prefix)"
           ZUI_VULKAN_INCLUDE="$(brew --prefix vulkan-headers)/include"
           export ZUI_VULKAN_INCLUDE
+          # The rich terminal tests load the pinned libghostty-vt build.
+          KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
+          export KEPHAL_GHOSTTY_VT_LIB
           cd gui
           zig build gui -Doptimize=ReleaseSafe --search-prefix "$BREW_PREFIX"
           zig build view-test -Dview-test=src/core/mod.zig --search-prefix "$BREW_PREFIX"
@@ -212,6 +226,7 @@ jobs:
             -GuiOnly
           if ($LASTEXITCODE -ne 0) { throw "Windows GUI build failed" }
           Test-Path -LiteralPath "bin\kephal-gui.exe"
+          if (-not (Test-Path -LiteralPath "bin\ghostty-vt.dll")) { throw "ghostty-vt.dll is missing beside kephal-gui.exe" }
 
   protocol-contract:
     name: Protocol Golden Fixture Contract (Pure Zig)

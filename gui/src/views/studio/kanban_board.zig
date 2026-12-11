@@ -10,8 +10,8 @@ const Editor = core.editor_core.EditorCore;
 
 pub const Column = enum { backlog, in_progress, review, done };
 pub const BoardTab = enum { board, issues, handoffs };
-const agents = [_][]const u8{ "claude", "codex", "agy", "pi", "dim" };
-const agent_names = [_][]const u8{ "Claude", "Codex", "AGY", "Pi", "Dim" };
+const agents = [_][]const u8{ "claude", "codex", "agy", "pi", "dim", "opencode" };
+const agent_names = [_][]const u8{ "Claude", "Codex", "AGY", "Pi", "Dim", "OpenCode" };
 const sources = [_][]const u8{ "", "github", "agent", "dag", "manual" };
 const columns = [_]Column{ .backlog, .in_progress, .review, .done };
 
