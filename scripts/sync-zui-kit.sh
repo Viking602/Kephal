@@ -139,6 +139,7 @@ check() {
   done
   if [[ -n $kit ]]; then
     [[ "$(resolve "$kit" "$sha")" == "$sha" ]] || die "commit mismatch in $kit"
+    [[ "$(git -C "$kit" show -s --format=%cI "$sha")" == "$date" ]] || die "PROVENANCE.md commit date differs from $sha in $kit"
     mapfile -t want < <(blobs_at "$kit" "$sha")
     [[ "${want[*]}" == "${blobs[*]}" ]] || die "PROVENANCE.md blob ids differ from $sha in $kit"
   fi
