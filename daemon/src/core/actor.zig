@@ -1158,6 +1158,7 @@ pub const Daemon = struct {
                 .attachments = try dupeOwnedAttachmentsAlloc(a, attachments),
                 .created_at = try a.dupe(u8, created),
                 .started_at = try a.dupe(u8, iso_now),
+                .branch = jsonGetStr(t_obj, "ForkedFrom").len > 0,
             };
             _ = self.active_runs.fetchAdd(1, .acq_rel);
             if (std.Thread.spawn(.{}, runWorkerEntry, .{ self, spec })) |worker_thr| {

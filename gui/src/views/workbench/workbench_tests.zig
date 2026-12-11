@@ -2987,3 +2987,67 @@ test "thread row menu keeps Delete in Desktop and is absent in terminal mode" {
     try f.t.advance(300);
     _ = try f.region(b.keyId(b.id("sidebar.row"), "t"));
 }
+
+test "history messages branch from here, and edit and resend sends the edit to a new branch" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const rows = [_]b.p.Entry{
+        .{ .ID = "e1", .Seq = 1, .Kind = "input", .Text = "Explain the OAuth bug" },
+        .{ .ID = "e2", .Seq = 2, .RunID = "r1", .Kind = "assistant", .Text = "The auth_url is stale.", .Status = "completed" },
+        .{ .ID = "e3", .Seq = 3, .Kind = "input", .Text = "Now fix it" },
+    };
+    f.store.connected = true;
+    try f.apply(&rows, false, &.{});
+    try f.start();
+    const title = try std.mem.concat(a, u8, &.{ "Workbench rendering", f.state.tr(" (branch)", "（分支）") });
+    defer a.free(title);
+
+    // Branch from a user message keeps that message.
+    const user1 = b.chat.entryKey("t", rows[0]);
+    try f.click(b.w.childId(user1, b.id("user.branch")));
+    const from_user = (try f.one()).branch_thread;
+    try strings("t", from_user.thread_id);
+    try strings("e1", from_user.entry_id);
+    try strings(title, from_user.title);
+    try expect(from_user.text == null);
+
+    // Branch from an assistant reply.
+    const reply = b.chat.entryKey("t", rows[1]);
+    try f.click(b.w.childId(reply, b.id("message.branch")));
+    const from_reply = (try f.one()).branch_thread;
+    try strings("e2", from_reply.entry_id);
+    try expect(from_reply.text == null);
+
+    // Edit and resend opens the edit card on the sent message; the parent is not changed.
+    const user3 = b.chat.entryKey("t", rows[2]);
+    try f.click(b.w.childId(user3, b.id("user.edit")));
+    const q = &f.state.timeline.queue_edit;
+    try expect(q.history and q.isEditing("e3"));
+    try f.t.frame();
+    try eq(@as(?u64, b.id("queued.edit.editor")), f.t.ctx.layout.focused);
+    try q.editor.setText("Fix it with a refresh token");
+    try f.t.frame();
+    const card = b.keyId(b.id("queued.run"), "e3");
+    try f.click(b.keyId(card, "edit.save"));
+    var sent: ?@FieldType(b.WorkbenchAction, "branch_thread") = null;
+    for (f.actions) |act| switch (act) {
+        .branch_thread => |v| sent = v,
+        .edit_queued_run => return error.EditedTheParentRun,
+        else => {},
+    };
+    const edit = sent orelse return error.MissingBranchThread;
+    try strings("t", edit.thread_id);
+    try strings("e3", edit.entry_id);
+    try strings("Fix it with a refresh token", edit.text orelse return error.MissingText);
+    try expect(!q.isActive() and !q.history);
+
+    // Esc on a reopened edit card closes it and sends nothing.
+    try f.t.frame();
+    try f.t.frame();
+    try f.click(b.w.childId(user3, b.id("user.edit")));
+    try expect(q.isEditing("e3"));
+    try f.t.frame();
+    try f.escape();
+    try expect(!q.isActive());
+    for (f.actions) |act| try expect(act != .branch_thread);
+}
