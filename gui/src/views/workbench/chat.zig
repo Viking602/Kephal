@@ -12,7 +12,22 @@ const rect = b.rect;
 const w = b.w;
 const Document = struct { doc: md.Document, touched: u64 = 0, revision: ?u64 = null };
 const SizeChange = struct { index: usize, height: f32 };
-const ReplyMeasure = struct { shown: usize, revision: u64, key: u64, width: f32, font_size: f32, scale: f32 };
+const ReplyMeasure = struct {
+    shown: usize,
+    revision: u64,
+    key: u64,
+    width: f32,
+    font_size: f32,
+    scale: f32,
+    live: bool,
+    revealing: bool,
+    omit_avatar: bool,
+    open: bool,
+    top_pad: f32,
+    gap: f32,
+    has_usage: bool,
+    kind: Kind,
+};
 const Set = std.AutoHashMapUnmanaged(u64, void);
 const Kind = enum { entry, reasoning, tools, plan, turn };
 const AgentSummary = struct {
@@ -273,7 +288,9 @@ pub const State = struct {
     history_slot: bool = false,
     top_pad: f32 = 0,
     rows_painted: usize = 0,
-    measured_reply: ?ReplyMeasure = null,
+    measured_tail: [3]?ReplyMeasure = @splat(null),
+    row_keys: std.ArrayList(u64) = .empty,
+    row_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
     // Same-frame correction for rows after a newly wrapped or expanded entry.
     paint_offset: f32 = 0,
     measurements: std.ArrayList(SizeChange) = .empty,
@@ -305,6 +322,12 @@ pub const State = struct {
         // measured message rows move down to make room for an older page.
         const old_first = if (s.list.itemCount() > 0) @max(0, s.list.rowHeight(0) - s.top_pad) else 0;
         try s.list.prependItems(count);
+        if (s.row_keys.items.len > 0) {
+            const old_len = s.row_keys.items.len;
+            try s.row_keys.resize(s.list.allocator, old_len + count);
+            @memmove(s.row_keys.items[count..], s.row_keys.items[0..old_len]);
+            @memset(s.row_keys.items[0..count], 0);
+        }
         if (s.list.itemCount() > count) {
             s.list.updateItemHeight(count, if (s.history_slot) s.list.estimated_height else old_first);
             if (s.history_slot) s.list.updateItemHeight(0, old_first);
@@ -362,6 +385,8 @@ pub const State = struct {
         s.queued_runs.deinit(a);
         s.queue_edit.deinit(a);
         s.measurements.deinit(a);
+        s.row_keys.deinit(a);
+        s.row_heights.deinit(a);
         s.arrival_times.deinit(a);
         s.disclosure_heights.deinit(a);
     }
@@ -1699,6 +1724,9 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
     const slot = try s.streams.getOrPut(f.s.allocator, g.key);
     const p = slot.value_ptr;
     if (!slot.found_existing) p.* = .{};
+    // Guard against double-stepping within the same frame (pre-measurement + row paint),
+    // which would otherwise advance p.shown a second time when p.carry >= 1.
+    if (slot.found_existing and f.c.serial != 0 and p.stepped_serial == f.c.serial) return p;
     if (s.docs.getPtr(g.key)) |cached| {
         if (cached.revision != f.store.dirty_chat and p.shown > 0 and !std.mem.startsWith(u8, src, cached.doc.source)) {
             const common = @min(src.len, cached.doc.source.len, p.shown);
@@ -1713,6 +1741,7 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
     }
     const arrived = if (s.arrival_times.get(g.key)) |at| f.c.now - at < 1.5 else false;
     p.step(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f));
+    p.stepped_serial = f.c.serial;
     return p;
 }
 
@@ -2930,7 +2959,10 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         (if (i + 1 < queue_end) @as(f32, 10) else @as(f32, 6))
     else
         semanticGap(f, s, i, total);
-    h += top_pad + row_gap;
+    const content_h = h + row_gap;
+    const rk = rowKeyFor(f, s, failed_run, has_recovery, index, total, approval_end, recovery_end, now_end, queue_end);
+    try s.row_heights.put(f.s.allocator, rk, content_h);
+    h = content_h + top_pad;
     if (@abs(row_rect.h - h) > 0.1) {
         s.paint_offset += h - row_rect.h;
         try s.measurements.append(f.s.allocator, .{ .index = index, .height = h });
@@ -3306,7 +3338,9 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.disclosure_heights.clearRetainingCapacity();
         s.revision = null;
         s.first_seq = null;
-        s.measured_reply = null;
+        s.measured_tail = @splat(null);
+        s.row_keys.clearRetainingCapacity();
+        s.row_heights.clearRetainingCapacity();
         s.history_slot = false;
         s.top_pad = 0;
         s.ask.deinit();
@@ -3368,7 +3402,14 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     if (s.queued_revision != f.store.dirty_any) {
         s.queued_runs.clearRetainingCapacity();
         var edit_still_queued = false;
-        for (f.snap.Runs orelse &.{}, 0..) |run, idx| {
+        // Daemon snapshots return Runs in `ORDER BY ordinal DESC` (newest first for
+        // history). Iterate in reverse so the inline chat queue displays in FIFO
+        // execution order (`ordinal ASC`, oldest / promoted-to-front at top).
+        const runs = f.snap.Runs orelse &.{};
+        var idx = runs.len;
+        while (idx > 0) {
+            idx -= 1;
+            const run = runs[idx];
             if (!b.same(run.ThreadID, f.store.active_thread)) continue;
             if (!b.same(run.State, "queued")) continue;
             if (run.Kind.len > 0 and !b.same(run.Kind, "agent")) continue;
@@ -3382,27 +3423,267 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     return history_anchor;
 }
 
-// Measure a changed reply before choosing the visible rows. A single network
-// update can add more than a screen of Markdown while following the tail.
-fn measureStreamingReply(f: *b.Frame, width: f32) !void {
-    const s = &f.s.timeline;
-    if (!s.list.following_bottom) return;
-    const g = s.segments.last() orelse return;
-    if (g.key != s.markdown.streaming_key) return;
-    const entry = f.store.timeline[g.start];
-    if (!b.same(entry.Kind, "assistant")) return;
-    const pacer = try paced(f, g, entry.Text);
-    const stamp = ReplyMeasure{ .shown = pacer.shown, .revision = f.store.dirty_chat, .key = g.key, .width = width, .font_size = f.s.chat_font_size, .scale = f.c.scale };
-    if (s.measured_reply) |old| if (std.meta.eql(old, stamp)) return;
-    const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
-    const area = rect(0, 0, width, 0);
-    const index = s.segments.items.len - 1;
-    var h = 26 + semanticGap(f, s, index, s.segments.items.len) + try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
-    if (entry.Attachments) |files| {
-        h += try attachments(f, g.key, area, files, false, false);
+fn rowKeyFor(f: *const b.Frame, s: *const State, failed_run: ?b.p.Run, has_recovery: bool, index: usize, total: usize, approval_end: usize, recovery_end: usize, now_end: usize, queue_end: usize) u64 {
+    if (s.history_slot and index == 0) return b.id("chat.row.history");
+    const i = index - @intFromBool(s.history_slot);
+    if (i < total) return s.segments.items[i].key;
+    if (i < approval_end) return b.keyId(b.id("chat.row.approval"), f.snap.Approvals.?[s.approvals.items[i - total]].ID);
+    if (has_recovery and i < recovery_end) return b.keyId(b.id("chat.row.recovery"), failed_run.?.ID);
+    if (s.show_now and i < now_end) return b.keyId(b.id("chat.row.now"), if (f.run) |run| run.ID else "");
+    if (i < queue_end) {
+        const q_idx = i - now_end;
+        const runs = f.snap.Runs orelse &.{};
+        if (s.queue_collapsed and s.queued_runs.items.len > 1) {
+            return if (q_idx == 0) b.id("chat.row.queue.summary") else b.id("chat.row.queue.toggle");
+        } else if (q_idx < s.queued_runs.items.len) {
+            return b.keyId(b.id("chat.row.queue"), runs[s.queued_runs.items[q_idx]].ID);
+        } else {
+            return b.id("chat.row.queue.toggle");
+        }
     }
-    s.list.updateItemHeight(index + @as(usize, @intFromBool(s.history_slot)), h);
-    s.measured_reply = stamp;
+    return b.id("chat.row.sentinel");
+}
+
+fn measureQueuedItemHeight(f: *b.Frame, run: b.p.Run, width: f32) !f32 {
+    const c = f.c;
+    const rk = b.keyId(b.id("queued.run"), run.ID);
+    const bytes = tools.trim(run.Input);
+    const files: []const b.p.Attachment = run.Attachments orelse &.{};
+    const dels: []const b.p.AgentMention = run.Delegations orelse &.{};
+    const sks: []const b.p.SkillInvocation = run.Skills orelse &.{};
+    const media = files.len > 0;
+    const has_badges = dels.len > 0 or sks.len > 0;
+    const only_media = media and bytes.len == 0 and !has_badges;
+    const padx: f32 = if (only_media) 6 else if (media) 7 else 16;
+    const top_pad: f32 = if (only_media) 6 else if (media) 7 else 10;
+    const bot_pad: f32 = if (only_media) 6 else 10;
+    const inner_pad: f32 = if (media and !only_media) 6 else 0;
+    const max_w = @min(580, width);
+    const available = @max(1, max_w - 2 * padx);
+    const font_px: f32 = 13.5;
+    const line_h_dip: f32 = font_px * 1.5;
+    var text_h: f32 = 0;
+    if (bytes.len > 0) {
+        var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = font_px * c.scale }, @max(1, available - 2 * inner_pad) * c.scale, .word, false);
+        defer lay.deinit();
+        text_h = b.num(lay.lines.items.len) * line_h_dip;
+    }
+    const att_key = b.keyId(rk, "attachments");
+    const media_h = if (media) try attachmentGrid(f, att_key, rect(0, 0, available, 0), files, false, false, null) else 0;
+    const badge_h = if (has_badges) try paintQueuedBadges(f, rect(0, 0, available, 0), dels, sks, false) else 0;
+    var body_h: f32 = 0;
+    if (badge_h > 0) body_h += badge_h;
+    if (media_h > 0) {
+        if (body_h > 0) body_h += 6;
+        body_h += media_h;
+    }
+    if (text_h > 0) {
+        if (body_h > 0) body_h += 8;
+        body_h += text_h;
+    }
+    if (body_h == 0) body_h = line_h_dip;
+    return top_pad + body_h + bot_pad + 4 + 22;
+}
+
+/// Keep VirtualList heights aligned with each row's semantic key when segments
+/// or status rows are inserted/removed above queued messages, preventing
+/// 1-frame height-slot mismatches and vertical flicker.
+fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, recovery_end: usize, now_end: usize, queue_end: usize, tail: usize) !void {
+    const s = &f.s.timeline;
+    const old_top_pad = s.top_pad;
+    s.top_pad = top_pad;
+    try s.list.setItemCount(tail + 1);
+    const old_len = s.row_keys.items.len;
+    try s.row_keys.ensureTotalCapacity(f.s.allocator, tail + 1);
+    for (0..tail + 1) |idx| {
+        const k = rowKeyFor(f, s, failed_run, has_recovery, idx, total, approval_end, recovery_end, now_end, queue_end);
+        const row_top: f32 = if (idx == 0) top_pad else 0;
+        const slot_changed = idx >= old_len or s.row_keys.items[idx] != k;
+        if (idx == tail) {
+            s.list.updateItemHeight(idx, 8);
+        } else if (s.history_slot and idx == 0) {
+            s.list.updateItemHeight(0, top_pad + @as(f32, if (f.store.has_older) 44 else 0));
+        } else if (slot_changed) {
+            if (s.row_heights.get(k)) |known| {
+                s.list.updateItemHeight(idx, known + row_top);
+            } else {
+                const i = idx - @intFromBool(s.history_slot);
+                const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
+                    26 + semanticGap(f, s, i, total)
+                else if (s.show_now and i >= recovery_end and i < now_end)
+                    32 + 14
+                else
+                    44;
+                s.list.updateItemHeight(idx, est + row_top);
+            }
+        } else if (idx == 0 and old_top_pad != top_pad) {
+            if (s.row_heights.get(k)) |known| {
+                s.list.updateItemHeight(0, known + top_pad);
+            } else {
+                s.list.updateItemHeight(0, @max(0, s.list.rowHeight(0) - old_top_pad) + top_pad);
+            }
+        }
+        if (idx < old_len) s.row_keys.items[idx] = k else s.row_keys.appendAssumeCapacity(k);
+    }
+    s.row_keys.shrinkRetainingCapacity(tail + 1);
+}
+
+// Pre-measure active streaming tail rows (reasoning + assistant), live unfold
+// status, and queued bubbles before virtualListView computes scroll_y so rows
+// below streaming output never jump down 1 frame and snap back up the next.
+fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, recovery_end: usize, now_end: usize, queue_end: usize) !void {
+    const s = &f.s.timeline;
+    const c = f.c;
+    const hist_off: usize = @intFromBool(s.history_slot);
+
+    if (s.list.following_bottom and total > 0) {
+        const start_seg = total -| s.measured_tail.len;
+        for (start_seg..total) |seg_idx| {
+            const slot_i = seg_idx - start_seg;
+            const g = s.segments.items[seg_idx];
+            if (g.start >= f.store.timeline.len) continue;
+            const entry = f.store.timeline[g.start];
+            const is_reasoning = g.kind == .reasoning;
+            const is_assistant = g.kind == .entry and b.same(entry.Kind, "assistant");
+            const is_collapsed_tools = g.kind == .tools and !s.expanded.contains(g.key);
+            if (!is_reasoning and !is_assistant and !is_collapsed_tools) continue;
+            if (is_assistant and !g.live and g.key != s.markdown.streaming_key and !s.streams.contains(g.key)) continue;
+
+            const list_idx = seg_idx + hist_off;
+            const row_top: f32 = if (list_idx == 0) top_pad else 0;
+            const gap = semanticGap(f, s, seg_idx, total);
+
+            if (is_collapsed_tools) {
+                const th: f32 = if (!g.live) 26 else blk: {
+                    const at = s.arrival_times.get(g.key) orelse -10;
+                    const raw = std.math.clamp((c.now - at) / 0.28, 0, 1);
+                    const inherited = s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
+                    break :blk if (raw >= 1 or !motionAllowed(f) or inherited)
+                        26
+                    else
+                        26 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)));
+                };
+                const content_h = th + gap;
+                try s.row_heights.put(f.s.allocator, g.key, content_h);
+                s.list.updateItemHeight(list_idx, content_h + row_top);
+                continue;
+            }
+
+            if (is_reasoning) {
+                const open = !s.reason_collapsed.contains(g.key);
+                if (c.state.get(b.keyId(g.key, "reason.fold"))) |mem| {
+                    if (mem.tween) |tw| if (tw.active and tw.value > 0.001 and tw.value < 0.999) continue;
+                }
+                const src = if (open) try reasoningSource(f, g) else "";
+                const pacer_shown: usize = if (open) (try paced(f, g, src)).shown else 0;
+                const stamp = ReplyMeasure{
+                    .shown = pacer_shown,
+                    .revision = f.store.dirty_chat,
+                    .key = g.key,
+                    .width = width,
+                    .font_size = f.s.chat_font_size,
+                    .scale = c.scale,
+                    .live = g.live,
+                    .revealing = false,
+                    .omit_avatar = g.omit_avatar,
+                    .open = open,
+                    .top_pad = row_top,
+                    .gap = gap,
+                    .has_usage = false,
+                    .kind = .reasoning,
+                };
+                if (s.measured_tail[slot_i]) |old| if (std.meta.eql(old, stamp)) continue;
+                var h: f32 = 24;
+                if (open) {
+                    const doc = try document(f, g.key, src[0..pacer_shown]);
+                    const body_w = @max(1, width - 32.75);
+                    const font = @max(12, f.s.chat_font_size - 1.5);
+                    const prose_h = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
+                    h = 24 + 2 + prose_h;
+                }
+                if (entry.Attachments) |files| {
+                    h += try attachments(f, b.keyId(g.key, "attachments"), rect(0, 0, width, 0), files, false, false);
+                }
+                const content_h = h + gap;
+                try s.row_heights.put(f.s.allocator, g.key, content_h);
+                s.list.updateItemHeight(list_idx, content_h + row_top);
+                s.measured_tail[slot_i] = stamp;
+            } else {
+                const pacer = try paced(f, g, entry.Text);
+                const revealing = pacer.active(c.now);
+                const has_usage = !g.live and !revealing and s.markdown.streaming_key != g.key and s.usage.contains(g.start);
+                const stamp = ReplyMeasure{
+                    .shown = pacer.shown,
+                    .revision = f.store.dirty_chat,
+                    .key = g.key,
+                    .width = width,
+                    .font_size = f.s.chat_font_size,
+                    .scale = c.scale,
+                    .live = g.live,
+                    .revealing = revealing,
+                    .omit_avatar = g.omit_avatar,
+                    .open = true,
+                    .top_pad = row_top,
+                    .gap = gap,
+                    .has_usage = has_usage,
+                    .kind = .entry,
+                };
+                if (s.measured_tail[slot_i]) |old| if (std.meta.eql(old, stamp)) continue;
+                const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
+                const area = rect(0, 0, width, 0);
+                var h: f32 = if (!g.omit_avatar) 28 else 0;
+                h += try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
+                if (g.live) h += 26;
+                if (!g.live and !revealing) {
+                    if (has_usage) {
+                        h += 24;
+                    } else {
+                        h += 6;
+                    }
+                }
+                if (entry.Attachments) |files| {
+                    h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
+                }
+                const content_h = h + gap;
+                try s.row_heights.put(f.s.allocator, g.key, content_h);
+                s.list.updateItemHeight(list_idx, content_h + row_top);
+                s.measured_tail[slot_i] = stamp;
+            }
+        }
+    }
+
+    if (s.show_now and f.run != null) {
+        const now_i = recovery_end;
+        const now_idx = now_i + hist_off;
+        const row_top: f32 = if (now_idx == 0) top_pad else 0;
+        const raw = std.math.clamp((c.now - s.tail_at) / 0.24, 0, 1);
+        const now_h: f32 = if (raw >= 1 or !motionAllowed(f))
+            32
+        else
+            32 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)));
+        const content_h = now_h + 14;
+        const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, recovery_end, now_end, queue_end);
+        try s.row_heights.put(f.s.allocator, nk, content_h);
+        s.list.updateItemHeight(now_idx, content_h + row_top);
+    }
+
+    if (queue_end > now_end and !(s.queue_collapsed and s.queued_runs.items.len > 1)) {
+        const runs = f.snap.Runs orelse &.{};
+        for (s.queued_runs.items, 0..) |run_idx, q_idx| {
+            if (run_idx >= runs.len) continue;
+            const run = runs[run_idx];
+            if (s.queue_edit.isEditing(run.ID)) continue;
+            const i = now_end + q_idx;
+            const list_idx = i + hist_off;
+            const row_top: f32 = if (list_idx == 0) top_pad else 0;
+            const row_gap: f32 = if (i + 1 < queue_end) 10 else 6;
+            const qh = try measureQueuedItemHeight(f, run, width);
+            const content_h = qh + row_gap;
+            const qk = b.keyId(b.id("chat.row.queue"), run.ID);
+            try s.row_heights.put(f.s.allocator, qk, content_h);
+            s.list.updateItemHeight(list_idx, content_h + row_top);
+        }
+    }
 }
 
 fn paintArchivedBanner(f: *b.Frame, r: b.R) !void {
@@ -3452,23 +3733,17 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     s.measurements.clearRetainingCapacity();
     if (count == 0 and !f.store.has_older) {
         try s.list.setItemCount(0);
+        s.row_keys.clearRetainingCapacity();
         try welcome(f, r);
     } else {
+        const total = s.segments.items.len;
+        const approval_end = total + s.approvals.items.len;
+        const recovery_end = approval_end + @as(usize, @intFromBool(has_recovery));
+        const now_end = recovery_end + @as(usize, @intFromBool(s.show_now));
+        const queue_end = now_end + q_rows;
         const tail = count + @as(usize, @intFromBool(s.history_slot));
-        const previous = s.list.itemCount();
-        try s.list.setItemCount(tail + 1);
-        if (previous > 0 and tail >= previous) s.list.updateItemHeight(previous - 1, 44);
-        if (s.history_slot) {
-            s.list.updateItemHeight(0, top_pad + @as(f32, if (f.store.has_older) 44 else 0));
-        } else if (previous == 0 or top_pad != s.top_pad) {
-            s.list.updateItemHeight(0, s.list.rowHeight(0) + top_pad - (if (previous == 0) 0 else s.top_pad));
-        }
-        s.top_pad = top_pad;
-        s.list.updateItemHeight(tail, 8);
-        if (f.run != null) {
-            if (s.show_now) s.list.updateItemHeight(tail - q_rows - 1, 32 + 14);
-            try measureStreamingReply(f, b.columnWidth(r));
-        }
+        try syncRowHeights(f, failed_run, has_recovery, top_pad, total, approval_end, recovery_end, now_end, queue_end, tail);
+        try measureLiveTail(f, b.columnWidth(r), failed_run, has_recovery, top_pad, total, approval_end, recovery_end, now_end, queue_end);
         const list_first_item = c.scene.items.items.len;
         const list_first_clip = c.scene.clips.items.len;
         b.chat_navigator.advance(f);
@@ -3499,9 +3774,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const hit = try c.control(b.id("chat.bottom"), pill, true);
         const q = c.pixels(pill);
         try c.scene.shadow(.{ q[0], q[1] + 5 * c.scale, q[2], q[3] }, 15 * c.scale, b.ui.theme.rgba(16, 22, 34, if (p.dark) 0.28 else 0.14), 8 * c.scale, q, false);
-        try b.ui.glass.paintFloatingGlass(c, pill, 15, true);
-        if (hit.hovered) try c.box(pill, 15, p.surface_hover);
-        try c.border(pill, 15, @splat(0), if (hit.focused and c.focus_visible) p.focus else b.ui.glass.liquidGlassBorder(p), 1);
+        const pill_fill = if (p.glass_level > 0.005) b.ui.glass.glassTintColor(p, 0.88, 0.80) else p.surface_raised;
+        try c.border(pill, 15, if (hit.hovered) b.ui.theme.mix(pill_fill, p.surface_hover, 0.45) else pill_fill, if (hit.focused and c.focus_visible) p.focus else b.ui.glass.liquidGlassBorder(p), 1);
+        try b.ui.glass.paintLiquidGlassBevel(c, pill, 15, true);
         try c.icon(.chevron_down, rect(pill.x + 11, pill.y + 8.5, 13, 13), p.accent);
         try c.labelStyled(rect(pill.x + 28, pill.y, @max(0, pill.w - 36), pill.h), lbl, .{ .px = 12, .weight = .medium, .color = p.text, .ellipsis = false });
         if (hit.clicked) {
@@ -3604,4 +3879,102 @@ test "Vulkan Silky reply ink rises across Markdown blocks, survives remount and 
     probe.mounted = true;
     try t.advance(2000);
     try std.testing.expect(pacer.shown == probe.text.len and !pacer.active(t.ctx.now) and !t.frameRequested());
+}
+
+test "queued bubble stays pixel-locked with zero paint_offset while reasoning, tools, and reply stream above it" {
+    const a = std.testing.allocator;
+    const t_inst = try b.ui.tester.Tester.init(a, 1100, 720, false);
+    defer t_inst.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .zh_CN;
+    work.chat_font_size = 14;
+
+    const findQueuedBubbleY = struct {
+        fn call(c: *const b.C, run_id: []const u8) ?f32 {
+            const target = b.keyId(b.keyId(b.id("queued.run"), run_id), "cancel");
+            for (c.layout.regions.items) |reg| {
+                if (reg.id == target) return reg.rect.y;
+            }
+            return null;
+        }
+    }.call;
+
+    var seed: std.Io.Writer.Allocating = .init(a);
+    defer seed.deinit();
+    try seed.writer.writeAll("{\"CutoffSeq\":40,\"Projects\":[{\"ID\":\"p1\",\"Name\":\"Kephal\"}],\"Threads\":[{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Title\":\"Stream Queue\"}],\"Runs\":[{\"ID\":\"run-live\",\"ThreadID\":\"t1\",\"State\":\"running\",\"Runtime\":\"pi\"},{\"ID\":\"run-q1\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Kind\":\"agent\",\"Input\":\"还是很卡 解决一下帧率低的问题 即使大量消息也可以保持住最大帧率满帧 但是GPU使用率要控制在最低\",\"CreatedAt\":\"2026-12-10T23:51:00Z\"}],\"Timeline\":[");
+    for (0..18) |i| {
+        if (i > 0) try seed.writer.writeByte(',');
+        try seed.writer.print("{{\"ID\":\"h{d}\",\"Seq\":{d},\"RunID\":\"run-old\",\"Kind\":\"assistant\",\"Title\":\"pi\",\"Text\":\"Earlier message paragraph {d} with enough text to fill the conversation viewport cleanly.\"}}", .{ i, i + 1, i });
+    }
+    try seed.writer.writeAll(",{\"ID\":\"r-live\",\"Seq\":20,\"RunID\":\"run-live\",\"Kind\":\"reasoning\",\"StartedAt\":\"2026-12-10T23:50:00Z\",\"Text\":\"Initial reasoning line\"}");
+    try seed.writer.writeAll("]}");
+    const seed_json = try seed.toOwnedSlice();
+    defer a.free(seed_json);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, seed_json), "t1");
+
+    var now: f64 = 1.0;
+    const viewport = rect(0, 0, 1100, 720);
+    for (0..4) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1100, 720, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    const base_y = findQueuedBubbleY(t_inst.ctx, "run-q1") orelse return error.MissingQueuedBubble;
+
+    // 1. Stream 20 chunks into the live reasoning block (crossing multiple line wraps).
+    var r_text: std.Io.Writer.Allocating = .init(a);
+    defer r_text.deinit();
+    try r_text.writer.writeAll("Initial reasoning line");
+    for (0..20) |step| {
+        try r_text.writer.print(" and more streaming reasoning text chunk {d} analyzing resize callbacks and layout geometry", .{step});
+        const delta = try std.fmt.allocPrint(a, "{{\"CutoffSeq\":{d},\"TimelineDelta\":true,\"Runs\":[{{\"ID\":\"run-live\",\"ThreadID\":\"t1\",\"State\":\"running\",\"Runtime\":\"pi\"}},{{\"ID\":\"run-q1\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Kind\":\"agent\",\"Input\":\"还是很卡 解决一下帧率低的问题 即使大量消息也可以保持住最大帧率满帧 但是GPU使用率要控制在最低\",\"CreatedAt\":\"2026-12-10T23:51:00Z\"}}],\"Timeline\":[{{\"ID\":\"r-live\",\"Seq\":20,\"RunID\":\"run-live\",\"Kind\":\"reasoning\",\"StartedAt\":\"2026-12-10T23:50:00Z\",\"Text\":\"{s}\"}}]}}", .{ 41 + step, r_text.written() });
+        defer a.free(delta);
+        try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, delta), "t1");
+        for (0..3) |_| {
+            now += 1.0 / 60.0;
+            try t_inst.ctx.beginFrame(1100, 720, 1, now);
+            _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+            _ = try t_inst.ctx.finishFrame(false);
+            try std.testing.expectApproxEqAbs(@as(f32, 0), work.timeline.paint_offset, 0.2);
+            const cur_y = findQueuedBubbleY(t_inst.ctx, "run-q1") orelse return error.MissingQueuedBubble;
+            try std.testing.expectApproxEqAbs(base_y, cur_y, 0.5);
+        }
+    }
+
+    // 2. Insert a brand-new tool segment right before the queued bubble.
+    const tool_delta =
+        \\{"CutoffSeq":80,"TimelineDelta":true,"Runs":[{"ID":"run-live","ThreadID":"t1","State":"running","Runtime":"pi"},{"ID":"run-q1","ThreadID":"t1","State":"queued","Kind":"agent","Input":"还是很卡 解决一下帧率低的问题 即使大量消息也可以保持住最大帧率满帧 但是GPU使用率要控制在最低","CreatedAt":"2026-12-10T23:51:00Z"}],"Timeline":[{"ID":"tool-1","Seq":21,"RunID":"run-live","Kind":"tool","Title":"read","Status":"completed","Text":"{\"path\":\"gui/src/main.zig\"}"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, tool_delta), "t1");
+    now += 1.0 / 60.0;
+    try t_inst.ctx.beginFrame(1100, 720, 1, now);
+    _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+    _ = try t_inst.ctx.finishFrame(false);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), work.timeline.paint_offset, 0.2);
+    try std.testing.expectApproxEqAbs(base_y, findQueuedBubbleY(t_inst.ctx, "run-q1").?, 0.5);
+
+    // 3. Stream a brand-new assistant reply right before the queued bubble.
+    var a_text: std.Io.Writer.Allocating = .init(a);
+    defer a_text.deinit();
+    for (0..12) |step| {
+        try a_text.writer.print("Streaming assistant sentence {d} explaining the exact fix with inline `code` and wrapped prose. ", .{step});
+        const delta = try std.fmt.allocPrint(a, "{{\"CutoffSeq\":{d},\"TimelineDelta\":true,\"Runs\":[{{\"ID\":\"run-live\",\"ThreadID\":\"t1\",\"State\":\"running\",\"Runtime\":\"pi\"}},{{\"ID\":\"run-q1\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Kind\":\"agent\",\"Input\":\"还是很卡 解决一下帧率低的问题 即使大量消息也可以保持住最大帧率满帧 但是GPU使用率要控制在最低\",\"CreatedAt\":\"2026-12-10T23:51:00Z\"}}],\"Timeline\":[{{\"ID\":\"a-live\",\"Seq\":22,\"RunID\":\"run-live\",\"Kind\":\"assistant\",\"Title\":\"pi\",\"Text\":\"{s}\"}}]}}", .{ 81 + step, a_text.written() });
+        defer a.free(delta);
+        try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, delta), "t1");
+        for (0..3) |_| {
+            now += 1.0 / 60.0;
+            try t_inst.ctx.beginFrame(1100, 720, 1, now);
+            _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+            _ = try t_inst.ctx.finishFrame(false);
+            try std.testing.expectApproxEqAbs(@as(f32, 0), work.timeline.paint_offset, 0.2);
+            const cur_y = findQueuedBubbleY(t_inst.ctx, "run-q1") orelse return error.MissingQueuedBubble;
+            try std.testing.expectApproxEqAbs(base_y, cur_y, 0.5);
+        }
+    }
 }
