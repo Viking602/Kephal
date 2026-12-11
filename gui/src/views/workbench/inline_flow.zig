@@ -31,7 +31,7 @@ pub const Projection = struct {
     directives: std.ArrayList(Rewrite) = .empty,
     base: usize = 0,
 
-    fn original(p: Projection, at: usize) usize {
+    pub fn original(p: Projection, at: usize) usize {
         return p.base + Rewrite.original(p.pictures.items, Rewrite.original(p.directives.items, at - p.base));
     }
 };
@@ -501,8 +501,17 @@ pub const Flow = struct {
         geom.* = .{ .fragments = flow.fragments.items, .rows = flow.rows.items, .bounds = bounds, .scale = c.scale, .height = flow.line };
         try c.registerSelectable(flow.selection_id, bounds, flow.bytes.items, .{ .ctx = geom, .hit = Geometry.hit, .rects = Geometry.rects });
         if (bounds.intersect(c.layer.clip).isEmpty()) return;
-        try c.scene.pushClip(c.pixels(bounds), 0);
-        defer c.scene.popClip() catch unreachable;
+        var needs_clip = false;
+        for (flow.fragments.items) |frag| {
+            if (frag.box.x < bounds.x - 0.5 or frag.box.right() > bounds.right() + 0.5 or
+                frag.box.y < bounds.y - 0.5 or frag.box.bottom() > bounds.bottom() + 0.5)
+            {
+                needs_clip = true;
+                break;
+            }
+        }
+        if (needs_clip) try c.scene.pushClip(c.pixels(bounds), 0);
+        defer if (needs_clip) c.scene.popClip() catch unreachable;
         for (flow.fragments.items) |frag| {
             const s = frag.run.style;
             const box = frag.box;

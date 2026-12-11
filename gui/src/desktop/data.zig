@@ -369,6 +369,10 @@ pub fn project(d: *D) void {
     }
     view.favorites = m.favorites;
     d.modal.data = view;
+    d.work.last_runtime = d.prefs.value.LastRuntime;
+    d.work.last_model = d.prefs.value.LastModel;
+    d.work.last_provider = d.prefs.value.LastProvider;
+    d.work.last_effort = d.prefs.value.LastEffort;
     d.work.runtimes = m.runtimes;
     d.work.quotas = m.quotas;
     d.work.quotas_loading = m.quota_requests > 0;

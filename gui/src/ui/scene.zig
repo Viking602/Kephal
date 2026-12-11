@@ -50,7 +50,7 @@ pub const WaveUniforms = extern struct {
 comptime {
     if (@sizeOf(WaveUniforms) != 272 or @offsetOf(WaveUniforms, "origin") != 224 or @offsetOf(WaveUniforms, "sheen_col") != 256) @compileError("theme wave std140 mismatch");
 }
-const Clip = struct { rect: Rect, radius: f32, parent: usize, key: u64, mask: u64 = 0 };
+const Clip = struct { rect: Rect, radius: f32, parent: usize, key: u64, bounds: Box, mask: u64 = 0 };
 const none = std.math.maxInt(usize);
 const Item = struct {
     i: vk.Instance,
@@ -131,12 +131,30 @@ pub const Scene = struct {
     pub fn pushClip(s: *Scene, q: Rect, radius: f32) !void {
         const parent = s.active_clip;
         const clip_key = hash(hash(if (parent == none) 0 else s.clips.items[parent].key, q), radius);
-        try s.clips.append(s.a, .{ .rect = q, .radius = radius, .parent = parent, .key = clip_key });
+        const parent_bounds = if (parent == none) Box.full(s.width, s.height) else s.clips.items[parent].bounds;
+        try s.clips.append(s.a, .{ .rect = q, .radius = radius, .parent = parent, .key = clip_key, .bounds = parent_bounds.intersect(bounds(q, 0)) });
         s.active_clip = s.clips.items.len - 1;
     }
     pub fn popClip(s: *Scene) !void {
         if (s.active_clip == none) return error.ClipUnderflow;
         s.active_clip = s.clips.items[s.active_clip].parent;
+    }
+    /// Update a previously pushed clip rectangle and refresh derived bounds/keys
+    /// for it and any descendant clips pushed after `clip_idx`.
+    pub fn updateClipRect(s: *Scene, clip_idx: usize, q: Rect) void {
+        if (clip_idx >= s.clips.items.len) return;
+        const full = Box.full(s.width, s.height);
+        const root_clip = &s.clips.items[clip_idx];
+        root_clip.rect = q;
+        root_clip.key = hash(hash(if (root_clip.parent == none) 0 else s.clips.items[root_clip.parent].key, q), root_clip.radius);
+        const root_parent = if (root_clip.parent == none) full else s.clips.items[root_clip.parent].bounds;
+        root_clip.bounds = root_parent.intersect(bounds(q, 0));
+        for (s.clips.items[clip_idx + 1 ..]) |*child| {
+            const p_bounds = if (child.parent == none) full else s.clips.items[child.parent].bounds;
+            const p_key = if (child.parent == none) 0 else s.clips.items[child.parent].key;
+            child.bounds = p_bounds.intersect(bounds(child.rect, 0));
+            child.key = hash(hash(p_key, child.rect), child.radius);
+        }
     }
     /// Append an independent overlay in paint order after the workbench.
     pub fn appendScene(s: *Scene, overlay: *const Scene) !void {
@@ -150,9 +168,12 @@ pub const Scene = struct {
         try s.waves.ensureUnusedCapacity(s.a, overlay.waves.items.len);
         s.stops.appendSliceAssumeCapacity(overlay.stops.items);
         s.waves.appendSliceAssumeCapacity(overlay.waves.items);
+        const full = Box.full(s.width, s.height);
         for (overlay.clips.items) |source| {
             var clip = source;
             if (clip.parent != none) clip.parent += clip_base;
+            const parent_bounds = if (clip.parent == none) full else s.clips.items[clip.parent].bounds;
+            clip.bounds = parent_bounds.intersect(bounds(clip.rect, 0));
             s.clips.appendAssumeCapacity(clip);
         }
         for (overlay.items.items) |source| {
@@ -289,6 +310,7 @@ pub const Scene = struct {
         const oy = pivot_y * (1 - sy) + ty;
         const rad_scale = @min(@abs(sx), @abs(sy));
         if (has_pose) {
+            const full = Box.full(s.width, s.height);
             for (s.clips.items[first_clip..]) |*clip| {
                 clip.rect = .{
                     sx * clip.rect[0] + ox,
@@ -298,6 +320,8 @@ pub const Scene = struct {
                 };
                 clip.radius *= rad_scale;
                 clip.key = hash(hash(if (clip.parent == none) 0 else s.clips.items[clip.parent].key, clip.rect), clip.radius);
+                const parent_bounds = if (clip.parent == none) full else s.clips.items[clip.parent].bounds;
+                clip.bounds = parent_bounds.intersect(bounds(clip.rect, 0));
             }
         }
         for (s.items.items[first_item..]) |*it| {
@@ -410,23 +434,51 @@ pub const Scene = struct {
         it.textures = .{ new, old };
         it.revision = revision;
     }
-    fn key(s: *Scene, r: *R, it: Item) u64 {
-        var h = hash(0, it.i);
-        inline for (.{ "classes", "flags", "image", "effect", "blur", "textures", "revision" }) |field| h = hash(h, @field(it, field));
-        for ([_]u64{ it.image, it.textures[0], it.textures[1] }) |handle| {
-            if (handle != 0) h = hash(h, if (r.resources.textures.getPtr(handle)) |entry| entry.revision else std.math.maxInt(u64));
+    fn key(s: *Scene, r: *R, it: *const Item) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&it.i));
+        const meta = extern struct {
+            classes: u32,
+            flags: u32,
+            blur: f32,
+            _pad: u32 = 0,
+            image: u64,
+            effect: u64,
+            textures: [2]u64,
+            revision: u64,
+        }{
+            .classes = it.classes,
+            .flags = it.flags,
+            .blur = it.blur,
+            .image = it.image,
+            .effect = it.effect,
+            .textures = it.textures,
+            .revision = it.revision,
+        };
+        h.update(std.mem.asBytes(&meta));
+        if (it.image != 0 or it.textures[0] != 0 or it.textures[1] != 0) {
+            for ([_]u64{ it.image, it.textures[0], it.textures[1] }) |handle| {
+                if (handle != 0) {
+                    const rev: u64 = if (r.resources.textures.getPtr(handle)) |entry| entry.revision else std.math.maxInt(u64);
+                    h.update(std.mem.asBytes(&rev));
+                }
+            }
         }
-        if (it.clip != none) h = hash(h, s.clips.items[it.clip].key);
+        if (it.clip != none) h.update(std.mem.asBytes(&s.clips.items[it.clip].key));
         if (it.i.params[0] == 2 or it.i.params[0] == 3) {
             const mask = it.i.params[0] == 2;
             const identity = if (mask) s.atlases.mask_identity else s.atlases.color_identity;
-            h = hash(h, identity orelse if (mask) s.atlases.mask else s.atlases.color);
-            if (identity == null) h = hash(h, if (mask) s.atlases.mask_size else s.atlases.color_size);
-            h = hash(h, s.atlases.version);
+            const atlas_id = identity orelse if (mask) s.atlases.mask else s.atlases.color;
+            h.update(std.mem.asBytes(&atlas_id));
+            if (identity == null) {
+                const sz = if (mask) s.atlases.mask_size else s.atlases.color_size;
+                h.update(std.mem.asBytes(&sz));
+            }
+            h.update(std.mem.asBytes(&s.atlases.version));
         }
-        if (it.stops_len > 0) h = std.hash.Wyhash.hash(h, std.mem.sliceAsBytes(s.stops.items[it.stops_start..][0..it.stops_len]));
-        if (it.effect == 3) h = hash(h, s.waves.items[it.wave]);
-        return h;
+        if (it.stops_len > 0) h.update(std.mem.sliceAsBytes(s.stops.items[it.stops_start..][0..it.stops_len]));
+        if (it.effect == 3) h.update(std.mem.asBytes(&s.waves.items[it.wave]));
+        return h.final();
     }
     pub fn render(s: *Scene, r: *R, c: *Cache, present: bool) !Mode {
         var arena = c.scratch.promote(c.allocator);
@@ -450,13 +502,13 @@ pub const Scene = struct {
                 layer_underlay = full;
                 overlay_start = it.overlay_start;
             }
-            var k = s.key(r, it.*);
             const clip = s.clipBounds(it.clip);
             const output = it.area.intersect(clip);
             if (output.empty()) {
                 stamps[j] = .{ .key = 0, .area = output };
                 continue;
             }
+            var k = s.key(r, it);
             if (it.effect == 1 or it.effect == 2) {
                 const bk = backdrop(it.i.rect, clip, it.blur);
                 const sample = Box{ .left = bk.down.origin[0], .top = bk.down.origin[1], .right = bk.down.limit[0] + 1, .bottom = bk.down.limit[1] + 1 };
@@ -512,6 +564,7 @@ pub const Scene = struct {
         if (!capture and mode != .whole) {
             try changedAreas(a, &damage, c.previous.items, stamps);
             for (sample_inputs.items) |area| try addArea(a, &damage, area);
+            if (damage.items.len > 1) compactDamage(&damage, max_damage_rects);
         }
         try c.previous.ensureTotalCapacity(c.allocator, stamps.len);
         const changed_capture = capture or update_overlay or (repair and c.captured_content != prefix_content);
@@ -574,14 +627,7 @@ pub const Scene = struct {
         return r.drawCanvas(id, &try s.compile(r, arena.allocator(), s.items.items, false, null));
     }
     fn clipBounds(s: *const Scene, idx: usize) Box {
-        var area = Box.full(s.width, s.height);
-        var current = idx;
-        while (current != none) {
-            const clip = s.clips.items[current];
-            area = area.intersect(bounds(clip.rect, 0));
-            current = clip.parent;
-        }
-        return area;
+        return if (idx == none) Box.full(s.width, s.height) else s.clips.items[idx].bounds;
     }
     fn clipped(s: *Scene, r: *R, idx: usize, i: *vk.Instance, b: *vk.VkBatch) anyerror!void {
         if (idx == none) return;
@@ -650,9 +696,12 @@ pub const Scene = struct {
         var stops: std.ArrayList(Stop) = .empty;
         var uniforms: std.ArrayList(WaveUniforms) = .empty;
         const instances = try a.alloc(vk.Instance, items.len);
+        const full_box = Box.full(s.width, s.height);
+        const enclosing = if (damage) |areas| Box.enclosing(areas, full_box) else full_box;
         var used: usize = 0;
         for (items) |it| {
             if (damage) |areas| {
+                if (it.area.intersect(enclosing).empty()) continue;
                 for (areas) |area| {
                     if (!it.area.intersect(area).empty()) break;
                 } else continue;
@@ -795,6 +844,45 @@ fn changedAreas(a: A, damage: *std.ArrayList(Box), old: []const Stamp, new: []co
 fn areaSize(b: Box) i64 {
     return (@as(i64, b.right) - b.left) * (@as(i64, b.bottom) - b.top);
 }
+const max_damage_rects: usize = 8;
+const compact_trigger: usize = 20;
+
+fn compactDamage(damage: *std.ArrayList(Box), limit: usize) void {
+    while (damage.items.len > 1) {
+        const n = damage.items.len;
+        var best_i: usize = 0;
+        var best_j: usize = 1;
+        var best_waste: i64 = std.math.maxInt(i64);
+        var best_merge = false;
+        for (0..n) |i| {
+            const a = damage.items[i];
+            const area_a = areaSize(a);
+            for (i + 1..n) |j| {
+                const b = damage.items[j];
+                const overlaps = !a.intersect(b).empty();
+                const gap_x = @max(@as(i32, 0), @max(a.left - b.right, b.left - a.right));
+                const gap_y = @max(@as(i32, 0), @max(a.top - b.bottom, b.top - a.bottom));
+                const both = combine(a, b);
+                const sum = area_a + areaSize(b);
+                const waste = areaSize(both) - sum;
+                const nearby = gap_x <= 96 and gap_y <= 96;
+                const should_merge = overlaps or (nearby and (waste <= 0 or waste * 2 <= sum));
+                if ((should_merge == best_merge and waste < best_waste) or (should_merge and !best_merge)) {
+                    best_waste = waste;
+                    best_i = i;
+                    best_j = j;
+                    best_merge = should_merge;
+                    if (overlaps and waste <= 0) break;
+                }
+            }
+            if (best_merge and best_waste <= 0) break;
+        }
+        if (n <= limit and !best_merge) break;
+        damage.items[best_i] = combine(damage.items[best_i], damage.items[best_j]);
+        _ = damage.swapRemove(best_j);
+    }
+}
+
 fn addArea(a: A, damage: *std.ArrayList(Box), box: Box) !void {
     if (box.empty()) return;
     var merged = box;
@@ -805,13 +893,16 @@ fn addArea(a: A, damage: *std.ArrayList(Box), box: Box) !void {
         const other = damage.items[j];
         const both = combine(other, merged);
         // Adjacent text quads share a single scissor and backdrop copy.
-        if (areaSize(both) <= areaSize(other) + areaSize(merged) + 32) {
+        if (areaSize(both) <= areaSize(other) + areaSize(merged) + 256) {
             merged = both;
             _ = damage.swapRemove(j);
             j = damage.items.len -| 16;
         } else j += 1;
     }
     try damage.append(a, merged);
+    if (damage.items.len >= compact_trigger) {
+        compactDamage(damage, max_damage_rects + 4);
+    }
 }
 fn combine(a: Box, b: Box) Box {
     return .{ .left = @min(a.left, b.left), .top = @min(a.top, b.top), .right = @max(a.right, b.right), .bottom = @max(a.bottom, b.bottom) };
@@ -1094,4 +1185,38 @@ test "1080p inserted and removed hover pill matches a whole render across a dist
         try std.testing.expectEqualSlices(Box, &.{ pill.area, distant }, r.damage.items);
         try expectWholePixels(&s, r, reference);
     }
+}
+
+test "scrolling thousands of text quads compacts damage while keeping distant animations disjoint" {
+    const a = std.testing.allocator;
+    const w = 1440;
+    const h = 900;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const reference = try R.open(null, w, h, 1);
+    defer reference.close();
+    var s = Scene.init(a, w, h, .{ 0.96, 0.95, 0.93, 1 });
+    defer s.deinit();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    // Distant sidebar indicator at left edge
+    try s.box(.{ 20, 120, 14, 14 }, 7, .{ 0.14, 0.56, 0.51, 1 });
+    // 600 text-sized quads in the chat column (x = 420..1100)
+    for (0..600) |i| {
+        const col = i % 30;
+        const row = i / 30;
+        try s.box(.{ 420 + number(col) * 22, 80 + number(row) * 34, 14, 18 }, 0, .{ 0.1, 0.12, 0.16, 1 });
+    }
+    _ = try s.render(r, &c, false);
+    // Scroll the 600 chat quads by 12px and animate the distant sidebar dot.
+    s.items.items[0].i.color[1] = 0.85;
+    for (s.items.items[1..]) |*it| {
+        it.i.rect[1] -= 12;
+        it.area = bounds(it.i.rect, 1);
+    }
+    try std.testing.expectEqual(Mode.partial, try s.render(r, &c, false));
+    // Damage stays tightly bounded (<= max_damage_rects) instead of exploding into hundreds of rects,
+    // and the distant sidebar dot does not merge into the chat column.
+    try std.testing.expect(r.damage.items.len >= 2 and r.damage.items.len <= max_damage_rects);
+    try expectWholePixels(&s, r, reference);
 }

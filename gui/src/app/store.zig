@@ -116,7 +116,12 @@ pub const AppStore = struct {
     loading_older: bool = false,
     oldest_seq: i64 = 0,
     pending_history: ?u64 = null,
-    history_rows: std.ArrayList(p.Entry) = .empty,
+    timeline_rows: std.ArrayList(p.Entry) = .empty,
+    timeline_index: std.StringHashMapUnmanaged(usize) = .empty,
+    timeline_arena: std.heap.ArenaAllocator = undefined,
+    tail_arena: std.heap.ArenaAllocator = undefined,
+    tail_in_tail_arena: bool = false,
+    timeline_stale_bytes: usize = 0,
     active_runs: []const p.Run = &.{},
     settings: ?Parsed(p.SettingsState) = null,
     cli_capabilities: ?Parsed(p.CliTerminalCapabilities) = null,
@@ -147,7 +152,12 @@ pub const AppStore = struct {
     result_context: ?*anyopaque = null,
 
     pub fn init(a: Allocator, local_build: []const u8) !AppStore {
-        return .{ .allocator = a, .local_build = try a.dupe(u8, local_build) };
+        return .{
+            .allocator = a,
+            .local_build = try a.dupe(u8, local_build),
+            .timeline_arena = std.heap.ArenaAllocator.init(a),
+            .tail_arena = std.heap.ArenaAllocator.init(a),
+        };
     }
     pub fn deinit(self: *AppStore) void {
         inline for (.{ "snapshot", "settings", "cli_capabilities", "storage", "usage", "daemon" }) |f|
@@ -155,7 +165,74 @@ pub const AppStore = struct {
         self.allocator.free(self.active_thread);
         self.allocator.free(self.active_project);
         self.allocator.free(self.local_build);
-        self.history_rows.deinit(self.allocator);
+        self.timeline_rows.deinit(self.allocator);
+        self.timeline_index.deinit(self.allocator);
+        self.timeline_arena.deinit();
+        self.tail_arena.deinit();
+    }
+    fn clearTimeline(self: *AppStore) void {
+        self.timeline_rows.clearRetainingCapacity();
+        self.timeline_index.clearRetainingCapacity();
+        _ = self.timeline_arena.reset(.retain_capacity);
+        _ = self.tail_arena.reset(.retain_capacity);
+        self.tail_in_tail_arena = false;
+        self.timeline_stale_bytes = 0;
+        self.timeline = &.{};
+    }
+    fn rebuildTimelineIndex(self: *AppStore) !void {
+        self.timeline_index.clearRetainingCapacity();
+        try self.timeline_index.ensureTotalCapacity(self.allocator, @intCast(self.timeline_rows.items.len));
+        for (self.timeline_rows.items, 0..) |row, idx| {
+            self.timeline_index.putAssumeCapacity(row.ID, idx);
+        }
+    }
+    fn promoteTail(self: *AppStore) !void {
+        if (!self.tail_in_tail_arena or self.timeline_rows.items.len == 0) {
+            self.tail_in_tail_arena = false;
+            return;
+        }
+        const last_idx = self.timeline_rows.items.len - 1;
+        const promoted = try copyRow(self.timeline_arena.allocator(), self.timeline_rows.items[last_idx]);
+        self.timeline_rows.items[last_idx] = promoted;
+        try self.timeline_index.put(self.allocator, promoted.ID, last_idx);
+        _ = self.tail_arena.reset(.retain_capacity);
+        self.tail_in_tail_arena = false;
+    }
+    fn compactTimelineArena(self: *AppStore) !void {
+        var fresh_arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer fresh_arena.deinit();
+        const fa = fresh_arena.allocator();
+        const new_rows = try self.allocator.alloc(p.Entry, self.timeline_rows.items.len);
+        defer self.allocator.free(new_rows);
+        for (self.timeline_rows.items, new_rows) |row, *dst| {
+            dst.* = try copyRow(fa, row);
+        }
+        @memcpy(self.timeline_rows.items, new_rows);
+        self.timeline_arena.deinit();
+        self.timeline_arena = fresh_arena;
+        _ = self.tail_arena.reset(.retain_capacity);
+        self.tail_in_tail_arena = false;
+        self.timeline_stale_bytes = 0;
+        try self.rebuildTimelineIndex();
+        self.timeline = self.timeline_rows.items;
+    }
+    fn replaceTimelineOwned(self: *AppStore, rows: []const p.Entry) !void {
+        var fresh_arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer fresh_arena.deinit();
+        const fa = fresh_arena.allocator();
+        var next_rows: std.ArrayList(p.Entry) = .empty;
+        errdefer next_rows.deinit(self.allocator);
+        try next_rows.ensureTotalCapacity(self.allocator, rows.len);
+        for (rows) |row| next_rows.appendAssumeCapacity(try copyRow(fa, row));
+        self.timeline_rows.deinit(self.allocator);
+        self.timeline_rows = next_rows;
+        self.timeline_arena.deinit();
+        self.timeline_arena = fresh_arena;
+        _ = self.tail_arena.reset(.retain_capacity);
+        self.tail_in_tail_arena = false;
+        self.timeline_stale_bytes = 0;
+        try self.rebuildTimelineIndex();
+        self.timeline = self.timeline_rows.items;
     }
     const Dirty = struct { sidebar: bool = false, chat: bool = false, settings: bool = false, workspace: bool = false };
     fn mark(self: *AppStore, flags: Dirty) void {
@@ -175,8 +252,7 @@ pub const AppStore = struct {
         self.allocator.free(self.active_thread);
         self.active_project = next_project;
         self.active_thread = next_thread;
-        self.timeline = &.{};
-        self.history_rows.clearRetainingCapacity();
+        self.clearTimeline();
         self.has_older = false;
         self.loading_older = false;
         self.pending_history = null;
@@ -203,27 +279,60 @@ pub const AppStore = struct {
         const a = next.arena.allocator();
         const fresh_timeline: []const p.Entry = next.value.Timeline orelse &.{};
         const empty_delta = next.value.TimelineDelta and fresh_timeline.len == 0;
+        var next_has_older = if (empty_delta or next.value.TimelineDelta) self.has_older else next.value.HasOlder;
+
+        // First detect whether non-timeline fields or timeline changed, avoiding
+        // full-history deep copy & comparison on streaming deltas.
+        var timeline_changed = false;
+        var fast_tail_replace = false;
+        var keep_prefix: usize = 0;
         if (empty_delta) {
-            // Keep the retained rows in place for a cursor-only poll.
-            next.value.Timeline = self.timeline;
-            next.value.HasOlder = self.has_older;
+            timeline_changed = false;
         } else if (next.value.TimelineDelta) {
-            const older = self.has_older;
-            const floor = if (older and self.timeline.len > 0) self.timeline[0].Seq else 0;
-            next.value.Timeline = try mergeRows(a, self.timeline, next.value.Timeline orelse &.{}, floor);
-            next.value.HasOlder = older;
-        } else if (next.value.HasOlder and self.timeline_cutoff != 0) {
-            const fresh = next.value.Timeline orelse &.{};
-            if (fresh.len > 0) {
-                var keep: usize = 0;
-                while (keep < self.timeline.len and self.timeline[keep].Seq < fresh[0].Seq) keep += 1;
-                // Only a shared boundary proves the retained prefix is contiguous.
-                if (keep < self.timeline.len and self.timeline[keep].Seq == fresh[0].Seq) {
-                    next.value.Timeline = try mergeRows(a, self.timeline[0..keep], fresh, 0);
-                    next.value.HasOlder = self.has_older;
+            const floor: i64 = if (self.has_older and self.timeline_rows.items.len > 0) self.timeline_rows.items[0].Seq else 0;
+            if (fresh_timeline.len == 1 and self.timeline_rows.items.len > 0 and fresh_timeline[0].ID.len > 0) {
+                const row = fresh_timeline[0];
+                const last = self.timeline_rows.items[self.timeline_rows.items.len - 1];
+                if (row.Seq >= floor and same(last.ID, row.ID) and row.Seq >= last.Seq) {
+                    fast_tail_replace = true;
+                    timeline_changed = !contentEqual(last, row);
+                } else if (row.Seq >= floor) {
+                    if (self.timeline_index.get(row.ID)) |idx| {
+                        timeline_changed = !contentEqual(self.timeline_rows.items[idx], row);
+                    } else {
+                        timeline_changed = true;
+                    }
+                }
+            } else {
+                for (fresh_timeline) |row| {
+                    if (row.Seq < floor) continue;
+                    if (row.ID.len > 0) if (self.timeline_index.get(row.ID)) |idx| {
+                        if (!contentEqual(self.timeline_rows.items[idx], row)) {
+                            timeline_changed = true;
+                            break;
+                        }
+                        continue;
+                    };
+                    timeline_changed = true;
+                    break;
                 }
             }
+        } else {
+            if (next.value.HasOlder and self.timeline_cutoff != 0 and fresh_timeline.len > 0) {
+                while (keep_prefix < self.timeline_rows.items.len and self.timeline_rows.items[keep_prefix].Seq < fresh_timeline[0].Seq) keep_prefix += 1;
+                if (keep_prefix >= self.timeline_rows.items.len or self.timeline_rows.items[keep_prefix].Seq != fresh_timeline[0].Seq) {
+                    keep_prefix = 0;
+                }
+            }
+            const current_rows: []const p.Entry = self.timeline_rows.items;
+            if (keep_prefix > 0) {
+                next_has_older = self.has_older;
+                timeline_changed = !contentEqual(current_rows[keep_prefix..], fresh_timeline);
+            } else {
+                timeline_changed = !contentEqual(current_rows, fresh_timeline);
+            }
         }
+
         var dirty = Dirty{ .sidebar = true, .chat = true, .workspace = true };
         if (self.snapshot) |old| {
             const x = old.value;
@@ -233,8 +342,8 @@ pub const AppStore = struct {
             const threads_changed = !equalItems(x.Threads, y.Threads);
             const projects_changed = !equalItems(x.Projects, y.Projects);
             dirty.sidebar = runs_changed or tasks_changed or threads_changed or projects_changed;
-            dirty.chat = dirty.sidebar or !contentEqual(self.timeline, y.Timeline orelse &.{}) or
-                !contentEqual(@as(p.Map(p.ThreadTimeline), x.ExtraTimelines orelse .{}), y.ExtraTimelines orelse .{}) or !equalItems(x.Approvals, y.Approvals) or self.has_older != y.HasOlder;
+            dirty.chat = dirty.sidebar or timeline_changed or
+                !contentEqual(@as(p.Map(p.ThreadTimeline), x.ExtraTimelines orelse .{}), y.ExtraTimelines orelse .{}) or !equalItems(x.Approvals, y.Approvals) or self.has_older != next_has_older;
             dirty.workspace = runs_changed or tasks_changed or projects_changed or threads_changed or x.BrowserRevision != y.BrowserRevision;
             const run_count = count: {
                 var n: usize = 0;
@@ -254,17 +363,69 @@ pub const AppStore = struct {
                 dirty.chat = true;
             }
         }
+
+        // Apply timeline mutation into AppStore's persistent arenas in O(delta).
+        if (timeline_changed) {
+            if (next.value.TimelineDelta) {
+                const floor: i64 = if (self.has_older and self.timeline_rows.items.len > 0) self.timeline_rows.items[0].Seq else 0;
+                if (fast_tail_replace) {
+                    const last_idx = self.timeline_rows.items.len - 1;
+                    if (!self.tail_in_tail_arena) self.timeline_stale_bytes += self.timeline_rows.items[last_idx].Text.len;
+                    _ = self.tail_arena.reset(.retain_capacity);
+                    const owned = try copyRow(self.tail_arena.allocator(), fresh_timeline[0]);
+                    self.timeline_rows.items[last_idx] = owned;
+                    self.tail_in_tail_arena = true;
+                } else {
+                    try self.promoteTail();
+                    var need_sort = false;
+                    for (fresh_timeline) |row| {
+                        if (row.Seq < floor) continue;
+                        if (row.ID.len > 0) if (self.timeline_index.get(row.ID)) |idx| {
+                            if (!contentEqual(self.timeline_rows.items[idx], row)) {
+                                const old_seq = self.timeline_rows.items[idx].Seq;
+                                self.timeline_stale_bytes += self.timeline_rows.items[idx].Text.len;
+                                const owned = try copyRow(self.timeline_arena.allocator(), row);
+                                self.timeline_rows.items[idx] = owned;
+                                if (owned.Seq != old_seq) need_sort = true;
+                            }
+                            continue;
+                        };
+                        const owned = try copyRow(self.timeline_arena.allocator(), row);
+                        const new_idx = self.timeline_rows.items.len;
+                        try self.timeline_rows.append(self.allocator, owned);
+                        if (owned.ID.len > 0) try self.timeline_index.put(self.allocator, owned.ID, new_idx);
+                        if (new_idx > 0 and owned.Seq < self.timeline_rows.items[new_idx - 1].Seq) need_sort = true;
+                    }
+                    if (need_sort) {
+                        std.mem.sort(p.Entry, self.timeline_rows.items, {}, bySequence);
+                        try self.rebuildTimelineIndex();
+                    }
+                    if (self.timeline_stale_bytes > 4 << 20) try self.compactTimelineArena();
+                }
+            } else if (keep_prefix > 0) {
+                try self.promoteTail();
+                const merged = try mergeRows(a, self.timeline_rows.items[0..keep_prefix], fresh_timeline, 0);
+                try self.replaceTimelineOwned(merged);
+            } else {
+                try self.replaceTimelineOwned(fresh_timeline);
+            }
+        }
+
         var runs: std.ArrayList(p.Run) = .empty;
         for (next.value.Runs orelse &.{}) |run| if (!self.explicitly_offline and active(run.State)) {
             try runs.append(a, run);
         };
-        if (empty_delta and self.timeline.len != 0) next.value.Timeline = try copyRow(a, self.timeline);
+        if (self.timeline_rows.items.len > 0) {
+            next.value.Timeline = self.timeline_rows.items;
+        } else if (empty_delta or next.value.TimelineDelta) {
+            next.value.Timeline = null;
+        }
+        next.value.HasOlder = next_has_older;
         if (self.snapshot) |old| old.deinit();
         self.snapshot = next;
-        self.history_rows.clearRetainingCapacity();
         self.timeline_cutoff = next.value.CutoffSeq;
-        self.timeline = next.value.Timeline orelse &.{};
-        self.has_older = next.value.HasOlder;
+        self.timeline = self.timeline_rows.items;
+        self.has_older = next_has_older;
         self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
         self.active_runs = runs.items;
         self.mark(dirty);
@@ -340,19 +501,23 @@ pub const AppStore = struct {
                         if (!was_online) self.refresh_snapshot = false;
                     } else if (self.snapshot) |*snap| {
                         if (scope.value.Before != self.oldest_seq or !self.has_older) return;
-                        const a = snap.arena.allocator();
-                        const history = try std.json.parseFromSliceLeaky(p.History, a, result.response.value.result.bytes, p.parse_options);
-                        // Pages are chronological. An overlapping boundary belongs
-                        // to the live snapshot. Keep parsed row contents in its arena
-                        // and reuse the contiguous index as the reader pages back.
+                        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+                        defer scratch.deinit();
+                        const history = try std.json.parseFromSliceLeaky(p.History, scratch.allocator(), result.response.value.result.bytes, p.parse_options);
                         const entries = history.Entries orelse &.{};
                         const count = for (entries, 0..) |row, i| {
                             if (row.Seq >= scope.value.Before) break i;
                         } else entries.len;
-                        if (self.history_rows.items.len == 0)
-                            try self.history_rows.appendSlice(self.allocator, self.timeline);
-                        try self.history_rows.insertSlice(self.allocator, 0, entries[0..count]);
-                        self.timeline = self.history_rows.items;
+                        if (count > 0) {
+                            try self.promoteTail();
+                            const owned_prefix = try scratch.allocator().alloc(p.Entry, count);
+                            for (entries[0..count], owned_prefix) |row, *dst| {
+                                dst.* = try copyRow(self.timeline_arena.allocator(), row);
+                            }
+                            try self.timeline_rows.insertSlice(self.allocator, 0, owned_prefix);
+                            try self.rebuildTimelineIndex();
+                        }
+                        self.timeline = self.timeline_rows.items;
                         snap.value.Timeline = self.timeline;
                         self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
                         self.has_older = history.HasOlder and self.oldest_seq < scope.value.Before;
@@ -488,4 +653,33 @@ test "empty timeline delta advances the cursor without dirtying panes or losing 
     try std.testing.expectEqual(rev, store.dirty_sidebar);
     try std.testing.expect(store.dirty_workspace > rev);
     try std.testing.expectEqualStrings("a", store.timeline[0].ID);
+}
+
+test "streaming tail deltas update in O(delta) without copying or invalidating earlier history rows" {
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":2,"Timeline":[{"ID":"old","Seq":1,"Kind":"input","Text":"retained history"},{"ID":"tail","Seq":2,"Kind":"reasoning","Text":"step 1"}]}
+    ), "");
+    const old_text_ptr = store.timeline[0].Text.ptr;
+
+    // 50 streaming deltas on the tail row must never copy or relocate earlier rows.
+    for (0..50) |i| {
+        const json = try std.fmt.allocPrint(a, "{{\"CutoffSeq\":{d},\"TimelineDelta\":true,\"Timeline\":[{{\"ID\":\"tail\",\"Seq\":2,\"Kind\":\"reasoning\",\"Text\":\"step 1 chunk {d}\"}}]}}", .{ 3 + i, i });
+        defer a.free(json);
+        try store.applySnapshot(try p.parse(p.Snapshot, a, json), "");
+        try std.testing.expectEqual(old_text_ptr, store.timeline[0].Text.ptr);
+        try std.testing.expectEqual(@as(usize, 2), store.timeline.len);
+    }
+    try std.testing.expectEqualStrings("step 1 chunk 49", store.timeline[1].Text);
+
+    // Appending a new row promotes the finished tail cleanly and preserves both rows.
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":60,"TimelineDelta":true,"Timeline":[{"ID":"reply","Seq":3,"Kind":"assistant","Text":"done"}]}
+    ), "");
+    try std.testing.expectEqual(@as(usize, 3), store.timeline.len);
+    try std.testing.expectEqual(old_text_ptr, store.timeline[0].Text.ptr);
+    try std.testing.expectEqualStrings("step 1 chunk 49", store.timeline[1].Text);
+    try std.testing.expectEqualStrings("done", store.timeline[2].Text);
 }

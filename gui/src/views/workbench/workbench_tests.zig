@@ -1013,11 +1013,9 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.archives")));
     try f.applyData(.{ .Projects = &projects, .Threads = &.{ threads[0], .{ .ID = "arch", .ProjectID = "p", .Archived = true, .Title = "Archived thread" } } });
     try f.t.frame();
-    try f.click(b.id("side.archives"));
-    try f.t.frame();
-    try expect(f.state.side.archived);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.archives")));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(b.id("sidebar.row"), "arch")));
     _ = try f.region(thread);
-    _ = try f.region(b.keyId(b.id("sidebar.row"), "arch"));
 }
 test "ask_user submits every selected option with the original approval digest, steer and stop use the current run" {
     var f = try Fixture.init();
@@ -2625,4 +2623,39 @@ test "auto fold above the viewport keeps the rows the person reads in place" {
     try expect(list.scroll_y == 0);
     try expect(!reasoningOpen(&f));
     try expect(list.rowHeight(1) < open_h);
+}
+
+test "auto fold keeps step state when the person opens the completed turn again" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.thinking, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try foldEvent(&f, foldRows(.tool, &buf));
+    try foldEvent(&f, foldRows(.reply, &buf));
+    try expect(!reasoningOpen(&f));
+    try expect(!toolOpen(&f));
+    // The person opens tool 1 while the reply streams. Reasoning 1 stays auto-folded.
+    try f.click(b.chat.entryKey("t", buf[1]));
+    try f.t.advance(600);
+    try expect(toolOpen(&f));
+
+    // The turn completes. The turn fold of the completed turn hides its steps.
+    var rows = buf;
+    rows[2].EndedAt = "2026-12-01T01:00:04Z";
+    try f.apply(&rows, false, &.{});
+    try f.t.advance(600);
+    const turn = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
+    try expect(!f.state.timeline.expanded.contains(turn));
+    try expect(!toolOpen(&f));
+
+    // The person opens the turn again. Each step keeps the state it had during the run.
+    try f.click(turn);
+    try f.t.advance(600);
+    try expect(f.state.timeline.expanded.contains(turn));
+    try expect(!reasoningOpen(&f));
+    try expect(toolOpen(&f));
+    try expect(replyVisible(&f));
 }
