@@ -37,3 +37,8 @@ test "rpc seam: methods registered only in core/rpc/dag.zig answer through Daemo
     }
     try std.testing.expectError(error.MethodNotFound, d.dispatchRpc("dag.no_such_method", "", "{}", false));
 }
+test {
+    _ = @import("../../dag/model.zig");
+    _ = @import("../../dag/sched.zig");
+    _ = @import("../../dag/catalog.zig");
+}
