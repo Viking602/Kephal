@@ -17,11 +17,11 @@ bash scripts/parity/run-all.sh [repo] [go-ref]
 
 | Gate | Compares | Failing set (file in OUT) |
 |---|---|---|
-| rpc-diff.sh | Go `internal/app` RPC names vs Zig `daemon/src/core/{actor,router}.zig` | `rpc-go-only.txt` |
+| rpc-diff.sh | Go `internal/app` RPC names vs Zig `daemon/src/core/{actor,rpc/*,router}.zig` | `rpc-go-only.txt` |
 | rpc-stubs.sh | shared RPC names whose Zig handler only returns a constant | `rpc-stubbed.tsv` |
 | gui-rpc-calls.sh | RPC names sent by `gui/src` vs exact Zig handler names | `gui-rpc-unrouted.tsv` |
-| cli-diff.sh | Go `internal/cli` modes, subcommands, flags vs Zig `daemon/src/main.zig` | `cli-go-only.txt` |
-| tools-diff.sh | Go `internal/tools` MCP tools vs Zig `daemon/src/mcp/bridge.zig`, plus routed bridge methods | `tools-go-only.txt`, `tools-bridge-unrouted.txt` |
+| cli-diff.sh | Go `internal/cli` modes, subcommands, flags vs Zig `daemon/src/main.zig` and `daemon/src/cli/*.zig` | `cli-go-only.txt` |
+| tools-diff.sh | Go `internal/tools` MCP tools vs Zig `daemon/src/mcp/bridge.zig` and `daemon/src/mcp/tools/*.zig`, plus routed bridge methods | `tools-go-only.txt`, `tools-bridge-unrouted.txt` |
 | schema-diff.sh | SQLite schema built from both migration sets | `schema-go-only.tsv` |
 | runtime-matrix.sh | Go runtime adapter methods vs Zig evidence | `runtime-missing.tsv` |
 

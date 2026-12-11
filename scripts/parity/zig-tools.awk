@@ -1,6 +1,7 @@
-# Extract MCP tool names from Zig daemon/src/mcp/bridge.zig ToolSpec arrays.
-# Emits: "<server>:<tool><TAB>bridge.zig:line<TAB>ipc_method". Array name maps to server.
-/^const [a-z]+_tools = \[_\]ToolSpec\{/ { arr=$2; sub(/_tools$/,"",arr); srv=(arr=="workspace")?"session":arr; next }
+# Extract MCP tool names from ToolSpec arrays in Zig daemon/src/mcp/bridge.zig and daemon/src/mcp/tools/*.zig.
+# Emits: "<server>:<tool><TAB><file>:line<TAB>ipc_method". Array name maps to server.
+FNR==1 { if (name != "") emit(); arr=""; base=FILENAME; sub(/.*\//,"",base) }
+/^(pub )?const [a-z]+_tools = \[_\]ToolSpec\{/ { arr=($1=="pub")?$3:$2; sub(/_tools$/,"",arr); srv=(arr=="workspace")?"session":arr; next }
 arr != "" && /^\};/ { if (name != "") emit(); arr=""; next }
 arr != "" {
   t=$0
@@ -12,5 +13,5 @@ arr != "" {
     else { meth=substr(t,ms+15,ml-16); t=substr(t,ms+ml) }
   }
 }
-function emit() { print srv ":" name "\tbridge.zig:" nline "\t" meth; name="" }
+function emit() { print srv ":" name "\t" base ":" nline "\t" meth; name="" }
 arr == "" && name != "" { emit() }

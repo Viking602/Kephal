@@ -4,6 +4,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const Allocator = std.mem.Allocator;
+const tool_files = @import("tools/registry.zig");
 
 pub const Mode = enum {
     workspace,
@@ -26,13 +27,7 @@ const workspace_instructions =
     \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
 ;
 
-const ToolSpec = struct {
-    name: []const u8,
-    ipc_method: []const u8,
-    description: []const u8,
-    input_schema: []const u8,
-    read_only: bool = false,
-};
+const ToolSpec = tool_files.ToolSpec;
 
 const browser_tools = [_]ToolSpec{
     .{
@@ -87,14 +82,13 @@ const workspace_tools = [_]ToolSpec{
     .{ .name = "flow_status", .ipc_method = "dag.run.get", .description = "Inspect a workflow DAG run status.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"}},\"required\":[\"run_id\"]}", .read_only = true },
     .{ .name = "flow_wait", .ipc_method = "dag.run.wait", .description = "Wait for a workflow DAG run to reach completion or human review.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"run_id\"]}", .read_only = true },
     .{ .name = "flow_resolve", .ipc_method = "dag.run.resolve", .description = "Resolve a human gate on a waiting DAG run.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"node_id\":{\"type\":\"string\"},\"decision\":{\"type\":\"string\"}},\"required\":[\"run_id\",\"node_id\",\"decision\"]}" },
-    .{ .name = "flow_cancel", .ipc_method = "dag.run.cancel", .description = "Cancel a running DAG workflow.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"}},\"required\":[\"run_id\"]}" },
 };
 
 pub fn toolsForMode(mode: Mode) []const ToolSpec {
     return switch (mode) {
-        .workspace => &workspace_tools,
-        .browser => &browser_tools,
-        .computer => &computer_tools,
+        .workspace => &(workspace_tools ++ tool_files.workspace),
+        .browser => &(browser_tools ++ tool_files.browser),
+        .computer => &(computer_tools ++ tool_files.computer),
     };
 }
 

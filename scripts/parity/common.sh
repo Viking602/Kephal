@@ -53,5 +53,10 @@ allow_apply() {
 # count FILE: number of lines in FILE.
 count() { wc -l < "$1" | tr -d ' '; }
 
+# zig_files DIR: the .zig files directly in $REPO/daemon/src/DIR, sorted; none when DIR is missing.
+# Domain registries live in daemon/src/{core/rpc,cli,mcp/tools}; every gate that reads a
+# hub file (actor.zig, router.zig, main.zig, bridge.zig) also reads its domain files.
+zig_files() { find "$REPO/daemon/src/$1" -maxdepth 1 -name '*.zig' 2>/dev/null | sort || true; }
+
 # gate_exit N: exit 1 when N > 0, else exit 0.
 gate_exit() { [ "$1" -gt 0 ] && exit 1; exit 0; }

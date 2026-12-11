@@ -6,7 +6,8 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/common.sh"
 go_tree internal/app
 ( cd "$TMP/internal/app" && ls *.go | grep -v '_test\.go$' | xargs "$AWK" -f "$HERE/go-rpc-methods.awk" ) | sort -u > "$OUT/go-rpc.tsv"
-"$AWK" -f "$HERE/zig-rpc-methods.awk" "$REPO/daemon/src/core/actor.zig" "$REPO/daemon/src/core/router.zig" | sort -u > "$OUT/zig-rpc.tsv"
+mapfile -t rpc_files < <(zig_files core/rpc)
+"$AWK" -f "$HERE/zig-rpc-methods.awk" "$REPO/daemon/src/core/actor.zig" "${rpc_files[@]}" "$REPO/daemon/src/core/router.zig" | sort -u > "$OUT/zig-rpc.tsv"
 grep -v '^SUBACTION:' "$OUT/go-rpc.tsv" | cut -f1 | sort -u > "$OUT/go-rpc.txt"
 grep -v '^PREFIX:' "$OUT/zig-rpc.tsv" | cut -f1 | sort -u > "$OUT/zig-rpc.txt"
 { grep '^PREFIX:' "$OUT/zig-rpc.tsv" || true; } | cut -f1 | sed 's/^PREFIX://' | sort -u > "$OUT/zig-rpc-prefixes.txt"
