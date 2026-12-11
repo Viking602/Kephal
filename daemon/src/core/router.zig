@@ -22,6 +22,7 @@ const relay = @import("../relay/relay.zig");
 const workspace = @import("../workspace/workspace.zig");
 const Daemon = @import("actor.zig").Daemon;
 const rpc = @import("rpc/registry.zig");
+const tool_rpc = @import("rpc/tool.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Subsystems = struct {
@@ -114,6 +115,9 @@ pub const Subsystems = struct {
             const P = struct { ID: []const u8 = "", Decision: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
+            // A question from the ask_user agent tool keeps the full decision text
+            // ("answer:{...}" or "decline"); runtime approvals map it to an enum.
+            if (try tool_rpc.decideAsk(self, a, p.value.ID, p.value.Decision)) |body| return body;
             const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always"))
                 .allow_always
             else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once"))

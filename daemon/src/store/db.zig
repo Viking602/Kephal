@@ -258,7 +258,7 @@ pub const Store = struct {
 
     /// Raw-JSON array query helper: reads single BLOB/TEXT column straight into `[]u8`
     /// with ZERO JSON unmarshal and ZERO reflection marshal!
-    fn queryRawJsonArray(self: *Store, sql: []const u8, binds: []const []const u8) ![]u8 {
+    pub fn queryRawJsonArray(self: *Store, sql: []const u8, binds: []const []const u8) ![]u8 {
         var stmt: ?*sqlite.Stmt = null;
         if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
         defer _ = sqlite.sqlite3_finalize(stmt.?);
@@ -355,6 +355,54 @@ pub const Store = struct {
         _ = sqlite.sqlite3_bind_int64(stmt.?, 3, seq);
         try sqlite.bindBlob(stmt.?, 4, json_data);
         try sqlite.bindText(stmt.?, 5, run_id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// Insert or update an approval row. The snapshot shows rows in state 'pending'.
+    pub fn upsertApproval(self: *Store, id: []const u8, run_id: []const u8, state: []const u8, json_data: []const u8) !void {
+        const sql = "INSERT INTO approvals(id,run_id,state,data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, data=excluded.data";
+        try self.execWrite(sql, &.{ id, run_id, state }, json_data);
+        self.cache.approvals.invalidate(self.allocator);
+    }
+
+    /// Store an artifact body that belongs to a run.
+    pub fn insertArtifact(self: *Store, id: []const u8, run_id: []const u8, json_data: []const u8) !void {
+        try self.execWrite("INSERT INTO artifacts(id,run_id,data) VALUES(?,?,?)", &.{ id, run_id }, json_data);
+    }
+
+    /// The next free revision number of a published artifact name in a thread.
+    pub fn nextArtifactRevision(self: *Store, thread_id: []const u8, name: []const u8) !i64 {
+        const sql = "SELECT COALESCE(MAX(revision),0)+1 FROM published_artifacts WHERE thread_id=? AND name=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        try sqlite.bindText(stmt.?, 2, name);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return error.SqliteStepFailed;
+        return sqlite.sqlite3_column_int64(stmt.?, 0);
+    }
+
+    /// Publish an artifact as revision `revision` of `name` in `thread_id`.
+    pub fn insertPublishedArtifact(self: *Store, thread_id: []const u8, name: []const u8, revision: i64, artifact_id: []const u8, json_data: []const u8) !void {
+        const sql = "INSERT INTO published_artifacts(thread_id,name,revision,artifact_id,data) VALUES(?,?,?,?,?)";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        try sqlite.bindText(stmt.?, 2, name);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 3, revision);
+        try sqlite.bindText(stmt.?, 4, artifact_id);
+        try sqlite.bindBlob(stmt.?, 5, json_data);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// Run one write statement: `texts` bind to the first parameters, `blob` to the last.
+    fn execWrite(self: *Store, sql: []const u8, texts: []const []const u8, blob: []const u8) !void {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        for (texts, 0..) |t, i| try sqlite.bindText(stmt.?, @intCast(i + 1), t);
+        try sqlite.bindBlob(stmt.?, @intCast(texts.len + 1), blob);
         if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
     }
 
@@ -749,7 +797,7 @@ pub const Store = struct {
                 \\SELECT COALESCE(t.summary_json, t.data) FROM threads t
                 \\WHERE COALESCE(json_extract(CAST(t.data AS TEXT),'$.Role'),'') NOT IN ('dag-node','dag-node-readonly')
                 \\ORDER BY t.ordinal DESC
-                ,
+            ,
                 &.{},
             );
             self.cache.threads.valid = true;
@@ -764,7 +812,7 @@ pub const Store = struct {
                 \\WHERE state IN ('dispatching','running','cancelling','needs_reconcile','queued')
                 \\   OR id IN (SELECT id FROM runs ORDER BY ordinal DESC LIMIT 256)
                 \\ORDER BY ordinal DESC
-                ,
+            ,
                 &.{},
             );
             self.cache.runs.valid = true;
@@ -1183,7 +1231,17 @@ pub const Store = struct {
 
         const now_sec = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
         const today_lt = UsageLocalTime.from(now_sec) orelse UsageLocalTime{
-            .second = 0, .minute = 0, .hour = 0, .day = 1, .month = 0, .year = 126, .weekday = 4, .yearday = 0, .dst = 0, .offset = 0, .zone = null,
+            .second = 0,
+            .minute = 0,
+            .hour = 0,
+            .day = 1,
+            .month = 0,
+            .year = 126,
+            .weekday = 4,
+            .yearday = 0,
+            .dst = 0,
+            .offset = 0,
+            .zone = null,
         };
         const today_civil = daysFromCivil(today_lt.year + 1900, @intCast(today_lt.month + 1), @intCast(today_lt.day));
         const start_civil = today_civil - 29;

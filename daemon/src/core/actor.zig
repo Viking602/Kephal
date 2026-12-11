@@ -2278,7 +2278,7 @@ pub const Daemon = struct {
         return result;
     }
 
-    fn handleCoreLocked(self: *Daemon, method: []const u8, command_id: []const u8, params_json: []const u8, is_v2: bool) !RpcResult {
+    pub fn handleCoreLocked(self: *Daemon, method: []const u8, command_id: []const u8, params_json: []const u8, is_v2: bool) !RpcResult {
         const a = self.allocator;
 
         if (std.mem.eql(u8, method, "snapshot")) {

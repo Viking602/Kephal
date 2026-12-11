@@ -44,6 +44,7 @@ pub const Method = struct {
 /// Add one line per new domain file.
 const domains = .{
     @import("dag.zig"),
+    @import("tool.zig"),
 };
 
 pub const methods: []const Method = &collect();
