@@ -472,3 +472,7 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
     }
     return failAlloc(a, name, "UNKNOWN_TOOL", "Unknown browser tool. Call list_tools first.");
 }
+
+test {
+    _ = @import("browser_tests.zig");
+}
