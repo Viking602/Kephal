@@ -1,4 +1,4 @@
-//! Bridge-level tests of the tool.* and computer.call_tool agent tools.
+//! Bridge-level tests of the tool.*, computer.call_tool and browser.* agent tools.
 //! Each test sends real MCP tools/call lines through `Bridge.handleJsonRpcLine`
 //! to a real Daemon (with Subsystems) over the v2 socket, and checks what an
 //! agent can observe. A turn runner hook stands in for the child CLI.
@@ -648,6 +648,60 @@ test "bridge subagent_cancel stops a running child" {
     try std.testing.expect(w.has("\"Done\":true"));
     try std.testing.expect(w.has("\"State\":\"cancelled\""));
     try std.testing.expect(!w.has("child says"));
+}
+
+// -- browser.list_tools / browser.call_tool -----------------------------------
+
+test "bridge browser list_tools returns the agent browser tools with filter" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, "/tmp/kephal-b1-browser-list");
+    defer env.destroy();
+    var b = env.bridge(.browser, "t-browser");
+    defer b.deinit();
+    const all = try callTool(&b, "list_tools", "{}");
+    defer all.deinit(a);
+    try std.testing.expect(!all.is_error);
+    try std.testing.expect(all.has("\"browser_open\""));
+    try std.testing.expect(all.has("\"inputSchema\""));
+    const one = try callTool(&b, "list_tools", "{\"names\":[\"browser_snapshot\"]}");
+    defer one.deinit(a);
+    try std.testing.expect(one.has("\"browser_snapshot\""));
+    try std.testing.expect(!one.has("\"browser_open\""));
+}
+
+test "bridge browser call_tool opens, lists and closes a tab of the calling session" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, "/tmp/kephal-b1-browser-call");
+    defer env.destroy();
+    var b = env.bridge(.browser, "t-browser");
+    defer b.deinit();
+
+    const opened = try callTool(&b, "call_tool", "{\"name\":\"browser_open\",\"args\":{\"url\":\"https://example.com/b1\"}}");
+    defer opened.deinit(a);
+    try std.testing.expect(!opened.is_error);
+    try std.testing.expect(opened.has("\"ok\":true"));
+    try std.testing.expect(opened.has("\"tab_id\":1"));
+
+    const st = try callTool(&b, "call_tool", "{\"name\":\"browser_status\",\"args\":{}}");
+    defer st.deinit(a);
+    try std.testing.expect(st.has("https://example.com/b1"));
+
+    var other = env.bridge(.browser, "t-other");
+    defer other.deinit();
+    const foreign = try callTool(&other, "call_tool", "{\"name\":\"browser_close\",\"args\":{\"tab_id\":1}}");
+    defer foreign.deinit(a);
+    try std.testing.expect(foreign.has("TAB_NOT_FOUND"));
+
+    const closed = try callTool(&b, "call_tool", "{\"name\":\"browser_close\",\"args\":{\"tab_id\":1}}");
+    defer closed.deinit(a);
+    try std.testing.expect(closed.has("\"ok\":true"));
+    const st2 = try callTool(&b, "call_tool", "{\"name\":\"browser_status\",\"args\":{}}");
+    defer st2.deinit(a);
+    try std.testing.expect(!st2.has("https://example.com/b1"));
+
+    const unknown = try callTool(&b, "call_tool", "{\"name\":\"browser_teleport\",\"args\":{}}");
+    defer unknown.deinit(a);
+    try std.testing.expect(unknown.has("UNKNOWN_TOOL"));
 }
 
 // -- computer.call_tool ------------------------------------------------------

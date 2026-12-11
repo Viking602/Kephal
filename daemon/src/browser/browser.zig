@@ -48,6 +48,18 @@ pub const BrowserManager = struct {
     revision: u64 = 0,
     next_tab_id: u64 = 1,
     tabs: std.ArrayList(BrowserTabState) = .empty,
+    /// CDP replies from the engine ("cdp_response"), guarded by `mu`. `cdp_cv` wakes
+    /// the `cdpCallAlloc` waiters.
+    cdp_cv: std.Io.Condition = .init,
+    next_cdp_request: u64 = 1,
+    cdp_replies: std.ArrayList(CdpReply) = .empty,
+
+    pub const CdpReply = struct {
+        request_id: u64,
+        ok: bool,
+        /// JSON: the CDP result when ok, else the CDP error.
+        result: []u8,
+    };
 
     pub fn init(a: Allocator, data_dir: []const u8, self_exe: []const u8) !BrowserManager {
         var bm: BrowserManager = .{
@@ -77,6 +89,8 @@ pub const BrowserManager = struct {
             ch.kill(std.Io.Threaded.global_single_threaded.io());
             self.child = null;
         }
+        for (self.cdp_replies.items) |r| a.free(r.result);
+        self.cdp_replies.deinit(a);
         for (self.tabs.items) |t| {
             a.free(t.thread_id);
             a.free(t.url);
@@ -175,7 +189,65 @@ pub const BrowserManager = struct {
         }
     }
 
+    /// Send one CDP command to a tab and wait for the engine reply. The caller owns
+    /// `result` of the returned reply. Fails when the engine is not connected.
+    pub fn cdpCallAlloc(self: *BrowserManager, tab_id: u64, method: []const u8, params_json: []const u8, timeout_ms: i64) !CdpReply {
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.control_fd < 0) return error.BrowserEngineNotRunning;
+        const request_id = self.next_cdp_request;
+        self.next_cdp_request += 1;
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "type", "cdp_call");
+        try rb.fieldInt(a, &f, "tab_id", tab_id);
+        try rb.fieldInt(a, &f, "request_id", request_id);
+        try rb.fieldString(a, &f, "method", method);
+        try rb.fieldRaw(a, &f, "params", if (params_json.len > 0) params_json else "{}");
+        try rb.endObject(a);
+        self.sendControlLine(rb.bytes());
+
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
+        while (true) {
+            for (self.cdp_replies.items, 0..) |r, i| {
+                if (r.request_id == request_id) return self.cdp_replies.orderedRemove(i);
+            }
+            const now = std.Io.Clock.awake.now(io).toMilliseconds();
+            if (now >= deadline or self.control_fd < 0) return error.BrowserCdpTimeout;
+            self.cdp_cv.waitTimeout(io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(@min(deadline - now, 100)), .clock = .awake } }) catch {};
+        }
+    }
+
+    /// Keep a "cdp_response" line for the waiting `cdpCallAlloc`.
+    fn storeCdpReply(self: *BrowserManager, line: []const u8) void {
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const parsed = std.json.parseFromSlice(std.json.Value, a, line, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const o = parsed.value.object;
+        const rid = o.get("request_id") orelse return;
+        if (rid != .integer or rid.integer <= 0) return;
+        const ok = if (o.get("ok")) |v| v == .bool and v.bool else false;
+        const result = if (o.get("result")) |v| (std.json.Stringify.valueAlloc(a, v, .{}) catch return) else (a.dupe(u8, "{}") catch return);
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.cdp_replies.append(a, .{ .request_id = @intCast(rid.integer), .ok = ok, .result = result }) catch {
+            a.free(result);
+            return;
+        };
+        self.cdp_cv.broadcast(io);
+    }
+
     fn applyControlEvent(self: *BrowserManager, line: []const u8) void {
+        if (std.mem.indexOf(u8, line, "\"cdp_response\"") != null) {
+            self.storeCdpReply(line);
+            return;
+        }
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         const Ev = struct {
