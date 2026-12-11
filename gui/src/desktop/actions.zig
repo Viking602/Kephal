@@ -190,6 +190,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 d.new_perm_mode = "";
                 d.new_service_tier = "";
                 d.new_orchestrator = null;
+                d.work.compose.has_resolved = false;
                 if (d.store.snapshot) |snap| {
                     for (snap.value.Projects orelse &.{}) |proj| {
                         if (same(proj.ID, target)) {
@@ -213,12 +214,14 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             pref.LastRuntime = rt;
             pref.LastModel = try d.own(v.model);
             pref.LastProvider = try d.own(v.provider);
+            d.work.compose.has_resolved = false;
             d.changed();
         },
         .set_favorite_model => |v| try favorite(d, v.model, v.favorite),
         .select_effort => |v| {
             if (d.store.active_thread.len != 0) try d.rpc("thread.config", p.ThreadConfigParams{ .ThreadID = d.store.active_thread, .Effort = v });
             pref.LastEffort = try d.own(v);
+            d.work.compose.has_resolved = false;
             d.changed();
         },
         .decide_approval, .answer_ask_user => |v| try d.rpc("approval.decide", v),
@@ -836,6 +839,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             pref.LastRuntime = try runtimeId(v.runtime);
             pref.LastModel = try d.own(v.model);
             pref.LastEffort = try d.own(v.effort);
+            d.work.compose.has_resolved = false;
         },
         .storage_maintain => return d.rpc("storage.maintain", p.StorageMaintainParams{ .PruneNonTaskSnapshots = true, .CompactLegacyTimelines = true, .RunAutoArchive = true, .RunNativeCacheGC = true }),
         .reveal_data_dir => {
@@ -1043,6 +1047,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             pref.LastRuntime = rt.runtime;
             pref.LastProvider = try d.own(v.provider);
             pref.LastModel = try d.own(rt.model);
+            d.work.compose.has_resolved = false;
             pref.LastEffort = try d.own(v.effort);
         },
         .toggle_favorite_model => |v| try favorite(d, .{ .model = v.model, .provider = v.provider, .runtime = pref.LastRuntime }, null),

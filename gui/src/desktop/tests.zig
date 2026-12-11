@@ -525,6 +525,51 @@ test "default runtime and composer effort reach active threads and both new-thre
     try t.expect(std.mem.indexOf(u8, manual_req.params_json, "\"Force\":true") != null);
 }
 
+test "new session canvas displays saved LastRuntime/Model and sends the exact model/agent shown in composer" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    try reply(&d, 0, "snapshot", "{\"ThreadID\":\"\"}",
+        \\{"CutoffSeq":1,"Projects":[{"ID":"p1","Name":"shark-cmdb","Path":"/tmp/shark-cmdb"}],"Threads":[]}
+    );
+    try d.store.select("p1", "");
+    d.prefs.value.LastRuntime = "pi";
+    d.prefs.value.LastModel = "google-ai-ultra/gemini-4-neon";
+    d.prefs.value.LastEffort = "xhigh";
+
+    // 1. Rendering New Session Canvas reflects saved prefs (pi / gemini-4-neon), not hardcoded codex.
+    _ = try d.frame(1200, 800, 1, 1.0, false);
+    try t.expect(d.work.compose.has_resolved);
+    try t.expectEqualStrings("pi", d.work.compose.resolvedRuntime());
+    try t.expectEqualStrings("google-ai-ultra/gemini-4-neon", d.work.compose.resolvedModel());
+
+    // 2. If the new-session draft selects Codex / gpt-6.2-sol while prefs still hold pi,
+    //    sending from the composer MUST create the thread with Codex / gpt-6.2-sol (exact UI match).
+    try d.work.compose.draft().setModel(.{ .runtime = "codex", .model = "gpt-6.2-sol" });
+    try d.work.compose.draft().editor.setText("hi from shark-cmdb");
+    _ = try d.frame(1200, 800, 1, 1.016, false);
+    try t.expectEqualStrings("codex", d.work.compose.resolvedRuntime());
+    try t.expectEqualStrings("gpt-6.2-sol", d.work.compose.resolvedModel());
+
+    // Click Send button / trigger Enter on the composer editor.
+    _ = d.c.layout.setFocus(root.wb.id("composer.editor"));
+    try d.event(.{ .key_down = .{ .code = 13, .scan = 0, .extended = false, .repeated = false, .shift = false, .ctrl = false, .alt = false } });
+    _ = try d.frame(1200, 800, 1, 1.032, false);
+
+    const req = try takeRequest(&d, "thread.create");
+    defer req.deinit();
+    const create = try protocol.parse(protocol.CreateParams, t.allocator, req.params_json);
+    defer create.deinit();
+    try t.expectEqualStrings("p1", create.value.ProjectID);
+    try t.expectEqualStrings("codex", create.value.Runtime);
+    try t.expectEqualStrings("gpt-6.2-sol", create.value.Model);
+    try t.expectEqualStrings("", create.value.Effort);
+    try t.expectEqualStrings("codex", d.prefs.value.LastRuntime);
+    try t.expectEqualStrings("gpt-6.2-sol", d.prefs.value.LastModel);
+}
+
 test "workbench quota refresh tracks overlapping requests through success and failure" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

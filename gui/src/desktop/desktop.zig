@@ -590,22 +590,56 @@ pub const Desktop = struct {
         return a.dupe(u8, fallback);
     }
 
-    pub fn createThread(d: *Desktop, project: Str) !void {
+    fn resolvedNewThreadTarget(d: *Desktop) struct { runtime: Str, model: Str, provider: Str, effort: Str } {
+        if (d.work.compose.has_resolved) {
+            return .{
+                .runtime = d.work.compose.resolvedRuntime(),
+                .model = d.work.compose.resolvedModel(),
+                .provider = d.work.compose.resolvedProvider(),
+                .effort = d.work.compose.resolvedEffort(),
+            };
+        }
         const pref = d.prefs.value;
+        return .{
+            .runtime = app.protocol.canonicalRuntimeId(pref.LastRuntime),
+            .model = pref.LastModel,
+            .provider = pref.LastProvider,
+            .effort = pref.LastEffort,
+        };
+    }
+
+    fn syncNewThreadPrefs(d: *Desktop, target: anytype) !void {
+        if (!d.work.compose.has_resolved) return;
+        const pref = &d.prefs.value;
+        if (!wb.same(pref.LastRuntime, target.runtime) or
+            !wb.same(pref.LastModel, target.model) or
+            !wb.same(pref.LastProvider, target.provider) or
+            !wb.same(pref.LastEffort, target.effort))
+        {
+            pref.LastRuntime = try d.own(target.runtime);
+            pref.LastModel = try d.own(target.model);
+            pref.LastProvider = try d.own(target.provider);
+            pref.LastEffort = try d.own(target.effort);
+            d.changed();
+        }
+    }
+
+    pub fn createThread(d: *Desktop, project: Str) !void {
+        const target = d.resolvedNewThreadTarget();
+        try d.syncNewThreadPrefs(target);
         try d.rpc("thread.create", app.protocol.CreateParams{
             .ProjectID = project,
-            .Runtime = app.protocol.canonicalRuntimeId(pref.LastRuntime),
-            .Model = pref.LastModel,
-            .Effort = pref.LastEffort,
+            .Runtime = target.runtime,
+            .Model = target.model,
+            .Effort = target.effort,
             .PermissionMode = d.new_perm_mode,
             .ServiceTier = d.new_service_tier,
-            .Orchestrator = if (std.mem.eql(u8, app.protocol.canonicalRuntimeId(pref.LastRuntime), "agy")) d.new_orchestrator else null,
+            .Orchestrator = if (std.mem.eql(u8, target.runtime, "agy")) d.new_orchestrator else null,
             .WorkspaceMode = d.work.workspace_mode,
         });
     }
 
     pub fn createThreadForMessage(d: *Desktop, project: Str, msg: app.protocol.TextParams) !void {
-        const pref = d.prefs.value;
         const text = std.mem.trim(u8, msg.Text, " \t\r\n");
         var fb_buf: [192]u8 = undefined;
         var title_fallback: Str = d.projectName(project);
@@ -620,16 +654,17 @@ pub const Desktop = struct {
         }
         const title = try deriveSessionTitleAlloc(d.a, text, title_fallback);
         defer d.a.free(title);
-        const rt = app.protocol.canonicalRuntimeId(pref.LastRuntime);
+        const target = d.resolvedNewThreadTarget();
+        try d.syncNewThreadPrefs(target);
         try d.rpc("thread.create", app.protocol.CreateParams{
             .ProjectID = project,
             .Title = title,
-            .Runtime = rt,
-            .Model = pref.LastModel,
-            .Effort = pref.LastEffort,
+            .Runtime = target.runtime,
+            .Model = target.model,
+            .Effort = target.effort,
             .PermissionMode = d.new_perm_mode,
             .ServiceTier = d.new_service_tier,
-            .Orchestrator = if (std.mem.eql(u8, rt, "agy")) d.new_orchestrator else null,
+            .Orchestrator = if (std.mem.eql(u8, target.runtime, "agy")) d.new_orchestrator else null,
             .WorkspaceMode = d.work.workspace_mode,
         });
     }
