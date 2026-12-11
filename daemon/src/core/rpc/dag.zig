@@ -7,6 +7,7 @@ const rpc = @import("registry.zig");
 const model = @import("../../dag/model.zig");
 const catalog = @import("../../dag/catalog.zig");
 const engine_mod = @import("../../dag/engine.zig");
+const trust = @import("../../dag/trust.zig");
 const dagstore = @import("../../store/dag.zig");
 const Allocator = std.mem.Allocator;
 
@@ -23,11 +24,14 @@ pub const methods = [_]rpc.Method{
     .{ .method = "dag.run.start", .handle = runStart },
     .{ .method = "dag.run.get", .handle = runGet },
     .{ .method = "dag.run.list", .handle = runList },
-    .{ .method = "dag.run.wait", .handle = runWait },
+    .{ .method = "dag.run.wait", .handle = runWait, .blocking = true },
+    .{ .method = "dag.run.log", .handle = runLog },
     .{ .method = "dag.run.resolve", .handle = runResolve },
     .{ .method = "dag.run.resume", .handle = runResume },
     .{ .method = "dag.run.cancel", .handle = runCancel },
     .{ .method = "dag.run.delete", .handle = runDelete },
+    .{ .method = "dag.trust.list", .handle = trustList },
+    .{ .method = "dag.trust.set", .handle = trustSet },
 };
 
 fn engine(ctx: *const rpc.Ctx) *engine_mod.Engine {
@@ -269,6 +273,12 @@ fn runStart(ctx: *const rpc.Ctx) anyerror![]u8 {
         caller_thread_id: []const u8 = "",
         caller_kind: []const u8 = "",
         caller_pane_id: []const u8 = "",
+        /// Run properties (an object of strings). They override node prop_values.
+        props: ?std.json.Value = null,
+        /// Nesting depth. The CLI sends KEPHAL_DAG_DEPTH + 1.
+        depth: i64 = 0,
+        /// Refuse the run when a node cannot run isolated.
+        require_isolation: bool = false,
         /// Injected by the MCP bridge for agent callers.
         ThreadID: []const u8 = "",
     };
@@ -279,14 +289,21 @@ fn runStart(ctx: *const rpc.Ctx) anyerror![]u8 {
     if (target.len == 0) return error.InvalidParams;
     const is_node = std.ascii.eqlIgnoreCase(v.kind, "node");
     if (!is_node and !std.ascii.eqlIgnoreCase(v.kind, "flow") and v.kind.len > 0) return error.InvalidParams;
+    const k: catalog.Kind = if (is_node) .nodes else .workflows;
+    const raw = (try catalog.loadAlloc(a, dataDir(ctx), k, target)) orelse try projectPackageAlloc(ctx, v.cwd, target, k);
+    defer a.free(raw);
     const wf_json: []u8 = if (is_node) blk: {
-        const raw = (try catalog.loadAlloc(a, dataDir(ctx), .nodes, target)) orelse return error.NotFound;
-        defer a.free(raw);
         const plug = model.parsePlugin(a, raw) catch return error.InvalidState;
         defer plug.deinit();
         break :blk try oneNodeWorkflowAlloc(a, plug.value);
-    } else (try catalog.loadAlloc(a, dataDir(ctx), .workflows, target)) orelse return error.NotFound;
+    } else try a.dupe(u8, raw);
     defer a.free(wf_json);
+    const props_json: []u8 = if (v.props) |pv| switch (pv) {
+        .object => try std.json.Stringify.valueAlloc(a, pv, .{}),
+        .null => try a.dupe(u8, ""),
+        else => return error.InvalidParams,
+    } else try a.dupe(u8, "");
+    defer a.free(props_json);
     const caller_kind = if (v.caller_kind.len > 0) v.caller_kind else if (v.ThreadID.len > 0) "agent" else "gui";
     const id = try engine(ctx).start(a, .{
         .kind = if (is_node) "node" else "flow",
@@ -297,9 +314,26 @@ fn runStart(ctx: *const rpc.Ctx) anyerror![]u8 {
         .lead_agent = v.lead_agent,
         .caller_kind = caller_kind,
         .caller_pane_id = if (v.caller_pane_id.len > 0) v.caller_pane_id else if (v.caller_thread_id.len > 0) v.caller_thread_id else v.ThreadID,
+        .props_json = props_json,
+        .depth = v.depth,
+        .require_isolation = v.require_isolation,
     });
     defer a.free(id);
     return snapshot(ctx, id);
+}
+
+/// The bytes of a project package (see dag/trust.zig) that a person trusted.
+fn projectPackageAlloc(ctx: *const rpc.Ctx, cwd: []const u8, target: []const u8, k: catalog.Kind) ![]u8 {
+    const a = ctx.a;
+    const path = (try trust.resolveAlloc(a, cwd, target, k)) orelse return error.NotFound;
+    defer a.free(path);
+    const bytes = try trust.readAlloc(a, path);
+    errdefer a.free(bytes);
+    return switch (try trust.check(a, dataDir(ctx), path, bytes)) {
+        .trusted => bytes,
+        .untrusted => error.UntrustedProjectPackage,
+        .changed => error.PackageChangedAfterTrust,
+    };
 }
 
 fn runGet(ctx: *const rpc.Ctx) anyerror![]u8 {
@@ -314,41 +348,216 @@ fn runList(ctx: *const rpc.Ctx) anyerror![]u8 {
     return dagstore.listRunsJsonAlloc(&ctx.daemon.store, ctx.a, p.value.project_id, p.value.limit);
 }
 
-/// Block until the run is no longer pending/running (done, failed, cancelled,
-/// interrupted, or waiting for a human), or until the timeout. The wait
-/// releases actor_mu through event_cv, the same way "events" long-polls.
+/// Block until the run is no longer pending or running, or until the timeout.
+/// A run that waits for a person ends the wait at once by default. With
+/// `human_timeout_sec` > 0 the wait goes on until the earliest open gate has
+/// waited that long; with -1 it goes on until the timeout. This is a blocking
+/// handler: it holds actor_mu only while it reads the store, and event_cv
+/// releases actor_mu while it waits.
 fn runWait(ctx: *const rpc.Ctx) anyerror![]u8 {
-    const p = try ctx.parse(struct { run_id: []const u8 = "", RunID: []const u8 = "", timeout_seconds: i64 = 30 });
+    const p = try ctx.parse(struct {
+        run_id: []const u8 = "",
+        RunID: []const u8 = "",
+        timeout_seconds: i64 = 30,
+        /// Overrides timeout_seconds when >= 0.
+        wait_ms: i64 = -1,
+        human_timeout_sec: i64 = 0,
+    });
     defer p.deinit();
-    const id = try runIdOf(.{ .run_id = p.value.run_id, .RunID = p.value.RunID });
+    const id = try ctx.a.dupe(u8, try runIdOf(.{ .run_id = p.value.run_id, .RunID = p.value.RunID }));
+    defer ctx.a.free(id);
     const d = ctx.daemon;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const wait_ms: i64 = std.math.clamp(p.value.timeout_seconds, 0, 110) * 1000;
+    const wait_ms: i64 = if (p.value.wait_ms >= 0) @min(p.value.wait_ms, 110_000) else std.math.clamp(p.value.timeout_seconds, 0, 110) * 1000;
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + wait_ms;
+    d.actor_mu.lockUncancelable(io);
+    defer d.actor_mu.unlock(io);
     while (true) {
         const snap = try snapshot(ctx, id);
-        const S = struct { run: struct { state: []const u8 = "" } = .{} };
-        const busy = blk: {
-            const s = std.json.parseFromSlice(S, ctx.a, snap, .{ .ignore_unknown_fields = true }) catch break :blk false;
-            defer s.deinit();
-            break :blk std.mem.eql(u8, s.value.run.state, "running") or std.mem.eql(u8, s.value.run.state, "pending");
-        };
         const now = std.Io.Clock.awake.now(io).toMilliseconds();
-        if (!busy or now >= deadline or d.stopping.load(.acquire)) return snap;
+        const until = waitUntil(ctx.a, snap, p.value.human_timeout_sec, now, deadline);
+        if (until <= now or d.stopping.load(.acquire)) return snap;
         ctx.a.free(snap);
         d.event_cv.waitTimeout(io, &d.actor_mu, .{
-            .duration = .{ .raw = .fromMilliseconds(@min(deadline - now, 250)), .clock = .awake },
+            .duration = .{ .raw = .fromMilliseconds(@min(until - now, 250)), .clock = .awake },
         }) catch {};
     }
 }
 
+/// When (awake-clock ms) a wait on this snapshot must end. <= now ends it now.
+fn waitUntil(a: Allocator, snap: []const u8, human_timeout_sec: i64, now: i64, deadline: i64) i64 {
+    const S = struct {
+        run: struct { state: []const u8 = "" } = .{},
+        nodes: []const struct { state: []const u8 = "", blocked_since: ?i64 = null } = &.{},
+    };
+    const s = std.json.parseFromSlice(S, a, snap, .{ .ignore_unknown_fields = true }) catch return now;
+    defer s.deinit();
+    const st = s.value.run.state;
+    if (std.mem.eql(u8, st, "running") or std.mem.eql(u8, st, "pending")) return deadline;
+    if (!std.mem.eql(u8, st, "waiting_human") or human_timeout_sec == 0) return now;
+    if (human_timeout_sec < 0) return deadline;
+    var earliest: ?i64 = null;
+    for (s.value.nodes) |n| if (std.mem.eql(u8, n.state, "waiting_human")) if (n.blocked_since) |b| {
+        if (earliest == null or b < earliest.?) earliest = b;
+    };
+    const since = earliest orelse return deadline;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const left_ms = (since + human_timeout_sec) * 1000 - std.Io.Clock.real.now(io).toMilliseconds();
+    return @min(deadline, now + left_ms);
+}
+
+/// Output of one node attempt from a byte offset, so a client can follow it.
+/// Shell node: the attempt log file, which the node process writes while it
+/// runs. Agent or judge node: the assistant text of the attempt turn (with
+/// `all`, every entry of the node thread). Human node: the attempt summary.
+/// Without node_id: the running node, else the waiting gate, else the node of
+/// the last attempt. Without attempt: the last attempt of the node.
+fn runLog(ctx: *const rpc.Ctx) anyerror![]u8 {
+    const P = struct {
+        run_id: []const u8 = "",
+        RunID: []const u8 = "",
+        node_id: []const u8 = "",
+        attempt: i64 = 0,
+        offset: i64 = 0,
+        max_bytes: i64 = 256 * 1024,
+        all: bool = false,
+    };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    const id = try runIdOf(.{ .run_id = p.value.run_id, .RunID = p.value.RunID });
+    const snap = try snapshot(ctx, id);
+    defer ctx.a.free(snap);
+    var arena: std.heap.ArenaAllocator = .init(ctx.a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Att = struct {
+        node_id: []const u8 = "",
+        attempt: i64 = 0,
+        state: []const u8 = "",
+        output_rel: ?[]const u8 = null,
+        thread_id: ?[]const u8 = null,
+        run_id: ?[]const u8 = null,
+        summary: ?[]const u8 = null,
+        @"error": ?[]const u8 = null,
+    };
+    const S = struct {
+        run: struct { state: []const u8 = "", run_dir: []const u8 = "", snapshot_json: []const u8 = "{}" } = .{},
+        nodes: []const struct { node_id: []const u8 = "", state: []const u8 = "", attempts: i64 = 0 } = &.{},
+        attempts: []const Att = &.{},
+    };
+    const s = try std.json.parseFromSliceLeaky(S, aa, snap, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    const node_id = if (p.value.node_id.len > 0) p.value.node_id else pick: {
+        for (s.nodes) |n| if (std.mem.eql(u8, n.state, "running")) break :pick n.node_id;
+        for (s.nodes) |n| if (std.mem.eql(u8, n.state, "waiting_human")) break :pick n.node_id;
+        if (s.attempts.len > 0) break :pick s.attempts[s.attempts.len - 1].node_id;
+        if (s.nodes.len > 0) break :pick s.nodes[0].node_id;
+        return error.NotFound;
+    };
+    var node_state: ?[]const u8 = null;
+    for (s.nodes) |n| if (std.mem.eql(u8, n.node_id, node_id)) {
+        node_state = n.state;
+    };
+    if (node_state == null) return error.NotFound;
+    var att: ?Att = null;
+    var count: i64 = 0;
+    for (s.attempts) |x| if (std.mem.eql(u8, x.node_id, node_id)) {
+        count = @max(count, x.attempt);
+        if (p.value.attempt == 0 or x.attempt == p.value.attempt) att = x;
+    };
+    const wf = std.json.parseFromSliceLeaky(model.Workflow, aa, s.run.snapshot_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch model.Workflow{};
+    var exec: model.Exec = .agent;
+    var title: []const u8 = node_id;
+    for (wf.nodes orelse &.{}) |n| if (std.mem.eql(u8, n.id, node_id)) {
+        exec = model.execOf(n);
+        if (n.title.len > 0) title = n.title;
+    };
+    const offset: usize = @intCast(@max(0, p.value.offset));
+    const max: usize = @intCast(std.math.clamp(p.value.max_bytes, 1, 4 << 20));
+    var data: []const u8 = "";
+    var end: usize = offset;
+    var path: []const u8 = "";
+    var finished = false;
+    if (att) |x| {
+        finished = !(std.mem.eql(u8, x.state, "running") or std.mem.eql(u8, x.state, "waiting_human"));
+        switch (exec) {
+            .shell => if (x.output_rel) |rel| if (rel.len > 0) {
+                path = try std.fs.path.join(aa, &.{ s.run.run_dir, rel });
+                data = try readFrom(aa, path, offset, max);
+                end = offset + data.len;
+            },
+            .agent, .judge => {
+                const text = try threadTextAlloc(ctx, aa, x.thread_id orelse "", x.run_id orelse "", p.value.all);
+                if (offset < text.len) data = text[offset..@min(text.len, offset + max)];
+                end = @max(offset, offset + data.len);
+            },
+            .human => {
+                const text = if (x.summary) |sm| (if (sm.len > 0) try std.fmt.allocPrint(aa, "{s}\n", .{sm}) else "") else "";
+                if (offset < text.len) data = text[offset..];
+                end = @max(offset, offset + data.len);
+            },
+        }
+    }
+    const done = finished and data.len < max;
+    return std.json.Stringify.valueAlloc(ctx.a, .{
+        .run_id = id,
+        .run_state = s.run.state,
+        .node_id = node_id,
+        .title = title,
+        .exec = @tagName(exec),
+        .node_state = node_state.?,
+        .attempt = if (att) |x| x.attempt else 0,
+        .attempts = count,
+        .state = if (att) |x| x.state else node_state.?,
+        .path = path,
+        .thread_id = if (att) |x| x.thread_id orelse "" else "",
+        .summary = if (att) |x| x.summary orelse "" else "",
+        .@"error" = if (att) |x| x.@"error" orelse "" else "",
+        .offset = end,
+        .data = data,
+        .done = done,
+    }, .{});
+}
+
+/// Up to `max` bytes of the file at `path` from `offset`. A missing file reads as "".
+fn readFrom(a: Allocator, path: []const u8, offset: usize, max: usize) ![]u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e| switch (e) {
+        error.FileNotFound => return a.dupe(u8, ""),
+        else => return e,
+    };
+    defer f.close(io);
+    const buf = try a.alloc(u8, max);
+    const n = try f.readPositionalAll(io, buf, offset);
+    return buf[0..n];
+}
+
+/// Assistant text of one turn of a node thread, or every entry with `all`.
+fn threadTextAlloc(ctx: *const rpc.Ctx, aa: Allocator, thread_id: []const u8, turn_run_id: []const u8, all: bool) ![]const u8 {
+    if (thread_id.len == 0) return "";
+    const st = &ctx.daemon.store;
+    const raw = try st.queryThreadTimelineRaw(thread_id, 0, 1000);
+    defer st.allocator.free(raw);
+    const E = struct { RunID: []const u8 = "", Kind: []const u8 = "", Text: []const u8 = "" };
+    const entries = std.json.parseFromSliceLeaky([]const E, aa, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return "";
+    var out: std.ArrayList(u8) = .empty;
+    for (entries) |e| {
+        if (e.Text.len == 0) continue;
+        if (all) {
+            try out.print(aa, "[{s}] {s}\n", .{ e.Kind, e.Text });
+        } else if (std.mem.eql(u8, e.Kind, "assistant") and (turn_run_id.len == 0 or std.mem.eql(u8, e.RunID, turn_run_id))) {
+            try out.print(aa, "{s}\n", .{e.Text});
+        }
+    }
+    return out.items;
+}
+
 fn runResolve(ctx: *const rpc.Ctx) anyerror![]u8 {
-    const p = try ctx.parse(struct { run_id: []const u8 = "", node_id: []const u8 = "", port: []const u8 = "", decision: []const u8 = "" });
+    const p = try ctx.parse(struct { run_id: []const u8 = "", node_id: []const u8 = "", port: []const u8 = "", decision: []const u8 = "", note: []const u8 = "" });
     defer p.deinit();
     const id = try ctx.a.dupe(u8, try runIdOf(.{ .run_id = p.value.run_id }));
     defer ctx.a.free(id);
     const decision = if (p.value.port.len > 0) p.value.port else p.value.decision;
-    try engine(ctx).resolve(id, p.value.node_id, decision);
+    try engine(ctx).resolve(id, p.value.node_id, decision, p.value.note);
     return snapshot(ctx, id);
 }
 
@@ -361,11 +570,34 @@ fn runResume(ctx: *const rpc.Ctx) anyerror![]u8 {
 }
 
 fn runCancel(ctx: *const rpc.Ctx) anyerror![]u8 {
-    const p = try ctx.parse(RunIdParams);
+    const p = try ctx.parse(struct { run_id: []const u8 = "", RunID: []const u8 = "", reason: []const u8 = "" });
     defer p.deinit();
-    const id = try runIdOf(p.value);
-    try engine(ctx).cancel(id);
+    const id = try runIdOf(.{ .run_id = p.value.run_id, .RunID = p.value.RunID });
+    try engine(ctx).cancel(id, std.mem.trim(u8, p.value.reason, " \t\r\n"));
     return snapshot(ctx, id);
+}
+
+// -- trust --------------------------------------------------------------------
+
+/// {"packages":[...]}: trust records plus the packages under <cwd>/.kephal.
+fn trustList(ctx: *const rpc.Ctx) anyerror![]u8 {
+    const p = try ctx.parse(struct { cwd: []const u8 = "" });
+    defer p.deinit();
+    return trust.listJsonAlloc(ctx.a, dataDir(ctx), p.value.cwd);
+}
+
+/// Record or remove the trust of one project package. `path` is a package
+/// path or id, resolved against `cwd` like dag.run.start does.
+fn trustSet(ctx: *const rpc.Ctx) anyerror![]u8 {
+    const a = ctx.a;
+    const p = try ctx.parse(struct { path: []const u8 = "", cwd: []const u8 = "", kind: []const u8 = "flow", trusted: bool = true });
+    defer p.deinit();
+    const k: catalog.Kind = if (std.ascii.eqlIgnoreCase(p.value.kind, "node")) .nodes else .workflows;
+    const path = (try trust.resolveAlloc(a, p.value.cwd, std.mem.trim(u8, p.value.path, " \t\r\n"), k)) orelse return error.NotFound;
+    defer a.free(path);
+    const hash = try trust.set(a, dataDir(ctx), path, p.value.trusted);
+    defer a.free(hash);
+    return std.json.Stringify.valueAlloc(a, .{ .path = path, .trusted = p.value.trusted, .hash = hash }, .{});
 }
 
 fn runDelete(ctx: *const rpc.Ctx) anyerror![]u8 {
@@ -380,6 +612,7 @@ test {
     _ = model;
     _ = catalog;
     _ = engine_mod;
+    _ = trust;
     _ = @import("../../dag/sched.zig");
     _ = @import("../../dag/engine_test.zig");
 }

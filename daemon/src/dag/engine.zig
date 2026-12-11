@@ -78,6 +78,19 @@ pub const AgentResult = struct {
 /// executor (thread.create + run.send). Tests replace it.
 pub const AgentFn = *const fn (eng: *Engine, job: *Job, req: AgentJob) AgentResult;
 
+/// A human gate starts to wait (docs section 7, scheme A). Runs under
+/// actor_mu, so it must not wait. The default shows a desktop notification;
+/// tests replace it.
+pub const NotifyFn = *const fn (eng: *Engine, gate: GateNotice) void;
+
+pub const GateNotice = struct {
+    run_id: []const u8,
+    node_id: []const u8,
+    workflow: []const u8,
+    title: []const u8,
+    ports: []const []const u8,
+};
+
 pub const Job = struct {
     eng: *Engine,
     run: *Run,
@@ -97,6 +110,8 @@ pub const Job = struct {
     agent: ?AgentJob = null,
     /// Process group of the shell node; 0 when no process is alive.
     pgid: std.atomic.Value(i32) = .init(0),
+    /// Windows: process handle of the shell node; 0 when no process is alive.
+    win_child: std.atomic.Value(usize) = .init(0),
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     timed_out: std.atomic.Value(bool) = .init(false),
@@ -107,15 +122,73 @@ pub const Job = struct {
     /// worker sees the flag and cancels its turn.
     pub fn stop(job: *Job) void {
         job.cancel.store(true, .seq_cst);
-        killGroup(job.pgid.load(.seq_cst));
+        job.killProcess();
+    }
+
+    /// Kill the process tree of a running shell node with the helpers that
+    /// run.cancel uses for runtime children (runtime/thread_lock.zig). POSIX:
+    /// SIGKILL to the process group. Windows: `taskkill /T /F` on the tree,
+    /// then TerminateProcess on the node process.
+    fn killProcess(job: *Job) void {
+        if (builtin.os.tag == .windows) {
+            const h = job.win_child.load(.seq_cst);
+            if (h != 0) thread_lock.terminateChild(@ptrFromInt(h), true);
+        } else killGroup(job.pgid.load(.seq_cst));
     }
 };
 
-/// SIGKILL the process group of a shell node through the same helper that
-/// run.cancel uses for runtime children. POSIX only: on Windows a node has no
-/// process group (see report: open item), and Child.Id is a handle there.
+/// SIGKILL the process group of a shell node (POSIX). On Windows a node has
+/// no process group; Job.killProcess walks the tree by parent pid instead.
 fn killGroup(pgid: i32) void {
     if (builtin.os.tag != .windows) thread_lock.killCancelledGroup(pgid);
+}
+
+/// The shell of a prompt command: /bin/sh -c on POSIX. On Windows the Go
+/// runner choice (internal/workspace/verify.go checkCommand): pwsh, else
+/// powershell, with a UTF-8 prelude, the exit code of the last native
+/// command, and the script as -EncodedCommand (base64 of UTF-16LE).
+fn shellArgv(a: Allocator, text: []const u8) ![]const []const u8 {
+    if (builtin.os.tag != .windows) return a.dupe([]const u8, &.{ "/bin/sh", "-c", text });
+    const script = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ ps_prelude, text, ps_epilogue });
+    const utf16 = try std.unicode.utf8ToUtf16LeAlloc(a, script);
+    for (utf16) |*u| u.* = std.mem.nativeToLittle(u16, u.*);
+    const bytes = std.mem.sliceAsBytes(utf16);
+    const enc = std.base64.standard.Encoder;
+    const b64 = try a.alloc(u8, enc.calcSize(bytes.len));
+    _ = enc.encode(b64, bytes);
+    return a.dupe([]const u8, &.{ windowsShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", b64 });
+}
+
+const ps_prelude = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" ++
+    "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" ++
+    "$PSDefaultParameterValues['*:Encoding'] = 'utf8'\n" ++
+    "$ProgressPreference = 'SilentlyContinue'\n$global:LASTEXITCODE = 0\n";
+const ps_epilogue = "\n$kephalSucceeded = $?\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $kephalSucceeded) { exit 1 }\nexit 0";
+
+/// "pwsh" when pwsh.exe is on PATH, else "powershell" (Windows only).
+fn windowsShell() []const u8 {
+    const path = std.c.getenv("PATH") orelse return "powershell";
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(path), ';');
+    var buf: [1024]u8 = undefined;
+    while (it.next()) |dir| {
+        const p = std.fmt.bufPrint(&buf, "{s}\\pwsh.exe", .{std.mem.trimEnd(u8, dir, "\\/")}) catch continue;
+        std.Io.Dir.cwd().access(gio(), p, .{}) catch continue;
+        return "pwsh";
+    }
+    return "powershell";
+}
+
+/// The command for a plugin script without a runner command: sh on POSIX.
+/// On Windows by extension: .ps1 through PowerShell, .cmd/.bat through
+/// cmd.exe, any other script through sh (Git for Windows).
+fn scriptArgv(a: Allocator, path: []const u8) ![]const []const u8 {
+    if (builtin.os.tag != .windows) return a.dupe([]const u8, &.{ "/bin/sh", path });
+    const ext = std.fs.path.extension(path);
+    if (std.ascii.eqlIgnoreCase(ext, ".ps1"))
+        return a.dupe([]const u8, &.{ windowsShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path });
+    if (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"))
+        return a.dupe([]const u8, &.{ "cmd.exe", "/C", path });
+    return a.dupe([]const u8, &.{ "sh", path });
 }
 
 const NodeExtra = struct {
@@ -134,6 +207,8 @@ pub const Run = struct {
     goal: []const u8,
     run_dir: []const u8,
     lead_agent: []const u8,
+    /// Nesting depth of this run (KEPHAL_DAG_DEPTH of its shell nodes).
+    depth: i64 = 0,
     wf: model.Workflow,
     g: sched.Graph,
     nodes: []sched.NodeRun,
@@ -164,6 +239,7 @@ pub const Engine = struct {
     workers: std.atomic.Value(u32) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
     agent_fn: AgentFn = runAgentTurn,
+    notify_fn: NotifyFn = desktopNotify,
 
     /// Startup: park runs whose processes died with the last daemon.
     pub fn attach(self: *Engine, d: *Daemon) void {
@@ -213,7 +289,19 @@ pub const Engine = struct {
         lead_agent: []const u8 = "",
         caller_kind: []const u8 = "gui",
         caller_pane_id: []const u8 = "",
+        /// JSON object of run properties (string values). They override the
+        /// prop_values of every node (same rule as Go mergeAttemptProps).
+        props_json: []const u8 = "",
+        /// Nesting depth: 1 for a run started by a person or an agent, +1 for
+        /// each run that a DAG node starts (KEPHAL_DAG_DEPTH).
+        depth: i64 = 0,
+        /// Refuse the run when a node cannot run isolated. The engine applies
+        /// no node sandbox, so every node that starts a process fails this check.
+        require_isolation: bool = false,
     };
+
+    /// Deepest allowed nesting of runs that start runs.
+    pub const max_depth: i64 = 4;
 
     /// Create, persist and start a run. Returns the run id, allocated with `ra`.
     pub fn start(self: *Engine, ra: Allocator, spec: StartSpec) ![]u8 {
@@ -226,9 +314,19 @@ pub const Engine = struct {
             const aa = arena.allocator();
             var wf = std.json.parseFromSliceLeaky(model.Workflow, aa, spec.workflow_json, parse_opts) catch return error.InvalidParams;
             // Resolve plugin nodes now, so a resume after restart runs the same code.
+            if (spec.depth > max_depth) return error.NestingTooDeep;
+            const run_props: ?std.json.Value = if (spec.props_json.len > 0) blk: {
+                const v = std.json.parseFromSliceLeaky(std.json.Value, aa, spec.props_json, parse_opts) catch return error.InvalidParams;
+                if (v != .object) return error.InvalidParams;
+                break :blk v;
+            } else null;
             if (wf.nodes) |nodes| {
                 const copy = try aa.dupe(model.Node, nodes);
-                for (copy) |*n| try self.resolvePlugin(aa, n);
+                for (copy) |*n| {
+                    try self.resolvePlugin(aa, n);
+                    if (run_props) |rp| n.prop_values = try mergeProps(aa, n.prop_values, rp);
+                    if (spec.require_isolation and model.execOf(n.*) != .human) return error.IsolationUnavailable;
+                }
                 wf.nodes = copy;
             }
             _ = sched.Graph.build(aa, wf) catch return error.InvalidParams;
@@ -240,7 +338,7 @@ pub const Engine = struct {
             std.Io.Dir.cwd().createDirPath(gio(), run_dir) catch return error.RunDirFailed;
             const cwd = if (spec.cwd.len > 0) spec.cwd else (try self.projectPathAlloc(aa, spec.project_id)) orelse run_dir;
             const snapshot = try std.json.Stringify.valueAlloc(aa, wf, model.stringify_options);
-            const props = try std.json.Stringify.valueAlloc(aa, .{ .lead_agent = spec.lead_agent }, .{});
+            const props = try std.json.Stringify.valueAlloc(aa, .{ .lead_agent = spec.lead_agent, .depth = spec.depth, .props = run_props }, .{});
             const now = nowSec();
             const st = self.store();
             dagstore.begin(st);
@@ -333,7 +431,7 @@ pub const Engine = struct {
             };
             extra[i] = .{ .summary = nr.last_summary, .run_ref = nr.last_run_id, .output_rel = nr.last_output_rel, .blocked_since = nr.blocked_since };
         }
-        const Props = struct { lead_agent: []const u8 = "" };
+        const Props = struct { lead_agent: []const u8 = "", depth: i64 = 0 };
         const props = std.json.parseFromSliceLeaky(Props, aa, row.props_json, parse_opts) catch Props{};
         r.* = .{
             .arena = r.arena,
@@ -343,6 +441,7 @@ pub const Engine = struct {
             .goal = row.goal,
             .run_dir = row.run_dir,
             .lead_agent = props.lead_agent,
+            .depth = props.depth,
             .wf = wf,
             .g = g,
             .nodes = nodes,
@@ -367,11 +466,13 @@ pub const Engine = struct {
 
     // ── transitions (all under actor_mu) ───────────────────────────────
 
-    pub fn cancel(self: *Engine, id: []const u8) !void {
+    pub fn cancel(self: *Engine, id: []const u8, reason: []const u8) !void {
         const r = try self.get(id);
         defer self.gc(r);
         r.s.cancel() catch return error.InvalidState;
-        if (r.err_text.len == 0) r.err_text = "cancelled";
+        if (reason.len > 0) {
+            r.err_text = try r.arena.allocator().dupe(u8, reason);
+        } else if (r.err_text.len == 0) r.err_text = "cancelled";
         for (r.nodes, 0..) |n, i| if (n.state == .cancelled and r.g.exec[i] == .human and r.extra[i].blocked_since != null) {
             r.extra[i].blocked_since = null;
             dagstore.finishAttempt(self.store(), r.id, r.g.ids[i], n.attempts, .{ .state = "cancelled" }, nowSec()) catch {};
@@ -393,7 +494,7 @@ pub const Engine = struct {
 
     /// Resolve a human gate. `decision` is a port name of the gate, or
     /// approve/reject words that map to its first/second port.
-    pub fn resolve(self: *Engine, id: []const u8, node_id: []const u8, decision: []const u8) !void {
+    pub fn resolve(self: *Engine, id: []const u8, node_id: []const u8, decision: []const u8, note: []const u8) !void {
         const r = try self.get(id);
         defer self.gc(r);
         const i = if (node_id.len > 0)
@@ -410,7 +511,10 @@ pub const Engine = struct {
         const ra = r.arena.allocator();
         const chosen = r.nodes[i].port orelse "";
         r.extra[i].blocked_since = null;
-        r.extra[i].summary = try std.fmt.allocPrint(ra, "resolved: {s}", .{chosen});
+        r.extra[i].summary = if (note.len > 0)
+            try std.fmt.allocPrint(ra, "resolved: {s}: {s}", .{ chosen, note })
+        else
+            try std.fmt.allocPrint(ra, "resolved: {s}", .{chosen});
         const ports = try std.json.Stringify.valueAlloc(ra, &[_][]const u8{chosen}, .{});
         dagstore.finishAttempt(self.store(), r.id, r.g.ids[i], r.nodes[i].attempts, .{ .state = "done", .selected_ports_json = ports, .summary = r.extra[i].summary }, nowSec()) catch {};
         self.pump(r);
@@ -459,6 +563,14 @@ pub const Engine = struct {
                 dagstore.insertAttempt(st, r.id, r.g.ids[i], attempt, r.nodes[i].iterations, r.extra[i].output_rel, now) catch {};
                 if (r.g.exec[i] == .human) {
                     r.extra[i].blocked_since = now;
+                    const n = r.node(i);
+                    self.notify_fn(self, .{
+                        .run_id = r.id,
+                        .node_id = n.id,
+                        .workflow = if (r.wf.name.len > 0) r.wf.name else r.wf.id,
+                        .title = if (n.title.len > 0) n.title else n.id,
+                        .ports = r.g.outputs[i],
+                    });
                     continue;
                 }
                 self.startJob(r, i) catch |e| {
@@ -546,7 +658,7 @@ pub const Engine = struct {
                     j.script_path = try std.fs.path.join(ja, &.{ node_dir, std.fs.path.basename(n.script_name orelse "script.sh") });
                 }
                 if (n.prompt.len > 0) {
-                    j.argv = try ja.dupe([]const u8, &.{ "/bin/sh", "-c", n.prompt });
+                    j.argv = try shellArgv(ja, n.prompt);
                 } else if (n.command) |cmd| if (cmd.len > 0) {
                     const argv = try ja.dupe([]const u8, cmd);
                     if (n.script_name) |sn| for (argv) |*arg| {
@@ -554,7 +666,7 @@ pub const Engine = struct {
                     };
                     j.argv = argv;
                 };
-                if (j.argv.len == 0 and j.script_path.len > 0) j.argv = try ja.dupe([]const u8, &.{ "/bin/sh", j.script_path });
+                if (j.argv.len == 0 and j.script_path.len > 0) j.argv = try scriptArgv(ja, j.script_path);
                 if (j.argv.len == 0) return error.NoCommand;
                 const props = if (n.prop_values) |pv| try std.json.Stringify.valueAlloc(ja, pv, .{}) else "{}";
                 j.env_extra = try ja.dupe([2][]const u8, &.{
@@ -562,6 +674,7 @@ pub const Engine = struct {
                     .{ "KEPHAL_DAG_NODE_ID", n.id },
                     .{ "KEPHAL_DAG_GOAL", r.goal },
                     .{ "KEPHAL_NODE_PROPS_JSON", props },
+                    .{ "KEPHAL_DAG_DEPTH", try std.fmt.allocPrint(ja, "{d}", .{r.depth}) },
                 });
             },
             .agent, .judge => {
@@ -666,6 +779,18 @@ pub const Engine = struct {
         const P = struct { Path: []const u8 = "" };
         const p = std.json.parseFromSliceLeaky(P, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
         return if (p.Path.len > 0) p.Path else null;
+    }
+
+    /// Node prop_values with the run properties on top (run wins, as in Go).
+    fn mergeProps(a: Allocator, node_props: ?std.json.Value, run_props: std.json.Value) !std.json.Value {
+        var out: std.json.ObjectMap = .empty;
+        if (node_props) |np| if (np == .object) {
+            var it = np.object.iterator();
+            while (it.next()) |kv| try out.put(a, kv.key_ptr.*, kv.value_ptr.*);
+        };
+        var it = run_props.object.iterator();
+        while (it.next()) |kv| try out.put(a, kv.key_ptr.*, kv.value_ptr.*);
+        return .{ .object = out };
     }
 
     /// Copy the plugin runner of a node into the node itself.
@@ -822,7 +947,7 @@ fn watchdog(j: *Job, deadline_ms: i64) void {
     while (!j.done.load(.acquire)) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline_ms) {
             j.timed_out.store(true, .release);
-            killGroup(j.pgid.load(.seq_cst));
+            j.killProcess();
             return;
         }
         io.sleep(.fromMilliseconds(50), .awake) catch return;
@@ -860,19 +985,24 @@ fn runShell(j: *Job) Outcome {
     log.close(io);
     const pid: i32 = if (builtin.os.tag == .windows) 0 else @intCast(child.id.?);
     j.pgid.store(pid, .seq_cst);
-    if (j.cancel.load(.seq_cst)) killGroup(pid);
+    if (builtin.os.tag == .windows) j.win_child.store(@intFromPtr(child.id.?), .seq_cst);
+    if (j.cancel.load(.seq_cst)) j.killProcess();
     var wd: ?std.Thread = null;
     if (j.timeout_sec > 0) {
         const deadline = std.Io.Clock.awake.now(gio()).toMilliseconds() + j.timeout_sec * 1000;
         wd = std.Thread.spawn(.{}, watchdog, .{ j, deadline }) catch null;
     }
     const term = child.wait(io);
+    // wait closed the Windows handle: stop() must not use it any more.
+    j.win_child.store(0, .seq_cst);
     // The node is over: no process of its group may outlive it.
     killGroup(pid);
     j.pgid.store(0, .seq_cst);
     j.done.store(true, .release);
     if (wd) |t| t.join();
-    const out_text = std.Io.Dir.cwd().readFileAlloc(io, j.log_path, ja, .limited(4 << 20)) catch "";
+    const raw_out = std.Io.Dir.cwd().readFileAlloc(io, j.log_path, ja, .limited(4 << 20)) catch "";
+    // Windows shells end lines with CRLF; summaries and ports use LF.
+    const out_text = std.mem.replaceOwned(u8, ja, raw_out, "\r\n", "\n") catch raw_out;
     if (j.cancel.load(.seq_cst)) return .cancelled;
     if (j.timed_out.load(.acquire)) return .{ .failed = std.fmt.allocPrint(ja, "timed out after {d}s", .{j.timeout_sec}) catch "timed out" };
     const t = term catch |e| return fail(ja, "wait", e);
@@ -880,6 +1010,47 @@ fn runShell(j: *Job) Outcome {
         .exited => |code| shellOutcome(ja, j.outputs, out_text, code),
         else => .{ .failed = std.fmt.allocPrint(ja, "terminated: {f}", .{t}) catch "terminated" },
     };
+}
+
+// ── human gate notification ───────────────────────────────────────────
+
+/// Show "approval needed" on the desktop: notify-send on Linux, osascript on
+/// macOS. Windows has no notifier without the GUI; the GUI shows the gate.
+/// KEPHAL_DAG_NOTIFY=0 turns it off (tests). The process runs on its own
+/// thread, so the caller does not wait.
+fn desktopNotify(eng: *Engine, gate: GateNotice) void {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return;
+    if (std.c.getenv("KEPHAL_DAG_NOTIFY")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return;
+    const a = eng.allocator;
+    const title = std.fmt.allocPrint(a, "[Kephal] Approval needed: {s}", .{gate.workflow}) catch return;
+    const ports = std.mem.join(a, "|", gate.ports) catch {
+        a.free(title);
+        return;
+    };
+    defer a.free(ports);
+    const body = std.fmt.allocPrint(a, "{s}\nkephal flow resolve {s} {s} --port <{s}>", .{ gate.title, gate.run_id, gate.node_id, ports }) catch {
+        a.free(title);
+        return;
+    };
+    const t = std.Thread.spawn(.{}, notifyMain, .{ a, title, body }) catch {
+        a.free(title);
+        a.free(body);
+        return;
+    };
+    t.detach();
+}
+
+fn notifyMain(a: Allocator, title: []u8, body: []u8) void {
+    defer a.free(title);
+    defer a.free(body);
+    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
+    defer threaded.deinit();
+    const argv: []const []const u8 = if (builtin.os.tag == .macos)
+        &.{ "osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body }
+    else
+        &.{ "notify-send", "-a", "Kephal", "-u", "critical", title, body };
+    var child = std.process.spawn(threaded.io(), .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return;
+    _ = child.wait(threaded.io()) catch {};
 }
 
 // ── agent runner over the daemon executor ─────────────────────────────
