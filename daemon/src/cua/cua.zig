@@ -686,7 +686,7 @@ fn installWorkerMain(args: WorkerArgs) void {
     const argv: []const []const u8 = if (is_windows)
         &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm " ++ cua_win_install_url ++ " | iex" }
     else
-        &.{ "/bin/bash", "-c", "curl -fsSL " ++ cua_unix_install_url ++ " | /bin/bash" };
+        &.{ "bash", "-c", "curl -fsSL " ++ cua_unix_install_url ++ " | bash" };
 
     var threaded = std.Io.Threaded.init(a, .{ .environ = .{
         .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },

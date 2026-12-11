@@ -265,8 +265,8 @@ pub fn build(b: *std.Build) void {
         .optimize = hot_opt,
         .link_libc = true,
     });
-    if (ft_prefix) |dir| ft.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "freetype2" }) });
-    if (os_tag == .linux) ft.addIncludePath(.{ .cwd_relative = "/usr/include/freetype2" });
+    // Without a prefix, Linux asks pkg-config: header dirs differ per distro (NixOS has no /usr/include).
+    if (ft_prefix) |dir| ft.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "freetype2" }) }) else if (os_tag == .linux) ft.linkSystemLibrary("freetype2", .{ .use_pkg_config = .force });
     const freetype = ft.createModule();
     ui.addImport("freetype", freetype);
     app_mod.addImport("freetype", freetype);
@@ -277,8 +277,7 @@ pub fn build(b: *std.Build) void {
         .optimize = hot_opt,
         .link_libc = true,
     });
-    if (hb_prefix) |dir| hb.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "harfbuzz" }) });
-    if (os_tag == .linux) hb.addIncludePath(.{ .cwd_relative = "/usr/include/harfbuzz" });
+    if (hb_prefix) |dir| hb.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "harfbuzz" }) }) else if (os_tag == .linux) hb.linkSystemLibrary("harfbuzz", .{ .use_pkg_config = .force });
     const harfbuzz = hb.createModule();
     ui.addImport("harfbuzz", harfbuzz);
     app_mod.addImport("harfbuzz", harfbuzz);

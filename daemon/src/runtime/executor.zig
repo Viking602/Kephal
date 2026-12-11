@@ -2591,7 +2591,14 @@ test "Live subprocess turn execution streams multi-segment Codex events chronolo
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "events.jsonl", .data = events });
     const cwd = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(cwd);
-    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd.exe", "/d", "/c", "type events.jsonl" } else &.{ "/bin/cat", "events.jsonl" };
+    // Resolve cat through PATH: hosts such as NixOS have no /bin/cat.
+    var env = try discover.Env.initProcess(a);
+    defer env.deinit();
+    const dirs = try discover.searchDirsAlloc(a, &env);
+    defer discover.freeDirs(a, dirs);
+    const cat = try discover.resolveInDirsAlloc(a, "cat", dirs, null);
+    defer if (cat) |cat_path| a.free(cat_path);
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd.exe", "/d", "/c", "type events.jsonl" } else &.{ cat orelse return error.CatNotOnPath, "events.jsonl" };
     var outcome = try executeSubprocessTurn(a, d, &rts, "codex", argv, cwd, "", parsed_t.value.ID, "run-live-1");
     defer outcome.deinit(a);
     try std.testing.expect(outcome.completed);

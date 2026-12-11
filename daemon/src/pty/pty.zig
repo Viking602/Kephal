@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
 pub const location = @import("location.zig");
+const discover = @import("../runtime/discover.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -874,6 +875,18 @@ fn searchWindowsPathAlloc(a: Allocator, exe_name: []const u8) ?[]u8 {
     return std.unicode.wtf16LeToWtf8Alloc(a, out_w[0..len]) catch null;
 }
 
+/// Resolve a bare executable name through PATH. Hosts such as NixOS keep shells
+/// outside /bin and /usr/bin, so the fixed candidate paths alone miss them.
+fn searchPathAlloc(a: Allocator, exe_name: []const u8) !?[]u8 {
+    if (is_windows) return searchWindowsPathAlloc(a, exe_name);
+    const path_env = std.mem.span(std.c.getenv("PATH") orelse return null);
+    var dirs: std.ArrayList([]const u8) = .empty;
+    defer dirs.deinit(a);
+    var it = std.mem.tokenizeScalar(u8, path_env, ':');
+    while (it.next()) |dir| try dirs.append(a, dir);
+    return discover.resolveInDirsAlloc(a, exe_name, dirs.items, null);
+}
+
 fn defaultShellAlloc(a: Allocator) ![]u8 {
     if (!is_windows) return try a.dupe(u8, defaultUnixShell());
     for ([_][]const u8{ "pwsh.exe", "powershell.exe" }) |exe| {
@@ -1159,10 +1172,10 @@ const ShellCandidate = struct {
 };
 
 const unix_shell_candidates = [_]ShellCandidate{
-    .{ .id = "zsh", .name = "Zsh", .name_zh = "Zsh", .paths = &.{ "/bin/zsh", "/usr/bin/zsh", "/opt/homebrew/bin/zsh" } },
-    .{ .id = "bash", .name = "Bash", .name_zh = "Bash", .paths = &.{ "/bin/bash", "/usr/bin/bash", "/opt/homebrew/bin/bash" } },
-    .{ .id = "fish", .name = "Fish", .name_zh = "Fish", .paths = &.{ "/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish" } },
-    .{ .id = "nu", .name = "Nushell (nu)", .name_zh = "Nushell (nu)", .paths = &.{ "/opt/homebrew/bin/nu", "/usr/local/bin/nu", "/usr/bin/nu" } },
+    .{ .id = "zsh", .name = "Zsh", .name_zh = "Zsh", .exe = "zsh", .paths = &.{ "/bin/zsh", "/usr/bin/zsh", "/opt/homebrew/bin/zsh" } },
+    .{ .id = "bash", .name = "Bash", .name_zh = "Bash", .exe = "bash", .paths = &.{ "/bin/bash", "/usr/bin/bash", "/opt/homebrew/bin/bash" } },
+    .{ .id = "fish", .name = "Fish", .name_zh = "Fish", .exe = "fish", .paths = &.{ "/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish" } },
+    .{ .id = "nu", .name = "Nushell (nu)", .name_zh = "Nushell (nu)", .exe = "nu", .paths = &.{ "/opt/homebrew/bin/nu", "/usr/local/bin/nu", "/usr/bin/nu" } },
     .{ .id = "sh", .name = "POSIX sh", .name_zh = "POSIX sh", .paths = &.{"/bin/sh"} },
 };
 
@@ -1177,8 +1190,8 @@ const win_shell_candidates = [_]ShellCandidate{
 const platform_shell_candidates: []const ShellCandidate = if (is_windows) &win_shell_candidates else &unix_shell_candidates;
 
 fn findCandidatePathAlloc(a: Allocator, cand: ShellCandidate) ![]u8 {
-    if (is_windows and cand.exe.len > 0) {
-        if (searchWindowsPathAlloc(a, cand.exe)) |p| return p;
+    if (cand.exe.len > 0) {
+        if (try searchPathAlloc(a, cand.exe)) |p| return p;
     }
     for (cand.paths) |p| if (pathExists(p)) return try a.dupe(u8, p);
     return try a.dupe(u8, "");
@@ -2036,4 +2049,16 @@ test "CLI terminal tab automatically closes and notifies callback when shell exi
     defer a.free(status_json);
     try std.testing.expect(std.mem.indexOf(u8, status_json, bid) == null);
     try std.testing.expect(mgr.retainCliSession(bid) == null);
+}
+
+test "Unix shell candidates resolve through PATH" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for (unix_shell_candidates) |cand| {
+        if (!std.mem.eql(u8, cand.id, "bash")) continue;
+        const p = try findCandidatePathAlloc(a, cand);
+        defer a.free(p);
+        try std.testing.expect(std.fs.path.isAbsolute(p));
+        try std.testing.expectEqualStrings("bash", std.fs.path.basename(p));
+    }
 }
