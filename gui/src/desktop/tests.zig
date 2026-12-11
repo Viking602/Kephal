@@ -1962,3 +1962,38 @@ test "Ctrl+Shift+M opens the mode menu in every surface and plain Ctrl+M stays w
         try t.expect(d.work.chrome.mode_open);
     }
 }
+
+test "terminal mode starts one shell when the empty card is clicked before the first status reply" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktopOn(tmp.dir, .terminal);
+    defer d.deinit();
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    const status = try takeUntil(&d, "tern.status", &.{"tern.spawn"});
+    // The person clicks "Open terminal" while the automatic start waits for tern.status.
+    try actions.workAction(&d, .{ .cli_spawn = .{ .project_id = "", .agent = "shell", .prompt = "" } });
+    try t.expect(d.work.cli_starting);
+    const spawn = try takeUntil(&d, "tern.spawn", &.{});
+    // The status reply left before the spawn: it shows 0 tabs, and the armed start must not add a 2nd shell.
+    try replyTo(&d, status, "{\"tabs\":[]}");
+    try expectNoRequest(&d, &.{"tern.spawn"});
+    try t.expect(d.work.cli_starting);
+    try replyTo(&d, spawn, "{\"block_id\":\"vpty-1\"}");
+    try replyTo(&d, try takeUntil(&d, "tern.status", &.{"tern.spawn"}), "{\"tabs\":[{\"block_id\":\"vpty-1\",\"agent_kind\":\"shell\",\"live\":true}]}");
+    try t.expect(!d.work.cli_starting and d.work.cli_tabs.len == 1);
+    try expectNoRequest(&d, &.{"tern.spawn"});
+}
+
+test "a failed session start lets the empty card start a shell again" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktopOn(tmp.dir, .terminal);
+    defer d.deinit();
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    try replyTo(&d, try takeUntil(&d, "tern.status", &.{"tern.spawn"}), "{\"tabs\":[]}");
+    const spawn = try takeUntil(&d, "tern.spawn", &.{});
+    defer spawn.deinit();
+    try t.expect(d.work.cli_starting and d.cli_spawn_in_flight);
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = spawn.ticket, .method = spawn.method, .outcome = .{ .rpc = error.Canceled } });
+    try t.expect(!d.work.cli_starting and !d.cli_spawn_in_flight);
+}

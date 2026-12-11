@@ -97,6 +97,8 @@ pub const Desktop = struct {
     /// Set at each entry to `.terminal` and at each connection in `.terminal`.
     /// The next `tern.status` reply clears it (see `ensureTerminalSession`).
     terminal_ensure: bool = false,
+    /// A `tern.spawn` has no reply yet. While true, a `tern.status` reply with 0 tabs keeps `work.cli_starting`.
+    cli_spawn_in_flight: bool = false,
     disconnect_retry_clicked: bool = false,
     toast: [384]u8 = undefined,
     toast_len: usize = 0,
@@ -957,7 +959,8 @@ pub const Desktop = struct {
     pub fn ensureTerminalSession(d: *Desktop) !void {
         if (!d.terminal_ensure) return;
         d.terminal_ensure = false;
-        if (d.work.surface == .terminal and d.work.cli_tabs.len == 0) try d.spawnShell();
+        // A spawn that is in flight (the empty card or an earlier start) already gives the session.
+        if (d.work.surface == .terminal and d.work.cli_tabs.len == 0 and !d.work.cli_starting) try d.spawnShell();
     }
     fn spawnShell(d: *Desktop) !void {
         try actions.workAction(d, .{ .cli_spawn = .{ .project_id = "", .agent = "shell", .prompt = "" } });

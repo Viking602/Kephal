@@ -251,6 +251,8 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 .rows = if (known) @as(?u16, sz.Rows) else null,
             });
             d.work.cli_composing = false;
+            d.work.cli_starting = true;
+            d.cli_spawn_in_flight = true;
         },
         .cli_select_tab => |id| {
             d.work.cli_composing = false;

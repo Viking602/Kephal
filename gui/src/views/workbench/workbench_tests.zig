@@ -2899,3 +2899,19 @@ test "model picker shows OpenCode only when the runtime probe reports it" {
         }
     }
 }
+
+test "terminal empty card waits while a session start is in flight" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.surface = .terminal;
+    f.state.cli_starting = true;
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+    try f.click(b.id("cli.empty.open"));
+    try eq(@as(usize, 0), f.actions.len);
+    f.state.cli_starting = false;
+    try f.t.frame();
+    try f.click(b.id("cli.empty.open"));
+    try strings("shell", (try f.one()).cli_spawn.agent);
+}

@@ -511,7 +511,7 @@ fn emptyState(f: *b.Frame, pane: b.R) !void {
     try c.labelStyled(rect(card.x + 10, card.y + 92, width - 20, 20), s.tr("A new shell starts in your home directory.", "新的 Shell 在主目录中启动。"), .{ .px = 12, .align_x = .center, .color = p.text_muted, .ellipsis = true });
     const bw = (width - 40) / 2;
     const open_r = rect(card.x + 16, card.bottom() - 46, bw, 30);
-    if ((try w.button(c, b.id("cli.empty.open"), open_r, .{ .label = s.tr("Open terminal", "打开终端"), .variant = .primary, .leading = .terminal, .disabled = !f.store.connected })).clicked)
+    if ((try w.button(c, b.id("cli.empty.open"), open_r, .{ .label = if (s.cli_starting) s.tr("Starting…", "正在启动…") else s.tr("Open terminal", "打开终端"), .variant = .primary, .leading = .terminal, .disabled = !f.store.connected or s.cli_starting })).clicked)
         try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = s.surface.spawnProject(f.store.active_project) } });
     if ((try w.button(c, b.id("cli.empty.settings"), rect(open_r.right() + 8, open_r.y, bw, 30), .{ .label = s.tr("Terminal settings", "终端设置"), .variant = .ghost })).clicked)
         try f.emit(.open_terminal_settings);

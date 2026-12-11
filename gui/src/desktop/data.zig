@@ -1010,6 +1010,9 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
             // A daemon restart drops all sessions, so terminal mode checks the list again.
             if (d.work.surface == .terminal) d.terminal_ensure = true;
+            // A spawn sent before the drop gets no reply.
+            d.cli_spawn_in_flight = false;
+            d.work.cli_starting = false;
         }
         if (!prev_connected) {
             d.was_connected = true;
@@ -1262,6 +1265,8 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     try d.setActiveCliBlock(selected);
     if (tabs.len == 0) d.work.cli_composing = true;
     d.work.cli_tabs = tabs;
+    // A status reply that left before the spawn reply can still show 0 tabs.
+    if (tabs.len != 0 or !d.cli_spawn_in_flight) d.work.cli_starting = false;
     d.studio.tern.panes = panes;
     d.studio.tern.focused = if (focused.len != 0) root.studio.tern_dag.paneId(focused) else null;
     d.catalog.status_caps = status.capabilities orelse .{};
@@ -1370,6 +1375,10 @@ fn consume(d: *D, node: *const Item) !void {
         d.work.quotas_loading = m.quota_requests > 0;
     }
     if (same(method, "git.branches")) m.branches_loading = false;
+    if (same(method, "tern.spawn")) {
+        d.cli_spawn_in_flight = false;
+        if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
+    }
     const result = node.outcome.rpc catch |err| {
         if (same(method, "updater.check")) {
             showUpdateHint(d);
