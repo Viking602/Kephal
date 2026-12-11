@@ -627,7 +627,7 @@ pub fn sessionTerminalTarget(d: *const D) Str {
     return global_terminal_target;
 }
 
-fn openTerminalLibrary(d: *D) !void {
+pub fn openTerminalLibrary(d: *D) !void {
     const lib_name = switch (builtin.os.tag) {
         .windows => "ghostty-vt.dll",
         .macos => "libghostty-vt.dylib",
@@ -682,13 +682,15 @@ pub fn syncTerminal(d: *D) !void {
 
 pub fn loadPane(d: *D) !void {
     try syncTerminal(d);
-    if (!d.work.workspace_open or d.pane.tab != .browser) {
+    // Terminal mode has no workspace pane, so it loads no pane data (git.log, files, browser).
+    const pane_shown = d.work.workspace_open and d.work.surface.chrome().workspace_pane;
+    if (!pane_shown or d.pane.tab != .browser) {
         if (d.catalog.surface) |s| {
             s.close();
             d.catalog.surface = null;
         }
     }
-    if (!d.work.workspace_open) return;
+    if (!pane_shown) return;
     if (d.worker == null) return;
     const target = p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread };
     if (target.ProjectID.len == 0 and target.ThreadID.len == 0 and d.pane.tab != .browser and d.pane.tab != .terminal) return;
@@ -981,6 +983,8 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     if (d.store.connected) {
         if (!prev_connected and d.was_connected) {
             d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
+            // A daemon restart drops all sessions, so terminal mode checks the list again.
+            if (d.work.surface == .terminal) d.terminal_ensure = true;
         }
         if (!prev_connected) {
             d.was_connected = true;
@@ -2111,6 +2115,7 @@ fn consume(d: *D, node: *const Item) !void {
         if (std.mem.startsWith(u8, method, "extensions.") and !same(method, "extensions.get") and !same(method, "extensions.save")) return d.rpc("extensions.get", extensionsQuery(d));
         if (same(method, "tern.status")) {
             try projectCliStatus(d, a, bytes);
+            try d.ensureTerminalSession();
             break :out .tern;
         }
         if (same(method, "tern.spawn")) {

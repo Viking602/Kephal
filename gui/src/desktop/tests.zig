@@ -271,9 +271,13 @@ const protocol = root.app.protocol;
 const data = @import("data.zig");
 
 fn queuedDesktop(dir: std.Io.Dir) !D {
+    return queuedDesktopOn(dir, null);
+}
+
+fn queuedDesktopOn(dir: std.Io.Dir, surface: ?root.wb.Surface) !D {
     const path = try dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(path);
-    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    var d = try D.init(t.allocator, t.io, .{ .persist = false, .surface = surface }, null);
     errdefer d.deinit();
     d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .data_dir = path, .io = t.io }, null, null);
     return d;
@@ -1755,4 +1759,121 @@ test "start surface comes from Config.surface, then Prefs.Surface, then CLIMode,
         try t.expectEqualStrings(case.saved_surface, saved.value.Surface);
         try t.expectEqual(case.saved_cli, saved.value.CLIMode);
     }
+}
+
+/// Takes queued requests up to the first one named `method`. A request in `banned` before it fails the test.
+fn takeUntil(d: *D, method: []const u8, banned: []const []const u8) !*root.app.worker.Completion {
+    d.worker.?.flushPending();
+    while (d.worker.?.take()) |req| {
+        if (std.mem.eql(u8, req.method, method)) return req;
+        defer req.deinit();
+        for (banned) |name| if (std.mem.eql(u8, req.method, name)) {
+            std.debug.print("request {s} came before {s}\n", .{ req.method, method });
+            return error.UnexpectedRequest;
+        };
+    }
+    return error.MissingRequest;
+}
+
+/// Takes all queued requests. A request in `banned` fails the test.
+fn expectNoRequest(d: *D, banned: []const []const u8) !void {
+    d.worker.?.flushPending();
+    while (d.worker.?.take()) |req| {
+        defer req.deinit();
+        for (banned) |name| if (std.mem.eql(u8, req.method, name)) {
+            std.debug.print("unexpected request {s}\n", .{req.method});
+            return error.UnexpectedRequest;
+        };
+    }
+}
+
+fn replyTo(d: *D, req: *root.app.worker.Completion, result: []const u8) !void {
+    defer req.deinit();
+    try reply(d, req.ticket, req.method, req.params_json, result);
+}
+
+const pane_rpcs = [_][]const u8{ "probe", "git.log", "providers.quotas" };
+
+test "terminal mode with zero projects starts one shell, attaches it, and starts no shell after the exit" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktopOn(tmp.dir, .terminal);
+    defer d.deinit();
+    d.work.workspace_open = true;
+    d.pane.tab = .git_log;
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    const before_spawn = pane_rpcs ++ [_][]const u8{ "tern.spawn", "tern.pty.attach" };
+    try replyTo(&d, try takeUntil(&d, "tern.status", &before_spawn), "{\"tabs\":[]}");
+    const spawn = try takeUntil(&d, "tern.spawn", &(pane_rpcs ++ [_][]const u8{"tern.pty.attach"}));
+    try t.expectEqualStrings("{\"project_id\":\"\",\"agent_kind\":\"shell\"}", spawn.params_json);
+    try replyTo(&d, spawn, "{\"block_id\":\"vpty-1\"}");
+    const status = try takeUntil(&d, "tern.status", &(pane_rpcs ++ [_][]const u8{ "tern.spawn", "tern.pty.attach" }));
+    // The attach needs libghostty-vt (KEPHAL_GHOSTTY_VT_LIB or the library path of the build).
+    data.openTerminalLibrary(&d) catch |err| {
+        status.deinit();
+        return if (err == error.LibraryNotFound) error.SkipZigTest else err;
+    };
+    try replyTo(&d, status, "{\"tabs\":[{\"block_id\":\"vpty-1\",\"agent_kind\":\"shell\",\"live\":true}]}");
+    const attach = try takeUntil(&d, "tern.pty.attach", &(pane_rpcs ++ [_][]const u8{"tern.spawn"}));
+    defer attach.deinit();
+    const params = try protocol.parse(struct { block_id: []const u8 }, t.allocator, attach.params_json);
+    defer params.deinit();
+    try t.expectEqualStrings("vpty-1", params.value.block_id);
+
+    // The shell exits: the daemon drops the tab and the next status has 0 tabs.
+    try data.refreshCli(&d);
+    try replyTo(&d, try takeUntil(&d, "tern.status", &.{"tern.spawn"}), "{\"tabs\":[]}");
+    try expectNoRequest(&d, &.{"tern.spawn"});
+    try t.expect(d.work.cli_composing and d.work.cli_tabs.len == 0);
+}
+
+test "terminal mode keeps an existing session at start and through a mode change" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktopOn(tmp.dir, .terminal);
+    defer d.deinit();
+    // A live session attaches, and the attach needs libghostty-vt.
+    data.openTerminalLibrary(&d) catch |err| return if (err == error.LibraryNotFound) error.SkipZigTest else err;
+    const one_tab = "{\"tabs\":[{\"block_id\":\"vpty-7\",\"agent_kind\":\"shell\",\"live\":true}]}";
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    try replyTo(&d, try takeUntil(&d, "tern.status", &.{"tern.spawn"}), one_tab);
+    try expectNoRequest(&d, &.{"tern.spawn"});
+    try t.expectEqualStrings("vpty-7", d.work.active_cli_block);
+
+    const lifecycle = [_][]const u8{ "tern.spawn", "tern.close" };
+    try actions.workAction(&d, .{ .set_surface = .desktop });
+    try expectNoRequest(&d, &lifecycle);
+    try actions.workAction(&d, .{ .set_surface = .terminal });
+    try replyTo(&d, try takeUntil(&d, "tern.status", &lifecycle), one_tab);
+    try expectNoRequest(&d, &lifecycle);
+    try t.expectEqual(root.wb.Surface.terminal, d.work.surface);
+    try t.expectEqualStrings("vpty-7", d.work.active_cli_block);
+}
+
+test "terminal mode gives plain Ctrl chords to the shell and keeps the app chords" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    const macos = builtin.os.tag == .macos;
+    for ([_]root.wb.Surface{ .desktop, .cli, .terminal }) |surface| {
+        for ([_]u32{ 'K', 'B', 'J', 'N', 0xdc }) |code| {
+            for ([_]bool{ false, true }) |app| {
+                d.work.surface = surface;
+                d.modal.palette.open = false;
+                const key: root.ui.platform.Key = .{ .code = code, .scan = 0, .extended = false, .repeated = false, .shift = app and !macos, .ctrl = true, .alt = false, .super = app and macos };
+                const want = switch (surface) {
+                    .terminal => app,
+                    .cli => code != 'N',
+                    .desktop => true,
+                };
+                t.expectEqual(want, try d.shortcut(key)) catch |err| {
+                    std.debug.print("surface {s} key {c} app {}\n", .{ surface.name(), @as(u8, @intCast(code & 0x7f)), app });
+                    return err;
+                };
+            }
+        }
+    }
+    // Ctrl+Shift+N in terminal mode starts a shell at once, with no launchpad.
+    (try takeUntil(&d, "tern.spawn", &.{})).deinit();
 }

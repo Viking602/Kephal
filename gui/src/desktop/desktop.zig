@@ -87,6 +87,9 @@ pub const Desktop = struct {
     os_fonts_pending: []const Str = &.{},
     custom_wallpapers: []settings.CustomWallpaper = &.{},
     was_connected: bool = false,
+    /// Set at each entry to `.terminal` and at each connection in `.terminal`.
+    /// The next `tern.status` reply clears it (see `ensureTerminalSession`).
+    terminal_ensure: bool = false,
     disconnect_retry_clicked: bool = false,
     toast: [384]u8 = undefined,
     toast_len: usize = 0,
@@ -172,6 +175,7 @@ pub const Desktop = struct {
             .system_dark = appearance.dark,
             .system_reduce_motion = appearance.reduce_motion,
             .attachment = std.fmt.bytesToHex(nonce, .lower),
+            .terminal_ensure = work.surface == .terminal,
             .notifications = notifications.Engine.init(a),
             .mermaid_cache = mermaid_cache,
         };
@@ -930,6 +934,7 @@ pub const Desktop = struct {
     pub fn setSurface(d: *Desktop, next: wb.Surface) !void {
         const cli = next.usesSessions();
         const reload_files = cli and d.releaseWorkspaceTerminal();
+        d.terminal_ensure = next == .terminal and (d.terminal_ensure or d.work.surface != .terminal);
         if (cli) {
             d.work.drawer_open = false;
             d.prefs.value.ShowChecks = false;
@@ -939,6 +944,16 @@ pub const Desktop = struct {
         if (cli) try data.refreshCli(d);
         try d.switchMode(.chat);
         if (reload_files) try data.loadPane(d);
+    }
+    /// Starts 1 shell when terminal mode has no session. Only an armed `terminal_ensure`
+    /// starts it, so a shell exit that leaves 0 tabs shows the empty state.
+    pub fn ensureTerminalSession(d: *Desktop) !void {
+        if (!d.terminal_ensure) return;
+        d.terminal_ensure = false;
+        if (d.work.surface == .terminal and d.work.cli_tabs.len == 0) try d.spawnShell();
+    }
+    fn spawnShell(d: *Desktop) !void {
+        try actions.workAction(d, .{ .cli_spawn = .{ .project_id = "", .agent = "shell", .prompt = "" } });
     }
     pub fn toggleDrawer(d: *Desktop) !void {
         d.work.drawer_open = !d.work.drawer_open;
@@ -955,6 +970,9 @@ pub const Desktop = struct {
         d.changed();
         try data.loadPane(d);
     }
+    fn appChord(key: ui.platform.Key) bool {
+        return if (@import("builtin").os.tag == .macos) key.super else key.shift;
+    }
     pub fn shortcut(d: *Desktop, key: ui.platform.Key) !bool {
         if (key.code == 27) {
             if (d.work.lightbox.open) d.work.lightbox.close() else if (d.modal.picker.open) d.modal.picker.open = false else if (d.modal.palette.open) d.modal.palette.open = false else if (d.modal.menu != null) d.modal.menu = null else if (d.modal.open) {
@@ -963,6 +981,12 @@ pub const Desktop = struct {
             } else return false;
         } else if (key.primary() and !key.alt and !d.work.lightbox.open) {
             if (key.repeated) return false;
+            // Terminal mode gives a plain Ctrl chord to the shell. App chords need Shift (Cmd on macOS).
+            const pty_keys = d.work.surface.chrome().plain_ctrl_to_pty;
+            if (pty_keys and !appChord(key)) switch (key.code) {
+                'K', 'B', 'J', 'N', 0xdc => return false,
+                else => {},
+            };
             switch (key.code) {
                 'K' => try d.modal.showPalette(),
                 0xbc => try d.settingsTab(.appearance),
@@ -971,9 +995,10 @@ pub const Desktop = struct {
                     d.work.side.expand_in_compact = d.work.side.mode == .expanded;
                     d.work.side.rail_flyout_project = null;
                 },
-                'J' => try d.toggleDrawer(),
-                0xdc => try d.togglePane(),
-                'N' => if (d.work.surface.usesSessions()) return false else try actions.workAction(d, .{ .new_thread = d.store.active_project }),
+                // Terminal mode has no drawer and no workspace pane.
+                'J' => if (!pty_keys) try d.toggleDrawer(),
+                0xdc => if (!pty_keys) try d.togglePane(),
+                'N' => if (pty_keys) try d.spawnShell() else if (d.work.surface.usesSessions()) return false else try actions.workAction(d, .{ .new_thread = d.store.active_project }),
                 else => return false,
             }
         } else return false;
