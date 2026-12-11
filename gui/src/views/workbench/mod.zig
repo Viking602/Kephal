@@ -700,4 +700,5 @@ test {
     _ = @import("cards_tests.zig");
     _ = @import("markdown_media_tests.zig");
     _ = @import("parity_tests.zig");
+    _ = @import("chat_navigator_tests.zig");
 }
