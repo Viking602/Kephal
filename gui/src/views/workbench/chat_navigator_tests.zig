@@ -84,7 +84,21 @@ fn inside(inner: [4]f32, outer: [4]f32) bool {
 /// Flashes the marker with the given title and returns the scene items the flash added.
 fn flashExtras(f: *Fixture, title: []const u8, before: []const Item) ![]Item {
     const m = f.find(title) orelse return error.MissingMarker;
-    f.state.timeline.navigator.triggerFlash(m.segment_key, f.t.ctx.workbench_time);
+    return flashKey(f, m.segment_key, before);
+}
+
+/// Returns the segment key of the timeline row that starts with the entry of the given ID.
+fn entryKey(f: *Fixture, id: []const u8) ?u64 {
+    const entries = f.store.timeline;
+    for (f.state.timeline.segments.items) |seg| {
+        if (seg.start < entries.len and std.mem.eql(u8, entries[seg.start].ID, id)) return seg.key;
+    }
+    return null;
+}
+
+/// Flashes the row with the given segment key and returns the scene items the flash added.
+fn flashKey(f: *Fixture, key: u64, before: []const Item) ![]Item {
+    f.state.timeline.navigator.triggerFlash(key, f.t.ctx.workbench_time);
     try f.t.frame();
     const after = try sceneItems(f);
     defer a.free(after);
@@ -133,8 +147,12 @@ test "navigator arrival highlight stays inside the user bubble and moves no text
     try f.t.frame();
     const settled = try sceneItems(&f);
     defer a.free(settled);
-    const err_extras = try flashExtras(&f, "build failed: exit status 2", settled);
+    // The navigator marks user messages only, so the failed result row has no marker.
+    try expect(f.find("build failed: exit status 2") == null);
+    // A subagent card jump can still flash the failed result row. That row is full width,
+    // so it keeps the row-wide highlight.
+    const err_key = entryKey(&f, "res-1") orelse return error.MissingResultRow;
+    const err_extras = try flashKey(&f, err_key, settled);
     defer a.free(err_extras);
-    // The failed result row is full width, so it keeps the row-wide highlight.
     try expect(err_extras.len > 0);
 }
