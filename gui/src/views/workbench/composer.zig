@@ -591,7 +591,7 @@ fn supportsSpeedRuntime(rt: []const u8) bool {
 }
 
 pub fn supportsSteerRuntime(rt: []const u8) bool {
-    return b.same(rt, "codex") or b.same(rt, "agy") or b.same(rt, "dim") or b.same(rt, "pi");
+    return b.same(rt, "codex") or b.same(rt, "agy") or b.same(rt, "dim") or b.same(rt, "pi") or b.same(rt, "opencode");
 }
 
 pub fn canSteer(active: ?b.p.Run, runtime: []const u8) bool {

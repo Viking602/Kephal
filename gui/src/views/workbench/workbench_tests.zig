@@ -2728,3 +2728,35 @@ test "chrome table row for each surface" {
     try eq(b.Chrome{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false }, b.Surface.cli.chrome());
     try eq(b.Chrome{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .plugin_badges = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true }, b.Surface.terminal.chrome());
 }
+
+test "model picker shows OpenCode only when the runtime probe reports it" {
+    const models = @import("model_catalog.zig");
+    for ([_]bool{ true, false }) |installed| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        // The two probe shapes the daemon sends: a found CLI with its model list, and a missing CLI.
+        const oc: b.p.RuntimeInfo = if (installed)
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = true, .Version = "2.4.5", .Models = &.{.{ .id = "opencode/big-pickle", .name = "opencode/big-pickle" }} }
+        else
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = false, .Diagnostic = "OpenCode CLI executable was not found in PATH (tried: opencode)." };
+        const providers = [_]b.p.RuntimeInfo{
+            .{ .ID = "codex", .Name = "OpenAI", .Available = true, .Models = &.{.{ .id = "core-model", .name = "Core" }} },
+            oc,
+        };
+        f.state.runtimes = &providers;
+        try f.applyData(.{ .Projects = &projects, .Threads = &threads });
+        try f.start();
+        try f.t.keyDown(@fromBackingInt('M'), .{ .ctrl = true });
+        try f.t.frame();
+        try f.t.advance(260);
+        _ = try f.region(b.id("model.pop"));
+        _ = try f.region(models.Catalog.groupKey("codex", false));
+        const rail_key = models.Catalog.groupKey("opencode", false);
+        if (installed) {
+            try f.click(rail_key);
+            _ = try f.region(modelId("opencode", "opencode/big-pickle", ""));
+        } else {
+            try std.testing.expectError(error.MissingVisibleControl, f.region(rail_key));
+        }
+    }
+}

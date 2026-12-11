@@ -121,9 +121,9 @@ pub const Subsystems = struct {
             // A question from the ask_user agent tool keeps the full decision text
             // ("answer:{...}" or "decline"); runtime approvals map it to an enum.
             if (try tool_rpc.decideAsk(self, a, p.value.ID, p.value.Decision)) |body| return body;
-            const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always"))
+            const dec: @import("../runtime/core.zig").ApprovalDecision = if (std.mem.eql(u8, p.value.Decision, "allow_always") or std.mem.eql(u8, p.value.Decision, "acceptForSession"))
                 .allow_always
-            else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once"))
+            else if (std.mem.eql(u8, p.value.Decision, "allow") or std.mem.eql(u8, p.value.Decision, "allow_once") or std.mem.eql(u8, p.value.Decision, "accept"))
                 .allow_once
             else
                 .deny;

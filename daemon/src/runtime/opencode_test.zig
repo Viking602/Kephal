@@ -1,0 +1,407 @@
+//! End-to-end test of the OpenCode runtime through the real daemon RPC entry.
+//! A fake `opencode` shell script speaks ACP on stdin and stdout. KEPHAL_OPENCODE points
+//! the probe at it.
+const std = @import("std");
+const builtin = @import("builtin");
+const shared = @import("shared");
+const actor = @import("../core/actor.zig");
+const router = @import("../core/router.zig");
+const Daemon = actor.Daemon;
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+// Turn PROMPT_ONE: reasoning, text, tool call, permission request, tool result, text.
+// Turn PROMPT_TWO: one text segment. Turn PROMPT_HANG: no answer, so only cancel ends it.
+const fake_opencode =
+    \\#!/bin/sh
+    \\if [ "$1" = "--version" ]; then echo "9.8.7"; exit 0; fi
+    \\if [ "$1" = "models" ]; then echo "fake/model-a"; echo "fake/model-b"; exit 0; fi
+    \\LOG="$OC_TEST_LOG"
+    \\echo $$ > "$LOG/pid"
+    \\env | grep '^XDG_' > "$LOG/env.txt"
+    \\SID=ses_fake1
+    \\while IFS= read -r line; do
+    \\  printf '%s\n' "$line" >> "$LOG/stdin.jsonl"
+    \\  case "$line" in
+    \\  *'"method":"initialize"'*)
+    \\    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"9.8.7"}}}' ;;
+    \\  *'"method":"session/new"'*)
+    \\    printf '%s\n' '{"jsonrpc":"2.0","id":20,"result":{"sessionId":"ses_fake1","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"fake/model-a"},{"id":"effort","category":"thought_level","type":"select","currentValue":"medium"}]}}' ;;
+    \\  *'"method":"session/set_config_option"'*'"configId":"model"'*)
+    \\    printf '%s\n' '{"jsonrpc":"2.0","id":30,"result":{}}' ;;
+    \\  *'"method":"session/set_config_option"'*'"configId":"effort"'*)
+    \\    printf '%s\n' '{"jsonrpc":"2.0","id":31,"result":{}}' ;;
+    \\  *'"method":"session/resume"'*)
+    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAYED_HISTORY"}}}}'
+    \\    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}' ;;
+    \\  *'"method":"session/prompt"'*PROMPT_ONE*)
+    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking hard"}}}}'
+    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before tool"}}}}'
+    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"bash ls","kind":"execute","status":"pending"}}}'
+    \\    printf '%s\n' '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"ses_fake1","toolCall":{"toolCallId":"call_1","title":"bash ls","kind":"execute","rawInput":{"command":"ls"}},"options":[{"optionId":"opt-once","kind":"allow_once","name":"Allow"},{"optionId":"opt-always","kind":"allow_always","name":"Always"},{"optionId":"opt-reject","kind":"reject_once","name":"Reject"}]}}'
+    \\    IFS= read -r ans
+    \\    printf '%s\n' "$ans" >> "$LOG/stdin.jsonl"
+    \\    case "$ans" in *'"optionId":"opt-once"'*) OUT=allowed ;; *) OUT=refused ;; esac
+    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed"}}}'
+    \\    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"after tool %s"}}}}\n' "$OUT"
+    \\    printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}' ;;
+    \\  *'"method":"session/prompt"'*PROMPT_TWO*)
+    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second answer"}}}}'
+    \\    printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}' ;;
+    \\  esac
+    \\done
+    \\
+;
+
+fn rpc(a: std.mem.Allocator, d: *Daemon, method: []const u8, params: []const u8) ![]u8 {
+    const res = try d.dispatchRpc(method, "", params, false);
+    defer res.deinit(a);
+    return a.dupe(u8, res.body);
+}
+
+fn sleepMs(ms: i64) void {
+    std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(ms), .awake) catch {};
+}
+
+fn runJsonAlloc(a: std.mem.Allocator, d: *Daemon, run_id: []const u8) ![]u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    d.actor_mu.lockUncancelable(io);
+    defer d.actor_mu.unlock(io);
+    return (try d.store.getRunJsonAlloc(run_id)) orelse a.dupe(u8, "");
+}
+
+fn waitRunState(a: std.mem.Allocator, d: *Daemon, run_id: []const u8, state: []const u8) !void {
+    const want = try std.fmt.allocPrint(a, "\"State\":\"{s}\"", .{state});
+    defer a.free(want);
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        const j = try runJsonAlloc(a, d, run_id);
+        defer a.free(j);
+        if (std.mem.indexOf(u8, j, want) != null) return;
+        sleepMs(50);
+    }
+    const j = try runJsonAlloc(a, d, run_id);
+    defer a.free(j);
+    std.debug.print("run {s} did not reach {s}: {s}\n", .{ run_id, state, j });
+    return error.TestTimeout;
+}
+
+fn readLogAlloc(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]u8 {
+    const p = try std.fs.path.join(a, &.{ dir, name });
+    defer a.free(p);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    return std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20)) catch a.dupe(u8, "");
+}
+
+fn waitLogContains(a: std.mem.Allocator, dir: []const u8, name: []const u8, needle: []const u8) !void {
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        const t = try readLogAlloc(a, dir, name);
+        defer a.free(t);
+        if (std.mem.indexOf(u8, t, needle) != null) return;
+        sleepMs(50);
+    }
+    return error.TestTimeout;
+}
+
+fn countOf(hay: []const u8, needle: []const u8) usize {
+    return std.mem.count(u8, hay, needle);
+}
+
+/// The pending approval of `run_id`, or null.
+fn pendingApprovalIdAlloc(a: std.mem.Allocator, d: *Daemon, run_id: []const u8) !?[]u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const raw = blk: {
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        break :blk try a.dupe(u8, try d.store.cachedApprovals());
+    };
+    defer a.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .array) return null;
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const rid = item.object.get("RunID") orelse continue;
+        const id = item.object.get("ID") orelse continue;
+        if (rid == .string and id == .string and std.mem.eql(u8, rid.string, run_id)) return try a.dupe(u8, id.string);
+    }
+    return null;
+}
+
+test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP servers, resume, cancel" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const data_dir = try std.fs.path.join(a, &.{ root, "data" });
+    defer a.free(data_dir);
+    const proj_dir = try std.fs.path.join(a, &.{ root, "proj" });
+    defer a.free(proj_dir);
+    const log_dir = try std.fs.path.join(a, &.{ root, "log" });
+    defer a.free(log_dir);
+    const real_data = try std.fs.path.join(a, &.{ root, "real-data" });
+    defer a.free(real_data);
+    for ([_][]const u8{ data_dir, proj_dir, log_dir }) |p| try std.Io.Dir.cwd().createDirPath(io, p);
+    // A signed-in user: the real data home holds opencode/auth.json.
+    try tmp.dir.createDirPath(io, "real-data/opencode");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real-data/opencode/auth.json", .data = "{}" });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "opencode", .data = fake_opencode });
+    const exe = try std.fs.path.joinZ(a, &.{ root, "opencode" });
+    defer a.free(exe);
+    _ = std.c.chmod(exe.ptr, 0o755);
+
+    const log_z = try a.dupeSentinel(u8, log_dir, 0);
+    defer a.free(log_z);
+    const real_z = try a.dupeSentinel(u8, real_data, 0);
+    defer a.free(real_z);
+    _ = setenv("KEPHAL_OPENCODE", exe.ptr, 1);
+    _ = setenv("OC_TEST_LOG", log_z.ptr, 1);
+    _ = setenv("XDG_DATA_HOME", real_z.ptr, 1);
+    defer {
+        _ = unsetenv("KEPHAL_OPENCODE");
+        _ = unsetenv("OC_TEST_LOG");
+        _ = unsetenv("XDG_DATA_HOME");
+    }
+
+    const self_exe = "/opt/kephal/kephal";
+    const d = try Daemon.init(a, data_dir, "0.2.0-zig", "release:1:1", self_exe);
+    defer d.deinit();
+    const subs = try router.Subsystems.init(a, "0.2.0-zig", data_dir, self_exe, &d.store);
+    defer subs.deinit();
+    subs.attach(d);
+
+    // 1. runtime.probe finds the executable through KEPHAL_OPENCODE and reports its version.
+    {
+        const body = try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"Force\":true}");
+        defer a.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const info = parsed.value.object.get("opencode") orelse return error.OpenCodeMissingFromProbe;
+        try std.testing.expect(info.object.get("Available").?.bool);
+        try std.testing.expectEqualStrings("OpenCode", info.object.get("Name").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, info.object.get("Version").?.string, "9.8.7") != null);
+        try std.testing.expectEqualStrings(exe, info.object.get("Path").?.string);
+        // The model list comes from `opencode models`.
+        const models = info.object.get("Models").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), models.len);
+        try std.testing.expectEqualStrings("fake/model-b", models[1].object.get("id").?.string);
+    }
+
+    const proj_p = try std.fmt.allocPrint(a, "{{\"Path\":\"{s}\",\"Name\":\"OC\"}}", .{proj_dir});
+    defer a.free(proj_p);
+    const proj_body = try rpc(a, d, "project.open", proj_p);
+    defer a.free(proj_body);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, proj_body);
+    defer pp.deinit();
+    const tc_p = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"OC\",\"Runtime\":\"opencode\",\"Model\":\"fake/model-b\",\"Effort\":\"high\",\"PermissionMode\":\"approval-required\"}}", .{pp.value.ID});
+    defer a.free(tc_p);
+    const t_body = try rpc(a, d, "thread.create", tc_p);
+    defer a.free(t_body);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t_body);
+    defer pt.deinit();
+    const tid = pt.value.ID;
+
+    // 2. Turn one streams reasoning, text, a tool call, and a permission request.
+    const s1_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"PROMPT_ONE\"}}", .{tid});
+    defer a.free(s1_p);
+    const r1_body = try rpc(a, d, "run.send", s1_p);
+    defer a.free(r1_body);
+    const r1 = try shared.protocol.parse(shared.protocol.Run, a, r1_body);
+    defer r1.deinit();
+
+    const approval_id = blk: {
+        var i: usize = 0;
+        while (i < 400) : (i += 1) {
+            if (try pendingApprovalIdAlloc(a, d, r1.value.ID)) |id| break :blk id;
+            sleepMs(50);
+        }
+        const j = try runJsonAlloc(a, d, r1.value.ID);
+        defer a.free(j);
+        const sl = try readLogAlloc(a, log_dir, "stdin.jsonl");
+        defer a.free(sl);
+        const tl = blk2: {
+            d.actor_mu.lockUncancelable(io);
+            defer d.actor_mu.unlock(io);
+            break :blk2 try d.store.queryThreadTimelineRaw(tid, 0, 200);
+        };
+        defer a.free(tl);
+        std.debug.print("no pending approval; run: {s}\nstdin:\n{s}\ntimeline: {s}\n", .{ j, sl, tl });
+        return error.TestTimeout;
+    };
+    defer a.free(approval_id);
+    {
+        const dec_p = try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"accept\"}}", .{approval_id});
+        defer a.free(dec_p);
+        const body = try rpc(a, d, "approval.decide", dec_p);
+        defer a.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"Resolved\":true") != null);
+    }
+    try waitRunState(a, d, r1.value.ID, "completed");
+    try std.testing.expect((try pendingApprovalIdAlloc(a, d, r1.value.ID)) == null);
+
+    // Timeline order for turn one, by Seq.
+    {
+        const tl = blk: {
+            d.actor_mu.lockUncancelable(io);
+            defer d.actor_mu.unlock(io);
+            break :blk try d.store.queryThreadTimelineRaw(tid, 0, 200);
+        };
+        defer a.free(tl);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, tl, .{});
+        defer parsed.deinit();
+        const Row = struct { seq: i64, kind: []const u8, text: []const u8, status: []const u8 };
+        var rows: std.ArrayList(Row) = .empty;
+        defer rows.deinit(a);
+        for (parsed.value.array.items) |e| {
+            const o = e.object;
+            const run = o.get("RunID") orelse continue;
+            if (!std.mem.eql(u8, run.string, r1.value.ID)) continue;
+            const kind = o.get("Kind").?.string;
+            if (std.mem.eql(u8, kind, "input")) continue;
+            try rows.append(a, .{
+                .seq = o.get("Seq").?.integer,
+                .kind = kind,
+                .text = if (o.get("Text")) |v| v.string else "",
+                .status = if (o.get("Status")) |v| v.string else "",
+            });
+        }
+        std.mem.sort(Row, rows.items, {}, struct {
+            fn lt(_: void, x: Row, y: Row) bool {
+                return x.seq < y.seq;
+            }
+        }.lt);
+        const want = [_][2][]const u8{
+            .{ "reasoning", "thinking hard" },
+            .{ "assistant", "before tool" },
+            .{ "tool", "" },
+            .{ "approval", "" },
+            .{ "assistant", "after tool allowed" },
+        };
+        if (rows.items.len != want.len) {
+            for (rows.items) |r| std.debug.print("row {d} {s} {s} {s}\n", .{ r.seq, r.kind, r.status, r.text });
+            return error.UnexpectedTimeline;
+        }
+        for (want, rows.items) |w, r| {
+            try std.testing.expectEqualStrings(w[0], r.kind);
+            if (w[1].len > 0) try std.testing.expectEqualStrings(w[1], r.text);
+        }
+        try std.testing.expectEqualStrings("completed", rows.items[2].status);
+        try std.testing.expectEqualStrings("approved", rows.items[3].status);
+    }
+
+    // 3. The child environment keeps OpenCode inside the Kephal profile directory.
+    {
+        const env_txt = try readLogAlloc(a, log_dir, "env.txt");
+        defer a.free(env_txt);
+        const profile = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "opencode" });
+        defer a.free(profile);
+        for ([_][2][]const u8{ .{ "XDG_CONFIG_HOME", "config" }, .{ "XDG_DATA_HOME", "data" }, .{ "XDG_CACHE_HOME", "cache" } }) |v| {
+            const line = try std.fmt.allocPrint(a, "{s}={s}/{s}\n", .{ v[0], profile, v[1] });
+            defer a.free(line);
+            if (std.mem.indexOf(u8, env_txt, line) == null) {
+                std.debug.print("env.txt:\n{s}\nmissing: {s}", .{ env_txt, line });
+                return error.ProfileEnvMissing;
+            }
+        }
+        // The user's sign-in is linked into the profile.
+        const link = try std.fs.path.join(a, &.{ profile, "data", "opencode", "auth.json" });
+        defer a.free(link);
+        _ = try std.Io.Dir.cwd().statFile(io, link, .{});
+    }
+
+    // 4. session/new carries the three Kephal MCP servers, and the permission answer selected allow_once.
+    const stdin_log = try readLogAlloc(a, log_dir, "stdin.jsonl");
+    defer a.free(stdin_log);
+    {
+        var it = std.mem.splitScalar(u8, stdin_log, '\n');
+        var seen_new = false;
+        while (it.next()) |line| {
+            if (std.mem.indexOf(u8, line, "\"method\":\"session/new\"") == null) continue;
+            seen_new = true;
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+            defer parsed.deinit();
+            const params = parsed.value.object.get("params").?.object;
+            try std.testing.expectEqualStrings(proj_dir, params.get("cwd").?.string);
+            const servers = params.get("mcpServers").?.array.items;
+            try std.testing.expectEqual(@as(usize, 3), servers.len);
+            const names = [_][]const u8{ "kephal", "kephal_browser", "kephal_computer" };
+            const cmds = [_][]const u8{ "mcp", "browser-mcp", "computer-mcp" };
+            for (servers, names, cmds) |s, n, c| {
+                try std.testing.expectEqualStrings(n, s.object.get("name").?.string);
+                try std.testing.expectEqualStrings(self_exe, s.object.get("command").?.string);
+                const args = s.object.get("args").?.array.items;
+                try std.testing.expectEqualStrings(c, args[0].string);
+                try std.testing.expect(std.mem.indexOf(u8, line, tid) != null);
+                const env = s.object.get("env").?.array.items;
+                try std.testing.expectEqualStrings("KEPHAL_WORKSPACE_TOKEN", env[0].object.get("name").?.string);
+                try std.testing.expect(env[0].object.get("value").?.string.len >= 40);
+            }
+        }
+        try std.testing.expect(seen_new);
+        try std.testing.expect(std.mem.indexOf(u8, stdin_log, "\"optionId\":\"opt-once\"") != null);
+        // Per-session model and reasoning level, sent before the prompt.
+        const model_at = std.mem.indexOf(u8, stdin_log, "\"configId\":\"model\",\"value\":\"fake/model-b\"") orelse return error.ModelNotSent;
+        const effort_at = std.mem.indexOf(u8, stdin_log, "\"configId\":\"effort\",\"value\":\"high\"") orelse return error.EffortNotSent;
+        const prompt_at = std.mem.indexOf(u8, stdin_log, "PROMPT_ONE") orelse return error.PromptNotSent;
+        try std.testing.expect(model_at < effort_at and effort_at < prompt_at);
+    }
+
+    // 5. Turn two resumes the bound session and does not open a new one.
+    try tmp.dir.writeFile(io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\nfake" });
+    const png = try std.fs.path.join(a, &.{ root, "shot.png" });
+    defer a.free(png);
+    const s2_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"PROMPT_TWO\",\"Attachments\":[{{\"name\":\"shot.png\",\"path\":\"{s}\",\"sizeBytes\":12}}]}}", .{ tid, png });
+    defer a.free(s2_p);
+    const r2_body = try rpc(a, d, "run.send", s2_p);
+    defer a.free(r2_body);
+    const r2 = try shared.protocol.parse(shared.protocol.Run, a, r2_body);
+    defer r2.deinit();
+    try waitRunState(a, d, r2.value.ID, "completed");
+    {
+        const log2 = try readLogAlloc(a, log_dir, "stdin.jsonl");
+        defer a.free(log2);
+        try std.testing.expectEqual(@as(usize, 1), countOf(log2, "\"method\":\"session/new\""));
+        try std.testing.expectEqual(@as(usize, 1), countOf(log2, "\"method\":\"session/resume\",\"params\":{\"sessionId\":\"ses_fake1\""));
+        try std.testing.expectEqual(@as(usize, 2), countOf(log2, "\"sessionId\":\"ses_fake1\",\"prompt\""));
+        // The image attachment travels as an ACP image content block.
+        try std.testing.expect(std.mem.indexOf(u8, log2, "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgpmYWtl\"}") != null);
+        const tl = blk: {
+            d.actor_mu.lockUncancelable(io);
+            defer d.actor_mu.unlock(io);
+            break :blk try d.store.queryThreadTimelineRaw(tid, 0, 200);
+        };
+        defer a.free(tl);
+        try std.testing.expect(std.mem.indexOf(u8, tl, "second answer") != null);
+        // History that session/resume replays does not enter the timeline twice.
+        try std.testing.expect(std.mem.indexOf(u8, tl, "REPLAYED_HISTORY") == null);
+    }
+
+    // 6. run.cancel ends a turn that the child never answers, and the child process ends.
+    const s3_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"PROMPT_HANG\"}}", .{tid});
+    defer a.free(s3_p);
+    const r3_body = try rpc(a, d, "run.send", s3_p);
+    defer a.free(r3_body);
+    const r3 = try shared.protocol.parse(shared.protocol.Run, a, r3_body);
+    defer r3.deinit();
+    try waitLogContains(a, log_dir, "stdin.jsonl", "PROMPT_HANG");
+    const pid_txt = try readLogAlloc(a, log_dir, "pid");
+    defer a.free(pid_txt);
+    const proc_path = try std.fmt.allocPrint(a, "/proc/{s}", .{std.mem.trim(u8, pid_txt, " \n")});
+    defer a.free(proc_path);
+    _ = try std.Io.Dir.cwd().statFile(io, proc_path, .{});
+    {
+        const can_p = try std.fmt.allocPrint(a, "{{\"RunID\":\"{s}\"}}", .{r3.value.ID});
+        defer a.free(can_p);
+        const body = try rpc(a, d, "run.cancel", can_p);
+        a.free(body);
+    }
+    try waitRunState(a, d, r3.value.ID, "cancelled");
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, proc_path, .{}));
+}

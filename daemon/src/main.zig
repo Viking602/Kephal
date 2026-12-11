@@ -303,6 +303,8 @@ test {
     _ = runtime.pi;
     _ = runtime.dim;
     _ = runtime.acp;
+    _ = runtime.opencode;
+    _ = @import("runtime/opencode_test.zig");
     _ = runtime;
     _ = runtime_executor;
     _ = runtime_thread_lock;

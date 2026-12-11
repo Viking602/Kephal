@@ -358,7 +358,8 @@ pub const Store = struct {
         if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
     }
 
-    /// Insert or update an approval row. The snapshot shows rows in state 'pending'.
+    /// Insert or update one approval row. `cachedApprovals` lists the rows whose
+    /// state is `pending`; any other state takes the row off the approval cards.
     pub fn upsertApproval(self: *Store, id: []const u8, run_id: []const u8, state: []const u8, json_data: []const u8) !void {
         const sql = "INSERT INTO approvals(id,run_id,state,data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, data=excluded.data";
         try self.execWrite(sql, &.{ id, run_id, state }, json_data);
