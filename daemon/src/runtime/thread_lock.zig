@@ -124,7 +124,7 @@ fn formatOwnerJsonAlloc(a: Allocator, meta: OwnerMeta) ![]u8 {
     return rb.buf.toOwnedSlice(a);
 }
 
-fn hashKeyHex(prefix: []const u8, raw: []const u8, out: *[64]u8) []const u8 {
+pub fn hashKeyHex(prefix: []const u8, raw: []const u8, out: *[64]u8) []const u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
     const hex = std.fmt.bytesToHex(digest[0..16], .lower);

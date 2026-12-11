@@ -575,31 +575,79 @@ pub const Store = struct {
         _ = sqlite.sqlite3_step(stmt.?);
     }
 
-    /// Remove a single thread and all its child SQLite records (matching Go `DeleteThread`).
-    pub fn deleteThread(self: *Store, id: []const u8) !void {
-        const exists = try self.getThreadJsonAlloc(id);
-        if (exists) |buf| self.allocator.free(buf) else return error.NotFound;
+    /// Every row a thread owns, children before parents so each statement holds under
+    /// `foreign_keys=ON`. Each statement binds the thread id once, as `?1`.
+    /// Rows of other threads that point at this thread's tasks, runs or artifacts go too.
+    /// `blobs` rows stay: they are content-addressed and shared; only the `thread_blobs` links go.
+    /// DAG history stays: an attempt or node state that used the thread loses the link instead.
+    const thread_owned_rows = [_][]const u8{
+        "DELETE FROM mailbox_notes WHERE sender_thread_id=?1 OR target_thread_id=?1 OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1)",
+        "DELETE FROM messages WHERE sender_thread_id=?1 OR target_thread_id=?1 OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1)",
+        "DELETE FROM reviews WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1) OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1)",
+        "DELETE FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1",
+        "DELETE FROM published_artifacts WHERE thread_id=?1 OR artifact_id IN (SELECT id FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1))",
+        "DELETE FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM outbox WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM leases WHERE thread_id=?1 OR run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM run_usage WHERE thread_id=?1 OR run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "UPDATE dag_node_states SET last_run_id='' WHERE last_run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "UPDATE dag_node_attempts SET thread_id='', run_id='' WHERE thread_id=?1 OR run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM events WHERE thread_id=?1",
+        "DELETE FROM timeline WHERE thread_id=?1",
+        "DELETE FROM timeline_chunks WHERE thread_id=?1",
+        "DELETE FROM thread_blobs WHERE thread_id=?1",
+        "DELETE FROM runs WHERE thread_id=?1",
+        "DELETE FROM threads WHERE id=?1",
+    };
 
-        self.execDeleteBind("DELETE FROM mailbox_notes WHERE sender_thread_id=? OR target_thread_id=?", &.{ id, id });
-        self.execDeleteBind("DELETE FROM messages WHERE sender_thread_id=? OR target_thread_id=?", &.{ id, id });
-        self.execDeleteBind("DELETE FROM reviews WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{id});
-        self.execDeleteBind("DELETE FROM tasks WHERE source_thread_id=? OR target_thread_id=? OR worker_thread_id=?", &.{ id, id, id });
-        self.execDeleteBind("DELETE FROM published_artifacts WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{id});
-        self.execDeleteBind("DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{id});
-        self.execDeleteBind("DELETE FROM outbox WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{id});
-        self.execDeleteBind("DELETE FROM leases WHERE thread_id=? OR run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{ id, id });
-        self.execDeleteBind("DELETE FROM timeline WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM timeline_chunks WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM run_usage WHERE thread_id=? OR run_id IN (SELECT id FROM runs WHERE thread_id=?)", &.{ id, id });
-        self.execDeleteBind("DELETE FROM thread_blobs WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM runs WHERE thread_id=?", &.{id});
-        self.execDeleteBind("DELETE FROM threads WHERE id=?", &.{id});
+    /// Permanently delete one thread and every row it owns, in one transaction.
+    /// A thread with an active run is refused with `error.ThreadRunning` and stays complete.
+    /// Subagent worker threads stay: they are threads of their own in the list.
+    pub fn deleteThread(self: *Store, id: []const u8) !void {
+        try sqlite.exec(self.db, "BEGIN IMMEDIATE");
+        errdefer sqlite.exec(self.db, "ROLLBACK") catch {};
+        if (!try self.hasRow("SELECT 1 FROM threads WHERE id=?1", id)) return error.NotFound;
+        if (try self.hasRow("SELECT 1 FROM runs WHERE thread_id=?1 AND state IN ('dispatching','running','cancelling','needs_reconcile')", id))
+            return error.ThreadRunning;
+        for (thread_owned_rows) |sql| try self.stepBound(sql, id);
+        try sqlite.exec(self.db, "COMMIT");
 
         self.cache.threads.invalidate(self.allocator);
         self.cache.runs.invalidate(self.allocator);
         self.cache.approvals.invalidate(self.allocator);
         self.cache.tasks.invalidate(self.allocator);
+        self.deleteArchiveFile(id);
+    }
+
+    fn hasRow(self: *Store, sql: []const u8, id: []const u8) !bool {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        return switch (sqlite.sqlite3_step(stmt.?)) {
+            sqlite.ROW => true,
+            sqlite.DONE => false,
+            else => error.SqliteStepFailed,
+        };
+    }
+
+    fn stepBound(self: *Store, sql: []const u8, id: []const u8) !void {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// The cold-tier `.karc` copy of a deleted thread's timeline (read by `readArchiveBytesAlloc`).
+    fn deleteArchiveFile(self: *Store, thread_id: []const u8) void {
+        if (self.dir.len == 0 or std.mem.eql(u8, self.dir, ":memory:") or !isSafeArchiveThreadId(thread_id)) return;
+        const fname = std.fmt.allocPrint(self.allocator, "{s}.karc", .{thread_id}) catch return;
+        defer self.allocator.free(fname);
+        const path = std.fs.path.join(self.allocator, &.{ self.dir, "archives", fname }) catch return;
+        defer self.allocator.free(path);
+        std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
     }
 
     /// Remove a project and all its associated threads from SQLite (never touches files on disk).
