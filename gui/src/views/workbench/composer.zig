@@ -1641,7 +1641,12 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         try c.scene.shadow(.{ q[0], q[1] + 10 * c.scale, q[2], q[3] }, 14 * c.scale, glow_col, 15 * c.scale, q, false);
     }
 
-    try b.ui.glass.paintFloatingGlass(c, r, 14, focused);
+    // Keep Composer's Gaussian blur sample footprint below the chat list's clip
+    // boundary (dock.y - 10) so scrolling or streaming chat never invalidates
+    // the Composer's retained backdrop blur cache on every frame.
+    const blur_top = @max(c.layer.clip.y, r.y - 6);
+    const blur_clip = rect(c.layer.clip.x, blur_top, c.layer.clip.w, @max(0, c.layer.clip.bottom() - blur_top));
+    try b.ui.glass.paintFloatingGlassClipped(c, r, 14, focused, blur_clip);
     try marquee.paint(f, r, 14, &s.marquee, marquee_active, false);
     if (s.marquee.focus_alpha < 0.99 and !f.s.dragging_files) {
         try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 14, 1 - s.marquee.focus_alpha);
