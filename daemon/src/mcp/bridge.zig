@@ -62,10 +62,10 @@ const computer_tools = [_]ToolSpec{
 };
 
 const workspace_tools = [_]ToolSpec{
-    .{ .name = "ask_user", .ipc_method = "tool.ask_user", .description = "Ask the user structured clarifying questions via Kephal native interactive card.", .input_schema = "{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\"}},\"required\":[\"questions\"]}" },
+    .{ .name = "ask_user", .ipc_method = "tool.ask_user", .description = "Ask the user structured clarifying questions via Kephal native interactive card. Waits for the answer up to timeout_seconds (default and maximum 600).", .input_schema = "{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"questions\"]}", .timeout_ms = 630_000 },
     .{ .name = "list_agents", .ipc_method = "tool.list_agents", .description = "List available agent runtimes, models, and thinking effort levels.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
-    .{ .name = "delegate_task", .ipc_method = "tool.subagent_start", .description = "Delegate a subtask to a specific coding agent, model, and effort.", .input_schema = "{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"read_only\":{\"type\":\"boolean\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"agent\",\"prompt\"]}" },
-    .{ .name = "subagent_wait", .ipc_method = "tool.subagent_wait", .description = "Wait for delegated background subagents to complete.", .input_schema = "{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_seconds\":{\"type\":\"integer\"}}}", .read_only = true },
+    .{ .name = "delegate_task", .ipc_method = "tool.subagent_start", .description = "Delegate a subtask to a specific coding agent, model, and effort.", .input_schema = "{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"read_only\":{\"type\":\"boolean\"},\"background\":{\"type\":\"boolean\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"agent\",\"prompt\"]}", .timeout_ms = 630_000 },
+    .{ .name = "subagent_wait", .ipc_method = "tool.subagent_wait", .description = "Wait for delegated background subagents to complete.", .input_schema = "{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_seconds\":{\"type\":\"integer\"}}}", .read_only = true, .timeout_ms = 630_000 },
     .{ .name = "subagent_status", .ipc_method = "tool.subagent_status", .description = "Inspect status of delegated subagents.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}", .read_only = true },
     .{ .name = "subagent_followup", .ipc_method = "tool.subagent_followup", .description = "Send a follow-up prompt to a delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"id\",\"prompt\"]}" },
     .{ .name = "subagent_cancel", .ipc_method = "tool.subagent_cancel", .description = "Cancel a running delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}" },
@@ -219,7 +219,7 @@ pub const Bridge = struct {
                 }
                 try pbuf.endObject(self.allocator);
 
-                if (self.callDaemon(spec.?.ipc_method, pbuf.bytes(), 120_000)) |body| {
+                if (self.callDaemon(spec.?.ipc_method, pbuf.bytes(), spec.?.timeout_ms)) |body| {
                     defer self.allocator.free(body);
                     try rb.fieldKey(self.allocator, &first, "result");
                     var rf = true;
