@@ -468,3 +468,60 @@ test "seam: a live DAG run blocks prepare_restart; a draining daemon refuses dag
     defer s2.deinit();
     try std.testing.expectEqualStrings("cancelled", s2.run().state);
 }
+
+/// Runtime stand-in whose turn always completes.
+fn okTurn(_: ?*anyopaque, d: *actor.Daemon, spec: *@import("../runtime/executor.zig").LiveTurnSpec) void {
+    defer {
+        spec.deinit(d.allocator);
+        d.allocator.destroy(spec);
+        _ = d.active_runs.fetchSub(1, .acq_rel);
+    }
+    {
+        d.actor_mu.lockUncancelable(io());
+        defer d.actor_mu.unlock(io());
+        const entry = std.fmt.allocPrint(a, "{{\"ID\":\"{s}-a\",\"RunID\":\"{s}\",\"Seq\":1,\"Kind\":\"assistant\",\"Text\":\"node done\"}}", .{ spec.run_id, spec.run_id }) catch return;
+        defer a.free(entry);
+        const eid = std.fmt.allocPrint(a, "{s}-a", .{spec.run_id}) catch return;
+        defer a.free(eid);
+        d.store.upsertTimelineEntry(eid, spec.thread_id, spec.run_id, 1, entry) catch {};
+        const body = std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"ThreadID\":\"{s}\",\"Kind\":\"agent\",\"State\":\"completed\",\"Epoch\":{d}}}", .{ spec.run_id, spec.thread_id, spec.epoch }) catch return;
+        defer a.free(body);
+        d.store.updateRunJson(spec.run_id, "completed", body) catch {};
+    }
+    // finishThreadLeaseAndDrain takes actor_mu itself.
+    d.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+}
+
+test "seam: thread.delete of a finished DAG node thread keeps the DAG history and clears its link" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    e.d.turn_runner_hook = okTurn;
+    try e.saveWorkflow(
+        \\{"id":"one","nodes":[{"id":"plan","kind":"agent","runner":"codex","prompt":"plan it","outputs":["next"]}],"edges":[]}
+    );
+    const s0 = try e.start("one");
+    defer s0.deinit();
+    const s1 = try e.wait(s0.run().id, 30);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("completed", s1.run().state);
+    const att = s1.parsed.value.attempts.?[0];
+    try std.testing.expect(att.thread_id.len > 0 and att.run_id.len > 0);
+    const del = try e.callf("thread.delete", "{{\"ThreadID\":\"{s}\"}}", .{att.thread_id});
+    a.free(del);
+    {
+        e.d.actor_mu.lockUncancelable(io());
+        defer e.d.actor_mu.unlock(io());
+        try std.testing.expect((try e.d.store.getThreadJsonAlloc(att.thread_id)) == null);
+    }
+    const s2 = try e.get(s0.run().id);
+    defer s2.deinit();
+    try std.testing.expectEqualStrings("completed", s2.run().state);
+    try std.testing.expectEqualStrings("node done", s2.node("plan").last_summary);
+    const att2 = s2.parsed.value.attempts.?[0];
+    try std.testing.expectEqualStrings("", att2.thread_id);
+    try std.testing.expectEqualStrings("", att2.run_id);
+}

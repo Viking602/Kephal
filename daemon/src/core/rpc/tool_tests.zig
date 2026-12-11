@@ -814,3 +814,89 @@ test "seam: a running subagent blocks prepare_restart; a draining daemon refuses
     defer st.deinit(a);
     try std.testing.expect(!st.is_error);
 }
+
+test "seam: thread.delete refuses a thread with a pending ask_user question" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, "/tmp/kephal-m1-ask-delete");
+    defer env.destroy();
+    const t = try env.createThread(env.project_id, "Asker");
+    defer a.free(t);
+    a.free(try env.startRun(t));
+    var b = env.bridge(.workspace, t);
+    defer b.deinit();
+    var call: AskCall = .{ .b = &b, .args = "{\"questions\":[{\"id\":\"q1\",\"question\":\"Keep?\",\"options\":[{\"label\":\"A\"}]}],\"timeout_seconds\":30}" };
+    const th = try std.Thread.spawn(.{}, AskCall.run, .{&call});
+    var ask_id: ?[]u8 = null;
+    var n: usize = 0;
+    while (ask_id == null and n < 2000) : (n += 1) {
+        ask_id = try pendingAskIdAlloc(env);
+        if (ask_id == null) io().sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const id = ask_id orelse {
+        th.join();
+        return error.QuestionNeverShown;
+    };
+    defer a.free(id);
+    const del_args = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\"}}", .{t});
+    defer a.free(del_args);
+    try std.testing.expectError(error.ThreadRunning, env.d.dispatchRpc("thread.delete", "", del_args, false));
+    // The question is still open after the refusal.
+    const still = try pendingAskIdAlloc(env);
+    try std.testing.expect(still != null);
+    if (still) |x| a.free(x);
+    const decide = try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"decline\"}}", .{id});
+    defer a.free(decide);
+    a.free(try env.rpc("approval.decide", decide));
+    th.join();
+    const r = call.reply orelse return error.NoReply;
+    r.deinit(a);
+    env.runner.settle();
+    try std.testing.expect(waitUntil(activeRunsZero, env));
+    // With the run over, the delete goes through and takes the approval row with it.
+    const ok = try env.d.dispatchRpc("thread.delete", "", del_args, false);
+    ok.deinit(env.d.allocator);
+    const gone = try pendingAskIdAlloc(env);
+    try std.testing.expect(gone == null);
+}
+
+test "seam: thread.delete of a subagent parent keeps the child; a deleted child reads as missing" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, "/tmp/kephal-m1-sub-delete");
+    defer env.destroy();
+    const parent = try env.createThread(env.project_id, "Parent");
+    defer a.free(parent);
+    var b = env.bridge(.workspace, parent);
+    defer b.deinit();
+    env.runner.release.store(true, .release);
+    const s = try callTool(&b, "delegate_task", "{\"agent\":\"codex\",\"prompt\":\"short job\",\"timeout_seconds\":30}");
+    defer s.deinit(a);
+    try std.testing.expect(s.has("\"Done\":true"));
+    const id = try firstSubagentId(a, s.text);
+    defer a.free(id);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, s.text, .{});
+    defer parsed.deinit();
+    const child = parsed.value.object.get("Subagents").?.array.items[0].object.get("ThreadID").?.string;
+    try std.testing.expect(waitUntil(activeRunsZero, env));
+
+    const del_parent = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\"}}", .{parent});
+    defer a.free(del_parent);
+    const r1 = try env.d.dispatchRpc("thread.delete", "", del_parent, false);
+    r1.deinit(env.d.allocator);
+    {
+        env.d.actor_mu.lockUncancelable(io());
+        defer env.d.actor_mu.unlock(io());
+        const row = try env.d.store.getThreadJsonAlloc(child);
+        try std.testing.expect(row != null);
+        if (row) |x| a.free(x);
+    }
+    const del_child = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\"}}", .{child});
+    defer a.free(del_child);
+    const r2 = try env.d.dispatchRpc("thread.delete", "", del_child, false);
+    r2.deinit(env.d.allocator);
+    const st_args = try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{id});
+    defer a.free(st_args);
+    const st = try callTool(&b, "subagent_status", st_args);
+    defer st.deinit(a);
+    try std.testing.expect(!st.is_error);
+    try std.testing.expect(st.has("\"State\":\"missing\""));
+}
