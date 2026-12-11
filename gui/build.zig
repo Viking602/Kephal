@@ -85,11 +85,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "../features.zig", .module = kit_features },
         },
     });
-    const kit_format = b.createModule(.{
-        .root_source_file = b.path("third_party/zui_kit/values/format.zig"),
-        .target = target,
-        .optimize = hot_opt,
-    });
 
     const ft_lib = b.option([]const u8, "freetype-import-lib", "Windows FreeType import library");
     const daemon_exe_opt = b.option([]const u8, "daemon-exe", "Path to kephal Go daemon binary for live IPC/desktop tests");
@@ -263,7 +258,6 @@ pub fn build(b: *std.Build) void {
     ui.addImport("kit_selection", kit_selection);
     ui.addImport("kit_popover", kit_popover);
     ui.addImport("kit_appearance", kit_appearance);
-    ui.addImport("kit_format", kit_format);
 
     const ft = b.addTranslateC(.{
         .root_source_file = b.path("src/ui/freetype.h"),
@@ -321,7 +315,6 @@ pub fn build(b: *std.Build) void {
     app_mod.addImport("kit_selection", kit_selection);
     app_mod.addImport("kit_popover", kit_popover);
     app_mod.addImport("kit_appearance", kit_appearance);
-    app_mod.addImport("kit_format", kit_format);
 
     // ── Views (strictly platform-agnostic — no win32/OS imports) ────────────
     // Optimize workbench at hot_opt so chat timeline, markdown flow, and scrolling stay 120 FPS even in fast-build.
@@ -332,7 +325,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = if (std.mem.eql(u8, name, "workbench")) hot_opt else view_opt,
         });
-        inline for (.{ "ui", "core", "rich", "app", "unicode", "kit_selection", "kit_popover", "kit_format" }) |module_name| {
+        inline for (.{ "ui", "core", "rich", "app", "unicode", "kit_selection", "kit_popover" }) |module_name| {
             view.addImport(module_name, app_mod.import_table.get(module_name).?);
         }
         app_mod.addImport(name, view);

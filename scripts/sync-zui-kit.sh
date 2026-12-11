@@ -36,14 +36,6 @@ FILES=(
   src/unicode/word.zig
   src/window/appearance.zig
   src/window/win.h
-  src/loop/darwin.zig
-  src/loop/handle.zig
-  src/loop/root.zig
-  src/text/coretext.zig
-  src/text/directwrite.zig
-  src/text/fontconfig.zig
-  src/units.zig
-  src/values/format.zig
 )
 
 ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"

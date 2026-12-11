@@ -36,11 +36,3 @@ the vendored `features.zig`, with `kit_options` built from the `Features` defaul
 | `unicode/word.zig` | `src/unicode/word.zig` | `f2fb65bfe65b7d14a341f32a413cd5daef7200f1` |
 | `window/appearance.zig` | `src/window/appearance.zig` | `6d0e18358ce9779bae20b76581a666d30d1377bb` |
 | `window/win.h` | `src/window/win.h` | `bade22e5c82e83a8b6b27af6887f172f5c7ea362` |
-| `loop/darwin.zig` | `src/loop/darwin.zig` | `e6d10871d1d6c55854d3e5ad88fdfd32715eb41c` |
-| `loop/handle.zig` | `src/loop/handle.zig` | `bce48e034893c81b5625069f2e8e8d1b634906d5` |
-| `loop/root.zig` | `src/loop/root.zig` | `49ae6a4b9b29b6c517039862cc41862e2b344c0a` |
-| `text/coretext.zig` | `src/text/coretext.zig` | `e35bf4ddb7eb59f40d9ef45c09a4bd8ad9f76c35` |
-| `text/directwrite.zig` | `src/text/directwrite.zig` | `a9a99da04985a125e381854d243d9b493057a3f9` |
-| `text/fontconfig.zig` | `src/text/fontconfig.zig` | `10709a65c6e948f7750a897d4a29ccb97a2211b6` |
-| `units.zig` | `src/units.zig` | `9da7e943f5d5e9758d594ef63cf81761c980cdd8` |
-| `values/format.zig` | `src/values/format.zig` | `b80bd4854dbb82aa2a032cacbabb9a376d04b231` |
