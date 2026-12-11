@@ -4,7 +4,7 @@
 //! - tool.* (collab claims, sibling messages, subagents, ask_user)
 //! - sandbox.* / extensions.* (Skills/Hooks/MCP ONLY; plugins explicitly removed!)
 //! - computer.* (CUA) / browser.* / github.* / judge.* / relay.* / dag.* / tern.* / board.*
-//! - updater.* / storage.* / usage.* / workspace file/diff/git
+//! - storage.* / usage.* / workspace file/diff/git
 const std = @import("std");
 const shared = @import("shared");
 const Store = @import("../store/db.zig").Store;
@@ -16,7 +16,6 @@ const ext_mod = @import("../ext/ext.zig");
 const ExtensionsStore = ext_mod.ExtensionsStore;
 const github = @import("../github/github.zig");
 const judge = @import("../judge/judge.zig");
-const updater = @import("../updater/updater.zig");
 const BrowserManager = @import("../browser/browser.zig").BrowserManager;
 const relay = @import("../relay/relay.zig");
 const workspace = @import("../workspace/workspace.zig");
@@ -33,7 +32,6 @@ pub const Subsystems = struct {
     collab: CollabHub,
     ext: ExtensionsStore,
     browser: BrowserManager,
-    proxy: ?*providers.ProviderProxy = null,
     /// Set by `attach`; handlers in core/rpc/ get it as `rpc.Ctx.daemon`.
     daemon: ?*Daemon = null,
     dag: DagEngine,
@@ -56,7 +54,7 @@ pub const Subsystems = struct {
 
     pub fn deinit(self: *Subsystems) void {
         self.dag.deinit();
-        if (self.proxy) |p| p.stop();
+        providers.stopSharedProxy();
         self.browser.deinit();
         self.ext.deinit();
         self.collab.deinit();
@@ -176,18 +174,6 @@ pub const Subsystems = struct {
         // Board / DAG (tern.* & terminal.* handled directly in Core Actor with live PtyManager)
         if (std.mem.eql(u8, method, "board.list")) {
             return try a.dupe(u8, "{\"project_id\":\"\",\"repo_slug\":\"\",\"gh_available\":true,\"items\":[],\"issues\":[]}");
-        }
-
-        // Updater
-        if (std.mem.eql(u8, method, "updater.status") or
-            std.mem.eql(u8, method, "updater.check") or
-            std.mem.eql(u8, method, "updater.download") or
-            std.mem.eql(u8, method, "updater.cancel") or
-            std.mem.eql(u8, method, "updater.apply") or
-            std.mem.eql(u8, method, "updater.open") or
-            std.mem.eql(u8, method, "updater.open_downloaded"))
-        {
-            return try updater.statusJsonAlloc(a, self.version, "stable");
         }
 
         // Browser Coordinator (accepts both lowercase GUI params and PascalCase legacy params)

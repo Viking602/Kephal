@@ -80,6 +80,7 @@ const WinApi = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn CloseHandle(hObject: Handle) callconv(.winapi) i32;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
     extern "kernel32" fn TerminateProcess(hProcess: std.os.windows.HANDLE, uExitCode: u32) callconv(.winapi) i32;
+    extern "kernel32" fn GetProcessId(Process: std.os.windows.HANDLE) callconv(.winapi) u32;
 } else struct {
     const LOCK_EX: c_int = 2;
     const LOCK_NB: c_int = 4;
@@ -99,14 +100,49 @@ pub fn currentPid() u64 {
     }
 }
 
-/// Terminate a spawned runtime child process reliably on Windows, Linux, and macOS.
+/// Spawn option for runtime children. On POSIX the child leads a new process
+/// group whose id is its pid, so terminateChild reaches every descendant.
+pub const child_pgid: ?std.posix.pid_t = if (builtin.os.tag == .windows) null else 0;
+
+/// Terminate a spawned runtime child and its descendants.
+/// POSIX: signal the process group of a child spawned with child_pgid, and fall
+/// back to the single pid when no such group exists.
+/// Windows: `taskkill /T` walks the tree by parent pid, so it runs before the
+/// child itself is terminated.
 pub fn terminateChild(pid: std.process.Child.Id, force: bool) void {
     if (builtin.os.tag == .windows) {
+        killWindowsTree(pid);
         _ = WinApi.TerminateProcess(pid, 1);
     } else {
         const sig: std.c.SIG = if (force) std.c.SIG.KILL else std.c.SIG.TERM;
-        _ = std.c.kill(pid, sig);
+        if (std.c.kill(-pid, sig) != 0) _ = std.c.kill(pid, sig);
     }
+}
+
+/// SIGKILL the process group of a reaped child after a cancel, so descendants
+/// that ignored SIGTERM do not outlive the run. The kernel keeps the group id
+/// reserved while any member lives, so the id cannot name another group.
+/// No-op on Windows: terminateChild already ended the tree there.
+pub fn killCancelledGroup(pid: std.process.Child.Id) void {
+    if (builtin.os.tag == .windows) return;
+    _ = std.c.kill(-pid, std.c.SIG.KILL);
+}
+
+fn killWindowsTree(handle: std.process.Child.Id) void {
+    if (builtin.os.tag != .windows) return;
+    const win_pid = WinApi.GetProcessId(handle);
+    if (win_pid == 0) return;
+    var buf: [16]u8 = undefined;
+    const pid_str = std.fmt.bufPrint(&buf, "{d}", .{win_pid}) catch return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "taskkill", "/T", "/F", "/PID", pid_str },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .create_no_window = true,
+    }) catch return;
+    _ = child.wait(io) catch {};
 }
 
 fn formatOwnerJsonAlloc(a: Allocator, meta: OwnerMeta) ![]u8 {

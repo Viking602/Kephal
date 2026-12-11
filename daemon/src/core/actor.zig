@@ -20,6 +20,7 @@ const sandbox = @import("../sandbox/sandbox.zig");
 const ext = @import("../ext/ext.zig");
 const cua = @import("../cua/cua.zig");
 const providers_mod = @import("../providers/providers.zig");
+const updater_mod = @import("../updater/updater.zig");
 const relay_mod = @import("../relay/relay.zig");
 const github_mod = @import("../github/github.zig");
 const Allocator = std.mem.Allocator;
@@ -741,7 +742,7 @@ pub const Daemon = struct {
         }
     }
 
-    fn cancelActiveRun(self: *Daemon, run_id: []const u8) void {
+    pub fn cancelActiveRun(self: *Daemon, run_id: []const u8) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.pid_mu.lockUncancelable(io);
         defer self.pid_mu.unlock(io);
@@ -1603,7 +1604,31 @@ pub const Daemon = struct {
         return true;
     }
 
-    fn snapshotSettingsJsonAlloc(self: *Daemon) ![]u8 {
+    /// Work that keeps the daemon busy: runs, DAG runs, terminals, auth jobs, cua installs.
+    fn activeJobCount(self: *Daemon) i64 {
+        var n: i64 = self.active_runs.load(.acquire) + self.active_dag_runs.load(.acquire);
+        n += @intCast(self.pty.activeCount());
+        n += @intCast(self.auth_mgr.runningJobCount());
+        if (cua.installRunning()) n += 1;
+        return n;
+    }
+
+    /// RPCs that start long-lived work. A draining daemon refuses them.
+    fn admitsWork(method: []const u8) bool {
+        const work = [_][]const u8{
+            "run.send",              "run.steer",           "run.promote",
+            "tool.subagent_start",   "tool.subagent_followup", "dag.run.start",
+            "dag.run.resolve",       "tern.spawn",          "tern.reopen",
+            "tern.relaunch",         "tern.pty.attach",     "terminal.attach",
+            "runtime.install",       "runtime.auth.login",  "runtime.auth.logout",
+            "providers.oauth.start", "updater.download",    "computer.install",
+            "computer.update",
+        };
+        for (work) |m| if (std.mem.eql(u8, method, m)) return true;
+        return false;
+    }
+
+    pub fn snapshotSettingsJsonAlloc(self: *Daemon) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
@@ -1669,6 +1694,7 @@ pub const Daemon = struct {
     pub fn dispatchRpc(self: *Daemon, method: []const u8, command_id: []const u8, params_json: []const u8, is_v2: bool) !RpcResult {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
+        if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         // ── 1. Zero-contention PTY & health hot path (no actor_mu, no SQLite F_FULLFSYNC) ──
         if (std.mem.eql(u8, method, "tern.pty.input")) {
@@ -1789,7 +1815,7 @@ pub const Daemon = struct {
             try rb.fieldInt(a, &f, "APILevel", shared.protocol.daemon_api_level);
             const act_runs = self.active_runs.load(.acquire);
             const act_dags = self.active_dag_runs.load(.acquire);
-            try rb.fieldInt(a, &f, "ActiveJobs", act_runs + act_dags);
+            try rb.fieldInt(a, &f, "ActiveJobs", self.activeJobCount());
             try rb.fieldInt(a, &f, "ActiveRuns", act_runs);
             try rb.fieldInt(a, &f, "ActiveDAGRuns", act_dags);
             try rb.fieldInt(a, &f, "ActiveTerminals", @as(i64, @intCast(self.pty.activeCount())));
@@ -1851,6 +1877,16 @@ pub const Daemon = struct {
         }
 
         // ── 2. Slow subprocess / network / filesystem RPCs (short lock only to snapshot config/paths) ──
+        if (std.mem.eql(u8, method, "updater.status") or
+            std.mem.eql(u8, method, "updater.check") or
+            std.mem.eql(u8, method, "updater.download") or
+            std.mem.eql(u8, method, "updater.cancel") or
+            std.mem.eql(u8, method, "updater.apply") or
+            std.mem.eql(u8, method, "updater.open") or
+            std.mem.eql(u8, method, "updater.open_downloaded"))
+        {
+            return .{ .codec = .json, .body = try updater_mod.rpcAlloc(a, method, self.version) };
+        }
         // `thread.generate_title` invokes an external LLM CLI (up to 30s), so it manages
         // its own short lock phases around SQLite reads/writes instead of blocking actor_mu.
         if (std.mem.eql(u8, method, "thread.generate_title")) {
@@ -2243,6 +2279,8 @@ pub const Daemon = struct {
 
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
+        // Checked again under actor_mu: prepare_restart may have run while this call waited.
+        if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         // Idempotent command receipt short-circuit (mutations only; never fsync read-only polls!)
         const use_receipt = command_id.len > 0 and shouldPersistCommandReceipt(method);
@@ -3388,12 +3426,12 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
         }
 
+        // Runs under actor_mu, so no work can start between the idle check and the stop.
         if (std.mem.eql(u8, method, "daemon.prepare_restart")) {
-            const has_work = self.active_runs.load(.acquire) != 0 or
-                self.active_dag_runs.load(.acquire) != 0 or
-                self.pty.activeCount() != 0;
-            if (has_work) return error.DaemonBusy;
+            if (self.activeJobCount() != 0) return error.DaemonBusy;
             self.draining.store(true, .release);
+            self.stopping.store(true, .release);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
 
@@ -4614,4 +4652,37 @@ test "AGY & Pi live steering, run.promote default steer, and run.edit image atta
     try std.testing.expect(std.mem.indexOf(u8, pi_written, "\"type\":\"steer\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, pi_written, "\"message\":\"look at this\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, pi_written, "\"images\":[{\"type\":\"image\"") != null);
+}
+
+test "prepare_restart refuses a busy daemon, then drains and stops in one step" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    // A running auth login counts as work: ping reports it and restart refuses.
+    try d.auth_mgr.jobs.ensureTotalCapacity(a, 1);
+    const job = try a.create(@TypeOf(d.auth_mgr.jobs.get("").?.*));
+    job.* = .{ .mgr = &d.auth_mgr, .runtime = try a.dupe(u8, "codex"), .action = try a.dupe(u8, "login"), .state = try a.dupe(u8, "running") };
+    d.auth_mgr.jobs.putAssumeCapacity(job.runtime, job);
+    const ping = try d.dispatchRpc("ping", "", "", false);
+    defer ping.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, ping.body, "\"ActiveJobs\":1") != null);
+    try std.testing.expectError(error.DaemonBusy, d.dispatchRpc("daemon.prepare_restart", "", "", false));
+    try std.testing.expect(!d.stopping.load(.acquire));
+
+    a.free(job.state);
+    job.state = try a.dupe(u8, "succeeded");
+    _ = d.active_runs.fetchAdd(1, .acq_rel);
+    try std.testing.expectError(error.DaemonBusy, d.dispatchRpc("daemon.prepare_restart", "", "", false));
+    _ = d.active_runs.fetchSub(1, .acq_rel);
+
+    const ok = try d.dispatchRpc("daemon.prepare_restart", "", "", false);
+    defer ok.deinit(a);
+    try std.testing.expect(d.draining.load(.acquire));
+    try std.testing.expect(d.stopping.load(.acquire));
+    // A draining daemon refuses new work and still answers reads.
+    try std.testing.expectError(error.DaemonRestarting, d.dispatchRpc("run.send", "", "{}", false));
+    try std.testing.expectError(error.DaemonRestarting, d.dispatchRpc("runtime.auth.login", "", "{}", false));
+    const ping2 = try d.dispatchRpc("ping", "", "", false);
+    defer ping2.deinit(a);
 }
