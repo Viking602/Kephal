@@ -3,6 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DEV_MODE=0
+SHARED_PREVIEW=0
+FAST_BUILD=""
+CLEAN_CEF=0
 BUILD_DMG=1
 DMG_OUT=""
 APP_DIR=""
@@ -12,6 +15,22 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dev)
       DEV_MODE=1
+      shift
+      ;;
+    --shared|--preview)
+      SHARED_PREVIEW=1
+      shift
+      ;;
+    --fast)
+      FAST_BUILD=1
+      shift
+      ;;
+    --release)
+      FAST_BUILD=0
+      shift
+      ;;
+    --clean-cef)
+      CLEAN_CEF=1
       shift
       ;;
     --no-dmg)
@@ -87,6 +106,12 @@ if [[ "$DEV_MODE" -eq 1 ]]; then
   DMG_PREFIX="Kephal-Dev"
   BUNDLE_ID="dev.kephal.desktop.dev"
   DAEMON_FLAGS=(-Ddev=true)
+elif [[ "$SHARED_PREVIEW" -eq 1 ]]; then
+  BIN_NAME="kephal"
+  DISPLAY_NAME="Kephal Zig"
+  DMG_PREFIX="Kephal-Zig"
+  BUNDLE_ID="dev.kephal.desktop.zig"
+  DAEMON_FLAGS=()
 else
   BIN_NAME="kephal"
   DISPLAY_NAME="Kephal"
@@ -107,22 +132,75 @@ if [[ ! -f "$ICNS_SRC" ]]; then
   exit 1
 fi
 
+if [[ -z "$FAST_BUILD" ]]; then
+  if [[ "${KEPHAL_OPTIMIZE:-}" == "ReleaseFast" ]]; then
+    FAST_BUILD=0
+  elif [[ "$DEV_MODE" -eq 1 || "$SHARED_PREVIEW" -eq 1 ]]; then
+    FAST_BUILD=1
+  else
+    FAST_BUILD=0
+  fi
+fi
+
+if [[ "$FAST_BUILD" -eq 1 ]]; then
+  GUI_FAST_ENV=1
+  DAEMON_OPT="${KEPHAL_DAEMON_OPTIMIZE:-ReleaseSmall}"
+else
+  GUI_FAST_ENV=0
+  DAEMON_OPT="${KEPHAL_DAEMON_OPTIMIZE:-${KEPHAL_OPTIMIZE:-ReleaseFast}}"
+fi
+
+SIGN_IDENTITY="${KEPHAL_SIGN_IDENTITY:--}"
+USE_HARDENED_RUNTIME=0
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  if [[ "${KEPHAL_HARDENED_RUNTIME:-}" == "1" ]] || [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
+    USE_HARDENED_RUNTIME=1
+  fi
+fi
+
 mkdir -p "$MACOS_DIR" "$RES_DIR"
-
-# 1. Build pure-Zig Vulkan/Metal GUI
-KEPHAL_ZIG_TARGET="$ZIG_TARGET" /bin/sh "$ROOT/scripts/build-gui-macos.sh" --gui-only "$MACOS_DIR"
-
-# 2. Build pure-Zig Daemon + CLI + MCP unified binary
 rm -f "$MACOS_DIR/kephal-browser-engine"
+
+# 1. Build pure-Zig GUI, Daemon, and Browser Engine IN PARALLEL across CPU cores.
+PIDS=()
+(
+  KEPHAL_ZIG_TARGET="$ZIG_TARGET" \
+  KEPHAL_GUI_FAST_BUILD="$GUI_FAST_ENV" \
+  KEPHAL_SKIP_CODESIGN=1 \
+    /bin/sh "$ROOT/scripts/build-gui-macos.sh" --gui-only "$MACOS_DIR"
+) &
+PIDS+=($!)
+
 (
   cd "$ROOT/daemon"
-  "${ZIG:-zig}" build -Doptimize=ReleaseFast ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+  "${ZIG:-zig}" build "-Doptimize=${DAEMON_OPT}" ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
   cp -f "zig-out/bin/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
-)
-chmod 0755 "$MACOS_DIR/$BIN_NAME"
+  chmod 0755 "$MACOS_DIR/$BIN_NAME"
+) &
+PIDS+=($!)
 
-# 3. Bundle the pure-Zig CEF 158 browser engine + Spotify CEF framework inside Contents/Helpers
+if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
+  (
+    cd "$ROOT/browser-engine"
+    "${ZIG:-zig}" build -Doptimize=ReleaseFast ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+  ) &
+  PIDS+=($!)
+fi
+
+BUILD_FAILED=0
+for pid in "${PIDS[@]}"; do
+  if ! wait "$pid"; then
+    BUILD_FAILED=1
+  fi
+done
+if [[ "$BUILD_FAILED" -ne 0 ]]; then
+  echo "error: parallel Zig build failed" >&2
+  exit 1
+fi
+
+# 2. Bundle the pure-Zig CEF 158 browser engine + Spotify CEF framework inside Contents/Helpers
 BUNDLED_HELPERS=()
+SKIP_CEF_RESIGN=0
 if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
   CEF_FULL_VERSION="158.0.6+g23f1736+chromium-158.0.8127.89"
   CHROMIUM_BUILD="158.0.8127.89"
@@ -165,17 +243,25 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
 
   HELPERS_DIR="$CONTENTS/Helpers"
   BR_APP="$HELPERS_DIR/Kephal Browser Engine.app"
-  mkdir -p "$BR_APP/Contents/MacOS" "$BR_APP/Contents/Frameworks" "$BR_APP/Contents/Resources"
-
-  (
-    cd "$ROOT/browser-engine"
-    "${ZIG:-zig}" build -Doptimize=ReleaseFast ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
-  )
-  cp -f "$ROOT/browser-engine/zig-out/bin/kephal-browser-engine" "$BR_APP/Contents/MacOS/kephal-browser-engine"
-  chmod 0755 "$BR_APP/Contents/MacOS/kephal-browser-engine"
+  ENGINE_BIN="$ROOT/browser-engine/zig-out/bin/kephal-browser-engine"
   HELPER_BIN="$ROOT/browser-engine/zig-out/bin/kephal-browser-engine-helper"
+  ENGINE_SHA="$(shasum -a 256 "$ENGINE_BIN" | awk '{print $1}')"
+  HELPER_SHA="$(shasum -a 256 "$HELPER_BIN" | awk '{print $1}')"
+  CEF_STAMP="${CEF_FULL_VERSION}|${ENGINE_VER}|${SIGN_IDENTITY}|${USE_HARDENED_RUNTIME}|${ENGINE_SHA}|${HELPER_SHA}"
+  STAMP_FILE="$BR_APP/Contents/Resources/.bundle-stamp"
 
-  cat > "$BR_APP/Contents/Info.plist" <<BRPLIST
+  if [[ "$FAST_BUILD" -eq 1 && "$BUILD_DMG" -eq 0 && "$CLEAN_CEF" -eq 0 \
+        && -f "$STAMP_FILE" \
+        && "$(cat "$STAMP_FILE" 2>/dev/null || true)" == "$CEF_STAMP" \
+        && -f "$BR_APP/Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" \
+        && -f "$BR_APP/Contents/MacOS/kephal-browser-engine" ]]; then
+    SKIP_CEF_RESIGN=1
+  else
+    mkdir -p "$BR_APP/Contents/MacOS" "$BR_APP/Contents/Frameworks" "$BR_APP/Contents/Resources"
+    cp -f "$ENGINE_BIN" "$BR_APP/Contents/MacOS/kephal-browser-engine"
+    chmod 0755 "$BR_APP/Contents/MacOS/kephal-browser-engine"
+
+    cat > "$BR_APP/Contents/Info.plist" <<BRPLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -188,17 +274,17 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
 </dict></plist>
 BRPLIST
 
-  rm -rf "$BR_APP/Contents/Frameworks/Chromium Embedded Framework.framework"
-  cp -cR "$CEF_FW_CACHE" "$BR_APP/Contents/Frameworks/" 2>/dev/null || cp -R "$CEF_FW_CACHE" "$BR_APP/Contents/Frameworks/"
-  for PAIR in ":helper" " (GPU):helper.gpu" " (Renderer):helper.renderer" " (Plugin):helper.plugin" " (Alerts):helper.alerts"; do
-    SUFFIX="${PAIR%%:*}"
-    ID_SUFFIX="${PAIR##*:}"
-    HNAME="Kephal Browser Engine Helper${SUFFIX}"
-    HAPP="$BR_APP/Contents/Frameworks/${HNAME}.app"
-    mkdir -p "$HAPP/Contents/MacOS"
-    cp -f "$HELPER_BIN" "$HAPP/Contents/MacOS/$HNAME"
-    chmod 0755 "$HAPP/Contents/MacOS/$HNAME"
-    cat > "$HAPP/Contents/Info.plist" <<HPLIST
+    rm -rf "$BR_APP/Contents/Frameworks/Chromium Embedded Framework.framework"
+    cp -cR "$CEF_FW_CACHE" "$BR_APP/Contents/Frameworks/" 2>/dev/null || cp -R "$CEF_FW_CACHE" "$BR_APP/Contents/Frameworks/"
+    for PAIR in ":helper" " (GPU):helper.gpu" " (Renderer):helper.renderer" " (Plugin):helper.plugin" " (Alerts):helper.alerts"; do
+      SUFFIX="${PAIR%%:*}"
+      ID_SUFFIX="${PAIR##*:}"
+      HNAME="Kephal Browser Engine Helper${SUFFIX}"
+      HAPP="$BR_APP/Contents/Frameworks/${HNAME}.app"
+      mkdir -p "$HAPP/Contents/MacOS"
+      cp -f "$HELPER_BIN" "$HAPP/Contents/MacOS/$HNAME"
+      chmod 0755 "$HAPP/Contents/MacOS/$HNAME"
+      cat > "$HAPP/Contents/Info.plist" <<HPLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -209,17 +295,19 @@ BRPLIST
   <key>LSUIElement</key><true/>
 </dict></plist>
 HPLIST
-    BUNDLED_HELPERS+=("$HAPP")
-  done
-  rm -f "$BR_APP/engine.json"
-  cat > "$BR_APP/Contents/Resources/engine.json" <<ENGJSON
+      BUNDLED_HELPERS+=("$HAPP")
+    done
+    rm -f "$BR_APP/engine.json"
+    cat > "$BR_APP/Contents/Resources/engine.json" <<ENGJSON
 {
   "version": "${ENGINE_VER}",
   "cef_version": "${CEF_FULL_VERSION}",
   "cef_rel": "Contents/Frameworks"
 }
 ENGJSON
-  xattr -dr com.apple.quarantine "$BR_APP" >/dev/null 2>&1 || true
+    xattr -dr com.apple.quarantine "$BR_APP" >/dev/null 2>&1 || true
+    printf '%s\n' "$CEF_STAMP" > "$STAMP_FILE"
+  fi
 fi
 
 cp -f "$ICNS_SRC" "$RES_DIR/kephal.icns"
@@ -258,14 +346,9 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 PLIST
 
 if command -v codesign >/dev/null 2>&1; then
-  SIGN_IDENTITY="${KEPHAL_SIGN_IDENTITY:--}"
   SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
-  USE_HARDENED_RUNTIME=0
-  if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    if [[ "${KEPHAL_HARDENED_RUNTIME:-}" == "1" ]] || [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
-      USE_HARDENED_RUNTIME=1
-      SIGN_FLAGS+=(--options runtime --timestamp)
-    fi
+  if [[ "$USE_HARDENED_RUNTIME" -eq 1 ]]; then
+    SIGN_FLAGS+=(--options runtime --timestamp)
   fi
 
   TMP_ENTITLEMENTS_DIR=""
@@ -312,7 +395,7 @@ HENTPLIST
     [[ -f "$macos_dylib" ]] && codesign "${SIGN_FLAGS[@]}" "$macos_dylib" >/dev/null
   done
   codesign "${SIGN_FLAGS[@]}" ${MAIN_ENT_FLAGS[@]+"${MAIN_ENT_FLAGS[@]}"} "$MACOS_DIR/kephal-gui" >/dev/null
-  if [[ ${#BUNDLED_HELPERS[@]} -gt 0 ]]; then
+  if [[ "$SKIP_CEF_RESIGN" -eq 0 && ${#BUNDLED_HELPERS[@]} -gt 0 ]]; then
     CEF_FW="$CONTENTS/Helpers/Kephal Browser Engine.app/Contents/Frameworks/Chromium Embedded Framework.framework"
     if [[ -d "$CEF_FW/Libraries" ]]; then
       for cef_lib in "$CEF_FW/Libraries"/*.dylib; do

@@ -117,7 +117,7 @@ pub const VkBackend = struct {
     /// damage. Target.send supplies the acquisition wait and per-image signal.
     pub fn presentCopied(b: *VkBackend, rects: []const vk.VkRectLayerKHR) !void {
         const t = b.target;
-        const index = t.current.?;
+        const index = t.current orelse return error.AcquireFailed;
         try t.send();
         t.current = null;
         t.whole = false;

@@ -1925,6 +1925,10 @@ test "sidebar activity phases gate wakes and report live duration" {
     c.scheduler.window_focused = false;
     try c.beginFrame(240, 200, 1, 10.1);
     try paintMiniArcSpinner(&f, 50, 50, 6);
+    try std.testing.expect(c.needsFrame());
+    c.scheduler.window_visible = false;
+    try c.beginFrame(240, 200, 1, 10.2);
+    try paintMiniArcSpinner(&f, 50, 50, 6);
     try std.testing.expect(!c.needsFrame());
     try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
 }

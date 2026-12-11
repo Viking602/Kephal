@@ -223,7 +223,7 @@ pub const UiContext = struct {
         return if (c.window) |w| @max(w.refreshRate(), 1) else 120;
     }
     pub fn animationRate(c: *const UiContext) u32 {
-        if (!c.scheduler.window_focused) return 0;
+        if (!c.scheduler.window_visible) return 0;
         if ((c.active[0] and !c.scheduler.modal_occludes_workbench) or c.active[1] or c.scheduler.frameRequested()) return c.refreshRate();
         return 0;
     }
@@ -682,7 +682,10 @@ pub const UiContext = struct {
                 c.shift_down = false;
                 try c.feed(.blur);
             },
-            .scroll => |s| c.feed(.{ .scroll = .{ .at = c.logical(s.at), .dy = -s.dy * 40 } }),
+            .scroll => |s| {
+                if (s.dx != 0 or s.dy != 0) try c.feed(.{ .scroll = .{ .at = c.logical(s.at), .dy = -s.dy * 40, .source = if (s.precise) .trackpad else .wheel } });
+                if (s.ended) try c.feed(.{ .end_trackpad = false });
+            },
             .key_down => |k| {
                 c.shift_down = k.shift;
                 return c.feed(.{ .key = .{ .code = @fromBackingInt(@intCast(k.code)), .mods = .{ .ctrl = k.ctrl, .shift = k.shift, .alt = k.alt, .super = k.super } } });
@@ -1027,7 +1030,7 @@ test "rail pill bounds stretch on long jumps, including mid-glide reversals and 
     }
 }
 
-test "settled pointer target requests no frames and unfocused motion has no deadlines or submissions" {
+test "settled pointer target requests no frames, unfocused visible keeps rendering, and occluded motion pauses" {
     const c = try UiContext.init(std.testing.allocator, null);
     defer c.deinit();
     try c.beginFrame(128, 96, 1, 1);
@@ -1049,7 +1052,12 @@ test "settled pointer target requests no frames and unfocused motion has no dead
     try std.testing.expectEqual(@as(f64, 1.0025), c.next_wake_at);
     c.scheduleWake(0);
     try std.testing.expectEqual(@as(f64, 1.001), c.next_wake_at);
+    // Unfocused but still visible on screen continues animating and scheduling wakes.
     c.scheduler.window_focused = false;
+    try std.testing.expectEqual(c.refreshRate(), c.animationRate());
+    try std.testing.expect(c.needsFrame());
+    // Minimized / completely occluded stops animating and schedules no wakes.
+    c.scheduler.window_visible = false;
     try std.testing.expectEqual(0, c.animationRate());
     c.next_wake_at = 0;
     c.scheduleWake(0.033);

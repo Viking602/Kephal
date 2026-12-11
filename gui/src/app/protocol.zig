@@ -298,6 +298,15 @@ pub const RuntimeInfo = struct {
     Launch: ?LaunchPreview = null,
 };
 
+pub const OAuthProviderEntry = struct {
+    id: String = "",
+    name: String = "",
+    connected: bool = false,
+    email: String = "",
+    expires_at: i64 = 0,
+    auth_type: String = "",
+};
+
 pub const AccountInfo = struct {
     logged_in: bool = false,
     auth_method: String = "",
@@ -305,6 +314,7 @@ pub const AccountInfo = struct {
     plan: String = "",
     workspace: String = "",
     endpoint: String = "",
+    oauth_providers: ?[]const OAuthProviderEntry = null,
 };
 
 pub const QuotaInfo = struct {
@@ -770,6 +780,19 @@ pub const RunParams = struct {
     RunID: String = "",
 };
 
+pub const PromoteRunParams = struct {
+    RunID: String = "",
+    Mode: String = "",
+    ActiveRunID: String = "",
+};
+
+pub const EditRunParams = struct {
+    RunID: String = "",
+    ThreadID: String = "",
+    Text: String = "",
+    Attachments: ?[]const Attachment = null,
+};
+
 pub const HistoryParams = struct {
     ThreadID: String = "",
     Before: i64 = 0,
@@ -868,6 +891,7 @@ pub const AuthStatusResponse = struct {
 
 pub const AuthJob = struct {
     runtime: String = "",
+    provider: String = "",
     action: String = "",
     state: String = "",
     message: String = "",
@@ -1358,6 +1382,40 @@ pub const GitRefInfo = struct {
     name: String = "",
     kind: String = "",
     current: bool = false,
+};
+
+pub const GitCommitFile = struct {
+    path: String = "",
+    old_path: String = "",
+    status: String = "",
+    added: i64 = 0,
+    removed: i64 = 0,
+    binary: bool = false,
+};
+
+pub const GitCommitDetail = struct {
+    hash: String = "",
+    short_hash: String = "",
+    parents: ?[]const String = null,
+    author_name: String = "",
+    author_email: String = "",
+    author_unix: i64 = 0,
+    committer_name: String = "",
+    committer_unix: i64 = 0,
+    subject: String = "",
+    body: String = "",
+    refs: ?[]const GitRefInfo = null,
+    files: ?[]const GitCommitFile = null,
+    total_added: i64 = 0,
+    total_removed: i64 = 0,
+};
+
+pub const GitActionResult = struct {
+    dir: String = "",
+    branch: String = "",
+    commit: String = "",
+    detached: bool = false,
+    summary: String = "",
 };
 
 pub const BoardQueryParams = struct {

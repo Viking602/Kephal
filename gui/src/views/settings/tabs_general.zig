@@ -101,7 +101,7 @@ fn appearance(p: *Pane) !void {
         p,
         id("code.font"),
         s.tr(.code_font),
-        s.local("Used for code blocks, inline code, terminal, editor, and file paths. Defaults to system monospace.", "用于代码块、行内代码、终端、编辑器与文件路径；默认使用系统等宽字体。"),
+        s.local("Used for code blocks, inline code, terminal, editor, and file paths. Defaults to JetBrains Mono.", "用于代码块、行内代码、终端、编辑器与文件路径；默认使用 JetBrains Mono。"),
         true,
         true,
     );
@@ -408,6 +408,124 @@ fn findInstallJob(data: *const m.SettingsData, key: m.Str) ?m.protocol.InstallJo
     return map.map.get(key);
 }
 
+fn piOAuthDisplayName(provider_id: m.Str) m.Str {
+    const names = [_]struct { id: m.Str, label: m.Str }{
+        .{ .id = "google-ai-ultra", .label = "Google AI Ultra" },
+        .{ .id = "openai-codex", .label = "OpenAI Codex" },
+        .{ .id = "anthropic", .label = "Anthropic" },
+        .{ .id = "github-copilot", .label = "GitHub Copilot" },
+        .{ .id = "xai", .label = "xAI" },
+        .{ .id = "kimi-coding", .label = "Kimi Coding" },
+        .{ .id = "meta", .label = "Meta (Muse)" },
+        .{ .id = "openrouter", .label = "OpenRouter" },
+        .{ .id = "openai", .label = "OpenAI (ChatGPT)" },
+    };
+    for (names) |item| {
+        if (std.ascii.eqlIgnoreCase(provider_id, item.id)) return item.label;
+    }
+    return provider_id;
+}
+
+const default_pi_oauth_providers = [_]m.protocol.OAuthProviderEntry{
+    .{ .id = "google-ai-ultra", .name = "Google AI Ultra" },
+    .{ .id = "openai-codex", .name = "OpenAI Codex" },
+    .{ .id = "anthropic", .name = "Anthropic" },
+    .{ .id = "github-copilot", .name = "GitHub Copilot" },
+    .{ .id = "xai", .name = "xAI" },
+    .{ .id = "kimi-coding", .name = "Kimi Coding" },
+    .{ .id = "meta", .name = "Meta (Muse)" },
+    .{ .id = "openrouter", .name = "OpenRouter" },
+    .{ .id = "openai", .name = "OpenAI (ChatGPT)" },
+};
+
+fn piOAuthAccountsCard(p: *Pane, account: m.protocol.AccountInfo, auth_job: ?m.protocol.AuthJob) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    const providers = if (account.oauth_providers) |list| (if (list.len > 0) list else &default_pi_oauth_providers) else &default_pi_oauth_providers;
+
+    try p.section(s.local("OAuth accounts", "OAuth 供应商账号"));
+    p.y += 12;
+
+    const active_running = if (auth_job) |j| m.equal(j.state, "running") else false;
+    const active_prov = if (auth_job) |j| j.provider else "";
+    const active_is_logout = if (auth_job) |j| m.equal(j.action, "logout") else false;
+
+    const cols: usize = if (p.body.w >= 480) 2 else 1;
+    var row_r: w.Rect = undefined;
+    for (providers, 0..) |op, idx| {
+        if (idx % cols == 0) row_r = p.spacedRow(52, 8);
+        const cell = l.column(row_r, idx % cols, cols, 10);
+        if (cell.intersect(p.view).isEmpty()) continue;
+
+        const is_busy = active_running and active_prov.len > 0 and std.ascii.eqlIgnoreCase(active_prov, op.id);
+        const is_env = op.connected and std.ascii.eqlIgnoreCase(op.auth_type, "env");
+        const border_col = if (is_busy)
+            ui.theme.withAlpha(pal.accent, 0.45)
+        else if (op.connected)
+            ui.theme.withAlpha(pal.success, 0.30)
+        else
+            ui.glass.glassCardBorder(pal);
+        try c.border(cell, 10, l.glassTint(pal, 0.42, 0.34), border_col, 1 / c.scale);
+
+        const ci = cell.inset(.symmetric(11, 8));
+        const dot_col = if (is_busy) pal.accent else if (op.connected) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.38);
+        try c.box(rect(ci.x, ci.y + 5, 7, 7), 3.5, dot_col);
+
+        const action_lbl = if (is_busy)
+            (if (active_is_logout) s.local("Signing out…", "退出中…") else s.local("Signing in…", "登录中…"))
+        else if (is_env)
+            "ENV"
+        else if (op.connected)
+            s.local("Sign out", "退出")
+        else
+            s.local("Sign in", "登录");
+        const btn_w: f32 = if (is_env) 44 else @min(92, @max(58, try l.buttonWidth(c, action_lbl, null)));
+        const btn_r = rect(ci.right() - btn_w, ci.y + (ci.h - 26) / 2, btn_w, 26);
+
+        const tx = ci.x + 14;
+        const tw = @max(40, btn_r.x - tx - 8);
+        const title = m.fallback(op.name, piOAuthDisplayName(op.id));
+        const sub = if (is_busy)
+            (if (active_is_logout) s.local("Signing out…", "正在退出…") else s.local("Complete sign-in below…", "请在下方完成授权…"))
+        else if (op.connected)
+            (if (op.email.len > 0)
+                op.email
+            else if (is_env)
+                s.local("Environment", "环境变量")
+            else
+                s.local("Connected", "已连接"))
+        else
+            s.local("Not connected", "未连接");
+
+        try c.labelWeight(rect(tx, ci.y, tw, 17), title, 12.5, w.numericWeight(580), pal.text, false);
+        try c.labelStyled(rect(tx, ci.y + 18, tw, 15), sub, .{
+            .px = 11,
+            .color = if (is_busy) pal.accent else if (op.connected) pal.success else pal.text_subtle,
+            .ellipsis = true,
+        });
+
+        if (is_env) {
+            const pill = rect(btn_r.x, btn_r.y + 4, btn_r.w, 18);
+            try c.border(pill, 5, pal.surface, pal.border, 1 / c.scale);
+            try c.labelStyled(pill, "ENV", .{ .px = 10.5, .mono = true, .weight = .medium, .align_x = .center, .color = pal.text_muted });
+        } else if (is_busy) {
+            try w.badge(c, rect(btn_r.x, btn_r.y + 3, btn_r.w, 20), action_lbl, .accent);
+        } else if (op.connected) {
+            if (try l.glassButton(c, m.keyed(id("pi.oauth.logout"), op.id), btn_r, action_lbl, null, !active_running)) {
+                try f.emit(.{ .pi_oauth_logout = op.id });
+            }
+        } else {
+            if (try l.glassButton(c, m.keyed(id("pi.oauth.login"), op.id), btn_r, action_lbl, null, !active_running)) {
+                try f.emit(.{ .pi_oauth_login = op.id });
+            }
+        }
+    }
+    p.y += 4;
+    try p.endSection();
+}
+
 fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
     const f = p.f;
     const c = f.c;
@@ -424,16 +542,22 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
         s.local("Failed", "失败")
     else
         m.fallback(job.state, s.local("Pending", "等待中"));
+    const title_lbl = if (job.provider.len > 0)
+        try f.fmt("{s} · {s}", .{ s.local("Interactive OAuth", "交互式 OAuth 登录"), piOAuthDisplayName(job.provider) })
+    else
+        s.local("Interactive OAuth", "交互式 OAuth 登录");
 
-    const head = try p.flatRow(s.local("Interactive OAuth", "交互式 OAuth 登录"), m.fallback(job.message, s.local("Follow the browser login prompt or paste callback below.", "请在浏览器中完成授权，或在下方粘贴回调码。")), if (running) 172 else 92, 28, job.auth_url.len > 0 or job.user_code.len > 0 or running);
+    const head = try p.flatRow(title_lbl, m.fallback(job.message, s.local("Follow the browser login prompt or paste callback below.", "请在浏览器中完成授权，或在下方粘贴回调码。")), if (running or failed) 172 else 92, 28, running);
     if (!head.intersect(p.view).isEmpty()) {
         try w.badge(c, rect(head.x, head.y + 4, 86, 20), state_lbl, tone);
         if (running and try l.settingsGlassButton(c, m.keyed(id("runtime.auth.cancel"), key), head, s.tr(.cancel), .x, true)) {
             try f.emit(.{ .runtime_auth_cancel = key });
+        } else if (failed and try l.settingsGlassButton(c, m.keyed(id("runtime.auth.cancel"), key), head, s.local("Dismiss", "关闭"), .x, true)) {
+            try f.emit(.{ .runtime_auth_cancel = key });
         }
     }
-    if (job.auth_url.len > 0) {
-        const url_row = try p.flatRow(s.local("Authorization URL", "授权链接"), job.auth_url, 174, 28, job.user_code.len > 0 or running);
+    if (running and job.auth_url.len > 0) {
+        const url_row = try p.flatRow(s.local("Authorization URL", "授权链接"), job.auth_url, 174, 28, true);
         if (!url_row.intersect(p.view).isEmpty()) {
             const half = (url_row.w - 6) / 2;
             if (try l.glassButton(c, m.keyed(id("runtime.auth.open"), key), rect(url_row.x, url_row.y, half, 28), s.local("Open", "打开"), .external_link, true)) {
@@ -444,8 +568,8 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
             }
         }
     }
-    if (job.user_code.len > 0) {
-        const code_row = try p.flatRow(s.local("Device code", "设备验证码"), s.local("Enter this one-time code in the browser.", "在浏览器页面中输入此一次性验证码。"), 186, 28, running);
+    if (running and job.user_code.len > 0) {
+        const code_row = try p.flatRow(s.local("Device code", "设备验证码"), s.local("Enter this one-time code in the browser.", "在浏览器页面中输入此一次性验证码。"), 186, 28, true);
         if (!code_row.intersect(p.view).isEmpty()) {
             const pill = rect(code_row.x, code_row.y, code_row.w - 76, 28);
             try c.border(pill, 7, c.palette.code_bg, c.palette.border, 1 / c.scale);
@@ -583,6 +707,58 @@ fn piSubtabContent(p: *Pane, subtab: usize) !void {
     }
 }
 
+fn friendlyAuthMethod(s: *const m.SettingsState, raw: m.Str) m.Str {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (t.len == 0) return "";
+    if (std.ascii.eqlIgnoreCase(t, "chatgpt") or std.ascii.eqlIgnoreCase(t, "openai")) return s.local("ChatGPT account", "ChatGPT 账号");
+    if (std.ascii.eqlIgnoreCase(t, "oauth") or std.ascii.eqlIgnoreCase(t, "oauth_token")) return s.local("OAuth account", "OAuth 账号");
+    if (std.ascii.eqlIgnoreCase(t, "google")) return s.local("Google account", "Google 账号");
+    if (std.ascii.eqlIgnoreCase(t, "api_key") or std.ascii.eqlIgnoreCase(t, "apikey")) return "API Key";
+    if (std.ascii.eqlIgnoreCase(t, "auth_token")) return "Auth Token";
+    if (std.ascii.eqlIgnoreCase(t, "codex_bridge")) return s.local("Bridged via Codex", "复用 Codex 凭据");
+    if (std.ascii.eqlIgnoreCase(t, "custom_providers")) return s.local("Custom provider", "自定义供应商");
+    return t;
+}
+
+fn formatQuotaReset(f: *m.Frame, s: *const m.SettingsState, resets_at: i64) !m.Str {
+    if (resets_at <= 0) return "";
+    const stamp: i64 = if (resets_at >= 1_000_000_000_000) @divTrunc(resets_at, 1000) else resets_at;
+    const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
+    const diff = stamp - now;
+    if (diff <= 60) return s.local("Resets soon", "即将重置");
+    const mins = @divTrunc(diff, 60);
+    if (mins < 60) return f.fmt("{s} {d}{s}", .{ s.local("Resets in", "约"), mins, s.local("m", " 分钟后重置") });
+    const hours = @divTrunc(mins, 60);
+    const rem_mins = @mod(mins, 60);
+    if (hours < 24) {
+        if (rem_mins > 0) return f.fmt("{s} {d}{s} {d}{s}", .{ s.local("Resets in", "约"), hours, s.local("h", " 小时"), rem_mins, s.local("m", " 分钟后重置") });
+        return f.fmt("{s} {d}{s}", .{ s.local("Resets in", "约"), hours, s.local("h", " 小时后重置") });
+    }
+    const days = @divTrunc(hours, 24);
+    const rem_hours = @mod(hours, 24);
+    if (rem_hours > 0) return f.fmt("{s} {d}{s} {d}{s}", .{ s.local("Resets in", "约"), days, s.local("d", " 天"), rem_hours, s.local("h", " 小时后重置") });
+    return f.fmt("{s} {d}{s}", .{ s.local("Resets in", "约"), days, s.local("d", " 天后重置") });
+}
+
+fn localizedSpeedLabel(s: *const m.SettingsState, tier_id: m.Str, raw_name: m.Str) m.Str {
+    return switch (normalizeSpeedTierIndex(tier_id)) {
+        0 => if (s.language() != .en) "标准" else m.fallback(raw_name, "Standard"),
+        1 => if (s.language() != .en) "快速" else m.fallback(raw_name, "Fast"),
+        2 => if (s.language() != .en) "极速" else m.fallback(raw_name, "Ultrafast"),
+        else => m.fallback(raw_name, tier_id),
+    };
+}
+
+fn localizedSpeedDesc(s: *const m.SettingsState, tier_id: m.Str, raw_desc: m.Str) m.Str {
+    if (s.language() == .en and raw_desc.len > 0) return raw_desc;
+    return switch (normalizeSpeedTierIndex(tier_id)) {
+        0 => s.local("Balanced default inference speed.", "默认均衡响应速度。"),
+        1 => s.local("Faster priority response speed.", "优先加速响应速度。"),
+        2 => s.local("Ultra-fast low-latency inference.", "超快低延迟推理模式。"),
+        else => m.fallback(raw_desc, s.local("Default speed", "默认速度")),
+    };
+}
+
 fn agents(p: *Pane) !void {
     const f = p.f;
     const s = f.s;
@@ -629,6 +805,7 @@ fn agents(p: *Pane) !void {
         pill_r.y += p.start;
         if (!pill_r.intersect(p.view).isEmpty()) {
             try ui.glass.paintLiquidActivePill(c, pill_r, 12, 1);
+            try c.border(pill_r, 12, ui.theme.withAlpha(pal.accent, if (pal.dark) 0.10 else 0.06), ui.theme.withAlpha(pal.accent, if (pal.dark) 0.42 else 0.32), 1 / c.scale);
         }
     }
     for (cards) |maybe_card| {
@@ -645,20 +822,20 @@ fn agents(p: *Pane) !void {
         if (input.focused and c.focus_visible) try c.border(tile, 12, @splat(0), pal.focus, 1 / c.scale);
 
         // Brand rounded square tile (26x26)
-        try c.agentTile(key, rect(tile.x + 8, tile.y + 13, 26, 26), selected);
+        try c.agentTile(key, rect(tile.x + 9, tile.y + 15, 26, 26), selected);
 
-        const detail = tile.inset(.{ .left = 40, .right = 7 });
+        const detail = tile.inset(.{ .left = 42, .right = 8 });
         // Top-right status indicator: circled up-arrow badge when update available, else status dot
         const show_upd = rt.Available and rt.UpdateAvailable and !job_running;
         const ind_w: f32 = if (show_upd) 19 else 10;
-        try c.labelWeight(rect(detail.x, tile.y + 8, @max(20, detail.w - ind_w), 18), name, 13, .semibold, pal.text, false);
+        try c.labelWeight(rect(detail.x, tile.y + 10, @max(20, detail.w - ind_w), 18), name, 13, if (selected) .semibold else .medium, if (selected) pal.text else pal.text_muted, false);
         if (show_upd) {
-            const up_r = rect(tile.right() - 22, tile.y + 9, 15, 15);
+            const up_r = rect(tile.right() - 22, tile.y + 11, 15, 15);
             try c.border(up_r, 7.5, pal.accent_surface, ui.theme.withAlpha(pal.accent, 0.30), 1 / c.scale);
             try c.icon(.arrow_up, l.centered(up_r, 9, 9), pal.accent);
         } else {
             const dot_col = if (job_running) pal.accent else if (rt.Available) pal.success else ui.theme.withAlpha(pal.text_subtle, 0.42);
-            try c.box(rect(tile.right() - 13, tile.y + 14.5, 6, 6), 3, dot_col);
+            try c.box(rect(tile.right() - 13, tile.y + 16.5, 6, 6), 3, dot_col);
         }
 
         // Second line: `{version} · {plan or permission label}` or `未安装`
@@ -676,7 +853,11 @@ fn agents(p: *Pane) !void {
             const ver = shortVersion(rt.Version);
             break :blk if (ver.len > 0) try f.fmt("{s} · {s}", .{ ver, meta }) else meta;
         };
-        try c.label(rect(detail.x, tile.y + 28, detail.w, 16), sub_text, 11.5, if (job_running) pal.accent else pal.text_subtle, false);
+        try c.labelStyled(rect(detail.x, tile.y + 30, detail.w, 16), sub_text, .{
+            .px = 11.5,
+            .color = if (job_running) pal.accent else pal.text_subtle,
+            .ellipsis = true,
+        });
     }
     const slide = try l.PageSlide.begin(c, id("agents.detail.slide"), s.runtime_index, 16, 0.21);
     defer slide.finish(c);
@@ -689,11 +870,13 @@ fn agents(p: *Pane) !void {
     const display_name = agentDisplayName(ridx);
     const rt = runtime(&s.data, key) orelse m.protocol.RuntimeInfo{};
     const auth_job = findAuthJob(&s.data, key);
-    const has_auth_flow = if (auth_job) |j| (j.state.len > 0 or j.auth_url.len > 0 or j.user_code.len > 0 or j.message.len > 0) else false;
+    const has_auth_flow = if (auth_job) |j| (m.equal(j.state, "running") or m.equal(j.state, "failed")) else false;
     const inst_job = findInstallJob(&s.data, key);
     const inst_running = if (inst_job) |j| m.equal(j.state, "running") else false;
     const account = rt.Account orelse m.protocol.AccountInfo{};
     const logged = account.logged_in;
+    const supports_oauth_card = rt.Available and !m.equal(key, "pi") and (rt.Account != null or rt.Quota != null or m.equal(key, "codex") or m.equal(key, "claude") or m.equal(key, "agy") or m.equal(key, "dim"));
+    const is_default_rt = m.equal(s.data.selected_model.provider, key);
 
     // ── 2. Hero Summary Card ──
     const hero_r = p.spacedRow(64, 10);
@@ -707,7 +890,10 @@ fn agents(p: *Pane) !void {
         const btn_y = inner.y + (inner.h - 28) / 2;
 
         const default_button = rect(right_edge - 28, btn_y, 28, 28);
-        if ((try w.iconButton(c, id("runtime.default"), default_button, .star, .{ .tooltip = s.local("Set default", "设为默认") })).clicked) {
+        if ((try w.iconButton(c, id("runtime.default"), default_button, .star, .{
+            .active = is_default_rt,
+            .tooltip = if (is_default_rt) s.local("Default agent", "当前默认") else s.local("Set default", "设为默认"),
+        })).clicked) {
             const current = if (s.data.settings.runtimes) |map| map.map.get(key) orelse m.protocol.RuntimeConfig{} else m.protocol.RuntimeConfig{};
             const effort = try s.editor(m.keyed(m.keyed(id("runtime.effort"), key), current.model), current.effort, false);
             try f.emit(.{ .runtime_set_default = .{ .runtime = key, .model = current.model, .effort = effort.text(), .make_default = true } });
@@ -715,13 +901,11 @@ fn agents(p: *Pane) !void {
         right_edge = default_button.x - 6;
         if (rt.Path.len > 0) {
             const copy_r = rect(right_edge - 28, btn_y, 28, 28);
-            const copy_in = try c.control(m.keyed(id("runtime.path.copy"), key), copy_r, true);
-            if (copy_in.hovered or copy_in.pressed) {
-                try c.border(copy_r, 8, if (copy_in.pressed) pal.surface_pressed else ui.glass.glassHoverBg(pal), ui.glass.glassHoverBorder(pal), 1 / c.scale);
+            if ((try w.iconButton(c, m.keyed(id("runtime.path.copy"), key), copy_r, .copy, .{
+                .tooltip = s.local("Copy path", "复制路径"),
+            })).clicked) {
+                try l.copyText(f, rt.Path);
             }
-            if (copy_in.focused and c.focus_visible) try c.border(copy_r, 8, @splat(0), pal.focus, 1 / c.scale);
-            try c.icon(.copy, l.centered(copy_r, 14, 14), if (copy_in.hovered) pal.accent else pal.icon_muted);
-            if (copy_in.clicked) try l.copyText(f, rt.Path);
             right_edge = copy_r.x - 8;
         }
 
@@ -743,8 +927,9 @@ fn agents(p: *Pane) !void {
             right_edge = upd_r.x - 8;
         }
 
-        const show_auth = rt.Available and (!m.equal(key, "pi") or rt.Account != null);
-        if (show_auth) {
+        // Only place auth button on the hero card when the dedicated Account & quota / Pi multi-OAuth card is absent.
+        const show_hero_auth = !supports_oauth_card and rt.Available and !m.equal(key, "pi");
+        if (show_hero_auth) {
             const auth_lbl = if (logged) s.local("Log out", "退出登录") else s.local("Log in", "登录");
             const auth_w = @min(108, try l.buttonWidth(c, auth_lbl, null));
             const auth_r = rect(right_edge - auth_w, btn_y, auth_w, 28);
@@ -796,19 +981,19 @@ fn agents(p: *Pane) !void {
             try c.label(rect(cx, inner.y + 2, utd_w, 18), utd_str, 11.5, pal.text_subtle, false);
         }
 
-        // Line 2: Monospace binary path (plus account email/plan subtly if available and path empty)
+        // Line 2: Monospace binary path
         const path_text = if (rt.Path.len > 0)
             rt.Path
         else
             s.local("Not detected on PATH — install or pick an executable below.", "未在 PATH 中检测到 — 可直接安装或在下方指定可执行文件路径。");
-        try c.labelStyled(rect(tx, inner.y + 25, max_x - tx, 18), path_text, .{ .px = 12, .mono = true, .color = pal.text_subtle });
+        try c.labelStyled(rect(tx, inner.y + 25, max_x - tx, 18), path_text, .{ .px = 12, .mono = true, .color = pal.text_subtle, .ellipsis = true });
     }
 
-    const supports_oauth_card = rt.Available and !m.equal(key, "pi") and (rt.Account != null or rt.Quota != null or m.equal(key, "codex") or m.equal(key, "claude") or m.equal(key, "agy") or m.equal(key, "dim"));
     if (supports_oauth_card) {
         try p.section(s.local("Account & quota", "账户与配额"));
         {
-            const arow = p.spacedRow(60, 0).inset(.symmetric(2, 14));
+            const arow_outer = p.spacedRow(60, 0);
+            const arow = arow_outer.inset(.symmetric(2, 14));
             const ink = if (logged) pal.success else pal.warning;
             const tile = rect(arow.x, arow.y, 32, 32);
             try c.border(tile, 8, if (logged) pal.success_surface else pal.warning_surface, ui.theme.withAlpha(ink, 0.24), 1 / c.scale);
@@ -819,9 +1004,31 @@ fn agents(p: *Pane) !void {
             const sw_w = if (logged) try l.buttonWidth(c, sw_lbl, null) else @as(f32, 0);
             const right_w = act_w + (if (sw_w > 0) sw_w + 8 else 0);
             const title = if (logged) m.fallback(account.email, m.fallback(account.workspace, display_name)) else s.local("Signed out", "未登录");
-            const detail = if (!logged) s.local("Sign in with local CLI credentials.", "请使用本地 CLI 凭据登录。") else if (account.endpoint.len > 0 and account.auth_method.len > 0) try f.fmt("{s} · {s}", .{ account.auth_method, account.endpoint }) else m.fallback(account.endpoint, m.fallback(account.auth_method, s.local("Signed in via local CLI credentials.", "已通过本地 CLI 凭据登录。")));
-            try c.labelWeight(rect(tile.right() + 11, arow.y, @max(40, arow.w - 43 - right_w - 10), 17), title, 13.5, w.numericWeight(580), pal.text, false);
-            try c.label(rect(tile.right() + 11, arow.y + 17, @max(40, arow.w - 43 - right_w - 10), 15), detail, 12, pal.text_muted, false);
+            const method_lbl = friendlyAuthMethod(s, account.auth_method);
+            const detail = if (!logged)
+                s.local("Sign in with local CLI credentials.", "请使用本地 CLI 凭据登录。")
+            else if (account.endpoint.len > 0 and method_lbl.len > 0)
+                try f.fmt("{s} · {s}", .{ method_lbl, account.endpoint })
+            else if (account.workspace.len > 0 and account.email.len > 0 and !std.ascii.eqlIgnoreCase(account.workspace, account.email))
+                try f.fmt("{s} · {s}", .{ m.fallback(method_lbl, s.local("Signed in", "已登录")), account.workspace })
+            else
+                m.fallback(account.endpoint, m.fallback(method_lbl, s.local("Signed in via local CLI credentials.", "已通过本地 CLI 凭据登录。")));
+            const text_left = tile.right() + 11;
+            const text_max_w = @max(40, arow.w - 43 - right_w - 10);
+            const show_plan = logged and account.plan.len > 0;
+            if (show_plan) {
+                const tm = try c.text.measure(title, .{ .px = 13.5 * c.scale, .weight = w.numericWeight(580) }, 0);
+                const pm = try c.text.measure(account.plan, .{ .px = 11 * c.scale, .weight = .medium }, 0);
+                const pw = @ceil(pm.width / c.scale) + 12;
+                const tw = @min(@max(30, text_max_w - pw - 8), @ceil(tm.width / c.scale) + 2);
+                try c.labelWeight(rect(text_left, arow.y, tw, 17), title, 13.5, w.numericWeight(580), pal.text, false);
+                const pr = rect(text_left + tw + 6, arow.y, pw, 17);
+                try c.border(pr, 5, pal.accent_surface, ui.theme.withAlpha(pal.accent, 0.24), 1 / c.scale);
+                try c.labelWeight(pr, account.plan, 11, .medium, pal.accent, true);
+            } else {
+                try c.labelWeight(rect(text_left, arow.y, text_max_w, 17), title, 13.5, w.numericWeight(580), pal.text, false);
+            }
+            try c.labelStyled(rect(text_left, arow.y + 18, text_max_w, 15), detail, .{ .px = 12, .color = pal.text_muted, .ellipsis = true });
             if (!arow.intersect(p.view).isEmpty()) {
                 if (sw_w > 0) {
                     const sw_r = rect(arow.right() - act_w - 8 - sw_w, arow.y + 2, sw_w, 28);
@@ -834,33 +1041,72 @@ fn agents(p: *Pane) !void {
                     if (try l.accentButton(c, m.keyed(id("runtime.acct.login"), key), act_r, act_lbl, null, true)) try f.emit(.{ .runtime_login = key });
                 }
             }
+            if (rt.Quota != null and !arow_outer.intersect(p.view).isEmpty()) {
+                try c.box(rect(arow_outer.x - 16, arow_outer.bottom() - 1, arow_outer.w + 32, 1), 0, pal.border_subtle);
+            }
         }
         if (rt.Quota) |quota| {
-            if (quota.unlimited or quota.credits.len > 0) try detailPair(p, s.local("Quota", "配额"), if (quota.unlimited) s.local("Unlimited", "无限制") else quota.credits);
             const buckets = quota.buckets orelse &.{};
+            const has_header_val = quota.unlimited or quota.credits.len > 0;
+            if (has_header_val or buckets.len > 0) {
+                const qhdr = p.spacedRow(30, 4).inset(.{ .top = 8, .left = 2, .right = 2 });
+                if (!qhdr.intersect(p.view).isEmpty()) {
+                    try c.labelWeight(rect(qhdr.x, qhdr.y, qhdr.w * 0.45, 18), s.local("Quota", "配额"), 12.5, w.numericWeight(560), pal.text_muted, false);
+                    if (has_header_val) {
+                        const credit_val = if (quota.unlimited)
+                            s.local("Unlimited", "无限制")
+                        else
+                            try f.fmt("{s} {s}", .{ quota.credits, s.local("credits", "额度") });
+                        try c.labelStyled(rect(qhdr.x + qhdr.w * 0.45, qhdr.y, qhdr.w * 0.55, 18), credit_val, .{ .px = 12, .mono = true, .weight = .medium, .align_x = .right, .color = pal.text });
+                    }
+                }
+            }
             if (buckets.len > 0) {
                 const qcols: usize = if (p.body.w >= 460 and buckets.len >= 2) 2 else 1;
                 var qrow: w.Rect = undefined;
                 for (buckets, 0..) |bucket, bi| {
-                    if (bi % qcols == 0) qrow = p.spacedRow(64, 8);
+                    const reset_str = try formatQuotaReset(f, s, bucket.resets_at);
+                    const sub_line = m.fallback(reset_str, bucket.description);
+                    const card_h: f32 = if (sub_line.len > 0) 56 else 44;
+                    if (bi % qcols == 0) qrow = p.spacedRow(card_h, 8);
                     const cell = l.column(qrow, bi % qcols, qcols, 10);
                     if (cell.intersect(p.view).isEmpty()) continue;
                     try c.border(cell, 10, l.glassTint(pal, 0.42, 0.34), ui.glass.glassCardBorder(pal), 1 / c.scale);
-                    const ci = cell.inset(.symmetric(11, 9));
+                    const ci = cell.inset(.symmetric(12, 9));
                     const used: f32 = std.math.clamp(@as(f32, @floatCast(bucket.used_percent)), 0, 100);
                     const rem: f32 = std.math.clamp(100 - used, 0, 100);
-                    const tone: w.Tone = if (rem <= 20) .danger else if (rem <= 45) .warning else .success;
-                    try c.labelWeight(rect(ci.x, ci.y, ci.w - 48, 17), m.fallback(bucket.label, bucket.id), 12, w.numericWeight(560), pal.text, false);
-                    try c.labelStyled(rect(ci.right() - 46, ci.y, 46, 17), try f.fmt("{d}%", .{@as(u8, @intFromFloat(@round(rem)))}), .{ .px = 12, .mono = true, .align_x = .right, .color = pal.text });
-                    try w.progressBar(c, rect(ci.x, ci.y + 23, ci.w, 6), rem / 100, tone);
-                    if (bucket.description.len > 0) {
-                        try c.label(rect(ci.x, ci.y + 33, ci.w, 14), bucket.description, 11, pal.text_subtle, false);
+                    const rem_pct: u8 = @intFromFloat(@round(rem));
+                    const exhausted = rem_pct == 0;
+                    const tone: w.Tone = if (exhausted) .neutral else if (rem <= 20) .danger else if (rem <= 45) .warning else .success;
+                    const pct_col = switch (tone) {
+                        .neutral => pal.text_muted,
+                        .danger => pal.danger,
+                        .warning => pal.warning,
+                        else => pal.success,
+                    };
+                    const pct_str = try f.fmt("{s} {d}%", .{ s.local("Remaining", "剩余"), rem_pct });
+                    try c.labelWeight(rect(ci.x, ci.y, @max(40, ci.w - 84), 16), m.fallback(bucket.label, bucket.id), 12, w.numericWeight(580), if (exhausted) pal.text_muted else pal.text, false);
+                    try c.labelStyled(rect(ci.right() - 82, ci.y, 82, 16), pct_str, .{ .px = 11.5, .mono = true, .weight = .medium, .align_x = .right, .color = pct_col });
+                    const bar_r = rect(ci.x, ci.y + 21, ci.w, 6);
+                    if (exhausted) {
+                        try c.box(bar_r, bar_r.h / 2, ui.theme.withAlpha(pal.text_subtle, if (pal.dark) 0.34 else 0.30));
+                    } else {
+                        try w.progressBar(c, bar_r, rem / 100, tone);
+                    }
+                    if (sub_line.len > 0) {
+                        try c.labelStyled(rect(ci.x, ci.y + 30, ci.w, 14), sub_line, .{ .px = 11, .color = pal.text_subtle, .ellipsis = true });
                     }
                 }
+                p.y += 4;
             }
             if (quota.note.len > 0) try p.note(quota.note);
         }
         try p.endSection();
+    }
+
+    // Pi independent multi-OAuth provider grid (Google AI Ultra, OpenAI Codex, etc.)
+    if (m.equal(key, "pi") and rt.Available) {
+        try piOAuthAccountsCard(p, account, auth_job);
     }
 
     // Interactive OAuth Flow Card (when running/present)
@@ -956,7 +1202,7 @@ fn agents(p: *Pane) !void {
     const model_field = try p.flatRow(
         s.local("Default model", "默认模型"),
         s.local("Used when a new session leaves the model blank; leave empty to use CLI default.", "新建会话未指定模型时默认使用此值，留空则沿用 CLI 默认配置。"),
-        244,
+        @min(290, @max(220, p.body.w * 0.44)),
         30,
         true,
     );
@@ -979,21 +1225,21 @@ fn agents(p: *Pane) !void {
                 const t_fill: ?w.Color = if (ic_col) |col| ui.theme.withAlpha(col, 0.14) else null;
                 const t_rim: ?w.Color = if (ic_col) |col| ui.theme.withAlpha(col, 0.36) else null;
                 try tier_ids.append(c.temp(), opt.tier);
-                try tier_descs.append(c.temp(), m.fallback(opt.description, s.local("Default speed", "默认速度")));
-                try tier_choices.append(c.temp(), .{ .label = m.fallback(opt.name, opt.tier), .icon = ic, .icon_color = ic_col, .tint_fill = t_fill, .tint_rim = t_rim });
+                try tier_descs.append(c.temp(), localizedSpeedDesc(s, opt.tier, opt.description));
+                try tier_choices.append(c.temp(), .{ .label = localizedSpeedLabel(s, opt.tier, opt.name), .icon = ic, .icon_color = ic_col, .tint_fill = t_fill, .tint_rim = t_rim });
             }
         } else {
             try tier_ids.append(c.temp(), "standard");
-            try tier_descs.append(c.temp(), s.local("Default speed", "默认速度"));
-            try tier_choices.append(c.temp(), .{ .label = s.local("Standard", "标准"), .icon = .gauge });
+            try tier_descs.append(c.temp(), localizedSpeedDesc(s, "standard", ""));
+            try tier_choices.append(c.temp(), .{ .label = localizedSpeedLabel(s, "standard", "Standard"), .icon = .gauge });
 
             try tier_ids.append(c.temp(), "fast");
-            try tier_descs.append(c.temp(), s.local("Faster priority response speed.", "优先加速响应速度。"));
-            try tier_choices.append(c.temp(), .{ .label = s.local("Fast", "快速"), .icon = .zap, .icon_color = pal.accent, .tint_fill = ui.theme.withAlpha(pal.accent, 0.14), .tint_rim = ui.theme.withAlpha(pal.accent, 0.36) });
+            try tier_descs.append(c.temp(), localizedSpeedDesc(s, "fast", ""));
+            try tier_choices.append(c.temp(), .{ .label = localizedSpeedLabel(s, "fast", "Fast"), .icon = .zap, .icon_color = pal.accent, .tint_fill = ui.theme.withAlpha(pal.accent, 0.14), .tint_rim = ui.theme.withAlpha(pal.accent, 0.36) });
 
             try tier_ids.append(c.temp(), "ultrafast");
-            try tier_descs.append(c.temp(), s.local("Ultra-fast low-latency inference.", "超快低延迟推理模式。"));
-            try tier_choices.append(c.temp(), .{ .label = s.local("Ultrafast", "极速"), .icon = .rocket, .icon_color = ultra_purple, .tint_fill = ui.theme.withAlpha(ultra_purple, 0.14), .tint_rim = ui.theme.withAlpha(ultra_purple, 0.38) });
+            try tier_descs.append(c.temp(), localizedSpeedDesc(s, "ultrafast", ""));
+            try tier_choices.append(c.temp(), .{ .label = localizedSpeedLabel(s, "ultrafast", "Ultrafast"), .icon = .rocket, .icon_color = ultra_purple, .tint_fill = ui.theme.withAlpha(ultra_purple, 0.14), .tint_rim = ui.theme.withAlpha(ultra_purple, 0.38) });
         }
         const cur_ti: usize = if (advertised_tiers.len > 0)
             l.selected(tier_ids.items, cfg.service_tier)
@@ -1056,13 +1302,20 @@ fn agents(p: *Pane) !void {
 
     // ── 5. Section `运行时` (Runtime) ──
     try p.section(s.local("Runtime", "运行时"));
+    const rt_field_w = @min(460, @max(280, p.body.w * 0.64));
     const exe_key = m.keyed(id("runtime.exe"), key);
     const exe_ed = try s.editor(exe_key, cfg.executable, false);
     const exe_placeholder = if (rt.Path.len > 0)
         try f.fmt("{s}: {s}", .{ s.local("Auto-detected", "已自动检测"), rt.Path })
     else
         try f.fmt("{s} ({s})", .{ s.local("Auto-detect from PATH", "从 PATH 自动检测"), key });
-    const exe_area = try p.flatRow(s.local("Executable path", "可执行文件路径"), "", @min(380, p.body.w * 0.62), 30, true);
+    const exe_area = try p.flatRow(
+        s.local("Executable path", "可执行文件路径"),
+        s.local("Leave empty to auto-detect from PATH.", "留空时自动从 PATH 检测。"),
+        rt_field_w,
+        30,
+        true,
+    );
     if (!exe_area.intersect(p.view).isEmpty()) {
         const browse_lbl = s.local("Browse…", "浏览…");
         const bw_browse = @min(96, try l.buttonWidth(c, browse_lbl, .folder_open));
@@ -1091,7 +1344,7 @@ fn agents(p: *Pane) !void {
     const args_area = try p.flatRow(
         s.local("Extra CLI arguments", "附加启动参数"),
         s.local("Parsed safely into argv tokens without a shell.", "安全拆分为 argv 参数数组直接传递，不经过 shell 解释执行。"),
-        @min(264, p.body.w * 0.48),
+        rt_field_w,
         30,
         true,
     );

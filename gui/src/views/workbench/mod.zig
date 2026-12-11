@@ -86,6 +86,7 @@ pub const WorkbenchAction = union(enum) {
     copy_text: []const u8,
     open_link: []const u8,
     pick_attachments,
+    pick_queue_edit_attachments,
     unarchive_thread: p.ArchiveThreadParams,
     generate_thread_title: []const u8,
     open_project_settings: []const u8,
@@ -105,8 +106,8 @@ pub const WorkbenchAction = union(enum) {
     set_orchestrator: struct { thread_id: []const u8 = "", config: p.OrchestratorConfig },
     set_workspace_mode: []const u8,
     save_draft: struct { thread_id: []const u8 = "", text: []const u8 },
-    edit_queued_run: struct { run_id: []const u8, thread_id: []const u8 = "", text: []const u8 = "" },
-    promote_queued_run: p.RunParams,
+    edit_queued_run: struct { run_id: []const u8, thread_id: []const u8 = "", text: []const u8 = "", attachments: ?[]const p.Attachment = null },
+    promote_queued_run: p.PromoteRunParams,
     retry_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
     continue_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
     install_runtime: []const u8,
@@ -278,13 +279,15 @@ pub const WorkbenchState = struct {
         errdefer prompt.deinit();
         var chrome = try titlebar.State.init(a);
         errdefer chrome.deinit();
+        var timeline = try chat.State.init(a);
+        errdefer timeline.deinit(a);
         var tabs = core.virtual_list.VirtualList.init(a);
         tabs.setEstimatedHeight(46);
         return .{
             .allocator = a,
             .quota_list = .init(a),
             .side = side,
-            .timeline = chat.State.init(a),
+            .timeline = timeline,
             .compose = try composer.State.init(a),
             .chrome = chrome,
             .cli_tab_list = tabs,
@@ -667,11 +670,9 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             s.content_rect = pane;
             if (!pane.isEmpty()) {
                 const dock = composer.bounds(&f, pane);
-                const queued_h = chat.queuedStackHeight(&f);
                 const anchor = try chat.prepare(&f);
                 const plan = try chat.activePlan(&f);
-                try chat.paint(&f, pane, pane.bottom() - dock.y + queued_h + 10, plan != null, anchor);
-                if (queued_h > 0) try chat.paintQueuedStack(&f, rect(dock.x, dock.y - queued_h - 6, dock.w, queued_h));
+                try chat.paint(&f, pane, pane.bottom() - dock.y + 10, plan != null, anchor);
                 try composer.paint(&f, dock);
                 if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
             }

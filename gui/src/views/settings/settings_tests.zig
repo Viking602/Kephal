@@ -1976,3 +1976,51 @@ test "Sandbox rail hides none badge and page renders badges, sections and test p
     try a.frame();
     try expectLabel(a, "Bubblewrap", .{ .px = 11, .mono = true, .weight = .medium });
 }
+
+test "interactive OAuth flow card clears on completion and hides stale URL on failure" {
+    const a = try Tester.init(t.allocator, 1600, 1000, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    a.setView(Harness.paint, &h);
+    h.s.show(.agents);
+
+    // 1. Running OAuth job renders Open/Copy URL buttons and callback input
+    h.s.data.auth_jobs = &.{.{
+        .runtime = "codex",
+        .action = "login",
+        .state = "running",
+        .auth_url = "https://auth.example.test/oauth",
+        .user_code = "ABCD-9999",
+    }};
+    try a.frame();
+    _ = try bounds(a, m.keyed(m.id("runtime.auth.open"), "codex"));
+    _ = try bounds(a, m.keyed(m.id("runtime.auth.cancel"), "codex"));
+
+    // 2. Completed ("succeeded") OAuth job clears the entire flow card (even if stale URL/message present)
+    h.s.data.auth_jobs = &.{.{
+        .runtime = "codex",
+        .action = "login",
+        .state = "succeeded",
+        .message = "Connected",
+        .auth_url = "https://auth.example.test/oauth",
+        .user_code = "ABCD-9999",
+    }};
+    try a.frame();
+    try t.expectError(error.MissingTarget, bounds(a, m.keyed(m.id("runtime.auth.open"), "codex")));
+    try t.expectError(error.MissingTarget, bounds(a, m.keyed(m.id("runtime.auth.cancel"), "codex")));
+
+    // 3. Failed OAuth job shows Dismiss button without leaking stale authorization URL or device code
+    h.s.data.auth_jobs = &.{.{
+        .runtime = "codex",
+        .action = "login",
+        .state = "failed",
+        .message = "Authentication failed.",
+        .auth_url = "https://auth.example.test/oauth",
+        .user_code = "ABCD-9999",
+    }};
+    try a.frame();
+    try t.expectError(error.MissingTarget, bounds(a, m.keyed(m.id("runtime.auth.open"), "codex")));
+    try click(a, m.keyed(m.id("runtime.auth.cancel"), "codex"));
+    try t.expectEqualStrings("codex", h.last.?.runtime_auth_cancel);
+}

@@ -76,6 +76,73 @@ pub const FrameShapes = struct {
     }
 };
 
+pub const CacheKey = struct {
+    width_q: i32,
+    line_q: i32,
+    scale_q: u16,
+    font_sig: u32,
+    content_hash: u64,
+    theme_sig: u64,
+};
+
+pub const CachedFlow = struct {
+    arena: std.heap.ArenaAllocator,
+    key: CacheKey,
+    touched: u64 = 0,
+    bytes: []const u8 = "",
+    rows: []const Row = &.{},
+    fragments: []const Fragment = &.{},
+    height: f32 = 0,
+    first_baseline: f32 = 0,
+    line: f32 = 0,
+
+    pub fn deinit(self: *CachedFlow) void {
+        for (self.fragments) |frag| {
+            var owned = frag.line;
+            owned.deinit();
+        }
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn paint(self: *const CachedFlow, f: *b.Frame, key: u64, selection_id: u64, area: b.R, draw: bool) !f32 {
+        if (!draw) return self.height;
+        const c = f.c;
+        const bounds = b.rect(area.x, area.y, area.w, self.height);
+        if (bounds.isEmpty() or self.rows.len == 0 or self.bytes.len == 0) return self.height;
+        const offscreen = bounds.intersect(c.layer.clip).isEmpty();
+        const sel_active = c.selection.state.anchor != null or c.selection.state.dragging;
+        if (offscreen and !sel_active) return self.height;
+
+        const ta = c.temp();
+        const frags = try ta.alloc(Fragment, self.fragments.len);
+        const refs = &f.s.timeline.shapes;
+        refs.begin(c.serial);
+        try refs.refs.ensureUnusedCapacity(f.s.allocator, self.fragments.len);
+        for (self.fragments, frags) |src, *dst| {
+            dst.* = src;
+            dst.x += area.x;
+            dst.box.x += area.x;
+            dst.box.y += area.y;
+            dst.baseline += area.y;
+            dst.line = src.line.retain();
+            refs.refs.appendAssumeCapacity(dst.line);
+        }
+        var flow = Flow.init(f, key, area, self.line, true);
+        flow.selection_id = selection_id;
+        flow.height = self.height;
+        flow.first_baseline = area.y + self.first_baseline;
+        flow.bytes.items = @constCast(self.bytes);
+        flow.bytes.capacity = self.bytes.len;
+        flow.rows.items = @constCast(self.rows);
+        flow.rows.capacity = self.rows.len;
+        flow.fragments.items = frags;
+        flow.fragments.capacity = frags.len;
+        try flow.paint();
+        return self.height;
+    }
+};
+
 const Run = struct {
     start: usize,
     end: usize,
@@ -180,6 +247,7 @@ pub const Flow = struct {
     area: b.R,
     line: f32,
     draw: bool,
+    capture: bool = false,
     alignment: b.rich.markdown.Alignment = .unspecified,
     bytes: std.ArrayList(u8) = .empty,
     runs: std.ArrayList(Run) = .empty,
@@ -234,7 +302,7 @@ pub const Flow = struct {
             x += before;
             const pad: f32 = if (s.file != null) 21 else if (pill) 5 else 0;
             const w = pad + shaped.width / c.scale + @as(f32, if (pill) 5 else 0);
-            if (commit and flow.draw) {
+            if (commit and (flow.draw or flow.capture)) {
                 const refs = &flow.f.s.timeline.shapes;
                 refs.begin(c.serial);
                 try refs.refs.append(flow.f.s.allocator, shaped);
@@ -270,7 +338,7 @@ pub const Flow = struct {
                 frag.x += shift;
                 frag.box.x += shift;
             }
-            if (flow.draw) try flow.rows.append(c.temp(), .{ .start = start, .first = first, .end = flow.fragments.items.len });
+            if (flow.draw or flow.capture) try flow.rows.append(c.temp(), .{ .start = start, .first = first, .end = flow.fragments.items.len });
             flow.height += flow.line;
         }
         return x;
@@ -387,6 +455,43 @@ pub const Flow = struct {
         c.scene.applyPoseAndOpacity(first, c.scene.clips.items.len, 0, sample.dy * c.scale, 1, 1, 0, 0, sample.alpha);
     }
 
+    pub fn toCached(flow: *const Flow, allocator: A, cache_key: CacheKey, touched: u64) !CachedFlow {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+        const bytes = try aa.dupe(u8, flow.bytes.items);
+        const rows = try aa.dupe(Row, flow.rows.items);
+        const frags = try aa.alloc(Fragment, flow.fragments.items.len);
+        var retained: usize = 0;
+        errdefer for (frags[0..retained]) |frag| {
+            var owned = frag.line;
+            owned.deinit();
+        };
+        for (flow.fragments.items, frags) |src, *dst| {
+            dst.* = src;
+            dst.x -= flow.area.x;
+            dst.box.x -= flow.area.x;
+            dst.box.y -= flow.area.y;
+            dst.baseline -= flow.area.y;
+            if (src.run.style.file) |p| dst.run.style.file = try aa.dupe(u8, p);
+            if (src.run.style.url) |u| dst.run.style.url = try aa.dupe(u8, u);
+            dst.tabbed = if (src.tabbed != null) bytes[src.start..src.end] else null;
+            dst.line = src.line.retain();
+            retained += 1;
+        }
+        return .{
+            .arena = arena,
+            .key = cache_key,
+            .touched = touched,
+            .bytes = bytes,
+            .rows = rows,
+            .fragments = frags,
+            .height = flow.height,
+            .first_baseline = flow.first_baseline - flow.area.y,
+            .line = flow.line,
+        };
+    }
+
     pub fn paint(flow: *Flow) !void {
         if (!flow.draw) return;
         const c = flow.f.c;
@@ -485,19 +590,26 @@ fn visualOrder(fragments: []Fragment, left: f32) void {
 }
 
 fn whitespaceAt(buf: []const u8, at: usize) bool {
-    const len = std.unicode.utf8ByteSequenceLength(buf[at]) catch unreachable;
-    return unicode.isWhitespace(std.unicode.utf8Decode(buf[at..][0..len]) catch unreachable);
+    if (at >= buf.len) return false;
+    const len = std.unicode.utf8ByteSequenceLength(buf[at]) catch return false;
+    if (at + len > buf.len) return false;
+    const cp = std.unicode.utf8Decode(buf[at..][0..len]) catch return false;
+    return unicode.isWhitespace(cp);
 }
 
 fn whitespaceBefore(buf: []const u8, end: usize) bool {
+    if (end == 0 or end > buf.len) return false;
     var at = end - 1;
-    while (buf[at] & 0xc0 == 0x80) at -= 1;
+    while (at > 0 and buf[at] & 0xc0 == 0x80) at -= 1;
     return whitespaceAt(buf, at);
 }
 
 fn gluedToPrevious(bytes: []const u8) bool {
-    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch unreachable;
-    return switch (std.unicode.utf8Decode(bytes[0..len]) catch unreachable) {
+    if (bytes.len == 0) return false;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return false;
+    if (len > bytes.len) return false;
+    const cp = std.unicode.utf8Decode(bytes[0..len]) catch return false;
+    return switch (cp) {
         '，', '。', '：', '；', '！', '？', '）', '》', '】', '、', '」', '』', '〉', '〕', '］', '｝', '．' => true,
         else => false,
     };

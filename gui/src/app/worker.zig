@@ -56,14 +56,33 @@ const Queue = struct {
     }
 };
 
+fn isTerminalInputMethod(method: []const u8) bool {
+    return std.mem.eql(u8, method, "tern.pty.input") or
+        std.mem.eql(u8, method, "terminal.input") or
+        std.mem.eql(u8, method, "tern.pty.resize") or
+        std.mem.eql(u8, method, "terminal.resize");
+}
+
 fn isBackgroundMethod(method: []const u8) bool {
     const bg = [_][]const u8{
         "probe",
         "providers.quotas",
+        "providers.oauth.status",
+        "runtime.auth.status",
+        "runtime.install.status",
         "usage.stats",
+        "storage.stats",
         "updater.status",
+        "computer.status",
+        "computer.list_tools",
         "computer.check_update",
+        "relay.status",
+        "sandbox.config.get",
+        "extensions.get",
         "extensions.plugin.badges",
+        "tern.config.get",
+        "board.list",
+        "dag.studio.get",
         "dag.run.list",
         "extensions.market",
         "extensions.pi_market.search",
@@ -82,6 +101,8 @@ fn isBackgroundMethod(method: []const u8) bool {
     return false;
 }
 
+const Lane = enum { fg, bg, input };
+
 pub const AsyncWorker = struct {
     allocator: Allocator,
     client: rpc.Client,
@@ -89,14 +110,17 @@ pub const AsyncWorker = struct {
     cv: std.Io.Condition = .init,
     pending: Queue = .{},
     bg_pending: Queue = .{},
+    input_pending: Queue = .{},
     ready: Queue = .{},
     stopping: std.atomic.Value(bool) = .init(false),
     notify_on_poll: std.atomic.Value(bool) = .init(false),
     next_ticket: u64 = 1,
     rpc_busy: bool = false,
     bg_busy: bool = false,
+    input_busy: bool = false,
     rpc_thread: std.Thread,
     bg_thread: ?std.Thread,
+    input_thread: ?std.Thread,
     event_thread: ?std.Thread,
     wake_fn: ?WakeFn,
     wake_context: ?*anyopaque,
@@ -114,17 +138,30 @@ pub const AsyncWorker = struct {
         errdefer a.destroy(self);
         const dir = try a.dupe(u8, client.data_dir);
         errdefer a.free(dir);
-        self.* = .{ .allocator = a, .client = .{ .io = client.io, .data_dir = dir, .stop = &self.stopping }, .rpc_thread = undefined, .bg_thread = null, .event_thread = null, .wake_fn = wake_fn, .wake_context = wake_context };
-        self.rpc_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, false });
+        self.* = .{
+            .allocator = a,
+            .client = .{ .io = client.io, .data_dir = dir, .stop = &self.stopping },
+            .rpc_thread = undefined,
+            .bg_thread = null,
+            .input_thread = null,
+            .event_thread = null,
+            .wake_fn = wake_fn,
+            .wake_context = wake_context,
+        };
+        self.rpc_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.fg });
         errdefer {
             self.stop();
             self.rpc_thread.join();
         }
-        // Enable a dedicated background probe lane for full daemon workers so
-        // slow probes (probe/quotas/market/github) never head-of-line block
-        // interactive mutations or snapshots.
-        self.bg_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, true }) else null;
+        // Enable dedicated background-probe and terminal-input lanes for full daemon
+        // workers so slow probes or heavy snapshots never head-of-line block keystrokes.
+        self.bg_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.bg }) else null;
         errdefer if (self.bg_thread) |thread| {
+            self.stop();
+            thread.join();
+        };
+        self.input_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.input }) else null;
+        errdefer if (self.input_thread) |thread| {
             self.stop();
             thread.join();
         };
@@ -144,9 +181,11 @@ pub const AsyncWorker = struct {
         self.stop();
         self.rpc_thread.join();
         if (self.bg_thread) |thread| thread.join();
+        if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
         while (self.pending.pop()) |node| node.deinit();
         while (self.bg_pending.pop()) |node| node.deinit();
+        while (self.input_pending.pop()) |node| node.deinit();
         while (self.ready.pop()) |node| node.deinit();
         self.allocator.free(self.client.data_dir);
         self.allocator.destroy(self);
@@ -172,7 +211,9 @@ pub const AsyncWorker = struct {
         if (self.stopping.load(.acquire)) return error.Stopped;
         node.ticket = self.next_ticket;
         self.next_ticket += 1;
-        if (self.bg_thread != null and !streaming and isBackgroundMethod(method)) {
+        if (self.input_thread != null and !streaming and isTerminalInputMethod(method)) {
+            self.input_pending.push(node);
+        } else if (self.bg_thread != null and !streaming and isBackgroundMethod(method)) {
             self.bg_pending.push(node);
         } else {
             self.pending.push(node);
@@ -211,10 +252,18 @@ pub const AsyncWorker = struct {
         if (needs_wake) if (self.wake_fn) |wake| wake(self.wake_context);
     }
 
-    fn rpcLoop(self: *AsyncWorker, background: bool) void {
+    fn rpcLoop(self: *AsyncWorker, lane: Lane) void {
         const io = self.client.io;
-        const queue = if (background) &self.bg_pending else &self.pending;
-        const busy = if (background) &self.bg_busy else &self.rpc_busy;
+        const queue = switch (lane) {
+            .fg => &self.pending,
+            .bg => &self.bg_pending,
+            .input => &self.input_pending,
+        };
+        const busy = switch (lane) {
+            .fg => &self.rpc_busy,
+            .bg => &self.bg_busy,
+            .input => &self.input_busy,
+        };
         while (true) {
             self.mutex.lockUncancelable(io);
             while (queue.head == null and !self.stopping.load(.acquire))
@@ -237,7 +286,7 @@ pub const AsyncWorker = struct {
         const io = self.client.io;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        while (self.rpc_busy or self.pending.head != null) self.cv.waitUncancelable(io, &self.mutex);
+        while (self.rpc_busy or self.pending.head != null or self.input_busy or self.input_pending.head != null) self.cv.waitUncancelable(io, &self.mutex);
     }
     fn deliverStream(self: *AsyncWorker, result: rpc.CallResult) !void {
         const io = self.client.io;

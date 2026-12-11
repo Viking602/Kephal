@@ -1148,7 +1148,11 @@ test "Files and changes navigate full-width at narrow and wide sizes" {
     try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
     t.ctx.scheduler.window_focused = false;
     try t.advance(4);
+    try expect(t.frameRequested() and t.ctx.next_wake_at == 0);
+    t.ctx.scheduler.window_visible = false;
+    try t.advance(4);
     try expect(!t.frameRequested() and t.ctx.next_wake_at == 0);
+    t.ctx.scheduler.window_visible = true;
     t.ctx.scheduler.window_focused = true;
     t.ctx.scheduler.reduce_motion = true;
     try t.advance(4);

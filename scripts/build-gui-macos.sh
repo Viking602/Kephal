@@ -31,7 +31,11 @@ esac
 
 (
     cd "$root/gui"
-    set -- build gui -Doptimize=ReleaseFast --search-prefix "$prefix"
+    if [ "${KEPHAL_GUI_FAST_BUILD:-0}" = "1" ]; then
+        set -- build gui -Dfast-build=true --search-prefix "$prefix"
+    else
+        set -- build gui "-Doptimize=${KEPHAL_OPTIMIZE:-ReleaseFast}" --search-prefix "$prefix"
+    fi
     if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
         set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
     fi
@@ -47,7 +51,9 @@ linked_molten=$(otool -L "$destination/kephal-gui" | awk '$1 ~ /(^|\/)libMoltenV
 if [ -n "$linked_molten" ] && [ "$linked_molten" != @executable_path/libMoltenVK.dylib ]; then
     install_name_tool -change "$linked_molten" @executable_path/libMoltenVK.dylib "$destination/kephal-gui"
 fi
-codesign --force --sign - "$destination/libMoltenVK.dylib"
+if [ "${KEPHAL_SKIP_CODESIGN:-0}" != "1" ]; then
+    codesign --force --sign - "$destination/libMoltenVK.dylib"
+fi
 # Bundle non-system dynamic libraries (e.g., Homebrew freetype/harfbuzz and their
 # transitive deps) into libs/ with explicit @executable_path/libs/<name> install names
 # so Kephal.app is self-contained on any Mac without touching Apple system frameworks.
@@ -75,9 +81,11 @@ while [ -s "$queue_file" ]; do
         install_name_tool -change "$dep" "@executable_path/libs/$base" "$current"
     done
 done
-for bundled in "$libs_dir"/*.dylib; do
-    [ -f "$bundled" ] && codesign --force --sign - "$bundled"
-done
+if [ "${KEPHAL_SKIP_CODESIGN:-0}" != "1" ]; then
+    for bundled in "$libs_dir"/*.dylib; do
+        [ -f "$bundled" ] && codesign --force --sign - "$bundled"
+    done
+fi
 # Bundle libghostty-vt.dylib beside kephal-gui when available so the built-in
 # terminal works out of the box.
 ghostty_lib="${KEPHAL_GHOSTTY_VT_LIB:-}"
@@ -96,13 +104,17 @@ if [ -n "$ghostty_lib" ] && [ -f "$ghostty_lib" ]; then
     fi
     chmod u+w "$destination/libghostty-vt.dylib"
     install_name_tool -id @executable_path/libghostty-vt.dylib "$destination/libghostty-vt.dylib"
-    codesign --force --sign - "$destination/libghostty-vt.dylib"
+    if [ "${KEPHAL_SKIP_CODESIGN:-0}" != "1" ]; then
+        codesign --force --sign - "$destination/libghostty-vt.dylib"
+    fi
 fi
-codesign --force --sign - "$destination/kephal-gui"
+if [ "${KEPHAL_SKIP_CODESIGN:-0}" != "1" ]; then
+    codesign --force --sign - "$destination/kephal-gui"
+fi
 if [ "$gui_only" = false ]; then
     (
         cd "$root/daemon"
-        set -- build -Doptimize=ReleaseFast
+        set -- build "-Doptimize=${KEPHAL_DAEMON_OPTIMIZE:-${KEPHAL_OPTIMIZE:-ReleaseFast}}"
         if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
             set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
         fi

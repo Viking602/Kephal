@@ -18,7 +18,11 @@ destination=$(cd "$destination" && pwd)
 export ZUI_VULKAN_INCLUDE="${ZUI_VULKAN_INCLUDE:-/usr/include}"
 (
     cd "$root/gui"
-    set -- build gui -Doptimize=ReleaseSafe
+    if [ "${KEPHAL_GUI_FAST_BUILD:-0}" = "1" ]; then
+        set -- build gui -Dfast-build=true
+    else
+        set -- build gui "-Doptimize=${KEPHAL_OPTIMIZE:-ReleaseSafe}"
+    fi
     if [ -n "${KEPHAL_ZIG_TARGET:-}" ]; then
         set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
     fi

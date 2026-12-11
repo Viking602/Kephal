@@ -8,10 +8,46 @@ const data = @import("data.zig");
 const platform = root.ui.platform;
 const Str = root.Str;
 const same = wb.same;
+fn inferAttachmentMime(path: Str) Str {
+    const ext = std.fs.path.extension(path);
+    if (std.ascii.eqlIgnoreCase(ext, ".png")) return "image/png";
+    if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
+    if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
+    if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
+    if (std.ascii.eqlIgnoreCase(ext, ".bmp")) return "image/bmp";
+    if (std.ascii.eqlIgnoreCase(ext, ".svg")) return "image/svg+xml";
+    if (std.ascii.eqlIgnoreCase(ext, ".pdf")) return "application/pdf";
+    return "";
+}
+
 pub fn attach(d: *D, path: Str) !void {
+    if (d.work.timeline.queue_edit.isActive()) {
+        return attachToQueueEdit(d, path);
+    }
+    return attachToComposer(d, path);
+}
+
+pub fn attachToComposer(d: *D, path: Str) !void {
     if (d.work.compose.current == null) return error.NoActiveComposer;
     const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
-    try d.work.compose.addAttachment(.{ .path = path, .name = std.fs.path.basename(path), .sizeBytes = @intCast(stat.size) });
+    try d.work.compose.addAttachment(.{
+        .path = path,
+        .name = std.fs.path.basename(path),
+        .mimeType = inferAttachmentMime(path),
+        .sizeBytes = @intCast(stat.size),
+    });
+    d.c.requestFrame();
+}
+
+pub fn attachToQueueEdit(d: *D, path: Str) !void {
+    if (!d.work.timeline.queue_edit.isActive()) return;
+    const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
+    try d.work.timeline.queue_edit.addAttachment(.{
+        .path = path,
+        .name = std.fs.path.basename(path),
+        .mimeType = inferAttachmentMime(path),
+        .sizeBytes = @intCast(stat.size),
+    });
     d.c.requestFrame();
 }
 fn projectSelect(d: *D, id: Str) !void {
@@ -115,7 +151,7 @@ fn openChatLink(d: *D, url: Str) !void {
 pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
     switch (action) {
         .nav_back, .nav_forward => return,
-        .request_mermaid_bitmap, .set_favorite_model, .restart_daemon, .pick_attachments, .copy_text => {},
+        .request_mermaid_bitmap, .set_favorite_model, .restart_daemon, .pick_attachments, .pick_queue_edit_attachments, .copy_text => {},
         .rename_thread, .archive_thread, .delete_thread, .unarchive_thread, .generate_thread_title, .cancel_run => {},
         .decide_approval, .answer_ask_user, .refresh_quotas, .checkout_branch, .create_branch, .invoke_plugin_command => {},
         .set_permission_mode, .set_service_tier, .set_orchestrator, .save_draft, .edit_queued_run, .promote_queued_run => {},
@@ -193,7 +229,15 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .switch_theme_preset => |v| appearance(d, v, null, null),
         .set_cli_mode => |cli| try d.setCLIMode(cli),
         .cli_spawn => |v| {
-            try d.rpc("tern.spawn", .{ .project_id = v.project_id, .agent_kind = v.agent, .initial_prompt = if (v.prompt.len != 0) v.prompt else null });
+            const known = data.hasKnownTerminalSize(d);
+            const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
+            try d.rpc("tern.spawn", .{
+                .project_id = v.project_id,
+                .agent_kind = v.agent,
+                .initial_prompt = if (v.prompt.len != 0) v.prompt else null,
+                .cols = if (known) @as(?u16, sz.Cols) else null,
+                .rows = if (known) @as(?u16, sz.Rows) else null,
+            });
             d.work.cli_composing = false;
         },
         .cli_select_tab => |id| {
@@ -214,7 +258,15 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 try data.syncTerminal(d);
             }
         },
-        .cli_reopen_tab => |id| try d.rpc("tern.reopen", .{ .block_id = id }),
+        .cli_reopen_tab => |id| {
+            const known = data.hasKnownTerminalSize(d);
+            const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
+            try d.rpc("tern.reopen", .{
+                .block_id = id,
+                .cols = if (known) @as(?u16, sz.Cols) else null,
+                .rows = if (known) @as(?u16, sz.Rows) else null,
+            });
+        },
         .open_terminal_settings => try d.settingsTab(.cli_terminal),
         .toggle_drawer => try d.toggleDrawer(),
         .open_changes => |file_path| {
@@ -267,12 +319,15 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 for (files) |f| d.a.free(f);
                 if (files.len > 0) d.a.free(files);
             }
-            if (files.len > 0) {
-                for (files) |path| try attach(d, path);
-            } else if (try platform.selectPath(d.a, d.window, .file)) |path| {
-                defer d.a.free(path);
-                try attach(d, path);
+            for (files) |path| try attachToComposer(d, path);
+        },
+        .pick_queue_edit_attachments => {
+            const files = try platform.selectFiles(d.a, d.window);
+            defer {
+                for (files) |f| d.a.free(f);
+                if (files.len > 0) d.a.free(files);
             }
+            for (files) |path| try attachToQueueEdit(d, path);
         },
         .unarchive_thread => |v| try d.rpc("thread.unarchive", .{ .ThreadID = v.ThreadID }),
         .generate_thread_title => |tid| try d.rpc("thread.generate_title", .{ .ThreadID = tid, .Force = true }),
@@ -361,7 +416,12 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
             if (tid.len > 0) try d.rpc("draft.save", .{ .ThreadID = tid, .Text = v.text });
         },
-        .edit_queued_run => |v| try d.rpc("run.edit", .{ .RunID = v.run_id, .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .Text = v.text }),
+        .edit_queued_run => |v| try d.rpc("run.edit", p.EditRunParams{
+            .RunID = v.run_id,
+            .ThreadID = wb.fallback(v.thread_id, d.store.active_thread),
+            .Text = v.text,
+            .Attachments = v.attachments,
+        }),
         .promote_queued_run => |v| try d.rpc("run.promote", v),
         .retry_turn => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
@@ -397,7 +457,11 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 const full = try std.fs.path.join(d.a, &.{ attach_dir, fname });
                 defer d.a.free(full);
                 try std.Io.Dir.cwd().writeFile(d.io, .{ .sub_path = full, .data = png });
-                try attach(d, full);
+                if (d.work.timeline.queue_edit.isActive() and d.c.layout.focused == wb.id("queued.edit.editor")) {
+                    try attachToQueueEdit(d, full);
+                } else {
+                    try attachToComposer(d, full);
+                }
             }
         },
         .preview_local_web => |path| {
@@ -550,7 +614,10 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
         if (models != .array) return error.InvalidModels;
         var merged = std.json.Array.init(a);
         for (models.array.items) |model| {
-            const key = model.object.get("id").?.string;
+            if (model != .object) continue;
+            const key_val = model.object.get("id") orelse continue;
+            if (key_val != .string) continue;
+            const key = key_val.string;
             var row: std.json.Value = .{ .object = .empty };
             // Preserve extensions attached to model records from both sources.
             for ([_]?std.json.Value{ staged, entry.object.get("models") }) |source| {
@@ -730,6 +797,8 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .updater_open_downloaded => |v| return d.rpc("updater.open_downloaded", .{ .Reveal = v.reveal }),
         .runtime_login => |s| return d.rpc("runtime.auth.login", .{ .Runtime = s }),
         .runtime_logout => |s| return d.rpc("runtime.auth.logout", .{ .Runtime = s }),
+        .pi_oauth_login => |prov| return d.rpc("runtime.auth.login", .{ .Runtime = "pi", .Provider = prov }),
+        .pi_oauth_logout => |prov| return d.rpc("runtime.auth.logout", .{ .Runtime = "pi", .Provider = prov }),
         .runtime_install => |s| return d.rpc("runtime.install", .{ .Runtime = s }),
         .runtime_install_method => |v| return d.rpc("runtime.install", .{ .Runtime = v.runtime, .Method = v.method, .Upgrade = v.upgrade }),
         .runtime_install_cancel => |s| return d.rpc("runtime.install.cancel", .{ .Runtime = s }),
@@ -1093,7 +1162,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .git_log_query => |v| try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Branch = v.branch, .Query = v.query, .Skip = v.skip, .FirstParent = v.first_parent, .IncludeBranches = true }),
         .git_op => |v| {
             switch (v.op) {
-                .create_branch => try d.rpc("git.checkout", .{ .ThreadID = tid, .ProjectID = pid, .Branch = v.name, .Create = true, .Remote = false }),
+                .create_branch => try d.rpc("git.checkout", .{ .ThreadID = tid, .ProjectID = pid, .Branch = v.name, .StartPoint = v.target, .Create = true, .Remote = false }),
                 .rename_branch => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "rename_branch", .Target = v.target, .NewName = v.name }),
                 .create_tag => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "create_tag", .Target = v.target, .NewName = v.name }),
                 .delete_tag => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "delete_tag", .Target = wb.fallback(v.name, v.target) }),
@@ -1104,7 +1173,13 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
                 .restore_file => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = "restore_file", .Target = v.target, .Path = v.name }),
                 else => try d.rpc("git.action", .{ .ThreadID = tid, .ProjectID = pid, .Action = @tagName(v.op), .Target = v.target, .Name = v.name }),
             }
-            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .IncludeBranches = true });
+            const keep_branch = if (v.op == .delete_branch and std.mem.eql(u8, d.pane.git.log.branch_filter, v.target))
+                ""
+            else if (v.op == .rename_branch and std.mem.eql(u8, d.pane.git.log.branch_filter, v.target))
+                v.name
+            else
+                d.pane.git.log.branch_filter;
+            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Branch = keep_branch, .FirstParent = d.pane.git.first_parent, .IncludeBranches = true });
         },
         .github_query => |v| try d.rpc(if (v.kind == .issues) "github.issue.list" else "github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = v.state, .Query = v.query }),
         .github_refresh => |kind| try d.rpc(if (kind == .issues) "github.issue.list" else "github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = @tagName(d.pane.git.hub_state) }),
@@ -1196,7 +1271,13 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .terminal_restart => {
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.reopen", .{ .block_id = id });
+                const known = data.hasKnownTerminalSize(d);
+                const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
+                try d.rpc("tern.reopen", .{
+                    .block_id = id,
+                    .cols = if (known) @as(?u16, sz.Cols) else null,
+                    .rows = if (known) @as(?u16, sz.Rows) else null,
+                });
             } else if (d.terminalVisible() and d.terminal_ready) {
                 try d.rpc("terminal.stop", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment });
             } else try data.syncTerminal(d);

@@ -266,10 +266,20 @@ pub const ImageCache = struct {
                 } else entry.retry_after = c.now + 2;
                 continue;
             }
+            if (item.width == 0 or item.height == 0) {
+                entry.retry_after = c.now + 5;
+                continue;
+            }
+            if (r.cb == null) r.begin() catch {
+                entry.retry_after = c.now + 2;
+                continue;
+            };
+            const handle = r.uploadImage(0, item.width, item.height, 2, .{ .x = 0, .y = 0, .w = item.width, .h = item.height }, item.pixels, @as(usize, item.width) * 4) catch {
+                entry.retry_after = c.now + 5;
+                continue;
+            };
             entry.remote_retry_delay = 8;
             entry.retry_after = 0;
-            if (r.cb == null) try r.begin();
-            const handle = try r.uploadImage(0, item.width, item.height, 2, .{ .x = 0, .y = 0, .w = item.width, .h = item.height }, item.pixels, @as(usize, item.width) * 4);
             entry.textures[idx] = .{
                 .handle = handle,
                 .width = item.width,

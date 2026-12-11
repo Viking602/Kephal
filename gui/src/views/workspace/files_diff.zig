@@ -370,12 +370,13 @@ const Scope = struct {
 };
 const Window = struct { first: usize, last: usize, offset: f32 };
 fn visibleRows(c: *C, r: Rect, id: u64, count: usize, height: f32, scroll: *f32) Window {
+    if (height <= 0 or !std.math.isFinite(height)) return .{ .first = 0, .last = 0, .offset = 0 };
     for (c.events.items) |event| if (event.target == id and event.input == .scroll) {
         scroll.* += event.input.scroll.dy;
     };
-    scroll.* = std.math.clamp(scroll.*, 0, @max(0, n(count) * height - r.h));
-    const first: usize = @min(count, @as(usize, @intFromFloat(@floor(scroll.* / height))));
-    const last: usize = @min(count, @as(usize, @intFromFloat(@ceil((scroll.* + r.h) / height))));
+    scroll.* = std.math.clamp(scroll.*, 0, @max(0, n(count) * height - @max(0, r.h)));
+    const first: usize = @min(count, @as(usize, @intFromFloat(@max(0, @floor(scroll.* / height)))));
+    const last: usize = @min(count, @as(usize, @intFromFloat(@max(0, @ceil((scroll.* + @max(0, r.h)) / height)))));
     return .{ .first = first, .last = last, .offset = n(first) * height - scroll.* };
 }
 

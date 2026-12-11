@@ -39,29 +39,40 @@ fn word(comptime T: type, at: usize) T {
     return std.mem.readInt(T, icons_zip[at..][0..@sizeOf(T)], .little);
 }
 const eocd = icons_zip.len - 22;
-pub const entry_count = word(u16, eocd + 10);
-// The fixed, embedded archive is sorted. Index its central directory at compile
-// time so lookups perform a binary search without a process-wide mutable cache.
-const directory = blk: {
-    @setEvalBranchQuota(500000);
-    if (word(u32, eocd) != 0x06054b50) @compileError("invalid embedded ZIP");
-    var offsets: [entry_count]u32 = undefined;
+pub const entry_count: usize = word(u16, eocd + 10);
+// The fixed, embedded archive is sorted. Index its central directory lazily on
+// first lookup (~5 microseconds at runtime) instead of scanning 2.6 MiB inside
+// comptime Sema on every build.
+var dir_state: std.atomic.Value(u8) = .init(0);
+var dir_offsets: [entry_count]u32 = undefined;
+fn initDirectory() void {
+    if (word(u32, eocd) != 0x06054b50) @panic("invalid embedded ZIP");
     var at: usize = word(u32, eocd + 16);
-    for (&offsets) |*off| {
-        if (word(u32, at) != 0x02014b50) @compileError("invalid central directory");
+    for (&dir_offsets) |*off| {
+        if (word(u32, at) != 0x02014b50) @panic("invalid central directory");
         off.* = @intCast(at);
         at += 46 + @as(usize, word(u16, at + 28)) + word(u16, at + 30) + word(u16, at + 32);
     }
-    if (at != eocd) @compileError("incomplete ZIP index");
-    break :blk offsets;
-};
+    if (at != eocd) @panic("incomplete ZIP index");
+}
+inline fn directory() *const [entry_count]u32 {
+    if (dir_state.load(.acquire) != 2) {
+        if (dir_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+            initDirectory();
+            dir_state.store(2, .release);
+        } else {
+            while (dir_state.load(.acquire) != 2) std.atomic.spinLoopHint();
+        }
+    }
+    return &dir_offsets;
+}
 pub fn entryName(index: usize) []const u8 {
-    const at: usize = directory[index];
+    const at: usize = directory()[index];
     return icons_zip[at + 46 ..][0..word(u16, at + 28)];
 }
 pub fn readEntry(a: Allocator, index: usize) ![]u8 {
     if (index >= entry_count) return error.BrandNotFound;
-    const at: usize = directory[index];
+    const at: usize = directory()[index];
     const local: usize = word(u32, at + 42);
     const off = local + 30 + @as(usize, word(u16, local + 26)) + word(u16, local + 28);
     const data = icons_zip[off..][0..word(u32, at + 20)];
@@ -79,12 +90,7 @@ pub fn readEntry(a: Allocator, index: usize) ![]u8 {
     }
     return out;
 }
-const max_entry_name = blk: {
-    @setEvalBranchQuota(500000);
-    var max: usize = 0;
-    for (0..entry_count) |i| max = @max(max, entryName(i).len);
-    break :blk max;
-};
+const max_entry_name: usize = 64;
 
 fn entryIndex(slug: []const u8, variant: Variant) ?usize {
     const id = names.trim(slug);

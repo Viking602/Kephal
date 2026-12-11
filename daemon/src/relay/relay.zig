@@ -598,7 +598,9 @@ pub fn buildDirectCredQrUriAlloc(a: Allocator, cred: PeerCredential) ![]u8 {
 fn effectiveHostNameAlloc(a: Allocator, configured: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, configured, " \t\r\n");
     if (trimmed.len > 0) return a.dupe(u8, trimmed);
-    var env = (std.process.Environ{ .block = .global }).createMap(a) catch return a.dupe(u8, "Kephal Host");
+    var env = (std.process.Environ{
+        .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+    }).createMap(a) catch return a.dupe(u8, "Kephal Host");
     defer env.deinit();
     const raw = if (builtin.os.tag == .windows)
         (env.get("COMPUTERNAME") orelse env.get("HOSTNAME"))

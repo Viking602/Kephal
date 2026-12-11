@@ -215,6 +215,7 @@ pub const OccludedMotionGuard = struct {
     reduce_motion: bool = false,
     modal_occludes_workbench: bool = false,
     window_focused: bool = true,
+    window_visible: bool = true,
 
     pub fn init(allocator: std.mem.Allocator) OccludedMotionGuard {
         return .{ .allocator = allocator };
@@ -249,7 +250,7 @@ pub const OccludedMotionGuard = struct {
     }
 
     pub fn isPaused(guard: *const OccludedMotionGuard, layer: Layer) bool {
-        return !guard.window_focused or guard.reduce_motion or (layer == .workbench and guard.modal_occludes_workbench);
+        return !guard.window_visible or guard.reduce_motion or (layer == .workbench and guard.modal_occludes_workbench);
     }
 
     pub fn frameRequested(guard: *const OccludedMotionGuard) bool {

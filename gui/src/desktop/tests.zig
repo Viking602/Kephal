@@ -1536,3 +1536,87 @@ test "terminal can open in CLI mode and Workspace panel even with zero projects"
     try reply(&d, stop, "terminal.stop", "{\"ThreadID\":\"__global__\"}", "true");
     _ = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "__global__", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
 }
+
+test "slot arenas commit before follow-up RPCs or browser surface open so failures never cause UAF" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const d = &f.d;
+    d.bind(null);
+    d.store.connected = true;
+    try d.store.select("p1", "t1");
+    try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator,
+        \\{"Projects":[{"ID":"p1","Name":"Repo","Path":"/repo","Branch":"main"}],"Threads":[{"ID":"t1","ProjectID":"p1","Title":"Git check"}]}
+    ), "t1");
+    // d.worker is null here, so every follow-up d.rpc(...) returns error.DaemonOffline!
+    // Previously, git.log / git.commit.detail / changes / browser.status / dag.run.list
+    // assigned slices from the local arena BEFORE calling try d.rpc(...) / Surface.open(...),
+    // causing defer arena.deinit() to poison memory (0xAA) and SIGSEGV on the very next paint.
+    d.work.workspace_open = true;
+
+    d.pane.tab = .git_log;
+    try reply(d, 10, "git.log", "{\"Skip\":0}",
+        \\{"commits":[{"hash":"abcdef1234567890","short_hash":"abcdef1","subject":"Fix crash","author_name":"Dev","author_email":"dev@example.com","parents":["1111222233334444"],"refs":[{"name":"main","kind":"local"}],"is_head":true}],"has_more":false,"branches":["main"],"current_branch":"main"}
+    );
+    _ = try f.frame();
+
+    try reply(d, 11, "git.commit.detail", "{}",
+        \\{"hash":"abcdef1234567890","short_hash":"abcdef1","subject":"Fix crash","body":"Details","author_name":"Dev","files":[{"path":"src/main.zig","status":"M","added":4,"removed":1}]}
+    );
+    _ = try f.frame();
+
+    d.pane.tab = .changes;
+    try reply(d, 12, "changes", "{}",
+        \\[{"Path":"src/main.zig","Status":"M","Added":4,"Removed":1}]
+    );
+    _ = try f.frame();
+
+    d.pane.tab = .browser;
+    try reply(d, 13, "browser.status", "{}",
+        \\{"engine":{"running":true,"socket_path":"/nonexistent/kephal-test-invalid.sock"},"tabs":[{"id":1,"title":"Docs","url":"https://example.com","active":true}]}
+    );
+    _ = try f.frame();
+
+    // Switching PR #1 -> PR #2 must not leave PR #1 referencing a freed pr_detail arena.
+    d.pane.tab = .github;
+    try reply(d, 14, "github.pr.list", "{}",
+        \\{"PRs":[{"Number":1,"Title":"First PR","State":"OPEN","Author":"a"},{"Number":2,"Title":"Second PR","State":"OPEN","Author":"b"}]}
+    );
+    d.pane.git.selected_item = .{ .kind = .pull_requests, .number = 1 };
+    try reply(d, 15, "github.pr.detail", "{}",
+        \\{"Number":1,"Body":"Body one","Comments":[{"Author":"x","Body":"c1"}],"Checks":[{"Name":"ci","Status":"COMPLETED","Conclusion":"SUCCESS"}]}
+    );
+    d.pane.git.selected_item = .{ .kind = .pull_requests, .number = 2 };
+    try reply(d, 16, "github.pr.detail", "{}",
+        \\{"Number":2,"Body":"Body two","Comments":[{"Author":"y","Body":"c2"}],"Checks":[{"Name":"ci","Status":"COMPLETED","Conclusion":"SUCCESS"}]}
+    );
+    try t.expectEqualStrings("", d.pane.git.pull_requests[0].body);
+    try t.expectEqual(@as(usize, 0), d.pane.git.pull_requests[0].comments.len);
+    try t.expectEqualStrings("Body two", d.pane.git.pull_requests[1].body);
+    _ = try f.frame();
+
+    // Switching scope clears stale git/changes references cleanly.
+    try d.select("p1", "t2");
+    try t.expectEqual(@as(usize, 0), d.pane.files.changes.len);
+    try t.expect(d.pane.git.commit_detail == null);
+    _ = try f.frame();
+}
+
+test "corrupt layout.json does not prevent Desktop init or prefs save recovery" {
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "layout.json", .data = "{corrupt-truncated" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    var d = try D.init(a, io, .{ .dir = dir, .persist = true }, null);
+    defer d.deinit();
+    d.prefs.value.Theme = "spring-missive";
+    d.changed();
+    try d.flush();
+
+    const recovered = try root.app.prefs.load(a, io, dir);
+    defer recovered.deinit();
+    try t.expectEqualStrings("spring-missive", recovered.value.Theme);
+}

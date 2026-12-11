@@ -89,8 +89,15 @@ fn findSiblingGuiAlloc(a: std.mem.Allocator, self_exe: []const u8) ![]u8 {
     }
     const dir = std.fs.path.dirname(self_exe) orelse ".";
     const suffix = if (builtin.os.tag == .windows) ".exe" else "";
-    const name = if (devChannel(self_exe)) "kephal-gui-dev" ++ suffix else "kephal-gui" ++ suffix;
-    const path = try std.fs.path.join(a, &.{ dir, name });
+    if (devChannel(self_exe)) {
+        const dev_path = try std.fs.path.join(a, &.{ dir, "kephal-gui-dev" ++ suffix });
+        if (std.Io.Dir.cwd().statFile(io, dev_path, .{})) |_| {
+            return dev_path;
+        } else |_| {
+            a.free(dev_path);
+        }
+    }
+    const path = try std.fs.path.join(a, &.{ dir, "kephal-gui" ++ suffix });
     errdefer a.free(path);
     _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return error.GuiBinaryNotFound;
     return path;
@@ -109,6 +116,9 @@ fn launchNativeGui(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const
     }).createMap(a);
     defer env.deinit();
     try env.put("KEPHAL_DATA_DIR", data_dir);
+    if (devChannel(self_exe)) {
+        try env.put("KEPHAL_CHANNEL", "dev");
+    }
 
     var child = try std.process.spawn(io, .{
         .argv = &.{ gui_exe, "--data-dir", data_dir, "--daemon-exe", self_exe },
@@ -243,6 +253,9 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
     const subs = try router.Subsystems.init(a, version, ":memory:", "", &d.store);
     defer subs.deinit();
     d.setExtraRouter(subs, router.Subsystems.route);
+    // Keep unit tests fast and hermetic: pre-warm probe cache timestamp so
+    // `tool.list_agents` exercises JSON parsing without spawning 5 live CLIs.
+    d.last_full_probe_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
 
     inline for (.{
         "ping",

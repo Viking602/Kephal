@@ -95,7 +95,8 @@ pub fn ensureDaemonWithBuild(a: Allocator, exe_path: []const u8, data_dir: []con
     if (queryInfo(client, a, 600)) |pong| {
         const should_replace = expected_build_id.len > 0 and
             @import("store.zig").isOlderBuild(pong.value.BuildID, expected_build_id) and
-            isIdle(pong.value);
+            isIdle(pong.value) and
+            pong.value.Clients <= 1;
         pong.deinit();
         if (!should_replace) return;
 

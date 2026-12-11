@@ -11,7 +11,10 @@ pub fn build(b: *std.Build) void {
     const assets_dep = b.dependency("assets", .{ .target = target, .optimize = optimize });
     const assets_mod = assets_dep.module("assets");
 
-    const tp_dep = b.dependency("third_party", .{ .target = target, .optimize = optimize });
+    // Compile static third-party C libraries (sqlite3 ~250k LOC, zstd, qrcodegen)
+    // once in ReleaseFast so they are shared across Debug/test/Release builds
+    // without triggering 20-30s C recompiles when switching optimize modes.
+    const tp_dep = b.dependency("third_party", .{ .target = target, .optimize = .ReleaseFast });
     const sqlite_lib = tp_dep.artifact("kephal_sqlite3");
     const zstd_lib = tp_dep.artifact("kephal_zstd");
     const qr_lib = tp_dep.artifact("kephal_qrcodegen");

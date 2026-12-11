@@ -3,9 +3,27 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
+const pty_mod = @import("../pty/pty.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
+
+pub const OAuthProviderStatus = struct {
+    id: []u8 = &.{},
+    name: []u8 = &.{},
+    connected: bool = false,
+    email: []u8 = &.{},
+    expires_at: i64 = 0,
+    auth_type: []u8 = &.{},
+
+    pub fn deinit(self: *OAuthProviderStatus, a: Allocator) void {
+        if (self.id.len > 0) a.free(self.id);
+        if (self.name.len > 0) a.free(self.name);
+        if (self.email.len > 0) a.free(self.email);
+        if (self.auth_type.len > 0) a.free(self.auth_type);
+        self.* = .{};
+    }
+};
 
 pub const AccountInfo = struct {
     logged_in: bool = false,
@@ -14,6 +32,7 @@ pub const AccountInfo = struct {
     plan: []u8 = &.{},
     workspace: []u8 = &.{},
     endpoint: []u8 = &.{},
+    oauth_providers: []OAuthProviderStatus = &.{},
 
     pub fn deinit(self: *AccountInfo, a: Allocator) void {
         if (self.auth_method.len > 0) a.free(self.auth_method);
@@ -21,6 +40,8 @@ pub const AccountInfo = struct {
         if (self.plan.len > 0) a.free(self.plan);
         if (self.workspace.len > 0) a.free(self.workspace);
         if (self.endpoint.len > 0) a.free(self.endpoint);
+        for (self.oauth_providers) |*op| op.deinit(a);
+        if (self.oauth_providers.len > 0) a.free(self.oauth_providers);
         self.* = .{};
     }
 
@@ -35,6 +56,24 @@ pub const AccountInfo = struct {
         if (self.plan.len > 0) try rb.fieldString(a, &f, "plan", self.plan);
         if (self.workspace.len > 0) try rb.fieldString(a, &f, "workspace", self.workspace);
         if (self.endpoint.len > 0) try rb.fieldString(a, &f, "endpoint", self.endpoint);
+        if (self.oauth_providers.len > 0) {
+            try rb.fieldKey(a, &f, "oauth_providers");
+            try rb.beginArray(a);
+            var af = true;
+            for (self.oauth_providers) |op| {
+                try rb.appendArrayRawItem(a, &af, "");
+                var of = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &of, "id", op.id);
+                if (op.name.len > 0) try rb.fieldString(a, &of, "name", op.name);
+                try rb.fieldBool(a, &of, "connected", op.connected);
+                if (op.email.len > 0) try rb.fieldString(a, &of, "email", op.email);
+                if (op.expires_at > 0) try rb.fieldInt(a, &of, "expires_at", op.expires_at);
+                if (op.auth_type.len > 0) try rb.fieldString(a, &of, "auth_type", op.auth_type);
+                try rb.endObject(a);
+            }
+            try rb.endArray(a);
+        }
         try rb.endObject(a);
         return rb.buf.toOwnedSlice(a);
     }
@@ -305,26 +344,18 @@ pub fn buildRuntimeEnvAlloc(
     return env;
 }
 
-fn settingsBridgeCodexToPi(settings: ?std.json.Value) bool {
-    const root = settings orelse return true;
-    if (root != .object) return true;
-    const s = root.object.get("settings") orelse root;
-    if (s != .object) return true;
-    const v = s.object.get("bridge_codex_to_pi") orelse return true;
-    return switch (v) {
-        .bool => |b| b,
-        else => true,
-    };
+fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
+    return indexOfIgnoreCase(haystack, needle) != null;
 }
 
 fn optStr(s: ?[]const u8) []const u8 {
@@ -1326,6 +1357,97 @@ fn enrichAgyAccountFromDisplayCache(a: Allocator, acc: *AccountInfo, data_dir: [
     }
 }
 
+fn parseAgyLoginStatusEmail(raw: []const u8) []const u8 {
+    // Parse output like `Signed in as vikingchen602@gmail.com (Google OAuth).`
+    var tok_it = std.mem.tokenizeAny(u8, raw, " \t\r\n()[]<>\"',;:");
+    while (tok_it.next()) |tok| {
+        const clean = std.mem.trimEnd(u8, tok, ".");
+        const at = std.mem.indexOfScalar(u8, clean, '@') orelse continue;
+        if (at == 0 or at + 3 >= clean.len) continue;
+        if (std.mem.indexOfScalarPos(u8, clean, at + 1, '.') == null) continue;
+        return clean;
+    }
+    return "";
+}
+
+fn saveAgyDisplayEmail(a: Allocator, data_dir: []const u8, email: []const u8) void {
+    const trimmed = std.mem.trim(u8, email, " \t\r\n");
+    if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:") or trimmed.len == 0) return;
+    if (std.mem.indexOfScalar(u8, trimmed, '@') == null) return;
+    const dir_p = std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy" }) catch return;
+    defer a.free(dir_p);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().createDirPath(io, dir_p) catch return;
+    const file_p = std.fs.path.join(a, &.{ dir_p, "display_account.json" }) catch return;
+    defer a.free(file_p);
+    var rb: shared.json_raw.RawBuilder = .{};
+    defer rb.deinit(a);
+    var f = true;
+    rb.beginObject(a) catch return;
+    rb.fieldString(a, &f, "email", trimmed) catch return;
+    rb.endObject(a) catch return;
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file_p, .data = rb.bytes() }) catch {};
+}
+
+fn clearAgyAuthCaches(a: Allocator, data_dir: []const u8, is_logout: bool) void {
+    if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Clear stale display email so the next probe fetches the newly signed-in account email cleanly.
+    if (std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "display_account.json" })) |p| {
+        defer a.free(p);
+        std.Io.Dir.cwd().deleteFile(io, p) catch {};
+    } else |_| {}
+    // Clear cached AGY userInfo/onboarding in Kephal's probe-home and ACP profile dirs.
+    for ([_][]const []const u8{
+        &.{ data_dir, "runtime-profiles", "agy", "probe-home", ".gemini", "antigravity-cli", "cache" },
+        &.{ data_dir, "runtime-profiles", "agy", "acp", "antigravity-cli", "cache" },
+    }) |parts| {
+        if (std.fs.path.join(a, parts)) |p| {
+            defer a.free(p);
+            std.Io.Dir.cwd().deleteTree(io, p) catch {};
+        } else |_| {}
+    }
+    if (is_logout) {
+        if (std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "probe-home", ".gemini", "antigravity-cli", "antigravity-oauth-token" })) |p| {
+            defer a.free(p);
+            std.Io.Dir.cwd().deleteFile(io, p) catch {};
+        } else |_| {}
+    }
+}
+
+fn enrichAgyAccountFromLoginStatus(
+    a: Allocator,
+    cli_path: []const u8,
+    cli_env: *const std.process.Environ.Map,
+    cwd: ?[]const u8,
+    acc: *AccountInfo,
+    timeout_ms: i64,
+    data_dir: []const u8,
+) !void {
+    if (!acc.logged_in or cli_path.len == 0) return;
+    const run_val = runCliAlloc(a, cli_path, &.{ "login", "--status" }, @min(timeout_ms, 3_500), cli_env, cwd) catch return;
+    var run = run_val;
+    defer run.deinit(a);
+    const email = if (parseAgyLoginStatusEmail(run.stdout).len > 0)
+        parseAgyLoginStatusEmail(run.stdout)
+    else
+        parseAgyLoginStatusEmail(run.stderr);
+    if (email.len > 0) {
+        try replaceOwned(a, &acc.email, email);
+        saveAgyDisplayEmail(a, data_dir, email);
+    }
+}
+
+fn copyFileOrRemoveDst(a: Allocator, src: []const u8, dst: []const u8) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, src, a, .limited(256 << 10)) catch {
+        std.Io.Dir.cwd().deleteFile(io, dst) catch {};
+        return;
+    };
+    defer a.free(raw);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = raw }) catch {};
+}
+
 fn copyFileIfExists(a: Allocator, src: []const u8, dst: []const u8) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const raw = std.Io.Dir.cwd().readFileAlloc(io, src, a, .limited(256 << 10)) catch return;
@@ -1377,7 +1499,11 @@ fn prepareAgyProbeHomeAlloc(a: Allocator, data_dir: []const u8, real_home: ?[]co
         defer a.free(src);
         const dst = try std.fs.path.join(a, &.{ app_dir, fname });
         defer a.free(dst);
-        copyFileIfExists(a, src, dst);
+        if (std.mem.eql(u8, fname, "antigravity-oauth-token")) {
+            copyFileOrRemoveDst(a, src, dst);
+        } else {
+            copyFileIfExists(a, src, dst);
+        }
     }
     if (!is_windows) {
         for ([_][]const u8{ "bin", "builtin" }) |dname| {
@@ -1452,6 +1578,7 @@ fn probeAgyStatusAlloc(
                 var parsed = try parseAgyUsageJsonAlloc(a, run.stdout);
                 if (parsed.account != null) {
                     _ = try enrichAgyAccountFromSettings(a, &parsed.account.?, &env);
+                    try enrichAgyAccountFromLoginStatus(a, cli_path, &cli_env, cwd, &parsed.account.?, timeout_ms, data_dir);
                     try enrichAgyAccountFromDisplayCache(a, &parsed.account.?, data_dir, real_home);
                     return parsed;
                 }
@@ -1464,6 +1591,7 @@ fn probeAgyStatusAlloc(
                 };
                 errdefer acc.deinit(a);
                 _ = try enrichAgyAccountFromSettings(a, &acc, &env);
+                try enrichAgyAccountFromLoginStatus(a, cli_path, &cli_env, cwd, &acc, timeout_ms, data_dir);
                 try enrichAgyAccountFromDisplayCache(a, &acc, data_dir, real_home);
                 return .{
                     .account = acc,
@@ -1568,6 +1696,43 @@ fn addUniqueLower(a: Allocator, list: *std.ArrayList([]u8), seen: *std.StringHas
     try list.append(a, lower);
 }
 
+const PiBuiltinOAuth = struct {
+    id: []const u8,
+    name: []const u8,
+    alias: []const u8 = "",
+};
+
+/// Native multi-OAuth providers supported by Pi (`@earendil-works/pi-coding-agent` 1.9+).
+/// Each provider signs in independently via `pi auth login <id>` and stores credentials in `~/.pi/agent/auth.json`.
+pub const pi_builtin_oauth_providers = [_]PiBuiltinOAuth{
+    .{ .id = "google-ai-ultra", .name = "Google AI Ultra" },
+    .{ .id = "openai-codex", .name = "OpenAI Codex" },
+    .{ .id = "anthropic", .name = "Anthropic" },
+    .{ .id = "github-copilot", .name = "GitHub Copilot" },
+    .{ .id = "xai", .name = "xAI", .alias = "xai-auth" },
+    .{ .id = "kimi-coding", .name = "Kimi Coding" },
+    .{ .id = "meta", .name = "Meta (Muse)" },
+    .{ .id = "openrouter", .name = "OpenRouter" },
+    .{ .id = "openai", .name = "OpenAI (ChatGPT)" },
+};
+
+fn canonicalPiOAuthId(raw: []const u8) []const u8 {
+    for (pi_builtin_oauth_providers) |spec| {
+        if (std.ascii.eqlIgnoreCase(raw, spec.id)) return spec.id;
+        if (spec.alias.len > 0 and std.ascii.eqlIgnoreCase(raw, spec.alias)) return spec.id;
+    }
+    return raw;
+}
+
+fn piOAuthDisplayName(id: []const u8) []const u8 {
+    for (pi_builtin_oauth_providers) |spec| {
+        if (std.ascii.eqlIgnoreCase(id, spec.id) or (spec.alias.len > 0 and std.ascii.eqlIgnoreCase(id, spec.alias))) {
+            return spec.name;
+        }
+    }
+    return formatPiProviderDisplayName(id);
+}
+
 fn probePiStatusAlloc(
     a: Allocator,
     base_env: *const std.process.Environ.Map,
@@ -1576,26 +1741,26 @@ fn probePiStatusAlloc(
     var env = try buildRuntimeEnvAlloc(a, base_env, settings, "pi", &.{});
     defer env.deinit();
 
-    var oauth_providers: std.ArrayList([]u8) = .empty;
+    const OAuthHit = struct {
+        id: []u8,
+        email: []u8 = &.{},
+        expires_at: i64 = 0,
+    };
+    var oauth_hits: std.ArrayList(OAuthHit) = .empty;
     defer {
-        for (oauth_providers.items) |p| a.free(p);
-        oauth_providers.deinit(a);
+        for (oauth_hits.items) |h| {
+            a.free(h.id);
+            if (h.email.len > 0) a.free(h.email);
+        }
+        oauth_hits.deinit(a);
     }
     var key_providers: std.ArrayList([]u8) = .empty;
     defer {
         for (key_providers.items) |p| a.free(p);
         key_providers.deinit(a);
     }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(a);
-
-    var email: []u8 = &.{};
-    defer if (email.len > 0) a.free(email);
-    var codex_plan: []u8 = &.{};
-    defer if (codex_plan.len > 0) a.free(codex_plan);
-    var workspace: []u8 = &.{};
-    defer if (workspace.len > 0) a.free(workspace);
-    var codex_bridged = false;
+    var seen_keys: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_keys.deinit(a);
 
     const agent_dir: ?[]u8 = if (getEnvTrimmed(&env, "PI_CODING_AGENT_DIR")) |d|
         try a.dupe(u8, d)
@@ -1605,6 +1770,7 @@ fn probePiStatusAlloc(
         null;
     defer if (agent_dir) |d| a.free(d);
 
+    // Read ONLY Pi's own `auth.json` — Codex and all other OAuth providers sign in independently via `pi auth login <provider>`.
     if (agent_dir) |dir| {
         const auth_path = try std.fs.path.join(a, &.{ dir, "auth.json" });
         defer a.free(auth_path);
@@ -1616,13 +1782,41 @@ fn probePiStatusAlloc(
                     var it = parsed.value.object.iterator();
                     while (it.next()) |kv| {
                         if (kv.value_ptr.* != .object) continue;
-                        const ctype = if (kv.value_ptr.object.get("type")) |v| (if (v == .string) v.string else "") else "";
+                        const obj = kv.value_ptr.object;
+                        const ctype = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
                         if (std.mem.eql(u8, ctype, "oauth")) {
-                            const acc_tok = if (kv.value_ptr.object.get("access")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
-                            if (acc_tok.len > 0) try addUniqueLower(a, &oauth_providers, &seen, kv.key_ptr.*);
+                            const acc_tok = if (obj.get("access")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
+                            const ref_tok = if (obj.get("refresh")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
+                            if (acc_tok.len == 0 and ref_tok.len == 0) continue;
+
+                            const canon = canonicalPiOAuthId(kv.key_ptr.*);
+                            const dup = for (oauth_hits.items) |h| {
+                                if (std.ascii.eqlIgnoreCase(h.id, canon)) break true;
+                            } else false;
+                            if (dup) continue;
+
+                            var exp_s: i64 = 0;
+                            if (obj.get("expires")) |ev| {
+                                const raw_exp: i64 = switch (ev) {
+                                    .integer => |n| n,
+                                    .float => |fl| @intFromFloat(fl),
+                                    else => 0,
+                                };
+                                exp_s = if (raw_exp >= 1_000_000_000_000) @divTrunc(raw_exp, 1000) else raw_exp;
+                            }
+                            var hit_email: []u8 = &.{};
+                            if (obj.get("email")) |ev| if (ev == .string) {
+                                const tr = std.mem.trim(u8, ev.string, " \t\r\n");
+                                if (tr.len > 0) hit_email = try a.dupe(u8, tr);
+                            };
+                            errdefer if (hit_email.len > 0) a.free(hit_email);
+                            const id_copy = try a.alloc(u8, canon.len);
+                            for (canon, id_copy) |ch, *dst| dst.* = std.ascii.toLower(ch);
+                            errdefer a.free(id_copy);
+                            try oauth_hits.append(a, .{ .id = id_copy, .email = hit_email, .expires_at = exp_s });
                         } else if (std.mem.eql(u8, ctype, "api_key")) {
-                            const key_tok = if (kv.value_ptr.object.get("key")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
-                            if (key_tok.len > 0) try addUniqueLower(a, &key_providers, &seen, kv.key_ptr.*);
+                            const key_tok = if (obj.get("key")) |v| (if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "") else "";
+                            if (key_tok.len > 0) try addUniqueLower(a, &key_providers, &seen_keys, kv.key_ptr.*);
                         }
                     }
                 }
@@ -1630,94 +1824,68 @@ fn probePiStatusAlloc(
         }
     }
 
-    if (settingsBridgeCodexToPi(settings)) {
-        var codex_env = try buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
-        defer codex_env.deinit();
-        if (try readCodexLocalAccountAlloc(a, &codex_env)) |cx_val| {
-            var cx = cx_val;
-            defer cx.deinit(a);
-            if (cx.logged_in and !std.ascii.eqlIgnoreCase(cx.auth_method, "api_key")) {
-                try addUniqueLower(a, &oauth_providers, &seen, "openai-codex");
-                codex_bridged = true;
-                try setIfEmpty(a, &email, cx.email);
-                try setIfEmpty(a, &codex_plan, cx.plan);
-                try setIfEmpty(a, &workspace, cx.workspace);
-            } else if (cx.logged_in) {
-                try addUniqueLower(a, &key_providers, &seen, "openai");
-            }
-        }
-    }
-
     for (pi_provider_env_hints) |hint| {
         if (getEnvTrimmed(&env, hint.env_key) != null) {
-            try addUniqueLower(a, &key_providers, &seen, hint.provider);
+            try addUniqueLower(a, &key_providers, &seen_keys, hint.provider);
         }
     }
 
-    const total = oauth_providers.items.len + key_providers.items.len;
-    if (total == 0) {
-        return .{ .account = .{
-            .logged_in = false,
-            .auth_method = try a.dupe(u8, "pi"),
-        } };
+    // Build ordered multi-OAuth status list (all built-in Pi OAuth providers + any extra OAuth entries in auth.json).
+    var list: std.ArrayList(OAuthProviderStatus) = .empty;
+    errdefer {
+        for (list.items) |*item| item.deinit(a);
+        list.deinit(a);
     }
-
-    const strLess = struct {
-        fn lt(_: void, x: []u8, y: []u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lt;
-    std.mem.sort([]u8, oauth_providers.items, {}, strLess);
-    std.mem.sort([]u8, key_providers.items, {}, strLess);
-
-    var acc: AccountInfo = .{ .logged_in = true };
-    errdefer acc.deinit(a);
-    try setIfEmpty(a, &acc.email, email);
-    try setIfEmpty(a, &acc.workspace, workspace);
-
-    if (oauth_providers.items.len == 1 and std.mem.eql(u8, oauth_providers.items[0], "openai-codex") and key_providers.items.len == 0) {
-        acc.auth_method = try a.dupe(u8, if (codex_bridged) "codex_bridge" else "openai");
-        try setIfEmpty(a, &acc.plan, codex_plan);
-        return .{ .account = acc };
-    }
-    if (oauth_providers.items.len == 0 and key_providers.items.len == 1 and std.mem.eql(u8, key_providers.items[0], "openai")) {
-        acc.auth_method = try a.dupe(u8, "openai_api_key");
-        acc.plan = try a.dupe(u8, "OpenAI");
-        return .{ .account = acc };
-    }
-    if (codex_bridged and codex_plan.len > 0) {
-        acc.auth_method = try a.dupe(u8, "codex_bridge");
-        acc.plan = try a.dupe(u8, codex_plan);
-        return .{ .account = acc };
-    }
-
-    const method = if (oauth_providers.items.len > 0 and key_providers.items.len > 0)
-        "oauth+api_key"
-    else if (oauth_providers.items.len > 0)
-        "oauth"
-    else
-        "api_key";
-    acc.auth_method = try a.dupe(u8, method);
-
-    var plan_buf: std.ArrayList(u8) = .empty;
-    defer plan_buf.deinit(a);
-    var shown: usize = 0;
-    for ([_][]const []u8{ oauth_providers.items, key_providers.items }) |group| {
-        for (group) |prov| {
-            if (shown < 3) {
-                if (shown > 0) try plan_buf.appendSlice(a, ", ");
-                try plan_buf.appendSlice(a, formatPiProviderDisplayName(prov));
+    for (pi_builtin_oauth_providers) |spec| {
+        var entry = OAuthProviderStatus{
+            .id = try a.dupe(u8, spec.id),
+            .name = try a.dupe(u8, spec.name),
+            .connected = false,
+            .auth_type = try a.dupe(u8, "oauth"),
+        };
+        errdefer entry.deinit(a);
+        for (oauth_hits.items) |h| {
+            if (std.ascii.eqlIgnoreCase(h.id, spec.id)) {
+                entry.connected = true;
+                entry.expires_at = h.expires_at;
+                if (h.email.len > 0) entry.email = try a.dupe(u8, h.email);
+                break;
             }
-            shown += 1;
         }
+        try list.append(a, entry);
     }
-    if (shown > 3) {
-        const extra = try std.fmt.allocPrint(a, " +{d}", .{shown - 3});
-        defer a.free(extra);
-        try plan_buf.appendSlice(a, extra);
+    for (oauth_hits.items) |h| {
+        const is_builtin = for (pi_builtin_oauth_providers) |spec| {
+            if (std.ascii.eqlIgnoreCase(h.id, spec.id)) break true;
+        } else false;
+        if (is_builtin) continue;
+        var extra = OAuthProviderStatus{
+            .id = try a.dupe(u8, h.id),
+            .name = try a.dupe(u8, piOAuthDisplayName(h.id)),
+            .connected = true,
+            .expires_at = h.expires_at,
+            .auth_type = try a.dupe(u8, "oauth"),
+        };
+        errdefer extra.deinit(a);
+        if (h.email.len > 0) extra.email = try a.dupe(u8, h.email);
+        try list.append(a, extra);
     }
-    acc.plan = try plan_buf.toOwnedSlice(a);
-    return .{ .account = acc };
+
+    const total = oauth_hits.items.len + key_providers.items.len;
+    const method = if (oauth_hits.items.len > 0 and key_providers.items.len > 0)
+        "oauth+api_key"
+    else if (oauth_hits.items.len > 0)
+        "oauth"
+    else if (key_providers.items.len > 0)
+        "api_key"
+    else
+        "pi";
+
+    return .{ .account = .{
+        .logged_in = total > 0,
+        .auth_method = try a.dupe(u8, method),
+        .oauth_providers = try list.toOwnedSlice(a),
+    } };
 }
 
 // ── 5. DimAgent Auth ─────────────────────────────────────────────────────────
@@ -1877,6 +2045,501 @@ pub fn codexAuthJsonAlloc(a: Allocator, settings_json: []const u8) ![]u8 {
     return acc.toJsonAlloc(a);
 }
 
+// ── Interactive PTY OAuth Job Manager (`runtime.auth.*`) ─────────────────────
+
+pub const AuthNotifyFn = *const fn (ctx: *anyopaque, runtime_id: []const u8, finished: bool) void;
+
+pub fn isValidProviderToken(raw: []const u8) bool {
+    if (raw.len == 0 or raw.len > 64) return false;
+    for (raw) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Strip ANSI CSI / OSC escape sequences and control bytes (preserving `\n` and printable UTF-8).
+pub fn appendStrippedAnsi(a: Allocator, dst: *std.ArrayList(u8), chunk: []const u8, max_bytes: usize) !void {
+    var i: usize = 0;
+    while (i < chunk.len) {
+        const b = chunk[i];
+        if (b == 0x1b) {
+            i += 1;
+            if (i >= chunk.len) break;
+            if (chunk[i] == '[') {
+                i += 1;
+                while (i < chunk.len and (chunk[i] < 0x40 or chunk[i] > 0x7e)) : (i += 1) {}
+                if (i < chunk.len) i += 1;
+            } else if (chunk[i] == ']') {
+                i += 1;
+                while (i < chunk.len) : (i += 1) {
+                    if (chunk[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (chunk[i] == 0x1b and i + 1 < chunk.len and chunk[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (b == '\r') {
+            i += 1;
+            continue;
+        }
+        if (b < 0x20 and b != '\n' and b != '\t') {
+            i += 1;
+            continue;
+        }
+        try dst.append(a, b);
+        i += 1;
+    }
+    if (dst.items.len > max_bytes) {
+        const drop = dst.items.len - max_bytes;
+        std.mem.copyForwards(u8, dst.items[0..max_bytes], dst.items[drop..]);
+        dst.items.len = max_bytes;
+    }
+}
+
+pub const ParsedAuthHints = struct {
+    url: []const u8 = "",
+    code: []const u8 = "",
+    message: []const u8 = "",
+};
+
+/// Parse interactive CLI OAuth output for authorization URL, device code, and latest status line.
+pub fn parseAuthOutputHints(text: []const u8) ParsedAuthHints {
+    var out: ParsedAuthHints = .{};
+
+    // 1. Prefer an OAuth/login https:// URL (skip non-auth terms URLs when a better URL is present).
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const idx = std.mem.indexOfPos(u8, text, pos, "https://") orelse break;
+        var end = idx + 8;
+        while (end < text.len) : (end += 1) {
+            const ch = text[end];
+            if (ch <= 0x20 or ch == '"' or ch == '\'' or ch == '<' or ch == '>' or ch == ')') break;
+        }
+        const cand = std.mem.trimEnd(u8, text[idx..end], ".,;:]");
+        if (cand.len > 12) {
+            const is_terms = std.mem.indexOf(u8, cand, "/terms") != null or std.mem.indexOf(u8, cand, "ai.google.dev/gemini-api/terms") != null;
+            if (out.url.len == 0 or (!is_terms and (std.mem.indexOf(u8, out.url, "/terms") != null))) {
+                out.url = cand;
+            }
+        }
+        pos = end;
+    }
+
+    // 2. Scan lines for device code (`enter code: XXXX-XXXX`, `code: ABCD-1234`) & latest readable status line.
+    var lit = std.mem.splitScalar(u8, text, '\n');
+    while (lit.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (out.code.len == 0) {
+            const lower_markers = [_][]const u8{ "enter code:", "user code:", "code:" };
+            for (lower_markers) |mk| {
+                if (indexOfIgnoreCase(line, mk)) |mi| {
+                    const tail = std.mem.trimStart(u8, line[mi + mk.len ..], " \t");
+                    var cend: usize = 0;
+                    while (cend < tail.len) : (cend += 1) {
+                        const ch = tail[cend];
+                        if (!std.ascii.isAlphanumeric(ch) and ch != '-') break;
+                    }
+                    const tok = tail[0..cend];
+                    if (tok.len >= 4 and tok.len <= 16) {
+                        out.code = tok;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!std.mem.startsWith(u8, line, "https://") and !std.mem.startsWith(u8, line, "Error: Failed to load extension") and !std.mem.startsWith(u8, line, "Warning: Extension")) {
+            out.message = line;
+        }
+    }
+    return out;
+}
+
+pub const RuntimeAuthManager = struct {
+    allocator: Allocator,
+    data_dir: []const u8 = "",
+    mu: std.Io.Mutex = .init,
+    shutting_down: std.atomic.Value(bool) = .init(false),
+    jobs: std.StringHashMapUnmanaged(*LiveAuthJob) = .empty,
+    notify_fn: ?AuthNotifyFn = null,
+    notify_ctx: ?*anyopaque = null,
+
+    const LiveAuthJob = struct {
+        mgr: *RuntimeAuthManager,
+        runtime: []u8,
+        provider: []u8 = &.{},
+        action: []u8 = &.{},
+        state: []u8 = &.{},
+        message: []u8 = &.{},
+        auth_url: []u8 = &.{},
+        user_code: []u8 = &.{},
+        output: std.ArrayList(u8) = .empty,
+        session: ?*pty_mod.PtySession = null,
+        cancelled: bool = false,
+
+        fn deinit(self: *LiveAuthJob, a: Allocator) void {
+            if (self.session) |s| {
+                s.stop(true);
+                s.release();
+                self.session = null;
+            }
+            a.free(self.runtime);
+            if (self.provider.len > 0) a.free(self.provider);
+            if (self.action.len > 0) a.free(self.action);
+            if (self.state.len > 0) a.free(self.state);
+            if (self.message.len > 0) a.free(self.message);
+            if (self.auth_url.len > 0) a.free(self.auth_url);
+            if (self.user_code.len > 0) a.free(self.user_code);
+            self.output.deinit(a);
+            a.destroy(self);
+        }
+    };
+
+    pub fn setNotify(self: *RuntimeAuthManager, ctx: *anyopaque, cb: AuthNotifyFn) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.notify_ctx = ctx;
+        self.notify_fn = cb;
+    }
+
+    pub fn deinit(self: *RuntimeAuthManager) void {
+        self.shutting_down.store(true, .release);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        var it = self.jobs.valueIterator();
+        while (it.next()) |jp| {
+            if (jp.*.session) |s| s.stop(true);
+        }
+        var wait_i: usize = 0;
+        while (wait_i < 80) : (wait_i += 1) {
+            var alive = false;
+            var it2 = self.jobs.valueIterator();
+            while (it2.next()) |jp| {
+                if (jp.*.session) |s| {
+                    if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > 1) alive = true;
+                }
+            }
+            if (!alive) break;
+            self.mu.unlock(io);
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+            self.mu.lockUncancelable(io);
+        }
+        var it3 = self.jobs.valueIterator();
+        while (it3.next()) |jp| jp.*.deinit(self.allocator);
+        self.jobs.deinit(self.allocator);
+        self.mu.unlock(io);
+    }
+
+    fn replaceStr(a: Allocator, slot: *[]u8, val: []const u8) void {
+        const dup: []u8 = if (val.len > 0) (a.dupe(u8, val) catch return) else &.{};
+        if (slot.*.len > 0) a.free(slot.*);
+        slot.* = dup;
+    }
+
+    fn notify(self: *RuntimeAuthManager, runtime_id: []const u8, finished: bool) void {
+        if (self.shutting_down.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        const cb = self.notify_fn;
+        const ctx = self.notify_ctx;
+        self.mu.unlock(io);
+        if (cb) |f| if (ctx) |c| f(c, runtime_id, finished);
+    }
+
+    fn onPtyOutput(ctx: *anyopaque, _: []const u8, chunk: []const u8) void {
+        const job: *LiveAuthJob = @ptrCast(@alignCast(ctx));
+        const mgr = job.mgr;
+        if (mgr.shutting_down.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var should_notify = false;
+        var rt_buf: [32]u8 = undefined;
+        var rt_len: usize = 0;
+        {
+            mgr.mu.lockUncancelable(io);
+            defer mgr.mu.unlock(io);
+            if (mgr.shutting_down.load(.acquire)) return;
+            // Verify job is still active for its runtime key
+            if (mgr.jobs.get(job.runtime) != job) return;
+            appendStrippedAnsi(mgr.allocator, &job.output, chunk, 16 * 1024) catch return;
+            const hints = parseAuthOutputHints(job.output.items);
+            if (hints.url.len > 0 and !std.mem.eql(u8, job.auth_url, hints.url)) {
+                replaceStr(mgr.allocator, &job.auth_url, hints.url);
+                should_notify = true;
+            }
+            if (hints.code.len > 0 and !std.mem.eql(u8, job.user_code, hints.code)) {
+                replaceStr(mgr.allocator, &job.user_code, hints.code);
+                should_notify = true;
+            }
+            if (hints.message.len > 0 and !std.mem.eql(u8, job.message, hints.message)) {
+                replaceStr(mgr.allocator, &job.message, hints.message);
+                should_notify = true;
+            }
+            rt_len = @min(job.runtime.len, rt_buf.len);
+            @memcpy(rt_buf[0..rt_len], job.runtime[0..rt_len]);
+        }
+        if (should_notify and rt_len > 0) mgr.notify(rt_buf[0..rt_len], false);
+    }
+
+    fn onPtyExit(ctx: *anyopaque, sess: *pty_mod.PtySession, exit_code: i32) void {
+        const job: *LiveAuthJob = @ptrCast(@alignCast(ctx));
+        const mgr = job.mgr;
+        if (mgr.shutting_down.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var rt_buf: [32]u8 = undefined;
+        var rt_len: usize = 0;
+        var active = false;
+        {
+            mgr.mu.lockUncancelable(io);
+            defer mgr.mu.unlock(io);
+            if (mgr.shutting_down.load(.acquire)) return;
+            if (mgr.jobs.get(job.runtime) != job) return;
+            if (job.session != sess) return;
+            active = true;
+            // Clear one-time OAuth URL & device code once the interactive process exits.
+            replaceStr(mgr.allocator, &job.auth_url, "");
+            replaceStr(mgr.allocator, &job.user_code, "");
+            if (job.cancelled) {
+                replaceStr(mgr.allocator, &job.state, "cancelled");
+                replaceStr(mgr.allocator, &job.message, "Authentication cancelled.");
+                job.output.clearRetainingCapacity();
+            } else if (exit_code == 0) {
+                const is_logout = std.mem.eql(u8, job.action, "logout");
+                if (std.mem.eql(u8, job.runtime, "agy")) {
+                    const observed_email = if (!is_logout) parseAgyLoginStatusEmail(job.output.items) else "";
+                    clearAgyAuthCaches(mgr.allocator, mgr.data_dir, is_logout);
+                    if (observed_email.len > 0) saveAgyDisplayEmail(mgr.allocator, mgr.data_dir, observed_email);
+                }
+                replaceStr(mgr.allocator, &job.state, "succeeded");
+                replaceStr(mgr.allocator, &job.message, if (is_logout) "Signed out." else "Authentication completed.");
+                job.output.clearRetainingCapacity();
+            } else {
+                replaceStr(mgr.allocator, &job.state, "failed");
+                if (job.message.len == 0) {
+                    replaceStr(mgr.allocator, &job.message, "Authentication failed.");
+                }
+            }
+            rt_len = @min(job.runtime.len, rt_buf.len);
+            @memcpy(rt_buf[0..rt_len], job.runtime[0..rt_len]);
+        }
+        if (active and rt_len > 0) mgr.notify(rt_buf[0..rt_len], true);
+    }
+
+    pub fn startAction(
+        self: *RuntimeAuthManager,
+        runtime_id: []const u8,
+        provider_in: []const u8,
+        cli_exe: []const u8,
+        is_logout: bool,
+        no_browser: bool,
+    ) !void {
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (cli_exe.len == 0) return error.RuntimeNotFound;
+
+        const provider = std.mem.trim(u8, provider_in, " \t\r\n");
+        if (std.mem.eql(u8, runtime_id, "pi")) {
+            const target_prov = if (provider.len > 0) provider else "openai-codex";
+            if (!isValidProviderToken(target_prov)) return error.InvalidParams;
+        }
+
+        // Build CLI argument string safely (validated tokens only).
+        var args_buf: [160]u8 = undefined;
+        const custom_args: []const u8 = if (std.mem.eql(u8, runtime_id, "pi")) blk: {
+            const target_prov = if (provider.len > 0) provider else "openai-codex";
+            if (is_logout) {
+                break :blk try std.fmt.bufPrint(&args_buf, "auth logout {s}", .{target_prov});
+            } else if (no_browser) {
+                break :blk try std.fmt.bufPrint(&args_buf, "auth login {s} --no-browser", .{target_prov});
+            } else {
+                break :blk try std.fmt.bufPrint(&args_buf, "auth login {s}", .{target_prov});
+            }
+        } else if (std.mem.eql(u8, runtime_id, "codex")) blk: {
+            break :blk if (is_logout) "logout" else if (no_browser) "login --device-auth" else "login";
+        } else if (std.mem.eql(u8, runtime_id, "claude")) blk: {
+            break :blk if (is_logout) "auth logout" else "auth login";
+        } else if (std.mem.eql(u8, runtime_id, "agy")) blk: {
+            break :blk if (is_logout) "logout" else "login";
+        } else if (std.mem.eql(u8, runtime_id, "dim")) blk: {
+            break :blk if (is_logout) "logout" else "login";
+        } else return error.InvalidParams;
+
+        // If logging out Pi xAI, also clean up legacy `xai-auth` key if present in `~/.pi/agent/auth.json`.
+        if (is_logout and std.mem.eql(u8, runtime_id, "pi") and std.ascii.eqlIgnoreCase(provider, "xai")) {
+            removePiAuthJsonKey(a, "xai-auth");
+        }
+
+        const job = try a.create(LiveAuthJob);
+        errdefer a.destroy(job);
+        job.* = .{
+            .mgr = self,
+            .runtime = try a.dupe(u8, runtime_id),
+            .provider = if (provider.len > 0) try a.dupe(u8, provider) else &.{},
+            .action = try a.dupe(u8, if (is_logout) "logout" else "login"),
+            .state = try a.dupe(u8, "running"),
+            .message = try a.dupe(u8, if (is_logout) "Signing out…" else "Starting sign-in…"),
+        };
+        errdefer job.deinit(a);
+
+        // Spawn PTY while holding `self.mu` and only insert into `self.jobs` once spawned,
+        // so callbacks observe the registered job and spawn errors never leave dangling entries.
+        var old_job: ?*LiveAuthJob = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const sess = try pty_mod.PtySession.spawnEx(a, job.runtime, .{
+                .shell_path = cli_exe,
+                .cwd = "",
+                .agent_kind = "shell",
+                .custom_args = custom_args,
+                .title = job.runtime,
+                .cols = 120,
+                .rows = 30,
+                .login_shell = false,
+                .on_output = onPtyOutput,
+                .on_output_ctx = job,
+                .on_exit = onPtyExit,
+                .on_exit_ctx = job,
+            });
+            job.session = sess;
+            if (self.jobs.fetchRemove(runtime_id)) |kv| {
+                old_job = kv.value;
+            }
+            try self.jobs.put(a, job.runtime, job);
+        }
+        if (old_job) |oj| {
+            if (oj.session) |s| {
+                s.stop(true);
+                var wait_i: usize = 0;
+                while (wait_i < 80) : (wait_i += 1) {
+                    if (s.exited.load(.acquire) and s.ref_count.load(.acquire) <= 1) break;
+                    io.sleep(.fromMilliseconds(10), .awake) catch {};
+                }
+            }
+            oj.deinit(a);
+        }
+        self.notify(runtime_id, false);
+    }
+
+    pub fn sendInput(self: *RuntimeAuthManager, runtime_id: []const u8, text: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const sess: ?*pty_mod.PtySession = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const job = self.jobs.get(runtime_id) orelse return error.NotFound;
+            const s = job.session orelse return error.NotFound;
+            s.retain();
+            break :blk s;
+        };
+        if (sess) |s| {
+            defer s.release();
+            try s.write(text);
+            try s.write("\r");
+        }
+    }
+
+    pub fn cancel(self: *RuntimeAuthManager, runtime_id: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var sess_to_stop: ?*pty_mod.PtySession = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const job = self.jobs.get(runtime_id) orelse return false;
+            job.cancelled = true;
+            replaceStr(self.allocator, &job.state, "cancelled");
+            replaceStr(self.allocator, &job.message, "Authentication cancelled.");
+            replaceStr(self.allocator, &job.auth_url, "");
+            replaceStr(self.allocator, &job.user_code, "");
+            job.output.clearRetainingCapacity();
+            if (job.session) |s| {
+                s.retain();
+                sess_to_stop = s;
+            }
+        }
+        if (sess_to_stop) |s| {
+            defer s.release();
+            s.stop(false);
+        }
+        self.notify(runtime_id, true);
+        return true;
+    }
+
+    pub fn statusJsonAlloc(self: *RuntimeAuthManager, a: Allocator) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var rf = true;
+        try rb.beginObject(a);
+        try rb.fieldKey(a, &rf, "jobs");
+        try rb.beginObject(a);
+        var jf = true;
+        var it = self.jobs.iterator();
+        while (it.next()) |kv| {
+            const job = kv.value_ptr.*;
+            const is_running = std.mem.eql(u8, job.state, "running");
+            const is_failed = std.mem.eql(u8, job.state, "failed");
+            // Omit completed/cancelled jobs so the interactive OAuth card clears immediately upon completion.
+            if (!is_running and !is_failed) continue;
+            try rb.fieldKey(a, &jf, job.runtime);
+            var f = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &f, "runtime", job.runtime);
+            if (job.provider.len > 0) try rb.fieldString(a, &f, "provider", job.provider);
+            try rb.fieldString(a, &f, "action", job.action);
+            try rb.fieldString(a, &f, "state", job.state);
+            if (job.message.len > 0) try rb.fieldString(a, &f, "message", job.message);
+            if (job.output.items.len > 0) try rb.fieldString(a, &f, "output", job.output.items);
+            if (is_running and job.auth_url.len > 0) try rb.fieldString(a, &f, "auth_url", job.auth_url);
+            if (is_running and job.user_code.len > 0) try rb.fieldString(a, &f, "user_code", job.user_code);
+            try rb.endObject(a);
+        }
+        try rb.endObject(a);
+        try rb.endObject(a);
+        return rb.buf.toOwnedSlice(a);
+    }
+};
+
+fn removePiAuthJsonKey(a: Allocator, key_name: []const u8) void {
+    const auth_path = blk: {
+        if (std.c.getenv("PI_CODING_AGENT_DIR")) |p| {
+            const d = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+            if (d.len > 0) break :blk std.fs.path.join(a, &.{ d, "auth.json" }) catch return;
+        }
+        const home = hblk: {
+            if (is_windows) {
+                if (std.c.getenv("USERPROFILE")) |p| break :hblk std.mem.span(p);
+            } else {
+                if (std.c.getenv("HOME")) |p| break :hblk std.mem.span(p);
+            }
+            return;
+        };
+        break :blk std.fs.path.join(a, &.{ home, ".pi", "agent", "auth.json" }) catch return;
+    };
+    defer a.free(auth_path);
+    const raw = readFileLimitedAlloc(a, auth_path, 256 << 10) orelse return;
+    defer a.free(raw);
+    var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    if (!parsed.value.object.swapRemove(key_name)) return;
+    const updated = std.json.Stringify.valueAlloc(a, parsed.value, .{ .whitespace = .indent_2 }) catch return;
+    defer a.free(updated);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = auth_path, .data = updated }) catch {};
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -1941,15 +2604,17 @@ test "parseRfc3339Unix handles UTC and timezone offsets" {
     try testing.expectEqual(@as(i64, 1700000000), parseRfc3339Unix("2023-11-15T06:13:20+08:00"));
 }
 
-test "Pi bridges Codex local auth when bridge_codex_to_pi is enabled" {
+test "Pi multi-OAuth reads google-ai-ultra, openai-codex, and xai-auth independently without bridging Codex" {
     const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, ".codex");
+    try tmp.dir.createDirPath(io, ".pi/agent");
     const home = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(home);
 
+    // Put a Codex ChatGPT Pro login in ~/.codex/auth.json — Pi MUST NOT bridge or inherit it!
     const payload_json = "{\"email\":\"bridge@example.com\",\"https://api.openai.com/auth\":{\"chatgpt_plan_type\":\"pro\"}}";
     const b64_len = std.base64.url_safe_no_pad.Encoder.calcSize(payload_json.len);
     const b64 = try a.alloc(u8, b64_len);
@@ -1963,13 +2628,63 @@ test "Pi bridges Codex local auth when bridge_codex_to_pi is enabled" {
     defer env.deinit();
     try env.put(if (is_windows) "USERPROFILE" else "HOME", home);
 
+    // 1. Empty Pi auth.json -> NOT logged in even though ~/.codex/auth.json exists!
+    {
+        var res0 = try probePiStatusAlloc(a, &env, null);
+        defer res0.deinit(a);
+        try testing.expect(res0.account != null);
+        try testing.expect(!res0.account.?.logged_in);
+        try testing.expectEqualStrings("", res0.account.?.email);
+        try testing.expectEqualStrings("", res0.account.?.plan);
+        try testing.expect(res0.account.?.oauth_providers.len >= 8);
+        try testing.expectEqualStrings("google-ai-ultra", res0.account.?.oauth_providers[0].id);
+        try testing.expect(!res0.account.?.oauth_providers[0].connected);
+    }
+
+    // 2. Populate Pi auth.json with google-ai-ultra + openai-codex + legacy xai-auth!
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".pi/agent/auth.json",
+        .data =
+        \\{
+        \\  "google-ai-ultra": {"type":"oauth","access":"ga-tok","refresh":"ga-ref","expires":1800000000000},
+        \\  "openai-codex": {"type":"oauth","access":"cx-tok","refresh":"cx-ref","expires":1800000000000},
+        \\  "xai-auth": {"type":"oauth","access":"xa-tok","refresh":"xa-ref","expires":1800000000000}
+        \\}
+        ,
+    });
     var res = try probePiStatusAlloc(a, &env, null);
     defer res.deinit(a);
     try testing.expect(res.account != null);
     try testing.expect(res.account.?.logged_in);
-    try testing.expectEqualStrings("codex_bridge", res.account.?.auth_method);
-    try testing.expectEqualStrings("bridge@example.com", res.account.?.email);
-    try testing.expectEqualStrings("Pro", res.account.?.plan);
+    try testing.expectEqualStrings("oauth", res.account.?.auth_method);
+    try testing.expectEqualStrings("", res.account.?.email);
+    try testing.expectEqualStrings("", res.account.?.plan);
+
+    var ultra_ok = false;
+    var codex_ok = false;
+    var xai_ok = false;
+    var anth_ok = false;
+    for (res.account.?.oauth_providers) |op| {
+        if (std.mem.eql(u8, op.id, "google-ai-ultra")) ultra_ok = op.connected;
+        if (std.mem.eql(u8, op.id, "openai-codex")) codex_ok = op.connected;
+        if (std.mem.eql(u8, op.id, "xai")) xai_ok = op.connected;
+        if (std.mem.eql(u8, op.id, "anthropic")) anth_ok = op.connected;
+    }
+    try testing.expect(ultra_ok and codex_ok and xai_ok and !anth_ok);
+}
+
+test "parseAuthOutputHints extracts Google AI Ultra auth URL and OpenAI device code while ignoring terms URL" {
+    const sample =
+        \\Open this URL to sign in:
+        \\  https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=123
+        \\Requests on the Google AI Ultra plan follow Google's Unpaid Services terms: https://ai.google.dev/gemini-api/terms#unpaid-services
+        \\Open https://auth.openai.com/codex/device and enter code: WXYZ-9876
+        \\Waiting for authentication...
+    ;
+    const hints = parseAuthOutputHints(sample);
+    try testing.expectEqualStrings("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=123", hints.url);
+    try testing.expectEqualStrings("WXYZ-9876", hints.code);
+    try testing.expectEqualStrings("Waiting for authentication...", hints.message);
 }
 
 test "parseDimAuthJson distinguishes signed out vs authenticated OAuth entries" {
@@ -2001,4 +2716,62 @@ test "parseCodexRateLimitsResult parses windows, comma credits, and reset cards"
     try testing.expectEqual(@as(i64, 1), q.reset_credits);
     try testing.expectEqual(@as(usize, 1), q.reset_cards.len);
     try testing.expectEqualStrings("c1", q.reset_cards[0].id);
+}
+
+test "parseAgyLoginStatusEmail extracts email from agy login --status output" {
+    try testing.expectEqualStrings("vikingchen602@gmail.com", parseAgyLoginStatusEmail("Signed in as vikingchen602@gmail.com (Google OAuth).\n"));
+    try testing.expectEqualStrings("", parseAgyLoginStatusEmail("Not signed in.\n"));
+}
+
+test "RuntimeAuthManager statusJsonAlloc omits succeeded/cancelled jobs and hides auth URL when failed" {
+    const a = testing.allocator;
+    var mgr: RuntimeAuthManager = .{ .allocator = a };
+    defer mgr.deinit();
+
+    const ok_job = try a.create(RuntimeAuthManager.LiveAuthJob);
+    ok_job.* = .{
+        .mgr = &mgr,
+        .runtime = try a.dupe(u8, "pi"),
+        .provider = try a.dupe(u8, "google-ai-ultra"),
+        .action = try a.dupe(u8, "login"),
+        .state = try a.dupe(u8, "succeeded"),
+        .message = try a.dupe(u8, "Authentication completed."),
+        .auth_url = try a.dupe(u8, "https://accounts.google.com/o/oauth2/v2/auth?x=1"),
+    };
+    try mgr.jobs.put(a, ok_job.runtime, ok_job);
+
+    const fail_job = try a.create(RuntimeAuthManager.LiveAuthJob);
+    fail_job.* = .{
+        .mgr = &mgr,
+        .runtime = try a.dupe(u8, "codex"),
+        .action = try a.dupe(u8, "login"),
+        .state = try a.dupe(u8, "failed"),
+        .message = try a.dupe(u8, "Authentication failed."),
+        .auth_url = try a.dupe(u8, "https://auth.openai.com/device"),
+    };
+    try mgr.jobs.put(a, fail_job.runtime, fail_job);
+
+    const run_job = try a.create(RuntimeAuthManager.LiveAuthJob);
+    run_job.* = .{
+        .mgr = &mgr,
+        .runtime = try a.dupe(u8, "agy"),
+        .action = try a.dupe(u8, "login"),
+        .state = try a.dupe(u8, "running"),
+        .auth_url = try a.dupe(u8, "https://accounts.google.com/o/oauth2/v2/auth?agy=1"),
+    };
+    try mgr.jobs.put(a, run_job.runtime, run_job);
+
+    const json1 = try mgr.statusJsonAlloc(a);
+    defer a.free(json1);
+    try testing.expect(std.mem.indexOf(u8, json1, "\"pi\"") == null);
+    try testing.expect(std.mem.indexOf(u8, json1, "\"codex\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json1, "auth.openai.com") == null);
+    try testing.expect(std.mem.indexOf(u8, json1, "\"agy\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json1, "accounts.google.com/o/oauth2/v2/auth?agy=1") != null);
+
+    // Dismissing a failed job clears it from statusJsonAlloc too.
+    try testing.expect(mgr.cancel("codex"));
+    const json2 = try mgr.statusJsonAlloc(a);
+    defer a.free(json2);
+    try testing.expect(std.mem.indexOf(u8, json2, "\"codex\"") == null);
 }

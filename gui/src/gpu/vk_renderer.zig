@@ -261,7 +261,9 @@ pub const Renderer = struct {
         return w > 0 and h > 0 and w <= @min(lim.maxImageDimension2D, lim.maxFramebufferWidth) and h <= @min(lim.maxImageDimension2D, lim.maxFramebufferHeight);
     }
     pub fn resize(r: *Renderer, w: u32, h: u32, scale: f32) !void {
-        if (r.cb != null or !validExtent(&r.backend, w, h)) return error.InvalidResize;
+        if (!validExtent(&r.backend, w, h)) return error.InvalidResize;
+        if (r.cb != null or r.backend.target.recording) r.abandon();
+        r.present_deferred = false;
         if (w != r.backend.target.width or h != r.backend.target.height) r.invalidate();
         if (r.backend.canvas) |c| c.resize(.{ .width = w, .height = h, .scale = scale }) else r.backend.target.resize(w, h);
     }
@@ -640,7 +642,7 @@ pub const Renderer = struct {
     fn presentCanvas(r: *Renderer, acquired: ext.VkBackend.Acquired) !void {
         const t = r.backend.target;
         if (acquired == .rebuilt) r.present_images = @splat(.{});
-        const index = t.current.?;
+        const index = t.current orelse return error.AcquireFailed;
         // macOS MoltenVK CAMetalLayer drawables are non-retained across present;
         // always blit the full retained offscreen canvas to prevent black/stale regions.
         if (builtin.os.tag == .macos or index >= r.present_images.len or t.tapping or t.exports.len != 0) {
@@ -744,12 +746,24 @@ pub const Renderer = struct {
     /// command buffer for the eventual copy so busy polls submit no GPU work.
     pub fn retryPresent(r: *Renderer) !bool {
         if (!r.present_deferred) return true;
+        if (!r.valid_surface) {
+            r.present_deferred = false;
+            return true;
+        }
         const offscreen_ns = r.gpuTime(true);
         r.cb = try r.backend.commands();
-        defer r.cb = null;
+        errdefer {
+            r.present_deferred = false;
+            r.backend.target.stale = true;
+            if (r.cb != null) r.abandon();
+        }
         const acquired = try r.backend.acquire();
-        if (acquired == .busy) return false;
+        if (acquired == .busy) {
+            r.cb = null;
+            return false;
+        }
         try r.presentCanvas(acquired);
+        r.cb = null;
         r.queue_submissions +%= 1;
         r.deferred_gpu_ns = offscreen_ns;
         r.measured = r.backend.target.slot;

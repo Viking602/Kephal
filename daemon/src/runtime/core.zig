@@ -30,13 +30,102 @@ pub const TurnRequest = struct {
     proxy_token: []const u8 = "",
 };
 
+pub const OwnedAttachment = struct {
+    id: []u8,
+    name: []u8,
+    path: []u8,
+    mime_type: []u8,
+    size_bytes: i64 = 0,
+
+    pub fn dupeFromProtocol(a: Allocator, att: shared.protocol.Attachment) !OwnedAttachment {
+        const id = try a.dupe(u8, att.id);
+        errdefer a.free(id);
+        const name = try a.dupe(u8, att.name);
+        errdefer a.free(name);
+        const path = try a.dupe(u8, att.path);
+        errdefer a.free(path);
+        const mime = try a.dupe(u8, att.mimeType);
+        errdefer a.free(mime);
+        return .{
+            .id = id,
+            .name = name,
+            .path = path,
+            .mime_type = mime,
+            .size_bytes = att.sizeBytes,
+        };
+    }
+
+    pub fn deinit(self: *OwnedAttachment, a: Allocator) void {
+        a.free(self.id);
+        a.free(self.name);
+        a.free(self.path);
+        a.free(self.mime_type);
+    }
+};
+
+pub fn inferMimeType(path: []const u8) []const u8 {
+    const ext = std.fs.path.extension(path);
+    if (std.ascii.eqlIgnoreCase(ext, ".png")) return "image/png";
+    if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
+    if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
+    if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
+    if (std.ascii.eqlIgnoreCase(ext, ".bmp")) return "image/bmp";
+    if (std.ascii.eqlIgnoreCase(ext, ".svg")) return "image/svg+xml";
+    if (std.ascii.eqlIgnoreCase(ext, ".pdf")) return "application/pdf";
+    return "";
+}
+
+/// Returns the native vision MIME type accepted by Codex/Pi/Claude (`image/png|jpeg|gif|webp`),
+/// or empty string if the attachment is not a supported native image.
+pub fn imageMimeFor(mime_in: []const u8, path: []const u8, name: []const u8) []const u8 {
+    const m = std.mem.trim(u8, mime_in, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(m, "image/png")) return "image/png";
+    if (std.ascii.eqlIgnoreCase(m, "image/jpeg") or std.ascii.eqlIgnoreCase(m, "image/jpg")) return "image/jpeg";
+    if (std.ascii.eqlIgnoreCase(m, "image/gif")) return "image/gif";
+    if (std.ascii.eqlIgnoreCase(m, "image/webp")) return "image/webp";
+    if (m.len > 0) return "";
+    const inferred = inferMimeType(if (path.len > 0) path else name);
+    if (std.mem.eql(u8, inferred, "image/png") or
+        std.mem.eql(u8, inferred, "image/jpeg") or
+        std.mem.eql(u8, inferred, "image/gif") or
+        std.mem.eql(u8, inferred, "image/webp"))
+    {
+        return inferred;
+    }
+    return "";
+}
+
+pub fn appendAttachmentPathsAlloc(a: Allocator, text: []const u8, attachments: []const OwnedAttachment) ![]u8 {
+    var notes: std.ArrayList(u8) = .empty;
+    errdefer notes.deinit(a);
+    for (attachments) |att| {
+        const p = std.mem.trim(u8, att.path, " \t\r\n");
+        if (p.len == 0) continue;
+        const n = if (std.mem.trim(u8, att.name, " \t\r\n").len > 0)
+            std.mem.trim(u8, att.name, " \t\r\n")
+        else
+            std.fs.path.basename(p);
+        const kind: []const u8 = if (imageMimeFor(att.mime_type, p, n).len > 0) "image" else "file";
+        if (notes.items.len > 0) try notes.append(a, '\n');
+        try notes.print(a, "[Attached {s} \"{s}\" is saved at: {s}]", .{ kind, n, p });
+    }
+    if (notes.items.len == 0) return a.dupe(u8, text);
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return notes.toOwnedSlice(a);
+    defer notes.deinit(a);
+    return std.fmt.allocPrint(a, "{s}\n\n{s}", .{ text, notes.items });
+}
+
 pub const TurnEventKind = enum {
     session_bound,
     text_delta,
+    text_end,
     reasoning_delta,
+    reasoning_end,
     tool_start,
     tool_update,
     tool_end,
+    plan_update,
     approval_request,
     usage,
     completed,
@@ -49,9 +138,14 @@ pub const TurnEvent = struct {
     title: []const u8 = "",
     text: []const u8 = "",
     status: []const u8 = "",
+    replace: bool = false,
+    exit_code: ?i32 = null,
     input_tokens: i64 = 0,
     output_tokens: i64 = 0,
     cache_read_tokens: i64 = 0,
+    cache_write_tokens: i64 = 0,
+    context_tokens: i64 = 0,
+    context_window: i64 = 0,
 };
 
 pub const TurnSink = struct {

@@ -57,7 +57,7 @@ pub const Event = union(enum) {
     pointer_down: Pointer,
     pointer_up: Pointer,
     pointer_leave,
-    scroll: struct { at: Point, dx: f32, dy: f32 },
+    scroll: struct { at: Point, dx: f32, dy: f32, precise: bool = false, ended: bool = false },
     key_down: Key,
     key_up: Key,
     text_input: []const u8,
@@ -278,17 +278,22 @@ pub fn enumerateFontFamilies(a: std.mem.Allocator) ![]const []const u8 {
         .windows, .macos, .linux => try impl.enumerateFontFamilies(a),
         else => &.{},
     };
-    var has_opensi = false;
-    for (raw) |name| {
-        if (std.ascii.eqlIgnoreCase(name, "OpenSI Mono")) {
-            has_opensi = true;
-            break;
+    const bundled = [_][]const u8{ "JetBrains Mono", "OpenSI Mono" };
+    var missing: [bundled.len][]const u8 = undefined;
+    var missing_count: usize = 0;
+    for (bundled) |want| {
+        const present = for (raw) |name| {
+            if (std.ascii.eqlIgnoreCase(name, want)) break true;
+        } else false;
+        if (!present) {
+            missing[missing_count] = want;
+            missing_count += 1;
         }
     }
-    if (has_opensi) return raw;
-    var out = try a.alloc([]const u8, raw.len + 1);
-    out[0] = try a.dupe(u8, "OpenSI Mono");
-    @memcpy(out[1..], raw);
+    if (missing_count == 0) return raw;
+    var out = try a.alloc([]const u8, raw.len + missing_count);
+    for (missing[0..missing_count], 0..) |name, i| out[i] = try a.dupe(u8, name);
+    @memcpy(out[missing_count..], raw);
     if (raw.len > 0) a.free(raw);
     return out;
 }

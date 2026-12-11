@@ -407,11 +407,17 @@ test "provider alias boundaries and nested model provider precedence" {
 }
 
 test "each official archive entry decompresses and draws visible ink" {
+    const full = std.c.getenv("KEPHAL_FULL_ASSET_TEST") != null;
     for (0..logos.entry_count) |idx| {
-        // Verify every entry through the same decoder and renderer used by the atlas.
+        // Always verify every archive entry decompresses cleanly into valid SVG.
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const data = try logos.readEntry(arena.allocator(), idx);
+        try t.expect(std.mem.indexOf(u8, data, "<svg") != null);
+        // Rasterize a deterministic ~85-icon stride across the archive by default
+        // (keeps `make test-gui` under a few seconds); set KEPHAL_FULL_ASSET_TEST=1
+        // to rasterize all 2,711 entries.
+        if (!full and (idx % 32) != 0) continue;
         const rgba = svg.rasterizeRgba(t.allocator, data, 24, 24, white, false) catch |err| {
             std.debug.print("SVG failed for {s}: {s}\n", .{ logos.entryName(idx), @errorName(err) });
             return err;

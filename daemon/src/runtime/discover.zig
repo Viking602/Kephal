@@ -391,6 +391,7 @@ pub const ProbeResult = struct {
     update_available: bool = false,
     account: ?auth_probe.AccountInfo = null,
     quota: ?auth_probe.QuotaInfo = null,
+    models_json: []u8 = &.{},
     diagnostic: []u8 = &.{},
     available: bool = false,
 
@@ -400,6 +401,7 @@ pub const ProbeResult = struct {
         if (self.latest_version.len > 0) a.free(self.latest_version);
         if (self.account) |*acc| acc.deinit(a);
         if (self.quota) |*q| q.deinit(a);
+        if (self.models_json.len > 0) a.free(self.models_json);
         if (self.diagnostic.len > 0) a.free(self.diagnostic);
         self.* = .{};
     }
@@ -494,6 +496,249 @@ pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, en
     return res;
 }
 
+fn jsonStrField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const v = obj.get(key) orelse return "";
+    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
+}
+
+fn jsonIntField(obj: std.json.ObjectMap, key: []const u8) i64 {
+    const v = obj.get(key) orelse return 0;
+    return switch (v) {
+        .integer => |n| n,
+        .float => |n| @intFromFloat(n),
+        else => 0,
+    };
+}
+
+/// Parse Pi headless RPC `get_available_models` NDJSON stdout into a Kephal `[]ModelInfo` JSON array.
+pub fn parsePiRpcModelsJsonAlloc(a: Allocator, stdout: []const u8) ![]u8 {
+    var it = std.mem.splitScalar(u8, stdout, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] != '{') continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, a, line, .{}) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const root = parsed.value.object;
+        const cmd = jsonStrField(root, "command");
+        const typ = jsonStrField(root, "type");
+        if (!std.mem.eql(u8, cmd, "get_available_models") and !std.mem.eql(u8, typ, "response")) continue;
+        if (root.get("success")) |sv| {
+            if (sv == .bool and !sv.bool) return error.PiRpcModelsFailed;
+        }
+        const data_v = root.get("data") orelse continue;
+        if (data_v != .object) continue;
+        const models_v = data_v.object.get("models") orelse continue;
+        if (models_v != .array) continue;
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        try rb.beginArray(a);
+        var arr_first = true;
+        for (models_v.array.items) |item| {
+            if (item != .object) continue;
+            const mobj = item.object;
+            const raw_id = jsonStrField(mobj, "id");
+            if (raw_id.len == 0) continue;
+            const provider = jsonStrField(mobj, "provider");
+            const raw_name = jsonStrField(mobj, "name");
+
+            const full_id = if (provider.len > 0 and std.mem.indexOfScalar(u8, raw_id, '/') == null)
+                try std.fmt.allocPrint(a, "{s}/{s}", .{ provider, raw_id })
+            else
+                try a.dupe(u8, raw_id);
+            defer a.free(full_id);
+
+            const display_name = if (raw_name.len > 0) blk: {
+                if (provider.len > 0 and std.mem.indexOf(u8, raw_name, provider) == null) {
+                    break :blk try std.fmt.allocPrint(a, "{s} ({s})", .{ raw_name, provider });
+                }
+                break :blk try a.dupe(u8, raw_name);
+            } else try a.dupe(u8, full_id);
+            defer a.free(display_name);
+
+            const reasoning = if (mobj.get("reasoning")) |rv| (rv == .bool and rv.bool) else false;
+            var input_images = false;
+            if (mobj.get("input")) |iv| if (iv == .array) {
+                for (iv.array.items) |in_t| {
+                    if (in_t == .string and std.ascii.eqlIgnoreCase(in_t.string, "image")) {
+                        input_images = true;
+                        break;
+                    }
+                }
+            };
+            const max_tokens = jsonIntField(mobj, "maxTokens");
+            const ctx_window = jsonIntField(mobj, "contextWindow");
+
+            var efforts: [6][]const u8 = undefined;
+            var effort_n: usize = 0;
+            if (reasoning) {
+                const tlm: ?std.json.ObjectMap = if (mobj.get("thinkingLevelMap")) |tv| (if (tv == .object) tv.object else null) else null;
+                if (tlm) |map| {
+                    const canonical = [_]struct { key: []const u8, default_on: bool }{
+                        .{ .key = "minimal", .default_on = false },
+                        .{ .key = "low", .default_on = true },
+                        .{ .key = "medium", .default_on = true },
+                        .{ .key = "high", .default_on = true },
+                        .{ .key = "xhigh", .default_on = false },
+                        .{ .key = "max", .default_on = false },
+                    };
+                    for (canonical) |c| {
+                        const enabled = if (map.get(c.key)) |ev| switch (ev) {
+                            .string => |s| s.len > 0,
+                            .null => false,
+                            else => c.default_on,
+                        } else c.default_on;
+                        if (enabled) {
+                            efforts[effort_n] = c.key;
+                            effort_n += 1;
+                        }
+                    }
+                } else {
+                    efforts[0] = "low";
+                    efforts[1] = "medium";
+                    efforts[2] = "high";
+                    effort_n = 3;
+                }
+            }
+            var default_effort: []const u8 = "";
+            if (effort_n > 0) {
+                for (efforts[0..effort_n]) |e| {
+                    if (std.mem.eql(u8, e, "high")) {
+                        default_effort = e;
+                        break;
+                    }
+                }
+                if (default_effort.len == 0) {
+                    for (efforts[0..effort_n]) |e| {
+                        if (std.mem.eql(u8, e, "medium")) {
+                            default_effort = e;
+                            break;
+                        }
+                    }
+                }
+                if (default_effort.len == 0) default_effort = efforts[0];
+            }
+
+            if (!arr_first) try rb.appendByte(a, ',') else arr_first = false;
+            var mf = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &mf, "id", full_id);
+            try rb.fieldString(a, &mf, "name", display_name);
+            try rb.fieldBool(a, &mf, "reasoning", reasoning);
+            try rb.fieldBool(a, &mf, "input_images", input_images);
+            try rb.fieldBool(a, &mf, "tool_calling", true);
+            if (max_tokens > 0) try rb.fieldInt(a, &mf, "max_tokens", max_tokens);
+            if (ctx_window > 0) {
+                try rb.fieldKey(a, &mf, "context_window");
+                var cf = true;
+                try rb.beginObject(a);
+                try rb.fieldInt(a, &cf, "default", ctx_window);
+                try rb.fieldInt(a, &cf, "max", ctx_window);
+                try rb.endObject(a);
+            }
+            if (effort_n > 0) {
+                try rb.fieldKey(a, &mf, "efforts");
+                try rb.beginArray(a);
+                var ef = true;
+                for (efforts[0..effort_n]) |e| {
+                    if (!ef) try rb.appendByte(a, ',') else ef = false;
+                    try rb.appendQuoted(a, e);
+                }
+                try rb.endArray(a);
+                if (default_effort.len > 0) try rb.fieldString(a, &mf, "default_effort", default_effort);
+            }
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+        return rb.buf.toOwnedSlice(a);
+    }
+    return error.PiRpcModelsNotFound;
+}
+
+/// Query Pi's live available model catalog via `pi --no-extensions --mode rpc`.
+fn probePiModelsJsonAlloc(
+    a: Allocator,
+    path: []const u8,
+    base_env: *const std.process.Environ.Map,
+    settings: ?std.json.Value,
+    timeout_ms: i64,
+) ![]u8 {
+    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
+        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+    } });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "pi", &.{});
+    defer env.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    const ext = std.fs.path.extension(path);
+    const argv: []const []const u8 = if (is_windows and (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"))) blk: {
+        try env.put("KEPHAL_PROBE_CLI", try std.fmt.allocPrint(temp, "\"{s}\"", .{path}));
+        const system = try std.unicode.wtf16LeToWtf8Alloc(temp, std.os.windows.getSystemDirectoryWtf16Le());
+        const cmd = try std.fs.path.join(temp, &.{ system, "cmd.exe" });
+        break :blk &.{ cmd, "/d", "/v:off", "/c", "%KEPHAL_PROBE_CLI%", "--no-extensions", "--mode", "rpc" };
+    } else &.{ path, "--no-extensions", "--mode", "rpc" };
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer {
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        child.kill(io);
+    }
+
+    if (child.stdin) |*in_f| {
+        var w = in_f.writerStreaming(io, &.{});
+        try w.interface.writeAll("{\"id\":\"m1\",\"type\":\"get_available_models\"}\n");
+        in_f.close(io);
+        child.stdin = null;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    const limit: usize = 2 << 20;
+    const budget_ms: i64 = @max(timeout_ms, 2500);
+    const deadline_ms: i64 = std.Io.Clock.awake.now(io).toMilliseconds() + budget_ms;
+
+    if (child.stdout) |*out_f| {
+        var buf: [8192]u8 = undefined;
+        while (out.items.len < limit) {
+            if (!is_windows) {
+                const rem = deadline_ms - std.Io.Clock.awake.now(io).toMilliseconds();
+                if (rem <= 0) break;
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = out_f.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&fds, @intCast(@min(rem, 5000))) catch break;
+                if (ready == 0) break;
+            }
+            const n = out_f.readStreaming(io, &.{&buf}) catch break;
+            if (n == 0) break;
+            try out.appendSlice(a, buf[0..n]);
+            if (std.mem.indexOf(u8, out.items, "\"get_available_models\"") != null and
+                std.mem.indexOfScalar(u8, out.items, '\n') != null)
+            {
+                break;
+            }
+        }
+    }
+    return parsePiRpcModelsJsonAlloc(a, out.items);
+}
+
 fn probeRuntimeAlloc(
     a: Allocator,
     spec: *const RuntimeSpec,
@@ -547,6 +792,19 @@ fn probeRuntimeAlloc(
         }
     };
 
+    const PiModelsJob = struct {
+        a: Allocator,
+        path: []const u8,
+        env: *const std.process.Environ.Map,
+        settings: ?std.json.Value,
+        timeout_ms: i64,
+        out: []u8 = &.{},
+
+        fn run(self: *@This()) void {
+            self.out = probePiModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch &.{};
+        }
+    };
+
     var latest_job: LatestJob = .{
         .a = a,
         .id = spec.id,
@@ -564,9 +822,18 @@ fn probeRuntimeAlloc(
         .timeout_ms = timeout_ms,
         .allow_cli = probe_auth_cli,
     };
+    var pi_models_job: PiModelsJob = .{
+        .a = a,
+        .path = path,
+        .env = child_env,
+        .settings = settings,
+        .timeout_ms = @min(@max(timeout_ms, 2500), 4000),
+    };
 
+    const want_pi_models = probe_auth_cli and std.mem.eql(u8, spec.id, "pi");
     const latest_th = if (probe_network) std.Thread.spawn(.{}, LatestJob.run, .{&latest_job}) catch null else null;
     const auth_th = std.Thread.spawn(.{}, AuthJob.run, .{&auth_job}) catch null;
+    const pi_models_th = if (want_pi_models) std.Thread.spawn(.{}, PiModelsJob.run, .{&pi_models_job}) catch null else null;
 
     var res = try verifyExecutableAlloc(a, path, timeout_ms, child_env);
     errdefer res.deinit(a);
@@ -585,6 +852,13 @@ fn probeRuntimeAlloc(
     }
     defer auth_job.out.deinit(a);
 
+    if (pi_models_th) |th| {
+        th.join();
+    } else if (want_pi_models and res.available) {
+        pi_models_job.run();
+    }
+    defer if (pi_models_job.out.len > 0) a.free(pi_models_job.out);
+
     if (res.available) {
         if (latest_job.out.latest.len > 0) {
             res.latest_version = latest_job.out.latest;
@@ -598,6 +872,10 @@ fn probeRuntimeAlloc(
         if (auth_job.out.quota != null) {
             res.quota = auth_job.out.quota;
             auth_job.out.quota = null;
+        }
+        if (pi_models_job.out.len > 0) {
+            res.models_json = pi_models_job.out;
+            pi_models_job.out = &.{};
         }
     }
     return res;
@@ -671,8 +949,18 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
             }
         }
 
+        if (r.models_json.len > 0) {
+            try rb.fieldRaw(a, &f, "Models", r.models_json);
+        } else if (extra_obj) |eo| {
+            if (eo.get("Models")) |v| if (v != .null) {
+                const raw = try std.json.Stringify.valueAlloc(a, v, .{});
+                defer a.free(raw);
+                try rb.fieldRaw(a, &f, "Models", raw);
+            };
+        }
+
         if (extra_obj) |eo| {
-            inline for (.{ "Models", "Commands", "Launch" }) |k| {
+            inline for (.{ "Commands", "Launch" }) |k| {
                 if (eo.get(k)) |v| {
                     if (v != .null) {
                         const raw = try std.json.Stringify.valueAlloc(a, v, .{});
@@ -986,4 +1274,42 @@ test "probeAll preserves cached catalog fields and skips non-selected runtimes" 
     defer a.free(agents);
     try testing.expect(std.mem.indexOf(u8, agents, "\"pi\"") != null);
     try testing.expect(std.mem.indexOf(u8, agents, "\"codex\"") == null);
+}
+
+test "parsePiRpcModelsJsonAlloc parses Google AI Ultra and OpenAI Codex models with efforts" {
+    const a = testing.allocator;
+    const sample =
+        \\{"id":"m1","type":"response","command":"get_available_models","success":true,"data":{"models":[
+        \\{"id":"gemini-4-neon","name":"Gemini 4 Neon","provider":"google-ai-ultra","reasoning":true,"thinkingLevelMap":{"off":null,"minimal":null,"low":"low","medium":"medium","high":"high","xhigh":null,"max":null},"input":["text","image"],"contextWindow":1048576,"maxTokens":65536},
+        \\{"id":"gpt-5.6-sol","name":"GPT-5.6 Sol","provider":"openai-codex","reasoning":true,"thinkingLevelMap":{"xhigh":"xhigh","max":"max","minimal":"low"},"input":["text","image"],"contextWindow":272000,"maxTokens":128000}
+        \\]}}
+        \\
+    ;
+    // Strip newlines inside the single-line JSON response so it matches NDJSON framing.
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(a);
+    for (sample) |ch| {
+        if (ch != '\n') try line_buf.append(a, ch);
+    }
+    try line_buf.append(a, '\n');
+
+    const json = try parsePiRpcModelsJsonAlloc(a, line_buf.items);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value == .array);
+    try testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
+
+    const g = parsed.value.array.items[0].object;
+    try testing.expectEqualStrings("google-ai-ultra/gemini-4-neon", g.get("id").?.string);
+    try testing.expectEqualStrings("Gemini 4 Neon (google-ai-ultra)", g.get("name").?.string);
+    try testing.expect(g.get("reasoning").?.bool);
+    try testing.expect(g.get("input_images").?.bool);
+    try testing.expectEqual(@as(i64, 1048576), g.get("context_window").?.object.get("max").?.integer);
+    try testing.expectEqual(@as(usize, 3), g.get("efforts").?.array.items.len); // low, medium, high
+    try testing.expectEqualStrings("high", g.get("default_effort").?.string);
+
+    const c = parsed.value.array.items[1].object;
+    try testing.expectEqualStrings("openai-codex/gpt-5.6-sol", c.get("id").?.string);
+    try testing.expectEqual(@as(usize, 6), c.get("efforts").?.array.items.len); // minimal..max
 }

@@ -173,7 +173,7 @@ pub const FileLock = struct {
             } else |_| {}
             return .{ .handle = h, .path = full_path };
         } else {
-            const cpath = try a.dupeZ(u8, full_path);
+            const cpath = try a.dupeSentinel(u8, full_path, 0);
             defer a.free(cpath);
             const flags: std.c.O = .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true };
             const fd = std.c.open(cpath.ptr, flags, @as(std.c.mode_t, 0o600));

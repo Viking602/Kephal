@@ -46,6 +46,7 @@ pub const FindMatch = struct {
 
 pub const CursorShapePref = enum { program, block, bar, underline };
 pub const Appearance = struct {
+    font_family: []const u8 = "",
     bg_color: ?w.Color = null,
     fg_color: ?w.Color = null,
     cursor_color: ?w.Color = null,
@@ -296,6 +297,10 @@ pub const State = struct {
     viewport: w.Rect = .{},
     cols: u16 = 0,
     rows: u16 = 0,
+    vt_cols: u16 = 0,
+    vt_rows: u16 = 0,
+    last_cols: u16 = 0,
+    last_rows: u16 = 0,
     cell_width: f32 = 0,
     cell_height: f32 = 0,
     font_size: f32 = 13,
@@ -321,14 +326,30 @@ pub const State = struct {
 
     /// Replace the active terminal only after the DLL and input encoder load.
     pub fn open(s: *State, path: []const u8) !void {
-        var terminal = try vt.TerminalVT.open(path, if (s.cols == 0) 80 else s.cols, if (s.rows == 0) 24 else s.rows);
+        const init_cols: u16 = if (s.cols > 0) s.cols else if (s.last_cols > 0) s.last_cols else 80;
+        const init_rows: u16 = if (s.rows > 0) s.rows else if (s.last_rows > 0) s.last_rows else 24;
+        var terminal = try vt.TerminalVT.open(path, init_cols, init_rows);
         errdefer terminal.close();
         const driver = try InputDriver.init(s.allocator, &terminal);
         s.close();
         s.terminal = terminal;
         s.driver = driver;
+        s.vt_cols = init_cols;
+        s.vt_rows = init_rows;
         s.connecting = false;
         s.exited = false;
+    }
+
+    /// Resize only the local VT grid before feeding a historical replay segment
+    /// emitted at `(cols, rows)` so wide prompts (e.g. zsh PROMPT_SP) do not wrap.
+    pub fn resizeVtForReplay(s: *State, cols: u16, rows: u16) !void {
+        if (cols == 0 or rows == 0) return;
+        const term = if (s.terminal) |*t| t else return;
+        if (s.vt_cols == cols and s.vt_rows == rows) return;
+        try term.resize(cols, rows);
+        s.vt_cols = cols;
+        s.vt_rows = rows;
+        s.dirty = true;
     }
 
     pub fn close(s: *State) void {
@@ -340,6 +361,8 @@ pub const State = struct {
         s.terminal = null;
         s.cols = 0;
         s.rows = 0;
+        s.vt_cols = 0;
+        s.vt_rows = 0;
         s.dirty = true;
         s.synced_theme_hash = 0;
         s.wheel_remainder = 0;
@@ -1144,18 +1167,29 @@ fn paintTerminal(c: *w.UiContext, r: w.Rect, s: *State, sink: Sink, on_glass: bo
             c.layer.wheel = viewport_id;
             defer c.layer.wheel = old_wheel;
             try c.region(viewport_id, canvas, true, .text);
+            const prev_mono = c.text.preferred_mono;
+            if (s.appearance.font_family.len > 0) {
+                if (c.text.familyIndex(s.appearance.font_family)) |idx| c.text.preferred_mono = idx;
+            }
+            defer c.text.preferred_mono = prev_mono;
             const font = ui.text.FontSpec{ .px = s.font_size * c.scale, .mono = true };
             const metrics = try c.text.measure("M", font, 0);
             s.cell_width = @max(1, @round(metrics.width)) / c.scale;
             s.cell_height = @max(1, @ceil(metrics.height)) / c.scale;
             const cols = countCells(s.viewport.w, s.cell_width);
             const rows = countCells(s.viewport.h, s.cell_height);
-            if (s.cols != cols or s.rows != rows) {
+            s.last_cols = cols;
+            s.last_rows = rows;
+            if (s.vt_cols != cols or s.vt_rows != rows) {
                 try term.resize(cols, rows);
+                s.vt_cols = cols;
+                s.vt_rows = rows;
                 s.clearSelection();
+                s.dirty = true;
+            }
+            if (s.cols != cols or s.rows != rows) {
                 s.cols = cols;
                 s.rows = rows;
-                s.dirty = true;
                 sink.emit(.{ .terminal_resize = .{ .cols = cols, .rows = rows } });
             }
             syncThemeColors(c, s);

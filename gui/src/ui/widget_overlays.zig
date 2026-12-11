@@ -391,7 +391,8 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
                 else => {},
             },
             .move, .down => |p| if (r.inset(.all(4)).contains(p)) {
-                m.index = @min(options.len - 1, m.first + @as(usize, @intFromFloat((p.y - r.y - 4) / step_h)));
+                const offset: usize = @intFromFloat(@max(@as(f32, 0), (p.y - r.y - 4) / @max(@as(f32, 1), step_h)));
+                m.index = @min(options.len - 1, m.first + offset);
             },
             .scroll => |s| if (r.contains(s.at)) {
                 const delta: usize = @intFromFloat(@max(1, @round(@abs(s.dy) / step_h)));

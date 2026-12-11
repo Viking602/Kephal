@@ -40,6 +40,7 @@ const Slot = enum {
     provider,
     cli_config,
     git_detail,
+    commit_detail,
     dag_nodes,
     sandbox_test,
     fetched_models,
@@ -311,6 +312,7 @@ pub fn project(d: *D) void {
     }
     const cur_opacity = prefs.terminalPercent("CursorOpacity");
     d.pane.terminal.appearance = .{
+        .font_family = style.font,
         .bg_transparency = transparency orelse 0,
         .bg_transparency_set = transparency != null,
         .cursor_opacity = cur_opacity orelse 100,
@@ -328,7 +330,7 @@ pub fn project(d: *D) void {
         view.code_fonts = d.os_fonts;
     } else if (d.modal.open) {
         if (d.c.text.familyIndex("Inter") == null) view.ui_fonts = &.{ "", "Segoe UI" };
-        if (d.c.text.familyIndex("Cascadia Mono") == null) view.code_fonts = &.{ "", "OpenSI Mono", "Consolas" };
+        if (d.c.text.familyIndex("Cascadia Mono") == null) view.code_fonts = &.{ "", "JetBrains Mono", "OpenSI Mono", "Consolas" };
     }
     if (d.prefs.value.AutomationEnabled) |saved| {
         if (m.rules_dirty) {
@@ -531,14 +533,28 @@ pub fn scopeChanged(d: *D) !void {
     d.work.changes = .{};
     d.refresh_change_summary = true;
     d.catalog.clearDiffs(d.a);
+    d.catalog.clearCommitDiffs(d.a);
+    if (d.catalog.commit_hash) |h| {
+        d.a.free(h);
+        d.catalog.commit_hash = null;
+    }
+    d.catalog.pr_detail = null;
+    d.catalog.check_logs = &.{};
     d.pane.files.nodes = &.{};
+    d.pane.files.changes = &.{};
     d.work.mention_files = &.{};
     d.citation = null;
     try d.pane.files.loadDocument(.{});
     try d.pane.files.diff.setPatch("");
     d.pane.git.log = .{};
+    d.pane.git.commit_detail = null;
+    d.pane.git.selected_commit = null;
+    d.pane.git.preview_ready = false;
+    d.pane.git.diff_open = false;
     d.pane.git.pull_requests = &.{};
     d.pane.git.issues = &.{};
+    d.pane.git.checks = &.{};
+    d.pane.git.selected_item = null;
     try d.studio.board.load(d.a, .{});
     try loadPane(d);
     try loadStudio(d);
@@ -560,10 +576,43 @@ pub fn stopTerminal(d: *D) void {
     d.terminal_is_cli = false;
 }
 
-fn terminalSize(d: *D) struct { Cols: u16, Rows: u16 } {
+pub fn hasKnownTerminalSize(d: *const D) bool {
+    return (d.pane.terminal.cols > 0 and d.pane.terminal.rows > 0) or
+        (d.pane.terminal.last_cols > 0 and d.pane.terminal.last_rows > 0) or
+        (d.size.w > 0 and d.size.h > 0 and d.dpi_scale > 0);
+}
+
+pub const TerminalSize = struct { Cols: u16, Rows: u16 };
+
+pub fn terminalSize(d: *D) TerminalSize {
     const term = &d.pane.terminal;
-    if (term.cols == 0 or term.rows == 0) return .{ .Cols = 80, .Rows = 24 };
-    return .{ .Cols = term.cols, .Rows = term.rows };
+    if (term.cols > 0 and term.rows > 0) return .{ .Cols = term.cols, .Rows = term.rows };
+    if (term.last_cols > 0 and term.last_rows > 0) return .{ .Cols = term.last_cols, .Rows = term.last_rows };
+    if (d.size.w > 0 and d.size.h > 0 and d.dpi_scale > 0) {
+        const scale = d.dpi_scale;
+        const rect_avail = if (!d.work.cli_terminal_rect.isEmpty())
+            d.work.cli_terminal_rect.inset(.all(8))
+        else blk: {
+            const win_w = @as(f32, @floatFromInt(d.size.w)) / scale;
+            const win_h = @as(f32, @floatFromInt(d.size.h)) / scale;
+            const side_w: f32 = if (d.work.side.mode == .rail) 56 else d.work.side.width;
+            break :blk root.ui.widgets.rect(0, 0, @max(120, win_w - side_w - 32), @max(80, win_h - 96));
+        };
+        const prev_mono = d.c.text.preferred_mono;
+        if (term.appearance.font_family.len > 0) {
+            if (d.c.text.familyIndex(term.appearance.font_family)) |idx| d.c.text.preferred_mono = idx;
+        }
+        defer d.c.text.preferred_mono = prev_mono;
+        const font = root.ui.text.FontSpec{ .px = term.font_size * scale, .mono = true };
+        if (d.c.text.measure("M", font, 0)) |metrics| {
+            const cw = @max(1, @round(metrics.width)) / scale;
+            const ch = @max(1, @ceil(metrics.height)) / scale;
+            const est_cols: u16 = @intFromFloat(std.math.clamp(@floor(rect_avail.w / cw), 2, 65535));
+            const est_rows: u16 = @intFromFloat(std.math.clamp(@floor(rect_avail.h / ch), 2, 65535));
+            return .{ .Cols = est_cols, .Rows = est_rows };
+        } else |_| {}
+    }
+    return .{ .Cols = 80, .Rows = 24 };
 }
 
 pub const global_terminal_target: Str = "__global__";
@@ -614,6 +663,10 @@ pub fn syncTerminal(d: *D) !void {
     }
     if (d.terminal_ready or d.catalog.pending_terminal) return;
     const size = terminalSize(d);
+    if (d.pane.terminal.last_cols == 0 and d.size.w > 0) {
+        d.pane.terminal.last_cols = size.Cols;
+        d.pane.terminal.last_rows = size.Rows;
+    }
     if (d.pane.terminal.terminal == null) try openTerminalLibrary(d);
     if (d.worker == null) return;
     d.terminal_attach_ticket = if (cli != null)
@@ -695,11 +748,22 @@ pub fn drainTerminal(d: *D) !void {
             stopTerminal(d);
             return;
         }
+        const done = applyTerminalUpdate(d, result) catch |err| {
+            d.notice(@errorName(err));
+            continue;
+        };
+        if (done) return;
+    }
+}
+fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
         const update = try result.decode(struct {
             frame: ?TerminalFrame = null,
             raw: ?Str = null,
             seq: i64 = 0,
             reset: bool = false,
+            replay: bool = false,
+            cols: u16 = 0,
+            rows: u16 = 0,
             ended: bool = false,
             active: i32 = 0,
             cwd: Str = "",
@@ -709,22 +773,50 @@ pub fn drainTerminal(d: *D) !void {
         }, d.a);
         defer update.deinit();
         if (update.value.frame) |f| {
-            if (f.Sequence > 0 and f.Sequence <= d.terminal_seq) continue;
+            if (f.Sequence > 0 and f.Sequence <= d.terminal_seq) return false;
             const pane_changed = d.terminal_pane != f.Active;
             d.terminal_seq = f.Sequence;
             d.terminal_pane = f.Active;
             if (try paintTerminal(d, f) or pane_changed) d.c.requestFrame();
         } else if (update.value.raw != null or update.value.seq > 0 or update.value.ended) {
-            if (update.value.seq > 0 and update.value.seq <= d.terminal_seq) continue;
+            if (update.value.seq > 0 and update.value.seq <= d.terminal_seq) return false;
             const pane_changed = d.terminal_pane != update.value.active;
             if (update.value.seq > 0) d.terminal_seq = update.value.seq;
             d.terminal_pane = update.value.active;
+            const was_ended = d.terminal_ended;
             var meta_changed = d.terminal_ended != update.value.ended or d.pane.terminal.exited != update.value.ended;
             d.terminal_ended = update.value.ended;
             d.pane.terminal.exited = update.value.ended;
+            // When the shell exits (`exit` / Ctrl+D), immediately close the terminal
+            // tab (switching to the next open tab or new-terminal screen) or close the
+            // session terminal drawer instead of leaving a dead pane open.
+            if (update.value.ended and !was_ended) {
+                if (d.terminal_is_cli) {
+                    const ended_id = d.terminal_target;
+                    const fallback_id = for (d.work.cli_tabs) |tab| {
+                        if (!same(tab.block_id, ended_id)) break tab.block_id;
+                    } else "";
+                    try d.setActiveCliBlock(fallback_id);
+                    if (fallback_id.len == 0) d.work.cli_composing = true;
+                    stopTerminal(d);
+                    if (d.worker != null) refreshCli(d) catch |err| d.notice(@errorName(err));
+                    if (fallback_id.len != 0) syncTerminal(d) catch |err| d.notice(@errorName(err));
+                    d.c.requestFrame();
+                    return true;
+                } else {
+                    stopTerminal(d);
+                    if (d.work.workspace_open and d.pane.tab == .terminal) d.togglePane() catch |err| d.notice(@errorName(err));
+                    d.c.requestFrame();
+                    return true;
+                }
+            }
             var grid_changed = false;
+            if ((update.value.reset or update.value.replay) and update.value.cols > 0 and update.value.rows > 0) {
+                d.pane.terminal.resizeVtForReplay(update.value.cols, update.value.rows) catch {};
+            }
             if (update.value.reset) {
-                if (try d.pane.terminal.feedChanged("\x1b[2J\x1b[H")) grid_changed = true;
+                try d.pane.terminal.feed("\x1b[0m\x1b[3J\x1b[2J\x1b[H");
+                grid_changed = true;
             }
             if (update.value.raw) |b64| if (b64.len > 0) {
                 const dec = std.base64.standard.Decoder;
@@ -732,7 +824,13 @@ pub fn drainTerminal(d: *D) !void {
                     const decoded = try d.a.alloc(u8, sz);
                     defer d.a.free(decoded);
                     if (dec.decode(decoded, b64)) |_| {
-                        if (try d.pane.terminal.feedChanged(decoded)) grid_changed = true;
+                        if (decoded.len > 0) {
+                            // Coalesce all chunks arriving in a single UI turn directly into
+                            // libghostty-vt; paintTerminal's refreshGrid snapshots once in-place
+                            // instead of allocating & diffing the full grid on every chunk.
+                            try d.pane.terminal.feed(decoded);
+                            grid_changed = true;
+                        }
                     } else |_| {}
                 } else |_| {}
             };
@@ -779,7 +877,7 @@ pub fn drainTerminal(d: *D) !void {
             }
             if (meta_changed or grid_changed or pane_changed) d.c.requestFrame();
         }
-    }
+        return false;
 }
 const Style = struct { fg: u32 = 0, bg: u32 = 0, a: u8 = 0 };
 const TermRun = struct { x: usize = 0, t: Str = "", s: Style = .{} };
@@ -1140,6 +1238,7 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
 
 /// A discovery result is a draft. Keep manually configured models, switches and overrides.
 fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: std.json.Value) !std.json.Value {
+    if (response != .object) return error.InvalidModels;
     var models = response.object.get("models") orelse .null;
     if (models == .null) models = .{ .array = std.json.Array.init(a) };
     if (models != .array) return error.InvalidModels;
@@ -1147,9 +1246,13 @@ fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: 
     for (saved.settings.model_providers orelse &.{}) |provider| {
         if (!same(id, provider.id)) continue;
         for (provider.models orelse &.{}) |configured| {
+            if (configured != .object) continue;
             const key = configured.object.get("id") orelse continue;
+            if (key != .string) continue;
             for (models.array.items) |*row| {
+                if (row.* != .object) continue;
                 const model_id = row.object.get("id") orelse continue;
+                if (model_id != .string) continue;
                 if (!same(model_id.string, key.string)) continue;
                 var fields = configured.object.iterator();
                 while (fields.next()) |field| try row.object.put(a, field.key_ptr.*, field.value_ptr.*);
@@ -1188,12 +1291,28 @@ fn consume(d: *D, node: *const Item) !void {
             var tern_dirty = false;
             var browser_dirty = false;
             var quota_dirty = false;
+            var auth_dirty = false;
+            var auth_finished = false;
+            var auth_finished_rt: Str = "";
             for (batch.value orelse &.{}) |ev| {
                 quota_dirty = quota_dirty or same(ev.kind, "QuotaUpdated");
                 browser_dirty = browser_dirty or same(ev.kind, "browser.updated");
                 studio_dirty = studio_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "dag") or std.ascii.startsWithIgnoreCase(ev.kind, "board");
                 tern_dirty = tern_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "tern");
                 workspace_dirty = workspace_dirty or same(ev.kind, "RunFinished") or same(ev.kind, "FileSaved") or same(ev.kind, "TurnChanges");
+                if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
+                if (same(ev.kind, "RuntimeAuthFinished")) {
+                    auth_dirty = true;
+                    auth_finished = true;
+                    if (ev.thread_id.len > 0) auth_finished_rt = ev.thread_id;
+                }
+            }
+            if (auth_dirty) try d.rpc("runtime.auth.status", null);
+            if (auth_finished) {
+                if (auth_finished_rt.len > 0)
+                    try d.rpc("probe", p.ProbeParams{ .Runtime = auth_finished_rt, .Force = true })
+                else
+                    try d.rpc("probe", p.ProbeParams{ .Force = true });
             }
             if (quota_dirty and !d.store.refresh_catalog) try d.rpc("probe", p.ProbeParams{ .CachedOnly = true });
             if (browser_dirty and d.work.workspace_open and d.pane.tab == .browser) try browserStatus(d);
@@ -1262,7 +1381,11 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "shutdown")) d.restarting = false;
         if (attach) stopTerminal(d);
         if (cli_mutation) try refreshCli(d);
-        d.notice(err.message);
+        if (same(err.message, "MethodNotFound") and d.store.outdated_version) {
+            d.notice(d.modal.local("Backend is outdated — click Restart in the top bar.", "后端版本较旧，请点击顶部重启图标更新后端。"));
+        } else {
+            d.notice(err.message);
+        }
         return;
     }
     if (same(method, "shutdown")) {
@@ -1338,6 +1461,17 @@ fn consume(d: *D, node: *const Item) !void {
         if (m.status_bytes[@backingInt(which)]) |old| if (same(old, bytes)) return;
         break :bytes_copy try a.dupe(u8, bytes);
     } else null;
+    const PostCommit = union(enum) {
+        none,
+        probe_force,
+        changes_diff: ?Str,
+        git_commit_detail: Str,
+        git_commit_diffs,
+        dag_run_get: Str,
+        settings_get,
+        browser_surface_open,
+    };
+    var post_commit: PostCommit = .none;
     const slot: Slot = out: {
         if (same(method, "updater.status") or same(method, "updater.check") or same(method, "updater.download") or same(method, "updater.cancel")) {
             const st = try parse(p.AppUpdateState, a, bytes);
@@ -1357,14 +1491,27 @@ fn consume(d: *D, node: *const Item) !void {
             m.computer_tools = names;
             break :out .computer_tools;
         }
-        if (same(method, "runtime.auth.status") or same(method, "runtime.auth.login") or same(method, "runtime.auth.cancel") or same(method, "runtime.auth.input")) {
+        if (same(method, "runtime.auth.status") or same(method, "runtime.auth.login") or same(method, "runtime.auth.logout") or same(method, "runtime.auth.cancel") or same(method, "runtime.auth.input")) {
             if (same(method, "runtime.auth.status")) {
                 var v = try parse(p.AuthStatusResponse, a, bytes);
                 m.auth_jobs = if (v.jobs) |*map| map.map.values() else &.{};
                 break :out .auth_jobs;
             }
+            // Update auth_jobs immediately when the action RPC itself returns an AuthStatusResponse.
+            if (parse(p.AuthStatusResponse, a, bytes)) |parsed_resp| {
+                var v = parsed_resp;
+                if (v.jobs) |*map| {
+                    m.auth_jobs = map.map.values();
+                    if (same(method, "runtime.auth.cancel") or same(method, "runtime.auth.logout")) {
+                        post_commit = .probe_force;
+                    }
+                    break :out .auth_jobs;
+                }
+            } else |_| {}
             try d.rpc("runtime.auth.status", null);
-            try d.rpc("probe", .{ .Force = true });
+            if (same(method, "runtime.auth.cancel") or same(method, "runtime.auth.logout")) {
+                try d.rpc("probe", p.ProbeParams{ .Force = true });
+            }
             return;
         }
         if (same(method, "runtime.install.status") or same(method, "runtime.install") or same(method, "runtime.install.cancel")) {
@@ -1387,8 +1534,9 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "providers.detect_magpie")) {
             const v = try parse(struct { found: bool = false, base_url: Str = "", version: Str = "", @"error": Str = "" }, a, bytes);
+            const magpie_status = if (v.found) try std.fmt.allocPrint(a, "Magpie {s} @ {s}", .{ fallback(v.version, "local"), v.base_url }) else fallback(v.@"error", "Magpie not detected locally");
             m.magpie_base_url = v.base_url;
-            m.magpie_status = if (v.found) try std.fmt.allocPrint(a, "Magpie {s} @ {s}", .{ fallback(v.version, "local"), v.base_url }) else fallback(v.@"error", "Magpie not detected locally");
+            m.magpie_status = magpie_status;
             d.noticeKind(if (v.found) .success else .info, m.magpie_status);
             break :out .magpie;
         }
@@ -1399,8 +1547,9 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "extensions.plugin.logs")) {
             const Req = struct { plugin_id: Str = "" };
             const req: Req = parse(Req, a, node.params_json) catch .{};
+            const logs = try parseListOrWrapped(p.PluginLogEntry, struct { logs: ?[]const p.PluginLogEntry = null }, "logs", a, bytes);
             m.plugin_logs_id = req.plugin_id;
-            m.plugin_logs = try parseListOrWrapped(p.PluginLogEntry, struct { logs: ?[]const p.PluginLogEntry = null }, "logs", a, bytes);
+            m.plugin_logs = logs;
             break :out .plugin_logs;
         }
         if (same(method, "extensions.skill.read")) {
@@ -1414,8 +1563,9 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "extensions.pi_market.check_compat")) {
             const Req = struct { spec: Str = "", name: Str = "" };
             const req: Req = parse(Req, a, node.params_json) catch .{};
+            const compat = try parse(p.PiCompatReport, a, bytes);
             m.pi_compat_target = fallback(req.spec, req.name);
-            m.pi_compat = try parse(p.PiCompatReport, a, bytes);
+            m.pi_compat = compat;
             break :out .pi_compat;
         }
         if (same(method, "extensions.plugin.invoke")) {
@@ -1638,12 +1788,12 @@ fn consume(d: *D, node: *const Item) !void {
             }
             d.pane.files.changes = changes;
             if (d.work.workspace_open and d.pane.tab == .changes) {
-                m.clearDiffs(d.a);
-                try d.pane.files.diff.setPatch("");
                 if (changes.len > 0) {
                     const idx = @min(d.pane.files.selected_change, changes.len - 1);
                     d.pane.files.selected_change = idx;
-                    try d.rpc("diff", p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Path = changes[idx].Path });
+                    post_commit = .{ .changes_diff = changes[idx].Path };
+                } else {
+                    post_commit = .{ .changes_diff = null };
                 }
             }
             break :out .changes;
@@ -1711,18 +1861,36 @@ fn consume(d: *D, node: *const Item) !void {
                 };
             }
             d.pane.git.log = incoming;
+            if (req.Skip == 0) {
+                const commits = incoming.commits orelse &.{};
+                if (commits.len > 0 and d.pane.git.selected_commit == null) {
+                    d.pane.git.commit_index = 0;
+                    d.pane.git.selected_commit = root.workspace.git_github.commitId(commits[0].hash);
+                    d.pane.git.commit_detail = null;
+                    d.pane.git.preview_ready = false;
+                    d.pane.git.diff_open = false;
+                    post_commit = .{ .git_commit_detail = commits[0].hash };
+                }
+            }
             break :out .log;
         }
-        if (same(method, "git.commit.detail")) {
-            const v = try parse(struct { hash: Str = "", files: ?[]const struct { path: Str = "", old_path: Str = "" } = null }, a, bytes);
-            if (m.commit_hash) |old| d.a.free(old);
-            m.commit_hash = try d.a.dupe(u8, v.hash);
-            m.clearCommitDiffs(d.a);
-            const files = v.files orelse &.{};
-            for (files[0..@min(files.len, 64)]) |f| {
-                try d.rpc("git.commit.diff", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Hash = v.hash, .Path = f.path, .OldPath = f.old_path });
-            }
+        if (same(method, "git.action") or same(method, "git.sync") or same(method, "git.checkout")) {
+            if (parse(p.GitActionResult, a, bytes)) |res| {
+                if (res.summary.len > 0) d.noticeKind(.success, res.summary);
+            } else |_| {}
+            try d.rpc("git.branches", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread });
+            d.refresh_change_summary = true;
             return;
+        }
+        if (same(method, "git.commit.detail")) {
+            const v = try parse(p.GitCommitDetail, a, bytes);
+            const hash_copy = try d.a.dupe(u8, v.hash);
+            if (m.commit_hash) |old| d.a.free(old);
+            m.commit_hash = hash_copy;
+            m.clearCommitDiffs(d.a);
+            d.pane.git.commit_detail = v;
+            post_commit = .git_commit_diffs;
+            break :out .commit_detail;
         }
         if (same(method, "git.commit.diff")) {
             const req = try parse(struct { Hash: Str }, a, node.params_json);
@@ -1802,15 +1970,28 @@ fn consume(d: *D, node: *const Item) !void {
             const prs = same(method, "github.pr.detail");
             if (prs) {
                 const full = try parse(p.GitHubPRDetail, a, bytes);
-                m.pr_detail = full;
                 const selected = d.pane.git.selected_item;
-                if (selected != null and selected.?.number == full.Number and selected.?.kind == .pull_requests) {
+                const matched = selected != null and selected.?.number == full.Number and selected.?.kind == .pull_requests;
+                var comments: []const root.workspace.git_github.Comment = &.{};
+                var projected: []const root.workspace.git_github.Item = &.{};
+                if (matched) {
                     const source = full.Comments orelse &.{};
-                    const comments = try a.alloc(root.workspace.git_github.Comment, source.len);
-                    for (comments, source) |*dst, row| dst.* = .{ .author = row.Author, .body = row.Body };
+                    const cm = try a.alloc(root.workspace.git_github.Comment, source.len);
+                    for (cm, source) |*dst, row| dst.* = .{ .author = row.Author, .body = row.Body };
+                    comments = cm;
                     const checks = full.Checks orelse &.{};
-                    const projected = try a.alloc(root.workspace.git_github.Item, checks.len);
-                    for (projected, checks, 0..) |*dst, row, i| dst.* = .{ .number = @intCast(i + 1), .title = row.Name, .body = row.Summary, .status = if (same(row.Conclusion, "SUCCESS")) .passed else if (same(row.Status, "COMPLETED")) .failed else .running };
+                    const prj = try a.alloc(root.workspace.git_github.Item, checks.len);
+                    for (prj, checks, 0..) |*dst, row, i| dst.* = .{ .number = @intCast(i + 1), .title = row.Name, .body = row.Summary, .status = if (same(row.Conclusion, "SUCCESS")) .passed else if (same(row.Status, "COMPLETED")) .failed else .running };
+                    projected = prj;
+                }
+                // Clear detail slices on all PRs before replacing Slot.pr_detail so
+                // previously selected items never retain pointers to the freed arena.
+                for (@constCast(d.pane.git.pull_requests)) |*item| {
+                    item.body = "";
+                    item.comments = &.{};
+                }
+                m.pr_detail = full;
+                if (matched) {
                     d.pane.git.checks = projected;
                     for (@constCast(d.pane.git.pull_requests)) |*item| if (item.number == full.Number) {
                         item.body = full.Body;
@@ -1827,6 +2008,10 @@ fn consume(d: *D, node: *const Item) !void {
             const source = v.Comments orelse &.{};
             const comments = try a.alloc(root.workspace.git_github.Comment, source.len);
             for (comments, source) |*dst, row| dst.* = .{ .author = row.Author, .body = row.Body };
+            for (@constCast(items)) |*item| {
+                item.body = "";
+                item.comments = &.{};
+            }
             for (@constCast(items)) |*item| if (item.number == v.Number) {
                 item.body = v.Body;
                 item.comments = comments;
@@ -1840,9 +2025,9 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "dag.studio.get")) {
             const v = try parse(p.DAGStudioState, a, bytes);
+            try d.studio.dag.load(d.a, v.workflow);
             d.studio.dag.workflows = v.workflows orelse &.{};
             d.studio.dag.node_plugins = v.nodes orelse &.{};
-            try d.studio.dag.load(d.a, v.workflow);
             break :out .dag;
         }
         if (same(method, "dag.run.list")) {
@@ -1855,10 +2040,10 @@ fn consume(d: *D, node: *const Item) !void {
             d.studio.dag.run_summary = "";
             if (rows.len != 0) {
                 const row = rows[0];
-                try d.rpc("dag.run.get", .{ .run_id = row.id });
                 d.studio.dag.run_id = row.id;
                 d.studio.dag.run_active = same(row.state, "running") or same(row.state, "waiting") or same(row.state, "waiting_human");
                 d.studio.dag.run_summary = row.summary;
+                post_commit = .{ .dag_run_get = row.id };
             }
             break :out .dag_runs;
         }
@@ -1880,6 +2065,15 @@ fn consume(d: *D, node: *const Item) !void {
                 diagnostic: Str = "",
                 message: Str = "",
             }, a, bytes);
+            const detail = root.wb.fallback(v.@"error", root.wb.fallback(v.output, root.wb.fallback(v.message, v.diagnostic)));
+            const sandbox_status = if (detail.len > 0)
+                detail
+            else if (v.ok and v.backend.len > 0)
+                try std.fmt.allocPrint(a, "{s}: OK ({d} ms)", .{ v.backend, v.duration_ms })
+            else if (v.ok)
+                "Sandbox test passed"
+            else
+                "Sandbox test failed";
             m.sandbox_test_result = .{
                 .backend = v.backend,
                 .ok = v.ok,
@@ -1889,15 +2083,7 @@ fn consume(d: *D, node: *const Item) !void {
                 .checks = v.checks,
                 .duration_ms = v.duration_ms,
             };
-            const detail = root.wb.fallback(v.@"error", root.wb.fallback(v.output, root.wb.fallback(v.message, v.diagnostic)));
-            m.sandbox_status = if (detail.len > 0)
-                detail
-            else if (v.ok and v.backend.len > 0)
-                try std.fmt.allocPrint(a, "{s}: OK ({d} ms)", .{ v.backend, v.duration_ms })
-            else if (v.ok)
-                "Sandbox test passed"
-            else
-                "Sandbox test failed";
+            m.sandbox_status = sandbox_status;
             break :out .sandbox_test;
         }
         if (same(method, "sandbox.config.save")) {
@@ -1908,7 +2094,7 @@ fn consume(d: *D, node: *const Item) !void {
             m.sandbox_test_result = null;
             m.sandbox_status = "";
             d.store.refresh_settings = true;
-            try d.rpc("settings.get", null);
+            post_commit = .settings_get;
             break :out .sandbox;
         }
         if (same(method, "codex.quota.reset")) {
@@ -1947,11 +2133,10 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "browser.status")) {
             const v = try parse(shm.BrowserState, a, bytes);
             d.pane.browser.engine = v.engine;
-            if (d.work.workspace_open and d.pane.tab == .browser and v.engine.socket_path.len != 0 and m.surface == null) {
-                m.surface = try browser.Surface.open(d, v.engine.socket_path);
-                d.pane.browser.last_size = null;
-            }
             d.pane.browser.tabs = v.tabs orelse &.{};
+            if (d.work.workspace_open and d.pane.tab == .browser and v.engine.socket_path.len != 0 and m.surface == null) {
+                post_commit = .browser_surface_open;
+            }
             break :out .browser;
         }
         if (same(method, "browser.bookmarks")) {
@@ -1997,7 +2182,8 @@ fn consume(d: *D, node: *const Item) !void {
                 if (v.@"error".len != 0) {
                     m.provider_status = v.@"error";
                 } else {
-                    const id = try a.dupe(u8, m.fetch_id.?);
+                    const fetch_id = m.fetch_id orelse return;
+                    const id = try a.dupe(u8, fetch_id);
                     const raw = try discoveredModels(a, m.settings_json, id, try parse(std.json.Value, a, bytes));
                     const models = try std.json.parseFromValueLeaky([]const p.CustomModelEntry, a, raw, p.parse_options);
                     const status = try std.fmt.allocPrint(a, "{d} models available", .{models.len});
@@ -2011,6 +2197,11 @@ fn consume(d: *D, node: *const Item) !void {
             }
             break :out .provider;
         }
+        if (same(method, "run.edit") or same(method, "run.promote") or same(method, "run.steer") or same(method, "run.cancel")) {
+            d.store.refresh_snapshot = true;
+            d.c.requestFrame();
+            return;
+        }
         if (same(method, "storage.maintain")) return d.rpc("storage.stats", null);
         if (std.mem.startsWith(u8, method, "board.") or std.mem.startsWith(u8, method, "dag.")) return loadStudio(d);
         if (std.mem.startsWith(u8, method, "git") or same(method, "file.save")) return loadPane(d);
@@ -2023,6 +2214,34 @@ fn consume(d: *D, node: *const Item) !void {
     if (dest.*) |*old| old.deinit();
     dest.* = arena;
     arena = .init(d.a);
+    // Run any fallible follow-up RPCs or native handles ONLY AFTER the slot arena
+    // has been committed so persistent slices in d.*/m.* can never dangle on error.
+    switch (post_commit) {
+        .none => {},
+        .probe_force => try d.rpc("probe", p.ProbeParams{ .Force = true }),
+        .changes_diff => |path_opt| {
+            m.clearDiffs(d.a);
+            try d.pane.files.diff.setPatch("");
+            if (path_opt) |path| try d.rpc("diff", p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Path = path });
+        },
+        .git_commit_detail => |hash| try d.rpc("git.commit.detail", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Hash = hash }),
+        .git_commit_diffs => {
+            if (d.pane.git.commit_detail) |v| {
+                const files = v.files orelse &.{};
+                for (files[0..@min(files.len, 24)]) |f| {
+                    try d.rpc("git.commit.diff", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Hash = v.hash, .Path = f.path, .OldPath = f.old_path });
+                }
+            }
+        },
+        .dag_run_get => |run_id| try d.rpc("dag.run.get", .{ .run_id = run_id }),
+        .settings_get => try d.rpc("settings.get", null),
+        .browser_surface_open => {
+            if (d.work.workspace_open and d.pane.tab == .browser and d.pane.browser.engine.socket_path.len != 0 and m.surface == null) {
+                m.surface = try browser.Surface.open(d, d.pane.browser.engine.socket_path);
+                d.pane.browser.last_size = null;
+            }
+        },
+    }
     if (slot == .tern and d.work.cli_mode) try syncTerminal(d);
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {

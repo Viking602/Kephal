@@ -370,9 +370,14 @@ test "active workbench animates, modal settles to zero draws and no frame reques
     const after = try f.t.readbackBGRA(a);
     defer a.free(after);
     try expect(try signature(f.t, before, area) != try signature(f.t, after, area));
+    // Unfocused-but-visible keeps animating; occluded/minimized pauses cleanly.
     f.t.ctx.scheduler.window_focused = false;
     try f.t.advance(4);
+    try expect(f.t.frameRequested());
+    f.t.ctx.scheduler.window_visible = false;
+    try f.t.advance(4);
     try expect(!f.t.frameRequested() and f.t.ctx.next_wake_at == 0);
+    f.t.ctx.scheduler.window_visible = true;
     f.t.ctx.scheduler.window_focused = true;
     try f.t.advance(4);
     try expect(f.t.frameRequested());

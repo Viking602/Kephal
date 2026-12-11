@@ -109,7 +109,8 @@ pub const Engine = struct {
     fonts: *catalog.Catalog,
     faces: *std.ArrayList(catalog.Face),
     coverage: std.AutoHashMapUnmanaged(Coverage, u16) = .empty,
-    shapes: [256]?*ShapeData = @splat(null),
+    shapes: [512][4]?*ShapeData = @splat(@splat(null)),
+    shape_clock: u64 = 0,
     layouts: [64][4]?*CachedLayout = @splat(@splat(null)),
     layout_clock: u64 = 0,
     buffer: *hb.hb_buffer_t,
@@ -146,10 +147,10 @@ pub const Engine = struct {
         };
         e.inline_bytes.clearAndFree(e.a);
         e.inline_styles.clearAndFree(e.a);
-        for (&e.shapes) |*slot| {
+        for (&e.shapes) |*bucket| for (bucket) |*slot| {
             if (slot.*) |data| data.release();
             slot.* = null;
-        }
+        };
     }
     fn choose(e: *Engine, cp: u21, spec: FontSpec) Key {
         const base = if (spec.mono) e.preferred_mono orelse e.fonts.mono else e.preferred_sans orelse e.fonts.sans;
@@ -303,19 +304,52 @@ pub const Engine = struct {
         const prefs = [2]u16{ e.preferred_sans orelse e.fonts.sans, e.preferred_mono orelse e.fonts.mono };
         hash.update(std.mem.asBytes(&prefs));
         if (levels) |lev| hash.update(lev);
-        const slot = &e.shapes[hash.final() % e.shapes.len];
-        if (slot.*) |d| if (std.meta.eql(d.prefs, prefs) and std.mem.eql(u8, d.text, bytes) and
-            d.context_levels == (levels != null) and (levels == null or std.mem.eql(u8, levels.?, d.levels)) and
-            stylesEqual(d.styles, styles)) return d.retain();
+        const h = hash.final();
+        const bucket = &e.shapes[h % e.shapes.len];
+        e.shape_clock +%= 1;
+        var replace = &bucket[0];
+        for (bucket) |*slot| {
+            const d = slot.* orelse {
+                replace = slot;
+                continue;
+            };
+            if (d.hash == h and std.meta.eql(d.prefs, prefs) and std.mem.eql(u8, d.text, bytes) and
+                d.context_levels == (levels != null) and (levels == null or std.mem.eql(u8, levels.?, d.levels)) and
+                stylesEqual(d.styles, styles))
+            {
+                d.used = e.shape_clock;
+                return d.retain();
+            }
+            if (replace.*) |old| if (d.used < old.used) {
+                replace = slot;
+            };
+        }
 
+        var it = unicode.graphemes(bytes) catch {
+            var tmp = std.heap.ArenaAllocator.init(e.a);
+            defer tmp.deinit();
+            const ta = tmp.allocator();
+            var clean_buf: std.ArrayList(u8) = .empty;
+            const clean_styles = try ta.alloc(Style, styles.len);
+            var prev: usize = 0;
+            for (styles, clean_styles) |st, *dst| {
+                const seg_end = @min(st.end, bytes.len);
+                if (seg_end > prev) try appendSanitizedUtf8(ta, &clean_buf, bytes[prev..seg_end]);
+                dst.* = st;
+                dst.end = clean_buf.items.len;
+                prev = @max(prev, seg_end);
+            }
+            if (prev < bytes.len) try appendSanitizedUtf8(ta, &clean_buf, bytes[prev..]);
+            if (clean_styles.len > 0) clean_styles[clean_styles.len - 1].end = clean_buf.items.len;
+            return e.shaped(clean_buf.items, clean_styles, null);
+        };
         const data = try e.a.create(ShapeData);
-        data.* = .{ .a = e.a, .arena = .init(e.a), .prefs = prefs, .context_levels = levels != null };
+        data.* = .{ .a = e.a, .arena = .init(e.a), .hash = h, .used = e.shape_clock, .prefs = prefs, .context_levels = levels != null };
         errdefer data.release();
         const a = data.arena.allocator();
         data.text = try a.dupe(u8, bytes);
         data.styles = try a.dupe(Style, styles);
         data.levels = try a.alloc(u8, bytes.len);
-        var it = try unicode.graphemes(bytes);
         if (levels) |lev| @memcpy(data.levels, lev) else _ = unicode.bidi.levels(bytes, null, data.levels);
         var runs: std.ArrayList(Run) = .empty;
         defer runs.deinit(e.a);
@@ -360,10 +394,10 @@ pub const Engine = struct {
         if (runs.items.len == 0) try e.fontMetrics(data, e.choose('M', styles[0].spec));
         for (runs.items) |run| try e.shapeSegment(data, run);
         data.line_height = @max(data.line_height, data.ascent + data.descent);
-        // Bound retained shape memory to at most 16 MiB plus entry headers.
+        // Bound retained shape memory while avoiding thrashing across long timelines.
         if (data.arena.queryCapacity() <= 64 * 1024) {
-            if (slot.*) |old| old.release();
-            slot.* = data;
+            if (replace.*) |old| old.release();
+            replace.* = data;
             return data.retain();
         }
         return data.line();
@@ -497,11 +531,16 @@ pub const Engine = struct {
     }
 
     fn wrapLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
+        const view = std.unicode.Utf8View.init(bytes) catch {
+            const clean = try sanitizeUtf8Alloc(e.a, bytes);
+            defer e.a.free(clean);
+            return e.wrapLines(a, clean, spec, max_width, wrap, ellipsis);
+        };
         var out = Layout{ .a = a, .metrics = .{ .ascent = 0, .descent = 0 }, .line_height = 0 };
         errdefer out.deinit();
         const limit = if (max_width > 0) max_width else std.math.inf(f32);
         var start: usize = 0;
-        var iter = (try std.unicode.Utf8View.init(bytes)).iterator();
+        var iter = view.iterator();
         while (true) {
             var end = bytes.len;
             var next: ?usize = null;
@@ -555,7 +594,12 @@ pub const Engine = struct {
         return out;
     }
     pub fn measure(e: *Engine, bytes: []const u8, spec: FontSpec, max_width: f32) !Metrics {
-        var it = (try std.unicode.Utf8View.init(bytes)).iterator();
+        const view = std.unicode.Utf8View.init(bytes) catch {
+            const clean = try sanitizeUtf8Alloc(e.a, bytes);
+            defer e.a.free(clean);
+            return e.measure(clean, spec, max_width);
+        };
+        var it = view.iterator();
         const multiline = while (it.nextCodepoint()) |cp| {
             if (hardBreak(cp)) break true;
         } else false;
@@ -651,8 +695,37 @@ fn reorder(runs: []Run) void {
         }
     }
 }
+fn appendSanitizedUtf8(a: A, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    try out.ensureUnusedCapacity(a, bytes.len);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            try out.appendSlice(a, "\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        };
+        if (i + seq_len <= bytes.len) {
+            if (std.unicode.utf8Decode(bytes[i..][0..seq_len])) |_| {
+                try out.appendSlice(a, bytes[i..][0..seq_len]);
+                i += seq_len;
+                continue;
+            } else |_| {}
+        }
+        try out.appendSlice(a, "\xEF\xBF\xBD");
+        i += 1;
+    }
+}
+fn sanitizeUtf8Alloc(a: A, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try appendSanitizedUtf8(a, &out, bytes);
+    return out.toOwnedSlice(a);
+}
 fn scalar(s: []const u8) u21 {
-    return std.unicode.utf8Decode(s[0 .. std.unicode.utf8ByteSequenceLength(s[0]) catch unreachable]) catch unreachable;
+    if (s.len == 0) return 0xFFFD;
+    const len = std.unicode.utf8ByteSequenceLength(s[0]) catch return 0xFFFD;
+    if (len > s.len) return 0xFFFD;
+    return std.unicode.utf8Decode(s[0..len]) catch 0xFFFD;
 }
 fn hardBreak(cp: u21) bool {
     return switch (cp) {
@@ -664,6 +737,8 @@ const ShapeData = struct {
     a: A,
     arena: std.heap.ArenaAllocator,
     refs: usize = 1,
+    hash: u64 = 0,
+    used: u64 = 0,
     text: []const u8 = "",
     styles: []const Style = &.{},
     levels: []u8 = &.{},
@@ -708,6 +783,9 @@ pub const ShapedLine = struct {
     ascent: f32,
     descent: f32,
     line_height: f32,
+    pub fn retain(l: ShapedLine) ShapedLine {
+        return l.data.retain();
+    }
     pub fn deinit(l: *ShapedLine) void {
         l.data.release();
         l.* = undefined;
@@ -1113,4 +1191,22 @@ test "warm wrapped layouts reuse storage and retain independent editable positio
     try std.testing.expect(next.lines.items.len > 1);
     e.trimShapeCache();
     try std.testing.expectEqual(original, next.cells.items[0].x);
+}
+
+test "invalid and truncated UTF-8 bytes sanitize gracefully without failing shaping or wrapping" {
+    const a = std.testing.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    const bad = "ok\xff\xfe\x80mid\xe4\xb8end";
+    var single = try e.shapeSingleLine(bad, .{ .px = 14 });
+    defer single.deinit();
+    try std.testing.expect(single.width > 0);
+    var multi = try e.shapeInline(&.{ .{ .text = "hi\xff" }, .{ .text = "\x80界\xe4", .spec = .{ .weight = .bold } } });
+    defer multi.deinit();
+    try std.testing.expect(multi.width > 0);
+    var wrapped = try e.layoutLines(a, bad, .{ .px = 14 }, 60, .word, false);
+    defer wrapped.deinit();
+    try std.testing.expect(wrapped.lines.items.len >= 1);
+    const metrics = try e.measure(bad, .{ .px = 14 }, 60);
+    try std.testing.expect(metrics.width > 0 and metrics.line_count >= 1);
 }

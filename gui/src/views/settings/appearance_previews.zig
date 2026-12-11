@@ -783,7 +783,10 @@ const FontPopoverPayload = struct {
 fn buildFontList(c: *w.UiContext, raw: []const m.Str, current: m.Str, code: bool) ![]const m.Str {
     var list: std.ArrayList(m.Str) = .empty;
     try list.append(c.temp(), "");
-    if (code) try list.append(c.temp(), "OpenSI Mono");
+    if (code) {
+        try list.append(c.temp(), "OpenSI Mono");
+        try list.append(c.temp(), "JetBrains Mono");
+    }
     for (raw) |name| {
         if (name.len == 0) continue;
         const dup = for (list.items) |existing| {
@@ -840,7 +843,7 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     var shown: usize = 0;
     for (payload.fonts, 0..) |family, i| {
         const display = if (family.len == 0)
-            (if (payload.code) s.local("System monospace", "系统等宽 (默认)") else s.local("System default", "跟随系统 (默认)"))
+            (if (payload.code) s.local("JetBrains Mono (default)", "JetBrains Mono (默认)") else s.local("System default", "跟随系统 (默认)"))
         else
             family;
         if (q.len > 0 and !matches(display, q) and !matches(family, q)) continue;
@@ -913,7 +916,7 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
     const current = if (terminal) |term| term.font else if (code) s.prefs.CodeFont else s.prefs.UIFont;
     const has_reset = current.len > 0;
     const display = if (current.len == 0)
-        (if (code) s.local("System monospace", "系统等宽 (默认)") else s.local("System default", "跟随系统 (默认)"))
+        (if (code) s.local("JetBrains Mono (default)", "JetBrains Mono (默认)") else s.local("System default", "跟随系统 (默认)"))
     else
         current;
     const measured = try c.text.measure(display, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);

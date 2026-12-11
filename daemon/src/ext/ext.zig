@@ -421,23 +421,22 @@ fn getIo() std.Io {
 pub fn defaultHomeDirAlloc(a: Allocator) []u8 {
     var env = (std.process.Environ{
         .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
-    }).createMap(a) catch return a.dupe(u8, "") catch unreachable;
+    }).createMap(a) catch return &.{};
     defer env.deinit();
     if (is_windows) {
         if (env.get("USERPROFILE")) |v| {
             const t = std.mem.trim(u8, v, " \t\r\n");
-            if (t.len > 0) return a.dupe(u8, t) catch unreachable;
+            if (t.len > 0) return a.dupe(u8, t) catch &.{};
         }
         if (env.get("HOMEDRIVE")) |hd| if (env.get("HOMEPATH")) |hp| {
-            const joined = std.fmt.allocPrint(a, "{s}{s}", .{ hd, hp }) catch return a.dupe(u8, "") catch unreachable;
-            return joined;
+            return std.fmt.allocPrint(a, "{s}{s}", .{ hd, hp }) catch &.{};
         };
     }
     if (env.get("HOME")) |v| {
         const t = std.mem.trim(u8, v, " \t\r\n");
-        if (t.len > 0) return a.dupe(u8, t) catch unreachable;
+        if (t.len > 0) return a.dupe(u8, t) catch &.{};
     }
-    return a.dupe(u8, "") catch unreachable;
+    return &.{};
 }
 
 fn isDirPath(io: std.Io, path: []const u8) bool {
@@ -747,7 +746,11 @@ fn jsonInt(obj: std.json.ObjectMap, key: []const u8, default_val: i64) i64 {
     const v = obj.get(key) orelse return default_val;
     return switch (v) {
         .integer => v.integer,
-        .float => @intFromFloat(v.float),
+        .float => blk: {
+            if (!std.math.isFinite(v.float)) break :blk default_val;
+            if (v.float < -9.0e18 or v.float > 9.0e18) break :blk default_val;
+            break :blk @intFromFloat(v.float);
+        },
         else => default_val,
     };
 }
@@ -1597,7 +1600,8 @@ fn parseHooksJson(a: Allocator, raw: []const u8, origin: []const u8, source_path
             }
         }.less);
         for (ev_keys.items) |ev_name| {
-            try Appender.appendEventGroups(a, &out, &seq, origin, source_path, plugin_root, "", true, ev_name, hb.object.get(ev_name).?);
+            const val = hb.object.get(ev_name) orelse continue;
+            try Appender.appendEventGroups(a, &out, &seq, origin, source_path, plugin_root, "", true, ev_name, val);
         }
         return out.items;
     };
@@ -1612,7 +1616,7 @@ fn parseHooksJson(a: Allocator, raw: []const u8, origin: []const u8, source_path
         }
     }.less);
     for (names.items) |name| {
-        const spec_val = top.get(name).?;
+        const spec_val = top.get(name) orelse continue;
         if (spec_val != .object) continue;
         const spec = spec_val.object;
         const enabled = jsonBool(spec, "enabled", true);
@@ -1626,7 +1630,8 @@ fn parseHooksJson(a: Allocator, raw: []const u8, origin: []const u8, source_path
         }.less);
         for (ev_keys.items) |ev_name| {
             if (std.mem.eql(u8, ev_name, "enabled")) continue;
-            try Appender.appendEventGroups(a, &out, &seq, origin, source_path, plugin_root, name, enabled, ev_name, spec.get(ev_name).?);
+            const ev_val = spec.get(ev_name) orelse continue;
+            try Appender.appendEventGroups(a, &out, &seq, origin, source_path, plugin_root, name, enabled, ev_name, ev_val);
         }
     }
     return out.items;
@@ -2301,7 +2306,8 @@ fn scanHostPlugins(a: Allocator, home: []const u8, visible: []const UnpackedPlug
         }
     }.less);
     for (claude_names.items) |name| {
-        try Adder.add(a, &out, &seen, &known_ids, &known_paths, installed.get(name).?, "host-claude", name);
+        const path = installed.get(name) orelse continue;
+        try Adder.add(a, &out, &seen, &known_ids, &known_paths, path, "host-claude", name);
     }
 
     // 2. Codex ~/.codex/plugins (direct dirs + cache/*/*/*)
@@ -2537,7 +2543,8 @@ fn resolveHostLive(
     }.less);
 
     for (names.items) |name| {
-        var up = (try inspectPluginPath(a, installed.get(name).?, "host-claude")) orelse continue;
+        const path = installed.get(name) orelse continue;
+        var up = (try inspectPluginPath(a, path, "host-claude")) orelse continue;
         const low_id = try toLowerAlloc(a, up.item.id);
         const key = try std.fmt.allocPrint(a, "host-claude:{s}", .{low_id});
         const canon = canonicalDirKey(a, up.item.path);

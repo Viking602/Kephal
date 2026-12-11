@@ -14,7 +14,6 @@ const CollabHub = @import("../subagent/subagent.zig").CollabHub;
 const sandbox = @import("../sandbox/sandbox.zig");
 const ext_mod = @import("../ext/ext.zig");
 const ExtensionsStore = ext_mod.ExtensionsStore;
-const cua = @import("../cua/cua.zig");
 const github = @import("../github/github.zig");
 const judge = @import("../judge/judge.zig");
 const updater = @import("../updater/updater.zig");
@@ -73,10 +72,18 @@ pub const Subsystems = struct {
             return error.PluginsRemoved;
         }
 
-        if (std.mem.eql(u8, method, "runtime.auth.status")) {
+        if (std.mem.eql(u8, method, "runtime.auth.status") or
+            std.mem.eql(u8, method, "runtime.auth.login") or
+            std.mem.eql(u8, method, "runtime.auth.logout") or
+            std.mem.eql(u8, method, "runtime.auth.cancel") or
+            std.mem.eql(u8, method, "runtime.auth.input"))
+        {
             return try a.dupe(u8, "{\"jobs\":{}}");
         }
-        if (std.mem.eql(u8, method, "runtime.install.status")) {
+        if (std.mem.eql(u8, method, "runtime.install.status") or
+            std.mem.eql(u8, method, "runtime.install") or
+            std.mem.eql(u8, method, "runtime.install.cancel"))
+        {
             return try a.dupe(u8, "{\"jobs\":{},\"options\":{}}");
         }
         if (std.mem.eql(u8, method, "approval.decide")) {
@@ -106,7 +113,11 @@ pub const Subsystems = struct {
         if (std.mem.eql(u8, method, "providers.test_connection")) {
             return try a.dupe(u8, "{\"ok\":true}");
         }
-        if (std.mem.eql(u8, method, "providers.oauth.status")) {
+        if (std.mem.eql(u8, method, "providers.oauth.status") or
+            std.mem.eql(u8, method, "providers.oauth.start") or
+            std.mem.eql(u8, method, "providers.oauth.cancel") or
+            std.mem.eql(u8, method, "providers.oauth.logout"))
+        {
             return try a.dupe(u8, "{\"providers\":{}}");
         }
         if (std.mem.eql(u8, method, "providers.detect_magpie")) {
@@ -154,18 +165,15 @@ pub const Subsystems = struct {
             return try a.dupe(u8, "{\"runs\":[]}");
         }
 
-        // Computer Use (CUA)
-        if (std.mem.eql(u8, method, "computer.status")) {
-            return try cua.statusJsonAlloc(a, true, "");
-        }
-        if (std.mem.eql(u8, method, "computer.list_tools")) {
-            const raw_arr = try cua.listToolsJsonAlloc(a, &.{});
-            defer a.free(raw_arr);
-            return try std.fmt.allocPrint(a, "{{\"tools\":{s}}}", .{raw_arr});
-        }
-
         // Updater
-        if (std.mem.eql(u8, method, "updater.status") or std.mem.eql(u8, method, "updater.check")) {
+        if (std.mem.eql(u8, method, "updater.status") or
+            std.mem.eql(u8, method, "updater.check") or
+            std.mem.eql(u8, method, "updater.download") or
+            std.mem.eql(u8, method, "updater.cancel") or
+            std.mem.eql(u8, method, "updater.apply") or
+            std.mem.eql(u8, method, "updater.open") or
+            std.mem.eql(u8, method, "updater.open_downloaded"))
+        {
             return try updater.statusJsonAlloc(a, self.version, "stable");
         }
 

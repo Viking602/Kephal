@@ -112,7 +112,10 @@ pub const Desktop = struct {
     new_orchestrator: ?app.protocol.OrchestratorConfig = null,
     last_app_icon_key: ?u8 = null,
     pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.vk.Renderer) !Desktop {
-        const prefs = if (config.persist) try app.prefs.load(a, io, config.dir) else try app.protocol.parse(app.prefs.Prefs, a, "{}");
+        const prefs = if (config.persist)
+            (app.prefs.load(a, io, config.dir) catch try app.protocol.parse(app.prefs.Prefs, a, "{}"))
+        else
+            try app.protocol.parse(app.prefs.Prefs, a, "{}");
         errdefer prefs.deinit();
         var fingerprint: [96]u8 = undefined;
         const build_id = if (std.Io.Dir.cwd().statFile(io, config.daemon_exe, .{})) |st| try std.fmt.bufPrint(&fingerprint, "release:{d}:{d}", .{ st.size, st.mtime.nanoseconds }) else |_| "";
@@ -214,15 +217,33 @@ pub const Desktop = struct {
         const paths = wallpapers.listSaved(d.a, d.io, d.config.dir) catch return;
         defer d.a.free(paths);
         if (paths.len == 0) return;
-        const out = d.a.alloc(settings.CustomWallpaper, paths.len) catch {
-            for (paths) |p| d.a.free(p);
+        var list: std.ArrayList(settings.CustomWallpaper) = .empty;
+        errdefer {
+            for (list.items) |wp| {
+                d.a.free(wp.ref);
+                d.a.free(wp.name);
+            }
+            list.deinit(d.a);
+        }
+        for (paths, 0..) |path, idx| {
+            const label = d.a.dupe(u8, std.fs.path.basename(path)) catch {
+                for (paths[idx..]) |rem| d.a.free(rem);
+                break;
+            };
+            list.append(d.a, .{ .ref = path, .name = label }) catch {
+                d.a.free(label);
+                for (paths[idx..]) |rem| d.a.free(rem);
+                break;
+            };
+        }
+        d.custom_wallpapers = list.toOwnedSlice(d.a) catch {
+            for (list.items) |wp| {
+                d.a.free(wp.ref);
+                d.a.free(wp.name);
+            }
+            list.deinit(d.a);
             return;
         };
-        for (paths, out) |path, *dst| {
-            const label = d.a.dupe(u8, std.fs.path.basename(path)) catch d.a.dupe(u8, "wallpaper") catch unreachable;
-            dst.* = .{ .ref = path, .name = label };
-        }
-        d.custom_wallpapers = out;
     }
     pub fn deinit(d: *Desktop) void {
         if (d.window != null) platform.setNotificationHandlers(null, null, null, null);
@@ -954,7 +975,7 @@ pub const Desktop = struct {
         const key = std.hash.Wyhash.hash(seed, p.Wallpaper);
         if (d.wallpaper_key != key) {
             d.wallpaper_key = key;
-            if (d.wallpaper != 0) {
+            if (d.wallpaper != 0 and d.wallpaper_size[0] > 0 and d.wallpaper_size[1] > 0) {
                 if (c.renderer) |r| try r.resources.drop(d.wallpaper);
                 d.wallpaper = 0;
             }
@@ -983,7 +1004,7 @@ pub const Desktop = struct {
         }
         if (p.Wallpaper.len == 0) return;
         const q = c.pixels(c.viewport);
-        if (d.wallpaper != 0) {
+        if (d.wallpaper != 0 and d.wallpaper_size[0] > 0 and d.wallpaper_size[1] > 0) {
             const x = q[2] / d.wallpaper_size[0];
             const y = q[3] / d.wallpaper_size[1];
             const scale = if (wb.same(p.WallpaperFit, "contain")) @min(x, y) else @max(x, y);
@@ -1032,7 +1053,8 @@ pub const Desktop = struct {
                     mem.flag = true;
                     dragging = true;
                     mem.stamp = -10;
-                    d.work.workspace_fraction = std.math.clamp(if (bottom) (r.bottom() - pt.y) / (r.h + d.work.stage_rect.h) else (r.right() - pt.x) / (r.w + d.work.stage_rect.w), 0.18, 0.8);
+                    const denom = @max(@as(f32, 1), if (bottom) r.h + d.work.stage_rect.h else r.w + d.work.stage_rect.w);
+                    d.work.workspace_fraction = std.math.clamp(if (bottom) (r.bottom() - pt.y) / denom else (r.right() - pt.x) / denom, 0.18, 0.8);
                     d.prefs.value.Main = (1 - d.work.workspace_fraction) * 100;
                     d.changed();
                 },
@@ -1069,7 +1091,7 @@ pub const Desktop = struct {
         c.layer.clip = previous_clip.intersect(bounds);
         defer c.layer.clip = previous_clip;
         try c.scene.pushClip(c.pixels(clip.inset(.all(1))), 13 * c.scale);
-        defer c.scene.popClip() catch unreachable;
+        defer c.scene.popClip() catch {};
         const canvas = c.palette.canvas;
         if (surface == .studio) c.palette.canvas = wb.stageColor(c.palette);
         if (surface == .workspace or surface == .git_log) c.palette.canvas = .{ 0, 0, 0, 0 };
@@ -1129,9 +1151,12 @@ pub const Desktop = struct {
             if (c.serial != 0 and !reduce_motion and r != null) {
                 if (r.?.cb == null) try r.?.begin();
                 var previous = c.root.scene;
-                previous.items.items = previous.items.items[0..d.backdrop_items];
+                previous.items.items = previous.items.items[0..@min(d.backdrop_items, previous.items.items.len)];
                 const new_canvas: u64 = if (d.wave) |current| 3 - current.new_canvas else 2;
-                const old = if (d.wave) |current| current.new else try previous.captureCanvas(r.?, 1);
+                const old = if (d.wave) |current|
+                    (if (current.new != 0) current.new else try previous.captureCanvas(r.?, 1))
+                else
+                    try previous.captureCanvas(r.?, 1);
                 const ox = std.math.clamp(if (p.x >= 0) p.x else 28.0, 1.0, @max(1.0, num(width) / scale - 1.0));
                 const oy = std.math.clamp(if (p.y >= 0) p.y else @max(1.0, num(height) / scale - 56.0), 1.0, @max(1.0, num(height) / scale - 1.0));
                 d.wave = .{ .old = old, .new_canvas = new_canvas, .start = now, .origin = .{ ox * scale, oy * scale } };
@@ -1156,7 +1181,7 @@ pub const Desktop = struct {
         c.user_data = d;
         data.project(d);
         if (d.refresh_change_summary and d.worker != null and d.store.snapshot != null and d.store.active_thread.len > 0) {
-            try d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread });
+            d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| d.notice(@errorName(err));
             d.refresh_change_summary = false;
         }
         const needs_backdrop = if (d.wave) |wave| wave.new == 0 or now >= wave.start + 0.38 else true;
@@ -1174,7 +1199,7 @@ pub const Desktop = struct {
         d.work.palette_open = d.modal.palette.open;
         c.wallpaper_visible = d.work.wallpaper_visible;
         const work_jobs = try wb.paintOnBackdrop(c, &d.work, &d.store, c.viewport);
-        if (d.terminal_is_cli and d.activeCliPtyBlock() == null) try data.syncTerminal(d);
+        if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
         if (d.work.mode == .chat and !d.stageTerminal() and !d.overlay()) {
             const list = &d.work.timeline.list;
             const at_top = d.store.has_older and !list.following_bottom and list.scroll_y < 1;
@@ -1182,7 +1207,7 @@ pub const Desktop = struct {
                 const scroll_up = for (c.events.items) |ev| {
                     if (ev.target == wb.id("chat.list") and ev.input == .scroll and ev.input.scroll.dy < 0) break true;
                 } else false;
-                if (!d.history_at_top or scroll_up) try d.loadOlderHistory();
+                if (!d.history_at_top or scroll_up) d.loadOlderHistory() catch |err| d.notice(@errorName(err));
             }
             d.history_at_top = at_top;
         }
@@ -1270,7 +1295,7 @@ pub const Desktop = struct {
             p.SidebarRail = side_rail;
             d.changed();
         }
-        try d.flush();
+        d.flush() catch |err| d.notice(@errorName(err));
         d.last_mode = mode;
         return mode;
     }

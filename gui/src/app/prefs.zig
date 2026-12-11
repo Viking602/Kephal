@@ -266,10 +266,13 @@ fn encodedLayout(a: Allocator, io: std.Io, dir: Dir, filename: Filename, prefs: 
     if (std.mem.eql(u8, shared.Theme, "nebula-glass")) shared.Theme = "nebula";
     const encoded = try std.json.Stringify.valueAlloc(a, shared, .{ .emit_null_optional_fields = false });
     const original = dir.readFileAlloc(io, filename.basename(), a, .limited(16 << 20)) catch |err| switch (err) {
-        error.FileNotFound => return encoded,
-        else => return err,
+        error.OutOfMemory => return err,
+        else => return encoded,
     };
-    const old = try std.json.parseFromSliceLeaky(RawObject, a, original, p.parse_options);
+    const old = std.json.parseFromSliceLeaky(RawObject, a, original, p.parse_options) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return encoded,
+    };
     var next = try std.json.parseFromSliceLeaky(RawObject, a, encoded, p.parse_options);
     var fields = old.map.iterator();
     while (fields.next()) |field| {
@@ -278,17 +281,18 @@ fn encodedLayout(a: Allocator, io: std.Io, dir: Dir, filename: Filename, prefs: 
     }
     if (old.map.get("TerminalAppearance")) |previous| {
         if (next.map.getPtr("TerminalAppearance")) |current| {
-            if (previous.bytes.len > 0 and previous.bytes[0] == '{' and current.bytes[0] == '{') {
-                const before = try std.json.parseFromSliceLeaky(RawObject, a, previous.bytes, p.parse_options);
-                var after = try std.json.parseFromSliceLeaky(RawObject, a, current.bytes, p.parse_options);
-                var members = after.map.iterator();
-                while (members.next()) |member| {
-                    const raw = before.map.get(member.key_ptr.*) orelse continue;
-                    const value = try std.json.parseFromSliceLeaky(std.json.Value, a, raw.bytes, p.parse_options);
-                    const compact = try std.json.Stringify.valueAlloc(a, value, .{});
-                    if (std.mem.eql(u8, compact, member.value_ptr.bytes)) member.value_ptr.* = raw;
-                }
-                current.bytes = try std.json.Stringify.valueAlloc(a, after, .{});
+            if (previous.bytes.len > 0 and previous.bytes[0] == '{' and current.bytes.len > 0 and current.bytes[0] == '{') {
+                if (std.json.parseFromSliceLeaky(RawObject, a, previous.bytes, p.parse_options)) |before| {
+                    var after = try std.json.parseFromSliceLeaky(RawObject, a, current.bytes, p.parse_options);
+                    var members = after.map.iterator();
+                    while (members.next()) |member| {
+                        const raw = before.map.get(member.key_ptr.*) orelse continue;
+                        const value = std.json.parseFromSliceLeaky(std.json.Value, a, raw.bytes, p.parse_options) catch continue;
+                        const compact = try std.json.Stringify.valueAlloc(a, value, .{});
+                        if (std.mem.eql(u8, compact, member.value_ptr.bytes)) member.value_ptr.* = raw;
+                    }
+                    current.bytes = try std.json.Stringify.valueAlloc(a, after, .{});
+                } else |_| {}
             }
         }
     }

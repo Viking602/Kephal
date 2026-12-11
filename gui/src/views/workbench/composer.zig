@@ -529,11 +529,11 @@ fn supportsSpeedRuntime(rt: []const u8) bool {
     return b.same(rt, "codex") or b.same(rt, "agy") or b.same(rt, "pi") or b.same(rt, "dim");
 }
 
-fn supportsSteerRuntime(rt: []const u8) bool {
+pub fn supportsSteerRuntime(rt: []const u8) bool {
     return b.same(rt, "codex") or b.same(rt, "agy") or b.same(rt, "dim") or b.same(rt, "pi");
 }
 
-fn canSteer(active: ?b.p.Run, runtime: []const u8) bool {
+pub fn canSteer(active: ?b.p.Run, runtime: []const u8) bool {
     const run = active orelse return false;
     return b.same(run.State, "running") and (run.Kind.len == 0 or b.same(run.Kind, "agent")) and supportsSteerRuntime(runtime);
 }
@@ -669,6 +669,12 @@ fn hasStructuredDraft(d: *const Draft) bool {
     return d.files.items.len > 0 or d.skills.items.len > 0 or d.delegations.items.len > 0;
 }
 
+fn canSteerDraft(d: *const Draft, runtime: []const u8) bool {
+    if (d.delegations.items.len > 0 or d.skills.items.len > 0) return b.same(runtime, "codex");
+    if (d.files.items.len > 0) return b.same(runtime, "codex") or b.same(runtime, "pi") or b.same(runtime, "agy");
+    return true;
+}
+
 fn submitMode(f: *b.Frame, force_steer: bool) !void {
     const d = f.s.compose.draft();
     if (d.editor.composition() != null) return;
@@ -676,7 +682,7 @@ fn submitMode(f: *b.Frame, force_steer: bool) !void {
     const has_ann = f.s.timeline.annotations.items.items.len > 0;
     if (raw_src.len == 0 and !hasStructuredDraft(d) and !has_ann) return;
     const steer = f.run != null and force_steer;
-    if (steer and (!f.store.connected or !canSteer(f.run, f.thread_model.runtime) or (hasStructuredDraft(d) and !b.same(f.thread_model.runtime, "codex")))) return;
+    if (steer and (!f.store.connected or !canSteer(f.run, f.thread_model.runtime) or !canSteerDraft(d, f.thread_model.runtime))) return;
     const a = f.c.temp();
     const formatted = if (has_ann) try b.chat_annotations.formatForPrompt(a, f.s.timeline.annotations.items.items, raw_src) else try a.dupe(u8, raw_src);
     if (steer and formatted.len > 32 * 1024) return;
@@ -803,7 +809,7 @@ fn acceptTrigger(f: *b.Frame, tr: b.core.editor_core.Trigger, choice: Choice) !v
     f.c.requestFrame();
 }
 
-fn tryClipboardImagePaste(f: *b.Frame) !bool {
+pub fn tryClipboardImagePaste(f: *b.Frame) !bool {
     const s = &f.s.compose;
     if (s.clipboard_has_image) {
         s.clipboard_has_image = false;
@@ -1823,7 +1829,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const steer_lbl = f.s.tr("Steer", "引导");
         const steer_w = 40 + try b.textWidth(c, steer_lbl, 12, b.weight(540));
         const steer_r = rect(right_x - steer_w, toolbar_y, steer_w, 30);
-        const disabled = !f.store.connected or (hasStructuredDraft(d) and !b.same(f.thread_model.runtime, "codex")) or d.editor.text().len > 32 * 1024;
+        const disabled = !f.store.connected or !canSteerDraft(d, f.thread_model.runtime) or d.editor.text().len > 32 * 1024;
         const sh = try c.control(b.id("composer.steer"), steer_r, !disabled);
         const theme = b.ui.theme;
         const white = theme.hex(0xffffff);

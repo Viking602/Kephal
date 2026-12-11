@@ -5,6 +5,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #import <UserNotifications/UserNotifications.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -19,7 +20,7 @@ typedef struct KephalMacCallbacks {
     void (*on_pointer_move)(void *ctx, int32_t x, int32_t y);
     void (*on_pointer_button)(void *ctx, int32_t x, int32_t y, uint8_t button, bool down);
     void (*on_pointer_leave)(void *ctx);
-    void (*on_scroll)(void *ctx, int32_t x, int32_t y, float dx, float dy);
+    void (*on_scroll)(void *ctx, int32_t x, int32_t y, float dx, float dy, bool precise, bool ended);
     void (*on_key)(void *ctx, uint32_t code, uint8_t scan, bool extended, bool repeated, bool shift, bool ctrl, bool alt, bool super_mod, bool down);
     void (*on_text)(void *ctx, const uint8_t *bytes, size_t len);
     void (*on_ime_composition)(void *ctx, const uint8_t *bytes, size_t len, size_t caret);
@@ -47,7 +48,7 @@ typedef struct KephalMacWindow {
     bool has_ime_caret;
     uint32_t dpi;
     uint32_t refresh_hz;
-    bool closed;
+    _Atomic(bool) closed;
     bool close_requested;
     bool ready;
     bool in_live_resize;
@@ -59,11 +60,26 @@ typedef struct KephalMacWindow {
     dispatch_source_t wake_timer;
     NSInteger window_id;
     id appearance_observer;
+    id visible_activity;
 } KephalMacWindow;
 
 static NSInteger g_next_window_id = 1;
 static KephalMacWindow *g_notify_window = NULL;
 void kephal_macos_window_post_wake(KephalMacWindow *w);
+
+static void syncVisibilityActivity(KephalMacWindow *w) {
+    if (!w || w->closed || !w->window) return;
+    bool visible = w->window.isVisible && !w->window.isMiniaturized &&
+                   (w->window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    if (visible && !w->visible_activity) {
+        w->visible_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                              reason:@"Render live streaming updates while window is visible"];
+    } else if (!visible && w->visible_activity) {
+        [[NSProcessInfo processInfo] endActivity:w->visible_activity];
+        w->visible_activity = nil;
+    }
+}
 
 static uint32_t macKeyCodeToVk(unsigned short keyCode, bool *extended_out) {
     if (extended_out) *extended_out = false;
@@ -430,12 +446,18 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     [self eventPixelPoint:event outX:&x outY:&y];
     float dx = (float)event.scrollingDeltaX;
     float dy = (float)event.scrollingDeltaY;
-    if (event.hasPreciseScrollingDeltas) {
+    bool precise = event.hasPreciseScrollingDeltas ? true : false;
+    bool ended = precise && (
+        (event.phase == NSEventPhaseEnded && event.momentumPhase == NSEventPhaseNone) ||
+        event.momentumPhase == NSEventPhaseEnded ||
+        event.phase == NSEventPhaseCancelled ||
+        event.momentumPhase == NSEventPhaseCancelled);
+    if (precise) {
         dx /= 40.0f;
         dy /= 40.0f;
     }
-    if (dx == 0.0f && dy == 0.0f) return;
-    w->cb.on_scroll(w->cb.ctx, x, y, dx, dy);
+    if (dx == 0.0f && dy == 0.0f && !ended) return;
+    w->cb.on_scroll(w->cb.ctx, x, y, dx, dy, precise, ended);
 }
 
 - (void)keyDown:(NSEvent *)event {
@@ -711,7 +733,20 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 
 - (void)windowDidChangeOcclusionState:(NSNotification *)notification {
     (void)notification;
-    kephal_macos_window_post_wake(self.owner);
+    KephalMacWindow *w = self.owner;
+    if (w && !w->closed) {
+        syncVisibilityActivity(w);
+        kephal_macos_window_post_wake(w);
+    }
+}
+
+- (void)windowDidMiniaturize:(NSNotification *)notification {
+    (void)notification;
+    KephalMacWindow *w = self.owner;
+    if (w && !w->closed) {
+        syncVisibilityActivity(w);
+        kephal_macos_window_post_wake(w);
+    }
 }
 
 - (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
@@ -721,13 +756,19 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
-    if (w && !w->closed) w->cb.on_wake(w->cb.ctx);
+    if (w && !w->closed) {
+        syncVisibilityActivity(w);
+        w->cb.on_wake(w->cb.ctx);
+    }
 }
 
 - (void)windowDidExpose:(NSNotification *)notification {
     (void)notification;
     KephalMacWindow *w = self.owner;
-    if (w && !w->closed) w->cb.on_wake(w->cb.ctx);
+    if (w && !w->closed) {
+        syncVisibilityActivity(w);
+        w->cb.on_wake(w->cb.ctx);
+    }
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
@@ -940,6 +981,7 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
         [win makeFirstResponder:view];
         positionTrafficLights(w);
         syncMetalLayer(w);
+        syncVisibilityActivity(w);
         w->ready = true;
 
         if (out_dpi) *out_dpi = w->dpi;
@@ -962,6 +1004,10 @@ void kephal_macos_window_close(KephalMacWindow *w) {
             w->wake_timer = nil;
         }
         w->timer_deadline_ns = 0;
+        if (w->visible_activity) {
+            [[NSProcessInfo processInfo] endActivity:w->visible_activity];
+            w->visible_activity = nil;
+        }
         if (w->appearance_observer) {
             [[NSDistributedNotificationCenter defaultCenter] removeObserver:w->appearance_observer];
             w->appearance_observer = nil;
@@ -1386,15 +1432,74 @@ bool kephal_macos_open_path(const uint8_t *bytes, size_t len) {
     }
 }
 
+static BOOL kephal_is_image_extension(NSString *ext) {
+    if (!ext || ext.length == 0) return NO;
+    NSString *low = ext.lowercaseString;
+    return [low isEqualToString:@"png"] ||
+           [low isEqualToString:@"jpg"] ||
+           [low isEqualToString:@"jpeg"] ||
+           [low isEqualToString:@"gif"] ||
+           [low isEqualToString:@"webp"] ||
+           [low isEqualToString:@"bmp"] ||
+           [low isEqualToString:@"tif"] ||
+           [low isEqualToString:@"tiff"] ||
+           [low isEqualToString:@"heic"] ||
+           [low isEqualToString:@"heif"];
+}
+
+static NSData *kephal_image_data_to_png(NSData *raw) {
+    if (!raw || raw.length == 0) return nil;
+    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:raw];
+    if (rep) {
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (png && png.length > 0) return png;
+    }
+    NSImage *img = [[NSImage alloc] initWithData:raw];
+    if (!img) return nil;
+    NSData *tiff = [img TIFFRepresentation];
+    if (!tiff) return nil;
+    NSBitmapImageRep *trep = [NSBitmapImageRep imageRepWithData:tiff];
+    return trep ? [trep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] : nil;
+}
+
 uint8_t *kephal_macos_clipboard_read_image_png(size_t *out_len) {
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSData *png = [pb dataForType:NSPasteboardTypePNG];
-        if (!png) {
-            NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
-            if (tiff) {
-                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
-                if (rep) png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!png || png.length == 0) {
+            // If Finder copied file URL(s), read actual image file contents (never paste a generic file icon).
+            NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
+                                                       options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+            if (urls.count > 0) {
+                for (NSURL *url in urls) {
+                    if (!url.isFileURL || !kephal_is_image_extension(url.pathExtension)) continue;
+                    NSData *fileData = [NSData dataWithContentsOfURL:url];
+                    if (fileData && fileData.length > 0) {
+                        if ([url.pathExtension.lowercaseString isEqualToString:@"png"]) {
+                            png = fileData;
+                        } else {
+                            png = kephal_image_data_to_png(fileData);
+                        }
+                        if (png && png.length > 0) break;
+                    }
+                }
+                if (!png || png.length == 0) return NULL;
+            }
+        }
+        if (!png || png.length == 0) {
+            NSArray<NSString *> *types = @[
+                @"public.jpeg",
+                @"com.compuserve.gif",
+                @"org.webmproject.webp",
+                @"public.heic",
+                NSPasteboardTypeTIFF,
+            ];
+            for (NSString *t in types) {
+                NSData *raw = [pb dataForType:t];
+                if (raw && raw.length > 0) {
+                    png = kephal_image_data_to_png(raw);
+                    if (png && png.length > 0) break;
+                }
             }
         }
         if (!png || png.length == 0) return NULL;

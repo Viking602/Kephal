@@ -73,23 +73,9 @@ pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: 
     }
     const selected = l.selected(values[0..n], canonical(current));
     const description = if (selected == 0 and resolved.len > 0) try p.f.fmt("{s} ({s})", .{ s.local(levels[0].description, levels[0].description_zh), label(s, resolved) }) else if (info(values[selected])) |level| s.local(level.description, level.description_zh) else s.local("Model-specific thinking level.", "模型提供的思考深度。");
-    p.y += 14;
     const title = s.local("Thinking level", "思考等级");
-    const title_size = try c.text.measure(title, .{ .px = 13.5 * c.scale, .weight = ui.widgets.numericWeight(580) }, 0);
-    const inner_width = @max(0, p.body.w - 4);
-    const inline_track = c.viewport.w >= 840 and inner_width >= title_size.width / c.scale + 12 + width;
     const row_height = l.num(lines) * 26 + 5;
-    const head = p.spacedRow(if (inline_track) row_height else 20, 8);
-    try c.labelWeight(head.inset(.{ .left = 2, .right = if (inline_track) width + 14 else 2 }), title, 13.5, ui.widgets.numericWeight(580), c.palette.text, false);
-    const area = if (inline_track) ui.widgets.rect(head.right() - width - 2, head.y, width, row_height) else blk: {
-        const r = p.spacedRow(row_height, 8);
-        break :blk ui.widgets.rect(r.x + 2, r.y, width, r.h);
-    };
-    var wrapped = try c.text.layoutLines(c.temp(), description, .{ .px = 12 * c.scale }, @max(1, p.body.w - 4) * c.scale, .word, false);
-    defer wrapped.deinit();
-    wrapped.line_height = 12 * 1.45 * c.scale;
-    const desc = p.spacedRow(l.num(wrapped.metrics.line_count) * 12 * 1.45, 14);
-    try wrapped.emitGlyphs(c.scene, (desc.x + 2) * c.scale, desc.y * c.scale, c.palette.text_muted);
+    const area = try p.flatRow(title, description, width, row_height, false);
     if (area.intersect(p.view).isEmpty()) return null;
     const trk = ui.glass.choiceTrackColors(c.palette);
     try c.border(area, 16.5, trk.bg, trk.rim, 1);

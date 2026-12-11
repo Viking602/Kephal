@@ -84,8 +84,11 @@ pub const ClaudeAdapter = struct {
             } else if (std.mem.eql(u8, ev_type, "content_block_start")) {
                 const cb = getObj(ev, "content_block") orelse return;
                 if (std.mem.eql(u8, getStr(cb, "type"), "tool_use")) {
-                    sink.emit(.{ .kind = .tool_start, .id = getStr(cb, "id"), .title = getStr(cb, "name"), .status = "running" });
+                    sink.emit(.{ .kind = .tool_start, .id = getStr(cb, "id"), .title = getStr(cb, "name"), .status = "inProgress" });
                 }
+            } else if (std.mem.eql(u8, ev_type, "content_block_stop")) {
+                sink.emit(.{ .kind = .reasoning_end });
+                sink.emit(.{ .kind = .text_end });
             }
         } else if (std.mem.eql(u8, kind, "control_request")) {
             const req_id = getStr(obj, "request_id");

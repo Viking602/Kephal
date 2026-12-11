@@ -915,6 +915,37 @@ pub fn statusJsonAlloc(a: Allocator, enabled: bool, override_path: []const u8) !
     return stateJsonAlloc(a, .{ .enabled = enabled, .driver_path = override_path });
 }
 
+/// Best-effort open OS privacy settings for granting Accessibility / Screen Recording permissions.
+pub fn openPermissionsSettings(a: Allocator, cfg: ComputerUseConfig) void {
+    if (!is_macos) return;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var target_url: []const u8 = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    if (discover.Env.initProcess(aa)) |env_val| {
+        var env = env_val;
+        defer env.deinit();
+        if (probeStatusInArena(aa, cfg.driver_path, &env)) |drv| {
+            const ax_ok = std.mem.eql(u8, drv.permission_state.accessibility, "granted");
+            const sr_state = if (drv.permission_state.screen_recording_capturable.len > 0 and !std.mem.eql(u8, drv.permission_state.screen_recording_capturable, "unknown"))
+                drv.permission_state.screen_recording_capturable
+            else
+                drv.permission_state.screen_recording;
+            if (ax_ok and (drv.permission_state.stale_screen_recording_grant or !std.mem.eql(u8, sr_state, "granted"))) {
+                target_url = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+            }
+        } else |_| {}
+    } else |_| {}
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "/usr/bin/open", target_url },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return;
+    _ = child.wait(io) catch {};
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 test "CUA @embedFile catalog filtering and ComputerStatusState golden fixture schema" {

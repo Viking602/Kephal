@@ -183,6 +183,19 @@ pub const Thread = struct {
     NativeEvicted: bool = false,
 };
 
+pub const Attachment = struct {
+    id: String = "",
+    name: String = "",
+    path: String = "",
+    mimeType: String = "",
+    sizeBytes: i64 = 0,
+};
+
+pub const SkillInvocation = struct {
+    name: String = "",
+    path: String = "",
+};
+
 pub const Run = struct {
     ID: String = "",
     ThreadID: String = "",
@@ -197,6 +210,9 @@ pub const Run = struct {
     CreatedAt: String = "",
     StartedAt: String = "",
     FinishedAt: String = "",
+    Attachments: ?[]const Attachment = null,
+    Skills: ?[]const SkillInvocation = null,
+    Delegations: ?[]const AgentMention = null,
 };
 
 pub const Entry = struct {
@@ -210,7 +226,11 @@ pub const Entry = struct {
     Text: String = "",
     OutputHead: String = "",
     OutputTail: String = "",
+    ExitCode: ?i32 = null,
+    StartedAt: String = "",
+    EndedAt: String = "",
     At: String = "",
+    Attachments: ?[]const Attachment = null,
 };
 
 pub const ThreadTimeline = struct {

@@ -8,7 +8,7 @@ const Callbacks = extern struct {
     on_pointer_move: *const fn (*anyopaque, i32, i32) callconv(.c) void,
     on_pointer_button: *const fn (*anyopaque, i32, i32, u8, bool) callconv(.c) void,
     on_pointer_leave: *const fn (*anyopaque) callconv(.c) void,
-    on_scroll: *const fn (*anyopaque, i32, i32, f32, f32) callconv(.c) void,
+    on_scroll: *const fn (*anyopaque, i32, i32, f32, f32, bool, bool) callconv(.c) void,
     on_key: *const fn (*anyopaque, u32, u8, bool, bool, bool, bool, bool, bool, bool) callconv(.c) void,
     on_text: *const fn (*anyopaque, [*]const u8, usize) callconv(.c) void,
     on_ime_composition: *const fn (*anyopaque, [*]const u8, usize, usize) callconv(.c) void,
@@ -478,8 +478,8 @@ pub const Window = struct {
     fn onPointerLeave(ptr: *anyopaque) callconv(.c) void {
         fromCtx(ptr).send(.pointer_leave);
     }
-    fn onScroll(ptr: *anyopaque, x: i32, y: i32, dx: f32, dy: f32) callconv(.c) void {
-        fromCtx(ptr).send(.{ .scroll = .{ .at = .{ .x = x, .y = y }, .dx = dx, .dy = dy } });
+    fn onScroll(ptr: *anyopaque, x: i32, y: i32, dx: f32, dy: f32, precise: bool, ended: bool) callconv(.c) void {
+        fromCtx(ptr).send(.{ .scroll = .{ .at = .{ .x = x, .y = y }, .dx = dx, .dy = dy, .precise = precise, .ended = ended } });
     }
     fn onKey(ptr: *anyopaque, code: u32, scan: u8, extended: bool, repeated: bool, shift: bool, ctrl: bool, alt: bool, super_mod: bool, down: bool) callconv(.c) void {
         const k = ui.Key{ .code = code, .scan = scan, .extended = extended, .repeated = repeated, .shift = shift, .ctrl = ctrl, .alt = alt, .super = super_mod };

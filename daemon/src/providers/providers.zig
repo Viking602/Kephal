@@ -4,6 +4,7 @@
 //! and Provider Quotas sync.
 //! Replaces ~7,800 LOC of Go with ~100% feature parity and externalized static data!
 const std = @import("std");
+const builtin = @import("builtin");
 const assets = @import("assets");
 const shared = @import("shared");
 const http = @import("../net/http.zig");
@@ -630,7 +631,9 @@ pub fn fetchProviderQuotasJsonAlloc(a: Allocator, data_dir: []const u8, settings
     const mp_v = root_obj.get("model_providers") orelse return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
     if (mp_v != .array or mp_v.array.items.len == 0) return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
 
-    var env = (std.process.Environ{ .block = .global }).createMap(a) catch return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
+    var env = (std.process.Environ{
+        .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+    }).createMap(a) catch return a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
     defer env.deinit();
 
     var rb: shared.json_raw.RawBuilder = .{};

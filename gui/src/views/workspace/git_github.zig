@@ -131,13 +131,22 @@ pub const GitGraph = struct {
     }
 
     pub fn inEdges(self: *const GitGraph, row: GitGraphRow) []const GitGraphEdge {
-        return self.in_edges.items[row.in_start..][0..row.in_len];
+        const start: usize = row.in_start;
+        const len: usize = row.in_len;
+        if (start > self.in_edges.items.len or len > self.in_edges.items.len - start) return &.{};
+        return self.in_edges.items[start..][0..len];
     }
     pub fn outEdges(self: *const GitGraph, row: GitGraphRow) []const GitGraphEdge {
-        return self.out_edges.items[row.out_start..][0..row.out_len];
+        const start: usize = row.out_start;
+        const len: usize = row.out_len;
+        if (start > self.out_edges.items.len or len > self.out_edges.items.len - start) return &.{};
+        return self.out_edges.items[start..][0..len];
     }
     pub fn passCols(self: *const GitGraph, row: GitGraphRow) []const GitGraphPass {
-        return self.passes.items[row.pass_start..][0..row.pass_len];
+        const start: usize = row.pass_start;
+        const len: usize = row.pass_len;
+        if (start > self.passes.items.len or len > self.passes.items.len - start) return &.{};
+        return self.passes.items[start..][0..len];
     }
 };
 
@@ -321,9 +330,10 @@ fn laneColor(p: ui.theme.Palette, color_idx: u16) Color {
 }
 
 fn drawLine(c: *C, start: Point, end: Point, width: f32, ink: Color) !void {
+    if (!std.math.isFinite(start.x) or !std.math.isFinite(start.y) or !std.math.isFinite(end.x) or !std.math.isFinite(end.y)) return;
     const d = end.sub(start);
     const len = @sqrt(d.x * d.x + d.y * d.y);
-    if (len < 0.001) return;
+    if (!std.math.isFinite(len) or len < 0.001) return;
     const scale = c.scale;
     const r = width * scale / 2;
     try c.scene.box(.{ -r, -r, len * scale + 2 * r, 2 * r }, r, ink);
@@ -459,6 +469,7 @@ pub const ids = struct {
     // New Git Log & Ops IDs
     pub const log_search = id("log.search");
     pub const branch_sidebar_toggle = id("log.sidebar.toggle");
+    pub const details_toggle = id("log.details.toggle");
     pub const git_ops_menu = id("log.ops.menu");
     pub const load_more = id("log.load_more");
     pub const commit_ctx_menu = id("log.commit.ctx");
@@ -558,9 +569,13 @@ pub const State = struct {
     selected_commit: ?u64 = null,
     commit_index: usize = 0,
     branch_open: bool = false,
-    branch_sidebar_open: bool = false,
+    branch_sidebar_open: bool = true,
     branch_sidebar_scroll: f32 = 0,
     branch_collapsed: [2]bool = .{ false, false },
+    details_open: bool = true,
+    details_files_scroll: f32 = 0,
+    commit_detail: ?protocol.GitCommitDetail = null,
+    diff_open: bool = false,
     issue_more: bool = false,
     avatars: []const Avatar = &.{},
     avatar_cache: ?*photos.Cache = null,
@@ -631,7 +646,7 @@ pub const State = struct {
             .pr_head = pr_head,
             .pr_body = pr_body,
         };
-        s.commit_list.setEstimatedHeight(58);
+        s.commit_list.setEstimatedHeight(32);
         s.hub_list.setEstimatedHeight(74);
         return s;
     }
@@ -738,8 +753,10 @@ pub const State = struct {
             }
         }
         s.selected_commit = null;
+        s.commit_detail = null;
         s.preview_ready = false;
         s.preview_menu = false;
+        s.diff_open = false;
     }
 
     fn draft(s: *State, key: ItemKey) !*Editor {
@@ -794,20 +811,133 @@ fn dateLabel(c: *C, unix: i64) !str {
     return std.fmt.allocPrint(c.temp(), "{d}-{d:0>2}-{d:0>2}", .{ year.year, @backingInt(month.month), month.day_index + @as(u8, 1) });
 }
 
+fn dateTimeLabel(c: *C, unix: i64) !str {
+    if (unix <= 0 or unix > 253402300799) return "";
+    const time = std.time.epoch.EpochSeconds{ .secs = @intCast(unix) };
+    const year = time.getEpochDay().calculateYearDay();
+    const month = year.calculateMonthDay();
+    const day_secs = time.getDaySeconds();
+    return std.fmt.allocPrint(c.temp(), "{d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        year.year,
+        @backingInt(month.month),
+        month.day_index + @as(u8, 1),
+        day_secs.getHoursIntoDay(),
+        day_secs.getMinutesIntoHour(),
+    });
+}
+
+fn relativeTimeLabel(c: *C, unix: i64, lang: ws.Language) !str {
+    if (unix <= 0 or unix > 253402300799) return "";
+    const now_s = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
+    const diff_s = now_s - unix;
+    if (diff_s < 0) return dateLabel(c, unix);
+    if (diff_s < 60) return tr(lang, "now", "刚刚");
+    if (diff_s < 3600) {
+        const mins = @divTrunc(diff_s, 60);
+        return if (lang == .zh_CN)
+            std.fmt.allocPrint(c.temp(), "{d}分钟前", .{mins})
+        else
+            std.fmt.allocPrint(c.temp(), "{d}m", .{mins});
+    }
+    if (diff_s < 86400) {
+        const hrs = @divTrunc(diff_s, 3600);
+        return if (lang == .zh_CN)
+            std.fmt.allocPrint(c.temp(), "{d}小时前", .{hrs})
+        else
+            std.fmt.allocPrint(c.temp(), "{d}h", .{hrs});
+    }
+    if (diff_s < 7 * 86400) {
+        const days = @divTrunc(diff_s, 86400);
+        return if (lang == .zh_CN)
+            std.fmt.allocPrint(c.temp(), "{d}天前", .{days})
+        else
+            std.fmt.allocPrint(c.temp(), "{d}d", .{days});
+    }
+    return dateLabel(c, unix);
+}
+
+fn refPillStyle(p: ui.theme.Palette, ref: protocol.GitRefInfo) struct { bg: Color, bd: Color, fg: Color, has_branch_icon: bool } {
+    if (std.mem.eql(u8, ref.kind, "head") or ref.current) {
+        return .{
+            .bg = ui.theme.withAlpha(p.warning, if (p.dark) 0.20 else 0.14),
+            .bd = ui.theme.withAlpha(p.warning, if (p.dark) 0.42 else 0.34),
+            .fg = p.warning,
+            .has_branch_icon = true,
+        };
+    }
+    if (std.mem.eql(u8, ref.kind, "remote")) {
+        return .{
+            .bg = ui.theme.withAlpha(p.info, if (p.dark) 0.18 else 0.12),
+            .bd = ui.theme.withAlpha(p.info, if (p.dark) 0.36 else 0.28),
+            .fg = p.info,
+            .has_branch_icon = false,
+        };
+    }
+    if (std.mem.eql(u8, ref.kind, "tag")) {
+        return .{
+            .bg = p.surface,
+            .bd = p.border,
+            .fg = p.text_muted,
+            .has_branch_icon = false,
+        };
+    }
+    return .{
+        .bg = ui.theme.withAlpha(p.accent, if (p.dark) 0.18 else 0.12),
+        .bd = ui.theme.withAlpha(p.accent, if (p.dark) 0.38 else 0.30),
+        .fg = p.accent,
+        .has_branch_icon = true,
+    };
+}
+
+fn paintRefPill(c: *C, x: f32, y: f32, max_w: f32, ref: protocol.GitRefInfo) !f32 {
+    if (max_w < 24) return 0;
+    const p = c.palette;
+    const st = refPillStyle(p, ref);
+    const label = if (std.mem.eql(u8, ref.kind, "head") and !std.mem.eql(u8, ref.name, "HEAD"))
+        try std.fmt.allocPrint(c.temp(), "HEAD → {s}", .{ref.name})
+    else
+        ref.name;
+    const icon_pad: f32 = if (st.has_branch_icon) 14 else 0;
+    const measured = try c.text.measure(label, .{ .px = 10.5 * c.scale, .mono = true, .weight = .medium }, 0);
+    const pill_w = @min(max_w, @ceil(measured.width / c.scale) + 12 + icon_pad);
+    const pill = rect(x, y, pill_w, 19);
+    try c.border(pill, 5.5, st.bg, st.bd, 1 / c.scale);
+    if (st.has_branch_icon) {
+        try c.icon(.git_branch, rect(pill.x + 5, pill.y + 4, 11, 11), st.fg);
+    }
+    try c.labelStyled(rect(pill.x + 6 + icon_pad, pill.y, @max(0, pill.w - 11 - icon_pad), pill.h), label, .{
+        .px = 10.5,
+        .mono = true,
+        .weight = .medium,
+        .color = st.fg,
+        .ellipsis = true,
+    });
+    return pill_w;
+}
+
+fn selectCommitEntry(s: *State, index: usize, hash: str, sink: Sink) void {
+    s.commit_index = index;
+    s.selected_commit = commitId(hash);
+    s.details_open = true;
+    s.commit_detail = null;
+    s.preview_ready = false;
+    s.preview_menu = false;
+    s.diff_open = false;
+    s.details_files_scroll = 0;
+    sink.emit(.{ .git_action = .{ .inspect_commit = hash } });
+}
+
 fn commitRow(c: *C, index: usize, row: Rect) !void {
     const data = rows(c);
     const s = data.state;
+    const p = c.palette;
     const commits = s.log.commits orelse &.{};
     if (index >= commits.len) return;
     const entry = commits[index];
     const handle = commitId(entry.hash);
     const interaction = try c.control(handle, row, true);
     if (interaction.clicked) {
-        s.commit_index = index;
-        s.selected_commit = if (s.selected_commit == handle) null else handle;
-        s.preview_ready = false;
-        s.preview_menu = false;
-        if (s.selected_commit != null) data.sink.emit(.{ .git_action = .{ .inspect_commit = entry.hash } });
+        selectCommitEntry(s, index, entry.hash, data.sink);
         c.requestFrame();
     }
     if (c.contextClick(handle)) |pt| {
@@ -817,40 +947,83 @@ fn commitRow(c: *C, index: usize, row: Rect) !void {
         s.ctx_commit_open = true;
         c.requestFrame();
     }
-    try rowSurface(c, row, interaction, s.selected_commit == handle);
+    const is_selected = s.selected_commit == handle;
+    if (is_selected or interaction.hovered) {
+        const q = row.inset(.symmetric(4, 1));
+        try ui.glass.paintGlassRowHighlight(c, q, 6, if (is_selected) 1 else 0, 1);
+        if (is_selected) {
+            try c.box(rect(row.x + 1, row.y + 4, 2.5, @max(0, row.h - 8)), 1.25, p.accent);
+        }
+    }
+    if (interaction.focused and c.focus_visible) {
+        try c.border(row.inset(.all(1)), 6, .{ 0, 0, 0, 0 }, p.focus, 1.5);
+    }
 
     const graph_w = graphColumnWidth(s.graph.global_max_cols);
     if (index < s.graph.rows.items.len) {
         try paintGitGraphCell(c, rect(row.x + 2, row.y, graph_w, row.h), &s.graph, s.graph.rows.items[index]);
     }
-    const x = row.x + graph_w + 6;
-    try c.label(rect(x, row.y + 3, @max(0, row.right() - x - 16), 24), entry.subject, 13.5, c.palette.text, false);
-    const hash = if (entry.short_hash.len > 0) entry.short_hash else entry.hash[0..@min(8, entry.hash.len)];
-    const hash_width = @min(80, num(hash.len) * 7 + 12);
-    try w.badge(c, rect(x, row.y + 30, hash_width, 18), hash, .neutral);
-    var right = row.right() - 16;
-    const refs = entry.refs orelse &.{};
-    var i = refs.len;
-    while (i != 0) {
-        i -= 1;
-        const ref = refs[i];
-        const width = @min(112, 16 + num(ref.name.len) * 6.2);
-        if (right - width < x + hash_width + 84) break;
-        right -= width;
-        const tone: w.Tone = if (std.mem.eql(u8, ref.kind, "tag"))
-            .warning
-        else if (ref.current)
-            .accent
-        else if (std.mem.eql(u8, ref.kind, "remote"))
-            .info
-        else
-            .success;
-        try w.badge(c, rect(right, row.y + 30, width, 18), ref.name, tone);
-        right -= 5;
+
+    const show_hash = row.w >= 260;
+    const show_date = row.w >= 330;
+    const hash_w: f32 = if (show_hash) 62 else 0;
+    const date_w: f32 = if (show_date) 66 else 0;
+    var right_x = row.right() - 10;
+
+    if (show_hash) {
+        const hash = if (entry.short_hash.len > 0) entry.short_hash else entry.hash[0..@min(7, entry.hash.len)];
+        right_x -= hash_w;
+        try c.labelStyled(rect(right_x, row.y, hash_w, row.h), hash, .{
+            .px = 11,
+            .mono = true,
+            .align_x = .right,
+            .color = p.text_subtle,
+        });
+        right_x -= 8;
     }
-    const date = try dateLabel(c, entry.author_unix);
-    const meta = if (date.len == 0) entry.author_name else try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ entry.author_name, date });
-    try c.label(rect(x + hash_width + 7, row.y + 27, @max(0, right - x - hash_width - 7), 24), meta, 11.5, c.palette.text_muted, false);
+    if (show_date) {
+        const rel_date = try relativeTimeLabel(c, entry.author_unix, s.language);
+        right_x -= date_w;
+        try c.labelStyled(rect(right_x, row.y, date_w, row.h), rel_date, .{
+            .px = 11,
+            .align_x = .right,
+            .color = p.text_muted,
+            .ellipsis = true,
+        });
+        right_x -= 10;
+    }
+
+    var x = row.x + graph_w + 6;
+    const refs = entry.refs orelse &.{};
+    if (refs.len > 0 and right_x > x + 90) {
+        const max_pills: usize = @min(refs.len, 2);
+        var shown: usize = 0;
+        for (refs[0..max_pills]) |ref| {
+            const avail = right_x - x - 64;
+            if (avail < 40) break;
+            const pw = try paintRefPill(c, x, row.y + (row.h - 19) * 0.5, @min(148, avail), ref);
+            if (pw <= 0) break;
+            x += pw + 5;
+            shown += 1;
+        }
+        if (refs.len > shown and right_x - x > 44) {
+            const ov_lbl = try std.fmt.allocPrint(c.temp(), "+{d}", .{refs.len - shown});
+            const ov_w: f32 = 24;
+            const ov_r = rect(x, row.y + (row.h - 19) * 0.5, ov_w, 19);
+            try c.border(ov_r, 5.5, p.surface, p.border_subtle, 1 / c.scale);
+            try c.labelStyled(ov_r, ov_lbl, .{ .px = 10, .mono = true, .align_x = .center, .color = p.text_muted });
+            x += ov_w + 6;
+        }
+    }
+
+    if (right_x > x + 12) {
+        try c.labelStyled(rect(x, row.y, right_x - x, row.h), entry.subject, .{
+            .px = 12.5,
+            .weight = if (entry.is_head or is_selected) .medium else .regular,
+            .color = if (entry.is_head or is_selected) p.text else p.text_muted,
+            .ellipsis = true,
+        });
+    }
 }
 
 const repo_ops = [_]ws.GitOpKind{
@@ -875,6 +1048,7 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const bar_r = rect(r.x, r.y, r.w, 38);
     try c.box(bar_r, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
     try c.box(rect(bar_r.x, bar_r.bottom() - 1, bar_r.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+
     const branches = s.log.branches orelse &.{};
     const labels = try c.temp().alloc(str, branches.len);
     var current: usize = branches.len;
@@ -882,52 +1056,157 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
         label.* = b.name;
         if (b.current or std.mem.eql(u8, s.log.current_branch, b.name)) current = i;
     }
-    const width = @min(62, (r.w - 16) / 7);
-    const ops_w = @min(78, (r.w - 16) / 6);
-    const sidebar_w: f32 = 26;
+
     const btn_y = r.y + 6;
-    const sidebar_btn = rect(r.x + 6, btn_y, sidebar_w, 26);
-    if ((try w.iconButton(c, ids.branch_sidebar_toggle, sidebar_btn, .panel_left, .{ .active = s.branch_sidebar_open, .tooltip = tr(s.language, "Toggle branch sidebar", "切换分支侧边栏") })).clicked) {
+    var left_x = r.x + 8;
+
+    // 1. Toggle branch sidebar
+    const sidebar_btn = rect(left_x, btn_y, 26, 26);
+    if ((try w.iconButton(c, ids.branch_sidebar_toggle, sidebar_btn, .panel_left, .{
+        .active = s.branch_sidebar_open,
+        .tooltip = tr(s.language, "Toggle branch sidebar", "切换分支侧边栏"),
+    })).clicked) {
         s.branch_sidebar_open = !s.branch_sidebar_open;
         c.requestFrame();
     }
-    const fp_btn = rect(sidebar_btn.right() + 3, btn_y, 26, 26);
-    if ((try w.iconButton(c, id("git.first_parent"), fp_btn, .git_commit, .{ .active = s.first_parent, .tooltip = tr(s.language, "First-parent history only", "仅显示主线提交") })).clicked) {
-        s.first_parent = !s.first_parent;
-        sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
+    left_x = sidebar_btn.right() + 6;
+
+    // 2. Scope pill: [全部分支] + [⑂ current_branch v] (branch switcher dropdown `ids.branch`)
+    const all_active = s.log.branch_filter.len == 0 or std.mem.eql(u8, s.log.branch_filter, "--all");
+    const all_lbl = tr(s.language, "All branches", "全部分支");
+    const all_m = try c.text.measure(all_lbl, .{ .px = 11.5 * c.scale, .weight = .medium }, 0);
+    const all_w = @ceil(all_m.width / c.scale) + 16;
+    const all_r = rect(left_x, btn_y, all_w, 26);
+    const all_hit = try c.control(id("git.scope.all"), all_r, true);
+    if (all_active) {
+        try ui.glass.paintLiquidActivePill(c, all_r, 7, 1);
+    } else if (all_hit.hovered) {
+        try c.box(all_r, 7, ui.glass.glassHoverBg(p));
+    }
+    try c.labelWeight(all_r, all_lbl, 11.5, .medium, if (all_active) p.text else p.text_muted, true);
+    if (all_hit.clicked and !all_active) {
+        sink.emit(.{ .git_log_query = .{ .branch = "", .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
+    }
+    left_x = all_r.right() + 5;
+
+    // Right-side compact icon toolbar (right-to-left) so center search gets exact remaining width
+    var right_x = r.right() - 8;
+
+    // Toggle Commit Details Inspector (panel_right)
+    const det_btn = rect(right_x - 26, btn_y, 26, 26);
+    if ((try w.iconButton(c, ids.details_toggle, det_btn, .panel_right, .{
+        .active = s.details_open,
+        .tooltip = tr(s.language, "Toggle commit details", "切换提交详情面板"),
+    })).clicked) {
+        s.details_open = !s.details_open;
         c.requestFrame();
     }
-    const ref_btn = rect(fp_btn.right() + 3, btn_y, 26, 26);
-    if ((try w.iconButton(c, id("git.log.refresh"), ref_btn, .refresh, .{ .tooltip = tr(s.language, "Refresh Git log", "刷新 Git 记录") })).clicked) {
+    right_x = det_btn.x - 4;
+
+    // Refresh
+    const ref_btn = rect(right_x - 26, btn_y, 26, 26);
+    if ((try w.iconButton(c, id("git.log.refresh"), ref_btn, .refresh, .{
+        .tooltip = tr(s.language, "Refresh Git log", "刷新 Git 记录"),
+    })).clicked) {
         sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
     }
-    const branch_x = ref_btn.right() + 4;
-    const branch_rect = rect(branch_x, btn_y, @max(72, @min(190, r.right() - branch_x - width * 3 - ops_w - 16)), 26);
+    right_x = ref_btn.x - 6;
+
+    // Hairline separator between sync icons and refresh/inspector icons
+    try c.box(rect(right_x, btn_y + 5, 1, 16), 0, p.border_subtle);
+    right_x -= 6;
+
+    // Push (↑), Pull (↓), Fetch (↻) compact icon buttons preserving ids.push / ids.pull / ids.fetch
+    const push_r = rect(right_x - 26, btn_y, 26, 26);
+    if ((try w.iconButton(c, ids.push, push_r, .upload, .{
+        .disabled = !s.log.is_git,
+        .tooltip = tr(s.language, "Push", "推送"),
+    })).clicked) sink.emit(.{ .git_sync = .push });
+    right_x = push_r.x - 3;
+
+    const pull_r = rect(right_x - 26, btn_y, 26, 26);
+    if ((try w.iconButton(c, ids.pull, pull_r, .download, .{
+        .disabled = !s.log.is_git,
+        .tooltip = tr(s.language, "Pull", "拉取"),
+    })).clicked) sink.emit(.{ .git_sync = .pull });
+    right_x = pull_r.x - 3;
+
+    const fetch_r = rect(right_x - 26, btn_y, 26, 26);
+    if ((try w.iconButton(c, ids.fetch, fetch_r, .rotate_cw, .{
+        .disabled = !s.log.is_git,
+        .tooltip = tr(s.language, "Fetch all remotes", "获取所有远程"),
+    })).clicked) sink.emit(.{ .git_sync = .fetch });
+    right_x = fetch_r.x - 6;
+
+    // Optional ahead/behind pill
+    if ((s.log.ahead > 0 or s.log.behind > 0) and right_x - left_x > 260) {
+        var ab_buf: [32]u8 = undefined;
+        const ab = try std.fmt.bufPrint(&ab_buf, "↑{d} ↓{d}", .{ s.log.ahead, s.log.behind });
+        const ab_w: f32 = 58;
+        try w.badge(c, rect(right_x - ab_w, btn_y + 3, ab_w, 20), ab, .info);
+        right_x -= ab_w + 6;
+    }
+
+    // Branch switcher dropdown (`ids.branch`)
+    const br_w = @min(140, @max(84, (right_x - left_x) * 0.34));
+    const branch_rect = rect(left_x, btn_y, br_w, 26);
     if (branches.len > 0) {
-        const options = if (current == branches.len) try std.mem.concat(c.temp(), str, &.{ labels, &.{if (s.log.detached) tr(s.language, "Detached HEAD", "分离的 HEAD") else tr(s.language, "Switch branch", "切换分支")} }) else labels;
+        const options = if (current == branches.len)
+            try std.mem.concat(c.temp(), str, &.{ labels, &.{if (s.log.detached) tr(s.language, "Detached HEAD", "分离的 HEAD") else tr(s.language, "Switch branch", "切换分支")} })
+        else
+            labels;
         const pick = try w.dropdown(c, ids.branch, branch_rect, options, current, &s.branch_open);
         if (pick.changed and pick.index < branches.len) sink.emit(.{ .git_checkout = branches[pick.index] });
     } else {
-        try c.label(branch_rect, if (s.log.current_branch.len != 0) s.log.current_branch else tr(s.language, "Branches", "分支"), 12.5, p.text_muted, false);
+        try c.border(branch_rect, 7, p.surface, p.border_subtle, 1 / c.scale);
+        try c.icon(.git_branch, rect(branch_rect.x + 7, branch_rect.y + 7, 12, 12), p.icon_muted);
+        try c.labelStyled(branch_rect.inset(.{ .left = 22, .right = 6 }), if (s.log.current_branch.len != 0) s.log.current_branch else tr(s.language, "Branches", "分支"), .{ .px = 11.5, .mono = true, .color = p.text_muted, .ellipsis = true });
     }
+    left_x = branch_rect.right() + 6;
 
-    // All 14 git.action operations dropdown
-    const ops_rect = rect(r.right() - 8 - width * 3 - ops_w - 4, btn_y, ops_w, 26);
-    var op_labels: [repo_ops.len]str = undefined;
-    for (repo_ops, &op_labels) |op, *lbl| lbl.* = opLabel(s.language, op);
-    const ops_options = try std.mem.concat(c.temp(), str, &.{ &op_labels, &.{tr(s.language, "Actions", "操作")} });
-    const picked_op = try w.dropdown(c, ids.git_ops_menu, ops_rect, ops_options, repo_ops.len, &s.git_ops_open);
-    if (picked_op.changed and picked_op.index < repo_ops.len) {
-        const commits = s.log.commits orelse &.{};
-        const target = if (s.selected_commit != null and s.commit_index < commits.len) commits[s.commit_index].hash else s.log.current_branch;
-        try s.beginGitOp(repo_ops[picked_op.index], target, "", sink);
+    // Inline Search field (`ids.log_search`) + First-parent filter (`git.first_parent`)
+    const fp_w: f32 = 26;
+    const search_avail = right_x - left_x - fp_w - 8;
+    const search_w = @min(230, @max(96, search_avail));
+    const search_r = rect(left_x, btn_y, search_w, 26);
+    const has_log_q = s.log_search.text().len > 0;
+    for (c.events.items) |ev| if (ev.target == ids.log_search and ev.input == .key and ev.input.key.code == .escape and has_log_q) {
+        try s.log_search.setText("");
+        sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = "", .skip = 0, .first_parent = s.first_parent } });
         c.requestFrame();
+    };
+    const search_res = try w.textInput(c, ids.log_search, search_r, &s.log_search, .{
+        .placeholder = tr(s.language, "Search commits, author, hash…", "搜索提交、作者、Hash…"),
+        .font = .{ .px = 11.5 },
+        .leading_inset = 20,
+        .trailing_inset = if (has_log_q) 20 else 0,
+    });
+    try c.icon(.search, rect(search_r.x + 8, search_r.y + 6.5, 13, 13), p.icon_muted);
+    if (has_log_q) {
+        const clr = rect(search_r.right() - 21, search_r.y + 4, 18, 18);
+        const ch = try c.control(ids.log_search + 101, clr, true);
+        if (ch.hovered) try c.box(clr, 9, ui.glass.glassHoverBg(p));
+        try c.icon(.x, clr.inset(.all(4)), if (ch.hovered) p.text else p.text_muted);
+        if (ch.clicked) {
+            try s.log_search.setText("");
+            sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = "", .skip = 0, .first_parent = s.first_parent } });
+            c.requestFrame();
+        }
+    }
+    if (search_res.submitted) {
+        sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
     }
 
-    inline for (.{ tr(s.language, "Push", "推送"), tr(s.language, "Pull", "拉取"), tr(s.language, "Fetch", "获取") }, .{ .push, .pull, .fetch }, .{ ids.push, ids.pull, ids.fetch }, 0..) |label, command, control, i| {
-        const tile = rect(r.right() - 8 - width * @as(f32, 3 - i), btn_y, width - 2, 26);
-        if ((try w.button(c, control, tile, .{ .label = label, .variant = .ghost, .disabled = !s.log.is_git })).clicked)
-            sink.emit(.{ .git_sync = command });
+    const fp_btn = rect(search_r.right() + 5, btn_y, fp_w, 26);
+    if (fp_btn.right() <= right_x) {
+        if ((try w.iconButton(c, id("git.first_parent"), fp_btn, .list_filter, .{
+            .active = s.first_parent,
+            .tooltip = tr(s.language, "First-parent history only", "仅显示主线提交"),
+        })).clicked) {
+            s.first_parent = !s.first_parent;
+            sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
+            c.requestFrame();
+        }
     }
 }
 
@@ -988,9 +1267,9 @@ fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
 
 fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
-    try c.box(rect(r.right() - 1, r.y, 1, r.h), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
-    try c.labelWeight(rect(r.x + 10, r.y + 6, r.w - 20, 24), tr(s.language, "Branches", "分支列表"), 12.5, .semibold, p.text, false);
-    const list_r = rect(r.x + 4, r.y + 34, r.w - 9, @max(0, r.h - 38));
+    try c.box(r, 0, ui.theme.withAlpha(p.surface, if (p.dark) 0.25 else 0.30));
+    try c.box(rect(r.right() - 1, r.y, 1, r.h), 0, p.border_subtle);
+    const list_r = rect(r.x + 6, r.y + 6, @max(0, r.w - 12), @max(0, r.h - 12));
     const branches = s.log.branches orelse &.{};
     const wheel = id("sidebar.branch.scroll");
     const old_clip = c.layer.clip;
@@ -1009,92 +1288,483 @@ fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
     for (c.events.items) |e| if (e.target == wheel and e.input == .scroll) {
         s.branch_sidebar_scroll += e.input.scroll.dy;
     };
-    var content: f32 = 100;
+    var content: f32 = 120;
     for (counts, 0..) |count, i| if (!s.branch_collapsed[i]) {
-        content += num(count) * 26;
+        content += num(count) * 27;
     };
     s.branch_sidebar_scroll = std.math.clamp(s.branch_sidebar_scroll, 0, @max(0, content - list_r.h));
     var y = list_r.y - s.branch_sidebar_scroll;
-    for ([_]str{ "", "HEAD" }, 0..) |branch, i| {
-        const row = rect(list_r.x, y, list_r.w, 26);
-        const hit = try c.control(if (i == 0) id("sidebar.all") else id("sidebar.head"), row, true);
-        const selected = std.mem.eql(u8, branch, s.log.branch_filter);
+
+    // 1. All branches row
+    {
+        const row = rect(list_r.x, y, list_r.w, 28);
+        const hit = try c.control(id("sidebar.all"), row, true);
+        const selected = s.log.branch_filter.len == 0 or std.mem.eql(u8, s.log.branch_filter, "--all");
         if (selected or hit.hovered) try ui.glass.paintGlassRowHighlight(c, row, 7, if (selected) 1 else 0, 1);
-        try c.label(row.inset(.symmetric(8, 0)), if (i == 0) tr(s.language, "All", "全部") else "HEAD", 12, if (selected) p.accent else p.text, false);
-        if (hit.clicked) sink.emit(.{ .git_log_query = .{ .branch = branch, .query = s.log_search.text(), .first_parent = s.first_parent } });
-        y += 26;
+        try c.icon(.layers, rect(row.x + 8, row.y + 7.5, 13, 13), if (selected) p.accent else p.icon_muted);
+        try c.labelWeight(rect(row.x + 26, row.y, @max(0, row.w - 32), row.h), tr(s.language, "All", "全部"), 12, if (selected) .semibold else .medium, if (selected) p.text else p.text_muted, false);
+        if (hit.clicked) sink.emit(.{ .git_log_query = .{ .branch = "", .query = s.log_search.text(), .first_parent = s.first_parent } });
+        y += 29;
     }
+    // 2. HEAD row (with current branch muted on right)
+    {
+        const row = rect(list_r.x, y, list_r.w, 28);
+        const hit = try c.control(id("sidebar.head"), row, true);
+        const selected = std.mem.eql(u8, s.log.branch_filter, "HEAD");
+        if (selected or hit.hovered) try ui.glass.paintGlassRowHighlight(c, row, 7, if (selected) 1 else 0, 1);
+        try c.icon(.git_branch, rect(row.x + 8, row.y + 7.5, 13, 13), if (selected) p.accent else p.icon_muted);
+        try c.labelWeight(rect(row.x + 26, row.y, 44, row.h), "HEAD", 12, if (selected) .semibold else .medium, if (selected) p.text else p.text_muted, false);
+        if (s.log.current_branch.len > 0 and row.w > 96) {
+            try c.labelStyled(rect(row.x + 70, row.y, row.w - 76, row.h), s.log.current_branch, .{
+                .px = 11,
+                .mono = true,
+                .align_x = .right,
+                .color = p.text_subtle,
+                .ellipsis = true,
+            });
+        }
+        if (hit.clicked) sink.emit(.{ .git_log_query = .{ .branch = "HEAD", .query = s.log_search.text(), .first_parent = s.first_parent } });
+        y += 32;
+    }
+
+    // 3. Local branches & Remote branches groups
     for (counts, 0..) |count, group| {
         const header = rect(list_r.x, y, list_r.w, 24);
-        if ((try c.control(w.childId(id("sidebar.group"), group), header, true)).clicked) s.branch_collapsed[group] = !s.branch_collapsed[group];
-        try c.icon(if (s.branch_collapsed[group]) .chevron_right else .chevron_down, rect(header.x + 5, y + 6.5, 11, 11), p.icon_muted);
-        try c.labelWeight(rect(header.x + 21, y, header.w - 48, 24), if (group == 0) tr(s.language, "Local branches", "本地分支") else tr(s.language, "Remote branches", "远程分支"), 10.5, .medium, p.text_muted, false);
-        try c.labelStyled(rect(header.right() - 25, y, 20, 24), try std.fmt.allocPrint(c.temp(), "{d}", .{count}), .{ .px = 10, .mono = true, .align_x = .right, .color = p.text_muted });
-        y += 24;
+        const has_plus = group == 0;
+        const toggle_r = rect(header.x, header.y, header.w - (if (has_plus) @as(f32, 22) else 0), header.h);
+        if ((try c.control(w.childId(id("sidebar.group"), group), toggle_r, true)).clicked) {
+            s.branch_collapsed[group] = !s.branch_collapsed[group];
+        }
+        try c.icon(if (s.branch_collapsed[group]) .chevron_right else .chevron_down, rect(header.x + 4, y + 6.5, 11, 11), p.icon_muted);
+        try c.labelWeight(rect(header.x + 19, y, @max(0, header.w - (if (has_plus) @as(f32, 64) else 44)), 24), if (group == 0) tr(s.language, "Local branches", "本地分支") else tr(s.language, "Remote branches", "远程分支"), 11, .medium, p.text_muted, false);
+        const count_x = if (has_plus) header.right() - 44 else header.right() - 24;
+        try c.labelStyled(rect(count_x, y, 20, 24), try std.fmt.allocPrint(c.temp(), "{d}", .{count}), .{ .px = 10.5, .mono = true, .align_x = .right, .color = p.text_subtle });
+        if (has_plus) {
+            if ((try w.iconButton(c, id("sidebar.new_branch"), rect(header.right() - 20, y + 2, 20, 20), .plus, .{
+                .tooltip = tr(s.language, "New branch", "新建分支"),
+            })).clicked) {
+                try s.beginGitOp(.create_branch, s.log.current_branch, "", sink);
+                c.requestFrame();
+            }
+        }
+        y += 26;
         if (s.branch_collapsed[group]) continue;
         for (branches, 0..) |br, bi| {
             if (@intFromBool(br.remote) != group) continue;
             const row = rect(list_r.x, y, list_r.w, 26);
             const selected = std.mem.eql(u8, s.log.branch_filter, br.name);
-            const can_delete = !br.current and !br.remote;
-            const hit = try c.control(w.childId(id("sidebar.branch"), bi), rect(row.x, row.y, row.w - (if (can_delete) @as(f32, 24) else 0), row.h), true);
+            const is_cur = br.current or (!br.remote and std.mem.eql(u8, s.log.current_branch, br.name));
+            const can_checkout = !is_cur;
+            const can_delete = !is_cur and !br.remote;
+            const trail_w: f32 = (if (can_checkout) @as(f32, 20) else 0) + (if (can_delete) @as(f32, 20) else 0);
+            const hit = try c.control(w.childId(id("sidebar.branch"), bi), rect(row.x, row.y, @max(0, row.w - trail_w), row.h), true);
             if (selected or hit.hovered) try ui.glass.paintGlassRowHighlight(c, row, 7, if (selected) 1 else 0, 1);
-            try c.icon(if (br.remote) .globe else .git_branch, rect(row.x + 6, row.y + 6.5, 13, 13), if (br.current) p.accent else p.icon_muted);
-            try c.labelStyled(rect(row.x + 23, row.y, @max(0, row.w - (if (can_delete) @as(f32, 48) else 26)), row.h), br.name, .{ .px = 11.5, .mono = true, .color = if (br.current or selected) p.text else p.text_muted, .ellipsis = true });
+            if (is_cur) {
+                try c.box(rect(row.x + 9, row.y + 10, 6, 6), 3, p.accent);
+            } else {
+                try c.icon(.git_branch, rect(row.x + 6, row.y + 7, 12, 12), p.icon_muted);
+            }
+            try c.labelStyled(rect(row.x + 22, row.y, @max(0, row.w - 24 - trail_w), row.h), br.name, .{
+                .px = 11.5,
+                .mono = true,
+                .weight = if (is_cur or selected) .semibold else .regular,
+                .color = if (is_cur or selected) p.text else p.text_muted,
+                .ellipsis = true,
+            });
             if (hit.clicked) {
                 const next_branch = if (selected) "" else br.name;
                 sink.emit(.{ .git_log_query = .{ .branch = next_branch, .query = s.log_search.text(), .skip = 0, .first_parent = s.first_parent } });
             }
+            var ax = row.right();
             if (can_delete) {
-                if ((try w.iconButton(c, w.childId(id("sidebar.del"), bi), rect(row.right() - 22, row.y + 2, 20, 22), .trash, .{ .tooltip = tr(s.language, "Delete branch", "删除分支") })).clicked) {
+                ax -= 20;
+                if ((try w.iconButton(c, w.childId(id("sidebar.del"), bi), rect(ax, row.y + 3, 20, 20), .trash, .{
+                    .tooltip = tr(s.language, "Delete branch", "删除分支"),
+                })).clicked) {
                     try s.beginGitOp(.delete_branch, br.name, "", sink);
                 }
             }
-            y += 26;
+            if (can_checkout) {
+                ax -= 20;
+                if ((try w.iconButton(c, w.childId(id("sidebar.co"), bi), rect(ax, row.y + 3, 20, 20), .corner_down_right, .{
+                    .tooltip = if (br.remote) tr(s.language, "Checkout & track", "检出并跟踪") else tr(s.language, "Checkout branch", "切换分支"),
+                })).clicked) {
+                    sink.emit(.{ .git_checkout = br });
+                }
+            }
+            y += 27;
+        }
+        y += 4;
+    }
+}
+
+fn copyToClipboard(c: *C, text: str) void {
+    if (c.clipboard) |cb| cb.write(cb.context, text) catch {} else if (c.window) |win| win.clipboardWrite(text) catch {};
+}
+
+fn statusColor(p: ui.theme.Palette, status: str) Color {
+    if (status.len == 0) return p.text_muted;
+    return switch (status[0]) {
+        'A' => p.success,
+        'D' => p.danger,
+        'R', 'C' => p.info,
+        else => p.warning,
+    };
+}
+
+fn paintCommitDetailsPane(c: *C, panel: Rect, s: *State, commits: []const protocol.GitCommitInfo, sink: Sink) !void {
+    const p = c.palette;
+    try c.box(panel, 0, ui.theme.withAlpha(p.surface, if (p.dark) 0.22 else 0.28));
+
+    // Inline diff view mode: shown when user clicked a file OR when test injected a commit patch without commit_detail.
+    if (s.diff_open or (s.preview_ready and s.commit_detail == null)) {
+        if (s.preview_ready) {
+            const file_names = try s.preview.fileNames(c.temp());
+            if (file_names.len == 0) {
+                try c.label(panel, tr(s.language, "No changed files", "没有已更改文件"), 12.5, p.text_muted, true);
+                return;
+            }
+            var hx = panel.x + 8;
+            if (s.commit_detail != null) {
+                const back_r = rect(hx, panel.y + 5, 26, 26);
+                if ((try w.iconButton(c, id("git.diff.back"), back_r, .arrow_left, .{ .tooltip = tr(s.language, "Back to commit details", "返回提交详情") })).clicked) {
+                    s.diff_open = false;
+                    c.requestFrame();
+                    return;
+                }
+                hx = back_r.right() + 4;
+            }
+            const restore_w: f32 = if (panel.w >= 320) 78 else 0;
+            const header = rect(hx, panel.y + 5, @max(40, panel.right() - hx - restore_w - 14), 26);
+            if (file_names.len > 1) {
+                const pick = try w.dropdownWithIcons(c, id("preview.files"), header, file_names, s.preview_file, &s.preview_menu, .files);
+                if (pick.changed) s.preview.scroll = 0;
+                s.preview_file = pick.index;
+            } else {
+                try c.fileIcon(file_names[0], rect(header.x, header.y + 5, 16, 16));
+                try c.labelStyled(header.inset(.{ .left = 20 }), file_names[0], .{ .px = 12, .color = p.text, .ellipsis = true });
+            }
+            if (restore_w > 0) {
+                const cur_file = file_names[@min(s.preview_file, file_names.len - 1)];
+                const commit_hash = if (s.commit_detail) |d| d.hash else if (s.commit_index < commits.len) commits[s.commit_index].hash else "";
+                if ((try w.button(c, ids.restore_file, rect(panel.right() - restore_w - 8, panel.y + 5, restore_w, 26), .{
+                    .variant = .ghost,
+                    .label = tr(s.language, "Restore", "恢复文件"),
+                })).clicked) {
+                    try s.beginGitOp(.restore_file, commit_hash, cur_file, sink);
+                    c.requestFrame();
+                }
+            }
+            try c.box(rect(panel.x, panel.y + 35, panel.w, 1), 0, p.border_subtle);
+            try diff.paintDiff(c, rect(panel.x, panel.y + 36, panel.w, @max(0, panel.h - 36)), &s.preview, s.preview_file, false, ids.preview, s.language);
+        } else {
+            if (s.commit_detail != null) {
+                if ((try w.iconButton(c, id("git.diff.back"), rect(panel.x + 8, panel.y + 5, 26, 26), .arrow_left, .{ .tooltip = tr(s.language, "Back to commit details", "返回提交详情") })).clicked) {
+                    s.diff_open = false;
+                    c.requestFrame();
+                    return;
+                }
+            }
+            try c.label(panel, tr(s.language, "Loading commit diff…", "正在加载提交差异…"), 12.5, p.text_muted, true);
+        }
+        return;
+    }
+
+    // Commit Overview & Changed Files inspector (aligned 1:1 with production right pane)
+    const fallback_cm = if (s.commit_index < commits.len) commits[s.commit_index] else protocol.GitCommitInfo{};
+    const det: protocol.GitCommitDetail = if (s.commit_detail) |d|
+        (if (s.selected_commit == commitId(d.hash)) d else protocol.GitCommitDetail{
+            .hash = fallback_cm.hash,
+            .short_hash = fallback_cm.short_hash,
+            .parents = fallback_cm.parents,
+            .author_name = fallback_cm.author_name,
+            .author_email = fallback_cm.author_email,
+            .author_unix = fallback_cm.author_unix,
+            .subject = fallback_cm.subject,
+            .refs = fallback_cm.refs,
+        })
+    else
+        .{
+            .hash = fallback_cm.hash,
+            .short_hash = fallback_cm.short_hash,
+            .parents = fallback_cm.parents,
+            .author_name = fallback_cm.author_name,
+            .author_email = fallback_cm.author_email,
+            .author_unix = fallback_cm.author_unix,
+            .subject = fallback_cm.subject,
+            .refs = fallback_cm.refs,
+        };
+    if (det.hash.len == 0) {
+        try c.label(panel, tr(s.language, "Select a commit to inspect", "选择一条提交查看详情"), 12.5, p.text_muted, true);
+        return;
+    }
+
+    const inner_x = panel.x + 12;
+    const inner_w = @max(40, panel.w - 24);
+    var y = panel.y + 10;
+
+    // 1. Wrapped commit subject
+    {
+        var subj_lines = try c.text.layoutLines(c.temp(), det.subject, .{ .px = 13 * c.scale, .weight = .semibold }, inner_w * c.scale, .word, false);
+        defer subj_lines.deinit();
+        const max_h: f32 = 58;
+        const lh = @min(max_h, @ceil(subj_lines.metrics.height / c.scale) + 2);
+        try c.scene.pushClip(c.pixels(rect(inner_x, y, inner_w, lh)), 0);
+        try subj_lines.emitGlyphs(c.scene, inner_x * c.scale, y * c.scale, p.text);
+        try c.scene.popClip();
+        y += lh + 6;
+    }
+
+    // 2. Ref pills
+    const refs = det.refs orelse &.{};
+    if (refs.len > 0) {
+        var rx = inner_x;
+        for (refs) |ref| {
+            const avail = inner_x + inner_w - rx;
+            if (avail < 48) {
+                rx = inner_x;
+                y += 23;
+            }
+            const pw = try paintRefPill(c, rx, y, inner_w, ref);
+            rx += pw + 5;
+        }
+        y += 24;
+    }
+
+    // 3. Commit body (if present)
+    if (det.body.len > 0) {
+        var body_lines = try c.text.layoutLines(c.temp(), det.body, .{ .px = 11.5 * c.scale }, inner_w * c.scale, .word, false);
+        defer body_lines.deinit();
+        const max_bh: f32 = 64;
+        const bh = @min(max_bh, @ceil(body_lines.metrics.height / c.scale) + 2);
+        try c.scene.pushClip(c.pixels(rect(inner_x, y, inner_w, bh)), 0);
+        try body_lines.emitGlyphs(c.scene, inner_x * c.scale, y * c.scale, p.text_muted);
+        try c.scene.popClip();
+        y += bh + 6;
+    }
+
+    // 4. Author + Date row
+    {
+        const dt = try dateTimeLabel(c, det.author_unix);
+        const dt_w: f32 = if (dt.len > 0) 106 else 0;
+        const author = if (det.author_email.len > 0)
+            try std.fmt.allocPrint(c.temp(), "{s} <{s}>", .{ det.author_name, det.author_email })
+        else
+            det.author_name;
+        try c.labelStyled(rect(inner_x, y, @max(40, inner_w - dt_w - 6), 17), author, .{ .px = 11, .color = p.text_muted, .ellipsis = true });
+        if (dt_w > 0) {
+            try c.labelStyled(rect(inner_x + inner_w - dt_w, y, dt_w, 17), dt, .{ .px = 10.5, .mono = true, .align_x = .right, .color = p.text_subtle });
+        }
+        y += 22;
+    }
+
+    // 5. Action chips row: [📋 hash] [⑂ 新建分支] [✎ 修改说明] [… actions]   [↑ parent]
+    {
+        var ax = inner_x;
+        const short_h = if (det.short_hash.len > 0) det.short_hash else det.hash[0..@min(7, det.hash.len)];
+        const copy_w: f32 = @ceil(num(short_h.len) * 6.8) + 28;
+        const copy_r = rect(ax, y, copy_w, 24);
+        const copy_hit = try c.control(id("git.det.copy"), copy_r, true);
+        try c.border(copy_r, 6, if (copy_hit.hovered) p.surface_hover else p.surface, p.border_subtle, 1 / c.scale);
+        try c.icon(.copy, rect(copy_r.x + 6, copy_r.y + 6, 12, 12), p.icon_muted);
+        try c.labelStyled(rect(copy_r.x + 21, copy_r.y, copy_r.w - 25, copy_r.h), short_h, .{ .px = 11, .mono = true, .color = p.text });
+        if (copy_hit.clicked) copyToClipboard(c, det.hash);
+        ax = copy_r.right() + 5;
+
+        const nb_lbl = tr(s.language, "New branch", "新建分支");
+        const nb_m = try c.text.measure(nb_lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0);
+        const nb_w = @ceil(nb_m.width / c.scale) + 26;
+        if (ax + nb_w <= inner_x + inner_w) {
+            const nb_r = rect(ax, y, nb_w, 24);
+            const nb_hit = try c.control(id("git.det.new_branch"), nb_r, true);
+            try c.border(nb_r, 6, if (nb_hit.hovered) p.surface_hover else p.surface, p.border_subtle, 1 / c.scale);
+            try c.icon(.git_branch, rect(nb_r.x + 6, nb_r.y + 6, 12, 12), p.icon_muted);
+            try c.labelWeight(rect(nb_r.x + 20, nb_r.y, nb_r.w - 24, nb_r.h), nb_lbl, 11, .medium, p.text, false);
+            if (nb_hit.clicked) {
+                try s.beginGitOp(.create_branch, det.hash, "", sink);
+                c.requestFrame();
+            }
+            ax = nb_r.right() + 5;
+        }
+
+        const is_head = fallback_cm.is_head or (s.log.head_hash.len > 0 and std.mem.eql(u8, s.log.head_hash, det.hash));
+        if (is_head) {
+            const am_lbl = tr(s.language, "Edit message", "修改说明");
+            const am_m = try c.text.measure(am_lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0);
+            const am_w = @ceil(am_m.width / c.scale) + 26;
+            if (ax + am_w > inner_x + inner_w) {
+                ax = inner_x;
+                y += 28;
+            }
+            const am_r = rect(ax, y, am_w, 24);
+            const am_hit = try c.control(id("git.det.amend"), am_r, true);
+            try c.border(am_r, 6, if (am_hit.hovered) p.surface_hover else p.surface, p.border_subtle, 1 / c.scale);
+            try c.icon(.pencil, rect(am_r.x + 6, am_r.y + 6, 12, 12), p.icon_muted);
+            try c.labelWeight(rect(am_r.x + 20, am_r.y, am_r.w - 24, am_r.h), am_lbl, 11, .medium, p.text, false);
+            if (am_hit.clicked) {
+                try s.beginGitOp(.amend, det.hash, det.subject, sink);
+                c.requestFrame();
+            }
+            ax = am_r.right() + 5;
+        }
+
+        // Second row: [...] operations dropdown (`ids.git_ops_menu`) + right-aligned parent jump pill
+        y += 28;
+        const ops_r = rect(inner_x, y, 42, 24);
+        var op_labels: [repo_ops.len]str = undefined;
+        for (repo_ops, &op_labels) |op, *lbl| lbl.* = opLabel(s.language, op);
+        const ops_options = try std.mem.concat(c.temp(), str, &.{ &op_labels, &.{"…"} });
+        const picked_op = try w.dropdown(c, ids.git_ops_menu, ops_r, ops_options, repo_ops.len, &s.git_ops_open);
+        if (picked_op.changed and picked_op.index < repo_ops.len) {
+            try s.beginGitOp(repo_ops[picked_op.index], det.hash, "", sink);
+            c.requestFrame();
+        }
+
+        const parents = det.parents orelse &.{};
+        if (parents.len > 0) {
+            const p0 = parents[0];
+            const p_short = p0[0..@min(7, p0.len)];
+            const p_lbl = try std.fmt.allocPrint(c.temp(), "↑ {s}", .{p_short});
+            const pw: f32 = 76;
+            const pr = rect(inner_x + inner_w - pw, y, pw, 24);
+            const phit = try c.control(id("git.det.parent"), pr, true);
+            try c.border(pr, 6, if (phit.hovered) p.surface_hover else p.surface, p.border_subtle, 1 / c.scale);
+            try c.labelStyled(pr, p_lbl, .{ .px = 11, .mono = true, .align_x = .center, .color = p.text_muted });
+            if (phit.clicked) {
+                for (commits, 0..) |cm, ci| {
+                    if (std.mem.eql(u8, cm.hash, p0)) {
+                        selectCommitEntry(s, ci, cm.hash, sink);
+                        c.requestFrame();
+                        break;
+                    }
+                }
+            }
+        }
+        y += 32;
+    }
+
+    try c.box(rect(panel.x, y, panel.w, 1), 0, p.border_subtle);
+    y += 8;
+
+    // 6. Changed files summary + scrollable file list
+    const files = det.files orelse &.{};
+    if (s.commit_detail == null or !std.mem.eql(u8, s.commit_detail.?.hash, det.hash)) {
+        try c.label(rect(inner_x, y, inner_w, 28), tr(s.language, "Loading changed files…", "正在加载变更文件…"), 12, p.text_muted, false);
+        return;
+    }
+    {
+        const hdr_lbl = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ files.len, tr(s.language, "changed files", "个已变更文件") });
+        const hm = try c.text.measure(hdr_lbl, .{ .px = 11.5 * c.scale, .weight = .medium }, 0);
+        const hw = @ceil(hm.width / c.scale) + 6;
+        try c.labelWeight(rect(inner_x, y, hw, 20), hdr_lbl, 11.5, .medium, p.text, false);
+        var sx = inner_x + hw + 6;
+        if (det.total_added > 0) {
+            const add_s = try std.fmt.allocPrint(c.temp(), "+{d}", .{det.total_added});
+            const am = try c.text.measure(add_s, .{ .px = 11 * c.scale, .mono = true, .weight = .medium }, 0);
+            const aw = @ceil(am.width / c.scale) + 4;
+            try c.labelStyled(rect(sx, y, aw, 20), add_s, .{ .px = 11, .mono = true, .weight = .medium, .color = p.success });
+            sx += aw + 6;
+        }
+        if (det.total_removed > 0) {
+            const rem_s = try std.fmt.allocPrint(c.temp(), "-{d}", .{det.total_removed});
+            const rm = try c.text.measure(rem_s, .{ .px = 11 * c.scale, .mono = true, .weight = .medium }, 0);
+            const rw = @ceil(rm.width / c.scale) + 4;
+            try c.labelStyled(rect(sx, y, rw, 20), rem_s, .{ .px = 11, .mono = true, .weight = .medium, .color = p.danger });
+        }
+        y += 26;
+    }
+
+    const list_r = rect(panel.x + 6, y, @max(0, panel.w - 12), @max(0, panel.bottom() - y - 6));
+    if (list_r.h <= 4) return;
+    if (files.len == 0) {
+        try c.label(list_r, tr(s.language, "No changed files", "没有已更改文件"), 12, p.text_muted, true);
+        return;
+    }
+    const fwheel = id("git.det.files.scroll");
+    const old_clip = c.layer.clip;
+    const old_wheel = c.layer.wheel;
+    c.layer.clip = old_clip.intersect(list_r);
+    c.layer.wheel = fwheel;
+    defer {
+        c.layer.clip = old_clip;
+        c.layer.wheel = old_wheel;
+    }
+    try c.scene.pushClip(c.pixels(list_r), 0);
+    defer c.scene.popClip() catch unreachable;
+    try c.region(fwheel, list_r, false, .default);
+    for (c.events.items) |ev| if (ev.target == fwheel and ev.input == .scroll) {
+        s.details_files_scroll += ev.input.scroll.dy;
+    };
+    const total_h = num(files.len) * 28;
+    s.details_files_scroll = std.math.clamp(s.details_files_scroll, 0, @max(0, total_h - list_r.h));
+
+    var fy = list_r.y - s.details_files_scroll;
+    for (files, 0..) |cf, fi| {
+        const frow = rect(list_r.x, fy, list_r.w, 28);
+        fy += 28;
+        if (frow.bottom() < list_r.y or frow.y > list_r.bottom()) continue;
+        const fhit = try c.control(w.childId(id("git.det.file"), fi), frow, true);
+        if (fhit.hovered) try ui.glass.paintGlassRowHighlight(c, frow, 6, 0, 1);
+
+        const st_lbl = if (cf.status.len > 0) cf.status[0..1] else "M";
+        try c.labelStyled(rect(frow.x + 6, frow.y, 14, frow.h), st_lbl, .{
+            .px = 11,
+            .mono = true,
+            .weight = .semibold,
+            .align_x = .center,
+            .color = statusColor(p, st_lbl),
+        });
+        try c.fileIcon(cf.path, rect(frow.x + 24, frow.y + 6.5, 15, 15));
+
+        var stat_right = frow.right() - 6;
+        if (cf.removed > 0) {
+            const ds = try std.fmt.allocPrint(c.temp(), "-{d}", .{cf.removed});
+            const dw = @ceil((try c.text.measure(ds, .{ .px = 10.5 * c.scale, .mono = true }, 0)).width / c.scale) + 2;
+            stat_right -= dw;
+            try c.labelStyled(rect(stat_right, frow.y, dw, frow.h), ds, .{ .px = 10.5, .mono = true, .color = p.danger });
+            stat_right -= 5;
+        }
+        if (cf.added > 0) {
+            const as = try std.fmt.allocPrint(c.temp(), "+{d}", .{cf.added});
+            const aw = @ceil((try c.text.measure(as, .{ .px = 10.5 * c.scale, .mono = true }, 0)).width / c.scale) + 2;
+            stat_right -= aw;
+            try c.labelStyled(rect(stat_right, frow.y, aw, frow.h), as, .{ .px = 10.5, .mono = true, .color = p.success });
+            stat_right -= 8;
+        }
+
+        const base = std.fs.path.basename(cf.path);
+        const dir_part = std.fs.path.dirname(cf.path) orelse "";
+        const text_x = frow.x + 44;
+        const text_w = @max(0, stat_right - text_x);
+        if (dir_part.len > 0 and text_w > 90) {
+            const bm = try c.text.measure(base, .{ .px = 11.5 * c.scale, .weight = .medium }, 0);
+            const bw = @min(text_w * 0.65, @ceil(bm.width / c.scale) + 4);
+            try c.labelStyled(rect(text_x, frow.y, bw, frow.h), base, .{ .px = 11.5, .weight = .medium, .color = p.text, .ellipsis = true });
+            try c.labelStyled(rect(text_x + bw + 4, frow.y, @max(0, text_w - bw - 4), frow.h), dir_part, .{ .px = 11, .color = p.text_subtle, .ellipsis = true });
+        } else {
+            try c.labelStyled(rect(text_x, frow.y, text_w, frow.h), base, .{ .px = 11.5, .weight = .medium, .color = p.text, .ellipsis = true });
+        }
+
+        if (fhit.clicked) {
+            if (s.preview_ready) {
+                const names = try s.preview.fileNames(c.temp());
+                for (names, 0..) |nm, ni| {
+                    if (std.mem.eql(u8, nm, cf.path)) {
+                        s.preview_file = ni;
+                        s.preview.scroll = 0;
+                        break;
+                    }
+                }
+            }
+            s.diff_open = true;
+            c.requestFrame();
         }
     }
 }
 
 pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     try syncButtons(c, r, s, sink);
-    var top = r.y + 40;
-    // Search commits + ahead/behind status bar
-    const search_bar = rect(r.x + 8, top + 2, r.w - 16, 30);
-    const search_w = @max(120, search_bar.w - (if (s.log.ahead > 0 or s.log.behind > 0) @as(f32, 92) else 0));
-    const search_r = rect(search_bar.x, search_bar.y, search_w, 28);
-    const has_log_q = s.log_search.text().len > 0;
-    for (c.events.items) |ev| if (ev.target == ids.log_search and ev.input == .key and ev.input.key.code == .escape and has_log_q) {
-        try s.log_search.setText("");
-        sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = "", .skip = 0, .first_parent = s.first_parent } });
-        c.requestFrame();
-    };
-    const search_res = try w.textInput(c, ids.log_search, search_r, &s.log_search, .{
-        .placeholder = tr(s.language, "Search commits, hash, author…", "搜索提交信息、哈希、作者…"),
-        .font = .{ .px = 12 },
-        .leading_inset = 20,
-        .trailing_inset = if (has_log_q) 22 else 0,
-    });
-    try c.icon(.search, rect(search_r.x + 9, search_r.y + 7.5, 13, 13), c.palette.icon_muted);
-    if (has_log_q) {
-        const clr = rect(search_r.right() - 23, search_r.y + 5, 18, 18);
-        const ch = try c.control(ids.log_search + 101, clr, true);
-        if (ch.hovered) try c.box(clr, 9, ui.glass.glassHoverBg(c.palette));
-        try c.icon(.x, clr.inset(.all(4)), if (ch.hovered) c.palette.text else c.palette.text_muted);
-        if (ch.clicked) {
-            try s.log_search.setText("");
-            sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = "", .skip = 0, .first_parent = s.first_parent } });
-            c.requestFrame();
-        }
-    }
-    if (search_res.submitted) {
-        sink.emit(.{ .git_log_query = .{ .branch = s.log.branch_filter, .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
-    }
-    if (s.log.ahead > 0 or s.log.behind > 0) {
-        var ab_buf: [32]u8 = undefined;
-        const ab = try std.fmt.bufPrint(&ab_buf, "↑{d} ↓{d}", .{ s.log.ahead, s.log.behind });
-        try w.badge(c, rect(search_bar.right() - 84, search_bar.y + 4, 84, 20), ab, .info);
-    }
-    top += 34;
+    var top = r.y + 38;
 
     if (s.pending_op != null) {
         const op_bar = rect(r.x, top, r.w, 40);
@@ -1102,30 +1772,57 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
         top += 42;
     }
 
-    const sidebar_w: f32 = if (s.branch_sidebar_open and r.w >= 460) @min(196, r.w * 0.28) else 0;
-    if (sidebar_w > 0) {
-        try paintBranchSidebar(c, rect(r.x, top, sidebar_w, @max(0, r.bottom() - top)), s, sink);
-    }
-    const body = rect(r.x + sidebar_w, top, @max(0, r.w - sidebar_w), @max(0, r.bottom() - top));
+    const avail_h = @max(0, r.bottom() - top);
     const commits = s.log.commits orelse &.{};
     s.reconcileCommit(commits);
     try s.ensureGraph();
+
+    const show_details = s.details_open and s.selected_commit != null;
+    const side_details = show_details and r.w >= 620;
+    const right_w: f32 = if (side_details)
+        std.math.clamp(r.w * (if (s.diff_open) @as(f32, 0.44) else 0.34), if (s.diff_open) @as(f32, 310) else 280, if (s.diff_open) @as(f32, 480) else 380)
+    else
+        0;
+    const sidebar_w: f32 = if (s.branch_sidebar_open and r.w - right_w >= 420) @min(176, r.w * 0.22) else 0;
+
+    if (sidebar_w > 0) {
+        try paintBranchSidebar(c, rect(r.x, top, sidebar_w, avail_h), s, sink);
+    }
+
+    const center_w = @max(0, r.w - sidebar_w - right_w);
+    const body = rect(r.x + sidebar_w, top, center_w, avail_h);
+
     if (commits.len == 0) {
-        _ = try w.emptyState(c, body, .git_commit, tr(s.language, "No commits", "暂无提交"), "", "");
+        _ = try w.emptyState(c, body, .folder_git, tr(s.language, "No commits", "暂无提交"), "", "");
         return;
     }
+
     const previous_data = c.user_data;
     var data = Rows{ .state = s, .sink = sink };
     c.user_data = &data;
     defer c.user_data = previous_data;
 
+    // Sticky column header row (提交 | 时间 | 哈希)
+    const hdr_h: f32 = 26;
+    const hdr_r = rect(body.x, body.y, body.w, hdr_h);
+    try c.box(rect(hdr_r.x, hdr_r.bottom() - 1, hdr_r.w, 1), 0, c.palette.border_subtle);
+    try c.labelWeight(rect(hdr_r.x + 12, hdr_r.y, 80, hdr_h), tr(s.language, "Commit", "提交"), 11, .medium, c.palette.text_subtle, false);
+    if (body.w >= 260) {
+        try c.labelStyled(rect(hdr_r.right() - 72, hdr_r.y, 62, hdr_h), tr(s.language, "Hash", "哈希"), .{ .px = 11, .weight = .medium, .align_x = .right, .color = c.palette.text_subtle });
+    }
+    if (body.w >= 330) {
+        try c.labelStyled(rect(hdr_r.right() - 146, hdr_r.y, 66, hdr_h), tr(s.language, "Date", "时间"), .{ .px = 11, .weight = .medium, .align_x = .right, .color = c.palette.text_subtle });
+    }
+
     const load_more_h: f32 = if (s.log.has_more) 32 else 0;
-    const height = if (s.selected_commit != null) @floor(body.h * 0.50) else body.h;
+    const bottom_details = show_details and !side_details;
+    const total_list_area = @max(0, body.h - hdr_h);
+    const height = if (bottom_details) @floor(total_list_area * 0.50) else total_list_area;
     const list_h = @max(0, height - load_more_h);
-    try w.virtualListView(c, ids.log, rect(body.x, body.y, body.w, list_h), &s.commit_list, commits.len, commitRow);
+    try w.virtualListView(c, ids.log, rect(body.x, body.y + hdr_h, body.w, list_h), &s.commit_list, commits.len, commitRow);
 
     if (s.log.has_more) {
-        const more_r = rect(body.x + 10, body.y + list_h + 2, body.w - 20, 26);
+        const more_r = rect(body.x + 10, body.y + hdr_h + list_h + 2, @max(0, body.w - 20), 26);
         if ((try w.button(c, ids.load_more, more_r, .{ .variant = .subtle, .label = tr(s.language, "Load more commits", "加载更多提交") })).clicked) {
             sink.emit(.{ .git_log_query = .{
                 .branch = s.log.branch_filter,
@@ -1149,35 +1846,15 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
         }
     }
 
-    if (s.selected_commit == null or height >= body.h) return;
-    const panel = rect(body.x, body.y + height, body.w, body.h - height);
-    try w.divider(c, rect(panel.x, panel.y, panel.w, 1), false);
-    if (s.preview_ready) {
-        const file_names = try s.preview.fileNames(c.temp());
-        if (file_names.len == 0) {
-            try c.label(panel, tr(s.language, "No changed files", "没有已更改文件"), 13, c.palette.text_muted, true);
-            return;
-        }
-        const restore_w: f32 = if (panel.w >= 340) 96 else 0;
-        const header = rect(panel.x + 8, panel.y + 4, @max(40, @min(panel.w - restore_w - 24, 380)), 27);
-        if (file_names.len > 1) {
-            const pick = try w.dropdownWithIcons(c, id("preview.files"), header, file_names, s.preview_file, &s.preview_menu, .files);
-            if (pick.changed) s.preview.scroll = 0;
-            s.preview_file = pick.index;
-        } else {
-            try c.fileIcon(file_names[0], rect(header.x, header.y + 5.5, 16, 16));
-            try c.label(header.inset(.{ .left = 21 }), file_names[0], 13, c.palette.text, false);
-        }
-        if (restore_w > 0) {
-            const cur_file = file_names[@min(s.preview_file, file_names.len - 1)];
-            const commit_hash = if (s.commit_index < commits.len) commits[s.commit_index].hash else "";
-            if ((try w.button(c, ids.restore_file, rect(panel.right() - restore_w - 8, panel.y + 4, restore_w, 27), .{ .variant = .ghost, .label = tr(s.language, "Restore", "恢复文件") })).clicked) {
-                try s.beginGitOp(.restore_file, commit_hash, cur_file, sink);
-                c.requestFrame();
-            }
-        }
-        try diff.paintDiff(c, rect(panel.x, header.bottom() + 3, panel.w, panel.h - 34), &s.preview, s.preview_file, false, ids.preview, s.language);
-    } else try c.label(panel, tr(s.language, "Loading commit diff…", "正在加载提交差异…"), 13, c.palette.text_muted, true);
+    if (side_details) {
+        const right_r = rect(body.right(), top, right_w, avail_h);
+        try c.box(rect(right_r.x, right_r.y, 1, right_r.h), 0, c.palette.border_subtle);
+        try paintCommitDetailsPane(c, rect(right_r.x + 1, right_r.y, @max(0, right_r.w - 1), right_r.h), s, commits, sink);
+    } else if (bottom_details and height < total_list_area) {
+        const panel = rect(body.x, body.y + hdr_h + height, body.w, total_list_area - height);
+        try w.divider(c, rect(panel.x, panel.y, panel.w, 1), false);
+        try paintCommitDetailsPane(c, rect(panel.x, panel.y + 1, panel.w, @max(0, panel.h - 1)), s, commits, sink);
+    }
 }
 
 // ============================================================================

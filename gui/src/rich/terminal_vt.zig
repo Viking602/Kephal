@@ -355,7 +355,7 @@ pub const TerminalVT = struct {
         try self.get(.ROWS, &grid.rows);
         var cur: RawCursor = .{};
         try self.get(.CURSOR, &cur);
-        grid.cursor = .{ .x = cur.viewport_x, .y = cur.viewport_y, .visible = cur.visible, .in_view = cur.viewport_has_value, .wide_tail = cur.wide_tail, .blinking = cur.blinking, .shape = @fromBackingInt(@intCast(cur.visual_style)) };
+        grid.cursor = .{ .x = cur.viewport_x, .y = cur.viewport_y, .visible = cur.visible, .in_view = cur.viewport_has_value, .wide_tail = cur.wide_tail, .blinking = cur.blinking, .shape = std.enums.fromInt(CursorShape, cur.visual_style) orelse .BLOCK };
         var sb: Scrollbar = undefined;
         try ok(self.api.terminal_get(self.term, @backingInt(TermKey.SCROLLBAR), &sb));
         grid.scrollback_offset = sb.offset;

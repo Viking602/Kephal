@@ -193,8 +193,10 @@ pub fn extractMarkers(f: *b.Frame) !void {
     }
 
     const base_approval = s.segments.items.len + history_offset;
+    const approvals = f.snap.Approvals orelse &.{};
     for (s.approvals.items, 0..) |ai, idx| {
-        const appr = f.snap.Approvals.?[ai];
+        if (ai >= approvals.len) continue;
+        const appr = approvals[ai];
         const sp = splitHeadline(b.fallback(appr.Summary, appr.Method), f.s.tr("Waiting for approval", "等待批准"));
         try nav.markers.append(a, .{
             .list_index = base_approval + idx,
@@ -246,8 +248,9 @@ fn sampledMarkers(a: A, markers: []const Marker, slots: usize, active: usize) ![
     @memset(picked, false);
     picked[0] = true;
     picked[markers.len - 1] = true;
-    picked[active] = true;
-    var count: usize = if (active == 0 or active == markers.len - 1) 2 else 3;
+    const clamped_active = @min(active, markers.len - 1);
+    picked[clamped_active] = true;
+    var count: usize = if (clamped_active == 0 or clamped_active == markers.len - 1) 2 else 3;
     for (markers, 0..) |m, i| {
         if (count >= slots) break;
         if (!picked[i] and m.kind.isPriority()) {
@@ -309,7 +312,8 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
             best = distance;
         }
     }
-    const markers = try sampledMarkers(c.temp(), nav.markers.items, @max(3, 1 + @as(usize, @intFromFloat((rail.h - 16) / 8.5))), active);
+    const max_slots: usize = @max(3, 1 + @as(usize, @intFromFloat(@max(@as(f32, 0), (rail.h - 16) / 8.5))));
+    const markers = try sampledMarkers(c.temp(), nav.markers.items, max_slots, active);
     const rail_id = b.id("chat.nav.rail");
     try c.region(rail_id, rail, true, .pointer);
 

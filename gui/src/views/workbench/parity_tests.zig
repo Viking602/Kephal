@@ -345,10 +345,13 @@ test "composer chips, permission mode, service tier, orchestrator deck, queue vs
     try f.applyData(.{ .Projects = &projs, .Threads = &ths, .Runs = &runs }, "t1");
     try f.start();
 
-    // Queued message stack actions (Promote & Cancel)
+    // Queued message inline timeline actions (Promote auto-steers on steerable live AGY run)
     const qk = b.keyId(b.id("queued.run"), "run-q1");
     try f.click(b.keyId(qk, "promote"));
-    try strings("run-q1", (f.hasAction(.promote_queued_run) orelse return error.MissingPromote).promote_queued_run.RunID);
+    const promo = (f.hasAction(.promote_queued_run) orelse return error.MissingPromote).promote_queued_run;
+    try strings("run-q1", promo.RunID);
+    try strings("steer", promo.Mode);
+    try strings("run-live", promo.ActiveRunID);
 
     // Permission mode selector (4 canonical MyGo modes: 0=approval-required, 1=auto-accept-edits, 2=auto, 3=full-access)
     try f.click(b.id("composer.perm"));
@@ -619,4 +622,78 @@ test "narrow composer exposes a 30px Steer pill for the current draft" {
     const msg = (f.hasAction(.steer_run) orelse return error.MissingSteer).steer_run;
     try strings("r1", msg.RunID);
     try strings("redirect", msg.Text);
+}
+
+test "inline queued timeline supports collapse/expand, steer promotion, and inline editing with images" {
+    var f = try ParityFixture.init();
+    defer f.deinit();
+    const projs = [_]b.p.Project{.{ .ID = "p1", .Name = "Kephal" }};
+    const ths = [_]b.p.Thread{.{ .ID = "t1", .ProjectID = "p1", .Title = "Queue", .Runtime = "pi", .Model = "gpt-5.4" }};
+    const init_atts = [_]b.p.Attachment{.{ .id = "a1", .name = "before.png", .path = "/tmp/before.png", .mimeType = "image/png", .sizeBytes = 64 }};
+    const runs = [_]b.p.Run{
+        .{ .ID = "run-live", .ThreadID = "t1", .State = "running", .Kind = "agent" },
+        .{ .ID = "run-q1", .ThreadID = "t1", .State = "queued", .Kind = "agent", .Input = "First queued", .CreatedAt = "2026-12-10T22:35:00Z", .Attachments = &init_atts },
+        .{ .ID = "run-q2", .ThreadID = "t1", .State = "queued", .Kind = "agent", .Input = "Second queued", .CreatedAt = "2026-12-10T22:35:20Z" },
+    };
+    try f.applyData(.{ .Projects = &projs, .Threads = &ths, .Runs = &runs }, "t1");
+    f.store.connected = true;
+    try f.start();
+
+    // 1. Both queued runs live inline in timeline and support collapse/expand.
+    const q1 = b.keyId(b.id("queued.run"), "run-q1");
+    const q2 = b.keyId(b.id("queued.run"), "run-q2");
+    _ = try f.region(b.keyId(q1, "promote"));
+    _ = try f.region(b.keyId(q2, "promote"));
+    try f.click(b.id("queue.collapse"));
+    try expect(f.state.timeline.queue_collapsed);
+    try f.t.frame();
+    _ = try f.region(b.id("queue.collapsed.summary"));
+    try f.click(b.id("queue.collapsed.summary"));
+    try expect(!f.state.timeline.queue_collapsed);
+    try f.t.frame();
+
+    // 2. Promote on Pi with image attachment promotes as real-time steer!
+    try f.click(b.keyId(q1, "promote"));
+    const promo = (f.hasAction(.promote_queued_run) orelse return error.MissingPromote).promote_queued_run;
+    try strings("run-q1", promo.RunID);
+    try strings("steer", promo.Mode);
+    try strings("run-live", promo.ActiveRunID);
+
+    // 3. Inline edit card: open, auto-focuses editor, Esc cancels edit without cancelling active run.
+    try f.click(b.keyId(q1, "edit"));
+    try expect(f.state.timeline.queue_edit.isEditing("run-q1"));
+    try eq(@as(usize, 1), f.state.timeline.queue_edit.files.items.len);
+    try f.t.frame();
+    try eq(@as(?u64, b.id("queued.edit.editor")), f.t.ctx.layout.focused);
+    try f.t.keyDown(.escape, .{});
+    try f.t.frame();
+    try expect(!f.state.timeline.queue_edit.isActive());
+    try expect(f.hasAction(.cancel_run) == null);
+    try f.t.frame();
+
+    // 4. Re-open inline edit, click "+ Add image", paste clipboard image, add image, clear text, save image-only!
+    try f.click(b.keyId(q1, "edit"));
+    try expect(f.state.timeline.queue_edit.isEditing("run-q1"));
+    try f.t.frame();
+    try f.click(b.keyId(q1, "edit.attach"));
+    try expect(f.hasAction(.pick_queue_edit_attachments) != null);
+
+    f.state.compose.clipboard_has_image = true;
+    _ = f.t.ctx.layout.setFocus(b.id("queued.edit.editor"));
+    try f.t.keyDown(.v, .{ .ctrl = true });
+    try f.t.frame();
+    try expect(f.hasAction(.paste_clipboard_image) != null);
+
+    try f.state.timeline.queue_edit.addAttachment(.{ .id = "a2", .name = "added.png", .path = "/tmp/added.png", .mimeType = "image/png", .sizeBytes = 128 });
+    try f.state.timeline.queue_edit.editor.setText("");
+    try f.t.frame();
+    try f.click(b.keyId(q1, "edit.save"));
+    const edited = (f.hasAction(.edit_queued_run) orelse return error.MissingEditQueued).edit_queued_run;
+    try strings("run-q1", edited.run_id);
+    try strings("", edited.text);
+    const out_atts = edited.attachments orelse return error.MissingEditedAttachments;
+    try eq(@as(usize, 2), out_atts.len);
+    try strings("/tmp/before.png", out_atts[0].path);
+    try strings("/tmp/added.png", out_atts[1].path);
+    try expect(!f.state.timeline.queue_edit.isActive());
 }

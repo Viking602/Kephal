@@ -26,21 +26,28 @@ fn liveTests(
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const fast_build = b.option(
+        bool,
+        "fast-build",
+        "Optimize GPU/rendering/rich/UI hot modules at ReleaseFast while keeping view glue at Debug (~18s builds)",
+    ) orelse false;
+    const hot_opt: std.builtin.OptimizeMode = if (fast_build) .ReleaseFast else optimize;
+    const view_opt: std.builtin.OptimizeMode = if (fast_build) .Debug else optimize;
     const os_tag = target.result.os.tag;
 
-    const dep = b.dependency("zui", .{ .target = target, .optimize = optimize });
+    const dep = b.dependency("zui", .{ .target = target, .optimize = hot_opt });
     const zui = dep.module("zui");
     const vulkan = zui.import_table.get("vulkan").?;
 
     const unicode = b.createModule(.{
         .root_source_file = b.path("third_party/zui_kit/unicode/unicode.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = hot_opt,
     });
     const kit_selection = b.createModule(.{
         .root_source_file = b.path("third_party/zui_kit/interact/selection.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = hot_opt,
         .imports = &.{
             .{ .name = "unicode", .module = unicode },
             .{ .name = "../units.zig", .module = zui },
@@ -49,7 +56,7 @@ pub fn build(b: *std.Build) void {
     const kit_popover = b.createModule(.{
         .root_source_file = b.path("third_party/zui_kit/overlays/popover.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = hot_opt,
         .imports = &.{
             .{ .name = "../units.zig", .module = zui },
         },
@@ -57,13 +64,13 @@ pub fn build(b: *std.Build) void {
     const kit_appearance = b.createModule(.{
         .root_source_file = b.path("third_party/zui_kit/window/appearance.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = hot_opt,
         .link_libc = true,
     });
     const kit_format = b.createModule(.{
         .root_source_file = b.path("third_party/zui_kit/values/format.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = hot_opt,
     });
 
     const ft_lib = b.option([]const u8, "freetype-import-lib", "Windows FreeType import library");
@@ -139,7 +146,7 @@ pub fn build(b: *std.Build) void {
     const vk = b.createModule(.{
         .root_source_file = b.path("src/gpu/vk_renderer.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = hot_opt,
         .link_libc = true,
     });
     vk.addImport("zui", zui);
@@ -156,7 +163,7 @@ pub fn build(b: *std.Build) void {
     const app_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = view_opt,
         .link_libc = true,
     });
 
@@ -165,10 +172,11 @@ pub fn build(b: *std.Build) void {
     var app_ipc_mod: *std.Build.Module = undefined;
 
     for ([_][]const u8{ "core", "rich", "app" }) |name| {
+        const mod_opt = if (std.mem.eql(u8, name, "app")) view_opt else hot_opt;
         const module = b.addModule(name, .{
             .root_source_file = b.path(b.fmt("src/{s}/mod.zig", .{name})),
             .target = target,
-            .optimize = optimize,
+            .optimize = mod_opt,
             .link_libc = true,
         });
         if (os_tag == .macos and std.mem.eql(u8, name, "rich")) {
@@ -189,7 +197,7 @@ pub fn build(b: *std.Build) void {
     const platform = b.addModule("platform", .{
         .root_source_file = b.path("src/platform/mod.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = view_opt,
         .link_libc = true,
     });
     platform.addImport("core", core_mod);
@@ -200,7 +208,7 @@ pub fn build(b: *std.Build) void {
         const win = b.addTranslateC(.{
             .root_source_file = b.path("src/platform/win32.h"),
             .target = target,
-            .optimize = optimize,
+            .optimize = view_opt,
             .link_libc = true,
         });
         platform.addImport("win32", win.createModule());
@@ -225,7 +233,7 @@ pub fn build(b: *std.Build) void {
     const ui = b.addModule("ui", .{
         .root_source_file = b.path("src/ui/mod.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = hot_opt,
         .link_libc = true,
     });
     ui.addImport("platform", platform);
@@ -242,7 +250,7 @@ pub fn build(b: *std.Build) void {
     const ft = b.addTranslateC(.{
         .root_source_file = b.path("src/ui/freetype.h"),
         .target = target,
-        .optimize = optimize,
+        .optimize = hot_opt,
         .link_libc = true,
     });
     if (ft_prefix) |dir| ft.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "freetype2" }) });
@@ -254,7 +262,7 @@ pub fn build(b: *std.Build) void {
     const hb = b.addTranslateC(.{
         .root_source_file = b.path("src/ui/harfbuzz.h"),
         .target = target,
-        .optimize = optimize,
+        .optimize = hot_opt,
         .link_libc = true,
     });
     if (hb_prefix) |dir| hb.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "harfbuzz" }) });
@@ -267,13 +275,13 @@ pub fn build(b: *std.Build) void {
         const kit_win = b.addTranslateC(.{
             .root_source_file = b.path("third_party/zui_kit/window/win.h"),
             .target = target,
-            .optimize = optimize,
+            .optimize = hot_opt,
             .link_libc = true,
         }).createModule();
         const kit_com = b.createModule(.{
             .root_source_file = b.path("third_party/zui_kit/platform/com.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = hot_opt,
             .link_libc = true,
             .imports = &.{.{ .name = "win", .module = kit_win }},
         });
@@ -298,12 +306,13 @@ pub fn build(b: *std.Build) void {
     app_mod.addImport("kit_format", kit_format);
 
     // ── Views (strictly platform-agnostic — no win32/OS imports) ────────────
+    // Optimize workbench at hot_opt so chat timeline, markdown flow, and scrolling stay 120 FPS even in fast-build.
     var last_view_run = vk_run;
     for ([_][]const u8{ "workbench", "settings", "workspace", "studio" }) |name| {
         const view = b.addModule(name, .{
             .root_source_file = b.path(b.fmt("src/views/{s}/mod.zig", .{name})),
             .target = target,
-            .optimize = optimize,
+            .optimize = if (std.mem.eql(u8, name, "workbench")) hot_opt else view_opt,
         });
         inline for (.{ "ui", "core", "rich", "app", "unicode", "kit_selection", "kit_popover", "kit_format" }) |module_name| {
             view.addImport(module_name, app_mod.import_table.get(module_name).?);

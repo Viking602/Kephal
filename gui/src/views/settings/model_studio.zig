@@ -505,7 +505,8 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
     const tile_tone: TileTone = if (active) .accent else .neutral;
     try brandTile(c, prov.config.id, title, rect(r.x + 8, r.y + 10, 26, 26), tile_tone);
 
-    const is_connected = if (prov.builtin) (runtimeLoggedIn(rt) or rt.Available) else prov.config.enabled;
+    const is_pi = prov.builtin and std.ascii.eqlIgnoreCase(prov.config.id, "pi");
+    const is_connected = if (is_pi) rt.Available else if (prov.builtin) (runtimeLoggedIn(rt) or rt.Available) else prov.config.enabled;
     const dot_color = if (is_connected) pal.success else alpha(pal.text_subtle, 0.36);
 
     // Title line + right-aligned 6x6 status dot
@@ -516,12 +517,14 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
     try c.labelWeight(rect(text_x, r.y + 6, title_w, 18), title, 12.5, if (active) .medium else .regular, title_color, false);
     try c.box(dot_r, 3, dot_color);
 
-    // Subtitle line (email for logged-in subscription, or protocol · N models for custom)
+    // Subtitle line (email for logged-in subscription, or model count for Pi without OAuth info)
     const subtitle: m.Str = blk: {
         if (prov.builtin) {
-            if (rt.Account) |acc| {
-                if (acc.email.len > 0) break :blk acc.email;
-                if (acc.logged_in) break :blk m.fallback(acc.workspace, s.local("Connected", "已连接"));
+            if (!is_pi) {
+                if (rt.Account) |acc| {
+                    if (acc.email.len > 0) break :blk acc.email;
+                    if (acc.logged_in) break :blk m.fallback(acc.workspace, s.local("Connected", "已连接"));
+                }
             }
             if (count > 0) break :blk try f.fmt("{d} {s}", .{ count, s.local(if (count == 1) "model" else "models", "个模型") });
             break :blk if (rt.Available) s.local("Installed", "已安装") else s.local("Not installed", "未安装");
@@ -622,7 +625,7 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
         const display = builtinDisplayName(rid, label);
         if (matches(display, query) or matches(label, query) or matches(rid, query)) visible_builtins += 1;
         const rt = g.runtime(&s.data, rid);
-        const ready = if (rt) |info| (runtimeLoggedIn(info) or info.Available) else false;
+        const ready = if (rt) |info| (if (std.ascii.eqlIgnoreCase(rid, "pi")) info.Available else (runtimeLoggedIn(info) or info.Available)) else false;
         if (ready) {
             order[order_len] = i;
             order_len += 1;
@@ -631,7 +634,7 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     // Pass 2: remaining built-in runtimes
     for (g.runtime_ids, 0..) |rid, i| {
         const rt = g.runtime(&s.data, rid);
-        const ready = if (rt) |info| (runtimeLoggedIn(info) or info.Available) else false;
+        const ready = if (rt) |info| (if (std.ascii.eqlIgnoreCase(rid, "pi")) info.Available else (runtimeLoggedIn(info) or info.Available)) else false;
         if (!ready) {
             order[order_len] = i;
             order_len += 1;
@@ -809,7 +812,7 @@ fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
             }
         }
     }
-    if (st.auth_url.len > 0) {
+    if (running and st.auth_url.len > 0) {
         const ur = try p.flatRow(s.local("Auth URL", "授权链接"), st.auth_url, 152, 28, st.user_code.len > 0);
         if (!ur.intersect(p.view).isEmpty()) {
             const half = (ur.w - 6) / 2;
@@ -819,7 +822,7 @@ fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
                 try l.copyText(f, st.auth_url);
         }
     }
-    if (st.user_code.len > 0) {
+    if (running and st.user_code.len > 0) {
         const copy_lbl = s.local("Copy", "复制");
         const copy_w = try l.buttonWidth(c, copy_lbl, .copy);
         const cr = try p.flatRow(s.local("Device code", "设备验证码"), "", @max(178, copy_w + 112), 28, false);
@@ -832,7 +835,7 @@ fn providerOAuthSection(p: *l.Pane, prov: Provider, base_url: m.Str) !void {
         }
     }
     const err_msg = m.fallback(st.@"error", st.last_error);
-    if (err_msg.len > 0) try l.banner(p, err_msg, .danger);
+    if (!st.connected and err_msg.len > 0) try l.banner(p, err_msg, .danger);
 }
 
 fn choosePreset(f: *m.Frame, key: u64, pre: PresetSpec) !void {
@@ -1589,21 +1592,11 @@ fn saveDefault(f: *m.Frame, pick: m.ModelChoice) !void {
     return f.emit(.{ .select_model_default = pick });
 }
 
-fn resolveCardAgents(s: *const m.SettingsState, prov: Provider, model: Model, buf: *[5]m.Str) []const m.Str {
+fn resolveCardAgents(_: *const m.SettingsState, prov: Provider, model: Model, buf: *[5]m.Str) []const m.Str {
     var n: usize = 0;
     if (prov.builtin) {
         buf[n] = prov.config.id;
         n += 1;
-        if (m.equal(prov.config.id, "codex")) {
-            const rt = prov.runtime orelse pcol.RuntimeInfo{};
-            const bridge = s.data.settings.bridge_codex_to_pi orelse runtimeLoggedIn(rt);
-            if (bridge) {
-                for ([_]m.Str{ "pi", "dim" }) |extra| {
-                    buf[n] = extra;
-                    n += 1;
-                }
-            }
-        }
         return buf[0..n];
     }
     const src = if (model.agents.len > 0)
@@ -2054,18 +2047,11 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         try f.emit(.provider_detect_magpie);
     }
     var auto_sync = s.data.settings.auto_sync_local_magpie orelse false;
-    var bridge_pi = s.data.settings.bridge_codex_to_pi orelse false;
-    const sync_r = try p.flatRow(s.local("Auto-sync Local Magpie", "自动同步本地 Magpie"), s.local("Keep local gateway models synchronized automatically.", "自动保持本地网关模型列表同步。"), 44, 24, true);
+    const sync_r = try p.flatRow(s.local("Auto-sync Local Magpie", "自动同步本地 Magpie"), s.local("Keep local gateway models synchronized automatically.", "自动保持本地网关模型列表同步。"), 44, 24, false);
     if (try p.toggleAt(id("provider.auto_sync_magpie"), sync_r, auto_sync)) |v| {
         auto_sync = v;
         s.data.settings.auto_sync_local_magpie = v;
-        try f.emit(.{ .set_provider_global_flags = .{ .auto_sync_local_magpie = auto_sync, .bridge_codex_to_pi = bridge_pi } });
-    }
-    const bridge_r = try p.flatRow(s.local("Bridge Codex to Pi", "将 Codex 模型桥接至 Pi"), s.local("Share Codex OAuth models with the Pi runtime.", "将 Codex 登录模型共享给 Pi 运行时。"), 44, 24, false);
-    if (try p.toggleAt(id("provider.bridge_codex_pi"), bridge_r, bridge_pi)) |v| {
-        bridge_pi = v;
-        s.data.settings.bridge_codex_to_pi = v;
-        try f.emit(.{ .set_provider_global_flags = .{ .auto_sync_local_magpie = auto_sync, .bridge_codex_to_pi = bridge_pi } });
+        try f.emit(.{ .set_provider_global_flags = .{ .auto_sync_local_magpie = auto_sync, .bridge_codex_to_pi = false } });
     }
     try p.endSection();
 
@@ -2094,8 +2080,9 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     var out = HeroActions{};
 
     const rt = prov.runtime orelse pcol.RuntimeInfo{};
+    const is_pi = prov.builtin and std.ascii.eqlIgnoreCase(prov.config.id, "pi");
     const acc = rt.Account orelse pcol.AccountInfo{};
-    const is_connected = if (prov.builtin) (runtimeLoggedIn(rt) or rt.Available) else prov.config.enabled;
+    const is_connected = if (is_pi) rt.Available else if (prov.builtin) (runtimeLoggedIn(rt) or rt.Available) else prov.config.enabled;
 
     const show_custom_actions = !prov.builtin;
     const stack_actions = show_custom_actions and p.body.w < 540;
@@ -2159,12 +2146,15 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     const name_w = @min(avail_w, try textWidth(c, title, 13.5, .semibold));
     try c.labelWeight(rect(text_x, card.y + 12, name_w + 4, 22), title, 13.5, .semibold, pal.text, false);
 
+    const show_account_identity = prov.builtin and !is_pi;
     var bx = text_x + name_w + 8;
-    if (prov.builtin and acc.plan.len > 0 and bx + 42 < actions_left) {
+    if (show_account_identity and acc.plan.len > 0 and bx + 42 < actions_left) {
         const pw = try quietBadge(c, bx, card.y + 13.5, acc.plan, true);
         bx += pw + 6;
     }
-    const status_lbl = if (prov.builtin)
+    const status_lbl = if (is_pi)
+        (if (rt.Available) s.local("Ready", "已就绪") else s.local("Not installed", "未安装"))
+    else if (prov.builtin)
         (if (is_connected) s.local("Connected", "已连接") else s.local("Not installed", "未安装"))
     else if (prov.creating)
         s.local("Draft", "草稿")
@@ -2183,15 +2173,18 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         }
     }
 
-    // Line 2: Subtitle (email for built-in subscription, or base_url for custom provider)
+    // Line 2: Subtitle (email for built-in subscription, version for Pi without OAuth info, or base_url for custom provider)
     const sub: m.Str = blk: {
         if (prov.builtin) {
-            if (acc.email.len > 0 and acc.workspace.len > 0 and !std.ascii.eqlIgnoreCase(acc.email, acc.workspace)) {
+            if (show_account_identity and acc.email.len > 0 and acc.workspace.len > 0 and !std.ascii.eqlIgnoreCase(acc.email, acc.workspace)) {
                 break :blk try f.fmt("{s} · {s}", .{ acc.email, acc.workspace });
             }
-            if (acc.email.len > 0) break :blk acc.email;
+            if (show_account_identity and acc.email.len > 0) break :blk acc.email;
             if (rt.Version.len > 0) break :blk rt.Version;
-            break :blk s.local("Manage sign-in and CLI status in Agent Providers.", "可在「Agent 供应商」中管理登录与 CLI 状态。");
+            break :blk if (is_pi)
+                s.local("Model catalog synced from local Pi CLI.", "模型目录来自本地 Pi CLI。")
+            else
+                s.local("Manage sign-in and CLI status in Agent Providers.", "可在「Agent 供应商」中管理登录与 CLI 状态。");
         } else {
             break :blk m.fallback(prov.config.base_url, protocolShortLabel(s, prov.config.api));
         }
@@ -2325,7 +2318,9 @@ fn compactProviders(p: *l.Pane) !void {
     var cards: std.ArrayList(Provider) = .empty;
     for (g.runtime_ids, g.runtime_names) |rid, name| {
         const rt = g.runtime(&s.data, rid) orelse continue;
-        if (!runtimeLoggedIn(rt)) continue;
+        if (std.ascii.eqlIgnoreCase(rid, "pi")) {
+            if (!rt.Available) continue;
+        } else if (!runtimeLoggedIn(rt)) continue;
         if (selected_agent.len > 0 and !m.equal(rid, selected_agent)) continue;
         if (!matches(name, query.text()) and !matches(rid, query.text())) continue;
         try cards.append(c.temp(), .{ .key = providerId(rid, true), .config = .{ .id = rid, .name = builtinDisplayName(rid, name) }, .runtime = rt, .builtin = true });

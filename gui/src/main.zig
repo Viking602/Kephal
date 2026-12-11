@@ -24,6 +24,31 @@ const Opts = struct {
         return o;
     }
 };
+fn logGuiError(io: std.Io, dir: []const u8, where: []const u8, err: anyerror) void {
+    const ts = std.Io.Clock.real.now(io).toSeconds();
+    std.debug.print("[kephal-gui {d}] {s}: {s}\n", .{ ts, where, @errorName(err) });
+    if (dir.len == 0) return;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const logs_path = std.fmt.bufPrint(&path_buf, "{s}/logs", .{dir}) catch return;
+    var logs = std.Io.Dir.cwd().createDirPathOpen(io, logs_path, .{
+        .permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700),
+    }) catch return;
+    defer logs.close(io);
+    if (logs.statFile(io, "gui.log", .{})) |st| {
+        if (st.size > 2 << 20) logs.rename("gui.log", logs, "gui.log.1", io) catch {};
+    } else |_| {}
+    const file = logs.createFile(io, "gui.log", .{
+        .truncate = false,
+        .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+    }) catch return;
+    defer file.close(io);
+    var write_buf: [512]u8 = undefined;
+    var writer = file.writerStreaming(io, &write_buf);
+    writer.seekTo(file.length(io) catch 0) catch {};
+    writer.interface.print("[{d}] {s}: {s}\n", .{ ts, where, @errorName(err) }) catch {};
+    writer.interface.flush() catch {};
+}
+
 const Host = struct {
     window: Window = undefined,
     desktop: ?*root.Desktop = null,
@@ -36,7 +61,9 @@ const Host = struct {
     warmed_up: bool = false,
     immediate_followup: bool = false,
     smoke_mode: bool = false,
+    in_frame: bool = false,
     in_live_paint: bool = false,
+    consecutive_frame_errors: u32 = 0,
     bounds_dirty: bool = false,
     bounds_dirty_at: i64 = 0,
     needs_unfocused_paint: bool = false,
@@ -60,6 +87,13 @@ const Host = struct {
     fn paintLiveResize(h: *Host) void {
         if (h.smoke_mode or h.in_live_paint or h.frame_start == 0) return;
         const d = h.desktop orelse return;
+        if (h.in_frame) {
+            // Never re-enter d.frame() while an outer frame is running (e.g. during
+            // synchronous AppKit [NSOpenPanel runModal] or [NSWindow zoom:nil]);
+            // resetting c.arena underneath the outer frame corrupts action slices.
+            d.c.requestFrame();
+            return;
+        }
         if (d.quit or h.window.isMinimized()) return;
         const size = h.window.size();
         if (size.w == 0 or size.h == 0) return;
@@ -74,6 +108,13 @@ const Host = struct {
         // Re-anchor clock when waking from idle so live-resize frames have crisp dt.
         d.c.now = @as(f64, @floatFromInt(kit.platform.now())) / @as(f64, @floatFromInt(h.window.frequency));
         _ = h.frame() catch |err| {
+            logGuiError(d.io, d.config.dir, "live_resize.frame", err);
+            if (d.c.renderer) |r| {
+                if (r.cb != null) r.abandon();
+                r.present_deferred = false;
+                r.backend.target.stale = true;
+            }
+            d.c.requestFrame();
             d.notice(@errorName(err));
             return;
         };
@@ -95,10 +136,16 @@ const Host = struct {
             d.changed();
         }
         if (ev == .resize or ev == .dpi_change) host.needs_unfocused_paint = true;
-        d.event(ev) catch |err| d.notice(@errorName(err));
+        d.event(ev) catch |err| {
+            logGuiError(d.io, d.config.dir, "event", err);
+            d.notice(@errorName(err));
+        };
         if (ev == .resize or ev == .dpi_change) host.paintLiveResize();
     }
     fn frame(h: *Host) !kit.scene.Mode {
+        if (h.in_frame) return .unchanged;
+        h.in_frame = true;
+        defer h.in_frame = false;
         const d = h.desktop.?;
         const size = h.window.size();
         h.frame_start = kit.platform.now();
@@ -137,6 +184,7 @@ const Host = struct {
         allow_followup: bool = true,
         was_visible: bool = false,
         was_idle: bool = true,
+        last_unchanged: bool = false,
         input: u64 = 0,
     };
 
@@ -156,39 +204,64 @@ const Host = struct {
             if (now_ticks - h.bounds_dirty_at >= quiet_ticks) {
                 h.bounds_dirty = false;
                 d.prefs_dirty = true;
-                try d.flush();
+                d.flush() catch |err| {
+                    logGuiError(d.io, d.config.dir, "dispatch.flush", err);
+                    d.notice(@errorName(err));
+                };
             } else {
                 const remain_ms: u32 = @intCast(@max(@as(i64, 15), @divTrunc((quiet_ticks - (now_ticks - h.bounds_dirty_at)) * 1000, h.window.frequency)));
                 h.window.scheduleWakeAfterMs(remain_ms);
             }
         }
+        var drained_work = false;
         if (d.awakened or d.store.refresh_snapshot) {
             const before = d.store.dirty_any;
             const requested = d.c.requested;
-            try d.drain();
-            if (d.store.dirty_any != before or (d.c.requested and !requested)) loop.allow_followup = true;
+            const term_seq_before = d.terminal_seq;
+            d.drain() catch |err| {
+                logGuiError(d.io, d.config.dir, "dispatch.drain", err);
+                d.notice(@errorName(err));
+            };
+            if (d.store.dirty_any != before or (d.c.requested and !requested) or d.terminal_seq != term_seq_before) {
+                loop.allow_followup = true;
+                drained_work = true;
+            }
         }
         // Present Frame 1 immediately on all platforms (without waiting for async
         // window-activation focus events) so cold-start shows the painted UI at T+0.
+        // Keep rendering whenever the window is visible on screen (even if unfocused,
+        // e.g. side-by-side or on a second display); pause only when minimized or fully
+        // occluded (`!h.window.drawable()`).
         const bootstrap = h.frame_start == 0 or (h.window.needsInitialPresent() and d.c.renderer.?.present_deferred);
         const size = h.window.size();
         const resized = d.size.w != 0 and (size.w != d.size.w or size.h != d.size.h);
-        const visible = (bootstrap or (h.window.drawable() and (d.c.scheduler.window_focused or resized or h.needs_unfocused_paint))) and size.w > 0 and size.h > 0;
+        const drawable = h.window.drawable();
+        const visible = (bootstrap or drawable or (!h.window.isMinimized() and (resized or h.needs_unfocused_paint))) and size.w > 0 and size.h > 0;
+        d.c.scheduler.window_visible = visible;
         const timer_fired = h.window.takeTimerFired();
         if (!visible) {
             loop.was_visible = false;
             loop.was_idle = true;
+            loop.last_unchanged = false;
             h.window.cancelWake();
             return 0;
         }
-        if (!loop.was_visible or timer_fired) {
+        const became_visible = !loop.was_visible;
+        if (became_visible or timer_fired) {
             d.c.requestFrame();
             loop.allow_followup = true;
         }
-        if (h.input_serial != loop.input) loop.allow_followup = true;
+        const had_input = h.input_serial != loop.input;
+        if (had_input) loop.allow_followup = true;
         loop.input = h.input_serial;
         loop.was_visible = true;
-        if (frame_due and h.frameRate(d) != 0) {
+        // Waking from 0-FPS idle on user input, timer wake, visibility restore, or incoming
+        // daemon/terminal data should process & paint on this turn instead of sleeping a full
+        // vsync period first. Likewise, if the previous frame was a no-op (.unchanged, e.g. a
+        // terminal keydown frame that dispatched IPC without changing pixels), paint the
+        // returning echo right away without waiting for another vsync interval.
+        const immediate_wake = became_visible or (loop.was_idle and (had_input or drained_work or timer_fired or d.c.requested)) or (loop.last_unchanged and drained_work);
+        if ((frame_due or immediate_wake) and h.frameRate(d) != 0) {
             if (loop.was_idle) {
                 // Re-anchor the frame clock when waking from 0-FPS idle so newly
                 // triggered modal/tab/hover animations never jump across idle time.
@@ -198,7 +271,23 @@ const Host = struct {
             const had_overlay = d.overlay();
             h.needs_unfocused_paint = false;
             h.last_insets_left = h.window.titlebarInsets().left;
-            _ = try h.frame();
+            const mode = h.frame() catch |err| {
+                logGuiError(d.io, d.config.dir, "dispatch.frame", err);
+                if (d.c.renderer) |r| {
+                    if (r.cb != null) r.abandon();
+                    r.present_deferred = false;
+                    r.backend.target.stale = true;
+                }
+                d.notice(@errorName(err));
+                h.consecutive_frame_errors +|= 1;
+                if (h.consecutive_frame_errors <= 12) {
+                    d.c.requestFrame();
+                    h.window.scheduleWakeAfterMs(@min(500, 32 * h.consecutive_frame_errors));
+                }
+                return 0;
+            };
+            h.consecutive_frame_errors = 0;
+            loop.last_unchanged = mode == .unchanged;
             if (d.c.serial != serial) loop.was_idle = false;
             if (!had_overlay and d.overlay() and d.c.requested) {
                 // An action emitted during this frame (e.g. clicking the Settings button)
@@ -223,13 +312,12 @@ const Host = struct {
                 if (!loop.allow_followup) d.c.requested = false;
                 loop.allow_followup = false;
             }
-            if (!d.c.scheduler.window_focused and !d.c.renderer.?.present_deferred) {
-                loop.was_idle = true;
-                return 0;
-            }
         }
         const rate = h.frameRate(d);
-        if (rate == 0) loop.was_idle = true;
+        if (rate == 0) {
+            loop.was_idle = true;
+            loop.last_unchanged = false;
+        }
         return rate;
     }
 
@@ -239,7 +327,12 @@ const Host = struct {
         // Present Frame 1 immediately on loop entry instead of waiting one refresh period.
         var due = true;
         while (!d.quit) {
-            const hz = try h.dispatch(&loop, due);
+            const hz = h.dispatch(&loop, due) catch |err| blk: {
+                logGuiError(d.io, d.config.dir, "run.dispatch", err);
+                d.notice(@errorName(err));
+                h.window.scheduleWakeAfterMs(60);
+                break :blk 0;
+            };
             if (d.quit) break;
             if (h.immediate_followup) {
                 h.immediate_followup = false;
@@ -255,19 +348,25 @@ const Host = struct {
                 const staged = d.catalog.deferred_settings_save;
                 q.flushPending();
                 const next_ticket = q.next_ticket;
-                try d.drain();
+                d.drain() catch |err| {
+                    logGuiError(d.io, d.config.dir, "exit.drain", err);
+                    break;
+                };
                 if (!d.catalog.deferred_settings_save) {
                     if (staged) q.flushPending();
                     break;
                 }
-                if (q.next_ticket == next_ticket) return error.SettingsSaveIncomplete;
+                if (q.next_ticket == next_ticket) {
+                    logGuiError(d.io, d.config.dir, "exit.settings_save", error.SettingsSaveIncomplete);
+                    break;
+                }
             }
         }
         if (h.bounds_dirty) {
             h.bounds_dirty = false;
             d.prefs_dirty = true;
         }
-        try d.flush();
+        d.flush() catch |err| logGuiError(d.io, d.config.dir, "exit.flush", err);
         d.flushBootstrapCache();
         if (d.config.persist) if (d.c.renderer) |r| r.savePipelineCache(std.heap.c_allocator, d.io, d.config.dir);
         if (!h.smoke_mode and d.worker != null) d.shutdownDaemonIfIdle();
@@ -306,7 +405,7 @@ const Host = struct {
         const d = h.desktop.?;
         while (true) {
             h.window.pump();
-            if (h.window.takeTimerFired() and d.c.scheduler.window_focused) d.c.requestFrame();
+            if (h.window.takeTimerFired() and d.c.scheduler.window_visible) d.c.requestFrame();
             const hz = h.frameRate(d);
             if (hz == 0 and d.c.next_wake_at == 0) return error.MissingAnimation;
             if (h.window.waitRate(hz != 0, hz)) return;
@@ -376,7 +475,8 @@ const Host = struct {
         try samples.report(h, "sidebar spinner");
         if (samples.passes != 0) return error.SpinnerInvalidatesGlass;
         Host.event(h, .{ .focus_change = false });
-        try h.checkParked("unfocused live run", true);
+        try h.awaitAnimation();
+        if (try h.sampleFrame() == .unchanged) return error.MissingAnimation;
         Host.event(h, .{ .focus_change = true });
         const reconcile = bench_snapshot ++ ",\"Runs\":[{\"ThreadID\":\"t\",\"State\":\"needs_reconcile\"}]}";
         try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, d.a, reconcile), "view");
@@ -583,26 +683,36 @@ pub fn main(init: std.process.Init) !void {
         } else |_| {}
     }
 
-    try host.window.openConfigured(&host, Host.event, opts.smoke, initial_win);
+    host.window.openConfigured(&host, Host.event, opts.smoke, initial_win) catch |err| {
+        logGuiError(init.io, dir, "startup.window_open", err);
+        return err;
+    };
     defer {
         host.wake_ready.store(false, .release);
         host.window.close();
     }
     profMark(host.window.frequency, "window.openConfigured");
     const size = host.window.size();
-    const renderer = try kit.vk_renderer.Renderer.openWithCache(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96, pipeline_cache_bytes);
+    const renderer = kit.vk_renderer.Renderer.openWithCache(host.window.surface(), size.w, size.h, kit.scene.number(host.window.dpi) / 96, pipeline_cache_bytes) catch |err| {
+        logGuiError(init.io, dir, "startup.renderer_open", err);
+        return err;
+    };
     defer renderer.close();
     profMark(host.window.frequency, "Renderer.open");
     if (opts.smoke) if (init.environ_map.get("KEPHAL_SMOKE_PRESENT_MODE")) |value| {
         renderer.backend.target.mailbox = std.mem.eql(u8, value, "MAILBOX");
         renderer.backend.target.stale = true;
     };
-    var d = try root.Desktop.init(std.heap.c_allocator, init.io, .{ .dir = dir, .daemon_exe = exe, .persist = !opts.smoke }, renderer);
+    var d = root.Desktop.init(std.heap.c_allocator, init.io, .{ .dir = dir, .daemon_exe = exe, .persist = !opts.smoke }, renderer) catch |err| {
+        logGuiError(init.io, dir, "startup.desktop_init", err);
+        return err;
+    };
     defer d.deinit();
     profMark(host.window.frequency, "Desktop.init");
     d.bind(&host.window);
     if (!opts.smoke) {
         d.c.scheduler.window_focused = host.window.focused();
+        d.c.scheduler.window_visible = host.window.drawable();
         d.notifications.window_focused = d.c.scheduler.window_focused;
     }
     host.desktop = &d;
@@ -611,19 +721,31 @@ pub fn main(init: std.process.Init) !void {
     if (!opts.offline) {
         if (early_worker) |w| {
             early_worker = null;
-            try d.attachEarlyWorker(w, early_snapshot_ticket);
+            d.attachEarlyWorker(w, early_snapshot_ticket) catch |err| {
+                logGuiError(init.io, dir, "startup.attach_worker", err);
+                d.notice(@errorName(err));
+            };
         } else {
-            try d.connect();
+            d.connect() catch |err| {
+                logGuiError(init.io, dir, "startup.connect", err);
+                d.notice(@errorName(err));
+            };
         }
         host.wake_ready.store(true, .release);
         // Drain any early RPC results that already completed during window.open + Renderer.open
         // so Frame 1 renders live daemon state immediately.
-        try d.drain();
+        d.drain() catch |err| {
+            logGuiError(init.io, dir, "startup.drain", err);
+            d.notice(@errorName(err));
+        };
     } else {
         host.wake_ready.store(true, .release);
     }
     profMark(host.window.frequency, "Desktop.connect+drain");
-    try host.run();
+    host.run() catch |err| {
+        logGuiError(init.io, dir, "run", err);
+        return err;
+    };
 }
 test "desktop flags validate missing paths and support offline mode" {
     const opts = try Opts.parse(&.{ "--data-dir", "custom", "--daemon-exe", "daemon", "--no-daemon" });

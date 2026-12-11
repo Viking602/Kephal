@@ -44,6 +44,10 @@ pub const Face = struct {
 
 const embedded_opensi_regular = @embedFile("fonts/OpenSI Mono - Regular.ttf");
 const embedded_opensi_bold = @embedFile("fonts/OpenSI Mono - Bold.ttf");
+const embedded_jetbrains_regular = @embedFile("fonts/JetBrainsMono-Regular.ttf");
+const embedded_jetbrains_bold = @embedFile("fonts/JetBrainsMono-Bold.ttf");
+const embedded_jetbrains_italic = @embedFile("fonts/JetBrainsMono-Italic.ttf");
+const embedded_jetbrains_bold_italic = @embedFile("fonts/JetBrainsMono-BoldItalic.ttf");
 
 pub const CachedFallback = struct {
     role: Family,
@@ -84,10 +88,10 @@ pub const Catalog = struct {
             c.byName("Inter", .regular, false, .sans) orelse c.byName("Noto Sans", .regular, false, .sans) orelse c.byName("DejaVu Sans", .regular, false, .sans) orelse c.stock(.sans, false) orelse c.stock(.cjk, false) orelse return error.NoSystemFonts
         else
             c.byName("Segoe UI", .regular, false, .sans) orelse c.stock(.sans, false) orelse c.stock(.cjk, false) orelse return error.NoSystemFonts;
-        c.mono = if (macos)
+        c.mono = c.byName("JetBrains Mono", .regular, false, .mono) orelse if (macos)
             c.stock(.mono, false) orelse c.byName("Menlo", .regular, false, .mono) orelse c.sans
         else if (linux)
-            c.byName("JetBrains Mono", .regular, false, .mono) orelse c.byName("Noto Sans Mono", .regular, false, .mono) orelse c.byName("DejaVu Sans Mono", .regular, false, .mono) orelse c.stock(.mono, false) orelse c.sans
+            c.byName("Noto Sans Mono", .regular, false, .mono) orelse c.byName("DejaVu Sans Mono", .regular, false, .mono) orelse c.stock(.mono, false) orelse c.sans
         else
             c.byName("Cascadia Mono", .regular, false, .mono) orelse c.byName("Consolas", .regular, false, .mono) orelse c.stock(.mono, false) orelse c.sans;
         return c;
@@ -236,6 +240,18 @@ pub const Catalog = struct {
         return found;
     }
     fn byName(c: *Catalog, name: []const u8, weight: Weight, italic: bool, family: Family) ?u16 {
+        if (std.ascii.eqlIgnoreCase(name, "JetBrains Mono") or std.ascii.eqlIgnoreCase(name, "JetBrainsMono")) {
+            if (italic) {
+                if (numeric(weight) >= 600) {
+                    if (c.openMemory("embedded:JetBrains Mono Bold Italic", embedded_jetbrains_bold_italic, weight, true, .mono_bold)) |idx| return idx;
+                }
+                if (c.openMemory("embedded:JetBrains Mono Italic", embedded_jetbrains_italic, weight, true, .mono)) |idx| return idx;
+            }
+            if (numeric(weight) >= 600) {
+                if (c.openMemory("embedded:JetBrains Mono Bold", embedded_jetbrains_bold, weight, false, .mono_bold)) |idx| return idx;
+            }
+            if (c.openMemory("embedded:JetBrains Mono Regular", embedded_jetbrains_regular, weight, false, .mono)) |idx| return idx;
+        }
         if (std.ascii.eqlIgnoreCase(name, "OpenSI Mono") or std.ascii.eqlIgnoreCase(name, "OpenSI")) {
             if (numeric(weight) >= 600) {
                 if (c.openMemory("embedded:OpenSI Mono Bold", embedded_opensi_bold, weight, italic, .mono_bold)) |idx| return idx;

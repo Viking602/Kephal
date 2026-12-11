@@ -47,11 +47,189 @@ const Segment = struct {
     omit_avatar: bool = false,
 };
 
+pub const QueueEdit = struct {
+    run_id: []u8 = &.{},
+    thread_id: []u8 = &.{},
+    editor: b.core.editor_core.EditorCore,
+    files: std.ArrayList(b.p.Attachment) = .empty,
+    storage: std.heap.ArenaAllocator,
+    focus_pending: bool = false,
+
+    pub fn init(a: std.mem.Allocator) !QueueEdit {
+        return .{
+            .editor = try b.core.editor_core.EditorCore.init(a, .{}),
+            .storage = std.heap.ArenaAllocator.init(a),
+        };
+    }
+
+    pub fn deinit(q: *QueueEdit, a: std.mem.Allocator) void {
+        if (q.run_id.len > 0) a.free(q.run_id);
+        if (q.thread_id.len > 0) a.free(q.thread_id);
+        q.files.deinit(a);
+        q.storage.deinit();
+        q.editor.deinit();
+    }
+
+    pub fn isActive(q: *const QueueEdit) bool {
+        return q.run_id.len > 0;
+    }
+
+    pub fn isEditing(q: *const QueueEdit, id: []const u8) bool {
+        return q.run_id.len > 0 and b.same(q.run_id, id);
+    }
+
+    pub fn start(q: *QueueEdit, a: std.mem.Allocator, run: b.p.Run) !void {
+        q.cancel(a);
+        q.run_id = try a.dupe(u8, run.ID);
+        errdefer {
+            a.free(q.run_id);
+            q.run_id = &.{};
+        }
+        q.thread_id = if (run.ThreadID.len > 0) try a.dupe(u8, run.ThreadID) else &.{};
+        try q.editor.setText(run.Input);
+        q.editor.moveDocEnd(false);
+        if (run.Attachments) |atts| {
+            for (atts) |att| try q.addAttachment(att);
+        }
+        q.focus_pending = true;
+    }
+
+    pub fn cancel(q: *QueueEdit, a: std.mem.Allocator) void {
+        if (q.run_id.len > 0) {
+            a.free(q.run_id);
+            q.run_id = &.{};
+        }
+        if (q.thread_id.len > 0) {
+            a.free(q.thread_id);
+            q.thread_id = &.{};
+        }
+        q.files.clearRetainingCapacity();
+        _ = q.storage.reset(.free_all);
+        q.editor.setText("") catch {};
+        q.focus_pending = false;
+    }
+
+    pub fn addAttachment(q: *QueueEdit, att: b.p.Attachment) !void {
+        const a = q.editor.allocator;
+        if (q.files.items.len >= 10) return;
+        for (q.files.items) |existing| {
+            if (att.path.len > 0 and b.same(existing.path, att.path)) return;
+        }
+        const sa = q.storage.allocator();
+        try q.files.append(a, .{
+            .id = if (att.id.len > 0) try sa.dupe(u8, att.id) else "",
+            .name = if (att.name.len > 0) try sa.dupe(u8, att.name) else "",
+            .path = if (att.path.len > 0) try sa.dupe(u8, att.path) else "",
+            .mimeType = if (att.mimeType.len > 0) try sa.dupe(u8, att.mimeType) else "",
+            .sizeBytes = att.sizeBytes,
+        });
+    }
+
+    pub fn removeAttachment(q: *QueueEdit, idx: usize) void {
+        if (idx >= q.files.items.len) return;
+        _ = q.files.orderedRemove(idx);
+        if (q.files.items.len == 0) _ = q.storage.reset(.free_all);
+    }
+};
+
+const CachedToolMeta = struct {
+    sig: u64,
+    category: tools.ToolCategory,
+    icon: b.rich.icons.IconId,
+    verb_en: []const u8,
+    verb_zh: []const u8,
+    target: []const u8,
+    diff_add: usize,
+    diff_del: usize,
+    is_plan_update: bool,
+    listing: bool,
+    is_subagent: bool,
+    is_agent_control: bool,
+    agent_runtime: []const u8,
+    agent_status: agents.Status,
+    step_diff_checked: bool = false,
+    step_diff_add: usize = 0,
+    step_diff_del: usize = 0,
+
+    fn asToolInfo(self: CachedToolMeta) tools.ToolInfo {
+        return .{
+            .category = self.category,
+            .icon = self.icon,
+            .verb_en = self.verb_en,
+            .verb_zh = self.verb_zh,
+            .target = self.target,
+            .diff_add = self.diff_add,
+            .diff_del = self.diff_del,
+            .is_plan_update = self.is_plan_update,
+            .listing = self.listing,
+        };
+    }
+};
+
+fn toolEntrySig(e: b.p.Entry, live: bool) u64 {
+    var h = std.hash.Wyhash.init(0x7001cafe);
+    h.update(&.{@intFromBool(live)});
+    h.update(e.Title);
+    h.update(&.{0});
+    h.update(e.Status);
+    h.update(&.{0});
+    h.update(e.EndedAt);
+    h.update(std.mem.asBytes(&e.Text.len));
+    h.update(std.mem.asBytes(&e.OutputHead.len));
+    h.update(std.mem.asBytes(&e.OutputTail.len));
+    const exit_v: i64 = e.ExitCode orelse std.math.minInt(i64);
+    h.update(std.mem.asBytes(&exit_v));
+    if (e.Text.len <= 512 or live or e.EndedAt.len == 0) {
+        h.update(e.Text);
+    } else {
+        h.update(e.Text[0..256]);
+        h.update(e.Text[e.Text.len - 256 ..]);
+    }
+    return h.final();
+}
+
+fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: bool) !*CachedToolMeta {
+    const s = &f.s.timeline;
+    const key = entryKey(f.store.active_thread, e);
+    const sig = toolEntrySig(e, live);
+    if (s.tool_cache.getPtr(key)) |cached| {
+        if (cached.sig == sig) return cached;
+    }
+    const info = try tools.classifyIn(scratch, e);
+    const is_sub = info.category == .subagent or agents.isSubagentEntry(e);
+    const is_ctrl = is_sub and agents.isAgentControl(e);
+    const parsed_agent: ?agents.SubagentData = if (is_sub and !is_ctrl) try agents.parseSubagent(scratch, e, live) else null;
+    const aa = s.tool_cache_arena.allocator();
+    const tm = CachedToolMeta{
+        .sig = sig,
+        .category = info.category,
+        .icon = info.icon,
+        .verb_en = if (info.verb_en.len > 0) try aa.dupe(u8, info.verb_en) else "",
+        .verb_zh = if (info.verb_zh.len > 0) try aa.dupe(u8, info.verb_zh) else "",
+        .target = if (info.target.len > 0) try aa.dupe(u8, info.target) else "",
+        .diff_add = info.diff_add,
+        .diff_del = info.diff_del,
+        .is_plan_update = info.is_plan_update,
+        .listing = info.listing,
+        .is_subagent = is_sub,
+        .is_agent_control = is_ctrl,
+        .agent_runtime = if (parsed_agent) |ag| (if (ag.runtime.len > 0) try aa.dupe(u8, ag.runtime) else "") else "",
+        .agent_status = if (parsed_agent) |ag| ag.status else .completed,
+    };
+    const slot = try s.tool_cache.getOrPut(f.s.allocator, key);
+    slot.value_ptr.* = tm;
+    return slot.value_ptr;
+}
+
 pub const State = struct {
     segments: std.ArrayList(Segment) = .empty,
     inspected: Set = .empty,
     reason_collapsed: Set = .empty,
     show_now: bool = false,
+    queued_runs: std.ArrayList(usize) = .empty,
+    queued_revision: ?u64 = null,
+    queue_collapsed: bool = false,
+    queue_edit: QueueEdit,
     tail_key: ?u64 = null,
     tail_at: f64 = -10,
     last_tail_paint: f64 = -10,
@@ -67,8 +245,10 @@ pub const State = struct {
     usage: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     list: b.core.virtual_list.VirtualList,
     streams: std.AutoHashMapUnmanaged(u64, stream.StreamPacer) = .empty,
-    reasoning_sources: std.AutoHashMapUnmanaged(u64, struct { revision: u64, bytes: []u8 }) = .empty,
+    reasoning_sources: std.AutoHashMapUnmanaged(u64, struct { sig: u64, bytes: []u8 }) = .empty,
     docs: std.AutoHashMapUnmanaged(u64, Document) = .empty,
+    tool_cache: std.AutoHashMapUnmanaged(u64, CachedToolMeta) = .empty,
+    tool_cache_arena: std.heap.ArenaAllocator,
     expanded: Set = .empty,
     ask: ask_card.AskState,
     markdown: render.MarkdownState = .{},
@@ -114,11 +294,11 @@ pub const State = struct {
     known_entries: Set = .empty,
     arrival_times: std.AutoHashMapUnmanaged(u64, f64) = .empty,
     disclosure_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
-    pub fn init(a: std.mem.Allocator) State {
+    pub fn init(a: std.mem.Allocator) !State {
         var list = b.core.virtual_list.VirtualList.init(a);
         list.setEstimatedHeight(44);
         list.setStickToBottom(true);
-        return .{ .list = list, .ask = .init(a) };
+        return .{ .list = list, .ask = .init(a), .queue_edit = try QueueEdit.init(a), .tool_cache_arena = std.heap.ArenaAllocator.init(a) };
     }
     fn prependRows(s: *State, count: usize) !void {
         // Top padding and the paging control belong to slot zero, even as
@@ -160,6 +340,8 @@ pub const State = struct {
         var iter = s.docs.valueIterator();
         while (iter.next()) |d| d.doc.deinit();
         s.docs.deinit(a);
+        s.tool_cache.deinit(a);
+        s.tool_cache_arena.deinit();
         s.segments.deinit(a);
         s.inspected.deinit(a);
         s.reason_collapsed.deinit(a);
@@ -177,6 +359,8 @@ pub const State = struct {
         inline for (.{ "plan_expanded", "changes_expanded", "diff_files_expanded", "live_collapsed", "hooks_expanded", "known_entries" }) |name| @field(s, name).deinit(a);
         s.expanded.deinit(a);
         s.approvals.deinit(a);
+        s.queued_runs.deinit(a);
+        s.queue_edit.deinit(a);
         s.measurements.deinit(a);
         s.arrival_times.deinit(a);
         s.disclosure_heights.deinit(a);
@@ -691,8 +875,8 @@ fn segments(f: *b.Frame) !usize {
         }
         if (active) s.latest = i;
         _ = scratch.reset(.retain_capacity);
-        const info = if (isFoldableWorkRow(e)) try tools.classifyIn(scratch.allocator(), e) else null;
-        const kind: Kind = if (b.same(e.Kind, "plan") or (info != null and info.?.is_plan_update)) .plan else if (info != null) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
+        const tool_meta = if (isFoldableWorkRow(e)) try cachedToolMeta(f, scratch.allocator(), e, active) else null;
+        const kind: Kind = if (b.same(e.Kind, "plan") or (tool_meta != null and tool_meta.?.is_plan_update)) .plan else if (tool_meta != null) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
         if (kind == .plan and try plans.parsePlan(scratch.allocator(), planEntry(e)) != null) s.latest_plan = i;
         const merge = (kind == .tools or kind == .reasoning) and raw.items.len > group_start and raw.items[raw.items.len - 1].kind == kind;
         if (!merge) {
@@ -702,19 +886,18 @@ fn segments(f: *b.Frame) !usize {
         const g = &raw.items[raw.items.len - 1];
         g.end = i + 1;
         if (kind == .tools) {
+            const tm = tool_meta.?;
             g.calls += 1;
-            if (info.?.category == .edit) g.edits += 1;
+            if (tm.category == .edit) g.edits += 1;
             const status = Status.from(e, active);
-            const is_agent = info.?.category == .subagent or agents.isSubagentEntry(e);
-            if (is_agent and !agents.isAgentControl(e)) {
-                const agent = try agents.parseSubagent(scratch.allocator(), e, active);
-                g.subagents.add(agent.runtime, agent.status);
+            if (tm.is_subagent and !tm.is_agent_control) {
+                g.subagents.add(tm.agent_runtime, tm.agent_status);
                 if (active) {
-                    s.live_agents.add(agent.runtime, agent.status);
-                    if (agent.status == .running) s.latest_subagent = i;
+                    s.live_agents.add(tm.agent_runtime, tm.agent_status);
+                    if (tm.agent_status == .running) s.latest_subagent = i;
                 }
             }
-            if (active and !is_agent and e.EndedAt.len == 0 and (status == .running or status == .waiting)) s.latest_tool = i;
+            if (active and !tm.is_subagent and e.EndedAt.len == 0 and (status == .running or status == .waiting)) s.latest_tool = i;
         } else if (kind == .reasoning) {
             g.notes += 1;
             g.duration_us += elapsed(e.StartedAt, e.EndedAt);
@@ -812,7 +995,8 @@ const Activity = struct { phase: b.ui.kubai_motion.Phase, verb: []const u8, deta
 
 fn toolActivity(f: *b.Frame, index: usize) !Activity {
     const e = f.store.timeline[index];
-    const info = try tools.classifyIn(f.c.temp(), e);
+    const tm = try cachedToolMeta(f, f.c.temp(), e, true);
+    const info = tm.asToolInfo();
     const phase = info.livePhase(e.Title);
     const verb = switch (phase) {
         .tool_search => if (info.category == .read) f.s.tr("Reading", "正在读取") else f.s.tr("Searching", "正在搜索"),
@@ -1237,7 +1421,8 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
             continue;
         }
         const parallel = (prior != null and overlaps(prior.?, e, g.live)) or (next < g.end and overlaps(e, f.store.timeline[next], g.live));
-        const info = try tools.classifyIn(c.temp(), e);
+        const tm = try cachedToolMeta(f, c.temp(), e, g.live);
+        const info = tm.asToolInfo();
         const step_active = g.live and (s.latest == index or std.ascii.eqlIgnoreCase(e.Status, "running") or std.ascii.eqlIgnoreCase(e.Status, "in_progress") or std.ascii.eqlIgnoreCase(e.Status, "pending"));
         const status = Status.from(e, step_active);
         const running = g.live and status == .running;
@@ -1251,13 +1436,18 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
             var add = info.diff_add;
             var del = info.diff_del;
             if (info.category != .edit and add == 0 and del == 0) {
-                for ([_][]const u8{ e.Text, e.OutputHead, e.OutputTail }) |part| {
-                    if (!b.contains(part, "@@") and !b.contains(part, "diff --git") and !b.contains(part, "*** Begin Patch")) continue;
-                    const counts = diffs.delta(try diffs.stepPatch(c.temp(), e));
-                    add = counts.add;
-                    del = counts.del;
-                    break;
+                if (!tm.step_diff_checked) {
+                    tm.step_diff_checked = true;
+                    for ([_][]const u8{ e.Text, e.OutputHead, e.OutputTail }) |part| {
+                        if (!b.contains(part, "@@") and !b.contains(part, "diff --git") and !b.contains(part, "*** Begin Patch")) continue;
+                        const counts = diffs.delta(try diffs.stepPatch(c.temp(), e));
+                        tm.step_diff_add = counts.add;
+                        tm.step_diff_del = counts.del;
+                        break;
+                    }
                 }
+                add = tm.step_diff_add;
+                del = tm.step_diff_del;
             }
             if (running and info.category == .edit and motionAllowed(f)) {
                 add = try liveDelta(c, b.keyId(key, "add"), add);
@@ -1534,19 +1724,38 @@ fn revealFor(f: *b.Frame, p: *stream.StreamPacer, visible: bool) ?*const stream.
     return if (p.reveal.len == 0) null else &p.reveal;
 }
 
+fn reasoningSegmentSig(entries: []const b.p.Entry) u64 {
+    var h = std.hash.Wyhash.init(0x7e50a11);
+    h.update(std.mem.asBytes(&entries.len));
+    for (entries) |entry| {
+        if (hiddenEntry(entry)) continue;
+        h.update(std.mem.asBytes(&entry.Seq));
+        h.update(std.mem.asBytes(&entry.Text.len));
+        if (entry.Text.len <= 256) {
+            h.update(entry.Text);
+        } else {
+            h.update(entry.Text[0..128]);
+            h.update(entry.Text[entry.Text.len - 128 ..]);
+        }
+    }
+    return h.final();
+}
+
 fn reasoningSource(f: *b.Frame, g: Segment) ![]const u8 {
     const sources = &f.s.timeline.reasoning_sources;
-    if (sources.get(g.key)) |old| if (old.revision == f.store.dirty_chat) return old.bytes;
+    const slice = f.store.timeline[g.start..g.end];
+    const sig = reasoningSegmentSig(slice);
+    if (sources.get(g.key)) |old| if (old.sig == sig) return old.bytes;
     const a = f.c.temp();
     var parts: std.ArrayList([]const u8) = .empty;
-    for (f.store.timeline[g.start..g.end]) |entry| {
+    for (slice) |entry| {
         if (!hiddenEntry(entry)) try parts.append(a, try normalizeReasoningMarkdown(a, entry.Text));
     }
     const bytes = try std.mem.join(f.s.allocator, "\n\n", parts.items);
     errdefer f.s.allocator.free(bytes);
     const slot = try sources.getOrPut(f.s.allocator, g.key);
     if (slot.found_existing) f.s.allocator.free(slot.value_ptr.bytes);
-    slot.value_ptr.* = .{ .bytes = bytes, .revision = f.store.dirty_chat };
+    slot.value_ptr.* = .{ .bytes = bytes, .sig = sig };
     return bytes;
 }
 
@@ -1778,63 +1987,524 @@ fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, 
     if (clicked) |index| try media.openAttachmentGallery(f, images.items, index);
     return flow.heightUsed();
 }
-pub fn queuedStackHeight(f: *const b.Frame) f32 {
-    var count: usize = 0;
-    for (f.snap.Runs orelse &.{}) |run| {
-        if (b.same(run.ThreadID, f.store.active_thread) and b.same(run.State, "queued")) count += 1;
+const LocalClock = extern struct {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    isdst: c_int,
+    gmtoff: c_long,
+    zone: ?[*:0]const u8,
+    extern "c" fn _localtime64_s(out: *LocalClock, stamp: *const i64) c_int;
+    extern "c" fn localtime_r(stamp: *const std.c.time_t, out: *LocalClock) ?*LocalClock;
+};
+
+fn formatLocalHHMM(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (raw.len == 0) return "";
+    const us = timestamp(raw) orelse {
+        if (raw.len >= 16 and raw[10] == 'T' and raw[13] == ':') return raw[11..16];
+        return "";
+    };
+    var secs: i64 = @divTrunc(us, 1_000_000);
+    var t: LocalClock = undefined;
+    if (@import("builtin").os.tag == .windows) {
+        if (LocalClock._localtime64_s(&t, &secs) != 0) return if (raw.len >= 16) raw[11..16] else "";
+    } else {
+        const raw_t = std.math.cast(std.c.time_t, secs) orelse return if (raw.len >= 16) raw[11..16] else "";
+        _ = LocalClock.localtime_r(&raw_t, &t) orelse return if (raw.len >= 16) raw[11..16] else "";
     }
-    if (count == 0) return 0;
-    return 28 + b.num(@min(count, 3)) * 34;
+    return std.fmt.allocPrint(a, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(t.hour)), @as(u8, @intCast(t.min)) });
 }
 
-pub fn paintQueuedStack(f: *b.Frame, r: b.R) !void {
+fn queuedBubbleColors(p: b.ui.theme.Palette) struct { fill: w.Color, border: w.Color } {
+    if (!p.dark) {
+        return .{ .fill = p.canvas, .border = b.ui.theme.hex(0xC6CAD2) };
+    }
+    return .{ .fill = b.ui.theme.withAlpha(p.surface, 0.45), .border = p.border_strong };
+}
+
+fn queuePromotionFor(f: *const b.Frame, run: b.p.Run) b.p.PromoteRunParams {
+    var out: b.p.PromoteRunParams = .{ .RunID = run.ID, .Mode = "front" };
+    const active = f.run orelse return out;
+    if (!b.same(active.State, "running") or f.thread.TaskID.len > 0) return out;
+    if (active.Kind.len > 0 and !b.same(active.Kind, "agent")) return out;
+    const rt = b.fallback(f.thread_model.runtime, f.thread.Runtime);
+    if (!b.composer.supportsSteerRuntime(rt)) return out;
+    const has_del = if (run.Delegations) |dl| dl.len > 0 else false;
+    const has_sk = if (run.Skills) |sk| sk.len > 0 else false;
+    const has_att = if (run.Attachments) |at| at.len > 0 else false;
+    if ((has_del or has_sk) and !b.same(rt, "codex")) return out;
+    if (has_att and !(b.same(rt, "codex") or b.same(rt, "pi") or b.same(rt, "agy"))) return out;
+    if (!has_del and !has_sk and !has_att and std.mem.trim(u8, run.Input, " \t\r\n").len == 0) return out;
+    out.Mode = "steer";
+    out.ActiveRunID = active.ID;
+    return out;
+}
+
+fn queueRowCount(s: *const State) usize {
+    const n = s.queued_runs.items.len;
+    if (n == 0) return 0;
+    if (s.queue_collapsed and n > 1) return 2;
+    return n + @as(usize, @intFromBool(n > 1));
+}
+
+fn paintQueuedSummary(f: *b.Frame, r: b.R) !f32 {
     const c = f.c;
     const p = c.palette;
-    var queued: std.ArrayList(b.p.Run) = .empty;
-    for (f.snap.Runs orelse &.{}) |run| {
-        if (b.same(run.ThreadID, f.store.active_thread) and b.same(run.State, "queued")) {
-            try queued.append(c.temp(), run);
-        }
+    const s = &f.s.timeline;
+    const runs = f.snap.Runs orelse return 0;
+    if (s.queued_runs.items.len == 0) return 0;
+    const first_run = runs[s.queued_runs.items[0]];
+    const colors = queuedBubbleColors(p);
+    const max_w = @min(580, r.w);
+    const count_lbl = if (f.s.language == .en)
+        try std.fmt.allocPrint(c.temp(), "{d} queued messages", .{s.queued_runs.items.len})
+    else
+        try std.fmt.allocPrint(c.temp(), "{d} 条排队消息", .{s.queued_runs.items.len});
+    const preview = b.fallback(tools.firstLine(first_run.Input), "");
+    const count_w = try b.textWidth(c, count_lbl, 12.5, b.weight(560));
+    const prev_w = if (preview.len > 0) @min(300, try b.textWidth(c, preview, 12.5, .regular)) + 18 else 0;
+    const pill_w = @min(max_w, 14 + 13 + 8 + count_w + prev_w + 14);
+    const pill = rect(r.right() - pill_w, r.y, pill_w, 36);
+    const hit = try c.control(b.id("queue.collapsed.summary"), pill, true);
+    const fill = if (hit.hovered) b.ui.theme.withAlpha(p.surface_hover, 0.75) else colors.fill;
+    try c.scene.border(c.pixels(pill), 16 * c.scale, fill, colors.border, @splat(1 * c.scale), true);
+    try c.icon(.clock, rect(pill.x + 14, pill.y + 11.5, 13, 13), p.text_muted);
+    try c.labelWeight(rect(pill.x + 35, pill.y, count_w + 2, pill.h), count_lbl, 12.5, b.weight(560), p.text_muted, false);
+    if (preview.len > 0) {
+        const dot_x = pill.x + 35 + count_w + 6;
+        try c.label(rect(dot_x, pill.y, 10, pill.h), "·", 12, p.text_subtle, true);
+        try c.label(rect(dot_x + 12, pill.y, @max(0, pill.right() - dot_x - 24), pill.h), preview, 12.5, p.text_subtle, false);
     }
-    if (queued.items.len == 0 or r.isEmpty()) return;
-
-    try b.ui.glass.paintFloatingGlass(c, r, 14, true);
-    try c.icon(.clock, rect(r.x + 11, r.y + 7, 13, 13), p.accent);
-    const hdr = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("Queued", "排队中"), queued.items.len });
-    try c.labelWeight(rect(r.x + 28, r.y + 4, r.w - 40, 20), hdr, 11.5, .medium, p.text_muted, false);
-
-    var y = r.y + 26;
-    const shown = @min(queued.items.len, 3);
-    for (queued.items[0..shown], 0..) |run, idx| {
-        const row_r = rect(r.x + 8, y, r.w - 16, 30);
-        const rk = b.keyId(b.id("queued.run"), run.ID);
-        try c.border(row_r, 8, p.surface, p.border_subtle, 1);
-
-        // Trailing action buttons: Cancel, Run next (Promote), Edit
-        const cancel_r = rect(row_r.right() - 28, row_r.y + 3, 24, 24);
-        if ((try w.iconButton(c, b.keyId(rk, "cancel"), cancel_r, .x, .{ .tooltip = f.s.tr("Cancel", "取消") })).clicked) {
-            try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
-        }
-        const promote_r = rect(cancel_r.x - 28, row_r.y + 3, 24, 24);
-        if ((try w.iconButton(c, b.keyId(rk, "promote"), promote_r, .arrow_up, .{ .tooltip = f.s.tr("Run next", "优先执行") })).clicked) {
-            try f.emit(.{ .promote_queued_run = .{ .RunID = run.ID } });
-        }
-        const edit_r = rect(promote_r.x - 28, row_r.y + 3, 24, 24);
-        if ((try w.iconButton(c, b.keyId(rk, "edit"), edit_r, .pencil, .{ .tooltip = f.s.tr("Edit", "编辑") })).clicked) {
-            const ed = &f.s.compose.draft().editor;
-            try ed.setText(run.Input);
-            ed.moveDocEnd(false);
-            _ = c.layout.setFocus(b.id("composer.editor"));
-            try f.emit(.{ .edit_queued_run = .{ .run_id = run.ID, .thread_id = run.ThreadID, .text = run.Input } });
-        }
-
-        // Index badge + text preview
-        const num_r = rect(row_r.x + 6, row_r.y + 6, 18, 18);
-        try c.box(num_r, 9, p.accent_surface);
-        try c.labelWeight(num_r, try std.fmt.allocPrint(c.temp(), "{d}", .{idx + 1}), 10.5, .bold, p.accent, true);
-        try c.label(rect(num_r.right() + 7, row_r.y, @max(0, edit_r.x - num_r.right() - 12), row_r.h), b.fallback(tools.firstLine(run.Input), f.s.tr("Queued message", "排队消息")), 12.5, p.text, false);
-        y += 34;
+    if (hit.clicked) {
+        s.queue_collapsed = false;
+        c.requestFrame();
     }
+    return pill.h;
+}
+
+fn paintQueueCollapseToggle(f: *b.Frame, r: b.R, expanded: bool) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const s = &f.s.timeline;
+    const lbl = if (expanded) f.s.tr("Collapse", "收起") else f.s.tr("Expand", "展开");
+    const tw = try b.textWidth(c, lbl, 12, .medium);
+    const btn_w = 12 + tw + 4 + 13;
+    const btn = rect(r.right() - btn_w - 4, r.y, btn_w, 22);
+    const hit = try c.control(if (expanded) b.id("queue.collapse") else b.id("queue.expand"), btn, true);
+    if (hit.hovered or (c.focus_visible and hit.focused)) try c.box(btn, 6, p.surface_hover);
+    try c.labelWeight(rect(btn.x + 6, btn.y, tw + 2, btn.h), lbl, 12, .medium, p.text_muted, false);
+    try c.icon(if (expanded) .chevron_up else .chevron_down, rect(btn.right() - 18, btn.y + 4.5, 13, 13), p.text_muted);
+    if (hit.clicked) {
+        s.queue_collapsed = expanded;
+        c.requestFrame();
+    }
+    return btn.h;
+}
+
+fn paintQueuedBadges(f: *b.Frame, r: b.R, delegations: []const b.p.AgentMention, skills: []const b.p.SkillInvocation, paint_items: bool) !f32 {
+    if (delegations.len == 0 and skills.len == 0) return 0;
+    const c = f.c;
+    const p = c.palette;
+    var x = r.x;
+    var y = r.y;
+    const row_h: f32 = 20;
+    const gap: f32 = 5;
+    for (delegations) |del| {
+        const lbl = try std.fmt.allocPrint(c.temp(), "@{s}", .{b.fallback(del.agent, "agent")});
+        const tw = try b.textWidth(c, lbl, 11, .medium);
+        const bw = @min(r.w, tw + 14);
+        if (x > r.x and x + bw > r.right()) {
+            x = r.x;
+            y += row_h + 4;
+        }
+        if (paint_items) {
+            try c.border(rect(x, y, bw, row_h), 10, p.accent_surface, b.ui.theme.withAlpha(p.accent, 0.28), 1);
+            try c.labelWeight(rect(x + 7, y, bw - 14, row_h), lbl, 11, .medium, p.accent, false);
+        }
+        x += bw + gap;
+    }
+    for (skills) |sk| {
+        const lbl = try std.fmt.allocPrint(c.temp(), "/{s}", .{b.fallback(sk.name, "skill")});
+        const tw = try b.textWidth(c, lbl, 11, .medium);
+        const bw = @min(r.w, tw + 14);
+        if (x > r.x and x + bw > r.right()) {
+            x = r.x;
+            y += row_h + 4;
+        }
+        if (paint_items) {
+            try c.border(rect(x, y, bw, row_h), 10, p.surface_hover, p.border_subtle, 1);
+            try c.labelWeight(rect(x + 7, y, bw - 14, row_h), lbl, 11, .medium, p.text_muted, false);
+        }
+        x += bw + gap;
+    }
+    return (y - r.y) + row_h;
+}
+
+fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const s = &f.s.timeline;
+    const q = &s.queue_edit;
+    const rk = b.keyId(b.id("queued.run"), run.ID);
+    const editor_id = b.id("queued.edit.editor");
+
+    const card_w = @min(580, r.w);
+    const inner_w = @max(1, card_w - 24);
+    const dels: []const b.p.AgentMention = run.Delegations orelse &.{};
+    const sks: []const b.p.SkillInvocation = run.Skills orelse &.{};
+    const badge_h = try paintQueuedBadges(f, rect(0, 0, inner_w, 0), dels, sks, false);
+
+    // Compute attachment strip height inside edit card.
+    var att_h: f32 = 0;
+    if (q.files.items.len > 0) {
+        var flow = b.image_lightbox.AttachmentLayout{ .area = rect(0, 0, inner_w, 0) };
+        for (q.files.items) |file| {
+            _ = flow.next(f.s.images != null and b.image_lightbox.isImage(file));
+        }
+        att_h = flow.heightUsed();
+    }
+
+    // Measure multi-line text area height (2..6 lines).
+    const metrics = q.editor.visualMetrics(2, 6, @intFromFloat(@max(1, (inner_w - 8) / 8)), 20);
+    const ed_h = @max(@as(f32, 44), @min(@as(f32, 124), metrics.height + 6));
+    const toolbar_h: f32 = 26;
+
+    var total_h: f32 = 10; // top pad
+    if (badge_h > 0) total_h += badge_h + 6;
+    if (att_h > 0) total_h += att_h + 8;
+    total_h += ed_h + 8 + toolbar_h + 8; // editor + gap + toolbar + bottom pad
+
+    const card = rect(r.right() - card_w, r.y, card_w, total_h);
+    const cq = c.pixels(card);
+    try c.scene.shadow(
+        .{ cq[0], cq[1] + 4 * c.scale, cq[2], cq[3] },
+        16 * c.scale,
+        b.ui.theme.withAlpha(p.shadow, if (p.dark) 0.45 else 0.16),
+        14 * c.scale,
+        cq,
+        false,
+    );
+    try c.border(card, 16, p.surface_raised, b.ui.theme.withAlpha(p.accent, 0.75), 1);
+
+    var y = card.y + 10;
+    const x = card.x + 12;
+
+    if (badge_h > 0) {
+        _ = try paintQueuedBadges(f, rect(x, y, inner_w, badge_h), dels, sks, true);
+        y += badge_h + 6;
+    }
+
+    // Attachment chips with thumbnails & remove buttons.
+    if (q.files.items.len > 0) {
+        var removal: ?usize = null;
+        var flow = b.image_lightbox.AttachmentLayout{ .area = rect(x, y, inner_w, 0) };
+        for (q.files.items, 0..) |file, idx| {
+            const is_img = f.s.images != null and b.image_lightbox.isImage(file);
+            const chip = flow.next(is_img);
+            const akey = w.childId(b.keyId(rk, "edit.att"), idx);
+            if (is_img) {
+                try b.image_lightbox.attachmentThumbnail(f, akey, chip, file);
+                const close = rect(chip.right() - 15, chip.y - 2, 17, 17);
+                const hit = try c.control(b.keyId(akey, "remove"), close, true);
+                try c.border(close, 8.5, p.panel_opaque, p.border_subtle, 1);
+                try c.icon(.x, close.inset(.all(3)), if (hit.hovered) p.danger else p.text);
+                if (hit.clicked) removal = idx;
+            } else if ((try w.button(c, akey, chip, .{
+                .label = b.fallback(file.name, file.path),
+                .mark = .{ .file = b.fallback(file.path, file.name) },
+                .trailing = .x,
+                .variant = .accent_pill,
+            })).clicked) {
+                removal = idx;
+            }
+        }
+        if (removal) |idx| {
+            q.removeAttachment(idx);
+            c.requestFrame();
+        }
+        y += att_h + 8;
+    }
+
+    // Keyboard shortcuts on inline queue editor: Esc cancels, Cmd/Ctrl+Enter saves, Cmd/Ctrl+V pastes image.
+    var trigger_save = false;
+    var trigger_cancel = false;
+    var ev_i: usize = 0;
+    while (ev_i < c.events.items.len) {
+        const ev = c.events.items[ev_i];
+        if (ev.input == .key and q.editor.composition() == null) {
+            const k = ev.input.key;
+            if (k.code == .escape) {
+                trigger_cancel = true;
+                _ = c.events.orderedRemove(ev_i);
+                continue;
+            }
+            const on_editor = ev.target == editor_id or c.layout.focused == editor_id;
+            if (on_editor and k.code == .enter and k.mods.primary() and !k.mods.alt and !k.mods.shift) {
+                trigger_save = true;
+                _ = c.events.orderedRemove(ev_i);
+                continue;
+            }
+            if (on_editor and k.code == .v and k.mods.primary() and !k.mods.alt and !k.mods.shift) {
+                if (try b.composer.tryClipboardImagePaste(f)) {
+                    _ = c.events.orderedRemove(ev_i);
+                    continue;
+                }
+            }
+        }
+        ev_i += 1;
+    }
+
+    const ed_rect = rect(x, y, inner_w, ed_h);
+    const ed_res = try w.textArea(c, editor_id, ed_rect, &q.editor, .{
+        .placeholder = f.s.tr("Edit queued message…", "编辑排队消息…"),
+        .borderless = true,
+        .font = .{ .px = 13.5 },
+    });
+    if (q.focus_pending) {
+        q.focus_pending = false;
+        c.layout.focused = editor_id;
+        c.requestFrame();
+    }
+    if (ed_res.pasted_empty) _ = try b.composer.tryClipboardImagePaste(f);
+    y += ed_h + 8;
+
+    // Bottom action toolbar: Left [Image/Attach], Right [Cancel] [Save]
+    const attach_lbl = f.s.tr("Add image", "添加图片");
+    const attach_w = 34 + try b.textWidth(c, attach_lbl, 12, .medium);
+    const attach_r = rect(x, y, attach_w, toolbar_h);
+    const att_hit = try c.control(b.keyId(rk, "edit.attach"), attach_r, true);
+    if (att_hit.hovered or (c.focus_visible and att_hit.focused)) {
+        try c.border(attach_r, 8, p.surface_hover, p.border_subtle, 1);
+    } else {
+        try c.border(attach_r, 8, b.ui.theme.withAlpha(p.surface, 0.6), p.border_subtle, 1);
+    }
+    try c.icon(.image, rect(attach_r.x + 9, attach_r.y + 6.5, 13, 13), if (att_hit.hovered) p.accent else p.icon_muted);
+    try c.labelWeight(rect(attach_r.x + 26, attach_r.y, attach_w - 34, toolbar_h), attach_lbl, 12, .medium, if (att_hit.hovered) p.text else p.text_muted, false);
+    if (att_hit.hovered) {
+        const hover_age = c.now - c.hover_since;
+        if (hover_age >= 0.4) try w.tooltip(c, attach_r, f.s.tr("Add images or files (or paste with Cmd+V)", "添加图片或文件（也支持粘贴图片）")) else c.scheduleWake(0.4 - hover_age);
+    }
+    if (att_hit.clicked) try f.emit(.pick_queue_edit_attachments);
+
+    const has_payload = dels.len > 0 or sks.len > 0 or q.files.items.len > 0;
+    const raw_txt = q.editor.text();
+    const can_save = (has_payload or std.mem.trim(u8, raw_txt, " \t\r\n").len > 0) and raw_txt.len <= 256 * 1024;
+
+    const save_lbl = f.s.tr("Save", "保存");
+    const cancel_lbl = f.s.tr("Cancel", "取消");
+    const save_w = @max(@as(f32, 56), 24 + try b.textWidth(c, save_lbl, 12, .medium));
+    const cancel_w = @max(@as(f32, 56), 24 + try b.textWidth(c, cancel_lbl, 12, .medium));
+    const save_r = rect(card.right() - 12 - save_w, y, save_w, toolbar_h);
+    const cancel_r = rect(save_r.x - 6 - cancel_w, y, cancel_w, toolbar_h);
+
+    if ((try w.button(c, b.keyId(rk, "edit.cancel"), cancel_r, .{
+        .label = cancel_lbl,
+        .variant = .secondary,
+    })).clicked) {
+        trigger_cancel = true;
+    }
+    if ((try w.button(c, b.keyId(rk, "edit.save"), save_r, .{
+        .label = save_lbl,
+        .variant = .primary,
+        .disabled = !can_save,
+    })).clicked) {
+        trigger_save = true;
+    }
+
+    if (trigger_cancel) {
+        q.cancel(f.s.allocator);
+        c.requestFrame();
+    } else if (trigger_save and can_save) {
+        const tmp_a = c.temp();
+        const text_copy = try tmp_a.dupe(u8, raw_txt);
+        const atts_copy = try tmp_a.alloc(b.p.Attachment, q.files.items.len);
+        for (atts_copy, q.files.items) |*dst, src| {
+            dst.* = .{
+                .id = try tmp_a.dupe(u8, src.id),
+                .name = try tmp_a.dupe(u8, src.name),
+                .path = try tmp_a.dupe(u8, src.path),
+                .mimeType = try tmp_a.dupe(u8, src.mimeType),
+                .sizeBytes = src.sizeBytes,
+            };
+        }
+        try f.emit(.{ .edit_queued_run = .{
+            .run_id = run.ID,
+            .thread_id = run.ThreadID,
+            .text = text_copy,
+            .attachments = atts_copy,
+        } });
+        q.cancel(f.s.allocator);
+        c.requestFrame();
+    }
+
+    return card.h;
+}
+
+fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const s = &f.s.timeline;
+    if (s.queue_edit.isEditing(run.ID)) {
+        return paintQueuedEditCard(f, run, r);
+    }
+
+    const rk = b.keyId(b.id("queued.run"), run.ID);
+    const bytes = tools.trim(run.Input);
+    const files: []const b.p.Attachment = run.Attachments orelse &.{};
+    const dels: []const b.p.AgentMention = run.Delegations orelse &.{};
+    const sks: []const b.p.SkillInvocation = run.Skills orelse &.{};
+    const media = files.len > 0;
+    const has_badges = dels.len > 0 or sks.len > 0;
+    const only_media = media and bytes.len == 0 and !has_badges;
+    const padx: f32 = if (only_media) 6 else if (media) 7 else 16;
+    const top_pad: f32 = if (only_media) 6 else if (media) 7 else 10;
+    const bot_pad: f32 = if (only_media) 6 else 10;
+    const inner_pad: f32 = if (media and !only_media) 6 else 0;
+    const max_w = @min(580, r.w);
+    const available = @max(1, max_w - 2 * padx);
+
+    const font_px: f32 = 13.5;
+    const line_h_dip: f32 = font_px * 1.5;
+    var text_layout: ?b.ui.text.Layout = null;
+    defer if (text_layout) |*l| l.deinit();
+    var text_w: f32 = 0;
+    var text_h: f32 = 0;
+    var line_count: usize = 0;
+    if (bytes.len > 0) {
+        var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = font_px * c.scale }, @max(1, available - 2 * inner_pad) * c.scale, .word, false);
+        lay.line_height = line_h_dip * c.scale;
+        line_count = lay.lines.items.len;
+        text_w = lay.metrics.width / c.scale + 2 * inner_pad;
+        text_h = b.num(line_count) * line_h_dip;
+        text_layout = lay;
+    }
+
+    var media_w: f32 = 0;
+    const att_key = b.keyId(rk, "attachments");
+    const media_h = if (media) try attachmentGrid(f, att_key, rect(0, 0, available, 0), files, false, false, &media_w) else 0;
+    const badge_h = if (has_badges) try paintQueuedBadges(f, rect(0, 0, available, 0), dels, sks, false) else 0;
+    const content_w = @max(@max(media_w, text_w), if (has_badges) @min(available, 220) else @as(f32, 0));
+    const width = @min(max_w, @max(@as(f32, 64), content_w + 2 * padx));
+
+    var body_h: f32 = 0;
+    if (badge_h > 0) body_h += badge_h;
+    if (media_h > 0) {
+        if (body_h > 0) body_h += 6;
+        body_h += media_h;
+    }
+    if (text_h > 0) {
+        if (body_h > 0) body_h += 8;
+        body_h += text_h;
+    }
+    if (body_h == 0) body_h = line_h_dip;
+
+    const bubble_h = top_pad + body_h + bot_pad;
+    const bubble = rect(r.right() - width, r.y, width, bubble_h);
+    const colors = queuedBubbleColors(p);
+    const radius: f32 = if (only_media)
+        14
+    else if (media or has_badges)
+        16
+    else if (line_count <= 1)
+        @min(21, bubble_h / 2)
+    else
+        18;
+
+    try c.scene.border(c.pixels(bubble), radius * c.scale, colors.fill, colors.border, @splat(1.15 * c.scale), true);
+
+    var cy = bubble.y + top_pad;
+    if (badge_h > 0) {
+        _ = try paintQueuedBadges(f, rect(bubble.x + padx + inner_pad, cy, @max(1, width - 2 * (padx + inner_pad)), badge_h), dels, sks, true);
+        cy += badge_h + (if (media_h > 0) @as(f32, 6) else @as(f32, 8));
+    }
+    if (media) {
+        _ = try attachmentGrid(f, att_key, rect(bubble.x + padx, cy, @max(1, width - 2 * padx), 0), files, false, true, null);
+        cy += media_h + (if (text_h > 0) @as(f32, 8) else @as(f32, 0));
+    }
+    if (text_layout) |*lay| {
+        const ink = b.ui.theme.withAlpha(p.text, 0.88);
+        try lay.emitGlyphs(c.scene, (bubble.x + padx + inner_pad) * c.scale, cy * c.scale, ink);
+    }
+
+    // Subtle right-aligned inline action row right underneath the dashed bubble:
+    //   [HH:MM]   [↑ 立即发送]   [✎]   [×]
+    const bar_y = bubble.bottom() + 4;
+    const bar_h: f32 = 22;
+    var rx = r.right() - 4;
+
+    // × Remove from queue
+    const cancel_r = rect(rx - 22, bar_y, 22, bar_h);
+    const cancel_hit = try c.control(b.keyId(rk, "cancel"), cancel_r, true);
+    if (cancel_hit.hovered or (c.focus_visible and cancel_hit.focused)) {
+        try c.box(cancel_r, 6, p.danger_surface);
+    }
+    try c.icon(.x, rect(cancel_r.x + 4.5, cancel_r.y + 4.5, 13, 13), if (cancel_hit.hovered) p.danger else p.text_muted);
+    if (cancel_hit.hovered) {
+        const hover_age = c.now - c.hover_since;
+        if (hover_age >= 0.4) try w.tooltip(c, cancel_r, f.s.tr("Remove from queue", "从队列中移除")) else c.scheduleWake(0.4 - hover_age);
+    }
+    if (cancel_hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
+    rx = cancel_r.x - 6;
+
+    // ✎ Inline edit
+    const edit_r = rect(rx - 22, bar_y, 22, bar_h);
+    const edit_hit = try c.control(b.keyId(rk, "edit"), edit_r, true);
+    if (edit_hit.hovered or (c.focus_visible and edit_hit.focused)) {
+        try c.box(edit_r, 6, p.surface_hover);
+    }
+    try c.icon(.pencil, rect(edit_r.x + 4.75, edit_r.y + 4.75, 12.5, 12.5), if (edit_hit.hovered) p.text else p.text_muted);
+    if (edit_hit.hovered) {
+        const hover_age = c.now - c.hover_since;
+        if (hover_age >= 0.4) try w.tooltip(c, edit_r, f.s.tr("Edit", "编辑")) else c.scheduleWake(0.4 - hover_age);
+    }
+    if (edit_hit.clicked) {
+        try s.queue_edit.start(f.s.allocator, run);
+        c.requestFrame();
+    }
+    rx = edit_r.x - 6;
+
+    // ↑ 立即发送 / Send now (promotes to real-time steer when active turn supports steering)
+    const promotion = queuePromotionFor(f, run);
+    const send_lbl = f.s.tr("Send now", "立即发送");
+    const send_tw = try b.textWidth(c, send_lbl, 12, .medium);
+    const send_w = 6 + 12 + 4 + send_tw + 6;
+    const send_r = rect(rx - send_w, bar_y, send_w, bar_h);
+    const send_hit = try c.control(b.keyId(rk, "promote"), send_r, true);
+    if (send_hit.hovered or (c.focus_visible and send_hit.focused)) {
+        try c.box(send_r, 6, p.surface_hover);
+    }
+    const send_ink = if (send_hit.hovered) p.text else p.text_muted;
+    try c.icon(.arrow_up, rect(send_r.x + 6, send_r.y + 5, 12, 12), send_ink);
+    try c.labelWeight(rect(send_r.x + 22, send_r.y, send_tw + 2, bar_h), send_lbl, 12, .medium, send_ink, false);
+    if (send_hit.hovered) {
+        const hover_age = c.now - c.hover_since;
+        const tip = if (b.same(promotion.Mode, "steer"))
+            f.s.tr("Inject as steering message into active turn", "作为引导消息立即注入当前回合")
+        else
+            f.s.tr("Move to front of queue", "移至队列最前");
+        if (hover_age >= 0.4) try w.tooltip(c, send_r, tip) else c.scheduleWake(0.4 - hover_age);
+    }
+    if (send_hit.clicked) {
+        try f.emit(.{ .promote_queued_run = promotion });
+    }
+    rx = send_r.x - 10;
+
+    // Timestamp (HH:MM)
+    if (clock_label.len > 0) {
+        const ts_w = try b.textWidth(c, clock_label, 11.5, .regular);
+        try c.labelStyled(rect(rx - ts_w, bar_y, ts_w + 2, bar_h), clock_label, .{
+            .px = 11.5,
+            .color = p.text_subtle,
+            .ellipsis = false,
+        });
+    }
+
+    return bubble_h + 4 + bar_h;
 }
 
 fn failedRunFor(f: *const b.Frame) ?b.p.Run {
@@ -2098,11 +2768,20 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const i = index - @intFromBool(s.history_slot);
     const entries = f.store.timeline;
     const total = s.segments.items.len;
+    // When scrolling up through unmeasured history, skip trailing segment rows
+    // that earlier rows already pushed completely below the viewport in this frame.
+    if (i < total and !s.list.following_bottom and s.paint_offset > 0.5 and r.y > c.layer.clip.bottom() + 96 and c.selection.state.anchor == null and !c.selection.state.dragging) {
+        s.rows_painted -= 1;
+        return;
+    }
     const failed_run = failedRunFor(f);
     const has_recovery = failed_run != null and !(total > 0 and s.segments.items[total - 1].start < entries.len and b.same(entries[s.segments.items[total - 1].start].Kind, "result"));
     const approval_end = total + s.approvals.items.len;
     const recovery_end = approval_end + @as(usize, @intFromBool(has_recovery));
-    if (i == recovery_end + @as(usize, @intFromBool(s.show_now))) {
+    const now_end = recovery_end + @as(usize, @intFromBool(s.show_now));
+    const q_rows = queueRowCount(s);
+    const queue_end = now_end + q_rows;
+    if (i == queue_end) {
         s.rows_painted -= 1;
         return; // End padding inside the clipped timeline.
     }
@@ -2212,8 +2891,25 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     } else if (has_recovery and i < recovery_end) {
         const fr = failed_run.?;
         h = try paintRecoveryBar(f, b.keyId(b.id("chat.recovery"), fr.ID), r, fr.ID, fr.State, fr.Detail);
-    } else {
+    } else if (s.show_now and i < now_end) {
         h = try unfoldStatus(f, r, null);
+    } else if (i < queue_end) {
+        const q_idx = i - now_end;
+        const runs = f.snap.Runs orelse &.{};
+        if (s.queue_collapsed and s.queued_runs.items.len > 1) {
+            h = if (q_idx == 0) try paintQueuedSummary(f, r) else try paintQueueCollapseToggle(f, r, false);
+        } else if (q_idx < s.queued_runs.items.len) {
+            const run = runs[s.queued_runs.items[q_idx]];
+            const cur_min = try formatLocalHHMM(c.temp(), run.CreatedAt);
+            var show_clock = cur_min;
+            if (q_idx > 0 and cur_min.len > 0) {
+                const prev_min = try formatLocalHHMM(c.temp(), runs[s.queued_runs.items[q_idx - 1]].CreatedAt);
+                if (b.same(prev_min, cur_min)) show_clock = "";
+            }
+            h = try paintQueuedItem(f, run, show_clock, r);
+        } else {
+            h = try paintQueueCollapseToggle(f, r, true);
+        }
     }
 
     // Incoming rows rise four DIP while fading in.
@@ -2230,7 +2926,11 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         }
     }
 
-    h += top_pad + semanticGap(f, s, i, total);
+    const row_gap: f32 = if (i >= now_end and i < queue_end)
+        (if (i + 1 < queue_end) @as(f32, 10) else @as(f32, 6))
+    else
+        semanticGap(f, s, i, total);
+    h += top_pad + row_gap;
     if (@abs(row_rect.h - h) > 0.1) {
         s.paint_offset += h - row_rect.h;
         try s.measurements.append(f.s.allocator, .{ .index = index, .height = h });
@@ -2404,7 +3104,7 @@ fn starterCards(f: *b.Frame, area: b.R, existing: bool, draw: bool) !f32 {
     const c = f.c;
     const p = c.palette;
     const items = starters(f, existing);
-    const cols: usize = if (existing) @min(3, @max(1, @as(usize, @intFromFloat((area.w + 10) / 198)))) else 3;
+    const cols: usize = if (existing) @min(3, @max(1, @as(usize, @intFromFloat(@max(@as(f32, 1), @floor((area.w + 10) / 198)))))) else 3;
     const width = if (existing) @min(area.w, 188) else @max(1, (area.w - 20) / 3);
     var height: f32 = 0;
     var i: usize = 0;
@@ -2582,7 +3282,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     const s = &f.s.timeline;
     const compose = &f.s.compose;
     const composer_has_escape = compose.picker_open or compose.effort_open or compose.perm_open or compose.tier_open or compose.orch_open or compose.worktree_open or (f.c.layout.focused == b.id("composer.editor") and (compose.draft().editor.composition() != null or (compose.trigger_key != null and compose.hidden_trigger != compose.trigger_key)));
-    if (f.run != null and !s.dock_expanded and !f.s.subagent_drawer.open and f.c.layout.focus_trap == null and !composer_has_escape and !f.s.lightbox.open and !f.s.quota_open and !f.s.side.menu and !f.s.chrome.branch_open and f.c.layout.focused != b.id("side.search")) {
+    if (f.run != null and !s.dock_expanded and !s.queue_edit.isActive() and !f.s.subagent_drawer.open and f.c.layout.focus_trap == null and !composer_has_escape and !f.s.lightbox.open and !f.s.quota_open and !f.s.side.menu and !f.s.chrome.branch_open and f.c.layout.focused != b.id("side.search")) {
         for (f.c.events.items) |event| {
             if (event.input == .key and event.input.key.code == .escape) {
                 try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });
@@ -2614,6 +3314,8 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         var doc_it = s.docs.valueIterator();
         while (doc_it.next()) |d| d.doc.deinit();
         s.docs.clearRetainingCapacity();
+        s.tool_cache.clearRetainingCapacity();
+        _ = s.tool_cache_arena.reset(.free_all);
         s.markdown.clearFragments(f.s.allocator);
         s.markdown.source_blocks.clearRetainingCapacity();
         s.annotations.clear(f.s.allocator);
@@ -2627,6 +3329,10 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.reason_collapsed.clearRetainingCapacity();
         s.dock_drag = null;
         s.segments.clearRetainingCapacity();
+        s.queued_runs.clearRetainingCapacity();
+        s.queued_revision = null;
+        s.queue_collapsed = false;
+        s.queue_edit.cancel(f.s.allocator);
     }
     if (!s.history_slot and f.store.has_older) {
         try s.prependRows(1);
@@ -2658,6 +3364,20 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         try b.chat_navigator.extractMarkers(f);
         if (prepended != 0 and !s.list.following_bottom) history_anchor = .{ .index = anchor + prepended, .offset = offset };
         s.revision = f.store.dirty_chat;
+    }
+    if (s.queued_revision != f.store.dirty_any) {
+        s.queued_runs.clearRetainingCapacity();
+        var edit_still_queued = false;
+        for (f.snap.Runs orelse &.{}, 0..) |run, idx| {
+            if (!b.same(run.ThreadID, f.store.active_thread)) continue;
+            if (!b.same(run.State, "queued")) continue;
+            if (run.Kind.len > 0 and !b.same(run.Kind, "agent")) continue;
+            try s.queued_runs.append(f.s.allocator, idx);
+            if (s.queue_edit.isEditing(run.ID)) edit_still_queued = true;
+        }
+        if (s.queued_runs.items.len <= 1) s.queue_collapsed = false;
+        if (s.queue_edit.isActive() and !edit_still_queued) s.queue_edit.cancel(f.s.allocator);
+        s.queued_revision = f.store.dirty_any;
     }
     return history_anchor;
 }
@@ -2707,7 +3427,8 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     const p = c.palette;
     const failed_run = failedRunFor(f);
     const has_recovery = failed_run != null and !(s.segments.items.len > 0 and s.segments.items[s.segments.items.len - 1].start < f.store.timeline.len and b.same(f.store.timeline[s.segments.items[s.segments.items.len - 1].start].Kind, "result"));
-    const count = s.segments.items.len + s.approvals.items.len + @as(usize, @intFromBool(has_recovery)) + @as(usize, @intFromBool(s.show_now));
+    const q_rows = queueRowCount(s);
+    const count = s.segments.items.len + s.approvals.items.len + @as(usize, @intFromBool(has_recovery)) + @as(usize, @intFromBool(s.show_now)) + q_rows;
 
     // Centered New Session Canvas uses the full pane around the centered composer dock.
     if (count == 0 and !f.store.has_older and b.composer.isNewSessionCanvas(f)) {
@@ -2745,7 +3466,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         s.top_pad = top_pad;
         s.list.updateItemHeight(tail, 8);
         if (f.run != null) {
-            if (s.show_now) s.list.updateItemHeight(tail - 1, 32 + 14);
+            if (s.show_now) s.list.updateItemHeight(tail - q_rows - 1, 32 + 14);
             try measureStreamingReply(f, b.columnWidth(r));
         }
         const list_first_item = c.scene.items.items.len;

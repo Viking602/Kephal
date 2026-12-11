@@ -711,8 +711,12 @@ pub fn divider(c: *UiContext, r: Rect, vertical: bool) !void {
     try c.box(if (vertical) rect(r.x + r.w / 2, r.y, 1 / c.scale, r.h) else rect(r.x, r.y + r.h / 2, r.w, 1 / c.scale), 0, c.palette.border);
 }
 pub fn progressBar(c: *UiContext, r: Rect, fraction: f32, tone: Tone) !void {
-    try c.box(r, r.h / 2, c.palette.surface_raised);
-    try c.box(rect(r.x, r.y, r.w * std.math.clamp(fraction, 0, 1), r.h), r.h / 2, toneColor(c, tone));
+    const track = theme.withAlpha(c.palette.text_subtle, if (c.palette.dark) 0.24 else 0.22);
+    try c.box(r, r.h / 2, track);
+    const fill = std.math.clamp(fraction, 0, 1);
+    if (fill > 0) {
+        try c.box(rect(r.x, r.y, r.w * fill, r.h), r.h / 2, toneColor(c, tone));
+    }
 }
 pub fn quotaMeter(c: *UiContext, r: Rect, label: []const u8, used: u64, limit: u64, tone: Tone) !void {
     var buf: [64]u8 = undefined;

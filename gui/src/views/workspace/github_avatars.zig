@@ -104,7 +104,7 @@ pub const Cache = struct {
     fn pollVisible(c: *ui.widgets.UiContext) void {
         // Worker completions are consumed on the UI thread. Only visible, outstanding
         // requests arm a timer. No GPU upload occurs until new pixels are available.
-        if (!c.scheduler.window_focused or c.scheduler.modal_occludes_workbench) return;
+        if (!c.scheduler.window_visible or c.scheduler.modal_occludes_workbench) return;
         const deadline = c.now + 0.25;
         if (c.next_wake_at == 0 or deadline < c.next_wake_at) c.next_wake_at = deadline;
     }

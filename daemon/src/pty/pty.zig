@@ -43,9 +43,16 @@ pub const RingBuffer = struct {
 
     pub fn tailAlloc(self: *const RingBuffer, a: Allocator, want: usize) ![]u8 {
         const take = @min(want, self.len);
+        return self.sliceFromTailAlloc(a, take, take);
+    }
+
+    /// Return `seg_len` bytes starting `offset_from_end` bytes before the newest byte in the ring.
+    pub fn sliceFromTailAlloc(self: *const RingBuffer, a: Allocator, offset_from_end: usize, seg_len: usize) ![]u8 {
+        const clamped_off = @min(offset_from_end, self.len);
+        const take = @min(seg_len, clamped_off);
         const out = try a.alloc(u8, take);
         if (take == 0) return out;
-        const start = (self.head + self.buf.len - take) % self.buf.len;
+        const start = (self.head + self.buf.len - clamped_off) % self.buf.len;
         const first = @min(take, self.buf.len - start);
         @memcpy(out[0..first], self.buf[start..][0..first]);
         if (first < take) @memcpy(out[first..], self.buf[0 .. take - first]);
@@ -152,6 +159,8 @@ const win_pty = if (is_windows) struct {
 } else struct {};
 
 pub const OutputCallback = *const fn (ctx: *anyopaque, session_id: []const u8, chunk: []const u8) void;
+pub const ExitCallback = *const fn (ctx: *anyopaque, session_id: []const u8, exit_code: i32) void;
+pub const SessionExitCallback = *const fn (ctx: *anyopaque, sess: *PtySession, exit_code: i32) void;
 
 pub const SpawnOptions = struct {
     shell_path: []const u8 = "",
@@ -165,6 +174,8 @@ pub const SpawnOptions = struct {
     login_shell: bool = true,
     on_output: ?OutputCallback = null,
     on_output_ctx: ?*anyopaque = null,
+    on_exit: ?SessionExitCallback = null,
+    on_exit_ctx: ?*anyopaque = null,
 };
 
 pub const StreamDelta = struct {
@@ -172,8 +183,17 @@ pub const StreamDelta = struct {
     next_cursor: u64,
     seq: i64,
     reset: bool,
+    has_more: bool = false,
     exited: bool,
     exit_code: i32,
+    cols: u16 = 0,
+    rows: u16 = 0,
+};
+
+const ResizeMark = struct {
+    offset: u64,
+    cols: u16,
+    rows: u16,
 };
 
 pub const PtySession = struct {
@@ -190,6 +210,8 @@ pub const PtySession = struct {
     win_proc: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
     cols: u16,
     rows: u16,
+    resize_marks: [32]ResizeMark = undefined,
+    resize_mark_len: usize = 0,
     ring: RingBuffer,
     loc: location.LocationTracker,
     total_bytes: u64 = 0,
@@ -202,6 +224,8 @@ pub const PtySession = struct {
     exit_code: std.atomic.Value(i32) = .init(0),
     on_output: ?OutputCallback = null,
     on_output_ctx: ?*anyopaque = null,
+    on_exit: ?SessionExitCallback = null,
+    on_exit_ctx: ?*anyopaque = null,
 
     pub fn retain(self: *PtySession) void {
         _ = self.ref_count.fetchAdd(1, .acq_rel);
@@ -380,7 +404,10 @@ pub const PtySession = struct {
             .loc = location.LocationTracker.init(title_copy, cwd_copy),
             .on_output = opts.on_output,
             .on_output_ctx = opts.on_output_ctx,
+            .on_exit = opts.on_exit,
+            .on_exit_ctx = opts.on_exit_ctx,
         };
+        self.recordResizeMarkLocked(0, ws.ws_col, ws.ws_row);
 
         // Reader thread holds its own reference so closing while streaming never UAFs.
         self.retain();
@@ -540,7 +567,10 @@ pub const PtySession = struct {
             .loc = location.LocationTracker.init(title_copy, cwd_copy),
             .on_output = opts.on_output,
             .on_output_ctx = opts.on_output_ctx,
+            .on_exit = opts.on_exit,
+            .on_exit_ctx = opts.on_exit_ctx,
         };
+        self.recordResizeMarkLocked(0, cols, rows);
 
         // Reader thread drains ConPTY output pipe; watcher thread closes ConPTY when child exits.
         self.retain();
@@ -611,6 +641,11 @@ pub const PtySession = struct {
         self.seq += 1;
         self.cv.broadcast(io);
         self.mu.unlock(io);
+        if (!self.closed.load(.acquire)) {
+            if (self.on_exit) |cb| {
+                if (self.on_exit_ctx) |ctx| cb(ctx, self, self.exit_code.load(.acquire));
+            }
+        }
     }
 
     pub fn write(self: *PtySession, data: []const u8) !void {
@@ -654,14 +689,56 @@ pub const PtySession = struct {
         return self.loc.snapshotAlloc(a);
     }
 
+    fn recordResizeMarkLocked(self: *PtySession, offset: u64, cols: u16, rows: u16) void {
+        if (self.resize_mark_len > 0) {
+            const last = &self.resize_marks[self.resize_mark_len - 1];
+            if (last.offset == offset) {
+                last.cols = cols;
+                last.rows = rows;
+                return;
+            }
+            if (last.cols == cols and last.rows == rows) return;
+        }
+        if (self.resize_mark_len < self.resize_marks.len) {
+            self.resize_marks[self.resize_mark_len] = .{ .offset = offset, .cols = cols, .rows = rows };
+            self.resize_mark_len += 1;
+        } else {
+            std.mem.copyForwards(ResizeMark, self.resize_marks[0 .. self.resize_marks.len - 1], self.resize_marks[1..]);
+            self.resize_marks[self.resize_marks.len - 1] = .{ .offset = offset, .cols = cols, .rows = rows };
+        }
+    }
+
+    fn sizeAtOffsetLocked(self: *const PtySession, offset: u64) struct { cols: u16, rows: u16, next_boundary: ?u64 } {
+        var cols: u16 = self.cols;
+        var rows: u16 = self.rows;
+        var next_boundary: ?u64 = null;
+        for (self.resize_marks[0..self.resize_mark_len]) |mark| {
+            if (mark.offset <= offset) {
+                cols = mark.cols;
+                rows = mark.rows;
+            } else {
+                next_boundary = mark.offset;
+                break;
+            }
+        }
+        return .{ .cols = cols, .rows = rows, .next_boundary = next_boundary };
+    }
+
     pub fn resize(self: *PtySession, cols: u16, rows: u16) !void {
         if (self.closed.load(.acquire) or self.exited.load(.acquire)) return;
+        if (cols == 0 or rows == 0) return;
         const c_clamped: u16 = @max(@as(u16, 2), cols);
         const r_clamped: u16 = @max(@as(u16, 2), rows);
-        self.cols = c_clamped;
-        self.rows = r_clamped;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.cols == c_clamped and self.rows == r_clamped) return;
+            self.cols = c_clamped;
+            self.rows = r_clamped;
+            self.recordResizeMarkLocked(self.total_bytes, c_clamped, r_clamped);
+        }
         if (is_windows) {
-            const io = std.Io.Threaded.global_single_threaded.io();
             self.win_mu.lockUncancelable(io);
             defer self.win_mu.unlock(io);
             if (self.win_hpc) |h| {
@@ -683,7 +760,7 @@ pub const PtySession = struct {
     }
 
     /// Wait up to `wait_ms` for new PTY output beyond `cursor_bytes`, returning either
-    /// a full ring replay (`reset=true`) or the exact incremental tail delta.
+    /// a width-segmented ring replay (`reset=true` / `replay=true`) or the exact incremental tail delta.
     pub fn readDeltaAlloc(self: *PtySession, a: Allocator, cursor_bytes: u64, wait_ms: u64) !StreamDelta {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
@@ -694,22 +771,46 @@ pub const PtySession = struct {
         }
 
         const total = self.total_bytes;
+        const ring_start = total -| self.ring.len;
         const diff = total -| cursor_bytes;
         const reset = (cursor_bytes == 0 and self.ring.len > 0) or (diff > self.ring.len);
-        const bytes = if (reset)
-            try self.ring.snapshotAlloc(a)
-        else if (diff > 0)
-            try self.ring.tailAlloc(a, @intCast(diff))
+        const seg_start: u64 = if (reset) ring_start else cursor_bytes;
+        const sz_info = self.sizeAtOffsetLocked(seg_start);
+        var seg_end: u64 = total;
+        if (sz_info.next_boundary) |nb| {
+            if (nb > seg_start and nb < seg_end) {
+                seg_end = nb;
+            }
+        }
+
+        const seg_len: usize = @intCast(seg_end -| seg_start);
+        var bytes = if (seg_len > 0)
+            try self.ring.sliceFromTailAlloc(a, @intCast(total -| seg_start), seg_len)
         else
             try a.alloc(u8, 0);
 
+        // If the 256 KiB ring buffer has wrapped around, advance the reset replay start to the
+        // first newline boundary within the leading 512 bytes so we don't begin mid-escape/PROMPT_SP.
+        if (reset and total > self.ring.buf.len and bytes.len > 0) {
+            const scan_len = @min(bytes.len, 512);
+            if (std.mem.indexOfScalar(u8, bytes[0..scan_len], '\n')) |nl| {
+                const rest = bytes[nl + 1 ..];
+                const trimmed = try a.dupe(u8, rest);
+                a.free(bytes);
+                bytes = trimmed;
+            }
+        }
+
         return .{
             .bytes = bytes,
-            .next_cursor = total,
+            .next_cursor = seg_end,
             .seq = self.seq,
             .reset = reset,
+            .has_more = seg_end < total,
             .exited = self.exited.load(.acquire),
             .exit_code = self.exit_code.load(.acquire),
+            .cols = sz_info.cols,
+            .rows = sz_info.rows,
         };
     }
 
@@ -729,13 +830,15 @@ pub const PtySession = struct {
             };
             if (hpc) |h| win_pty.ClosePseudoConsole(h);
         } else {
-            if (!was_closed) {
-                _ = unix_pty.kill(-self.child_pid, 1); // SIGHUP process group
-                _ = unix_pty.kill(self.child_pid, 15); // SIGTERM
-            }
-            if (force_kill) {
-                _ = unix_pty.kill(-self.child_pid, 9);
-                _ = unix_pty.kill(self.child_pid, 9);
+            if (!self.exited.load(.acquire)) {
+                if (!was_closed) {
+                    _ = unix_pty.kill(-self.child_pid, 1); // SIGHUP process group
+                    _ = unix_pty.kill(self.child_pid, 15); // SIGTERM
+                }
+                if (force_kill) {
+                    _ = unix_pty.kill(-self.child_pid, 9);
+                    _ = unix_pty.kill(self.child_pid, 9);
+                }
             }
         }
         self.mu.lockUncancelable(io);
@@ -1113,8 +1216,77 @@ pub const PtyManager = struct {
     last_spawned_block_id: []u8 = &.{},
     next_block_seq: u64 = 1,
     config: ?CliConfig = null,
+    shutting_down: std.atomic.Value(bool) = .init(false),
+    on_cli_exit: ?ExitCallback = null,
+    on_cli_exit_ctx: ?*anyopaque = null,
+
+    pub fn setExitCallback(self: *PtyManager, ctx: *anyopaque, cb: ExitCallback) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.on_cli_exit_ctx = ctx;
+        self.on_cli_exit = cb;
+    }
+
+    fn onCliSessionExit(ctx: *anyopaque, sess: *PtySession, exit_code: i32) void {
+        const self: *PtyManager = @ptrCast(@alignCast(ctx));
+        if (self.shutting_down.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var removed_tab: ?*CliTab = null;
+        var cb: ?ExitCallback = null;
+        var cb_ctx: ?*anyopaque = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.shutting_down.load(.acquire)) return;
+            for (self.cli_tabs.items, 0..) |tab, i| {
+                if (tab.session == sess) {
+                    const was_focused = tab.focused;
+                    removed_tab = self.cli_tabs.orderedRemove(i);
+                    if (was_focused and self.cli_tabs.items.len > 0) {
+                        const next_idx = @min(i, self.cli_tabs.items.len - 1);
+                        self.cli_tabs.items[next_idx].focused = true;
+                    }
+                    if (self.last_spawned_block_id.len > 0 and std.mem.eql(u8, self.last_spawned_block_id, tab.block_id)) {
+                        self.allocator.free(self.last_spawned_block_id);
+                        self.last_spawned_block_id = &.{};
+                    }
+                    cb = self.on_cli_exit;
+                    cb_ctx = self.on_cli_exit_ctx;
+                    break;
+                }
+            }
+        }
+        if (removed_tab) |tab| {
+            tab.deinit(self.allocator, false);
+            if (cb) |notify| if (cb_ctx) |nctx| notify(nctx, sess.id, exit_code);
+        }
+    }
+
+    fn onThreadSessionExit(ctx: *anyopaque, sess: *PtySession, _: i32) void {
+        const self: *PtyManager = @ptrCast(@alignCast(ctx));
+        if (self.shutting_down.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var removed: ?*PtySession = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.shutting_down.load(.acquire)) return;
+            if (self.sessions.get(sess.id)) |cur| {
+                if (cur == sess) {
+                    _ = self.sessions.remove(sess.id);
+                    removed = cur;
+                }
+            }
+        }
+        if (removed) |s| {
+            s.stop(false);
+            s.release();
+        }
+    }
 
     pub fn deinit(self: *PtyManager) void {
+        self.shutting_down.store(true, .release);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
 
@@ -1256,7 +1428,7 @@ pub const PtyManager = struct {
 
         if (self.sessions.get(thread_id)) |existing| {
             if (!existing.exited.load(.acquire) and !existing.closed.load(.acquire)) {
-                existing.resize(cols, rows) catch {};
+                if (cols > 0 and rows > 0) existing.resize(cols, rows) catch {};
                 return;
             }
             if (!reopen) return;
@@ -1273,9 +1445,11 @@ pub const PtyManager = struct {
             .agent_kind = "shell",
             .custom_args = sh.custom_args,
             .title = sh.label,
-            .cols = cols,
-            .rows = rows,
+            .cols = if (cols > 0) cols else 80,
+            .rows = if (rows > 0) rows else 24,
             .login_shell = true,
+            .on_exit = onThreadSessionExit,
+            .on_exit_ctx = self,
         });
         errdefer {
             sess.stop(true);
@@ -1303,6 +1477,19 @@ pub const PtyManager = struct {
         initial_prompt: []const u8,
         parent_id: []const u8,
     ) ![]u8 {
+        return self.spawnCliTabSized(project_id, cwd, agent_kind_in, initial_prompt, parent_id, 80, 24);
+    }
+
+    pub fn spawnCliTabSized(
+        self: *PtyManager,
+        project_id: []const u8,
+        cwd: []const u8,
+        agent_kind_in: []const u8,
+        initial_prompt: []const u8,
+        parent_id: []const u8,
+        cols: u16,
+        rows: u16,
+    ) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -1324,9 +1511,11 @@ pub const PtyManager = struct {
             .initial_prompt = initial_prompt,
             .custom_args = sh.custom_args,
             .title = title,
-            .cols = 80,
-            .rows = 24,
+            .cols = if (cols > 0) cols else 80,
+            .rows = if (rows > 0) rows else 24,
             .login_shell = true,
+            .on_exit = onCliSessionExit,
+            .on_exit_ctx = self,
         });
         errdefer {
             sess.stop(true);
@@ -1393,13 +1582,17 @@ pub const PtyManager = struct {
         return false;
     }
 
-    pub fn reopenCliTab(self: *PtyManager, block_id: []const u8) !bool {
+    pub fn reopenCliTab(self: *PtyManager, block_id: []const u8, cols: u16, rows: u16) !bool {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         for (self.cli_tabs.items) |tab| {
             if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
+            var init_cols = cols;
+            var init_rows = rows;
             if (tab.session) |old| {
+                if (init_cols == 0) init_cols = old.cols;
+                if (init_rows == 0) init_rows = old.rows;
                 old.stop(false);
                 old.release();
                 tab.session = null;
@@ -1412,9 +1605,11 @@ pub const PtyManager = struct {
                 .agent_kind = tab.agent_kind,
                 .custom_args = sh.custom_args,
                 .title = tab.title,
-                .cols = 80,
-                .rows = 24,
+                .cols = if (init_cols > 0) init_cols else 80,
+                .rows = if (init_rows > 0) init_rows else 24,
                 .login_shell = true,
+                .on_exit = onCliSessionExit,
+                .on_exit_ctx = self,
             });
             return true;
         }
@@ -1428,7 +1623,7 @@ pub const PtyManager = struct {
         for (self.cli_tabs.items) |tab| {
             if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
             if (tab.session) |s| {
-                s.resize(cols, rows) catch {};
+                if (cols > 0 and rows > 0) s.resize(cols, rows) catch {};
                 return true;
             }
             const sh = try self.resolvedShellLocked(self.allocator);
@@ -1439,9 +1634,11 @@ pub const PtyManager = struct {
                 .agent_kind = tab.agent_kind,
                 .custom_args = sh.custom_args,
                 .title = tab.title,
-                .cols = cols,
-                .rows = rows,
+                .cols = if (cols > 0) cols else 80,
+                .rows = if (rows > 0) rows else 24,
                 .login_shell = true,
+                .on_exit = onCliSessionExit,
+                .on_exit_ctx = self,
             });
             return true;
         }
@@ -1743,4 +1940,100 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
         if (global_sess.exited.load(.acquire) and global_sess.ref_count.load(.acquire) == 1) break;
         io.sleep(.fromMilliseconds(10), .awake) catch break;
     }
+}
+
+test "PtySession width-segmented replay preserves exact historical cols across resizes" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var ring = try RingBuffer.init(a, 64);
+    defer ring.deinit(a);
+
+    var sess: PtySession = .{
+        .allocator = a,
+        .id = @constCast("seg-test"),
+        .cwd = @constCast("/tmp"),
+        .title = @constCast("zsh"),
+        .master_fd = if (is_windows) null else -1,
+        .child_pid = 0,
+        .cols = 236,
+        .rows = 55,
+        .ring = ring,
+        .loc = location.LocationTracker.init("zsh", "/tmp"),
+    };
+    sess.recordResizeMarkLocked(0, 236, 55);
+
+    // Emit 10 bytes at 236x55, resize to 120x40, emit 8 bytes, then resize to 80x24 at EOF.
+    {
+        sess.mu.lockUncancelable(io);
+        defer sess.mu.unlock(io);
+        sess.ring.append("0123456789");
+        sess.total_bytes += 10;
+        sess.cols = 120;
+        sess.rows = 40;
+        sess.recordResizeMarkLocked(sess.total_bytes, 120, 40);
+        sess.ring.append("abcdefgh");
+        sess.total_bytes += 8;
+        sess.cols = 80;
+        sess.rows = 24;
+        sess.recordResizeMarkLocked(sess.total_bytes, 80, 24);
+    }
+
+    // Segment 1: bytes 0..10 must replay at 236x55 with reset=true and has_more=true!
+    const d1 = try sess.readDeltaAlloc(a, 0, 0);
+    defer a.free(d1.bytes);
+    try std.testing.expect(d1.reset);
+    try std.testing.expect(d1.has_more);
+    try std.testing.expectEqual(@as(u16, 236), d1.cols);
+    try std.testing.expectEqual(@as(u16, 55), d1.rows);
+    try std.testing.expectEqualStrings("0123456789", d1.bytes);
+    try std.testing.expectEqual(@as(u64, 10), d1.next_cursor);
+
+    // Segment 2: bytes 10..18 must replay at 120x40 with reset=false and has_more=false!
+    const d2 = try sess.readDeltaAlloc(a, d1.next_cursor, 0);
+    defer a.free(d2.bytes);
+    try std.testing.expect(!d2.reset);
+    try std.testing.expect(!d2.has_more);
+    try std.testing.expectEqual(@as(u16, 120), d2.cols);
+    try std.testing.expectEqual(@as(u16, 40), d2.rows);
+    try std.testing.expectEqualStrings("abcdefgh", d2.bytes);
+    try std.testing.expectEqual(@as(u64, 18), d2.next_cursor);
+}
+
+test "CLI terminal tab automatically closes and notifies callback when shell exits" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var mgr: PtyManager = .{ .allocator = a };
+    defer mgr.deinit();
+
+    const ExitSink = struct {
+        fired: std.atomic.Value(bool) = .init(false),
+        fn onExit(ctx: *anyopaque, _: []const u8, _: i32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.fired.store(true, .release);
+        }
+    };
+    var sink: ExitSink = .{};
+    mgr.setExitCallback(&sink, ExitSink.onExit);
+
+    const bid = try mgr.spawnCliTab("", "", "shell", "exit", "");
+    defer a.free(bid);
+    const sess = mgr.retainCliSession(bid);
+    defer if (sess) |s| s.release();
+
+    var waits: usize = 0;
+    while (waits < 200 and !sink.fired.load(.acquire)) : (waits += 1) {
+        io.sleep(.fromMilliseconds(20), .awake) catch break;
+    }
+    try std.testing.expect(sink.fired.load(.acquire));
+    if (sess) |s| {
+        for (0..100) |_| {
+            if (s.ref_count.load(.acquire) == 1) break;
+            io.sleep(.fromMilliseconds(10), .awake) catch break;
+        }
+    }
+
+    const status_json = try mgr.statusJsonAlloc(a);
+    defer a.free(status_json);
+    try std.testing.expect(std.mem.indexOf(u8, status_json, bid) == null);
+    try std.testing.expect(mgr.retainCliSession(bid) == null);
 }
