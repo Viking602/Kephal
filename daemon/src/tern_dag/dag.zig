@@ -2,6 +2,7 @@
 //! Replaces ~18,600 LOC of Go (`internal/tern/*`, `app/dag_*`, `app/board.go`, `cli/flow*`)
 //! with externalized `@embedFile assets.tern_studio_html` and a crisp scheduler core.
 const std = @import("std");
+const builtin = @import("builtin");
 const assets = @import("assets");
 const shared = @import("shared");
 const http = @import("../net/http.zig");
@@ -103,7 +104,8 @@ pub fn computeReadyNodesAlloc(a: Allocator, wf: Workflow) ![]usize {
 
 /// Execute a shell DAG node safely and return exit code + stdout.
 pub fn runShellNode(a: Allocator, cwd: []const u8, cmd: []const u8) !workspace.CommandOutput {
-    return workspace.runCommand(a, cwd, &.{ "/bin/sh", "-c", cmd });
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd.exe", "/d", "/c", cmd } else &.{ "/bin/sh", "-c", cmd };
+    return workspace.runCommand(a, cwd, argv);
 }
 
 /// Tern Studio Portal serving `@embedFile assets.tern_studio_html` behind a timing-safe Bearer/query token.
@@ -168,7 +170,7 @@ test "DAG topological validation, cycle rejection, ready-set scheduling, and Ter
     defer a.free(ready1);
     try std.testing.expectEqualSlices(usize, &.{1}, ready1);
 
-    const sh_out = try runShellNode(a, "/tmp", "echo DAG_SHELL_OK");
+    const sh_out = try runShellNode(a, "", "echo DAG_SHELL_OK");
     defer sh_out.deinit(a);
     try std.testing.expectEqual(@as(u8, 0), sh_out.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, sh_out.stdout, "DAG_SHELL_OK") != null);

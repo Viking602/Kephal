@@ -228,7 +228,7 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{
             "user32", "gdi32", "dwmapi", "imm32", "shell32", "comdlg32", "ole32", "advapi32", "ws2_32",
         }) |lib_name| {
-            platform.linkSystemLibrary(lib_name, .{});
+            platform.linkSystemLibrary(lib_name, .{ .use_pkg_config = .no });
         }
     } else if (os_tag == .macos) {
         platform.addCSourceFile(.{
@@ -298,7 +298,7 @@ pub fn build(b: *std.Build) void {
         });
         ui.addImport("kit_com", kit_com);
         app_mod.addImport("kit_com", kit_com);
-        ui.linkSystemLibrary("dwrite", .{});
+        ui.linkSystemLibrary("dwrite", .{ .use_pkg_config = .no });
         if (dynamic_ft) ui.addObjectFile(.{ .cwd_relative = import_lib });
         if (hb_prefix) |dir| ui.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dir, "lib", "libharfbuzz.a" }) });
     } else {

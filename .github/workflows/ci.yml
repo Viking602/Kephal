@@ -96,6 +96,12 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Install Linux daemon build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+
       - name: Test shared, daemon, browser-engine, and installer
         shell: bash
         run: |
@@ -131,7 +137,6 @@ jobs:
             libfreetype-dev \
             libharfbuzz-dev \
             libvulkan-dev \
-            vulkan-headers \
             pkg-config \
             desktop-file-utils
 
@@ -145,6 +150,8 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
+          # Use the runner image MSYS2 in C:\msys64; the build steps read C:\msys64\mingw64.
+          release: false
           update: true
           install: >-
             mingw-w64-x86_64-freetype

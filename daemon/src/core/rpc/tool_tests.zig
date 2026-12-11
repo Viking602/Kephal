@@ -727,6 +727,8 @@ fn setSettings(env: *Env, json: []const u8) !void {
 }
 
 test "bridge computer call_tool runs one tool on the driver" {
+    // The fake driver is a /bin/sh script. Windows cannot run it as a driver process.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const env = try Env.create(a, "/tmp/kephal-b1-computer-call");
     defer env.destroy();
