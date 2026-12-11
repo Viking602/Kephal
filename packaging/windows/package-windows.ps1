@@ -2,6 +2,7 @@ param(
     [switch]$Dev,
     [switch]$SkipBrowserBundle,
     [switch]$KeepZip,
+    [string]$Version = '',
     [string]$FreeTypePrefix = $env:KEPHAL_FREETYPE_PREFIX
 )
 
@@ -29,6 +30,20 @@ try {
     $stage = Join-Path $packageRoot $stageName
     $null = New-Item -ItemType Directory -Path $stage
 
+    # Resolve the semantic version before compiling binaries.
+    if (-not $Version) { $Version = $env:KEPHAL_VERSION }
+    if (-not $Version) {
+        try {
+            $exactTag = (git -C $source describe --tags --exact-match 2>$null | Out-String).Trim()
+            if ($exactTag) { $Version = $exactTag }
+        } catch {}
+    }
+    $Version = ($Version -replace '^[vV]', '').Trim()
+    if (-not $Version) { $Version = '0.2.0' }
+    Write-Host "Packaging Kephal $Version"
+    # scripts/build-gui-windows.ps1 reads KEPHAL_VERSION and passes it as -Dversion.
+    $env:KEPHAL_VERSION = $Version
+
     # 1. Build pure-Zig Vulkan GUI + runtime DLLs
     $guiArgs = @{ FreeTypePrefix = $FreeTypePrefix; OutputDirectory = $stage; GuiOnly = $true }
     if ($Dev) { $guiArgs.Dev = $true }
@@ -37,7 +52,7 @@ try {
     # 2. Build pure-Zig daemon/CLI/MCP launcher
     Push-Location (Join-Path $source 'daemon')
     try {
-        $daemonArgs = @('build', '-Doptimize=ReleaseFast', '-Dtarget=x86_64-windows-gnu', '-Dwindows-gui=true')
+        $daemonArgs = @('build', '-Doptimize=ReleaseFast', '-Dtarget=x86_64-windows-gnu', '-Dwindows-gui=true', "-Dversion=$Version")
         if ($Dev) { $daemonArgs += '-Ddev=true' }
         & $zig @daemonArgs
         if ($LASTEXITCODE -ne 0) { throw "$exeName build failed" }
@@ -131,7 +146,7 @@ try {
 
         Push-Location (Join-Path $source 'browser-engine')
         try {
-            & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu
+            & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu "-Dversion=$Version"
             if ($LASTEXITCODE -ne 0) { throw 'Zig browser-engine build failed' }
             Copy-Item -LiteralPath 'zig-out/bin/kephal-browser-engine.exe' -Destination (Join-Path $bundleDir 'kephal-browser-engine.exe') -Force
         } finally { Pop-Location }
@@ -158,11 +173,11 @@ try {
     $packerCli = Join-Path $packageRoot 'kephal-packer.exe'
     Push-Location (Join-Path $source 'installer')
     try {
-        & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu -Dwindows-gui=true
+        & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu -Dwindows-gui=true "-Dversion=$Version"
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer GUI stub build failed' }
         Copy-Item -LiteralPath 'zig-out/bin/kephal-installer.exe' -Destination $stubGui -Force
 
-        & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu
+        & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu "-Dversion=$Version"
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer packer build failed' }
         Copy-Item -LiteralPath 'zig-out/bin/kephal-installer.exe' -Destination $packerCli -Force
     } finally { Pop-Location }

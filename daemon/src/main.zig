@@ -39,7 +39,7 @@ pub const judge = @import("judge/judge.zig");
 pub const updater = @import("updater/updater.zig");
 pub const browser = @import("browser/browser.zig");
 
-pub const version = "0.2.0-zig";
+pub const version = @import("build_info.zig").version;
 
 /// Matches `gui/src/desktop/desktop.zig` build fingerprint (`release:<size>:<mtime_ns>`)
 /// so `kephal-gui` recognizes the running Zig daemon as up-to-date.
@@ -135,8 +135,9 @@ pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
 
-    const self_exe = std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), a) catch
-        try a.dupe(u8, if (raw_args.len > 0) raw_args[0] else "kephal-zig");
+    // Keep the sentinel type so `free` releases the same length that was allocated.
+    const self_exe: [:0]u8 = std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), a) catch
+        try a.dupeSentinel(u8, if (raw_args.len > 0) raw_args[0] else "kephal-zig", 0);
     defer a.free(self_exe);
 
     // Strip macOS Finder `-psn_*` argument just like Go `stripLaunchArgs`

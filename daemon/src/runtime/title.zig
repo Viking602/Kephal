@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
+const build_info = @import("../build_info.zig");
 const reg = @import("registry.zig");
 const core = reg.core;
 const executor = @import("executor.zig");
@@ -595,7 +596,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
     var stdin_f = child.stdin orelse return error.MissingStdin;
     var stdout_f = child.stdout orelse return error.MissingStdout;
 
-    try executor.writeJsonLine(io, &stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"0.2.0-zig\"},\"capabilities\":{\"experimentalApi\":true}}}");
+    try executor.writeJsonLine(io, &stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}");
 
     const State = struct {
         a: Allocator,

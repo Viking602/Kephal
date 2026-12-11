@@ -356,6 +356,8 @@ pub fn build(b: *std.Build) void {
     // ── Native GUI executables (release + isolated dev) ─────────────────────
     if (os_tag == .macos) app_mod.addRPathSpecial("@executable_path");
     if (os_tag == .linux) app_mod.addRPathSpecial("$ORIGIN");
+    const version = b.option([]const u8, "version", "Application version for the Windows version resource") orelse "0.2.0-zig";
+    addWindowsResource(b, app_mod, version, "Kephal", "kephal-gui.exe");
 
     const exe = b.addExecutable(.{ .name = "kephal-gui", .root_module = app_mod });
     if (os_tag == .windows) exe.subsystem = .windows;
@@ -408,4 +410,27 @@ pub fn build(b: *std.Build) void {
     } else {
         smoke_step.dependOn(&b.addFail("Live GPU smoke test requires Windows or macOS display session").step);
     }
+}
+
+/// Adds packaging/windows/kephal.rc (version info and icon). Non-Windows targets ignore it.
+fn addWindowsResource(b: *std.Build, mod: *std.Build.Module, version: []const u8, description: []const u8, file_name: []const u8) void {
+    var num = [4]u16{ 0, 0, 0, 0 };
+    var parts = std.mem.splitScalar(u8, version, '.');
+    for (&num) |*n| {
+        const part = parts.next() orelse break;
+        const end = std.mem.indexOfNone(u8, part, "0123456789") orelse part.len;
+        n.* = std.fmt.parseInt(u16, part[0..end], 10) catch 0;
+        if (end < part.len) break;
+    }
+    mod.addWin32ResourceFile(.{
+        .file = b.path("../packaging/windows/kephal.rc"),
+        .include_paths = &.{b.path("../packaging/windows")},
+        .flags = &.{
+            b.fmt("/dKEPHAL_VERSION_NUM={d},{d},{d},{d}", .{ num[0], num[1], num[2], num[3] }),
+            b.fmt("/dKEPHAL_FILE_VERSION_STR=\"{d}.{d}.{d}.{d}\"", .{ num[0], num[1], num[2], num[3] }),
+            b.fmt("/dKEPHAL_VERSION_STR=\"{s}\"", .{version}),
+            b.fmt("/dKEPHAL_FILE_DESCRIPTION=\"{s}\"", .{description}),
+            b.fmt("/dKEPHAL_ORIGINAL_FILENAME=\"{s}\"", .{file_name}),
+        },
+    });
 }

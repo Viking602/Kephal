@@ -114,6 +114,8 @@ fi
 APP_VERSION="${APP_VERSION#v}"
 APP_VERSION="${APP_VERSION#V}"
 APP_VERSION="${APP_VERSION:-0.2.0}"
+# scripts/build-gui-*.sh read KEPHAL_VERSION and pass it as -Dversion.
+export KEPHAL_VERSION="$APP_VERSION"
 
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 [[ "$OUT_DIR" == /* ]] || OUT_DIR="$PWD/$OUT_DIR"
@@ -138,7 +140,7 @@ mkdir -p "$USR_BIN" "$APPS_DIR" "$ICON_SCALABLE_DIR" "$LICENSES_DIR" "$DOCS_DIR"
 echo "Building pure-Zig ${BIN_NAME} (${APP_VERSION}, linux/${TARGET_ARCH})..."
 (
   cd "$ROOT/daemon"
-  "${ZIG:-zig}" build -Doptimize=ReleaseFast ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+  "${ZIG:-zig}" build -Doptimize=ReleaseFast "-Dversion=$APP_VERSION" ${DAEMON_FLAGS[@]+"${DAEMON_FLAGS[@]}"} ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
   cp -f "zig-out/bin/$BIN_NAME" "$USR_BIN/$BIN_NAME"
 )
 chmod 0755 "$USR_BIN/$BIN_NAME"
@@ -237,7 +239,7 @@ if [[ "$SKIP_BROWSER_BUNDLE" != "1" ]]; then
   echo "Building pure-Zig kephal-browser-engine sidecar (linux/${TARGET_ARCH})..."
   (
     cd "$ROOT/browser-engine"
-    "${ZIG:-zig}" build -Doptimize=ReleaseFast ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+    "${ZIG:-zig}" build -Doptimize=ReleaseFast "-Dversion=$APP_VERSION" ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
     cp -f "zig-out/bin/kephal-browser-engine" "$BUNDLE_DIR/kephal-browser-engine"
   )
   chmod 0755 "$BUNDLE_DIR/kephal-browser-engine"

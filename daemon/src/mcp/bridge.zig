@@ -3,6 +3,7 @@
 //! maintaining a single persistent IPC v2 connection (with automatic v1 fallback against legacy Go daemon).
 const std = @import("std");
 const shared = @import("shared");
+const build_info = @import("../build_info.zig");
 const Allocator = std.mem.Allocator;
 const tool_files = @import("tools/registry.zig");
 
@@ -167,7 +168,7 @@ pub const Bridge = struct {
             var sf = true;
             try rb.beginObject(self.allocator);
             try rb.fieldString(self.allocator, &sf, "name", self.mode.serverName());
-            try rb.fieldString(self.allocator, &sf, "version", "0.2.0");
+            try rb.fieldString(self.allocator, &sf, "version", build_info.version);
             try rb.endObject(self.allocator);
             if (self.mode == .workspace) {
                 try rb.fieldString(self.allocator, &rf, "instructions", workspace_instructions);

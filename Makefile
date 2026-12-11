@@ -16,6 +16,12 @@ endif
 
 # Default local builds use fast hybrid mode (<30s); pass OPT=ReleaseFast for full LLVM -O3.
 OPT ?= fast
+
+# Release version: KEPHAL_VERSION, else the exact git tag, without a leading v.
+# Empty means each build.zig keeps its default version.
+KEPHAL_VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null)
+VERSION := $(patsubst v%,%,$(patsubst V%,%,$(strip $(KEPHAL_VERSION))))
+VERSION_FLAG := $(if $(VERSION),-Dversion=$(VERSION))
 TEST_TIMEOUT ?= 60s
 
 ifeq ($(OPT),fast)
@@ -39,25 +45,25 @@ build-release:
 
 build-daemon:
 	mkdir -p bin
-	cd daemon && zig build -Doptimize=$(DAEMON_OPT)
+	cd daemon && zig build -Doptimize=$(DAEMON_OPT) $(VERSION_FLAG)
 	cp -f daemon/zig-out/bin/kephal bin/kephal
 
 build-browser-engine:
 	mkdir -p bin
-	cd browser-engine && zig build -Doptimize=ReleaseFast
+	cd browser-engine && zig build -Doptimize=ReleaseFast $(VERSION_FLAG)
 	cp -f browser-engine/zig-out/bin/kephal-browser-engine bin/kephal-browser-engine
 	cp -f browser-engine/zig-out/bin/kephal-browser-engine-helper bin/kephal-browser-engine-helper
 
 build-installer:
 	mkdir -p bin
-	cd installer && zig build -Doptimize=ReleaseFast
+	cd installer && zig build -Doptimize=ReleaseFast $(VERSION_FLAG)
 	cp -f installer/zig-out/bin/kephal-installer bin/kephal-installer
 
 build-gui:
 ifeq ($(UNAME_S),Darwin)
-	$(GUI_BUILD_ENV) /bin/sh scripts/build-gui-macos.sh --gui-only bin
+	$(GUI_BUILD_ENV) KEPHAL_VERSION=$(VERSION) /bin/sh scripts/build-gui-macos.sh --gui-only bin
 else ifeq ($(UNAME_S),Linux)
-	$(GUI_BUILD_ENV) /bin/sh scripts/build-gui-linux.sh --gui-only bin
+	$(GUI_BUILD_ENV) KEPHAL_VERSION=$(VERSION) /bin/sh scripts/build-gui-linux.sh --gui-only bin
 else
 	@echo "On Windows run: pwsh scripts/build-gui-windows.ps1"
 endif
