@@ -1722,8 +1722,21 @@ test "portable baseline JPEG decoder decodes 8x8 grayscale MCU and rejects trunc
     }
     try t.expectError(error.InvalidImage, decodePortable(a, jpeg[0 .. jpeg.len - 1]));
     // Ensure decode() and platform-specific decoders are semantically checked on all targets.
+    // decode() hands the pixel buffer to the caller, so each native success is compared and freed.
     if (builtin.os.tag == .linux) {
-        _ = decode(a, "RIFF\x16\x00\x00\x00WEBPVP8L\x09\x00\x00\x00\x2f\x00\x00\x00\x00\x88\x88\xfe\x07\x00") catch {};
-        _ = decode(a, jpeg) catch {};
+        if (decode(a, "RIFF\x16\x00\x00\x00WEBPVP8L\x09\x00\x00\x00\x2f\x00\x00\x00\x00\x88\x88\xfe\x07\x00")) |img| {
+            var webp = img;
+            defer webp.deinit(a);
+            try t.expectEqual(@as(u32, 1), webp.width);
+            try t.expectEqual(@as(u32, 1), webp.height);
+            try t.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, webp.pixels);
+        } else |_| {}
+        if (decode(a, jpeg)) |img| {
+            var native = img;
+            defer native.deinit(a);
+            try t.expectEqual(decoded.width, native.width);
+            try t.expectEqual(decoded.height, native.height);
+            try t.expectEqualSlices(u8, decoded.pixels, native.pixels);
+        } else |_| {}
     }
 }
