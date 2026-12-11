@@ -1,0 +1,1067 @@
+//! DAG run engine: owns the runs that are in flight, starts node work, and
+//! persists every state change.
+//!
+//! Data shape (see report b2-dag-engine.md):
+//!   - The store holds the truth: dag_runs (one row per run; snapshot_json is
+//!     the resolved workflow), dag_node_states (one row per node),
+//!     dag_node_attempts (one row per node attempt). Every Sched transition is
+//!     written before the lock is released.
+//!   - Memory holds only what a process needs: the Run (arena with the parsed
+//!     workflow, scheduler state) while it has live jobs or is active, and one
+//!     Job per running node (process group id, agent run id, cancel flag).
+//!   - A run that is not in memory is loaded from the store on demand
+//!     (resolve, resume, cancel after a restart).
+//!
+//! Locking: every function that touches Engine or Run state runs under
+//! daemon.actor_mu. RPC handlers already hold it. Worker threads take it
+//! when they report a result.
+const std = @import("std");
+const shared = @import("shared");
+const model = @import("model.zig");
+const sched = @import("sched.zig");
+const catalog = @import("catalog.zig");
+const dagstore = @import("../store/dag.zig");
+const workspace = @import("../workspace/workspace.zig");
+const Daemon = @import("../core/actor.zig").Daemon;
+const Store = @import("../store/db.zig").Store;
+const Allocator = std.mem.Allocator;
+
+pub const headless_project = "__dag_headless__";
+const summary_max = 4000;
+
+fn gio() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+pub fn nowSec() i64 {
+    return std.Io.Clock.real.now(gio()).toSeconds();
+}
+
+/// What a node attempt produced.
+pub const Outcome = union(enum) {
+    /// Selected port ("" = default) and summary text.
+    ok: struct { port: []const u8, summary: []const u8 },
+    failed: []const u8,
+    /// The node lost something it cannot recover alone; the run parks.
+    interrupted: struct { code: []const u8, msg: []const u8 },
+    cancelled,
+};
+
+/// Agent node input, copied out of the run so the worker needs no lock to read it.
+pub const AgentJob = struct {
+    project_id: []const u8,
+    cwd: []const u8,
+    title: []const u8,
+    runtime: []const u8,
+    model: []const u8,
+    effort: []const u8,
+    prompt: []const u8,
+    outputs: []const []const u8,
+    judge: bool,
+    timeout_sec: i64,
+};
+
+/// Agent result. Strings are allocated with the engine allocator; the engine frees them.
+pub const AgentResult = struct {
+    ok: bool,
+    text: []u8 = &.{},
+    err: []u8 = &.{},
+    thread_id: []u8 = &.{},
+    run_id: []u8 = &.{},
+    auth_lost: bool = false,
+    cancelled: bool = false,
+};
+
+/// The agent runner. The default runs a real agent turn through the daemon
+/// executor (thread.create + run.send). Tests replace it.
+pub const AgentFn = *const fn (eng: *Engine, job: *Job, req: AgentJob) AgentResult;
+
+pub const Job = struct {
+    eng: *Engine,
+    run: *Run,
+    node: usize,
+    attempt: u32,
+    arena: std.heap.ArenaAllocator,
+    exec: model.Exec,
+    // shell
+    argv: []const []const u8 = &.{},
+    script_path: []const u8 = "",
+    script_body: []const u8 = "",
+    cwd: []const u8 = "",
+    log_path: []const u8 = "",
+    env_extra: []const [2][]const u8 = &.{},
+    outputs: []const []const u8 = &.{},
+    timeout_sec: i64 = 0,
+    agent: ?AgentJob = null,
+    /// Process group of the shell node; 0 when no process is alive.
+    pgid: std.atomic.Value(i32) = .init(0),
+    cancel: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    timed_out: std.atomic.Value(bool) = .init(false),
+    /// Agent turn ids, set under actor_mu, read by stop() under actor_mu.
+    agent_run_id: []const u8 = "",
+
+    /// Stop the work: kill the whole process group of a shell node; an agent
+    /// worker sees the flag and cancels its turn.
+    pub fn stop(job: *Job) void {
+        job.cancel.store(true, .seq_cst);
+        killGroup(job.pgid.load(.seq_cst));
+    }
+};
+
+fn killGroup(pgid: i32) void {
+    if (pgid <= 0) return;
+    _ = std.c.kill(-pgid, std.c.SIG.KILL);
+}
+
+const NodeExtra = struct {
+    summary: []const u8 = "",
+    run_ref: []const u8 = "",
+    output_rel: []const u8 = "",
+    blocked_since: ?i64 = null,
+    job: ?*Job = null,
+};
+
+pub const Run = struct {
+    arena: std.heap.ArenaAllocator,
+    id: []const u8,
+    project_id: []const u8,
+    cwd: []const u8,
+    goal: []const u8,
+    run_dir: []const u8,
+    lead_agent: []const u8,
+    wf: model.Workflow,
+    g: sched.Graph,
+    nodes: []sched.NodeRun,
+    extra: []NodeExtra,
+    s: sched.Sched,
+    summary: []const u8 = "",
+    err_text: []const u8 = "",
+    ended_at: ?i64 = null,
+    deleted: bool = false,
+
+    fn liveJobs(r: *const Run) usize {
+        var n: usize = 0;
+        for (r.extra) |e| if (e.job != null) {
+            n += 1;
+        };
+        return n;
+    }
+
+    fn node(r: *const Run, i: usize) model.Node {
+        return r.wf.nodes.?[i];
+    }
+};
+
+pub const Engine = struct {
+    allocator: Allocator,
+    daemon: ?*Daemon = null,
+    runs: std.StringHashMapUnmanaged(*Run) = .empty,
+    workers: std.atomic.Value(u32) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    agent_fn: AgentFn = runAgentTurn,
+
+    /// Startup: park runs whose processes died with the last daemon.
+    pub fn attach(self: *Engine, d: *Daemon) void {
+        self.daemon = d;
+        dagstore.interruptOrphans(&d.store, nowSec()) catch {};
+    }
+
+    /// Shutdown: stop every node process, let the workers record the runs as
+    /// interrupted, then free memory. Must be called without actor_mu held.
+    pub fn deinit(self: *Engine) void {
+        self.stopping.store(true, .release);
+        if (self.daemon) |d| {
+            {
+                d.actor_mu.lockUncancelable(gio());
+                defer d.actor_mu.unlock(gio());
+                var it = self.runs.valueIterator();
+                while (it.next()) |r| for (r.*.extra) |e| if (e.job) |j| j.stop();
+            }
+            while (self.workers.load(.acquire) != 0) gio().sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+        var it = self.runs.valueIterator();
+        while (it.next()) |r| self.freeRun(r.*);
+        self.runs.deinit(self.allocator);
+    }
+
+    fn store(self: *Engine) *Store {
+        return &self.daemon.?.store;
+    }
+
+    fn dataDir(self: *Engine) []const u8 {
+        return self.daemon.?.data_dir;
+    }
+
+    fn freeRun(self: *Engine, r: *Run) void {
+        r.arena.deinit();
+        self.allocator.destroy(r);
+    }
+
+    // ── start ──────────────────────────────────────────────────────────
+
+    pub const StartSpec = struct {
+        kind: []const u8 = "flow",
+        workflow_json: []const u8,
+        project_id: []const u8 = "",
+        cwd: []const u8 = "",
+        goal: []const u8 = "",
+        lead_agent: []const u8 = "",
+        caller_kind: []const u8 = "gui",
+        caller_pane_id: []const u8 = "",
+    };
+
+    /// Create, persist and start a run. Returns the run id, allocated with `ra`.
+    pub fn start(self: *Engine, ra: Allocator, spec: StartSpec) ![]u8 {
+        const a = self.allocator;
+        var id_buf: [32]u8 = undefined;
+        var id_len: usize = 0;
+        {
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            var wf = std.json.parseFromSliceLeaky(model.Workflow, aa, spec.workflow_json, parse_opts) catch return error.InvalidParams;
+            // Resolve plugin nodes now, so a resume after restart runs the same code.
+            if (wf.nodes) |nodes| {
+                const copy = try aa.dupe(model.Node, nodes);
+                for (copy) |*n| try self.resolvePlugin(aa, n);
+                wf.nodes = copy;
+            }
+            _ = sched.Graph.build(aa, wf) catch return error.InvalidParams;
+            var rnd: [8]u8 = undefined;
+            gio().randomSecure(&rnd) catch @memset(&rnd, 0x5a);
+            const id = try std.fmt.bufPrint(&id_buf, "dag-{s}", .{&std.fmt.bytesToHex(rnd, .lower)});
+            id_len = id.len;
+            const run_dir = try self.runDirAlloc(aa, id);
+            std.Io.Dir.cwd().createDirPath(gio(), run_dir) catch return error.RunDirFailed;
+            const cwd = if (spec.cwd.len > 0) spec.cwd else (try self.projectPathAlloc(aa, spec.project_id)) orelse run_dir;
+            const snapshot = try std.json.Stringify.valueAlloc(aa, wf, model.stringify_options);
+            const props = try std.json.Stringify.valueAlloc(aa, .{ .lead_agent = spec.lead_agent }, .{});
+            const now = nowSec();
+            const st = self.store();
+            dagstore.begin(st);
+            defer dagstore.commit(st);
+            try dagstore.insertRun(st, .{
+                .id = id,
+                .kind = spec.kind,
+                .workflow_id = wf.id,
+                .workflow_name = if (wf.name.len > 0) wf.name else wf.id,
+                .project_id = spec.project_id,
+                .cwd = cwd,
+                .goal = spec.goal,
+                .props_json = props,
+                .snapshot_json = snapshot,
+                .state = "pending",
+                .run_dir = run_dir,
+                .caller_kind = spec.caller_kind,
+                .caller_pane_id = spec.caller_pane_id,
+                .human_timeout_sec = if (wf.human_timeout_sec > 0) wf.human_timeout_sec else 300,
+                .now = now,
+            });
+            for (wf.nodes.?) |n| try dagstore.upsertNode(st, id, .{ .node_id = n.id, .state = "pending", .attempts = 0, .iterations = 0, .last_ports_json = "[]", .last_summary = "", .last_run_id = "", .last_output_rel = "", .blocked_since = null }, now);
+        }
+        const id = id_buf[0..id_len];
+        const r = try self.get(id);
+        defer self.gc(r);
+        r.s.start() catch return error.InvalidState;
+        self.pump(r);
+        return ra.dupe(u8, id);
+    }
+
+    /// The in-memory run, loaded from the store when needed.
+    pub fn get(self: *Engine, id: []const u8) !*Run {
+        if (self.runs.get(id)) |r| return r;
+        return self.load(id);
+    }
+
+    const RunRow = struct {
+        id: []const u8 = "",
+        project_id: []const u8 = "",
+        cwd: []const u8 = "",
+        goal: []const u8 = "",
+        props_json: []const u8 = "{}",
+        snapshot_json: []const u8 = "{}",
+        state: []const u8 = "",
+        summary: []const u8 = "",
+        run_dir: []const u8 = "",
+        @"error": []const u8 = "",
+        ended_at: ?i64 = null,
+    };
+    const NodeRow = struct {
+        node_id: []const u8 = "",
+        state: []const u8 = "",
+        attempts: i64 = 0,
+        iterations: i64 = 0,
+        last_ports_json: []const u8 = "[]",
+        last_summary: []const u8 = "",
+        last_run_id: []const u8 = "",
+        last_output_rel: []const u8 = "",
+        blocked_since: ?i64 = null,
+    };
+
+    fn load(self: *Engine, id: []const u8) !*Run {
+        const a = self.allocator;
+        const st = self.store();
+        const row_json = (try dagstore.runJsonAlloc(st, a, id)) orelse return error.NotFound;
+        defer a.free(row_json);
+        const nodes_json = try dagstore.nodesJsonAlloc(st, a, id);
+        defer a.free(nodes_json);
+        const r = try a.create(Run);
+        errdefer a.destroy(r);
+        r.arena = .init(a);
+        errdefer r.arena.deinit();
+        const aa = r.arena.allocator();
+        const row = try std.json.parseFromSliceLeaky(RunRow, aa, row_json, parse_opts);
+        const wf = try std.json.parseFromSliceLeaky(model.Workflow, aa, row.snapshot_json, parse_opts);
+        const g = try sched.Graph.build(aa, wf);
+        const nodes = try aa.alloc(sched.NodeRun, g.len());
+        @memset(nodes, .{});
+        const extra = try aa.alloc(NodeExtra, g.len());
+        @memset(extra, .{});
+        const rows = try std.json.parseFromSliceLeaky([]const NodeRow, aa, nodes_json, parse_opts);
+        for (rows) |nr| {
+            const i = g.indexOf(nr.node_id) orelse continue;
+            nodes[i] = .{
+                .state = std.meta.stringToEnum(sched.NodeState, nr.state) orelse .pending,
+                .attempts = @intCast(@max(0, nr.attempts)),
+                .iterations = @intCast(@max(0, nr.iterations)),
+                .port = portFromJson(aa, g.outputs[i], nr.last_ports_json),
+            };
+            extra[i] = .{ .summary = nr.last_summary, .run_ref = nr.last_run_id, .output_rel = nr.last_output_rel, .blocked_since = nr.blocked_since };
+        }
+        const Props = struct { lead_agent: []const u8 = "" };
+        const props = std.json.parseFromSliceLeaky(Props, aa, row.props_json, parse_opts) catch Props{};
+        r.* = .{
+            .arena = r.arena,
+            .id = row.id,
+            .project_id = row.project_id,
+            .cwd = row.cwd,
+            .goal = row.goal,
+            .run_dir = row.run_dir,
+            .lead_agent = props.lead_agent,
+            .wf = wf,
+            .g = g,
+            .nodes = nodes,
+            .extra = extra,
+            .s = .{ .g = undefined, .nodes = nodes, .state = std.meta.stringToEnum(sched.RunState, row.state) orelse .interrupted },
+            .summary = row.summary,
+            .err_text = row.@"error",
+            .ended_at = row.ended_at,
+        };
+        r.s.g = &r.g;
+        try self.runs.put(a, r.id, r);
+        return r;
+    }
+
+    /// Free a run that no longer needs memory: not active and no live job.
+    pub fn gc(self: *Engine, r: *Run) void {
+        if (!r.deleted and r.s.state.isActive()) return;
+        if (r.liveJobs() != 0) return;
+        _ = self.runs.remove(r.id);
+        self.freeRun(r);
+    }
+
+    // ── transitions (all under actor_mu) ───────────────────────────────
+
+    pub fn cancel(self: *Engine, id: []const u8) !void {
+        const r = try self.get(id);
+        defer self.gc(r);
+        r.s.cancel() catch return error.InvalidState;
+        if (r.err_text.len == 0) r.err_text = "cancelled";
+        for (r.nodes, 0..) |n, i| if (n.state == .cancelled and r.g.exec[i] == .human and r.extra[i].blocked_since != null) {
+            r.extra[i].blocked_since = null;
+            dagstore.finishAttempt(self.store(), r.id, r.g.ids[i], n.attempts, .{ .state = "cancelled" }, nowSec()) catch {};
+        };
+        self.pump(r);
+    }
+
+    pub fn resumeRun(self: *Engine, id: []const u8) !void {
+        const r = try self.get(id);
+        defer self.gc(r);
+        // A node process of the stopped attempt may still be exiting; a new
+        // attempt must not share its slot.
+        if (r.liveJobs() != 0) return error.Busy;
+        r.s.resumeRun() catch return error.InvalidState;
+        r.err_text = "";
+        r.ended_at = null;
+        self.pump(r);
+    }
+
+    /// Resolve a human gate. `decision` is a port name of the gate, or
+    /// approve/reject words that map to its first/second port.
+    pub fn resolve(self: *Engine, id: []const u8, node_id: []const u8, decision: []const u8) !void {
+        const r = try self.get(id);
+        defer self.gc(r);
+        const i = if (node_id.len > 0)
+            r.g.indexOf(node_id) orelse return error.NotFound
+        else for (r.nodes, 0..) |n, k| {
+            if (n.state == .waiting_human) break k;
+        } else return error.InvalidState;
+        if (r.nodes[i].state != .waiting_human) return error.InvalidState;
+        const port = mapDecision(r.g.outputs[i], decision);
+        r.s.finish(i, port) catch |e| return switch (e) {
+            error.InvalidPort => error.InvalidParams,
+            else => error.InvalidState,
+        };
+        const ra = r.arena.allocator();
+        const chosen = r.nodes[i].port orelse "";
+        r.extra[i].blocked_since = null;
+        r.extra[i].summary = try std.fmt.allocPrint(ra, "resolved: {s}", .{chosen});
+        const ports = try std.json.Stringify.valueAlloc(ra, &[_][]const u8{chosen}, .{});
+        dagstore.finishAttempt(self.store(), r.id, r.g.ids[i], r.nodes[i].attempts, .{ .state = "done", .selected_ports_json = ports, .summary = r.extra[i].summary }, nowSec()) catch {};
+        self.pump(r);
+    }
+
+    /// Remove a run and its files. A live run is stopped first.
+    pub fn delete(self: *Engine, id: []const u8) !void {
+        const a = self.allocator;
+        const st = self.store();
+        const row_json = (try dagstore.runJsonAlloc(st, a, id)) orelse return error.NotFound;
+        defer a.free(row_json);
+        const row = try std.json.parseFromSlice(RunRow, a, row_json, parse_opts);
+        defer row.deinit();
+        if (self.runs.get(id)) |r| {
+            r.s.cancel() catch {};
+            self.stopJobs(r);
+            r.deleted = true;
+            self.gc(r);
+        }
+        try dagstore.deleteRun(st, id);
+        if (row.value.run_dir.len > 0 and std.mem.indexOf(u8, row.value.run_dir, "dag") != null)
+            std.Io.Dir.cwd().deleteTree(gio(), row.value.run_dir) catch {};
+        self.notify(id);
+    }
+
+    fn stopJobs(_: *Engine, r: *Run) void {
+        for (r.extra) |e| if (e.job) |j| j.stop();
+    }
+
+    /// Dispatch ready nodes until nothing changes, then persist.
+    fn pump(self: *Engine, r: *Run) void {
+        if (self.stopping.load(.acquire) and r.s.state.isActive()) {
+            r.s.interrupt(null, "daemon_stopped") catch {};
+        }
+        const st = self.store();
+        while (r.s.state == .running or r.s.state == .waiting_human) {
+            const idx = r.s.dispatch(self.allocator) catch break;
+            defer self.allocator.free(idx);
+            if (idx.len == 0) break;
+            const now = nowSec();
+            const ra = r.arena.allocator();
+            for (idx) |i| {
+                const attempt = r.nodes[i].attempts;
+                r.extra[i].output_rel = std.fmt.allocPrint(ra, "{s}/{d}.log", .{ safeName(ra, r.g.ids[i]), attempt }) catch "";
+                r.extra[i].run_ref = "";
+                dagstore.insertAttempt(st, r.id, r.g.ids[i], attempt, r.nodes[i].iterations, r.extra[i].output_rel, now) catch {};
+                if (r.g.exec[i] == .human) {
+                    r.extra[i].blocked_since = now;
+                    continue;
+                }
+                self.startJob(r, i) catch |e| {
+                    r.err_text = std.fmt.allocPrint(ra, "node {s}: cannot start: {s}", .{ r.g.ids[i], @errorName(e) }) catch "cannot start node";
+                    dagstore.finishAttempt(st, r.id, r.g.ids[i], attempt, .{ .state = "failed", .err = r.err_text }, now) catch {};
+                    r.s.fail(i, "start_failed") catch {};
+                    break;
+                };
+            }
+        }
+        if (!r.s.state.isActive()) self.stopJobs(r);
+        if (r.s.state.isTerminal() and r.ended_at == null) r.ended_at = nowSec();
+        self.persist(r);
+    }
+
+    fn persist(self: *Engine, r: *Run) void {
+        if (r.deleted) return;
+        const st = self.store();
+        const ra = r.arena.allocator();
+        const now = nowSec();
+        var term: std.ArrayList([]const u8) = .empty;
+        for (r.nodes, 0..) |n, i| if (n.state == .done) {
+            const p = n.port orelse continue;
+            const routed = for (r.g.edges) |e| {
+                if (e.from == i and (e.port.len == 0 or std.mem.eql(u8, e.port, p))) break true;
+            } else false;
+            if (!routed and p.len > 0 and !sched.contains(term.items, p)) term.append(ra, p) catch {};
+        };
+        const term_json = std.json.Stringify.valueAlloc(ra, term.items, .{}) catch "[]";
+        dagstore.begin(st);
+        dagstore.updateRun(st, r.id, @tagName(r.s.state), r.summary, if (r.s.state == .completed) "" else r.err_text, term_json, r.ended_at, now) catch {};
+        for (r.nodes, 0..) |n, i| {
+            const ports = if (n.port) |p| (std.json.Stringify.valueAlloc(ra, &[_][]const u8{p}, .{}) catch "[]") else "[]";
+            dagstore.upsertNode(st, r.id, .{
+                .node_id = r.g.ids[i],
+                .state = @tagName(n.state),
+                .attempts = n.attempts,
+                .iterations = n.iterations,
+                .last_ports_json = ports,
+                .last_summary = r.extra[i].summary,
+                .last_run_id = r.extra[i].run_ref,
+                .last_output_rel = r.extra[i].output_rel,
+                .blocked_since = if (n.state == .waiting_human) r.extra[i].blocked_since else null,
+            }, now) catch {};
+        }
+        dagstore.commit(st);
+        self.notify(r.id);
+    }
+
+    /// Tell clients a run changed; GUI reloads the studio on "dag*" events
+    /// (gui/src/desktop/data.zig:1300).
+    fn notify(self: *Engine, run_id: []const u8) void {
+        const d = self.daemon.?;
+        _ = d.store.emitEvent("DAGRunUpdated", "dag", "", run_id, 0, null) catch {};
+        var active: i64 = 0;
+        var it = self.runs.valueIterator();
+        while (it.next()) |r| if (!r.*.deleted and r.*.s.state.isActive()) {
+            active += 1;
+        };
+        d.active_dag_runs.store(active, .release);
+        d.event_cv.broadcast(gio());
+    }
+
+    // ── jobs ───────────────────────────────────────────────────────────
+
+    fn startJob(self: *Engine, r: *Run, i: usize) !void {
+        const a = self.allocator;
+        const j = try a.create(Job);
+        j.* = .{ .eng = self, .run = r, .node = i, .attempt = r.nodes[i].attempts, .arena = .init(a), .exec = r.g.exec[i] };
+        errdefer {
+            j.arena.deinit();
+            a.destroy(j);
+        }
+        const ja = j.arena.allocator();
+        const n = r.node(i);
+        j.cwd = r.cwd;
+        j.outputs = r.g.outputs[i];
+        j.timeout_sec = n.timeout_sec;
+        j.log_path = try std.fs.path.join(ja, &.{ r.run_dir, r.extra[i].output_rel });
+        switch (j.exec) {
+            .shell => {
+                const node_dir = std.fs.path.dirname(j.log_path) orelse r.run_dir;
+                if (n.script_body) |body| {
+                    j.script_body = body;
+                    j.script_path = try std.fs.path.join(ja, &.{ node_dir, std.fs.path.basename(n.script_name orelse "script.sh") });
+                }
+                if (n.prompt.len > 0) {
+                    j.argv = try ja.dupe([]const u8, &.{ "/bin/sh", "-c", n.prompt });
+                } else if (n.command) |cmd| if (cmd.len > 0) {
+                    const argv = try ja.dupe([]const u8, cmd);
+                    if (n.script_name) |sn| for (argv) |*arg| {
+                        if (std.mem.eql(u8, arg.*, sn) or (std.mem.startsWith(u8, arg.*, "./") and std.mem.eql(u8, arg.*[2..], sn))) arg.* = j.script_path;
+                    };
+                    j.argv = argv;
+                };
+                if (j.argv.len == 0 and j.script_path.len > 0) j.argv = try ja.dupe([]const u8, &.{ "/bin/sh", j.script_path });
+                if (j.argv.len == 0) return error.NoCommand;
+                const props = if (n.prop_values) |pv| try std.json.Stringify.valueAlloc(ja, pv, .{}) else "{}";
+                j.env_extra = try ja.dupe([2][]const u8, &.{
+                    .{ "KEPHAL_DAG_RUN_ID", r.id },
+                    .{ "KEPHAL_DAG_NODE_ID", n.id },
+                    .{ "KEPHAL_DAG_GOAL", r.goal },
+                    .{ "KEPHAL_NODE_PROPS_JSON", props },
+                });
+            },
+            .agent, .judge => {
+                const runtime = if (n.runner.len > 0 and !std.ascii.eqlIgnoreCase(n.runner, "agent")) n.runner else if (r.lead_agent.len > 0) r.lead_agent else "codex";
+                j.agent = .{
+                    .project_id = r.project_id,
+                    .cwd = r.cwd,
+                    .title = if (n.title.len > 0) n.title else n.id,
+                    .runtime = runtime,
+                    .model = n.model,
+                    .effort = n.effort,
+                    .prompt = try buildPrompt(ja, r, i),
+                    .outputs = j.outputs,
+                    .judge = j.exec == .judge,
+                    .timeout_sec = n.timeout_sec,
+                };
+            },
+            .human => unreachable,
+        }
+        _ = self.workers.fetchAdd(1, .acq_rel);
+        const t = std.Thread.spawn(.{}, workerMain, .{j}) catch |e| {
+            _ = self.workers.fetchSub(1, .acq_rel);
+            return e;
+        };
+        t.detach();
+        r.extra[i].job = j;
+    }
+
+    fn onJobDone(self: *Engine, j: *Job, outcome: Outcome, thread_id: []const u8, agent_run_id: []const u8) void {
+        const d = self.daemon.?;
+        d.actor_mu.lockUncancelable(gio());
+        defer d.actor_mu.unlock(gio());
+        const r = j.run;
+        const i = j.node;
+        if (r.extra[i].job == j) r.extra[i].job = null;
+        defer self.gc(r);
+        if (r.deleted) return;
+        const ra = r.arena.allocator();
+        const now = nowSec();
+        const st = self.store();
+        const id = r.g.ids[i];
+        if (agent_run_id.len > 0) r.extra[i].run_ref = ra.dupe(u8, agent_run_id) catch "";
+        var end: dagstore.AttemptEnd = .{ .state = "cancelled", .thread_id = thread_id, .run_id = agent_run_id };
+        switch (outcome) {
+            .ok => |ok| {
+                end.state = "done";
+                end.summary = ok.summary;
+                end.selected_ports_json = std.json.Stringify.valueAlloc(ra, &[_][]const u8{ok.port}, .{}) catch "[]";
+            },
+            .failed => |msg| {
+                end.state = "failed";
+                end.err = msg;
+            },
+            .interrupted => |x| {
+                end.state = "interrupted";
+                end.err = x.msg;
+            },
+            .cancelled => {},
+        }
+        dagstore.finishAttempt(st, r.id, id, j.attempt, end, now) catch {};
+        const current = r.s.state.isActive() and r.nodes[i].state == .running and r.nodes[i].attempts == j.attempt;
+        if (!current) {
+            self.persist(r);
+            return;
+        }
+        switch (outcome) {
+            .ok => |ok| {
+                r.extra[i].summary = ra.dupe(u8, ok.summary) catch "";
+                if (ok.summary.len > 0) r.summary = r.extra[i].summary;
+                r.s.finish(i, ok.port) catch {
+                    r.err_text = std.fmt.allocPrint(ra, "node {s} selected undeclared port \"{s}\"", .{ id, ok.port }) catch "invalid port";
+                    r.s.fail(i, "invalid_port") catch {};
+                };
+            },
+            .failed => |msg| {
+                r.extra[i].summary = ra.dupe(u8, msg) catch "";
+                r.err_text = std.fmt.allocPrint(ra, "node {s}: {s}", .{ id, msg }) catch "node failed";
+                r.s.fail(i, "node_failed") catch {};
+            },
+            .interrupted => |x| {
+                r.err_text = std.fmt.allocPrint(ra, "node {s}: {s}", .{ id, x.msg }) catch "interrupted";
+                r.s.interrupt(i, x.code) catch {};
+            },
+            .cancelled => {
+                r.err_text = "daemon stopped";
+                r.s.interrupt(i, "daemon_stopped") catch {};
+            },
+        }
+        self.pump(r);
+    }
+
+    fn runDirAlloc(self: *Engine, a: Allocator, id: []const u8) ![]u8 {
+        const dd = self.dataDir();
+        if (std.mem.eql(u8, dd, ":memory:")) return std.fs.path.join(a, &.{ "/tmp", "kephal-dag", id });
+        return std.fs.path.join(a, &.{ dd, "dag", "runs", id });
+    }
+
+    fn projectPathAlloc(self: *Engine, a: Allocator, project_id: []const u8) !?[]const u8 {
+        if (project_id.len == 0) return null;
+        const raw = (try self.store().getProjectJsonAlloc(project_id)) orelse return null;
+        defer self.store().allocator.free(raw);
+        const P = struct { Path: []const u8 = "" };
+        const p = std.json.parseFromSliceLeaky(P, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+        return if (p.Path.len > 0) p.Path else null;
+    }
+
+    /// Copy the plugin runner of a node into the node itself.
+    fn resolvePlugin(self: *Engine, a: Allocator, n: *model.Node) !void {
+        if (n.plugin_id.len == 0) return;
+        if (n.command != null or n.script_body != null) return;
+        const raw = (try catalog.loadAlloc(a, self.dataDir(), .nodes, n.plugin_id)) orelse return;
+        const plug = std.json.parseFromSliceLeaky(model.Plugin, a, raw, shared.protocol.parse_options) catch return;
+        applyPlugin(n, plug);
+    }
+};
+
+pub fn applyPlugin(n: *model.Node, plug: model.Plugin) void {
+    if (n.kind.len == 0 and plug.runner.kind.len > 0) n.kind = plug.runner.kind;
+    if (n.runner.len == 0 and plug.runner.runtime.len > 0) n.runner = plug.runner.runtime;
+    if (n.outputs == null) n.outputs = plug.outputs;
+    if (n.model.len == 0) n.model = plug.runner.model;
+    if (n.effort.len == 0) n.effort = plug.runner.effort;
+    if (n.title.len == 0) n.title = plug.name;
+    n.command = plug.runner.command;
+    if (plug.script_body.len > 0) {
+        n.script_body = plug.script_body;
+        n.script_name = if (plug.script_name.len > 0) plug.script_name else "script.sh";
+    }
+}
+
+const parse_opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+
+fn portFromJson(a: Allocator, outputs: []const []const u8, raw: []const u8) ?[]const u8 {
+    const ports = std.json.parseFromSliceLeaky([]const []const u8, a, raw, parse_opts) catch return null;
+    if (ports.len == 0) return null;
+    for (outputs) |o| if (std.mem.eql(u8, o, ports[0])) return o;
+    return if (ports[0].len == 0) "" else null;
+}
+
+fn mapDecision(outputs: []const []const u8, decision: []const u8) []const u8 {
+    const d = std.mem.trim(u8, decision, " \t\r\n");
+    for (outputs) |o| if (std.mem.eql(u8, o, d)) return o;
+    const yes = [_][]const u8{ "approve", "approved", "accept", "yes", "ok", "pass" };
+    const no = [_][]const u8{ "reject", "rejected", "revise", "no", "deny", "fail" };
+    for (yes) |w| if (std.ascii.eqlIgnoreCase(d, w)) return if (outputs.len > 0) outputs[0] else "";
+    for (no) |w| if (std.ascii.eqlIgnoreCase(d, w)) return if (outputs.len > 1) outputs[1] else d;
+    return d;
+}
+
+fn safeName(a: Allocator, id: []const u8) []const u8 {
+    const out = a.dupe(u8, id) catch return "node";
+    for (out) |*c| if (!(std.ascii.isAlphanumeric(c.*) or c.* == '-' or c.* == '_' or c.* == '.')) {
+        c.* = '_';
+    };
+    if (out.len == 0 or out[0] == '.') return "node";
+    return out;
+}
+
+fn buildPrompt(a: Allocator, r: *Run, i: usize) ![]const u8 {
+    const n = r.node(i);
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "You run the node \"{s}\" of the workflow \"{s}\".\n", .{ if (n.title.len > 0) n.title else n.id, if (r.wf.name.len > 0) r.wf.name else r.wf.id });
+    if (r.goal.len > 0) try out.print(a, "\nGoal:\n{s}\n", .{r.goal});
+    const task = if (n.prompt.len > 0) n.prompt else if (n.desc.len > 0) n.desc else n.title;
+    if (task.len > 0) try out.print(a, "\nTask:\n{s}\n", .{task});
+    var header = false;
+    for (r.g.edges) |e| if (!e.back and e.to == i and r.nodes[e.from].state == .done and r.extra[e.from].summary.len > 0) {
+        if (!header) try out.appendSlice(a, "\nResults of the previous nodes:\n");
+        header = true;
+        try out.print(a, "- {s}: {s}\n", .{ r.g.ids[e.from], r.extra[e.from].summary });
+    };
+    const outs = r.g.outputs[i];
+    if (outs.len > 1 or r.g.exec[i] == .judge) {
+        try out.appendSlice(a, "\nEnd your reply with one last line of JSON: {\"port\":\"<port>\",\"summary\":\"<one sentence>\"}. Valid ports:");
+        for (outs) |o| try out.print(a, " {s}", .{o});
+        try out.append(a, '\n');
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// A last non-empty line of the form {"port":"x","summary":"..."} selects the port.
+pub fn lastLinePort(a: Allocator, text: []const u8) ?struct { port: []const u8, summary: []const u8 } {
+    var it = std.mem.splitBackwardsScalar(u8, text, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0) continue;
+        if (line[0] != '{' or line[line.len - 1] != '}') return null;
+        const P = struct { port: []const u8 = "", ports: ?[]const []const u8 = null, summary: []const u8 = "" };
+        const p = std.json.parseFromSliceLeaky(P, a, line, parse_opts) catch return null;
+        const port = if (p.port.len > 0) p.port else if (p.ports) |ps| (if (ps.len > 0) ps[0] else "") else "";
+        if (port.len == 0) return null;
+        return .{ .port = port, .summary = p.summary };
+    }
+    return null;
+}
+
+fn tail(text: []const u8, max: usize) []const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    if (t.len <= max) return t;
+    var start = t.len - max;
+    while (start < t.len and (t[start] & 0xC0) == 0x80) start += 1;
+    return t[start..];
+}
+
+/// Pick the output port of a finished shell process.
+fn shellOutcome(a: Allocator, outputs: []const []const u8, out_text: []const u8, code: u8) Outcome {
+    if (code == 126 or code == 127) return .{ .failed = std.fmt.allocPrint(a, "command not runnable (exit {d}): {s}", .{ code, tail(out_text, 400) }) catch "command not runnable" };
+    if (lastLinePort(a, out_text)) |p| {
+        if (outputs.len > 0 and !sched.contains(outputs, p.port))
+            return .{ .failed = std.fmt.allocPrint(a, "selected undeclared port \"{s}\"", .{p.port}) catch "undeclared port" };
+        return .{ .ok = .{ .port = p.port, .summary = if (p.summary.len > 0) p.summary else tail(out_text, summary_max) } };
+    }
+    const summary = tail(out_text, summary_max);
+    if (code == 0) return .{ .ok = .{ .port = if (outputs.len > 0) outputs[0] else "", .summary = summary } };
+    if (outputs.len >= 2) return .{ .ok = .{ .port = outputs[1], .summary = summary } };
+    return .{ .failed = std.fmt.allocPrint(a, "exited with code {d}: {s}", .{ code, tail(out_text, 400) }) catch "exited with error" };
+}
+
+fn workerMain(j: *Job) void {
+    const eng = j.eng;
+    var thread_id: []const u8 = "";
+    var agent_run: []const u8 = "";
+    const outcome: Outcome = switch (j.exec) {
+        .shell => runShell(j),
+        .agent, .judge => blk: {
+            const res = eng.agent_fn(eng, j, j.agent.?);
+            const ja = j.arena.allocator();
+            defer {
+                eng.allocator.free(res.text);
+                eng.allocator.free(res.err);
+                eng.allocator.free(res.thread_id);
+                eng.allocator.free(res.run_id);
+            }
+            thread_id = ja.dupe(u8, res.thread_id) catch "";
+            agent_run = ja.dupe(u8, res.run_id) catch "";
+            if (res.cancelled or j.cancel.load(.seq_cst)) break :blk .cancelled;
+            const err = ja.dupe(u8, res.err) catch "";
+            if (res.auth_lost) break :blk .{ .interrupted = .{ .code = "auth_expired", .msg = err } };
+            if (!res.ok) break :blk .{ .failed = if (err.len > 0) err else "agent turn failed" };
+            const text = ja.dupe(u8, res.text) catch "";
+            if (lastLinePort(ja, text)) |p| {
+                if (j.outputs.len > 0 and !sched.contains(j.outputs, p.port)) break :blk .{ .failed = std.fmt.allocPrint(ja, "selected undeclared port \"{s}\"", .{p.port}) catch "undeclared port" };
+                break :blk .{ .ok = .{ .port = p.port, .summary = if (p.summary.len > 0) p.summary else tail(text, summary_max) } };
+            }
+            if (j.exec == .judge and j.outputs.len > 1) break :blk .{ .failed = "judge did not select a port" };
+            break :blk .{ .ok = .{ .port = if (j.outputs.len > 0) j.outputs[0] else "", .summary = tail(text, summary_max) } };
+        },
+        .human => unreachable,
+    };
+    eng.onJobDone(j, outcome, thread_id, agent_run);
+    j.arena.deinit();
+    eng.allocator.destroy(j);
+    _ = eng.workers.fetchSub(1, .acq_rel);
+}
+
+fn watchdog(j: *Job, deadline_ms: i64) void {
+    const io = gio();
+    while (!j.done.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline_ms) {
+            j.timed_out.store(true, .release);
+            killGroup(j.pgid.load(.seq_cst));
+            return;
+        }
+        io.sleep(.fromMilliseconds(50), .awake) catch return;
+    }
+}
+
+fn runShell(j: *Job) Outcome {
+    const ja = j.arena.allocator();
+    if (j.cancel.load(.seq_cst)) return .cancelled;
+    const fail = struct {
+        fn f(a: Allocator, what: []const u8, e: anyerror) Outcome {
+            return .{ .failed = std.fmt.allocPrint(a, "{s}: {s}", .{ what, @errorName(e) }) catch what };
+        }
+    }.f;
+    var threaded = std.Io.Threaded.init(ja, .{ .environ = workspace.processEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+    if (std.fs.path.dirname(j.log_path)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch |e| return fail(ja, "create node dir", e);
+    if (j.script_path.len > 0) std.Io.Dir.cwd().writeFile(io, .{ .sub_path = j.script_path, .data = j.script_body }) catch |e| return fail(ja, "write script", e);
+    var env = workspace.processEnviron().createMap(ja) catch |e| return fail(ja, "environment", e);
+    for (j.env_extra) |kv| env.put(kv[0], kv[1]) catch {};
+    const log = std.Io.Dir.cwd().createFile(io, j.log_path, .{ .truncate = true }) catch |e| return fail(ja, "create log", e);
+    var child = std.process.spawn(io, .{
+        .argv = j.argv,
+        .cwd = .{ .path = j.cwd },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .{ .file = log },
+        .stderr = .{ .file = log },
+        .pgid = 0,
+    }) catch |e| {
+        log.close(io);
+        return fail(ja, "spawn", e);
+    };
+    log.close(io);
+    const pid: i32 = @intCast(child.id.?);
+    j.pgid.store(pid, .seq_cst);
+    if (j.cancel.load(.seq_cst)) killGroup(pid);
+    var wd: ?std.Thread = null;
+    if (j.timeout_sec > 0) {
+        const deadline = std.Io.Clock.awake.now(gio()).toMilliseconds() + j.timeout_sec * 1000;
+        wd = std.Thread.spawn(.{}, watchdog, .{ j, deadline }) catch null;
+    }
+    const term = child.wait(io);
+    // The node is over: no process of its group may outlive it.
+    killGroup(pid);
+    j.pgid.store(0, .seq_cst);
+    j.done.store(true, .release);
+    if (wd) |t| t.join();
+    const out_text = std.Io.Dir.cwd().readFileAlloc(io, j.log_path, ja, .limited(4 << 20)) catch "";
+    if (j.cancel.load(.seq_cst)) return .cancelled;
+    if (j.timed_out.load(.acquire)) return .{ .failed = std.fmt.allocPrint(ja, "timed out after {d}s", .{j.timeout_sec}) catch "timed out" };
+    const t = term catch |e| return fail(ja, "wait", e);
+    return switch (t) {
+        .exited => |code| shellOutcome(ja, j.outputs, out_text, code),
+        else => .{ .failed = std.fmt.allocPrint(ja, "terminated: {f}", .{t}) catch "terminated" },
+    };
+}
+
+// ── agent runner over the daemon executor ─────────────────────────────
+
+/// Words of runtime errors that mean the login is gone. The run parks as
+/// interrupted; the user logs in again and resumes.
+pub fn isAuthError(msg: []const u8) bool {
+    const kws = [_][]const u8{ "unauthenticated", "unauthorized", "not logged in", "not signed in", "please log in", "please login", "login required", "auth_expired", "authentication", "invalid api key", "401", "you are not logged into" };
+    for (kws) |k| if (std.ascii.findIgnoreCase(msg, k) != null) return true;
+    return false;
+}
+
+fn ensureHeadlessProject(eng: *Engine) !void {
+    const st = eng.store();
+    if (try st.getProjectJsonAlloc(headless_project)) |raw| {
+        st.allocator.free(raw);
+        return;
+    }
+    const a = eng.allocator;
+    const dd = eng.dataDir();
+    const path = if (std.mem.eql(u8, dd, ":memory:")) try a.dupe(u8, "/tmp/kephal-dag/workspace") else try std.fs.path.join(a, &.{ dd, "dag", "workspace" });
+    defer a.free(path);
+    std.Io.Dir.cwd().createDirPath(gio(), path) catch {};
+    const json = try std.json.Stringify.valueAlloc(a, .{ .ID = headless_project, .Name = "DAG runs", .Path = path }, .{});
+    defer a.free(json);
+    try st.upsertProject(headless_project, path, json);
+}
+
+fn markThreadRole(eng: *Engine, thread_id: []const u8) void {
+    const st = eng.store();
+    const a = eng.allocator;
+    const raw = (st.getThreadJsonAlloc(thread_id) catch return) orelse return;
+    defer st.allocator.free(raw);
+    var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    parsed.value.object.put(parsed.arena.allocator(), "Role", .{ .string = "dag-node" }) catch return;
+    const out = std.json.Stringify.valueAlloc(a, parsed.value, .{}) catch return;
+    defer a.free(out);
+    st.updateThreadJson(thread_id, out) catch {};
+}
+
+fn rpcId(a: Allocator, d: *Daemon, method: []const u8, params: []const u8) ![]u8 {
+    const res = try d.dispatchRpc(method, "", params, false);
+    defer res.deinit(d.allocator);
+    const P = struct { ID: []const u8 = "" };
+    const p = try std.json.parseFromSlice(P, a, res.body, parse_opts);
+    defer p.deinit();
+    if (p.value.ID.len == 0) return error.InvalidState;
+    return a.dupe(u8, p.value.ID);
+}
+
+fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
+    const a = eng.allocator;
+    const d = eng.daemon.?;
+    const io = gio();
+    const errRes = struct {
+        fn f(al: Allocator, what: []const u8, e: anyerror) AgentResult {
+            return .{ .ok = false, .err = std.fmt.allocPrint(al, "{s}: {s}", .{ what, @errorName(e) }) catch &.{} };
+        }
+    }.f;
+    const project = if (req.project_id.len > 0) req.project_id else headless_project;
+    if (req.project_id.len == 0) {
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        ensureHeadlessProject(eng) catch |e| return errRes(a, "headless project", e);
+    }
+    const tparams = std.json.Stringify.valueAlloc(a, .{ .ProjectID = project, .Title = req.title, .Runtime = req.runtime, .Model = req.model, .Effort = req.effort }, .{}) catch |e| return errRes(a, "params", e);
+    defer a.free(tparams);
+    const thread_id = rpcId(a, d, "thread.create", tparams) catch |e| return errRes(a, "thread.create", e);
+    {
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        markThreadRole(eng, thread_id);
+    }
+    const sparams = std.json.Stringify.valueAlloc(a, .{ .ThreadID = thread_id, .Text = req.prompt }, .{}) catch |e| {
+        a.free(thread_id);
+        return errRes(a, "params", e);
+    };
+    defer a.free(sparams);
+    const run_id = rpcId(a, d, "run.send", sparams) catch |e| {
+        var r = errRes(a, "run.send", e);
+        r.thread_id = thread_id;
+        return r;
+    };
+    {
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        job.agent_run_id = run_id;
+    }
+    var res: AgentResult = .{ .ok = false, .thread_id = thread_id, .run_id = run_id };
+    const deadline: ?i64 = if (req.timeout_sec > 0) std.Io.Clock.awake.now(io).toMilliseconds() + req.timeout_sec * 1000 else null;
+    var cancel_sent = false;
+    var give_up_ms: ?i64 = null;
+    const RunState = struct { State: []const u8 = "", Detail: []const u8 = "" };
+    while (true) {
+        // Daemon shutdown: the executor got run.cancel; do not hold shutdown
+        // longer than 10 s for a turn that does not end.
+        if (eng.stopping.load(.acquire) and cancel_sent) {
+            const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+            if (give_up_ms == null) give_up_ms = now_ms + 10_000;
+            if (now_ms >= give_up_ms.?) {
+                res.cancelled = true;
+                return res;
+            }
+        }
+        const want_cancel = job.cancel.load(.seq_cst) or (deadline != null and std.Io.Clock.awake.now(io).toMilliseconds() >= deadline.?);
+        if (want_cancel and !cancel_sent) {
+            cancel_sent = true;
+            const cp = std.json.Stringify.valueAlloc(a, .{ .RunID = run_id }, .{}) catch null;
+            if (cp) |p| {
+                defer a.free(p);
+                if (d.dispatchRpc("run.cancel", "", p, false)) |cr| cr.deinit(d.allocator) else |_| {}
+            }
+        }
+        var state_buf: [32]u8 = undefined;
+        var state: []const u8 = "";
+        var detail: []u8 = &.{};
+        {
+            d.actor_mu.lockUncancelable(io);
+            defer d.actor_mu.unlock(io);
+            if (d.store.getRunJsonAlloc(run_id) catch null) |raw| {
+                defer d.store.allocator.free(raw);
+                if (std.json.parseFromSlice(RunState, a, raw, parse_opts)) |p| {
+                    defer p.deinit();
+                    const n = @min(p.value.State.len, state_buf.len);
+                    @memcpy(state_buf[0..n], p.value.State[0..n]);
+                    state = state_buf[0..n];
+                    detail = a.dupe(u8, p.value.Detail) catch &.{};
+                } else |_| {}
+            }
+        }
+        const done = std.mem.eql(u8, state, "completed") or std.mem.eql(u8, state, "failed") or
+            std.mem.eql(u8, state, "cancelled") or std.mem.eql(u8, state, "interrupted");
+        if (!done) {
+            a.free(detail);
+            io.sleep(.fromMilliseconds(250), .awake) catch {};
+            continue;
+        }
+        if (std.mem.eql(u8, state, "completed")) {
+            a.free(detail);
+            res.ok = true;
+            res.text = finalAssistantText(eng, thread_id, run_id) catch &.{};
+        } else {
+            res.err = detail;
+            res.cancelled = cancel_sent and job.cancel.load(.seq_cst);
+            if (cancel_sent and !res.cancelled) {
+                a.free(res.err);
+                res.err = std.fmt.allocPrint(a, "agent turn timed out after {d}s", .{req.timeout_sec}) catch &.{};
+            }
+            res.auth_lost = !res.cancelled and isAuthError(detail);
+        }
+        return res;
+    }
+}
+
+fn finalAssistantText(eng: *Engine, thread_id: []const u8, run_id: []const u8) ![]u8 {
+    const a = eng.allocator;
+    const d = eng.daemon.?;
+    d.actor_mu.lockUncancelable(gio());
+    defer d.actor_mu.unlock(gio());
+    const raw = try d.store.queryThreadTimelineRaw(thread_id, 0, 1000);
+    defer d.store.allocator.free(raw);
+    const E = struct { RunID: []const u8 = "", Kind: []const u8 = "", Text: []const u8 = "" };
+    const p = try std.json.parseFromSlice([]const E, a, raw, parse_opts);
+    defer p.deinit();
+    var last: []const u8 = "";
+    for (p.value) |e| if (std.mem.eql(u8, e.Kind, "assistant") and std.mem.eql(u8, e.RunID, run_id) and e.Text.len > 0) {
+        last = e.Text;
+    };
+    return a.dupe(u8, last);
+}
+
+test "shell outcome maps exit codes and last-line JSON to ports" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const two: []const []const u8 = &.{ "pass", "fail" };
+    try std.testing.expectEqualStrings("pass", shellOutcome(a, two, "ok\n", 0).ok.port);
+    try std.testing.expectEqualStrings("fail", shellOutcome(a, two, "bad\n", 1).ok.port);
+    try std.testing.expectEqualStrings("fail", shellOutcome(a, two, "x\n{\"port\":\"fail\",\"summary\":\"s\"}\n", 0).ok.port);
+    try std.testing.expect(shellOutcome(a, two, "{\"port\":\"other\"}", 0) == .failed);
+    try std.testing.expect(shellOutcome(a, &.{"next"}, "boom", 2) == .failed);
+    try std.testing.expect(shellOutcome(a, &.{"next"}, "", 127) == .failed);
+    try std.testing.expect(isAuthError("Error: 401 Unauthorized"));
+    try std.testing.expect(!isAuthError("compile error"));
+    try std.testing.expectEqualStrings("approved", mapDecision(&.{ "approved", "rejected" }, "approve"));
+    try std.testing.expectEqualStrings("rejected", mapDecision(&.{ "approved", "rejected" }, "rejected"));
+}

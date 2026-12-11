@@ -1,0 +1,436 @@
+//! DAG engine tests through the real dispatch entry (Daemon.dispatchRpc ->
+//! Subsystems.route -> core/rpc/dag.zig), with real shell processes and a
+//! real SQLite store on disk.
+const std = @import("std");
+const actor = @import("../core/actor.zig");
+const router = @import("../core/router.zig");
+const engine = @import("engine.zig");
+const dagstore = @import("../store/dag.zig");
+
+const a = std.testing.allocator;
+
+fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+const Env = struct {
+    d: *actor.Daemon,
+    subs: *router.Subsystems,
+
+    fn open(dir: []const u8) !Env {
+        const d = try actor.Daemon.init(a, dir, "test", "release:1:2", "/tmp/kephal-zig");
+        errdefer d.deinit();
+        const subs = try router.Subsystems.init(a, "test", dir, "", &d.store);
+        subs.attach(d);
+        return .{ .d = d, .subs = subs };
+    }
+
+    fn close(e: Env) void {
+        e.subs.deinit();
+        e.d.deinit();
+    }
+
+    fn call(e: Env, method: []const u8, params: []const u8) ![]u8 {
+        const res = try e.d.dispatchRpc(method, "", params, false);
+        defer res.deinit(e.d.allocator);
+        return a.dupe(u8, res.body);
+    }
+
+    fn callf(e: Env, method: []const u8, comptime fmt: []const u8, args: anytype) ![]u8 {
+        const params = try std.fmt.allocPrint(a, fmt, args);
+        defer a.free(params);
+        return e.call(method, params);
+    }
+
+    fn saveWorkflow(e: Env, json: []const u8) !void {
+        a.free(try e.call("dag.workflow.save", json));
+    }
+
+    fn start(e: Env, wf: []const u8) !Snap {
+        return Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"{s}\",\"kind\":\"flow\"}}", .{wf}));
+    }
+
+    fn wait(e: Env, run_id: []const u8, secs: i64) !Snap {
+        return Snap.parse(try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":{d}}}", .{ run_id, secs }));
+    }
+
+    fn get(e: Env, run_id: []const u8) !Snap {
+        return Snap.parse(try e.callf("dag.run.get", "{{\"run_id\":\"{s}\"}}", .{run_id}));
+    }
+};
+
+/// The fields the GUI reads from DAGRunSnapshot (gui/src/app/protocol.zig:1967).
+const Snap = struct {
+    raw: []u8,
+    parsed: std.json.Parsed(Shape),
+
+    const Shape = struct {
+        run: struct {
+            id: []const u8 = "",
+            state: []const u8 = "",
+            summary: []const u8 = "",
+            run_dir: []const u8 = "",
+            @"error": []const u8 = "",
+            created_at: i64 = 0,
+            ended_at: ?i64 = null,
+        } = .{},
+        nodes: ?[]const struct {
+            node_id: []const u8 = "",
+            state: []const u8 = "",
+            attempts: i64 = 0,
+            last_summary: []const u8 = "",
+            last_ports_json: []const u8 = "",
+        } = null,
+        attempts: ?[]const struct { node_id: []const u8 = "", state: []const u8 = "", attempt: i64 = 0, thread_id: []const u8 = "", run_id: []const u8 = "" } = null,
+    };
+
+    fn parse(raw: []u8) !Snap {
+        errdefer a.free(raw);
+        return .{ .raw = raw, .parsed = try std.json.parseFromSlice(Shape, a, raw, .{ .ignore_unknown_fields = true }) };
+    }
+    fn deinit(s: Snap) void {
+        s.parsed.deinit();
+        a.free(s.raw);
+    }
+    fn run(s: Snap) @TypeOf(s.parsed.value.run) {
+        return s.parsed.value.run;
+    }
+    fn node(s: Snap, id: []const u8) @typeInfo(@TypeOf(s.parsed.value.nodes.?)).pointer.child {
+        for (s.parsed.value.nodes.?) |n| if (std.mem.eql(u8, n.node_id, id)) return n;
+        @panic("node not in snapshot");
+    }
+};
+
+fn tmpRoot(tmp: *std.testing.TmpDir) ![:0]u8 {
+    return tmp.dir.realPathFileAlloc(io(), ".", a);
+}
+
+fn waitForFile(path: []const u8) !void {
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        if (std.Io.Dir.cwd().access(io(), path, .{})) |_| return else |_| {}
+        io().sleep(.fromMilliseconds(25), .awake) catch {};
+    }
+    return error.Timeout;
+}
+
+test "dag: 3-node shell workflow with dependencies runs to completion" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    try e.saveWorkflow(
+        \\{"id":"chain","name":"Chain","nodes":[
+        \\ {"id":"a","kind":"shell","prompt":"echo one > f.txt","outputs":["next"]},
+        \\ {"id":"b","kind":"shell","prompt":"cat f.txt >/dev/null && echo two >> f.txt","outputs":["next"]},
+        \\ {"id":"c","kind":"shell","prompt":"cat f.txt","outputs":["next"]}],
+        \\ "edges":[{"from":"a","fromPort":"next","to":"b"},{"from":"b","fromPort":"next","to":"c"}]}
+    );
+    const s0 = try e.start("chain");
+    defer s0.deinit();
+    const s = try e.wait(s0.run().id, 30);
+    defer s.deinit();
+    try std.testing.expectEqualStrings("completed", s.run().state);
+    for ([_][]const u8{ "a", "b", "c" }) |id| try std.testing.expectEqualStrings("done", s.node(id).state);
+    try std.testing.expectEqualStrings("one\ntwo", s.node("c").last_summary);
+    try std.testing.expectEqualStrings("[\"next\"]", s.node("c").last_ports_json);
+    try std.testing.expect(s.run().ended_at != null);
+    // The list and the studio see the run and the workflow.
+    const list = try e.call("dag.run.list", "{\"limit\":5}");
+    defer a.free(list);
+    try std.testing.expect(std.mem.indexOf(u8, list, s0.run().id) != null);
+    const studio = try e.call("dag.studio.get", "{\"template_id\":\"chain\"}");
+    defer a.free(studio);
+    try std.testing.expect(std.mem.indexOf(u8, studio, "\"workflows\":[{\"id\":\"chain\",\"name\":\"Chain\",\"builtin\":false}]") != null);
+}
+
+test "dag: a failing node stops its dependents" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    try e.saveWorkflow(
+        \\{"id":"bad","nodes":[{"id":"a","kind":"shell","prompt":"echo broken; exit 3","outputs":["next"]},
+        \\ {"id":"b","kind":"shell","prompt":"touch ran-b","outputs":["next"]}],"edges":[{"from":"a","to":"b"}]}
+    );
+    const s0 = try e.start("bad");
+    defer s0.deinit();
+    const s = try e.wait(s0.run().id, 30);
+    defer s.deinit();
+    try std.testing.expectEqualStrings("failed", s.run().state);
+    try std.testing.expectEqualStrings("failed", s.node("a").state);
+    try std.testing.expectEqualStrings("pending", s.node("b").state);
+    try std.testing.expectEqual(@as(i64, 0), s.node("b").attempts);
+    try std.testing.expect(std.mem.indexOf(u8, s.run().@"error", "exited with code 3") != null);
+    const marker = try std.fs.path.join(a, &.{ s.run().run_dir, "ran-b" });
+    defer a.free(marker);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io(), marker, .{}));
+}
+
+fn pidGone(pid: i32) bool {
+    if (std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return true;
+    // A zombie waits for init to reap it; it runs no code any more.
+    var buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "/proc/{d}/stat", .{pid}) catch return false;
+    var sbuf: [512]u8 = undefined;
+    const stat = std.Io.Dir.cwd().readFile(io(), path, &sbuf) catch return true;
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
+    return close + 2 < stat.len and stat[close + 2] == 'Z';
+}
+
+test "dag: cancel kills the whole process tree of a shell node" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    try e.saveWorkflow(
+        \\{"id":"long","nodes":[{"id":"a","kind":"shell","prompt":"sleep 300 & echo $! > gc.pid; wait","outputs":["next"]}],"edges":[]}
+    );
+    const s0 = try e.start("long");
+    defer s0.deinit();
+    const pid_path = try std.fs.path.join(a, &.{ s0.run().run_dir, "gc.pid" });
+    defer a.free(pid_path);
+    try waitForFile(pid_path);
+    io().sleep(.fromMilliseconds(50), .awake) catch {};
+    var pbuf: [32]u8 = undefined;
+    const pid_txt = try std.Io.Dir.cwd().readFile(io(), pid_path, &pbuf);
+    const pid = try std.fmt.parseInt(i32, std.mem.trim(u8, pid_txt, " \r\n"), 10);
+    try std.testing.expect(!pidGone(pid));
+    const c = try e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\"}}", .{s0.run().id});
+    a.free(c);
+    var gone = false;
+    var i: usize = 0;
+    while (i < 100 and !gone) : (i += 1) {
+        gone = pidGone(pid);
+        if (!gone) io().sleep(.fromMilliseconds(30), .awake) catch {};
+    }
+    try std.testing.expect(gone);
+    const s = try e.get(s0.run().id);
+    defer s.deinit();
+    try std.testing.expectEqualStrings("cancelled", s.run().state);
+    try std.testing.expectEqualStrings("cancelled", s.node("a").state);
+}
+
+test "dag: a human gate blocks until dag.run.resolve" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    try e.saveWorkflow(
+        \\{"id":"gate","nodes":[{"id":"g","kind":"human_gate","runner":"human","outputs":["approved","rejected"]},
+        \\ {"id":"ship","kind":"shell","prompt":"echo shipped","outputs":["next"]},
+        \\ {"id":"fix","kind":"shell","prompt":"echo fixing","outputs":["next"]}],
+        \\ "edges":[{"from":"g","fromPort":"approved","to":"ship"},{"from":"g","fromPort":"rejected","to":"fix"}]}
+    );
+    const s0 = try e.start("gate");
+    defer s0.deinit();
+    const s1 = try e.wait(s0.run().id, 5);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("waiting_human", s1.run().state);
+    try std.testing.expectEqualStrings("waiting_human", s1.node("g").state);
+    try std.testing.expectEqualStrings("pending", s1.node("ship").state);
+    try std.testing.expectError(error.InvalidParams, e.callf("dag.run.resolve", "{{\"run_id\":\"{s}\",\"node_id\":\"g\",\"port\":\"maybe\"}}", .{s0.run().id}));
+    a.free(try e.callf("dag.run.resolve", "{{\"run_id\":\"{s}\",\"node_id\":\"g\",\"port\":\"approved\"}}", .{s0.run().id}));
+    const s2 = try e.wait(s0.run().id, 30);
+    defer s2.deinit();
+    try std.testing.expectEqualStrings("completed", s2.run().state);
+    try std.testing.expectEqualStrings("done", s2.node("ship").state);
+    try std.testing.expectEqualStrings("skipped", s2.node("fix").state);
+    try std.testing.expectEqualStrings("shipped", s2.node("ship").last_summary);
+}
+
+test "dag: a daemon restart parks the run as interrupted and resume finishes it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    var run_id_buf: [64]u8 = undefined;
+    var run_id: []const u8 = "";
+    {
+        const e = try Env.open(root);
+        defer e.close();
+        try e.saveWorkflow(
+            \\{"id":"slow","nodes":[
+            \\ {"id":"a","kind":"shell","prompt":"if [ -f second ]; then echo resumed; else touch second; sleep 300; fi","outputs":["next"]},
+            \\ {"id":"b","kind":"shell","prompt":"echo after","outputs":["next"]}],"edges":[{"from":"a","to":"b"}]}
+        );
+        const s0 = try e.start("slow");
+        defer s0.deinit();
+        @memcpy(run_id_buf[0..s0.run().id.len], s0.run().id);
+        run_id = run_id_buf[0..s0.run().id.len];
+        const marker = try std.fs.path.join(a, &.{ s0.run().run_dir, "second" });
+        defer a.free(marker);
+        try waitForFile(marker);
+    }
+    const e = try Env.open(root);
+    defer e.close();
+    const s1 = try e.get(run_id);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("interrupted", s1.run().state);
+    try std.testing.expectEqualStrings("interrupted", s1.node("a").state);
+    a.free(try e.callf("dag.run.resume", "{{\"run_id\":\"{s}\"}}", .{run_id}));
+    const s2 = try e.wait(run_id, 30);
+    defer s2.deinit();
+    try std.testing.expectEqualStrings("completed", s2.run().state);
+    try std.testing.expectEqualStrings("resumed", s2.node("a").last_summary);
+    try std.testing.expectEqual(@as(i64, 2), s2.node("a").attempts);
+    try std.testing.expectEqualStrings("done", s2.node("b").state);
+}
+
+test "dag: startup recovery parks runs left running by a crashed daemon" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    const st = &e.d.store;
+    try dagstore.insertRun(st, .{ .id = "r1", .kind = "flow", .workflow_id = "w", .workflow_name = "w", .project_id = "", .cwd = "/tmp", .goal = "", .props_json = "{}", .snapshot_json = "{\"id\":\"w\",\"nodes\":[{\"id\":\"a\"}]}", .state = "running", .run_dir = "", .caller_kind = "cli", .caller_pane_id = "", .human_timeout_sec = 300, .now = 1 });
+    try dagstore.upsertNode(st, "r1", .{ .node_id = "a", .state = "running", .attempts = 1, .iterations = 1, .last_ports_json = "[]", .last_summary = "", .last_run_id = "", .last_output_rel = "", .blocked_since = null }, 1);
+    try dagstore.interruptOrphans(st, 2);
+    const s = try e.get("r1");
+    defer s.deinit();
+    try std.testing.expectEqualStrings("interrupted", s.run().state);
+    try std.testing.expectEqualStrings("interrupted", s.node("a").state);
+}
+
+var hook_calls: std.atomic.Value(u32) = .init(0);
+
+/// Stands in for the runtime CLI inside the real executor path: the engine
+/// still creates the thread and sends the run through dispatchRpc. The first
+/// turn fails the way a logged-out CLI fails; the next one answers.
+fn fakeTurn(_: ?*anyopaque, d: *actor.Daemon, spec: *@import("../runtime/executor.zig").LiveTurnSpec) void {
+    defer {
+        spec.deinit(d.allocator);
+        d.allocator.destroy(spec);
+        _ = d.active_runs.fetchSub(1, .acq_rel);
+    }
+    const first = hook_calls.fetchAdd(1, .seq_cst) == 0;
+    {
+        d.actor_mu.lockUncancelable(io());
+        defer d.actor_mu.unlock(io());
+        if (!first) {
+            const entry = std.fmt.allocPrint(a, "{{\"ID\":\"{s}-a\",\"RunID\":\"{s}\",\"Seq\":1,\"Kind\":\"assistant\",\"Text\":\"agent finished the task\"}}", .{ spec.run_id, spec.run_id }) catch return;
+            defer a.free(entry);
+            const eid = std.fmt.allocPrint(a, "{s}-a", .{spec.run_id}) catch return;
+            defer a.free(eid);
+            d.store.upsertTimelineEntry(eid, spec.thread_id, spec.run_id, 1, entry) catch {};
+        }
+        const state = if (first) "failed" else "completed";
+        const detail = if (first) "codex: 401 Unauthorized, please log in again" else "";
+        const body = std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"ThreadID\":\"{s}\",\"Kind\":\"agent\",\"State\":\"{s}\",\"Detail\":\"{s}\",\"Epoch\":{d}}}", .{ spec.run_id, spec.thread_id, state, detail, spec.epoch }) catch return;
+        defer a.free(body);
+        d.store.updateRunJson(spec.run_id, state, body) catch {};
+    }
+    d.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+}
+
+test "dag: an agent node that loses its login parks the run; resume continues" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    hook_calls.store(0, .seq_cst);
+    e.d.turn_runner_hook = fakeTurn;
+    try e.saveWorkflow(
+        \\{"id":"agentic","nodes":[{"id":"plan","kind":"agent","runner":"codex","prompt":"plan it","outputs":["next"]},
+        \\ {"id":"after","kind":"shell","prompt":"echo after","outputs":["next"]}],"edges":[{"from":"plan","to":"after"}]}
+    );
+    const s0 = try e.start("agentic");
+    defer s0.deinit();
+    const s1 = try e.wait(s0.run().id, 30);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("interrupted", s1.run().state);
+    try std.testing.expectEqualStrings("interrupted", s1.node("plan").state);
+    try std.testing.expect(std.mem.indexOf(u8, s1.run().@"error", "401") != null);
+    // The node ran as a real thread of the headless DAG project, hidden from the sidebar.
+    const att = s1.parsed.value.attempts.?[0];
+    try std.testing.expect(att.thread_id.len > 0 and att.run_id.len > 0);
+    {
+        e.d.actor_mu.lockUncancelable(io());
+        defer e.d.actor_mu.unlock(io());
+        const t = (try e.d.store.getThreadJsonAlloc(att.thread_id)).?;
+        defer e.d.store.allocator.free(t);
+        try std.testing.expect(std.mem.indexOf(u8, t, "\"Role\":\"dag-node\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, t, engine.headless_project) != null);
+    }
+    a.free(try e.callf("dag.run.resume", "{{\"run_id\":\"{s}\"}}", .{s0.run().id}));
+    const s2 = try e.wait(s0.run().id, 30);
+    defer s2.deinit();
+    try std.testing.expectEqualStrings("completed", s2.run().state);
+    try std.testing.expectEqualStrings("agent finished the task", s2.node("plan").last_summary);
+    try std.testing.expectEqualStrings("done", s2.node("after").state);
+    try std.testing.expectEqual(@as(u32, 2), hook_calls.load(.seq_cst));
+}
+
+test "dag: node launch and open_terminal open terminal blocks" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    try e.saveWorkflow(
+        \\{"id":"one","nodes":[{"id":"a","kind":"shell","prompt":"true","outputs":["next"]}],"edges":[]}
+    );
+    const s0 = try e.start("one");
+    defer s0.deinit();
+    const B = struct { block_id: []const u8 = "" };
+    for ([_][]const u8{
+        "{\"title\":\"T\",\"kind\":\"shell\",\"runner\":\"shell\",\"desc\":\"echo hi\"}",
+        try std.fmt.allocPrint(std.testing.allocator, "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"mode\":\"attach\"}}", .{s0.run().id}),
+    }, 0..) |params, k| {
+        defer if (k == 1) a.free(params);
+        const body = try e.call(if (k == 0) "dag.node.launch" else "dag.node.open_terminal", params);
+        defer a.free(body);
+        const b = try std.json.parseFromSlice(B, a, body, .{ .ignore_unknown_fields = true });
+        defer b.deinit();
+        try std.testing.expect(std.mem.startsWith(u8, b.value.block_id, "vpty-"));
+        a.free(try e.callf("tern.close", "{{\"block_id\":\"{s}\"}}", .{b.value.block_id}));
+    }
+    try std.testing.expectError(error.InvalidParams, e.call("dag.node.launch", "{\"kind\":\"human_gate\"}"));
+}
+
+test "dag: MCP flow tools reach the engine with the bridge argument shapes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    try e.saveWorkflow(
+        \\{"id":"review","name":"Review","nodes":[{"id":"g","kind":"human_gate","outputs":["approved","rejected"]},
+        \\ {"id":"ship","kind":"shell","prompt":"echo shipped","outputs":["next"]}],
+        \\ "edges":[{"from":"g","fromPort":"approved","to":"ship"}]}
+    );
+    // flow_list -> dag.catalog
+    const cat = try e.call("dag.catalog", "{\"Token\":\"t\",\"ThreadID\":\"th\"}");
+    defer a.free(cat);
+    try std.testing.expect(std.mem.indexOf(u8, cat, "{\"id\":\"review\",\"name\":\"Review\",\"builtin\":false}") != null);
+    // flow_run -> dag.run.start {workflow_id, goal}
+    const s0 = try Snap.parse(try e.call("dag.run.start", "{\"workflow_id\":\"review\",\"goal\":\"ship it\",\"Token\":\"t\",\"ThreadID\":\"th\"}"));
+    defer s0.deinit();
+    // flow_wait -> dag.run.wait returns at the gate
+    const s1 = try Snap.parse(try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":10,\"Token\":\"t\"}}", .{s0.run().id}));
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("waiting_human", s1.run().state);
+    // flow_resolve -> dag.run.resolve {decision}
+    a.free(try e.callf("dag.run.resolve", "{{\"run_id\":\"{s}\",\"node_id\":\"g\",\"decision\":\"approve\",\"Token\":\"t\"}}", .{s0.run().id}));
+    // flow_status -> dag.run.get
+    const s2 = try e.wait(s0.run().id, 30);
+    defer s2.deinit();
+    try std.testing.expectEqualStrings("completed", s2.run().state);
+    try std.testing.expectEqualStrings("[\"approved\"]", s2.node("g").last_ports_json);
+    // flow_cancel on a finished run is rejected, not silently accepted
+    try std.testing.expectError(error.InvalidState, e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\"}}", .{s0.run().id}));
+}

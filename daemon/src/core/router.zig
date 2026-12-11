@@ -22,6 +22,7 @@ const relay = @import("../relay/relay.zig");
 const workspace = @import("../workspace/workspace.zig");
 const Daemon = @import("actor.zig").Daemon;
 const rpc = @import("rpc/registry.zig");
+const DagEngine = @import("../dag/engine.zig").Engine;
 const Allocator = std.mem.Allocator;
 
 pub const Subsystems = struct {
@@ -35,6 +36,7 @@ pub const Subsystems = struct {
     proxy: ?*providers.ProviderProxy = null,
     /// Set by `attach`; handlers in core/rpc/ get it as `rpc.Ctx.daemon`.
     daemon: ?*Daemon = null,
+    dag: DagEngine,
 
     pub fn init(a: Allocator, version: []const u8, data_dir: []const u8, self_exe: []const u8, store: *Store) !*Subsystems {
         const self = try a.create(Subsystems);
@@ -47,11 +49,13 @@ pub const Subsystems = struct {
             .collab = .{ .allocator = a },
             .ext = .{ .allocator = a },
             .browser = try BrowserManager.init(a, data_dir, self_exe),
+            .dag = .{ .allocator = a },
         };
         return self;
     }
 
     pub fn deinit(self: *Subsystems) void {
+        self.dag.deinit();
         if (self.proxy) |p| p.stop();
         self.browser.deinit();
         self.ext.deinit();
@@ -63,6 +67,7 @@ pub const Subsystems = struct {
     /// Install this router as the fallback of `d.dispatchRpc`.
     pub fn attach(self: *Subsystems, d: *Daemon) void {
         self.daemon = d;
+        self.dag.attach(d);
         d.setExtraRouter(self, route);
     }
 
