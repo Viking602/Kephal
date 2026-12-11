@@ -1006,6 +1006,8 @@ pub const Desktop = struct {
                 'J' => if (!pty_keys) try d.toggleDrawer(),
                 0xdc => if (!pty_keys) try d.togglePane(),
                 'N' => if (pty_keys) try d.spawnShell() else if (d.work.surface.usesSessions()) return false else try actions.workAction(d, .{ .new_thread = d.store.active_project }),
+                // Ctrl+Shift+M (Cmd+Shift+M) opens the mode menu in every surface. Plain Ctrl+M stays with the view.
+                'M' => if (key.shift) wb.titlebar.openModeMenu(&d.work) else return false,
                 else => return false,
             }
         } else return false;

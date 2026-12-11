@@ -2789,9 +2789,14 @@ test "mode menu has one row for each surface and row 3 selects the terminal surf
     try eq(b.Surface.terminal, (try f.one()).set_surface);
     try expect(!f.state.chrome.mode_open);
     try f.t.advance(300);
+    // The view does not read the chord: Desktop.shortcut consumes it and calls openModeMenu (one path).
     try f.t.keyDown(@fromBackingInt(@intCast('M')), .{ .ctrl = true, .shift = true });
     try f.t.frame();
+    try expect(!f.state.chrome.mode_open);
+    b.titlebar.openModeMenu(&f.state);
+    try f.t.advance(300);
     try expect(f.state.chrome.mode_open);
+    _ = try f.region(b.w.childId(menu, 0));
 }
 
 test "terminal surface has no project chip or launchpad and the + menu starts codex without a project" {

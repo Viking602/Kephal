@@ -475,8 +475,14 @@ const mode_rows = std.enums.directEnumArray(b.Surface, ModeRow, 0, .{
     .terminal = .{ .icon = .terminal, .en = "Pure Terminal", .zh = "纯终端" },
 });
 
+/// Opens the mode menu. `Desktop.shortcut` calls it for Ctrl+Shift+M (Cmd+Shift+M on macOS) and
+/// consumes the key, so the chord does not reach the terminal or the composer.
+pub fn openModeMenu(s: *b.WorkbenchState) void {
+    s.chrome.mode_open = true;
+}
+
 /// Mode control: a chip that shows the current surface and opens a menu with one row for each surface.
-/// Ctrl+Shift+M (Cmd+Shift+M on macOS) opens the menu. A row emits `.set_surface`.
+/// A row emits `.set_surface`.
 fn paintModeChip(f: *b.Frame, edge: *f32, bar: b.R) !void {
     const c = f.c;
     const s = f.s;
@@ -502,13 +508,6 @@ fn paintModeChip(f: *b.Frame, edge: *f32, bar: b.R) !void {
         s.chrome.mode_open = !s.chrome.mode_open;
         opened = s.chrome.mode_open;
         c.requestFrame();
-    }
-    for (c.events.items) |e| {
-        if (e.input == .key and e.input.key.mods.primary() and e.input.key.mods.shift and @backingInt(e.input.key.code) == 'M') {
-            s.chrome.mode_open = true;
-            opened = true;
-            c.requestFrame();
-        }
     }
     const soft = topbarSoftPillColors(c.palette);
     const active = s.chrome.mode_open or v.hovered;

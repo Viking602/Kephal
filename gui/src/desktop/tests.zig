@@ -1942,3 +1942,23 @@ test "the first terminal output fires the start mark once, only in terminal mode
         try t.expectEqual(@as(usize, @intFromBool(surface == .terminal)), first_output_calls);
     }
 }
+
+test "Ctrl+Shift+M opens the mode menu in every surface and plain Ctrl+M stays with the view" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    const macos = builtin.os.tag == .macos;
+    for ([_]root.wb.Surface{ .desktop, .cli, .terminal }) |surface| {
+        d.work.surface = surface;
+        d.work.chrome.mode_open = false;
+        const plain: root.ui.platform.Key = .{ .code = 'M', .scan = 0, .extended = false, .repeated = false, .shift = false, .ctrl = !macos, .alt = false, .super = macos };
+        try t.expect(!try d.shortcut(plain));
+        try t.expect(!d.work.chrome.mode_open);
+        var chord = plain;
+        chord.shift = true;
+        // The shortcut consumes the chord, so the terminal and the composer do not get it.
+        try t.expect(try d.shortcut(chord));
+        try t.expect(d.work.chrome.mode_open);
+    }
+}
