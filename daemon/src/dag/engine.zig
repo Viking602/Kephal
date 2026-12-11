@@ -78,6 +78,19 @@ pub const AgentResult = struct {
 /// executor (thread.create + run.send). Tests replace it.
 pub const AgentFn = *const fn (eng: *Engine, job: *Job, req: AgentJob) AgentResult;
 
+/// A human gate starts to wait (docs section 7, scheme A). Runs under
+/// actor_mu, so it must not wait. The default shows a desktop notification;
+/// tests replace it.
+pub const NotifyFn = *const fn (eng: *Engine, gate: GateNotice) void;
+
+pub const GateNotice = struct {
+    run_id: []const u8,
+    node_id: []const u8,
+    workflow: []const u8,
+    title: []const u8,
+    ports: []const []const u8,
+};
+
 pub const Job = struct {
     eng: *Engine,
     run: *Run,
@@ -166,6 +179,7 @@ pub const Engine = struct {
     workers: std.atomic.Value(u32) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
     agent_fn: AgentFn = runAgentTurn,
+    notify_fn: NotifyFn = desktopNotify,
 
     /// Startup: park runs whose processes died with the last daemon.
     pub fn attach(self: *Engine, d: *Daemon) void {
@@ -489,6 +503,14 @@ pub const Engine = struct {
                 dagstore.insertAttempt(st, r.id, r.g.ids[i], attempt, r.nodes[i].iterations, r.extra[i].output_rel, now) catch {};
                 if (r.g.exec[i] == .human) {
                     r.extra[i].blocked_since = now;
+                    const n = r.node(i);
+                    self.notify_fn(self, .{
+                        .run_id = r.id,
+                        .node_id = n.id,
+                        .workflow = if (r.wf.name.len > 0) r.wf.name else r.wf.id,
+                        .title = if (n.title.len > 0) n.title else n.id,
+                        .ports = r.g.outputs[i],
+                    });
                     continue;
                 }
                 self.startJob(r, i) catch |e| {
@@ -923,6 +945,47 @@ fn runShell(j: *Job) Outcome {
         .exited => |code| shellOutcome(ja, j.outputs, out_text, code),
         else => .{ .failed = std.fmt.allocPrint(ja, "terminated: {f}", .{t}) catch "terminated" },
     };
+}
+
+// ── human gate notification ───────────────────────────────────────────
+
+/// Show "approval needed" on the desktop: notify-send on Linux, osascript on
+/// macOS. Windows has no notifier without the GUI; the GUI shows the gate.
+/// KEPHAL_DAG_NOTIFY=0 turns it off (tests). The process runs on its own
+/// thread, so the caller does not wait.
+fn desktopNotify(eng: *Engine, gate: GateNotice) void {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return;
+    if (std.c.getenv("KEPHAL_DAG_NOTIFY")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return;
+    const a = eng.allocator;
+    const title = std.fmt.allocPrint(a, "[Kephal] Approval needed: {s}", .{gate.workflow}) catch return;
+    const ports = std.mem.join(a, "|", gate.ports) catch {
+        a.free(title);
+        return;
+    };
+    defer a.free(ports);
+    const body = std.fmt.allocPrint(a, "{s}\nkephal flow resolve {s} {s} --port <{s}>", .{ gate.title, gate.run_id, gate.node_id, ports }) catch {
+        a.free(title);
+        return;
+    };
+    const t = std.Thread.spawn(.{}, notifyMain, .{ a, title, body }) catch {
+        a.free(title);
+        a.free(body);
+        return;
+    };
+    t.detach();
+}
+
+fn notifyMain(a: Allocator, title: []u8, body: []u8) void {
+    defer a.free(title);
+    defer a.free(body);
+    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
+    defer threaded.deinit();
+    const argv: []const []const u8 = if (builtin.os.tag == .macos)
+        &.{ "osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body }
+    else
+        &.{ "notify-send", "-a", "Kephal", "-u", "critical", title, body };
+    var child = std.process.spawn(threaded.io(), .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return;
+    _ = child.wait(threaded.io()) catch {};
 }
 
 // ── agent runner over the daemon executor ─────────────────────────────

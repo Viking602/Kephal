@@ -56,6 +56,8 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = daemon_mod });
     const run_tests = b.addRunArtifact(tests);
+    // No desktop notification for the human gates of test runs.
+    run_tests.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
     const test_step = b.step("test", "Run daemon unit & integration tests");
     test_step.dependOn(&run_tests.step);
 
@@ -71,6 +73,7 @@ pub fn build(b: *std.Build) void {
     const run_e2e = b.addRunArtifact(b.addTest(.{ .root_module = e2e_mod }));
     run_e2e.setCwd(exe.getEmittedBinDirectory());
     run_e2e.setEnvironmentVariable("KEPHAL_E2E_EXE", if (os_tag == .windows) "kephal.exe" else exe.name);
+    run_e2e.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
     test_step.dependOn(&run_e2e.step);
 }
 

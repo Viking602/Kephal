@@ -10,6 +10,17 @@ const dagstore = @import("../store/dag.zig");
 
 const a = std.testing.allocator;
 
+/// Gate notices of the test engine (no desktop popups in tests).
+var gate_notices: usize = 0;
+var last_gate_buf: [64]u8 = undefined;
+var last_gate_len: usize = 0;
+
+fn recordGate(_: *engine.Engine, gate: engine.GateNotice) void {
+    gate_notices += 1;
+    last_gate_len = @min(gate.run_id.len, last_gate_buf.len);
+    @memcpy(last_gate_buf[0..last_gate_len], gate.run_id[0..last_gate_len]);
+}
+
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
@@ -22,6 +33,7 @@ const Env = struct {
         const d = try actor.Daemon.init(a, dir, "test", "release:1:2", "/tmp/kephal-zig");
         errdefer d.deinit();
         const subs = try router.Subsystems.init(a, "test", dir, "", &d.store);
+        subs.dag.notify_fn = recordGate;
         subs.attach(d);
         return .{ .d = d, .subs = subs };
     }
@@ -180,8 +192,12 @@ test "dag: CLI-facing daemon behavior: human wait, node log, isolation, trust, p
     try e.saveWorkflow(
         \\{"id":"gate","nodes":[{"id":"g","kind":"human_gate","outputs":["approved","rejected"]}]}
     );
+    const notices_before = gate_notices;
     const g0 = try e.start("gate");
     defer g0.deinit();
+    // The gate notified once (docs section 7, scheme A).
+    try std.testing.expectEqual(notices_before + 1, gate_notices);
+    try std.testing.expectEqualStrings(g0.run().id, last_gate_buf[0..last_gate_len]);
     const t0 = std.Io.Clock.awake.now(io()).toMilliseconds();
     const g1 = try Snap.parse(try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":20,\"human_timeout_sec\":1}}", .{g0.run().id}));
     defer g1.deinit();
