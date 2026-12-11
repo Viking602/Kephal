@@ -67,6 +67,7 @@ pub const Subsystems = struct {
     pub fn attach(self: *Subsystems, d: *Daemon) void {
         self.daemon = d;
         self.dag.attach(d);
+        self.browser.setNotify(d, @import("rpc/browser.zig").notifyGui);
         d.setExtraRouter(self, route);
         d.setBlockingRouter(routeBlocking);
     }
@@ -241,12 +242,8 @@ pub const Subsystems = struct {
             self.browser.actionTab(p.value.tab_id, p.value.action);
             return try self.browser.stateJsonAlloc();
         }
-        if (std.mem.eql(u8, method, "browser.bookmarks") or std.mem.eql(u8, method, "browser.history") or std.mem.eql(u8, method, "browser.downloads")) {
-            return try a.dupe(u8, "[]");
-        }
-        if (std.mem.startsWith(u8, method, "browser.")) {
-            return try self.browser.stateJsonAlloc();
-        }
+        // Other browser.* methods live in rpc/browser.zig. An unknown one falls through
+        // to MethodNotFound.
 
         // E2EE Relay QR SVG helper (all primary relay.* RPCs live in core/actor.zig)
         if (std.mem.eql(u8, method, "relay.qr")) {
