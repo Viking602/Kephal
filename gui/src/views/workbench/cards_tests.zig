@@ -57,7 +57,7 @@ test "semantic classifier extracts decoded targets, line ranges, patch counts an
         .{ .title = "computer_click", .text = "{\"app_name\":\"Editor\"}", .cat = .computer, .target = "Editor", .icon = .monitor },
         .{ .title = "update_steps", .text = plan_json, .cat = .plan, .target = "Inspect the timeline", .icon = .list_checks },
         .{ .kind = "reasoning", .title = "Thinking", .text = "Inspecting the layout\nOther details", .cat = .reasoning, .target = "Inspecting the layout", .icon = .brain },
-        .{ .title = "unknown", .text = "{\"Arguments\":{\"unknown\":\"value\"}}", .cat = .other, .target = "", .icon = .wrench },
+        .{ .title = "unknown", .text = "{\"Arguments\":{\"unknown\":\"value\"}}", .cat = .other, .target = "value", .icon = .wrench },
     };
     for (cases) |case| {
         var info = tools.classify(.{ .Kind = case.kind, .Title = case.title, .Text = case.text });
@@ -78,6 +78,40 @@ test "semantic classifier extracts decoded targets, line ranges, patch counts an
     const zh = try tools.summarizeSegment(a, &segment, .zh_CN);
     defer a.free(zh);
     try strings("读取 3 个文件 · 编辑 2 处 · 运行 2 条命令 · 思考 2 次", zh);
+}
+
+test "unclassified tool rows keep the runtime tool name and a short argument summary" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Unknown tool with JSON arguments: the name replaces the generic verb, the first string argument is the target.
+    const named = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "frobnicate_widget", .Text = "{\"count\":2,\"widget\":\"alpha\"}" });
+    try eq(tools.ToolCategory.other, named.category);
+    try eq(b.rich.icons.IconId.wrench, named.icon);
+    try strings("frobnicate_widget", named.verb_en);
+    try strings("frobnicate_widget", named.verb_zh);
+    try strings("alpha", named.target);
+    try strings("frobnicate_widget", try named.stepVerb(alloc, .zh_CN, false));
+    try strings("frobnicate_widget", try named.stepVerb(alloc, .en, true));
+    // Unknown tool with no arguments: the name stays, the target is empty.
+    const bare = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "ToolSearch" });
+    try strings("ToolSearch", bare.verb_en);
+    try strings("ToolSearch", bare.verb_zh);
+    try strings("", bare.target);
+    // A namespaced name keeps the last segment, as the classifier already does for known tools.
+    try strings("frobnicate", (try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "functions.frobnicate", .Text = "{}" })).verb_en);
+    // ACP runtimes send a human title. Show it whole and do not repeat an argument that the title already holds.
+    const human = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "Read file main.zig", .Text = "{\"path\":\"main.zig\"}" });
+    try strings("Read file main.zig", human.verb_en);
+    try strings("", human.target);
+    // The daemon stores the title "tool" when the runtime sent no name. That is "no name": the generic word stays.
+    const nameless = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "tool" });
+    try strings("Tool", nameless.verb_en);
+    try strings("工具", nameless.verb_zh);
+    try strings("", nameless.target);
+    const empty = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "", .Text = "{\"widget\":\"alpha\"}" });
+    try strings("Tool", empty.verb_en);
+    try strings("alpha", empty.target);
 }
 
 test "plan wire and markdown formats retain order, terminal states, nested wrappers and invalid input" {
