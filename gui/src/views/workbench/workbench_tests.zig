@@ -2806,6 +2806,8 @@ test "terminal surface has no project chip or launchpad and the + menu starts co
     f.state.surface = .terminal;
     f.state.cli_tabs = &.{.{ .block_id = "vpty-1", .title = "zsh", .live = true }};
     f.state.active_cli_block = "vpty-1";
+    const probe = [_]b.p.RuntimeInfo{.{ .ID = "codex", .Name = "OpenAI", .Available = true }};
+    f.state.runtimes = &probe;
     try f.apply(&.{}, false, &.{});
     try f.start();
     try applyUnnamedProject(&f);
@@ -2914,4 +2916,54 @@ test "terminal empty card waits while a session start is in flight" {
     try f.t.frame();
     try f.click(b.id("cli.empty.open"));
     try strings("shell", (try f.one()).cli_spawn.agent);
+}
+
+test "terminal + menu lists the runtimes that the probe reports, OpenCode included" {
+    const option = b.id("cli.spawn.option");
+    for ([_]bool{ true, false }) |installed| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        f.store.connected = true;
+        f.state.surface = .terminal;
+        f.state.cli_tabs = &.{.{ .block_id = "vpty-1", .title = "zsh", .live = true }};
+        f.state.active_cli_block = "vpty-1";
+        const probe = [_]b.p.RuntimeInfo{
+            .{ .ID = "codex", .Name = "OpenAI", .Available = true },
+            .{ .ID = "claude", .Name = "Claude Code", .Available = false },
+            .{ .ID = "opencode", .Name = "OpenCode", .Available = installed },
+        };
+        f.state.runtimes = &probe;
+        try f.apply(&.{}, false, &.{});
+        try f.start();
+        try f.click(b.id("cli.new"));
+        try f.t.advance(300);
+        try eq(@as(usize, 0), f.actions.len);
+        _ = try f.region(b.keyId(option, "shell"));
+        _ = try f.region(b.keyId(option, "codex"));
+        try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(option, "claude")));
+        if (installed) {
+            try expectLabel(&f, try f.region(b.keyId(option, "opencode")), "OpenCode", 12.5, .medium);
+            try f.click(b.keyId(option, "opencode"));
+            const spawn = (try f.one()).cli_spawn;
+            try strings("opencode", spawn.agent);
+            try strings("", spawn.project_id);
+        } else {
+            try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(option, "opencode")));
+        }
+    }
+}
+
+test "terminal + menu asks for the runtime list when no probe reply exists" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.surface = .terminal;
+    f.state.cli_tabs = &.{.{ .block_id = "vpty-1", .title = "zsh", .live = true }};
+    f.state.active_cli_block = "vpty-1";
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+    try f.click(b.id("cli.new"));
+    try strings("refresh_runtimes", (try f.one()).invoke_host_command.action);
+    try f.t.advance(300);
+    _ = try f.region(b.keyId(b.id("cli.spawn.option"), "shell"));
 }

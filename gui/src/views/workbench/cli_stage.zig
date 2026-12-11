@@ -2,12 +2,14 @@ const std = @import("std");
 const b = @import("mod.zig");
 const rect = b.rect;
 const w = b.w;
+const model_catalog = @import("model_catalog.zig");
 const kinds = [_][]const u8{ "shell", "claude", "codex", "agy", "dim", "pi" };
 
 pub fn displayName(s: *const b.WorkbenchState, kind: []const u8) []const u8 {
     const names = [_][]const u8{ s.tr("Local Shell", "本地终端 (Shell)"), "Claude Code", "OpenAI Codex", "Antigravity (AGY)", "DimAgent", "Pi" };
     for (kinds, names) |k, n| if (b.same(k, kind)) return n;
-    return if (b.same(kind, "antigravity")) names[3] else names[0];
+    if (b.same(kind, "antigravity")) return names[3];
+    return if (kind.len == 0 or b.same(kind, "shell")) names[0] else model_catalog.runtimeName(kind);
 }
 
 fn commandHint(s: *const b.WorkbenchState, kind: []const u8) []const u8 {
@@ -346,11 +348,11 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
 
 /// Agent rows of the launchpad target menu and of the terminal "+" menu.
 /// Returns the kind of the clicked row.
-fn agentRows(c: *b.C, r: b.R, title: []const u8, option_id: u64, selected: []const u8) !?[]const u8 {
+fn agentRows(c: *b.C, r: b.R, title: []const u8, option_id: u64, rows: []const []const u8, selected: []const u8) !?[]const u8 {
     const f = b.Frame.get(c);
     try c.labelWeight(rect(r.x + 10, r.y + 5, r.w - 20, 22), title, 11, .medium, c.palette.text_subtle, false);
     var hover_rel: ?b.R = null;
-    for (launch_order, 0..) |kind, i| {
+    for (rows, 0..) |kind, i| {
         if (c.hovered == b.keyId(option_id, kind)) {
             hover_rel = rect(6, 30 + b.num(i) * 32, r.w - 12, 31);
             break;
@@ -362,7 +364,7 @@ fn agentRows(c: *b.C, r: b.R, title: []const u8, option_id: u64, selected: []con
         try c.box(hl_r, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * hl.alpha));
     }
     var picked: ?[]const u8 = null;
-    for (launch_order, 0..) |kind, i| {
+    for (rows, 0..) |kind, i| {
         const row = rect(r.x + 6, r.y + 30 + b.num(i) * 32, r.w - 12, 31);
         const hit = try c.control(b.keyId(option_id, kind), row, true);
         try mark(c, kind, rect(row.x + 8, row.y + 7, 17, 17), false);
@@ -375,17 +377,30 @@ fn agentRows(c: *b.C, r: b.R, title: []const u8, option_id: u64, selected: []con
 
 fn targetMenu(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
-    if (try agentRows(c, r, f.s.tr("Target CLI Agent", "选择命令行目标"), b.id("cli.target.option"), f.s.cli_agent)) |kind| {
+    if (try agentRows(c, r, f.s.tr("Target CLI Agent", "选择命令行目标"), b.id("cli.target.option"), &launch_order, f.s.cli_agent)) |kind| {
         f.s.cli_agent = kind;
         (try c.memory(b.id("cli.target"))).flag = false;
         c.requestFrame();
     }
 }
 
+/// Rows of the terminal "+" menu: Local Shell, then each runtime that the probe reports as available.
+fn spawnKinds(f: *b.Frame) ![]const []const u8 {
+    var rows: std.ArrayList([]const u8) = .empty;
+    try rows.append(f.c.temp(), "shell");
+    for (model_catalog.runtime_order) |id| {
+        for (f.s.runtimes) |rt| if (rt.Available and b.same(model_catalog.runtimeID(rt), id)) {
+            try rows.append(f.c.temp(), id);
+            break;
+        };
+    }
+    return rows.items;
+}
+
 /// The "+" menu of the terminal surface. A row starts that harness at once, without the launchpad.
 fn spawnMenu(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
-    if (try agentRows(c, r, f.s.tr("New session", "新建会话"), b.id("cli.spawn.option"), "")) |kind| {
+    if (try agentRows(c, r, f.s.tr("New session", "新建会话"), b.id("cli.spawn.option"), try spawnKinds(f), "")) |kind| {
         (try c.memory(b.id("cli.spawn"))).flag = false;
         try f.emit(.{ .cli_spawn = .{ .agent = kind, .prompt = "", .project_id = f.s.surface.spawnProject(f.store.active_project) } });
         c.requestFrame();
@@ -437,9 +452,14 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
             // The terminal surface has no launchpad, so "+" opens the target rows as a menu.
             const spawn_key = b.id("cli.spawn");
             var open = (try c.memory(spawn_key)).flag;
-            if ((try w.iconButton(c, b.id("cli.new"), new_r, .plus, .{ .tooltip = s.tr("New session", "新建会话"), .icon_size = 14 })).clicked) open = !open;
+            if ((try w.iconButton(c, b.id("cli.new"), new_r, .plus, .{ .tooltip = s.tr("New session", "新建会话"), .icon_size = 14 })).clicked) {
+                open = !open;
+                // Terminal mode sends no early probe, so the first open asks for the runtime list.
+                if (open and s.runtimes.len == 0) try f.emit(.{ .invoke_host_command = .{ .action = "refresh_runtimes" } });
+            }
             (try c.memory(spawn_key)).flag = open;
-            _ = try w.popover(c, b.id("cli.spawn.menu"), new_r, .{ .w = 268, .h = 226, .align_end = true }, &open, spawnMenu);
+            const menu_h = 34 + b.num((try spawnKinds(f)).len) * 32;
+            _ = try w.popover(c, b.id("cli.spawn.menu"), new_r, .{ .w = 268, .h = menu_h, .align_end = true }, &open, spawnMenu);
             if (!open) (try c.memory(spawn_key)).flag = false;
         }
         edge -= 6;
