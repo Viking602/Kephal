@@ -181,6 +181,10 @@ pub const Thread = struct {
     ArchiveBytes: i64 = 0,
     HandoffSummary: String = "",
     NativeEvicted: bool = false,
+    /// Set by thread.fork: the parent thread, the history entry, and its Seq.
+    ForkedFrom: String = "",
+    ForkEntryID: String = "",
+    ForkSeq: i64 = 0,
 };
 
 pub const Attachment = struct {

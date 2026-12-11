@@ -55,6 +55,8 @@ pub const LiveTurnSpec = struct {
     attachments: []core.OwnedAttachment = &.{},
     created_at: []u8,
     started_at: []u8,
+    /// The thread is a branch made by thread.fork (it has ForkedFrom).
+    branch: bool = false,
 
     pub fn deinit(self: *LiveTurnSpec, a: Allocator) void {
         a.free(self.thread_id);
@@ -1336,6 +1338,27 @@ fn runtimeDisplayName(rt: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(rt, "dim")) return "DimAgent";
     if (std.ascii.eqlIgnoreCase(rt, "opencode")) return "OpenCode";
     return if (rt.len > 0) rt else "Agent";
+}
+
+/// How a turn gets the earlier conversation of its thread.
+pub const ContextPlan = enum {
+    /// Resume the runtime session that this thread bound on an earlier turn
+    /// (claude --resume, codex thread/resume, pi --session, ACP session/resume).
+    resume_session,
+    /// New session; the runner adds the Kephal history itself (AGY session/new handoff).
+    runner_handoff,
+    /// New session for a branch; the first prompt carries the copied Kephal history.
+    prompt_handoff,
+    /// New session with no earlier conversation to carry.
+    fresh,
+};
+
+/// A branch never holds the session id of its parent (thread.fork drops it), so it can
+/// only resume a session that it bound itself.
+pub fn contextPlan(runtime: []const u8, provider_id: []const u8, branch: bool) ContextPlan {
+    if (provider_id.len > 0) return .resume_session;
+    if (std.ascii.eqlIgnoreCase(runtime, "agy")) return .runner_handoff;
+    return if (branch) .prompt_handoff else .fresh;
 }
 
 /// Build a structured, budget-bounded `<session_handoff>` prompt from Kephal's persisted
@@ -2877,6 +2900,19 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             break :blk resolveRuntimeExeAlloc(a, pcopy, rt) catch a.dupe(u8, rt) catch return;
         };
         defer a.free(exe);
+
+        // A branch opens a new runtime session; its first prompt carries the copied history.
+        var user_prompt: ?[]u8 = null;
+        if (contextPlan(rt, spec.provider_id, spec.branch) == .prompt_handoff) {
+            if (buildSessionHandoffPromptAlloc(a, daemon, spec, spec.prompt) catch null) |hp| {
+                user_prompt = spec.prompt;
+                spec.prompt = hp;
+            }
+        }
+        defer if (user_prompt) |up| {
+            a.free(spec.prompt);
+            spec.prompt = up;
+        };
 
         const run_err: ?anyerror = blk: {
             if (std.mem.eql(u8, rt, "codex")) {
