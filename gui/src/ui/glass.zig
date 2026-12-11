@@ -440,12 +440,25 @@ pub fn floatingDockGlassShadow(p: Palette) Color {
     }, 0.11);
 }
 pub fn paintFloatingGlass(c: *C, r: Rect, radius: f32, elevated: bool) !void {
+    return paintFloatingGlassClipped(c, r, radius, elevated, null);
+}
+pub fn paintFloatingGlassClipped(c: *C, r: Rect, radius: f32, elevated: bool, blur_clip: ?Rect) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
     const tint = floatingDockGlassTint(p, elevated);
     try shadow(c, r, radius, 8, 28, floatingDockGlassShadow(p));
     const fill = alpha(tint, theme.glassTint(tint[3], p.glass_level));
-    if (fill[3] < 1) try c.scene.backdropBlur(c.pixels(r), radius * c.scale, theme.glassBlur(std.math.clamp(@min(r.w, r.h) * 0.10, 3, 20), p.glass_level) * c.scale);
+    if (fill[3] < 1) {
+        if (blur_clip) |bc| {
+            if (!bc.isEmpty()) {
+                try c.scene.pushClip(c.pixels(bc), 0);
+                try c.scene.backdropBlur(c.pixels(r), radius * c.scale, theme.glassBlur(std.math.clamp(@min(r.w, r.h) * 0.10, 3, 20), p.glass_level) * c.scale);
+                try c.scene.popClip();
+            }
+        } else {
+            try c.scene.backdropBlur(c.pixels(r), radius * c.scale, theme.glassBlur(std.math.clamp(@min(r.w, r.h) * 0.10, 3, 20), p.glass_level) * c.scale);
+        }
+    }
     try c.border(r, radius, fill, floatingDockGlassBorder(p), 1);
     try paintLiquidGlassBevel(c, r, radius, elevated);
 }

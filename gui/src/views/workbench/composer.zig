@@ -122,7 +122,7 @@ const Draft = struct {
         };
     }
 
-    fn setModel(d: *Draft, choice: b.Model) !void {
+    pub fn setModel(d: *Draft, choice: b.Model) !void {
         var next = std.heap.ArenaAllocator.init(d.editor.allocator);
         errdefer next.deinit();
         const chosen = try copyModel(next.allocator(), choice);
@@ -272,6 +272,51 @@ pub const State = struct {
     dock_rect: b.R = .{},
     editor_rect: b.R = .{},
     model_rect: b.R = .{},
+    has_resolved: bool = false,
+    resolved_runtime_buf: [32]u8 = undefined,
+    resolved_runtime_len: usize = 0,
+    resolved_model_buf: [192]u8 = undefined,
+    resolved_model_len: usize = 0,
+    resolved_provider_buf: [128]u8 = undefined,
+    resolved_provider_len: usize = 0,
+    resolved_effort_buf: [32]u8 = undefined,
+    resolved_effort_len: usize = 0,
+
+    pub fn recordResolved(s: *State, chosen: b.Model, effort: []const u8) void {
+        const rt = models.canonical(chosen.runtime);
+        const rt_n = @min(rt.len, s.resolved_runtime_buf.len);
+        @memcpy(s.resolved_runtime_buf[0..rt_n], rt[0..rt_n]);
+        s.resolved_runtime_len = rt_n;
+
+        const m_n = @min(chosen.model.len, s.resolved_model_buf.len);
+        @memcpy(s.resolved_model_buf[0..m_n], chosen.model[0..m_n]);
+        s.resolved_model_len = m_n;
+
+        const p_n = @min(chosen.provider.len, s.resolved_provider_buf.len);
+        @memcpy(s.resolved_provider_buf[0..p_n], chosen.provider[0..p_n]);
+        s.resolved_provider_len = p_n;
+
+        const e_n = @min(effort.len, s.resolved_effort_buf.len);
+        @memcpy(s.resolved_effort_buf[0..e_n], effort[0..e_n]);
+        s.resolved_effort_len = e_n;
+        s.has_resolved = rt_n > 0;
+    }
+
+    pub fn resolvedRuntime(s: *const State) []const u8 {
+        return s.resolved_runtime_buf[0..s.resolved_runtime_len];
+    }
+
+    pub fn resolvedModel(s: *const State) []const u8 {
+        return s.resolved_model_buf[0..s.resolved_model_len];
+    }
+
+    pub fn resolvedProvider(s: *const State) []const u8 {
+        return s.resolved_provider_buf[0..s.resolved_provider_len];
+    }
+
+    pub fn resolvedEffort(s: *const State) []const u8 {
+        return s.resolved_effort_buf[0..s.resolved_effort_len];
+    }
 
     pub fn init(a: A) !State {
         var list = b.core.virtual_list.VirtualList.init(a);
@@ -392,16 +437,30 @@ pub fn newSessionHeroTopHeight(f: *const b.Frame) f32 {
 }
 
 fn threadModel(f: *b.Frame) b.Model {
-    const runtime = models.canonical(b.fallback(f.thread.Runtime, b.fallback(f.project.DefaultRuntime, "codex")));
-    var model = b.fallback(f.thread.Model, f.project.DefaultModel);
+    const new_session = f.thread.ID.len == 0 and f.thread.Runtime.len == 0;
+    const runtime = models.canonical(b.fallback(
+        f.thread.Runtime,
+        if (new_session)
+            b.fallback(f.s.last_runtime, b.fallback(f.project.DefaultRuntime, "codex"))
+        else
+            b.fallback(f.project.DefaultRuntime, "codex"),
+    ));
+    var model = b.fallback(
+        f.thread.Model,
+        if (new_session and f.s.last_runtime.len > 0)
+            f.s.last_model
+        else
+            f.project.DefaultModel,
+    );
     if (model.len == 0) {
         if (f.store.settings) |state| if (state.value.settings.runtimes) |configs| if (configs.map.get(runtime)) |config| {
             model = config.model;
         };
     }
+    const pref_provider = if (new_session and f.s.last_runtime.len > 0) f.s.last_provider else f.thread.ProviderID;
     var provider: []const u8 = "";
     if (f.store.settings) |state| for (state.value.settings.model_providers orelse &.{}) |p| {
-        if (b.same(p.id, f.thread.ProviderID) or qualifiedBy(model, p.id)) {
+        if (b.same(p.id, pref_provider) or qualifiedBy(model, p.id)) {
             provider = p.id;
             break;
         }
@@ -417,7 +476,7 @@ fn threadModel(f: *b.Frame) b.Model {
             provider = default.custom_provider_id;
         }
         for (catalog) |m| {
-            if (m.custom_provider_id.len > 0 and (b.same(m.custom_provider_id, f.thread.ProviderID) or b.same(m.id, model) and qualifiedBy(model, m.custom_provider_id))) {
+            if (m.custom_provider_id.len > 0 and (b.same(m.custom_provider_id, pref_provider) or (b.same(m.id, model) and qualifiedBy(model, m.custom_provider_id)))) {
                 provider = m.custom_provider_id;
                 break;
             }
@@ -444,6 +503,7 @@ pub fn composerEffort(f: *b.Frame, row: models.Row) []const u8 {
     const d = f.s.compose.draft();
     const configured = if (d.effort_pending) d.effort_bytes.items else blk: {
         if (d.model == null and f.thread.Effort.len != 0) break :blk f.thread.Effort;
+        if (d.model == null and f.thread.ID.len == 0 and f.s.last_effort.len != 0) break :blk f.s.last_effort;
         if (f.store.settings) |sets| if (sets.value.settings.runtimes) |rts| if (rts.map.get(row.choice.runtime)) |rt| break :blk rt.effort;
         break :blk "";
     };
@@ -456,6 +516,7 @@ pub fn rowEffort(f: *b.Frame, row: models.Row) ![]const u8 {
     const selected = row.matches(selection(f));
     if (selected and d.effort_pending) return row.effort(d.effort_bytes.items);
     if (selected and d.model == null and f.thread.Effort.len != 0) return row.effort(f.thread.Effort);
+    if (selected and d.model == null and f.thread.ID.len == 0 and f.s.last_effort.len != 0) return row.effort(f.s.last_effort);
     if (try savedEffort(f, row)) |level| return row.effort(level);
     return row.effort(if (selected and f.thread.Model.len == 0) f.project.DefaultEffort else "");
 }
@@ -702,6 +763,17 @@ fn submitMode(f: *b.Frame, force_steer: bool) !void {
         skills = list;
     }
 
+    if (f.store.active_thread.len == 0) {
+        const chosen = selection(f);
+        const cat = try models.Catalog.init(f, chosen, false);
+        const eff = if (cat.find(chosen)) |row|
+            composerEffort(f, row)
+        else if (d.effort_pending)
+            d.effort_bytes.items
+        else
+            f.s.last_effort;
+        f.s.compose.recordResolved(chosen, eff);
+    }
     const msg = b.p.TextParams{
         .ThreadID = f.store.active_thread,
         .RunID = if (f.run) |run| run.ID else "",
@@ -1641,7 +1713,12 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         try c.scene.shadow(.{ q[0], q[1] + 10 * c.scale, q[2], q[3] }, 14 * c.scale, glow_col, 15 * c.scale, q, false);
     }
 
-    try b.ui.glass.paintFloatingGlass(c, r, 14, focused);
+    // Keep Composer's Gaussian blur sample footprint below the chat list's clip
+    // boundary (dock.y - 10) so scrolling or streaming chat never invalidates
+    // the Composer's retained backdrop blur cache on every frame.
+    const blur_top = @max(c.layer.clip.y, r.y - 6);
+    const blur_clip = rect(c.layer.clip.x, blur_top, c.layer.clip.w, @max(0, c.layer.clip.bottom() - blur_top));
+    try b.ui.glass.paintFloatingGlassClipped(c, r, 14, focused, blur_clip);
     try marquee.paint(f, r, 14, &s.marquee, marquee_active, false);
     if (s.marquee.focus_alpha < 0.99 and !f.s.dragging_files) {
         try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 14, 1 - s.marquee.focus_alpha);
@@ -1756,6 +1833,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const current = catalog.find(selected);
     const model_label = if (current) |row| row.label else models.runtimeName(selected.runtime);
     const effort_level = if (current) |row| composerEffort(f, row) else "";
+    if (f.thread.ID.len == 0) s.recordResolved(selected, effort_level);
     const effort_label = models.effortLabel(f.s, effort_level);
     const ready = std.mem.trim(u8, d.editor.text(), " \t\r\n").len > 0 or hasStructuredDraft(d) or f.s.timeline.annotations.items.items.len > 0;
 

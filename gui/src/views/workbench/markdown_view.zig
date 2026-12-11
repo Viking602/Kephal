@@ -130,6 +130,13 @@ pub const ProseOptions = struct {
         flow.reveal = if (flow.draw) opts.reveal else null;
         flow.source_cursor = opts.offset + start;
     }
+
+    fn blockSettled(opts: ProseOptions, block_source_end: usize) bool {
+        const track = opts.reveal orelse return true;
+        const pos = opts.offset + block_source_end;
+        const orig_end = if (opts.projection) |proj| proj.original(pos) else pos;
+        return orig_end <= track.settledPrefix();
+    }
 };
 
 pub fn isLocalWebPreviewPath(path: []const u8) bool {
@@ -287,9 +294,9 @@ const PreparedCode = union(enum) {
     live: Flow,
 };
 
-fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []const u8, draw: bool, state: ?*MarkdownState, opts: ProseOptions, start: usize) !PreparedCode {
+fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []const u8, draw: bool, state: ?*MarkdownState, opts: ProseOptions, start: usize, source_end: usize) !PreparedCode {
     const c = f.c;
-    const can_cache = state != null and opts.reveal == null;
+    const can_cache = state != null and opts.blockSettled(source_end);
     if (can_cache) {
         var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
         h.update(lang);
@@ -356,7 +363,7 @@ fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R
     const width = r.w / b.num(columns);
     const cells = block.cells.slice(doc.table_cells);
     const cell_w = @max(0, width - 16);
-    const can_cache = state != null and opts.reveal == null;
+    const can_cache = state != null and opts.blockSettled(block.source.end);
     const cell_keys: []inline_flow.CacheKey = if (can_cache) try c.temp().alloc(inline_flow.CacheKey, cells.len) else &.{};
     const heights = try c.temp().alloc(f32, block.row_count);
     @memset(heights, 32);
@@ -566,7 +573,7 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
     else if (bmp_tex != null)
         bmp_h
     else blk: {
-        prepared_code = try prepareCodeBody(f, key, code_area, src, lang, draw, state, opts, block.raw_code.range.start);
+        prepared_code = try prepareCodeBody(f, key, code_area, src, lang, draw, state, opts, block.raw_code.range.start, block.source.end);
         break :blk hybrid_banner_h + switch (prepared_code.?) {
             .cached => |cf| cf.height,
             .live => |*lf| lf.height,
@@ -683,7 +690,7 @@ fn callout(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area
     };
     const body = area.inset(.{ .left = 17, .right = 14, .top = 35 });
     const line_h = size * opts.line_height;
-    const can_cache = state != null and opts.reveal == null and block.spans.len() > 0;
+    const can_cache = state != null and opts.blockSettled(block.source.end) and block.spans.len() > 0;
     var cached_cf: ?*const inline_flow.CachedFlow = null;
     var live_flow: ?Flow = null;
     var body_h: f32 = 0;
@@ -1421,7 +1428,7 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                 const line_h = size * opts.line_height;
                 const weight: b.w.FontWeight = if (!heading) .regular else if (level == 0) b.weight(650) else b.weight(620);
                 const trail = if (heading) base * ([_]f32{ 0.45, 0.40, 0.34, 0.30, 0.28, 0.28 })[level] else if (list) base * 0.35 else gap;
-                if (state != null and opts.reveal == null) {
+                if (state != null and opts.blockSettled(block.source.end)) {
                     var bh = std.hash.Wyhash.init(0xbf10c4);
                     bh.update(&.{ @backingInt(block.kind), block.level, @backingInt(weight) });
                     bh.update(std.mem.asBytes(&size));

@@ -38,7 +38,6 @@ const Row = union(enum) {
     date_header: DateBucket,
     project_overflow: struct { project_index: usize, hidden_count: usize, expanded: bool },
     dag: dag_tree.DagRow,
-    archives,
 };
 
 const CliRow = union(enum) {
@@ -57,7 +56,6 @@ pub const State = struct {
     drag_raw_w: f32 = 264,
     last_grip_click: f64 = -10,
     expand_in_compact: bool = false,
-    archived: bool = false,
     search_open: bool = false,
     focus_search: bool = false,
     presets_open: bool = false,
@@ -437,7 +435,6 @@ fn syncRowHeights(f: *b.Frame) !void {
             .date_header => 26,
             .project_overflow => 28,
             .dag => 36,
-            .archives => 34,
         };
         s.list.updateItemHeight(i, h);
     }
@@ -507,7 +504,6 @@ fn projectMatchesScope(s: *const State, project_id: []const u8) bool {
 fn filterFingerprint(f: *const b.Frame) u64 {
     const s = &f.s.side;
     var h = std.hash.Wyhash.init(0x51deba2);
-    h.update(std.mem.asBytes(&s.archived));
     h.update(std.mem.asBytes(&s.running_only));
     h.update(s.search.text());
     const fcount = s.project_filter_ids.count();
@@ -543,15 +539,15 @@ fn rebuild(f: *b.Frame) !void {
     const threads = f.snap.Threads orelse &.{};
     const groups = try a.alloc(std.ArrayList(usize), projects.len + 1);
     @memset(groups, .empty);
-    var archived: std.ArrayList(usize) = .empty;
     for (threads, 0..) |t, i| {
+        if (t.Archived) continue;
         if (std.ascii.eqlIgnoreCase(t.Role, "dag_node") or std.ascii.eqlIgnoreCase(t.Role, "dag-node") or std.ascii.eqlIgnoreCase(t.Role, "dag")) continue;
         const pi = s.projects.get(hash(t.ProjectID)) orelse projects.len;
-        if (pi < projects.len and projects[pi].Archived and !t.Archived) continue;
-        if (!t.Archived and !projectMatchesScope(s, t.ProjectID)) continue;
+        if (pi < projects.len and projects[pi].Archived) continue;
+        if (!projectMatchesScope(s, t.ProjectID)) continue;
         if (s.running_only and !s.runs.contains(hash(t.ID))) continue;
         if (query.len > 0 and !b.contains(t.Title, query) and !b.contains(t.Branch, query) and !b.contains(t.Model, query) and !b.contains(t.Runtime, query) and !(pi < projects.len and b.contains(projects[pi].Name, query))) continue;
-        if (t.Archived) try archived.append(a, i) else try groups[pi].append(a, i);
+        try groups[pi].append(a, i);
     }
 
     const dag_runs = f.s.dag_runs;
@@ -625,10 +621,6 @@ fn rebuild(f: *b.Frame) !void {
         for (orphan_rows.items) |dr| try s.rows.append(alloc, .{ .dag = dr });
     }
 
-    if (archived.items.len != 0) {
-        try s.rows.append(alloc, .archives);
-        if (s.archived) for (archived.items) |ti| try s.rows.append(alloc, .{ .thread = ti });
-    }
     s.filter_hash = stamp;
 }
 
@@ -658,16 +650,6 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
     const tile = r.inset(.symmetric(if (rail) 1 else 6, 1));
     const query = s.search.text();
     switch (s.rows.items[index]) {
-        .archives => {
-            const v = try c.control(b.id("side.archives"), tile, true);
-            if (v.clicked) {
-                s.archived = !s.archived;
-                c.requestFrame();
-            }
-            if (v.hovered or v.focused) try c.box(tile, 8.5, c.palette.sidebar_row_hover);
-            try c.icon(if (s.archived) .chevron_down else .chevron_right, rect(tile.x + 6, tile.y + (tile.h - 14) / 2, 14, 14), c.palette.icon_muted);
-            if (!rail) try c.label(rect(tile.x + 26, tile.y, tile.w - 32, tile.h), f.s.tr("Archived threads", "已归档会话"), 13, c.palette.text_muted, false);
-        },
         .date_header => |bucket| {
             if (rail) return;
             try c.labelWeight(rect(tile.x + 16, tile.y + 4, tile.w - 24, tile.h - 4), bucket.label(f.s), 11, .medium, c.palette.text_subtle, false);

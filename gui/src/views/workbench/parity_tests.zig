@@ -275,16 +275,25 @@ test "chat_navigator markers/fisheye/scrub and chat_annotations blockquote injec
     const projs = [_]b.p.Project{.{ .ID = "p1", .Name = "Kephal" }};
     const ths = [_]b.p.Thread{.{ .ID = "t1", .ProjectID = "p1", .Title = "Chat", .Runtime = "codex" }};
     const timeline = [_]b.p.Entry{
-        .{ .ID = "e1", .Seq = 1, .Kind = "user", .Text = "First prompt" },
-        .{ .ID = "e2", .Seq = 2, .Kind = "assistant", .Text = "Detailed response body" },
-        .{ .ID = "e3", .Seq = 3, .Kind = "user", .Text = "Second prompt" },
+        .{ .ID = "e1", .Seq = 1, .RunID = "r1", .Kind = "user", .Text = "First prompt" },
+        .{ .ID = "t1", .Seq = 2, .RunID = "r1", .Kind = "tool", .Title = "read", .Status = "completed", .Text = "{\"path\":\"a.zig\"}" },
+        .{ .ID = "t2", .Seq = 3, .RunID = "r1", .Kind = "tool", .Title = "read", .Status = "completed", .Text = "{\"path\":\"b.zig\"}" },
+        .{ .ID = "t3", .Seq = 4, .RunID = "r1", .Kind = "tool", .Title = "read", .Status = "completed", .Text = "{\"path\":\"c.zig\"}" },
+        .{ .ID = "rs1", .Seq = 5, .RunID = "r1", .Kind = "reasoning", .Text = "Thinking through options" },
+        .{ .ID = "e2", .Seq = 6, .RunID = "r1", .Kind = "assistant", .Text = "Detailed response body" },
+        .{ .ID = "d1", .Seq = 7, .RunID = "r1", .Kind = "diagnostic", .Title = "error", .Text = "Transient error" },
+        .{ .ID = "st1", .Seq = 8, .RunID = "r1", .Kind = "steer", .Text = "Focus on performance" },
+        .{ .ID = "e3", .Seq = 9, .RunID = "r2", .Kind = "input", .Text = "Second prompt" },
     };
     try f.applyData(.{ .Projects = &projs, .Threads = &ths, .Timeline = &timeline }, "t1");
     try f.start();
-    try expect(f.state.timeline.navigator.markers.items.len >= 2);
+    try eq(@as(usize, 3), f.state.timeline.navigator.markers.items.len);
+    try strings("First prompt", f.state.timeline.navigator.markers.items[0].title);
+    try strings("Focus on performance", f.state.timeline.navigator.markers.items[1].title);
+    try strings("Second prompt", f.state.timeline.navigator.markers.items[2].title);
     _ = try f.region(b.id("chat.nav.rail"));
 
-    const key = b.chat.entryKey("t1", timeline[1]);
+    const key = b.chat.entryKey("t1", timeline[5]);
     _ = try f.state.timeline.annotations.add(a, "e2", key, "Detailed response", "clarify", 12, 12);
     const extra = try f.state.timeline.annotations.add(a, "e2", key, "Another quote", "", 40, 12);
     try f.t.frame();
@@ -630,20 +639,22 @@ test "inline queued timeline supports collapse/expand, steer promotion, and inli
     const projs = [_]b.p.Project{.{ .ID = "p1", .Name = "Kephal" }};
     const ths = [_]b.p.Thread{.{ .ID = "t1", .ProjectID = "p1", .Title = "Queue", .Runtime = "pi", .Model = "gpt-5.4" }};
     const init_atts = [_]b.p.Attachment{.{ .id = "a1", .name = "before.png", .path = "/tmp/before.png", .mimeType = "image/png", .sizeBytes = 64 }};
+    // Daemon snapshot `Runs` is ordered `ordinal DESC` (newest first); inline queue renders FIFO (`ordinal ASC`).
     const runs = [_]b.p.Run{
-        .{ .ID = "run-live", .ThreadID = "t1", .State = "running", .Kind = "agent" },
-        .{ .ID = "run-q1", .ThreadID = "t1", .State = "queued", .Kind = "agent", .Input = "First queued", .CreatedAt = "2026-12-10T22:35:00Z", .Attachments = &init_atts },
         .{ .ID = "run-q2", .ThreadID = "t1", .State = "queued", .Kind = "agent", .Input = "Second queued", .CreatedAt = "2026-12-10T22:35:20Z" },
+        .{ .ID = "run-q1", .ThreadID = "t1", .State = "queued", .Kind = "agent", .Input = "First queued", .CreatedAt = "2026-12-10T22:35:00Z", .Attachments = &init_atts },
+        .{ .ID = "run-live", .ThreadID = "t1", .State = "running", .Kind = "agent" },
     };
     try f.applyData(.{ .Projects = &projs, .Threads = &ths, .Runs = &runs }, "t1");
     f.store.connected = true;
     try f.start();
 
-    // 1. Both queued runs live inline in timeline and support collapse/expand.
+    // 1. Both queued runs live inline in FIFO order (run-q1 above run-q2) and support collapse/expand.
     const q1 = b.keyId(b.id("queued.run"), "run-q1");
     const q2 = b.keyId(b.id("queued.run"), "run-q2");
-    _ = try f.region(b.keyId(q1, "promote"));
-    _ = try f.region(b.keyId(q2, "promote"));
+    const q1_r = try f.region(b.keyId(q1, "promote"));
+    const q2_r = try f.region(b.keyId(q2, "promote"));
+    try expect(q1_r.y < q2_r.y);
     try f.click(b.id("queue.collapse"));
     try expect(f.state.timeline.queue_collapsed);
     try f.t.frame();

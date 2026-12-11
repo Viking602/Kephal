@@ -311,6 +311,7 @@ pub const StreamPacer = struct {
     reveal: RevealTrack = .{},
     revision: ?u64 = null,
     safe_end: usize = 0,
+    stepped_serial: u64 = 0,
 
     pub fn active(p: *const StreamPacer, now: f64) bool {
         return p.pacing or p.reveal.active(now);

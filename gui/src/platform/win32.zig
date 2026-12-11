@@ -335,36 +335,63 @@ pub const Window = struct {
     in_live_resize: bool = false,
     app_icon: w.HICON = null,
 
-    pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, initial: ui.InitialWindow) !void {
-        try self.open(ctx, cb, smoke);
-        if (initial.width) |width| if (initial.height) |height| self.resize(width, height);
-        if (initial.x) |x| if (initial.y) |y| self.setPosition(x, y);
-        if (initial.maximized) self.caption(.maximize);
+    pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
+        return self.openConfigured(ctx, cb, smoke, .{});
     }
 
-    pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
+    pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, initial: ui.InitialWindow) !void {
         self.* = .{ .context = ctx, .handler = cb };
         _ = w.SetProcessDpiAwarenessContext(w.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         self.module = w.GetModuleHandleW(null);
         const cls = w.WNDCLASSW{ .hInstance = self.module, .lpszClassName = class, .lpfnWndProc = proc, .style = w.CS_DBLCLKS, .hCursor = w.LoadCursorW(null, @ptrFromInt(32512)) };
         if (w.RegisterClassW(&cls) == 0 and w.GetLastError() != w.ERROR_CLASS_ALREADY_EXISTS) return error.RegisterWindow;
         const dpi = w.GetDpiForSystem();
-        var width = ui.pixels(if (smoke) 800 else 1600, dpi);
-        var height = ui.pixels(if (smoke) 570 else 1020, dpi);
-        if (!smoke) {
+        var width: i32 = if (initial.width) |iw| @intCast(iw) else ui.pixels(if (smoke) 800 else 1600, dpi);
+        var height: i32 = if (initial.height) |ih| @intCast(ih) else ui.pixels(if (smoke) 570 else 1020, dpi);
+        var pos_x: i32 = w.CW_USEDEFAULT;
+        var pos_y: i32 = w.CW_USEDEFAULT;
+        var has_valid_pos = false;
+        if (initial.x) |ix| if (initial.y) |iy| {
+            var cand = w.RECT{ .left = ix, .top = iy, .right = ix + width, .bottom = iy + height };
+            if (w.MonitorFromRect(&cand, w.MONITOR_DEFAULTTONULL)) |hmon| {
+                var mon = w.MONITORINFO{ .cbSize = @sizeOf(w.MONITORINFO) };
+                if (w.GetMonitorInfoW(hmon, &mon) != 0) {
+                    const work_w = mon.rcWork.right - mon.rcWork.left;
+                    const work_h = mon.rcWork.bottom - mon.rcWork.top;
+                    if (!smoke and work_w > 0 and work_h > 0) {
+                        if (width > work_w + 16) width = @max(ui.pixels(740, dpi), work_w);
+                        if (height > work_h + 16) height = @max(ui.pixels(560, dpi), work_h);
+                        var nx = ix;
+                        var ny = iy;
+                        if (ny < mon.rcWork.top) ny = mon.rcWork.top;
+                        if (ny > mon.rcWork.bottom - 64) ny = mon.rcWork.bottom - 64;
+                        const min_vis = @min(width, 160);
+                        if (nx + width < mon.rcWork.left + min_vis) nx = mon.rcWork.left + min_vis - width;
+                        if (nx > mon.rcWork.right - min_vis) nx = mon.rcWork.right - min_vis;
+                        pos_x = nx;
+                        pos_y = ny;
+                    } else {
+                        pos_x = ix;
+                        pos_y = iy;
+                    }
+                    has_valid_pos = true;
+                }
+            }
+        };
+        if (!smoke and !has_valid_pos) {
             var mon = w.MONITORINFO{ .cbSize = @sizeOf(w.MONITORINFO) };
             if (w.GetMonitorInfoW(w.MonitorFromPoint(.{ .x = 0, .y = 0 }, w.MONITOR_DEFAULTTOPRIMARY), &mon) != 0) {
                 const work_w = mon.rcWork.right - mon.rcWork.left;
                 const work_h = mon.rcWork.bottom - mon.rcWork.top;
                 if (work_w > 0 and work_h > 0) {
-                    const max_w: i32 = @intFromFloat(@as(f32, @floatFromInt(work_w)) * 0.92);
-                    const max_h: i32 = @intFromFloat(@as(f32, @floatFromInt(work_h)) * 0.90);
+                    const max_w: i32 = if (initial.width != null) work_w else @intFromFloat(@as(f32, @floatFromInt(work_w)) * 0.92);
+                    const max_h: i32 = if (initial.height != null) work_h else @intFromFloat(@as(f32, @floatFromInt(work_h)) * 0.90);
                     width = @max(ui.pixels(740, dpi), @min(width, max_w));
                     height = @max(ui.pixels(560, dpi), @min(height, max_h));
                 }
             }
         }
-        self.hwnd = w.CreateWindowExW(w.WS_EX_ACCEPTFILES, class, wide("Kephal"), w.WS_OVERLAPPEDWINDOW, w.CW_USEDEFAULT, w.CW_USEDEFAULT, width, height, null, null, self.module, null);
+        self.hwnd = w.CreateWindowExW(w.WS_EX_ACCEPTFILES, class, wide("Kephal"), w.WS_OVERLAPPEDWINDOW, pos_x, pos_y, width, height, null, null, self.module, null);
         if (self.hwnd == null) return error.CreateWindow;
         errdefer _ = w.DestroyWindow(self.hwnd);
         _ = w.SetWindowLongPtrW(self.hwnd, w.GWLP_USERDATA, @intCast(@intFromPtr(self)));
@@ -379,7 +406,8 @@ pub const Window = struct {
         if (self.timer == null) self.timer = w.CreateWaitableTimerExW(null, null, 0, w.TIMER_ALL_ACCESS);
         self.monitor = w.MonitorFromWindow(self.hwnd, w.MONITOR_DEFAULTTONEAREST);
         self.refresh_hz = self.monitorRefreshRate();
-        _ = w.ShowWindow(self.hwnd, if (smoke) w.SW_SHOWNOACTIVATE else w.SW_SHOW);
+        const show_cmd = if (smoke) w.SW_SHOWNOACTIVATE else if (initial.maximized) w.SW_SHOWMAXIMIZED else w.SW_SHOW;
+        _ = w.ShowWindow(self.hwnd, show_cmd);
     }
     pub fn close(self: *Window) void {
         if (self.app_icon != null) {
@@ -441,12 +469,35 @@ pub const Window = struct {
         return w.IsZoomed(self.hwnd) != 0;
     }
     pub fn bounds(self: *const Window) ?ui.Bounds {
+        if (w.IsZoomed(self.hwnd) != 0) {
+            var wp = std.mem.zeroes(w.WINDOWPLACEMENT);
+            wp.length = @sizeOf(w.WINDOWPLACEMENT);
+            if (w.GetWindowPlacement(self.hwnd, &wp) != 0) {
+                var r = wp.rcNormalPosition;
+                if (r.right > r.left and r.bottom > r.top) {
+                    var mon = w.MONITORINFO{ .cbSize = @sizeOf(w.MONITORINFO) };
+                    if (w.GetMonitorInfoW(w.MonitorFromWindow(self.hwnd, w.MONITOR_DEFAULTTONEAREST), &mon) != 0) {
+                        const dx = mon.rcWork.left - mon.rcMonitor.left;
+                        const dy = mon.rcWork.top - mon.rcMonitor.top;
+                        r.left += dx;
+                        r.right += dx;
+                        r.top += dy;
+                        r.bottom += dy;
+                    }
+                    return .{ .x = r.left, .y = r.top, .w = r.right - r.left, .h = r.bottom - r.top };
+                }
+            }
+        }
         var r: w.RECT = .{};
         if (w.GetWindowRect(self.hwnd, &r) == 0 or r.right <= r.left or r.bottom <= r.top) return null;
         return .{ .x = r.left, .y = r.top, .w = r.right - r.left, .h = r.bottom - r.top };
     }
     pub fn setPosition(self: *Window, x: i32, y: i32) void {
-        if (w.MonitorFromPoint(.{ .x = x, .y = y }, w.MONITOR_DEFAULTTONULL) != null)
+        var cur: w.RECT = .{};
+        const cur_w = if (w.GetWindowRect(self.hwnd, &cur) != 0 and cur.right > cur.left) cur.right - cur.left else ui.pixels(740, self.dpi);
+        const cur_h = if (cur.bottom > cur.top) cur.bottom - cur.top else ui.pixels(560, self.dpi);
+        var cand = w.RECT{ .left = x, .top = y, .right = x + cur_w, .bottom = y + cur_h };
+        if (w.MonitorFromRect(&cand, w.MONITOR_DEFAULTTONULL) != null)
             _ = w.SetWindowPos(self.hwnd, null, x, y, 0, 0, w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_NOACTIVATE);
     }
     pub fn inLiveResize(self: *const Window) bool {
@@ -807,6 +858,7 @@ pub const Window = struct {
                 self.send(.{ .resize = self.size() });
             },
             w.WM_SIZE => self.send(.{ .resize = self.size() }),
+            w.WM_MOVE => self.send(.move),
             w.WM_DISPLAYCHANGE => self.refresh_hz = self.monitorRefreshRate(),
             w.WM_WINDOWPOSCHANGED => {
                 const monitor = w.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST);
