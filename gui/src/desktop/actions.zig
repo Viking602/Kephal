@@ -437,6 +437,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             .Attachments = v.attachments,
         }),
         .promote_queued_run => |v| try d.rpc("run.promote", v),
+        .branch_thread => |v| try d.branchThread(v.thread_id, v.entry_id, v.title, v.text, v.attachments),
         .retry_turn => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
             if (tid.len > 0) {

@@ -162,6 +162,9 @@ pub const WorkbenchAction = union(enum) {
     set_workspace_mode: []const u8,
     save_draft: struct { thread_id: []const u8 = "", text: []const u8 },
     edit_queued_run: struct { run_id: []const u8, thread_id: []const u8 = "", text: []const u8 = "", attachments: ?[]const p.Attachment = null },
+    /// thread.fork at a history entry. With text: edit and resend, the branch stops before
+    /// the entry and the text is sent on the branch.
+    branch_thread: struct { thread_id: []const u8 = "", entry_id: []const u8, title: []const u8 = "", text: ?[]const u8 = null, attachments: ?[]const p.Attachment = null },
     promote_queued_run: p.PromoteRunParams,
     retry_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
     continue_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },

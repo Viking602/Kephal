@@ -1104,6 +1104,16 @@ pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
                     .Force = false,
                 }) catch {};
             }
+        } else if (same(node.method, "thread.fork")) {
+            // Edit and resend: the edited message goes to the new branch only.
+            const thread = result.?.decode(p.Thread, d.a) catch |err| {
+                d.notice(@errorName(err));
+                return;
+            };
+            defer thread.deinit();
+            var body = msg.params;
+            body.ThreadID = thread.value.ID;
+            d.send(thread.value.ProjectID, body, false) catch |err| d.notice(@errorName(err));
         }
     }
     consume(d, node) catch |err| d.notice(@errorName(err));
@@ -1488,7 +1498,7 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(params.ThreadID, d.store.active_thread)) try @import("actions.zig").projectSelect(d, d.store.active_project);
         return;
     }
-    if (same(method, "thread.create")) {
+    if (same(method, "thread.create") or same(method, "thread.fork")) {
         const t = try parse(p.Thread, a, bytes);
         return d.select(t.ProjectID, t.ID);
     }

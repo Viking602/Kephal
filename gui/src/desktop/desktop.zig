@@ -706,6 +706,22 @@ pub const Desktop = struct {
         if (msg.ThreadID.len == 0) try d.createThreadForMessage(project, msg) else try d.rpc(if (steer) "run.steer" else "run.send", msg);
         d.messages.putAssumeCapacity(d.worker.?.next_ticket - 1, saved);
     }
+    /// Create a branch session at a history entry (thread.fork). With `text` (edit and
+    /// resend), the branch stops before the entry and `completion` sends the text on it.
+    pub fn branchThread(d: *Desktop, thread_id: Str, entry_id: Str, title: Str, text: ?Str, attachments: ?[]const app.protocol.Attachment) !void {
+        const tid = wb.fallback(thread_id, d.store.active_thread);
+        if (tid.len == 0 or entry_id.len == 0) return;
+        const params = .{ .ThreadID = tid, .EntryID = entry_id, .Before = text != null, .Title = title };
+        const body = text orelse return d.rpc("thread.fork", params);
+        const msg = app.protocol.TextParams{ .Text = body, .Attachments = attachments };
+        const bytes = try std.json.Stringify.valueAlloc(d.a, Message{ .project = d.store.active_project, .params = msg }, .{});
+        defer d.a.free(bytes);
+        const saved = try app.protocol.parse(Message, d.a, bytes);
+        errdefer saved.deinit();
+        try d.messages.ensureUnusedCapacity(d.a, 1);
+        try d.rpc("thread.fork", params);
+        d.messages.putAssumeCapacity(d.worker.?.next_ticket - 1, saved);
+    }
     pub fn notice(d: *Desktop, msg: Str) void {
         d.noticeKind(.err, msg);
     }

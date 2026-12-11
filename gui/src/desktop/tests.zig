@@ -1997,3 +1997,61 @@ test "a failed session start lets the empty card start a shell again" {
     data.completion(&d, &.{ .allocator = t.allocator, .ticket = spawn.ticket, .method = spawn.method, .outcome = .{ .rpc = error.Canceled } });
     try t.expect(!d.work.cli_starting and !d.cli_spawn_in_flight);
 }
+
+test "thread.fork selects the new branch session, and edit and resend sends the edit only on the branch" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    try d.store.select("p1", "parent");
+
+    // Edit and resend: fork before the message, then run.send the edited text on the branch.
+    try actions.workAction(&d, .{ .branch_thread = .{ .thread_id = "parent", .entry_id = "e3", .title = "Parent (branch)", .text = "edited text" } });
+    const fork = try takeRequest(&d, "thread.fork");
+    {
+        defer fork.deinit();
+        const P = struct { ThreadID: []const u8 = "", EntryID: []const u8 = "", Before: bool = false, Title: []const u8 = "" };
+        const params = try std.json.parseFromSlice(P, t.allocator, fork.params_json, .{});
+        defer params.deinit();
+        try t.expectEqualStrings("parent", params.value.ThreadID);
+        try t.expectEqualStrings("e3", params.value.EntryID);
+        try t.expect(params.value.Before);
+        try t.expectEqualStrings("Parent (branch)", params.value.Title);
+        try reply(&d, fork.ticket, fork.method, fork.params_json,
+            \\{"ID":"branch-1","ProjectID":"p1","Title":"Parent (branch)","ForkedFrom":"parent"}
+        );
+    }
+    const send = try takeRequest(&d, "run.send");
+    {
+        defer send.deinit();
+        try t.expect(std.mem.indexOf(u8, send.params_json, "\"ThreadID\":\"branch-1\"") != null);
+        try t.expect(std.mem.indexOf(u8, send.params_json, "\"Text\":\"edited text\"") != null);
+        try t.expect(std.mem.indexOf(u8, send.params_json, "parent") == null);
+    }
+    try t.expectEqualStrings("branch-1", d.store.active_thread);
+    try t.expectEqualStrings("p1", d.store.active_project);
+}
+
+test "branch from here forks through the message and opens the branch without sending" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    try d.store.select("p1", "parent");
+    try actions.workAction(&d, .{ .branch_thread = .{ .thread_id = "parent", .entry_id = "e2" } });
+    const fork = try takeRequest(&d, "thread.fork");
+    defer fork.deinit();
+    try t.expect(std.mem.indexOf(u8, fork.params_json, "\"Before\":false") != null);
+    try t.expect(std.mem.indexOf(u8, fork.params_json, "\"EntryID\":\"e2\"") != null);
+    try reply(&d, fork.ticket, fork.method, fork.params_json,
+        \\{"ID":"branch-2","ProjectID":"p1","Title":"Parent","ForkedFrom":"parent"}
+    );
+    try t.expectEqualStrings("branch-2", d.store.active_thread);
+    d.worker.?.flushPending();
+    while (d.worker.?.take()) |req| {
+        defer req.deinit();
+        try t.expect(!std.mem.eql(u8, req.method, "run.send"));
+    }
+}

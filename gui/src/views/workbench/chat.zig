@@ -76,6 +76,8 @@ pub const QueueEdit = struct {
     files: std.ArrayList(b.p.Attachment) = .empty,
     storage: std.heap.ArenaAllocator,
     focus_pending: bool = false,
+    /// The card edits a sent user message: saving sends the edit on a new branch.
+    history: bool = false,
 
     pub fn init(a: std.mem.Allocator) !QueueEdit {
         return .{
@@ -116,7 +118,14 @@ pub const QueueEdit = struct {
         q.focus_pending = true;
     }
 
+    /// Edit a sent user message in the same card. The parent thread does not change.
+    pub fn startHistory(q: *QueueEdit, a: std.mem.Allocator, entry: b.p.Entry, thread_id: []const u8) !void {
+        try q.start(a, .{ .ID = entry.ID, .ThreadID = thread_id, .Input = entry.Text, .Attachments = entry.Attachments });
+        q.history = true;
+    }
+
     pub fn cancel(q: *QueueEdit, a: std.mem.Allocator) void {
+        q.history = false;
         if (q.run_id.len > 0) {
             a.free(q.run_id);
             q.run_id = &.{};
@@ -553,6 +562,10 @@ fn bubbleMaterial(c: *b.C, bubble: b.R, radius: f32, tail: f32) !void {
 fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
     const c = f.c;
     const p = c.palette;
+    const q = &f.s.timeline.queue_edit;
+    if (q.history and q.isEditing(entry.ID)) {
+        return paintQueuedEditCard(f, .{ .ID = entry.ID, .ThreadID = q.thread_id, .Input = entry.Text, .Attachments = entry.Attachments }, r);
+    }
     const bytes = tools.trim(entry.Text);
     const files: []const b.p.Attachment = entry.Attachments orelse &.{};
     const media = files.len > 0;
@@ -589,14 +602,26 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
     paintLaunch(f, key, entry, bubble, first, clip);
     if (bytes.len == 0) return bubble.h;
 
-    // Hover-reveal 24x24 copy button floating cleanly underneath (zero layout shift).
+    // Hover-reveal 24x24 buttons floating cleanly underneath (zero layout shift):
+    // copy, branch from here, and edit and resend in a new branch.
     const copy_id = w.childId(key, b.id("user.copy"));
     const copy_r = rect(bubble.right() - 24, bubble.bottom() + 2, 24, 24);
     const hover_zone = rect(bubble.x - 4, bubble.y - 4, bubble.w + 8, bubble.h + 30);
     const copy = try c.control(copy_id, copy_r, true);
     if (copy.clicked) try f.emit(.{ .copy_text = bytes });
+    const branchable = entry.ID.len > 0 and f.thread.ID.len > 0;
+    const branch_r = rect(copy_r.x - 26, copy_r.y, 24, 24);
+    const edit_r = rect(branch_r.x - 26, copy_r.y, 24, 24);
+    const branch: ?@TypeOf(copy) = if (branchable) try c.control(w.childId(key, b.id("user.branch")), branch_r, true) else null;
+    const edit: ?@TypeOf(copy) = if (branchable) try c.control(w.childId(key, b.id("user.edit")), edit_r, true) else null;
+    if (branch) |h| if (h.clicked) try emitBranch(f, entry.ID, null, null);
+    if (edit) |h| if (h.clicked) {
+        try q.startHistory(f.s.allocator, entry, f.thread.ID);
+        c.requestFrame();
+    };
     const copied = try render.copyFeedback(c, &f.s.timeline.markdown, copy_id, copy.clicked);
-    const show = copied or (c.layout.focus_trap == null and hover_zone.contains(c.pointer)) or (c.focus_visible and copy.focused);
+    const action_focused = (if (branch) |h| h.focused else false) or (if (edit) |h| h.focused else false);
+    const show = copied or (c.layout.focus_trap == null and hover_zone.contains(c.pointer)) or (c.focus_visible and (copy.focused or action_focused));
     const op = try c.tween(b.keyId(copy_id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
     if (op > 0.01) {
         if (copy.hovered or copy.focused) {
@@ -604,9 +629,32 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
         }
         const base_ink = if (copied) p.ok_text else p.icon_muted;
         try c.icon(if (copied) .check else .copy, rect(copy_r.x + 5.5, copy_r.y + 5.5, 13, 13), b.ui.theme.withAlpha(base_ink, base_ink[3] * op));
+        if (branch) |h| try paintMessageAction(f, h, branch_r, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), op);
+        if (edit) |h| try paintMessageAction(f, h, edit_r, .pencil, f.s.tr("Edit and resend in a new branch", "编辑并在新分支中重新发送"), op);
     }
 
     return bubble.h;
+}
+
+/// One hover-revealed 24x24 icon button under a message, drawn like the copy button.
+fn paintMessageAction(f: *b.Frame, hit: anytype, r: b.R, icon: anytype, tip: []const u8, op: f32) !void {
+    const c = f.c;
+    const p = c.palette;
+    if (hit.hovered or hit.focused) try c.box(r, 6, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
+    try c.icon(icon, rect(r.x + 5.5, r.y + 5.5, 13, 13), b.ui.theme.withAlpha(p.icon_muted, p.icon_muted[3] * op));
+    if (hit.hovered) {
+        const hover_age = c.now - c.hover_since;
+        if (hover_age >= 0.4) try w.tooltip(c, r, tip) else c.scheduleWake(0.4 - hover_age);
+    }
+}
+
+/// Ask for a branch of the open thread at a history entry (thread.fork). With text, the
+/// edited user message is sent on the branch; the open thread does not change.
+fn emitBranch(f: *b.Frame, entry_id: []const u8, text: ?[]const u8, files: ?[]const b.p.Attachment) !void {
+    const suffix = f.s.tr(" (branch)", "（分支）");
+    const base = f.thread.Title;
+    const title = if (base.len > 0 and base.len + suffix.len <= 240) try std.mem.concat(f.c.temp(), u8, &.{ base, suffix }) else "";
+    try f.emit(.{ .branch_thread = .{ .thread_id = f.thread.ID, .entry_id = entry_id, .title = title, .text = text, .attachments = files } });
 }
 
 fn assistantName(id: []const u8) ?[]const u8 {
@@ -2434,7 +2482,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     const raw_txt = q.editor.text();
     const can_save = (has_payload or std.mem.trim(u8, raw_txt, " \t\r\n").len > 0) and raw_txt.len <= 256 * 1024;
 
-    const save_lbl = f.s.tr("Save", "保存");
+    const save_lbl = if (q.history) f.s.tr("Send in new branch", "在新分支中发送") else f.s.tr("Save", "保存");
     const cancel_lbl = f.s.tr("Cancel", "取消");
     const save_w = @max(@as(f32, 56), 24 + try b.textWidth(c, save_lbl, 12, .medium));
     const cancel_w = @max(@as(f32, 56), 24 + try b.textWidth(c, cancel_lbl, 12, .medium));
@@ -2471,12 +2519,16 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
                 .sizeBytes = src.sizeBytes,
             };
         }
-        try f.emit(.{ .edit_queued_run = .{
-            .run_id = run.ID,
-            .thread_id = run.ThreadID,
-            .text = text_copy,
-            .attachments = atts_copy,
-        } });
+        if (q.history) {
+            try emitBranch(f, run.ID, text_copy, atts_copy);
+        } else {
+            try f.emit(.{ .edit_queued_run = .{
+                .run_id = run.ID,
+                .thread_id = run.ThreadID,
+                .text = text_copy,
+                .attachments = atts_copy,
+            } });
+        }
         q.cancel(f.s.allocator);
         c.requestFrame();
     }
@@ -3010,16 +3062,20 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 const footer_y = r.y + h + 2;
                 var footer_h: f32 = 0;
                 if (s.markdown.streaming_key != key) if (s.usage.get(segment.start)) |i_usage| {
-                    footer_h = try usageCaption(f, rect(r.x, footer_y, @max(0, r.w - 30), 22), entries[i_usage]);
+                    footer_h = try usageCaption(f, rect(r.x, footer_y, @max(0, r.w - 56), 22), entries[i_usage]);
                 };
                 const copy_id = w.childId(key, b.id("message.copy"));
                 const copy_rect = rect(r.right() - 24, footer_y - 1, 24, 24);
                 const copy = try c.control(copy_id, copy_rect, true);
                 if (copy.clicked) try f.emit(.{ .copy_text = b.fallback(e.Text, e.Title) });
+                const branch_rect = rect(copy_rect.x - 26, copy_rect.y, 24, 24);
+                const branch: ?@TypeOf(copy) = if (e.ID.len > 0 and f.thread.ID.len > 0) try c.control(w.childId(key, b.id("message.branch")), branch_rect, true) else null;
+                if (branch) |bh| if (bh.clicked) try emitBranch(f, e.ID, null, null);
                 const copied = try render.copyFeedback(c, &s.markdown, copy_id, copy.clicked);
                 if (footer_h > 0) h += @max(footer_h, 24) else if (!segment.live) h += 6;
                 const hover_bounds = rect(r.x, r.y, r.w, h + 24);
-                const show_copy = copied or (c.layout.focus_trap == null and hover_bounds.contains(c.pointer)) or (c.focus_visible and copy.focused);
+                const branch_focused = if (branch) |bh| bh.focused else false;
+                const show_copy = copied or (c.layout.focus_trap == null and hover_bounds.contains(c.pointer)) or (c.focus_visible and (copy.focused or branch_focused));
                 const copy_op = try c.tween(b.keyId(copy_id, "fade"), if (show_copy) 1 else 0, 0.14, .easeOut);
                 if (copy_op > 0.01) {
                     if (copy.hovered or copy.focused) {
@@ -3027,6 +3083,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                     }
                     const base_ink = if (copied) p.ok_text else p.icon_muted;
                     try c.icon(if (copied) .check else .copy, rect(copy_rect.x + 5.5, copy_rect.y + 5.5, 13, 13), b.ui.theme.withAlpha(base_ink, base_ink[3] * copy_op));
+                    if (branch) |bh| try paintMessageAction(f, bh, branch_rect, .git_fork, f.s.tr("Branch from here", "从此处创建分支"), copy_op);
                 }
             }
             try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, b.fallback(e.Text, e.Title), blocks_before);
@@ -3559,7 +3616,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
             if (s.queue_edit.isEditing(run.ID)) edit_still_queued = true;
         }
         if (s.queued_runs.items.len <= 1) s.queue_collapsed = false;
-        if (s.queue_edit.isActive() and !edit_still_queued) s.queue_edit.cancel(f.s.allocator);
+        if (s.queue_edit.isActive() and !s.queue_edit.history and !edit_still_queued) s.queue_edit.cancel(f.s.allocator);
         s.queued_revision = f.store.dirty_any;
     }
     return history_anchor;
