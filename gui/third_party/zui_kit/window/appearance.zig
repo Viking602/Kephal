@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 const std = @import("std");
 const builtin = @import("builtin");
+const features = @import("../features.zig").active;
 
 pub const Appearance = struct {
     dark: bool = false,
@@ -37,6 +38,7 @@ pub fn detectFromEnv(
 }
 
 pub fn detect() Appearance {
+    if (comptime !features.appearance) return .{};
     return switch (builtin.os.tag) {
         .windows => detectWindows(),
         .macos => detectMacos(),

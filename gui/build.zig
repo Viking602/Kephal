@@ -1,4 +1,5 @@
 const std = @import("std");
+const KitFeatures = @import("third_party/zui_kit/features.zig").Features;
 
 fn liveTests(
     b: *std.Build,
@@ -61,11 +62,28 @@ pub fn build(b: *std.Build) void {
             .{ .name = "../units.zig", .module = zui },
         },
     });
+    // Kit feature flags: every Features field, at its kit default.
+    const kit_options = b.addOptions();
+    const kit_defaults: KitFeatures = .{};
+    inline for (@typeInfo(KitFeatures).@"struct".field_names) |name| {
+        kit_options.addOption(@FieldType(KitFeatures, name), name, @field(kit_defaults, name));
+    }
+    const kit_features = b.createModule(.{
+        .root_source_file = b.path("third_party/zui_kit/features.zig"),
+        .target = target,
+        .optimize = hot_opt,
+        .imports = &.{
+            .{ .name = "kit_options", .module = kit_options.createModule() },
+        },
+    });
     const kit_appearance = b.createModule(.{
         .root_source_file = b.path("third_party/zui_kit/window/appearance.zig"),
         .target = target,
         .optimize = hot_opt,
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "../features.zig", .module = kit_features },
+        },
     });
     const kit_format = b.createModule(.{
         .root_source_file = b.path("third_party/zui_kit/values/format.zig"),

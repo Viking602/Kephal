@@ -7,8 +7,13 @@ const fonts = @import("fonts.zig");
 const Allocator = std.mem.Allocator;
 const zero = fonts.zero;
 const log = std.log.scoped(.fonts);
+var dir: []const u8 = "";
+pub var config: enum { off, live, freed } =
+    if (@import("../features.zig").active.release_fontconfig) .live else .off;
 
 pub fn add(directory: []const u8) void {
+    dir = directory;
+    if (config == .freed) config = .live;
     var buffer: [1024]u8 = undefined;
     if (c.FcConfigAppFontAddDir(null, zero(&buffer, directory)) != c.FcFalse) return;
     log.warn("fontconfig did not add the fonts in {s}", .{directory});
@@ -39,6 +44,7 @@ pub const System = struct {
     pub fn registerBytes(_: *System, _: []const u8) void {}
 
     pub fn registerFile(_: *System, _: Allocator, path: []const u8) void {
+        if (config != .off) return;
         var buffer: [1024]u8 = undefined;
         if (c.FcConfigAppFontAddFile(null, zero(&buffer, path)) != c.FcFalse) return;
         log.warn("fontconfig did not add the font {s}", .{path});
@@ -52,6 +58,8 @@ pub const System = struct {
         italic: bool,
         language: []const u8,
     ) ?fonts.Found {
+        if (config == .freed and dir.len > 0) add(dir);
+        if (config == .freed) config = .live;
         const pattern = c.FcPatternCreate() orelse return null;
         defer c.FcPatternDestroy(pattern);
         var buffer: [1024]u8 = undefined;
