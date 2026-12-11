@@ -23,6 +23,7 @@ const providers_mod = @import("../providers/providers.zig");
 const updater_mod = @import("../updater/updater.zig");
 const relay_mod = @import("../relay/relay.zig");
 const github_mod = @import("../github/github.zig");
+const app_proxy = @import("../net/proxy.zig");
 const Allocator = std.mem.Allocator;
 
 pub const TitleGenHookFn = *const fn (ctx: ?*anyopaque, a: Allocator, runtime: []const u8, model: []const u8, prompt: []const u8) anyerror![]u8;
@@ -173,6 +174,7 @@ pub const Daemon = struct {
             .settings_json = def_settings,
             .probe_json = def_probe,
         };
+        app_proxy.installFromSettings(def_settings) catch {};
         self.pty.setExitCallback(self, onCliTabExited);
         self.auth_mgr.setNotify(self, onRuntimeAuthChanged);
         return self;
@@ -354,11 +356,13 @@ pub const Daemon = struct {
         }
         const codex_auth = auth_probe.codexAuthJsonAlloc(a, trimmed) catch return a.dupe(u8, trimmed);
         defer a.free(codex_auth);
+        const proxy_status = app_proxy.statusJsonAlloc(a) catch try a.dupe(u8, "null");
+        defer a.free(proxy_status);
         const body = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
         if (body.len == 0) {
-            return std.fmt.allocPrint(a, "{{\"codex_auth\":{s}}}", .{codex_auth});
+            return std.fmt.allocPrint(a, "{{\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ codex_auth, proxy_status });
         }
-        return std.fmt.allocPrint(a, "{{{s},\"codex_auth\":{s}}}", .{ body, codex_auth });
+        return std.fmt.allocPrint(a, "{{{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ body, codex_auth, proxy_status });
     }
 
     pub fn deinit(self: *Daemon) void {
@@ -3259,6 +3263,7 @@ pub const Daemon = struct {
             a.free(self.settings_json);
             self.settings_json = next;
             saveSettingsJsonToDisk(a, self.data_dir, raw_settings);
+            app_proxy.installFromSettings(next) catch {};
             self.last_full_probe_ms = null;
             _ = try self.store.emitEvent("SettingsUpdated", "core", "", "", 0, null);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
@@ -3819,6 +3824,33 @@ test "Daemon Core Actor handles v1 ping + project.open + thread.create + v2 Segm
     const set_res = try d.dispatchRpc("settings.get", "", "null", false);
     defer set_res.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, set_res.body, "\"codex_auth\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, set_res.body, "\"proxy_status\":{") != null);
+
+    // settings.save installs settings.proxy for agents, the browser engine and settings.get
+    {
+        const px_save = try d.dispatchRpc("settings.save", "", "{\"proxy\":{\"mode\":\"manual\",\"url\":\"127.0.0.1:7890\",\"no_proxy\":\"corp.example\"}}", false);
+        defer px_save.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, px_save.body, "\"source\":\"manual\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, px_save.body, "\"https\":\"http://127.0.0.1:7890\"") != null);
+
+        var child_env = try discover.childEnvAlloc(a);
+        defer child_env.deinit();
+        try std.testing.expectEqualStrings("http://127.0.0.1:7890", child_env.get("HTTPS_PROXY").?);
+        try std.testing.expect(std.mem.indexOf(u8, child_env.get("NO_PROXY").?, "corp.example") != null);
+
+        const sw = try app_proxy.engineSwitchesAlloc(a);
+        defer app_proxy.freeSwitches(a, sw);
+        try std.testing.expectEqualStrings("--proxy-server=http://127.0.0.1:7890", sw[0]);
+
+        const px_bad = try d.dispatchRpc("settings.save", "", "{\"proxy\":{\"mode\":\"manual\",\"url\":\"socks5://127.0.0.1:1080\"}}", false);
+        defer px_bad.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, px_bad.body, "SOCKS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, px_bad.body, "\"browser_restart_required\":true") != null);
+
+        app_proxy.noteEngineStopped();
+        const px_reset = try d.dispatchRpc("settings.save", "", "{}", false);
+        defer px_reset.deinit(a);
+    }
 
     // sandbox.config.get / save / test persist into settings_json and return real OS backends
     const sb_get = try d.dispatchRpc("sandbox.config.get", "", "{}", false);

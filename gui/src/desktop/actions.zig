@@ -808,6 +808,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return d.noticeKind(.info, d.modal.local("Checking GitHub Releases…", "正在检查 GitHub Releases…"));
         },
         .set_updater_config => |v| return saveSettingsSection(d, "updater", v),
+        .set_proxy_config => |v| return saveSettingsSection(d, "proxy", v),
         .updater_download => |ver| return d.rpc("updater.download", .{ .Version = ver }),
         .updater_cancel => return d.rpc("updater.cancel", .{}),
         .updater_open_downloaded => |v| return d.rpc("updater.open_downloaded", .{ .Reveal = v.reveal }),

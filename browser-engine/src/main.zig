@@ -41,6 +41,7 @@ pub fn main(init: std.process.Init) void {
     var socket_opt: []const u8 = "";
     var profile_opt: []const u8 = "";
     var print_cef_dir = false;
+    var proxy_sw: std.ArrayList([]const u8) = .empty;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -57,8 +58,11 @@ pub fn main(init: std.process.Init) void {
             profile_opt = arg["--profile=".len..];
         } else if (std.mem.eql(u8, arg, "--print-cef-dir") or std.mem.eql(u8, arg, "-print-cef-dir")) {
             print_cef_dir = true;
+        } else if (std.mem.startsWith(u8, arg, "--proxy-switch=")) {
+            proxy_sw.append(init.arena.allocator(), arg["--proxy-switch=".len..]) catch {};
         }
     }
+    cef_lib.proxy_switches = proxy_sw.items;
 
     if (print_cef_dir) {
         const dir = cef_lib.resolveCefDirAlloc(a, io) catch ".";

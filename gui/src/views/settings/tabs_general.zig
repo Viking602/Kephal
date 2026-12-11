@@ -1571,6 +1571,7 @@ fn storage(p: *Pane) !void {
         try c.labelStyled(file_row.inset(.{ .right = copy_w + 8 }), settings_file, .{ .px = 12, .mono = true, .align_x = .right, .color = c.palette.text_muted });
         if (try l.glassButton(c, id("storage.copy.settings"), rect(file_row.right() - copy_w, file_row.y, copy_w, 28), copy_lbl, .copy, dir_has_path)) try l.copyText(f, settings_file);
     }
+    try proxySettings(p);
     try p.section(s.local("Backend daemon", "后端服务"));
     const daemon = data.daemon orelse m.protocol.ConnectInfo{};
     const active_runs = @max(@as(i64, @intCast(data.snapshot_active_runs)), daemon.ActiveRuns) +| @max(0, daemon.ActiveDAGRuns);
@@ -1599,6 +1600,82 @@ fn storage(p: *Pane) !void {
             s.open = false;
             c.requestFrame();
         }
+    }
+}
+
+/// Index of a settings.proxy mode in the mode segment: inherit, manual, direct.
+fn proxyModeIndex(mode: m.Str) usize {
+    if (std.ascii.eqlIgnoreCase(mode, "manual")) return 1;
+    if (std.ascii.eqlIgnoreCase(mode, "direct")) return 2;
+    return 0;
+}
+
+/// Application proxy. One setting covers the browser engine, daemon HTTP
+/// requests and agent child processes. The daemon resolves it and reports the
+/// result as proxy_status in settings.get.
+fn proxySettings(p: *Pane) !void {
+    const f = p.f;
+    const s = f.s;
+    const c = f.c;
+    const cfg = s.data.settings.proxy;
+    const mode_idx = proxyModeIndex(cfg.mode);
+    const modes = [_]m.Str{ "inherit", "manual", "direct" };
+    try p.section(s.local("Network proxy", "网络代理"));
+
+    const url_ed = try s.editor(id("proxy.url"), cfg.url, false);
+    const bypass_ed = try s.editor(id("proxy.no_proxy"), cfg.no_proxy, false);
+    const pac_ed = try s.editor(id("proxy.pac_url"), cfg.pac_url, false);
+    var draft: m.protocol.ProxyConfig = .{
+        .mode = modes[mode_idx],
+        .url = std.mem.trim(u8, url_ed.text(), " \t"),
+        .no_proxy = std.mem.trim(u8, bypass_ed.text(), " \t"),
+        .pac_url = std.mem.trim(u8, pac_ed.text(), " \t"),
+    };
+
+    const mode_row = try p.flatRow(s.local("Proxy mode", "代理模式"), s.local(
+        "Inherit reads HTTP_PROXY, HTTPS_PROXY and NO_PROXY. Manual uses the URL below. Direct uses no proxy. Applies to the built-in browser, daemon requests and agents.",
+        "继承：读取 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY。手动：使用下方地址。直连：不使用代理。设置作用于内置浏览器、后端请求和智能体。",
+    ), 260, 30, true);
+    if (try p.segmentAt(id("proxy.mode"), mode_row, &.{ s.local("Inherit", "继承"), s.local("Manual", "手动"), s.local("Direct", "直连") }, mode_idx)) |i| {
+        if (i != mode_idx) {
+            draft.mode = modes[i];
+            try f.emit(.{ .set_proxy_config = draft });
+        }
+    }
+
+    if (mode_idx == 1) {
+        _ = try compactEditDivider(p, id("proxy.url"), s.local("Proxy URL", "代理地址"), cfg.url, "http://127.0.0.1:7890", true);
+        _ = try compactEditDivider(p, id("proxy.no_proxy"), s.local("Bypass hosts", "直连主机"), cfg.no_proxy, "corp.example, .internal", true);
+        _ = try compactEditDivider(p, id("proxy.pac_url"), s.local("PAC URL (browser only)", "PAC 地址（仅浏览器）"), cfg.pac_url, "http://host/proxy.pac", false);
+        const save_lbl = s.local("Save proxy", "保存代理");
+        const save_w = try l.buttonWidth(c, save_lbl, null);
+        const save_row = try p.flatRow(s.local("Apply", "应用"), s.local("Saves the proxy settings. Loopback hosts always go direct.", "保存代理设置。本机回环地址始终直连。"), save_w, 28, false);
+        if (!save_row.intersect(p.view).isEmpty()) {
+            if (try l.settingsGlassButton(c, id("proxy.save"), rect(save_row.right() - save_w, save_row.y, save_w, 28), save_lbl, null, true)) {
+                try f.emit(.{ .set_proxy_config = draft });
+            }
+        }
+    }
+
+    const st = s.data.proxy_status orelse return;
+    if (st.problem.len > 0) {
+        try l.banner(p, st.problem, .warning);
+        return;
+    }
+    const active = if (std.mem.eql(u8, st.mode, "direct") or st.source.len == 0 or std.mem.eql(u8, st.source, "none") or std.mem.eql(u8, st.source, "direct"))
+        s.local("Direct (no proxy)", "直连（无代理）")
+    else if (st.pac_url.len > 0 and st.http.len == 0)
+        try f.fmt("PAC {s}", .{st.pac_url})
+    else if (std.mem.eql(u8, st.http, st.https))
+        st.http
+    else
+        try f.fmt("http {s} · https {s}", .{ m.fallback(st.http, "-"), m.fallback(st.https, "-") });
+    try detailPair(p, s.local("Active proxy", "当前代理"), active);
+    if (st.browser_restart_required) {
+        try l.banner(p, s.local(
+            "The built-in browser still uses the old proxy. Restart the daemon to apply the new proxy.",
+            "内置浏览器仍在使用旧代理。重启后端服务后新代理生效。",
+        ), .warning);
     }
 }
 

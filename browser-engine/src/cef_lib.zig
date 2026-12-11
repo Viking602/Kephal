@@ -41,6 +41,9 @@ var g_bph: t.BrowserProcessHandler = .{};
 var g_app: t.App = .{};
 var g_app_ready: bool = false;
 
+/// Proxy switches for the browser process, set by main before CEF starts.
+pub var proxy_switches: []const []const u8 = &.{};
+
 pub fn setPumpHandler(cb: ?PumpCallback, ctx: ?*anyopaque) void {
     g_pump_cb = cb;
     g_pump_ctx = ctx;
@@ -82,6 +85,24 @@ fn onBeforeCommandLineProcessing(_: *t.App, process_type: ?*const t.StringUtf16,
         }
     }
 
+    // Application proxy switches from the daemon (--proxy-switch=...). They come
+    // first, so a fixed default below cannot replace them.
+    for (proxy_switches) |sw| {
+        const body = if (std.mem.startsWith(u8, sw, "--")) sw[2..] else sw;
+        if (std.mem.indexOfScalar(u8, body, '=')) |eq| {
+            if (cmd.append_switch_with_value) |add_kv| {
+                var k = lib.toCefString(body[0..eq]);
+                var v = lib.toCefString(body[eq + 1 ..]);
+                add_kv(cmd, &k, &v);
+                lib.clearCefString(&k);
+                lib.clearCefString(&v);
+            }
+        } else if (cmd.append_switch) |add| {
+            var cs = lib.toCefString(body);
+            add(cmd, &cs);
+            lib.clearCefString(&cs);
+        }
+    }
     if (cmd.append_switch) |add| {
         const flags = [_][]const u8{
             "disable-extensions",

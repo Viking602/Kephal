@@ -398,6 +398,7 @@ pub fn childEnvAlloc(a: Allocator) !std.process.Environ.Map {
     const dirs = try searchDirsAlloc(a, &env);
     defer freeDirs(a, dirs);
     try setSearchPath(a, &env.map, dirs);
+    try @import("../net/proxy.zig").applyCurrentToEnv(&env.map);
     return env.map;
 }
 
