@@ -308,6 +308,11 @@ pub const State = struct {
     wheel_remainder: f32 = 0,
     find_open: bool = false,
     focus_find: bool = false,
+    /// Set while the user works in this terminal. A paint gives focus back
+    /// after a blur, a click on chrome, a tab switch or a pane change.
+    focus_claim: bool = false,
+    focus_trap_seen: bool = false,
+    focus_painted: u64 = 0,
     find_editor: Editor,
     find_active: usize = 0,
     find_matches: std.ArrayList(FindMatch) = .empty,
@@ -1139,6 +1144,49 @@ pub fn paintOnGlass(c: *w.UiContext, r: w.Rect, s: *State, sink: Sink) !void {
     return paintTerminal(c, r, s, sink, true);
 }
 
+/// Keeps keyboard focus in the terminal across layout changes (Go
+/// terminal_focus_escape). Focusing the terminal starts a claim. While the
+/// claim holds, the paint focuses the terminal again when focus was dropped
+/// (window blur), when an overlay closed, when the terminal comes back after a
+/// tab switch, or when focus sits on the terminal's own chrome (header, pane
+/// tabs, split buttons). Focus on a text control or on a control outside the
+/// terminal ends the claim. Open overlays keep their focus trap, and an
+/// unfocused window waits.
+pub fn keepFocus(c: *w.UiContext, s: *State, pane: w.Rect) void {
+    const reappeared = s.focus_painted +% 1 != c.serial;
+    s.focus_painted = c.serial;
+    if (c.layout.focus_trap != null) {
+        s.focus_trap_seen = true;
+        return;
+    }
+    const trap_closed = s.focus_trap_seen;
+    s.focus_trap_seen = false;
+    const focused = c.layout.focused orelse {
+        if (s.focus_claim and c.scheduler.window_focused) c.layout.focused = viewport_id;
+        return;
+    };
+    if (focused == viewport_id) {
+        s.focus_claim = true;
+        return;
+    }
+    if (focused == find_input_id or !s.focus_claim) return;
+    var region: ?core.layout.HitRegion = null;
+    for (c.layout.regions.items) |r| if (r.id == focused) {
+        region = r;
+        break;
+    };
+    if (region) |r| if (r.cursor == .text) {
+        s.focus_claim = false;
+        return;
+    };
+    const on_chrome = if (region) |r| pane.contains(.{ .x = r.rect.x + r.rect.w / 2, .y = r.rect.y + r.rect.h / 2 }) else false;
+    if (!(trap_closed or reappeared or on_chrome)) {
+        s.focus_claim = false;
+        return;
+    }
+    if (c.scheduler.window_focused) c.layout.focused = viewport_id;
+}
+
 fn paintTerminal(c: *w.UiContext, r: w.Rect, s: *State, sink: Sink, on_glass: bool) !void {
     if (r.isEmpty()) return;
     const bar = w.rect(r.x, r.y, r.w, if (s.hide_header) 0 else @min(36, r.h));
@@ -1167,6 +1215,7 @@ fn paintTerminal(c: *w.UiContext, r: w.Rect, s: *State, sink: Sink, on_glass: bo
             c.layer.wheel = viewport_id;
             defer c.layer.wheel = old_wheel;
             try c.region(viewport_id, canvas, true, .text);
+            keepFocus(c, s, r);
             const prev_mono = c.text.preferred_mono;
             if (s.appearance.font_family.len > 0) {
                 if (c.text.familyIndex(s.appearance.font_family)) |idx| c.text.preferred_mono = idx;
