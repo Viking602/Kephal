@@ -57,6 +57,8 @@
 
 ### Build & Run from Source
 
+The built-in terminal loads the `libghostty-vt` library at run time. The build scripts download the pinned build from `scripts/ghostty-vt.pin`, check its SHA-256, and put it beside `kephal-gui`. To use a local build of the library, set `KEPHAL_GHOSTTY_VT_LIB` to its path.
+
 #### Windows (PowerShell)
 
 ```powershell
