@@ -45,6 +45,8 @@ const Segment = struct {
     live: bool = false,
     expandable: bool = false,
     omit_avatar: bool = false,
+    /// A later item of the same live turn exists, so the auto rule folds this step.
+    superseded: bool = false,
 };
 
 pub const QueueEdit = struct {
@@ -224,7 +226,9 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
 pub const State = struct {
     segments: std.ArrayList(Segment) = .empty,
     inspected: Set = .empty,
-    reason_collapsed: Set = .empty,
+    /// The person's fold choice per reasoning or tool step: true is open, false is folded.
+    /// A step without a choice follows the default in stepOpen.
+    step_choice: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     show_now: bool = false,
     queued_runs: std.ArrayList(usize) = .empty,
     queued_revision: ?u64 = null,
@@ -344,7 +348,7 @@ pub const State = struct {
         s.tool_cache_arena.deinit();
         s.segments.deinit(a);
         s.inspected.deinit(a);
-        s.reason_collapsed.deinit(a);
+        s.step_choice.deinit(a);
         s.usage.deinit(a);
         s.list.deinit();
         s.ask.deinit();
@@ -736,6 +740,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             s.show_now = !tail.live or s.live_collapsed.contains(header.key);
         } else s.show_now = true;
         if (!s.live_collapsed.contains(header.key)) {
+            for (body[0..body.len -| 1]) |*g| g.superseded = true;
             try s.segments.appendSlice(a, body);
         }
         return;
@@ -919,7 +924,10 @@ fn segments(f: *b.Frame) !usize {
         if (entries.len > 0 and entries[0].Seq < prev) for (s.segments.items, 0..) |group, i| {
             if (group.start < group.end and prev >= entries[group.start].Seq and prev <= entries[group.end - 1].Seq) {
                 prepended = i;
-                if (old_key) |key| if (key != group.key and s.expanded.remove(key)) try s.expanded.put(f.s.allocator, group.key, {});
+                if (old_key) |key| if (key != group.key) {
+                    if (s.expanded.remove(key)) try s.expanded.put(f.s.allocator, group.key, {});
+                    if (s.step_choice.fetchRemove(key)) |kv| try s.step_choice.put(f.s.allocator, group.key, kv.value);
+                };
                 break;
             }
         };
@@ -954,6 +962,27 @@ fn toggle(set: *Set, f: *b.Frame, key: u64) !void {
         try set.put(f.s.allocator, key, {});
         f.s.timeline.list.following_bottom = false;
     }
+    f.c.requestFrame();
+}
+
+/// Open state of a reasoning or tool step. A click of the person always wins.
+/// Without a click and with auto fold on, a step of a live turn folds when a later
+/// item of that turn exists, and the step that runs now stays open.
+/// Without auto fold, reasoning is open and tools are folded.
+/// The rule changes only the display. It never changes the timeline entries.
+pub fn stepOpen(f: *b.Frame, g: Segment) bool {
+    if (f.s.timeline.step_choice.get(g.key)) |open| return open;
+    if (f.s.auto_fold) {
+        if (g.superseded) return false;
+        if (g.live) return true;
+    }
+    return g.kind == .reasoning;
+}
+
+fn chooseStep(f: *b.Frame, g: Segment) !void {
+    const open = !stepOpen(f, g);
+    try f.s.timeline.step_choice.put(f.s.allocator, g.key, open);
+    if (open) f.s.timeline.list.following_bottom = false;
     f.c.requestFrame();
 }
 
@@ -1193,7 +1222,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
     const duration: f64 = if (group != null) 0.28 else 0.24;
     const raw = std.math.clamp((c.now - at) / duration, 0, 1);
     const inherited = group != null and s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
-    if (raw >= 1 or !motionAllowed(f) or inherited or (group != null and s.expanded.contains(group.?.key))) {
+    if (raw >= 1 or !motionAllowed(f) or inherited or (group != null and (s.step_choice.get(group.?.key) orelse false))) {
         if (group) |g| _ = s.arrival_times.remove(g.key);
         return if (group) |g| toolSegment(f, g, r) else nowLine(f, r);
     }
@@ -1328,8 +1357,8 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     if (g.subagents.total > 0 and (!g.live or g.subagents.total != s.live_agents.total))
         head = try subagentChip(f, b.keyId(g.key, "subagents"), head, g.subagents);
     const hit = try c.control(g.key, head, true);
-    if (hit.clicked) try toggle(&s.expanded, f, g.key);
-    const open = s.expanded.contains(g.key);
+    if (hit.clicked) try chooseStep(f, g);
+    const open = stepOpen(f, g);
     const progress = std.math.clamp(try c.tween(
         b.keyId(g.key, "fold"),
         if (open) 1 else 0,
@@ -1766,8 +1795,8 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const strip = rect(r.x, r.y, r.w, 24);
     const head = if (g.live) try liveActions(f, strip) else strip;
     const hit = try c.control(g.key, head, true);
-    if (hit.clicked) try toggle(&s.reason_collapsed, f, g.key);
-    const open = !s.reason_collapsed.contains(g.key);
+    if (hit.clicked) try chooseStep(f, g);
+    const open = stepOpen(f, g);
     const progress = std.math.clamp(try c.tween(
         b.keyId(g.key, "reason.fold"),
         if (open) 1 else 0,
@@ -3327,7 +3356,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.expanded.clearRetainingCapacity();
         s.inspected.clearRetainingCapacity();
         s.clearDiffLists();
-        s.reason_collapsed.clearRetainingCapacity();
+        s.step_choice.clearRetainingCapacity();
         s.dock_drag = null;
         s.segments.clearRetainingCapacity();
         s.queued_runs.clearRetainingCapacity();
@@ -3361,9 +3390,16 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.ask.retainPending(f.snap.Approvals orelse &.{}, s.approvals.items);
         const anchor = @max(@as(usize, @intFromBool(s.history_slot)), s.list.visibleRange(s.list.viewport_h, 0).first);
         const offset = s.list.rowOffset(anchor) - s.list.scroll_y;
+        const old_len = s.segments.items.len;
+        const slot: usize = @intFromBool(s.history_slot);
+        const anchor_key: ?u64 = if (anchor - slot < old_len) s.segments.items[anchor - slot].key else null;
         const prepended = try segments(f);
         try b.chat_navigator.extractMarkers(f);
-        if (prepended != 0 and !s.list.following_bottom) history_anchor = .{ .index = anchor + prepended, .offset = offset };
+        if (prepended != 0 and !s.list.following_bottom) {
+            history_anchor = .{ .index = anchor + prepended, .offset = offset };
+        } else if (!s.list.following_bottom) {
+            if (movedAnchor(s, anchor, anchor_key, old_len)) |index| history_anchor = .{ .index = index, .offset = offset };
+        }
         s.revision = f.store.dirty_chat;
     }
     if (s.queued_revision != f.store.dirty_any) {
@@ -3381,6 +3417,18 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.queued_revision = f.store.dirty_any;
     }
     return history_anchor;
+}
+
+/// New list index of the row at the top of the viewport after a rebuild of the segments.
+/// A segment row keeps its key. A row after the segments keeps its distance from their end.
+/// Returns null when the row did not move, so a new step or a fold above the reader
+/// does not push the rows that the person reads.
+fn movedAnchor(s: *const State, old: usize, key: ?u64, old_len: usize) ?usize {
+    const slot: usize = @intFromBool(s.history_slot);
+    const new = if (key) |k| for (s.segments.items, 0..) |g, i| {
+        if (g.key == k) break i + slot;
+    } else return null else old - old_len + s.segments.items.len;
+    return if (new == old) null else new;
 }
 
 // Measure a changed reply before choosing the visible rows. A single network

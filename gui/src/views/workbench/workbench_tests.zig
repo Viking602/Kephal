@@ -215,10 +215,10 @@ test "240 mixed entries only paint visible rows, preserve the reader, copy code,
     const old_height = list.rowHeight(1);
     try f.click(trace);
     try f.t.advance(260);
-    try expect(f.state.timeline.expanded.contains(trace));
+    try eq(true, f.state.timeline.step_choice.get(trace).?);
     try expect(list.rowHeight(1) > old_height + 20);
     try f.click(trace);
-    try expect(!f.state.timeline.expanded.contains(trace));
+    try eq(false, f.state.timeline.step_choice.get(trace).?);
     try f.apply(&rows, false, &approvals);
     try f.t.frame();
     try expect(list.scroll_y == 0 and !list.following_bottom);
@@ -1925,7 +1925,7 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     try eq(@as(f32, 26), active.h);
     try expectLabel(&f, active, "正在读取", 12.5, .medium);
     try expectShapedLabel(&f, active, "调用了 1 个工具", .{ .px = 11.5, .weight = .medium, .tnum = true });
-    try expect(f.state.timeline.reason_collapsed.contains(notes));
+    try eq(false, f.state.timeline.step_choice.get(notes).?);
     try f.click(first_tool);
     _ = try f.region(b.w.childId(first_tool, b.id("trace.step")));
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(second_tool, b.id("trace.step"))));
@@ -1978,7 +1978,7 @@ test "RTX 5070 settled receipt reveals default-open reasoning and separate tool 
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(first, b.id("trace.step"))));
     const notes = b.chat.entryKey("t", interleaved[0]);
     try f.click(notes);
-    try expect(f.state.timeline.reason_collapsed.contains(notes));
+    try eq(false, f.state.timeline.step_choice.get(notes).?);
     try eq(@as(f64, 30), f.state.timeline.list.rowHeight(1));
     var untimed = interleaved;
     for (&untimed) |*entry| {
@@ -2454,4 +2454,175 @@ test "sidebar splitter grabber pill persists in rail mode and restores via drag,
     try eq(@as(f32, 284), f.state.content_rect.x);
     try f.t.frame();
     try expect(!f.t.frameRequested() and f.t.ctx.next_wake_at == 0);
+}
+
+
+const FoldStage = enum { thinking, tool, reply };
+
+/// One streamed turn, event by event: reasoning 1, then tool 1, then the reply text.
+fn foldRows(stage: FoldStage, buf: *[3]b.p.Entry) []const b.p.Entry {
+    buf[0] = .{ .Seq = 1, .ID = "fold.r1", .RunID = "run", .Kind = "reasoning", .Text = "Read the parser first.", .Status = "streaming", .StartedAt = "2026-12-01T01:00:00Z" };
+    if (stage == .thinking) return buf[0..1];
+    buf[0].Status = "completed";
+    buf[0].EndedAt = "2026-12-01T01:00:02Z";
+    buf[1] = .{ .Seq = 2, .ID = "fold.t1", .RunID = "run", .Kind = "tool", .Title = "read_file", .Text = "{\"path\":\"src/parser.zig\"}", .Status = "running", .StartedAt = "2026-12-01T01:00:02Z" };
+    if (stage == .tool) return buf[0..2];
+    buf[1].Status = "completed";
+    buf[1].EndedAt = "2026-12-01T01:00:03Z";
+    buf[2] = .{ .Seq = 3, .ID = "fold.a1", .RunID = "run", .Kind = "assistant", .Title = "agy", .Text = "Parser fixed.", .EndedAt = "" };
+    return buf[0..3];
+}
+
+fn foldEvent(f: *Fixture, rows: []const b.p.Entry) !void {
+    try f.apply(rows, true, &.{});
+    try f.t.advance(600);
+}
+
+/// The reasoning body text is on screen at body size, not only as the folded title.
+fn reasoningOpen(f: *Fixture) bool {
+    expectLabel(f, rowRect(f, 1), "Read the parser first.", 13.5, .regular) catch return false;
+    return true;
+}
+
+fn toolOpen(f: *Fixture) bool {
+    _ = f.region(b.w.childId(b.chat.entryKey("t", .{ .ID = "fold.t1" }), b.id("trace.step"))) catch return false;
+    return true;
+}
+
+fn replyVisible(f: *Fixture) bool {
+    expectLabel(f, rowRect(f, 3), "Parser fixed.", 15, .regular) catch return false;
+    return true;
+}
+
+fn timelineJson(f: *Fixture) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, f.store.timeline, .{});
+}
+
+test "auto fold folds each finished step when the next item starts and keeps the reply visible" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.thinking, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try expect(reasoningOpen(&f));
+
+    try foldEvent(&f, foldRows(.tool, &buf));
+    try expect(!reasoningOpen(&f));
+    try eq(@as(f32, 30), f.state.timeline.list.rowHeight(1));
+    try expect(toolOpen(&f));
+
+    try f.apply(foldRows(.reply, &buf), true, &.{});
+    const before = try timelineJson(&f);
+    defer a.free(before);
+    try f.t.advance(600);
+    try expect(!reasoningOpen(&f));
+    try expect(!toolOpen(&f));
+    try expect(replyVisible(&f));
+    const after = try timelineJson(&f);
+    defer a.free(after);
+    try strings(before, after);
+}
+
+test "auto fold keeps a step open after the person opens it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.tool, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try expect(!reasoningOpen(&f));
+    try f.click(b.chat.entryKey("t", buf[0]));
+    try f.t.advance(600);
+    try expect(reasoningOpen(&f));
+
+    try foldEvent(&f, foldRows(.reply, &buf));
+    try expect(reasoningOpen(&f));
+    try expect(!toolOpen(&f));
+    try expect(replyVisible(&f));
+}
+
+test "auto fold keeps a running step folded after the person folds it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.tool, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try expect(toolOpen(&f));
+    try f.click(b.chat.entryKey("t", buf[1]));
+    try f.t.advance(600);
+    try expect(!toolOpen(&f));
+
+    var rows = buf;
+    rows[1].OutputHead = "pub fn parse";
+    try foldEvent(&f, rows[0..2]);
+    try expect(!toolOpen(&f));
+    try foldEvent(&f, foldRows(.reply, &buf));
+    try expect(!toolOpen(&f));
+}
+
+test "with auto fold off no step folds automatically" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    f.state.auto_fold = false;
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.thinking, &buf), true, &.{});
+    try f.start();
+    try f.t.advance(600);
+    try expect(reasoningOpen(&f));
+    try foldEvent(&f, foldRows(.tool, &buf));
+    try expect(reasoningOpen(&f));
+    try foldEvent(&f, foldRows(.reply, &buf));
+    try expect(reasoningOpen(&f));
+    try expect(replyVisible(&f));
+}
+
+test "auto fold above the viewport keeps the rows the person reads in place" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    var approvals: [12]b.p.Approval = undefined;
+    var ids: [12][8]u8 = undefined;
+    for (&approvals, &ids, 0..) |*ap, *slot, i| {
+        ap.* = .{ .ThreadID = "t", .ID = try std.fmt.bufPrint(slot, "ask{d}", .{i}), .Digest = "d", .State = "pending", .Method = "shell", .Summary = "Allow this command?" };
+    }
+    var buf: [3]b.p.Entry = undefined;
+    try f.apply(foldRows(.thinking, &buf), true, &approvals);
+    try f.start();
+    try f.t.advance(600);
+    const list = &f.state.timeline.list;
+    try f.t.trackpad(820, 320, -360);
+    try f.t.endTrackpad(false);
+    try f.t.advance(600);
+    try expect(!list.following_bottom);
+    try expect(list.rowOffset(2) <= list.scroll_y);
+    const open_h = list.rowHeight(1);
+    // The reader looks at the lowest approval that is on screen.
+    var anchor: u64 = 0;
+    for (approvals) |ap| {
+        const key = b.keyId(b.keyId(b.keyId(b.id("ask"), ap.ID), "d"), "submit");
+        if (f.region(key)) |_| anchor = key else |_| {}
+    }
+    try expect(anchor != 0);
+    const y = (try f.region(anchor)).y;
+
+    try f.apply(foldRows(.tool, &buf), true, &approvals);
+    try f.t.frame();
+    try f.t.frame();
+    try eq(y, (try f.region(anchor)).y);
+    try f.t.advance(600);
+    try eq(y, (try f.region(anchor)).y);
+    // Rows above the viewport keep their old height until they paint again.
+    // Scroll back up: the reasoning step that folded off screen shows folded.
+    try f.t.trackpad(820, 320, -5000);
+    try f.t.endTrackpad(false);
+    try f.t.advance(600);
+    try expect(list.scroll_y == 0);
+    try expect(!reasoningOpen(&f));
+    try expect(list.rowHeight(1) < open_h);
 }

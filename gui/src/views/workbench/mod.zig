@@ -204,6 +204,8 @@ pub fn searchField(c: *C, key: u64, r: R, editor: *core.editor_core.EditorCore, 
 pub const WorkbenchState = struct {
     allocator: std.mem.Allocator,
     chat_font_size: f32 = 15,
+    /// Fold finished reasoning and tool steps while a turn runs (prefs AutoFoldSteps).
+    auto_fold: bool = true,
     language: app.i18n.Language = .en,
     mode: StudioMode = .chat,
     wallpaper_visible: bool = false,
