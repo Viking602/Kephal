@@ -59,26 +59,10 @@ pub const NavState = struct {
     flash_key: ?u64 = null,
     flash_until: f64 = 0,
     markers: std.ArrayList(Marker) = .empty,
-    /// Owns marker titles and previews. Markers are rebuilt only when the timeline changes,
-    /// so their text must outlive the frame arena that built it.
-    text: std.heap.ArenaAllocator.State = .{},
 
     pub fn deinit(self: *NavState, a: A) void {
         self.markers.deinit(a);
-        self.text.promote(a).deinit();
         self.* = .{};
-    }
-
-    /// Copies every marker title and preview into the navigator text arena.
-    fn ownText(self: *NavState, a: A) !void {
-        var arena = self.text.promote(a);
-        defer self.text = arena.state;
-        _ = arena.reset(.retain_capacity);
-        const owned = arena.allocator();
-        for (self.markers.items) |*m| {
-            m.title = try owned.dupe(u8, m.title);
-            m.preview = try owned.dupe(u8, m.preview);
-        }
     }
 
     pub fn triggerFlash(self: *NavState, key: u64, now: f64) void {
@@ -116,7 +100,7 @@ pub fn nearestMarkerIndex(rail: b.R, y: f32, total: usize) usize {
     return @min(total - 1, @as(usize, @intFromFloat(@round(frac * b.num(total - 1)))));
 }
 
-fn splitHeadline(raw: []const u8, fallback_title: []const u8) Headline {
+fn splitHeadline(raw: []const u8, fallback_title: []const u8) struct { title: []const u8, preview: []const u8 } {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .{ .title = fallback_title, .preview = "" };
     if (std.mem.indexOfScalar(u8, trimmed, '\n')) |nl| {
@@ -127,221 +111,7 @@ fn splitHeadline(raw: []const u8, fallback_title: []const u8) Headline {
     return .{ .title = trimmed, .preview = "" };
 }
 
-/// Headline and preview text shown for one navigation marker.
-const Headline = struct { title: []const u8, preview: []const u8 = "" };
-
-/// Truncates text to max_runes code points after flattening line breaks and repeated spaces.
-fn truncateInline(a: A, raw: []const u8, max_runes: usize) ![]const u8 {
-    var flat: std.ArrayList(u8) = .empty;
-    var space = false;
-    for (std.mem.trim(u8, raw, " \t\r\n")) |ch| {
-        const blank = ch == ' ' or ch == '\r' or ch == '\n' or ch == '\t';
-        if (blank) {
-            if (!space) try flat.append(a, ' ');
-            space = true;
-        } else {
-            try flat.append(a, ch);
-            space = false;
-        }
-    }
-    const s = flat.items;
-    var it = (std.unicode.Utf8View.init(s) catch return s).iterator();
-    var count: usize = 0;
-    var cut: usize = 0;
-    const keep = @max(1, max_runes -| 1);
-    while (it.nextCodepointSlice()) |_| {
-        count += 1;
-        if (count == keep) cut = it.i;
-    }
-    if (count <= max_runes) return s;
-    return std.mem.concat(a, u8, &.{ std.mem.trimEnd(u8, s[0..cut], " "), "…" });
-}
-
-const AskOption = struct { label: []const u8 = "" };
-const AskQuestion = struct { header: []const u8 = "", question: []const u8 = "", options: []const AskOption = &.{} };
-const AskPayload = struct { questions: []const AskQuestion = &.{} };
-
-/// Parses the question list of an async_user_input event or a requestUserInput approval.
-fn askQuestions(a: A, raw: []const u8) []const AskQuestion {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[0] != '{') return &.{};
-    const parsed = std.json.parseFromSliceLeaky(AskPayload, a, trimmed, b.p.parse_options) catch return &.{};
-    return parsed.questions;
-}
-
-/// Builds the marker text for an agent question: the first question as title, then up to two
-/// more questions or up to three option labels as the preview.
-fn askHeadline(a: A, raw: []const u8, fallback_title: []const u8) !Headline {
-    const qs = askQuestions(a, raw);
-    if (qs.len == 0) return splitHeadline(raw, fallback_title);
-    var title = try truncateInline(a, qs[0].question, 64);
-    if (title.len == 0) title = try truncateInline(a, qs[0].header, 64);
-    if (title.len == 0) title = fallback_title;
-    var extras: std.ArrayList([]const u8) = .empty;
-    if (qs.len > 1) {
-        for (qs[1..]) |q| {
-            if (std.mem.trim(u8, q.question, " \t\r\n").len > 0) try extras.append(a, try truncateInline(a, q.question, 72));
-            if (extras.items.len >= 2) break;
-        }
-    } else if (qs[0].options.len > 0) {
-        var opts: std.ArrayList([]const u8) = .empty;
-        for (qs[0].options) |o| {
-            const lbl = std.mem.trim(u8, o.label, " \t\r\n");
-            if (lbl.len > 0) try opts.append(a, lbl);
-            if (opts.items.len >= 3) break;
-        }
-        if (opts.items.len > 0) try extras.append(a, try std.mem.join(a, " · ", opts.items));
-    }
-    return .{ .title = title, .preview = try std.mem.join(a, "\n", extras.items) };
-}
-
-/// A leading JSON object and the text that follows it, as runtime events carry them.
-const EventPayload = struct {
-    obj: ?std.json.ObjectMap = null,
-    trailing: []const u8 = "",
-
-    fn split(a: A, raw: []const u8) EventPayload {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len == 0 or trimmed[0] != '{') return .{ .trailing = trimmed };
-        var depth: usize = 0;
-        var in_string = false;
-        var escaped = false;
-        const end = for (trimmed, 0..) |ch, i| {
-            if (in_string) {
-                if (escaped) escaped = false else if (ch == '\\') escaped = true else if (ch == '"') in_string = false;
-                continue;
-            }
-            switch (ch) {
-                '"' => in_string = true,
-                '{', '[' => depth += 1,
-                '}', ']' => {
-                    depth -|= 1;
-                    if (depth == 0) break i + 1;
-                },
-                else => {},
-            }
-        } else return .{ .trailing = trimmed };
-        const value = std.json.parseFromSliceLeaky(std.json.Value, a, trimmed[0..end], .{}) catch return .{ .trailing = trimmed };
-        if (value != .object) return .{ .trailing = trimmed };
-        return .{ .obj = value.object, .trailing = std.mem.trim(u8, trimmed[end..], " \t\r\n") };
-    }
-
-    /// Looks a key up exactly, then case-insensitively.
-    fn field(self: EventPayload, key: []const u8) ?std.json.Value {
-        const obj = self.obj orelse return null;
-        if (obj.get(key)) |v| return v;
-        var it = obj.iterator();
-        while (it.next()) |kv| if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, key)) return kv.value_ptr.*;
-        return null;
-    }
-
-    fn string(self: EventPayload, keys: []const []const u8) []const u8 {
-        for (keys) |k| if (self.field(k)) |v| if (v == .string) {
-            const t = std.mem.trim(u8, v.string, " \t\r\n");
-            if (t.len > 0) return t;
-        };
-        return "";
-    }
-
-    fn int(self: EventPayload, key: []const u8) i64 {
-        const v = self.field(key) orelse return 0;
-        return switch (v) {
-            .integer => |n| n,
-            .float => |n| @intFromFloat(n),
-            .number_string => |n| std.fmt.parseInt(i64, n, 10) catch 0,
-            else => 0,
-        };
-    }
-
-    fn boolean(self: EventPayload, key: []const u8) bool {
-        const v = self.field(key) orelse return false;
-        return v == .bool and v.bool;
-    }
-
-    /// The human message of a runtime event, or the text that follows its JSON object.
-    fn message(self: EventPayload) []const u8 {
-        const msg = self.string(&.{ "message", "rationale", "summary", "review", "status", "detail", "error" });
-        return if (msg.len > 0) msg else self.trailing;
-    }
-};
-
-fn titleKey(e: b.p.Entry) []const u8 {
-    return std.mem.trim(u8, e.Title, " \t\r\n");
-}
-
-fn isAskEvent(e: b.p.Entry) bool {
-    return b.same(e.Kind, "event") and std.ascii.eqlIgnoreCase(titleKey(e), "async_user_input");
-}
-
-/// IDs of agent questions that still wait for an answer: async_user_input events after the
-/// last user, steer or input entry.
-fn pendingAskIds(a: A, entries: []const b.p.Entry) !std.StringHashMapUnmanaged(void) {
-    var ids: std.StringHashMapUnmanaged(void) = .empty;
-    var i = entries.len;
-    while (i > 0) {
-        i -= 1;
-        const e = entries[i];
-        if (b.same(e.Kind, "input") or b.same(e.Kind, "user") or b.same(e.Kind, "steer")) break;
-        if (isAskEvent(e) and e.ID.len > 0 and askQuestions(a, e.Text).len > 0) try ids.put(a, e.ID, {});
-    }
-    return ids;
-}
-
-/// Marker data for a runtime event, diagnostic, or hook entry.
-const EventMarker = struct { kind: MarkerKind, text: Headline, pending: bool = false };
-
-/// Maps agent questions, failed hooks, interrupts, exhausted rate limits, and runtime errors to
-/// navigator markers. Other entries return null. A question ID gets one marker only.
-fn eventMarker(f: *b.Frame, e: b.p.Entry, pending: *const std.StringHashMapUnmanaged(void), seen: *std.StringHashMapUnmanaged(void)) !?EventMarker {
-    const a = f.c.temp();
-    if (b.same(e.Kind, "hook")) {
-        const failed = b.contains(e.Status, "fail") or b.contains(e.Status, "block") or b.contains(e.Status, "err") or (e.ExitCode orelse 0) != 0;
-        if (!failed) return null;
-        const detail = std.mem.trim(u8, b.fallback(e.OutputTail, b.fallback(e.OutputHead, e.Text)), " \t\r\n");
-        return .{ .kind = .error_item, .text = .{
-            .title = b.fallback(titleKey(e), f.s.tr("Hook failed", "钩子执行失败")),
-            .preview = splitHeadline(detail, "").title,
-        } };
-    }
-    if (!b.same(e.Kind, "event") and !b.same(e.Kind, "diagnostic")) return null;
-    const key = titleKey(e);
-    if (std.ascii.eqlIgnoreCase(key, "async_user_input")) {
-        if (e.ID.len > 0) {
-            if (seen.contains(e.ID)) return null;
-            try seen.put(a, e.ID, {});
-        }
-        return .{
-            .kind = .approval,
-            .text = try askHeadline(a, e.Text, f.s.tr("Waiting for input", "等待输入")),
-            .pending = e.ID.len > 0 and pending.contains(e.ID),
-        };
-    }
-    const payload = EventPayload.split(a, e.Text);
-    if (std.ascii.eqlIgnoreCase(key, "hook")) {
-        const st = payload.string(&.{"status"});
-        const failed = b.contains(e.Status, "block") or b.contains(e.Status, "fail") or b.contains(e.Status, "error") or
-            std.ascii.eqlIgnoreCase(st, "blocked") or std.ascii.eqlIgnoreCase(st, "failed") or std.ascii.eqlIgnoreCase(st, "error");
-        if (failed) {
-            const raw = std.mem.trim(u8, e.Text, " \t\r\n");
-            return .{ .kind = .error_item, .text = splitHeadline(b.fallback(raw, key), f.s.tr("Hook failed", "钩子执行失败")) };
-        }
-    }
-    if (std.ascii.eqlIgnoreCase(key, "interrupt")) {
-        return .{ .kind = .interrupted, .text = splitHeadline(payload.message(), f.s.tr("Interrupt", "中断")) };
-    }
-    if (std.ascii.eqlIgnoreCase(key, "ratelimit")) {
-        if (!std.ascii.eqlIgnoreCase(e.Status, "failed") and payload.int("usedPercent") < 100 and !payload.boolean("depleted")) return null;
-        return .{ .kind = .error_item, .text = splitHeadline(payload.message(), f.s.tr("Rate limit reached", "已达速率上限")) };
-    }
-    if (std.ascii.eqlIgnoreCase(key, "error") or (std.ascii.eqlIgnoreCase(e.Status, "failed") and !std.ascii.eqlIgnoreCase(key, "retry"))) {
-        return .{ .kind = .error_item, .text = splitHeadline(payload.message(), f.s.tr("Runtime error", "运行时错误")) };
-    }
-    return null;
-}
-
 /// Scans timeline segments and pending approvals to extract chronological navigation markers.
-/// A collapsed turn receipt also lists the key events folded inside it (agent questions, failed
-/// hooks, interrupts, exhausted rate limits, runtime errors), so a user can jump to that turn.
 pub fn extractMarkers(f: *b.Frame) !void {
     const s = &f.s.timeline;
     const nav = &s.navigator;
@@ -349,15 +119,6 @@ pub fn extractMarkers(f: *b.Frame) !void {
     const a = f.s.allocator;
     const entries = f.store.timeline;
     const history_offset: usize = @intFromBool(s.history_slot);
-    const tmp = f.c.temp();
-    const pending = try pendingAskIds(tmp, entries);
-    var seen_asks: std.StringHashMapUnmanaged(void) = .empty;
-    // Entries that own a visible row. The rest of a turn range is folded into its receipt.
-    const visible = try tmp.alloc(bool, entries.len);
-    @memset(visible, false);
-    for (s.segments.items) |seg| if (seg.kind != .turn) {
-        for (seg.start..@min(seg.end, entries.len)) |i| visible[i] = true;
-    };
 
     for (s.segments.items, 0..) |seg, si| {
         const list_idx = si + history_offset;
@@ -369,18 +130,6 @@ pub fn extractMarkers(f: *b.Frame) !void {
                     .segment_key = seg.key,
                     .kind = .milestone,
                     .title = title,
-                });
-            }
-            for (seg.start..@min(seg.end, entries.len)) |i| {
-                if (visible[i] or b.chat.hiddenEntry(entries[i])) continue;
-                const m = (try eventMarker(f, entries[i], &pending, &seen_asks)) orelse continue;
-                try nav.markers.append(a, .{
-                    .list_index = list_idx,
-                    .segment_key = seg.key,
-                    .kind = m.kind,
-                    .title = m.text.title,
-                    .preview = m.text.preview,
-                    .pending = m.pending,
                 });
             }
             continue;
@@ -423,14 +172,14 @@ pub fn extractMarkers(f: *b.Frame) !void {
                 .title = sp.title,
                 .preview = sp.preview,
             });
-        } else if (try eventMarker(f, e, &pending, &seen_asks)) |m| {
+        } else if (b.same(e.Kind, "diagnostic") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, e.Title, " "), "error")) {
+            const sp = splitHeadline(e.Text, f.s.tr("Runtime error", "运行时错误"));
             try nav.markers.append(a, .{
                 .list_index = list_idx,
                 .segment_key = seg.key,
-                .kind = m.kind,
-                .title = m.text.title,
-                .preview = m.text.preview,
-                .pending = m.pending,
+                .kind = .error_item,
+                .title = sp.title,
+                .preview = sp.preview,
             });
         } else if (seg.kind == .tools and seg.calls >= 2) {
             const title = try std.fmt.allocPrint(f.c.temp(), "{d} {s}", .{ seg.calls, f.s.tr("tool steps", "个工具步骤") });
@@ -448,10 +197,7 @@ pub fn extractMarkers(f: *b.Frame) !void {
     for (s.approvals.items, 0..) |ai, idx| {
         if (ai >= approvals.len) continue;
         const appr = approvals[ai];
-        const sp = if (b.same(appr.Method, "item/tool/requestUserInput") and askQuestions(tmp, appr.Summary).len > 0)
-            try askHeadline(tmp, appr.Summary, f.s.tr("Waiting for input", "等待输入"))
-        else
-            splitHeadline(b.fallback(std.mem.trim(u8, appr.Summary, " \t\r\n"), appr.Method), f.s.tr("Waiting for approval", "等待批准"));
+        const sp = splitHeadline(b.fallback(appr.Summary, appr.Method), f.s.tr("Waiting for approval", "等待批准"));
         try nav.markers.append(a, .{
             .list_index = base_approval + idx,
             .segment_key = b.keyId(b.id("ask"), appr.ID),
@@ -461,7 +207,6 @@ pub fn extractMarkers(f: *b.Frame) !void {
             .pending = true,
         });
     }
-    try nav.ownText(a);
 }
 
 pub fn jumpTo(f: *b.Frame, marker: Marker) void {
