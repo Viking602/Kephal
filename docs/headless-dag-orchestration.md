@@ -722,6 +722,38 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 - `dag.run.cancel`：取消正在执行的节点 Run 并终止 DAG
 - **中继暴露面**：`isRemoteRPCAllowed`（`internal/app/relay.go`）目前只拦截 `shutdown` 与 `tool.*`，已配对设备已经可以远程启动 Agent 运行。因此 `dag.run.*` 与现有策略保持一致，全部开放：已配对设备可以远程启动工作流和审批人工门禁。新增拦截 `dag.trust.*`：项目级包的信任只能在本机确认。
 
+### 9.4 Zig 版能力对照（Studio · CLI · Daemon）
+
+本节记录 Zig 树的现状。Go 实现只作参考。单元格取值：`有`、`CLI 缺`、`Daemon 缺`、`UI 缺`、`不适用`。
+
+| 能力 | Studio（GUI） | CLI | Daemon RPC |
+|---|---|---|---|
+| 列出工作流与节点插件 | 有（`dag.studio.get`） | CLI 缺（`flow ls` / `node ls`） | 有（`dag.catalog`） |
+| 查看一个工作流或节点 | 有（选中工作流、插件表单） | CLI 缺（`flow inspect` / `node inspect`） | 有（`dag.studio.get`、`dag.catalog`） |
+| 保存工作流 | 有（`dag.workflow.save`） | CLI 缺 | 有 |
+| 删除工作流 | 有（`dag.workflow.delete`） | CLI 缺 | 有 |
+| 保存节点插件 | 有（`dag.node.save`） | CLI 缺 | 有 |
+| 删除节点插件 | 有（`dag.node.delete`） | CLI 缺 | 有 |
+| 单节点运行 | 有（`dag.node.test`） | CLI 缺（`node run`） | 有（`dag.run.start` kind=node） |
+| 启动工作流运行 | 有（`dag.run.start`） | CLI 缺（`flow run`） | 有 |
+| 运行目标、属性、工作目录 | UI 缺（GUI 不传 goal 与 props） | CLI 缺（`--goal`、`--prop`、`--cwd`） | Daemon 缺（`props` 被忽略） |
+| 等待运行结束 | 有（`DAGRunUpdated` 事件） | CLI 缺（`flow wait`、`flow status -w`） | 有（`dag.run.wait`，非阻塞处理器） |
+| 人工门禁超时交接 | 不适用（GUI 本身就是审批者） | CLI 缺（`--human-timeout`） | Daemon 缺（`dag.run.wait` 不等待门禁） |
+| 运行列表与详情 | 有（`dag.run.list`、`dag.run.get`） | CLI 缺（`flow status`） | 有 |
+| 审批人工门禁 | 有（`dag.run.resolve`） | CLI 缺（`flow resolve`） | 有；Daemon 缺 `note` |
+| 续接运行 | 有（`dag.run.resume`） | CLI 缺（`flow resume`） | 有 |
+| 取消运行 | 有（`dag.run.cancel`） | CLI 缺（`flow cancel`） | 有；Daemon 缺 `reason` |
+| 删除运行记录 | 有（`dag.run.delete`） | CLI 缺 | 有 |
+| 节点日志与跟随 | UI 缺（只显示节点摘要） | CLI 缺（`flow logs`、`flow tail`） | Daemon 缺（没有日志 RPC） |
+| 在运行目录打开终端 | 有（`dag.node.open_terminal`） | CLI 缺 | 有 |
+| 交互式启动节点 | 有（`dag.node.launch`） | CLI 缺 | 有 |
+| 信任项目级包 | UI 缺 | CLI 缺（`flow trust`） | Daemon 缺（`dag.trust.*`） |
+| 按路径运行项目级包 | UI 缺 | CLI 缺 | Daemon 缺 |
+| 要求隔离 | UI 缺 | CLI 缺（`--require-isolation`） | Daemon 缺 |
+| 嵌套深度上限 | 不适用 | CLI 缺（`KEPHAL_DAG_DEPTH`） | Daemon 缺 |
+| 生成包装脚本 | 不适用 | CLI 缺（`flow shim`） | 不适用（本地文件） |
+| 人工门禁桌面通知 | UI 缺（GUI 收到 `DAGRunUpdated` 但不发通知） | 不适用 | 有（事件） |
+
 ---
 
 ## 10. 前置基建：Daemon 常驻化与构建指纹握手
