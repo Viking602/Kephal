@@ -1,0 +1,2 @@
+# Allowlist of tools-diff.sh. One entry per line: name<TAB>reason. Only the operator adds entries.
+# name: tool name server:tool, e.g. session:dag_node_result

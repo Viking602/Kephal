@@ -1,0 +1,2 @@
+# Allowlist of rpc-diff.sh. One entry per line: name<TAB>reason. Only the operator adds entries.
+# name: RPC method name, e.g. board.create
