@@ -123,6 +123,7 @@ The single `kephal` binary serves all desktop, daemon, diagnostic, relay, and MC
 | Command | Description |
 | --- | --- |
 | `kephal` / `kephal gui` | Launch the native desktop workbench (single-instance per data directory, pure IPC client to the detached daemon). |
+| `kephal --mode <desktop\|tui\|terminal>` | Open the window in one mode for this launch: Desktop, TUI, or Pure Terminal. The flag also works after `kephal gui`. The saved mode does not change. |
 | `kephal daemon` | Run the persistent background daemon independently of the GUI (auto-exits after 10m idle). |
 | `kephal flow <ls\|inspect\|run\|wait\|status\|resolve\|resume\|cancel\|shim\|trust>` | Run, observe, and control headless DAG workflows (alias: `kephal dag`); auto-spawns the detached daemon. |
 | `kephal node <ls\|inspect\|run>` | Discover and execute single reusable node plugins directly from the CLI (Agents-as-CLI). |

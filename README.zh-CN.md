@@ -123,6 +123,7 @@ bash packaging/linux/package-linux-arch.sh   # -> dist/kephal-<version>-1-<arch>
 | 命令 | 说明 |
 | --- | --- |
 | `kephal` / `kephal gui` | 启动原生桌面工作台（每个数据目录严格单实例，作为独立常驻后台的纯 IPC 客户端）。 |
+| `kephal --mode <desktop\|tui\|terminal>` | 本次启动以指定模式打开窗口：桌面、TUI 或纯终端。`kephal gui` 后也可使用该参数。已保存的模式不变。 |
 | `kephal daemon` | 独立运行常驻后台 daemon（连续空闲 10 分钟后自动退出）。 |
 | `kephal flow <ls\|inspect\|run\|wait\|status\|resolve\|resume\|cancel\|shim\|trust>` | 无头执行、观测与控制 DAG 工作流（别名 `kephal dag`），自动按需脱离拉起后台 daemon。 |
 | `kephal node <ls\|inspect\|run>` | 发现并从命令行直接运行单个可复用节点插件（Agents-as-CLI）。 |
