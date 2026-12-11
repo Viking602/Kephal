@@ -238,12 +238,12 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .open_project_picker => try d.modal.showProjectPicker(),
         .toggle_theme_dark => |pt| appearance(d, null, !d.c.palette.dark, pt),
         .switch_theme_preset => |v| appearance(d, v, null, null),
-        .set_cli_mode => |cli| try d.setCLIMode(cli),
+        .set_surface => |next| try d.setSurface(next),
         .cli_spawn => |v| {
             const known = data.hasKnownTerminalSize(d);
             const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
             try d.rpc("tern.spawn", .{
-                .project_id = v.project_id,
+                .project_id = d.work.surface.spawnProject(v.project_id),
                 .agent_kind = v.agent,
                 .initial_prompt = if (v.prompt.len != 0) v.prompt else null,
                 .cols = if (known) @as(?u16, sz.Cols) else null,
@@ -1048,7 +1048,6 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .set_terminal => |v| {
             try v.apply(pref, d.prefs.arena.allocator());
             d.pane.terminal.font_size = @floatFromInt(v.size);
-            if (d.work.cli_mode != v.cli_mode) try d.setCLIMode(v.cli_mode);
         },
         .select_model_default => |v| {
             const rt = try runtimeForDefault(d, v);
@@ -1435,7 +1434,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
         .tern_spawn => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(d.prefs.value.LastRuntime, "codex"), .parent_id = v.parent_id }),
         .tern_launch => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(v.agent_kind, wb.fallback(d.prefs.value.LastRuntime, "codex")), .initial_prompt = if (v.initial_prompt.len > 0) v.initial_prompt else null }),
         .tern_attach => |id| {
-            try d.setCLIMode(true);
+            try d.setSurface(if (d.work.surface.usesSessions()) d.work.surface else .cli);
             try d.setActiveCliBlock(id);
             try data.syncTerminal(d);
         },

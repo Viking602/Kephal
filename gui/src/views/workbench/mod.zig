@@ -48,6 +48,60 @@ pub const CliTab = struct {
     program_status_color: ?w.Color = null,
     project_id: []const u8 = "",
 };
+/// Which workbench the window shows. One value, never a second boolean.
+pub const Surface = enum(u8) {
+    /// Harness GUI: project and thread.
+    desktop,
+    /// TUI: sessions and launchpad. A project is optional.
+    cli,
+    /// Sessions only. Never a project.
+    terminal,
+
+    /// Reads the prefs and launch text: "desktop", "tui" or "terminal".
+    pub fn parse(text: []const u8) ?Surface {
+        for (std.enums.values(Surface)) |s| if (std.mem.eql(u8, text, s.name())) return s;
+        return null;
+    }
+    pub fn name(self: Surface) []const u8 {
+        return switch (self) {
+            .desktop => "desktop",
+            .cli => "tui",
+            .terminal => "terminal",
+        };
+    }
+    pub fn usesSessions(self: Surface) bool {
+        return self != .desktop;
+    }
+    pub fn chrome(self: Surface) Chrome {
+        return chrome_table[@backingInt(self)];
+    }
+    /// The only source of `project_id` for `tern.spawn`. A terminal session never has a project.
+    pub fn spawnProject(self: Surface, active_project: []const u8) []const u8 {
+        return if (self == .terminal) "" else active_project;
+    }
+};
+/// Which pref holds the sidebar state.
+pub const SidebarSlot = enum { shared, terminal };
+/// The window parts that each surface shows.
+pub const Chrome = struct {
+    project_chip: bool,
+    branch_chip: bool,
+    drawer: bool,
+    workspace_pane: bool,
+    quota_pill: bool,
+    plugin_badges: bool,
+    studio_nav: bool,
+    thread_list: bool,
+    launchpad: bool,
+    sidebar_slot: SidebarSlot,
+    /// A plain Ctrl chord goes to the shell; app chords need Shift (Cmd on macOS).
+    plain_ctrl_to_pty: bool,
+};
+const chrome_table = std.enums.directEnumArray(Surface, Chrome, 0, .{
+    .desktop = .{ .project_chip = true, .branch_chip = true, .drawer = true, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = true, .launchpad = false, .sidebar_slot = .shared, .plain_ctrl_to_pty = false },
+    .cli = .{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false },
+    .terminal = .{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .plugin_badges = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true },
+});
 pub const WorkbenchAction = union(enum) {
     select_project: []const u8,
     select_thread: struct { project: []const u8, thread: []const u8 },
@@ -70,7 +124,7 @@ pub const WorkbenchAction = union(enum) {
     switch_theme_preset: ui.theme.Preset,
     toggle_workspace_pane,
     toggle_drawer,
-    set_cli_mode: bool,
+    set_surface: Surface,
     cli_spawn: struct { agent: []const u8, prompt: []const u8, project_id: []const u8 },
     cli_select_tab: []const u8,
     cli_close_tab: []const u8,
@@ -219,7 +273,7 @@ pub const WorkbenchState = struct {
     quota_open: bool = false,
     quota_rect: R = .{},
     quota_list: core.virtual_list.VirtualList,
-    cli_mode: bool = false,
+    surface: Surface = .desktop,
     cli_tabs: []const CliTab = &.{},
     active_cli_block: []const u8 = "",
     cli_composing: bool = false,
@@ -601,20 +655,20 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         }
     }
 
-    // Track (mode, cli_mode) transitions for 200ms .softEase directional 14px slide.
+    // Track (mode, surface sessions) transitions for 200ms .softEase directional 14px slide.
     const stage_tid = id("stage.trans");
     if (!s.stage_inited) {
         s.stage_inited = true;
         s.prev_stage_mode = s.mode;
-        s.prev_stage_cli = s.cli_mode;
+        s.prev_stage_cli = s.surface.usesSessions();
         (try c.memory(stage_tid)).tween = core.motion.Tween.init(1, 1, 0, .softEase);
-    } else if (s.prev_stage_mode != s.mode or s.prev_stage_cli != s.cli_mode) {
+    } else if (s.prev_stage_mode != s.mode or s.prev_stage_cli != s.surface.usesSessions()) {
         const prev_o = stageOrder(s.prev_stage_mode, s.prev_stage_cli);
-        const cur_o = stageOrder(s.mode, s.cli_mode);
+        const cur_o = stageOrder(s.mode, s.surface.usesSessions());
         s.stage_trans_horiz = (s.prev_stage_mode == .chat and s.mode == .chat);
         s.stage_trans_dir = if (cur_o >= prev_o) 1 else -1;
         s.prev_stage_mode = s.mode;
-        s.prev_stage_cli = s.cli_mode;
+        s.prev_stage_cli = s.surface.usesSessions();
         const tm = try c.memory(stage_tid);
         if (c.paused() or c.instant_transition) {
             tm.tween = core.motion.Tween.init(1, 1, 0, .softEase);
@@ -637,14 +691,14 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         const stage_first_item = c.scene.items.items.len;
         const stage_first_clip = c.scene.clips.items.len;
         var pane = stage;
-        if (s.mode != .chat or (!s.cli_mode and f.thread.ID.len > 0)) {
+        if (s.mode != .chat or (!s.surface.usesSessions() and f.thread.ID.len > 0)) {
             const h = @min(pane.h, 40);
             try header(&f, rect(pane.x, pane.y, pane.w, h));
             pane.y += h;
             pane.h -= h;
         }
         // Bottom Terminal Drawer Reveal: 220ms open / 175ms close .softEase; snap closed in CLI stage to avoid VT conflict.
-        if (s.cli_mode and s.mode == .chat) {
+        if (!s.surface.chrome().drawer and s.mode == .chat) {
             (try c.memory(id("drawer.reveal"))).tween = core.motion.Tween.init(0, 0, 0, .softEase);
         } else {
             const want_drawer = s.drawer_open and pane.h > 130;
@@ -665,7 +719,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             }
         }
         s.content_rect = pane;
-        if (s.mode == .chat and s.cli_mode and !pane.isEmpty()) {
+        if (s.mode == .chat and s.surface.usesSessions() and !pane.isEmpty()) {
             try cli_stage.paint(&f, pane);
         } else if (s.mode == .chat and !pane.isEmpty() and f.project.ID.len == 0 and composer.isNewSessionCanvas(&f)) {
             try chat.paintOpenProject(&f, pane);

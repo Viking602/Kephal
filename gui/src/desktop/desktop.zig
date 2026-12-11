@@ -18,7 +18,13 @@ const draw = ui.scene;
 const num = draw.number;
 const Window = ui.platform.Window;
 pub const Str = []const u8;
-pub const Config = struct { dir: Str = "", daemon_exe: Str = "", persist: bool = true };
+pub const Config = struct {
+    dir: Str = "",
+    daemon_exe: Str = "",
+    persist: bool = true,
+    /// Launch override for this window. It wins over prefs and is never written to prefs.
+    surface: ?wb.Surface = null,
+};
 const Wave = struct { old: u64, new: u64 = 0, new_canvas: u64 = 2, start: f64, origin: [2]f32 };
 const Appearance = @import("kit_appearance").Appearance;
 
@@ -112,7 +118,7 @@ pub const Desktop = struct {
     new_orchestrator: ?app.protocol.OrchestratorConfig = null,
     last_app_icon_key: ?u8 = null,
     pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.vk.Renderer) !Desktop {
-        const prefs = if (config.persist)
+        var prefs = if (config.persist)
             (app.prefs.load(a, io, config.dir) catch try app.protocol.parse(app.prefs.Prefs, a, "{}"))
         else
             try app.protocol.parse(app.prefs.Prefs, a, "{}");
@@ -127,9 +133,13 @@ pub const Desktop = struct {
         if (renderer != null) work.images = wb.image_lightbox.ImageCache.init(a, io);
         work.side.width = std.math.clamp(prefs.value.Sidebar, 160, 640);
         work.side.mode = if (prefs.value.SidebarHidden or prefs.value.SidebarRail) .rail else .expanded;
-        work.cli_mode = prefs.value.CLIMode;
+        work.surface = config.surface orelse wb.Surface.parse(prefs.value.Surface) orelse if (prefs.value.CLIMode) .cli else .desktop;
+        if (config.surface == null) {
+            prefs.value.Surface = work.surface.name();
+            prefs.value.CLIMode = work.surface.usesSessions();
+        }
         work.active_cli_block = prefs.value.ActiveCLIBlockID;
-        work.drawer_open = prefs.value.ShowChecks and !work.cli_mode;
+        work.drawer_open = prefs.value.ShowChecks and !work.surface.usesSessions();
         work.workspace_open = prefs.value.ShowWorkspace;
         work.workspace_bottom = prefs.value.WorkspaceBottom;
         work.workspace_fraction = std.math.clamp(1 - prefs.value.Main / 100, 0.18, 0.8);
@@ -137,7 +147,7 @@ pub const Desktop = struct {
         errdefer pane.deinit();
         pane.files.split = prefs.value.DiffSplit;
         pane.tab = @fromBackingInt(@intCast(std.math.clamp(prefs.value.WorkspacePage, 0, 5)));
-        if ((work.cli_mode or work.drawer_open) and pane.tab == .terminal) pane.tab = .files;
+        if ((work.surface.usesSessions() or work.drawer_open) and pane.tab == .terminal) pane.tab = .files;
         var st = try studio.StudioState.init(a);
         errdefer st.deinit();
         var nonce: [16]u8 = undefined;
@@ -419,7 +429,7 @@ pub const Desktop = struct {
                     d.modal.picker.open = false;
                     d.modal.open = false;
                     d.work.mode = .chat;
-                    d.work.cli_mode = false;
+                    d.work.surface = .desktop;
                     d.select(t.ProjectID, t.ID) catch {};
                     d.c.requestFrame();
                     return;
@@ -880,7 +890,7 @@ pub const Desktop = struct {
         try data.loadStudio(d);
     }
     pub fn stageTerminal(d: *const Desktop) bool {
-        return d.work.mode == .chat and d.work.cli_mode;
+        return d.work.mode == .chat and d.work.surface.usesSessions();
     }
     pub fn activeCliTab(d: *const Desktop) ?wb.CliTab {
         for (d.work.cli_tabs) |tab| if (wb.same(tab.block_id, d.work.active_cli_block)) return tab;
@@ -911,14 +921,20 @@ pub const Desktop = struct {
         }
         return false;
     }
-    pub fn setCLIMode(d: *Desktop, cli: bool) !void {
+    /// The only writer of the surface prefs. A launch override (Config.surface) does not come here.
+    fn storeSurface(d: *Desktop, next: wb.Surface) void {
+        d.work.surface = next;
+        d.prefs.value.Surface = next.name();
+        d.prefs.value.CLIMode = next.usesSessions();
+    }
+    pub fn setSurface(d: *Desktop, next: wb.Surface) !void {
+        const cli = next.usesSessions();
         const reload_files = cli and d.releaseWorkspaceTerminal();
         if (cli) {
             d.work.drawer_open = false;
             d.prefs.value.ShowChecks = false;
         }
-        d.work.cli_mode = cli;
-        d.prefs.value.CLIMode = cli;
+        d.storeSurface(next);
         d.changed();
         if (cli) try data.refreshCli(d);
         try d.switchMode(.chat);
@@ -928,8 +944,7 @@ pub const Desktop = struct {
         d.work.drawer_open = !d.work.drawer_open;
         d.prefs.value.ShowChecks = d.work.drawer_open;
         if (d.work.drawer_open) {
-            d.work.cli_mode = false;
-            d.prefs.value.CLIMode = false;
+            d.storeSurface(.desktop);
             if (d.worker != null) try d.rpc("git.log", app.protocol.GitLogParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .IncludeBranches = true });
         }
         d.changed();
@@ -958,7 +973,7 @@ pub const Desktop = struct {
                 },
                 'J' => try d.toggleDrawer(),
                 0xdc => try d.togglePane(),
-                'N' => if (d.work.cli_mode) return false else try actions.workAction(d, .{ .new_thread = d.store.active_project }),
+                'N' => if (d.work.surface.usesSessions()) return false else try actions.workAction(d, .{ .new_thread = d.store.active_project }),
                 else => return false,
             }
         } else return false;
@@ -1315,8 +1330,7 @@ pub const Desktop = struct {
         };
         if (workspace_navigation) {
             if (d.pane.tab == .terminal) {
-                d.work.cli_mode = false;
-                d.prefs.value.CLIMode = false;
+                d.storeSurface(.desktop);
             }
             d.prefs.value.WorkspacePage = @backingInt(d.pane.tab);
             d.changed();

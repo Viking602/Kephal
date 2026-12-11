@@ -359,7 +359,7 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
 fn prepareThreadGlide(f: *b.Frame, list_r: b.R) void {
     const s = &f.s.side;
     var active_idx: ?usize = null;
-    if (!f.s.cli_mode and f.s.mode == .chat and f.store.active_thread.len > 0) {
+    if (!f.s.surface.usesSessions() and f.s.mode == .chat and f.store.active_thread.len > 0) {
         const threads = f.snap.Threads orelse &.{};
         for (s.rows.items, 0..) |item, idx| {
             switch (item) {
@@ -1215,7 +1215,7 @@ fn cliRow(c: *b.C, index: usize, r: b.R) !void {
 }
 
 fn threadList(f: *b.Frame, r: b.R) !void {
-    if (f.s.cli_mode) {
+    if (!f.s.surface.chrome().thread_list) {
         if (r.isEmpty()) return;
         try rebuildCliRows(f);
         if (f.s.side.cli_rows.items.len == 0) {
@@ -1284,14 +1284,14 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
     try c.border(rect(well_x, top, 40, 240), 11, c.palette.sidebar_control, c.palette.border_subtle, 1);
     const icons = [_]w.IconId{ .plus, .message_square, .layers, .terminal, .git_fork, .folder, .sparkles };
     const keys = [_]u64{ b.id("new.thread"), b.id("sidebar.toggle"), b.id("side.board"), b.id("rail.cli"), b.id("side.dag"), w.childId(b.id("side.utility"), 1), w.childId(b.id("side.utility"), 2) };
-    const tips = [_][]const u8{ if (s.cli_mode) s.tr("New terminal", "新建终端") else s.tr("New session", "新建会话"), s.tr("Show sidebar", "展开侧栏"), s.tr("Task Board", "任务看板"), s.tr("Terminal", "终端"), s.tr("DAG Studio", "DAG 编排"), s.tr("Workspace", "工作区"), s.tr("Subagents", "子智能体") };
+    const tips = [_][]const u8{ if (s.surface.usesSessions()) s.tr("New terminal", "新建终端") else s.tr("New session", "新建会话"), s.tr("Show sidebar", "展开侧栏"), s.tr("Task Board", "任务看板"), s.tr("Terminal", "终端"), s.tr("DAG Studio", "DAG 编排"), s.tr("Workspace", "工作区"), s.tr("Subagents", "子智能体") };
     for (icons, keys, tips, 0..) |icon, key, tip, i| {
         const y = top + 5 + 33 * b.num(i);
         const slot = rect(btn_x, y, 32, 32);
         const active = switch (i) {
-            1 => s.mode == .chat and !s.cli_mode,
+            1 => s.mode == .chat and !s.surface.usesSessions(),
             2 => s.mode == .board,
-            3 => s.mode == .chat and s.cli_mode,
+            3 => s.mode == .chat and s.surface.usesSessions(),
             4 => s.mode == .dag,
             5 => s.workspace_open,
             6 => s.subagent_drawer.open,
@@ -1300,17 +1300,17 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
         const dot = (i == 5 and has_changes) or (i == 6 and has_subagents);
         if (i == 0) try c.border(slot, 8.5, c.palette.surface_raised, c.palette.border_subtle, 1);
         if ((try utilityIconButton(c, key, slot, icon, active, dot, tip)).clicked) switch (i) {
-            0 => if (s.cli_mode) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project }),
+            0 => if (s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project }),
             1 => {
                 if (s.mode != .chat) try f.emit(.{ .switch_studio_mode = .chat });
-                if (s.cli_mode) try f.emit(.{ .set_cli_mode = false });
+                if (s.surface.usesSessions()) try f.emit(.{ .set_surface = .desktop });
                 s.side.mode = .expanded;
                 s.side.expand_in_compact = true;
                 s.side.rail_flyout_project = null;
                 c.requestFrame();
             },
             2 => try f.emit(.{ .switch_studio_mode = if (active) .chat else .board }),
-            3 => try f.emit(.{ .set_cli_mode = !active }),
+            3 => try f.emit(.{ .set_surface = if (active) .desktop else .cli }),
             4 => try f.emit(.{ .switch_studio_mode = if (active) .chat else .dag }),
             5 => try f.emit(.toggle_workspace_pane),
             else => {
@@ -1398,7 +1398,7 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     }
 
     // Always render "In progress · N" & borderless "Running only" toggle (h=24, r=7)
-    const live_count: usize = if (f.s.cli_mode) blk: {
+    const live_count: usize = if (f.s.surface.usesSessions()) blk: {
         var n: usize = 0;
         for (f.s.cli_tabs) |tab| if (tab.live and !tab.exited) {
             n += 1;
@@ -1451,9 +1451,9 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     const c = f.c;
     if (c.layout.focus_trap == null) for (c.events.items) |e| {
         if (e.input != .key) continue;
-        if (f.s.cli_mode and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'N') {
+        if (f.s.surface.usesSessions() and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'N') {
             try b.cli_stage.newSession(f);
-        } else if (!f.s.cli_mode and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'F') {
+        } else if (!f.s.surface.usesSessions() and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'F') {
             s.showSearch();
         } else if (e.target == b.id("side.search") and e.input.key.code == .escape) {
             try s.search.setText("");
@@ -1774,8 +1774,8 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     const shortcut_lbl = if (@import("builtin").os.tag == .macos) "⌘N" else "Ctrl+N";
     const shortcut_w: f32 = if (@import("builtin").os.tag == .macos) 28 else 46;
     const show_shortcut = new.w >= 145;
-    if (try flatRow(f, b.id("new.thread"), new, if (f.s.cli_mode) .plus else .square_pen, if (f.s.cli_mode) f.s.tr("New terminal", "新建终端") else f.s.tr("New session", "新建会话"), false, if (show_shortcut) shortcut_w + 6 else 4)) {
-        if (f.s.cli_mode) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project });
+    if (try flatRow(f, b.id("new.thread"), new, if (f.s.surface.usesSessions()) .plus else .square_pen, if (f.s.surface.usesSessions()) f.s.tr("New terminal", "新建终端") else f.s.tr("New session", "新建会话"), false, if (show_shortcut) shortcut_w + 6 else 4)) {
+        if (f.s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project });
     }
     if (show_shortcut) try c.labelStyled(rect(new.right() - shortcut_w - 7, new.y, shortcut_w, 34), shortcut_lbl, .{
         .px = 10.5,
@@ -1784,7 +1784,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         .color = b.ui.theme.withAlpha(c.palette.text_subtle, 0.68),
     });
     y += 36;
-    if (!f.s.cli_mode and (s.search_open or s.search.text().len != 0)) {
+    if (!f.s.surface.usesSessions() and (s.search_open or s.search.text().len != 0)) {
         const search_id = b.id("side.search");
         const focused = c.layout.focused == search_id;
         const field = rect(area.x + 10, y, width - 20, 32);
@@ -1800,7 +1800,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     }
     y = try modeNav(f, area, y);
     y = try paintScopeAndFilterBar(f, area, y);
-    if (f.s.cli_mode) {
+    if (f.s.surface.usesSessions()) {
         const hdr = rect(area.x + 12, y, area.w - 22, 28);
         var live_terms: usize = 0;
         for (f.s.cli_tabs) |tab| if (tab.live and !tab.exited) {

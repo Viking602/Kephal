@@ -849,7 +849,7 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
         try expect(r.h == 23);
     }
     try f.click(b.w.childId(b.id("cli.switch"), 1));
-    try expect((try f.one()).set_cli_mode);
+    try eq(b.Surface.cli, (try f.one()).set_surface);
     try f.click(b.id("hud.open"));
     try expect((try f.one()) == .refresh_quotas);
     try f.click(b.id("quota.cockpit"));
@@ -2089,7 +2089,7 @@ test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host 
     var f = try Fixture.init();
     defer f.deinit();
     f.store.connected = true;
-    f.state.cli_mode = true;
+    f.state.surface = .cli;
     f.state.language = .zh_CN;
     f.state.cli_host_label = "Tern";
     f.state.cli_shell_label = "Nushell (nu)";
@@ -2169,7 +2169,7 @@ test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host 
     try expect(f.state.cli_composing and f.state.cli_terminal_rect.isEmpty());
     try f.click(b.id("cli.settings"));
     try expect((try f.one()) == .open_terminal_settings);
-    f.state.cli_mode = false;
+    f.state.surface = .desktop;
     try f.t.frame();
     try expect(f.state.cli_terminal_rect.isEmpty());
     try std.testing.expectError(error.MissingVisibleControl, f.region(tab));
@@ -2214,8 +2214,8 @@ test "an empty workbench opens a project before composing a session" {
     try eq(@as(f32, 34), term_btn.h);
     _ = try f.region(b.id("workspace.toggle"));
     try f.click(b.id("empty.terminal"));
-    try expect((try f.one()).set_cli_mode);
-    f.state.cli_mode = true;
+    try eq(b.Surface.cli, (try f.one()).set_surface);
+    f.state.surface = .cli;
     f.state.cli_composing = true;
     try f.t.frame();
     _ = try f.region(b.id("cli.launchpad"));
@@ -2452,4 +2452,22 @@ test "sidebar splitter grabber pill persists in rail mode and restores via drag,
     try eq(@as(f32, 284), f.state.content_rect.x);
     try f.t.frame();
     try expect(!f.t.frameRequested() and f.t.ctx.next_wake_at == 0);
+}
+
+test "surface names round trip and a terminal session never takes a project" {
+    for (std.enums.values(b.Surface)) |s| try eq(s, b.Surface.parse(s.name()).?);
+    try eq(@as(?b.Surface, null), b.Surface.parse("cli"));
+    try eq(@as(?b.Surface, null), b.Surface.parse(""));
+    for ([_][]const u8{ "", "p", "project-42" }) |project| {
+        try strings("", b.Surface.terminal.spawnProject(project));
+        try strings(project, b.Surface.cli.spawnProject(project));
+        try strings(project, b.Surface.desktop.spawnProject(project));
+    }
+    try expect(!b.Surface.desktop.usesSessions() and b.Surface.cli.usesSessions() and b.Surface.terminal.usesSessions());
+}
+
+test "chrome table row for each surface" {
+    try eq(b.Chrome{ .project_chip = true, .branch_chip = true, .drawer = true, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = true, .launchpad = false, .sidebar_slot = .shared, .plain_ctrl_to_pty = false }, b.Surface.desktop.chrome());
+    try eq(b.Chrome{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false }, b.Surface.cli.chrome());
+    try eq(b.Chrome{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .plugin_badges = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true }, b.Surface.terminal.chrome());
 }

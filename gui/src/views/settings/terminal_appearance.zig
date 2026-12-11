@@ -120,7 +120,7 @@ pub fn paint(p: *l.Pane) !void {
     var v = s.data.terminal;
     if (s.prefs.TerminalAppearance != null) {
         const style = s.prefs.terminalStyle();
-        v = .{ .font = style.font, .size = style.size, .cursor = style.cursor, .theme = style.theme, .cli_mode = s.prefs.CLIMode };
+        v = .{ .font = style.font, .size = style.size, .cursor = style.cursor, .theme = style.theme };
     }
     const effective_dark = m.equal(v.theme, "dark") or (m.equal(v.theme, "system") and c.palette.dark);
     var pal = ui.theme.palette(c.palette.preset, effective_dark);
@@ -287,7 +287,7 @@ pub fn paint(p: *l.Pane) !void {
         s.terminal_preview_transparency = null;
         s.terminal_cursor_opacity = null;
         s.terminal_ansi_edit_idx = null;
-        try f.emit(.{ .set_terminal = .{ .cli_mode = v.cli_mode, .reset_defaults = true } });
+        try f.emit(.{ .set_terminal = .{ .reset_defaults = true } });
         return;
     }
 
