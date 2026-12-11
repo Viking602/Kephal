@@ -748,6 +748,14 @@ fn finishInstallJob(seq: u64, status: []const u8, err_msg: []const u8) void {
     }
 }
 
+/// True while a cua-driver install or update job runs. A restart must wait for it.
+pub fn installRunning() bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    install_mu.lockUncancelable(io);
+    defer install_mu.unlock(io);
+    return std.mem.eql(u8, install_state.statusSlice(), "running");
+}
+
 pub fn startInstallOrUpdate(action: []const u8, target_version: []const u8) void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var wargs: WorkerArgs = .{ .seq = 0, .target_version = .{} };

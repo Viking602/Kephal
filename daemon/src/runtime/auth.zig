@@ -2473,6 +2473,19 @@ pub const RuntimeAuthManager = struct {
         return true;
     }
 
+    /// Login and logout jobs still in progress. A restart must wait for them.
+    pub fn runningJobCount(self: *RuntimeAuthManager) usize {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var n: usize = 0;
+        var it = self.jobs.valueIterator();
+        while (it.next()) |job| {
+            if (std.mem.eql(u8, job.*.state, "running")) n += 1;
+        }
+        return n;
+    }
+
     pub fn statusJsonAlloc(self: *RuntimeAuthManager, a: Allocator) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
