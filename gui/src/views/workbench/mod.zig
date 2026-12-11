@@ -30,6 +30,7 @@ pub const subagent_card = @import("subagent_card.zig");
 pub const ask_card = @import("ask_card.zig");
 const plan_card = @import("plan_card.zig");
 pub const telemetry = @import("telemetry.zig");
+pub const attachment_names = @import("attachment_names.zig");
 pub const StudioMode = enum { chat, board, dag, hud, models, tern };
 pub const Model = struct { runtime: []const u8, model: []const u8, provider: []const u8 = "" };
 pub const SessionTelemetry = telemetry.SessionTelemetry;
@@ -701,4 +702,5 @@ test {
     _ = @import("markdown_media_tests.zig");
     _ = @import("parity_tests.zig");
     _ = @import("chat_navigator_tests.zig");
+    _ = attachment_names;
 }

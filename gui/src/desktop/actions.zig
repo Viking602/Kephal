@@ -28,11 +28,15 @@ pub fn attach(d: *D, path: Str) !void {
 }
 
 pub fn attachToComposer(d: *D, path: Str) !void {
+    return attachToComposerNamed(d, path, std.fs.path.basename(path));
+}
+
+pub fn attachToComposerNamed(d: *D, path: Str, name: Str) !void {
     if (d.work.compose.current == null) return error.NoActiveComposer;
     const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
     try d.work.compose.addAttachment(.{
         .path = path,
-        .name = std.fs.path.basename(path),
+        .name = name,
         .mimeType = inferAttachmentMime(path),
         .sizeBytes = @intCast(stat.size),
     });
@@ -40,11 +44,15 @@ pub fn attachToComposer(d: *D, path: Str) !void {
 }
 
 pub fn attachToQueueEdit(d: *D, path: Str) !void {
+    return attachToQueueEditNamed(d, path, std.fs.path.basename(path));
+}
+
+pub fn attachToQueueEditNamed(d: *D, path: Str, name: Str) !void {
     if (!d.work.timeline.queue_edit.isActive()) return;
     const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
     try d.work.timeline.queue_edit.addAttachment(.{
         .path = path,
-        .name = std.fs.path.basename(path),
+        .name = name,
         .mimeType = inferAttachmentMime(path),
         .sizeBytes = @intCast(stat.size),
     });
@@ -452,15 +460,16 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 const attach_dir = try std.fs.path.join(d.a, &.{ dir, "pasted-attachments" });
                 defer d.a.free(attach_dir);
                 std.Io.Dir.cwd().createDirPath(d.io, attach_dir) catch {};
-                const fname = try std.fmt.allocPrint(d.a, "paste-{d}.png", .{platform.tickMs()});
-                defer d.a.free(fname);
-                const full = try std.fs.path.join(d.a, &.{ attach_dir, fname });
-                defer d.a.free(full);
-                try std.Io.Dir.cwd().writeFile(d.io, .{ .sub_path = full, .data = png });
+                // Wall clock plus a random id: the tick clock restarts after a reboot.
+                const now_s = std.Io.Clock.real.now(d.io).toSeconds();
+                const stored = try wb.attachment_names.store(d.a, d.io, attach_dir, "paste-", ".png", png, now_s);
+                defer stored.deinit(d.a);
+                const shown = try wb.attachment_names.tempImageName(d.a, stored.id, ".png", now_s);
+                defer d.a.free(shown);
                 if (d.work.timeline.queue_edit.isActive() and d.c.layout.focused == wb.id("queued.edit.editor")) {
-                    try attachToQueueEdit(d, full);
+                    try attachToQueueEditNamed(d, stored.path, shown);
                 } else {
-                    try attachToComposer(d, full);
+                    try attachToComposerNamed(d, stored.path, shown);
                 }
             }
         },
@@ -741,7 +750,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             if (try platform.clipboardReadImagePng(d.a, d.window)) |png| {
                 defer d.a.free(png);
                 if (d.config.dir.len > 0) {
-                    const stored = try root.wallpapers.savePastedPng(d.a, d.io, d.config.dir, png, platform.tickMs());
+                    const stored = try root.wallpapers.savePastedPng(d.a, d.io, d.config.dir, png, std.Io.Clock.real.now(d.io).toSeconds());
                     defer d.a.free(stored);
                     pref.Wallpaper = try d.own(stored);
                     d.refreshWallpapers();

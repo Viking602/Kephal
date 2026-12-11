@@ -338,16 +338,15 @@ pub fn importFile(a: std.mem.Allocator, io: std.Io, data_dir: []const u8, src_pa
     return dest_path;
 }
 
-pub fn savePastedPng(a: std.mem.Allocator, io: std.Io, data_dir: []const u8, png_bytes: []const u8, stamp_ms: u64) ![]u8 {
+/// Stores a pasted wallpaper under a new name. unix_s is wall-clock time; a
+/// random id keeps names unique, so an earlier wallpaper is never replaced.
+pub fn savePastedPng(a: std.mem.Allocator, io: std.Io, data_dir: []const u8, png_bytes: []const u8, unix_s: i64) ![]u8 {
     const dir_path = try wallpaperDir(a, data_dir);
     defer a.free(dir_path);
     std.Io.Dir.cwd().createDirPath(io, dir_path) catch {};
-    const name = try std.fmt.allocPrint(a, "paste-{d}.png", .{stamp_ms});
-    defer a.free(name);
-    const dest_path = try std.fs.path.join(a, &.{ dir_path, name });
-    errdefer a.free(dest_path);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest_path, .data = png_bytes });
-    return dest_path;
+    const stored = try @import("workbench").attachment_names.store(a, io, dir_path, "paste-", ".png", png_bytes, unix_s);
+    a.free(stored.id);
+    return stored.path;
 }
 
 pub fn listSaved(a: std.mem.Allocator, io: std.Io, data_dir: []const u8) ![][]u8 {
