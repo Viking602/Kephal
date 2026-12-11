@@ -119,12 +119,16 @@ pub fn terminateChild(pid: std.process.Child.Id, force: bool) void {
     }
 }
 
-/// SIGKILL the process group of a reaped child after a cancel, so descendants
-/// that ignored SIGTERM do not outlive the run. The kernel keeps the group id
-/// reserved while any member lives, so the id cannot name another group.
-/// No-op on Windows: terminateChild already ended the tree there.
+/// SIGKILL the process group of a child spawned with child_pgid. run.cancel
+/// calls it after the reap, so descendants that ignored SIGTERM do not outlive
+/// the run; the DAG engine calls it to stop a shell node. The kernel keeps the
+/// group id reserved while any member lives, so the id cannot name another
+/// group. A pid of 0 or less names no child and is ignored (kill(0) would hit
+/// the daemon's own group). No-op on Windows: terminateChild already ended the
+/// tree there.
 pub fn killCancelledGroup(pid: std.process.Child.Id) void {
     if (builtin.os.tag == .windows) return;
+    if (pid <= 0) return;
     _ = std.c.kill(-pid, std.c.SIG.KILL);
 }
 
