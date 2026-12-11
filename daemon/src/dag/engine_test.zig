@@ -2,6 +2,7 @@
 //! Subsystems.route -> core/rpc/dag.zig), with real shell processes and a
 //! real SQLite store on disk.
 const std = @import("std");
+const builtin = @import("builtin");
 const actor = @import("../core/actor.zig");
 const router = @import("../core/router.zig");
 const engine = @import("engine.zig");
@@ -183,6 +184,7 @@ fn pidGone(pid: i32) bool {
 }
 
 test "dag: cancel kills the whole process tree of a shell node" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmpRoot(&tmp);

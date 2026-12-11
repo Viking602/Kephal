@@ -16,6 +16,7 @@
 //! daemon.actor_mu. RPC handlers already hold it. Worker threads take it
 //! when they report a result.
 const std = @import("std");
+const builtin = @import("builtin");
 const shared = @import("shared");
 const model = @import("model.zig");
 const sched = @import("sched.zig");
@@ -109,7 +110,9 @@ pub const Job = struct {
     }
 };
 
+/// POSIX only. On Windows a node has no process group (see report: open item).
 fn killGroup(pgid: i32) void {
+    if (builtin.os.tag == .windows) return;
     if (pgid <= 0) return;
     _ = std.c.kill(-pgid, std.c.SIG.KILL);
 }
@@ -848,13 +851,13 @@ fn runShell(j: *Job) Outcome {
         .stdin = .ignore,
         .stdout = .{ .file = log },
         .stderr = .{ .file = log },
-        .pgid = 0,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
     }) catch |e| {
         log.close(io);
         return fail(ja, "spawn", e);
     };
     log.close(io);
-    const pid: i32 = @intCast(child.id.?);
+    const pid: i32 = if (builtin.os.tag == .windows) 0 else @intCast(child.id.?);
     j.pgid.store(pid, .seq_cst);
     if (j.cancel.load(.seq_cst)) killGroup(pid);
     var wd: ?std.Thread = null;
