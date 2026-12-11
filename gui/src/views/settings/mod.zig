@@ -253,6 +253,7 @@ pub const SettingsAction = union(enum) {
     set_language: Language,
     set_reduce_motion: bool,
     set_chat_font_size: u8,
+    set_auto_fold: bool,
     set_ui_font: Str,
     set_code_font: Str,
     set_diff_split: bool,

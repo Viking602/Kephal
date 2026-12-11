@@ -122,6 +122,11 @@ fn appearance(p: *Pane) !void {
         pref.ChatFontSize = chat_sizes[i];
         try f.emit(.{ .set_chat_font_size = chat_sizes[i] });
     }
+    const fold = try p.flatRow(s.tr(.auto_fold_steps), s.tr(.auto_fold_steps_note), 44, 24, false);
+    if (try p.toggleAt(id("chat.auto_fold"), fold, pref.AutoFoldSteps)) |v| {
+        pref.AutoFoldSteps = v;
+        try f.emit(.{ .set_auto_fold = v });
+    }
     try previews.typographyPreview(p);
 
     try titleGeneration(p);
