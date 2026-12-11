@@ -127,8 +127,9 @@ pub const Subsystems = struct {
                 .allow_once
             else
                 .deny;
-            const resolved = self.runtimes.resolveApproval(p.value.ID, dec);
-            return try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"{s}\",\"Resolved\":{s}}}", .{ p.value.ID, p.value.Decision, if (resolved) "true" else "false" });
+            // An id that no runtime gate holds (unknown, already decided, or expired) is an error.
+            if (!self.runtimes.resolveApproval(p.value.ID, dec)) return error.NotFound;
+            return try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"{s}\",\"Resolved\":true}}", .{ p.value.ID, p.value.Decision });
         }
 
         // Providers / Quotas / Proxy

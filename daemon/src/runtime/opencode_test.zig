@@ -423,6 +423,15 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, proc_path, .{}));
     // The child leads its own process group, so the cancel also ends the grandchild.
     try std.testing.expect(waitPidGone(a, grandchild));
+
+    // 7. approval.decide serves ask_user questions and runtime approvals. An id that
+    // neither holds is an error, also the id of the turn-one approval, which is decided.
+    try std.testing.expectError(error.NotFound, d.dispatchRpc("approval.decide", "", "{\"ID\":\"no-such-approval\",\"Decision\":\"accept\"}", false));
+    {
+        const stale = try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"accept\"}}", .{approval_id});
+        defer a.free(stale);
+        try std.testing.expectError(error.NotFound, d.dispatchRpc("approval.decide", "", stale, false));
+    }
 }
 
 /// Pid of the grandchild that the fake starts on PROMPT_HANG.
