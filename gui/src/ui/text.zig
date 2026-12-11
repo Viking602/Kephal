@@ -1083,6 +1083,10 @@ test "OpenType kerning, tabular figures and ligature grapheme carets survive cac
         e.preferred_sans = e.familyIndex("Calibri") orelse return error.MissingInstalledFont;
     } else if (builtin.os.tag == .macos) {
         e.preferred_sans = e.familyIndex("Palatino") orelse e.familyIndex("Times New Roman") orelse e.familyIndex("Georgia");
+    } else {
+        // The Linux default sans is Inter when installed, and Inter has no
+        // standard fi ligature. DejaVu Sans and Noto Sans have one.
+        e.preferred_sans = e.familyIndex("DejaVu Sans") orelse e.familyIndex("Noto Sans") orelse return error.MissingInstalledFont;
     }
     var fi = try e.shapeSingleLine("fi", spec);
     defer fi.deinit();

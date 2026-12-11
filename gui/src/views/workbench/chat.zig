@@ -1196,7 +1196,7 @@ fn meta(f: *b.Frame, x: *f32, head: b.R, label: []const u8, ink: w.Color) !void 
     const c = f.c;
     try c.label(rect(x.*, head.y, 12, head.h), "·", 11.5, c.palette.text_subtle, true);
     x.* += 12;
-    const width = @min(room - 12, 2 + try b.textWidth(c, label, 11.5, .medium));
+    const width = @min(room - 12, 2 + try b.tnumWidth(c, label, 11.5, .medium));
     try traceLabel(c, rect(x.*, head.y, width, head.h), label, 11.5, ink);
     x.* += width + 2;
 }
@@ -1211,9 +1211,9 @@ fn subagentChip(f: *b.Frame, key: u64, area: b.R, summary: AgentSummary) !b.R {
     else
         try std.fmt.allocPrint(c.temp(), "{d} 个子智能体", .{total});
     const failure = if (summary.failed == 0) "" else try std.fmt.allocPrint(c.temp(), " · {d}", .{summary.failed});
-    const fw = if (failure.len > 0) try b.textWidth(c, failure, 11, b.weight(570)) else 0;
+    const fw = if (failure.len > 0) try b.tnumWidth(c, failure, 11, b.weight(570)) else 0;
     const logos = 15 + 11 * b.num(summary.brands.len -| 1);
-    const cw = try b.textWidth(c, count, 11, b.weight(570));
+    const cw = try b.tnumWidth(c, count, 11, b.weight(570));
     const full_w = 5 + logos + 5 + cw + fw + 7;
     const width: f32 = if (area.w >= full_w + 44) full_w else 25;
     const pill = rect(area.right() - width, area.y + (area.h - 22) / 2, width, 22);
@@ -1481,7 +1481,7 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
         right_edge = available.right();
     }
     const bar = rect(r.x, r.y, @max(0, right_edge - r.x - 18), 26);
-    const width = @min(@max(0, bar.w - 28), 2 + try b.textWidth(c, label, 12, b.weight(540)));
+    const width = @min(@max(0, bar.w - 28), 2 + try b.tnumWidth(c, label, 12, b.weight(540)));
     const lead = rect(r.x + 28, r.y, width, 26);
     if (g.live) try b.live_shimmer.paintShimmerLabel(f, lead, label, 12, b.weight(540), p.text_muted, p.run_accent, b.isAnimatingRun(f, f.run)) else try b.composer.drawTnumLabel(c, lead, label, 12, b.weight(540), false, p.text_muted);
     var x = lead.right();
@@ -1534,7 +1534,7 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
         try b.live_shimmer.paintActivity(f, icon, size, glyph, moving);
     } else try b.live_shimmer.paintGlyph(c, .wrench, icon.inset(.all(3.25)), c.palette.icon_muted);
     const bar = rect(head.x, head.y, head.w - 18, head.h);
-    const width = @min(@max(0, bar.w - 28), 2 + try b.textWidth(c, label, 12.5, b.weight(450)));
+    const width = @min(@max(0, bar.w - 28), 2 + try b.tnumWidth(c, label, 12.5, b.weight(450)));
     const lead = rect(r.x + 28, r.y, width, 26);
     if (g.live) try traceText(f, b.keyId(b.id("trace.now.label"), f.run.?.ID), lead, label, 12.5, b.weight(450), if (moving) c.palette.text_muted else c.palette.wait_accent, moving, true) else try b.composer.drawTnumLabel(c, lead, label, 12.5, b.weight(450), false, c.palette.text_muted);
     var x = lead.right();
@@ -1972,7 +1972,7 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const icon = b.live_shimmer.centered(rect(r.x + 2, r.y + 2, 20, 20), 13.5 - 0.5 * k);
     const live_ink = b.live_shimmer.breathInk(f, k < 1 and motionAllowed(f) and !head.intersect(c.layer.clip).isEmpty());
     try b.live_shimmer.paintGlyph(c, .brain, icon, b.ui.theme.mix(live_ink, c.palette.icon_muted, k));
-    const width = @min(@max(0, head.w - 46), try b.textWidth(c, caption, 12, b.weight(540)));
+    const width = @min(@max(0, head.w - 46), try b.tnumWidth(c, caption, 12, b.weight(540)));
     try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, c.palette.run_accent, g.live and motionAllowed(f));
     const chevron = rect(r.x + width + 34, r.y + 6.25, 11.5, 11.5);
     try b.live_shimmer.paintChevron(c, chevron, progress);

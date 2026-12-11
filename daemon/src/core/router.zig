@@ -187,10 +187,6 @@ pub const Subsystems = struct {
             return try self.store.queryUsageStatsJsonAlloc();
         }
 
-        // Board / DAG (tern.* & terminal.* handled directly in Core Actor with live PtyManager)
-        if (std.mem.eql(u8, method, "board.list")) {
-            return try a.dupe(u8, "{\"project_id\":\"\",\"repo_slug\":\"\",\"gh_available\":true,\"items\":[],\"issues\":[]}");
-        }
 
         // Browser Coordinator (accepts both lowercase GUI params and PascalCase legacy params)
         if (std.mem.eql(u8, method, "browser.state") or std.mem.eql(u8, method, "browser.status")) {

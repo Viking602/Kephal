@@ -2007,8 +2007,8 @@ test "interactive OAuth flow card clears on completion and hides stale URL on fa
         .user_code = "ABCD-9999",
     }};
     try a.frame();
-    try t.expectError(error.MissingTarget, bounds(a, m.keyed(m.id("runtime.auth.open"), "codex")));
-    try t.expectError(error.MissingTarget, bounds(a, m.keyed(m.id("runtime.auth.cancel"), "codex")));
+    try t.expectError(error.ControlNotVisible, bounds(a, m.keyed(m.id("runtime.auth.open"), "codex")));
+    try t.expectError(error.ControlNotVisible, bounds(a, m.keyed(m.id("runtime.auth.cancel"), "codex")));
 
     // 3. Failed OAuth job shows Dismiss button without leaking stale authorization URL or device code
     h.s.data.auth_jobs = &.{.{
@@ -2020,7 +2020,7 @@ test "interactive OAuth flow card clears on completion and hides stale URL on fa
         .user_code = "ABCD-9999",
     }};
     try a.frame();
-    try t.expectError(error.MissingTarget, bounds(a, m.keyed(m.id("runtime.auth.open"), "codex")));
+    try t.expectError(error.ControlNotVisible, bounds(a, m.keyed(m.id("runtime.auth.open"), "codex")));
     try click(a, m.keyed(m.id("runtime.auth.cancel"), "codex"));
     try t.expectEqualStrings("codex", h.last.?.runtime_auth_cancel);
 }

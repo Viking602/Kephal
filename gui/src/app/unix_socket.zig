@@ -86,9 +86,9 @@ pub fn exchangeFrames(io: std.Io, a: Allocator, dir: []const u8, bytes: []const 
                     var header: [4]u8 = undefined;
                     try reader.interface.readSliceAll(&header);
                     const reply = try alloc.alloc(u8, try framing.payloadSize(&header));
-                    errdefer alloc.free(reply);
-                    try reader.interface.readSliceAll(reply);
+                    // One owner: a receive error (Canceled at stop) must not free twice.
                     defer alloc.free(reply);
+                    try reader.interface.readSliceAll(reply);
                     try receive(ctx, reply);
                 }
             }

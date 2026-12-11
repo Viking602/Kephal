@@ -1210,6 +1210,8 @@ fn waitFor(d: *D, condition: Condition, old_pid: u32) !void {
     std.debug.print("Private daemon timeout waiting for {s}, last response {s}\n", .{ @tagName(condition), d.toast[0..d.toast_len] });
     return error.DesktopDaemonTimeout;
 }
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 fn shutdownFixture(client: root.app.Client) void {
     const result = client.call(t.allocator, "ping", "", "null", 1000) catch return;
     defer result.deinit();
@@ -1228,6 +1230,21 @@ test "Isolated desktop daemon round trips and active backend replacement" {
     try tmp.dir.writeFile(io, .{ .sub_path = "project/notes.txt", .data = "desktop fixture" });
     const path = try tmp.dir.realPathFileAlloc(io, "project", a);
     defer a.free(path);
+    // The CLI tab starts the login shell of the host, and a login shell can be zsh.
+    // zsh without startup files in ZDOTDIR opens zsh-newuser-install, which takes the
+    // typed line. The daemon and its PTY children inherit this ZDOTDIR.
+    try tmp.dir.createDir(io, "zdot", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "zdot/.zshrc", .data = "" });
+    const zdot = try tmp.dir.realPathFileAlloc(io, "zdot", a);
+    defer a.free(zdot);
+    if (builtin.os.tag != .windows) {
+        const zdot_z = try a.dupeSentinel(u8, zdot, 0);
+        defer a.free(zdot_z);
+        _ = setenv("ZDOTDIR", zdot_z.ptr, 1);
+    }
+    defer if (builtin.os.tag != .windows) {
+        _ = unsetenv("ZDOTDIR");
+    };
     // Keep Git discovery within the fixture even though the test directory lives inside a checkout.
     const init_repo = try std.process.run(a, io, .{ .argv = &.{ "git", "init", "--quiet", path } });
     defer a.free(init_repo.stdout);

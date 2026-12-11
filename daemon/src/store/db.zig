@@ -1131,15 +1131,65 @@ pub const Store = struct {
         return page.entries_json;
     }
 
+    /// A client cursor further behind than this gets a full page (Go deltaPageCap).
+    const delta_page_cap: i64 = 1000;
+
+    /// Timeline rows of `thread_id` that events after the event seq `cursor` changed,
+    /// as a JSON array. Null when one of those events has no entry (a run or thread
+    /// lifecycle change, a removal): then only a full page is correct. DraftSaved and
+    /// QuotaUpdated never touch the timeline, so they keep the delta.
+    pub fn changedTimelineEntriesAlloc(self: *Store, thread_id: []const u8, cursor: i64) !?[]u8 {
+        if (thread_id.len == 0) return null;
+        {
+            const sql = "SELECT EXISTS(SELECT 1 FROM events WHERE seq>? AND (thread_id=? OR thread_id='') AND entry_seq IS NULL AND kind NOT IN ('DraftSaved','QuotaUpdated'))";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+            defer _ = sqlite.sqlite3_finalize(stmt.?);
+            _ = sqlite.sqlite3_bind_int64(stmt.?, 1, cursor);
+            try sqlite.bindText(stmt.?, 2, thread_id);
+            if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return error.SqliteStepFailed;
+            if (sqlite.sqlite3_column_int64(stmt.?, 0) != 0) return null;
+        }
+        const sql = "SELECT data FROM timeline WHERE thread_id=? AND seq IN (SELECT CASE WHEN entry_seq=0 THEN seq ELSE entry_seq END FROM events WHERE seq>? AND thread_id=?) ORDER BY seq";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 2, cursor);
+        try sqlite.bindText(stmt.?, 3, thread_id);
+        const a = self.allocator;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.append(a, '[');
+        var first = true;
+        while (true) {
+            const rc = sqlite.sqlite3_step(stmt.?);
+            if (rc == sqlite.DONE) break;
+            if (rc != sqlite.ROW) return error.SqliteStepFailed;
+            if (!first) try out.append(a, ',');
+            first = false;
+            try out.appendSlice(a, sqlite.columnSlice(stmt.?, 0));
+        }
+        try out.append(a, ']');
+        return try out.toOwnedSlice(a);
+    }
+
     /// Assemble full v1 JSON Snapshot straight from cached raw byte segments (0 Unmarshal / 0 reflect Marshal!).
-    pub fn buildSnapshotV1JsonAlloc(self: *Store, thread_id: []const u8, after_seq: i64) ![]u8 {
+    /// `cursor` is the CutoffSeq of the last snapshot that the client applied for this
+    /// thread (TimelineCursors), or 0. With a recent cursor the timeline is a delta.
+    pub fn buildSnapshotV1JsonAlloc(self: *Store, thread_id: []const u8, after_seq: i64, cursor: i64) ![]u8 {
         const cutoff = try self.maxEventSeq();
         const projects = try self.cachedProjects();
         const threads = try self.cachedThreads();
         const runs = try self.cachedRuns();
         const approvals = try self.cachedApprovals();
         const tasks = try self.cachedTasks();
-        const page = try self.queryThreadTimelinePageAlloc(thread_id, after_seq, 0, 240);
+        const use_cursor = after_seq == 0 and cursor > 0 and cursor <= cutoff and cutoff - cursor <= delta_page_cap;
+        const delta = if (use_cursor) try self.changedTimelineEntriesAlloc(thread_id, cursor) else null;
+        const page: TimelinePage = if (delta) |entries|
+            .{ .entries_json = entries, .has_older = false }
+        else
+            try self.queryThreadTimelinePageAlloc(thread_id, after_seq, 0, 240);
         defer self.allocator.free(page.entries_json);
 
         self.rb.reset(self.allocator);
@@ -1151,7 +1201,7 @@ pub const Store = struct {
         try self.rb.fieldRaw(self.allocator, &first, "Threads", threads);
         try self.rb.fieldRaw(self.allocator, &first, "Runs", runs);
         try self.rb.fieldRaw(self.allocator, &first, "Timeline", page.entries_json);
-        try self.rb.fieldBool(self.allocator, &first, "TimelineDelta", after_seq > 0);
+        try self.rb.fieldBool(self.allocator, &first, "TimelineDelta", after_seq > 0 or delta != null);
         try self.rb.fieldRaw(self.allocator, &first, "Approvals", approvals);
         try self.rb.fieldBool(self.allocator, &first, "HasOlder", page.has_older);
         try self.rb.fieldRaw(self.allocator, &first, "Tasks", tasks);
@@ -1783,6 +1833,36 @@ pub const Store = struct {
     }
 };
 
+test "v1 snapshot sends a timeline delta after a cursor and a full page after a lifecycle event" {
+    const a = std.testing.allocator;
+    var st = try Store.open(a, ":memory:");
+    defer st.close();
+    try st.upsertProject("p1", "/repo", "{\"ID\":\"p1\",\"Name\":\"Kephal\",\"Path\":\"/repo\"}");
+    try st.upsertThread("t1", "p1", "/repo", 1, "warm", "", "{\"ID\":\"t1\",\"ProjectID\":\"p1\"}", "{\"ID\":\"t1\",\"ProjectID\":\"p1\"}");
+    try st.upsertTimelineEntry("e1", "t1", "r1", 1, "{\"ID\":\"e1\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"go\"}");
+    const cursor = try st.emitEvent("RunStarted", "test", "t1", "r1", 1, 1);
+    try st.upsertTimelineEntry("e2", "t1", "r1", 2, "{\"ID\":\"e2\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"hi\"}");
+    _ = try st.emitEvent("EntryUpdated", "test", "t1", "r1", 1, 2);
+    _ = try st.emitEvent("DraftSaved", "host", "t1", "", 0, null);
+
+    const delta_json = try st.buildSnapshotV1JsonAlloc("t1", 0, cursor);
+    defer a.free(delta_json);
+    const delta = try shared.protocol.parse(shared.protocol.Snapshot, a, delta_json);
+    defer delta.deinit();
+    try std.testing.expect(delta.value.TimelineDelta);
+    try std.testing.expectEqual(@as(usize, 1), delta.value.Timeline.?.len);
+    try std.testing.expectEqualStrings("e2", delta.value.Timeline.?[0].ID);
+
+    // A lifecycle event without an entry can remove rows, so the client gets a full page.
+    _ = try st.emitEvent("RunFinished", "core", "t1", "r1", 1, null);
+    const full_json = try st.buildSnapshotV1JsonAlloc("t1", 0, cursor);
+    defer a.free(full_json);
+    const full = try shared.protocol.parse(shared.protocol.Snapshot, a, full_json);
+    defer full.deinit();
+    try std.testing.expect(!full.value.TimelineDelta);
+    try std.testing.expectEqual(@as(usize, 2), full.value.Timeline.?.len);
+}
+
 test "SQLite 001..011 migrations + 6-domain SegmentCache skip + zero-double-serde v1/v2 snapshots" {
     const a = std.testing.allocator;
     var st = try Store.open(a, ":memory:");
@@ -1794,7 +1874,7 @@ test "SQLite 001..011 migrations + 6-domain SegmentCache skip + zero-double-serd
     _ = try st.emitEvent("EntryCreated", "test", "t1", "r1", 1, 1);
 
     // 1. v1 JSON Snapshot parses straight into shared.protocol.Snapshot
-    const v1_json = try st.buildSnapshotV1JsonAlloc("t1", 0);
+    const v1_json = try st.buildSnapshotV1JsonAlloc("t1", 0, 0);
     defer a.free(v1_json);
     const parsed = try shared.protocol.parse(shared.protocol.Snapshot, a, v1_json);
     defer parsed.deinit();

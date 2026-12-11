@@ -1931,6 +1931,9 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     var f = try Fixture.init();
     defer f.deinit();
     f.state.language = .zh_CN;
+    // This test covers the merge and the manual disclosure contract. Auto-fold
+    // (6a85262) folds superseded live steps and has its own tests.
+    f.state.auto_fold = false;
     f.t.ctx.palette = b.ui.theme.palette(.spring_missive, false);
     f.t.ctx.scheduler.reduce_motion = true;
     try f.apply(interleaved[0..4], true, &.{});

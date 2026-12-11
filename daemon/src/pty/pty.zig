@@ -1104,6 +1104,8 @@ pub const CliConfig = struct {
     custom_host_args: []u8,
     custom_shell_path: []u8,
     custom_shell_args: []u8,
+    /// Resume the last agent program in a new tab. Null means the GUI default.
+    program_resume: ?bool = null,
 
     pub fn initDefault(a: Allocator) !CliConfig {
         return .{
@@ -1690,18 +1692,7 @@ pub const PtyManager = struct {
 
         // config
         try rb.fieldKey(a, &f, "config");
-        {
-            var cf = true;
-            try rb.beginObject(a);
-            try rb.fieldString(a, &cf, "host", cfg.host);
-            try rb.fieldString(a, &cf, "shell", cfg.shell);
-            try rb.fieldString(a, &cf, "tern_path", cfg.tern_path);
-            try rb.fieldString(a, &cf, "custom_host_path", cfg.custom_host_path);
-            try rb.fieldString(a, &cf, "custom_host_args", cfg.custom_host_args);
-            try rb.fieldString(a, &cf, "custom_shell_path", cfg.custom_shell_path);
-            try rb.fieldString(a, &cf, "custom_shell_args", cfg.custom_shell_args);
-            try rb.endObject(a);
-        }
+        try writeConfigObject(cfg, a, rb);
 
         // hosts
         try rb.fieldKey(a, &f, "hosts");
@@ -1787,6 +1778,45 @@ pub const PtyManager = struct {
         return rb.buf.toOwnedSlice(a);
     }
 
+    fn writeConfigObject(cfg: *const CliConfig, a: Allocator, rb: *shared.json_raw.RawBuilder) !void {
+        var cf = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &cf, "host", cfg.host);
+        try rb.fieldString(a, &cf, "shell", cfg.shell);
+        try rb.fieldString(a, &cf, "tern_path", cfg.tern_path);
+        try rb.fieldString(a, &cf, "custom_host_path", cfg.custom_host_path);
+        try rb.fieldString(a, &cf, "custom_host_args", cfg.custom_host_args);
+        try rb.fieldString(a, &cf, "custom_shell_path", cfg.custom_shell_path);
+        try rb.fieldString(a, &cf, "custom_shell_args", cfg.custom_shell_args);
+        if (cfg.program_resume) |v| try rb.fieldBool(a, &cf, "program_resume", v);
+        try rb.endObject(a);
+    }
+
+    /// The CLI terminal config as the settings.cli_terminal object.
+    pub fn configObjectJsonAlloc(self: *PtyManager, a: Allocator) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        try writeConfigObject(try self.ensureConfigLocked(), a, &rb);
+        return rb.buf.toOwnedSlice(a);
+    }
+
+    /// Apply settings.cli_terminal from a settings.get wrapper or a bare settings
+    /// object. The daemon calls this at start and after settings.save.
+    pub fn applySettingsJson(self: *PtyManager, a: Allocator, settings_json: []const u8) !void {
+        const parsed = std.json.parseFromSlice(std.json.Value, a, settings_json, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const root = if (parsed.value.object.get("settings")) |s| (if (s == .object) s.object else return) else parsed.value.object;
+        const cli = root.get("cli_terminal") orelse return;
+        if (cli != .object) return;
+        const raw = try std.json.Stringify.valueAlloc(a, cli, .{});
+        defer a.free(raw);
+        a.free(try self.saveConfigJsonAlloc(a, raw));
+    }
+
     pub fn saveConfigJsonAlloc(self: *PtyManager, a: Allocator, params_json: []const u8) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
@@ -1800,6 +1830,7 @@ pub const PtyManager = struct {
             custom_host_args: []const u8 = "",
             custom_shell_path: []const u8 = "",
             custom_shell_args: []const u8 = "",
+            program_resume: ?bool = null,
         };
         if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) {
             const parsed = try shared.protocol.parse(P, a, params_json);
@@ -1820,6 +1851,7 @@ pub const PtyManager = struct {
                 self.allocator.free(@field(cfg, fname));
                 @field(cfg, fname) = v;
             }
+            if (parsed.value.program_resume) |v| cfg.program_resume = v;
         }
         var rb: shared.json_raw.RawBuilder = .{};
         errdefer rb.deinit(a);
@@ -1884,6 +1916,19 @@ pub const PtyManager = struct {
     }
 };
 
+/// Wait until the caller holds the last reference to `sess`. After stop, the
+/// reader thread still owns one reference until it reads EOF and exits. On a
+/// loaded host that can take seconds. A silent timeout would end the test while
+/// the reader still runs: its allocations show as leaks and its exit callback
+/// reaches a manager that is out of scope.
+fn expectSoleOwner(io: std.Io, sess: *PtySession, need_exit: bool) !void {
+    for (0..1000) |_| {
+        if ((!need_exit or sess.exited.load(.acquire)) and sess.ref_count.load(.acquire) == 1) return;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    return error.SessionStillReferenced;
+}
+
 test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-project CLI tab lifecycle" {
     _ = location;
     const a = std.testing.allocator;
@@ -1938,10 +1983,7 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
     defer a.free(status_json);
     try std.testing.expect(std.mem.indexOf(u8, status_json, bid) != null);
     try std.testing.expect(mgr.closeCliTab(bid));
-    for (0..100) |_| {
-        if (tab_sess.exited.load(.acquire) and tab_sess.ref_count.load(.acquire) == 1) break;
-        io.sleep(.fromMilliseconds(10), .awake) catch break;
-    }
+    try expectSoleOwner(io, tab_sess, true);
 
     // Verify global (no-project / no-thread) session terminal attach in home directory.
     try mgr.attachThreadTerminal("__global__", "", 80, 24, true);
@@ -1949,10 +1991,7 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
     defer global_sess.release();
     try std.testing.expect(global_sess.cwd.len > 0);
     try std.testing.expect(mgr.closeSession("__global__"));
-    for (0..100) |_| {
-        if (global_sess.exited.load(.acquire) and global_sess.ref_count.load(.acquire) == 1) break;
-        io.sleep(.fromMilliseconds(10), .awake) catch break;
-    }
+    try expectSoleOwner(io, global_sess, true);
 }
 
 test "PtySession width-segmented replay preserves exact historical cols across resizes" {
@@ -2038,12 +2077,7 @@ test "CLI terminal tab automatically closes and notifies callback when shell exi
         io.sleep(.fromMilliseconds(20), .awake) catch break;
     }
     try std.testing.expect(sink.fired.load(.acquire));
-    if (sess) |s| {
-        for (0..100) |_| {
-            if (s.ref_count.load(.acquire) == 1) break;
-            io.sleep(.fromMilliseconds(10), .awake) catch break;
-        }
-    }
+    if (sess) |s| try expectSoleOwner(io, s, false);
 
     const status_json = try mgr.statusJsonAlloc(a);
     defer a.free(status_json);

@@ -24,6 +24,22 @@ fn liveTests(
     return run;
 }
 
+/// `zig build test-<module>` runs one test module with no order dependency on
+/// another suite. In `zig build test` the GPU suites run in a chain, so a failed
+/// suite skips the later ones; make test-gui and CI run these steps one by one
+/// instead, so each module reports its own result. All steps share one cache.
+fn moduleTestStep(
+    b: *std.Build,
+    step_name: []const u8,
+    module: *std.Build.Module,
+    lib_path: ?[]const u8,
+    daemon_exe: ?[]const u8,
+) *std.Build.Step.Run {
+    const run = liveTests(b, module, b.fmt("run {s}", .{step_name}), lib_path, daemon_exe);
+    b.step(step_name, b.fmt("Run only the {s} suite", .{step_name})).dependOn(&run.step);
+    return run;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -171,6 +187,7 @@ pub fn build(b: *std.Build) void {
     }
     const vk_run = liveTests(b, vk, "run live Vulkan tests", lib_path, daemon_exe_opt);
     verify.dependOn(&vk_run.step);
+    _ = moduleTestStep(b, "test-vk", vk, lib_path, daemon_exe_opt);
 
     // ── Core, Rich, App foundation modules ──────────────────────────────────
     const app_mod = b.createModule(.{
@@ -204,6 +221,7 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, name, "app")) app_ipc_mod = module;
         const suite = liveTests(b, module, b.fmt("run {s} tests", .{name}), lib_path, daemon_exe_opt);
         verify.dependOn(&suite.step);
+        _ = moduleTestStep(b, b.fmt("test-{s}", .{name}), module, lib_path, daemon_exe_opt);
     }
 
     // ── Platform abstraction layer (strict OS boundary) ─────────────────────
@@ -331,6 +349,7 @@ pub fn build(b: *std.Build) void {
         const suite = liveTests(b, view, b.fmt("run {s} tests", .{name}), lib_path, daemon_exe_opt);
         suite.step.dependOn(&last_view_run.step);
         last_view_run = suite;
+        _ = moduleTestStep(b, b.fmt("test-{s}", .{name}), view, lib_path, daemon_exe_opt);
     }
 
     const view_test = b.step("view-test", "Run a single view test on the live GPU");
@@ -384,13 +403,20 @@ pub fn build(b: *std.Build) void {
 
     const ui_run = liveTests(b, ui, "run live UI tests", lib_path, daemon_exe_opt);
     ui_run.step.dependOn(&last_view_run.step);
+    _ = moduleTestStep(b, "test-ui", ui, lib_path, daemon_exe_opt);
+
+    const platform_run = liveTests(b, platform, "run platform tests", lib_path, daemon_exe_opt);
+    verify.dependOn(&platform_run.step);
+    _ = moduleTestStep(b, "test-platform", platform, lib_path, daemon_exe_opt);
 
     const desktop_run = liveTests(b, app_mod, "run native desktop tests", lib_path, daemon_exe_opt);
+    const desktop_solo = moduleTestStep(b, "test-desktop", app_mod, lib_path, daemon_exe_opt);
     const private_home = b.root.joinString(b.allocator, ".zig-cache/desktop-test-home") catch @panic("OOM");
     for ([_][]const u8{
         "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
     }) |key| {
         desktop_run.setEnvironmentVariable(key, private_home);
+        desktop_solo.setEnvironmentVariable(key, private_home);
     }
     desktop_run.step.dependOn(&ui_run.step);
     verify.dependOn(&desktop_run.step);

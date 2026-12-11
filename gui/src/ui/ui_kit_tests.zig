@@ -841,7 +841,19 @@ test "atmosphere, all four shell materials and selection pills have distinct liv
         defer a.free(solid);
         try eq(pixel(t, solid, 28, 100), pixel(t, solid, 80, 125));
         try eq(pixel(t, solid, 38, 154), pixel(t, solid, 83, 171));
-        try expect(!std.meta.eql(pixel(t, solid, 28, 100), pixel(t, bytes, 28, 100)));
+        // Glass and solid can round to the same 8-bit value at one pixel (graphite
+        // light does at 28,100), so compare coverage across the toolbar island.
+        var samples: u32 = 0;
+        var differs: u32 = 0;
+        var y: usize = 80;
+        while (y < 204) : (y += 4) {
+            var x: usize = 12;
+            while (x < 114) : (x += 4) {
+                samples += 1;
+                if (!std.meta.eql(pixel(t, solid, x, y), pixel(t, bytes, x, y))) differs += 1;
+            }
+        }
+        try expect(differs * 2 > samples);
         n += 1;
     };
     t.ctx.palette = palette_api.palette(.nebula, true);

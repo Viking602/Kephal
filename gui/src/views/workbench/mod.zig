@@ -209,7 +209,21 @@ pub fn isAnimatingRun(f: *const Frame, maybe_run: ?p.Run) bool {
 }
 
 pub fn textWidth(c: *C, label: []const u8, px: f32, face_weight: w.FontWeight) !f32 {
-    var line = try c.text.layoutLines(c.temp(), label, .{ .px = px * c.scale, .weight = face_weight }, 0, .none, false);
+    return specWidth(c, label, .{ .px = px, .weight = face_weight });
+}
+
+/// Width of a label that is drawn with tabular figures (drawTnumLabel, the
+/// live shimmer label, numeric quota labels). Fonts such as Inter and SF use
+/// proportional digits by default, so textWidth is too narrow for these labels
+/// and the draw call truncates them with an ellipsis.
+pub fn tnumWidth(c: *C, label: []const u8, px: f32, face_weight: w.FontWeight) !f32 {
+    return specWidth(c, label, .{ .px = px, .weight = face_weight, .tnum = true });
+}
+
+fn specWidth(c: *C, label: []const u8, spec: ui.text.FontSpec) !f32 {
+    var scaled = spec;
+    scaled.px *= c.scale;
+    var line = try c.text.layoutLines(c.temp(), label, scaled, 0, .none, false);
     defer line.deinit();
     return @ceil(line.metrics.width / c.scale);
 }

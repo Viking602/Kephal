@@ -523,7 +523,7 @@ fn bucketRow(f: *b.Frame, r: b.R, q: Provider, bucket: Bucket, index: usize, ent
     const color = health(c, value);
     const eta = try countdown(f, bucket.resets_at);
     const pct = rect(r.right() - 42, r.y, 42, 18);
-    const eta_width = @min(r.w * 0.45, try b.textWidth(c, eta, 10.5, .regular) + 2);
+    const eta_width = @min(r.w * 0.45, try b.tnumWidth(c, eta, 10.5, .regular) + 2);
     const eta_rect = rect(pct.x - 8 - eta_width, r.y, eta_width, 18);
     const label_right = if (eta.len == 0) pct.x else eta_rect.x;
     try c.labelWeight(rect(r.x, r.y, label_right - 8 - r.x, 18), try bucketLabel(f, q, bucket), 11.5, .medium, c.palette.text_muted, false);
@@ -551,7 +551,7 @@ fn balances(f: *b.Frame, rows: []const Provider, r: b.R, draw: bool) !f32 {
     var y = r.y + 30;
     for (rows) |q| {
         const provider = name(q);
-        const value_w = try b.textWidth(c, q.balance, 11, .semibold);
+        const value_w = try b.tnumWidth(c, q.balance, 11, .semibold);
         const width = @min(r.w, 39 + value_w + try b.textWidth(c, provider, 11, .medium));
         if (x > r.x and x + width > r.right()) {
             x = r.x;
