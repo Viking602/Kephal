@@ -1,4 +1,4 @@
-//! Bridge-level tests of the tool.* agent tools.
+//! Bridge-level tests of the tool.* and computer.call_tool agent tools.
 //! Each test sends real MCP tools/call lines through `Bridge.handleJsonRpcLine`
 //! to a real Daemon (with Subsystems) over the v2 socket, and checks what an
 //! agent can observe. A turn runner hook stands in for the child CLI.
@@ -648,4 +648,58 @@ test "bridge subagent_cancel stops a running child" {
     try std.testing.expect(w.has("\"Done\":true"));
     try std.testing.expect(w.has("\"State\":\"cancelled\""));
     try std.testing.expect(!w.has("child says"));
+}
+
+// -- computer.call_tool ------------------------------------------------------
+
+const fake_driver =
+    \\#!/bin/sh
+    \\[ "$1" = "mcp" ] || exit 2
+    \\while IFS= read -r line; do
+    \\  case "$line" in
+    \\    *'"id":1'*) echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}' ;;
+    \\    *'"tools/call"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"apps: Finder"}]}}' ;;
+    \\  esac
+    \\done
+    \\
+;
+
+fn setSettings(env: *Env, json: []const u8) !void {
+    env.d.actor_mu.lockUncancelable(io());
+    defer env.d.actor_mu.unlock(io());
+    const next = try env.a.dupe(u8, json);
+    env.a.free(env.d.settings_json);
+    env.d.settings_json = next;
+}
+
+test "bridge computer call_tool runs one tool on the driver" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, "/tmp/kephal-b1-computer-call");
+    defer env.destroy();
+    var b = env.bridge(.computer, "t-cua");
+    defer b.deinit();
+
+    const off = try callTool(&b, "call_tool", "{\"name\":\"list_apps\",\"args\":{}}");
+    defer off.deinit(a);
+    try std.testing.expect(off.has("DISABLED"));
+
+    const drv = "/tmp/kephal-b1-fake-cua-driver";
+    {
+        var f = try std.Io.Dir.cwd().createFile(io(), drv, .{});
+        defer f.close(io());
+        try f.writeStreamingAll(io(), fake_driver);
+        try f.setPermissions(io(), .executable_file);
+    }
+    defer std.Io.Dir.cwd().deleteFile(io(), drv) catch {};
+    try setSettings(env, "{\"settings\":{\"computer_use\":{\"enabled\":true,\"driver_path\":\"" ++ drv ++ "\"}}}");
+
+    const r = try callTool(&b, "call_tool", "{\"name\":\"list_apps\",\"args\":{}}");
+    defer r.deinit(a);
+    try std.testing.expect(!r.is_error);
+    try std.testing.expect(r.has("\"ok\":true"));
+    try std.testing.expect(r.has("apps: Finder"));
+
+    const unknown = try callTool(&b, "call_tool", "{\"name\":\"fly_drone\",\"args\":{}}");
+    defer unknown.deinit(a);
+    try std.testing.expect(unknown.has("UNKNOWN_TOOL"));
 }

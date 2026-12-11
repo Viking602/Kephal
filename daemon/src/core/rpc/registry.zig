@@ -45,6 +45,7 @@ pub const Method = struct {
 const domains = .{
     @import("dag.zig"),
     @import("tool.zig"),
+    @import("computer.zig"),
 };
 
 pub const methods: []const Method = &collect();
