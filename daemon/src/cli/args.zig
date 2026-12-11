@@ -294,7 +294,6 @@ pub fn io() std.Io {
 }
 
 pub fn env(name: [:0]const u8) []const u8 {
-    if (builtin.os.tag == .windows) return "";
     const v = std.c.getenv(name) orelse return "";
     return std.mem.trim(u8, std.mem.span(v), " \t\r\n");
 }

@@ -21,6 +21,12 @@ fn recordGate(_: *engine.Engine, gate: engine.GateNotice) void {
     @memcpy(last_gate_buf[0..last_gate_len], gate.run_id[0..last_gate_len]);
 }
 
+/// One shell step in the shell of the platform: POSIX sh, or PowerShell on
+/// Windows (engine.zig shellArgv). Both strings are JSON string content.
+fn sh(comptime posix: []const u8, comptime ps: []const u8) []const u8 {
+    return if (builtin.os.tag == .windows) ps else posix;
+}
+
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
@@ -134,13 +140,11 @@ test "dag: 3-node shell workflow with dependencies runs to completion" {
     defer a.free(root);
     const e = try Env.open(root);
     defer e.close();
-    try e.saveWorkflow(
-        \\{"id":"chain","name":"Chain","nodes":[
-        \\ {"id":"a","kind":"shell","prompt":"echo one > f.txt","outputs":["next"]},
-        \\ {"id":"b","kind":"shell","prompt":"cat f.txt >/dev/null && echo two >> f.txt","outputs":["next"]},
-        \\ {"id":"c","kind":"shell","prompt":"cat f.txt","outputs":["next"]}],
-        \\ "edges":[{"from":"a","fromPort":"next","to":"b"},{"from":"b","fromPort":"next","to":"c"}]}
-    );
+    try e.saveWorkflow("{\"id\":\"chain\",\"name\":\"Chain\",\"nodes\":[" ++
+        "{\"id\":\"a\",\"kind\":\"shell\",\"prompt\":\"" ++ comptime sh("echo one > f.txt", "Set-Content -Path f.txt -Value one") ++ "\",\"outputs\":[\"next\"]}," ++
+        "{\"id\":\"b\",\"kind\":\"shell\",\"prompt\":\"" ++ sh("cat f.txt >/dev/null && echo two >> f.txt", "Get-Content f.txt | Out-Null; Add-Content -Path f.txt -Value two") ++ "\",\"outputs\":[\"next\"]}," ++
+        "{\"id\":\"c\",\"kind\":\"shell\",\"prompt\":\"cat f.txt\",\"outputs\":[\"next\"]}]," ++
+        "\"edges\":[{\"from\":\"a\",\"fromPort\":\"next\",\"to\":\"b\"},{\"from\":\"b\",\"fromPort\":\"next\",\"to\":\"c\"}]}");
     const s0 = try e.start("chain");
     defer s0.deinit();
     const s = try e.wait(s0.run().id, 30);
@@ -168,9 +172,9 @@ test "dag: CLI-facing daemon behavior: human wait, node log, isolation, trust, p
     defer e.close();
 
     // Run props override node prop_values; shell nodes see them and the depth.
-    try e.saveWorkflow(
-        \\{"id":"props","nodes":[{"id":"a","kind":"shell","prompt":"echo \"$KEPHAL_NODE_PROPS_JSON depth=$KEPHAL_DAG_DEPTH\"","prop_values":{"k":"node","n":"1"},"outputs":["next"]}]}
-    );
+    try e.saveWorkflow("{\"id\":\"props\",\"nodes\":[{\"id\":\"a\",\"kind\":\"shell\",\"prompt\":\"" ++
+        comptime sh("echo \\\"$KEPHAL_NODE_PROPS_JSON depth=$KEPHAL_DAG_DEPTH\\\"", "Write-Output \\\"$env:KEPHAL_NODE_PROPS_JSON depth=$env:KEPHAL_DAG_DEPTH\\\"") ++
+            "\",\"prop_values\":{\"k\":\"node\",\"n\":\"1\"},\"outputs\":[\"next\"]}]}");
     const s0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"props\",\"props\":{{\"k\":\"run\"}},\"depth\":2}}", .{}));
     defer s0.deinit();
     const s1 = try e.wait(s0.run().id, 30);
@@ -221,7 +225,7 @@ test "dag: CLI-facing daemon behavior: human wait, node log, isolation, trust, p
 
     // A project package runs only after a person trusts it, and only unchanged.
     try tmp.dir.createDirPath(io(), "proj/.kephal/flows");
-    const pkg = "{\"id\":\"p\",\"nodes\":[{\"id\":\"a\",\"kind\":\"shell\",\"prompt\":\"true\",\"outputs\":[\"next\"]}]}";
+    const pkg = "{\"id\":\"p\",\"nodes\":[{\"id\":\"a\",\"kind\":\"shell\",\"prompt\":\"" ++ comptime sh("true", "exit 0") ++ "\",\"outputs\":[\"next\"]}]}";
     try tmp.dir.writeFile(io(), .{ .sub_path = "proj/.kephal/flows/p.json", .data = pkg });
     const cwd = try std.fs.path.join(a, &.{ root, "proj" });
     defer a.free(cwd);
@@ -249,7 +253,9 @@ test "dag: a failing node stops its dependents" {
     defer e.close();
     try e.saveWorkflow(
         \\{"id":"bad","nodes":[{"id":"a","kind":"shell","prompt":"echo broken; exit 3","outputs":["next"]},
-        \\ {"id":"b","kind":"shell","prompt":"touch ran-b","outputs":["next"]}],"edges":[{"from":"a","to":"b"}]}
+        \\ {"id":"b","kind":"shell","prompt":"
+    ++ comptime sh("touch ran-b", "New-Item -ItemType File ran-b | Out-Null") ++
+        \\","outputs":["next"]}],"edges":[{"from":"a","to":"b"}]}
     );
     const s0 = try e.start("bad");
     defer s0.deinit();
@@ -354,7 +360,9 @@ test "dag: a daemon restart parks the run as interrupted and resume finishes it"
         defer e.close();
         try e.saveWorkflow(
             \\{"id":"slow","nodes":[
-            \\ {"id":"a","kind":"shell","prompt":"if [ -f second ]; then echo resumed; else touch second; sleep 300; fi","outputs":["next"]},
+            \\ {"id":"a","kind":"shell","prompt":"
+        ++ comptime sh("if [ -f second ]; then echo resumed; else touch second; sleep 300; fi", "if (Test-Path second) { echo resumed } else { New-Item -ItemType File second | Out-Null; Start-Sleep 300 }") ++
+            \\","outputs":["next"]},
             \\ {"id":"b","kind":"shell","prompt":"echo after","outputs":["next"]}],"edges":[{"from":"a","to":"b"}]}
         );
         const s0 = try e.start("slow");
@@ -476,7 +484,9 @@ test "dag: node launch and open_terminal open terminal blocks" {
     const e = try Env.open(root);
     defer e.close();
     try e.saveWorkflow(
-        \\{"id":"one","nodes":[{"id":"a","kind":"shell","prompt":"true","outputs":["next"]}],"edges":[]}
+        \\{"id":"one","nodes":[{"id":"a","kind":"shell","prompt":"
+    ++ comptime sh("true", "exit 0") ++
+        \\","outputs":["next"]}],"edges":[]}
     );
     const s0 = try e.start("one");
     defer s0.deinit();

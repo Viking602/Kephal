@@ -110,6 +110,8 @@ pub const Job = struct {
     agent: ?AgentJob = null,
     /// Process group of the shell node; 0 when no process is alive.
     pgid: std.atomic.Value(i32) = .init(0),
+    /// Windows: process handle of the shell node; 0 when no process is alive.
+    win_child: std.atomic.Value(usize) = .init(0),
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     timed_out: std.atomic.Value(bool) = .init(false),
@@ -120,15 +122,73 @@ pub const Job = struct {
     /// worker sees the flag and cancels its turn.
     pub fn stop(job: *Job) void {
         job.cancel.store(true, .seq_cst);
-        killGroup(job.pgid.load(.seq_cst));
+        job.killProcess();
+    }
+
+    /// Kill the process tree of a running shell node with the helpers that
+    /// run.cancel uses for runtime children (runtime/thread_lock.zig). POSIX:
+    /// SIGKILL to the process group. Windows: `taskkill /T /F` on the tree,
+    /// then TerminateProcess on the node process.
+    fn killProcess(job: *Job) void {
+        if (builtin.os.tag == .windows) {
+            const h = job.win_child.load(.seq_cst);
+            if (h != 0) thread_lock.terminateChild(@ptrFromInt(h), true);
+        } else killGroup(job.pgid.load(.seq_cst));
     }
 };
 
-/// SIGKILL the process group of a shell node through the same helper that
-/// run.cancel uses for runtime children. POSIX only: on Windows a node has no
-/// process group (see report: open item), and Child.Id is a handle there.
+/// SIGKILL the process group of a shell node (POSIX). On Windows a node has
+/// no process group; Job.killProcess walks the tree by parent pid instead.
 fn killGroup(pgid: i32) void {
     if (builtin.os.tag != .windows) thread_lock.killCancelledGroup(pgid);
+}
+
+/// The shell of a prompt command: /bin/sh -c on POSIX. On Windows the Go
+/// runner choice (internal/workspace/verify.go checkCommand): pwsh, else
+/// powershell, with a UTF-8 prelude, the exit code of the last native
+/// command, and the script as -EncodedCommand (base64 of UTF-16LE).
+fn shellArgv(a: Allocator, text: []const u8) ![]const []const u8 {
+    if (builtin.os.tag != .windows) return a.dupe([]const u8, &.{ "/bin/sh", "-c", text });
+    const script = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ ps_prelude, text, ps_epilogue });
+    const utf16 = try std.unicode.utf8ToUtf16LeAlloc(a, script);
+    for (utf16) |*u| u.* = std.mem.nativeToLittle(u16, u.*);
+    const bytes = std.mem.sliceAsBytes(utf16);
+    const enc = std.base64.standard.Encoder;
+    const b64 = try a.alloc(u8, enc.calcSize(bytes.len));
+    _ = enc.encode(b64, bytes);
+    return a.dupe([]const u8, &.{ windowsShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", b64 });
+}
+
+const ps_prelude = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" ++
+    "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" ++
+    "$PSDefaultParameterValues['*:Encoding'] = 'utf8'\n" ++
+    "$ProgressPreference = 'SilentlyContinue'\n$global:LASTEXITCODE = 0\n";
+const ps_epilogue = "\n$kephalSucceeded = $?\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $kephalSucceeded) { exit 1 }\nexit 0";
+
+/// "pwsh" when pwsh.exe is on PATH, else "powershell" (Windows only).
+fn windowsShell() []const u8 {
+    const path = std.c.getenv("PATH") orelse return "powershell";
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(path), ';');
+    var buf: [1024]u8 = undefined;
+    while (it.next()) |dir| {
+        const p = std.fmt.bufPrint(&buf, "{s}\\pwsh.exe", .{std.mem.trimEnd(u8, dir, "\\/")}) catch continue;
+        std.Io.Dir.cwd().access(gio(), p, .{}) catch continue;
+        return "pwsh";
+    }
+    return "powershell";
+}
+
+/// The command for a plugin script without a runner command: sh on POSIX.
+/// On Windows by extension: .ps1 through PowerShell, .cmd/.bat through
+/// cmd.exe, any other script through sh (Git for Windows).
+fn scriptArgv(a: Allocator, path: []const u8) ![]const []const u8 {
+    if (builtin.os.tag != .windows) return a.dupe([]const u8, &.{ "/bin/sh", path });
+    const ext = std.fs.path.extension(path);
+    if (std.ascii.eqlIgnoreCase(ext, ".ps1"))
+        return a.dupe([]const u8, &.{ windowsShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path });
+    if (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"))
+        return a.dupe([]const u8, &.{ "cmd.exe", "/C", path });
+    return a.dupe([]const u8, &.{ "sh", path });
 }
 
 const NodeExtra = struct {
@@ -598,7 +658,7 @@ pub const Engine = struct {
                     j.script_path = try std.fs.path.join(ja, &.{ node_dir, std.fs.path.basename(n.script_name orelse "script.sh") });
                 }
                 if (n.prompt.len > 0) {
-                    j.argv = try ja.dupe([]const u8, &.{ "/bin/sh", "-c", n.prompt });
+                    j.argv = try shellArgv(ja, n.prompt);
                 } else if (n.command) |cmd| if (cmd.len > 0) {
                     const argv = try ja.dupe([]const u8, cmd);
                     if (n.script_name) |sn| for (argv) |*arg| {
@@ -606,7 +666,7 @@ pub const Engine = struct {
                     };
                     j.argv = argv;
                 };
-                if (j.argv.len == 0 and j.script_path.len > 0) j.argv = try ja.dupe([]const u8, &.{ "/bin/sh", j.script_path });
+                if (j.argv.len == 0 and j.script_path.len > 0) j.argv = try scriptArgv(ja, j.script_path);
                 if (j.argv.len == 0) return error.NoCommand;
                 const props = if (n.prop_values) |pv| try std.json.Stringify.valueAlloc(ja, pv, .{}) else "{}";
                 j.env_extra = try ja.dupe([2][]const u8, &.{
@@ -887,7 +947,7 @@ fn watchdog(j: *Job, deadline_ms: i64) void {
     while (!j.done.load(.acquire)) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline_ms) {
             j.timed_out.store(true, .release);
-            killGroup(j.pgid.load(.seq_cst));
+            j.killProcess();
             return;
         }
         io.sleep(.fromMilliseconds(50), .awake) catch return;
@@ -925,19 +985,24 @@ fn runShell(j: *Job) Outcome {
     log.close(io);
     const pid: i32 = if (builtin.os.tag == .windows) 0 else @intCast(child.id.?);
     j.pgid.store(pid, .seq_cst);
-    if (j.cancel.load(.seq_cst)) killGroup(pid);
+    if (builtin.os.tag == .windows) j.win_child.store(@intFromPtr(child.id.?), .seq_cst);
+    if (j.cancel.load(.seq_cst)) j.killProcess();
     var wd: ?std.Thread = null;
     if (j.timeout_sec > 0) {
         const deadline = std.Io.Clock.awake.now(gio()).toMilliseconds() + j.timeout_sec * 1000;
         wd = std.Thread.spawn(.{}, watchdog, .{ j, deadline }) catch null;
     }
     const term = child.wait(io);
+    // wait closed the Windows handle: stop() must not use it any more.
+    j.win_child.store(0, .seq_cst);
     // The node is over: no process of its group may outlive it.
     killGroup(pid);
     j.pgid.store(0, .seq_cst);
     j.done.store(true, .release);
     if (wd) |t| t.join();
-    const out_text = std.Io.Dir.cwd().readFileAlloc(io, j.log_path, ja, .limited(4 << 20)) catch "";
+    const raw_out = std.Io.Dir.cwd().readFileAlloc(io, j.log_path, ja, .limited(4 << 20)) catch "";
+    // Windows shells end lines with CRLF; summaries and ports use LF.
+    const out_text = std.mem.replaceOwned(u8, ja, raw_out, "\r\n", "\n") catch raw_out;
     if (j.cancel.load(.seq_cst)) return .cancelled;
     if (j.timed_out.load(.acquire)) return .{ .failed = std.fmt.allocPrint(ja, "timed out after {d}s", .{j.timeout_sec}) catch "timed out" };
     const t = term catch |e| return fail(ja, "wait", e);
