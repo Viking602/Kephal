@@ -656,7 +656,7 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 
 - **启动时**：CLI 取得 `run_id` 后，立即在 stdout 输出受理回执，共两行：`status: started` 与 `run_id: dag-8f2a9c10`。调用方的工具超时杀掉 CLI 时，主 Agent 仍然可以用 `kephal flow wait <run_id>` 续等。
 - **CLI 退出不等于取消**：CLI 收到 SIGINT / SIGTERM / SIGHUP 或被杀时，运行在 Daemon 内继续。只有 `kephal flow cancel` 取消运行。
-- **退出码**：`0` 完成，且终态端口全部属于 `success_ports`；`3` 完成，但含其他终态端口（负面结论）；`2` 等待交接（`waiting_human` 或 `running`）；`1` 引擎失败或参数错误。纯 Zig CLI（`daemon/src/main.zig`）目前只实现 `gui`、`daemon`、`mcp`、`browser-mcp`、`computer-mcp`、`ping`、`doctor`、`version`；`flow` / `node` 命令与上述退出码传递尚未移植。
+- **退出码**：`0` 完成，且终态端口全部属于 `success_ports`；`3` 完成，但含其他终态端口（负面结论）；`2` 等待交接（`waiting_human` 或 `running`）；`1` 引擎失败或参数错误。Zig CLI 在 `daemon/src/cli/flow.zig`、`node.zig`、`dag.zig` 实现 `flow`、`dag`、`node` 命令与上述退出码（见 9.4）。
 - **成功收敛（`exit 0`）**：
   ```text
   status: completed
@@ -724,35 +724,55 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 
 ### 9.4 Zig 版能力对照（Studio · CLI · Daemon）
 
-本节记录 Zig 树的现状。Go 实现只作参考。单元格取值：`有`、`CLI 缺`、`Daemon 缺`、`UI 缺`、`不适用`。
+本节记录 Zig 树的现状。Go 实现只作参考。单元格取值：`有`、`CLI 缺`、`Daemon 缺`、`UI 缺`、`不适用`。CLI 代码在 `daemon/src/cli/`（`flow.zig`、`node.zig`、`dag.zig`、`args.zig`、`dag_result.zig`），RPC 在 `daemon/src/core/rpc/dag.zig`。
 
 | 能力 | Studio（GUI） | CLI | Daemon RPC |
 |---|---|---|---|
-| 列出工作流与节点插件 | 有（`dag.studio.get`） | CLI 缺（`flow ls` / `node ls`） | 有（`dag.catalog`） |
-| 查看一个工作流或节点 | 有（选中工作流、插件表单） | CLI 缺（`flow inspect` / `node inspect`） | 有（`dag.studio.get`、`dag.catalog`） |
-| 保存工作流 | 有（`dag.workflow.save`） | CLI 缺 | 有 |
-| 删除工作流 | 有（`dag.workflow.delete`） | CLI 缺 | 有 |
-| 保存节点插件 | 有（`dag.node.save`） | CLI 缺 | 有 |
-| 删除节点插件 | 有（`dag.node.delete`） | CLI 缺 | 有 |
-| 单节点运行 | 有（`dag.node.test`） | CLI 缺（`node run`） | 有（`dag.run.start` kind=node） |
-| 启动工作流运行 | 有（`dag.run.start`） | CLI 缺（`flow run`） | 有 |
-| 运行目标、属性、工作目录 | UI 缺（GUI 不传 goal 与 props） | CLI 缺（`--goal`、`--prop`、`--cwd`） | Daemon 缺（`props` 被忽略） |
-| 等待运行结束 | 有（`DAGRunUpdated` 事件） | CLI 缺（`flow wait`、`flow status -w`） | 有（`dag.run.wait`，非阻塞处理器） |
-| 人工门禁超时交接 | 不适用（GUI 本身就是审批者） | CLI 缺（`--human-timeout`） | Daemon 缺（`dag.run.wait` 不等待门禁） |
-| 运行列表与详情 | 有（`dag.run.list`、`dag.run.get`） | CLI 缺（`flow status`） | 有 |
-| 审批人工门禁 | 有（`dag.run.resolve`） | CLI 缺（`flow resolve`） | 有；Daemon 缺 `note` |
-| 续接运行 | 有（`dag.run.resume`） | CLI 缺（`flow resume`） | 有 |
-| 取消运行 | 有（`dag.run.cancel`） | CLI 缺（`flow cancel`） | 有；Daemon 缺 `reason` |
-| 删除运行记录 | 有（`dag.run.delete`） | CLI 缺 | 有 |
-| 节点日志与跟随 | UI 缺（只显示节点摘要） | CLI 缺（`flow logs`、`flow tail`） | Daemon 缺（没有日志 RPC） |
-| 在运行目录打开终端 | 有（`dag.node.open_terminal`） | CLI 缺 | 有 |
-| 交互式启动节点 | 有（`dag.node.launch`） | CLI 缺 | 有 |
-| 信任项目级包 | UI 缺 | CLI 缺（`flow trust`） | Daemon 缺（`dag.trust.*`） |
-| 按路径运行项目级包 | UI 缺 | CLI 缺 | Daemon 缺 |
-| 要求隔离 | UI 缺 | CLI 缺（`--require-isolation`） | Daemon 缺 |
-| 嵌套深度上限 | 不适用 | CLI 缺（`KEPHAL_DAG_DEPTH`） | Daemon 缺 |
-| 生成包装脚本 | 不适用 | CLI 缺（`flow shim`） | 不适用（本地文件） |
-| 人工门禁桌面通知 | UI 缺（GUI 收到 `DAGRunUpdated` 但不发通知） | 不适用 | 有（事件） |
+| 列出工作流与节点插件 | 有（`dag.studio.get`） | 有（`flow ls`、`node ls`） | 有（`dag.catalog`、`dag.trust.list`） |
+| 查看一个工作流或节点 | 有（选中工作流、插件表单） | 有（`flow inspect`、`node inspect`） | 有（`dag.studio.get`、`dag.catalog`） |
+| 保存工作流 | 有 | 有（`flow save`） | 有（`dag.workflow.save`） |
+| 删除工作流 | 有 | 有（`flow rm`） | 有（`dag.workflow.delete`） |
+| 保存节点插件 | 有 | 有（`node save`） | 有（`dag.node.save`） |
+| 删除节点插件 | 有 | 有（`node rm`） | 有（`dag.node.delete`） |
+| 单节点运行 | 有（`dag.node.test`） | 有（`node run`） | 有（`dag.run.start`，kind=node） |
+| 启动工作流运行 | 有（`dag.run.start`） | 有（`flow run`、`--async`） | 有 |
+| 运行目标、属性、工作目录 | UI 缺 | 有（`--goal`、`--prop`、`--cwd`） | 有（`dag.run.start` 的 `goal`、`props`、`cwd`） |
+| 等待运行结束 | 有（`DAGRunUpdated` 事件） | 有（`flow run`、`flow wait`、`flow status -w`） | 有（`dag.run.wait`，阻塞处理器） |
+| 人工门禁超时交接 | 不适用（GUI 本身就是审批者） | 有（`--human-timeout`，exit 2） | 有（`dag.run.wait` 的 `human_timeout_sec`） |
+| 人工门禁桌面通知 | 有（Studio 显示门禁） | 不适用 | 有（引擎在门禁开始等待时发系统通知） |
+| 运行列表与详情 | 有（`dag.run.list`、`dag.run.get`） | 有（`flow status`） | 有 |
+| 审批人工门禁 | 有（`dag.run.resolve`） | 有（`flow resolve --port --note`） | 有（含 `note`） |
+| 续接运行 | 有（`dag.run.resume`） | 有（`flow resume`） | 有 |
+| 取消运行 | 有（`dag.run.cancel`） | 有（`flow cancel --reason`） | 有（含 `reason`） |
+| 删除运行记录 | 有（`dag.run.delete`） | 有（`flow rm-run`） | 有 |
+| 节点日志与跟随 | UI 缺 | 有（`flow logs`、`flow tail -f`） | 有（`dag.run.log`） |
+| 在运行目录打开终端 | 有（`dag.node.open_terminal`） | 有（`flow open`，在 GUI 中打开终端块） | 有 |
+| 交互式启动节点 | 有（`dag.node.launch`） | 有（`node launch`） | 有 |
+| 信任项目级包 | UI 缺 | 有（`flow trust`，只限交互式终端） | 有（`dag.trust.set`、`dag.trust.list`） |
+| 按 id 或路径运行项目级包 | UI 缺 | 有（`flow run <id|path>`） | 有（`dag.run.start` 检查信任记录） |
+| 要求隔离 | UI 缺 | 有（`--require-isolation`） | 有（`dag.run.start` 的 `require_isolation`） |
+| 嵌套深度上限 | 不适用 | 有（`KEPHAL_DAG_DEPTH` + 1） | 有（`depth`，上限 4） |
+| 生成包装脚本 | 不适用 | 有（`flow shim`） | 不适用（本地文件） |
+
+Zig 实现说明：
+
+- 项目级包是 JSON 文件：`<cwd>/.kephal/flows/<id>.json` 或 `<cwd>/.kephal/flows/<id>/flow.json`；节点用 `nodes/` 与 `node.json`。Zig 树没有 `FLOW.md` / `NODE.md`。`flow inspect` 从 JSON 生成契约文本。
+- 信任记录在 `<data_dir>/dag/trust.json`，保存包文件的 SHA-256。文件改动后，包回到未信任状态。
+- 引擎没有节点沙箱。所以 `--require-isolation` 在工作流含 shell、agent 或 judge 节点时拒绝启动（exit 1，`IsolationUnavailable`）。只含人工门禁的工作流可以启动。启用 `--require-isolation` 时，节点永远不在主机上无隔离运行。
+- Ctrl+C、SIGTERM 或 SIGHUP 在 Linux 与 macOS 上结束等待，输出 `status: running` 交接（exit 2）。运行在 Daemon 内继续。Windows 上 Ctrl+C 结束 CLI 进程，运行同样继续。
+- 系统通知：Linux 用 `notify-send`，macOS 用 `osascript`。Windows 不发通知，由 GUI 显示门禁。`KEPHAL_DAG_NOTIFY=0` 关闭通知。
+- Windows 上 shell 节点通过 `pwsh`（没有时用 `powershell`）的 `-EncodedCommand` 运行，与 Go 版相同。取消时用 `taskkill /T /F` 结束进程树。
+
+#### UI 缺项（留给后续 GUI 单元）
+
+| UI 缺项 | GUI 可以调用的 RPC |
+|---|---|
+| 启动运行时填写目标、属性、工作目录 | `dag.run.start` 的 `goal`、`props`（字符串对象）、`cwd` |
+| 节点日志视图与实时跟随 | `dag.run.log` 的 `run_id`、`node_id`、`attempt`、`offset`、`all`；用返回的 `offset` 轮询，`done` 为 true 时停止 |
+| 项目级包列表与信任确认 | `dag.trust.list` 的 `cwd`；`dag.trust.set` 的 `path`、`cwd`、`kind`、`trusted` |
+| 运行项目级包 | `dag.run.start` 的 `target`（id 或路径）与 `cwd` |
+| 要求隔离开关 | `dag.run.start` 的 `require_isolation` |
+| 取消原因、审批备注 | `dag.run.cancel` 的 `reason`；`dag.run.resolve` 的 `note` |
 
 ---
 
