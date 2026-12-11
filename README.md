@@ -123,18 +123,19 @@ The single `kephal` binary serves all desktop, daemon, diagnostic, relay, and MC
 | Command | Description |
 | --- | --- |
 | `kephal` / `kephal gui` | Launch the native desktop workbench (single-instance per data directory, pure IPC client to the detached daemon). |
-| `kephal daemon` | Run the persistent background daemon independently of the GUI (auto-exits after 10m idle). |
-| `kephal flow <ls\|inspect\|run\|wait\|status\|resolve\|resume\|cancel\|shim\|trust>` | Run, observe, and control headless DAG workflows (alias: `kephal dag`); auto-spawns the detached daemon. |
-| `kephal node <ls\|inspect\|run>` | Discover and execute single reusable node plugins directly from the CLI (Agents-as-CLI). |
-| `kephal doctor` | Inspect detected runtimes, Git, Chrome, Computer Use driver, and daemon connectivity as JSON. |
-| `kephal ctl <METHOD> [JSON]` | Invoke a daemon IPC method directly (supports `--command-id` for idempotent retries). |
-| `kephal relay <status\|host\|pair\|connect\|revoke\|ctl>` | Manage E2EE remote relay hosting, QR/SPAKE2 pairing, and remote RPC execution. |
-| `kephal mcp` | Stdio MCP server for `kephal` (workspace collaboration, `ask_user`, subagents, plugins). |
-| `kephal mcp --external` | Token-free external DAG MCP server exposing generic flow tools, trusted `mcp_tool: true` dynamic tools, and the MCP Tasks extension (`io.modelcontextprotocol/tasks`). |
+| `kephal daemon [--exit-with-parent]` | Run the persistent background daemon independently of the GUI. With `--exit-with-parent`, the daemon stops when its standard input closes. |
+| `kephal doctor` | Inspect the sandbox, the Computer Use driver, the updater and the detected runtimes as JSON. |
+| `kephal version` / `kephal --version` | Print the version and the build fingerprint. |
+| `kephal ping` | Ask the running daemon for its ping reply. |
+| `kephal ctl <METHOD> [JSON\|-]` | Call one daemon IPC method and print the JSON reply. `-` reads the JSON parameters from standard input. `--command-id` makes a retried mutation run once. |
+| `kephal ctl restart [--force]` | Restart the daemon of the data directory. A daemon with active work refuses. With `--force`, the daemon cancels its work and stops, and a new daemon starts. |
+| `kephal history [THREAD] [--list] [--limit N] [--markers] [--plain] [--json] [--top]` | Print the conversation of a thread as text, as a key-marker table or as JSON. `--list` lists the threads. |
+| `kephal relay <status\|pair\|revoke>` | Show the relay state. Pair this machine as a peer client (`--qr`, or `--relay` and `--code`; `--name`, `--connect`, `--out FILE`). Revoke a paired peer (`--peer`). |
+| `kephal mcp` | Stdio MCP server for `kephal` (workspace collaboration, `ask_user`, subagents). |
 | `kephal browser-mcp` | Stdio MCP server for `kephal_browser` (embedded CEF 158 browser control). |
 | `kephal computer-mcp` | Stdio MCP server for `kephal_computer` (desktop automation with secure-input guards). |
-| `kephal-browser-engine` | Separate out-of-process pure-Zig CEF 158 rendering engine binary in `bin/`, spawned by the daemon. |
-| `kephal hook-shim` | Execute shell or **moejs** JS/TS lifecycle hooks for agent events. |
+
+Every command accepts `--data-dir DIR`. The MCP modes also read `--token` and `--thread-id`. The browser engine is a separate binary, `kephal-browser-engine` in `bin/`, that the daemon starts.
 
 ```bash
 # Diagnostics & IPC inspection
