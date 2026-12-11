@@ -436,3 +436,35 @@ test "dag: MCP flow tools reach the engine with the bridge argument shapes" {
     // flow_cancel on a finished run is rejected, not silently accepted
     try std.testing.expectError(error.InvalidState, e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\"}}", .{s0.run().id}));
 }
+
+// -- seams with the restart guard and thread delete ----------------------------
+
+test "seam: a live DAG run blocks prepare_restart; a draining daemon refuses dag.run.start and dag.run.resume" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    try e.saveWorkflow(
+        \\{"id":"gate","nodes":[{"id":"g","kind":"human_gate","outputs":["approved","rejected"]}],"edges":[]}
+    );
+    const s0 = try e.start("gate");
+    defer s0.deinit();
+    const s1 = try e.wait(s0.run().id, 10);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("waiting_human", s1.run().state);
+    // A run that waits for a person is live work.
+    try std.testing.expectError(error.DaemonBusy, e.call("daemon.prepare_restart", ""));
+    try std.testing.expect(!e.d.draining.load(.acquire));
+    a.free(try e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\"}}", .{s0.run().id}));
+    try std.testing.expectEqual(@as(i64, 0), e.d.active_dag_runs.load(.acquire));
+    a.free(try e.call("daemon.prepare_restart", ""));
+    try std.testing.expect(e.d.draining.load(.acquire));
+    try std.testing.expectError(error.DaemonRestarting, e.call("dag.run.start", "{\"target\":\"gate\",\"kind\":\"flow\"}"));
+    try std.testing.expectError(error.DaemonRestarting, e.callf("dag.run.resume", "{{\"run_id\":\"{s}\"}}", .{s0.run().id}));
+    // Reads still work while draining.
+    const s2 = try e.get(s0.run().id);
+    defer s2.deinit();
+    try std.testing.expectEqualStrings("cancelled", s2.run().state);
+}

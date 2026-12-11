@@ -1624,13 +1624,13 @@ pub const Daemon = struct {
     /// RPCs that start long-lived work. A draining daemon refuses them.
     fn admitsWork(method: []const u8) bool {
         const work = [_][]const u8{
-            "run.send",              "run.steer",           "run.promote",
-            "tool.subagent_start",   "tool.subagent_followup", "dag.run.start",
-            "dag.run.resolve",       "tern.spawn",          "tern.reopen",
-            "tern.relaunch",         "tern.pty.attach",     "terminal.attach",
-            "runtime.install",       "runtime.auth.login",  "runtime.auth.logout",
-            "providers.oauth.start", "updater.download",    "computer.install",
-            "computer.update",
+            "run.send",            "run.steer",              "run.promote",
+            "tool.subagent_start", "tool.subagent_followup", "tool.ask_user",
+            "dag.run.start",       "dag.run.resolve",        "dag.run.resume",
+            "tern.spawn",          "tern.reopen",            "tern.relaunch",
+            "tern.pty.attach",     "terminal.attach",        "runtime.install",
+            "runtime.auth.login",  "runtime.auth.logout",    "providers.oauth.start",
+            "updater.download",    "computer.install",       "computer.update",
         };
         for (work) |m| if (std.mem.eql(u8, method, m)) return true;
         return false;
@@ -2295,8 +2295,6 @@ pub const Daemon = struct {
 
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
-        // Checked again under actor_mu: prepare_restart may have run while this call waited.
-        if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         // Idempotent command receipt short-circuit (mutations only; never fsync read-only polls!)
         const use_receipt = command_id.len > 0 and shouldPersistCommandReceipt(method);
@@ -2318,6 +2316,10 @@ pub const Daemon = struct {
 
     pub fn handleCoreLocked(self: *Daemon, method: []const u8, command_id: []const u8, params_json: []const u8, is_v2: bool) !RpcResult {
         const a = self.allocator;
+        // Checked again under actor_mu: prepare_restart may have run while this call
+        // waited for the lock, or while a blocking tool handler waited before it
+        // starts its child run here.
+        if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         if (std.mem.eql(u8, method, "snapshot")) {
             var thread_id: []const u8 = "";

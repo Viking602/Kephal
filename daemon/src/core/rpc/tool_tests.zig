@@ -757,3 +757,60 @@ test "bridge computer call_tool runs one tool on the driver" {
     defer unknown.deinit(a);
     try std.testing.expect(unknown.has("UNKNOWN_TOOL"));
 }
+
+// -- seams with the restart guard and thread delete ----------------------------
+
+fn activeRunsZero(env: *Env) bool {
+    return env.d.active_runs.load(.acquire) == 0;
+}
+
+test "seam: a running subagent blocks prepare_restart; a draining daemon refuses subagent and ask_user tools" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, "/tmp/kephal-m1-drain");
+    defer env.destroy();
+    const parent = try env.createThread(env.project_id, "Parent");
+    defer a.free(parent);
+    var b = env.bridge(.workspace, parent);
+    defer b.deinit();
+    const s = try callTool(&b, "delegate_task", "{\"agent\":\"codex\",\"prompt\":\"long job\",\"background\":true}");
+    defer s.deinit(a);
+    try std.testing.expect(!s.is_error);
+    const id = try firstSubagentId(a, s.text);
+    defer a.free(id);
+    // The child run is live work.
+    try std.testing.expectError(error.DaemonBusy, env.d.dispatchRpc("daemon.prepare_restart", "", "", false));
+    env.runner.release.store(true, .release);
+    const w = try callTool(&b, "subagent_wait", "{\"timeout_seconds\":30}");
+    defer w.deinit(a);
+    try std.testing.expect(w.has("\"Done\":true"));
+    try std.testing.expect(waitUntil(activeRunsZero, env));
+    const ok = try env.d.dispatchRpc("daemon.prepare_restart", "", "", false);
+    ok.deinit(env.d.allocator);
+    try std.testing.expect(env.d.draining.load(.acquire));
+
+    const start_args = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"agent\":\"codex\",\"prompt\":\"more\"}}", .{parent});
+    defer a.free(start_args);
+    try std.testing.expectError(error.DaemonRestarting, env.d.dispatchRpc("tool.subagent_start", "", start_args, false));
+    const ask_args = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"questions\":[]}}", .{parent});
+    defer a.free(ask_args);
+    try std.testing.expectError(error.DaemonRestarting, env.d.dispatchRpc("tool.ask_user", "", ask_args, false));
+    // The agent sees the refusal as a tool error, not a hang.
+    const r = try callTool(&b, "delegate_task", "{\"agent\":\"codex\",\"prompt\":\"more\"}");
+    defer r.deinit(a);
+    try std.testing.expect(r.is_error);
+    // A blocking handler that passed the entry check before the drain started
+    // starts its child run through handleCoreLocked; that path refuses too.
+    const send_args = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"late\"}}", .{parent});
+    defer a.free(send_args);
+    {
+        env.d.actor_mu.lockUncancelable(io());
+        defer env.d.actor_mu.unlock(io());
+        try std.testing.expectError(error.DaemonRestarting, env.d.handleCoreLocked("run.send", "", send_args, false));
+    }
+    // Reads still work.
+    const st_args = try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{id});
+    defer a.free(st_args);
+    const st = try callTool(&b, "subagent_status", st_args);
+    defer st.deinit(a);
+    try std.testing.expect(!st.is_error);
+}
