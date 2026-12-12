@@ -367,6 +367,7 @@ pub const State = struct {
     measured_tail: [3]?ReplyMeasure = @splat(null),
     reply_wrap: ?ReplyWrap = null,
     row_keys: std.ArrayList(u64) = .empty,
+    segment_keys_dirty: bool = true,
     row_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
     // Same-frame correction for rows after a newly wrapped or expanded entry.
     paint_offset: f32 = 0,
@@ -407,6 +408,7 @@ pub const State = struct {
         return .{ .list = list, .ask = .init(a), .queue_edit = try QueueEdit.init(a), .tool_cache_arena = std.heap.ArenaAllocator.init(a) };
     }
     fn prependRows(s: *State, count: usize) !void {
+        s.segment_keys_dirty = true;
         // Top padding and the paging control belong to slot zero, even as
         // measured message rows move down to make room for an older page.
         const old_first = if (s.list.itemCount() > 0) @max(0, s.list.rowHeight(0) - s.top_pad) else 0;
@@ -1035,6 +1037,7 @@ fn outsideReceipt(e: b.p.Entry, index: usize, first_reply: usize, steered: bool)
 
 fn segments(f: *b.Frame) !usize {
     const s = &f.s.timeline;
+    s.segment_keys_dirty = true;
     const entries = f.store.timeline;
     const old_key = if (s.segments.items.len > 0) s.segments.items[0].key else null;
     s.segments.clearRetainingCapacity();
@@ -4193,14 +4196,20 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
     const sc = f.c.scale;
     const old_top_pad = s.top_pad;
     s.top_pad = top_pad;
-    try s.list.setItemCount(tail + 1);
+    const hist_off: usize = @intFromBool(s.history_slot);
+    const status_start = hist_off + total;
     const old_len = s.row_keys.items.len;
+    // Only a segment rebuild can reorder the message prefix. On animation and
+    // scroll frames still check row zero (padding/pager) and all status/queue
+    // rows, which can change independently of the timeline revision.
+    const stable_end = if (!s.segment_keys_dirty and @min(old_len, s.list.itemCount()) >= status_start) status_start else 0;
+    try s.list.setItemCount(tail + 1);
     try s.row_keys.ensureTotalCapacity(f.s.allocator, tail + 1);
-    for (0..tail + 1) |idx| {
+    var idx: usize = 0;
+    while (idx <= tail) : (idx = @max(idx + 1, stable_end)) {
         const k = rowKeyFor(f, s, failed_run, has_recovery, idx, total, approval_end, recovery_end, now_end, queue_end);
         const row_top: f32 = if (idx == 0) top_pad else 0;
         const slot_changed = idx >= old_len or s.row_keys.items[idx] != k;
-        const hist_off: usize = @intFromBool(s.history_slot);
         const i = idx -| hist_off;
         if (idx == tail) {
             // Breathing room above the floating composer, inside the scroll range.
@@ -4229,6 +4238,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
         if (idx < old_len) s.row_keys.items[idx] = k else s.row_keys.appendAssumeCapacity(k);
     }
     s.row_keys.shrinkRetainingCapacity(tail + 1);
+    s.segment_keys_dirty = false;
 }
 
 // Turn children are contiguous. Give the group one moving bottom edge:
@@ -4379,8 +4389,6 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
     //    so upward scrolling hits exact cached heights before rows enter the screen.
     s.list.setViewportHeight(viewport_h);
     const vis = s.list.visibleRange(viewport_h, 0);
-    const overscan: f64 = @max(960.0, @abs(s.list.scroll_y - s.list.target_y) + 640.0);
-    const over = s.list.visibleRange(viewport_h, overscan);
     var budget: usize = 24;
 
     const measureIdx = struct {
@@ -4400,21 +4408,40 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
         }
     }.run;
 
-    // Visible rows first so Frame 1 after a jump paints with zero paint_offset.
-    for (vis.first..vis.last) |idx| {
-        if (budget == 0) break;
-        try measureIdx(f, width, top_pad, total, hist_off, idx, &budget);
+    // Walk from the anchored edge using the heights we just measured. For a
+    // page of long Markdown replies the estimate can fit dozens of rows even
+    // when the actual viewport contains just one or two.
+    var first = vis.first;
+    var last = vis.last;
+    if (s.list.following_bottom and s.list.scroll_y == s.list.maxScroll()) {
+        first = last;
+        var covered: f64 = 0;
+        while (first > 0 and budget > 0 and covered < viewport_h) {
+            first -= 1;
+            try measureIdx(f, width, top_pad, total, hist_off, first, &budget);
+            covered += s.list.rowHeight(first);
+        }
+    } else {
+        last = first;
+        var y = vis.first_y - s.list.scroll_y;
+        while (last < s.list.itemCount() and budget > 0 and y < viewport_h) : (last += 1) {
+            try measureIdx(f, width, top_pad, total, hist_off, last, &budget);
+            y += s.list.rowHeight(last);
+        }
     }
+    // Spread speculative work across refreshes. Never spend a whole frame
+    // measuring an offscreen page or scanning to a distant wheel target.
+    budget = @min(budget, @max(2, 480 / c.refreshRate()));
+    const over = s.list.visibleRange(viewport_h, @max(960, viewport_h));
     // Rows strictly above the viewport next (nearest to top edge first) so anchor_shift keeps screen locked.
-    var above_idx = vis.first;
+    var above_idx = first;
     while (above_idx > over.first and budget > 0) {
         above_idx -= 1;
         try measureIdx(f, width, top_pad, total, hist_off, above_idx, &budget);
     }
     // Rows just below the viewport last.
-    for (vis.last..over.last) |idx| {
-        if (budget == 0) break;
-        try measureIdx(f, width, top_pad, total, hist_off, idx, &budget);
+    while (last < over.last and budget > 0) : (last += 1) {
+        try measureIdx(f, width, top_pad, total, hist_off, last, &budget);
     }
 }
 

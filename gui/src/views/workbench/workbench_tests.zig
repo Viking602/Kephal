@@ -2022,6 +2022,32 @@ test "history reveal clocks only visible older rows, preserves the anchor and st
     try expect(!chat.history_moving);
 }
 
+test "a long history page measures from the anchored edge and defers distant Markdown" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const paragraphs: [56][7]u8 = @splat("Reply\n\n".*);
+    var rows: [96]b.p.Entry = undefined;
+    for (&rows, 0..) |*entry, i| entry.* = .{ .Seq = @intCast(i + 1), .Kind = "assistant", .Text = std.mem.asBytes(&paragraphs) };
+    try f.apply(&rows, false, &.{});
+    f.t.setView(Fixture.draw, &f);
+    try f.t.frame();
+    const chat = &f.state.timeline;
+    const list = &chat.list;
+    const last = rows.len - 1;
+    try expect(list.following_bottom and list.scroll_y == list.maxScroll());
+    try expect(list.rowHeight(last) > list.viewport_h);
+    try expect(chat.docs.contains(b.chat.entryKey("t", rows[last])));
+    try expect(chat.docs.count() <= 5);
+    try expect(!chat.segment_keys_dirty);
+
+    list.scrollTo(0);
+    try f.t.advance(6.25);
+    try expect(chat.docs.contains(b.chat.entryKey("t", rows[0])));
+    try expect(chat.docs.count() <= 10);
+    try eq(@as(f64, 0), list.scroll_y);
+    try expect(list.rowHeight(0) > list.viewport_h);
+}
+
 test "prepending history preserves the visible tool and removes the exhausted history pill" {
     var f = try Fixture.init();
     defer f.deinit();
