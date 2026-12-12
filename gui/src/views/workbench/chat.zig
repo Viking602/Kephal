@@ -2922,7 +2922,7 @@ fn checkAnnotationContextClick(f: *b.Frame, key: u64, row_rect: b.R, e: b.p.Entr
         try f.s.timeline.annotations.recordSelectionOwner(f.s.allocator, c.serial, e.ID, key, row_rect);
     }
     if (c.has_modal) return;
-    const visible_row = row_rect.intersect(c.layer.clip);
+    const visible_row = row_rect.intersect(c.layer.hitClip());
     if (visible_row.isEmpty()) return;
     const dock_r = f.s.compose.dock_rect;
     for (c.events.items) |ev| {
@@ -4211,7 +4211,11 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const list_first_item = c.scene.items.items.len;
         const list_first_clip = c.scene.clips.items.len;
         b.chat_navigator.advance(f);
-        try w.virtualListView(c, b.id("chat.list"), r, &s.list, tail + 1, row);
+        // Keep the tail and navigator above the editor, but supply real message
+        // pixels to its lens all the way down to the bottom of the card.
+        const dock = f.s.compose.dock_rect;
+        const paint_below = if (dock.isEmpty()) 0 else @max(0, @min(pane.bottom(), dock.bottom()) - r.bottom());
+        try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{ .paint_below = paint_below });
         // Thread switch reveal: 260ms easeOutCubic, opacity 0->1 + Y:+14->0.
         if (s.reveal_start >= 0) {
             const dt_rev = c.now - s.reveal_start;

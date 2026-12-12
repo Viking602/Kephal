@@ -777,6 +777,14 @@ pub fn virtualListView(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list
     return virtualListViewWithBg(c, id, r, list, item_count, null, render_row);
 }
 pub fn virtualListViewWithBg(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list.VirtualList, item_count: usize, render_bg: ?ListBgView, render_row: RowView) !void {
+    return virtualListViewWithOptions(c, id, r, list, item_count, render_row, .{ .render_bg = render_bg });
+}
+pub const VirtualListOptions = struct {
+    render_bg: ?ListBgView = null,
+    /// Extra rows visible through a floating surface, outside the scroll and input viewport.
+    paint_below: f32 = 0,
+};
+pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list.VirtualList, item_count: usize, render_row: RowView, options: VirtualListOptions) !void {
     if (list.itemCount() != item_count) try list.setItemCount(item_count);
     list.setViewportHeight(r.h);
     const layer = c.layer;
@@ -834,10 +842,20 @@ pub fn virtualListViewWithBg(c: *UiContext, id: u64, r: Rect, list: *core.virtua
         _ = list.tick(step_dt);
     }
     if (list.needsFrame()) c.animate();
-    const window = list.visibleRange(r.h, 0);
-    try c.scene.pushClip(c.pixels(r), 0);
+    var window = list.visibleRange(r.h, 0);
+    var paint = r;
+    const old_hit_clip = layer.hit_clip;
+    defer layer.hit_clip = old_hit_clip;
+    if (options.paint_below > 0 and list.scroll_y < list.maxScroll()) {
+        // Extend only the trailing edge. Keep the first row and scroll physics anchored at r.
+        window.last = list.visibleRange(r.h, options.paint_below).last;
+        paint.h += options.paint_below;
+        layer.hit_clip = layer.hitClip();
+        layer.clip = old_clip.intersect(paint);
+    }
+    try c.scene.pushClip(c.pixels(paint), 0);
     defer c.scene.popClip() catch unreachable;
-    if (render_bg) |bg| try bg(c, r);
+    if (options.render_bg) |bg| try bg(c, r);
     // Snap the visible viewport origin to whole device pixels while keeping VirtualList.scroll_y
     // high-precision for spring physics. Preserves exact anchor alignment (window.first_y - scroll_y)
     // and guarantees every row, text baseline, code pill, and border translates by an exact
@@ -853,7 +871,7 @@ pub fn virtualListViewWithBg(c: *UiContext, id: u64, r: Rect, list: *core.virtua
         const fade = @min(12, r.h / 4);
         for ([_]bool{ false, true }) |bottom| {
             if (if (bottom) list.scroll_y >= list.maxScroll() else list.scroll_y <= 0) continue;
-            const q = c.pixels(rect(r.x, if (bottom) r.bottom() - fade else r.y, r.w, fade));
+            const q = c.pixels(rect(r.x, if (bottom) paint.bottom() - fade else r.y, r.w, fade));
             const ink = theme.withAlpha(c.palette.canvas, 0.65);
             const transparent = theme.withAlpha(ink, 0);
             try c.scene.gradient(q, 0, false, .{ 0, q[1], 0, q[1] + q[3] }, &.{ .{ .at = 0, .color = if (bottom) transparent else ink }, .{ .at = 1, .color = if (bottom) ink else transparent } });

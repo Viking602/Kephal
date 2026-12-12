@@ -437,8 +437,9 @@ pub fn stageColor(pal: ui.theme.Palette) ui.theme.Color {
     };
 }
 
+pub const max_column_width: f32 = 780;
 pub fn columnWidth(pane: R) f32 {
-    return @min(780, @max(1, pane.w - 56));
+    return @min(max_column_width, @max(1, pane.w - 56));
 }
 
 pub fn computeSessionTelemetry(f: *Frame) !SessionTelemetry {
@@ -752,6 +753,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             s.content_rect = pane;
             if (!pane.isEmpty()) {
                 const dock = composer.bounds(&f, pane);
+                s.compose.dock_rect = dock;
                 const anchor = try chat.prepare(&f);
                 const plan = try chat.activePlan(&f);
                 try chat.paint(&f, pane, pane.bottom() - dock.y + 10, plan != null, anchor);

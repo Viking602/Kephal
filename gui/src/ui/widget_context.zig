@@ -84,7 +84,13 @@ pub const Layer = struct {
     pivot_y: f32 = 0,
     motion_layer: core.motion.Layer = .workbench,
     clip: Rect,
+    // A translucent overlay may need more of the layer painted than is interactive.
+    hit_clip: ?Rect = null,
     wheel: ?u64 = null,
+
+    pub fn hitClip(l: *const Layer) Rect {
+        return if (l.hit_clip) |r| l.clip.intersect(r) else l.clip;
+    }
 };
 pub const RectAnim = struct {
     initialized: bool = false,
@@ -882,7 +888,7 @@ pub const UiContext = struct {
                 break;
             }
         }
-        try c.layer.regions.insert(c.temp(), at, .{ .hit = .{ .id = id, .rect = bounds, .clip = c.layer.clip, .focusable = false, .cursor = .text }, .wheel = c.layer.wheel });
+        try c.layer.regions.insert(c.temp(), at, .{ .hit = .{ .id = id, .rect = bounds, .clip = c.layer.hitClip(), .focusable = false, .cursor = .text }, .wheel = c.layer.wheel });
     }
     pub fn paintSelectionFor(c: *UiContext, id: u64, color: Color) !void {
         for (try c.selection.rects(c.temp(), id)) |q| try c.box(rect(q.x, q.y, q.w, q.h).intersect(c.layer.clip), 0, color);
@@ -920,7 +926,9 @@ pub const UiContext = struct {
         return false;
     }
     pub fn region(c: *UiContext, id: u64, r: Rect, focusable: bool, cursor: core.layout.CursorKind) !void {
-        try c.layer.regions.append(c.temp(), .{ .hit = .{ .id = id, .rect = r, .clip = c.layer.clip, .focusable = focusable, .cursor = cursor }, .wheel = c.layer.wheel, .track_pointer = cursor != .forbidden and (focusable or cursor != .default), .keep_selection = c.layer.keep_selection });
+        const clip = c.layer.hitClip();
+        const can_focus = focusable and (c.layer.hit_clip == null or !r.intersect(clip).isEmpty());
+        try c.layer.regions.append(c.temp(), .{ .hit = .{ .id = id, .rect = r, .clip = clip, .focusable = can_focus, .cursor = cursor }, .wheel = c.layer.wheel, .track_pointer = cursor != .forbidden and (focusable or cursor != .default), .keep_selection = c.layer.keep_selection });
     }
     pub fn control(c: *UiContext, id: u64, r: Rect, enabled: bool) !Interaction {
         try c.region(id, r, enabled, if (enabled) .pointer else .forbidden);

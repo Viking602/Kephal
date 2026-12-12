@@ -157,12 +157,10 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
         const scene = f.t.ctx.scene;
         const viewport = f.t.ctx.pixels(f.t.ctx.viewport);
         var ambient_washes: usize = 0;
-        var dock_blur = false;
         for (scene.items.items) |item| {
             if (std.meta.eql(item.i.rect, viewport) and item.i.params[2] == 8 and item.stops_len >= 2) ambient_washes += 1;
-            if (item.effect == 2 and std.meta.eql(item.i.rect, f.t.ctx.pixels(f.state.compose.dock_rect))) dock_blur = true;
         }
-        try expect(ambient_washes >= 2 and dock_blur);
+        try expect(ambient_washes >= 2 and hasGlass(&f, f.state.compose.dock_rect));
         const md = rowRect(&f, 2);
         const trace = rowRect(&f, 3);
         const orb = rowRect(&f, 3);
@@ -176,6 +174,65 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
         std.debug.print("{s} {s} | {s} | 1440x900 | 10 BGRA regions | {d} draws, {d} blur passes, {d} ns GPU\n", .{ preset.label(), if (dark) "Dark" else "Light", gpu, stats.draw_calls, stats.blur_passes, stats.gpu_ns });
     }
     try expect(total_blur_passes > 0);
+}
+test "scrolling paints real rows through the composer lens without moving the tail or exposing controls" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    f.t.ctx.palette = b.ui.theme.palette(.spring_missive, false);
+    f.t.ctx.scheduler.reduce_motion = true;
+    var rows: [32]b.p.Entry = undefined;
+    for (&rows, 0..) |*entry, i| {
+        entry.* = if (i % 2 == 0)
+            .{ .Kind = "user", .Text = "可以把更新的内容整理一下吗？" }
+        else
+            .{ .Kind = "assistant", .Text = "## 更新记录\n\n已完成界面调整。滚动浏览聊天记录时，输入框会保持在原位。\n\n- 预览历史消息和代码示例\n- 打开[使用说明](https://example.com)查看详情" };
+        entry.Seq = @intCast(i + 1);
+    }
+    try f.apply(&rows, false, &.{});
+    try f.start();
+    const list = &f.state.timeline.list;
+    const dock = f.state.compose.dock_rect;
+    const viewport = try f.region(b.id("chat.list"));
+    try expect(list.following_bottom and list.scroll_y == list.maxScroll());
+    try expect(viewport.bottom() < dock.y and rowRect(&f, rows.len - 1).bottom() <= viewport.bottom());
+    try f.t.trackpad(viewport.x + 100, viewport.y + 100, -400);
+    try f.t.endTrackpad(false);
+    try f.t.frame();
+    try f.t.frame();
+    try expect(!list.following_bottom and hasGlass(&f, dock));
+    try expect((try f.region(b.id("chat.bottom"))).bottom() <= dock.y);
+    const first = try f.t.readbackBGRA(a);
+    defer a.free(first);
+    var behind_glass = false;
+    for (f.t.ctx.layout.regions.items) |hit| {
+        if (f.t.ctx.wheels.items[hit.document_index] != b.id("chat.list") or hit.rect.intersect(dock).isEmpty()) continue;
+        behind_glass = true;
+        try expect(hit.rect.intersect(hit.clip).intersect(dock).isEmpty());
+        if (hit.rect.y >= dock.y) try expect(!hit.focusable);
+    }
+    try expect(behind_glass);
+    list.scrollTo(list.scroll_y - 53);
+    try f.t.frame();
+    const second = try f.t.readbackBGRA(a);
+    defer a.free(second);
+    // The center of the editor has no controls or caret. Only the backdrop changes.
+    const inside = rect(dock.x + 48, dock.y + 40, dock.w - 96, 30);
+    try expect(try signature(f.t, first, inside) != try signature(f.t, second, inside));
+    try f.click(b.id("composer.editor"));
+    try eq(b.id("composer.editor"), f.t.ctx.layout.focused.?);
+    try f.t.textInput("第一行\n第二行\n第三行\n第四行");
+    try f.t.frame();
+    try f.t.frame();
+    const grown = f.state.compose.dock_rect;
+    try expect(grown.h > dock.h and hasGlass(&f, grown));
+    try f.click(b.id("chat.bottom"));
+    try f.t.frame();
+    try expect(list.following_bottom and list.scroll_y == list.maxScroll());
+    try expect(rowRect(&f, rows.len - 1).bottom() < grown.y);
+    f.t.ctx.palette.glass_level = 0;
+    try f.t.frame();
+    try expect(!hasGlass(&f, grown));
 }
 test "240 mixed entries only paint visible rows, preserve the reader, copy code, expand trace and decide approval" {
     var f = try Fixture.init();
@@ -933,7 +990,7 @@ test "sidebar resize limits, rail navigation, search, archived filter and thread
     try f.start();
     try eq(rect(284, 60, 1146, 830), f.state.stage_rect);
     try eq(@as(f32, 100), f.state.content_rect.y);
-    try eq(@as(f32, 760), f.state.compose.dock_rect.w);
+    try eq(b.columnWidth(f.state.content_rect) + 12, f.state.compose.dock_rect.w);
     try eq(@as(f32, 42), f.state.stage_rect.bottom() - f.state.compose.dock_rect.bottom());
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("side.search")));
     const footer = try f.region(b.id("side.settings"));

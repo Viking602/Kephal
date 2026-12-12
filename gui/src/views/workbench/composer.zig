@@ -693,7 +693,8 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     const s = &f.s.compose;
     const d = s.draft();
     const new_session = isNewSessionCanvas(f);
-    const max_w: f32 = if (new_session) 660 else 760;
+    // Cover the message column with 6 DIPs to spare per side at the rounded edges.
+    const max_w: f32 = if (new_session) 660 else b.max_column_width + 12;
     const width = @min(max_w, @max(1, pane.w - 44));
     const side_pad: f32 = if (width < 680) 11 else 15;
     const editor_content_h = w.measureEditorHeight(f.c, &d.editor, .{ .borderless = true }, @max(1, width - side_pad * 2 - 16), 1, 8);
@@ -1690,7 +1691,6 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const s = &f.s.compose;
     const d = s.draft();
     const p = c.palette;
-    s.dock_rect = r;
 
     const side_pad: f32 = if (r.w < 680) 11 else 15;
     const focused = c.layout.focused == b.id("composer.editor");
@@ -1712,12 +1712,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         try c.scene.shadow(.{ q[0], q[1] + 10 * c.scale, q[2], q[3] }, 14 * c.scale, glow_col, 15 * c.scale, q, false);
     }
 
-    // Keep Composer's Gaussian blur sample footprint below the chat list's clip
-    // boundary (dock.y - 10) so scrolling or streaming chat never invalidates
-    // the Composer's retained backdrop blur cache on every frame.
-    const blur_top = @max(c.layer.clip.y, r.y - 6);
-    const blur_clip = rect(c.layer.clip.x, blur_top, c.layer.clip.w, @max(0, c.layer.clip.bottom() - blur_top));
-    try b.ui.glass.paintFloatingGlassClipped(c, r, 14, focused, blur_clip);
+    try b.ui.glass.paintFloatingSurface(c, r, 14, focused, .liquid);
     try marquee.paint(f, r, 14, &s.marquee, marquee_active, false);
     if (s.marquee.focus_alpha < 0.99 and !f.s.dragging_files) {
         try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 14, 1 - s.marquee.focus_alpha);
