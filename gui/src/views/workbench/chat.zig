@@ -302,6 +302,7 @@ const CachedToolMeta = struct {
     is_subagent: bool,
     is_agent_control: bool,
     agent_runtime: []const u8,
+    agent_model: []const u8,
     agent_status: agents.Status,
 
     fn asToolInfo(self: CachedToolMeta) tools.ToolInfo {
@@ -332,6 +333,10 @@ fn toolEntrySig(e: b.p.Entry, live: bool) u64 {
     h.update(std.mem.asBytes(&e.Text.len));
     h.update(std.mem.asBytes(&e.OutputHead.len));
     h.update(std.mem.asBytes(&e.OutputTail.len));
+    if (e.isSubagentEntry() and !e.isAgentControl()) {
+        h.update(e.OutputHead);
+        h.update(e.OutputTail);
+    }
     const exit_v: i64 = e.ExitCode orelse std.math.minInt(i64);
     h.update(std.mem.asBytes(&exit_v));
     if (e.Text.len <= 512 or live or e.EndedAt.len == 0) {
@@ -346,14 +351,15 @@ fn toolEntrySig(e: b.p.Entry, live: bool) u64 {
 fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: bool) !*CachedToolMeta {
     const s = &f.s.timeline;
     const key = entryKey(f.store.active_thread, e);
-    const sig = toolEntrySig(e, live);
+    const sig = toolEntrySig(e, live) ^ (if (s.agent_reports.signature != 0 and e.isSubagentEntry()) s.agent_reports.signature else 0);
     if (s.tool_cache.getPtr(key)) |cached| {
         if (cached.sig == sig) return cached;
     }
     const info = try tools.classifyIn(scratch, e);
     const is_sub = info.category == .subagent or agents.isSubagentEntry(e);
     const is_ctrl = is_sub and agents.isAgentControl(e);
-    const parsed_agent: ?agents.SubagentData = if (is_sub and !is_ctrl) try agents.parseSubagent(scratch, e, live) else null;
+    const agent = if (is_sub and !is_ctrl) try agents.identity(scratch, try agents.conversation(f, scratch, e, live, false)) else null;
+    const target = if (agent) |ag| ag.title else info.target;
     const aa = s.tool_cache_arena.allocator();
     const tm = CachedToolMeta{
         .sig = sig,
@@ -361,15 +367,16 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         .icon = info.icon,
         .verb_en = if (info.verb_en.len > 0) try aa.dupe(u8, info.verb_en) else "",
         .verb_zh = if (info.verb_zh.len > 0) try aa.dupe(u8, info.verb_zh) else "",
-        .target = if (info.target.len > 0) try aa.dupe(u8, info.target) else "",
+        .target = if (target.len > 0) try aa.dupe(u8, target) else "",
         .diff_add = info.diff_add,
         .diff_del = info.diff_del,
         .is_plan_update = info.is_plan_update,
         .listing = info.listing,
         .is_subagent = is_sub,
         .is_agent_control = is_ctrl,
-        .agent_runtime = if (parsed_agent) |ag| (if (ag.runtime.len > 0) try aa.dupe(u8, ag.runtime) else "") else "",
-        .agent_status = if (parsed_agent) |ag| ag.status else .completed,
+        .agent_runtime = if (agent) |ag| try aa.dupe(u8, ag.runtime) else "",
+        .agent_model = if (agent) |ag| try aa.dupe(u8, ag.model) else "",
+        .agent_status = if (agent) |ag| ag.status else .completed,
     };
     const slot = try s.tool_cache.getOrPut(f.s.allocator, key);
     // A new payload or a completed run refreshes the metadata, not the identity
@@ -400,6 +407,7 @@ pub const State = struct {
     latest: ?usize = null,
     live_agents: AgentSummary = .{},
     latest_subagent: ?usize = null,
+    active_turn_start: usize = 0,
     running_task: ?usize = null,
     latest_tool: ?usize = null,
     run_key: ?u64 = null,
@@ -413,6 +421,8 @@ pub const State = struct {
     reasoning_sources: std.AutoHashMapUnmanaged(u64, struct { sig: u64, bytes: []u8 }) = .empty,
     docs: std.AutoHashMapUnmanaged(u64, Document) = .empty,
     tool_cache: std.AutoHashMapUnmanaged(u64, CachedToolMeta) = .empty,
+    agent_reports: agents.Reports = .{},
+    child_tools: std.AutoHashMapUnmanaged(u64, ToolMotion) = .empty,
     tool_cache_arena: std.heap.ArenaAllocator,
     expanded: Set = .empty,
     ask: ask_card.AskState,
@@ -535,9 +545,11 @@ pub const State = struct {
         while (iter.next()) |d| d.doc.deinit();
         s.docs.deinit(a);
         s.tool_cache.deinit(a);
+        s.agent_reports.sources.deinit(a);
         s.tool_cache_arena.deinit();
         s.segments.deinit(a);
         s.inspected.deinit(a);
+        s.child_tools.deinit(a);
         s.step_choice.deinit(a);
         s.superseded_steps.deinit(a);
         s.usage.deinit(a);
@@ -706,11 +718,11 @@ fn bubbleMaterial(c: *b.C, bubble: b.R, radius: f32, tail: f32) !void {
     if (p.glass_level > 0.005 and nebulaPalette(p)) try b.ui.glass.paintLiquidGlassBevel(c, bubble, radius, false);
 }
 
-fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
+fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) !f32 {
     const c = f.c;
     const p = c.palette;
     const q = &f.s.timeline.queue_edit;
-    if (q.history and q.isEditing(entry.ID)) {
+    if (!delegated and q.history and q.isEditing(entry.ID)) {
         return paintQueuedEditCard(f, .{ .ID = entry.ID, .ThreadID = q.thread_id, .Input = entry.Text, .Attachments = entry.Attachments }, r);
     }
     const bytes = tools.trim(entry.Text);
@@ -746,7 +758,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
         try c.paintSelectionFor(id, p.selection_bg);
         try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, p.text);
     }
-    paintLaunch(f, key, entry, bubble, first, clip);
+    if (!delegated) paintLaunch(f, key, entry, bubble, first, clip);
     if (bytes.len == 0) return bubble.h;
 
     // Hover-reveal 24x24 buttons floating cleanly underneath (zero layout shift):
@@ -756,7 +768,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry) !f32 {
     const hover_zone = rect(bubble.x - 4, bubble.y - 4, bubble.w + 8, bubble.h + 30);
     const copy = try c.control(copy_id, copy_r, true);
     if (copy.clicked) try f.emit(.{ .copy_text = bytes });
-    const branchable = entry.ID.len > 0 and f.thread.ID.len > 0;
+    const branchable = !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
     const branch_r = rect(copy_r.x - 26, copy_r.y, 24, 24);
     const edit_r = rect(branch_r.x - 26, copy_r.y, 24, 24);
     const branch: ?@TypeOf(copy) = if (branchable) try c.control(w.childId(key, b.id("user.branch")), branch_r, true) else null;
@@ -941,9 +953,9 @@ pub fn activePlan(f: *b.Frame) !?plans.PlanData {
     return if (!plan.allDone() or f.run != null or f.s.timeline.dock_expanded) plan else null;
 }
 
-fn activeEntry(f: *b.Frame, e: b.p.Entry, i: usize, turn_start: usize) bool {
+pub fn activeEntry(f: *b.Frame, e: b.p.Entry, i: usize) bool {
     const run = f.run orelse return false;
-    return if (e.RunID.len > 0) b.same(e.RunID, run.ID) else i >= turn_start;
+    return if (e.RunID.len > 0) b.same(e.RunID, run.ID) else i >= f.s.timeline.active_turn_start;
 }
 
 // Daemon timestamps use RFC 3339, including fractional seconds and zone offsets.
@@ -1148,6 +1160,7 @@ fn segments(f: *b.Frame) !usize {
     const entries = f.store.timeline;
     const old_key = if (s.segments.items.len > 0) s.segments.items[0].key else null;
     const start = liveTurnStart(f);
+    try s.agent_reports.update(f.s.allocator, f.c.temp(), entries, start.entry);
     s.segments.shrinkRetainingCapacity(start.segment);
     s.show_now = false;
     // appendTurn removes provisional receipts from live turns. The remaining
@@ -1203,7 +1216,7 @@ fn segments(f: *b.Frame) !usize {
     }
     // Older snapshots omit RunID. Limit inference to the current turn or the
     // first identifiable active item when history starts midway through a turn.
-    const active_start = turn_start orelse first_active orelse last_work;
+    s.active_turn_start = turn_start orelse first_active orelse last_work;
     const oldest = s.first_seq;
     const animate_tools = s.known_seeded and f.run != null and !f.c.scheduler.reduce_motion and motionAllowed(f) and
         !s.live_collapsed.contains(turnKey(f.store.active_thread, f.run.?.ID));
@@ -1222,7 +1235,7 @@ fn segments(f: *b.Frame) !usize {
     defer scratch.deinit();
     for (entries[start.entry..], start.entry..) |e, i| {
         if (hiddenEntry(e)) continue;
-        const active = activeEntry(f, e, i, active_start);
+        const active = activeEntry(f, e, i);
         const run_id = if (active) f.run.?.ID else e.RunID;
         if (!b.same(run_id, group_run) or active != group_live) {
             if (group_run.len > 0) {
@@ -1763,7 +1776,6 @@ fn stepTurnFolds(f: *b.Frame) void {
 
 fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const c = f.c;
-    const p = c.palette;
     const head = rect(r.x, r.y, r.w, 32);
     if (g.expandable) {
         if ((try c.control(g.key, head, true)).clicked) {
@@ -1778,18 +1790,31 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     } else try c.region(g.key, head, false, .default);
     const first = c.scene.items.items.len;
     const clip = c.scene.clips.items.len;
-    const mark = rect(r.x + 5.25, r.y + 6.25, 13.5, 13.5);
-    const rt = assistantRuntime(f, "");
-    if (rt.len == 0) try c.kephalMark(mark) else try agents.paintBrand(c, rt, mark);
     var seconds = @divTrunc(g.duration_us, 1000000);
     if (g.live) {
         const s = &f.s.timeline;
         if (!c.scheduler.modal_occludes_workbench) s.displayed_seconds = @intFromFloat(@max(0, c.now - s.observed_start));
         seconds = s.displayed_seconds;
     }
-    const timed = g.live or g.duration_us > 0;
+    const open = if (g.live) !f.s.timeline.live_collapsed.contains(g.key) else f.s.timeline.expanded.contains(g.key);
+    try turnLine(f, g, head, assistantRuntime(f, ""), if (g.live or g.duration_us > 0) seconds else null, f.s.timeline.turnFoldProgress(g.key, open));
+    const age = c.workbench_time - f.s.timeline.header_start;
+    if (g.live and age >= 0 and age < 0.22 and !c.instant_transition and !c.paused() and b.isAnimatingRun(f, f.run)) {
+        const u: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, age / 0.22));
+        c.scene.applyPoseAndOpacity(first, clip, 0, 6 * (1 - u) * c.scale, 1, 1, 0, 0, u);
+        if (!c.paused()) c.animate();
+    }
+    return head.h;
+}
+
+fn turnLine(f: *b.Frame, g: Segment, r: b.R, rt: []const u8, seconds: ?i64, progress: f32) !void {
+    const c = f.c;
+    const p = c.palette;
+    const mark = rect(r.x + 5.25, r.y + 6.25, 13.5, 13.5);
+    if (rt.len == 0) try c.kephalMark(mark) else try agents.paintBrand(c, rt, mark);
+    const timed = seconds != null;
     const label = if (timed)
-        try workTimeLabel(f, seconds, g.live)
+        try workTimeLabel(f, seconds.?, g.live)
     else if (g.calls > 0)
         try countLabel(f, .tools, g.calls)
     else if (g.notes > 0)
@@ -1798,7 +1823,7 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
         f.s.tr("Worked", "已工作");
     var right_edge = r.right();
     if (!g.live and g.subagents.total > 0) {
-        const available = try subagentChip(f, b.keyId(g.key, "subagents"), rect(r.x, head.y, right_edge - r.x, 26), g.subagents);
+        const available = try subagentChip(f, b.keyId(g.key, "subagents"), rect(r.x, r.y, right_edge - r.x, 26), g.subagents);
         right_edge = available.right();
     }
     const bar = rect(r.x, r.y, @max(0, right_edge - r.x - 18), 26);
@@ -1806,29 +1831,14 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const lead = rect(r.x + 28, r.y, width, 26);
     if (g.live) try b.live_shimmer.paintShimmerLabel(f, lead, label, 12, b.weight(540), p.text_muted, p.run_accent, b.isAnimatingRun(f, f.run)) else try b.composer.drawTnumLabel(c, lead, label, 12, b.weight(540), false, p.text_muted);
     var x = lead.right();
-    if (g.live) {
-        if (g.expandable) {
-            const open = !f.s.timeline.live_collapsed.contains(g.key);
-            try b.live_shimmer.paintChevron(c, rect(x + 3, r.y + 7, 12, 12), f.s.timeline.turnFoldProgress(g.key, open));
-        }
-    } else {
+    if (!g.live or !timed) {
         if (timed and g.calls > 0) try meta(f, &x, bar, try countLabel(f, .tools, g.calls), p.text_muted);
         if (g.edits > 0) try meta(f, &x, bar, try countLabel(f, .edits, g.edits), p.text_muted);
         if ((timed or g.calls > 0) and g.notes > 0) try meta(f, &x, bar, try countLabel(f, .thoughts, g.notes), p.text_muted);
-        if (g.expandable) {
-            const open = f.s.timeline.expanded.contains(g.key);
-            try b.live_shimmer.paintChevron(c, rect(x + 3, r.y + 7, 12, 12), f.s.timeline.turnFoldProgress(g.key, open));
-        }
     }
+    if (g.expandable) try b.live_shimmer.paintChevron(c, rect(x + 3, r.y + 7, 12, 12), progress);
     const ink = if (!p.dark and p.preset == .spring_missive) b.ui.theme.withAlpha(b.ui.theme.hex(0xE5E0D3), 0.82) else b.ui.theme.withAlpha(p.border, 0.62);
     try c.box(rect(r.x, r.y + 31, r.w, 1), 0, ink);
-    const age = c.workbench_time - f.s.timeline.header_start;
-    if (g.live and age >= 0 and age < 0.22 and !c.instant_transition and !c.paused() and b.isAnimatingRun(f, f.run)) {
-        const u: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, age / 0.22));
-        c.scene.applyPoseAndOpacity(first, clip, 0, 6 * (1 - u) * c.scale, 1, 1, 0, 0, u);
-        if (!c.paused()) c.animate();
-    }
-    return head.h;
 }
 
 fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
@@ -1934,11 +1944,11 @@ fn toggleInspection(f: *b.Frame, key: u64) !void {
     const tw = slot.value_ptr;
     const open = tw.to == 0;
     tw.retargetProportional(if (open) 1 else 0, if (open) 0.24 else 0.19, 0.05, if (open) .disclosureOpen else .easeInOutCubic);
-    if (open) s.list.following_bottom = false;
+    if (open and f.c.layer.wheel != b.id("subagent.drawer.scroll")) s.list.following_bottom = false;
     f.c.requestFrame();
 }
 
-fn inspectionHeight(f: *b.Frame, g: Segment, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, clicked: bool) !f32 {
+fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, clicked: bool, agent_live: ?bool, comptime nested: bool) !f32 {
     const c = f.c;
     const inspected = &f.s.timeline.inspected;
     if (clicked) try toggleInspection(f, key);
@@ -1954,12 +1964,10 @@ fn inspectionHeight(f: *b.Frame, g: Segment, key: u64, detail: b.R, e: b.p.Entry
     if (tw.value <= 0) return 0;
     const reveal = try ToolReveal.begin(c, detail, @floatCast(tw.value));
     defer reveal.end(c);
-    if (info.category == .subagent or agents.isSubagentEntry(e)) {
-        var open = true;
-        const h = try agents.paintCard(f, b.keyId(key, "agent"), detail, e, g.live, &open, .inspection);
-        if (!open) try toggleInspection(f, key);
-        return reveal.height(c, h);
-    }
+    if (!nested) if (agent_live) |live| {
+        const data = try agents.conversation(f, c.temp(), e, live, true);
+        return reveal.height(c, try agentBody(f, b.keyId(key, "agent"), detail, data));
+    };
     return reveal.height(c, try inspect(f, key, detail, e, info.target));
 }
 
@@ -1975,6 +1983,7 @@ fn overlaps(a: b.p.Entry, other: b.p.Entry, live: bool) bool {
 // folded groups and off-screen tools start directly at their current state.
 const ToolMotion = struct {
     seen: u64 = 0,
+    arrival: ?f64 = null,
     from: Phase = .{},
     to: Phase = .{},
     start: f64 = 0,
@@ -2114,11 +2123,11 @@ const ToolLabel = struct {
     }
 };
 
-fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, tm: *CachedToolMeta, info: tools.ToolInfo, status: Status, raw: []const u8, live: bool) !void {
+fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: tools.ToolInfo, status: Status, raw: []const u8, live: bool) !void {
     const c = f.c;
-    const p = try tm.motion.update(f, status, raw);
+    const p = try motion.update(f, status, raw);
     const current = try ToolLabel.init(f, info, status, raw, live);
-    const old = if (p < 1) try ToolLabel.init(f, info, tm.motion.from.status, tm.motion.from.custom, true) else current;
+    const old = if (p < 1) try ToolLabel.init(f, info, motion.from.status, motion.from.custom, true) else current;
     const strength = if (current.running) p else if (old.running) 1 - p else 0;
     const accent = if (strength > 0) b.live_shimmer.breathInk(f, !c.scheduler.reduce_motion and b.isAnimatingRun(f, f.run)) else c.palette.run_accent;
     const ink = b.ui.theme.mix(c.palette.icon_muted, accent, strength);
@@ -2141,10 +2150,10 @@ fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, tm: *CachedToolMeta, info: 
         .badge_x = badge_x,
         .target_x = if (b.same(old.target, current.target)) tile.x + 30 + ToolLabel.slotWidth(old.verb_w, current.verb_w, p) else null,
     };
-    const slide: f32 = if (tm.motion.reversed) -4 else 4;
-    if (p < 1 and !tm.motion.reversed) try old.paint(f, key, tile, slots, 1 - p, -slide * p);
+    const slide: f32 = if (motion.reversed) -4 else 4;
+    if (p < 1 and !motion.reversed) try old.paint(f, key, tile, slots, 1 - p, -slide * p);
     try current.paint(f, key, tile, slots, p, slide * (1 - p));
-    if (p < 1 and tm.motion.reversed) try old.paint(f, key, tile, slots, 1 - p, -slide * p);
+    if (p < 1 and motion.reversed) try old.paint(f, key, tile, slots, 1 - p, -slide * p);
     if (slots.target_x) |x| try current.paintTarget(c, tile, edge, x, tile.y, c.palette.text_muted);
 }
 
@@ -2187,18 +2196,25 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         const reveal = try ToolReveal.begin(c, rect(r.x, y, r.w, tile.h), progress);
         defer reveal.end(c);
         const parallel = (prior != null and overlaps(prior.?, e, g.live)) or (next < g.end and overlaps(e, f.store.timeline[next], g.live));
-        const tm = try cachedToolMeta(f, c.temp(), e, g.live);
+        // A delegated run can continue after the parent starts another
+        // step. Only the last group is live, but the whole turn is active.
+        const active = activeEntry(f, e, index);
+        const tm = try cachedToolMeta(f, c.temp(), e, active);
         const info = tm.asToolInfo();
+        const delegation = tm.is_subagent and !tm.is_agent_control;
         const step_active = g.live and (s.latest == index or std.ascii.eqlIgnoreCase(e.Status, "running") or std.ascii.eqlIgnoreCase(e.Status, "in_progress") or std.ascii.eqlIgnoreCase(e.Status, "pending"));
         const status = Status.from(e, step_active);
         const v: w.Interaction = if (visible and interactive and progress >= 1) try c.control(key, tile, true) else .{};
         if (visible) {
             if (v.hovered or v.focused or inspected) try c.box(tile, 7, c.palette.surface_hover);
-            try paintToolStatus(f, key, tile, tm, info, status, e.Status, g.live);
+            if (delegation) {
+                const fold = if (s.inspected.get(key)) |tw| tw.value else 0;
+                try agentHeading(f, key, tile, agentIdentity(tm), @floatCast(fold));
+            } else try paintToolStatus(f, key, tile, &tm.motion, info, status, e.Status, g.live);
         }
         y += reveal.heightWithSlide(c, tile.h, 6);
         if (inspected or v.clicked) {
-            const details = try inspectionHeight(f, g, key, rect(tile.x + 26, y, tile.w - 36, 0), e, info, v.clicked);
+            const details = try inspectionHeight(f, key, rect(tile.x + 26, y, tile.w - 36, 0), e, info, v.clicked, if (delegation) active else null, false);
             y += details;
             extra += details;
         }
@@ -2206,6 +2222,237 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
     }
     return extra;
 }
+// A delegation is a nested conversation. Its controls use the entry's key,
+// never the parent's live actions, interrupt target or timeline offsets.
+fn agentHeading(f: *b.Frame, key: u64, r: b.R, identity: agents.Identity, progress: f32) !void {
+    const c = f.c;
+    if (r.intersect(c.layer.clip).isEmpty()) return;
+    const runtime = b.fallback(identity.runtime, f.thread.Runtime);
+    const name = b.fallback(identity.title, assistantName(b.p.canonicalRuntimeId(runtime)) orelse f.s.tr("Subagent", "子智能体"));
+    const status = switch (identity.status) {
+        .running => f.s.tr("Running", "运行中"),
+        .waiting => f.s.tr("Waiting", "等待中"),
+        .completed => f.s.tr("Completed", "已完成"),
+        .failed => f.s.tr("Failed", "失败"),
+        .interrupted => f.s.tr("Interrupted", "已中断"),
+    };
+    const ink = switch (identity.status) {
+        .running => c.palette.run_accent,
+        .waiting => c.palette.wait_accent,
+        .failed => c.palette.fail_accent,
+        else => c.palette.text_muted,
+    };
+    const cy = r.y + r.h / 2;
+    const slot = rect(r.x + 2, cy - 10, 20, 20);
+    const live = identity.status == .running;
+    const moving = live and b.isAnimatingRun(f, f.run) and !c.scheduler.reduce_motion;
+    if (live) try agents.paintSubagentAvatar(f, slot, runtime, moving) else try agents.paintBrand(c, runtime, b.live_shimmer.centered(slot, 13.5));
+    const state_w = @min(@max(0, r.w * 0.38), 3 + try b.textWidth(c, status, 12, .regular));
+    const state_x = r.right() - 22 - state_w;
+    const name_w = @min(@max(0, state_x - r.x - 34), 2 + try b.textWidth(c, name, 12.5, .semibold));
+    try c.labelWeight(rect(r.x + 27, r.y, name_w, r.h), name, 12.5, .semibold, c.palette.text, false);
+    var x = r.x + 27 + name_w;
+    if (identity.model.len > 0 and state_x - x > 60)
+        try meta(f, &x, rect(r.x, r.y, state_x - r.x - 8, r.h), identity.model, c.palette.text_subtle);
+    try traceText(f, b.keyId(key, "state"), rect(state_x, r.y, state_w, r.h), status, 12, .regular, ink, moving or (!live and !c.scheduler.reduce_motion and identity.status != .waiting), moving);
+    try b.live_shimmer.paintChevron(c, rect(r.right() - 16, cy - 6, 12, 12), progress);
+}
+
+fn childDisclosure(f: *b.Frame, key: u64, initial: bool, clicked: bool) !struct { open: bool, progress: f32 } {
+    const choices = &f.s.timeline.step_choice;
+    var open = choices.get(key) orelse initial;
+    if (clicked) {
+        open = !open;
+        try choices.put(f.s.allocator, key, open);
+        f.c.requestFrame();
+    }
+    const progress = try f.c.tween(b.keyId(key, "child.fold"), if (open) 1 else 0, if (open) 0.24 else 0.19, if (open) .disclosureOpen else .easeInOutCubic);
+    return .{ .open = open, .progress = progress };
+}
+
+fn agentIdentity(tm: *const CachedToolMeta) agents.Identity {
+    return .{ .runtime = tm.agent_runtime, .title = tm.target, .model = tm.agent_model, .status = tm.agent_status };
+}
+
+// The drawer can list a long history. It shares the timeline's metadata
+// and only decodes individual step payloads for expanded conversations.
+pub const AgentSource = union(enum) {
+    parsed: agents.SubagentData,
+    row: struct { entry: b.p.Entry, active: bool },
+
+    pub fn identity(self: AgentSource, f: *b.Frame) !agents.Identity {
+        return switch (self) {
+            .parsed => |data| agents.identity(f.c.temp(), data),
+            .row => |item| agentIdentity(try cachedToolMeta(f, f.c.temp(), item.entry, item.active)),
+        };
+    }
+};
+
+pub fn agentCard(f: *b.Frame, key: u64, r: b.R, source: AgentSource, header: agents.Identity, open: *bool) !f32 {
+    const c = f.c;
+    const head = rect(r.x, r.y, r.w, 32);
+    const hit = try c.control(key, head, true);
+    if (hit.clicked) {
+        open.* = !open.*;
+        c.requestFrame();
+    }
+    const p = try c.tween(b.keyId(key, "expand"), if (open.*) 1 else 0, if (open.*) 0.24 else 0.19, if (open.*) .disclosureOpen else .easeInOutCubic);
+    if (hit.hovered or (hit.focused and c.focus_visible)) try c.box(head, 7, c.palette.surface_hover);
+    try agentHeading(f, key, head, header, p);
+    if (p <= 0) return head.h;
+    const body = rect(r.x + 4, head.bottom(), @max(1, r.w - 8), 0);
+    const reveal = try ToolReveal.begin(c, body, p);
+    defer reveal.end(c);
+    const data = switch (source) {
+        .parsed => |data| data,
+        .row => |item| try agents.conversation(f, c.temp(), item.entry, item.active, true),
+    };
+    return head.h + reveal.height(c, try agentBody(f, key, body, data));
+}
+
+fn agentProse(f: *b.Frame, key: u64, r: b.R, text: []const u8, live: bool, final: bool) !f32 {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const pacer = try paced(f, .{ .key = key, .start = 0, .end = 0, .live = live }, text);
+    const doc = try document(f, key, text[0..pacer.shown]);
+    const reveal = revealFor(f, pacer, r.y < c.layer.clip.bottom());
+    const height = try render.paintProse(f, key, doc, r, true, &s.markdown, f.s.chat_font_size, c.palette.text, .{ .reveal = reveal });
+    if (!final or live) return height;
+    const id = w.childId(key, b.id("message.copy"));
+    const area = rect(r.right() - 24, r.y + height + 2, 24, 24);
+    const copy = try c.control(id, area, true);
+    if (copy.clicked) try f.emit(.{ .copy_text = text });
+    const copied = try render.copyFeedback(c, &s.markdown, id, copy.clicked);
+    const show = copied or rect(r.x, r.y, r.w, height + 26).contains(c.pointer) or (c.focus_visible and copy.focused);
+    const opacity = try c.tween(b.keyId(id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
+    if (opacity > 0.01) try paintMessageAction(f, copy, area, if (copied) w.IconId.check else w.IconId.copy, f.s.tr("Copy", "复制"), opacity);
+    return height + 26;
+}
+
+fn agentSteps(f: *b.Frame, key: u64, r: b.R, data: agents.SubagentData) !f32 {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const running = data.status == .running;
+    var height: f32 = 0;
+    // Do not replay history when opening the drawer. Only a newly appended
+    // step in a continuously visible conversation gets the arrival animation.
+    const seen = try c.memory(b.keyId(key, "child.seen"));
+    const continuing = seen.index != 0 and c.serial -% seen.index <= 1;
+    const previous = seen.first;
+    seen.index = @intCast(c.serial);
+    seen.first = data.step_count;
+    for (data.steps, 0..) |step, i| {
+        const e = step.entry;
+        const ordinal = (data.step_count -| data.steps.len) + i;
+        const id = if (e.ID.len > 0) b.keyId(key, e.ID) else w.childId(key, ordinal);
+        const last = i + 1 == data.steps.len;
+        const live = running and e.EndedAt.len == 0 and Status.from(e, last) == .running;
+        const y = r.y + height;
+        if (b.same(e.Kind, "reasoning")) {
+            const head = rect(r.x, y, r.w, 24);
+            const hit = try c.control(id, head, true);
+            const fold = try childDisclosure(f, id, live or !f.s.auto_fold, hit.clicked);
+            const g = Segment{ .key = id, .start = 0, .end = 1, .kind = .reasoning, .notes = 1, .live = live, .duration_us = elapsed(e.StartedAt, e.EndedAt) };
+            height += try reasoningBody(f, g, head, head, hit, fold.open, fold.progress, e);
+            height += 4;
+            continue;
+        }
+        if (b.same(e.Kind, "assistant")) {
+            if (e.Text.len > 0) height += 8 + try agentProse(f, id, rect(r.x, y + 4, r.w, 0), e.Text, live, false);
+            continue;
+        }
+        const row_r = rect(r.x + 18, y, @max(1, r.w - 20), 28);
+        const visible = !row_r.intersect(c.layer.clip).isEmpty();
+        const inspected = s.inspected.contains(id);
+        if (!visible and !inspected) {
+            height += row_r.h;
+            continue;
+        }
+        const motion = (try s.child_tools.getOrPutValue(f.s.allocator, id, .{})).value_ptr;
+        if (continuing and running and ordinal >= previous and motion.seen == 0 and motionAllowed(f) and !c.scheduler.reduce_motion)
+            motion.arrival = c.now;
+        const progress = if (motion.arrival) |at| (ToolArrival{ .group = key, .at = at }).progress(c.now) else 1;
+        if (progress < 1) c.animate() else motion.arrival = null;
+        const hit: w.Interaction = if (visible and progress >= 1) try c.control(id, row_r, true) else .{};
+        {
+            const reveal = try ToolReveal.begin(c, row_r, progress);
+            defer reveal.end(c);
+            if (visible) {
+                if (hit.hovered or hit.focused or inspected) try c.box(row_r, 7, c.palette.surface_hover);
+                var status = Status.from(e, live);
+                if (status == .running and !live) status = if (data.status == .completed or e.EndedAt.len > 0) .complete else .stopped;
+                try paintToolStatus(f, id, row_r, motion, step.tool, status, e.Status, live);
+            }
+            height += reveal.heightWithSlide(c, row_r.h, 6);
+        }
+        if (inspected or hit.clicked) {
+            height += try inspectionHeight(f, id, rect(row_r.x + 26, r.y + height, @max(1, row_r.w - 36), 0), e, step.tool, hit.clicked, null, true);
+        }
+    }
+    return height;
+}
+
+fn agentBody(f: *b.Frame, key: u64, r: b.R, input: agents.SubagentData) !f32 {
+    const c = f.c;
+    const data = try agents.withHistory(f, input);
+    const live = data.status == .running;
+    var height: f32 = 6;
+    if (data.prompt.len != 0) {
+        const prompt = b.p.Entry{ .Kind = "user", .Text = data.prompt };
+        height += try userBubble(f, b.keyId(key, "prompt"), rect(r.x, r.y + height, r.w, 0), prompt, true);
+        height += 16;
+    }
+    const work = b.keyId(key, "work");
+    var g = Segment{ .key = work, .start = 0, .end = data.steps.len, .live = live, .expandable = data.steps.len > 0 };
+    for (data.steps) |step| {
+        if (b.same(step.entry.Kind, "reasoning")) {
+            g.notes += 1;
+        } else if (!b.same(step.entry.Kind, "assistant")) {
+            g.calls += 1;
+            g.edits += @intFromBool(step.tool.category == .edit);
+        }
+    }
+    const duration = elapsed(data.started_at, data.ended_at);
+    if (data.step_count > data.steps.len) {
+        const hint = try std.fmt.allocPrint(c.temp(), "{s}{d}{s}{d}{s}", .{ f.s.tr("", "共 "), data.step_count, f.s.tr(" steps · ", " 步 · 可查看 "), data.steps.len, f.s.tr(" available", " 步") });
+        try c.label(rect(r.x, r.y + height, r.w, 22), hint, 11.5, c.palette.text_subtle, false);
+        height += 22;
+    }
+    if (data.steps.len > 0 or duration > 0) {
+        const head = rect(r.x, r.y + height, r.w, 32);
+        const clicked = g.expandable and (try c.control(work, head, true)).clicked;
+        const fold = try childDisclosure(f, work, live or !f.s.auto_fold or data.summary.len == 0, clicked);
+        const seconds = if (duration > 0) @divTrunc(duration, 1000000) else null;
+        try turnLine(f, g, head, b.fallback(data.runtime, f.thread.Runtime), seconds, fold.progress);
+        height += head.h;
+        if (g.expandable and fold.progress > 0) {
+            const body = rect(r.x, r.y + height, r.w, 0);
+            const reveal = try ToolReveal.begin(c, body, fold.progress);
+            defer reveal.end(c);
+            height += reveal.height(c, 4 + try agentSteps(f, work, body, data));
+        }
+        height += 8;
+    }
+    if (data.summary.len > 0) {
+        height += try agentProse(f, b.keyId(key, "reply"), rect(r.x, r.y + height, r.w, 0), data.summary, live, true);
+    } else if (data.prompt.len == 0 and data.steps.len == 0 and duration == 0) {
+        const hint = if (live) f.s.tr("Waiting for output…", "等待子智能体输出…") else f.s.tr("No output", "无输出");
+        try c.label(rect(r.x, r.y + height, r.w, 24), hint, 12, c.palette.text_subtle, false);
+        height += 24;
+    }
+    if (agents.childThread(f, data.thread_id)) |th| {
+        const caption = f.s.tr("Open conversation", "打开子会话");
+        const width = @min(r.w, 24 + try b.textWidth(c, caption, 12.5, .medium));
+        const hit = try w.button(c, b.keyId(key, "open_thread"), rect(r.x, r.y + height, width, 26), .{ .label = caption, .variant = .ghost });
+        if (hit.clicked) {
+            try f.emit(.{ .select_thread = .{ .project = th.ProjectID, .thread = th.ID } });
+            f.s.subagent_drawer.open = false;
+        }
+        height += 28;
+    }
+    return height + 6;
+}
+
 fn startsReasoningBody(text: []const u8) bool {
     if (text.len == 0) return false;
     const n = std.unicode.utf8ByteSequenceLength(text[0]) catch return false;
@@ -2499,6 +2746,12 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const open = stepOpen(f, g);
     // prepare() steps the fold tween, so the paint and the tail measure read the same value.
     const progress = s.turnFoldProgress(g.key, open);
+    return reasoningBody(f, g, r, head, hit, open, progress, null);
+}
+
+fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction, open: bool, progress: f32, child: ?b.p.Entry) !f32 {
+    const c = f.c;
+    const s = &f.s.timeline;
     const label = if (g.live) f.s.tr("Thinking…", "思考中") else if (g.duration_us >= 1000000) try timeLabel(f, @divTrunc(g.duration_us, 1000000), "Thought for", "思考了") else f.s.tr("Thought", "已思考");
     const caption = if (g.notes > 1) try std.fmt.allocPrint(c.temp(), "{s} · {d} {s}", .{ label, g.notes, f.s.tr("notes", "段") }) else label;
     if (hit.hovered or (c.focus_visible and hit.focused)) try c.box(head, 6, b.ui.theme.withAlpha(c.palette.text, 0.035));
@@ -2516,13 +2769,13 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const chevron = rect(r.x + width + 34, r.y + 6.25, 11.5, 11.5);
     try b.live_shimmer.paintChevron(c, chevron, progress);
     if (!open or progress < 0.85) {
-        const title = try reasoningPreview(f, f.store.timeline[if (g.live) g.end - 1 else g.start]);
+        const title = try reasoningPreview(f, child orelse f.store.timeline[if (g.live) g.end - 1 else g.start]);
         const opacity = std.math.clamp((1 - progress) * 1.45, 0, 1);
         const preview_shift = progress * 4;
         try c.label(rect(chevron.right() + 6 + preview_shift, r.y, @max(0, head.right() - chevron.right() - 8 - preview_shift), 24), title, 12, b.ui.theme.withAlpha(c.palette.text_subtle, c.palette.text_subtle[3] * opacity), false);
     }
     if (progress <= 0.001) return head.h;
-    const src = try reasoningSource(f, g);
+    const src = if (child) |entry| try normalizeReasoningMarkdown(c.temp(), entry.Text) else try reasoningSource(f, g);
     const p = try paced(f, g, src);
     const opts = render.ProseOptions{ .reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()), .line_height = 1.58 };
     const doc = try document(f, g.key, src[0..p.shown]);
@@ -3578,7 +3831,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             arrival_key = null;
             _ = s.arrival_times.remove(key);
             const blocks_before = c.selection.state.blocks.items.len;
-            h = try userBubble(f, key, r, e);
+            h = try userBubble(f, key, r, e, false);
             try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, e.Text, blocks_before);
             try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         } else if (segment.kind == .plan) {
@@ -4179,6 +4432,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         while (doc_it.next()) |d| d.doc.deinit();
         s.docs.clearRetainingCapacity();
         s.tool_cache.clearRetainingCapacity();
+        s.child_tools.clearRetainingCapacity();
         _ = s.tool_cache_arena.reset(.free_all);
         s.markdown.clearFragments(f.s.allocator);
         s.markdown.source_blocks.clearRetainingCapacity();

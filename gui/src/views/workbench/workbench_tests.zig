@@ -82,6 +82,117 @@ test "branch resolution distinguishes detached, remote, unborn and conflicting r
     try expect(!detached.isCurrent(.{ .name = "abc1234", .current = true }));
 }
 
+test "inline and drawer subagents render the same conversation with independent controls" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    f.state.auto_fold = true;
+    f.state.language = .zh_CN;
+    f.t.ctx.palette = b.ui.theme.palette(.spring_missive, false);
+    const payload =
+        \\{"title":"检查渲染逻辑","executorAgent":"codex","model":"gpt-6.2-astra","prompt":"检查子智能体与主会话是否使用了相同的消息样式。","_steps":[
+        \\{"id":"think","type":"thinking","text":"**检查布局** 和间距","status":"completed"},
+        \\{"id":"read","tool":"Read","arguments":{"file_path":"gui/chat.zig"},"output":"read output","status":"completed"},
+        \\{"id":"edit","tool":"Edit","target":"chat.zig","status":"completed"}],
+        \\"output":"完成了 **界面检查**，结果如下。\n\n- 状态和正文对齐\n- 支持 \u0060Markdown\u0060"}
+    ;
+    const rows = [_]b.p.Entry{.{ .ID = "child", .Seq = 1, .Kind = "tool", .Title = "Agent", .Text = payload, .Status = "completed" }};
+    try f.apply(&rows, false, &.{});
+    try f.start();
+    const group = b.chat.entryKey("t", rows[0]);
+    const tile = b.w.childId(group, b.id("trace.step"));
+    const inline_id = b.keyId(tile, "agent");
+    const work = b.keyId(inline_id, "work");
+    try f.click(group);
+    const pos = try f.region(tile);
+    try f.click(tile);
+    const header = try f.region(work);
+    try expect(header.y >= pos.bottom());
+    try expectLabel(&f, pos, "检查渲染逻辑", 12.5, .semibold);
+    const copy = b.w.childId(b.keyId(inline_id, "reply"), b.id("message.copy"));
+    const folded = try f.region(copy);
+    try f.click(work);
+    try expect((try f.region(copy)).y > folded.y);
+    try f.click(b.keyId(work, "read"));
+    try expectFontLabel(&f, f.state.content_rect, "read output", 12.5, .regular, true);
+    try f.click(b.id("header.subagents"));
+    try f.t.advance(320);
+    const drawer = b.w.childId(b.id("subagent.drawer.item"), group);
+    try f.click(drawer);
+    const other = b.keyId(drawer, "work");
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(other, "read")));
+    try f.click(other);
+    try f.click(b.keyId(other, "think"));
+    try expect(f.state.timeline.step_choice.get(b.keyId(other, "think")).?);
+    try expect(!f.state.timeline.step_choice.contains(b.keyId(work, "think")));
+    try expect(!f.state.timeline.inspected.contains(b.keyId(other, "read")));
+    try expect(f.state.timeline.inspected.contains(b.keyId(work, "read")));
+    try f.click(b.w.childId(b.keyId(drawer, "reply"), b.id("message.copy")));
+    try strings("完成了 **界面检查**，结果如下。\n\n- 状态和正文对齐\n- 支持 `Markdown`", (try f.one()).copy_text);
+}
+
+test "worker drawer scopes history to the delegated run and opens its actual conversation" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    f.state.auto_fold = true;
+    const history = [_]b.p.Entry{
+        .{ .ID = "q", .Kind = "user", .RunID = "worker-1", .Text = "Review the implementation" },
+        .{ .ID = "read", .Kind = "tool", .RunID = "worker-1", .Title = "Read", .Text = "src/main.zig", .Status = "completed" },
+        .{ .ID = "a", .Kind = "assistant", .RunID = "worker-1", .Text = "Final **result**." },
+        .{ .ID = "b", .Kind = "assistant", .RunID = "worker-2", .Text = "Other branch." },
+    };
+    const worker = b.p.Thread{ .ID = "child", .ProjectID = "p", .Runtime = "pi" };
+    const task = b.p.Task{ .ID = "task", .SourceThreadID = "t", .WorkerThreadID = "child", .WorkerRunID = "worker-1", .State = "completed" };
+    var snap = b.p.Snapshot{ .Projects = &projects, .Threads = &.{ threads[0], worker }, .Tasks = &.{task}, .ExtraTimelines = .{} };
+    defer snap.ExtraTimelines.?.map.deinit(a);
+    try snap.ExtraTimelines.?.map.put(a, "child", .{ .Entries = &history });
+    try f.applyData(snap);
+    try f.start();
+    try f.click(b.id("header.subagents"));
+    try f.t.advance(350);
+    const key = b.keyId(b.keyId(b.id("subagent.worker"), "t"), "task");
+    try f.click(key);
+    try f.click(b.w.childId(b.keyId(key, "reply"), b.id("message.copy")));
+    try strings("Final **result**.", (try f.one()).copy_text);
+    try f.click(b.keyId(key, "open_thread"));
+    const nav = (try f.one()).select_thread;
+    try strings("child", nav.thread);
+    try strings("p", nav.project);
+}
+
+test "concurrent child stays live through parent prose and settles on the matching wait result" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.ctx.scheduler.reduce_motion = true;
+    f.state.language = .zh_CN;
+    f.store.connected = true;
+    const rows = [_]b.p.Entry{
+        .{ .Seq = 1, .Kind = "input", .RunID = "run", .Text = "Review the code" },
+        .{ .Seq = 2, .Kind = "tool", .RunID = "run", .Title = "collab:spawnAgent", .Status = "completed", .Text =
+        \\{"prompt":"Review","receiverThreadIds":["a"],"agentsStates":{"a":{"status":"running"}}}
+        },
+        .{ .Seq = 3, .Kind = "assistant", .RunID = "run", .Text = "Continuing the main task." },
+        .{ .Seq = 4, .Kind = "tool", .RunID = "run", .Title = "collab:wait", .Status = "completed", .Text =
+        \\{"agentsStates":{"a":{"status":"completed","message":"Finished."}}}
+        },
+    };
+    try f.apply(rows[0..3], true, &.{});
+    const id = b.chat.entryKey("t", rows[1]);
+    const tile = b.w.childId(id, b.id("trace.step"));
+    try f.start();
+    try f.state.timeline.step_choice.put(a, id, true);
+    try f.t.frame();
+    try expectLabel(&f, try f.region(tile), "运行中", 12, .regular);
+    try f.click(tile);
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try eq(@as(usize, 1), f.store.timeline_agent_count);
+    try expectLabel(&f, try f.region(tile), "已完成", 12, .regular);
+    try f.click(b.w.childId(b.keyId(b.keyId(tile, "agent"), "reply"), b.id("message.copy")));
+    try strings("Finished.", (try f.one()).copy_text);
+}
+
 const Fixture = struct {
     state: b.WorkbenchState,
     store: b.Store,

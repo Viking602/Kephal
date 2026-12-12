@@ -7,7 +7,10 @@ const A = std.mem.Allocator;
 const V = std.json.Value;
 
 pub const Status = enum { running, waiting, completed, failed, interrupted };
-pub const ChildStep = struct { tool: t.ToolInfo, status: []const u8 };
+pub const ChildStep = struct {
+    entry: b.p.Entry,
+    tool: t.ToolInfo,
+};
 pub const SubagentData = struct {
     runtime: []const u8,
     role: []const u8,
@@ -18,6 +21,10 @@ pub const SubagentData = struct {
     steps: []const ChildStep,
     prompt: []const u8,
     summary: []const u8,
+    started_at: []const u8 = "",
+    ended_at: []const u8 = "",
+    thread_id: []const u8 = "",
+    run_id: []const u8 = "",
 };
 
 fn runtimeFrom(e: b.p.Entry, model: []const u8) []const u8 {
@@ -32,13 +39,13 @@ fn runtimeFrom(e: b.p.Entry, model: []const u8) []const u8 {
 
 fn statusOf(status: []const u8, live: bool) Status {
     if (b.contains(status, "fail") or b.contains(status, "error") or b.contains(status, "declin")) return .failed;
-    if (t.oneOf(status, &.{ "interrupted", "cancelled", "canceled", "shutdown", "stopped" })) return .interrupted;
-    if (std.ascii.startsWithIgnoreCase(status, "completed") or t.oneOf(status, &.{ "done", "success", "finished" })) return .completed;
+    if (t.oneOf(status, &.{ "interrupted", "cancelled", "canceled", "shutdown", "stopped", "aborted" })) return .interrupted;
+    if (std.ascii.startsWithIgnoreCase(status, "completed") or t.oneOf(status, &.{ "done", "complete", "success", "succeeded", "finished" })) return .completed;
     if (live) {
         if (t.oneOf(status, &.{ "queued", "ready", "pending", "blocked", "waiting", "human_wait", "awaiting_human", "needs_reconcile" })) return .waiting;
         return .running;
     }
-    if (t.oneOf(status, &.{ "running", "in_progress", "pendingInit" })) return .interrupted;
+    if (t.oneOf(status, &.{ "running", "in_progress", "pendingInit", "streaming", "active" })) return .interrupted;
     return .completed;
 }
 
@@ -55,49 +62,276 @@ fn output(v: V, depth: usize) []const u8 {
     };
 }
 
+fn childStep(a: A, item: V) !ChildStep {
+    const kind = t.string(item, &.{ "kind", "type" });
+    const name = t.string(item, &.{ "tool", "name", "title" });
+    const thinking = t.oneOf(kind, &.{ "reasoning", "thinking", "thought" }) or t.oneOf(name, &.{ "reasoning", "thinking", "think" });
+    const message = t.oneOf(kind, &.{ "assistant", "message", "reply" });
+    const target = if (item == .string) item.string else t.string(item, &.{ "target", "text", "description", "content", "summary" });
+    const args = t.field(item, &.{ "arguments", "input", "args" });
+    const args_raw = if (args == .null) "" else if (args == .string) args.string else try std.json.Stringify.valueAlloc(a, args, .{});
+    const code = t.field(item, &.{"exitCode"});
+    const entry = b.p.Entry{
+        .ID = t.string(item, &.{ "id", "toolCallId", "callId" }),
+        .Kind = if (thinking) "reasoning" else if (message) "assistant" else "tool",
+        .Title = name,
+        .Text = if (thinking or message) b.fallback(target, args_raw) else b.fallback(args_raw, t.string(item, &.{"text"})),
+        .OutputHead = output(t.field(item, &.{ "outputHead", "output", "result", "response", "error" }), 0),
+        .OutputTail = t.string(item, &.{"outputTail"}),
+        .Status = t.string(item, &.{ "status", "state" }),
+        .StartedAt = t.string(item, &.{"startedAt"}),
+        .EndedAt = t.string(item, &.{ "endedAt", "finishedAt" }),
+        .ExitCode = if (code == .integer) code.integer else null,
+    };
+    var semantic = try t.classifyIn(a, entry);
+    semantic.target = b.fallback(semantic.target, t.preview(target));
+    return .{ .entry = entry, .tool = semantic };
+}
+
+/// Some providers wrap the child state inside the tool's result. The outer
+/// completion acknowledges the spawn and need not mean the child is finished.
+fn childrenFrom(a: A, value: V, depth: usize) ![]const V {
+    if (depth > 5) return &.{};
+    const children = t.field(value, &.{"subagents"});
+    if (children == .array) return children.array.items;
+    switch (value) {
+        .string => if (std.mem.startsWith(u8, std.mem.trimStart(u8, value.string, " \r\n\t"), "{"))
+            return childrenFrom(a, (try t.payload(a, value.string)).root, depth + 1),
+        .array => for (value.array.items) |part| {
+            const matches = try childrenFrom(a, part, depth + 1);
+            if (matches.len > 0) return matches;
+        },
+        .object => return childrenFrom(a, t.field(value, &.{ "structuredContent", "result", "content", "text" }), depth + 1),
+        else => {},
+    }
+    return &.{};
+}
+
+fn childRecord(a: A, value: V) !V {
+    const children = try childrenFrom(a, value, 0);
+    if (children.len == 1) return children[0];
+    const states = t.field(value, &.{"agentsStates"});
+    if (states == .object and states.object.count() == 1) return states.object.values()[0];
+    return t.field(value, &.{"subagent"});
+}
+
 /// The result borrows the entry and its parsing arena. live describes the enclosing run.
 pub fn parseSubagent(a: A, e: b.p.Entry, live: bool) !SubagentData {
+    return parseAgent(a, e, live, true);
+}
+
+pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !SubagentData {
     const doc = try t.payload(a, e.Text);
     const args = doc.args;
     const target = t.field(args, &.{"target"});
+    const raw_result = b.fallback(e.OutputTail, b.fallback(doc.trailing, e.OutputHead));
+    var child = try childRecord(a, doc.root);
+    if (child == .null) child = try childRecord(a, args);
+    if (child == .null and raw_result.len > 0) child = try childRecord(a, (try t.payload(a, raw_result)).root);
     const mentions = e.Delegations orelse &.{};
     const mention = if (mentions.len == 1) mentions[0] else b.p.AgentMention{};
     const model = b.fallback(t.string(args, &.{ "modelName", "model" }), b.fallback(t.string(target, &.{"model"}), mention.model));
-    const runtime = b.fallback(t.string(args, &.{ "executorAgent", "runtime", "agent_runtime", "executor", "provider", "agent" }), b.fallback(t.string(target, &.{ "executorAgent", "provider", "driverKind" }), mention.agent));
+    const runtime = b.fallback(t.string(args, &.{ "executorAgent", "runtime", "agent_runtime", "executor", "provider", "agent", "runner" }), b.fallback(t.string(target, &.{ "executorAgent", "provider", "driverKind" }), mention.agent));
     const effort = b.fallback(t.string(args, &.{ "effort", "reasoningEffort" }), b.fallback(t.string(t.field(target, &.{"options"}), &.{"effort"}), mention.effort));
-    const prompt = t.string(args, &.{ "prompt", "task", "brief", "message" });
-    const role = b.fallback(t.string(args, &.{ "role", "title", "nickname", "description", "task_name", "name", "agentRole", "agent_type", "TypeName" }), t.shortPath(t.string(args, &.{"agentPath"})));
+    const prompt_fields: []const []const u8 = &.{ "prompt", "task", "brief", "message", "request" };
+    const prompt = b.fallback(t.string(args, prompt_fields), b.fallback(t.string(doc.root, prompt_fields), if (doc.root == .null and b.same(e.Kind, "subagent")) e.Text else ""));
+    const role = b.fallback(t.string(args, &.{ "role", "title", "nickname", "description", "task_name", "name", "agentRole", "agent_type", "TypeName", "subagent_type" }), t.shortPath(t.string(args, &.{"agentPath"})));
     var steps: std.ArrayList(ChildStep) = .empty;
-    const list = t.field(args, &.{ "_steps", "childSteps", "recent_steps", "steps" });
-    if (list == .array) for (list.array.items) |item| {
-        const tool = t.string(item, &.{ "tool", "name", "title" });
-        const target_text = if (item == .string) item.string else t.string(item, &.{ "target", "text", "description" });
-        const arg_value = t.field(item, &.{ "arguments", "input" });
-        const child_raw = if (arg_value == .null) "" else if (arg_value == .string) arg_value.string else try std.json.Stringify.valueAlloc(a, arg_value, .{});
-        var semantic = try t.classifyIn(a, .{ .Kind = "tool", .Title = tool, .Text = child_raw });
-        semantic.target = b.fallback(semantic.target, t.preview(target_text));
-        try steps.append(a, .{ .tool = semantic, .status = t.string(item, &.{ "status", "state" }) });
-    };
-    var summary = output(t.field(args, &.{ "final_summary", "summary", "output", "result", "response" }), 0);
-    if (summary.len == 0) summary = try t.outputText(a, b.fallback(e.OutputTail, b.fallback(doc.trailing, e.OutputHead)));
-    const states = t.field(args, &.{"agentsStates"});
-    if (summary.len == 0 and states == .object) {
-        for (states.object.values()) |state| {
-            summary = output(state, 0);
-            if (summary.len > 0) break;
-        }
+    const step_fields: []const []const u8 = &.{ "_steps", "childSteps", "recent_steps", "steps" };
+    var list = t.field(args, step_fields);
+    if (list != .array) list = t.field(doc.root, step_fields);
+    if (list != .array) list = t.field(child, step_fields);
+    const available = if (list == .array) list.array.items.len else 0;
+    if (include_steps and available > 0) {
+        try steps.ensureTotalCapacity(a, available);
+        for (list.array.items) |item| steps.appendAssumeCapacity(try childStep(a, item));
     }
+    var summary = output(child, 0);
+    if (summary.len == 0) summary = output(t.field(args, &.{ "final_summary", "summary", "output", "result", "response" }), 0);
+    if (summary.len == 0) summary = output(t.field(doc.root, &.{ "result", "output", "error", "contentItems" }), 0);
+    if (summary.len == 0 and child == .null) summary = try t.outputText(a, raw_result);
+    if (summary.len == 0 and doc.root == .null and !b.same(e.Kind, "subagent")) summary = e.Text;
+    const states = t.field(doc.root, &.{"agentsStates"});
+    const receivers = t.field(doc.root, &.{"receiverThreadIds"});
+    const receiver = if (receivers == .array and receivers.array.items.len == 1 and receivers.array.items[0] == .string)
+        receivers.array.items[0].string
+    else if (states == .object and states.object.count() == 1)
+        states.object.keys()[0]
+    else
+        "";
+    const child_state = t.string(child, &.{ "state", "status" });
+    const state = b.fallback(child_state, b.fallback(e.Status, t.string(args, &.{ "status", "state" })));
+    const actual_model = b.fallback(t.string(child, &.{"model"}), b.fallback(model, t.string(doc.root, &.{"model"})));
+    const named = b.fallback(role, t.string(child, &.{ "role", "title", "nickname", "agentNickname" }));
+    const native_spawn = std.ascii.startsWithIgnoreCase(e.Title, "collab:");
     return .{
-        .runtime = b.fallback(runtime, runtimeFrom(e, model)),
-        .role = b.fallback(role, if (t.nameIs(e.Kind, "subagent") and !t.nameIs(e.Title, "subagent")) e.Title else t.preview(prompt)),
-        .model = model,
-        .effort = effort,
-        .status = statusOf(b.fallback(e.Status, t.string(args, &.{ "status", "state" })), live and e.EndedAt.len == 0),
-        .step_count = @max(steps.items.len, t.number(args, &.{ "_stepCount", "step_count", "childCount" })),
+        .runtime = b.fallback(t.string(child, &.{ "agent", "runtime" }), b.fallback(runtime, runtimeFrom(e, actual_model))),
+        .role = b.fallback(named, if (t.nameIs(e.Kind, "subagent") and !t.nameIs(e.Title, "subagent")) e.Title else t.preview(prompt)),
+        .model = actual_model,
+        .effort = b.fallback(t.string(child, &.{"effort"}), b.fallback(effort, t.string(doc.root, &.{"reasoningEffort"}))),
+        .status = if ((e.ExitCode orelse 0) != 0 or statusOf(e.Status, true) == .failed)
+            .failed
+        else if (live and native_spawn and receiver.len > 0 and child_state.len == 0 and summary.len == 0)
+            .running
+        else
+            statusOf(state, live and (e.EndedAt.len == 0 or child_state.len > 0)),
+        .step_count = @max(available, t.number(args, &.{ "_stepCount", "step_count", "childCount" })),
         .steps = steps.items,
         .prompt = prompt,
         .summary = summary,
+        .started_at = b.fallback(t.string(child, &.{"startedAt"}), e.StartedAt),
+        .ended_at = b.fallback(t.string(child, &.{ "endedAt", "finishedAt" }), if (native_spawn or child_state.len > 0) "" else e.EndedAt),
+        .thread_id = b.fallback(t.string(child, &.{"threadId"}), b.fallback(t.string(args, &.{ "childThreadId", "workerThreadId" }), receiver)),
+        .run_id = t.string(child, &.{"runId"}),
     };
+}
+
+// Index only wait events, once per changed timeline. Keep row numbers, not
+// parsed strings that could outlive the snapshot or the frame's scratch arena.
+pub const Reports = struct {
+    sources: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    signature: u64 = 0,
+
+    fn key(run: []const u8, id: []const u8) u64 {
+        return b.keyId(b.keyId(b.id("child.report"), run), id);
+    }
+
+    fn records(a: A, row: b.p.Entry) ![]const V {
+        const doc = try t.payload(a, row.Text);
+        const raw = b.fallback(row.OutputTail, b.fallback(doc.trailing, row.OutputHead));
+        return childrenFrom(a, if (raw.len == 0) doc.root else (try t.payload(a, raw)).root, 0);
+    }
+
+    pub fn update(self: *Reports, a: A, temp: A, entries: []const b.p.Entry, start: usize) !void {
+        if (start == 0) self.sources.clearRetainingCapacity() else {
+            var it = self.sources.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* >= start) self.sources.removeByPtr(kv.key_ptr);
+            }
+        }
+        var sig: u64 = 0;
+        for (entries[start..], start..) |row, i| {
+            if (!b.same(row.Kind, "tool")) continue;
+            if (std.ascii.endsWithIgnoreCase(row.Title, "subagent_status") or std.ascii.endsWithIgnoreCase(row.Title, "subagent_wait")) {
+                for (try records(temp, row)) |child| {
+                    const id = t.string(child, &.{"threadId"});
+                    if (id.len > 0) try self.sources.put(a, key(row.RunID, id), i);
+                }
+                sig = b.keyId(b.keyId(b.keyId(sig, row.Text), row.OutputHead), row.OutputTail);
+                continue;
+            }
+            if (!isAgentWait(row.Title)) continue;
+            const states = t.field((try t.payload(temp, row.Text)).root, &.{"agentsStates"});
+            if (states != .object) continue;
+            sig = b.keyId(sig, row.Text);
+            for (states.object.keys(), states.object.values()) |id, state| {
+                if (id.len == 0 or t.string(state, &.{"status"}).len == 0) continue;
+                try self.sources.put(a, key(row.RunID, id), i);
+            }
+        }
+        self.signature = sig;
+    }
+
+    pub fn resolve(self: *const Reports, a: A, entries: []const b.p.Entry, run: []const u8, live: bool, data: *SubagentData) !void {
+        if (data.thread_id.len == 0 or data.status == .failed) return;
+        const index = self.sources.get(key(run, data.thread_id)) orelse return;
+        if (index >= entries.len) return;
+        const states = t.field((try t.payload(a, entries[index].Text)).root, &.{"agentsStates"});
+        const state = if (states == .object) states.object.get(data.thread_id) orelse return else blk: {
+            for (try records(a, entries[index])) |record| {
+                if (b.same(t.string(record, &.{"threadId"}), data.thread_id)) break :blk record;
+            }
+            return;
+        };
+        data.status = statusOf(t.string(state, &.{ "status", "state" }), live);
+        data.summary = b.fallback(output(state, 0), data.summary);
+        data.ended_at = b.fallback(t.string(state, &.{ "endedAt", "finishedAt" }), data.ended_at);
+    }
+};
+
+pub fn conversation(f: *b.Frame, a: A, e: b.p.Entry, live: bool, detailed: bool) !SubagentData {
+    var data = try parseAgent(a, e, live, detailed);
+    try f.s.timeline.agent_reports.resolve(a, f.store.timeline, e.RunID, live, &data);
+    return data;
+}
+
+pub fn childThread(f: *b.Frame, id: []const u8) ?b.p.Thread {
+    if (id.len == 0 or b.same(id, f.store.active_thread)) return null;
+    for (f.snap.Threads orelse &.{}) |th| {
+        if (b.same(th.ID, id)) return th;
+    }
+    return null;
+}
+
+fn workerData(f: *b.Frame, task: b.p.Task) SubagentData {
+    const worker = childThread(f, task.WorkerThreadID);
+    var data = SubagentData{
+        .runtime = if (worker) |th| th.Runtime else "",
+        .role = b.fallback(task.Title, if (worker) |th| th.Title else f.s.tr("Worker", "子智能体")),
+        .model = if (worker) |th| th.Model else "",
+        .effort = "",
+        .status = if (activeTask(task)) .running else statusOf(task.State, t.oneOf(task.State, &.{ "queued", "ready", "blocked", "waiting", "pending", "human_wait" })),
+        .prompt = b.fallback(task.Request, task.Contract),
+        .summary = task.Detail,
+        .step_count = 0,
+        .steps = &.{},
+        .thread_id = task.WorkerThreadID,
+        .run_id = task.WorkerRunID,
+    };
+    for (f.snap.Runs orelse &.{}) |run| {
+        if (run.ID.len > 0 and b.same(run.ID, data.run_id) and b.same(run.ThreadID, data.thread_id)) {
+            data.started_at = run.StartedAt;
+            data.ended_at = run.FinishedAt;
+            data.prompt = b.fallback(data.prompt, run.Input);
+            data.summary = b.fallback(run.Detail, data.summary);
+            data.status = statusOf(run.State, run.FinishedAt.len == 0);
+            break;
+        }
+    }
+    return data;
+}
+
+// A worker can be reused. Only the requested run may contribute a prompt,
+// tool traces or a reply. Keep the native entry intact for output/diff views.
+pub fn withHistory(f: *b.Frame, input: SubagentData) !SubagentData {
+    if (input.run_id.len == 0 or input.thread_id.len == 0 or b.same(input.thread_id, f.store.active_thread)) return input;
+    const other = f.snap.ExtraTimelines orelse return input;
+    const history = other.map.get(input.thread_id) orelse return input;
+    const entries = history.Entries orelse return input;
+    const a = f.c.temp();
+    var data = input;
+    var rows: std.ArrayList(ChildStep) = .empty;
+    for (entries) |e| {
+        if (!b.same(e.RunID, input.run_id)) continue;
+        if (b.same(e.Kind, "user")) {
+            data.prompt = b.fallback(e.Text, data.prompt);
+        } else if (t.oneOf(e.Kind, &.{ "assistant", "reasoning", "tool", "subagent", "trace" })) {
+            try rows.append(a, .{ .entry = e, .tool = try t.classifyIn(a, e) });
+        }
+    }
+    if (rows.getLastOrNull()) |last| {
+        if (b.same(last.entry.Kind, "assistant") and last.entry.Text.len != 0) {
+            data.summary = last.entry.Text;
+            _ = rows.pop();
+        }
+    }
+    if (rows.items.len >= data.steps.len) {
+        data.steps = rows.items;
+        data.step_count = @max(data.step_count, rows.items.len);
+    }
+    return data;
+}
+
+fn drawerConversation(f: *b.Frame, key: u64, r: b.R, source: b.chat.AgentSource) !?f32 {
+    const d = &f.s.subagent_drawer;
+    const header = try source.identity(f);
+    if (!matchesRunner(d.runner_filter, b.fallback(header.runtime, f.thread.Runtime)) or !matchesStatus(d.status_filter, header.status)) return null;
+    var expanded = d.expanded.contains(key);
+    const height = try b.chat.agentCard(f, key, r, source, header, &expanded);
+    if (expanded != d.expanded.contains(key)) {
+        if (expanded) try d.expanded.put(f.s.allocator, key, {}) else _ = d.expanded.remove(key);
+    }
+    return height;
 }
 
 pub const BrandList = struct {
@@ -117,9 +351,11 @@ pub const BrandList = struct {
 };
 
 pub fn paintBrand(c: *b.C, runtime: []const u8, area: b.R) !void {
+    if (area.intersect(c.layer.clip).isEmpty()) return;
     if (runtime.len == 0) return b.live_shimmer.paintGlyph(c, .bot, area, c.palette.icon_muted);
+    const before = c.scene.items.items.len;
     try c.runtimeBrand(runtime, area, null);
-    c.scene.items.items[c.scene.items.items.len - 1].i.rect = c.pixels(area);
+    if (c.scene.items.items.len > before) c.scene.items.items[c.scene.items.items.len - 1].i.rect = c.pixels(area);
 }
 
 pub fn paintSubagentAvatar(f: *b.Frame, slot: b.R, runtime: []const u8, moving: bool) !void {
@@ -149,92 +385,23 @@ pub fn paintSubagentAvatar(f: *b.Frame, slot: b.R, runtime: []const u8, moving: 
     }
 }
 
-pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, open: *bool, mode: enum { standalone, inspection }) !f32 {
-    const c = f.c;
-    const data = try parseSubagent(c.temp(), e, live);
-    const runtime = b.fallback(data.runtime, f.thread.Runtime);
-    const running = data.status == .running;
-    const animated = running and b.isAnimatingRun(f, f.run) and !rect(r.x, r.y, r.w, 40).intersect(c.layer.clip).isEmpty();
-    const failed = data.status == .failed;
-    const p = c.palette;
-    if ((try c.control(key, rect(r.x, r.y, r.w, 40), true)).clicked) {
-        open.* = !open.*;
-        c.requestFrame();
-    }
-    // An inline tool owns the closing animation. Preserve its full height until it unmounts.
-    const expanded = mode == .inspection or open.*;
-    const children = data.steps[data.steps.len -| 6..];
-    const body_x = r.x + 33;
-    const body_w = @max(1, r.w - 45);
-    const prompt_h: f32 = if (data.prompt.len > 0) 26 else 0;
-    const result_y = r.y + 42 + prompt_h + 24 * b.num(children.len);
-    const result_key = b.keyId(key, "result");
-    const result_row = rect(body_x, result_y, body_w, 26);
-    const has_result = expanded and data.summary.len > 0;
-    const result_memory = try c.memory(result_key);
-    if (has_result and (try c.control(result_key, result_row, true)).clicked) {
-        result_memory.index = 1 - result_memory.index;
-        c.requestFrame();
-    }
-    const show_result = has_result and result_memory.index == 1;
-    var layout = try c.text.layoutLines(c.temp(), if (show_result) data.summary else "", .{ .px = 12 * c.scale }, @max(1, body_w - 16) * c.scale, .word, false);
-    defer layout.deinit();
-    const result_h = if (show_result) layout.metrics.height / c.scale + 12 else 0;
-    const height = if (expanded) result_y - r.y + @as(f32, if (has_result) 26 else 0) + result_h + 6 else 40;
-    try b.w.sectionCard(c, rect(r.x, r.y, r.w, height), .{ .radius = 12 });
-    try c.agentTile(runtime, rect(r.x + 9, r.y + 9, 22, 22), running);
-    const status = switch (data.status) {
-        .running => if (f.s.language == .en) try std.fmt.allocPrint(c.temp(), "Running · {d} {s}", .{ data.step_count, if (data.step_count == 1) "step" else "steps" }) else try std.fmt.allocPrint(c.temp(), "运行中 · {d} 步", .{data.step_count}),
-        .waiting => f.s.tr("Waiting", "等待中"),
-        .failed => f.s.tr("Failed", "失败"),
-        .completed => f.s.tr("Completed", "已完成"),
-        .interrupted => f.s.tr("Interrupted", "已中断"),
+pub const Identity = struct {
+    runtime: []const u8,
+    title: []const u8,
+    model: []const u8,
+    status: Status,
+};
+
+pub fn identity(a: A, data: SubagentData) !Identity {
+    return .{
+        .runtime = data.runtime,
+        .title = data.role,
+        .model = if (data.model.len > 0 and data.effort.len > 0)
+            try std.fmt.allocPrint(a, "{s} · {s}", .{ data.model, data.effort })
+        else
+            b.fallback(data.model, data.effort),
+        .status = data.status,
     };
-    const ink = if (running) p.run_accent else if (failed) p.fail_accent else if (data.status == .completed) p.ok_text else p.text_muted;
-    const badge_w = @min(@max(28, r.w * 0.42), try b.textWidth(c, status, 11, .medium) + 27);
-    const sx = r.right() - 28 - badge_w;
-    try c.box(rect(sx, r.y + 9, badge_w, 22), 11, b.ui.theme.withAlpha(ink, 0.13));
-    try b.thinking_orb.paintPhase(f, rect(sx + 3, r.y + 11, 18, 18), runtime, switch (data.status) {
-        .running => .subagent,
-        .waiting => .waiting,
-        .failed => .error_state,
-        .completed => .done,
-        .interrupted => .interrupted,
-    }, animated);
-    try c.labelWeight(rect(sx + 21, r.y, badge_w - 24, 40), status, 11, .medium, ink, false);
-    try c.icon(if (expanded) .chevron_up else .chevron_down, rect(r.right() - 19, r.y + 14, 12, 12), p.icon_muted);
-    var title_end = sx - 6;
-    if ((data.model.len > 0 or data.effort.len > 0) and title_end - r.x > 145) {
-        const chip = if (data.model.len > 0 and data.effort.len > 0) try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ data.model, data.effort }) else b.fallback(data.model, data.effort);
-        const width = @min((title_end - r.x - 40) * 0.55, try b.textWidth(c, chip, 11, .regular) + 14);
-        try b.w.badge(c, rect(title_end - width, r.y + 10, width, 20), chip, .neutral);
-        title_end -= width + 6;
-    }
-    try c.labelWeight(rect(r.x + 39, r.y, title_end - r.x - 39, 40), b.fallback(data.role, f.s.tr("Subagent", "子智能体")), 13, .medium, p.text, false);
-    if (expanded) {
-        var y = r.y + 42;
-        if (prompt_h > 0) {
-            try c.label(rect(body_x, y, body_w, 26), t.firstLine(data.prompt), 12, p.text_muted, false);
-            y += 26;
-        }
-        for (children) |step| {
-            const color = if (b.contains(step.status, "fail")) p.fail_accent else p.icon_muted;
-            try c.icon(step.tool.icon, rect(body_x, y + 5, 14, 14), color);
-            const label = try std.fmt.allocPrint(c.temp(), "{s}  {s}", .{ f.s.tr(step.tool.verb_en, step.tool.verb_zh), step.tool.target });
-            try c.label(rect(body_x + 21, y, body_w - 21, 24), label, 12, p.text, false);
-            y += 24;
-        }
-        if (has_result) {
-            try c.icon(if (show_result) .chevron_down else .chevron_right, rect(body_x, y + 7, 12, 12), p.icon_muted);
-            const title = if (show_result) f.s.tr("Result", "结果") else try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ f.s.tr("Result", "结果"), t.firstLine(data.summary) });
-            try c.labelWeight(rect(body_x + 18, y, body_w - 18, 26), title, 12, .medium, p.text_muted, false);
-        }
-        if (show_result) {
-            try c.box(rect(body_x, result_row.bottom(), body_w, result_h), 8, p.code_bg);
-            try layout.emitGlyphs(c.scene, (body_x + 8) * c.scale, (result_row.bottom() + 6) * c.scale, p.text);
-        }
-    }
-    return height;
 }
 
 pub const RunnerFilter = enum { all, claude, codex, agy, pi, dim, opencode };
@@ -259,7 +426,7 @@ pub const isSubagentEntry = b.p.Entry.isSubagentEntry;
 pub const isPeerMessage = b.p.Entry.isPeerMessage;
 
 pub fn isAgentWait(title: []const u8) bool {
-    return t.oneOf(title, &.{ "wait", "wait_agent", "waitAgent", "collab:wait" });
+    return t.oneOf(title, &.{ "wait", "wait_agent", "collab:wait", "collab:waitAgent", "subagent_wait" });
 }
 
 pub fn activeTask(task: b.p.Task) bool {
@@ -280,9 +447,7 @@ pub fn hasRunningChild(f: *const b.Frame, run: b.p.Run, entries: []const b.p.Ent
     return false;
 }
 
-pub fn isAgentControl(e: b.p.Entry) bool {
-    return b.same(e.Kind, "tool") and (isAgentWait(e.Title) or t.oneOf(e.Title, &.{ "list_agents", "close_agent", "send_input", "taskoutput" }) or isPeerMessage(e));
-}
+pub const isAgentControl = b.p.Entry.isAgentControl;
 
 pub fn countForThread(f: *const b.Frame) usize {
     var count = f.store.timeline_agent_count;
@@ -449,7 +614,10 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     for (runner_opts, 0..) |opt, i| {
         const lbl = f.s.tr(opt.en, opt.zh);
         const pw = 16 + try b.textWidth(c, lbl, 11, .medium);
-        if (fx + pw > panel.right() - 12) break;
+        if (fx + pw > panel.right() - 12 and i > 0) {
+            fx = panel.x + 12;
+            y += 26;
+        }
         const pr = rect(fx, y, pw, 22);
         const hit = try c.control(b.w.childId(b.id("subagent.filter.runner"), i), pr, true);
         if (hit.clicked) {
@@ -469,7 +637,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
         }
     }
     if (runner_active_rect) |sel| {
-        var pill = try c.elasticPillFor(b.id("subagent.filter.runner.pill"), @intFromEnum(d.runner_filter), rect(sel.x - panel.x, sel.y - panel.y, sel.w, sel.h), true, 0.10, c.focus_visible);
+        var pill = try c.elasticPillFor(b.id("subagent.filter.runner.pill"), @backingInt(d.runner_filter), rect(sel.x - panel.x, sel.y - panel.y, sel.w, sel.h), true, 0.10, c.focus_visible);
         pill.x += panel.x;
         pill.y += panel.y;
         try b.ui.glass.paintLiquidActivePill(c, pill, 11, 1);
@@ -495,7 +663,10 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     for (status_opts, 0..) |opt, i| {
         const lbl = f.s.tr(opt.en, opt.zh);
         const pw = 16 + try b.textWidth(c, lbl, 11, .medium);
-        if (fx + pw > panel.right() - 12) break;
+        if (fx + pw > panel.right() - 12 and i > 0) {
+            fx = panel.x + 12;
+            y += 26;
+        }
         const pr = rect(fx, y, pw, 22);
         const hit = try c.control(b.w.childId(b.id("subagent.filter.status"), i), pr, true);
         if (hit.clicked) {
@@ -515,7 +686,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
         }
     }
     if (status_active_rect) |sel| {
-        var pill = try c.elasticPillFor(b.id("subagent.filter.status.pill"), @intFromEnum(d.status_filter), rect(sel.x - panel.x, sel.y - panel.y, sel.w, sel.h), true, 0.10, c.focus_visible);
+        var pill = try c.elasticPillFor(b.id("subagent.filter.status.pill"), @backingInt(d.status_filter), rect(sel.x - panel.x, sel.y - panel.y, sel.w, sel.h), true, 0.10, c.focus_visible);
         pill.x += panel.x;
         pill.y += panel.y;
         try b.ui.glass.paintLiquidActivePill(c, pill, 11, 1);
@@ -552,6 +723,13 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     const tid = f.store.active_thread;
     for (f.snap.Tasks orelse &.{}, 0..) |task, ti| {
         if (tid.len > 0 and !b.same(task.SourceThreadID, tid) and !b.same(task.TargetThreadID, tid) and !b.same(task.WorkerThreadID, tid)) continue;
+        if (task.WorkerThreadID.len != 0 and !b.same(task.WorkerThreadID, tid)) {
+            const data = workerData(f, task);
+            const key = b.keyId(b.keyId(b.id("subagent.worker"), tid), b.fallback(task.ID, task.WorkerThreadID));
+            cy += 8 + (try drawerConversation(f, key, rect(body.x + 2, cy, body.w - 4, 0), .{ .parsed = data }) orelse continue);
+            rendered += 1;
+            continue;
+        }
         const card_r = rect(body.x + 2, cy, body.w - 4, 60);
         if (!card_r.intersect(body).isEmpty()) {
             try b.w.sectionCard(c, card_r, .{ .radius = 10 });
@@ -594,19 +772,10 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
             rendered += 1;
             continue;
         }
-        if (!isSubagentEntry(e)) continue;
-        const live_entry = f.run != null and (e.RunID.len == 0 or b.same(e.RunID, f.run.?.ID));
-        const data = try parseSubagent(c.temp(), e, live_entry);
-        const rt = b.fallback(data.runtime, f.thread.Runtime);
-        if (!matchesRunner(d.runner_filter, rt)) continue;
-        if (!matchesStatus(d.status_filter, data.status)) continue;
-
-        const key = b.w.childId(b.id("subagent.drawer.item"), ei);
-        var exp = d.expanded.contains(key);
-        const card_h = try paintCard(f, key, rect(body.x + 2, cy, body.w - 4, 0), e, live_entry, &exp, .standalone);
-        if (exp != d.expanded.contains(key)) {
-            if (exp) try d.expanded.put(f.s.allocator, key, {}) else _ = d.expanded.remove(key);
-        }
+        if (!isSubagentEntry(e) or isAgentControl(e)) continue;
+        const live_entry = b.chat.activeEntry(f, e, ei);
+        const key = b.w.childId(b.id("subagent.drawer.item"), b.chat.entryKey(tid, e));
+        const card_h = try drawerConversation(f, key, rect(body.x + 2, cy, body.w - 4, 0), .{ .row = .{ .entry = e, .active = live_entry } }) orelse continue;
         // Jump-to-timeline strip right under the card
         const jump_bar = rect(body.x + 2, cy + card_h + 2, body.w - 4, 22);
         const jlbl = f.s.tr("Jump to timeline", "定位到时间线");

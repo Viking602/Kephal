@@ -303,6 +303,88 @@ test "plan wire and markdown formats retain order, terminal states, nested wrapp
     try expect((try tools.classifyIn(alloc, .{ .Text = plan_json })).is_plan_update);
 }
 
+test "child activities preserve every tool and distinguish a spawn from its eventual outcome" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const data = try agents.parseSubagent(alloc, .{ .Kind = "tool", .Title = "delegate_task", .Status = "completed", .Text =
+        \\{"request":"Review","Subagents":[{"ThreadID":"child","Agent":"pi","State":"running","Model":"test","Steps":[
+        \\{"tool":"Read","target":"first.zig"},{"tool":"Edit","target":"src/view.zig"},
+        \\{"tool":"Bash","arguments":{"cmd":"zig build test"},"exitCode":1,"output":"failure"},
+        \\{"tool":"Read"},{"tool":"Read"},{"tool":"Read"},{"tool":"Read"},{"type":"reasoning","text":"Think"}]}]}
+    }, true);
+    try eq(agents.Status.running, data.status);
+    try strings("child", data.thread_id);
+    try strings("pi", data.runtime);
+    try eq(@as(usize, 8), data.steps.len);
+    try strings("first.zig", data.steps[0].tool.target);
+    try eq(tools.ToolCategory.edit, data.steps[1].tool.category);
+    try eq(@as(i64, 1), data.steps[2].entry.ExitCode.?);
+    try strings("failure", data.steps[2].entry.OutputHead);
+    try strings("reasoning", data.steps[7].entry.Kind);
+}
+
+test "Codex wait results belong to their receiver in the same run and controls do not inflate the drawer" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var reports = agents.Reports{};
+    defer reports.sources.deinit(a);
+    const spawn = b.p.Entry{ .Kind = "tool", .RunID = "one", .Title = "collab:spawnAgent", .Status = "completed", .EndedAt = "2026-11-01T16:00:00Z", .Text =
+        \\{"prompt":"Check","receiverThreadIds":["a"],"agentsStates":{"a":{"status":"running"}}}
+    };
+    const rows = [_]b.p.Entry{
+        spawn,
+        .{ .Kind = "tool", .RunID = "one", .Title = "collab:wait", .Text =
+        \\{"agentsStates":{"b":{"status":"errored","message":"failed"},"a":{"status":"completed","message":"**OK**"}}}
+        },
+        .{ .Kind = "tool", .RunID = "two", .Title = "collab:wait", .Text =
+        \\{"agentsStates":{"a":{"status":"completed","message":"unrelated"}}}
+        },
+    };
+    var child = try agents.parseSubagent(alloc, spawn, true);
+    try eq(agents.Status.running, child.status);
+    try strings("Check", child.prompt);
+    try strings("", child.ended_at);
+    try eq(@as(usize, 1), spawn.agentCount());
+    try eq(@as(usize, 0), rows[1].agentCount());
+    try reports.update(a, alloc, &rows, 0);
+    try reports.resolve(alloc, &rows, spawn.RunID, true, &child);
+    try eq(agents.Status.completed, child.status);
+    try strings("**OK**", child.summary);
+    try reports.update(a, alloc, rows[0..2], 1);
+    child.thread_id = "b";
+    try reports.resolve(alloc, &rows, spawn.RunID, true, &child);
+    try eq(agents.Status.failed, child.status);
+    try strings("failed", child.summary);
+    try eq(@as(usize, 2), reports.sources.count());
+}
+
+test "MCP child status messages update their original delegation" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var reports = agents.Reports{};
+    defer reports.sources.deinit(a);
+    const rows = [_]b.p.Entry{
+        .{ .Kind = "tool", .Title = "kephal:subagent_start", .Text =
+        \\{"agent":"claude","prompt":"Review"}
+        \\{"content":[{"type":"text","text":"{\"Subagents\":[{\"ThreadID\":\"x\",\"RunID\":\"r\",\"State\":\"running\"}]}"}]}
+        },
+        .{ .Kind = "tool", .Title = "mcp__kephal__subagent_status", .Text =
+        \\{"Subagents":[{"ThreadID":"x","State":"completed","Output":"Review **done**."}]}
+        },
+    };
+    try eq(@as(usize, 0), rows[1].agentCount());
+    var data = try agents.parseSubagent(alloc, rows[0], true);
+    try strings("x", data.thread_id);
+    try strings("r", data.run_id);
+    try reports.update(a, alloc, &rows, 0);
+    try reports.resolve(alloc, &rows, "", false, &data);
+    try eq(agents.Status.completed, data.status);
+    try strings("Review **done**.", data.summary);
+}
+
 test "turn file statistics, per-file patch boundaries, paths and subagent wire variants" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -456,7 +538,10 @@ const Harness = struct {
             },
             .diff => try diffs.paintInlineDiff(&f, key, r, h.diff_text, 3),
             .files => try diffs.paintTurnChangesCard(&f, key, r, try diffs.parseTurnChanges(c.temp(), .{ .Text = patch }), &h.expanded, &h.open_files),
-            .agent => try agents.paintCard(&f, key, r, h.e, true, &h.expanded, .standalone),
+            .agent => blk: {
+                const source = b.chat.AgentSource{ .row = .{ .entry = h.e, .active = true } };
+                break :blk try b.chat.agentCard(&f, key, r, source, try source.identity(&f), &h.expanded);
+            },
             .approval => try ask.paintApproval(&f, &h.ask_state, r, h.approval_item),
         };
         h.actions = f.actions.items;
@@ -579,33 +664,45 @@ test "RTX 5070 plan, top pull-down shade, colored diff gutters and expandable fi
     try eq(103, h.height);
 }
 
-test "Vulkan subagent brand tiles, terminal status, child steps and result disclosure" {
+test "Vulkan child conversations share work disclosure, inspectable steps, reply copy and provider marks" {
     var h = try Harness.init(.agent);
     defer h.deinit();
     try h.start();
-    const codex = try h.area(25, 27, 22, 22);
-    const running = try h.area(492, 28, 90, 21);
+    const codex = try h.area(17, 24, 22, 20);
+    const running = try h.area(512, 23, 88, 22);
     try h.click(key);
     try expect(h.height > 100);
-    const compact = h.height;
-    try h.click(b.keyId(key, "result"));
-    try expect(h.height > compact);
-    _ = try h.area(54, 180, 180, 30);
+    const work = b.keyId(key, "work");
+    const step = b.w.childId(work, 8);
+    const expanded = h.height;
+    try h.click(step);
+    try expect(h.height > expanded);
+    try h.click(step);
+    try eq(expanded, h.height);
+    try h.click(work);
+    try expect(h.height < expanded);
+    try h.click(work);
+    try eq(expanded, h.height);
     try h.click(key);
-    try eq(40, h.height);
+    try eq(32, h.height);
     h.e.Status = "completed";
     try h.t.frame();
-    try expect(running != try h.area(492, 28, 90, 21));
+    try expect(running != try h.area(512, 23, 88, 22));
+    try h.click(key);
+    try h.click(b.w.childId(b.keyId(key, "reply"), b.id("message.copy")));
+    try eq(@as(usize, 1), h.actions.len);
+    try std.testing.expectEqualStrings("All changes verified.\nNo regressions found.", h.actions[0].copy_text);
+    try h.click(key);
     for ([_][]const u8{ "agy", "claude" }) |rt| {
         const raw = try std.mem.replaceOwned(u8, a, delegation, "codex", rt);
         defer a.free(raw);
         h.e.Text = raw;
         h.e.Status = "running";
         try h.t.frame();
-        try expect(codex != try h.area(25, 27, 22, 22));
+        try expect(codex != try h.area(17, 24, 22, 20));
         h.e.Status = "completed";
         try h.t.frame();
-        _ = try h.area(492, 28, 90, 21);
+        _ = try h.area(512, 23, 88, 22);
     }
 }
 

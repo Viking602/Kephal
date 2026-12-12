@@ -216,7 +216,8 @@ pub const Entry = struct {
     pub fn isSubagentEntry(e: Entry) bool {
         if (std.mem.eql(u8, e.Kind, "subagent")) return true;
         if (!std.mem.eql(u8, e.Kind, "tool")) return false;
-        return std.mem.eql(u8, e.Title, "Agent") or
+        return std.ascii.eqlIgnoreCase(e.Title, "agent") or std.ascii.eqlIgnoreCase(e.Title, "task") or
+            std.ascii.eqlIgnoreCase(e.Title, "spawnAgent") or
             std.ascii.findIgnoreCase(e.Title, "subagent") != null or
             std.ascii.findIgnoreCase(e.Title, "spawn_agent") != null or
             std.ascii.findIgnoreCase(e.Title, "delegate_task") != null or
@@ -229,8 +230,21 @@ pub const Entry = struct {
                 std.ascii.findIgnoreCase(e.Title, "message_send") != null));
     }
 
+    pub fn isAgentControl(e: Entry) bool {
+        if (!std.mem.eql(u8, e.Kind, "tool")) return false;
+        if (std.ascii.startsWithIgnoreCase(e.Title, "collab:"))
+            return !std.ascii.eqlIgnoreCase(e.Title, "collab:spawnAgent") and !std.ascii.eqlIgnoreCase(e.Title, "collab:spawn_agent");
+        for ([_][]const u8{ "subagent_wait", "subagent_status", "subagent_cancel", "subagent_followup" }) |suffix| {
+            if (std.ascii.endsWithIgnoreCase(e.Title, suffix)) return true;
+        }
+        for ([_][]const u8{ "wait", "wait_agent", "waitAgent", "subagent_wait", "list_agents", "close_agent", "send_input", "taskoutput" }) |name| {
+            if (std.ascii.eqlIgnoreCase(e.Title, name)) return true;
+        }
+        return e.isPeerMessage();
+    }
+
     pub fn agentCount(e: Entry) usize {
-        return @intFromBool(e.isSubagentEntry() or e.isPeerMessage());
+        return @intFromBool(e.isPeerMessage() or (e.isSubagentEntry() and !e.isAgentControl()));
     }
 };
 
