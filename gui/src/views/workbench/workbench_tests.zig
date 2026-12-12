@@ -2539,7 +2539,7 @@ test "opening a receipt above a tall final reply preserves the clicked header on
     }
 }
 
-test "tool rows show the actual operation, operand and tool name for historical Codex events" {
+test "all runtime tool rows show the action, target, changes and status without a second tool label" {
     var f = try Fixture.init();
     defer f.deinit();
     f.state.language = .zh_CN;
@@ -2547,22 +2547,39 @@ test "tool rows show the actual operation, operand and tool name for historical 
         .{ .Seq = 1, .Kind = "tool", .Title = "File changes", .Text = "--- a/D:\\repo\\chat.zig\n+++ b/D:\\repo\\chat.zig\n@@ -1 +1 @@\n-old\n+new", .Status = "completed" },
         .{ .Seq = 2, .Kind = "tool", .Title = "Shell · powershell.exe -Command '[Console]::OutputEncoding=[Text.Encoding]::UTF8\nGet-Content gui/src/main.zig'", .Status = "completed" },
         .{ .Seq = 3, .Kind = "tool", .Title = "Shell · pwsh -Command '[Console]::OutputEncoding=[Text.Encoding]::UTF8\ngit status -sb'", .Status = "completed" },
+        .{ .Seq = 4, .Kind = "tool", .Title = "Edit", .Text = "{\"file_path\":\"/repo/app.js\",\"old_string\":\"a\",\"new_string\":\"b\"}\nUpdated", .Status = "completed" },
+        .{ .Seq = 5, .Kind = "tool", .Title = "view_file", .Text = "{\"AbsolutePath\":\"D:/repo/agent.zig\"}", .Status = "completed" },
+        .{ .Seq = 6, .Kind = "tool", .Title = "read", .Text = "{\"path\":\"src/pi.ts\"}\ncontents", .Status = "completed" },
+        .{ .Seq = 7, .Kind = "tool", .Title = "shell", .Text = "{\"cmd\":\"zig build\"}\nOK", .Status = "completed" },
+        .{ .Seq = 8, .Kind = "tool", .Title = "apply_patch", .Text = "{\"patchText\":\"*** Begin Patch\\n*** Update File: example.go\\n@@\\n-old\\n+new\\n*** End Patch\"}", .Status = "completed" },
+        .{ .Seq = 9, .Kind = "tool", .Title = "Get-Content -Raw D:/repo/legacy.zig", .Status = "completed" },
     };
     try f.apply(&rows, false, &.{});
     try f.start();
-    try eq(1, f.state.timeline.segments.items[0].edits);
+    try eq(3, f.state.timeline.segments.items[0].edits);
     try f.click(b.chat.entryKey("t", rows[0]));
     try f.t.advance(420);
     const labels = [_][3][]const u8{
         .{ "已编辑", "chat.zig", "fileChange" },
         .{ "已读取", "gui/src/main.zig", "Get-Content" },
         .{ "已执行", "git status -sb", "pwsh" },
+        .{ "已编辑", "app.js", "Edit" },
+        .{ "已读取", "agent.zig", "view_file" },
+        .{ "已读取", "src/pi.ts", "read" },
+        .{ "已执行", "zig build", "shell" },
+        .{ "已编辑", "example.go", "apply_patch" },
+        .{ "已读取", "legacy.zig", "Get-Content" },
     };
     for (rows, labels) |entry, parts| {
         const tile = try f.region(b.w.childId(b.chat.entryKey("t", entry), b.id("trace.step")));
         try expectLabel(&f, tile, parts[0], 12.5, .regular);
         try expectLabel(&f, tile, parts[1], 12.5, .regular);
-        try expectLabel(&f, tile, parts[2], 11, .regular);
+        try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, tile, parts[2], 11, .regular));
+        if (b.same(parts[0], "已编辑")) {
+            const spec = b.ui.text.FontSpec{ .px = 11.5, .weight = .medium, .tnum = true, .mono = true };
+            try expectShapedLabel(&f, tile, "+1", spec);
+            try expectShapedLabel(&f, tile, "−1", spec);
+        }
         try expectLabel(&f, tile, "已完成", 12, .regular);
     }
     var failed = rows;
