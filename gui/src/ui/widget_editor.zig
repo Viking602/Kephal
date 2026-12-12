@@ -481,7 +481,7 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
     }
     if (result.focused) {
         const caret_rect = draw.Rect{ x + cx, caret_y, caret_w, caret_h };
-        c.caret_screen_rect = caret_rect;
+        c.setImeCaret(id, caret_rect, .{ .password = o.password, .multiline = multi, .read_only = o.read_only });
         result.caret_screen_rect = caret_rect;
         const show_caret = try c.caretBlink(id, true, caret, had_interaction or result.changed, composition != null);
         if (show_caret and (composition != null or !e.hasSelection())) {

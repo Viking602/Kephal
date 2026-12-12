@@ -471,7 +471,7 @@ fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const 
         const caret_h = @min(@max(12, r.h - 12), 18);
         const caret_w = @max(1, @round(1.5 * c.scale)) / c.scale;
         const caret = rect(inner.x + b.num(before - offset) * 9, r.y + (r.h - caret_h) / 2, caret_w, caret_h);
-        c.caret_screen_rect = c.pixels(caret);
+        c.setImeCaret(key, c.pixels(caret), .{ .password = true });
         if (show_caret and (editor.composition() != null or !editor.hasSelection())) {
             try c.box(caret, 0, c.palette.accent);
         }

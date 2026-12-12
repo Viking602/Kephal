@@ -181,6 +181,8 @@ pub const UiContext = struct {
     foremost_trap: ?*Layer = null,
     has_modal: bool = false,
     caret_screen_rect: ?draw.Rect = null,
+    ime_target: ?platform.ImeTarget = null,
+    ime_hidden_caret: ?u64 = null,
     preedit_underlines: usize = 0,
     scroll_edge_fade: bool = false,
     wallpaper_visible: bool = false,
@@ -257,6 +259,22 @@ pub const UiContext = struct {
         slot.value_ptr.* = .{ .seen = c.serial };
         return slot.value_ptr;
     }
+    /// Report an editable target even while the caret is in the off phase of a blink.
+    pub fn setImeCaret(c: *UiContext, id: u64, q: draw.Rect, options: struct { password: bool = false, multiline: bool = false, read_only: bool = false }) void {
+        c.caret_screen_rect = q;
+        c.ime_target = if (options.read_only) null else .{
+            .id = id,
+            .caret = .{
+                .x = @intFromFloat(q[0]),
+                .y = @intFromFloat(q[1]),
+                .w = @intFromFloat(@max(1, @ceil(q[2]))),
+                .h = @intFromFloat(@max(1, @ceil(q[3]))),
+            },
+            .password = options.password,
+            .multiline = options.multiline,
+        };
+    }
+
     /// Native text-caret blink cadence (530 ms visible / 530 ms hidden), matching terminal_view.
     /// Resets immediately to visible on focus gain, caret movement, or active input, and sleeps
     /// at 0 FPS between phase flips via `scheduleWake`.
@@ -272,7 +290,7 @@ pub const UiContext = struct {
         m.caret_last = caret;
         if (solid or c.scheduler.reduce_motion) {
             m.caret_blink_origin = null;
-            return true;
+            return !solid or c.ime_hidden_caret != id;
         }
         if (c.paused()) {
             m.caret_blink_origin = null;
@@ -674,6 +692,17 @@ pub const UiContext = struct {
         return .{ .x = draw.number(p.x) / c.scale, .y = draw.number(p.y) / c.scale };
     }
     pub fn platformEvent(c: *UiContext, event: platform.Event) !void {
+        // A click or Tab may already have moved focus in the same Wayland
+        // dispatch. The compositor will learn about the new field next frame.
+        if (@import("builtin").os.tag == .linux) switch (event) {
+            .ime_composition, .ime_commit, .ime_end => {
+                if (c.ime_target) |t| {
+                    if (t.id != c.layout.focused) return;
+                }
+                c.ime_hidden_caret = if (event == .ime_composition and event.ime_composition.hide_caret) c.layout.focused else null;
+            },
+            else => {},
+        };
         return switch (event) {
             .pointer_move => |p| c.feed(.{ .move = c.logical(p) }),
             .pointer_down => |p| if (p.button == .left)
@@ -730,6 +759,7 @@ pub const UiContext = struct {
         c.has_modal = false;
         c.foremost_trap = null;
         c.caret_screen_rect = null;
+        c.ime_target = null;
         c.preedit_underlines = 0;
     }
     /// Overlays record immediately, so callbacks and labels may borrow caller
@@ -856,8 +886,12 @@ pub const UiContext = struct {
             if (entry.value_ptr.effort) |s| c.a.destroy(s);
             _ = c.state.remove(entry.key_ptr.*);
         };
-        if (c.caret_screen_rect) |q| if (c.window) |w| w.setImeCaretRect(@intFromFloat(q[0]), @intFromFloat(q[1]), @intFromFloat(q[3]));
+        if (c.ime_target) |t| {
+            if (c.layout.focused != t.id) c.ime_target = null;
+        }
+        if (c.layout.focused != c.ime_hidden_caret) c.ime_hidden_caret = null;
         if (c.window) |w| {
+            platform.updateIme(w, c.ime_target);
             const seconds = c.next_wake_at - c.now;
             const cadence = c.animationRate();
             if (seconds > 0 and (cadence == 0 or seconds < 1.0 / @as(f64, @floatFromInt(cadence)))) {

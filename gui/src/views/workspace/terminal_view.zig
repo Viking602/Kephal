@@ -765,7 +765,7 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
     const col = cur.x -| @as(u16, @intFromBool(cur.wide_tail));
     const cell = grid.at(col, cur.y) orelse return;
     const r = cellRect(s, col, cur.y, if (cell.width == .WIDE) 2 else 1);
-    c.caret_screen_rect = c.pixels(r);
+    c.setImeCaret(viewport_id, c.pixels(r), .{});
     if (!c.scheduler.reduce_motion and s.preedit.items.len == 0) {
         if (s.blink_origin == null) s.blink_origin = c.now;
         const phase = @mod(@max(0, c.now - s.blink_origin.?), 1.060);

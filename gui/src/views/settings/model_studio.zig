@@ -432,7 +432,7 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
         const caret_h = @min(@max(12, input_r.h - 12), 18);
         const caret_w = @max(1, @round(1.5 * c.scale)) / c.scale;
         const caret = rect(inner.x + l.num(before - first) * 9, input_r.y + (input_r.h - caret_h) / 2, caret_w, caret_h);
-        c.caret_screen_rect = c.pixels(caret);
+        c.setImeCaret(key, c.pixels(caret), .{ .password = true });
         if (show_caret and !e.hasSelection()) {
             try c.box(caret, 0, c.palette.accent);
         }

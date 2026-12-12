@@ -729,7 +729,7 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
                 cx += composed.xForCaretIndex(0, pre.caret_utf8_offset);
             }
             const caret = ui.scene.Rect{ cx, top, @max(1, @round(1.5 * c.scale)), l.line_height };
-            c.caret_screen_rect = caret;
+            c.setImeCaret(ids.editor, caret, .{ .multiline = true });
             if (show_caret and (e.composition() != null or !e.hasSelection())) {
                 try c.scene.box(caret, 0, p.accent);
             }

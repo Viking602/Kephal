@@ -64,7 +64,7 @@ pub const Event = union(enum) {
     key_down: Key,
     key_up: Key,
     text_input: []const u8,
-    ime_composition: struct { text: []const u8, caret: usize },
+    ime_composition: struct { text: []const u8, caret: usize, hide_caret: bool = false },
     ime_commit: []const u8,
     ime_end,
     resize: Size,
@@ -94,6 +94,23 @@ const impl = switch (builtin.os.tag) {
 /// takeTimerFired consumes a widget wake. waitRate returns true when a frame is
 /// due. Idle waits have no frame deadline. A zero active rate selects native Hz.
 pub const Window = impl.Window;
+
+/// The focused, writable editor and its caret in window pixels. No document
+/// text crosses this boundary, including for password or terminal input.
+pub const ImeTarget = struct {
+    id: u64,
+    caret: Bounds,
+    password: bool = false,
+    multiline: bool = false,
+};
+
+pub fn updateIme(window: *Window, target: ?ImeTarget) void {
+    if (builtin.os.tag == .linux) {
+        window.setImeTarget(target);
+    } else if (target) |t| {
+        window.setImeCaretRect(t.caret.x, t.caret.y, t.caret.h);
+    }
+}
 
 pub fn framePeriod(frequency: i64, refresh_hz: u32, max_hz: u32) i64 {
     const native = @max(1, refresh_hz);
@@ -399,5 +416,5 @@ test "VBlank modulo phase, scaled titlebar exclusions and resize corners" {
 }
 
 test {
-    if (builtin.os.tag == .windows) _ = impl;
+    if (builtin.os.tag == .windows or builtin.os.tag == .linux) _ = impl;
 }

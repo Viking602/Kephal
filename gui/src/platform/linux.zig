@@ -1,11 +1,12 @@
 //! Linux desktop backend (Wayland surface + XDG shell + wl_seat/pointer/keyboard
-//! + libxkbcommon + Fontconfig + POSIX clocks + XDG helpers).
+//! + text-input-v3 + libxkbcommon + Fontconfig + POSIX clocks + XDG helpers).
 //! Dynamically resolves libwayland-client, libxkbcommon, and libfontconfig at
 //! runtime so builds stay portable across Wayland distributions (Arch/Omarchy,
 //! Ubuntu, Fedora, NixOS) with zero mandatory compile-time header dependencies.
 const std = @import("std");
 const builtin = @import("builtin");
 const ui = @import("mod.zig");
+const WaylandIme = @import("wayland_ime.zig").State;
 const appearance = @import("kit_appearance");
 const Rect = @import("core").geometry.Rect;
 
@@ -618,6 +619,57 @@ const xdg_toplevel_interface = WlInterface{
     .events = &xdg_toplevel_events,
 };
 
+// text-input-unstable-v3.xml, interface version 1. The wire signatures
+// must include unused requests too, since their positions define the opcodes.
+const text_input_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "enable", .signature = "", .types = &null_types },
+    .{ .name = "disable", .signature = "", .types = &null_types },
+    .{ .name = "set_surrounding_text", .signature = "sii", .types = &null_types },
+    .{ .name = "set_text_change_cause", .signature = "u", .types = &null_types },
+    .{ .name = "set_content_type", .signature = "uu", .types = &null_types },
+    .{ .name = "set_cursor_rectangle", .signature = "iiii", .types = &null_types },
+    .{ .name = "commit", .signature = "", .types = &null_types },
+};
+const text_input_events = [_]WlMessage{
+    .{ .name = "enter", .signature = "o", .types = &null_types },
+    .{ .name = "leave", .signature = "o", .types = &null_types },
+    .{ .name = "preedit_string", .signature = "?sii", .types = &null_types },
+    .{ .name = "commit_string", .signature = "?s", .types = &null_types },
+    .{ .name = "delete_surrounding_text", .signature = "uu", .types = &null_types },
+    .{ .name = "done", .signature = "u", .types = &null_types },
+};
+const text_input_interface = WlInterface{
+    .name = "zwp_text_input_v3",
+    .version = 1,
+    .method_count = text_input_requests.len,
+    .methods = &text_input_requests,
+    .event_count = text_input_events.len,
+    .events = &text_input_events,
+};
+const get_text_input_types = [_]?*const WlInterface{ &text_input_interface, null };
+const text_manager_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "get_text_input", .signature = "no", .types = &get_text_input_types },
+};
+const text_manager_interface = WlInterface{
+    .name = "zwp_text_input_manager_v3",
+    .version = 1,
+    .method_count = text_manager_requests.len,
+    .methods = &text_manager_requests,
+    .event_count = 0,
+    .events = null,
+};
+
+const TextInputListener = extern struct {
+    enter: *const fn (?*anyopaque, *WlProxy, ?*WlProxy) callconv(.c) void,
+    leave: *const fn (?*anyopaque, *WlProxy, ?*WlProxy) callconv(.c) void,
+    preedit_string: *const fn (?*anyopaque, *WlProxy, ?[*:0]const u8, i32, i32) callconv(.c) void,
+    commit_string: *const fn (?*anyopaque, *WlProxy, ?[*:0]const u8) callconv(.c) void,
+    delete_surrounding_text: *const fn (?*anyopaque, *WlProxy, u32, u32) callconv(.c) void,
+    done: *const fn (?*anyopaque, *WlProxy, u32) callconv(.c) void,
+};
+
 // Wayland listener vtables (must remain static for the lifetime of proxies).
 const WlRegistryListener = extern struct {
     global: *const fn (?*anyopaque, *WlProxy, u32, [*:0]const u8, u32) callconv(.c) void,
@@ -1049,6 +1101,11 @@ pub const Window = struct {
     seat: ?*WlProxy = null,
     pointer: ?*WlProxy = null,
     keyboard: ?*WlProxy = null,
+    seat_name: ?u32 = null,
+    text_manager: ?*WlProxy = null,
+    text_manager_name: ?u32 = null,
+    text_input: ?*WlProxy = null,
+    ime: WaylandIme = .{},
     outputs: std.ArrayList(Output) = .empty,
     seen_surface_enter: bool = false,
     preferred_scale: ?i32 = null,
@@ -1161,6 +1218,14 @@ pub const Window = struct {
         .key = onKeyboardKey,
         .modifiers = onKeyboardModifiers,
         .repeat_info = onKeyboardRepeatInfo,
+    };
+    const text_input_listener = TextInputListener{
+        .enter = onTextEnter,
+        .leave = onTextLeave,
+        .preedit_string = onPreedit,
+        .commit_string = onCommitString,
+        .delete_surrounding_text = onDeleteSurrounding,
+        .done = onTextDone,
     };
     const xdg_wm_base_listener = XdgWmBaseListener{
         .ping = onXdgWmBasePing,
@@ -1280,16 +1345,9 @@ pub const Window = struct {
         self.xkb = null;
 
         if (self.wl) |*api| {
-            self.releasePointer(api);
-            self.releaseKeyboard(api);
-            if (self.seat) |seat| {
-                if (api.proxy_get_version(seat) >= 5) {
-                    api.marshalDestroy(seat, 3); // wl_seat.release
-                } else {
-                    api.proxy_destroy(seat);
-                }
-                self.seat = null;
-            }
+            self.releaseSeat(api);
+            self.releaseTextManager(api);
+            self.ime.deinit();
             for (self.outputs.items) |output| releaseOutput(api, output.proxy);
             self.outputs.deinit(std.heap.c_allocator);
             self.outputs = .empty;
@@ -1579,7 +1637,86 @@ pub const Window = struct {
         self.cursor = shape;
     }
 
-    pub fn setImeCaretRect(_: *Window, _: i32, _: i32, _: i32) void {}
+    pub fn setImeTarget(self: *Window, target: ?ui.ImeTarget) void {
+        self.ime.target = target;
+        self.syncTextInput();
+    }
+
+    fn bindTextInput(self: *Window) void {
+        const api = self.wl orelse return;
+        const manager = self.text_manager orelse return;
+        const seat = self.seat orelse return;
+        if (self.text_input != null) return;
+        var args = [_]WlArgument{ .{ .o = null }, .{ .o = seat } };
+        const input = api.marshalConstructor(manager, 1, &text_input_interface, &args) orelse return;
+        if (api.proxy_add_listener(input, &text_input_listener, self) != 0) {
+            api.marshalDestroy(input, 0);
+            return;
+        }
+        self.text_input = input;
+    }
+
+    fn commitTextInput(self: *Window, input: *WlProxy) void {
+        self.wl.?.marshal(input, 7, null);
+        self.ime.serial +%= 1;
+    }
+
+    fn syncTextInput(self: *Window) void {
+        const input = self.text_input orelse return;
+        const api = &self.wl.?;
+        const next = self.ime.logicalTarget(self.scale_factor);
+        if (self.ime.active) |previous| {
+            if (next == null or !WaylandIme.sameEditor(previous, next.?)) {
+                api.marshal(input, 2, null); // disable the old editor
+                self.commitTextInput(input);
+                self.ime.deactivate();
+            } else if (self.ime.defer_updates or std.meta.eql(previous.caret, next.?.caret)) return;
+        }
+        const target = next orelse return;
+        if (self.ime.active == null) {
+            api.marshal(input, 1, null); // enable
+            const hint: u32 = if (target.password) 0x40 | 0x80 else if (target.multiline) 0x200 else 0;
+            var content = [_]WlArgument{ .{ .u = hint }, .{ .u = if (target.password) 8 else 0 } };
+            api.marshal(input, 5, &content); // set_content_type
+        }
+        const r = target.caret;
+        var rect = [_]WlArgument{ .{ .i = r.x }, .{ .i = r.y }, .{ .i = r.w }, .{ .i = r.h } };
+        api.marshal(input, 6, &rect); // set_cursor_rectangle
+        self.commitTextInput(input);
+        self.ime.active = target;
+    }
+
+    fn leaveTextInput(self: *Window) void {
+        if (self.ime.composing and self.initialized) self.send(.ime_end);
+        self.ime.deactivate();
+        self.ime.entered = false;
+    }
+
+    fn releaseTextInput(self: *Window, api: *const WlApi) void {
+        self.leaveTextInput();
+        if (self.text_input) |input| api.marshalDestroy(input, 0);
+        self.text_input = null;
+        self.ime.serial = 0;
+        self.ime.retired_serial = null;
+    }
+
+    fn releaseTextManager(self: *Window, api: *const WlApi) void {
+        if (self.text_input != null) self.releaseTextInput(api);
+        if (self.text_manager) |manager| api.marshalDestroy(manager, 0);
+        self.text_manager = null;
+        self.text_manager_name = null;
+    }
+
+    fn releaseSeat(self: *Window, api: *const WlApi) void {
+        self.releaseTextInput(api);
+        self.releasePointer(api);
+        self.releaseKeyboard(api);
+        if (self.seat) |seat| {
+            if (api.proxy_get_version(seat) >= 5) api.marshalDestroy(seat, 3) else api.proxy_destroy(seat);
+        }
+        self.seat = null;
+        self.seat_name = null;
+    }
 
     pub fn clipboardWrite(_: *Window, utf8: []const u8) !void {
         spawnWithStdin(&.{"wl-copy"}, utf8) catch
@@ -1717,7 +1854,9 @@ pub const Window = struct {
         };
         self.send(if (down) .{ .key_down = k } else .{ .key_up = k });
 
-        if (down and !self.mod_ctrl and !self.mod_alt and !self.mod_super) {
+        // Unconsumed keys still arrive through wl_keyboard when an IME is
+        // available. Keep XKB for those keys, but never echo a live preedit.
+        if (down and !self.ime.composing and !self.mod_ctrl and !self.mod_alt and !self.mod_super) {
             if (self.xkb) |xkb| {
                 if (self.xkb_state) |state| {
                     var utf8_buf: [64]u8 = undefined;
@@ -1772,7 +1911,15 @@ pub const Window = struct {
             const ver = WlApi.clampVersion(version, api.iface_seat, 7);
             if (api.registryBind(registry, name, api.iface_seat, ver)) |seat| {
                 self.seat = seat;
+                self.seat_name = name;
                 _ = api.proxy_add_listener(seat, &seat_listener, self);
+                self.bindTextInput();
+            }
+        } else if (std.mem.eql(u8, iface_name, "zwp_text_input_manager_v3") and self.text_manager == null) {
+            if (api.registryBind(registry, name, &text_manager_interface, 1)) |manager| {
+                self.text_manager = manager;
+                self.text_manager_name = name;
+                self.bindTextInput();
             }
         } else if (std.mem.eql(u8, iface_name, "wl_output")) {
             const ver = WlApi.clampVersion(version, api.iface_output, 4);
@@ -1792,6 +1939,14 @@ pub const Window = struct {
 
     fn onRegistryGlobalRemove(data: ?*anyopaque, _: *WlProxy, name: u32) callconv(.c) void {
         const self = fromData(data) orelse return;
+        if (self.text_manager_name == name) return self.releaseTextManager(&self.wl.?);
+        if (self.seat_name == name) {
+            self.releaseSeat(&self.wl.?);
+            self.repeat_evdev = null;
+            self.repeat_deadline_ms = null;
+            self.setFocused(false);
+            return;
+        }
         for (self.outputs.items, 0..) |output, i| {
             if (output.name != name) continue;
             releaseOutput(&self.wl.?, output.proxy);
@@ -2066,6 +2221,44 @@ pub const Window = struct {
     fn onPointerAxisStop(_: ?*anyopaque, _: *WlProxy, _: u32, _: u32) callconv(.c) void {}
     fn onPointerAxisDiscrete(_: ?*anyopaque, _: *WlProxy, _: u32, _: i32) callconv(.c) void {}
 
+    fn onTextEnter(data: ?*anyopaque, input: *WlProxy, surface_ptr: ?*WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input != self.text_input or surface_ptr == null or surface_ptr != self.wl_surface) return;
+        self.ime.entered = true;
+        self.syncTextInput();
+    }
+
+    fn onTextLeave(data: ?*anyopaque, input: *WlProxy, _: ?*WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input == self.text_input) self.leaveTextInput();
+    }
+
+    fn onPreedit(data: ?*anyopaque, input: *WlProxy, value: ?[*:0]const u8, begin: i32, end: i32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input == self.text_input) self.ime.setPreedit(value, begin, end);
+    }
+
+    fn onCommitString(data: ?*anyopaque, input: *WlProxy, value: ?[*:0]const u8) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input == self.text_input) self.ime.setCommit(value);
+    }
+
+    fn onDeleteSurrounding(_: ?*anyopaque, _: *WlProxy, _: u32, _: u32) callconv(.c) void {
+        // We don't advertise set_surrounding_text support. Never infer a
+        // deletion from byte counts without the corresponding text snapshot.
+    }
+
+    fn onTextDone(data: ?*anyopaque, input: *WlProxy, serial: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input != self.text_input or self.ime.active == null) return;
+        if (self.ime.preedit.items.len != 0 or self.ime.commit.items.len != 0) {
+            self.repeat_evdev = null;
+            self.repeat_deadline_ms = null;
+        }
+        self.ime.done(serial, self.context, self.handler);
+        self.syncTextInput();
+    }
+
     fn onKeyboardKeymap(data: ?*anyopaque, _: *WlProxy, format: u32, fd: i32, size_u32: u32) callconv(.c) void {
         defer _ = std.c.close(fd);
         const self = fromData(data) orelse return;
@@ -2118,7 +2311,7 @@ pub const Window = struct {
                     }
                 }
             }
-            if (repeats and self.repeat_rate > 0 and self.repeat_delay > 0) {
+            if (repeats and !self.ime.composing and self.repeat_rate > 0 and self.repeat_delay > 0) {
                 self.repeat_evdev = key;
                 self.repeat_deadline_ms = tickMs() + @as(u64, @intCast(self.repeat_delay));
             } else {
@@ -2169,6 +2362,72 @@ pub const Window = struct {
         self.repeat_delay = delay;
     }
 };
+
+test "Wayland text input follows the entered surface and editor, scales the caret and rejects retired batches" {
+    const Trace = struct {
+        requests: std.ArrayList(u8) = .empty,
+        edits: usize = 0,
+        fn request(proxy: *WlProxy, op: u32, args: ?[*]WlArgument) callconv(.c) void {
+            const trace: *@This() = @ptrCast(@alignCast(proxy));
+            const a = std.testing.allocator;
+            const buf = &trace.requests;
+            switch (op) {
+                1 => buf.appendSlice(a, "enable ") catch unreachable,
+                2 => buf.appendSlice(a, "disable ") catch unreachable,
+                5 => buf.print(a, "type({d},{d}) ", .{ args.?[0].u, args.?[1].u }) catch unreachable,
+                6 => buf.print(a, "rect({d},{d},{d},{d}) ", .{ args.?[0].i, args.?[1].i, args.?[2].i, args.?[3].i }) catch unreachable,
+                7 => buf.appendSlice(a, "commit ") catch unreachable,
+                else => unreachable,
+            }
+        }
+        fn event(ctx: *anyopaque, ev: ui.Event) void {
+            const trace: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .ime_composition, .ime_commit, .ime_end => trace.edits += 1,
+                else => unreachable,
+            }
+        }
+    };
+    var trace: Trace = .{};
+    defer trace.requests.deinit(std.testing.allocator);
+    var api: WlApi = undefined;
+    api.proxy_marshal_array_flags = null;
+    api.proxy_marshal_array = Trace.request;
+    const surface: *WlProxy = @ptrFromInt(1);
+    const input: *WlProxy = @ptrCast(&trace);
+    var win: Window = .{ .wl = api, .wl_surface = surface, .initialized = true, .context = &trace, .handler = Trace.event, .scale_factor = 2 };
+    defer win.ime.deinit();
+    const field = ui.ImeTarget{ .id = 11, .caret = .{ .x = 41, .y = 13, .w = 1, .h = 33 }, .multiline = true };
+    win.setImeTarget(field); // No manager, ordinary keyboard remains usable.
+    win.text_input = input;
+    Window.onTextEnter(&win, input, @ptrFromInt(2));
+    try std.testing.expectEqual(0, trace.requests.items.len);
+    Window.onTextEnter(&win, input, surface);
+    win.setImeTarget(field);
+    try std.testing.expectEqualStrings("enable type(512,0) rect(20,6,1,17) commit ", trace.requests.items);
+    trace.requests.clearRetainingCapacity();
+    win.repeat_evdev = 42;
+    Window.onPreedit(&win, input, "ni", 2, 2);
+    Window.onTextDone(&win, input, 1);
+    try std.testing.expect(win.ime.composing and win.repeat_evdev == null);
+    Window.onCommitString(&win, input, "你");
+    win.setImeTarget(.{ .id = 12, .caret = field.caret, .password = true });
+    try std.testing.expectEqualStrings("disable commit enable type(192,8) rect(20,6,1,17) commit ", trace.requests.items);
+    Window.onCommitString(&win, input, "好");
+    Window.onTextDone(&win, input, 1);
+    try std.testing.expectEqual(1, trace.edits);
+    Window.onPreedit(&win, input, "pin", 3, 3);
+    Window.onTextDone(&win, input, 3);
+    Window.onTextLeave(&win, input, surface);
+    Window.onCommitString(&win, input, "拼");
+    Window.onTextDone(&win, input, 3);
+    try std.testing.expectEqual(3, trace.edits); // two preedits and one cancel
+    try std.testing.expect(!win.ime.composing and win.ime.active == null);
+    trace.requests.clearRetainingCapacity();
+    win.setImeTarget(null);
+    Window.onTextEnter(&win, input, surface);
+    try std.testing.expectEqual(0, trace.requests.items.len);
+}
 
 test "Wayland follows entered outputs, including mode changes and the last leave" {
     var window: Window = .{ .configured = true };
