@@ -3171,6 +3171,117 @@ test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host 
     try std.testing.expectError(error.MissingVisibleControl, f.region(tab));
 }
 
+test "thinking, tools and streaming replies share a stable tail even when the next event interrupts a fold" {
+    for ([_]f32{ 1, 1.25, 1.5 }) |scale| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        f.store.connected = true;
+        f.state.language = .zh_CN;
+        f.t.scale = scale;
+        var rows: [23]b.p.Entry = undefined;
+        for (rows[0..16], 0..) |*entry, i| {
+            entry.* = .{ .Seq = @intCast(i + 1), .Kind = "assistant", .Text = "Earlier message." };
+        }
+        rows[16] = .{ .Seq = 17, .ID = "user", .Kind = "input", .Text = "检查状态", .RunID = "run" };
+        for (rows[17..20], 0..) |*entry, i| {
+            entry.* = .{ .Seq = @intCast(18 + i), .Kind = "tool", .Title = "shell", .Text = "git status", .Status = "completed", .RunID = "run" };
+        }
+        rows[20] = .{ .Seq = 21, .ID = "a", .Kind = "assistant", .Text = "开始流式输出", .Status = "streaming", .RunID = "run" };
+        rows[21] = .{ .Seq = 22, .Kind = "tool", .Title = "shell", .Text = "git status", .Status = "running", .RunID = "run" };
+        rows[22] = .{ .Seq = 23, .ID = "b", .Kind = "assistant", .Text = "第二次流式输出", .Status = "streaming", .RunID = "run" };
+        try f.apply(rows[0..17], true, &.{});
+        try f.start();
+        try f.t.advance(500);
+        try f.t.frame();
+        const s = &f.state.timeline;
+        const stop_id = b.id("trace.stop");
+        const home = try f.region(stop_id);
+        try expect(s.list.scroll_y > 0);
+        var largest: f64 = 0;
+        for ([_]usize{ 20, 21, 21, 22, 23, 23, 23 }, 0..) |n, k| {
+            if (k == 2) rows[20].Status = "completed";
+            if (k == 5) rows[22].Status = "completed";
+            if (k == 6) rows[22].Status = "streaming";
+            try f.apply(rows[0..n], true, &.{});
+            // Interrupt the 280 ms fold in mid-flight at fractional scales.
+            const frames: usize = if (scale != 1 and k >= 1 and k <= 3) 7 else 42;
+            for (0..frames) |frame| {
+                const before = s.list.scroll_y;
+                try f.t.advance(8);
+                const stop = try f.region(stop_id);
+                var targets: usize = 0;
+                for (f.t.ctx.layout.regions.items) |hit| {
+                    if (hit.id == stop_id and !hit.rect.intersect(hit.clip).isEmpty()) targets += 1;
+                }
+                try eq(@as(usize, 1), targets);
+                try eq(home.x, stop.x);
+                try expectLabel(&f, stop, "中断", 11.5, .medium);
+                try expect(s.list.following_bottom);
+                try std.testing.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.2);
+                const delta = @abs(s.list.scroll_y - before);
+                largest = @max(largest, delta);
+                if (frame == 0) try expect(delta <= 4);
+                if (k >= 5 or (scale == 1 and k == 2)) {
+                    try eq(@as(f64, 0), delta);
+                    try std.testing.expectApproxEqAbs(home.y, stop.y, 1);
+                }
+            }
+        }
+        std.debug.print("live handoff @{d} | largest movement {d:.2} DIP per 8 ms\n", .{ scale, largest });
+        try expect(largest > 0 and largest <= 9);
+        try expect(s.reply_intro == null);
+        try expectLabel(&f, rowRect(&f, s.segments.items.len - 1), "第二次流式输出", 15, .regular);
+        try f.click(stop_id);
+        try strings("run", (try f.one()).cancel_run.RunID);
+    }
+}
+
+test "first live text keeps the standalone status anchored, including a reduced-motion handoff" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.language = .zh_CN;
+    f.state.auto_fold = false;
+    var rows: [19]b.p.Entry = undefined;
+    for (rows[0..16], 0..) |*entry, i| {
+        entry.* = .{ .Seq = @intCast(i + 1), .Kind = "assistant", .Text = "Earlier message." };
+    }
+    rows[16] = .{ .Seq = 17, .Kind = "input", .Text = "继续", .RunID = "run" };
+    rows[17] = .{ .Seq = 18, .Kind = "assistant", .Text = "开始检查。", .Status = "streaming", .RunID = "run" };
+    rows[18] = .{ .Seq = 19, .Kind = "tool", .Title = "shell", .Text = "git status", .Status = "running", .RunID = "run" };
+    try f.apply(rows[0..17], true, &.{});
+    try f.start();
+    try f.t.advance(500);
+    const home = try f.region(b.id("trace.stop"));
+    const s = &f.state.timeline;
+    const start = s.list.scroll_y;
+    var largest: f64 = 0;
+    try f.apply(rows[0..18], true, &.{});
+    for (0..8) |frame| {
+        const prev = s.list.scroll_y;
+        try f.t.advance(8);
+        const stop = try f.region(b.id("trace.stop"));
+        try eq(home.x, stop.x);
+        try std.testing.expectApproxEqAbs(home.y, stop.y, 1);
+        largest = @max(largest, @abs(s.list.scroll_y - prev));
+        if (frame == 0) try eq(start, s.list.scroll_y);
+    }
+    std.debug.print("first line | largest movement {d:.2} DIP per 8 ms\n", .{largest});
+    try expect(largest <= 4);
+    try expect(s.list.scroll_y > start and s.reply_intro != null);
+    f.t.ctx.scheduler.reduce_motion = true;
+    try f.t.advance(8);
+    try expect(s.reply_intro == null);
+    try expectLabel(&f, rowRect(&f, s.segments.items.len - 1), "开始检查。", 15, .regular);
+    try f.apply(&rows, true, &.{});
+    try f.t.advance(8);
+    const settled = s.list.scroll_y;
+    f.t.ctx.scheduler.reduce_motion = false;
+    try f.t.advance(400);
+    try eq(settled, s.list.scroll_y);
+    try std.testing.expectApproxEqAbs(home.y, (try f.region(b.id("trace.stop"))).y, 1);
+}
+
 test "streaming Chinese wraps smoothly while the live footer stays above the composer" {
     for ([_]f32{ 1, 1.5 }) |scale| {
         var f = try Fixture.init();
