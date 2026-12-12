@@ -649,11 +649,27 @@ pub const Scene = struct {
     fn clipBounds(s: *const Scene, idx: usize) Box {
         return if (idx == none) Box.full(s.width, s.height) else s.clips.items[idx].bounds;
     }
-    fn clipped(s: *Scene, r: *R, idx: usize, i: *vk.Instance, b: *vk.VkBatch) anyerror!void {
+    // Rectangular clips are enforced by the scissor. Stay clear of the
+    // antialiasing fringe and the entire rounded corner of every ancestor.
+    fn opaqueClips(s: *const Scene, first: usize, area: Box) bool {
+        var idx = first;
+        while (idx != none) {
+            const clip = s.clips.items[idx];
+            idx = clip.parent;
+            if (clip.radius == 0) continue;
+            if (clip.radius < 0) return false;
+            const q = clip.rect;
+            const x = @min(number(area.left) - q[0], q[0] + q[2] - number(area.right));
+            const y = @min(number(area.top) - q[1], q[1] + q[3] - number(area.bottom));
+            if (@min(x, y) < 2 or @max(x, y) < clip.radius + 2) return false;
+        }
+        return true;
+    }
+    fn clipped(s: *Scene, r: *R, idx: usize, i: *vk.Instance, b: *vk.VkBatch, cached: bool) anyerror!void {
         if (idx == none) return;
         const clip = &s.clips.items[idx];
         b.scissor = b.scissor.intersect(bounds(clip.rect, 0));
-        if (clip.radius == 0) return s.clipped(r, clip.parent, i, b);
+        if (clip.radius == 0) return s.clipped(r, clip.parent, i, b, cached);
         var ancestor = clip.parent;
         while (ancestor != none and s.clips.items[ancestor].radius == 0) {
             b.scissor = b.scissor.intersect(bounds(s.clips.items[ancestor].rect, 0));
@@ -666,46 +682,74 @@ pub const Scene = struct {
             i.clip_radii = @splat(clip.radius);
             return;
         }
-        const area = s.clipBounds(idx);
-        b.scissor = b.scissor.intersect(area);
+        const visible = s.clipBounds(idx);
+        b.scissor = b.scissor.intersect(visible);
         if (b.scissor.empty()) return;
-        const id = (@as(u64, 1) << 63) | idx;
-        const mask_key = hash(clip.key, area);
-        if (clip.mask == 0) if (r.resources.canvases.get(id)) |handle| {
-            if (r.resources.textures.get(handle).?.clip_key == mask_key) clip.mask = handle;
-        };
-        if (clip.mask == 0) {
-            var mask = std.mem.zeroes(vk.Instance);
-            mask.rect = clip.rect;
-            mask.radii = @splat(clip.radius);
-            mask.color = @splat(1);
-            mask.params[3] = 1;
-            mask.transform0[0] = 1;
-            mask.transform1 = .{ 0, 1, 0, 3 };
-            var batch = std.mem.zeroes(vk.VkBatch);
-            batch.scissor = Box.full(s.width, s.height);
-            batch.count = 1;
-            batch.classes = 2;
-            batch.flags = @intFromBool(clip.radius < 0);
-            try s.clipped(r, clip.parent, &mask, &batch);
-            var list = std.mem.zeroes(vk.VkDrawList);
-            mask.rect[0] -= number(area.left);
-            mask.rect[1] -= number(area.top);
-            mask.clip[0] -= number(area.left);
-            mask.clip[1] -= number(area.top);
-            list.width = @intCast(area.right - area.left);
-            list.height = @intCast(area.bottom - area.top);
-            batch.scissor = Box.full(list.width, list.height);
-            list.instances = @ptrCast(&mask);
-            list.instance_count = 1;
-            list.batches = @ptrCast(&batch);
-            list.batch_count = 1;
-            clip.mask = try r.drawCanvas(id, &list);
-            r.resources.textures.getPtr(clip.mask).?.clip_key = mask_key;
-        }
+        if (cached and !b.bounds.empty() and s.opaqueClips(idx, b.bounds.intersect(b.scissor))) return;
+
+        // Keep small masks in local coordinates, even at the viewport edge.
+        // The scissor handles cropping. Full renders retain the reference path.
+        const whole = bounds(clip.rect, 0);
+        const local = cached and areaSize(whole) <= 512 * 1024 and
+            whole.right - whole.left <= s.width and whole.bottom - whole.top <= s.height and
+            s.opaqueClips(clip.parent, visible);
+        const area = if (local) whole else visible;
+        if (clip.mask == 0) clip.mask = try s.roundedMask(r, idx, area, local, cached);
         b.clip_mask = clip.mask;
         i.transform1[3] = 1;
         i.clip = .{ number(area.left), number(area.top), number(area.right - area.left), number(area.bottom - area.top) };
+    }
+    fn roundedMask(s: *Scene, r: *R, idx: usize, area: Box, local: bool, cached: bool) !u64 {
+        const clip = &s.clips.items[idx];
+        const primary = (@as(u64, 1) << 63) | idx;
+        var id = primary;
+        const q = Rect{ clip.rect[0] - number(area.left), clip.rect[1] - number(area.top), clip.rect[2], clip.rect[3] };
+        const size = [2]i32{ area.right - area.left, area.bottom - area.top };
+        const mask_key = if (local) hash(hash(hash(0, q), clip.radius), size) else hash(clip.key, area);
+        // Fractional DPI can alternate between two exact local origins.
+        // Bound the second slot to 1 MiB per scrolling clip and never
+        // round away a subpixel difference in the mask key.
+        const ids = [_]u64{ primary, primary | (@as(u64, 1) << 62) };
+        const count: usize = if (local and s.scroll_base != null and areaSize(area) <= 256 * 1024) 2 else 1;
+        var oldest: u64 = std.math.maxInt(u64);
+        for (ids[0..count]) |slot| {
+            const handle = r.resources.canvases.get(slot) orelse {
+                id = slot;
+                break;
+            };
+            const texture = r.resources.textures.getPtr(handle).?;
+            if (texture.clip_key == mask_key) return handle;
+            if (texture.last_frame < oldest) {
+                oldest = texture.last_frame;
+                id = slot;
+            }
+        }
+        var mask = std.mem.zeroes(vk.Instance);
+        mask.rect = q;
+        mask.radii = @splat(clip.radius);
+        mask.color = @splat(1);
+        mask.params[3] = 1;
+        mask.transform0[0] = 1;
+        mask.transform1 = .{ 0, 1, 0, 3 };
+        var batch = std.mem.zeroes(vk.VkBatch);
+        batch.scissor = Box.full(s.width, s.height);
+        batch.count = 1;
+        batch.classes = 2;
+        batch.flags = @intFromBool(clip.radius < 0);
+        if (!local) try s.clipped(r, clip.parent, &mask, &batch, cached);
+        var list = std.mem.zeroes(vk.VkDrawList);
+        mask.clip[0] -= number(area.left);
+        mask.clip[1] -= number(area.top);
+        list.width = @intCast(area.right - area.left);
+        list.height = @intCast(area.bottom - area.top);
+        batch.scissor = Box.full(list.width, list.height);
+        list.instances = @ptrCast(&mask);
+        list.instance_count = 1;
+        list.batches = @ptrCast(&batch);
+        list.batch_count = 1;
+        const handle = try r.drawCanvas(id, &list);
+        r.resources.textures.getPtr(handle).?.clip_key = mask_key;
+        return handle;
     }
     fn compile(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box) !vk.VkDrawList {
         // A capture between frames can reuse a scratch canvas ID. Only reuse
@@ -737,7 +781,7 @@ pub const Scene = struct {
             b.flags = it.flags;
             b.image = it.image;
             b.effect_id = it.effect;
-            try s.clipped(r, it.clip, i, &b);
+            try s.clipped(r, it.clip, i, &b, cached);
             if (b.scissor.intersect(b.bounds).empty() or (cached and it.uniform_blur)) continue;
             used += 1;
             if (it.stops_len > 0) {
