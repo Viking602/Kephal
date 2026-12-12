@@ -748,6 +748,41 @@ pub fn enumerateFontFamilies(alloc: std.mem.Allocator) ![]const []const u8 {
     return system.families(alloc);
 }
 
+// DWM only provides a desktop-wide VBlank. On a different-rate monitor keep
+// a local phase so a late timer wake does not add drift to every future frame.
+const RefreshSchedule = struct {
+    base: i64 = 0,
+    period: i64 = 0,
+
+    fn deadline(s: *RefreshSchedule, start: i64, period: i64) i64 {
+        const elapsed = start - s.base;
+        if (s.period != period or elapsed < 0 or elapsed >= 2 * period) {
+            // A mode change, idle wake or long stall begins a new sequence.
+            s.base = start;
+            s.period = period;
+        } else if (elapsed >= period) {
+            s.base += period;
+        }
+        return s.base + period;
+    }
+};
+
+test "refresh schedule absorbs late wakes without accumulating drift or replaying stale deadlines" {
+    var schedule: RefreshSchedule = .{};
+    const period = ui.framePeriod(10_000_000, 160, 0);
+    var start: i64 = 50_000;
+    for (1..161) |i| {
+        const due = schedule.deadline(start, period);
+        try std.testing.expectEqual(50_000 + @as(i64, @intCast(i)) * period, due);
+        // A window message can interrupt waitRate before the frame is due.
+        try std.testing.expectEqual(due, schedule.deadline(start, period));
+        start = due + 2_500;
+    }
+    try std.testing.expectEqual(start + 20_000, schedule.deadline(start, 20_000));
+    start += 90_000_000;
+    try std.testing.expectEqual(start + 20_000, schedule.deadline(start, 20_000));
+}
+
 pub const Window = struct {
     hwnd: w.HWND = null,
     module: w.HINSTANCE = null,
@@ -771,6 +806,7 @@ pub const Window = struct {
     timer_fired: bool = false,
     wake_deadline: i64 = 0,
     frame_start: i64 = 0,
+    refresh_schedule: RefreshSchedule = .{},
     monitor: w.HMONITOR = null,
     appearance_changed: bool = true,
     in_live_resize: bool = false,
@@ -1070,6 +1106,7 @@ pub const Window = struct {
         return self.waitRate(animate, 0);
     }
     pub fn waitRate(self: *Window, animate: bool, max_hz: u32) bool {
+        if (!animate) self.refresh_schedule = .{};
         const frame_due: ?i64 = if (animate) self.frameDeadline(max_hz) else null;
         // A single interruptible timer serves both VBlank and widget deadlines.
         const deadline = if (self.wake_deadline == 0) frame_due else @min(frame_due orelse self.wake_deadline, self.wake_deadline);
@@ -1100,10 +1137,11 @@ pub const Window = struct {
 
     fn frameDeadline(self: *Window, max_hz: u32) i64 {
         const period = ui.framePeriod(self.frequency, self.refresh_hz, max_hz);
+        const local = self.refresh_schedule.deadline(self.frame_start, period);
         if (max_hz == 0 or max_hz >= self.refresh_hz) {
             if (compositionTiming()) |timing| {
-                const physical = std.math.cast(i64, timing.qpcRefreshPeriod) orelse return self.frame_start + period;
-                if (physical == 0) return self.frame_start + period;
+                const physical = std.math.cast(i64, timing.qpcRefreshPeriod) orelse return local;
+                if (physical == 0) return local;
                 // DWM can describe a different output on mixed-refresh desktops.
                 const hz = @divTrunc(self.frequency + @divTrunc(physical, 2), physical);
                 if (hz == self.refresh_hz and timing.qpcVBlank != 0) {
@@ -1114,7 +1152,7 @@ pub const Window = struct {
                 }
             }
         }
-        return self.frame_start + period;
+        return local;
     }
 
     pub fn monitorRefreshRate(self: *const Window) u32 {
