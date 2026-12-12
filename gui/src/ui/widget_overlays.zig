@@ -736,7 +736,12 @@ test "corner overlays release input on close and replay their entrance after set
             f.open = true;
             try t.advance(1000);
             try t.advance(75);
-            const entering = t.ctx.root.children.items[0].scene.items.items[0].i;
+            const items = t.ctx.root.children.items[0].scene.items.items;
+            // The lens scales its rectangle directly. The outer shadow and
+            // other quads use the affine transform.
+            const entering = for (items) |it| {
+                if (it.i.params[0] == 1) break it.i;
+            } else return error.MissingOverlayShadow;
             try expect(entering.params[3] > 0 and entering.params[3] < 1);
             try expect((entering.transform0[0] < 1) != reduce_motion);
             try expect(t.ctx.layout.focus_trap != null);

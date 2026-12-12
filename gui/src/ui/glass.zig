@@ -482,7 +482,8 @@ pub fn paintOverlayGlassMinOpacity(c: *C, r: Rect, radius: f32, kind: OverlayKin
     const p = c.palette;
     const sh_y: f32 = if (kind == .modal) 28 else 16;
     const sh_blur: f32 = if (kind == .modal) 84 else 40;
-    try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
+    const fixed_sample = kind == .dropdown and p.glass_level > 0.005;
+    if (!fixed_sample) try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
     const surface = if (kind == .modal) theme.settingsSheetBase(p) else p.panel_opaque;
     if (p.glass_level <= 0.005) return c.border(r, radius, alpha(surface, 1), liquidGlassBorder(p), 1);
     const q = c.pixels(r);
@@ -506,7 +507,12 @@ pub fn paintOverlayGlassMinOpacity(c: *C, r: Rect, radius: f32, kind: OverlayKin
     const tint_a = @max(min_opacity, @min(theme.glassTint(base, p.glass_level) * 0.88, 1));
     var lens = theme.regularGlass(p, short, c.scale, alpha(surface, tint_a), clarity, clear);
     lens.blur = overlayPaneBlur(short / c.scale, clarity, p.glass_level) * c.scale;
-    try c.scene.backdropGlassLens(q, radius * c.scale, lens);
+    if (fixed_sample) {
+        // The outer shadow cuts out the menu interior. Draw it after taking
+        // the sample so the menu never blurs its own moving shadow.
+        try c.scene.menuGlass(q, radius * c.scale, lens, 6 * c.scale);
+        try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
+    } else try c.scene.backdropGlassLens(q, radius * c.scale, lens);
     try c.border(r, radius, clear, liquidGlassBorder(p), 1);
     const l = std.math.clamp(p.glass_level, 0, 1);
     const mult = if (l <= 0.60) l / 0.60 else 1 + 0.18 * (l - 0.60) / 0.40;

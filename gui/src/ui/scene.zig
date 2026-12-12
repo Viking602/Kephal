@@ -343,7 +343,9 @@ pub const Scene = struct {
                     it.i.rect[3] * sy,
                 };
                 for (&it.i.radii) |*r| r.* *= rad_scale;
-                it.area = bounds(it.i.rect, @max(2, it.blur * 3 + 2));
+                // Padded input belongs to the blur pass. Only the lens itself
+                // writes pixels to the scene.
+                it.area = bounds(it.i.rect, 2);
                 continue;
             }
             const a = it.i.transform0[0];
@@ -406,6 +408,14 @@ pub const Scene = struct {
         it.i.inner = glass.lens;
         it.i.color2 = glass.tone;
         it.i.border = .{ 0, 1, 0, 0 };
+    }
+
+    /// The menu moves inside this envelope. Keep its sample grid fixed so
+    /// changing opacity, scale or corner radius cannot shimmer or reblur it.
+    pub fn menuGlass(s: *Scene, q: Rect, radius: f32, glass: theme.GlassMaterial, travel: f32) !void {
+        try s.backdropGlassLens(q, radius, glass);
+        // For effects compile() replaces UVs with the resolved texture mapping.
+        s.items.items[s.items.items.len - 1].i.uv = .{ q[0], q[1] - travel, q[2], q[3] + 2 * travel };
     }
 
     pub fn opticalSheen(s: *Scene, q: Rect, radius: f32, sheen: Vec4, edge: Vec4, scale: f32) !void {
@@ -584,9 +594,11 @@ pub const Scene = struct {
             }
             var k = s.key(r, it);
             if (it.effect == 1 or it.effect == 2) {
-                const bk = backdrop(it.i.rect, clip, it.blur);
+                const source_rect = sampleRect(it);
+                const bk = backdrop(source_rect, clip, it.blur);
                 const sample = Box{ .left = bk.down.origin[0], .top = bk.down.origin[1], .right = bk.down.limit[0] + 1, .bottom = bk.down.limit[1] + 1 };
-                var deps = hash(base, k);
+                const anchored = it.effect == 1 and it.i.uv[2] > 0;
+                var deps = if (anchored) hash(hash(hash(base, source_rect), clip), it.blur) else hash(base, k);
                 var uniform_color = s.clear;
                 var uniform = s.clear[3] == 1;
                 for (stamps[0..j], s.items.items[0..j]) |prior, source| {
@@ -600,7 +612,7 @@ pub const Scene = struct {
                         source.i.transform0[3] == 0 and source.clip == none and std.meta.eql(inside.intersect(sample), sample);
                     if (uniform) uniform_color = source.i.color;
                 }
-                if (!uniform and bk.has_blur != 0) lens_input = .{ .index = j, .key = k };
+                if (!anchored and !uniform and bk.has_blur != 0) lens_input = .{ .index = j, .key = k };
                 it.uniform_blur = uniform and it.effect == 2;
                 it.sample_color = if (uniform) uniform_color else null;
                 it.region_slot = effects;
@@ -612,9 +624,12 @@ pub const Scene = struct {
                     if (!uniform) try sample_inputs.append(a, sample);
                 }
                 effects += 1;
-                k = deps; // Propagate dependencies through stacked glass.
+                // Separate the cached sample identity from the visible pose.
+                k = if (anchored) hash(deps, k) else deps;
                 regions = hash(regions orelse base, deps);
-                split = j + 1;
+                // Keep every animated menu element above the retained base.
+                split = if (anchored and overlay_start == j) j else j + 1;
+                if (split == j) prefix_content = full;
                 overlay_underlay = if (overlay_start != null) layer_underlay else null;
             }
             full = hash(full, k);
@@ -655,9 +670,13 @@ pub const Scene = struct {
             (if (!capture and (samples_match or (frozen and !scrolling))) Mode.hit else .miss)
         else if (retained_base and c.prefix == null) .partial else .whole;
         const prefix_stamps = columns orelse stamps[0..split];
-        // Multiple changing lenses still need ordered offscreen compositing.
-        var direct = present and r.direct_window and scrolling and frozen and !repair and
+        // A menu can be presented directly even if the saved background
+        // outside it is stale. takeStaleAreas repairs the complete damage
+        // (including pending_surface) before the overlay is drawn.
+        const direct_overlay = overlay_underlay != null and samples_match;
+        const direct_scroll = scrolling and !repair and
             (samples_match or (timeline_lens and sample_inputs.items.len == 1 and scroll_inputs == 0));
+        var direct = present and r.direct_window and frozen and (direct_overlay or direct_scroll);
         var damage: std.ArrayList(Box) = .empty;
         if (!capture and mode != .whole) {
             if (same_lens) {
@@ -666,6 +685,7 @@ pub const Scene = struct {
                 const old = c.lens_input.?.index;
                 const current = lens_input.?.index;
                 try changedAreas(a, &damage, c.previous.items[0..old], stamps[0..current]);
+                var lens_damage: ?Box = null;
                 if (sample_inputs.items.len == 1 and scroll_inputs == 0 and r.samples.items[0].key == c.previous.items[old].key) {
                     const input = &sample_inputs.items[0];
                     for (damage.items) |region| {
@@ -675,10 +695,25 @@ pub const Scene = struct {
                     if (s.sample_change) |change| {
                         const glass = &s.items.items[current];
                         const bk = backdrop(glass.i.rect, s.clipBounds(glass.clip), glass.blur);
-                        input.* = vk.SampleRegion.compute(&bk, change).input;
+                        const changed = vk.SampleRegion.compute(&bk, change);
+                        input.* = changed.input;
+                        // The lens itself didn't move. Its output can change
+                        // only inside the blur footprint plus refraction and
+                        // a bilinear texel at each edge.
+                        const d = bk.down.down;
+                        const pad = d + @as(i32, @intFromFloat(@ceil(@abs(glass.i.inner[1]))));
+                        lens_damage = stamps[current].area.intersect(.{
+                            .left = bk.down.origin[0] + changed.output.left * d - pad,
+                            .top = bk.down.origin[1] + changed.output.top * d - pad,
+                            .right = bk.down.origin[0] + changed.output.right * d + pad,
+                            .bottom = bk.down.origin[1] + changed.output.bottom * d + pad,
+                        });
                     }
                 }
-                try changedAreas(a, &damage, c.previous.items[old..], stamps[current..]);
+                if (lens_damage) |area| {
+                    try addArea(a, &damage, area);
+                    try changedAreas(a, &damage, c.previous.items[old + 1 ..], stamps[current + 1 ..]);
+                } else try changedAreas(a, &damage, c.previous.items[old..], stamps[current..]);
             } else try changedAreas(a, &damage, c.previous.items, stamps);
             // Direct frames leave the offscreen surface behind. Replay its
             // exact outstanding rectangles before a fallback or readback.
@@ -942,7 +977,7 @@ pub const Scene = struct {
                     try uniforms.append(a, s.waves.items[it.wave]);
                     b.shader_textures = .{ it.textures[0], it.textures[1], 0, 0 };
                 } else {
-                    const bk = backdrop(i.rect, b.scissor, it.blur);
+                    const bk = backdrop(sampleRect(&it), b.scissor, it.blur);
                     if (cached) if (it.region_slot) |slot| {
                         b.flags |= vk.retained_sample;
                         b.shader_textures[0] = slot;
@@ -1110,6 +1145,15 @@ fn addArea(a: A, damage: *std.ArrayList(Box), box: Box) !void {
 fn combine(a: Box, b: Box) Box {
     return .{ .left = @min(a.left, b.left), .top = @min(a.top, b.top), .right = @max(a.right, b.right), .bottom = @max(a.bottom, b.bottom) };
 }
+fn sampleRect(it: *const Item) Rect {
+    const q = it.i.rect;
+    const frame = it.i.uv;
+    if (it.effect == 1 and frame[2] > 0 and q[0] >= frame[0] - 0.001 and q[1] >= frame[1] - 0.001 and
+        q[0] + q[2] <= frame[0] + frame[2] + 0.001 and q[1] + q[3] <= frame[1] + frame[3] + 0.001)
+        return frame;
+    return q;
+}
+
 fn backdrop(q: Rect, clip: Box, blur: f32) vk.VkBackdrop {
     var b = std.mem.zeroes(vk.VkBackdrop);
     var d: u32 = 1;
@@ -1384,6 +1428,36 @@ test "rounded scroll masks reuse exact pixel phases and respect viewport and anc
         try expectWholePixels(&s, r, reference);
     }
     try std.testing.expect(phases[0] != phases[1]);
+}
+
+test "a moving menu blurs its underlay once, refreshing only when pixels behind it change" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 640, 320, 1);
+    defer r.close();
+    const reference = try R.open(null, 640, 320, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    const q = Rect{ 128, 42, 170, 227 };
+    const material = theme.regularGlass(theme.palette(.spring_missive, false), 170, 1, .{ 0.3, 0.6, 0.7, 0.56 }, 0.52, @splat(0));
+    for (0..24) |n| {
+        var s = Scene.init(a, 640, 320, .{ 0.92, 0.91, 0.96, 1 });
+        defer s.deinit();
+        try s.box(.{ 106, if (n < 12) 66 else 86, 98, 29 }, 5, .{ 0.2, 0.3, 0.4, 0.87 });
+        try s.box(.{ 525, 31 + number(n), 36, 10 }, 3, .{ 0.3, 0.4, 0.95, 1 });
+        var overlay = Scene.init(a, 640, 320, s.clear);
+        defer overlay.deinit();
+        try overlay.menuGlass(q, 14, material, 6);
+        try overlay.shadow(.{ 128, 58, 170, 227 }, 14, .{ 0, 0, 0, 0.15 }, 20, q, false);
+        try overlay.box(.{ 140, 48 + number(n), 100, 31 }, 3, .{ 0.3, 0.1, 0.2, 0.61 });
+        const p = number(@min(n, 23 - n)) / 11;
+        const scale = 0.95 + 0.05 * p;
+        overlay.applyPoseAndOpacity(0, 0, 0, (p - 1) * 6, scale, scale, q[0], q[1], p);
+        try s.appendScene(&overlay);
+        _ = try s.render(r, &cache, false);
+        try std.testing.expectEqual(if (n == 0 or n == 12) @as(u32, 3) else 0, r.stats.blur_passes);
+        try expectWholePixels(&s, r, reference);
+    }
 }
 
 test "scrolling short runs under a stationary lens redraws only affected samples and preserves full BGRA" {
