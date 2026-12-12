@@ -470,6 +470,9 @@ pub const ids = struct {
     pub const log_search = id("log.search");
     pub const branch_sidebar_toggle = id("log.sidebar.toggle");
     pub const details_toggle = id("log.details.toggle");
+    pub const branches_split = id("log.split.branches");
+    pub const details_split = id("log.split.details");
+    pub const bottom_split = id("log.split.bottom");
     pub const git_ops_menu = id("log.ops.menu");
     pub const load_more = id("log.load_more");
     pub const commit_ctx_menu = id("log.commit.ctx");
@@ -570,6 +573,7 @@ pub const State = struct {
     commit_index: usize = 0,
     branch_open: bool = false,
     branch_sidebar_open: bool = true,
+    layout: @import("app").prefs.GitLogLayout = .{},
     branch_sidebar_scroll: f32 = 0,
     branch_collapsed: [2]bool = .{ false, false },
     details_open: bool = true,
@@ -1268,7 +1272,6 @@ fn paintPendingGitOpBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
 fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
     try c.box(r, 0, ui.theme.withAlpha(p.surface, if (p.dark) 0.25 else 0.30));
-    try c.box(rect(r.right() - 1, r.y, 1, r.h), 0, p.border_subtle);
     const list_r = rect(r.x + 6, r.y + 6, @max(0, r.w - 12), @max(0, r.h - 12));
     const branches = s.log.branches orelse &.{};
     const wheel = id("sidebar.branch.scroll");
@@ -1762,6 +1765,89 @@ fn paintCommitDetailsPane(c: *C, panel: Rect, s: *State, commits: []const protoc
     }
 }
 
+// Reserve the whole hit strip so it never steals the commit list scrollbar.
+const split_gap: f32 = 8;
+const LogSplit = enum {
+    branches,
+    details,
+    bottom,
+
+    fn handle(edge: LogSplit) u64 {
+        return switch (edge) {
+            .branches => ids.branches_split,
+            .details => ids.details_split,
+            .bottom => ids.bottom_split,
+        };
+    }
+
+    fn size(edge: LogSplit, c: *C, saved: *?f32, fallback: f32, min: f32, max: f32) !f32 {
+        const key = edge.handle();
+        const sign: f32 = if (edge == .branches) 1 else -1;
+        const vertical = edge == .bottom;
+        // Constrain the displayed size only. A short-lived window resize must
+        // not overwrite the user's preferred size.
+        var current = std.math.clamp(saved.* orelse fallback, min, max);
+        for (c.events.items) |ev| {
+            if (ev.target != key) continue;
+            const mem = try c.memory(key);
+            switch (ev.input) {
+                .down => |pt| {
+                    mem.scalar = if (vertical) pt.y else pt.x;
+                    mem.scroll_x = current;
+                    mem.flag = false;
+                },
+                .move, .up => |pt| {
+                    if (ev.input == .move and !ev.dragging) continue;
+                    const delta = (if (vertical) pt.y else pt.x) - mem.scalar;
+                    if (mem.flag or @abs(delta) >= 2) {
+                        mem.flag = true;
+                        mem.stamp = 0;
+                        saved.* = std.math.clamp(mem.scroll_x + sign * delta, min, max);
+                    } else if (ev.clicked) {
+                        if (mem.stamp > c.now and @abs(mem.last_click_x - pt.x) < 5 and @abs(mem.last_click_y - pt.y) < 5) {
+                            saved.* = null;
+                            mem.stamp = 0;
+                        } else {
+                            mem.stamp = c.now + 0.35;
+                            mem.last_click_x = pt.x;
+                            mem.last_click_y = pt.y;
+                        }
+                    }
+                },
+                .key => |k| {
+                    const step: f32 = if (k.mods.shift) 32 else 8;
+                    if (k.code == .home) {
+                        saved.* = null;
+                    } else if (k.code == (if (vertical) w.Key.up else w.Key.left)) {
+                        saved.* = std.math.clamp(current - sign * step, min, max);
+                    } else if (k.code == (if (vertical) w.Key.down else w.Key.right)) {
+                        saved.* = std.math.clamp(current + sign * step, min, max);
+                    } else continue;
+                    mem.stamp = 0;
+                },
+                else => continue,
+            }
+            current = std.math.clamp(saved.* orelse fallback, min, max);
+        }
+        return current;
+    }
+
+    fn paint(edge: LogSplit, c: *C, gap: Rect) !void {
+        if (gap.isEmpty()) return;
+        const key = edge.handle();
+        const vertical = edge == .bottom;
+        try c.region(key, gap, true, if (vertical) .resize_vertical else .resize_horizontal);
+        const active = c.pressed == key or (c.layout.focused == key and c.focus_visible);
+        const hover = c.hovered == key;
+        const ink = if (active) c.palette.accent else if (hover) c.palette.border_strong else c.palette.border_subtle;
+        const x = gap.x + gap.w / 2;
+        const y = gap.y + gap.h / 2;
+        try c.box(if (vertical) rect(gap.x, y, gap.w, 1) else rect(x, gap.y, 1, gap.h), 0, ink);
+        const len = @min(if (vertical) gap.w else gap.h, if (active) @as(f32, 54) else 36);
+        try c.box(if (vertical) rect(x - len / 2, y - 1, len, 3) else rect(x - 1, y - len / 2, 3, len), 1.5, if (active or hover) c.palette.accent else c.palette.border_strong);
+    }
+};
+
 pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     try syncButtons(c, r, s, sink);
     var top = r.y + 38;
@@ -1779,18 +1865,28 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
 
     const show_details = s.details_open and s.selected_commit != null;
     const side_details = show_details and r.w >= 620;
-    const right_w: f32 = if (side_details)
+    const auto_right: f32 = if (side_details)
         std.math.clamp(r.w * (if (s.diff_open) @as(f32, 0.44) else 0.34), if (s.diff_open) @as(f32, 310) else 280, if (s.diff_open) @as(f32, 480) else 380)
     else
         0;
-    const sidebar_w: f32 = if (s.branch_sidebar_open and r.w - right_w >= 420) @min(176, r.w * 0.22) else 0;
+    // Base visibility on the window, not the dragged width. The opposite
+    // pane stays put and the list retains enough space for a subject and hash.
+    const branches = s.branch_sidebar_open and r.w - auto_right >= 420;
+    const left_gap: f32 = if (branches) split_gap else 0;
+    const right_gap: f32 = if (side_details) split_gap else 0;
+    const budget = r.w - left_gap - right_gap - 260;
+    const min_right: f32 = if (s.diff_open) 310 else 280;
+    const reserved = if (side_details) std.math.clamp(s.layout.Details orelse auto_right, min_right, budget - @as(f32, if (branches) 128 else 0)) else 0;
+    const sidebar_w = if (branches) try LogSplit.branches.size(c, &s.layout.Branches, @min(176, r.w * 0.22), 128, budget - reserved) else 0;
+    const right_w = if (side_details) try LogSplit.details.size(c, &s.layout.Details, auto_right, min_right, budget - sidebar_w) else 0;
 
     if (sidebar_w > 0) {
         try paintBranchSidebar(c, rect(r.x, top, sidebar_w, avail_h), s, sink);
+        try LogSplit.branches.paint(c, rect(r.x + sidebar_w, top, left_gap, avail_h));
     }
 
-    const center_w = @max(0, r.w - sidebar_w - right_w);
-    const body = rect(r.x + sidebar_w, top, center_w, avail_h);
+    const center_w = @max(0, r.w - sidebar_w - left_gap - right_w - right_gap);
+    const body = rect(r.x + sidebar_w + left_gap, top, center_w, avail_h);
 
     if (commits.len == 0) {
         _ = try w.emptyState(c, body, .folder_git, tr(s.language, "No commits", "暂无提交"), "", "");
@@ -1817,11 +1913,15 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const load_more_h: f32 = if (s.log.has_more) 32 else 0;
     const bottom_details = show_details and !side_details;
     const total_list_area = @max(0, body.h - hdr_h);
-    const height = if (bottom_details) @floor(total_list_area * 0.50) else total_list_area;
+    const gap_h: f32 = if (bottom_details) @min(split_gap, total_list_area) else 0;
+    const usable_h = total_list_area - gap_h;
+    const min_list = @min(usable_h * 0.5, 32 + load_more_h);
+    const bottom_h = if (bottom_details) try LogSplit.bottom.size(c, &s.layout.Bottom, @floor(usable_h * 0.5), @min(104, usable_h * 0.5), usable_h - min_list) else 0;
+    const height = usable_h - bottom_h;
     const list_h = @max(0, height - load_more_h);
     try w.virtualListView(c, ids.log, rect(body.x, body.y + hdr_h, body.w, list_h), &s.commit_list, commits.len, commitRow);
 
-    if (s.log.has_more) {
+    if (s.log.has_more and height >= load_more_h) {
         const more_r = rect(body.x + 10, body.y + hdr_h + list_h + 2, @max(0, body.w - 20), 26);
         if ((try w.button(c, ids.load_more, more_r, .{ .variant = .subtle, .label = tr(s.language, "Load more commits", "加载更多提交") })).clicked) {
             sink.emit(.{ .git_log_query = .{
@@ -1847,13 +1947,11 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
 
     if (side_details) {
-        const right_r = rect(body.right(), top, right_w, avail_h);
-        try c.box(rect(right_r.x, right_r.y, 1, right_r.h), 0, c.palette.border_subtle);
-        try paintCommitDetailsPane(c, rect(right_r.x + 1, right_r.y, @max(0, right_r.w - 1), right_r.h), s, commits, sink);
-    } else if (bottom_details and height < total_list_area) {
-        const panel = rect(body.x, body.y + hdr_h + height, body.w, total_list_area - height);
-        try w.divider(c, rect(panel.x, panel.y, panel.w, 1), false);
-        try paintCommitDetailsPane(c, rect(panel.x, panel.y + 1, panel.w, @max(0, panel.h - 1)), s, commits, sink);
+        try LogSplit.details.paint(c, rect(body.right(), top, right_gap, avail_h));
+        try paintCommitDetailsPane(c, rect(body.right() + right_gap, top, right_w, avail_h), s, commits, sink);
+    } else if (bottom_h > 0) {
+        try LogSplit.bottom.paint(c, rect(body.x, body.y + hdr_h + height, body.w, gap_h));
+        try paintCommitDetailsPane(c, rect(body.x, body.bottom() - bottom_h, body.w, bottom_h), s, commits, sink);
     }
 }
 

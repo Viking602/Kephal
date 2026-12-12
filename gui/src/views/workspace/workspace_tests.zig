@@ -395,6 +395,122 @@ test "RTX 5070 light workspace diff washes and word highlights in both layouts" 
     try verifyDiff(f, split, area, true);
 }
 
+fn dragLogSplit(f: *Fixture, key: u64, dx: f32, dy: f32) !void {
+    const grip = try f.region(key);
+    const x = grip.x + grip.w / 2;
+    const y = grip.y + grip.h / 2;
+    try eq(@as(?u64, key), f.t.hitIdAt(x, y));
+    try f.t.mouseDown(x, y);
+    try f.t.advance(16);
+    try f.t.moveMouse(x + dx, y + dy);
+    try f.t.advance(16);
+    const live = try f.region(key);
+    try f.t.mouseUp(x + dx, y + dy);
+    try f.t.advance(16);
+    try eq(live, try f.region(key));
+}
+
+test "Git splitters drag live, preserve the commit scrollbar and restore auto sizing" {
+    const f = try Fixture.init(.git_log);
+    defer f.deinit();
+    const s = &f.state.git;
+    var commits: [22]@import("app").protocol.GitCommitInfo = undefined;
+    var hashes: [22][7]u8 = undefined;
+    for (&commits, &hashes, 0..) |*entry, *hash, i| {
+        entry.* = .{ .hash = try std.fmt.bufPrint(hash, "abc{x:0>4}", .{i}), .subject = "Restore only the changed regions in the foreground render pass" };
+    }
+    s.log = .{
+        .current_branch = "feat/zui-gui",
+        .branches = &.{ .{ .name = "feat/zui-gui", .current = true }, .{ .name = "main" } },
+        .commits = &commits,
+    };
+    s.selected_commit = git.commitId("abc0000");
+    try f.t.frame();
+    const initial = try f.region(git.ids.log);
+    try dragLogSplit(f, git.ids.branches_split, 32, 0);
+    try eq(initial.x + 32, (try f.region(git.ids.log)).x);
+    try dragLogSplit(f, git.ids.details_split, -42, 0);
+    const list = try f.region(git.ids.log);
+    try std.testing.expectApproxEqAbs(initial.w - 74, list.w, 0.01);
+    try eq(@as(?u64, w.childId(git.ids.log, std.math.maxInt(usize))), f.t.hitIdAt(list.right() - 2, list.y + 20));
+    try f.t.keyDown(.right, .{});
+    try f.t.advance(16);
+    try std.testing.expectApproxEqAbs(list.w + 8, (try f.region(git.ids.log)).w, 0.01);
+    try f.click(git.ids.details_toggle);
+    try std.testing.expectError(error.MissingRegion, f.region(git.ids.details_split));
+    try f.click(git.ids.details_toggle);
+    try std.testing.expectApproxEqAbs(list.w + 8, (try f.region(git.ids.log)).w, 0.01);
+    try dragLogSplit(f, git.ids.branches_split, 1300, 0);
+    try expect((try f.region(git.ids.log)).w >= 259.99);
+    try f.click(git.ids.branches_split);
+    try f.click(git.ids.branches_split);
+    try eq(initial.x, (try f.region(git.ids.log)).x);
+    try expect(s.layout.Branches == null);
+    try eq(git.commitId("abc0000"), s.selected_commit.?);
+    try eq(0, f.events.items.len);
+}
+
+test "Git details resize below narrow lists without overwriting the wide layout" {
+    const f = try Fixture.init(.git_log);
+    defer f.deinit();
+    const s = &f.state.git;
+    s.log = .{ .has_more = true, .commits = &.{.{ .hash = "7f0ae24", .subject = "Size the panels" }} };
+    s.selected_commit = git.commitId("7f0ae24");
+    s.layout = .{ .Branches = 205, .Details = 398 };
+    const t = f.t;
+    try t.frame();
+    const wide = try f.region(git.ids.log);
+    t.width = 540;
+    try t.ctx.renderer.?.resize(t.width, t.height, t.scale);
+    try t.frame();
+    try std.testing.expectError(error.MissingRegion, f.region(git.ids.details_split));
+    const list = try f.region(git.ids.log);
+    try dragLogSplit(f, git.ids.bottom_split, 0, -48);
+    try eq(list.h - 48, (try f.region(git.ids.log)).h);
+    try dragLogSplit(f, git.ids.bottom_split, 0, -600);
+    try expect((try f.region(git.ids.log)).h >= 32);
+    try expect((try f.region(git.ids.load_more)).bottom() <= (try f.region(git.ids.bottom_split)).y);
+    try f.t.keyDown(.home, .{});
+    try f.t.advance(16);
+    try eq(list, try f.region(git.ids.log));
+    t.width = 960;
+    try t.ctx.renderer.?.resize(t.width, t.height, t.scale);
+    try t.frame();
+    try eq(wide, try f.region(git.ids.log));
+    try eq(@as(f32, 398), s.layout.Details.?);
+    try eq(@as(f32, 205), s.layout.Branches.?);
+}
+
+test "Git diff follows its divider at fractional DPI and keeps its size when constrained" {
+    const f = try Fixture.init(.git_log);
+    defer f.deinit();
+    const t = f.t;
+    const s = &f.state.git;
+    s.log = .{ .commits = &.{.{ .hash = "abcd123", .subject = "Inspect a patch" }} };
+    s.selected_commit = git.commitId("abcd123");
+    try expect(try s.setCommitPatch("abcd123", patch_text));
+    s.diff_open = true;
+    t.scale = 1.5;
+    t.width = 1920;
+    t.height = 960;
+    try t.ctx.renderer.?.resize(t.width, t.height, t.scale);
+    try t.frame();
+    const before = try f.region(git.ids.preview);
+    try dragLogSplit(f, git.ids.details_split, -108, 0);
+    const after = try f.region(git.ids.preview);
+    try eq(before.x - 108, after.x);
+    try eq(before.w + 108, after.w);
+    t.width = 1080;
+    try t.ctx.renderer.?.resize(t.width, t.height, t.scale);
+    try t.frame();
+    try expect((try f.region(git.ids.preview)).w < after.w);
+    try expect((try f.region(git.ids.log)).w >= 260);
+    t.width = 1920;
+    try t.ctx.renderer.?.resize(t.width, t.height, t.scale);
+    try t.frame();
+    try eq(after, try f.region(git.ids.preview));
+}
+
 test "Git Log & GitHub PR views" {
     const f = try Fixture.init(.files);
     defer f.deinit();

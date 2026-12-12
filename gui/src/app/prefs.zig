@@ -5,6 +5,13 @@ const Dir = std.Io.Dir;
 
 pub const AppearanceMode = enum { system, light, dark };
 
+/// User-selected sizes in logical pixels. Null follows the responsive layout.
+pub const GitLogLayout = struct {
+    Branches: ?f32 = null,
+    Details: ?f32 = null,
+    Bottom: ?f32 = null,
+};
+
 pub const TerminalStyle = struct {
     font: []const u8 = "",
     size: u8 = 13,
@@ -31,6 +38,7 @@ pub const Prefs = struct {
     ChatFontSize: i32 = 0,
     Sidebar: f32 = 264,
     Main: f32 = 62,
+    GitLog: GitLogLayout = .{},
     TerminalSplit: f32 = 70,
     SidebarHidden: bool = false,
     WorkspaceBottom: bool = false,
