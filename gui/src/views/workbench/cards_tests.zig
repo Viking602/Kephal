@@ -149,6 +149,91 @@ test "Claude tool rows read their target from the stored input and keep the outp
     try strings("- /repo/", try tools.outputPreview(alloc, .{ .Kind = "tool", .Title = "LS", .Text = "{}\n- /repo/" }));
 }
 
+test "Codex edits take precedence over ACP file reads and preserve patch counts across files" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const multi_patch =
+        \\--- a/D:\repo\gui\chat.zig
+        \\+++ b/D:\repo\gui\chat.zig
+        \\@@ -1 +1,2 @@
+        \\-old
+        \\+new
+        \\+extra
+        \\
+        \\--- a/gui/sidebar.zig
+        \\+++ b/gui/sidebar.zig
+        \\@@ -1 +0,0 @@
+        \\-deleted
+    ;
+    for ([_][]const u8{ "File changes", "File Change", "fileChange", "file_changes" }) |title| {
+        const edit = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = title, .Text = multi_patch });
+        try eq(tools.ToolCategory.edit, edit.category);
+        try eq(2, edit.diff_add);
+        try eq(2, edit.diff_del);
+        try strings("chat.zig", edit.target);
+        try strings("fileChange", edit.tool_name);
+        try strings("正在编辑", try edit.stepVerb(alloc, .zh_CN, true));
+        try strings("已编辑", try edit.stepVerb(alloc, .zh_CN, false));
+    }
+    const entries = [_]b.p.Entry{
+        .{ .Kind = "tool", .Title = "File /D:/repo/gui/chat.zig" },
+        .{ .Kind = "tool", .Title = "File changes", .OutputHead = multi_patch },
+        .{ .Kind = "tool", .Title = "Shell · git diff", .Text = multi_patch },
+    };
+    try strings("读取 1 个文件 · 编辑 1 处 · 运行 1 条命令", try tools.summarizeSegment(alloc, &entries, .zh_CN));
+    try strings("chat.zig", (try tools.classifyIn(alloc, entries[1])).target);
+    const empty = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "File changes" });
+    try eq(tools.ToolCategory.edit, empty.category);
+    try strings("", empty.target);
+    const structured = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "tool", .Text =
+        \\{"type":"fileChange","changes":[{"path":"src/foo.zig","diff":"@@ -0,0 +1 @@\n+hi"},{"path":"src/bar.zig","deletions":5}]}
+    });
+    try strings("src/foo.zig", structured.target);
+    try eq(1, structured.diff_add);
+    try eq(5, structured.diff_del);
+}
+
+test "PowerShell previews decode Codex quoting and skip setup without interpreting stdout as input" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const prefix = "Shell · \"C:\\\\WINDOWS\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\" -Command ";
+    const script =
+        \\'[Console]::OutputEncoding=[System.Text.Encoding]::UTF8
+        \\$ErrorActionPreference='"'Stop'
+        \\"'$tc = "$env:USERPROFILE'"\\tools\"
+        \\"'$env:PATH = "$tc'"\\bin;"'$env:PATH"
+        \\$flags = @('"'-Dtarget=x86_64-windows-gnu')
+        \\Push-Location gui
+        \\try { & "'$env:ZIG build test-workbench @flags; if($LASTEXITCODE){throw '"'test failed'} } finally { Pop-Location }"
+    ;
+    const build = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = prefix ++ script, .Text =
+        \\{"command":"cat unrelated.txt","steps":[{"step":"unrelated"}]}
+    });
+    try eq(tools.ToolCategory.shell, build.category);
+    try strings("PowerShell", build.tool_name);
+    try strings("$env:ZIG build test-workbench @flags", build.target);
+    const Case = struct { []const u8, tools.ToolCategory, []const u8, []const u8 };
+    for ([_]Case{
+        .{ "\"[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Content -Encoding UTF8 'src/a b.zig'\"", .read, "Get-Content", "src/a b.zig" },
+        .{ "'[Console]::OutputEncoding=[Text.Encoding]::UTF8\r\n$lines=Get-Content -Raw src/chat.zig; $lines[2]'", .read, "Get-Content", "src/chat.zig" },
+        .{ "'$ErrorActionPreference=\"Stop\"; rg -n \"two words\" gui'", .search, "rg", "two words" },
+        .{ "'Set-Content -Encoding UTF8 -LiteralPath \"src/a b.zig\" -Value example'", .edit, "Set-Content", "src/a b.zig" },
+        .{ "'git status -sb'", .shell, "PowerShell", "git status -sb" },
+        .{ "'[IO.File]::ReadAllText(\"chat.zig\")'", .shell, "PowerShell", "[IO.File]::ReadAllText(\"chat.zig\")" },
+        .{ "'Get-Date -Format HH:mm:ss;Get-Content src/a.zig|Select-Object -First 1'", .read, "Get-Content", "src/a.zig" },
+        .{ "'Get-Content a.txt | Set-Content -Path b.txt'", .edit, "Set-Content", "b.txt" },
+        .{ "'[Console]::OutputEncoding=[Text.Encoding]::UTF8\n[void](New-Item -Path scratch -ItemType Directory)'", .edit, "New-Item", "scratch" },
+        .{ "\"@'\nSet-Content ignore.txt\n'@ | python -\"", .shell, "PowerShell", "python -" },
+    }) |case| {
+        const item = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = try std.mem.concat(alloc, u8, &.{ prefix, case[0] }) });
+        try eq(case[1], item.category);
+        try strings(case[2], item.tool_name);
+        try strings(case[3], item.target);
+    }
+}
+
 test "Pi and Codex tool rows read their target from the stored entry text" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

@@ -9,6 +9,8 @@ pub const ToolInfo = struct {
     icon: b.rich.icons.IconId,
     verb_en: []const u8,
     verb_zh: []const u8,
+    // Concrete invocation, independent of the localized action and its operand.
+    tool_name: []const u8 = "",
     target: []const u8 = "",
     read_paths: []const []const u8 = &.{},
     diff_add: usize = 0,
@@ -33,7 +35,7 @@ pub const ToolInfo = struct {
         return switch (self.category) {
             .read => if (running) (if (en) "Reading" else "正在读取") else (if (en) "Read" else "已读取"),
             .edit => if (running) (if (en) "Editing" else "正在编辑") else (if (en) "Edited" else "已编辑"),
-            .shell => if (self.target.len > 0) "" else if (en) "Command" else "命令",
+            .shell => if (running) (if (en) "Running" else "正在执行") else (if (en) "Ran" else "已执行"),
             .search => if (self.listing)
                 (if (running) (if (en) "Listing" else "正在列出") else (if (en) "Listed" else "已列出"))
             else if (running) (if (en) "Searching" else "正在搜索") else if (self.target.len == 0) (if (en) "Searched" else "已搜索") else if (en) try std.fmt.allocPrint(a, "Searched for “{s}”", .{self.target}) else try std.fmt.allocPrint(a, "已对“{s}”进行搜索", .{self.target}),
@@ -62,6 +64,10 @@ pub fn preview(s: []const u8) []const u8 {
         if (std.mem.indexOfScalar(u8, line[0..arg], '{')) |brace| line = trim(line[0..brace]);
     }
     if (line.len == 0 or line[0] == '{' or line[0] == '[' or std.ascii.startsWithIgnoreCase(line, "Arguments:")) return "";
+    return boundedLine(line);
+}
+
+fn boundedLine(line: []const u8) []const u8 {
     var end = @min(120, line.len);
     while (end < line.len and end > 0 and line[end] & 0xc0 == 0x80) end -= 1;
     return line[0..end];
@@ -301,21 +307,26 @@ fn isToolScope(raw_tool: []const u8, keyword: []const u8) bool {
     return std.mem.indexOfScalar(u8, trim(rest), ' ') == null;
 }
 
+fn isFileChange(name: []const u8) bool {
+    return oneOf(name, &.{ "file changes", "file change", "fileChange", "fileChanges", "changes" });
+}
+
 fn categoryFor(e: b.p.Entry, raw_tool: []const u8, title: []const u8, doc: Payload) ToolCategory {
+    if (isFileChange(title) or isFileChange(e.Kind)) return .edit;
+    if (oneOf(title, &.{ "bash", "shell", "execute", "terminal", "powershell", "pwsh", "exec_command", "run_command", "shell_command", "execute_command", "commandExecution" })) return .shell;
     if (nameIs(e.Kind, "plan") or oneOf(title, &.{ "update_steps", "update_plan", "todo_write", "write_todos" })) return .plan;
     if (oneOf(e.Kind, &.{ "reasoning", "thinking" })) return .reasoning;
     if (nameIs(e.Kind, "subagent") or b.contains(title, "subagent") or b.contains(title, "collab:") or oneOf(title, &.{ "agent", "task", "delegate_task", "spawn_agent", "wait_agent", "send_input", "close_agent", "taskoutput", "list_agents" })) return .subagent;
-    if (doc.args == .object and planSteps(doc.args) == .array) return .plan;
     if (isToolScope(title, "browser") or isToolScope(raw_tool, "browser")) return .browser;
     if (isToolScope(title, "computer") or isToolScope(raw_tool, "computer") or b.contains(string(doc.root, &.{ "server", "serverName" }), "computer") or b.contains(title, "cua")) return .computer;
     if (b.contains(title, "web") or oneOf(title, &.{ "fetch", "fetch_url", "open_url", "read_url_content" })) return .web;
     if (oneOf(title, &.{ "tool", "result" })) {
         if (std.meta.stringToEnum(ToolCategory, e.Kind)) |category| return category;
     }
-    if (oneOf(title, &.{ "read", "read_file", "view_file", "view_file_outline", "image", "cat" })) return .read;
-    if (oneOf(title, &.{ "edit", "multiedit", "write", "move", "delete", "file changes", "edit_file", "write_file", "apply_patch", "write_to_file", "replace_file_content", "multi_replace_file_content", "str_replace", "patch", "create_file", "delete_file", "remove_file" }) or nameIs(e.Kind, "changes")) return .edit;
+    if (oneOf(title, &.{ "read", "read_file", "view_file", "view_file_outline", "image", "imageView", "view_image", "cat" })) return .read;
+    if (oneOf(title, &.{ "edit", "multiedit", "write", "move", "delete", "edit_file", "write_file", "apply_patch", "write_to_file", "replace_file_content", "multi_replace_file_content", "str_replace", "patch", "create_file", "delete_file", "remove_file" })) return .edit;
     if (oneOf(title, &.{ "grep", "rg", "grep_search", "search", "glob", "find", "find_by_name", "ls", "list_dir", "list_directory", "file_search", "search_files" })) return .search;
-    if (oneOf(title, &.{ "bash", "shell", "execute", "terminal", "powershell", "exec_command", "run_command", "shell_command", "execute_command", "commandExecution" })) return .shell;
+    if (doc.args == .object and planSteps(doc.args) == .array) return .plan;
     if (b.contains(e.Title, "mcp") or b.contains(e.Title, " / ") or nameIs(e.Kind, "mcp")) return .mcp;
     if (oneOf(title, &.{ "thinking", "think", "reasoning" })) return .reasoning;
     return .other;
@@ -331,26 +342,104 @@ fn nextWord(rest: *[]const u8) []const u8 {
     return s[start..end];
 }
 
-fn shellCommand(raw: []const u8) []const u8 {
-    var command = trim(raw);
-    var rest = command;
+// Codex quotes a command as one shell word. A single PowerShell script can
+// alternate '...' and "..." fragments (including literal quote characters).
+// Decode the wrapper only, without expanding variables or evaluating the script.
+fn unquoteScript(a: A, raw: []const u8) ![]const u8 {
+    if (raw.len < 2 or (raw[0] != '\'' and raw[0] != '"')) return raw;
+    const end = raw[raw.len - 1];
+    if (end != '\'' and end != '"') return raw;
+    const fallback = if (raw[0] == end) raw[1 .. raw.len - 1] else raw;
+    if (std.mem.indexOf(u8, raw, "'\"") == null and std.mem.indexOf(u8, raw, "\"'") == null and
+        std.mem.indexOf(u8, raw, "\\\"") == null) return fallback;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const quote = raw[i];
+        if (quote != '\'' and quote != '"') return fallback;
+        i += 1;
+        while (i < raw.len and raw[i] != quote) : (i += 1) {
+            if (quote == '"' and raw[i] == '\\' and i + 1 < raw.len and
+                (raw[i + 1] == '"' or raw[i + 1] == '\\' or raw[i + 1] == '$')) i += 1;
+            try out.append(a, raw[i]);
+        }
+        if (i == raw.len) return fallback;
+        i += 1;
+    }
+    return out.items;
+}
+
+// Find a statement boundary outside quoted strings, e.g. $env:PATH="a;b".
+fn statement(rest: *[]const u8, separator: u8) []const u8 {
+    const src = rest.*;
+    var quote: u8 = 0;
+    for (src, 0..) |ch, i| {
+        if (quote != 0) {
+            if (ch == quote) quote = 0;
+        } else if (ch == '"' or ch == '\'') {
+            quote = ch;
+        } else if (ch == separator or ch == '\n') {
+            rest.* = trim(src[i + 1 ..]);
+            return trim(src[0..i]);
+        }
+    }
+    rest.* = "";
+    return trim(src);
+}
+
+fn commandPreview(script: []const u8) []const u8 {
+    var rest = trim(script);
+    while (rest.len > 0) {
+        // A PowerShell here-string is data. Use its pipeline consumer.
+        if (rest.len >= 3 and rest[0] == '@' and (rest[1] == '\'' or rest[1] == '"') and (rest[2] == '\n' or rest[2] == '\r')) {
+            const end = [_]u8{ '\n', rest[1], '@' };
+            if (std.mem.indexOf(u8, rest, &end)) |stop| {
+                rest = trim(rest[stop + end.len ..]);
+                if (std.mem.startsWith(u8, rest, "|")) rest = trim(rest[1..]);
+                continue;
+            }
+        }
+        var line = statement(&rest, ';');
+        if (line.len == 0) continue;
+        if (rest.len > 0 and (line[0] == '#' or std.ascii.startsWithIgnoreCase(line, "[Console]::OutputEncoding") or
+            std.ascii.startsWithIgnoreCase(line, "[Console]::InputEncoding") or std.ascii.startsWithIgnoreCase(line, "chcp 65001") or
+            std.ascii.startsWithIgnoreCase(line, "Get-Date -Format ") or
+            std.ascii.startsWithIgnoreCase(line, "Push-Location ") or std.ascii.startsWithIgnoreCase(line, "Set-Location "))) continue;
+        if (line[0] == '$') {
+            if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
+                const key = trim(line[1..eq]);
+                if (std.mem.indexOfAny(u8, key, " \t|()") == null) {
+                    const rhs = trim(line[eq + 1 ..]);
+                    // Preserve the operation in "$lines = Get-Content ...".
+                    if (std.ascii.startsWithIgnoreCase(rhs, "Get-") or std.ascii.startsWithIgnoreCase(rhs, "Select-String ") or
+                        std.ascii.startsWithIgnoreCase(rhs, "rg ")) return firstLine(rhs);
+                    if (rest.len > 0) continue;
+                }
+            }
+        }
+        if (std.ascii.startsWithIgnoreCase(line, "[void](") and line[line.len - 1] == ')') line = trim(line[7 .. line.len - 1]);
+        if (std.ascii.startsWithIgnoreCase(line, "try {")) line = trim(line[5..]);
+        if (std.mem.startsWith(u8, line, "& ")) line = trim(line[2..]);
+        if (line.len > 0) return firstLine(line);
+    }
+    return firstLine(script);
+}
+
+fn shellCommand(a: A, raw: []const u8, command: *ToolInfo) ![]const u8 {
+    const script = trim(raw);
+    var rest = script;
     var exe = std.fs.path.basenameWindows(nextWord(&rest));
     if (std.ascii.endsWithIgnoreCase(exe, ".exe")) exe = exe[0 .. exe.len - 4];
     if (oneOf(exe, &.{ "powershell", "pwsh", "cmd", "bash", "sh", "zsh", "fish" })) {
+        command.tool_name = if (nameIs(exe, "powershell")) "PowerShell" else exe;
         while (rest.len > 0) {
             const flag = nextWord(&rest);
             if (oneOf(flag, &.{ "-command", "-lc", "-c", "/c", "/k" })) {
-                command = trim(rest);
-                if (command.len >= 2 and command[0] == command[command.len - 1] and (command[0] == '"' or command[0] == '\'')) command = command[1 .. command.len - 1];
-                break;
+                return commandPreview(try unquoteScript(a, rest));
             }
         }
     }
-    while (std.ascii.startsWithIgnoreCase(command, "[Console]::") or std.ascii.startsWithIgnoreCase(command, "$OutputEncoding") or std.ascii.startsWithIgnoreCase(command, "$ErrorActionPreference") or std.ascii.startsWithIgnoreCase(command, "chcp 65001")) {
-        const sep = std.mem.indexOfAny(u8, command, ";\n") orelse break;
-        command = trim(command[sep + 1 ..]);
-    }
-    return firstLine(command);
+    return commandPreview(script);
 }
 
 // Preserve quoted operands. Never expand globs or environment variables into
@@ -386,27 +475,58 @@ fn expandOperand(a: A, paths: *std.ArrayList([]const u8), word: []const u8, dept
 }
 
 fn shellInfo(a: A, raw: []const u8) !ToolInfo {
-    const cmd = shellCommand(raw);
-    var rest = cmd;
-    const exe = std.fs.path.basenameWindows(nextWord(&rest));
     var command = info(.shell);
-    command.target = preview(cmd);
+    var cmd = try shellCommand(a, raw, &command);
+    // Only a literal write command in the pipeline denotes an edit. A
+    // quoted search expression or output containing its name does not.
+    var pipeline = cmd;
+    var rest = statement(&pipeline, '|');
+    while (pipeline.len > 0) {
+        const stage = statement(&pipeline, '|');
+        var args = stage;
+        if (oneOf(nextWord(&args), &.{ "set-content", "add-content", "out-file" })) {
+            cmd = stage;
+            rest = stage;
+            break;
+        }
+    }
+    var exe = std.fs.path.basenameWindows(nextWord(&rest));
+    if (std.ascii.endsWithIgnoreCase(exe, ".exe")) exe = exe[0 .. exe.len - 4];
+    // A decoded shell command may start with a PowerShell type literal
+    // such as [IO.File] or a script block. Neither is an argument JSON blob.
+    command.target = boundedLine(firstLine(cmd));
+    if (oneOf(exe, &.{ "set-content", "add-content", "out-file", "new-item", "remove-item", "move-item", "copy-item", "rename-item" })) {
+        var edit = info(.edit);
+        edit.tool_name = exe;
+        while (rest.len > 0) {
+            const word = nextWord(&rest);
+            if (oneOf(word, &.{ "-encoding", "-value", "-itemtype", "-inputobject" })) {
+                _ = nextWord(&rest);
+            } else if (word.len > 0 and word[0] != '-') {
+                edit.target = shortPath(word);
+                return edit;
+            }
+        }
+        return command;
+    }
     const sed = nameIs(exe, "sed");
     const read = sed or oneOf(exe, &.{ "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type" });
     const search = oneOf(exe, &.{ "rg", "grep", "egrep", "fgrep", "ag", "ack", "findstr", "select-string", "sls", "find", "fd", "ls", "dir", "get-childitem" });
     if (!read and !search) return command;
     var paths: std.ArrayList([]const u8) = .empty;
     var sed_range = sed;
+    var listing = oneOf(exe, &.{ "ls", "dir", "get-childitem" });
     while (rest.len > 0) {
         const quoted = rest[0] == '\'' or rest[0] == '"';
         const word = nextWord(&rest);
         if (word.len == 0) continue;
         if (!quoted and (word[0] == '|' or word[0] == ';' or word[0] == '&')) break;
-        if (sed and std.mem.startsWith(u8, word, "-i")) return command;
+        if (sed and (std.mem.startsWith(u8, word, "-i") or std.mem.startsWith(u8, word, "--in-place"))) return command;
         if (oneOf(word, &.{ "-encoding", "-totalcount", "-g", "--glob", "-t", "--type", "--context", "-C", "-A", "-B" }) or (oneOf(exe, &.{ "head", "tail" }) and b.same(word, "-n"))) {
             _ = nextWord(&rest);
             continue;
         }
+        if (b.same(word, "--files")) listing = true;
         if (word[0] == '-') continue;
         if (sed_range) {
             sed_range = false;
@@ -415,7 +535,8 @@ fn shellInfo(a: A, raw: []const u8) !ToolInfo {
         }
         if (search) {
             var result = info(.search);
-            result.listing = oneOf(exe, &.{ "ls", "dir", "get-childitem" });
+            result.tool_name = exe;
+            result.listing = listing;
             result.target = preview(word);
             return result;
         }
@@ -429,7 +550,8 @@ fn shellInfo(a: A, raw: []const u8) !ToolInfo {
         } else if (!try expandOperand(a, &paths, word, 0)) return command;
     }
     var result = info(if (read) .read else .search);
-    result.listing = oneOf(exe, &.{ "ls", "dir", "get-childitem" });
+    result.tool_name = exe;
+    result.listing = listing;
     if (paths.items.len == 0) {
         result.target = preview(cmd);
     } else {
@@ -542,19 +664,29 @@ fn editInfo(a: A, result: *ToolInfo, args: V, raw: []const u8) !void {
     if (chunks == .array) {
         for (chunks.array.items) |chunk| try editBlock(a, result, chunk);
     } else try editBlock(a, result, args);
-    const files = field(args, &.{ "files", "changes" });
+    const files = if (args == .array) args else field(args, &.{ "files", "changes" });
     if (files == .array) for (files.array.items) |file| {
         if (result.target.len == 0) result.target = shortPath(string(file, path_fields));
-        result.diff_add +|= number(file, &.{ "additions", "added" });
-        result.diff_del +|= number(file, &.{ "deletions", "removed" });
+        const patch = string(file, &.{ "diff", "patch", "unified_diff" });
+        var parsed = info(.edit);
+        if (patch.len > 0) patchStats(&parsed, patch);
+        result.diff_add +|= if (field(file, &.{ "additions", "added" }) == .null) parsed.diff_add else number(file, &.{ "additions", "added" });
+        result.diff_del +|= if (field(file, &.{ "deletions", "removed", "deleted" }) == .null) parsed.diff_del else number(file, &.{ "deletions", "removed", "deleted" });
+        if (parsed.icon == .file_diff) result.icon = .file_diff;
     };
-    const patch = b.fallback(string(args, &.{ "diff", "patch", "input", "output" }), raw);
+    patchStats(result, b.fallback(string(args, &.{ "diff", "patch", "unified_diff", "input", "output" }), raw));
+}
+
+fn patchStats(result: *ToolInfo, patch: []const u8) void {
     var iter = std.mem.splitScalar(u8, patch, '\n');
     var add: usize = 0;
     var del: usize = 0;
     var hunk = false;
     while (iter.next()) |line| {
-        if (std.mem.startsWith(u8, line, "@@")) {
+        // Codex separates files with a blank line, without a diff --git marker.
+        if (line.len == 0 or b.same(line, "\r")) {
+            hunk = false;
+        } else if (std.mem.startsWith(u8, line, "@@")) {
             hunk = true;
         } else if (std.mem.startsWith(u8, line, "diff --git ")) {
             hunk = false;
@@ -562,7 +694,7 @@ fn editInfo(a: A, result: *ToolInfo, args: V, raw: []const u8) !void {
             var name = trim(line[4..]);
             if (b.same(name, "/dev/null")) continue;
             if (std.mem.startsWith(u8, name, "a/") or std.mem.startsWith(u8, name, "b/")) name = name[2..];
-            if (result.target.len == 0 or line[0] == '+') result.target = shortPath(name);
+            if (result.target.len == 0) result.target = shortPath(name);
         } else if (std.mem.startsWith(u8, line, "*** ") and std.mem.indexOf(u8, line, " File: ") != null) {
             if (result.target.len == 0) result.target = shortPath(line[std.mem.indexOf(u8, line, " File: ").? + 7 ..]);
         } else if (std.mem.startsWith(u8, line, "+")) add += 1 else if (std.mem.startsWith(u8, line, "-")) del += 1;
@@ -597,10 +729,14 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
             title = trim(title[0..start]);
         }
     }
-    const doc = try payload(a, text);
-    const args = doc.args;
     const sep = std.mem.indexOf(u8, title, " · ");
-    const acp_file_title = sep == null and std.ascii.startsWithIgnoreCase(title, "File ") and trim(title["File ".len..]).len > 0;
+    // Codex puts the script in the title. Its stdout is never tool input,
+    // even when it happens to be JSON with a command or steps field.
+    const shell_title = if (sep) |i| nameIs(trim(title[0..i]), "shell") else false;
+    const doc = if (shell_title) Payload{} else try payload(a, text);
+    const args = doc.args;
+    // ACP encodes a read as "File <path>". Codex uses "File changes" for edits.
+    const acp_file_title = sep == null and !isFileChange(title) and !isFileChange(e.Kind) and std.ascii.startsWithIgnoreCase(title, "File ") and trim(title["File ".len..]).len > 0;
     const raw_tool = if (acp_file_title) "read" else if (sep) |s| title[0..s] else b.fallback(title, e.Kind);
     var tool = raw_tool;
     if (std.mem.lastIndexOf(u8, tool, " / ")) |i| tool = tool[i + 3 ..];
@@ -609,7 +745,16 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
     }
     if (std.mem.lastIndexOf(u8, tool, "__")) |i| tool = tool[i + 2 ..];
     const inner = string(doc.root, &.{ "toolName", "tool", "name" });
-    if (oneOf(tool, &.{ "call_mcp_tool", "call_tool", "tool", "" }) and inner.len > 0) tool = inner;
+    if (oneOf(tool, &.{ "call_mcp_tool", "call_tool", "tool", "" })) {
+        const event_type = string(doc.root, &.{"type"});
+        if (inner.len > 0) {
+            tool = inner;
+        } else if (isFileChange(event_type) or nameIs(event_type, "commandExecution")) {
+            tool = event_type;
+        } else if (std.mem.startsWith(u8, trim(text), "*** Begin Patch")) {
+            tool = "apply_patch";
+        }
+    }
     var result = info(categoryFor(e, raw_tool, tool, doc));
     const hint = if (acp_file_title) stripFilePrefix(title) else if (sep) |s| trim(title[s + " · ".len ..]) else "";
     switch (result.category) {
@@ -652,6 +797,10 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
                 cmd = try std.mem.join(a, " ", words.items);
             }
             result = try shellInfo(a, cmd);
+            if (!oneOf(tool, &.{ "shell", "commandExecution", "execute" })) {
+                // Preserve the actual tool name when the runtime supplies one.
+                result.tool_name = tool;
+            }
         },
         .search => {
             result.listing = oneOf(tool, &.{ "ls", "list_dir", "list_directory" });
@@ -687,8 +836,11 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
             if (name.len > 0 and std.mem.indexOf(u8, name, trim(result.target)) != null) result.target = "";
         },
     }
+    if (result.tool_name.len == 0 and result.category != .other and result.category != .mcp) {
+        result.tool_name = if (isFileChange(tool) or isFileChange(e.Kind)) "fileChange" else if (acp_file_title) "read" else if (nameIs(tool, "tool")) "" else preview(tool);
+    }
     if (result.category == .edit and result.target.len == 0 and args == .null) result.target = try partialPath(a, e.Text);
-    result.target = preview(b.fallback(result.target, b.fallback(hint, if (doc.root == .null and result.category != .shell) preview(e.Text) else "")));
+    if (result.category != .shell) result.target = preview(b.fallback(result.target, b.fallback(hint, if (doc.root == .null) preview(e.Text) else "")));
     return result;
 }
 
