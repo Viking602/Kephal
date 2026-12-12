@@ -1190,6 +1190,7 @@ fn segments(f: *b.Frame) !usize {
         for (s.segments.items) |seg| {
             if (!s.known_entries.contains(seg.key)) {
                 try s.known_entries.put(f.s.allocator, seg.key, {});
+                if (seg.parent_turn != 0 and s.turn_folds.contains(seg.parent_turn)) continue;
                 if (motionAllowed(f) and (oldest == null or seg.start >= entries.len or entries[seg.start].Seq >= oldest.?)) {
                     try s.arrival_times.put(f.s.allocator, seg.key, f.c.now);
                 }
@@ -1563,6 +1564,10 @@ fn timeLabel(f: *b.Frame, seconds: i64, en: []const u8, zh: []const u8) ![]const
 }
 
 fn startTurnFold(f: *b.Frame, key: u64, open: bool) !void {
+    try beginFold(f, key, open, .automatic);
+}
+
+fn beginFold(f: *b.Frame, key: u64, open: bool, source: enum { automatic, header }) !void {
     const c = f.c;
     const s = &f.s.timeline;
     const target: f64 = if (open) 1 else 0;
@@ -1570,7 +1575,12 @@ fn startTurnFold(f: *b.Frame, key: u64, open: bool) !void {
     const snap = c.paused() or c.instant_transition or c.scheduler.reduce_motion;
     const dur: f64 = if (snap) 0 else if (open) 0.26 else 0.28;
     const ease: b.core.motion.Easing = if (open) .disclosureOpen else .easeInOutCubic;
-    const tw = b.core.motion.Tween.init(if (snap) target else cur, target, dur, ease);
+    var tw = b.core.motion.Tween.init(if (snap) target else cur, target, dur, ease);
+    // A clicked turn can span many screens. Ease in from rest and shorten
+    // partial reversals without changing automatic folds or tool animations.
+    if (source == .header and tw.active) {
+        tw.retargetProportional(target, dur, 0.08, .{ .cubicBezier = .{ .x1 = 0.32, .y1 = 0, .x2 = 0.28, .y2 = 1 } });
+    }
     try s.turn_folds.put(f.s.allocator, key, .{ .tween = tw, .open = open });
     if (tw.active and !c.paused()) c.animate();
 }
@@ -1615,14 +1625,13 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const head = rect(r.x, r.y, r.w, 32);
     if (g.expandable) {
         if ((try c.control(g.key, head, true)).clicked) {
-            if (g.live) {
-                try toggle(&f.s.timeline.live_collapsed, f, g.key);
-                try startTurnFold(f, g.key, !f.s.timeline.live_collapsed.contains(g.key));
-            } else {
-                try toggle(&f.s.timeline.expanded, f, g.key);
-                try startTurnFold(f, g.key, f.s.timeline.expanded.contains(g.key));
-            }
-            f.s.timeline.revision = null;
+            const s = &f.s.timeline;
+            const choices = if (g.live) &s.live_collapsed else &s.expanded;
+            try toggle(choices, f, g.key);
+            const open = if (g.live) !choices.contains(g.key) else choices.contains(g.key);
+            try beginFold(f, g.key, open, .header);
+            s.list.following_bottom = false;
+            s.revision = null;
         }
     } else try c.region(g.key, head, false, .default);
     const first = c.scene.items.items.len;
@@ -3224,13 +3233,17 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         s.turnFoldProgress(s.segments.items[i].parent_turn, true)
     else
         1.0;
-    const folding_turn = turn_fold_p < 0.999;
-    var fold_clip_idx: ?usize = null;
+    const folding_turn = turn_fold_p < 1;
+    const old_hit_clip = c.layer.hit_clip;
     if (folding_turn) {
-        fold_clip_idx = c.scene.clips.items.len;
-        try c.scene.pushClip(c.pixels(rect(row_rect.x, r.y, row_rect.w, 100000)), 0);
+        const visible = rect(row_rect.x, r.y, row_rect.w, r.h);
+        try c.scene.pushClip(c.pixels(visible), 0);
+        c.layer.hit_clip = c.layer.hitClip().intersect(visible);
     }
-    defer if (fold_clip_idx != null) c.scene.popClip() catch {};
+    defer if (folding_turn) {
+        c.layer.hit_clip = old_hit_clip;
+        c.scene.popClip() catch unreachable;
+    };
     const row_first_item = c.scene.items.items.len;
     const row_first_clip = c.scene.clips.items.len;
     var arrival_key: ?u64 = null;
@@ -3400,14 +3413,11 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const rk = rowKeyFor(f, s, failed_run, has_recovery, index, total, approval_end, recovery_end, now_end, queue_end);
     try s.row_heights.put(f.s.allocator, rk, content_h);
     if (folding_turn) {
-        const anim_content_h = snapHeight(c.scale, content_h * turn_fold_p);
-        const slide_y = -(1 - turn_fold_p) * 8 * c.scale;
-        const op = std.math.clamp(turn_fold_p * 1.15, 0, 1);
-        c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, slide_y, 1, 1, 0, 0, op);
-        if (fold_clip_idx) |ci| {
-            c.scene.updateClipRect(ci, c.pixels(rect(row_rect.x, r.y, row_rect.w, @max(0, anim_content_h))));
-        }
-        h = anim_content_h + top_pad;
+        // The virtual list already owns the reveal edge. Keep glyphs at
+        // their final baselines and fade once for the entire group.
+        const op = @min(1, turn_fold_p * 2);
+        if (op < 1) c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, 0, 1, 1, 0, 0, op);
+        h = row_rect.h;
     } else {
         h = content_h + top_pad;
     }
@@ -3757,7 +3767,20 @@ fn welcome(f: *b.Frame, r: b.R) !void {
     }
 }
 
-const Anchor = struct { index: usize, offset: f64 };
+const Anchor = struct {
+    index: usize,
+    offset: f64,
+    pending_scroll: f64,
+
+    // The list clamps on each height mutation. While a long reply moves to
+    // a new slot its old slot may briefly contain a zero-height child.
+    // Restore the viewport against the finished layout, before input and paint.
+    fn restore(anchor: Anchor, list: *b.core.virtual_list.VirtualList) void {
+        const limit = list.maxScroll();
+        list.scroll_y = std.math.clamp(list.rowOffset(anchor.index) - anchor.offset, 0, limit);
+        list.target_y = std.math.clamp(list.scroll_y + anchor.pending_scroll, 0, limit);
+    }
+};
 pub fn prepare(f: *b.Frame) !?Anchor {
     const s = &f.s.timeline;
     const compose = &f.s.compose;
@@ -3861,10 +3884,9 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         const anchor_key: ?u64 = if (anchor - slot < old_len) s.segments.items[anchor - slot].key else null;
         const prepended = try segments(f);
         try b.chat_navigator.extractMarkers(f);
-        if (prepended != 0 and !s.list.following_bottom) {
-            history_anchor = .{ .index = anchor + prepended, .offset = offset };
-        } else if (!s.list.following_bottom) {
-            if (movedAnchor(s, anchor, anchor_key, old_len)) |index| history_anchor = .{ .index = index, .offset = offset };
+        if (!s.list.following_bottom) {
+            const next = if (prepended != 0) anchor + prepended else movedAnchor(s, anchor, anchor_key, old_len);
+            if (next) |index| history_anchor = .{ .index = index, .offset = offset, .pending_scroll = s.list.target_y - s.list.scroll_y };
         }
         s.revision = f.store.dirty_chat;
     }
@@ -3894,14 +3916,14 @@ pub fn prepare(f: *b.Frame) !?Anchor {
 
 /// New list index of the row at the top of the viewport after a rebuild of the segments.
 /// A segment row keeps its key. A row after the segments keeps its distance from their end.
-/// Returns null when the row did not move, so a new step or a fold above the reader
-/// does not push the rows that the person reads.
+/// A change in count can transiently shrink the scroll range even when
+/// the top row itself stays at the same index.
 fn movedAnchor(s: *const State, old: usize, key: ?u64, old_len: usize) ?usize {
     const slot: usize = @intFromBool(s.history_slot);
     const new = if (key) |k| for (s.segments.items, 0..) |g, i| {
         if (g.key == k) break i + slot;
     } else return null else old - old_len + s.segments.items.len;
-    return if (new == old) null else new;
+    return if (new == old and old_len == s.segments.items.len) null else new;
 }
 
 fn rowKeyFor(f: *const b.Frame, s: *const State, failed_run: ?b.p.Run, has_recovery: bool, index: usize, total: usize, approval_end: usize, recovery_end: usize, now_end: usize, queue_end: usize) u64 {
@@ -3989,9 +4011,6 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
         const slot_changed = idx >= old_len or s.row_keys.items[idx] != k;
         const hist_off: usize = @intFromBool(s.history_slot);
         const i = idx -| hist_off;
-        const parent_turn: u64 = if (idx >= hist_off and i < total) s.segments.items[i].parent_turn else 0;
-        const has_turn_fold = parent_turn != 0 and s.turn_folds.contains(parent_turn);
-        const turn_fp: f32 = if (has_turn_fold) s.turnFoldProgress(parent_turn, true) else 1.0;
         if (idx == tail) {
             // Breathing room above the floating composer, inside the scroll range.
             s.list.updateItemHeight(idx, 20);
@@ -3999,7 +4018,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
             s.list.updateItemHeight(0, top_pad + @as(f32, if (f.store.has_older) 44 else 0));
         } else if (slot_changed) {
             if (s.row_heights.get(k)) |known| {
-                s.list.updateItemHeight(idx, snapHeight(sc, known * turn_fp) + row_top);
+                s.list.updateItemHeight(idx, known + row_top);
             } else {
                 const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
                     26 + semanticGap(f, s, i, total)
@@ -4007,11 +4026,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
                     32 + 14
                 else
                     44;
-                s.list.updateItemHeight(idx, snapHeight(sc, est * turn_fp) + row_top);
-            }
-        } else if (has_turn_fold) {
-            if (s.row_heights.get(k)) |known| {
-                s.list.updateItemHeight(idx, snapHeight(sc, known * turn_fp) + row_top);
+                s.list.updateItemHeight(idx, snapHeight(sc, est) + row_top);
             }
         } else if (idx == 0 and old_top_pad != top_pad) {
             if (s.row_heights.get(k)) |known| {
@@ -4023,6 +4038,39 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
         if (idx < old_len) s.row_keys.items[idx] = k else s.row_keys.appendAssumeCapacity(k);
     }
     s.row_keys.shrinkRetainingCapacity(tail + 1);
+}
+
+// Turn children are contiguous. Give the group one moving bottom edge:
+// complete rows above it, one clipped row at the edge, and zero height below.
+// Measurements stay at natural height, including those outside the viewport.
+fn layoutTurnFolds(s: *State, scale: f32, viewport: f32) void {
+    if (s.turn_folds.count() == 0) return;
+    const slot: usize = @intFromBool(s.history_slot);
+    const segments_list = s.segments.items;
+    var i: usize = 0;
+    while (i < segments_list.len) {
+        const parent = segments_list[i].parent_turn;
+        if (parent == 0 or !s.turn_folds.contains(parent)) {
+            i += 1;
+            continue;
+        }
+        const first = i;
+        var full: f32 = 0;
+        while (i < segments_list.len and segments_list[i].parent_turn == parent) : (i += 1) {
+            full += s.row_heights.get(segments_list[i].key) orelse 44;
+        }
+        const p = s.turnFoldProgress(parent, true);
+        // Bound the initial travel by one screen even for a very long run.
+        // Accelerate through the off-screen remainder without an end snap.
+        const screens = @max(1, full / @max(1, viewport));
+        var remaining = snapHeight(scale, full * p / (1 + (screens - 1) * (1 - p)));
+        for (segments_list[first..i], first + slot..) |child, idx| {
+            const natural = s.row_heights.get(child.key) orelse 44;
+            const shown = if (p >= 1) natural else @min(natural, remaining);
+            s.list.updateItemHeight(idx, shown);
+            remaining -= shown;
+        }
+    }
 }
 
 fn measureUserBubbleHeight(f: *b.Frame, width: f32, key: u64, entry: b.p.Entry) !f32 {
@@ -4130,12 +4178,8 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
             if (try measureSegmentContentHeight(f, width, seg_idx, total)) |content_h| {
                 const list_idx = seg_idx + hist_off;
                 const row_top: f32 = if (list_idx == 0) top_pad else 0;
-                const turn_fp: f32 = if (g.parent_turn != 0 and s.turn_folds.contains(g.parent_turn))
-                    s.turnFoldProgress(g.parent_turn, true)
-                else
-                    1.0;
                 try s.row_heights.put(f.s.allocator, g.key, content_h);
-                s.list.updateItemHeight(list_idx, snapHeight(c.scale, content_h * turn_fp) + row_top);
+                s.list.updateItemHeight(list_idx, content_h + row_top);
             }
         }
     }
@@ -4158,12 +4202,8 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
             if (st.row_heights.contains(g.key)) return;
             if (try measureSegmentContentHeight(fr, w_dip, seg_idx, tot)) |content_h| {
                 const row_top: f32 = if (list_idx == 0) tp else 0;
-                const turn_fp: f32 = if (g.parent_turn != 0 and st.turn_folds.contains(g.parent_turn))
-                    st.turnFoldProgress(g.parent_turn, true)
-                else
-                    1.0;
                 try st.row_heights.put(fr.s.allocator, g.key, content_h);
-                st.list.updateItemHeight(list_idx, snapHeight(fr.c.scale, content_h * turn_fp) + row_top);
+                st.list.updateItemHeight(list_idx, content_h + row_top);
                 rem.* -= 1;
             }
         }
@@ -4404,6 +4444,8 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         try syncRowHeights(f, failed_run, has_recovery, top_pad, total, approval_end, recovery_end, now_end, queue_end, tail);
         try premeasureAroundViewport(f, b.columnWidth(r), r.h, top_pad, total);
         try measureLiveTail(f, b.columnWidth(r), failed_run, has_recovery, top_pad, total, approval_end, recovery_end, now_end, queue_end);
+        layoutTurnFolds(s, c.scale, r.h);
+        if (history_anchor) |anchor| anchor.restore(&s.list);
         const list_first_item = c.scene.items.items.len;
         const list_first_clip = c.scene.clips.items.len;
         b.chat_navigator.advance(f);
@@ -4435,7 +4477,6 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         try b.chat_navigator.paint(f, r);
     }
     for (s.measurements.items) |m| s.list.updateItemHeight(m.index, m.height);
-    if (history_anchor) |anchor| s.list.scrollTo(s.list.rowOffset(anchor.index) - anchor.offset);
     if (s.measurements.items.len > 0 and !c.scheduler.isPaused(.workbench)) c.requestFrame();
     const remaining = s.list.maxScroll() - s.list.scroll_y;
     if (!s.list.following_bottom and remaining > 40 and r.h >= 38) {
@@ -4723,6 +4764,7 @@ test "completed turn progress header animates smoothly on both expand and collap
         _ = try t_inst.ctx.finishFrame(false);
     }
     const full_h = work.timeline.list.rowHeight(2);
+    const full_group = full_h + work.timeline.list.rowHeight(3);
     try std.testing.expect(full_h > mid_h + 5);
 
     // Click turnHeader again to collapse: animates back down smoothly before unmounting!
@@ -4744,7 +4786,11 @@ test "completed turn progress header animates smoothly on both expand and collap
     try std.testing.expectEqual(@as(usize, 5), work.timeline.segments.items.len);
     const col_p = work.timeline.turnFoldProgress(tk, false);
     try std.testing.expect(col_p > 0.05 and col_p < 0.95);
-    try std.testing.expect(work.timeline.list.rowHeight(2) < full_h - 5);
+    // The lower tool row folds first. Rows above the edge keep their baselines.
+    const group_h = work.timeline.list.rowHeight(2) + work.timeline.list.rowHeight(3);
+    try std.testing.expect(group_h < full_group - 5);
+    try std.testing.expectApproxEqAbs(full_group * col_p, group_h, 1.0);
+    try std.testing.expectEqual(@min(full_h, group_h), work.timeline.list.rowHeight(2));
 
     // Finish collapse (~350ms): child rows unmount cleanly back to 3 segments.
     for (0..22) |_| {
