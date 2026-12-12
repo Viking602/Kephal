@@ -1554,6 +1554,149 @@ test "RTX 5070 chronological tool segment expands into flat inspectable steps be
     try strings(rows[states.len].Text, (try f.one()).copy_text);
 }
 
+test "parallel tool rows blend their own verbs and badges without shifting or restarting on output" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    f.store.connected = true;
+    f.state.auto_fold = true;
+    var rows = [_]b.p.Entry{
+        .{ .Seq = 1, .Kind = "input", .RunID = "run", .Text = "Build" },
+        .{ .Seq = 2, .Kind = "tool", .RunID = "run", .Title = "shell", .Text = "{\"cmd\":\"zig build\"}", .Status = "queued" },
+        .{ .Seq = 3, .Kind = "tool", .RunID = "run", .Title = "Edit", .Text = "{\"file_path\":\"/repo/app.js\",\"old_string\":\"a\",\"new_string\":\"b\"}", .Status = "running" },
+        .{ .Seq = 4, .Kind = "tool", .RunID = "run", .Title = "shell", .Text = "git status", .Status = "running" },
+    };
+    try f.apply(&rows, true, &.{});
+    try f.start();
+    try f.t.advance(400);
+    const shell = b.w.childId(b.chat.entryKey("t", rows[1]), b.id("trace.step"));
+    const edit = b.w.childId(b.chat.entryKey("t", rows[2]), b.id("trace.step"));
+    const other = b.w.childId(b.chat.entryKey("t", rows[3]), b.id("trace.step"));
+    const tile = try f.region(shell);
+    const edit_tile = try f.region(edit);
+    try expectLabel(&f, tile, "等待中", 12, .regular);
+    rows[1].Status = "in_progress";
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try f.t.advance(96);
+    try expectLabel(&f, tile, "等待中", 12, .regular);
+    try expectLabel(&f, tile, "进行中", 12, .regular);
+    try f.t.advance(120);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, tile, "等待中", 12, .regular));
+    rows[1].Status = "completed";
+    rows[2].Status = "failed";
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try expectLabel(&f, tile, "进行中", 12, .regular);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, tile, "已完成", 12, .regular));
+    try f.t.advance(96);
+    try eq(tile, try f.region(shell));
+    try eq(edit_tile, try f.region(edit));
+    try expectLabel(&f, tile, "进行中", 12, .regular);
+    try expectLabel(&f, tile, "已完成", 12, .regular);
+    try expectLabel(&f, tile, "已执行", 12.5, .regular);
+    try expectLabel(&f, tile, "zig build", 12.5, .regular);
+    try expectLabel(&f, edit_tile, "失败", 12, .regular);
+    try expectLabel(&f, edit_tile, "进行中", 12, .regular);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, try f.region(other), "已完成", 12, .regular));
+    rows[1].Status = "done";
+    rows[1].Text = "{\"cmd\":\"zig build\"}\nBuild finished";
+    rows[2].Status = "error";
+    rows[3].Status = "cancelled";
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try f.t.advance(120);
+    for ([_]b.R{ tile, edit_tile }) |r| try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, r, "进行中", 12, .regular));
+    try expectLabel(&f, tile, "已完成", 12, .regular);
+    try expectLabel(&f, edit_tile, "失败", 12, .regular);
+    try expectLabel(&f, try f.region(other), "已中止", 12, .regular);
+    try expectLabel(&f, try f.region(other), "进行中", 12, .regular);
+    try f.t.advance(120);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, try f.region(other), "进行中", 12, .regular));
+}
+
+test "custom tool phases survive snapshots and a folded row reopens at its final state" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .en;
+    f.store.connected = true;
+    f.state.auto_fold = true;
+    var rows = [_]b.p.Entry{
+        .{ .Seq = 1, .Kind = "tool", .RunID = "run", .Title = "shell", .Text = "{\"cmd\":\"zig build\"}", .Status = "Preparing" },
+    };
+    try f.apply(&rows, true, &.{});
+    try f.start();
+    try f.t.advance(360);
+    const group = b.chat.entryKey("t", rows[0]);
+    const key = b.w.childId(group, b.id("trace.step"));
+    const tile = try f.region(key);
+    try expectLabel(&f, tile, "Preparing", 12, .regular);
+    rows[0].Status = "Compiling";
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try f.t.advance(100);
+    try expectLabel(&f, tile, "Preparing", 12, .regular);
+    try expectLabel(&f, tile, "Compiling", 12, .regular);
+    try f.t.advance(120);
+    rows[0].Status = "running";
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try f.t.advance(96);
+    try expectLabel(&f, tile, "Compiling", 12, .regular);
+    try expectLabel(&f, tile, "In progress", 12, .regular);
+    try f.t.advance(160);
+    try f.click(group);
+    try f.t.advance(410);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(key));
+    rows[0].Status = "completed";
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try f.click(group);
+    try f.t.advance(120);
+    try expectLabel(&f, tile, "Completed", 12, .regular);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, tile, "In progress", 12, .regular));
+}
+
+test "tool pause reverses in place and reduced motion settles without replay" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    f.store.connected = true;
+    f.state.auto_fold = true;
+    var rows = [_]b.p.Entry{
+        .{ .Seq = 1, .Kind = "tool", .RunID = "run", .Title = "read_file", .Status = "running" },
+    };
+    try f.apply(&rows, true, &.{});
+    try f.start();
+    try f.t.advance(360);
+    const key = b.w.childId(b.chat.entryKey("t", rows[0]), b.id("trace.step"));
+    const tile = try f.region(key);
+    rows[0].Status = "paused";
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try f.t.advance(64);
+    try expectLabel(&f, tile, "已暂停", 12, .regular);
+    const before = try f.t.readbackBGRA(a);
+    defer a.free(before);
+    rows[0].Status = "running";
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try expectLabel(&f, tile, "已暂停", 12, .regular);
+    const after = try f.t.readbackBGRA(a);
+    defer a.free(after);
+    try eq(try signature(f.t, before, tile), try signature(f.t, after, tile));
+    try f.t.advance(80);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, tile, "已暂停", 12, .regular));
+    rows[0].Status = "skipped";
+    f.t.ctx.scheduler.reduce_motion = true;
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    f.t.ctx.scheduler.reduce_motion = false;
+    try f.t.advance(60);
+    try expectLabel(&f, tile, "已跳过", 12, .regular);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, tile, "进行中", 12, .regular));
+}
+
 test "live calls rise individually, stagger a batch and never replay on status updates" {
     var f = try Fixture.init();
     defer f.deinit();
