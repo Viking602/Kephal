@@ -483,7 +483,16 @@ test "Chinese IME, keyboard mention and slash menus, a unified model badge, favo
         .{ .Name = "gemini", .Models = &.{.{ .id = "gemini-pro", .name = "Gemini Pro", .default_effort = "medium", .efforts = &.{ "low", "medium", "high", "xhigh", "max", "ultra" } }} },
         .{ .Name = "claude", .Models = &.{.{ .id = "sonnet", .name = "Sonnet" }} },
     };
+    f.state.quotas = &.{
+        .{ .provider_id = "codex", .quota = .{ .buckets = &.{.{ .id = "codex:primary", .used_percent = 23 }} } },
+        .{ .provider_id = "agy", .quota = .{ .buckets = &.{
+            .{ .group = "Claude + GPT Models", .used_percent = 99 },
+            .{ .group = "Gemini Models", .used_percent = 85 },
+        } } },
+    };
     try f.start();
+    const figures = b.ui.text.FontSpec{ .px = 11.5, .weight = .semibold, .tnum = true };
+    try expectShapedLabel(&f, try f.region(b.id("hud.open")), "77%", figures);
     const editor = b.id("composer.editor");
     try f.click(editor);
     try f.t.imeUpdate("你好", 3);
@@ -523,6 +532,9 @@ test "Chinese IME, keyboard mention and slash menus, a unified model badge, favo
     try strings("agy", m.runtime);
     try strings("gemini-pro", m.model);
     try expect(!f.state.compose.picker_open);
+    // The next paint must reflect the picker, before a reply or server snapshot.
+    try f.t.frame();
+    try expectShapedLabel(&f, try f.region(b.id("hud.open")), "15%", figures);
     try f.click(b.id("model.open"));
     try f.t.advance(260);
     try expect(try checkPixels(&f, gem) >= 3);
