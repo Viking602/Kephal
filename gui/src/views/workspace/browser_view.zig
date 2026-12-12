@@ -586,7 +586,7 @@ fn paintMoreMenuPopover(c: *C, r: Rect) !void {
         .{ .icon = .pin, .label = if (tab.pinned) tr(lang, "Unpin Tab", "取消固定标签页") else tr(lang, "Pin Tab", "固定标签页"), .cmd = if (tab.pinned) .unpin else .pin },
         .{ .icon = .audio_waveform, .label = if (t.muted) tr(lang, "Unmute Tab", "取消静音") else tr(lang, "Mute Tab", "静音标签页"), .cmd = if (t.muted) .unmute else .mute },
         .{ .icon = .maximize, .label = tr(lang, "Toggle Fullscreen", "切换全屏"), .cmd = .fullscreen },
-        .{ .icon = .file_text, .label = tr(lang, "Print Page", "打印页面"), .cmd = .print },
+        .{ .icon = .printer, .label = tr(lang, "Print Page", "打印页面"), .cmd = .print },
         .{ .icon = .download, .label = tr(lang, "Save as PDF", "另存为 PDF"), .cmd = .save_pdf },
         .{ .icon = .code, .label = tr(lang, "Inspect / DevTools", "开发者工具"), .cmd = .devtools },
         .{ .icon = .external_link, .label = tr(lang, "Open Externally", "在系统浏览器打开"), .cmd = .open_external },

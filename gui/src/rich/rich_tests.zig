@@ -237,11 +237,11 @@ const mark = @import("kephal_brand.zig");
 const files = @import("file_icons.zig");
 const white: svg.Color = .{ 255, 255, 255, 255 };
 
-test "all original Kubai line icons render at their native 24 px" {
-    try t.expectEqual(@as(usize, 154), std.enums.values(kubai.KubaiId).len);
+test "all Kubai line icons render at their native 24 px" {
+    try t.expectEqual(154, @intFromEnum(kubai.KubaiId.zoom_out) + 1);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for (std.enums.values(kubai.KubaiId)) |id| {
-        hash.update(kubai.svgData(id));
+        if (@intFromEnum(id) <= @intFromEnum(kubai.KubaiId.zoom_out)) hash.update(kubai.svgData(id));
         const mask = try svg.rasterizeAlphaMask(t.allocator, kubai.svgData(id), 24, 24);
         defer t.allocator.free(mask);
         const icon = std.meta.stringToEnum(icons.IconId, @tagName(id)).?;

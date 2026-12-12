@@ -241,6 +241,19 @@ pub const IconId = enum {
     pencil_line,
     sliders_horizontal,
     sparkle,
+    binary,
+    book_text,
+    braces,
+    file_archive,
+    file_code,
+    file_symlink,
+    file_type,
+    file_video,
+    package,
+    pen_tool,
+    presentation,
+    printer,
+    sheet,
 };
 
 /// Coordinates, dimensions, radii and stroke widths are unsigned quarter units.
@@ -281,6 +294,19 @@ fn width(w: f32) Command {
 }
 
 const shapes = struct {
+    const binary = [_]Command{ move(4, 5), line(6, 4), line(6, 10), rect(13, 4, 5, 6), rect(4, 14, 5, 6), move(15, 15), line(17, 14), line(17, 20) };
+    const book_text = book_open ++ [_]Command{ move(6, 9), line(9, 9), move(15, 9), line(18, 9) };
+    const braces = file_json;
+    const file_archive = file ++ [_]Command{ move(11, 4), line(11, 13), rect(10, 13, 3, 3) };
+    const file_code = file ++ [_]Command{ move(10, 11), line(8, 13), line(10, 15), move(14, 11), line(16, 13), line(14, 15) };
+    const file_symlink = file ++ [_]Command{ move(9, 16), line(15, 10), move(10, 10), line(15, 10), line(15, 15) };
+    const file_type = file ++ [_]Command{ move(9, 11), line(15, 11), move(12, 11), line(12, 17) };
+    const file_video = file ++ [_]Command{ move(10, 10), line(15, 13), line(10, 16), line(10, 10) };
+    const package = box;
+    const pen_tool = file_svg;
+    const presentation = file_slide;
+    const printer = [_]Command{ rect(3, 9, 18, 8), rect(7, 3, 10, 6), rect(7, 14, 10, 7), move(16, 12), line(18, 12) };
+    const sheet = file_sheet;
     const aperture = [_]Command{ width(2), move(3, 12), cubic(3, 7, 7, 3, 12, 3), cubic(17, 3, 21, 7, 21, 12), cubic(21, 17, 17, 21, 12, 21), cubic(7, 21, 3, 17, 3, 12), width(2), move(9.75, 8), line(20, 8), move(14.25, 8), line(19.5, 17), move(16.5, 12), line(11.5, 21), move(14.25, 16), line(4, 16), move(9.75, 16), line(4.5, 7), move(7.5, 12), line(12.5, 3) };
     const audio_waveform = [_]Command{ width(2), move(4, 13), line(4, 10), cubic(4, 9, 5, 8, 6, 8), line(6, 8), cubic(7, 8, 8, 9, 8, 10), line(8, 18), cubic(8, 19, 9, 20, 10, 20), line(10, 20), cubic(11, 20, 12, 19, 12, 18), line(12, 6), cubic(12, 5, 13, 4, 14, 4), line(14, 4), cubic(15, 4, 16, 5, 16, 6), line(16, 15), cubic(16, 16, 17, 17, 18, 17), line(18, 17), cubic(19, 17, 20, 16, 20, 15), line(20, 11) };
     const bell_ring = [_]Command{ width(2), move(6, 10), cubic(6, 6.75, 8.75, 4, 12, 4), line(12, 4), cubic(15.25, 4, 18, 6.75, 18, 10), line(18, 15), line(6, 15), line(6, 10), width(2), move(4, 15), line(20, 15), width(2), move(10, 18.5), cubic(10, 18.5, 10, 18.25, 10.25, 18.25), cubic(10.25, 18, 10.5, 18, 10.5, 18), line(13.5, 18), cubic(13.5, 18, 13.75, 18, 13.75, 18.25), cubic(14, 18.25, 14, 18.5, 14, 18.5), line(14, 19), cubic(14, 20, 13, 21, 12, 21), line(12, 21), cubic(11, 21, 10, 20, 10, 19), line(10, 18.5), width(2), move(3.5, 6), cubic(4, 4.75, 5, 3.5, 6.25, 2.5), width(2), move(17.75, 2.5), cubic(19, 3.5, 20, 4.75, 20.5, 6) };
@@ -699,7 +725,6 @@ fn iconSvg(comptime id: IconId) []const u8 {
         .send => kubai.svgData(.send_horizontal),
         .stop => kubai.svgData(.square),
         .browser => kubai.svgData(.app_window),
-        .git_commit => kubai.svgData(.git_compare),
         .git_pr => kubai.svgData(.git_pull_request),
         .pause => kubai.svgData(.circle_pause),
         .refresh => kubai.svgData(.refresh_cw),
