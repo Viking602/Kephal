@@ -149,7 +149,7 @@ pub fn paintSubagentAvatar(f: *b.Frame, slot: b.R, runtime: []const u8, moving: 
     }
 }
 
-pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expanded: *bool) !f32 {
+pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, open: *bool, mode: enum { standalone, inspection }) !f32 {
     const c = f.c;
     const data = try parseSubagent(c.temp(), e, live);
     const runtime = b.fallback(data.runtime, f.thread.Runtime);
@@ -158,9 +158,11 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expand
     const failed = data.status == .failed;
     const p = c.palette;
     if ((try c.control(key, rect(r.x, r.y, r.w, 40), true)).clicked) {
-        expanded.* = !expanded.*;
+        open.* = !open.*;
         c.requestFrame();
     }
+    // An inline tool owns the closing animation. Preserve its full height until it unmounts.
+    const expanded = mode == .inspection or open.*;
     const children = data.steps[data.steps.len -| 6..];
     const body_x = r.x + 33;
     const body_w = @max(1, r.w - 45);
@@ -168,7 +170,7 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expand
     const result_y = r.y + 42 + prompt_h + 24 * b.num(children.len);
     const result_key = b.keyId(key, "result");
     const result_row = rect(body_x, result_y, body_w, 26);
-    const has_result = expanded.* and data.summary.len > 0;
+    const has_result = expanded and data.summary.len > 0;
     const result_memory = try c.memory(result_key);
     if (has_result and (try c.control(result_key, result_row, true)).clicked) {
         result_memory.index = 1 - result_memory.index;
@@ -178,7 +180,7 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expand
     var layout = try c.text.layoutLines(c.temp(), if (show_result) data.summary else "", .{ .px = 12 * c.scale }, @max(1, body_w - 16) * c.scale, .word, false);
     defer layout.deinit();
     const result_h = if (show_result) layout.metrics.height / c.scale + 12 else 0;
-    const height = if (expanded.*) result_y - r.y + @as(f32, if (has_result) 26 else 0) + result_h + 6 else 40;
+    const height = if (expanded) result_y - r.y + @as(f32, if (has_result) 26 else 0) + result_h + 6 else 40;
     try b.w.sectionCard(c, rect(r.x, r.y, r.w, height), .{ .radius = 12 });
     try c.agentTile(runtime, rect(r.x + 9, r.y + 9, 22, 22), running);
     const status = switch (data.status) {
@@ -200,7 +202,7 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expand
         .interrupted => .interrupted,
     }, animated);
     try c.labelWeight(rect(sx + 21, r.y, badge_w - 24, 40), status, 11, .medium, ink, false);
-    try c.icon(if (expanded.*) .chevron_up else .chevron_down, rect(r.right() - 19, r.y + 14, 12, 12), p.icon_muted);
+    try c.icon(if (expanded) .chevron_up else .chevron_down, rect(r.right() - 19, r.y + 14, 12, 12), p.icon_muted);
     var title_end = sx - 6;
     if ((data.model.len > 0 or data.effort.len > 0) and title_end - r.x > 145) {
         const chip = if (data.model.len > 0 and data.effort.len > 0) try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ data.model, data.effort }) else b.fallback(data.model, data.effort);
@@ -209,7 +211,7 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool, expand
         title_end -= width + 6;
     }
     try c.labelWeight(rect(r.x + 39, r.y, title_end - r.x - 39, 40), b.fallback(data.role, f.s.tr("Subagent", "子智能体")), 13, .medium, p.text, false);
-    if (expanded.*) {
+    if (expanded) {
         var y = r.y + 42;
         if (prompt_h > 0) {
             try c.label(rect(body_x, y, body_w, 26), t.firstLine(data.prompt), 12, p.text_muted, false);
@@ -613,7 +615,7 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
 
         const key = b.w.childId(b.id("subagent.drawer.item"), ei);
         var exp = d.expanded.contains(key);
-        const card_h = try paintCard(f, key, rect(body.x + 2, cy, body.w - 4, 0), e, live_entry, &exp);
+        const card_h = try paintCard(f, key, rect(body.x + 2, cy, body.w - 4, 0), e, live_entry, &exp, .standalone);
         if (exp != d.expanded.contains(key)) {
             if (exp) try d.expanded.put(f.s.allocator, key, {}) else _ = d.expanded.remove(key);
         }

@@ -254,7 +254,8 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
 
 pub const State = struct {
     segments: std.ArrayList(Segment) = .empty,
-    inspected: Set = .empty,
+    // Keep a closing detail mounted until its last visible frame.
+    inspected: std.AutoHashMapUnmanaged(u64, b.core.motion.Tween) = .empty,
     /// The person's fold choice per reasoning or tool step: true is open, false is folded.
     /// A step without a choice follows the default in stepOpen.
     step_choice: std.AutoHashMapUnmanaged(u64, bool) = .empty,
@@ -1605,24 +1606,89 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     }
     try b.live_shimmer.paintChevron(c, rect(x + 2, r.y + 7, 12, 12), progress);
     if (!open and progress <= 0.001) return head.h;
-    if (open and progress >= 0.999) {
-        const full_h = try steps(f, g, rect(r.x, head.bottom(), r.w, 0), true);
-        try s.disclosure_heights.put(f.s.allocator, g.key, full_h);
-        return head.h + full_h;
-    }
-    // Animated disclosure: 240ms disclosureOpen expand / 190ms easeInOut collapse with clipped height + Y:-8->0 slide.
-    const est_h = s.disclosure_heights.get(g.key) orelse (28 * b.num(g.calls));
-    const clip_h = @max(0, est_h * progress);
-    try c.scene.pushClip(c.pixels(rect(r.x, head.bottom(), r.w, clip_h)), 0);
-    const first_item = c.scene.items.items.len;
-    const first_clip = c.scene.clips.items.len;
-    const full_h = try steps(f, g, rect(r.x, head.bottom(), r.w, 0), open);
+    const body = rect(r.x, head.bottom(), r.w, 0);
+    const reveal = try ToolReveal.begin(c, body, progress);
+    defer reveal.end(c);
+    const full_h = try steps(f, g, body, open);
     try s.disclosure_heights.put(f.s.allocator, g.key, full_h);
-    const slide_y = -(1 - progress) * 8 * c.scale;
-    const op = std.math.clamp(progress * 1.15, 0, 1);
-    c.scene.applyPoseAndOpacity(first_item, first_clip, 0, slide_y, 1, 1, 0, 0, op);
-    try c.scene.popClip();
-    return head.h + full_h * progress;
+    return head.h + reveal.height(c, full_h);
+}
+
+// Measure the real output once, then clip the recorded draw commands to the
+// same animated height that moves the following rows. Output can grow mid-fold.
+const ToolReveal = struct {
+    body: b.R,
+    progress: f32,
+    first_item: usize,
+    clip: usize,
+    hit_clip: ?b.R,
+
+    fn begin(c: *b.C, body: b.R, progress: f32) !ToolReveal {
+        const reveal = ToolReveal{
+            .body = body,
+            .progress = progress,
+            .first_item = c.scene.items.items.len,
+            .clip = c.scene.clips.items.len,
+            .hit_clip = c.layer.hit_clip,
+        };
+        if (progress < 1) {
+            try c.scene.pushClip(c.pixels(c.layer.clip), 0);
+            // Keep the header clickable for reversals, but not hidden child controls.
+            c.layer.hit_clip = rect(0, 0, 0, 0);
+        }
+        return reveal;
+    }
+
+    fn height(self: ToolReveal, c: *b.C, full_h: f32) f32 {
+        if (self.progress >= 1) return full_h;
+        const h = full_h * self.progress;
+        const r = self.body;
+        c.scene.updateClipRect(self.clip, c.pixels(rect(r.x, r.y, r.w, h)));
+        const slide = -8 * (1 - self.progress) * c.scale;
+        c.scene.applyPoseAndOpacity(self.first_item, self.clip + 1, 0, slide, 1, 1, 0, 0, @min(1, self.progress * 1.15));
+        return h;
+    }
+
+    fn end(self: ToolReveal, c: *b.C) void {
+        if (self.progress >= 1) return;
+        c.layer.hit_clip = self.hit_clip;
+        c.scene.popClip() catch unreachable;
+    }
+};
+
+fn toggleInspection(f: *b.Frame, key: u64) !void {
+    const s = &f.s.timeline;
+    const slot = try s.inspected.getOrPutValue(f.s.allocator, key, b.core.motion.Tween.init(0, 0, 0, .disclosureOpen));
+    const tw = slot.value_ptr;
+    const open = tw.to == 0;
+    tw.retargetProportional(if (open) 1 else 0, if (open) 0.24 else 0.19, 0.05, if (open) .disclosureOpen else .easeInOutCubic);
+    if (open) s.list.following_bottom = false;
+    f.c.requestFrame();
+}
+
+fn inspectionHeight(f: *b.Frame, g: Segment, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, clicked: bool) !f32 {
+    const c = f.c;
+    const inspected = &f.s.timeline.inspected;
+    if (clicked) try toggleInspection(f, key);
+    const tw = inspected.getPtr(key) orelse return 0;
+    // The time before the click may include several seconds at idle.
+    if (c.paused() or c.instant_transition or c.scheduler.reduce_motion) {
+        tw.snap();
+    } else if (tw.step(if (clicked) 0 else c.dt)) c.animate();
+    if (!tw.active and tw.to == 0) {
+        _ = inspected.remove(key);
+        return 0;
+    }
+    if (tw.value <= 0) return 0;
+    const reveal = try ToolReveal.begin(c, detail, @floatCast(tw.value));
+    defer reveal.end(c);
+    if (info.category == .subagent or agents.isSubagentEntry(e)) {
+        var open = true;
+        const h = try agents.paintCard(f, b.keyId(key, "agent"), detail, e, g.live, &open, .inspection);
+        if (!open) try toggleInspection(f, key);
+        return reveal.height(c, h);
+    }
+    return reveal.height(c, try inspect(f, key, detail, e, info.target));
 }
 
 fn overlaps(a: b.p.Entry, other: b.p.Entry, live: bool) bool {
@@ -1669,9 +1735,8 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         const step_active = g.live and (s.latest == index or std.ascii.eqlIgnoreCase(e.Status, "running") or std.ascii.eqlIgnoreCase(e.Status, "in_progress") or std.ascii.eqlIgnoreCase(e.Status, "pending"));
         const status = Status.from(e, step_active);
         const running = g.live and status == .running;
+        const v: w.Interaction = if (visible and interactive) try c.control(key, tile, true) else .{};
         if (visible) {
-            const v: w.Interaction = if (interactive) try c.control(key, tile, true) else .{};
-            if (v.clicked) try toggle(&s.inspected, f, key);
             if (v.hovered or v.focused or inspected) try c.box(tile, 7, c.palette.surface_hover);
             if (running) try b.live_shimmer.paintActivity(f, rect(tile.x + 2, y + 4, 20, 20), 13.5, info.icon, b.isAnimatingRun(f, f.run)) else try b.live_shimmer.paintGlyph(c, info.icon, rect(tile.x + 5.25, y + 7.25, 13.5, 13.5), c.palette.icon_muted);
             const state = status.label(f.s, e.Status);
@@ -1713,14 +1778,7 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
             try c.labelWeight(rect(tile.right() - sw - 5, y, sw, tile.h), state, 12, .regular, badge_ink, false);
         }
         y += tile.h;
-        if (s.inspected.contains(key)) {
-            const detail = rect(tile.x + 26, y, tile.w - 36, 0);
-            if (info.category == .subagent or agents.isSubagentEntry(e)) {
-                var open = true;
-                y += try agents.paintCard(f, b.keyId(key, "agent"), detail, e, g.live, &open);
-                if (!open) try toggle(&s.inspected, f, key);
-            } else y += try inspect(f, key, detail, e, info.target);
-        }
+        if (inspected or v.clicked) y += try inspectionHeight(f, g, key, rect(tile.x + 26, y, tile.w - 36, 0), e, info, v.clicked);
         if (parallel) try c.box(rect(r.x + 9, tile.y, 2, y - tile.y), 0, b.ui.theme.withAlpha(c.palette.run_accent, 0.45));
     }
     return y - r.y;

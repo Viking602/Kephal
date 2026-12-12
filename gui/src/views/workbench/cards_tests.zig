@@ -334,7 +334,7 @@ const Harness = struct {
             },
             .diff => try diffs.paintInlineDiff(&f, key, r, h.diff_text, 3),
             .files => try diffs.paintTurnChangesCard(&f, key, r, try diffs.parseTurnChanges(c.temp(), .{ .Text = patch }), &h.expanded, &h.open_files),
-            .agent => try agents.paintCard(&f, key, r, h.e, true, &h.expanded),
+            .agent => try agents.paintCard(&f, key, r, h.e, true, &h.expanded, .standalone),
             .approval => try ask.paintApproval(&f, &h.ask_state, r, h.approval_item),
         };
         h.actions = f.actions.items;

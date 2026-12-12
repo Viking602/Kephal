@@ -1391,6 +1391,73 @@ test "RTX 5070 chronological tool segment expands into flat inspectable steps be
     try strings(rows[states.len].Text, (try f.one()).copy_text);
 }
 
+test "live tool group and command output reveal progressively, reverse and respect reduced motion" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.auto_fold = false;
+    var rows: [7]b.p.Entry = undefined;
+    for (&rows, 0..) |*entry, i| entry.* = .{
+        .Seq = @intCast(i + 1),
+        .Kind = "tool",
+        .RunID = "run",
+        .Title = "shell",
+        .Text = "git status",
+        .OutputHead = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6",
+        .Status = if (i == 6) "running" else "completed",
+    };
+    try f.apply(&rows, true, &.{});
+    f.store.connected = true;
+    try f.start();
+    for (0..20) |_| try f.t.advance(16);
+    const group = b.chat.entryKey("t", rows[0]);
+    const first = b.w.childId(group, b.id("trace.step"));
+    const next = b.w.childId(b.chat.entryKey("t", rows[1]), b.id("trace.step"));
+    const closed = f.state.timeline.row_heights.get(group).?;
+    try f.click(group);
+    for (0..3) |_| try f.t.advance(16);
+    const during = f.state.timeline.row_heights.get(group).?;
+    try expect(during > closed and during < closed + 7 * 28);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(next));
+    for (0..20) |_| try f.t.advance(16);
+    const top = (try f.region(first)).y;
+    const base = (try f.region(next)).y;
+    try eq(top + 28, base);
+
+    // Coalesce the first click with the first frame after a long idle period.
+    const tile = try f.region(first);
+    try f.t.click(tile.x + 10, tile.y + 10);
+    try f.t.advance(2000);
+    try eq(base, (try f.region(next)).y);
+    for (0..3) |_| try f.t.advance(16);
+    const opening = (try f.region(next)).y;
+    try expect(opening > base);
+    try eq(top, (try f.region(first)).y);
+    for (0..16) |_| try f.t.advance(16);
+    const full = (try f.region(next)).y;
+    try expect(full > opening);
+    try expectFontLabel(&f, f.state.content_rect, "line 1", 12.5, .regular, true);
+    try f.click(first);
+    for (0..5) |_| try f.t.advance(16);
+    const closing = (try f.region(next)).y;
+    try expect(closing > base and closing < full);
+    try f.click(first);
+    for (0..2) |_| try f.t.advance(16);
+    const reversed = (try f.region(next)).y;
+    try expect(reversed > closing and reversed < full);
+    for (0..18) |_| try f.t.advance(16);
+    try eq(full, (try f.region(next)).y);
+    try f.click(first);
+    for (0..16) |_| try f.t.advance(16);
+    try eq(base, (try f.region(next)).y);
+    try expect(!f.state.timeline.inspected.contains(first));
+
+    f.t.ctx.scheduler.reduce_motion = true;
+    try f.click(first);
+    try eq(full, (try f.region(next)).y);
+    try f.click(first);
+    try eq(base, (try f.region(next)).y);
+}
+
 test "a streamed trace stays together across telemetry and uses the active step and run" {
     var f = try Fixture.init();
     defer f.deinit();
