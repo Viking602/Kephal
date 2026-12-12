@@ -389,7 +389,13 @@ pub const CodexAdapter = struct {
                     null;
                 defer if (title_buf) |tb| a.free(tb);
                 const title: []const u8 = title_buf orelse (if (tool_name.len > 0) tool_name else if (name.len > 0) name else kind);
-                const body = joinRawJsonPartsAlloc(a, &.{ item.get("arguments"), item.get("output"), item.get("contentItems"), item.get("result"), item.get("error") }) catch &.{};
+                // Collaboration items keep the task, receiver IDs and per-agent
+                // states beside the arguments. Wait results use those IDs to
+                // finish the original delegation, including after a replay.
+                const body = if (std.mem.eql(u8, kind, "collabAgentToolCall") or std.mem.eql(u8, kind, "subAgentActivity"))
+                    try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = item }, .{})
+                else
+                    joinRawJsonPartsAlloc(a, &.{ item.get("arguments"), item.get("output"), item.get("contentItems"), item.get("result"), item.get("error") }) catch &.{};
                 defer if (body.len > 0) a.free(body);
                 sink.emit(.{
                     .kind = ev_kind,
@@ -591,6 +597,40 @@ test "Codex native JSON-RPC protocol parses text, reasoning, tool details, usage
     try std.testing.expect(rec.shell_title_ok and rec.shell_out_ok and rec.exit_ok);
     try std.testing.expectEqual(@as(i64, 150), rec.tokens);
     try std.testing.expect(rec.done);
+}
+
+test "Codex collaboration keeps the receiver, prompt and wait result across tool boundaries" {
+    var adapter = try CodexAdapter.init(std.testing.allocator, "codex");
+    defer adapter.deinit();
+    var tracker: TurnUsage = .{};
+    const Recorder = struct {
+        spawn: bool = false,
+        wait: bool = false,
+
+        fn emit(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.kind != .tool_end or !ev.replace) return;
+            const parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, ev.text, .{}) catch return;
+            defer parsed.deinit();
+            const item = parsed.value.object;
+            if (std.mem.eql(u8, ev.title, "collab:spawnAgent")) {
+                const ids = item.get("receiverThreadIds") orelse return;
+                r.spawn = std.mem.eql(u8, getStr(item, "prompt"), "Review docs") and std.mem.eql(u8, ids.array.items[0].string, "child");
+            } else if (std.mem.eql(u8, ev.title, "collab:wait")) {
+                const state = getObj(getObj(item, "agentsStates"), "child");
+                r.wait = std.mem.eql(u8, getStr(state, "message"), "OK");
+            }
+        }
+    };
+    var rec: Recorder = .{};
+    const sink = core.TurnSink{ .ctx = &rec, .emit_fn = Recorder.emit };
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"item":{"id":"s","type":"collabAgentToolCall","tool":"spawnAgent","receiverThreadIds":["child"],"prompt":"Review docs","status":"completed"}}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"item":{"id":"w","type":"collabAgentToolCall","tool":"wait","agentsStates":{"child":{"status":"completed","message":"OK"}}}}}
+    , sink, &tracker);
+    try std.testing.expect(rec.spawn and rec.wait);
 }
 
 test "Codex resume replay, duplicates and other turns do not inflate this turn's output" {
