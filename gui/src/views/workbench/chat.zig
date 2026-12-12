@@ -213,6 +213,7 @@ pub const QueueEdit = struct {
 
 const CachedToolMeta = struct {
     sig: u64,
+    motion: ToolMotion = .{},
     category: tools.ToolCategory,
     icon: b.rich.icons.IconId,
     verb_en: []const u8,
@@ -295,7 +296,11 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         .agent_status = if (parsed_agent) |ag| ag.status else .completed,
     };
     const slot = try s.tool_cache.getOrPut(f.s.allocator, key);
+    // A new payload or a completed run refreshes the metadata, not the identity
+    // of the visible step. Keep its transition independent of output chunks.
+    const motion = if (slot.found_existing) slot.value_ptr.motion else ToolMotion{};
     slot.value_ptr.* = tm;
+    slot.value_ptr.motion = motion;
     return slot.value_ptr;
 }
 
@@ -1817,6 +1822,183 @@ fn overlaps(a: b.p.Entry, other: b.p.Entry, live: bool) bool {
     return @max(start, next) < @min(end, next_end);
 }
 
+// Only consecutive paints of the same tool may transition. Historical rows,
+// folded groups and off-screen tools start directly at their current state.
+const ToolMotion = struct {
+    seen: u64 = 0,
+    from: Phase = .{},
+    to: Phase = .{},
+    start: f64 = 0,
+    reversed: bool = false,
+
+    const duration = 0.20;
+
+    const Phase = struct {
+        status: Status = .unknown,
+        custom: []const u8 = "",
+
+        fn matches(self: Phase, other: Phase) bool {
+            return self.status == other.status and b.same(self.custom, other.custom);
+        }
+    };
+
+    fn update(self: *ToolMotion, f: *b.Frame, status: Status, raw: []const u8) !f32 {
+        const c = f.c;
+        // Keep only nonstandard provider labels across snapshot replacement.
+        // Known aliases all share the same localized phase.
+        var next = Phase{ .status = status, .custom = if (status == .unknown) raw else "" };
+        const changed = !self.to.matches(next);
+        if (!changed) {
+            next = self.to;
+        } else if (next.custom.len > 0) {
+            next.custom = try f.s.timeline.tool_cache_arena.allocator().dupe(u8, next.custom);
+        }
+        const continuous = self.seen != 0 and c.serial -% self.seen <= 1;
+        self.seen = c.serial;
+        if (!continuous or c.scheduler.reduce_motion or c.instant_transition or c.paused()) {
+            self.from = next;
+            self.to = next;
+            return 1;
+        }
+        if (changed) {
+            const since_start = std.math.clamp(c.now - self.start, 0, duration);
+            if (self.from.matches(next)) {
+                // Reverse a pause/resume in place, with no flash at the endpoint.
+                self.reversed = !self.reversed;
+                self.from = self.to;
+                self.start = c.now - (duration - since_start);
+            } else {
+                // If another update beats the midpoint, fade from the more
+                // visible label, not an intermediate state that barely appeared.
+                if (since_start >= duration * 0.5) self.from = self.to;
+                self.reversed = false;
+                self.start = c.now;
+            }
+            self.to = next;
+        }
+        const t = std.math.clamp((c.now - self.start) / duration, 0, 1);
+        if (self.from.matches(self.to) or t >= 1) {
+            self.from = self.to;
+            return 1;
+        }
+        c.animate();
+        return @floatCast(t * t * (3 - 2 * t));
+    }
+};
+
+const ToolLabel = struct {
+    const Slots = struct { edge: f32, badge_x: f32, target_x: ?f32 };
+
+    // Give longer labels room early on entry and relinquish it late on
+    // exit. This is symmetric when a transition changes direction.
+    fn slotWidth(from: f32, to: f32, p: f32) f32 {
+        const t = if (to > from) 1 - p else p;
+        return @max(from, to) - @abs(to - from) * t * t;
+    }
+
+    verb: []const u8,
+    target: []const u8,
+    state: []const u8,
+    ink: w.Color,
+    weight: w.FontWeight,
+    verb_w: f32,
+    state_w: f32,
+    running: bool,
+
+    fn init(f: *b.Frame, info: tools.ToolInfo, status: Status, raw: []const u8, live: bool) !ToolLabel {
+        const c = f.c;
+        const running = live and status == .running;
+        const verb = if (running or status == .complete)
+            try info.stepVerb(c.temp(), f.s.language, running)
+        else
+            f.s.tr(info.verb_en, info.verb_zh);
+        const weight = if (running) b.weight(450) else b.weight(420);
+        const state = status.label(f.s, raw);
+        return .{
+            .verb = verb,
+            .target = if (info.category == .search and !info.listing and status == .complete) "" else info.target,
+            .state = state,
+            .ink = switch (status) {
+                .failed => c.palette.fail_accent,
+                .running => c.palette.run_accent,
+                .waiting, .paused => c.palette.wait_accent,
+                else => c.palette.text_muted,
+            },
+            .weight = weight,
+            .verb_w = 2 + try b.textWidth(c, verb, 12.5, weight),
+            .state_w = 4 + try b.textWidth(c, state, 12, .medium),
+            .running = running,
+        };
+    }
+
+    fn paint(self: ToolLabel, f: *b.Frame, key: u64, tile: b.R, slots: Slots, alpha: f32, dy: f32) !void {
+        if (alpha <= 0) return;
+        const c = f.c;
+        const y = tile.y + dy;
+        const width = @min(@max(0, slots.edge - tile.x - 30), self.verb_w);
+        const area = rect(tile.x + 26, y, width, tile.h);
+        const ink = b.ui.theme.withAlpha(c.palette.text_muted, alpha * c.palette.text_muted[3]);
+        {
+            // Clip only the fading overhang, without re-shaping the verb
+            // with an ellipsis as the file name moves into its final slot.
+            const right = slots.target_x orelse slots.edge;
+            const clip = area.right() > right;
+            if (clip) try c.scene.pushClip(c.pixels(rect(area.x, y, @max(0, right - area.x), tile.h)), 0);
+            defer if (clip) c.scene.popClip() catch unreachable;
+            if (self.running and !c.scheduler.reduce_motion and b.isAnimatingRun(f, f.run)) {
+                try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "tool.shimmer"), area, self.verb, 12.5, self.weight, ink, c.palette.run_accent, true);
+            } else {
+                try b.composer.drawTnumLabel(c, area, self.verb, 12.5, self.weight, false, ink);
+            }
+        }
+        if (slots.target_x == null) try self.paintTarget(c, tile, slots.edge, tile.x + 30 + width, y, ink);
+        const badge = rect(tile.right() - self.state_w - 5, y, self.state_w, tile.h);
+        const clip_badge = badge.x < slots.badge_x;
+        if (clip_badge) try c.scene.pushClip(c.pixels(rect(slots.badge_x, y, tile.right() - slots.badge_x, tile.h)), 0);
+        defer if (clip_badge) c.scene.popClip() catch unreachable;
+        try c.labelWeight(badge, self.state, 12, .regular, b.ui.theme.withAlpha(self.ink, self.ink[3] * alpha), false);
+    }
+
+    fn paintTarget(self: ToolLabel, c: *b.C, tile: b.R, edge: f32, x: f32, y: f32, ink: w.Color) !void {
+        if (self.target.len == 0) return;
+        try c.label(rect(x, y, @max(0, edge - x - 2), tile.h), self.target, 12.5, ink, false);
+    }
+};
+
+fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, tm: *CachedToolMeta, info: tools.ToolInfo, status: Status, raw: []const u8, live: bool) !void {
+    const c = f.c;
+    const p = try tm.motion.update(f, status, raw);
+    const current = try ToolLabel.init(f, info, status, raw, live);
+    const old = if (p < 1) try ToolLabel.init(f, info, tm.motion.from.status, tm.motion.from.custom, true) else current;
+    const strength = if (current.running) p else if (old.running) 1 - p else 0;
+    const accent = if (strength > 0) b.live_shimmer.breathInk(f, !c.scheduler.reduce_motion and b.isAnimatingRun(f, f.run)) else c.palette.run_accent;
+    const ink = b.ui.theme.mix(c.palette.icon_muted, accent, strength);
+    const size = 13.5 - 4 * p * (1 - p);
+    try b.live_shimmer.paintGlyph(c, info.icon, b.live_shimmer.centered(rect(tile.x + 2, tile.y + 4, 20, 20), size), ink);
+
+    const badge_x = tile.right() - ToolLabel.slotWidth(old.state_w, current.state_w, p) - 5;
+    var edge = badge_x;
+    if (info.category == .edit) {
+        const moving = (current.running or old.running) and !c.scheduler.reduce_motion and motionAllowed(f);
+        const add = if (moving) try liveDelta(c, b.keyId(key, "add"), info.diff_add) else info.diff_add;
+        const del = if (moving) try liveDelta(c, b.keyId(key, "del"), info.diff_del) else info.diff_del;
+        edge = try diffs.deltas(c, edge - 5, tile.y + 6, add, del);
+    }
+
+    // Keep the command/file on one baseline. Only completed searches fold
+    // the operand into their localized sentence and crossfade as a unit.
+    const slots = ToolLabel.Slots{
+        .edge = edge,
+        .badge_x = badge_x,
+        .target_x = if (b.same(old.target, current.target)) tile.x + 30 + ToolLabel.slotWidth(old.verb_w, current.verb_w, p) else null,
+    };
+    const slide: f32 = if (tm.motion.reversed) -4 else 4;
+    if (p < 1 and !tm.motion.reversed) try old.paint(f, key, tile, slots, 1 - p, -slide * p);
+    try current.paint(f, key, tile, slots, p, slide * (1 - p));
+    if (p < 1 and tm.motion.reversed) try old.paint(f, key, tile, slots, 1 - p, -slide * p);
+    if (slots.target_x) |x| try current.paintTarget(c, tile, edge, x, tile.y, c.palette.text_muted);
+}
+
 fn liveDelta(c: *b.C, key: u64, count: usize) !usize {
     if (c.scheduler.isPaused(.workbench) or count == 0) return count;
     const memory = try c.memory(key);
@@ -1860,39 +2042,10 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         const info = tm.asToolInfo();
         const step_active = g.live and (s.latest == index or std.ascii.eqlIgnoreCase(e.Status, "running") or std.ascii.eqlIgnoreCase(e.Status, "in_progress") or std.ascii.eqlIgnoreCase(e.Status, "pending"));
         const status = Status.from(e, step_active);
-        const running = g.live and status == .running;
         const v: w.Interaction = if (visible and interactive and progress >= 1) try c.control(key, tile, true) else .{};
         if (visible) {
             if (v.hovered or v.focused or inspected) try c.box(tile, 7, c.palette.surface_hover);
-            if (running) try b.live_shimmer.paintActivity(f, rect(tile.x + 2, y + 4, 20, 20), 13.5, info.icon, b.isAnimatingRun(f, f.run)) else try b.live_shimmer.paintGlyph(c, info.icon, rect(tile.x + 5.25, y + 7.25, 13.5, 13.5), c.palette.icon_muted);
-            const state = status.label(f.s, e.Status);
-            const sw = try b.textWidth(c, state, 12, .medium) + 4;
-            var add = info.diff_add;
-            var del = info.diff_del;
-            // Only an edit contributes changes. A read or command can itself
-            // print a patch (e.g. git diff) without touching a file.
-            if (running and info.category == .edit and motionAllowed(f)) {
-                add = try liveDelta(c, b.keyId(key, "add"), add);
-                del = try liveDelta(c, b.keyId(key, "del"), del);
-            }
-            const edge = if (info.category == .edit) try diffs.deltas(c, tile.right() - sw - 10, y + 6, add, del) else tile.right() - sw - 5;
-            const verb = if (running or status == .complete)
-                try info.stepVerb(c.temp(), f.s.language, running)
-            else
-                f.s.tr(info.verb_en, info.verb_zh);
-            const verb_weight = if (running) b.weight(450) else b.weight(420);
-            const name_w = @min(@max(0, edge - tile.x - 30), 2 + try b.textWidth(c, verb, 12.5, verb_weight));
-            try b.live_shimmer.paintShimmerLabel(f, rect(tile.x + 26, y, name_w, tile.h), verb, 12.5, verb_weight, c.palette.text_muted, c.palette.run_accent, running and b.isAnimatingRun(f, f.run));
-            if (info.category != .search or info.listing or status != .complete or info.target.len == 0) {
-                try c.label(rect(tile.x + 30 + name_w, y, @max(0, edge - tile.x - name_w - 32), tile.h), info.target, 12.5, c.palette.text_muted, false);
-            }
-            const badge_ink = switch (status) {
-                .failed => c.palette.fail_accent,
-                .running => c.palette.run_accent,
-                .waiting => c.palette.wait_accent,
-                else => c.palette.text_muted,
-            };
-            try c.labelWeight(rect(tile.right() - sw - 5, y, sw, tile.h), state, 12, .regular, badge_ink, false);
+            try paintToolStatus(f, key, tile, tm, info, status, e.Status, g.live);
         }
         y += reveal.heightWithSlide(c, tile.h, 6);
         if (inspected or v.clicked) {
