@@ -458,7 +458,9 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
         const opened = !s.collapsed.contains(node.Path) and (s.hasLoadedChildren(node.Path) or s.loaded_dirs.contains(node.Path));
         if (node.Directory) try c.icon(if (opened) .chevron_down else .chevron_right, rect(x, item.y + 8.5, 12, 12), p.icon_muted);
         const mark = rect(x + 14, item.y + 7, 15, 15);
-        if (node.Directory) try c.icons.drawFileIcon(c.scene, .file_folder, mark, p.dark, c.scale) else try c.fileIcon(node.Path, mark);
+        if (node.Directory) {
+            try c.icons.drawFileIcon(c.scene, if (opened) .file_folder_open else .file_folder, mark, &c.palette, c.scale);
+        } else try c.fileIcon(node.Path, mark);
         const trail_w: f32 = if (row_hot) 26 else 4;
         try c.labelStyled(rect(x + 34, item.y, @max(0, item.right() - x - 34 - trail_w), item.h), if (node.Name.len > 0) node.Name else basename(node.Path), .{ .px = 12.5, .weight = if (node.Directory) w.numericWeight(520) else w.numericWeight(440), .color = p.text, .ellipsis = true });
         if (row_hot) {

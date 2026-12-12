@@ -242,8 +242,23 @@ pub const IconAtlas = struct {
         }
     }
 
-    pub fn drawFileIcon(self: *IconAtlas, scene: *draw.Scene, id: FileIconId, rect: Rect, dark: bool, scale: f32) !void {
+    pub fn drawFileIcon(self: *IconAtlas, scene: *draw.Scene, id: FileIconId, rect: Rect, p: *const theme.Palette, scale: f32) !void {
         if (rect.isEmpty()) return;
+        // One mask per symbol and pixel size, shared with controls in every theme.
+        if (rich.file_icons.lineIcon(id) != null or id == .file_zig) {
+            const ink = switch (id) {
+                .file_generic, .file_binary, .file_doc, .file_log, .file_lock => p.icon_muted,
+                .file_folder, .file_folder_open, .file_app, .file_sql, .file_code, .file_link, .file_web, .file_disc => p.info,
+                .file_archive, .file_zig, .file_env, .file_json => p.warning,
+                .file_sheet, .file_certificate, .file_diff => p.success,
+                .file_pdf => p.danger,
+                .file_slide, .file_git, .file_html => theme.hex(if (p.dark) 0xE8A686 else 0xAA5234),
+                .file_config, .file_library, .file_video, .file_audio, .file_font => p.accent2,
+                else => p.accent,
+            };
+            return self.drawIcon(scene, null, rich.icons.iconForFile(id), rect, ink, scale);
+        }
+        const dark = p.dark;
         const px = try pixelSize(@min(rect.w, rect.h), scale);
         const key = Key{ .file = .{ .id = id, .px = px, .dark = dark } };
         const uv = self.entries.get(key) orelse blk: {
@@ -258,8 +273,8 @@ pub const IconAtlas = struct {
         try scene.glyph(squareDest(rect, px, scale), uv, @splat(1), true);
     }
 
-    pub fn drawFileIconForPath(self: *IconAtlas, scene: *draw.Scene, path: []const u8, rect: Rect, dark: bool, scale: f32) !void {
-        return self.drawFileIcon(scene, rich.file_icons.iconForPath(path), rect, dark, scale);
+    pub fn drawFileIconForPath(self: *IconAtlas, scene: *draw.Scene, path: []const u8, rect: Rect, p: *const theme.Palette, scale: f32) !void {
+        return self.drawFileIcon(scene, rich.file_icons.iconForPath(path), rect, p, scale);
     }
 };
 

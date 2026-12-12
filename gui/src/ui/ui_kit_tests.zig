@@ -66,7 +66,7 @@ fn atlasSlot(i: usize) Rect {
 fn atlasGallery(c: *C, bounds: Rect) !void {
     try c.box(bounds, 0, if (c.palette.dark) .{ 0, 0, 0, 1 } else @splat(1));
     for (atlas_brands, 0..) |slug, i| try c.brandSlug(slug, atlasSlot(i), null);
-    for (file_ids, atlas_brands.len..) |id, i| try c.icons.drawFileIcon(c.scene, id, atlasSlot(i), c.palette.dark, c.scale);
+    for (file_ids, atlas_brands.len..) |id, i| try c.icons.drawFileIcon(c.scene, id, atlasSlot(i), &c.palette, c.scale);
     const base = atlas_brands.len + file_ids.len;
     try c.kephalMark(atlasSlot(base));
     try c.agentTile("agy", atlasSlot(base + 1), true);
@@ -86,7 +86,7 @@ fn countInk(t: *Tester, bytes: []const u8, r: Rect, ink: ?w.Color) usize {
 }
 
 test "real brands, rectangular marks, agent tiles and every file icon survive Vulkan readback and allocation-free atlas replay" {
-    const t = try Tester.init(a, 480, 288, true);
+    const t = try Tester.init(a, 480, 48 * ((atlas_brands.len + file_ids.len + 4 + 9) / 10), true);
     defer t.deinit();
     const theme = @import("theme.zig");
     t.setView(atlasGallery, null);
@@ -115,8 +115,12 @@ test "real brands, rectangular marks, agent tiles and every file icon survive Vu
             if (std.mem.eql(u8, slug, "openrouter")) try expect(countInk(t, bytes, atlasSlot(i), theme.hex(0xC8FF00)) > 8);
         }
         for (file_ids, atlas_brands.len..) |id, i| {
-            const ink: ?w.Color = if (id == .file_go) theme.hex(if (dark) 0x82C5D5 else 0x207486) else null;
-            try expect(countInk(t, bytes, atlasSlot(i), ink) > 8);
+            if (rich.file_icons.lineIcon(id) != null or id == .file_zig) {
+                try expect(fingerprint(t, bytes, atlasSlot(i)).coverage > 30);
+            } else {
+                const ink: ?w.Color = if (id == .file_go) theme.hex(if (dark) 0x82C5D5 else 0x207486) else null;
+                try expect(countInk(t, bytes, atlasSlot(i), ink) > 8);
+            }
         }
         const base = atlas_brands.len + file_ids.len;
         const mark = atlasSlot(base);
@@ -129,6 +133,27 @@ test "real brands, rectangular marks, agent tiles and every file icon survive Vu
         try expect(countInk(t, bytes, atlasSlot(base + 3).inset(.all(3)), theme.hex(unknown.accent)) > 4);
         std.debug.print("Icon atlas {s} | dark={} | {d} brands, {d} file types | warm replay: 0 allocations in atlas, 0 GPU submissions\n", .{ std.mem.sliceTo(&t.lastStats().adapter_name, 0), dark, atlas_brands.len, file_ids.len });
     }
+}
+
+test "installer chips reuse the Kubai package mask across themes at chat size" {
+    const c = try C.init(a, null);
+    defer c.deinit();
+    try c.beginFrame(240, 120, 1, 0);
+    const r = rect(4, 3, 15, 15);
+    c.palette = @import("theme.zig").palette(.spring_missive, false);
+    try c.icon(.package, r, c.palette.accent);
+    const mark = c.scene.items.getLast().i;
+    const version = c.text.version;
+    try c.fileIcon("dist/Kephal-Setup-windows-amd64-dc1ceb1.exe", r);
+    try eq(mark.uv, c.scene.items.getLast().i.uv);
+    try eq(c.palette.accent, c.scene.items.getLast().i.color);
+    c.palette = @import("theme.zig").palette(.spring_missive, true);
+    try c.fileIcon("Kephal.msi", r);
+    try eq(mark.uv, c.scene.items.getLast().i.uv);
+    try eq(c.palette.accent, c.scene.items.getLast().i.color);
+    try eq(version, c.text.version);
+    try c.fileIcon("kephal.exe", r);
+    try expect(!std.meta.eql(mark.uv, c.scene.items.getLast().i.uv));
 }
 
 test "brand cache owns transient slugs and separates color, size, theme and accent while sharing masks" {
@@ -181,7 +206,7 @@ test "brand cache owns transient slugs and separates color, size, theme and acce
     try c.kephalMark(rect(4, 6, 28, 14));
     try eq(first + 7, c.text.version);
     try c.fileIcon("tree/main.go", r);
-    try c.icons.drawFileIcon(c.scene, .file_go, r, c.palette.dark, c.scale);
+    try c.icons.drawFileIcon(c.scene, .file_go, r, &c.palette, c.scale);
     try eq(first + 8, c.text.version);
     try c.brandSlug("absent-logo", r, null);
     try eq(c.palette.accent, c.scene.items.getLast().i.color);

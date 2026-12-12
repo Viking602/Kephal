@@ -238,10 +238,10 @@ const files = @import("file_icons.zig");
 const white: svg.Color = .{ 255, 255, 255, 255 };
 
 test "all Kubai line icons render at their native 24 px" {
-    try t.expectEqual(154, @intFromEnum(kubai.KubaiId.zoom_out) + 1);
+    try t.expectEqual(154, @backingInt(kubai.KubaiId.zoom_out) + 1);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for (std.enums.values(kubai.KubaiId)) |id| {
-        if (@intFromEnum(id) <= @intFromEnum(kubai.KubaiId.zoom_out)) hash.update(kubai.svgData(id));
+        if (@backingInt(id) <= @backingInt(kubai.KubaiId.zoom_out)) hash.update(kubai.svgData(id));
         const mask = try svg.rasterizeAlphaMask(t.allocator, kubai.svgData(id), 24, 24);
         defer t.allocator.free(mask);
         const icon = std.meta.stringToEnum(icons.IconId, @tagName(id)).?;
@@ -361,6 +361,52 @@ test "Kephal v6 small ribbon, creation star, large radial glow and contain fit" 
     try t.expectEqual(svg.Color{ 25, 19, 49, 52 }, glow);
     try t.expect(glow[3] > 0 and glow[3] < 128);
 }
+test "links, attachments and tree rows resolve the same Kubai symbol from the filename" {
+    for ([_]struct { []const u8, icons.IconId }{
+        .{ "D:\\dist\\Kephal-Setup-windows-amd64-dc1ceb1.exe", .package },
+        .{ "file:///C:/My%20Files/INSTALLER.EXE?dl=1#download", .package },
+        .{ "软件安装包.exe", .package },
+        .{ "Updates\\Kephal.MSIX", .package },
+        .{ "setup-tools/kephal.exe", .app_window },
+        .{ "\\\\?\\D:\\C#\\app.dll", .puzzle },
+        .{ "archive.tar.gz", .file_archive },
+        .{ "test.bin", .binary },
+        .{ "audio.ogg", .audio_waveform },
+        .{ "demo.webm", .file_video },
+        .{ "body.woff2", .file_type },
+        .{ "app.lnk", .file_symlink },
+        .{ "archive.zip/", .folder },
+        .{ "src\\", .folder },
+        .{ "run.ps1", .square_terminal },
+        .{ "foo.yml", .sliders },
+        .{ "cargo.lock", .lock },
+        .{ ".env.local", .key_round },
+        .{ "secret.env", .key_round },
+        .{ ".gitignore", .git_branch },
+        .{ "fix.patch", .file_diff },
+        .{ "data.json", .braces },
+        .{ "index.html", .code },
+        .{ "app.lua", .file_code },
+        .{ "db.sqlite", .database },
+        .{ "notes.txt", .file_text },
+        .{ "vector.svg", .pen_tool },
+        .{ "photo.avif", .image },
+        .{ "Budget.XLSX", .sheet },
+        .{ "slides.pptx", .presentation },
+        .{ "book.pdf", .book_text },
+        .{ "random.unknown", .file },
+    }) |sample| {
+        const kind = files.iconForPath(sample[0]);
+        const symbol = files.lineIcon(kind).?;
+        try t.expectEqualStrings(@tagName(sample[1]), @tagName(symbol));
+        try t.expectEqual(sample[1], icons.fileIconForPath(sample[0]));
+        try t.expectEqualStrings(kubai.svgData(symbol), files.svgForFileIcon(kind));
+    }
+    try t.expectEqual(icons.IconId.file_zig, icons.fileIconForPath("build.zig.zon"));
+    try t.expectEqual(icons.IconId.file_docker, icons.fileIconForPath("docker-compose.yaml"));
+    try t.expectEqual(icons.IconId.file_python, icons.fileIconForPath("scripts/setup.py"));
+}
+
 test "file artwork uses its exact light and dark CSS tokens" {
     for (std.enums.values(files.FileIconId)) |id| {
         const img = try svg.rasterizeRgba(t.allocator, files.svgForFileIcon(id), 24, 24, white, false);
@@ -381,7 +427,7 @@ test "file artwork uses its exact light and dark CSS tokens" {
         }
     }
     try t.expectEqual(files.FileIconId.file_tsx, files.iconForPath("  src\\Main.TSX  "));
-    try t.expectEqual(files.FileIconId.file_generic, files.iconForPath("test.zig"));
+    try t.expectEqual(files.FileIconId.file_zig, files.iconForPath("test.zig"));
     try t.expectEqual(icons.IconId.file_zig, icons.fileIconForPath("test.zig"));
 }
 test "provider alias boundaries and nested model provider precedence" {

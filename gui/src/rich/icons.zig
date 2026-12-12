@@ -690,18 +690,17 @@ const brands = IconMap.initComptime(.{
     .{ "opencode", .opencode },
 });
 
-/// Exact filenames take precedence over the final extension.
-pub fn fileIconForPath(path: []const u8) IconId {
-    const clean = std.mem.trim(u8, path, " \t\n\r");
-    if (clean.len != 0 and (clean[clean.len - 1] == '/' or clean[clean.len - 1] == '\\')) return .folder;
-    const id = file_icons.iconForPath(clean);
-    if (id == .file_generic) {
-        if (std.ascii.endsWithIgnoreCase(clean, ".zig") or std.ascii.endsWithIgnoreCase(clean, ".zon")) return .file_zig;
-        return .file;
-    }
+pub fn iconForFile(id: file_icons.FileIconId) IconId {
     return switch (id) {
-        inline else => |f| @field(IconId, @tagName(f)),
+        inline else => |f| if (comptime file_icons.lineIcon(f)) |mark|
+            @field(IconId, @tagName(mark))
+        else
+            @field(IconId, @tagName(f)),
     };
+}
+
+pub fn fileIconForPath(path: []const u8) IconId {
+    return iconForFile(file_icons.iconForPath(path));
 }
 
 pub fn brandIcon(name: []const u8) ?IconId {
@@ -709,7 +708,6 @@ pub fn brandIcon(name: []const u8) ?IconId {
 }
 
 const caption_svg_start = "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'>";
-const zig_file = "<svg viewBox='0 0 24 24'><path fill='none' stroke='currentColor' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' d='M3 6h9l-4 5 10-5h3l-5 8h5l-3 4h-8l4-5-10 5H2l5-8H3z'/></svg>";
 fn iconSvg(comptime id: IconId) []const u8 {
     if (@hasField(file_icons.FileIconId, @tagName(id))) return file_icons.svgForFileIcon(@field(file_icons.FileIconId, @tagName(id)));
     return switch (id) {
@@ -719,7 +717,6 @@ fn iconSvg(comptime id: IconId) []const u8 {
         .window_close => caption_svg_start ++ "<path d='M2.25 2.25L9.75 9.75M9.75 2.25L2.25 9.75' fill='none' stroke='currentColor' stroke-width='1.2' stroke-linecap='round'/></svg>",
         .star_filled => filled(.star),
         .sparkles_filled => filled(.sparkles),
-        .file_zig => zig_file,
         .menu => kubai.svgData(.align_left),
         .sidebar => kubai.svgData(.panel_left),
         .send => kubai.svgData(.send_horizontal),

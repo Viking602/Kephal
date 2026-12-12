@@ -554,7 +554,7 @@ pub const Flow = struct {
             const s = frag.run.style;
             if (s.file) |path| {
                 const first = c.scene.items.items.len;
-                try c.fileIcon(path, b.rect(frag.box.x + 5, frag.box.y + (frag.box.h - 13) / 2, 13, 13));
+                try c.fileIcon(path, b.rect(frag.box.x + 4, frag.box.y + (frag.box.h - 15) / 2, 15, 15));
                 flow.fadeDecoration(frag, first);
             }
             const first_glyph = c.scene.items.items.len;

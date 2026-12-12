@@ -1004,7 +1004,7 @@ pub const UiContext = struct {
         try c.icons.drawAgentTile(c.scene, runtime, r, &c.palette, glow, c.scale);
     }
     pub fn fileIcon(c: *UiContext, path: []const u8, r: Rect) !void {
-        try c.icons.drawFileIconForPath(c.scene, path, r, c.palette.dark, c.scale);
+        try c.icons.drawFileIconForPath(c.scene, path, r, &c.palette, c.scale);
     }
 };
 
