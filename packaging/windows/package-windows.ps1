@@ -169,24 +169,30 @@ try {
     }
 
     # 5. Build pure-Zig self-extracting Windows Setup stub + packer
-    $stubGui = Join-Path $packageRoot 'kephal-installer-gui.exe'
-    $packerCli = Join-Path $packageRoot 'kephal-packer.exe'
+    # Both variants can have identical sizes and timestamps. A shared install
+    # path lets an incremental build reuse the GUI binary as the CLI packer.
+    $guiPrefix = Join-Path $packageRoot 'setup-gui'
+    $cliPrefix = Join-Path $packageRoot 'setup-cli'
+    $stubGui = Join-Path $guiPrefix 'bin\kephal-installer.exe'
+    $packerCli = Join-Path $cliPrefix 'bin\kephal-installer.exe'
     Push-Location (Join-Path $source 'installer')
     try {
         $installerArgs = @('build', '-Doptimize=ReleaseFast', '-Dtarget=x86_64-windows-gnu', "-Dversion=$Version")
         if ($Dev) { $installerArgs += '-Ddev=true' }
-        & $zig @installerArgs -Dwindows-gui=true
+        & $zig @installerArgs -Dwindows-gui=true --prefix $guiPrefix
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer GUI stub build failed' }
-        Copy-Item -LiteralPath 'zig-out/bin/kephal-installer.exe' -Destination $stubGui -Force
 
-        & $zig @installerArgs
+        & $zig @installerArgs -Dwindows-gui=false --prefix $cliPrefix
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer packer build failed' }
-        Copy-Item -LiteralPath 'zig-out/bin/kephal-installer.exe' -Destination $packerCli -Force
     } finally { Pop-Location }
 
     $setupOut = Join-Path $dist $setupName
-    & $packerCli -pack -stub $stubGui -src $stage -out $setupOut
-    if ($LASTEXITCODE -ne 0) { throw 'packing single-file Windows installer failed' }
+    $freshSetup = Join-Path $packageRoot $setupName
+    & $packerCli -pack -stub $stubGui -src $stage -out $freshSetup
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $freshSetup -PathType Leaf)) {
+        throw 'packing single-file Windows installer failed'
+    }
+    Copy-Item -LiteralPath $freshSetup -Destination $setupOut -Force
 
     if ($KeepZip) {
         $archive = Join-Path $dist ($stageName + '.zip')
