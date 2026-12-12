@@ -175,6 +175,53 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
     }
     try expect(total_blur_passes > 0);
 }
+test "wheel inertia retains the workbench below the scrolling timeline at 150 percent scale" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.t.scale = 1.5;
+    f.t.ctx.palette = b.ui.theme.palette(.spring_missive, false);
+    f.state.language = .zh_CN;
+    var rows: [64]b.p.Entry = undefined;
+    for (&rows, 0..) |*entry, i| {
+        entry.* = if (i % 2 == 0)
+            .{ .Kind = "user", .Text = "滚动时检查工具输出和代码块。" }
+        else
+            .{ .Kind = "assistant", .Text = markdown };
+        entry.Seq = @intCast(i + 1);
+    }
+    try f.apply(&rows, false, &.{});
+    try f.start();
+    const list = &f.state.timeline.list;
+    const viewport = try f.region(b.id("chat.list"));
+    const ctx = f.t.ctx;
+    const renderer = ctx.renderer.?;
+    try f.t.wheel(viewport.x + 80, viewport.y + 60, -480);
+    var timings: [32]u64 = undefined;
+    var live_samples: usize = 0;
+    for (&timings) |*time| {
+        const before = list.scroll_y;
+        try f.t.advance(2);
+        try expect(list.scroll_y < before);
+        const split = ctx.scene.scroll_base orelse return error.MissingScrollBase;
+        try expect(split > 0 and split < ctx.scene.items.items.len);
+        try eq(split, ctx.cache.captured_prefix.items.len);
+        if (f.t.lastStats().blur_passes != 0) live_samples += 1;
+        time.* = f.t.lastStats().gpu_ns;
+    }
+    try expect(live_samples > 0 and renderer.valid_backdrop);
+    std.mem.sort(u64, &timings, {}, std.sort.asc(u64));
+    std.debug.print("scroll at 2 ms intervals | median GPU {d} ns | {d} live glass frames\n", .{ timings[timings.len / 2], live_samples });
+
+    // Compare with a complete repaint using the same glyph atlases and clock.
+    const result = try f.t.readbackBGRA(a);
+    defer a.free(result);
+    try renderer.begin();
+    try ctx.scene.renderWhole(renderer, false);
+    const reference = try f.t.readbackBGRA(a);
+    defer a.free(reference);
+    try std.testing.expectEqualSlices(u8, reference, result);
+}
+
 test "scrolling paints real rows through the composer lens without moving the tail or exposing controls" {
     var f = try Fixture.init();
     defer f.deinit();

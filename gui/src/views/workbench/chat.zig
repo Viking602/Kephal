@@ -317,6 +317,7 @@ pub const State = struct {
     row_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
     // Same-frame correction for rows after a newly wrapped or expanded entry.
     paint_offset: f32 = 0,
+    painted_scroll_y: ?f64 = null,
     measurements: std.ArrayList(SizeChange) = .empty,
     // Chat transition animations (thread-switch reveal, incoming arrival fade, disclosure height cache).
     reveal_start: f64 = -10,
@@ -4336,6 +4337,12 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const dock = f.s.compose.dock_rect;
         const paint_below = if (dock.isEmpty()) 0 else @max(0, @min(pane.bottom(), dock.bottom()) - r.bottom());
         try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{ .paint_below = paint_below });
+        // The scroll offset includes wheel inertia, navigation and follow-tail
+        // corrections. Keep all rows and the lens that reads them in paint order.
+        // Without glass there is no later lens boundary to return to at rest.
+        if (p.glass_level <= 0.005 or (s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y))
+            c.scene.scroll_base = list_first_item;
+        s.painted_scroll_y = s.list.scroll_y;
         // Thread switch reveal: 260ms easeOutCubic, opacity 0->1 + Y:+14->0.
         if (s.reveal_start >= 0) {
             const dt_rev = c.now - s.reveal_start;
