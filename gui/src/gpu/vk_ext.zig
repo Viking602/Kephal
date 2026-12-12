@@ -78,7 +78,11 @@ pub const VkBackend = struct {
     }
 
     pub fn close(b: *VkBackend) void {
-        if (b.canvas) |c| c.close() else closeHeadless(b.target);
+        if (b.canvas) |c| {
+            // Renderer.close has already waited for the device.
+            for (b.target.frames) |im| if (im.view != null) b.device.d.vkDestroyImageView(b.device.handle, im.view, null);
+            c.close();
+        } else closeHeadless(b.target);
     }
 
     pub fn ready(b: *VkBackend) bool {
@@ -107,6 +111,16 @@ pub const VkBackend = struct {
                 vk.VK_NOT_READY, vk.VK_TIMEOUT => return .busy,
                 vk.VK_ERROR_OUT_OF_DATE_KHR => t.stale = true,
                 else => return error.AcquireFailed,
+            }
+        }
+        // Release our views before ZUI retires the associated swapchain.
+        // Keep them alive through all previously submitted frames.
+        if (t.stale and t.exports.len == 0) {
+            try t.hold(t.frames.len);
+            for (t.frames) |*im| {
+                if (im.view == null) continue;
+                t.retire(.{ .image = .{ .view = im.view } });
+                im.view = null;
             }
         }
         // ZUI owns swapchain recreation, present mode and per-image semaphores.

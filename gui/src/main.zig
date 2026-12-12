@@ -776,6 +776,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     defer renderer.close();
+    renderer.direct_window = builtin.os.tag == .windows;
     profMark(host.window.frequency, "Renderer.open");
     if (opts.smoke) if (init.environ_map.get("KEPHAL_SMOKE_PRESENT_MODE")) |value| {
         renderer.backend.target.mailbox = std.mem.eql(u8, value, "MAILBOX");
@@ -944,6 +945,62 @@ test "initialWindowFromPrefs restores saved bounds, negative multi-monitor coord
     try std.testing.expectEqual(@as(?i32, 40), legacy_win.y);
     try std.testing.expectEqual(@as(?u32, null), legacy_win.dpi);
     try std.testing.expectEqual(@as(?bool, true), legacy_win.dark);
+}
+
+test "Windows session animation presents directly and repairs the retained surface on handoff" {
+    if (builtin.os.tag != .windows) return;
+    const a = std.testing.allocator;
+    var host: Host = .{ .smoke_mode = true };
+    try host.window.openConfigured(&host, Host.event, true, .{ .width = 720, .height = 512 });
+    defer host.window.close();
+    const size = host.window.size();
+    const r = try kit.vk_renderer.Renderer.open(host.window.surface(), size.w, size.h, 1);
+    defer r.close();
+    r.direct_window = true;
+    var cache = kit.scene.Cache{ .allocator = a };
+    defer cache.deinit();
+    const stride: usize = size.w * 4;
+    const pixels = try a.alloc(u8, stride * size.h);
+    defer a.free(pixels);
+    const reference = try a.alloc(u8, pixels.len);
+    defer a.free(reference);
+    var direct: usize = 0;
+    for (0..40) |j| {
+        host.window.pump();
+        var s = kit.scene.Scene.init(a, size.w, size.h, .{ 0.2, 0.1, 0.4, 1 });
+        defer s.deinit();
+        try s.box(.{ 10, 10, 640, 430 }, 13, .{ 0.9, 0.7, 0.6, 0.95 });
+        const moving = j > 0 and j != 20 and j != 39;
+        if (moving) s.moving_column = .{ .first = 1, .right = 180 };
+        const dy = kit.scene.number(j % 12) * 0.625;
+        try s.box(.{ 30, 45 + dy, 125, 40 }, 9, .{ 0.25, 0.7, 0.3, 0.8 });
+        try s.box(.{ 190, 24, 425, 390 }, 12, .{ 0.4, 0.2, 0.7, 0.5 });
+        if (moving) s.scroll_base = s.items.items.len;
+        try s.box(.{ 220, 30 + dy, 362, 328 }, 15, .{ 0.2, 0.3, 0.9, 0.25 + dy / 15 });
+        _ = try s.render(r, &cache, true);
+        const start = kit.platform.now();
+        while (r.present_deferred) {
+            if (kit.platform.now() - start > host.window.frequency * 2) return error.PresentTimedOut;
+            _ = try r.retryPresent();
+        }
+        if (r.pending_count != 0) {
+            try std.testing.expect(moving);
+            try std.testing.expectEqual(0, r.copy_regions.items.len);
+            direct += 1;
+        }
+        if (j == 15 or j == 20 or j == 39) {
+            // An offscreen request can also arrive halfway through a reveal.
+            if (j == 15) _ = try s.render(r, &cache, false);
+            try std.testing.expectEqual(0, r.pending_count);
+            try r.readback(pixels, stride);
+            try r.begin();
+            try s.renderWhole(r, false);
+            try r.readback(reference, stride);
+            try std.testing.expectEqualSlices(u8, reference, pixels);
+        }
+        if (j == 20) r.backend.target.stale = true;
+    }
+    try std.testing.expect(direct > 0);
 }
 
 test "minimize then maximize recovers cleanly without spinning or freezing" {

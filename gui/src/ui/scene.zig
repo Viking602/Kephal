@@ -493,24 +493,28 @@ pub const Scene = struct {
     // Reorder only disjoint columns, retaining paint order within each one.
     // Split crossing shadows at a device-pixel boundary. Backdrop effects
     // can read across that boundary and must use the original order.
-    fn partitionColumns(s: *Scene, a: A) !void {
-        const col = s.moving_column orelse return;
-        const end = s.scroll_base orelse return;
-        if (col.first >= end or col.right <= 0 or col.right >= s.width) return;
+    fn partitionColumns(s: *Scene, a: A, r: *R, stamps: []const Stamp) !?[]const Stamp {
+        const col = s.moving_column orelse return null;
+        const end = s.scroll_base orelse return null;
+        if (col.first >= end or col.right <= 0 or col.right >= s.width) return null;
         const old = s.items.items;
-        if (end >= old.len or old[old.len - 1].overlay_start != null) return;
+        if (end >= old.len or old[old.len - 1].overlay_start != null) return null;
         const middle = old[col.first..end];
-        for (middle) |it| if (it.effect != 0 or it.overlay_start != null) return;
+        for (middle) |it| if (it.effect != 0 or it.overlay_start != null) return null;
         // Use frame scratch only. No new render target or retained texture.
         var out: std.ArrayList(Item) = .empty;
         try out.ensureTotalCapacity(a, old.len + middle.len);
         try out.appendSlice(a, old[0..col.first]);
+        // Emit the retained prefix in draw order. Damage and glass inputs
+        // keep their original paint order even as the sidebar starts moving.
+        const prefix = try a.alloc(Stamp, end);
+        @memcpy(prefix[0..col.first], stamps[0..col.first]);
         var clips: std.ArrayList(Clip) = .empty;
         try clips.appendSlice(a, s.clips.items);
         s.clips = clips;
         s.a = a;
         for ([_]bool{ false, true }) |left| {
-            for (middle) |source| {
+            for (middle, stamps[col.first..end]) |source, stamp| {
                 const area = source.area.intersect(s.clipBounds(source.clip));
                 if (if (left) area.left >= col.right else area.right <= col.right) continue;
                 var it = source;
@@ -520,24 +524,27 @@ pub const Scene = struct {
                     try s.pushClip(.{ if (left) 0 else x, 0, if (left) x else number(s.width) - x, number(s.height) }, 0);
                     it.clip = s.active_clip;
                 }
+                if (!left) {
+                    prefix[out.items.len] = if (it.clip == source.clip) stamp else .{
+                        .area = area.intersect(s.clipBounds(it.clip)),
+                        .key = s.key(r, &it),
+                    };
+                }
                 out.appendAssumeCapacity(it);
             }
             if (!left) s.scroll_base = out.items.len;
         }
         try out.appendSlice(a, old[end..]);
         s.items = out;
+        return prefix[0..s.scroll_base.?];
     }
     pub fn render(s: *Scene, r: *R, c: *Cache, present: bool) !Mode {
         var arena = c.scratch.promote(c.allocator);
         _ = arena.reset(.retain_capacity);
         defer c.scratch = arena.state;
         const a = arena.allocator();
-        if (s.moving_column != null and s.scroll_base != null) {
-            var columns = s.*;
-            try columns.partitionColumns(a);
-            return columns.renderCached(a, r, c, present);
-        }
-        return s.renderCached(a, r, c, present);
+        var frame = s.*;
+        return frame.renderCached(a, r, c, present);
     }
 
     fn renderCached(s: *Scene, a: A, r: *R, c: *Cache, present: bool) !Mode {
@@ -610,12 +617,20 @@ pub const Scene = struct {
         }
         try r.reserveSamples(effects);
         const retained = c.last_renderer == r and c.last_submission == r.submission_id and !(present and r.present_whole);
-        if (retained and c.full == full and r.valid_surface and r.cb == null) return .unchanged;
+        if (retained and c.full == full and r.valid_surface and r.cb == null and (present or r.pending_count == 0)) return .unchanged;
         const retained_base = retained and c.base == base and r.valid_surface;
         // Reuse the existing backdrop image. The same change tracking that
         // repairs overlays also handles a moving sidebar, wallpaper or resize.
         const scrolling = scroll_content != null and overlay_underlay == null;
+        const columns = if (scrolling and s.moving_column != null) try s.partitionColumns(a, r, stamps) else null;
         if (scrolling) {
+            if (columns) |prefix| {
+                var signature = base;
+                for (prefix) |st| {
+                    if (!st.area.empty()) signature = hash(signature, st.key);
+                }
+                scroll_content = signature;
+            }
             split = s.scroll_base.?;
             prefix_content = scroll_content;
             if (regions == null) regions = base;
@@ -630,9 +645,34 @@ pub const Scene = struct {
         const mode: Mode = if (regions != null)
             (if (!capture and (samples_match or (frozen and !scrolling))) Mode.hit else .miss)
         else if (retained_base and c.prefix == null) .partial else .whole;
+        const prefix_stamps = columns orelse stamps[0..split];
+        // Only a fully retained backdrop can be used as the first layer on
+        // a window image. A changed glass input needs a sampleable surface.
+        var direct = present and r.direct_window and columns != null and frozen and !repair and samples_match;
         var damage: std.ArrayList(Box) = .empty;
         if (!capture and mode != .whole) {
             try changedAreas(a, &damage, c.previous.items, stamps);
+            // Direct frames leave the offscreen surface behind. Replay its
+            // exact outstanding rectangles before a fallback or readback.
+            if (direct) {
+                var pixels: i64 = 0;
+                for (damage.items) |area| pixels += areaSize(area);
+                if (r.pending_count == 0) {
+                    // Cover the preceding subpixel positions of moving edges
+                    // across a triple-buffered swapchain, once per transition.
+                    for (damage.items) |*area| {
+                        area.left -|= 3;
+                        area.top -|= 3;
+                        area.right +|= 3;
+                        area.bottom +|= 3;
+                    }
+                } else {
+                    var pending: i64 = 0;
+                    for (r.pending_surface[0..r.pending_count]) |area| pending += areaSize(area);
+                    if (pending > 2 * pixels) direct = false;
+                }
+            }
+            for (r.pending_surface[0..r.pending_count]) |area| try addArea(a, &damage, area);
             for (sample_inputs.items) |area| try addArea(a, &damage, area);
             if (damage.items.len > 1) compactDamage(&damage, max_damage_rects);
         }
@@ -648,7 +688,7 @@ pub const Scene = struct {
             c.stale_prefix.clearRetainingCapacity();
         } else if (frozen or update_prefix) {
             if (update_prefix or repair) {
-                if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, stamps[0..split]);
+                if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, prefix_stamps);
                 const needed = if (update_prefix) blk: {
                     // A sample behind the list belongs to the saved image.
                     // The composer's padded input is replayed only on the surface.
@@ -663,7 +703,7 @@ pub const Scene = struct {
                 if (update_prefix) c.stale_prefix.clearRetainingCapacity();
             }
             const post = try s.compile(r, a, s.items.items[split..], true, damage.items);
-            try r.submitFrozen(@backingInt(mode), &post, damage.items, c.stale_prefix.items.len == 0, present);
+            try r.submitFrozen(@backingInt(mode), &post, damage.items, c.stale_prefix.items.len == 0, present, direct);
         } else {
             const list = try s.compile(r, a, s.items.items, true, if (mode == .whole) null else damage.items);
             if (mode == .whole) try r.submitFrame(0, &list, null, &.{}, present) else try r.submitPartial(@backingInt(mode), &list, damage.items, present);
@@ -671,7 +711,7 @@ pub const Scene = struct {
         if (changed_capture) {
             c.captured_content = prefix_content;
             c.captured_prefix.clearRetainingCapacity();
-            c.captured_prefix.appendSliceAssumeCapacity(stamps[0..split]);
+            c.captured_prefix.appendSliceAssumeCapacity(prefix_stamps);
         }
         c.last_renderer = r;
         c.last_submission = r.submission_id;

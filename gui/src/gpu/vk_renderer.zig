@@ -189,6 +189,10 @@ pub const Renderer = struct {
     valid_backdrop: bool = false,
     present_whole: bool = true,
     present_deferred: bool = false,
+    // Desktop-only opt-in. Offscreen users retain synchronous readback.
+    direct_window: bool = false,
+    pending_surface: [8]VkScissor = undefined,
+    pending_count: usize = 0,
     submission_id: u64 = 0,
     queue_submissions: u64 = 0,
     deferred_gpu_ns: u64 = 0,
@@ -280,6 +284,7 @@ pub const Renderer = struct {
     fn invalidate(r: *Renderer) void {
         for (r.samples.items) |*sample| sample.key = null;
         r.present_images = @splat(.{});
+        r.pending_count = 0;
         r.valid_surface = false;
         r.valid_backdrop = false;
         r.present_whole = true;
@@ -748,11 +753,11 @@ pub const Renderer = struct {
     }
 
     pub fn submitFrame(r: *Renderer, mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, present: bool) !void {
-        return r.submit(mode, mode, prefix, suffix, boxes, present);
+        return r.submit(mode, mode, prefix, suffix, boxes, present, false);
     }
 
     pub fn submitPartial(r: *Renderer, reported_mode: u32, scene: *const VkDrawList, boxes: []const VkScissor, present: bool) !void {
-        return r.submit(1, reported_mode, scene, null, boxes, present);
+        return r.submit(1, reported_mode, scene, null, boxes, present, false);
     }
 
     // The scene compares the captured prefix with the newly frozen prefix.
@@ -764,14 +769,75 @@ pub const Renderer = struct {
     }
 
     // The scene has established that every restored rectangle is current.
-    pub fn submitFrozen(r: *Renderer, reported_mode: u32, suffix: *const VkDrawList, areas: []const VkScissor, entirely_valid: bool, present: bool) !void {
+    pub fn submitFrozen(r: *Renderer, reported_mode: u32, suffix: *const VkDrawList, areas: []const VkScissor, entirely_valid: bool, present: bool, direct: bool) !void {
         if (r.cb == null) return error.NoFrame;
         r.valid_backdrop = true;
-        try r.submit(3, reported_mode, null, suffix, areas, present);
+        try r.submit(3, reported_mode, null, suffix, areas, present, direct);
         r.valid_backdrop = entirely_valid;
     }
 
-    fn submit(r: *Renderer, mode: u32, reported_mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, present: bool) !void {
+    // The window can consume the foreground directly only when this
+    // frame overwrites every stale pixel of the acquired image.
+    fn directView(r: *Renderer, areas: []const VkScissor) !?*Image {
+        const t = r.backend.target;
+        const index = t.current orelse return null;
+        if (index >= r.present_images.len or areas.len > r.pending_surface.len) return null;
+        const state = &r.present_images[index];
+        const im = &t.frames[index];
+        if (state.full or im.layout != vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR or im.width != t.width or im.height != t.height) return null;
+        for (state.rects[0..state.count]) |stale| {
+            for (areas) |area| {
+                if (std.meta.eql(stale.intersect(area), stale)) break;
+            } else return null;
+        }
+
+        // ZUI owns the swapchain storage. Its image views live until
+        // the next swapchain rebuild, just like the image handles.
+        if (im.view == null) {
+            const info = vk.VkImageViewCreateInfo{
+                .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = im.handle,
+                .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
+                .format = res.bgra,
+                .subresourceRange = res.range,
+            };
+            var target_view: vk.VkImageView = null;
+            if (r.backend.device.d.vkCreateImageView(r.backend.device.handle, &info, null, &target_view) != vk.VK_SUCCESS) return null;
+            im.view = target_view;
+        }
+        // Target.send waits for acquisition at TRANSFER. Chain that wait
+        // to color attachment load/write before the first draw.
+        const barrier = vk.VkImageMemoryBarrier{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .oldLayout = im.layout,
+            .newLayout = res.color,
+            .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .image = im.handle,
+            .subresourceRange = res.range,
+            .dstAccessMask = vk.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        };
+        r.backend.device.d.vkCmdPipelineBarrier(r.cb, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, null, 0, null, 1, &barrier);
+        im.layout = res.color;
+        return im;
+    }
+
+    fn finishDirect(r: *Renderer, im: *Image, areas: []const VkScissor) !void {
+        const t = r.backend.target;
+        const index = t.current.?;
+        try res.move(t, im, vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        var shown: [8]vk.VkRectLayerKHR = undefined;
+        for (areas, 0..) |area, i| {
+            const rect = area.rect();
+            shown[i] = .{ .offset = rect.offset, .extent = rect.extent, .layer = 0 };
+        }
+        try r.backend.presentCopied(shown[0..areas.len]);
+        r.present_images[index] = .{ .full = false };
+        @memcpy(r.pending_surface[0..areas.len], areas);
+        r.pending_count = areas.len;
+    }
+
+    fn submit(r: *Renderer, mode: u32, reported_mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, present: bool, direct: bool) !void {
         r.present_deferred = false;
         if (r.cb == null) return error.NoFrame;
         errdefer if (r.cb != null) r.abandon();
@@ -781,6 +847,15 @@ pub const Renderer = struct {
         const areas: []const VkScissor = if (mode == 1 or mode == 3) try r.dirty(boxes, full[0]) else &full;
         const surface_image = r.resources.surfaceImage();
         const backdrop_image = &r.resources.backdrop_image;
+        const early = direct and present and mode == 3 and !t.stale and t.swapchain != null and !t.tapping and t.exports.len == 0 and suffix.?.batch_count != 0;
+        const window = if (early) try r.backend.acquire() else null;
+        // A failed draw can now leave an image acquired before submit.
+        // Consume its semaphore on abandon and recreate the chain on retry.
+        errdefer if (window != null and t.current != null) {
+            t.current = null;
+            t.stale = true;
+        };
+        const output = if (window == .ready) try r.directView(areas) else null;
         switch (mode) {
             0, 1 => {
                 if (mode == 1 and !r.valid_surface) return error.MissingSurface;
@@ -796,7 +871,7 @@ pub const Renderer = struct {
                     if (prefix) |list| try r.drawBuilt(backdrop_image, list, areas, .clear_areas, false);
                 }
                 if (suffix != null and suffix.?.batch_count > 0) {
-                    try r.drawBuilt(surface_image, suffix.?, areas, .load_keep, true);
+                    try r.drawBuilt(output orelse surface_image, suffix.?, areas, .load_keep, true);
                 } else try r.copy(backdrop_image, surface_image, areas);
                 r.valid_backdrop = true;
             },
@@ -809,8 +884,12 @@ pub const Renderer = struct {
                 image.full = true;
             } else for (areas) |box| image.add(box);
         }
-        const acquired = if (present) try r.backend.acquire() else ext.VkBackend.Acquired.busy;
-        if (acquired != .busy) {
+        const acquired = window orelse if (present) try r.backend.acquire() else ext.VkBackend.Acquired.busy;
+        r.pending_count = 0;
+        if (output) |im| {
+            try r.finishDirect(im, areas);
+            r.present_whole = false;
+        } else if (acquired != .busy) {
             try r.presentCanvas(acquired);
             r.present_whole = false;
         } else {
@@ -859,7 +938,7 @@ pub const Renderer = struct {
     pub fn readback(r: *Renderer, out: []u8, stride: usize) !void {
         const t = r.backend.target;
         const row = @as(usize, t.width) * 4;
-        if (r.cb != null or !r.valid_surface or stride < row or out.len < row or t.height - 1 > (out.len - row) / stride) return error.InvalidReadback;
+        if (r.cb != null or !r.valid_surface or r.pending_count != 0 or stride < row or out.len < row or t.height - 1 > (out.len - row) / stride) return error.InvalidReadback;
         _ = r.gpuTime(true);
         const cb = try r.backend.commands();
         const im = r.resources.surfaceImage();
