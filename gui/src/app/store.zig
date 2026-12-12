@@ -10,6 +10,23 @@ fn same(a: []const u8, b: []const u8) bool {
     return eql(u8, a, b);
 }
 
+/// Compare the paths in a snapshot without touching the filesystem on the UI thread.
+pub fn sameWorkspacePath(lhs: []const u8, rhs: []const u8) bool {
+    if (same(lhs, rhs)) return true;
+    if (lhs.len == 0 or rhs.len == 0) return false;
+    const windows = @import("builtin").os.tag == .windows;
+    const separators = if (windows) "/\\" else "/";
+    const a = std.mem.trimEnd(u8, lhs, separators);
+    const b = std.mem.trimEnd(u8, rhs, separators);
+    if (!windows) return same(a, b);
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (std.ascii.toLower(x) == std.ascii.toLower(y)) continue;
+        if (!std.fs.path.isSep(x) or !std.fs.path.isSep(y)) return false;
+    }
+    return true;
+}
+
 const Fingerprint = struct { size: u64, time: i64 };
 fn fingerprint(text: []const u8) ?Fingerprint {
     var it = std.mem.splitScalar(u8, text, ':');
@@ -256,6 +273,28 @@ pub const AppStore = struct {
                 @field(self, "dirty_" ++ name) = self.generation;
             };
     }
+    // Match the daemon's resolveWorkspaceDirAlloc. A newly created thread may
+    // not be in this snapshot yet, so do not assume it uses the project root.
+    fn workspaceDir(snap: *const p.Snapshot, thread: []const u8, root: []const u8) ?[]const u8 {
+        if (thread.len == 0) return root;
+        for (snap.Threads orelse &.{}) |th| {
+            if (same(th.ID, thread)) return if (th.Worktree.len != 0) th.Worktree else root;
+        }
+        return null;
+    }
+
+    pub fn sharesWorkspace(self: *const AppStore, project: []const u8, thread: []const u8) bool {
+        if (project.len == 0 or !same(project, self.active_project)) return false;
+        const snap = &(self.snapshot orelse return false).value;
+        for (snap.Projects orelse &.{}) |proj| {
+            if (!same(proj.ID, project)) continue;
+            const current = workspaceDir(snap, self.active_thread, proj.Path) orelse return false;
+            const next = workspaceDir(snap, thread, proj.Path) orelse return false;
+            return sameWorkspacePath(current, next);
+        }
+        return false;
+    }
+
     pub fn select(self: *AppStore, project: []const u8, thread: []const u8) !void {
         if (same(self.active_project, project) and same(self.active_thread, thread)) return;
         const next_thread = try self.allocator.dupe(u8, thread);

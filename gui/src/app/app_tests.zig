@@ -167,6 +167,14 @@ test "terminal edits round trip the Go layout and retain untouched JSON members"
     try t.expectEqual(14, loaded.value.chatFontSize());
 }
 
+test "worktree path comparisons keep platform case and separator rules" {
+    try t.expect(store.sameWorkspacePath("/repo/", "/repo"));
+    try t.expect(!store.sameWorkspacePath("", "/"));
+    try t.expect(!store.sameWorkspacePath("/repo", "/repo-other"));
+    try t.expectEqual(builtin.os.tag == .windows, store.sameWorkspacePath("D:\\Code\\Akivili\\", "d:/code/Akivili"));
+    try t.expectEqual(builtin.os.tag == .windows, store.sameWorkspacePath("/Repo", "/repo"));
+}
+
 test "store merges delta entries, filters active runs and ignores stale selection" {
     var state = try store.AppStore.init(a, "release:30:200");
     defer state.deinit();

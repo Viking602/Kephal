@@ -613,6 +613,58 @@ test "workbench quota refresh tracks overlapping requests through success and fa
     try t.expect(params.value.CachedOnly and !params.value.Force);
 }
 
+test "Git branch requests follow the worktree across clicks and conversation changes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    const snap =
+        \\{"Projects":[{"ID":"p","Path":"D:/repo","Branch":"main"},{"ID":"other","Path":"D:/other"}],
+        \\ "Threads":[{"ProjectID":"p","ID":"a","Branch":"old"},{"ProjectID":"p","ID":"b","Worktree":"D:/repo","Branch":"other"},
+        \\ {"ProjectID":"p","ID":"c","Worktree":"D:/wt"},{"ProjectID":"p","ID":"d","Worktree":"D:/wt"}]}
+    ;
+    d.work.workspace_open = false;
+    try d.select("p", "a");
+    try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator, snap), "a");
+    d.store.connected = true;
+    try data.refreshBranchesIfNeeded(&d);
+    const first = try expectRequest(&d, "git.branches", .{ .ThreadID = "a", .ProjectID = "p" });
+    const original_scope = d.scope_start;
+    try d.select("p", "a");
+    try t.expectEqual(original_scope, d.scope_start);
+    try d.select("p", "b");
+    try data.refreshBranchesIfNeeded(&d);
+    try t.expect(d.catalog.branches_loading and !d.catalog.branches_dirty);
+    try t.expectEqual(first, d.catalog.branch_ticket);
+    try reply(&d, first, "git.branches", "{}", "{\"current\":\"feat/zui-gui\",\"branches\":[{\"name\":\"feat/zui-gui\"}]}");
+    try d.event(.{ .focus_change = true });
+    try d.select("p", "a");
+    try d.select("p", "");
+    try d.select("p", "b");
+    try data.refreshBranchesIfNeeded(&d);
+    data.project(&d);
+    try t.expectEqualStrings("feat/zui-gui", d.work.branch_head.?.name);
+    try t.expectEqual(@as(usize, 1), d.work.branches.len);
+    try t.expect(!d.work.branches_loading and !d.catalog.branches_dirty);
+    try t.expectEqual(first, d.catalog.branch_ticket);
+
+    const checkout = try d.submit("git.checkout", .{ .Branch = "topic" });
+    _ = try expectRequest(&d, "git.checkout", .{ .Branch = "topic" });
+    try d.select("p", "a");
+    try reply(&d, checkout, "git.checkout", "{}", "{}");
+    const pending = try expectRequest(&d, "git.branches", .{ .ThreadID = "a", .ProjectID = "p" });
+    try d.select("p", "c");
+    try data.refreshBranchesIfNeeded(&d);
+    const wt = try expectRequest(&d, "git.branches", .{ .ThreadID = "c", .ProjectID = "p" });
+    try d.select("p", "d");
+    try reply(&d, pending, "git.branches", "{}", "{\"current\":\"topic\"}");
+    try t.expect(d.catalog.branches_loading and d.catalog.branch_head == null);
+    try reply(&d, wt, "git.branches", "{}", "{\"current\":\"wt-tip\"}");
+    try t.expectEqualStrings("wt-tip", d.catalog.branch_head.?.name);
+    try d.select("other", "");
+    try t.expect(d.catalog.branches_dirty and d.catalog.branch_head == null);
+}
+
 test "Git branch state tracks active worktree, refreshes on focus and rejects older replies" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1538,7 +1590,7 @@ test "workspace file replies replace mention paths and changing scope drops old 
     try t.expectEqualStrings("README.md", d.work.mention_files[0]);
     try reply(d, 2, "files", "{}", "[{\"Path\":\"src/main.zig\"}]");
     try t.expectEqualStrings("src/main.zig", d.work.mention_files[0]);
-    try data.scopeChanged(d);
+    try data.scopeChanged(d, true);
     try t.expectEqual(@as(usize, 0), d.work.mention_files.len);
 }
 

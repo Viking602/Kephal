@@ -128,6 +128,7 @@ pub const Models = struct {
     codex_reset_error: Str = "",
     branches: []const p.GitBranchInfo = &.{},
     branch_head: ?p.GitHead = null,
+    branch_scope_start: u64 = 0,
     branch_ticket: u64 = 0,
     branches_dirty: bool = true,
     branches_loading: bool = false,
@@ -556,12 +557,16 @@ pub fn refreshBranchesIfNeeded(d: *D) !void {
     try requestBranches(d, d.store.active_project, d.store.active_thread);
 }
 
-pub fn scopeChanged(d: *D) !void {
-    d.catalog.branches = &.{};
-    d.catalog.branch_head = null;
-    d.catalog.branch_ticket = 0;
-    d.catalog.branches_loading = false;
-    d.catalog.branches_dirty = true;
+pub fn scopeChanged(d: *D, same_workspace: bool) !void {
+    // HEAD and pending Git operations belong to the worktree, not to the chat.
+    if (!same_workspace) {
+        d.catalog.branch_scope_start = d.scope_start;
+        d.catalog.branches = &.{};
+        d.catalog.branch_head = null;
+        d.catalog.branch_ticket = 0;
+        d.catalog.branches_loading = false;
+        d.catalog.branches_dirty = true;
+    }
     d.work.chrome.branch_open = false;
     d.work.changes = .{};
     d.refresh_change_summary = true;
@@ -1451,8 +1456,13 @@ fn consume(d: *D, node: *const Item) !void {
         m.quota_requests -|= 1;
         d.work.quotas_loading = m.quota_requests > 0;
     }
-    if (same(method, "git.branches")) {
-        if (node.ticket < d.scope_start or node.ticket < m.branch_ticket) return;
+    const branch_query = same(method, "git.branches");
+    const git_mutation = same(method, "git.action") or same(method, "git.sync") or same(method, "git.checkout");
+    if (branch_query or git_mutation) {
+        if (node.ticket < m.branch_scope_start) return;
+    }
+    if (branch_query) {
+        if (node.ticket < m.branch_ticket) return;
         m.branches_loading = false;
         d.c.requestFrame();
     }
@@ -1587,7 +1597,7 @@ fn consume(d: *D, node: *const Item) !void {
     }
     // These results belong to the daemon, even when startup selects a different thread.
     const global = same(method, "probe") or std.mem.startsWith(u8, method, "providers.") or std.mem.startsWith(u8, method, "tern.") or std.mem.startsWith(u8, method, "updater.") or std.mem.startsWith(u8, method, "computer.") or std.mem.startsWith(u8, method, "runtime.") or std.mem.startsWith(u8, method, "extensions.") or std.mem.startsWith(u8, method, "dag.") or std.mem.startsWith(u8, method, "sandbox.") or std.mem.startsWith(u8, method, "relay.") or std.mem.startsWith(u8, method, "storage.") or std.mem.startsWith(u8, method, "usage.") or attach or same(method, "terminal.stop");
-    if (!global and node.ticket < d.scope_start) return;
+    if (!global and !branch_query and !git_mutation and node.ticket < d.scope_start) return;
     // These polls only project the response body. A mutation that shares a
     // slot invalidates its comparison bytes when it replaces that slot below.
     const passive: ?Slot = inline for (.{
@@ -1719,7 +1729,7 @@ fn consume(d: *D, node: *const Item) !void {
             }
             return;
         }
-        if (same(method, "git.branches")) {
+        if (branch_query) {
             const v = try parse(p.GitBranchesResult, a, bytes);
             m.branches = v.branches orelse &.{};
             m.branch_head = p.GitHead.resolve(v.current, v.detached, v.commit, m.branches);
@@ -2031,7 +2041,7 @@ fn consume(d: *D, node: *const Item) !void {
             }
             break :out .log;
         }
-        if (same(method, "git.action") or same(method, "git.sync") or same(method, "git.checkout")) {
+        if (git_mutation) {
             if (parse(p.GitActionResult, a, bytes)) |res| {
                 if (res.summary.len > 0) d.noticeKind(.success, res.summary);
             } else |_| {}

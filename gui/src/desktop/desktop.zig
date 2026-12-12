@@ -771,6 +771,8 @@ pub const Desktop = struct {
         d.c.requestFrame();
     }
     pub fn select(d: *Desktop, project: Str, thread: Str) !void {
+        if (wb.same(d.store.active_project, project) and wb.same(d.store.active_thread, thread)) return;
+        const same_workspace = d.store.sharesWorkspace(project, thread);
         const prefs = &d.prefs.value;
         prefs.Project = try d.own(project);
         prefs.Thread = try d.own(thread);
@@ -778,7 +780,7 @@ pub const Desktop = struct {
         d.history_at_top = false;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
         d.changed();
-        try data.scopeChanged(d);
+        try data.scopeChanged(d, same_workspace);
     }
     pub fn loadOlderHistory(d: *Desktop) !void {
         const store = &d.store;
@@ -1072,8 +1074,8 @@ pub const Desktop = struct {
                 return;
             },
             .focus_change => |focused| {
+                if (focused and !d.notifications.window_focused) d.catalog.branches_dirty = true;
                 d.notifications.window_focused = focused;
-                if (focused) d.catalog.branches_dirty = true;
                 c.scheduler.window_focused = focused;
                 c.requestFrame();
             },
