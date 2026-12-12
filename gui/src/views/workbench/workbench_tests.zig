@@ -2557,6 +2557,80 @@ test "RTX 5070 CLI launchpad, tab sidebar, terminal workbench viewport and host 
     try std.testing.expectError(error.MissingVisibleControl, f.region(tab));
 }
 
+test "streaming Chinese wraps smoothly while the live footer stays above the composer" {
+    for ([_]f32{ 1, 1.5 }) |scale| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        f.t.scale = scale;
+        f.state.language = .zh_CN;
+        var rows: [17]b.p.Entry = undefined;
+        for (rows[0..16], 0..) |*entry, i| {
+            entry.* = .{ .Seq = @intCast(i + 1), .Kind = "assistant", .Text = "Earlier message." };
+        }
+        const first = "逐行检查回复文字的换行和底部状态栏的相对位置。";
+        const more = "新的文字会逐渐展开，历史记录平滑向上移动，中断按钮应当留在原来的位置。";
+        const reply = &rows[16];
+        reply.* = .{ .ID = "live", .Seq = 17, .RunID = "run", .Kind = "assistant", .Status = "streaming", .Text = first };
+        try f.apply(&rows, true, &.{});
+        try f.start();
+        try f.t.advance(450);
+        const state = &f.state.timeline;
+        const list = &state.list;
+        const start = list.scroll_y;
+        const stop = try f.region(b.id("trace.stop"));
+        const gap = f.state.compose.dock_rect.y - stop.y - stop.h / 2;
+        try expect(start > 0 and gap >= 55);
+        f.store.connected = true;
+        reply.Text = first ++ more ++ more;
+        try f.apply(&rows, true, &.{});
+        var moving: usize = 0;
+        var largest: f64 = 0;
+        const key = b.chat.entryKey("t", reply.*);
+        for (0..280) |_| {
+            const before = list.scroll_y;
+            try f.t.advance(8);
+            try expect(list.following_bottom and list.scroll_y == list.maxScroll());
+            try std.testing.expectApproxEqAbs(stop.y, (try f.region(b.id("trace.stop"))).y, 0.75);
+            try std.testing.expectApproxEqAbs(@as(f32, 0), state.paint_offset, 0.2);
+            const step = list.scroll_y - before;
+            try expect(step >= -0.01);
+            if (step > 0.01) moving += 1;
+            largest = @max(largest, step);
+            if (state.streams.get(key).?.shown == reply.Text.len and !state.reply_wrap.?.height.active) break;
+        }
+        try eq(reply.Text.len, state.streams.get(key).?.shown);
+        std.debug.print("stream @{d} | gap {d} | rise {d:.2} | {d} steps | max {d:.2} DIP per 8 ms\n", .{ scale, gap, list.scroll_y - start, moving, largest });
+        try expect(list.scroll_y > start + 16 and moving >= 6 and largest <= 5);
+        try expect(!state.reply_wrap.?.height.active);
+
+        // A Markdown paragraph also grows progressively. Reduced motion should
+        // immediately settle an in-flight wrap, with no delayed second shift.
+        reply.Text = first ++ more ++ more ++ "\n\n下一段。";
+        try f.apply(&rows, true, &.{});
+        for (0..40) |_| {
+            try f.t.advance(8);
+            if (state.reply_wrap.?.height.active) break;
+        }
+        try expect(state.reply_wrap.?.height.active);
+        f.t.ctx.scheduler.reduce_motion = true;
+        try f.t.advance(8);
+        try expect(!state.reply_wrap.?.height.active);
+        try std.testing.expectApproxEqAbs(stop.y, (try f.region(b.id("trace.stop"))).y, 0.75);
+        f.t.ctx.scheduler.reduce_motion = false;
+
+        const viewport = try f.region(b.id("chat.list"));
+        try f.t.trackpad(viewport.x + 80, viewport.y + 80, -120);
+        try f.t.endTrackpad(false);
+        try f.t.advance(16);
+        const detached = list.scroll_y;
+        reply.Text = first ++ more ++ more ++ "\n\n下一段。\n\n继续回复。";
+        try f.apply(&rows, true, &.{});
+        for (0..20) |_| try f.t.advance(16);
+        try expect(!list.following_bottom and state.reply_wrap == null);
+        try std.testing.expectApproxEqAbs(detached, list.scroll_y, 0.01);
+    }
+}
+
 test "RTX 5070 a screenful of streamed Markdown keeps the reply tail and interrupt visible on the update frame" {
     var f = try Fixture.init();
     defer f.deinit();
