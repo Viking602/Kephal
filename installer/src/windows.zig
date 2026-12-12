@@ -174,7 +174,7 @@ fn closeAnswer(hwnd: w.HWND, force: bool, consent: bool) w.INT_PTR {
     if (consent) _ = w.SetDlgItemTextW(hwnd, 108, if (force)
         wide("正在结束剩余的后台进程…\r\n进程退出后将继续安装。")
     else
-        wide("正在等待 " ++ sys.app ++ " 退出…\r\n进程退出后将继续安装。"));
+        wide("正在等待 " ++ sys.app ++ " 退出…\r\n界面和后台服务关闭后将继续安装。"));
     _ = w.SetWindowLongPtrW(hwnd, w.DWLP_MSGRESULT, @intFromBool(consent));
     return 1;
 }
@@ -289,6 +289,77 @@ fn releaseFixture(handle: w.HANDLE) void {
         _ = w.WaitForSingleObject(handle, 2000);
     }
     _ = w.CloseHandle(handle);
+}
+
+// Exercise the real IPC shutdown with two independent installations and
+// nondefault data directories. Never use a live user's profile or console.
+fn fixtureProcess(a: Allocator, path: []const u8, data: []const u8) !w.HANDLE {
+    const args = try std.fmt.allocPrint(a, "\"{s}\" daemon --data-dir \"{s}\"", .{ path, data });
+    var startup = w.STARTUPINFOW{ .cb = @sizeOf(w.STARTUPINFOW) };
+    var child: w.PROCESS_INFORMATION = undefined;
+    if (w.CreateProcessW(try sys.toWide(a, path), try sys.toWide(a, args), null, null, 0, w.CREATE_NO_WINDOW, null, null, &startup, &child) == 0) return error.SpawnFailed;
+    _ = w.CloseHandle(child.hThread);
+    return child.hProcess;
+}
+
+fn startFixtureDaemon(a: Allocator, path: []const u8, data: []const u8) !w.HANDLE {
+    const process = try fixtureProcess(a, path, data);
+    errdefer releaseFixture(process);
+    for (0..50) |_| {
+        if (w.WaitForSingleObject(process, 50) != w.WAIT_TIMEOUT) return error.DaemonExited;
+        if (sys.daemonPipe(process)) |pipe| {
+            _ = w.CloseHandle(pipe);
+            return process;
+        }
+    }
+    return error.DaemonDidNotStart;
+}
+
+test "one confirmation shuts down only the selected daemon, even with custom data directories" {
+    const t = std.testing;
+    const source = t.environ.getWindows(wide("KEPHAL_TEST_DAEMON")) orelse return;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cwd = std.Io.Dir.cwd();
+    const dir = try join(a, &.{ base, "升级目标" });
+    try cwd.createDirPath(io, dir);
+    const target = try join(a, &.{ dir, sys.launcher });
+    const other = try join(a, &.{ base, sys.launcher });
+    try cwd.copyFile(try std.unicode.utf16LeToUtf8Alloc(a, source), cwd, target, io, .{});
+    try cwd.copyFile(target, cwd, other, io, .{});
+    const first = try startFixtureDaemon(a, target, try join(a, &.{ base, "profile 1" }));
+    defer releaseFixture(first);
+    const second = try startFixtureDaemon(a, other, try join(a, &.{ base, "profile 2" }));
+    defer releaseFixture(second);
+
+    const Probe = struct {
+        var allow = false;
+        var prompts: u32 = 0;
+        fn proc(hwnd: w.HWND, msg: w.UINT, param: w.WPARAM, lp: w.LPARAM) callconv(.c) w.INT_PTR {
+            if (msg == sys.confirm_close_msg) {
+                prompts += 1;
+                return closeAnswer(hwnd, param != 0, allow and param == 0);
+            }
+            return progressProc(hwnd, msg, param, lp);
+        }
+    };
+    const dialog = try createProgressWindow(Probe.proc);
+    defer _ = w.DestroyWindow(dialog);
+    try t.expectError(error.Cancelled, sys.closeApps(a, dir, dialog, false));
+    try t.expect(w.WaitForSingleObject(first, 0) == w.WAIT_TIMEOUT);
+    Probe.allow = true;
+    try sys.closeApps(a, dir, dialog, false);
+    try t.expectEqual(2, Probe.prompts);
+    try t.expect(w.WaitForSingleObject(first, 0) == w.WAIT_OBJECT_0);
+    try t.expect(w.WaitForSingleObject(second, 0) == w.WAIT_TIMEOUT);
+    try sys.closeApps(a, base, dialog, false);
+    try t.expectEqual(3, Probe.prompts);
+    std.debug.print("Setup: two isolated daemon exits, no force prompt and no cross-install shutdown\n", .{});
 }
 
 // Run the real installer with a hidden progress dialog. Only the answers to

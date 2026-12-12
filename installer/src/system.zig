@@ -121,8 +121,32 @@ pub const Shell = struct {
 fn closeWindow(hwnd: w.HWND, pid: w.LPARAM) callconv(.c) w.WINBOOL {
     var owner: u32 = 0;
     _ = w.GetWindowThreadProcessId(hwnd, &owner);
-    if (owner == pid and w.IsWindowVisible(hwnd) != 0) _ = w.PostMessageW(hwnd, w.WM_CLOSE, 0, 0);
+    if (owner != pid) return 1;
+    if (w.IsWindowVisible(hwnd) == 0) {
+        var name: [128]u16 = undefined;
+        const n = w.GetClassNameW(hwnd, &name, name.len);
+        if (n <= 0 or !std.mem.eql(u16, name[0..@intCast(n)], wide("KephalNativeZigWindow"))) return 1;
+    }
+    _ = w.PostMessageW(hwnd, w.WM_CLOSE, 0, 0);
     return 1;
+}
+
+test "close request reaches the hidden Kephal window but leaves unrelated hidden windows alone" {
+    const t = std.testing;
+    const instance = w.GetModuleHandleW(null);
+    const class = wide("KephalNativeZigWindow");
+    const native = w.WNDCLASSW{ .lpfnWndProc = w.DefWindowProcW, .hInstance = instance, .lpszClassName = class };
+    try t.expect(w.RegisterClassW(&native) != 0);
+    defer _ = w.UnregisterClassW(class, instance);
+    const main = w.CreateWindowExW(0, class, null, 0, 0, 0, 10, 10, null, null, instance, null) orelse return error.TestWindowFailed;
+    defer _ = w.DestroyWindow(main);
+    const other = w.CreateWindowExW(0, wide("STATIC"), null, 0, 0, 0, 10, 10, null, null, instance, null) orelse return error.TestWindowFailed;
+    defer _ = w.DestroyWindow(other);
+    _ = closeWindow(main, w.GetCurrentProcessId());
+    _ = closeWindow(other, w.GetCurrentProcessId());
+    var msg: w.MSG = undefined;
+    try t.expect(w.PeekMessageW(&msg, main, w.WM_CLOSE, w.WM_CLOSE, w.PM_REMOVE) != 0);
+    try t.expect(w.PeekMessageW(&msg, other, w.WM_CLOSE, w.WM_CLOSE, w.PM_REMOVE) == 0);
 }
 
 // The progress dialog owns the prompts. Uninstall has no progress window
@@ -133,7 +157,7 @@ pub fn confirmClose(hwnd: w.HWND, force: bool) bool {
     const text = if (force)
         wide("仍有后台进程在使用安装文件。强制结束可能中断任务。\n\n是否结束所选目录中剩余的进程并继续？")
     else
-        wide("所选目录中的 " ++ app ++ " 正在运行。请先保存工作。\n\n是否关闭该版本并继续？");
+        wide("所选目录中的 " ++ app ++ " 正在运行。关闭会中断正在执行的任务，请先保存工作。\n\n是否关闭该版本的界面和后台服务并继续？");
     const icon: c_int = if (force) w.MB_ICONWARNING else w.MB_ICONQUESTION;
     return w.MessageBoxW(hwnd, text, wide(app), @intCast(w.MB_YESNO | icon | w.MB_DEFBUTTON2)) == w.IDYES;
 }
@@ -143,28 +167,23 @@ fn askClose(hwnd: w.HWND, force: bool) bool {
     return w.SendMessageW(hwnd, confirm_close_msg, @intFromBool(force), 0) == 1;
 }
 
-fn waitForExit(handles: []const w.HANDLE, timeout_ms: u32) !bool {
-    const until = w.GetTickCount64() + timeout_ms;
-    for (handles) |h| {
-        switch (w.WaitForSingleObject(h, @intCast(until -| w.GetTickCount64()))) {
-            w.WAIT_OBJECT_0 => continue,
-            w.WAIT_TIMEOUT => return false,
-            else => return error.ProcessCheckFailed,
-        }
-    }
-    return true;
+const Process = struct {
+    handle: w.HANDLE,
+    launcher: bool,
+    shutdown_sent: bool = false,
+};
+
+fn closeHandles(processes: []const Process) void {
+    for (processes) |proc| _ = w.CloseHandle(proc.handle);
 }
 
-// Scope process handling to this install. Other portable installations and Dev may be live.
-pub fn closeApps(a: Allocator, dir: []const u8, hwnd: w.HWND, silent: bool) !void {
+fn findApps(a: Allocator, dir: []const u8) ![]Process {
     const names = [_][]const u8{ launcher, gui, "Kephal Browser Engine\\kephal-browser-engine.exe", "Kephal Browser Engine\\kephal-browser-engine-helper.exe" };
     const snap = w.CreateToolhelp32Snapshot(w.TH32CS_SNAPPROCESS, 0);
     if (snap == w.INVALID_HANDLE_VALUE) return error.ProcessCheckFailed;
     defer _ = w.CloseHandle(snap);
-    var handles: std.ArrayList(w.HANDLE) = .empty;
-    defer for (handles.items) |h| {
-        _ = w.CloseHandle(h);
-    };
+    var handles: std.ArrayList(Process) = .empty;
+    errdefer closeHandles(handles.items);
     var entry = w.PROCESSENTRY32W{ .dwSize = @sizeOf(w.PROCESSENTRY32W) };
     var ok = w.Process32FirstW(snap, &entry);
     while (ok != 0) : (ok = w.Process32NextW(snap, &entry)) {
@@ -175,20 +194,117 @@ pub fn closeApps(a: Allocator, dir: []const u8, hwnd: w.HWND, silent: bool) !voi
             var len: u32 = path.len;
             const expected = try toWide(a, try std.fs.path.join(a, &.{ dir, relative }));
             if (w.QueryFullProcessImageNameW(process, 0, &path, &len) != 0 and w.CompareStringOrdinal(&path, @intCast(len), expected, -1, 1) == w.CSTR_EQUAL) {
-                try handles.append(a, process);
+                errdefer _ = w.CloseHandle(process);
+                try handles.append(a, .{ .handle = process, .launcher = std.mem.eql(u8, relative, launcher) });
             } else _ = w.CloseHandle(process);
             break;
         }
     }
-    if (handles.items.len == 0) return;
+    return handles.items;
+}
+
+// The pipe suffix is derived from the SID and data directory, not the
+// installation path. Bind the request to the server PID of the open pipe
+// and a live, path-checked launcher handle, including custom data directories.
+pub fn daemonPipe(handle: w.HANDLE) w.HANDLE {
+    if (w.WaitForSingleObject(handle, 0) != w.WAIT_TIMEOUT) return null;
+    const prefix = wide("\\\\.\\pipe\\");
+    const stem = wide("kephal-");
+    const name_len = stem.len + 28;
+    var data: w.WIN32_FIND_DATAW = undefined;
+    const it = w.FindFirstFileW(wide("\\\\.\\pipe\\kephal-*"), &data);
+    if (it == w.INVALID_HANDLE_VALUE) return null;
+    defer _ = w.FindClose(it);
+    var more: w.WINBOOL = 1;
+    while (more != 0) : (more = w.FindNextFileW(it, &data)) {
+        const name = std.mem.sliceTo(&data.cFileName, 0);
+        if (name.len != name_len or !std.mem.startsWith(u16, name, stem)) continue;
+        for (name[stem.len..]) |ch| {
+            if ((ch < '0' or ch > '9') and (ch < 'a' or ch > 'f')) break;
+        } else {
+            var path: [prefix.len + name_len:0]u16 = @splat(0);
+            @memcpy(path[0..prefix.len], prefix);
+            @memcpy(path[prefix.len..], name);
+            const pipe = w.CreateFileW(&path, w.GENERIC_READ | w.GENERIC_WRITE, 0, null, w.OPEN_EXISTING, w.SECURITY_SQOS_PRESENT | w.SECURITY_IDENTIFICATION, null);
+            if (pipe == w.INVALID_HANDLE_VALUE) continue;
+            var pid: u32 = 0;
+            if (w.GetNamedPipeServerProcessId(pipe, &pid) != 0 and w.GetProcessId(handle) == pid and
+                w.WaitForSingleObject(handle, 0) == w.WAIT_TIMEOUT) return pipe;
+            _ = w.CloseHandle(pipe);
+        }
+    }
+    return null;
+}
+
+fn requestShutdown(handle: w.HANDLE) bool {
+    const pipe = daemonPipe(handle) orelse return false;
+    defer _ = w.CloseHandle(pipe);
+    // One length-prefixed shutdown RPC. Never wait for a stalled pipe
+    // on the installer worker. Process handles are the completion signal.
+    var mode: u32 = w.PIPE_NOWAIT;
+    if (w.SetNamedPipeHandleState(pipe, &mode, null, null) == 0) return false;
+    const body =
+        \\{"version":1,"request_id":"setup-close","command_id":"","method":"shutdown","params":null,"timeout_ms":5000}
+    ;
+    var frame: [4 + body.len]u8 = undefined;
+    std.mem.writeInt(u32, frame[0..4], body.len, .big);
+    @memcpy(frame[4..], body);
+    var sent: u32 = 0;
+    return w.WriteFile(pipe, &frame, frame.len, &sent, null) != 0 and sent == frame.len;
+}
+
+fn waitForExit(handles: []const Process, timeout_ms: u32) !bool {
+    const until = w.GetTickCount64() + timeout_ms;
+    for (handles) |proc| {
+        switch (w.WaitForSingleObject(proc.handle, @intCast(until -| w.GetTickCount64()))) {
+            w.WAIT_OBJECT_0 => continue,
+            w.WAIT_TIMEOUT => return false,
+            else => return error.ProcessCheckFailed,
+        }
+    }
+    return true;
+}
+
+// Scope process handling to this install. Other portable installations and Dev may be live.
+pub fn closeApps(a: Allocator, dir: []const u8, hwnd: w.HWND, silent: bool) !void {
+    var processes = try findApps(a, dir);
+    defer closeHandles(processes);
+    if (processes.len == 0) return;
     if (silent) return error.ApplicationRunning;
     if (!askClose(hwnd, false)) return error.Cancelled;
-    for (handles.items) |h| _ = w.EnumWindows(closeWindow, w.GetProcessId(h));
-    if (try waitForExit(handles.items, 3500)) return;
+
+    // A launcher may have started its GUI or daemon while the prompt was open.
+    // Ask both to stop before waiting, then catch late starts before replacement.
+    for (0..2) |_| {
+        const current = try findApps(a, dir);
+        closeHandles(processes);
+        processes = current;
+        if (processes.len == 0) return;
+        for (processes) |proc| {
+            if (w.WaitForSingleObject(proc.handle, 0) == w.WAIT_TIMEOUT)
+                _ = w.EnumWindows(closeWindow, w.GetProcessId(proc.handle));
+        }
+        // If a backend is still binding its pipe, retry within the same
+        // grace period. Never resend a shutdown that was already written.
+        const deadline = w.GetTickCount64() + 5000;
+        while (true) {
+            var pending = false;
+            for (processes) |*proc| {
+                if (!proc.launcher or proc.shutdown_sent or w.WaitForSingleObject(proc.handle, 0) != w.WAIT_TIMEOUT) continue;
+                proc.shutdown_sent = requestShutdown(proc.handle);
+                pending = pending or !proc.shutdown_sent;
+            }
+            const left = deadline -| w.GetTickCount64();
+            if (!pending or left == 0 or try waitForExit(processes, @intCast(@min(left, 250)))) break;
+        }
+        if (!try waitForExit(processes, @intCast(deadline -| w.GetTickCount64()))) break;
+    }
+    if (try waitForExit(processes, 0)) return;
     if (!askClose(hwnd, true)) return error.Cancelled;
     // Signal every remaining process first, then share one deadline across
     // the group, including any browser helpers.
-    for (handles.items) |h| {
+    for (processes) |proc| {
+        const h = proc.handle;
         if (w.WaitForSingleObject(h, 0) == w.WAIT_OBJECT_0) continue;
         const terminate = w.OpenProcess(w.PROCESS_TERMINATE, 0, w.GetProcessId(h)) orelse {
             if (w.WaitForSingleObject(h, 0) == w.WAIT_OBJECT_0) continue;
@@ -197,5 +313,5 @@ pub fn closeApps(a: Allocator, dir: []const u8, hwnd: w.HWND, silent: bool) !voi
         defer _ = w.CloseHandle(terminate);
         if (w.TerminateProcess(terminate, 0) == 0 and w.WaitForSingleObject(h, 0) != w.WAIT_OBJECT_0) return error.ApplicationRunning;
     }
-    if (!try waitForExit(handles.items, 2000)) return error.ApplicationRunning;
+    if (!try waitForExit(processes, 2000)) return error.ApplicationRunning;
 }
