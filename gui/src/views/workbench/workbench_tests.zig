@@ -2468,6 +2468,77 @@ test "RTX 5070 settled receipt reveals default-open reasoning and separate tool 
     try expectShapedLabel(&f, try f.region(key), "思考 3 次", meta_spec);
 }
 
+test "opening a receipt above a tall final reply preserves the clicked header on every frame" {
+    for ([_]f32{ 1, 1.25 }) |scale| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        f.t.scale = scale;
+        f.store.connected = true;
+        const earlier: [18][6]u8 = @splat("Past\n\n".*);
+        const detail: [5][9]u8 = @splat("Details\n\n".*);
+        const reply: [11][7]u8 = @splat("Reply\n\n".*);
+        const prefix = [_]b.p.Entry{
+            .{ .Seq = 1, .Kind = "user", .Text = "A previous question" },
+            .{ .Seq = 2, .Kind = "assistant", .Text = std.mem.asBytes(&earlier) },
+            .{ .Seq = 3, .Kind = "user", .Text = "What changed?" },
+            .{ .Seq = 4, .Kind = "assistant", .RunID = "run", .Text = std.mem.asBytes(&detail) },
+        };
+        // Exercise both the transient scroll clamp of a short insert and a
+        // multi-screen receipt with 138 tools interleaved with progress notes.
+        var entries: [prefix.len + 23 * 7]b.p.Entry = undefined;
+        @memcpy(entries[0..prefix.len], &prefix);
+        const groups: usize = if (scale == 1) 1 else 23;
+        const rows = entries[0 .. prefix.len + groups * 7];
+        for (rows[prefix.len..], prefix.len..) |*entry, i| {
+            const seq = i + 1;
+            entry.* = if ((seq - prefix.len) % 7 == 0)
+                .{ .Seq = @intCast(seq), .Kind = "assistant", .RunID = "run", .Text = if (seq == rows.len) std.mem.asBytes(&reply) else "Progress" }
+            else
+                .{ .Seq = @intCast(seq), .Kind = "tool", .RunID = "run", .Title = "read_file", .Status = "completed" };
+        }
+        try f.apply(rows, false, &.{});
+        try f.start();
+        try f.t.advance(500);
+        const list = &f.state.timeline.list;
+        const key = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
+        const before = try f.region(key);
+        const scroll = list.scroll_y;
+        const closed = list.totalHeight();
+        try expect(scroll > 0 and list.following_bottom);
+        var last = closed;
+        // Open, reverse twice while moving, then close all the way.
+        for ([_]usize{ 5, 2, 20, 21 }, 0..) |frames, n| {
+            const opening = n % 2 == 0;
+            try f.click(key);
+            for (0..frames) |frame| {
+                try f.t.advance(16);
+                const head = try f.region(key);
+                try eq(before.x, head.x);
+                try eq(before.y, head.y);
+                try std.testing.expectApproxEqAbs(scroll, list.scroll_y, 0.001);
+                const height = list.totalHeight();
+                try expect(if (opening) height >= last - 0.001 else height <= last + 0.001);
+                if (n == 0 and frame == 0) {
+                    try expect(height > closed and height - closed < 20);
+                    try eq(@as(f64, 0), list.rowHeight(5));
+                    try std.testing.expectError(error.MissingVisibleControl, f.region(b.chat.entryKey("t", rows[4])));
+                }
+                last = height;
+            }
+            if (n == 2) {
+                try expect(list.rowHeight(5) > 0 and last > closed + 100);
+                if (groups > 1) try expect(last - closed > 2 * list.viewport_h);
+            }
+        }
+        try std.testing.expectApproxEqAbs(closed, last, 0.001);
+        f.t.ctx.scheduler.reduce_motion = true;
+        try f.click(key);
+        try f.t.frame();
+        try eq(before.y, (try f.region(key)).y);
+        try expect(list.totalHeight() > closed + 100);
+    }
+}
+
 test "tool rows show the actual operation, operand and tool name for historical Codex events" {
     var f = try Fixture.init();
     defer f.deinit();
