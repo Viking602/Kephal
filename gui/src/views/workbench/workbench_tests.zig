@@ -2449,7 +2449,9 @@ test "RTX 5070 settled receipt reveals default-open reasoning and separate tool 
     try f.click(second);
     const tile = try f.region(b.w.childId(second, b.id("trace.step")));
     try eq(@as(f32, 28), tile.h);
-    try expectLabel(&f, tile, "已读取", 12.5, .regular);
+    // The turn has settled, but this particular tool has no completion event.
+    try expectLabel(&f, tile, "读取", 12.5, .regular);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, tile, "已读取", 12.5, .regular));
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(first, b.id("trace.step"))));
     const notes = b.chat.entryKey("t", interleaved[0]);
     try f.click(notes);
@@ -2464,6 +2466,42 @@ test "RTX 5070 settled receipt reveals default-open reasoning and separate tool 
     try f.t.frame();
     try expectShapedLabel(&f, try f.region(key), "调用了 2 个工具", .{ .px = 12, .weight = .medium, .tnum = true });
     try expectShapedLabel(&f, try f.region(key), "思考 3 次", meta_spec);
+}
+
+test "tool rows show the actual operation, operand and tool name for historical Codex events" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    const rows = [_]b.p.Entry{
+        .{ .Seq = 1, .Kind = "tool", .Title = "File changes", .Text = "--- a/D:\\repo\\chat.zig\n+++ b/D:\\repo\\chat.zig\n@@ -1 +1 @@\n-old\n+new", .Status = "completed" },
+        .{ .Seq = 2, .Kind = "tool", .Title = "Shell · powershell.exe -Command '[Console]::OutputEncoding=[Text.Encoding]::UTF8\nGet-Content gui/src/main.zig'", .Status = "completed" },
+        .{ .Seq = 3, .Kind = "tool", .Title = "Shell · pwsh -Command '[Console]::OutputEncoding=[Text.Encoding]::UTF8\ngit status -sb'", .Status = "completed" },
+    };
+    try f.apply(&rows, false, &.{});
+    try f.start();
+    try eq(1, f.state.timeline.segments.items[0].edits);
+    try f.click(b.chat.entryKey("t", rows[0]));
+    try f.t.advance(420);
+    const labels = [_][3][]const u8{
+        .{ "已编辑", "chat.zig", "fileChange" },
+        .{ "已读取", "gui/src/main.zig", "Get-Content" },
+        .{ "已执行", "git status -sb", "pwsh" },
+    };
+    for (rows, labels) |entry, parts| {
+        const tile = try f.region(b.w.childId(b.chat.entryKey("t", entry), b.id("trace.step")));
+        try expectLabel(&f, tile, parts[0], 12.5, .regular);
+        try expectLabel(&f, tile, parts[1], 12.5, .regular);
+        try expectLabel(&f, tile, parts[2], 11, .regular);
+        try expectLabel(&f, tile, "已完成", 12, .regular);
+    }
+    var failed = rows;
+    failed[0].Status = "failed";
+    try f.apply(&failed, false, &.{});
+    try f.t.frame();
+    const first = try f.region(b.w.childId(b.chat.entryKey("t", failed[0]), b.id("trace.step")));
+    try expectLabel(&f, first, "编辑", 12.5, .regular);
+    try expectLabel(&f, first, "失败", 12, .regular);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, first, "已编辑", 12.5, .regular));
 }
 
 test "RTX 5070 only genuinely overlapping consecutive tool steps receive a cyan rail" {

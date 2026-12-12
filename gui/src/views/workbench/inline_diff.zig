@@ -493,13 +493,6 @@ pub fn stepFiles(a: A, e: b.p.Entry, fallback_path: []const u8) ![]const FileCha
     return &.{};
 }
 
-pub fn stepPatch(a: A, e: b.p.Entry) ![]const u8 {
-    const files = try stepFiles(a, e, "");
-    var blocks: std.ArrayList([]const u8) = .empty;
-    for (files) |file| try blocks.append(a, file.diff);
-    return std.mem.join(a, "\n", blocks.items);
-}
-
 fn pathEqual(lhs: []const u8, rhs: []const u8) bool {
     if (lhs.len != rhs.len) return false;
     for (lhs, rhs) |l, r| {

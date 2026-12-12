@@ -217,6 +217,7 @@ const CachedToolMeta = struct {
     icon: b.rich.icons.IconId,
     verb_en: []const u8,
     verb_zh: []const u8,
+    tool_name: []const u8,
     target: []const u8,
     diff_add: usize,
     diff_del: usize,
@@ -226,9 +227,6 @@ const CachedToolMeta = struct {
     is_agent_control: bool,
     agent_runtime: []const u8,
     agent_status: agents.Status,
-    step_diff_checked: bool = false,
-    step_diff_add: usize = 0,
-    step_diff_del: usize = 0,
 
     fn asToolInfo(self: CachedToolMeta) tools.ToolInfo {
         return .{
@@ -236,6 +234,7 @@ const CachedToolMeta = struct {
             .icon = self.icon,
             .verb_en = self.verb_en,
             .verb_zh = self.verb_zh,
+            .tool_name = self.tool_name,
             .target = self.target,
             .diff_add = self.diff_add,
             .diff_del = self.diff_del,
@@ -248,6 +247,8 @@ const CachedToolMeta = struct {
 fn toolEntrySig(e: b.p.Entry, live: bool) u64 {
     var h = std.hash.Wyhash.init(0x7001cafe);
     h.update(&.{@intFromBool(live)});
+    h.update(e.Kind);
+    h.update(&.{0});
     h.update(e.Title);
     h.update(&.{0});
     h.update(e.Status);
@@ -285,6 +286,7 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         .icon = info.icon,
         .verb_en = if (info.verb_en.len > 0) try aa.dupe(u8, info.verb_en) else "",
         .verb_zh = if (info.verb_zh.len > 0) try aa.dupe(u8, info.verb_zh) else "",
+        .tool_name = if (info.tool_name.len > 0) try aa.dupe(u8, info.tool_name) else "",
         .target = if (info.target.len > 0) try aa.dupe(u8, info.target) else "",
         .diff_add = info.diff_add,
         .diff_del = info.diff_del,
@@ -1861,30 +1863,35 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
             const sw = try b.textWidth(c, state, 12, .medium) + 4;
             var add = info.diff_add;
             var del = info.diff_del;
-            if (info.category != .edit and add == 0 and del == 0) {
-                if (!tm.step_diff_checked) {
-                    tm.step_diff_checked = true;
-                    for ([_][]const u8{ e.Text, e.OutputHead, e.OutputTail }) |part| {
-                        if (!b.contains(part, "@@") and !b.contains(part, "diff --git") and !b.contains(part, "*** Begin Patch")) continue;
-                        const counts = diffs.delta(try diffs.stepPatch(c.temp(), e));
-                        tm.step_diff_add = counts.add;
-                        tm.step_diff_del = counts.del;
-                        break;
-                    }
-                }
-                add = tm.step_diff_add;
-                del = tm.step_diff_del;
-            }
+            // Only an edit contributes changes. A read or command can itself
+            // print a patch (e.g. git diff) without touching a file.
             if (running and info.category == .edit and motionAllowed(f)) {
                 add = try liveDelta(c, b.keyId(key, "add"), add);
                 del = try liveDelta(c, b.keyId(key, "del"), del);
             }
-            const edge = if (info.category == .edit or add > 0 or del > 0) try diffs.deltas(c, tile.right() - sw - 10, y + 6, add, del) else tile.right() - sw - 5;
-            const verb = try info.stepVerb(c.temp(), f.s.language, running);
+            var edge = if (info.category == .edit) try diffs.deltas(c, tile.right() - sw - 10, y + 6, add, del) else tile.right() - sw - 5;
+            const verb = if (running or status == .complete)
+                try info.stepVerb(c.temp(), f.s.language, running)
+            else
+                f.s.tr(info.verb_en, info.verb_zh);
+            // Keep the action and target on the left. Reserve the status and
+            // line counts first, then fit the concrete tool on wider rows.
+            const tool = info.tool_name;
+            if (tool.len > 0 and !std.ascii.eqlIgnoreCase(tool, verb) and !std.ascii.eqlIgnoreCase(tool, info.target)) {
+                const width = try b.textWidth(c, tool, 11, .regular);
+                if (edge - tile.x >= width + 210) {
+                    edge -= width + 10;
+                    try c.label(rect(edge, y, width + 1, tile.h), tool, 11, c.palette.text_subtle, false);
+                    edge -= 8;
+                } else if (v.hovered) {
+                    const age = c.now - c.hover_since;
+                    if (age >= 0.4) try w.tooltip(c, tile, tool) else c.scheduleWake(0.4 - age);
+                }
+            }
             const verb_weight = if (running) b.weight(450) else b.weight(420);
             const name_w = @min(@max(0, edge - tile.x - 30), 2 + try b.textWidth(c, verb, 12.5, verb_weight));
             try b.live_shimmer.paintShimmerLabel(f, rect(tile.x + 26, y, name_w, tile.h), verb, 12.5, verb_weight, c.palette.text_muted, c.palette.run_accent, running and b.isAnimatingRun(f, f.run));
-            if (info.category != .search or info.listing or running or info.target.len == 0) {
+            if (info.category != .search or info.listing or status != .complete or info.target.len == 0) {
                 try c.label(rect(tile.x + 30 + name_w, y, @max(0, edge - tile.x - name_w - 32), tile.h), info.target, 12.5, c.palette.text_muted, false);
             }
             const badge_ink = switch (status) {
