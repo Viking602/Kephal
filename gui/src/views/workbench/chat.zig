@@ -12,6 +12,54 @@ const rect = b.rect;
 const w = b.w;
 const Document = struct { doc: md.Document, touched: u64 = 0, revision: ?u64 = null };
 const SizeChange = struct { index: usize, height: f32 };
+// Grow only the live prose, leaving the status and any queued rows at their
+// measured positions. Retargeting the same spring keeps consecutive wraps smooth.
+const ReplyWrap = struct {
+    key: u64,
+    shown: usize,
+    height: b.core.motion.Spring,
+    extra: f32,
+
+    fn measure(s: *State, stamp: ReplyMeasure, prose: f32, extra: f32) void {
+        if (s.reply_wrap) |*wrap| {
+            const delta = prose - wrap.height.target;
+            if (wrap.key == stamp.key and stamp.shown >= wrap.shown and delta >= 0 and
+                (delta == 0 or (stamp.shown > wrap.shown and delta <= stamp.font_size * 4)))
+            {
+                wrap.shown = stamp.shown;
+                wrap.extra = extra;
+                wrap.height.setTarget(prose);
+                return;
+            }
+        }
+        // Initial layout, replacement text, and large block insertions are immediate.
+        s.reply_wrap = .{ .key = stamp.key, .shown = stamp.shown, .height = .fromDurationBounce(prose, 0.17, 0, 0.01), .extra = extra };
+    }
+
+    fn clipHeight(s: *const State, key: u64, scale: f32) ?f32 {
+        const wrap = s.reply_wrap orelse return null;
+        if (wrap.key != key or !wrap.height.active) return null;
+        return wrap.visible(scale);
+    }
+
+    fn visible(wrap: *const ReplyWrap, scale: f32) f32 {
+        // Move the baseline and the scroll origin by the same device pixels.
+        const hidden = @round((wrap.height.target - wrap.height.value) * scale) / scale;
+        return @floatCast(wrap.height.target - hidden);
+    }
+
+    fn advance(wrap: *ReplyWrap, f: *b.Frame) f32 {
+        const c = f.c;
+        if (c.scheduler.reduce_motion or !motionAllowed(f)) wrap.height.snap();
+        if (wrap.height.step(c.dt)) {
+            if ((wrap.height.target - wrap.height.value) * c.scale < 0.5) {
+                wrap.height.snap();
+            } else c.animate();
+        }
+        return wrap.extra + wrap.visible(c.scale);
+    }
+};
+
 const ReplyMeasure = struct {
     shown: usize,
     revision: u64,
@@ -313,6 +361,7 @@ pub const State = struct {
     top_pad: f32 = 0,
     rows_painted: usize = 0,
     measured_tail: [3]?ReplyMeasure = @splat(null),
+    reply_wrap: ?ReplyWrap = null,
     row_keys: std.ArrayList(u64) = .empty,
     row_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
     // Same-frame correction for rows after a newly wrapped or expanded entry.
@@ -3251,7 +3300,20 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 try c.labelWeight(rect(r.x + 29, r.y, r.w - 36, 22), assistantName(runtime) orelse "Kephal", 12.5, .semibold, p.text, false);
                 h = 28;
             }
-            h += try render.paintProse(f, key, doc, rect(r.x, r.y + h, r.w, 0), true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = if (pstream) |pacer| revealFor(f, pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null });
+            const body = rect(r.x, r.y + h, r.w, 0);
+            const reveal = if (pstream) |pacer| revealFor(f, pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
+            if (ReplyWrap.clipHeight(s, key, c.scale)) |visible| {
+                // Clip text and controls to the space opened above the live status.
+                const clip = c.layer.clip;
+                c.layer.clip = clip.intersect(rect(clip.x, clip.y, clip.w, @max(0, body.y + visible - clip.y)));
+                defer c.layer.clip = clip;
+                try c.scene.pushClip(c.pixels(c.layer.clip), 0);
+                defer c.scene.popClip() catch unreachable;
+                _ = try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
+                h += visible;
+            } else {
+                h += try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
+            }
             if (segment.live) {
                 try liveStatus(f, b.keyId(key, "live.status"), rect(r.x, r.y + h, r.w, 26), false);
                 h += 26;
@@ -3932,7 +3994,8 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
         const has_turn_fold = parent_turn != 0 and s.turn_folds.contains(parent_turn);
         const turn_fp: f32 = if (has_turn_fold) s.turnFoldProgress(parent_turn, true) else 1.0;
         if (idx == tail) {
-            s.list.updateItemHeight(idx, 8);
+            // Breathing room above the floating composer, inside the scroll range.
+            s.list.updateItemHeight(idx, 20);
         } else if (s.history_slot and idx == 0) {
             s.list.updateItemHeight(0, top_pad + @as(f32, if (f.store.has_older) 44 else 0));
         } else if (slot_changed) {
@@ -4056,6 +4119,7 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
         s.layout_sig = sig;
         s.row_heights.clearRetainingCapacity();
         s.measured_tail = @splat(null);
+        s.reply_wrap = null;
     }
 
     // 1. Always pre-update any segment actively animating its fold (e.g. auto-folded reasoning/tools)
@@ -4132,6 +4196,9 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
     const c = f.c;
     const hist_off: usize = @intFromBool(s.history_slot);
 
+    if (s.reply_wrap) |wrap| {
+        if (!s.list.following_bottom or total == 0 or s.segments.items[total - 1].key != wrap.key) s.reply_wrap = null;
+    }
     if (s.list.following_bottom and total > 0) {
         const start_seg = total -| s.measured_tail.len;
         for (start_seg..total) |seg_idx| {
@@ -4216,23 +4283,32 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                     .has_usage = has_usage,
                     .kind = .entry,
                 };
-                if (s.measured_tail[slot_i]) |old| if (std.meta.eql(old, stamp)) continue;
-                const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
-                const area = rect(0, 0, width, 0);
-                var h: f32 = if (!g.omit_avatar) 28 else 0;
-                h += try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
-                if (g.live) h += 26;
-                if (!g.live and !revealing) {
-                    if (has_usage) {
-                        h += 24;
-                    } else {
-                        h += 6;
+                const cached = if (s.measured_tail[slot_i]) |old| std.meta.eql(old, stamp) else false;
+                // A completed run may still have paced text waiting to appear.
+                const at_tail = seg_idx + 1 == total and (g.live or revealing);
+                if (cached and !at_tail) continue;
+                const measured = if (cached and s.reply_wrap != null) blk: {
+                    // Advance on animation-only frames without laying out Markdown again.
+                    if (!s.reply_wrap.?.height.active) continue;
+                    break :blk s.reply_wrap.?.advance(f);
+                } else blk: {
+                    const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
+                    const area = rect(0, 0, width, 0);
+                    const prose = try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
+                    var extra: f32 = if (!g.omit_avatar) 28 else 0;
+                    if (g.live) extra += 26;
+                    if (!g.live and !revealing) extra += if (has_usage) @as(f32, 24) else 6;
+                    if (entry.Attachments) |files| {
+                        extra += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
                     }
-                }
-                if (entry.Attachments) |files| {
-                    h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
-                }
-                const content_h = snapHeight(c.scale, h + gap);
+                    if (!at_tail) {
+                        if (s.reply_wrap != null and s.reply_wrap.?.key == g.key) s.reply_wrap = null;
+                        break :blk extra + prose;
+                    }
+                    ReplyWrap.measure(s, stamp, prose, extra);
+                    break :blk s.reply_wrap.?.advance(f);
+                };
+                const content_h = snapHeight(c.scale, measured + gap);
                 try s.row_heights.put(f.s.allocator, g.key, content_h);
                 s.list.updateItemHeight(list_idx, content_h + row_top);
                 s.measured_tail[slot_i] = stamp;
