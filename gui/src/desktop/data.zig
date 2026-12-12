@@ -127,6 +127,9 @@ pub const Models = struct {
     codex_reset_busy: bool = false,
     codex_reset_error: Str = "",
     branches: []const p.GitBranchInfo = &.{},
+    branch_head: ?p.GitHead = null,
+    branch_ticket: u64 = 0,
+    branches_dirty: bool = true,
     branches_loading: bool = false,
     dag_runs: []const p.DAGRunRecord = &.{},
     pr_detail: ?p.GitHubPRDetail = null,
@@ -378,6 +381,7 @@ pub fn project(d: *D) void {
     d.work.plugin_badges = m.plugin_badges;
     d.work.update_state = m.updater;
     d.work.branches = m.branches;
+    d.work.branch_head = m.branch_head;
     d.work.branches_loading = m.branches_loading;
     d.work.now_unix = @intCast(std.Io.Clock.real.now(d.io).toSeconds());
     if (store_changed) if (d.store.snapshot) |snap| {
@@ -537,7 +541,28 @@ pub fn loadStudio(d: *D) !void {
         else => {},
     }
 }
+pub fn requestBranches(d: *D, project_id: Str, thread_id: Str) !void {
+    const m = &d.catalog;
+    m.branch_ticket = try d.submit("git.branches", .{ .ThreadID = thread_id, .ProjectID = project_id });
+    m.branches_loading = true;
+    m.branches_dirty = false;
+}
+
+/// Refresh once per workspace change. A second invalidation during an in-flight
+/// query is serviced on completion, without polling Git from the render loop.
+pub fn refreshBranchesIfNeeded(d: *D) !void {
+    if (!d.catalog.branches_dirty or d.catalog.branches_loading or d.worker == null or !d.store.connected or d.store.snapshot == null) return;
+    if (d.store.active_project.len == 0 and d.store.active_thread.len == 0) return;
+    try requestBranches(d, d.store.active_project, d.store.active_thread);
+}
+
 pub fn scopeChanged(d: *D) !void {
+    d.catalog.branches = &.{};
+    d.catalog.branch_head = null;
+    d.catalog.branch_ticket = 0;
+    d.catalog.branches_loading = false;
+    d.catalog.branches_dirty = true;
+    d.work.chrome.branch_open = false;
     d.work.changes = .{};
     d.refresh_change_summary = true;
     d.catalog.clearDiffs(d.a);
@@ -1021,6 +1046,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
         d.recovering = false;
         if (!prev_connected) {
             d.was_connected = true;
+            d.catalog.branches_dirty = true;
             d.rpc("updater.status", null) catch {};
             d.rpc("computer.status", null) catch {};
             d.rpc("computer.check_update", .{ .force = false }) catch {};
@@ -1379,7 +1405,9 @@ fn consume(d: *D, node: *const Item) !void {
                 browser_dirty = browser_dirty or same(ev.kind, "browser.updated");
                 studio_dirty = studio_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "dag") or std.ascii.startsWithIgnoreCase(ev.kind, "board");
                 tern_dirty = tern_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "tern");
-                workspace_dirty = workspace_dirty or same(ev.kind, "RunFinished") or same(ev.kind, "FileSaved") or same(ev.kind, "TurnChanges");
+                const finished = same(ev.kind, "RunFinished");
+                if (finished) d.catalog.branches_dirty = true;
+                workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "TurnChanges");
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
                 if (same(ev.kind, "RuntimeInstallFinished")) {
                     try d.rpc("runtime.install.status", null);
@@ -1423,7 +1451,11 @@ fn consume(d: *D, node: *const Item) !void {
         m.quota_requests -|= 1;
         d.work.quotas_loading = m.quota_requests > 0;
     }
-    if (same(method, "git.branches")) m.branches_loading = false;
+    if (same(method, "git.branches")) {
+        if (node.ticket < d.scope_start or node.ticket < m.branch_ticket) return;
+        m.branches_loading = false;
+        d.c.requestFrame();
+    }
     if (same(method, "tern.spawn")) {
         d.cli_spawn_in_flight = false;
         if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
@@ -1690,7 +1722,7 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "git.branches")) {
             const v = try parse(p.GitBranchesResult, a, bytes);
             m.branches = v.branches orelse &.{};
-            m.branches_loading = false;
+            m.branch_head = p.GitHead.resolve(v.current, v.detached, v.commit, m.branches);
             break :out .branches;
         }
         if (same(method, "review.get")) {
@@ -2003,7 +2035,7 @@ fn consume(d: *D, node: *const Item) !void {
             if (parse(p.GitActionResult, a, bytes)) |res| {
                 if (res.summary.len > 0) d.noticeKind(.success, res.summary);
             } else |_| {}
-            try d.rpc("git.branches", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread });
+            try requestBranches(d, d.store.active_project, d.store.active_thread);
             d.refresh_change_summary = true;
             return;
         }

@@ -545,6 +545,8 @@ test "new session canvas displays saved LastRuntime/Model and sends the exact mo
 
     // 1. Rendering New Session Canvas reflects saved prefs (pi / gemini-4-neon), not hardcoded codex.
     _ = try d.frame(1200, 800, 1, 1.0, false);
+    const branch_req = try expectRequest(&d, "git.branches", .{ .ThreadID = "", .ProjectID = "p1" });
+    try reply(&d, branch_req, "git.branches", "{}", "{\"current\":\"feat/zui-gui\"}");
     try t.expect(d.work.compose.has_resolved);
     try t.expectEqualStrings("pi", d.work.compose.resolvedRuntime());
     try t.expectEqualStrings("google-ai-ultra/gemini-4-neon", d.work.compose.resolvedModel());
@@ -609,6 +611,63 @@ test "workbench quota refresh tracks overlapping requests through success and fa
     const params = try protocol.parse(protocol.ProbeParams, t.allocator, cached.params_json);
     defer params.deinit();
     try t.expect(params.value.CachedOnly and !params.value.Force);
+}
+
+test "Git branch state tracks active worktree, refreshes on focus and rejects older replies" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    const snap =
+        \\{"Projects":[{"ID":"p","Branch":"main"}],"Threads":[{"ProjectID":"p","ID":"t","Branch":"main"},{"ProjectID":"p","ID":"wt","Worktree":"other"}]}
+    ;
+    d.work.workspace_open = false;
+    try d.select("p", "t");
+    try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator, snap), "t");
+    d.store.connected = true;
+    try data.refreshBranchesIfNeeded(&d);
+    try data.refreshBranchesIfNeeded(&d);
+    const initial = try expectRequest(&d, "git.branches", .{ .ThreadID = "t", .ProjectID = "p" });
+    try reply(&d, initial, "git.branches", "{}",
+        \\{"current":"feat/zui-gui","branches":[{"name":"feat/zui-gui","current":true},{"name":"main"}]}
+    );
+    data.project(&d);
+    try t.expectEqualStrings("feat/zui-gui", d.work.branch_head.?.name);
+    try t.expect(!d.work.branches_loading and !d.catalog.branches_dirty);
+    try t.expectEqual(@as(usize, 2), d.work.branches.len);
+
+    try d.event(.{ .focus_change = false });
+    try t.expect(!d.catalog.branches_dirty);
+    try d.event(.{ .focus_change = true });
+    try data.refreshBranchesIfNeeded(&d);
+    const earlier = try expectRequest(&d, "git.branches", .{ .ThreadID = "t", .ProjectID = "p" });
+    try data.requestBranches(&d, "p", "t");
+    const later = try expectRequest(&d, "git.branches", .{ .ThreadID = "t", .ProjectID = "p" });
+    try reply(&d, later, "git.branches", "{}", "{\"current\":\"new-branch\",\"branches\":[]}");
+    try reply(&d, earlier, "git.branches", "{}", "{\"current\":\"old-branch\"}");
+    data.project(&d);
+    try t.expectEqualStrings("new-branch", d.work.branch_head.?.name);
+    try t.expectEqual(@as(usize, 0), d.work.branches.len);
+
+    try data.requestBranches(&d, "p", "t");
+    const stale = try expectRequest(&d, "git.branches", .{ .ThreadID = "t", .ProjectID = "p" });
+    try d.select("p", "wt");
+    try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator, snap), "wt");
+    try data.refreshBranchesIfNeeded(&d);
+    const active = try expectRequest(&d, "git.branches", .{ .ThreadID = "wt", .ProjectID = "p" });
+    try reply(&d, stale, "git.branches", "{}", "{\"current\":\"main\"}");
+    data.project(&d);
+    try t.expect(d.work.branches_loading and d.work.branch_head == null and d.work.branches.len == 0);
+    try reply(&d, active, "git.branches", "{}", "{\"branches\":[{\"name\":\"other\",\"current\":true}]}");
+    data.project(&d);
+    try t.expectEqualStrings("other", d.work.branch_head.?.name);
+    try t.expect(!d.work.branches_loading);
+
+    try reply(&d, active + 1, "git.checkout", "{}", "{}");
+    const updated = try expectRequest(&d, "git.branches", .{ .ThreadID = "wt", .ProjectID = "p" });
+    try reply(&d, updated, "git.branches", "{}", "{\"current\":\"checked-out\"}");
+    data.project(&d);
+    try t.expectEqualStrings("checked-out", d.work.branch_head.?.name);
 }
 
 test "startup hydrates daemon-wide catalogs across initial scope selection" {
@@ -715,6 +774,8 @@ test "scrolling up at the chat boundary requests older rows and system appearanc
     d.system_dark = !dark;
     d.refreshSystemAppearance();
     _ = try d.frame(960, 640, 1, 1, false);
+    const branch_req = try expectRequest(&d, "git.branches", .{ .ThreadID = "t", .ProjectID = "p" });
+    try reply(&d, branch_req, "git.branches", "{}", "{\"current\":\"\"}");
     const changes = try takeRequest(&d, "changes");
     defer changes.deinit();
     try reply(&d, changes.ticket, changes.method, changes.params_json,

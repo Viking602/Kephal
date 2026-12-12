@@ -1073,6 +1073,7 @@ pub const Desktop = struct {
             },
             .focus_change => |focused| {
                 d.notifications.window_focused = focused;
+                if (focused) d.catalog.branches_dirty = true;
                 c.scheduler.window_focused = focused;
                 c.requestFrame();
             },
@@ -1309,6 +1310,7 @@ pub const Desktop = struct {
         c.scheduler.modal_occludes_workbench = d.overlay();
         try c.beginFrame(width, height, scale, now);
         c.user_data = d;
+        data.refreshBranchesIfNeeded(d) catch |err| d.notice(@errorName(err));
         data.project(d);
         if (d.refresh_change_summary and d.worker != null and d.store.snapshot != null and d.store.active_thread.len > 0) {
             d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| d.notice(@errorName(err));

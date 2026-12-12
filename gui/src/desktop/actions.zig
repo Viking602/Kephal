@@ -355,10 +355,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .filter_by_project => {},
         .checkout_branch => |v| try d.rpc("git.checkout", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project), .Branch = v.branch, .Remote = v.remote }),
         .create_branch => |v| try d.rpc("git.checkout", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project), .Branch = v.branch, .Create = true, .Remote = false }),
-        .refresh_branches => |v| {
-            d.catalog.branches_loading = true;
-            try d.rpc("git.branches", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project) });
-        },
+        .refresh_branches => |v| try data.requestBranches(d, wb.fallback(v.project_id, d.store.active_project), wb.fallback(v.thread_id, d.store.active_thread)),
         .invoke_plugin_command => |v| try d.rpc("extensions.plugin.invoke", .{ .plugin_id = v.plugin_id, .command = v.command }),
         .open_updater => {
             if (d.catalog.updater) |upd| {
