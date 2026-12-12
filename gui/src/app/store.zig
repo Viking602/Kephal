@@ -141,6 +141,9 @@ pub const AppStore = struct {
     generation: u64 = 0,
     dirty_sidebar: u64 = 0,
     dirty_chat: u64 = 0,
+    // A view at exactly this revision can keep every earlier turn. Never
+    // advertise a prefix across missed snapshots, prepends or reordered IDs.
+    tail_delta_from: ?u64 = null,
     dirty_settings: u64 = 0,
     dirty_workspace: u64 = 0,
     dirty_any: u64 = 0,
@@ -245,6 +248,7 @@ pub const AppStore = struct {
     }
     const Dirty = struct { sidebar: bool = false, chat: bool = false, settings: bool = false, workspace: bool = false };
     fn mark(self: *AppStore, flags: Dirty) void {
+        if (flags.chat) self.tail_delta_from = null;
         self.generation += 1;
         self.dirty_any = self.generation;
         inline for (.{ "sidebar", "chat", "settings", "workspace" }) |name|
@@ -310,6 +314,7 @@ pub const AppStore = struct {
         // full-history deep copy & comparison on streaming deltas.
         var timeline_changed = false;
         var fast_tail_replace = false;
+        var single_tail_edit = false;
         var keep_prefix: usize = 0;
         if (empty_delta) {
             timeline_changed = false;
@@ -321,11 +326,13 @@ pub const AppStore = struct {
                 if (row.Seq >= floor and same(last.ID, row.ID) and row.Seq >= last.Seq) {
                     fast_tail_replace = true;
                     timeline_changed = !contentEqual(last, row);
+                    single_tail_edit = same(last.Kind, row.Kind) and same(last.RunID, row.RunID);
                 } else if (row.Seq >= floor) {
                     if (self.timeline_index.get(row.ID)) |idx| {
                         timeline_changed = !contentEqual(self.timeline_rows.items[idx], row);
                     } else {
                         timeline_changed = true;
+                        single_tail_edit = row.Seq > last.Seq and same(last.RunID, row.RunID);
                     }
                 }
             } else {
@@ -458,7 +465,9 @@ pub const AppStore = struct {
         self.has_older = next_has_older;
         self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
         self.active_runs = runs.items;
+        const previous = self.dirty_chat;
         self.mark(dirty);
+        if (timeline_changed and single_tail_edit and !dirty.sidebar) self.tail_delta_from = previous;
     }
 
     pub fn applyEvent(self: *AppStore, ev: p.DaemonEvent) void {

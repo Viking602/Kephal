@@ -1926,6 +1926,42 @@ test "folding and adding a thread target the hovered project and preserve the ac
     _ = try f.region(thread);
 }
 
+test "live tail deltas match a full regroup and preserve historical receipts" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    const rows = [_]b.p.Entry{
+        .{ .ID = "q", .Seq = 1, .RunID = "old", .Kind = "input", .Text = "first" },
+        .{ .ID = "r", .Seq = 2, .RunID = "old", .Kind = "assistant", .Text = "done" },
+        .{ .ID = "receipt", .Seq = 3, .RunID = "old", .Kind = "usage", .Text = "{\"output_tokens\":3}" },
+        .{ .ID = "next", .Seq = 4, .RunID = "run", .Kind = "input", .Text = "second" },
+        .{ .ID = "tool", .Seq = 5, .RunID = "run", .Kind = "tool", .Title = "read", .Status = "running" },
+    };
+    try f.apply(&rows, true, &.{});
+    try f.start();
+    const s = &f.state.timeline;
+    const updates = [_]b.p.Entry{
+        .{ .ID = "tool", .Seq = 5, .RunID = "run", .Kind = "tool", .Title = "read", .Status = "completed" },
+        .{ .ID = "edit", .Seq = 6, .RunID = "run", .Kind = "tool", .Title = "fileChange", .Status = "running" },
+        .{ .ID = "reply", .Seq = 7, .RunID = "run", .Kind = "assistant", .Text = "streaming" },
+        .{ .ID = "r", .Seq = 2, .RunID = "old", .Kind = "assistant", .Text = "corrected" },
+    };
+    for (updates, 0..) |update, i| {
+        try f.t.advance(600);
+        const before = f.store.dirty_chat;
+        try f.applyData(.{ .Projects = &projects, .Threads = &threads, .Runs = &runs, .TimelineDelta = true, .CutoffSeq = @intCast(6 + i), .Timeline = &.{update} });
+        if (i == 3) try expect(f.store.tail_delta_from == null) else try eq(before, f.store.tail_delta_from.?);
+        try f.t.advance(2);
+        try eq(2, s.usage.get(1).?);
+        const copy = try a.dupe(@TypeOf(s.segments.items[0]), s.segments.items);
+        defer a.free(copy);
+        s.revision = null;
+        try f.t.frame();
+        try std.testing.expectEqualDeep(copy, s.segments.items);
+        try eq(2, s.usage.get(1).?);
+    }
+}
+
 test "history reveal waits for the first real page after a slow session switch" {
     var f = try Fixture.init();
     defer f.deinit();

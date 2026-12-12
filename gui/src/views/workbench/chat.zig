@@ -1035,15 +1035,43 @@ fn outsideReceipt(e: b.p.Entry, index: usize, first_reply: usize, steered: bool)
     return (b.same(e.Kind, "assistant") and (index >= first_reply or steered)) or inputEntry(e) or b.same(e.Kind, "changes") or b.same(e.Kind, "result");
 }
 
+const TurnStart = struct { entry: usize = 0, segment: usize = 0 };
+
+// Only reuse completed turns when the store proves a single edit at the
+// tail since our last layout. Untagged runs need the full inference pass.
+fn liveTurnStart(f: *b.Frame) TurnStart {
+    const s = &f.s.timeline;
+    const run = f.run orelse return .{};
+    if (s.revision == null or s.revision != f.store.tail_delta_from or run.ID.len == 0 or s.turn_folds.count() != 0) return .{};
+    const entries = f.store.timeline;
+    if (entries.len == 0) return .{};
+    const last = entries[entries.len - 1];
+    if (!b.same(last.Kind, "tool") and !b.same(last.Kind, "reasoning") and !b.same(last.Kind, "assistant")) return .{};
+    var start = entries.len;
+    while (start > 0 and b.same(entries[start - 1].RunID, run.ID)) start -= 1;
+    if (start == 0 or start == entries.len or !inputEntry(entries[start])) return .{};
+    if (s.latest_plan) |i| if (i >= start) return .{};
+    const rows = s.segments.items;
+    var cut = rows.len;
+    while (cut > 0 and rows[cut - 1].start >= start) cut -= 1;
+    if (cut + 1 >= rows.len or rows[cut].start != start or rows[cut + 1].kind != .turn or !rows[cut + 1].live) return .{};
+    return .{ .entry = start, .segment = cut };
+}
+
 fn segments(f: *b.Frame) !usize {
     const s = &f.s.timeline;
     s.segment_keys_dirty = true;
     const entries = f.store.timeline;
     const old_key = if (s.segments.items.len > 0) s.segments.items[0].key else null;
-    s.segments.clearRetainingCapacity();
+    const start = liveTurnStart(f);
+    s.segments.shrinkRetainingCapacity(start.segment);
     s.show_now = false;
-    s.usage.clearRetainingCapacity();
-    s.latest_plan = null;
+    // appendTurn removes provisional receipts from live turns. The remaining
+    // usage indices and the latest completed plan belong to the stable prefix.
+    if (start.entry == 0) {
+        s.usage.clearRetainingCapacity();
+        s.latest_plan = null;
+    }
     s.latest = null;
     s.live_agents = .{};
     s.latest_subagent = null;
@@ -1074,7 +1102,7 @@ fn segments(f: *b.Frame) !usize {
     var last_work: usize = entries.len;
     var reply: ?usize = null;
     var replies: std.StringHashMapUnmanaged(usize) = .empty;
-    for (entries, 0..) |e, i| {
+    for (entries[start.entry..], start.entry..) |e, i| {
         if (!hiddenEntry(e)) last_work = i;
         if (f.run) |run| {
             if (first_active == null and (b.same(e.RunID, run.ID) or (e.RunID.len == 0 and Status.from(e, false) == .running))) first_active = i;
@@ -1108,7 +1136,7 @@ fn segments(f: *b.Frame) !usize {
     var emitted_live = false;
     var scratch = std.heap.ArenaAllocator.init(f.c.temp());
     defer scratch.deinit();
-    for (entries, 0..) |e, i| {
+    for (entries[start.entry..], start.entry..) |e, i| {
         if (hiddenEntry(e)) continue;
         const active = activeEntry(f, e, i, active_start);
         const run_id = if (active) f.run.?.ID else e.RunID;
