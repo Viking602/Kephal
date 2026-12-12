@@ -1888,6 +1888,36 @@ test "switch track and thumb keep their dimensions inside a larger hit target an
     try t.expect(Fixture.painted(a, rect(41, 24, 12, 12)));
 }
 
+test "Pi update sends a single upgrade, offers cancellation while running and retry after failure" {
+    const a = try Tester.init(t.allocator, 1400, 900, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.agents);
+    h.s.runtime_index = 4;
+    h.s.data.runtimes = &.{.{ .ID = "pi", .Available = true, .Path = "C:\\Pi folder\\pi.cmd", .Version = "1.8.0", .LatestVersion = "1.10.0", .UpdateAvailable = true }};
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    const upgrade = m.keyed(m.id("runtime.upgrade"), "pi");
+    try click(a, upgrade);
+    try t.expectEqual(@as(usize, 1), h.count);
+    try t.expect(h.last.?.runtime_install_method.upgrade);
+    try t.expectEqualStrings("pi", h.last.?.runtime_install_method.runtime);
+    var jobs: m.protocol.Map(m.protocol.InstallJob) = .{};
+    defer jobs.map.deinit(t.allocator);
+    try jobs.map.put(t.allocator, "pi", .{ .runtime = "pi", .action = "update", .state = "running" });
+    h.s.data.install_status = .{ .jobs = jobs };
+    try a.frame();
+    try t.expectError(error.ControlNotVisible, bounds(a, upgrade));
+    try click(a, m.keyed(m.id("runtime.install.cancel"), "pi"));
+    try t.expectEqualStrings("pi", h.last.?.runtime_install_cancel);
+    jobs.map.getPtr("pi").?.state = "failed";
+    try a.frame();
+    try click(a, m.keyed(m.id("runtime.install.method"), "pi"));
+    try t.expect(h.last.?.runtime_install_method.upgrade);
+    try t.expectEqualStrings("pi", h.last.?.runtime_install_method.runtime);
+}
+
 test "Agents hero only shows Up to date when LatestVersion is known and not outdated" {
     const a = try Tester.init(t.allocator, 1400, 900, false);
     defer a.deinit();

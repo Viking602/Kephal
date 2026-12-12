@@ -614,6 +614,17 @@ fn installUpgradeCard(p: *Pane, key: m.Str, idx: usize, rt: m.protocol.RuntimeIn
     const options: []const m.protocol.InstallOption = if (status.options) |map| (map.map.get(key) orelse null) orelse &.{} else &.{};
     const job_active = if (job) |j| (j.state.len > 0 and !m.equal(j.state, "idle")) else false;
     if (!job_active and (options.len == 0 or (rt.Available and !rt.UpdateAvailable))) return;
+    if (job) |j| {
+        if (m.equal(j.state, "succeeded")) {
+            const label = if (m.equal(j.action, "update")) s.local("Updated", "已更新") else s.local("Installed", "已安装");
+            try l.wrapNote(p, try f.fmt("{s}  {s}", .{ label, j.version }), c.palette.success);
+            return;
+        }
+        if (m.equal(j.state, "cancelled")) {
+            try l.wrapNote(p, s.local("Cancelled", "已取消"), c.palette.text_muted);
+            return;
+        }
+    }
 
     try p.section(s.local("Install & upgrade", "安装与升级"));
     const running = if (job) |j| m.equal(j.state, "running") else false;
@@ -634,7 +645,10 @@ fn installUpgradeCard(p: *Pane, key: m.Str, idx: usize, rt: m.protocol.RuntimeIn
         }
     }
 
-    const ver_desc = if (running)
+    const failed = if (job) |j| m.equal(j.state, "failed") else false;
+    const ver_desc = if (failed)
+        s.local("Command failed. Check the details below.", "执行失败，请查看下方原因。")
+    else if (running)
         s.local("Installing or upgrading CLI…", "正在安装或升级 CLI…")
     else if (rt.UpdateAvailable and rt.LatestVersion.len > 0)
         try f.fmt("{s} v{s}", .{ s.local("Update available:", "发现新版本:"), std.mem.trimStart(u8, rt.LatestVersion, "vV") })
@@ -642,7 +656,7 @@ fn installUpgradeCard(p: *Pane, key: m.Str, idx: usize, rt: m.protocol.RuntimeIn
         s.local("Installed and ready.", "已安装并就绪。")
     else
         s.local("Not installed on this machine.", "本机尚未安装该运行时。");
-    const btn_label = if (rt.Available) s.local("Upgrade", "升级") else s.local("Install", "安装");
+    const btn_label = if (failed) s.local("Retry", "重试") else if (rt.Available) s.local("Upgrade", "升级") else s.local("Install", "安装");
     const row = try p.flatRow(s.local("CLI binary", "CLI 程序"), ver_desc, if (running) 96 else 112, 28, job != null and job.?.output.len > 0);
     if (!row.intersect(p.view).isEmpty()) {
         if (running) {
@@ -654,7 +668,21 @@ fn installUpgradeCard(p: *Pane, key: m.Str, idx: usize, rt: m.protocol.RuntimeIn
         }
     }
     if (job) |j| {
-        if (j.message.len > 0) try l.wrapNote(p, j.message, if (m.equal(j.state, "failed")) c.palette.danger else c.palette.text_muted);
+        if (j.message.len > 0) {
+            const message = if (m.equal(j.message, "VersionUnchanged"))
+                s.local("The CLI version did not change. Check the installation path and update channel.", "CLI 版本未变化，请检查安装路径和更新渠道。")
+            else if (m.equal(j.message, "RuntimeNotFound"))
+                s.local("Could not find the CLI. Check its executable path.", "找不到 CLI，请检查可执行文件路径。")
+            else if (m.equal(j.message, "VerificationFailed"))
+                s.local("Could not verify the installed version.", "无法验证安装后的版本。")
+            else if (m.equal(j.message, "Timeout"))
+                s.local("Command timed out. Check your network connection.", "命令超时，请检查网络连接。")
+            else if (m.equal(j.message, "NpmNotFound"))
+                s.local("Install Node.js and npm first.", "请先安装 Node.js 和 npm。")
+            else
+                j.message;
+            try l.wrapNote(p, message, if (failed) c.palette.danger else c.palette.text_muted);
+        }
         if (j.output.len > 0) {
             const log_r = p.row(96);
             if (!log_r.intersect(p.view).isEmpty()) {
@@ -914,7 +942,12 @@ fn agents(p: *Pane) !void {
             right_edge = copy_r.x - 8;
         }
 
-        if (!rt.Available and !inst_running) {
+        if (inst_running) {
+            const label = if (m.equal(inst_job.?.action, "update")) s.local("Updating…", "更新中…") else s.local("Installing…", "安装中…");
+            const btn = rect(right_edge - 112, btn_y, 112, 28);
+            _ = try l.accentButton(c, m.keyed(id("runtime.busy"), key), btn, label, null, false);
+            right_edge = btn.x - 8;
+        } else if (!rt.Available) {
             const inst_lbl = s.local("Install", "安装");
             const inst_w = @min(96, try l.buttonWidth(c, inst_lbl, .download));
             const inst_r = rect(right_edge - inst_w, btn_y, inst_w, 28);
@@ -922,7 +955,7 @@ fn agents(p: *Pane) !void {
                 try f.emit(.{ .runtime_install = key });
             }
             right_edge = inst_r.x - 8;
-        } else if (rt.Available and rt.UpdateAvailable and rt.LatestVersion.len > 0 and !inst_running) {
+        } else if (rt.UpdateAvailable and rt.LatestVersion.len > 0) {
             const upd_lbl = try f.fmt("{s} v{s}", .{ s.local("Update to", "更新至"), std.mem.trimStart(u8, rt.LatestVersion, "vV") });
             const upd_w = @min(160, try l.buttonWidth(c, upd_lbl, .arrow_up_circle));
             const upd_r = rect(right_edge - upd_w, btn_y, upd_w, 28);
@@ -993,6 +1026,9 @@ fn agents(p: *Pane) !void {
             s.local("Not detected on PATH — install or pick an executable below.", "未在 PATH 中检测到 — 可直接安装或在下方指定可执行文件路径。");
         try c.labelStyled(rect(tx, inner.y + 25, max_x - tx, 18), path_text, .{ .px = 12, .mono = true, .color = pal.text_subtle, .ellipsis = true });
     }
+
+    // Keep the result and cancellation control next to the button that started the job.
+    try installUpgradeCard(p, key, ridx, rt);
 
     if (supports_oauth_card) {
         try p.section(s.local("Account & quota", "账户与配额"));
@@ -1120,9 +1156,6 @@ fn agents(p: *Pane) !void {
         try authFlowCard(p, key, auth_job.?);
         try p.endSection();
     }
-
-    // Active Install/Upgrade Job or Multi-method Installer Card
-    try installUpgradeCard(p, key, ridx, rt);
 
     // ── 3. Pi Sub-tabs Pill Bar (Overview & config | Plugins (N) | Plugin Market) ──
     if (m.equal(key, "pi")) {

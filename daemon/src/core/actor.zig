@@ -16,6 +16,7 @@ const title_gen = @import("../runtime/title.zig");
 const discover = @import("../runtime/discover.zig");
 const version_check = @import("../runtime/version.zig");
 const auth_probe = @import("../runtime/auth.zig");
+const installer = @import("../runtime/install.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const ext = @import("../ext/ext.zig");
 const cua = @import("../cua/cua.zig");
@@ -91,6 +92,7 @@ pub const Daemon = struct {
     store: Store,
     pty: PtyManager,
     auth_mgr: auth_probe.RuntimeAuthManager,
+    install_mgr: installer.Manager = .{},
     relay_mgr: *relay_mod.RelayManager,
     actor_mu: std.Io.Mutex = .init, // serializes Core Actor execution cleanly across I/O reader threads
     event_cv: std.Io.Condition = .init,
@@ -189,6 +191,17 @@ pub const Daemon = struct {
         defer self.actor_mu.unlock(io);
         if (self.stopping.load(.acquire)) return;
         _ = self.store.emitEvent(if (finished) "RuntimeAuthFinished" else "RuntimeAuthUpdated", "auth", runtime_id, "", 0, null) catch {};
+        self.event_cv.broadcast(io);
+    }
+
+    pub fn onRuntimeInstallFinished(self: *Daemon, runtime_id: []const u8) void {
+        if (self.stopping.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        if (self.stopping.load(.acquire)) return;
+        self.last_full_probe_ms = null;
+        _ = self.store.emitEvent("RuntimeInstallFinished", "installer", runtime_id, "", 0, null) catch return;
         self.event_cv.broadcast(io);
     }
 
@@ -370,6 +383,7 @@ pub const Daemon = struct {
         self.stopping.store(true, .release);
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
         if (self.listener) |*ln| ln.close();
+        self.install_mgr.deinit();
         {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.pid_mu.lockUncancelable(io);
@@ -1637,6 +1651,7 @@ pub const Daemon = struct {
         var n: i64 = self.active_runs.load(.acquire) + self.active_dag_runs.load(.acquire);
         n += @intCast(self.pty.activeCount());
         n += @intCast(self.auth_mgr.runningJobCount());
+        n += @intCast(self.install_mgr.runningJobCount());
         if (cua.installRunning()) n += 1;
         return n;
     }
@@ -1853,6 +1868,19 @@ pub const Daemon = struct {
         }
         if (std.mem.eql(u8, method, "relay.status") or std.mem.eql(u8, method, "relay.client.ping")) {
             return .{ .codec = .json, .body = try self.relay_mgr.statusJsonAlloc(a) };
+        }
+        if (std.mem.eql(u8, method, "runtime.install.status")) {
+            return .{ .codec = .json, .body = try self.install_mgr.statusJsonAlloc(a) };
+        }
+        if (std.mem.eql(u8, method, "runtime.install") or std.mem.eql(u8, method, "runtime.install.cancel")) {
+            const p = try shared.protocol.parse(installer.Params, a, params_json);
+            defer p.deinit();
+            if (std.mem.eql(u8, method, "runtime.install.cancel")) {
+                try self.install_mgr.cancel(p.value.Runtime);
+            } else {
+                try self.install_mgr.start(self, p.value);
+            }
+            return .{ .codec = .json, .body = try self.install_mgr.statusJsonAlloc(a) };
         }
         if (std.mem.eql(u8, method, "runtime.auth.status")) {
             return .{ .codec = .json, .body = try self.auth_mgr.statusJsonAlloc(a) };

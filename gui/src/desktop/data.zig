@@ -107,6 +107,7 @@ pub const Models = struct {
     computer_tools: []const Str = &.{},
     auth_jobs: []const p.AuthJob = &.{},
     install_status: ?p.InstallStatusResponse = null,
+    install_ticket: u64 = 0,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
     plugin_badges: []const p.PluginBadge = &.{},
     plugin_logs_id: Str = "",
@@ -1377,6 +1378,10 @@ fn consume(d: *D, node: *const Item) !void {
                 tern_dirty = tern_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "tern");
                 workspace_dirty = workspace_dirty or same(ev.kind, "RunFinished") or same(ev.kind, "FileSaved") or same(ev.kind, "TurnChanges");
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
+                if (same(ev.kind, "RuntimeInstallFinished")) {
+                    try d.rpc("runtime.install.status", null);
+                    try d.rpc("probe", p.ProbeParams{ .Runtime = ev.thread_id, .Force = true });
+                }
                 if (same(ev.kind, "RuntimeAuthFinished")) {
                     auth_dirty = true;
                     auth_finished = true;
@@ -1612,13 +1617,15 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "runtime.install.status") or same(method, "runtime.install") or same(method, "runtime.install.cancel")) {
-            if (same(method, "runtime.install.status")) {
-                m.install_status = try parse(p.InstallStatusResponse, a, bytes);
-                break :out .install_status;
+            if (node.ticket < m.install_ticket) return;
+            const status = try parse(p.InstallStatusResponse, a, bytes);
+            if (same(method, "runtime.install") and (status.jobs == null or status.jobs.?.map.count() == 0)) {
+                d.notice(d.modal.local("Restart the backend to enable CLI updates.", "请重启后台服务以启用 CLI 更新。"));
+                return;
             }
-            try d.rpc("runtime.install.status", null);
-            try d.rpc("probe", .{ .Force = true });
-            return;
+            m.install_status = status;
+            m.install_ticket = node.ticket;
+            break :out .install_status;
         }
         if (same(method, "providers.oauth.status") or same(method, "providers.oauth.start") or same(method, "providers.oauth.cancel") or same(method, "providers.oauth.logout")) {
             if (same(method, "providers.oauth.status")) {

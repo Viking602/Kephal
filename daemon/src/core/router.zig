@@ -109,12 +109,6 @@ pub const Subsystems = struct {
         {
             return try a.dupe(u8, "{\"jobs\":{}}");
         }
-        if (std.mem.eql(u8, method, "runtime.install.status") or
-            std.mem.eql(u8, method, "runtime.install") or
-            std.mem.eql(u8, method, "runtime.install.cancel"))
-        {
-            return try a.dupe(u8, "{\"jobs\":{},\"options\":{}}");
-        }
         if (std.mem.eql(u8, method, "approval.decide")) {
             const P = struct { ID: []const u8 = "", Decision: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);

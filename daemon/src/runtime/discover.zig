@@ -371,7 +371,7 @@ pub fn resolveInDirsAlloc(a: Allocator, name_in: []const u8, dirs: []const []con
     return null;
 }
 
-fn resolveRuntimeAlloc(a: Allocator, spec: *const RuntimeSpec, configured: []const u8, dirs: []const []const u8, pathext: ?[]const u8) !?[]u8 {
+pub fn resolveRuntimeAlloc(a: Allocator, spec: *const RuntimeSpec, configured: []const u8, dirs: []const []const u8, pathext: ?[]const u8) !?[]u8 {
     const cfg = std.mem.trim(u8, configured, " \t\r\n");
     if (cfg.len > 0) return resolveInDirsAlloc(a, cfg, dirs, pathext);
     for (spec.candidates) |c| {
@@ -443,7 +443,7 @@ fn firstLine(s: []const u8) []const u8 {
 }
 
 /// CLI output on Windows may be in the console code page (e.g. GBK); JSON needs UTF-8.
-fn dupeUtf8Sanitized(a: Allocator, s: []const u8) ![]u8 {
+pub fn dupeUtf8Sanitized(a: Allocator, s: []const u8) ![]u8 {
     const out = try a.dupe(u8, s);
     if (std.unicode.utf8ValidateSlice(out)) return out;
     var i: usize = 0;
@@ -463,6 +463,23 @@ fn dupeUtf8Sanitized(a: Allocator, s: []const u8) ![]u8 {
     return out;
 }
 
+/// Use only fixed, application-owned arguments here. Pass a batch shim path
+/// through the environment so cmd never expands metacharacters in the path.
+pub fn fixedCliArgv(arena: Allocator, path: []const u8, args: []const []const u8, env: *std.process.Environ.Map) ![]const []const u8 {
+    const ext = std.fs.path.extension(path);
+    const batch = is_windows and (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"));
+    const argv = try arena.alloc([]const u8, args.len + @as(usize, if (batch) 5 else 1));
+    if (batch) {
+        if (std.mem.indexOfAny(u8, path, "\"\r\n") != null) return error.InvalidPath;
+        try env.put("KEPHAL_PROBE_CLI", try std.fmt.allocPrint(arena, "\"{s}\"", .{path}));
+        const system = try std.unicode.wtf16LeToWtf8Alloc(arena, std.os.windows.getSystemDirectoryWtf16Le());
+        argv[0] = try std.fs.path.join(arena, &.{ system, "cmd.exe" });
+        @memcpy(argv[1..5], &[_][]const u8{ "/d", "/v:off", "/c", "%KEPHAL_PROBE_CLI%" });
+    } else argv[0] = path;
+    @memcpy(argv[argv.len - args.len ..], args);
+    return argv;
+}
+
 /// Run `<path> --version` (bounded) and classify availability.
 pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, environ_map: *const std.process.Environ.Map) !ProbeResult {
     var res: ProbeResult = .{ .path = try a.dupe(u8, path) };
@@ -477,25 +494,13 @@ pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, en
     const io = threaded.io();
 
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
-    // Invoke a batch shim through the system command interpreter for this fixed
-    // command. Keeping the quoted path in the environment also supports spaces,
-    // literal percent signs and shell metacharacters in install directories.
-    var batch_env: ?std.process.Environ.Map = null;
-    defer if (batch_env) |*e| e.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const temp = arena.allocator();
-    const ext = std.fs.path.extension(path);
-    const argv: []const []const u8 = if (is_windows and (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"))) blk: {
-        batch_env = try environ_map.clone(a);
-        try batch_env.?.put("KEPHAL_PROBE_CLI", try std.fmt.allocPrint(temp, "\"{s}\"", .{path}));
-        const system = try std.unicode.wtf16LeToWtf8Alloc(temp, std.os.windows.getSystemDirectoryWtf16Le());
-        const cmd = try std.fs.path.join(temp, &.{ system, "cmd.exe" });
-        break :blk &.{ cmd, "/d", "/v:off", "/c", "%KEPHAL_PROBE_CLI%", "--version" };
-    } else &.{ path, "--version" };
+    var env = try environ_map.clone(arena.allocator());
+    const argv = try fixedCliArgv(arena.allocator(), path, &.{"--version"}, &env);
     const run = std.process.run(a, io, .{
         .argv = argv,
-        .environ_map = if (batch_env) |*e| e else environ_map,
+        .environ_map = &env,
         .stdout_limit = .limited(256 << 10),
         .stderr_limit = .limited(256 << 10),
         .timeout = timeout.toDeadline(io),
@@ -2486,7 +2491,7 @@ fn envOverrideExecutable(env: *const Env, spec: *const RuntimeSpec) []const u8 {
 }
 
 /// Settings executable first, then the spec's environment override.
-fn configuredOrEnvExecutable(env: *const Env, settings: ?std.json.Value, spec: *const RuntimeSpec) []const u8 {
+pub fn configuredOrEnvExecutable(env: *const Env, settings: ?std.json.Value, spec: *const RuntimeSpec) []const u8 {
     const cfg = configuredExecutable(settings, spec.id);
     if (cfg.len > 0) return cfg;
     return envOverrideExecutable(env, spec);

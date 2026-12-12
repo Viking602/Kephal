@@ -265,7 +265,7 @@ test "Live Action -> Store -> RPC queue integration" {
     try t.expectEqual(root.settings.SettingsTab.data_storage, d.modal.tab);
 }
 
-const Condition = enum { online, project, thread, document, board, storage, cli_and_provider_saved, provider_deleted, cli_stream, cli_output, cli_closed, restarted };
+const Condition = enum { online, project, thread, document, board, storage, cli_and_provider_saved, provider_deleted, cli_stream, cli_output, cli_closed, restarted, pi_fixture, pi_updated };
 
 const protocol = root.app.protocol;
 const data = @import("data.zig");
@@ -1174,6 +1174,18 @@ fn waitFor(d: *D, condition: Condition, old_pid: u32) !void {
         try d.drain();
         const done = switch (condition) {
             .online => d.store.daemon_pid != null and d.store.snapshot != null and d.starter == null,
+            .pi_fixture, .pi_updated => blk: {
+                const expected = if (condition == .pi_fixture) "1.8.0" else "1.10.0";
+                for (d.catalog.runtimes) |rt| {
+                    if (!std.mem.eql(u8, rt.ID, "pi") or !std.mem.eql(u8, rt.Version, expected)) continue;
+                    if (condition == .pi_fixture) break :blk std.mem.eql(u8, std.fs.path.dirname(rt.Path) orelse "", d.config.dir);
+                    const st = d.catalog.install_status orelse break :blk false;
+                    const jobs = st.jobs orelse break :blk false;
+                    const job = jobs.map.get("pi") orelse break :blk false;
+                    break :blk std.mem.eql(u8, job.state, "succeeded") and std.mem.eql(u8, job.version, expected);
+                }
+                break :blk false;
+            },
             .project => d.store.active_project.len > 0,
             .thread => d.store.active_thread.len > 0,
             .document => std.mem.eql(u8, d.pane.files.editor.text(), "desktop fixture"),
@@ -1272,6 +1284,21 @@ test "Isolated desktop daemon round trips and active backend replacement" {
     try d.connect();
     try waitFor(&d, .online, 0);
     const old = d.store.daemon_pid.?;
+    if (builtin.os.tag == .windows) {
+        // The private daemon resolves CLIs only inside its own data directory.
+        try tmp.dir.writeFile(io, .{ .sub_path = "data/pi.cmd", .data = "@echo off\r\n" ++
+            "if \"%1\"==\"--version\" (\r\n" ++
+            "  if exist \"%~dp0updated\" (echo 1.10.0) else (echo 1.8.0)\r\n" ++
+            "  exit /b 0\r\n" ++
+            ")\r\n" ++
+            "if not \"%*\"==\"update --self\" exit /b 9\r\n" ++
+            "echo ready>\"%~dp0updated\"\r\n" });
+        try d.rpc("probe", .{ .Runtime = "pi", .Force = true });
+        try waitFor(&d, .pi_fixture, 0);
+        try actions.settingsAction(&d, .{ .runtime_install_method = .{ .runtime = "pi", .method = "", .upgrade = true } });
+        // No manual status or version poll. Both must arrive via the completion event.
+        try waitFor(&d, .pi_updated, 0);
+    }
     try d.rpc("project.import", .{ .Path = path });
     try waitFor(&d, .project, 0);
     try d.createThread(d.store.active_project);
