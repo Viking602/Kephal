@@ -93,7 +93,7 @@ fn appearance(p: *Pane) !void {
         p,
         id("ui.font"),
         s.tr(.ui_font),
-        s.local("Used for chat messages, headings, and interface controls. Defaults to the system font.", "用于聊天正文、标题与界面控件；默认跟随系统字体。"),
+        s.local("Chat and interface text use JetBrains Mono for Latin letters and digits by default. Other scripts use system fonts.", "聊天和界面中的英文与数字默认使用 JetBrains Mono，中文沿用系统字体。"),
         false,
         true,
     );

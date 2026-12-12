@@ -1797,7 +1797,15 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
         };
         _ = try w.popover(c, b.id("rename.pop"), s.anchor, .{ .w = 260, .h = 84 }, &s.renaming, renameContent);
         _ = try w.popover(c, b.id("archive.confirm.pop"), s.anchor, .{ .w = 260, .h = 104 }, &s.archive_confirm_open, archiveConfirmContent);
-        _ = try w.popover(c, b.id("delete.confirm.pop"), s.anchor, .{ .w = 320, .h = 104 }, &s.delete_confirm_open, deleteConfirmContent);
+        const delete_pop = b.id("delete.confirm.pop");
+        if (s.delete_confirm_open or w.popoverMounted(c, delete_pop)) {
+            const lang = f.s.language;
+            const body_w = try b.textWidth(c, b.app.i18n.tr(lang, .delete_session_body), 12, .regular);
+            const running_w = try b.textWidth(c, b.app.i18n.tr(lang, .delete_session_running), 12, .regular);
+            const title_w = try b.textWidth(c, b.app.i18n.tr(lang, .delete_session_title), 13, .semibold);
+            const pop_w = @max(320, @ceil(@max(body_w, running_w) + 26), @ceil(title_w + 48));
+            _ = try w.popover(c, delete_pop, s.anchor, .{ .w = pop_w, .h = 104 }, &s.delete_confirm_open, deleteConfirmContent);
+        }
     } else {
         s.menu = false;
         s.renaming = false;

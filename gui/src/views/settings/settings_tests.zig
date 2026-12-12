@@ -1614,7 +1614,8 @@ test "Searchable Font Picker popover, live samples, Reset, Wallpaper Paste/Delet
     try click(a, w.childId(m.id("wallpaper.delete"), 0));
     try t.expectEqualStrings("/tmp/my-bg.png", h.last.?.wallpaper_delete);
     // Live sample previews rendered
-    try expectLabel(a, "Using native system font, mixed CJK/Latin and 123456 digits render crisply.", .{ .px = 14 });
+    try expectLabel(a, "Kephal built 12 projects and ran 345 tests.", .{ .px = 14 });
+    try expectLabel(a, "JetBrains Mono (default)", .{ .px = 12.5, .weight = .medium });
     try expectLabel(a, "func resolveFont(name string) string { return \"0O1l != =>\" }", .{ .px = 12.5, .mono = true });
     // Open searchable Code Font picker popover, filter for "OpenSI", select it, then reset
     try click(a, m.id("code.font"));

@@ -2229,19 +2229,29 @@ test "FireFly Light packaging conversation has two settled traces, branded repli
     try f.t.advance(300);
     try f.t.frame();
     const c = f.t.ctx;
-    const pixels = try f.t.readbackBGRA(a);
-    defer a.free(pixels);
+    // Wider Latin text can wrap the response beyond one viewport. Inspect
+    // the request at the top and the response at the bottom.
+    const list = &f.state.timeline.list;
+    list.setStickToBottom(false);
+    list.scrollTo(0);
+    try f.t.frame();
+    const top = try f.t.readbackBGRA(a);
+    defer a.free(top);
     try expect(std.mem.sliceTo(&f.t.stats.adapter_name, 0).len > 0);
     const user = try selectable(c, b.keyId(b.chat.entryKey("t", rows[0]), "bubble.text"));
     try strings(rows[0].Text, user.text);
     const bubble = rect(user.rect.x - 15, user.rect.y - 10, user.rect.w + 30, user.rect.h + 20);
-    try expect(try signature(f.t, pixels, bubble) != try signature(f.t, backdrop, bubble));
+    try expect(try signature(f.t, top, bubble) != try signature(f.t, backdrop, bubble));
     try eq(5, f.state.timeline.segments.items.len);
     for ([_]usize{ 1, 11 }, [_][]const u8{ "调用了 6 个工具", "调用了 1 个工具" }) |i, summary| {
         const bar = try f.region(b.chat.entryKey("t", rows[i]));
         try eq(@as(f32, 26), bar.h);
         try expectShapedLabel(&f, bar, summary, .{ .px = 12.5, .weight = b.weight(450), .tnum = true });
     }
+    list.setStickToBottom(true);
+    try f.t.frame();
+    const pixels = try f.t.readbackBGRA(a);
+    defer a.free(pixels);
     var codes: usize = 0;
     var files: usize = 0;
     var bullets: [2]usize = .{ 0, 0 };

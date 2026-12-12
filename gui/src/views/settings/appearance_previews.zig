@@ -810,11 +810,9 @@ fn paintSampleInFont(c: *w.UiContext, r: w.Rect, family: m.Str, sample: m.Str, c
         c.text.preferred_sans = prev_sans;
         c.text.preferred_mono = prev_mono;
     }
-    if (family.len > 0) {
-        if (c.text.familyIndex(family)) |idx| {
-            if (code) c.text.preferred_mono = idx else c.text.preferred_sans = idx;
-        }
-    }
+    // The default row previews the actual default even while a custom face is active.
+    const idx = c.text.familyIndex(family);
+    if (code) c.text.preferred_mono = idx else c.text.preferred_sans = idx;
     try c.labelStyled(r, sample, .{ .px = px, .mono = code, .color = color });
 }
 
@@ -842,10 +840,7 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     defer pane.restore();
     var shown: usize = 0;
     for (payload.fonts, 0..) |family, i| {
-        const display = if (family.len == 0)
-            (if (payload.code) s.local("JetBrains Mono (default)", "JetBrains Mono (默认)") else s.local("System default", "跟随系统 (默认)"))
-        else
-            family;
+        const display = if (family.len == 0) s.local("JetBrains Mono (default)", "JetBrains Mono (默认)") else family;
         if (q.len > 0 and !matches(display, q) and !matches(family, q)) continue;
         if (i == 0 or (i > 0 and (shown == 0 or i == 1))) {
             const heading = pane.spacedRow(19, 0);
@@ -915,12 +910,9 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
     const pal = c.palette;
     const current = if (terminal) |term| term.font else if (code) s.prefs.CodeFont else s.prefs.UIFont;
     const has_reset = current.len > 0;
-    const display = if (current.len == 0)
-        (if (code) s.local("JetBrains Mono (default)", "JetBrains Mono (默认)") else s.local("System default", "跟随系统 (默认)"))
-    else
-        current;
+    const display = if (current.len == 0) s.local("JetBrains Mono (default)", "JetBrains Mono (默认)") else current;
     const measured = try c.text.measure(display, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
-    const pill_w = std.math.clamp(@ceil(measured.width / c.scale) + 38, 138, 210);
+    const pill_w = std.math.clamp(@ceil(measured.width / c.scale) + 38, 138, 248);
     const area_w = pill_w + (if (has_reset) @as(f32, 34) else 0);
     const area = try p.flatRow(title, desc, area_w, 30, divider);
     if (area.intersect(p.view).isEmpty()) return;
@@ -977,7 +969,7 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
         const old = c.user_data;
         c.user_data = &payload;
         defer c.user_data = old;
-        _ = try w.popover(c, pop_id, trigger, .{ .w = 320, .h = 330 }, &open, fontPopoverBody);
+        _ = try w.popover(c, pop_id, trigger, .{ .w = 376, .h = 330 }, &open, fontPopoverBody);
         if (!open and s.font_picker_open == key) s.font_picker_open = null;
     }
 }
@@ -1019,8 +1011,8 @@ pub fn typographyPreview(p: *l.Pane) !void {
     try c.border(box, 12, pal.code_bg, pal.border_subtle, 1 / c.scale);
     const inner = box.inset(.symmetric(13, 11));
     const prose = s.local(
-        "Using native system font, mixed CJK/Latin and 123456 digits render crisply.",
-        "默认使用系统原生字体，中英文混排、标点与 123456 数字清晰自然。",
+        "Kephal built 12 projects and ran 345 tests.",
+        "Kephal 已构建 12 个项目，运行了 345 项测试。",
     );
     const snippet = "func resolveFont(name string) string { return \"0O1l != =>\" }";
     try paintSampleInFont(c, rect(inner.x, inner.y, inner.w, line1_h), s.prefs.UIFont, prose, false, pal.text, chat_px);
