@@ -46,6 +46,13 @@ pub const VkScissor = extern struct {
     pub fn empty(a: VkScissor) bool {
         return a.left >= a.right or a.top >= a.bottom;
     }
+    pub fn pixels(a: VkScissor) i64 {
+        if (a.empty()) return 0;
+        return (@as(i64, a.right) - a.left) * (@as(i64, a.bottom) - a.top);
+    }
+    pub fn mergeWaste(a: VkScissor, b: VkScissor, both: VkScissor) i64 {
+        return both.pixels() - a.pixels() - b.pixels() + a.intersect(b).pixels();
+    }
     fn large(a: VkScissor) bool {
         return !a.empty() and @as(i64, a.right - a.left) * (a.bottom - a.top) >= 20_000;
     }
@@ -78,6 +85,36 @@ pub const VkScissor = extern struct {
 };
 pub const VkPass = extern struct { origin: [2]i32, limit: [2]i32, shift: [2]i32, dir: [2]i32, down: i32, radius: i32, sigma: f32, mode: i32 };
 pub const VkBackdrop = extern struct { down: VkPass, blur_h: VkPass, blur_v: VkPass, width: u32, height: u32, has_blur: u32 };
+// Work backwards from the changed output texels. The vertical pass reads
+// neighbouring rows, and the horizontal pass reads neighbouring columns.
+// Keep the original viewport, texel phase and clamp limits for all passes.
+pub const SampleRegion = struct {
+    input: VkScissor,
+    down: VkScissor,
+    horizontal: VkScissor,
+    output: VkScissor,
+
+    pub fn compute(bk: *const VkBackdrop, changed: ?VkScissor) SampleRegion {
+        const full = VkScissor.full(bk.width, bk.height);
+        const src = VkScissor{ .left = bk.down.origin[0], .top = bk.down.origin[1], .right = bk.down.limit[0] + 1, .bottom = bk.down.limit[1] + 1 };
+        const whole = SampleRegion{ .input = src, .down = full, .horizontal = full, .output = full };
+        const box = (changed orelse return whole).intersect(src);
+        const d = bk.down.down;
+        if (box.empty() or d <= 0) return whole;
+        const radius = bk.blur_h.radius + 1;
+        const output = full.intersect(.{
+            .left = @divFloor(box.left - src.left, d) - radius - 1,
+            .top = @divFloor(box.top - src.top, d) - radius - 1,
+            .right = @divFloor(box.right - src.left + d - 1, d) + radius + 1,
+            .bottom = @divFloor(box.bottom - src.top + d - 1, d) + radius + 1,
+        });
+        const horizontal = full.intersect(.{ .left = output.left, .top = output.top - radius, .right = output.right, .bottom = output.bottom + radius });
+        const down = full.intersect(.{ .left = horizontal.left - radius, .top = horizontal.top, .right = horizontal.right + radius, .bottom = horizontal.bottom });
+        const input = src.intersect(.{ .left = src.left + (down.left - 1) * d, .top = src.top + (down.top - 1) * d, .right = src.left + (down.right + 1) * d, .bottom = src.top + (down.bottom + 1) * d });
+        return .{ .input = input, .down = down, .horizontal = horizontal, .output = output };
+    }
+};
+
 pub const VkBatch = extern struct {
     start: u32,
     count: u32,
@@ -119,7 +156,7 @@ comptime {
     if (@sizeOf(usize) == 8 and (@sizeOf(VkDrawList) != 120 or @offsetOf(VkDrawList, "instances") != 40)) @compileError("unexpected draw list ABI layout");
 }
 
-const ClearMode = enum { clear_whole, clear_areas, load_keep };
+const ClearMode = enum { clear_whole, clear_areas, load_keep, sample_input, direct };
 const Buf = struct { binding: u32, info: vk.VkDescriptorBufferInfo };
 pub fn slice(comptime T: type, ptr: ?[*]const T, n: usize) ![]const T {
     if (n == 0) return &.{};
@@ -128,6 +165,13 @@ pub fn slice(comptime T: type, ptr: ?[*]const T, n: usize) ![]const T {
 
 pub const retained_sample: u32 = 16;
 pub const uniform_sample: u32 = 32;
+pub const partial_sample: u32 = 64;
+
+fn sampleRegion(bk: *const VkBackdrop, b: *const VkBatch) SampleRegion {
+    if (b.flags & partial_sample == 0) return SampleRegion.compute(bk, null);
+    const rect: [4]i32 = @bitCast(b.shader_textures[2..4].*);
+    return SampleRegion.compute(bk, .{ .left = rect[0], .top = rect[1], .right = rect[2], .bottom = rect[3] });
+}
 pub const Renderer = struct {
     const PresentImage = struct {
         rects: [8]VkScissor = undefined,
@@ -137,23 +181,41 @@ pub const Renderer = struct {
         fn add(state: *PresentImage, box: VkScissor) void {
             if (state.full or box.empty()) return;
             var merged = box;
+            var best: usize = 0;
+            var cost: i64 = std.math.maxInt(i64);
             var i: usize = 0;
             while (i < state.count) {
                 const other = state.rects[i];
-                if (merged.left > other.right +| 16 or other.left > merged.right +| 16 or
-                    merged.top > other.bottom +| 16 or other.top > merged.bottom +| 16)
-                {
+                const both = merged.combine(other);
+                const extra = merged.mergeWaste(other, both);
+                const apart = merged.left > other.right +| 16 or other.left > merged.right +| 16 or
+                    merged.top > other.bottom +| 16 or other.top > merged.bottom +| 16;
+                if (apart or extra > @max(512, @divTrunc(both.pixels(), 10))) {
+                    if (extra < cost) {
+                        cost = extra;
+                        best = i;
+                    }
                     i += 1;
                     continue;
                 }
-                merged = merged.combine(other);
+                merged = both;
                 state.count -= 1;
                 state.rects[i] = state.rects[state.count];
+                cost = std.math.maxInt(i64);
                 i = 0;
             }
             if (state.count == state.rects.len) {
-                for (state.rects) |other| merged = merged.combine(other);
-                state.count = 0;
+                // Keep widely separated indicators separate from the chat.
+                // Only expand one region when this image has missed many frames.
+                var all = merged;
+                for (state.rects) |rect| all = all.combine(rect);
+                if (all.large()) {
+                    state.rects[best] = merged.combine(state.rects[best]);
+                } else {
+                    state.rects[0] = all;
+                    state.count = 1;
+                }
+                return;
             }
             state.rects[state.count] = merged;
             state.count += 1;
@@ -174,7 +236,10 @@ pub const Renderer = struct {
                 shown[n] = .{ .offset = rect.offset, .extent = rect.extent, .layer = 0 };
                 n += 1;
             }
-            try r.copy(surface, im, boxes[0..n]);
+            // A window image may accumulate partially overlapping bands from
+            // several frames. Transfer each destination pixel just once.
+            const unique = try r.disjoint(&r.present_damage, boxes[0..n], visible, &.{});
+            try r.copy(surface, im, unique);
             return shown[0..n];
         }
     };
@@ -191,7 +256,7 @@ pub const Renderer = struct {
     present_deferred: bool = false,
     // Desktop-only opt-in. Offscreen users retain synchronous readback.
     direct_window: bool = false,
-    pending_surface: [8]VkScissor = undefined,
+    pending_surface: [24]VkScissor = undefined,
     pending_count: usize = 0,
     submission_id: u64 = 0,
     queue_submissions: u64 = 0,
@@ -202,6 +267,7 @@ pub const Renderer = struct {
     stats: FrameStats,
     current: FrameStats,
     damage: std.ArrayList(VkScissor) = .empty,
+    present_damage: std.ArrayList(VkScissor) = .empty,
     fragments: std.ArrayList(VkScissor) = .empty,
     copy_regions: std.ArrayList(vk.VkImageCopy) = .empty,
 
@@ -260,6 +326,7 @@ pub const Renderer = struct {
         r.shaders.deinit();
         r.backend.close();
         r.damage.deinit(alloc);
+        r.present_damage.deinit(alloc);
         r.fragments.deinit(alloc);
         r.copy_regions.deinit(alloc);
         alloc.destroy(r);
@@ -461,13 +528,16 @@ pub const Renderer = struct {
     }
 
     fn pass(r: *Renderer, from: *Image, to: *Image, w: u32, h: u32, p: *const VkPass, pipeline: vk.VkPipeline) !void {
+        try r.passRegion(from, to, VkScissor.full(w, h), p, pipeline);
+    }
+    fn passRegion(r: *Renderer, from: *Image, to: *Image, area: VkScissor, p: *const VkPass, pipeline: vk.VkPipeline) !void {
         const d = &r.backend.device.d;
         try res.move(r.backend.target, from, res.read);
         const desc = try r.set(r.shaders.pass_set_layout);
         r.writeSet(desc, 0, &.{from.view}, &.{}, 0);
         try res.move(r.backend.target, to, res.color);
-        r.rendering(to, VkScissor.full(w, h), vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, @splat(0));
-        d.vkCmdSetScissor(r.cb, 0, 1, &VkScissor.full(w, h).rect());
+        r.rendering(to, area, vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, @splat(0));
+        d.vkCmdSetScissor(r.cb, 0, 1, &area.rect());
         d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         r.bind(r.shaders.pass_layout, 0, desc);
         d.vkCmdPushConstants(r.cb, r.shaders.pass_layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48, p);
@@ -550,6 +620,28 @@ pub const Renderer = struct {
         r.current.instances += b.count;
     }
     fn drawBuilt(r: *Renderer, im: *Image, list: *const VkDrawList, areas: []const VkScissor, mode: ClearMode, foreground: bool) !void {
+        const buffers = try r.sceneBuffers(list);
+        if (mode == .direct) {
+            // Swapchain images cannot be sampled. Replay only what feeds the
+            // moving glass on the retained canvas and stop at the lens. Both
+            // draws use a single upload of the text and geometry.
+            const batches = try slice(VkBatch, list.batches, list.batch_count);
+            const backdrops = try slice(VkBackdrop, list.backdrops, list.backdrop_count);
+            for (batches) |*batch| {
+                if (batch.backdrop_index == 0) continue;
+                if (batch.backdrop_index > backdrops.len) return error.InvalidBackdrop;
+                const slot = r.retainedSample(batch) orelse return error.InvalidBackdrop;
+                if (slot.key == batch.shader_textures[1]) continue;
+                const bk = &backdrops[batch.backdrop_index - 1];
+                const footprint = sampleRegion(bk, batch).input;
+                try r.drawPrepared(r.resources.surfaceImage(), list, &.{footprint}, .sample_input, true, buffers);
+                if (slot.key != batch.shader_textures[1]) return error.InvalidBackdrop;
+            }
+        }
+        try r.drawPrepared(im, list, areas, mode, foreground, buffers);
+    }
+
+    fn drawPrepared(r: *Renderer, im: *Image, list: *const VkDrawList, areas: []const VkScissor, mode: ClearMode, foreground: bool, buffers: [2]Buf) !void {
         if (im.width != list.width or im.height != list.height) return error.ExtentMismatch;
         const full = VkScissor.full(list.width, list.height);
         const render_area = if (mode == .clear_whole) full else VkScissor.enclosing(areas, full);
@@ -559,7 +651,6 @@ pub const Renderer = struct {
         const backdrops = try slice(VkBackdrop, list.backdrops, list.backdrop_count);
         const batches = try slice(VkBatch, list.batches, list.batch_count);
         const uniforms = try slice(u8, list.uniform_data, list.uniform_data_len);
-        const buffers = try r.sceneBuffers(list);
         var scene = try r.sceneSet(list, &buffers, r.backdropView());
         const d = &r.backend.device.d;
         const clear = mode == .clear_whole or (mode == .clear_areas and areas.len == 1);
@@ -604,6 +695,7 @@ pub const Renderer = struct {
                 // samples in the foreground, including glass above a moving list.
                 if (foreground and sample == null) return error.InvalidBackdrop;
                 if (sample == null or sample.?.key != b.shader_textures[1]) {
+                    if (mode == .direct) return error.InvalidBackdrop;
                     d.vkCmdEndRendering(r.cb);
                     rendering_active = false;
                     if (sample) |slot| {
@@ -617,15 +709,17 @@ pub const Renderer = struct {
                         } else {
                             const pair = &r.resources.backdrop;
                             try r.resources.fitPair(pair, bk.width, bk.height, true);
-                            try r.pass(im, &pair[0], bk.width, bk.height, &bk.down, r.shaders.down_pipe);
-                            try r.pass(&pair[0], &pair[1], bk.width, bk.height, &bk.blur_h, r.shaders.blur_pipe);
-                            try r.pass(&pair[1], &slot.image, bk.width, bk.height, &bk.blur_v, r.shaders.blur_pipe);
+                            const region = sampleRegion(bk, b);
+                            try r.passRegion(im, &pair[0], region.down, &bk.down, r.shaders.down_pipe);
+                            try r.passRegion(&pair[0], &pair[1], region.horizontal, &bk.blur_h, r.shaders.blur_pipe);
+                            try r.passRegion(&pair[1], &slot.image, region.output, &bk.blur_v, r.shaders.blur_pipe);
                         }
                         slot.key = b.shader_textures[1];
                     } else {
                         try r.readBackdrop(im, bk);
                         scene = try r.sceneSet(list, &buffers, r.backdropView());
                     }
+                    if (mode == .sample_input) return;
                     try r.mainRendering(im, list, scene, render_area, false, &.{});
                     rendering_active = true;
                     pipeline = null;
@@ -681,29 +775,35 @@ pub const Renderer = struct {
 
     // Subtract previously covered rectangles before drawing translucent batches.
     fn dirty(r: *Renderer, boxes: []const VkScissor, full: VkScissor) ![]const VkScissor {
-        r.damage.clearRetainingCapacity();
+        return r.disjoint(&r.damage, boxes, full, &.{});
+    }
+    fn disjoint(r: *Renderer, result: *std.ArrayList(VkScissor), boxes: []const VkScissor, full: VkScissor, exclude: []const VkScissor) ![]const VkScissor {
+        result.clearRetainingCapacity();
         for (boxes) |box| {
             const clipped = box.intersect(full);
             if (clipped.empty()) continue;
             const f = &r.fragments;
             f.clearRetainingCapacity();
             try f.append(alloc, clipped);
-            for (r.damage.items) |existing| {
-                var i = f.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    const a = f.items[i];
-                    const hit = a.intersect(existing);
-                    if (hit.empty()) continue;
-                    _ = f.swapRemove(i);
-                    for (a.outside(hit)) |piece| if (!piece.empty()) {
-                        try f.append(alloc, piece);
-                    };
+            for ([_][]const VkScissor{ exclude, result.items }) |taken| {
+                for (taken) |existing| {
+                    if (f.items.len == 0) break;
+                    var i = f.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        const a = f.items[i];
+                        const hit = a.intersect(existing);
+                        if (hit.empty()) continue;
+                        _ = f.swapRemove(i);
+                        for (a.outside(hit)) |piece| if (!piece.empty()) {
+                            try f.append(alloc, piece);
+                        };
+                    }
                 }
             }
-            try r.damage.appendSlice(alloc, f.items);
+            try result.appendSlice(alloc, f.items);
         }
-        return r.damage.items;
+        return result.items;
     }
     fn copy(r: *Renderer, from: *Image, to: *Image, boxes: []const VkScissor) !void {
         if (boxes.len == 0) return;
@@ -776,21 +876,15 @@ pub const Renderer = struct {
         r.valid_backdrop = entirely_valid;
     }
 
-    // The window can consume the foreground directly only when this
-    // frame overwrites every stale pixel of the acquired image.
-    fn directView(r: *Renderer, areas: []const VkScissor) !?*Image {
+    // A window image with a known history can consume a foreground directly.
+    // New images still need to be seeded from the complete canvas first.
+    fn directView(r: *Renderer, areas: []const VkScissor, allow_repair: bool) !?*Image {
         const t = r.backend.target;
         const index = t.current orelse return null;
         if (index >= r.present_images.len or areas.len > r.pending_surface.len) return null;
         const state = &r.present_images[index];
         const im = &t.frames[index];
         if (state.full or im.layout != vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR or im.width != t.width or im.height != t.height) return null;
-        for (state.rects[0..state.count]) |stale| {
-            for (areas) |area| {
-                if (std.meta.eql(stale.intersect(area), stale)) break;
-            } else return null;
-        }
-
         // ZUI owns the swapchain storage. Its image views live until
         // the next swapchain rebuild, just like the image handles.
         if (im.view == null) {
@@ -804,6 +898,17 @@ pub const Renderer = struct {
             var target_view: vk.VkImageView = null;
             if (r.backend.device.d.vkCreateImageView(r.backend.device.handle, &info, null, &target_view) != vk.VK_SUCCESS) return null;
             im.view = target_view;
+        }
+        // Reconcile only old pixels outside this frame's repaint. The retained
+        // canvas is current there because pending_surface is included in areas.
+        if (state.count != 0) {
+            const missing = try r.disjoint(&r.present_damage, state.rects[0..state.count], VkScissor.full(im.width, im.height), areas);
+            if (missing.len != 0) {
+                if (!allow_repair) return null;
+                try r.copy(r.resources.surfaceImage(), im, missing);
+                try res.move(t, im, res.color);
+                return im;
+            }
         }
         // Target.send waits for acquisition at TRANSFER. Chain that wait
         // to color attachment load/write before the first draw.
@@ -826,7 +931,7 @@ pub const Renderer = struct {
         const t = r.backend.target;
         const index = t.current.?;
         try res.move(t, im, vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        var shown: [8]vk.VkRectLayerKHR = undefined;
+        var shown: [r.pending_surface.len]vk.VkRectLayerKHR = undefined;
         for (areas, 0..) |area, i| {
             const rect = area.rect();
             shown[i] = .{ .offset = rect.offset, .extent = rect.extent, .layer = 0 };
@@ -855,7 +960,9 @@ pub const Renderer = struct {
             t.current = null;
             t.stale = true;
         };
-        const output = if (window == .ready) try r.directView(areas) else null;
+        // Only the glass path already uses the retained canvas for sampling.
+        // Keep ordinary transitions entirely transfer-free on direct frames.
+        const output = if (window == .ready) try r.directView(areas, suffix.?.backdrop_count != 0) else null;
         switch (mode) {
             0, 1 => {
                 if (mode == 1 and !r.valid_surface) return error.MissingSurface;
@@ -871,19 +978,21 @@ pub const Renderer = struct {
                     if (prefix) |list| try r.drawBuilt(backdrop_image, list, areas, .clear_areas, false);
                 }
                 if (suffix != null and suffix.?.batch_count > 0) {
-                    try r.drawBuilt(output orelse surface_image, suffix.?, areas, .load_keep, true);
+                    try r.drawBuilt(output orelse surface_image, suffix.?, areas, if (output != null) .direct else .load_keep, true);
                 } else try r.copy(backdrop_image, surface_image, areas);
                 r.valid_backdrop = true;
             },
             else => return error.InvalidMode,
         }
         r.valid_surface = true;
-        for (&r.present_images) |*image| {
+        // Only accumulate changes to the retained canvas. Direct frames
+        // already carry their union in pending_surface until it is repaired.
+        if (output == null) for (&r.present_images) |*image| {
             if (image.full) continue;
             if (areas.len == 1 and std.meta.eql(areas[0], full[0])) {
                 image.full = true;
             } else for (areas) |box| image.add(box);
-        }
+        };
         const acquired = window orelse if (present) try r.backend.acquire() else ext.VkBackend.Acquired.busy;
         r.pending_count = 0;
         if (output) |im| {

@@ -73,6 +73,8 @@ const Item = struct {
     overlay_start: ?usize = null,
 };
 const Stamp = struct { key: u64, area: Box };
+const LensInput = struct { index: usize, key: u64 };
+
 pub const Cache = struct {
     allocator: A,
     previous: std.ArrayList(Stamp) = .empty,
@@ -84,6 +86,7 @@ pub const Cache = struct {
     prefix_content: ?u64 = null,
     overlay_underlay: ?u64 = null,
     glass_count: usize = 0,
+    lens_input: ?LensInput = null,
     scratch: std.heap.ArenaAllocator.State = .{},
     base: ?u64 = null,
     submissions: u64 = 0,
@@ -122,6 +125,7 @@ pub const Scene = struct {
     // Boundary before a moving list. Retain the window chrome here while
     // scrolling, even when a later glass layer needs a new sample every frame.
     scroll_base: ?usize = null,
+    sample_change: ?Box = null,
     moving_column: ?struct { first: usize, right: i32 } = null,
     pub fn init(a: A, w: u32, h: u32, clear: Vec4) Scene {
         return .{ .a = a, .width = w, .height = h, .clear = clear };
@@ -561,6 +565,7 @@ pub const Scene = struct {
         var effects: usize = 0;
         var sample_inputs: std.ArrayList(Box) = .empty;
         var samples_match = true;
+        var lens_input: ?LensInput = null;
         const stamps = try a.alloc(Stamp, s.items.items.len);
         for (s.items.items, 0..) |*it, j| {
             if (s.scroll_base == j) {
@@ -595,6 +600,7 @@ pub const Scene = struct {
                         source.i.transform0[3] == 0 and source.clip == none and std.meta.eql(inside.intersect(sample), sample);
                     if (uniform) uniform_color = source.i.color;
                 }
+                if (!uniform and bk.has_blur != 0) lens_input = .{ .index = j, .key = k };
                 it.uniform_blur = uniform and it.effect == 2;
                 it.sample_color = if (uniform) uniform_color else null;
                 it.region_slot = effects;
@@ -639,6 +645,9 @@ pub const Scene = struct {
         const capture = regions != null and (!retained_base or c.prefix == null or new_overlay);
         const frozen = regions != null and !capture and c.prefix_content == prefix_content and (r.valid_backdrop or samples_match or scrolling);
         const repair = frozen and !r.valid_backdrop;
+        const timeline_lens = scrolling and columns == null and effects == 1 and lens_input != null;
+        const same_lens = timeline_lens and frozen and !repair and c.lens_input != null and
+            c.lens_input.?.index < c.previous.items.len and c.lens_input.?.key == lens_input.?.key;
         // Keep the snapshot current during an overlay transition or when the
         // chrome changes during a scroll. Only repair the changed rectangles.
         const update_prefix = !capture and !frozen and (scrolling or (overlay_underlay != null and c.overlay_underlay == overlay_underlay));
@@ -646,18 +655,37 @@ pub const Scene = struct {
             (if (!capture and (samples_match or (frozen and !scrolling))) Mode.hit else .miss)
         else if (retained_base and c.prefix == null) .partial else .whole;
         const prefix_stamps = columns orelse stamps[0..split];
-        // Only a fully retained backdrop can be used as the first layer on
-        // a window image. A changed glass input needs a sampleable surface.
-        var direct = present and r.direct_window and columns != null and frozen and !repair and samples_match;
+        // Multiple changing lenses still need ordered offscreen compositing.
+        var direct = present and r.direct_window and scrolling and frozen and !repair and
+            (samples_match or (timeline_lens and sample_inputs.items.len == 1 and scroll_inputs == 0));
         var damage: std.ArrayList(Box) = .empty;
         if (!capture and mode != .whole) {
-            try changedAreas(a, &damage, c.previous.items, stamps);
+            if (same_lens) {
+                // Align the two paint streams at the stationary composer. A
+                // changing number of glyphs must not invalidate its shadow.
+                const old = c.lens_input.?.index;
+                const current = lens_input.?.index;
+                try changedAreas(a, &damage, c.previous.items[0..old], stamps[0..current]);
+                if (sample_inputs.items.len == 1 and scroll_inputs == 0 and r.samples.items[0].key == c.previous.items[old].key) {
+                    const input = &sample_inputs.items[0];
+                    for (damage.items) |region| {
+                        const hit = input.intersect(region);
+                        if (!hit.empty()) s.sample_change = if (s.sample_change) |change| combine(change, hit) else hit;
+                    }
+                    if (s.sample_change) |change| {
+                        const glass = &s.items.items[current];
+                        const bk = backdrop(glass.i.rect, s.clipBounds(glass.clip), glass.blur);
+                        input.* = vk.SampleRegion.compute(&bk, change).input;
+                    }
+                }
+                try changedAreas(a, &damage, c.previous.items[old..], stamps[current..]);
+            } else try changedAreas(a, &damage, c.previous.items, stamps);
             // Direct frames leave the offscreen surface behind. Replay its
             // exact outstanding rectangles before a fallback or readback.
             if (direct) {
                 var pixels: i64 = 0;
                 for (damage.items) |area| pixels += areaSize(area);
-                if (r.pending_count == 0) {
+                if (r.pending_count == 0 and columns != null) {
                     // Cover the preceding subpixel positions of moving edges
                     // across a triple-buffered swapchain, once per transition.
                     for (damage.items) |*area| {
@@ -674,7 +702,14 @@ pub const Scene = struct {
             }
             for (r.pending_surface[0..r.pending_count]) |area| try addArea(a, &damage, area);
             for (sample_inputs.items) |area| try addArea(a, &damage, area);
-            if (damage.items.len > 1) compactDamage(&damage, max_damage_rects);
+            if (damage.items.len > 1) {
+                compactDamage(&damage, max_damage_rects);
+                if (scrolling) std.mem.sort(Box, damage.items, {}, struct {
+                    fn larger(_: void, lhs: Box, rhs: Box) bool {
+                        return lhs.pixels() > rhs.pixels();
+                    }
+                }.larger);
+            }
         }
         try c.previous.ensureTotalCapacity(c.allocator, stamps.len);
         const changed_capture = capture or update_prefix or (repair and c.captured_content != prefix_content);
@@ -720,6 +755,7 @@ pub const Scene = struct {
         c.prefix_content = prefix_content;
         c.overlay_underlay = overlay_underlay;
         c.glass_count = effects;
+        c.lens_input = if (timeline_lens) lens_input else null;
         c.base = base;
         c.previous.clearRetainingCapacity();
         c.previous.appendSliceAssumeCapacity(stamps);
@@ -914,6 +950,9 @@ pub const Scene = struct {
                         if (it.sample_color) |solid| {
                             b.flags |= vk.uniform_sample;
                             b.shader_textures[2..4].* = @bitCast(solid);
+                        } else if (s.sample_change) |change| {
+                            b.flags |= vk.partial_sample;
+                            b.shader_textures[2..4].* = @bitCast([4]i32{ change.left, change.top, change.right, change.bottom });
                         }
                     };
                     try backs.append(a, bk);
@@ -1022,31 +1061,26 @@ fn compactDamage(damage: *std.ArrayList(Box), limit: usize) void {
         var best_i: usize = 0;
         var best_j: usize = 1;
         var best_waste: i64 = std.math.maxInt(i64);
-        var best_merge = false;
         for (0..n) |i| {
             const a = damage.items[i];
-            const area_a = areaSize(a);
             for (i + 1..n) |j| {
                 const b = damage.items[j];
-                const overlaps = !a.intersect(b).empty();
-                const gap_x = @max(@as(i32, 0), @max(a.left - b.right, b.left - a.right));
-                const gap_y = @max(@as(i32, 0), @max(a.top - b.bottom, b.top - a.bottom));
                 const both = combine(a, b);
-                const sum = area_a + areaSize(b);
-                const waste = areaSize(both) - sum;
-                const nearby = gap_x <= 96 and gap_y <= 96;
-                const should_merge = overlaps or (nearby and (waste <= 0 or waste * 2 <= sum));
-                if ((should_merge == best_merge and waste < best_waste) or (should_merge and !best_merge)) {
-                    best_waste = waste;
-                    best_i = i;
-                    best_j = j;
-                    best_merge = should_merge;
-                    if (overlaps and waste <= 0) break;
+                const waste = a.mergeWaste(b, both);
+                if (waste >= best_waste) continue;
+                if (n <= limit) {
+                    const gap_x = @max(a.left - b.right, b.left - a.right);
+                    const gap_y = @max(a.top - b.bottom, b.top - a.bottom);
+                    if (gap_x > 64 or gap_y > 64 or waste > @max(512, @divTrunc(areaSize(both), 5))) continue;
                 }
+                best_waste = waste;
+                best_i = i;
+                best_j = j;
+                if (waste == 0) break;
             }
-            if (best_merge and best_waste <= 0) break;
+            if (best_waste == 0) break;
         }
-        if (n <= limit and !best_merge) break;
+        if (best_waste == std.math.maxInt(i64)) break;
         damage.items[best_i] = combine(damage.items[best_i], damage.items[best_j]);
         _ = damage.swapRemove(best_j);
     }
@@ -1062,7 +1096,7 @@ fn addArea(a: A, damage: *std.ArrayList(Box), box: Box) !void {
         const other = damage.items[j];
         const both = combine(other, merged);
         // Adjacent text quads share a single scissor and backdrop copy.
-        if (areaSize(both) <= areaSize(other) + areaSize(merged) + 256) {
+        if (other.mergeWaste(merged, both) <= 256) {
             merged = both;
             _ = damage.swapRemove(j);
             j = damage.items.len -| 16;
@@ -1350,6 +1384,45 @@ test "rounded scroll masks reuse exact pixel phases and respect viewport and anc
         try expectWholePixels(&s, r, reference);
     }
     try std.testing.expect(phases[0] != phases[1]);
+}
+
+test "scrolling short runs under a stationary lens redraws only affected samples and preserves full BGRA" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 867, 269, 1);
+    defer r.close();
+    const reference = try R.open(null, 867, 269, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    var partial: usize = 0;
+    for (0..28) |n| {
+        var s = Scene.init(a, 867, 269, .{ 0.94, 0.95, 0.93, 1 });
+        defer s.deinit();
+        try s.gradient(.{ 0, 0, 867, 269 }, 0, false, .{ 0, 0, 853, 218 }, &.{
+            .{ .at = 0, .color = s.clear },
+            .{ .at = 1, .color = .{ 0.25, 0.35, 0.46, 1 } },
+        });
+        s.scroll_base = s.items.items.len;
+        const x: f32 = if (n < 9) 13 else if (n < 18) 478 else 805;
+        const y = 109.25 + number(n % 9) * 11.25;
+        if (n % 6 != 3) try s.box(.{ x, y, 53, 13 }, 4, .{ 0.2, 0.22, 0.26, 0.91 });
+        try s.box(.{ 37, y - 98, 113, 17 }, 3, .{ 0.25, 0.4, 0.22, 0.84 });
+        const q = Rect{ 12.5, 130, 838, 99 };
+        var glass = theme.regularGlass(theme.palette(.spring_missive, false), 99, 1, .{ 0.3, 0.6, 0.7, 0.56 }, 0.68, @splat(0));
+        glass.blur = ([_]f32{ 3.25, 5.25, 9.5, 17 })[n / 7];
+        try s.backdropGlassLens(q, 13, glass);
+        try s.box(.{ 660, 153, 93, 19 }, 5, .{ 0.1, 0.4, 0.3, 0.6 });
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        _ = try s.renderCached(arena.allocator(), r, &cache, false);
+        if (s.sample_change) |change| {
+            const bk = backdrop(q, Box.full(867, 269), glass.blur);
+            const clipped = vk.SampleRegion.compute(&bk, change);
+            if (clipped.output.pixels() < bk.width * bk.height / 2) partial += 1;
+        }
+        try expectWholePixels(&s, r, reference);
+    }
+    try std.testing.expect(partial >= 10);
 }
 
 test "scroll reuse keeps moving rows under live glass pixel-identical across stops, overlays and resize" {
