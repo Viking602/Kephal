@@ -175,6 +175,62 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
     }
     try expect(total_blur_passes > 0);
 }
+test "session reveal retains the backdrop through rapid switches and matches a full repaint" {
+    for ([_]f32{ 1, 1.5 }, [_]bool{ false, true }) |scale, dark| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        f.t.scale = scale;
+        const ctx = f.t.ctx;
+        const renderer = ctx.renderer.?;
+        ctx.palette = b.ui.theme.palette(.spring_missive, dark);
+        f.state.language = .zh_CN;
+        f.store.connected = true;
+        const ts = threads ++ [_]b.p.Thread{.{ .ID = "next", .ProjectID = "p", .Title = "下一次对话", .Runtime = "codex", .Model = "core-model" }};
+        var rows: [32]b.p.Entry = undefined;
+        for (&rows, 0..) |*entry, i| {
+            entry.* = view_rows[i % 2];
+            entry.ID = "";
+            entry.Seq = @intCast(i + 1);
+        }
+        var snap = b.p.Snapshot{ .Projects = &projects, .Threads = &ts, .Timeline = &rows, .CutoffSeq = rows.len };
+        try f.applyData(snap);
+        try f.start();
+        try f.t.advance(450);
+
+        // Change the length and content mid-transition without an intervening
+        // whole render. Both the sidebar spring and timeline are in flight.
+        for ([_][]const u8{ "next", "t" }, 0..) |tid, turn| {
+            snap.Timeline = if (turn == 0) &view_rows else &rows;
+            const json = try std.json.Stringify.valueAlloc(a, snap, .{});
+            defer a.free(json);
+            try f.store.select("p", tid);
+            try f.store.applySnapshot(try b.p.parse(b.p.Snapshot, a, json), tid);
+            try f.t.advance(2);
+            for (0..6) |_| {
+                try f.t.advance(16);
+                const split = ctx.scene.scroll_base orelse return error.MissingRevealBase;
+                try expect(split > 0 and split < ctx.scene.items.items.len);
+                try eq(split, ctx.cache.captured_prefix.items.len);
+                try expect(renderer.valid_backdrop);
+                const item = ctx.scene.items.items[split].i;
+                try expect(item.params[3] > 0 and item.params[3] < 1);
+                try expect(item.transform1[2] > 0);
+            }
+        }
+        for ([_]f64{ 16, 220 }) |step| {
+            // Resume the live path after each reference render.
+            try f.t.advance(2);
+            try f.t.advance(step);
+            const result = try f.t.readbackBGRA(a);
+            defer a.free(result);
+            try renderer.begin();
+            try ctx.scene.renderWhole(renderer, false);
+            const reference = try f.t.readbackBGRA(a);
+            defer a.free(reference);
+            try std.testing.expectEqualSlices(u8, reference, result);
+        }
+    }
+}
 test "wheel inertia retains the workbench below the scrolling timeline at 150 percent scale" {
     var f = try Fixture.init();
     defer f.deinit();

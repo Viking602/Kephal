@@ -4348,6 +4348,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
             const dt_rev = c.now - s.reveal_start;
             if (dt_rev < 0.26 and motionAllowed(f)) {
                 const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(dt_rev / 0.26, 0, 1)));
+                // The rows move even when the scroll offset stays fixed.
+                // Restore the chrome first, then repaint the rows and glass.
+                c.scene.scroll_base = list_first_item;
                 c.scene.applyPoseAndOpacity(list_first_item, list_first_clip, 0, (1 - u) * 14 * c.scale, 1, 1, 0, 0, u);
                 if (!c.paused()) c.animate();
             } else {
