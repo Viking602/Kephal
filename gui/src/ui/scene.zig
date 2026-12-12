@@ -119,6 +119,9 @@ pub const Scene = struct {
     stops: std.ArrayList(Stop) = .empty,
     waves: std.ArrayList(WaveUniforms) = .empty,
     active_clip: usize = none,
+    // Boundary before a moving list. Retain the window chrome here while
+    // scrolling, even when a later glass layer needs a new sample every frame.
+    scroll_base: ?usize = null,
     pub fn init(a: A, w: u32, h: u32, clear: Vec4) Scene {
         return .{ .a = a, .width = w, .height = h, .clear = clear };
     }
@@ -493,11 +496,17 @@ pub const Scene = struct {
         var layer_underlay = base;
         var overlay_underlay: ?u64 = null;
         var split: usize = 0;
+        var scroll_content: ?u64 = null;
+        var scroll_inputs: usize = 0;
         var effects: usize = 0;
         var sample_inputs: std.ArrayList(Box) = .empty;
         var samples_match = true;
         const stamps = try a.alloc(Stamp, s.items.items.len);
         for (s.items.items, 0..) |*it, j| {
+            if (s.scroll_base == j) {
+                scroll_content = full;
+                scroll_inputs = sample_inputs.items.len;
+            }
             if (it.overlay_start != overlay_start) {
                 layer_underlay = full;
                 overlay_start = it.overlay_start;
@@ -534,7 +543,7 @@ pub const Scene = struct {
                     samples_match = false;
                     // A partial frame contains last frame's foreground. Replay
                     // the padded footprint before reading a new nonuniform sample.
-                    if (!uniform) try addArea(a, &sample_inputs, sample);
+                    if (!uniform) try sample_inputs.append(a, sample);
                 }
                 effects += 1;
                 k = deps; // Propagate dependencies through stacked glass.
@@ -550,15 +559,23 @@ pub const Scene = struct {
         const retained = c.last_renderer == r and c.last_submission == r.submission_id and !(present and r.present_whole);
         if (retained and c.full == full and r.valid_surface and r.cb == null) return .unchanged;
         const retained_base = retained and c.base == base and r.valid_surface;
+        // Reuse the existing backdrop image. The same change tracking that
+        // repairs overlays also handles a moving sidebar, wallpaper or resize.
+        const scrolling = scroll_content != null and overlay_underlay == null;
+        if (scrolling) {
+            split = s.scroll_base.?;
+            prefix_content = scroll_content;
+            if (regions == null) regions = base;
+        }
         const new_overlay = overlay_underlay != null and (c.overlay_underlay == null or effects > c.glass_count);
         const capture = regions != null and (!retained_base or c.prefix == null or new_overlay);
-        const frozen = regions != null and !capture and c.prefix_content == prefix_content and (r.valid_backdrop or samples_match);
+        const frozen = regions != null and !capture and c.prefix_content == prefix_content and (r.valid_backdrop or samples_match or scrolling);
         const repair = frozen and !r.valid_backdrop;
-        // A moving overlay above an unchanged Workbench can keep its prefix
-        // snapshot current throughout entry, ready for the first hover.
-        const update_overlay = !capture and !frozen and overlay_underlay != null and c.overlay_underlay == overlay_underlay;
+        // Keep the snapshot current during an overlay transition or when the
+        // chrome changes during a scroll. Only repair the changed rectangles.
+        const update_prefix = !capture and !frozen and (scrolling or (overlay_underlay != null and c.overlay_underlay == overlay_underlay));
         const mode: Mode = if (regions != null)
-            (if (!capture and (samples_match or frozen)) Mode.hit else .miss)
+            (if (!capture and (samples_match or (frozen and !scrolling))) Mode.hit else .miss)
         else if (retained_base and c.prefix == null) .partial else .whole;
         var damage: std.ArrayList(Box) = .empty;
         if (!capture and mode != .whole) {
@@ -567,7 +584,7 @@ pub const Scene = struct {
             if (damage.items.len > 1) compactDamage(&damage, max_damage_rects);
         }
         try c.previous.ensureTotalCapacity(c.allocator, stamps.len);
-        const changed_capture = capture or update_overlay or (repair and c.captured_content != prefix_content);
+        const changed_capture = capture or update_prefix or (repair and c.captured_content != prefix_content);
         if (changed_capture) try c.captured_prefix.ensureTotalCapacity(c.allocator, split);
         if (r.cb == null) try r.begin();
         errdefer if (r.cb != null) r.abandon();
@@ -576,18 +593,21 @@ pub const Scene = struct {
             const post = try s.compile(r, a, s.items.items[split..], true, null);
             try r.submitFrame(2, &pre, &post, &.{}, present);
             c.stale_prefix.clearRetainingCapacity();
-        } else if (frozen or update_overlay) {
-            if (update_overlay or repair) {
+        } else if (frozen or update_prefix) {
+            if (update_prefix or repair) {
                 if (changed_capture) try changedAreas(c.allocator, &c.stale_prefix, c.captured_prefix.items, stamps[0..split]);
-                const needed = if (update_overlay) blk: {
-                    for (sample_inputs.items) |area| try addArea(c.allocator, &c.stale_prefix, area);
+                const needed = if (update_prefix) blk: {
+                    // A sample behind the list belongs to the saved image.
+                    // The composer's padded input is replayed only on the surface.
+                    const inputs = if (scrolling) sample_inputs.items[0..scroll_inputs] else sample_inputs.items;
+                    for (inputs) |area| try addArea(c.allocator, &c.stale_prefix, area);
                     break :blk c.stale_prefix.items;
                 } else try takeStaleAreas(a, c, damage.items);
                 if (needed.len > 0) {
                     const prefix = try s.compile(r, a, s.items.items[0..split], true, needed);
                     try r.repairBackdrop(&prefix, needed);
                 }
-                if (update_overlay) c.stale_prefix.clearRetainingCapacity();
+                if (update_prefix) c.stale_prefix.clearRetainingCapacity();
             }
             const post = try s.compile(r, a, s.items.items[split..], true, damage.items);
             try r.submitFrozen(@backingInt(mode), &post, damage.items, c.stale_prefix.items.len == 0, present);
@@ -1002,6 +1022,56 @@ fn expectWholePixels(s: *Scene, r: *R, reference: *R) !void {
     try s.renderWhole(reference, false);
     try reference.readback(expected, stride);
     try std.testing.expectEqualSlices(u8, expected, pixels);
+}
+
+test "scroll reuse keeps moving rows under live glass pixel-identical across stops, overlays and resize" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 384, 256, 1);
+    defer r.close();
+    const reference = try R.open(null, 384, 256, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    for (0..16) |frame| {
+        const width: u32 = if (frame < 10) 384 else 420;
+        if (frame == 10) {
+            try r.resize(width, 256, 1);
+            try reference.resize(width, 256, 1);
+        }
+        var s = Scene.init(a, width, 256, if (frame < 12) .{ 0.11, 0.12, 0.14, 1 } else .{ 0.95, 0.96, 0.97, 1 });
+        defer s.deinit();
+        const screen: Rect = .{ 0, 0, number(width), 256 };
+        try s.gradient(screen, 0, false, .{ 0, 0, 360, 160 }, &.{
+            .{ .at = 0, .color = s.clear },
+            .{ .at = 1, .color = .{ 0.3, 0.6, 0.9, 1 } },
+        });
+        try s.box(.{ 20, 60, 24, 40 }, 4, .{ 1, if (frame < 3) 0 else 0.8, 0, 1 });
+        if (frame < 13) try s.backdropBlur(.{ 10, 20, 70, 184 }, 10, 6);
+        for (0..8) |_| try s.box(screen, 12, .{ 0.15, 0.17, 0.19, 0.08 });
+        const overlay = frame == 7 or frame == 8;
+        const paused = frame == 4 or frame == 5 or overlay;
+        if (frame > 0 and !paused) s.scroll_base = s.items.items.len;
+        const step = if (paused) frame - frame % 3 else frame;
+        try s.box(.{ 112, 148 + number(step) * 3, 175, 18 }, 3, .{ 0.96, 0.86, 0.3, 1 });
+        if (frame < 13) try s.backdropGlass(.{ 100, 140, 220, 92 }, 14, theme.palette(.spring_missive, false), 1);
+        try s.box(.{ 116, 164, 48, 14 }, 6, .{ number(frame % 2), 0.2, 0.3, 0.75 });
+        if (overlay) {
+            var layer = Scene.init(a, width, 256, s.clear);
+            defer layer.deinit();
+            try layer.backdropBlur(.{ 70, 60, 240, 128 }, 16, 9);
+            try layer.box(.{ 160, 122, 40, 32 }, 4, .{ 0.4, 0.7, 0.5, 0.6 });
+            try s.appendScene(&layer);
+        }
+        _ = try s.render(r, &c, false);
+        if (frame == 2 or frame == 11 or frame == 14) {
+            try std.testing.expectEqual(s.scroll_base.?, c.captured_prefix.items.len);
+            // A batch can intersect two disjoint dirty rectangles.
+            const moving_count = s.items.items.len - s.scroll_base.?;
+            try std.testing.expect(r.stats.instances <= moving_count * r.damage.items.len);
+            try std.testing.expectEqual(if (frame == 14) @as(u32, 0) else 3, r.stats.blur_passes);
+        }
+        try expectWholePixels(&s, r, reference);
+    }
 }
 
 test "1080p active Workbench prefix with cached Composer glass and disjoint animation" {

@@ -517,10 +517,13 @@ pub const Renderer = struct {
             } else continue;
             if (b.start > list.instance_count or b.count > list.instance_count - b.start) return error.InstanceRange;
             if (b.backdrop_index != 0) {
-                if (foreground or b.backdrop_index > backdrops.len) return error.InvalidBackdrop;
+                if (b.backdrop_index > backdrops.len) return error.InvalidBackdrop;
                 const bk = &backdrops[b.backdrop_index - 1];
                 if (!validExtent(&r.backend, bk.width, bk.height)) return error.InvalidBackdrop;
                 const sample = r.retainedSample(b);
+                // Scene.render restores the complete, padded input for retained
+                // samples in the foreground, including glass above a moving list.
+                if (foreground and sample == null) return error.InvalidBackdrop;
                 if (sample == null or sample.?.key != b.shader_textures[1]) {
                     d.vkCmdEndRendering(r.cb);
                     rendering_active = false;
