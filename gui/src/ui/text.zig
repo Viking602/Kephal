@@ -18,7 +18,7 @@ pub const FontSpec = struct {
     tnum: bool = false,
     liga: bool = true,
 };
-const Key = struct { face: u16, glyph: u32, quarter: u16, synth: bool, oblique: bool };
+const Key = struct { face: u16, glyph: u32, quarter: u16, synth: bool, oblique: bool, phase: u3 = 0 };
 const Coverage = struct { base: u16, cp: u21, weight: FontWeight, italic: bool, mono: bool };
 pub const Glyph = struct { face_idx: u16, glyph_id: u32, rect: [4]u32, bearing: [2]f32, advance: f32, scale: f32, is_color: bool };
 const Atlas = struct {
@@ -117,6 +117,7 @@ pub const Engine = struct {
     inline_bytes: std.ArrayList(u8) = .empty,
     inline_styles: std.ArrayList(Style) = .empty,
     cache: std.AutoHashMapUnmanaged(Key, Glyph) = .empty,
+    mask_scratch: std.ArrayList(u8) = .empty,
     mask: Atlas = .{ .bpp = 1 },
     color: Atlas = .{ .bpp = 4 },
     version: u64 = 0,
@@ -137,6 +138,7 @@ pub const Engine = struct {
         e.fonts.deinit();
         e.coverage.deinit(e.a);
         e.cache.deinit(e.a);
+        e.mask_scratch.deinit(e.a);
         e.a.free(e.mask.pixels);
         e.a.free(e.color.pixels);
     }
@@ -188,8 +190,41 @@ pub const Engine = struct {
         if (!std.math.isFinite(spec.px) or spec.px <= 0) return error.FontSize;
         return e.raster(e.choose(cp, spec));
     }
+    fn nativeGlyph(e: *Engine, key: Key) !?Glyph {
+        const native = e.faces.items[key.face].native orelse return null;
+        const system = if (e.fonts.system) |*s| s else return null;
+        if (key.glyph > std.math.maxInt(u16) or key.synth or key.oblique) return null;
+        const phase = num(key.phase) / 8;
+        const bmp = try native.raster(system, &e.mask_scratch, e.a, @intCast(key.glyph), num(key.quarter) / 4, phase) orelse return null;
+        var g = Glyph{
+            .face_idx = key.face,
+            .glyph_id = key.glyph,
+            .rect = .{ 0, 0, bmp.width, bmp.height },
+            .bearing = .{ num(bmp.left) - phase, -num(bmp.top) },
+            .advance = bmp.advance,
+            .scale = 1,
+            .is_color = false,
+        };
+        if (bmp.pixels.len != 0) {
+            const pos = try e.mask.reserve(e.a, bmp.width, bmp.height);
+            g.rect[0] = pos[0];
+            g.rect[1] = pos[1];
+            for (0..bmp.height) |y| {
+                const start = (y + pos[1]) * e.mask.width + pos[0];
+                @memcpy(e.mask.pixels[start..][0..bmp.width], bmp.pixels[y * bmp.width ..][0..bmp.width]);
+            }
+            e.version +%= 1;
+        }
+        return g;
+    }
     fn raster(e: *Engine, key: Key) !Glyph {
         if (e.cache.get(key)) |g| return g;
+        if (builtin.os.tag == .windows) {
+            if (try e.nativeGlyph(key)) |g| {
+                try e.cache.put(e.a, key, g);
+                return g;
+            }
+        }
         const face = e.faces.items[key.face].ptr;
         const scale = try setSize(face, key.quarter);
         const scalable_gray = (face.*.face_flags & ft.FT_FACE_FLAG_SCALABLE != 0) and (face.*.face_flags & ft.FT_FACE_FLAG_COLOR == 0);
@@ -404,7 +439,10 @@ pub const Engine = struct {
             at = end;
         }
         reorder(runs.items);
-        if (runs.items.len == 0) try e.fontMetrics(data, e.choose('M', styles[0].spec));
+        // Start with the paragraph font even if every glyph needs a
+        // fallback. A Chinese-only line and a mixed line share the baseline.
+        if (runs.items.len == 0 or builtin.os.tag == .windows)
+            try e.fontMetrics(data, e.choose('M', styles[0].spec));
         for (runs.items) |run| try e.shapeSegment(data, run);
         data.line_height = @max(data.line_height, data.ascent + data.descent);
         // Bound retained shape memory while avoiding thrashing across long timelines.
@@ -416,6 +454,14 @@ pub const Engine = struct {
         return data.line();
     }
     fn fontMetrics(e: *Engine, d: *ShapeData, key: Key) !void {
+        if (builtin.os.tag == .windows) if (e.faces.items[key.face].native) |native| {
+            const m = native.metrics;
+            const unit = num(key.quarter) / (4 * num(m.designUnitsPerEm));
+            d.ascent = @max(d.ascent, num(m.ascent) * unit);
+            d.descent = @max(d.descent, num(m.descent) * unit);
+            d.line_height = @max(d.line_height, (num(m.ascent) + num(m.descent) + num(m.lineGap)) * unit);
+            return;
+        };
         const face = e.faces.items[key.face].ptr;
         const scale = try setSize(face, key.quarter);
         const m = face.*.size.*.metrics;
@@ -429,7 +475,11 @@ pub const Engine = struct {
         const from = stops[0].from;
         const end = stops[stops.len - 1].to;
         const font = e.faces.items[r.key.face].hb_font;
-        const scale = @as(c_int, r.key.quarter) * 16;
+        // Keep native advances in design units until placement. Rounding
+        // each glyph to 1/64 px (or a whole pixel) accumulates across a line.
+        const native = e.faces.items[r.key.face].native != null;
+        const scale: c_int = if (native) @intCast(hb.hb_face_get_upem(hb.hb_font_get_face(font)) * 64) else @as(c_int, r.key.quarter) * 16;
+        const unit = num(r.key.quarter) / (4 * num(scale));
         hb.hb_font_set_scale(font, scale, scale);
         const buf = e.buffer;
         hb.hb_buffer_clear_contents(buf);
@@ -457,7 +507,7 @@ pub const Engine = struct {
         const infos = hb.hb_buffer_get_glyph_infos(buf, &count);
         const pos = hb.hb_buffer_get_glyph_positions(buf, &count);
         // A fixed-pitch face can also be used for ordinary UI text.
-        const fixed_hinted = r.key.quarter <= 72 and
+        const fixed_hinted = !native and r.key.quarter <= 72 and
             (e.faces.items[r.key.face].ptr.*.face_flags & ft.FT_FACE_FLAG_FIXED_WIDTH != 0);
         var i: usize = 0;
         var upper = end;
@@ -473,13 +523,20 @@ pub const Engine = struct {
             for (i..j) |n| {
                 var key = r.key;
                 key.glyph = infos[n].codepoint;
+                const offset = num(pos[n].x_offset) * unit;
+                if (native and !key.synth and !key.oblique) {
+                    // DirectWrite places natural grayscale masks at eighths of
+                    // a pixel. Keep that phase in the atlas, independent of scroll.
+                    const x_pos = d.width + offset;
+                    key.phase = @truncate(@as(u8, @intFromFloat(@round((x_pos - @floor(x_pos)) * 8))));
+                }
                 var g = try e.raster(key);
-                const hb_adv = num(pos[n].x_advance) / 64;
+                const hb_adv = num(pos[n].x_advance) * unit;
                 // Keep hinted integer cell advances for small fixed-width monospace
                 // faces so @round(x) in emitGlyph never squeezes adjacent glyphs together.
                 g.advance = if (fixed_hinted and hb_adv > 0 and g.advance > 0) g.advance else hb_adv;
-                g.bearing[0] += num(pos[n].x_offset) / 64;
-                g.bearing[1] += num(pos[n].y_offset) / 64;
+                g.bearing[0] += offset;
+                g.bearing[1] += num(pos[n].y_offset) * unit;
                 try d.cells.append(d.arena.allocator(), .{ .start = cluster, .end = limit, .cp = scalar(d.text[cluster..]), .g = g, .x = d.width, .color = ink });
                 d.width += g.advance;
             }
@@ -497,7 +554,7 @@ pub const Engine = struct {
             var left: f32 = 0;
             for (0..group.len) |n| {
                 const right = if (n + 1 == group.len) 1 else if (ncarets == group.len - 1 and width > 0)
-                    std.math.clamp(num(carets[n]) / 64 / width, left, 1)
+                    std.math.clamp(num(carets[n]) * unit / width, left, 1)
                 else
                     num(n + 1) / num(group.len);
                 const stop = &group[if (rtl) group.len - 1 - n else n];
@@ -1061,6 +1118,40 @@ test "system defaults and independent font overrides survive shaping and reset" 
     e.preferred_mono = e.familyIndex("");
     try t.expectEqual(initial.metrics.width, (try e.measure(sample, spec, 240)).width);
     try t.expectEqual(e.fonts.mono, e.choose('W', code).face);
+}
+
+test "Windows natural metrics keep fractional code advances and primary line metrics on fallback" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var e = try Engine.init(t.allocator);
+    defer e.deinit();
+    const spec = FontSpec{ .px = 12.5, .mono = true };
+    const code = "git status -sb";
+    const face = e.faces.items[e.fonts.mono];
+    try t.expect(face.native != null);
+    const cell = try e.glyph('g', spec);
+    const upem = num(face.native.?.metrics.designUnitsPerEm);
+    // Compare against the font's design advance without relying on a
+    // particular installed version of Cascadia Mono or Consolas.
+    hb.hb_font_set_scale(face.hb_font, @intFromFloat(upem), @intFromFloat(upem));
+    const advance = num(hb.hb_font_get_glyph_h_advance(face.hb_font, cell.glyph_id)) * spec.px / upem;
+    try t.expectApproxEqAbs(advance, cell.advance, 0.001);
+    var line = try e.shapeSingleLine(code, spec);
+    defer line.deinit();
+    try t.expectApproxEqAbs(advance * code.len, line.width, 0.001);
+    for (line.data.cells.items, 0..) |part, i| try t.expectApproxEqAbs(advance * num(i), part.x, 0.001);
+
+    const text = FontSpec{ .px = 14 };
+    const chinese = try e.measure("正在运行", text, 0);
+    const mixed = try e.measure("正在运行 A", text, 0);
+    try t.expectEqual(mixed.ascent, chinese.ascent);
+    try t.expectEqual(mixed.descent, chinese.descent);
+    try t.expectEqual(mixed.height, chinese.height);
+    const cjk = e.choose('构', text);
+    try t.expect(e.faces.items[cjk.face].native != null);
+    const native = try e.nativeGlyph(cjk) orelse return error.MissingDirectWriteMask;
+    try t.expect(native.rect[2] > 0 and native.rect[3] > 0);
+    try t.expectEqual(maskHash(&e, native), maskHash(&e, try e.glyph('构', text)));
 }
 
 test "explicit Segoe and YaHei preferences resolve real Windows weight siblings" {

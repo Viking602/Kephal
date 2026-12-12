@@ -195,6 +195,89 @@ pub const System = struct {
     }
 };
 
+/// Use the same file and collection index as the shaper, including for
+/// cached fallback faces opened without a family lookup.
+pub const Face = struct {
+    handle: *c.IDWriteFontFace2,
+    metrics: c.DWRITE_FONT_METRICS,
+
+    pub fn open(s: *const System, a: Allocator, path: []const u8, index: u32) ?Face {
+        const wide = std.unicode.utf8ToUtf16LeAllocZ(a, path) catch return null;
+        defer a.free(wide);
+        var file: ?*c.IDWriteFontFile = null;
+        if (!ok(call(s.factory, "CreateFontFileReference", .{ wide.ptr, null, &file }))) return null;
+        defer release(file);
+        var supported: c.BOOL = 0;
+        var kind: c.DWRITE_FONT_FILE_TYPE = 0;
+        var format: c.DWRITE_FONT_FACE_TYPE = 0;
+        var count: u32 = 0;
+        if (!ok(call(file.?, "Analyze", .{ &supported, &kind, &format, &count })) or supported == 0 or index >= count) return null;
+        var base: ?*c.IDWriteFontFace = null;
+        if (!ok(call(s.factory, "CreateFontFace", .{ format, 1, &file, index, 0, &base }))) return null;
+        defer release(base);
+        var metrics: c.DWRITE_FONT_METRICS = .{};
+        call(base.?, "GetMetrics", .{&metrics});
+        if (metrics.designUnitsPerEm == 0) return null;
+        return .{ .handle = com.query(c.IDWriteFontFace2, base.?, &iid_face2) orelse return null, .metrics = metrics };
+    }
+
+    pub fn deinit(face: Face) void {
+        release(face.handle);
+    }
+
+    const Mask = struct {
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+        advance: f32,
+        pixels: []const u8,
+    };
+
+    /// Grayscale coverage works on translucent surfaces. Only the temporary
+    /// tightly packed mask is needed before copying into the shared R8 atlas.
+    pub fn raster(face: Face, system: *const System, scratch: *std.ArrayList(u8), a: Allocator, id: u16, px: f32, x: f32) !?Mask {
+        var gm: c.DWRITE_GLYPH_METRICS = .{};
+        if (!ok(call(face.handle, "GetDesignGlyphMetrics", .{ &id, 1, &gm, 0 }))) return null;
+        const advance = @as(f32, @floatFromInt(gm.advanceWidth)) * px / @as(f32, @floatFromInt(face.metrics.designUnitsPerEm));
+        const run = c.DWRITE_GLYPH_RUN{
+            .fontFace = @ptrCast(face.handle),
+            .fontEmSize = px,
+            .glyphCount = 1,
+            .glyphIndices = &id,
+            .glyphAdvances = &advance,
+        };
+        var mode: c.DWRITE_RENDERING_MODE = 0;
+        var fit: c.DWRITE_GRID_FIT_MODE = 0;
+        const recommended = call(face.handle, "IDWriteFontFace2_GetRecommendedRenderingMode", .{
+            px, 96.0, 96.0, null, 0, c.DWRITE_OUTLINE_THRESHOLD_ANTIALIASED, c.DWRITE_MEASURING_MODE_NATURAL, system.params, &mode, &fit,
+        });
+        if (!ok(recommended) or mode == 0 or mode == c.DWRITE_RENDERING_MODE_OUTLINE) mode = c.DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
+        var analysis: ?*c.IDWriteGlyphRunAnalysis = null;
+        if (!ok(call(system.factory, "IDWriteFactory2_CreateGlyphRunAnalysis", .{
+            &run, null, mode, c.DWRITE_MEASURING_MODE_NATURAL, fit, c.DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, x, 0.0, &analysis,
+        }))) return null;
+        defer release(analysis);
+        const texture = c.DWRITE_TEXTURE_ALIASED_1x1;
+        var bounds: c.RECT = .{};
+        if (!ok(call(analysis.?, "GetAlphaTextureBounds", .{ texture, &bounds }))) return null;
+        const width = @as(i64, bounds.right) - bounds.left;
+        const height = @as(i64, bounds.bottom) - bounds.top;
+        if (width < 0 or height < 0 or width > 16382 or height > 16382) return null;
+        const size: u32 = @intCast(width * height);
+        try scratch.resize(a, size);
+        if (size != 0 and !ok(call(analysis.?, "CreateAlphaTexture", .{ texture, &bounds, scratch.items.ptr, size }))) return null;
+        return .{
+            .left = bounds.left,
+            .top = bounds.top,
+            .width = @intCast(width),
+            .height = @intCast(height),
+            .advance = advance,
+            .pixels = scratch.items,
+        };
+    }
+};
+
 pub const Resolved = struct { path: [:0]u8, index: c_int };
 fn resolve(gpa: Allocator, font: *c.IDWriteFont) ?Resolved {
     var face: ?*c.IDWriteFontFace = null;

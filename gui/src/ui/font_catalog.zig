@@ -24,6 +24,7 @@ pub const Family = enum { sans, medium, semibold, bold, mono, mono_bold, cjk, cj
 pub const Face = struct {
     ptr: ft.FT_Face,
     hb_font: *hb.hb_font_t,
+    native: ?(if (windows) dw.Face else void) = null,
     path: [:0]u8,
     index: c_long,
     weight: Weight,
@@ -98,6 +99,7 @@ pub const Catalog = struct {
     }
     pub fn deinit(c: *Catalog) void {
         for (c.faces.items) |f| {
+            if (windows) if (f.native) |native| native.deinit();
             _ = ft.FT_Done_Face(f.ptr);
             hb.hb_font_destroy(f.hb_font);
             c.a.free(f.path);
@@ -176,6 +178,7 @@ pub const Catalog = struct {
         const font = hb.hb_font_create(hface) orelse return null;
         defer if (!owned) hb.hb_font_destroy(font);
         hb.hb_ot_font_set_funcs(font);
+        var default_axes = true;
         var axes: [*c]ft.FT_MM_Var = null;
         if (ft.FT_Get_MM_Var(face, &axes) == 0) {
             defer _ = ft.FT_Done_MM_Var(c.lib, axes);
@@ -191,6 +194,7 @@ pub const Catalog = struct {
                     else => axis.def,
                 };
                 v.* = std.math.clamp(target, axis.minimum, axis.maximum);
+                if (v.* != axis.def) default_axes = false;
                 coord.* = @as(f32, @floatFromInt(v.*)) / 65536;
             }
             if (ft.FT_Set_Var_Design_Coordinates(face, @intCast(values.len), values.ptr) == 0)
@@ -202,7 +206,13 @@ pub const Catalog = struct {
             return null;
         };
         owned = true;
-        return @intCast(c.faces.items.len - 1);
+        const last = c.faces.items.len - 1;
+        // Factory2 opens the default variable instance. Keep explicitly set
+        // axes, bitmap strikes and color layers on the FreeType path.
+        if (windows and default_axes and index >= 0 and face.*.face_flags & (ft.FT_FACE_FLAG_COLOR | ft.FT_FACE_FLAG_SCALABLE) == ft.FT_FACE_FLAG_SCALABLE) {
+            if (c.system) |*system| c.faces.items[last].native = dw.Face.open(system, c.a, path, @intCast(index));
+        }
+        return @intCast(last);
     }
     fn findFaceIndex(c: *Catalog, path: [:0]const u8, ps_name: []const u8) c_long {
         if (ps_name.len == 0) return 0;

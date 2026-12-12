@@ -702,12 +702,21 @@ test "RTX 5070 quota pill follows the selected model and opens a scrollable 392 
     try expectLabel(&f, list, "Codex", 12.5, .semibold);
     try expectLabel(&f, list, "Pro", 11, .regular);
     try expectLabel(&f, list, "充裕", 10.5, .medium);
-    try expectLabel(&f, list, "5h 窗口", 11.5, .medium);
-    try expectLabel(&f, list, "周额度", 11.5, .medium);
+    // A prefix changes the subpixel positions of the following glyphs.
+    // Compare each complete painted run, including the provider.
+    try expectLabel(&f, list, "Codex · 5h 窗口", 11.5, .medium);
+    try expectLabel(&f, list, "Codex · 周额度", 11.5, .medium);
     try expectLabel(&f, list, "Gemini 模型 · 月额度", 11.5, .medium);
     const eta = b.ui.text.FontSpec{ .px = 10.5, .tnum = true };
-    try expectShapedLabel(&f, list, "2h 14m", eta);
-    try expectShapedLabel(&f, list, "明天", eta);
+    // The localized clock prefix determines the phase of the ETA.
+    var frame = b.Frame{ .c = f.t.ctx, .s = &f.state, .store = &f.store, .snap = .{} };
+    const quota = @import("quota_popover.zig");
+    const hourly = try quota.countdown(&frame, 1700008040);
+    const daily = try quota.countdown(&frame, 1700086400000);
+    try expect(std.mem.endsWith(u8, hourly, "2h 14m"));
+    try expect(std.mem.startsWith(u8, daily, "明天"));
+    try expectShapedLabel(&f, list, hourly, eta);
+    try expectShapedLabel(&f, list, daily, eta);
     try expectShapedLabel(&f, list, "78%", figures);
     try expectLabel(&f, list, "Custom Cloud", 12.5, .semibold);
     const success = f.t.ctx.palette.success;
@@ -2489,7 +2498,8 @@ test "usage is shown below the reply only once the run has finished" {
     const reply = rowRect(&f, f.state.timeline.segments.items.len - 1);
     const spec = b.ui.text.FontSpec{ .px = 11, .weight = .medium, .tnum = true };
     try expectShapedLabel(&f, reply, "120 tok/s", spec);
-    try expectShapedLabel(&f, reply, "总计 180万 tok", spec);
+    try expectShapedLabel(&f, reply, "· 输出 480", spec);
+    try expectShapedLabel(&f, reply, "· 总计 180万 tok", spec);
 
     const later = timeline ++ [_]b.p.Entry{
         .{ .Seq = 3, .RunID = "run", .Kind = "assistant", .Text = "继续检查" },
@@ -2500,7 +2510,7 @@ test "usage is shown below the reply only once the run has finished" {
     try f.t.advance(500);
     try eq(1, f.state.timeline.usage.count());
     try eq(3, f.state.timeline.usage.get(4).?);
-    try expectShapedLabel(&f, rowRect(&f, f.state.timeline.segments.items.len - 1), "总计 200万 tok", spec);
+    try expectShapedLabel(&f, rowRect(&f, f.state.timeline.segments.items.len - 1), "· 总计 200万 tok", spec);
 }
 
 test "RTX 5070 live reasoning merges full notes and stays expanded between independent tool disclosures" {
@@ -2591,7 +2601,9 @@ test "RTX 5070 settled receipt reveals default-open reasoning and separate tool 
     try expect(f.state.timeline.segments.items[1].omit_avatar);
     const reply = rowRect(&f, 1);
     try expectLabel(&f, rect(reply.x, reply.y, reply.w, 26), "reply", 15, .semibold);
-    try expectShapedLabel(&f, reply, "输出 480 · 总计 1680", .{ .px = 11, .weight = .medium, .tnum = true });
+    const usage_spec = b.ui.text.FontSpec{ .px = 11, .weight = .medium, .tnum = true };
+    try expectShapedLabel(&f, reply, "输出 480", usage_spec);
+    try expectShapedLabel(&f, reply, "· 总计 1680 tok", usage_spec);
     try f.click(key);
     try f.t.frame();
     try eq(6, f.state.timeline.segments.items.len);

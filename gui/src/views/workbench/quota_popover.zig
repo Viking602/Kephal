@@ -497,7 +497,7 @@ fn shortEta(a: std.mem.Allocator, seconds: i64) ![]const u8 {
     return std.fmt.allocPrint(a, "{d}h {d}m", .{ hours, minutes });
 }
 
-fn countdown(f: *b.Frame, stamp: i64) ![]const u8 {
+pub fn countdown(f: *b.Frame, stamp: i64) ![]const u8 {
     const reset = if (stamp >= 1_000_000_000_000) @divTrunc(stamp, 1000) else stamp;
     if (reset <= 0 or f.s.now_unix <= 0) return "";
     if (reset <= f.s.now_unix) return f.s.tr("Soon", "即将刷新");
