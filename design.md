@@ -268,12 +268,8 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 
 ### 6.1 字体栈与阅读字号（`gui/src/ui/font_catalog.zig`, `gui/src/ui/text.zig`）
 
-- **默认 UI 字体栈（`defaultUIFont`）**：`system-ui, Microsoft YaHei UI, PingFang SC, Noto Sans CJK SC`
-  - macOS 自动落至 SF Pro + 苹方（PingFang SC）；
-  - Windows 自动落至 Segoe UI + 微软雅黑 UI；
-  - Linux 自动落至系统无衬线 + 思源黑体（Noto Sans CJK SC）。
-- **默认代码 / 等宽字体栈（`defaultCodeFont`）**：`ui-monospace, monospace, Microsoft YaHei UI, PingFang SC, Noto Sans CJK SC`
-  - 内置打包开源字体 **`OpenSI Mono`**（TTF），支持在设置中一键选用或切换精选系统等宽字体族。
+- **界面字体**默认使用内置的 `JetBrains Mono` 显示拉丁字母、数字和 ASCII 标点。中文、其他文字及表情沿用系统字体和回退规则。
+- **代码字体**默认使用内置的 `JetBrains Mono`，也可选择内置的 `OpenSI Mono` 或系统字体。界面字体与代码字体可分别设置和恢复默认。
 - **对话阅读字号（`ChatFontSize`）**：
   - 默认 **`14 DIP`**，允许范围 **`12..18 DIP`**，快捷档位 **`13 / 14 / 15 / 16`**。
 - **关键字阶参考**：

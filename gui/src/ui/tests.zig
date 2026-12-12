@@ -14,7 +14,8 @@ test "FreeType CJK fallback, monospace, UTF-8 carets, wrap, ellipsis and live at
     try expect(cjk.glyph_id != 0 and latin.glyph_id != 0 and cjk.face_idx != latin.face_idx);
     const mono = text.FontSpec{ .px = 20, .mono = true };
     try eq((try e.glyph('i', mono)).advance, (try e.glyph('W', mono)).advance);
-    var layout = try e.layoutLines(a, "你好 Kephal\nVulkan", spec, 120, .word, false);
+    const line_width = @ceil((try e.measure("你好 Kephal", spec, 0)).width);
+    var layout = try e.layoutLines(a, "你好 Kephal\nVulkan", spec, line_width, .word, false);
     defer layout.deinit();
     try eq(@as(usize, 2), layout.metrics.line_count);
     try eq(@as(usize, 3), layout.caretIndexForX(0, layout.xForCaretIndex(0, 3)));

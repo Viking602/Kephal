@@ -66,8 +66,7 @@ fn themeSignature(c: *const b.C, prose: Ink) u64 {
 }
 
 fn makeFlowCacheKey(c: *const b.C, area_w: f32, line: f32, content_hash: u64, prose: Ink) inline_flow.CacheKey {
-    const sans = c.text.preferred_sans orelse c.text.fonts.sans;
-    const mono = c.text.preferred_mono orelse c.text.fonts.mono;
+    const sans, const mono = c.text.fontKeys();
     return .{
         .width_q = @intFromFloat(@round(@max(0, area_w) * 4)),
         .line_q = @intFromFloat(@round(@max(0, line) * 4)),
