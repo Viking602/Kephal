@@ -1561,6 +1561,16 @@ fn countLabel(f: *b.Frame, kind: enum { tools, edits, thoughts }, n: usize) ![]c
     return std.fmt.allocPrint(a, "{d} {s}{s}", .{ n, noun, if (n == 1) "" else "s" });
 }
 
+fn workTimeLabel(f: *b.Frame, seconds: i64, live: bool) ![]const u8 {
+    const total: u64 = @intCast(@max(0, seconds));
+    return std.fmt.allocPrint(f.c.temp(), "{s} {d:0>2}:{d:0>2}:{d:0>2}", .{
+        f.s.tr(if (live) "Working for" else "Worked for", "已工作"),
+        total / 3600,
+        total / 60 % 60,
+        total % 60,
+    });
+}
+
 fn timeLabel(f: *b.Frame, seconds: i64, en: []const u8, zh: []const u8) ![]const u8 {
     return if (f.s.language == .en) std.fmt.allocPrint(f.c.temp(), "{s} {d} second{s}", .{ en, seconds, if (seconds == 1) "" else "s" }) else std.fmt.allocPrint(f.c.temp(), "{s} {d} 秒", .{ zh, seconds });
 }
@@ -1648,7 +1658,14 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
         seconds = s.displayed_seconds;
     }
     const timed = g.live or g.duration_us > 0;
-    const label = if (timed) try timeLabel(f, seconds, if (g.live) "Working for" else "Worked for", "已工作") else if (g.calls > 0) try countLabel(f, .tools, g.calls) else if (g.notes > 0) try countLabel(f, .thoughts, g.notes) else f.s.tr("Worked", "已工作");
+    const label = if (timed)
+        try workTimeLabel(f, seconds, g.live)
+    else if (g.calls > 0)
+        try countLabel(f, .tools, g.calls)
+    else if (g.notes > 0)
+        try countLabel(f, .thoughts, g.notes)
+    else
+        f.s.tr("Worked", "已工作");
     var right_edge = r.right();
     if (!g.live and g.subagents.total > 0) {
         const available = try subagentChip(f, b.keyId(g.key, "subagents"), rect(r.x, head.y, right_edge - r.x, 26), g.subagents);

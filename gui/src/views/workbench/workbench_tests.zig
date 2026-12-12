@@ -2570,7 +2570,7 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     const receipt = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
     const now = b.keyId(b.id("trace.now"), "run");
     const turn = try expectTurnDivider(&f, receipt);
-    try expectShapedLabel(&f, turn, "已工作 0 秒", .{ .px = 12, .weight = b.weight(540), .tnum = true });
+    try expectShapedLabel(&f, turn, "已工作 00:00:00", .{ .px = 12, .weight = b.weight(540), .tnum = true });
     const notes = b.chat.entryKey("t", interleaved[0]);
     const first_tool = b.chat.entryKey("t", interleaved[2]);
     const live_notes = b.chat.entryKey("t", interleaved[3]);
@@ -2634,7 +2634,7 @@ test "RTX 5070 settled receipt reveals default-open reasoning and separate tool 
     try expect(std.mem.sliceTo(&f.t.stats.adapter_name, 0).len > 0);
     const key = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
     const header = try expectTurnDivider(&f, key);
-    try expectShapedLabel(&f, header, "已工作 4 秒", .{ .px = 12, .weight = .medium, .tnum = true });
+    try expectShapedLabel(&f, header, "已工作 00:00:04", .{ .px = 12, .weight = .medium, .tnum = true });
     const meta_spec = b.ui.text.FontSpec{ .px = 11.5, .weight = .medium, .tnum = true };
     try expectShapedLabel(&f, header, "调用了 2 个工具", meta_spec);
     try expectShapedLabel(&f, header, "编辑了 1 次", meta_spec);
