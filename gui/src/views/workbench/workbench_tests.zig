@@ -1926,6 +1926,102 @@ test "folding and adding a thread target the hovered project and preserve the ac
     _ = try f.region(thread);
 }
 
+test "history reveal waits for the first real page after a slow session switch" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    try f.apply(&view_rows, false, &.{});
+    try f.start();
+    const t = f.t;
+    const chat = &f.state.timeline;
+    try expect(chat.reveal_start != null);
+    try t.advance(350);
+    try expect(chat.reveal_start == null);
+
+    try f.store.select("p", "other");
+    try t.frame();
+    try f.store.select("p", "t");
+    try t.frame();
+    try t.advance(800);
+    try expect(chat.reveal_start == null);
+    try f.apply(&view_rows, false, &.{});
+    try t.frame();
+    try eq(t.ctx.now, chat.reveal_start.?);
+    for (0..41) |_| {
+        try eq(t.ctx.refreshRate(), t.ctx.animationRate());
+        try t.advance(1000.0 / 160.0);
+        try expect(t.ctx.scene.scroll_base != null);
+    }
+    try t.advance(1000.0 / 160.0);
+    try expect(chat.reveal_start == null);
+    try f.apply(&view_rows, false, &.{});
+    try t.frame();
+    try expect(chat.reveal_start == null);
+}
+
+test "history reveal clocks only visible older rows, preserves the anchor and stops at rest" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    const t = f.t;
+    t.scale = 1.5;
+    const chat = &f.state.timeline;
+    var rows: [90]b.p.Entry = undefined;
+    for (&rows, 0..) |*entry, i| entry.* = .{ .Seq = @intCast(i + 1), .Kind = if (i % 2 == 0) "tool" else "user", .Text = if (i % 2 == 0) "" else "一条历史消息", .Title = "read_file", .Status = "completed" };
+    try f.applyData(.{ .Projects = &projects, .Threads = &threads, .Timeline = rows[40..], .CutoffSeq = 90, .HasOlder = true });
+    try f.start();
+    chat.list.scrollTo(0);
+    chat.list.following_bottom = false;
+    try t.advance(800);
+    const anchor = b.chat.entryKey("t", rows[40]);
+    const before = try f.region(anchor);
+    const near = b.chat.entryKey("t", rows[39]);
+    const far = b.chat.entryKey("t", rows[12]);
+    try f.applyData(.{ .Projects = &projects, .Threads = &threads, .Timeline = &rows, .CutoffSeq = 90 });
+    try t.frame();
+    try expect(chat.history_moving);
+    try eq(t.ctx.now, chat.history_arrivals.get(near).?.?);
+    try expect(chat.history_arrivals.get(far).? == null);
+    try expect(!chat.history_arrivals.contains(anchor));
+    try expect(!chat.arrival_times.contains(near));
+    for (0..33) |_| {
+        try eq(t.ctx.refreshRate(), t.ctx.animationRate());
+        try t.advance(1000.0 / 160.0);
+        try eq(before.y, (try f.region(anchor)).y);
+        try expect(chat.history_moving);
+        try expect(t.ctx.scene.scroll_base != null);
+        try expect(t.mode != .unchanged);
+    }
+    try t.advance(600);
+    try t.frame();
+    try expect(!chat.history_moving and !chat.history_arrivals.contains(near));
+    try eq(@as(u32, 0), t.ctx.animationRate());
+
+    // Page measurements and several hundred milliseconds of idle time cannot
+    // consume the animation of an offscreen row.
+    const top = chat.list.scroll_y;
+    chat.list.scrollTo(chat.list.rowOffset(13));
+    try t.frame();
+    try eq(t.ctx.now, chat.history_arrivals.get(far).?.?);
+    try t.advance(72);
+    try expect(chat.history_moving);
+    const animated = try t.readbackBGRA(a);
+    defer a.free(animated);
+    const renderer = t.ctx.renderer.?;
+    try renderer.begin();
+    try t.ctx.scene.renderWhole(renderer, false);
+    const reference = try t.readbackBGRA(a);
+    defer a.free(reference);
+    try std.testing.expectEqualSlices(u8, reference, animated);
+    try t.advance(320);
+    try expect(!chat.history_moving);
+    t.ctx.scheduler.reduce_motion = true;
+    chat.list.scrollTo(top);
+    try t.frame();
+    try eq(0, chat.history_arrivals.count());
+    try expect(!chat.history_moving);
+}
+
 test "prepending history preserves the visible tool and removes the exhausted history pill" {
     var f = try Fixture.init();
     defer f.deinit();

@@ -373,7 +373,12 @@ pub const State = struct {
     painted_scroll_y: ?f64 = null,
     measurements: std.ArrayList(SizeChange) = .empty,
     // Chat transition animations (thread-switch reveal, incoming arrival fade, disclosure height cache).
-    reveal_start: f64 = -10,
+    reveal_on_load: bool = false,
+    reveal_start: ?f64 = null,
+    // Only the latest older page is eligible. An offscreen row has no clock
+    // until its first paint, and never keeps the renderer awake on its own.
+    history_arrivals: std.AutoHashMapUnmanaged(u64, ?f64) = .empty,
+    history_moving: bool = false,
     launch: ?struct {
         origin: b.R,
         fingerprint: u64,
@@ -472,6 +477,7 @@ pub const State = struct {
         s.measurements.deinit(a);
         s.row_keys.deinit(a);
         s.row_heights.deinit(a);
+        s.history_arrivals.deinit(a);
         s.arrival_times.deinit(a);
         s.tool_arrivals.deinit(a);
         s.disclosure_heights.deinit(a);
@@ -1184,16 +1190,24 @@ fn segments(f: *b.Frame) !usize {
     }
     if (prepended > 0) try s.prependRows(prepended);
     s.first_seq = if (entries.len > 0) entries[0].Seq else null;
-    // Seed the initial page. Later inserts fade at their anchored list positions.
+    // Selection clears the timeline before the asynchronous snapshot arrives.
+    // Spend the reveal on the first populated frame, even on a cold restore.
     if (!s.known_seeded) {
+        if (s.reveal_on_load and entries.len != 0 and motionAllowed(f))
+            s.reveal_start = f.c.now;
         for (s.segments.items) |seg| try s.known_entries.put(f.s.allocator, seg.key, {});
         s.known_seeded = entries.len != 0 or f.snap.Timeline != null or f.store.timeline_cutoff != 0;
     } else {
+        const older = if (oldest) |prev| entries.len != 0 and entries[0].Seq < prev else false;
+        if (older) s.history_arrivals.clearRetainingCapacity();
+        const animate = motionAllowed(f);
         for (s.segments.items) |seg| {
             if (!s.known_entries.contains(seg.key)) {
                 try s.known_entries.put(f.s.allocator, seg.key, {});
-                if (seg.parent_turn != 0 and s.turn_folds.contains(seg.parent_turn)) continue;
-                if (motionAllowed(f) and (oldest == null or seg.start >= entries.len or entries[seg.start].Seq >= oldest.?)) {
+                if (!animate or (seg.parent_turn != 0 and s.turn_folds.contains(seg.parent_turn))) continue;
+                if (older and seg.start < seg.end and entries[seg.end - 1].Seq < oldest.?) {
+                    try s.history_arrivals.put(f.s.allocator, seg.key, null);
+                } else if (oldest == null or seg.start >= entries.len or entries[seg.start].Seq >= oldest.?) {
                     try s.arrival_times.put(f.s.allocator, seg.key, f.c.now);
                 }
             }
@@ -3544,6 +3558,26 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         }
     }
 
+    // Older messages enter from the top. Transform only their drawing, never
+    // the measured heights, scroll position or neighboring messages.
+    if (i < total and s.history_arrivals.count() != 0) {
+        const key = s.segments.items[i].key;
+        if (s.history_arrivals.getPtr(key)) |clock| {
+            if (folding_turn or c.instant_transition or c.paused()) {
+                _ = s.history_arrivals.remove(key);
+            } else if (r.y < c.layer.clip.bottom() and r.y + h > c.layer.clip.y and row_first_item < c.scene.items.items.len) {
+                if (clock.* == null) clock.* = c.now;
+                const age = c.now - clock.*.?;
+                if (age < 0.21) {
+                    const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(age / 0.21, 0, 1)));
+                    c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, (u - 1) * 6 * c.scale, 1, 1, 0, 0, 0.32 + 0.68 * u);
+                    s.history_moving = true;
+                    c.animate();
+                } else _ = s.history_arrivals.remove(key);
+            }
+        }
+    }
+
     // Incoming rows rise four DIP while fading in.
     if (!folding_turn) if (arrival_key) |ak| {
         if (s.arrival_times.get(ak)) |started| {
@@ -3948,11 +3982,15 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     }
     const key = b.keyId(b.id("chat.thread"), f.store.active_thread);
     if (s.thread != key) {
-        const switching = s.thread != null;
+        // Keep a live indicator visible on its initial mount and let an
+        // outgoing first message own its composer-to-bubble transition.
+        s.reveal_on_load = (s.thread != null or f.run == null) and
+            (s.launch == null or f.c.now - s.launch.?.submitted > 1.5);
         try s.list.setItemCount(0);
         s.list.setStickToBottom(true);
         s.thread = key;
-        s.reveal_start = if (switching and motionAllowed(f)) f.c.now else -10;
+        s.reveal_start = null;
+        s.history_arrivals.clearRetainingCapacity();
         s.tail_at = -10;
         s.tail_key = null;
         s.clearStreams(f.s.allocator);
@@ -4606,16 +4644,18 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         // pixels to its lens all the way down to the bottom of the card.
         const dock = f.s.compose.dock_rect;
         const paint_below = if (dock.isEmpty()) 0 else @max(0, @min(pane.bottom(), dock.bottom()) - r.bottom());
+        s.history_moving = false;
+        if (s.history_arrivals.count() != 0 and !motionAllowed(f)) s.history_arrivals.clearRetainingCapacity();
         try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{ .paint_below = paint_below });
         // The scroll offset includes wheel inertia, navigation and follow-tail
         // corrections. Keep all rows and the lens that reads them in paint order.
         // Without glass there is no later lens boundary to return to at rest.
-        if (p.glass_level <= 0.005 or (s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y))
+        if (s.history_moving or p.glass_level <= 0.005 or (s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y))
             c.scene.scroll_base = list_first_item;
         s.painted_scroll_y = s.list.scroll_y;
         // Thread switch reveal: 260ms easeOutCubic, opacity 0->1 + Y:+14->0.
-        if (s.reveal_start >= 0) {
-            const dt_rev = c.now - s.reveal_start;
+        if (s.reveal_start) |start| {
+            const dt_rev = c.now - start;
             if (dt_rev < 0.26 and motionAllowed(f)) {
                 const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(dt_rev / 0.26, 0, 1)));
                 // The rows move even when the scroll offset stays fixed.
@@ -4624,7 +4664,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 c.scene.applyPoseAndOpacity(list_first_item, list_first_clip, 0, (1 - u) * 14 * c.scale, 1, 1, 0, 0, u);
                 if (!c.paused()) c.animate();
             } else {
-                s.reveal_start = -10;
+                s.reveal_start = null;
             }
         }
         try b.chat_navigator.paint(f, r);
