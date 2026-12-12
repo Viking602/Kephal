@@ -423,6 +423,12 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
         const pill_r = rect(list_r.x + inset_x, pill_y, @max(0, list_r.w - 2 * inset_x), pill_h);
         // The list scissor crops the full pill and its shadow as a row scrolls out.
         if (!pill_r.intersect(list_r).isEmpty()) {
+            if ((try c.memory(y_id)).spring) |spring| {
+                if (spring.active) c.scene.moving_column = .{
+                    .first = c.scene.items.items.len,
+                    .right = @intFromFloat(@ceil(list_r.right() * c.scale)),
+                };
+            }
             try b.ui.glass.paintLiquidActivePill(c, pill_r, 8.5, alpha_val);
         }
     }

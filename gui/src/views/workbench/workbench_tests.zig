@@ -210,7 +210,11 @@ test "session reveal retains the backdrop through rapid switches and matches a f
                 try f.t.advance(16);
                 const split = ctx.scene.scroll_base orelse return error.MissingRevealBase;
                 try expect(split > 0 and split < ctx.scene.items.items.len);
-                try eq(split, ctx.cache.captured_prefix.items.len);
+                const retained = ctx.cache.captured_prefix.items.len;
+                if (ctx.scene.moving_column) |column| {
+                    // The gliding selection and the timeline share a foreground.
+                    try expect(retained >= column.first and retained < split);
+                } else try eq(split, retained);
                 try expect(renderer.valid_backdrop);
                 const item = ctx.scene.items.items[split].i;
                 try expect(item.params[3] > 0 and item.params[3] < 1);

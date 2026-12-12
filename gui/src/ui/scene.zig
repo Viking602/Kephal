@@ -122,6 +122,7 @@ pub const Scene = struct {
     // Boundary before a moving list. Retain the window chrome here while
     // scrolling, even when a later glass layer needs a new sample every frame.
     scroll_base: ?usize = null,
+    moving_column: ?struct { first: usize, right: i32 } = null,
     pub fn init(a: A, w: u32, h: u32, clear: Vec4) Scene {
         return .{ .a = a, .width = w, .height = h, .clear = clear };
     }
@@ -488,11 +489,58 @@ pub const Scene = struct {
         if (it.effect == 3) h.update(std.mem.asBytes(&s.waves.items[it.wave]));
         return h.final();
     }
+    // Render a moving sidebar and a scrolling or fading list in one pass.
+    // Reorder only disjoint columns, retaining paint order within each one.
+    // Split crossing shadows at a device-pixel boundary. Backdrop effects
+    // can read across that boundary and must use the original order.
+    fn partitionColumns(s: *Scene, a: A) !void {
+        const col = s.moving_column orelse return;
+        const end = s.scroll_base orelse return;
+        if (col.first >= end or col.right <= 0 or col.right >= s.width) return;
+        const old = s.items.items;
+        if (end >= old.len or old[old.len - 1].overlay_start != null) return;
+        const middle = old[col.first..end];
+        for (middle) |it| if (it.effect != 0 or it.overlay_start != null) return;
+        // Use frame scratch only. No new render target or retained texture.
+        var out: std.ArrayList(Item) = .empty;
+        try out.ensureTotalCapacity(a, old.len + middle.len);
+        try out.appendSlice(a, old[0..col.first]);
+        var clips: std.ArrayList(Clip) = .empty;
+        try clips.appendSlice(a, s.clips.items);
+        s.clips = clips;
+        s.a = a;
+        for ([_]bool{ false, true }) |left| {
+            for (middle) |source| {
+                const area = source.area.intersect(s.clipBounds(source.clip));
+                if (if (left) area.left >= col.right else area.right <= col.right) continue;
+                var it = source;
+                if (area.left < col.right and area.right > col.right) {
+                    s.active_clip = it.clip;
+                    const x = number(col.right);
+                    try s.pushClip(.{ if (left) 0 else x, 0, if (left) x else number(s.width) - x, number(s.height) }, 0);
+                    it.clip = s.active_clip;
+                }
+                out.appendAssumeCapacity(it);
+            }
+            if (!left) s.scroll_base = out.items.len;
+        }
+        try out.appendSlice(a, old[end..]);
+        s.items = out;
+    }
     pub fn render(s: *Scene, r: *R, c: *Cache, present: bool) !Mode {
         var arena = c.scratch.promote(c.allocator);
         _ = arena.reset(.retain_capacity);
         defer c.scratch = arena.state;
         const a = arena.allocator();
+        if (s.moving_column != null and s.scroll_base != null) {
+            var columns = s.*;
+            try columns.partitionColumns(a);
+            return columns.renderCached(a, r, c, present);
+        }
+        return s.renderCached(a, r, c, present);
+    }
+
+    fn renderCached(s: *Scene, a: A, r: *R, c: *Cache, present: bool) !Mode {
         const base = hash(hash(hash(0, s.clear), s.width), s.height);
         var full = base;
         var regions: ?u64 = null;
@@ -679,6 +727,17 @@ pub const Scene = struct {
         while (ancestor != none and s.clips.items[ancestor].radius == 0) {
             b.scissor = b.scissor.intersect(bounds(s.clips.items[ancestor].rect, 0));
             ancestor = s.clips.items[ancestor].parent;
+        }
+        // Translated content changes pixel phase every frame. When the whole
+        // visible clip is inside the opaque core of every rounded parent,
+        // evaluate the one remaining edge in the fragment shader. Keep all
+        // rectangular scissor bounds, including those above the rounded parent.
+        if (ancestor != none and i.transform0[3] != 0 and
+            i.transform0[0] == 1 and i.transform0[1] == 0 and i.transform1[0] == 0 and i.transform1[1] == 1 and
+            s.opaqueClips(ancestor, s.clipBounds(idx)))
+        {
+            b.scissor = b.scissor.intersect(s.clipBounds(idx));
+            ancestor = none;
         }
         if (ancestor == none) {
             if (clip.radius < 0) b.flags |= 1;
@@ -1104,6 +1163,62 @@ test "foreground restores translucent pixels in place across disjoint changes an
             try std.testing.expectEqual(0, r.copy_regions.items.len);
         }
         try expectWholePixels(&s, r, ref);
+    }
+}
+
+test "independent animated columns retain their base and split crossing shadows exactly" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 320, 200, 1);
+    defer r.close();
+    const reference = try R.open(null, 320, 200, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    var base: ?u64 = null;
+    for (0..10) |j| {
+        var s = Scene.init(a, 320, 200, .{ 0.1, 0.2, 0.5, 1 });
+        defer s.deinit();
+        try s.box(.{ 10, 10, 85, 180 }, 13, .{ 0.4, 0.2, 0.5, 1 });
+        s.moving_column = .{ .first = s.items.items.len, .right = 94 };
+        try s.pushClip(.{ 10, 10, 84, 180 }, 0);
+        try s.box(.{ 12, 20 + number(j) * 11.25, 82, 36 }, 11, .{ 1, 0.3, 0.1, 0.75 });
+        try s.popClip();
+        const stage: Rect = .{ 99, 10, 212, 180 };
+        try s.shadow(stage, 11, .{ 0.2, 0.1, 0.4, 0.6 }, 7, stage, false);
+        try s.box(stage, 11, .{ 0.6, 0.8, 0.9, 0.7 });
+        if (j == 9) try s.backdropBlur(.{ 85, 15, 135, 130 }, 8, 3);
+        s.scroll_base = s.items.items.len;
+        try s.box(.{ 110, 80 - number(j) * 2.5, 180, 40 }, 8, .{ 0.2, 0.5, 0.4, 0.6 });
+        _ = try s.render(r, &cache, false);
+        if (j == 0) base = cache.captured_content;
+        if (j < 9) {
+            try std.testing.expectEqual(base, cache.captured_content);
+            try std.testing.expectEqual(3, cache.captured_prefix.items.len);
+        } else try std.testing.expectEqual(s.scroll_base.?, cache.captured_prefix.items.len);
+        try expectWholePixels(&s, r, reference);
+    }
+}
+
+test "translated rounded content skips intermediate masks only inside opaque ancestors" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 240, 180, 1);
+    defer r.close();
+    const reference = try R.open(null, 240, 180, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    for ([_]f32{ 36.5, 21.125, 4.25, 38.125 }, 0..) |y, j| {
+        var s = Scene.init(a, 240, 180, .{ 0.2, 0.3, 0.4, 1 });
+        defer s.deinit();
+        try s.pushClip(.{ 8, 2, 185, 165 }, 0);
+        try s.pushClip(.{ 4, 4, 225, 170 }, 26);
+        try s.pushClip(.{ 5, y, 204, 44 }, 9);
+        try s.box(.{ 4, y - 3, 216, 50 }, 0, .{ 0.9, 0.1, 0.1, 0.65 });
+        s.applyPoseAndOpacity(0, 2, 0, 0.375, 1, 1, 0, 0, 0.75);
+        _ = try s.render(r, &cache, false);
+        try std.testing.expectEqual(j == 0 or j == 3, s.clips.items[2].mask == 0);
+        if (j == 0) try std.testing.expectEqual(0, r.resources.canvases.count());
+        try expectWholePixels(&s, r, reference);
     }
 }
 
