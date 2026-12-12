@@ -78,18 +78,20 @@ const ReplyIntro = struct {
         var opacity: f32 = 1;
         for (@max(start, 1)..total) |i| {
             const g = s.segments.items[i];
-            if (!g.activity_footer and !betweenSteps(s, g)) continue;
+            const thinking = g.kind == .reasoning and g.live;
+            if (!thinking and !g.activity_footer and !betweenSteps(s, g)) continue;
             const at = s.arrival_times.get(g.key) orelse continue;
             const e = f.store.timeline[g.start];
-            if (!g.omit_avatar or !b.same(e.Kind, "assistant")) continue;
+            if (!thinking and (!g.omit_avatar or !b.same(e.Kind, "assistant"))) continue;
             if (e.Attachments) |files| if (files.len != 0) continue;
             const prev = s.segments.items[i - 1];
             const step = prev.kind == .tools or prev.kind == .reasoning;
             const fold = if (step) s.turn_folds.get(prev.key) else null;
+            const duration: f64 = if (thinking) 0.24 else 0.18;
             const u: f32 = if (fold != null and !fold.?.open)
                 1 - s.turnFoldProgress(prev.key, false)
             else
-                @floatCast(b.core.motion.Easing.sample(.easeInOut, std.math.clamp((c.now - at) / 0.18, 0, 1)));
+                @floatCast(b.core.motion.Easing.sample(.easeInOut, std.math.clamp((c.now - at) / duration, 0, 1)));
             if (u >= 1) {
                 _ = s.arrival_times.remove(g.key);
                 continue;
@@ -98,7 +100,9 @@ const ReplyIntro = struct {
             const prose = full - semanticGap(f, s, i, total) - @as(f32, if (g.activity_footer) activity_height else 0);
             // A standalone indicator already owns its slot. A previous tool
             // heading stays behind, so the incoming footer needs its own slot.
-            const growth = if (step) prose + activity_slot else prose;
+            const growth = if (thinking)
+                (if (step) full else @max(0, full - activity_slot))
+            else if (step) prose + activity_slot else prose;
             hidden += @round(growth * (1 - u) * c.scale) / c.scale;
             if (step and source == null) source = prev.key;
             if (g.activity_footer) opacity = u;
@@ -166,6 +170,7 @@ const AgentSummary = struct {
 const TurnFold = struct {
     tween: b.core.motion.Tween,
     open: bool,
+    reasoning_limit: ?f32 = null,
 };
 const Segment = struct {
     kind: Kind = .entry,
@@ -470,6 +475,11 @@ pub const State = struct {
     fn turnFoldProgress(s: *const State, key: u64, want_open: bool) f32 {
         if (s.turn_folds.get(key)) |tf| return std.math.clamp(@as(f32, @floatCast(tf.tween.value)), 0, 1);
         return if (want_open) 1 else 0;
+    }
+
+    fn reasoningHeight(s: *const State, key: u64, full: f32, progress: f32) f32 {
+        const fold = s.turn_folds.get(key) orelse return full * progress;
+        return @min(full, fold.reasoning_limit orelse full) * progress;
     }
     pub fn init(a: std.mem.Allocator) !State {
         var list = b.core.virtual_list.VirtualList.init(a);
@@ -1705,7 +1715,15 @@ fn beginFold(f: *b.Frame, key: u64, open: bool, source: enum { automatic, header
     if (source == .header and tw.active) {
         tw.retargetProportional(target, dur, 0.08, .{ .cubicBezier = .{ .x1 = 0.32, .y1 = 0, .x2 = 0.28, .y2 = 1 } });
     }
-    try s.turn_folds.put(f.s.allocator, key, .{ .tween = tw, .open = open });
+    // A tool may arrive while the reasoning pacer is still revealing the
+    // next paragraph. Collapse from the visible height, never the unseen text.
+    var limit: ?f32 = null;
+    if (!open and source == .automatic) {
+        if (s.reply_wrap) |wrap| {
+            if (wrap.key == key) limit = wrap.visible(c.scale);
+        }
+    }
+    try s.turn_folds.put(f.s.allocator, key, .{ .tween = tw, .open = open, .reasoning_limit = limit });
     if (tw.active and !c.paused()) c.animate();
 }
 
@@ -2503,21 +2521,25 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
         const preview_shift = progress * 4;
         try c.label(rect(chevron.right() + 6 + preview_shift, r.y, @max(0, head.right() - chevron.right() - 8 - preview_shift), 24), title, 12, b.ui.theme.withAlpha(c.palette.text_subtle, c.palette.text_subtle[3] * opacity), false);
     }
-    if (progress < 0.001) return head.h;
+    if (progress <= 0.001) return head.h;
     const src = try reasoningSource(f, g);
     const p = try paced(f, g, src);
     const opts = render.ProseOptions{ .reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()), .line_height = 1.58 };
     const doc = try document(f, g.key, src[0..p.shown]);
-    const body = rect(r.x + 28.75, head.bottom() + 2, @max(1, r.w - 32.75), 0);
+    const body_gap = 2 * progress;
+    const body = rect(r.x + 28.75, head.bottom() + body_gap, @max(1, r.w - 32.75), 0);
     const font = @max(12, f.s.chat_font_size - 1.5);
     const ink = c.palette.text_muted;
     const first_body_item = c.scene.items.items.len;
     const first_body_clip = c.scene.clips.items.len;
     var height: f32 = 0;
-    if (progress < 0.999) {
-        const full_h = try render.paintProse(f, g.key, doc, body, false, &s.markdown, font, ink, opts);
-        try s.disclosure_heights.put(f.s.allocator, g.key, full_h);
-        height = progress * full_h;
+    const wrap_height = ReplyWrap.clipHeight(s, g.key, c.scale);
+    if (!open or progress < 1 or wrap_height != null) {
+        height = wrap_height orelse blk: {
+            const full_h = try render.paintProse(f, g.key, doc, body, false, &s.markdown, font, ink, opts);
+            try s.disclosure_heights.put(f.s.allocator, g.key, full_h);
+            break :blk s.reasoningHeight(g.key, full_h, progress);
+        };
         const clip = c.layer.clip;
         c.layer.clip = clip.intersect(rect(body.x, body.y, body.w, height));
         defer c.layer.clip = clip;
@@ -2543,7 +2565,7 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
             if (!c.paused()) c.animate();
         }
     }
-    return head.h + 2 + height;
+    return head.h + body_gap + height;
 }
 
 const UsageLine = struct {
@@ -3434,8 +3456,18 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
             return 20 * (1 - s.turnFoldProgress(cur.key, false));
         if (cur.kind == .turn) return 10;
         if (cur.kind == .tools and next.kind == .tools) return 2;
-        if ((cur.kind == .reasoning and next.kind == .tools) or (cur.kind == .tools and next.kind == .reasoning)) return 6;
-        if (cur.kind == .reasoning and next.kind == .entry) return 8;
+        const cross_step = (cur.kind == .reasoning and next.kind == .tools) or (cur.kind == .tools and next.kind == .reasoning);
+        if (cross_step or (cur.kind == .reasoning and next.kind == .entry)) {
+            const gap: f32 = if (cross_step) 6 else 8;
+            // The old tail had a 14 DIP margin. Fold it with the body instead
+            // of moving everything above it as soon as the next event arrives.
+            if (cur.superseded and cur.parent_turn == s.live_turn_key) {
+                const open = s.step_choice.get(cur.key) orelse (!f.s.auto_fold and cur.kind == .reasoning);
+                const progress = s.turnFoldProgress(cur.key, open);
+                return if (progress <= 0.001) gap else gap + (14 - gap) * progress;
+            }
+            return gap;
+        }
         if (cur.start < entries.len and inputEntry(entries[cur.start])) return 18;
     } else if (cur.kind == .turn) {
         return 10;
@@ -3572,6 +3604,8 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         } else if (b.same(e.Kind, "result") and (b.contains(e.Status, "fail") or b.contains(e.Status, "err") or b.contains(e.Status, "interrupt") or b.contains(e.Status, "cancel"))) {
             h = try paintRecoveryBar(f, key, r, e.RunID, e.Status, e.Text);
         } else if (segment.kind == .reasoning) {
+            // paintReasoning animates the body separately from its action strip.
+            if (segment.live and intro != null) arrival_key = null;
             const blocks_before = c.selection.state.blocks.items.len;
             h = try paintReasoning(f, segment, r);
             const src = try reasoningSource(f, segment);
@@ -4453,7 +4487,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
             const font = @max(12, f.s.chat_font_size - 1.5);
             const prose_h = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
             try s.disclosure_heights.put(f.s.allocator, g.key, prose_h);
-            h = 24 + 2 + prose_h * progress;
+            h = 24 + 2 * progress + s.reasoningHeight(g.key, prose_h, progress);
         }
         if (entry.Attachments) |files| {
             h += try attachments(f, b.keyId(g.key, "attachments"), rect(0, 0, width, 0), files, false, false);
@@ -4641,14 +4675,25 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                     .has_usage = false,
                     .kind = .reasoning,
                 };
-                if (!folding) if (s.measured_tail[slot_i]) |old| if (std.meta.eql(old, stamp)) continue;
+                const wrap = g.live and seg_idx + 1 == total and progress == 1 and !folding;
+                const cached = !folding and s.measured_tail[slot_i] != null and std.meta.eql(s.measured_tail[slot_i].?, stamp);
+                const have_wrap = s.reply_wrap != null and s.reply_wrap.?.key == g.key;
+                if (cached and (!wrap or (have_wrap and !s.reply_wrap.?.height.active))) continue;
                 var h: f32 = 24;
-                if (shows_body) {
+                if (cached and have_wrap) {
+                    h = s.reply_wrap.?.advance(f);
+                } else if (shows_body) {
                     const doc = try document(f, g.key, src[0..pacer_shown]);
                     const body_w = @max(1, width - 32.75);
                     const font = @max(12, f.s.chat_font_size - 1.5);
                     const prose_h = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
-                    h = 24 + 2 + prose_h * progress;
+                    if (wrap) {
+                        ReplyWrap.measure(s, stamp, prose_h, 26);
+                        h = s.reply_wrap.?.advance(f);
+                    } else {
+                        h = 24 + 2 * progress + s.reasoningHeight(g.key, prose_h, progress);
+                        if (have_wrap) s.reply_wrap = null;
+                    }
                 }
                 if (entry.Attachments) |files| {
                     h += try attachments(f, b.keyId(g.key, "attachments"), rect(0, 0, width, 0), files, false, false);
@@ -5210,11 +5255,15 @@ test "thinking completion auto-fold and live turn completion animate smoothly wi
     try std.testing.expect(work.timeline.turn_folds.contains(rk));
 
     // Mid-collapse (~115ms of 280ms): strictly between 0 and 1, row height shrinks smoothly!
+    var previous_h = open_h;
     for (0..7) |_| {
         now += 1.0 / 60.0;
         try t_inst.ctx.beginFrame(1000, 700, 1, now);
         _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
         _ = try t_inst.ctx.finishFrame(false);
+        const height = work.timeline.list.rowHeight(1);
+        try std.testing.expect(height <= previous_h + 0.01);
+        previous_h = height;
     }
     const mid_p = work.timeline.turnFoldProgress(rk, false);
     const mid_h = work.timeline.list.rowHeight(1);

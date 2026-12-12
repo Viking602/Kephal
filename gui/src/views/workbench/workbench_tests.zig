@@ -3282,6 +3282,44 @@ test "first live text keeps the standalone status anchored, including a reduced-
     try std.testing.expectApproxEqAbs(home.y, (try f.region(b.id("trace.stop"))).y, 1);
 }
 
+test "a live reasoning block opens and hands its margin to the reply without a first-frame jump" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.language = .zh_CN;
+    var rows: [19]b.p.Entry = undefined;
+    for (rows[0..16], 0..) |*entry, i| {
+        entry.* = .{ .Seq = @intCast(i + 1), .Kind = "assistant", .Text = "Earlier message." };
+    }
+    rows[16] = .{ .Seq = 17, .Kind = "input", .Text = "继续", .RunID = "run" };
+    rows[17] = .{ .Seq = 18, .Kind = "reasoning", .Text = "检查状态。\n\n检查输出。\n\n准备回复。", .Status = "streaming", .RunID = "run" };
+    rows[18] = .{ .Seq = 19, .Kind = "assistant", .Text = "检查完毕。", .Status = "streaming", .RunID = "run" };
+    try f.apply(rows[0..17], true, &.{});
+    try f.start();
+    try f.t.advance(500);
+    try f.t.frame();
+    const s = &f.state.timeline;
+    const home = try f.region(b.id("trace.stop"));
+    for ([_]usize{ 18, 19 }) |n| {
+        if (n == 19) rows[17].Status = "completed";
+        try f.apply(rows[0..n], true, &.{});
+        var largest: f64 = 0;
+        for (0..80) |step| {
+            const prev = s.list.scroll_y;
+            try f.t.advance(8);
+            const delta = @abs(s.list.scroll_y - prev);
+            if (step == 0) try expect(delta <= 1);
+            largest = @max(largest, delta);
+            try std.testing.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.2);
+            try eq(home.x, (try f.region(b.id("trace.stop"))).x);
+        }
+        std.debug.print("thinking {d} | largest movement {d:.2} DIP per 8 ms\n", .{ n, largest });
+        try expect(largest <= 6);
+    }
+    try std.testing.expectApproxEqAbs(home.y, (try f.region(b.id("trace.stop"))).y, 1);
+    try expectLabel(&f, rowRect(&f, s.segments.items.len - 1), "检查完毕。", 15, .regular);
+}
+
 test "streaming Chinese wraps smoothly while the live footer stays above the composer" {
     for ([_]f32{ 1, 1.5 }) |scale| {
         var f = try Fixture.init();
