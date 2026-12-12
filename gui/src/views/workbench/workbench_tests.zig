@@ -3346,7 +3346,7 @@ test "RTX 5070 reasoning slot and three-subagent live row keep MyGo geometry" {
     var loader = false;
     var arc_angle: f32 = 0;
     const c = f.t.ctx;
-    const loader_rect = c.pixels(rect(now.x + 7, now.y + 9, 14, 14));
+    const loader_rect = c.pixels(rect(now.x + 7, now.y + (now.h - 14) / 2, 14, 14));
     for (c.scene.items.items) |it| {
         const q = it.i.rect;
         if (!now.contains(.{ .x = q[0] + q[2] / 2, .y = q[1] + q[3] / 2 })) continue;
@@ -3364,11 +3364,12 @@ test "RTX 5070 reasoning slot and three-subagent live row keep MyGo geometry" {
     try expect(f.t.frameRequested() and c.next_wake_at == 0);
     const before = try f.t.readbackBGRA(a);
     defer a.free(before);
-    const signature_before = try signature(f.t, before, rect(now.x + 4, now.y + 6, 20, 20));
+    const slot = rect(now.x + 4, now.y + (now.h - 20) / 2, 20, 20);
+    const signature_before = try signature(f.t, before, slot);
     try f.t.advance(140);
     const after = try f.t.readbackBGRA(a);
     defer a.free(after);
-    try expect(signature_before != try signature(f.t, after, rect(now.x + 4, now.y + 6, 20, 20)));
+    try expect(signature_before != try signature(f.t, after, slot));
     for (c.scene.items.items) |it| {
         if (it.i.params[2] == 6 and it.i.rect[2] == 17.4) try expect(it.i.grad[2] != arc_angle);
     }
@@ -3380,7 +3381,7 @@ test "RTX 5070 reasoning slot and three-subagent live row keep MyGo geometry" {
     const waiting = try f.region(b.keyId(b.id("trace.now"), "run"));
     found = false;
     for (c.scene.items.items) |it| {
-        if (std.meta.eql(it.i.rect, c.pixels(rect(waiting.x + 13, waiting.y + 9, 14, 14))) and std.meta.eql(it.i.color, c.palette.wait_accent)) found = true;
+        if (std.meta.eql(it.i.rect, c.pixels(rect(waiting.x + 13, waiting.y + (waiting.h - 14) / 2, 14, 14))) and std.meta.eql(it.i.color, c.palette.wait_accent)) found = true;
     }
     try expect(found and !f.t.frameRequested() and c.next_wake_at == 0);
 }

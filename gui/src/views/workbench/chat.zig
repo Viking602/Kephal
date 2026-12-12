@@ -60,6 +60,74 @@ const ReplyWrap = struct {
     }
 };
 
+// One reveal edge for the live tail. A second event can arrive before the
+// first line is visible, so carry the unopened portion across row boundaries.
+// Full row heights stay cached. Only the list and the paint clip see the edge.
+const ReplyIntro = struct {
+    edge: usize,
+    source: ?u64,
+    visible_prose: f32,
+    opacity: f32,
+
+    fn layout(f: *b.Frame, start: usize, total: usize, hist_off: usize) ?ReplyIntro {
+        const s = &f.s.timeline;
+        const c = f.c;
+        if (total < 2 or s.arrival_times.count() == 0 or c.scheduler.reduce_motion or !motionAllowed(f)) return null;
+        var hidden: f32 = 0;
+        var source: ?u64 = null;
+        var opacity: f32 = 1;
+        for (@max(start, 1)..total) |i| {
+            const g = s.segments.items[i];
+            if (!g.activity_footer and !betweenSteps(s, g)) continue;
+            const at = s.arrival_times.get(g.key) orelse continue;
+            const e = f.store.timeline[g.start];
+            if (!g.omit_avatar or !b.same(e.Kind, "assistant")) continue;
+            if (e.Attachments) |files| if (files.len != 0) continue;
+            const prev = s.segments.items[i - 1];
+            const step = prev.kind == .tools or prev.kind == .reasoning;
+            const fold = if (step) s.turn_folds.get(prev.key) else null;
+            const u: f32 = if (fold != null and !fold.?.open)
+                1 - s.turnFoldProgress(prev.key, false)
+            else
+                @floatCast(b.core.motion.Easing.sample(.easeInOut, std.math.clamp((c.now - at) / 0.18, 0, 1)));
+            if (u >= 1) {
+                _ = s.arrival_times.remove(g.key);
+                continue;
+            }
+            const full = s.row_heights.get(g.key) orelse continue;
+            const prose = full - semanticGap(f, s, i, total) - @as(f32, if (g.activity_footer) activity_height else 0);
+            // A standalone indicator already owns its slot. A previous tool
+            // heading stays behind, so the incoming footer needs its own slot.
+            const growth = if (step) prose + activity_slot else prose;
+            hidden += @round(growth * (1 - u) * c.scale) / c.scale;
+            if (step and source == null) source = prev.key;
+            if (g.activity_footer) opacity = u;
+        }
+        if (hidden <= 0) return null;
+        c.animate();
+        var edge = total;
+        while (edge > start) {
+            edge -= 1;
+            const g = s.segments.items[edge];
+            const height = s.row_heights.get(g.key) orelse return null;
+            const visible = @max(0, height - hidden);
+            s.list.updateItemHeight(edge + hist_off, visible);
+            if (hidden <= height) {
+                const fits = edge + 1 == total and visible >= activity_slot;
+                const prose = if (s.reply_wrap) |wrap| wrap.visible(c.scale) else height - activity_slot;
+                return .{
+                    .edge = edge,
+                    .source = if (fits) null else source,
+                    .visible_prose = @max(0, prose - hidden),
+                    .opacity = opacity,
+                };
+            }
+            hidden -= height;
+        }
+        return null;
+    }
+};
+
 const ReplyMeasure = struct {
     shown: usize,
     revision: u64,
@@ -111,6 +179,9 @@ const Segment = struct {
     notes: usize = 0,
     duration_us: i64 = 0,
     live: bool = false,
+    // The run can still be active between the last token and the next step.
+    // Keep its status in the reply without treating settled Markdown as live.
+    activity_footer: bool = false,
     expandable: bool = false,
     omit_avatar: bool = false,
     /// A later item of the same live turn exists, so the auto rule folds this step.
@@ -319,9 +390,7 @@ pub const State = struct {
     queued_revision: ?u64 = null,
     queue_collapsed: bool = false,
     queue_edit: QueueEdit,
-    tail_key: ?u64 = null,
     tail_at: f64 = -10,
-    last_tail_paint: f64 = -10,
     morphs: std.AutoHashMapUnmanaged(u64, TextMorph) = .empty,
     latest: ?usize = null,
     live_agents: AgentSummary = .{},
@@ -366,6 +435,7 @@ pub const State = struct {
     rows_painted: usize = 0,
     measured_tail: [3]?ReplyMeasure = @splat(null),
     reply_wrap: ?ReplyWrap = null,
+    reply_intro: ?ReplyIntro = null,
     row_keys: std.ArrayList(u64) = .empty,
     segment_keys_dirty: bool = true,
     row_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
@@ -938,12 +1008,16 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             const last = entries[tail.end - 1];
             tail.live = tail.kind == .tools or ((tail.kind == .reasoning or b.same(last.Kind, "assistant")) and Status.from(last, true) == .running and timestamp(last.EndedAt) == null);
             if (tail.live and tail.kind != .tools) s.markdown.streaming_key = tail.key;
-            s.show_now = !tail.live or s.live_collapsed.contains(header.key);
+            const collapsed = s.live_collapsed.contains(header.key);
+            tail.activity_footer = !collapsed and tail.kind == .entry and b.same(last.Kind, "assistant") and
+                (tail.live or s.approvals.items.len == 0);
+            s.show_now = collapsed or (!tail.live and !tail.activity_footer);
         } else s.show_now = true;
         for (body[0..body.len -| 1]) |g| {
             const old = try s.superseded_steps.getOrPut(a, g.key);
             // A step that the person saw open folds with the turn fold animation.
-            if (!old.found_existing and f.s.auto_fold and s.known_entries.contains(g.key) and !s.step_choice.contains(g.key))
+            const was_reply = g.kind == .entry and b.same(entries[g.start].Kind, "assistant");
+            if (!old.found_existing and (f.s.auto_fold or was_reply) and s.known_entries.contains(g.key) and !s.step_choice.contains(g.key))
                 try startTurnFold(f, g.key, false);
         }
         const want_open = !s.live_collapsed.contains(header.key);
@@ -1214,11 +1288,6 @@ fn segments(f: *b.Frame) !usize {
             }
         };
     }
-    const tail_key = if (s.show_now and s.latest != null) entryKey(f.store.active_thread, entries[s.latest.?]) else null;
-    if (tail_key != s.tail_key) {
-        s.tail_key = tail_key;
-        s.tail_at = if (s.known_seeded and motionAllowed(f)) f.c.now else -10;
-    }
     if (prepended > 0) try s.prependRows(prepended);
     s.first_seq = if (entries.len > 0) entries[0].Seq else null;
     // Selection clears the timeline before the asynchronous snapshot arrives.
@@ -1427,8 +1496,8 @@ fn subagentChip(f: *b.Frame, key: u64, area: b.R, summary: AgentSummary) !b.R {
 
 fn liveActions(f: *b.Frame, head: b.R) !b.R {
     const sw = try stopWidth(f);
-    try stop(f, rect(head.right() - sw, head.y + (head.h - 22) / 2, sw, 22));
-    const area = rect(head.x, head.y, @max(0, head.w - sw - 4), head.h);
+    try stop(f, rect(head.right() - sw - 6, head.y + (head.h - 22) / 2, sw, 22));
+    const area = rect(head.x, head.y, @max(0, head.w - sw - 10), head.h);
     const s = &f.s.timeline;
     return subagentChip(f, b.keyId(b.id("trace.subagents"), f.run.?.ID), area, s.live_agents);
 }
@@ -1463,11 +1532,10 @@ fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight:
             m.previous = null;
         }
     }
-    const area = rect(r.x, r.y + 2.5 * (1 - progress), r.w, r.h);
     const color = b.ui.theme.withAlpha(ink, ink[3] * progress);
     if (shimmer and moving) {
-        try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), area, text, size, weight, color, c.palette.run_accent, true);
-    } else try c.labelWeight(area, text, size, weight, color, false);
+        try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), r, text, size, weight, color, c.palette.run_accent, true);
+    } else try c.labelWeight(r, text, size, weight, color, false);
 }
 
 fn avatarStrip(f: *b.Frame, x: *f32, area: b.R, item: Activity, moving: bool) !void {
@@ -1488,18 +1556,22 @@ fn traceDetail(f: *b.Frame, key: u64, x: f32, head: b.R, item: Activity, size: f
     try traceText(f, b.keyId(key, "detail"), rect(x + 15, head.y, head.right() - x - 15, head.h), item.detail, size, .regular, f.c.palette.text_subtle, moving, false);
 }
 
-fn liveStatus(f: *b.Frame, key: u64, head: b.R, standalone: bool) !void {
+const activity_height = 26;
+const activity_slot = activity_height + 14;
+
+fn liveStatus(f: *b.Frame, head: b.R, standalone: bool) !void {
     const c = f.c;
+    const key = b.keyId(b.id("trace.now.label"), f.run.?.ID);
+    if (standalone) try c.region(b.keyId(b.id("trace.now"), f.run.?.ID), head, false, .default);
     const item = try tailActivity(f);
     const waiting = item.phase == .approval or item.phase == .confirm or !b.isAnimatingRun(f, f.run);
     const leading: f32 = if (waiting) 10 else 4;
-    const area = try liveActions(f, head.inset(.{ .left = leading, .right = 6 }));
+    const area = try liveActions(f, head.inset(.{ .left = leading }));
     if (waiting) try c.box(rect(head.x, head.y, 2, head.h), 0, c.palette.wait_accent);
     const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
     try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 14, glyph, !waiting);
-    _ = standalone;
     const weight: w.FontWeight = .medium;
-    const width = @min(@max(0, area.w - 28), 2 + try b.textWidth(c, item.verb, 12.5, weight));
+    const width = @min(@max(0, area.w - 28), 2 + try b.tnumWidth(c, item.verb, 12.5, weight));
     const lead = rect(area.x + 28, area.y, width, area.h);
     try traceText(f, key, lead, item.verb, 12.5, weight, if (waiting) c.palette.wait_accent else c.palette.text_muted, !waiting, true);
     var x = lead.right();
@@ -1535,7 +1607,7 @@ fn toolRowsHeight(f: *b.Frame, g: Segment) f32 {
 
 fn toolHeight(f: *b.Frame, g: Segment) f32 {
     const s = &f.s.timeline;
-    const header = if (g.live) 26 * statusProgress(f, g) else 26;
+    const header = if (g.live) activity_height * statusProgress(f, g) else activity_height;
     const fold = s.turnFoldProgress(g.key, stepOpen(f, g));
     if (fold <= 0.001) return header;
     return header + (toolRowsHeight(f, g) + (s.disclosure_heights.get(g.key) orelse 0)) * fold;
@@ -1544,11 +1616,8 @@ fn toolHeight(f: *b.Frame, g: Segment) f32 {
 fn statusProgress(f: *b.Frame, group: ?Segment) f32 {
     const c = f.c;
     const s = &f.s.timeline;
-    const at = if (group) |g| s.arrival_times.get(g.key) orelse -10 else s.tail_at;
-    const duration: f64 = if (group != null) 0.28 else 0.24;
-    const raw = std.math.clamp((c.now - at) / duration, 0, 1);
-    const inherited = group != null and s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
-    if (raw >= 1 or c.scheduler.reduce_motion or !motionAllowed(f) or inherited or (group != null and (s.step_choice.get(group.?.key) orelse false))) return 1;
+    const raw = std.math.clamp((c.now - s.tail_at) / 0.24, 0, 1);
+    if (raw >= 1 or c.scheduler.reduce_motion or !motionAllowed(f) or (group != null and (s.step_choice.get(group.?.key) orelse false))) return 1;
     return @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw));
 }
 
@@ -1560,7 +1629,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
         if (group) |g| _ = s.arrival_times.remove(g.key);
         return if (group) |g| toolSegment(f, g, r) else nowLine(f, r);
     }
-    const height = if (group) |g| toolHeight(f, g) else 32 * u;
+    const height = if (group) |g| toolHeight(f, g) else activity_height * u;
     const clip = c.layer.clip;
     c.layer.clip = clip.intersect(rect(r.x, r.y, r.w, height));
     defer c.layer.clip = clip;
@@ -1577,10 +1646,8 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
 }
 
 fn nowLine(f: *b.Frame, r: b.R) !f32 {
-    const head = rect(r.x, r.y, r.w, 32);
-    try f.c.region(b.keyId(b.id("trace.now"), f.run.?.ID), head, false, .default);
-    try liveStatus(f, b.keyId(b.id("trace.now.label"), f.run.?.ID), head, true);
-    if (!head.intersect(f.c.layer.clip).isEmpty()) f.s.timeline.last_tail_paint = f.c.now;
+    const head = rect(r.x, r.y, r.w, activity_height);
+    try liveStatus(f, head, true);
     return head.h;
 }
 
@@ -1749,37 +1816,39 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
 fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
-    const strip = rect(r.x, r.y, r.w, 26);
-    var head = if (g.live) try liveActions(f, strip) else strip;
-    if (g.subagents.total > 0 and (!g.live or g.subagents.total != s.live_agents.total))
+    const strip = rect(r.x, r.y, r.w, activity_height);
+    const active = g.live or (s.reply_intro != null and s.reply_intro.?.source == g.key);
+    var head = if (active) try liveActions(f, strip.inset(.{ .left = 4 })) else strip;
+    if (g.subagents.total > 0 and (!active or g.subagents.total != s.live_agents.total))
         head = try subagentChip(f, b.keyId(g.key, "subagents"), head, g.subagents);
     const hit = try c.control(g.key, head, true);
     if (hit.clicked) try chooseStep(f, g);
     const open = stepOpen(f, g);
     // prepare() steps the fold tween, so the paint and the tail measure read the same value.
     const progress = s.turnFoldProgress(g.key, open);
-    const icon = rect(r.x + 2, r.y + 3, 20, 20);
+    const icon = rect(if (active) head.x else head.x + 2, head.y + 3, 20, 20);
     const count = try countLabel(f, .tools, g.calls);
-    const item: Activity = if (g.live) try tailActivity(f) else .{ .phase = .tool_shell, .verb = count };
-    const label = if (g.live) item.verb else count;
+    const item: Activity = if (active) try tailActivity(f) else .{ .phase = .tool_shell, .verb = count };
+    const label = item.verb;
     const moving = b.isAnimatingRun(f, f.run) and item.phase != .approval and item.phase != .confirm;
-    if (g.live) {
+    if (active) {
         const post_thinking = item.phase == .thinking and g.calls > 0;
         const glyph: w.IconId = if (!moving) .clock else if (item.phase == .thinking and !post_thinking) .brain else .loader;
         const size: f32 = if (glyph != .loader) 13.5 else if (post_thinking) 12.5 else 13;
         try b.live_shimmer.paintActivity(f, icon, size, glyph, moving);
     } else try b.live_shimmer.paintGlyph(c, .wrench, icon.inset(.all(3.25)), c.palette.icon_muted);
     const bar = rect(head.x, head.y, head.w - 18, head.h);
-    const width = @min(@max(0, bar.w - 28), 2 + try b.tnumWidth(c, label, 12.5, b.weight(450)));
-    const lead = rect(r.x + 28, r.y, width, 26);
-    if (g.live) try traceText(f, b.keyId(b.id("trace.now.label"), f.run.?.ID), lead, label, 12.5, b.weight(450), if (moving) c.palette.text_muted else c.palette.wait_accent, moving, true) else try b.composer.drawTnumLabel(c, lead, label, 12.5, b.weight(450), false, c.palette.text_muted);
+    const weight: w.FontWeight = if (active) .medium else b.weight(450);
+    const width = @min(@max(0, bar.w - 28), 2 + try b.tnumWidth(c, label, 12.5, weight));
+    const lead = rect(head.x + 28, head.y, width, head.h);
+    if (active) try traceText(f, b.keyId(b.id("trace.now.label"), f.run.?.ID), lead, label, 12.5, weight, if (moving) c.palette.text_muted else c.palette.wait_accent, moving, true) else try b.composer.drawTnumLabel(c, lead, label, 12.5, weight, false, c.palette.text_muted);
     var x = lead.right();
-    if (g.live) {
+    if (active) {
         try avatarStrip(f, &x, bar, item, moving);
         try meta(f, &x, bar, count, c.palette.text_muted);
         if (g.edits > 0) try meta(f, &x, bar, try countLabel(f, .edits, g.edits), c.palette.text_muted);
     }
-    if (g.live and !open and item.detail.len != 0 and bar.right() - x > 40) {
+    if (active and !open and item.detail.len != 0 and bar.right() - x > 40) {
         try traceDetail(f, g.key, x, bar, item, 11.5, moving);
         x += @min(bar.right() - x, 15 + try b.textWidth(c, item.detail, 11.5, .regular));
     }
@@ -2298,7 +2367,8 @@ test "live and settled replies share turn branding and both subagent chips open 
     try std.testing.expectEqual(16, (try View.region(t, turnKey("thread", "run"))).y);
     try std.testing.expectEqualStrings("claude", assistantRuntime(&frame, "Assistant"));
     try std.testing.expectEqualStrings("codex", assistantRuntime(&frame, "OpenAI"));
-    try std.testing.expect(s.show_now and s.live_agents.total == 1 and s.live_agents.running == 1);
+    _ = try View.region(t, b.keyId(b.id("trace.now"), "run"));
+    try std.testing.expect(s.live_agents.total == 1 and s.live_agents.running == 1);
     try std.testing.expectEqualStrings("Verifier · Step 3", (try tailActivity(&frame)).detail);
     for (s.segments.items) |g| if (g.kind == .entry) try std.testing.expect(g.omit_avatar);
     try View.click(t, b.keyId(b.id("trace.subagents"), "run"));
@@ -2404,7 +2474,8 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
     const strip = rect(r.x, r.y, r.w, 24);
-    const head = if (g.live) try liveActions(f, strip) else strip;
+    const handoff = s.reply_intro != null and s.reply_intro.?.source == g.key;
+    const head = if (g.live or handoff) try liveActions(f, strip) else strip;
     const hit = try c.control(g.key, head, true);
     if (hit.clicked) try chooseStep(f, g);
     const open = stepOpen(f, g);
@@ -3346,6 +3417,10 @@ fn checkAnnotationContextClick(f: *b.Frame, key: u64, row_rect: b.R, e: b.p.Entr
     }
 }
 
+fn betweenSteps(s: *const State, g: Segment) bool {
+    return g.kind == .entry and g.superseded and g.parent_turn == s.live_turn_key;
+}
+
 fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     const entries = f.store.timeline;
     if (i >= total) return 14;
@@ -3353,6 +3428,10 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     if (i + 1 < total) {
         const next = s.segments.items[i + 1];
         if (next.start < entries.len and inputEntry(entries[next.start])) return 28;
+        // A new tool takes over the reply's status line. Open the normal
+        // 6 + 14 DIP after the text gradually, including during a token fade.
+        if (betweenSteps(s, cur) and b.same(entries[cur.start].Kind, "assistant"))
+            return 20 * (1 - s.turnFoldProgress(cur.key, false));
         if (cur.kind == .turn) return 10;
         if (cur.kind == .tools and next.kind == .tools) return 2;
         if ((cur.kind == .reasoning and next.kind == .tools) or (cur.kind == .tools and next.kind == .reasoning)) return 6;
@@ -3427,18 +3506,24 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         s.rows_painted -= 1;
         return; // End padding inside the clipped timeline.
     }
+    const intro = if (i < total and s.reply_intro != null and i >= s.reply_intro.?.edge) s.reply_intro else null;
+    if (intro) |opening| {
+        if (i > opening.edge or r.h <= 0) return;
+        if (opening.source != null and (s.segments.items[i].activity_footer or s.segments.items[i].live)) return;
+    }
+    const partial = intro != null and !s.segments.items[i].activity_footer;
     const turn_fold_p: f32 = if (i < total and s.segments.items[i].parent_turn != 0)
         s.turnFoldProgress(s.segments.items[i].parent_turn, true)
     else
         1.0;
     const folding_turn = turn_fold_p < 1;
     const old_hit_clip = c.layer.hit_clip;
-    if (folding_turn) {
+    if (folding_turn or partial) {
         const visible = rect(row_rect.x, r.y, row_rect.w, r.h);
         try c.scene.pushClip(c.pixels(visible), 0);
         c.layer.hit_clip = c.layer.hitClip().intersect(visible);
     }
-    defer if (folding_turn) {
+    defer if (folding_turn or partial) {
         c.layer.hit_clip = old_hit_clip;
         c.scene.popClip() catch unreachable;
     };
@@ -3512,7 +3597,11 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             }
             const body = rect(r.x, r.y + h, r.w, 0);
             const reveal = if (pstream) |pacer| revealFor(f, pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
-            if (ReplyWrap.clipHeight(s, key, c.scale)) |visible| {
+            const clip_h = if (intro != null and segment.activity_footer)
+                intro.?.visible_prose
+            else
+                ReplyWrap.clipHeight(s, key, c.scale);
+            if (clip_h) |visible| {
                 // Clip text and controls to the space opened above the live status.
                 const clip = c.layer.clip;
                 c.layer.clip = clip.intersect(rect(clip.x, clip.y, clip.w, @max(0, body.y + visible - clip.y)));
@@ -3524,11 +3613,17 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             } else {
                 h += try render.paintProse(f, key, doc, body, true, &s.markdown, f.s.chat_font_size, p.text, .{ .reveal = reveal });
             }
-            if (segment.live) {
-                try liveStatus(f, b.keyId(key, "live.status"), rect(r.x, r.y + h, r.w, 26), false);
-                h += 26;
+            if (segment.activity_footer) {
+                // Only prose arrives. Never transform the status or move its
+                // pixels away from the interrupt control's hit rectangle.
+                arrival_key = null;
+                if (intro) |opening| {
+                    c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, 0, 1, 1, 0, 0, opening.opacity);
+                } else _ = s.arrival_times.remove(key);
+                try liveStatus(f, rect(r.x, r.y + h, r.w, activity_height), !segment.live);
+                h += activity_height;
             }
-            if (!segment.live and !revealing) {
+            if (!segment.live and !segment.activity_footer and !revealing) {
                 const footer_y = r.y + h + 2;
                 var footer_h: f32 = 0;
                 if (s.markdown.streaming_key != key) if (s.usage.get(segment.start)) |i_usage| {
@@ -3542,7 +3637,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 const branch: ?@TypeOf(copy) = if (e.ID.len > 0 and f.thread.ID.len > 0) try c.control(w.childId(key, b.id("message.branch")), branch_rect, true) else null;
                 if (branch) |bh| if (bh.clicked) try emitBranch(f, e.ID, null, null);
                 const copied = try render.copyFeedback(c, &s.markdown, copy_id, copy.clicked);
-                if (footer_h > 0) h += @max(footer_h, 24) else if (!segment.live) h += 6;
+                if (footer_h > 0) h += @max(footer_h, 24) else if (!assistant or !betweenSteps(s, segment)) h += 6;
                 const hover_bounds = rect(r.x, r.y, r.w, h + 24);
                 const branch_focused = if (branch) |bh| bh.focused else false;
                 const show_copy = copied or (c.layout.focus_trap == null and hover_bounds.contains(c.pointer)) or (c.focus_visible and (copy.focused or branch_focused));
@@ -3617,12 +3712,15 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 const op: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, std.math.clamp(dt_arr / 0.18, 0, 1)));
                 c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, (1 - op) * 4 * c.scale, 1, 1, 0, 0, op);
                 if (!c.paused()) c.animate();
-            } else if (i >= total or s.segments.items[i].kind != .reasoning or dt_arr >= 0.24 or !motionAllowed(f)) {
+            } else if (!(s.reply_intro != null and i < total and betweenSteps(s, s.segments.items[i])) and
+                (i >= total or s.segments.items[i].kind != .reasoning or dt_arr >= 0.24 or !motionAllowed(f)))
+            {
                 _ = s.arrival_times.remove(ak);
             }
         }
     };
 
+    if (intro != null) return;
     const row_gap: f32 = if (i >= now_end and i < queue_end)
         (if (i + 1 < queue_end) @as(f32, 10) else @as(f32, 6))
     else
@@ -4023,7 +4121,8 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.reveal_start = null;
         s.history_arrivals.clearRetainingCapacity();
         s.tail_at = -10;
-        s.tail_key = null;
+        s.reply_intro = null;
+        s.reply_wrap = null;
         s.clearStreams(f.s.allocator);
         s.known_seeded = false;
         s.known_entries.clearRetainingCapacity();
@@ -4073,7 +4172,9 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     var history_anchor: ?Anchor = null;
     const active_key = if (f.run) |run| turnKey(f.store.active_thread, run.ID) else null;
     if (s.run_key != active_key) {
-        s.last_tail_paint = -10;
+        // The run owns the status animation. Replacing its standalone line
+        // with a tool header or reply footer must not replay the entrance.
+        s.tail_at = if (s.known_seeded and motionAllowed(f) and !f.c.scheduler.reduce_motion) f.c.now else -10;
         s.header_start = f.c.workbench_time;
         s.observed_start = f.c.now;
         s.displayed_seconds = 0;
@@ -4249,9 +4350,9 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
                 s.list.updateItemHeight(idx, known + row_top);
             } else {
                 const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
-                    26 + semanticGap(f, s, i, total)
+                    activity_height + semanticGap(f, s, i, total)
                 else if (s.show_now and i >= recovery_end and i < now_end)
-                    32 + 14
+                    activity_slot
                 else
                     44;
                 s.list.updateItemHeight(idx, snapHeight(sc, est) + row_top);
@@ -4361,13 +4462,13 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
     }
     if (g.kind == .entry) {
         if (b.same(entry.Kind, "changes") or b.same(entry.Kind, "diagnostic") or b.same(entry.Kind, "hook") or b.same(entry.Kind, "result")) return null;
-        if (g.live or s.streams.contains(g.key)) return null;
+        if (g.live or g.activity_footer or s.streams.contains(g.key)) return null;
         const doc = try document(f, g.key, b.fallback(entry.Text, entry.Title));
         const area = rect(0, 0, width, 0);
         var h: f32 = if (!g.omit_avatar) 28 else 0;
         h += try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
         const has_usage = s.markdown.streaming_key != g.key and s.usage.contains(g.start);
-        h += if (has_usage) @as(f32, 24) else 6;
+        if (has_usage) h += 24 else if (!b.same(entry.Kind, "assistant") or !betweenSteps(s, g)) h += 6;
         if (entry.Attachments) |files| {
             h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
         }
@@ -4481,6 +4582,14 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
     const c = f.c;
     const hist_off: usize = @intFromBool(s.history_slot);
 
+    if (s.reply_intro) |intro| {
+        // Restore the measured heights before applying a new moving edge.
+        var i = @max(intro.edge, total -| s.measured_tail.len);
+        while (i < total and i - intro.edge < s.measured_tail.len) : (i += 1) {
+            if (s.row_heights.get(s.segments.items[i].key)) |height| s.list.updateItemHeight(i + hist_off, height);
+        }
+        s.reply_intro = null;
+    }
     if (s.reply_wrap) |wrap| {
         if (!s.list.following_bottom or total == 0 or s.segments.items[total - 1].key != wrap.key) s.reply_wrap = null;
     }
@@ -4495,7 +4604,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
             const is_assistant = g.kind == .entry and b.same(entry.Kind, "assistant");
             const is_tools = g.kind == .tools;
             if (!is_reasoning and !is_assistant and !is_tools) continue;
-            if (is_assistant and !g.live and g.key != s.markdown.streaming_key and !s.streams.contains(g.key)) continue;
+            if (is_assistant and !g.activity_footer and g.key != s.markdown.streaming_key and !s.streams.contains(g.key)) continue;
 
             const list_idx = seg_idx + hist_off;
             const row_top: f32 = if (list_idx == 0) top_pad else 0;
@@ -4551,7 +4660,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
             } else {
                 const pacer = try paced(f, g, entry.Text);
                 const revealing = pacer.active(c.now);
-                const has_usage = !g.live and !revealing and s.markdown.streaming_key != g.key and s.usage.contains(g.start);
+                const has_usage = !g.live and !g.activity_footer and !revealing and s.markdown.streaming_key != g.key and s.usage.contains(g.start);
                 const stamp = ReplyMeasure{
                     .shown = pacer.shown,
                     .revision = f.store.dirty_chat,
@@ -4559,7 +4668,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                     .width = width,
                     .font_size = f.s.chat_font_size,
                     .scale = c.scale,
-                    .live = g.live,
+                    .live = g.activity_footer,
                     .revealing = revealing,
                     .omit_avatar = g.omit_avatar,
                     .open = true,
@@ -4570,7 +4679,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 };
                 const cached = if (s.measured_tail[slot_i]) |old| std.meta.eql(old, stamp) else false;
                 // A completed run may still have paced text waiting to appear.
-                const at_tail = seg_idx + 1 == total and (g.live or revealing);
+                const at_tail = seg_idx + 1 == total and (g.activity_footer or revealing);
                 if (cached and !at_tail) continue;
                 const measured = if (cached and s.reply_wrap != null) blk: {
                     // Advance on animation-only frames without laying out Markdown again.
@@ -4581,8 +4690,10 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                     const area = rect(0, 0, width, 0);
                     const prose = try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
                     var extra: f32 = if (!g.omit_avatar) 28 else 0;
-                    if (g.live) extra += 26;
-                    if (!g.live and !revealing) extra += if (has_usage) @as(f32, 24) else 6;
+                    if (g.activity_footer) extra += activity_height;
+                    if (!g.live and !g.activity_footer and !revealing) {
+                        if (has_usage) extra += 24 else if (!betweenSteps(s, g)) extra += 6;
+                    }
                     if (entry.Attachments) |files| {
                         extra += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
                     }
@@ -4599,13 +4710,14 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 s.measured_tail[slot_i] = stamp;
             }
         }
+        s.reply_intro = ReplyIntro.layout(f, start_seg, total, hist_off);
     }
 
     if (s.show_now and f.run != null) {
         const now_i = recovery_end;
         const now_idx = now_i + hist_off;
         const row_top: f32 = if (now_idx == 0) top_pad else 0;
-        const now_h = 32 * statusProgress(f, null);
+        const now_h = activity_height * statusProgress(f, null);
         const content_h = snapHeight(c.scale, now_h + 14);
         const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, recovery_end, now_end, queue_end);
         try s.row_heights.put(f.s.allocator, nk, content_h);
