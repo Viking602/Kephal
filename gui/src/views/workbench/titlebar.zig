@@ -104,7 +104,7 @@ fn branchChip(f: *b.Frame, r: b.R, label: []const u8, open: bool) !bool {
     else
         .{ 0, 0, 0, 0 };
     try c.border(r, 13, fill, bd, 1);
-    if (s.branches_loading and s.branch_head == null and !open) {
+    if (s.branches_loading and s.branch_head == null) {
         try b.live_shimmer.paintSpinningLoader(f, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted, f.store.connected);
     } else {
         try c.icon(.git_branch, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted);
@@ -667,7 +667,9 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
                 s.chrome.branch_open = !s.chrome.branch_open;
                 if (s.chrome.branch_open) {
                     try s.chrome.branch_search.setText("");
-                    try f.emit(.{ .refresh_branches = .{ .thread_id = f.thread.ID, .project_id = f.project.ID } });
+                    if (!s.branches_loading and ((s.branch_head == null and s.branches.len == 0) or s.branches_error.len > 0)) {
+                        try f.emit(.{ .refresh_branches = .{ .thread_id = f.thread.ID, .project_id = f.project.ID } });
+                    }
                 }
                 c.requestFrame();
             }

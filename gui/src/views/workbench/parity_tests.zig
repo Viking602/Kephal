@@ -243,7 +243,7 @@ test "titlebar branch switcher, plugin badges, updater pill and subheader teleme
     // Branch switcher checkout & create branch
     try f.click(b.id("branch.picker"));
     try expect(f.state.chrome.branch_open);
-    try expect(f.hasAction(.refresh_branches) != null);
+    try expect(f.hasAction(.refresh_branches) == null);
     try f.click(b.w.childId(b.id("branch.opt"), 1));
     const co = f.hasAction(.checkout_branch) orelse return error.MissingCheckout;
     try strings("feat/parity", co.checkout_branch.branch);

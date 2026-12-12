@@ -29,16 +29,40 @@ test "live Git HEAD alone drives the branch chip, selection, copy and checkout" 
     f.state.branches = &branches;
     f.state.branch_head = b.p.GitHead.resolve("feat/zui-gui", false, "177b64e", &branches);
     try f.start();
-    try expectFontLabel(&f, try f.region(b.id("branch.picker")), "feat/zui-gui", 11.5, b.weight(560), true);
+    const picker = try f.region(b.id("branch.picker"));
+    const header = b.keyId(b.id("side.project"), "p");
+    try expectFontLabel(&f, picker, "feat/zui-gui", 11.5, b.weight(560), true);
+    try expectFontLabel(&f, try f.region(header), "feat/zui-gui", 11, .regular, true);
+    try f.click(header);
+    try f.t.advance(210);
+    try eq(picker, try f.region(b.id("branch.picker")));
+    try expectFontLabel(&f, try f.region(header), "feat/zui-gui", 11, .regular, true);
     try f.click(b.id("branch.picker"));
-    try expect((try f.one()) == .refresh_branches);
+    try eq(@as(usize, 0), f.actions.len);
     try f.t.advance(210);
     try expectFontLabel(&f, try f.region(b.w.childId(b.id("branch.opt"), 0)), "feat/zui-gui", 12, b.weight(620), true);
     try expectFontLabel(&f, try f.region(b.w.childId(b.id("branch.opt"), 1)), "main", 12, b.weight(500), true);
+    try f.click(b.id("branch.refresh"));
+    try expect((try f.one()) == .refresh_branches);
+    f.state.branches_loading = true;
+    try f.t.frame();
+    try eq(picker, try f.region(b.id("branch.picker")));
+    try expectFontLabel(&f, picker, "feat/zui-gui", 11.5, b.weight(560), true);
+    f.state.branches_loading = false;
     try f.click(b.id("branch.copy"));
     try strings("feat/zui-gui", (try f.one()).copy_text);
     try f.click(b.w.childId(b.id("branch.opt"), 1));
     try strings("main", (try f.one()).checkout_branch.branch);
+}
+
+test "opening the branch menu during the initial query never duplicates it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.apply(&.{}, false, &.{});
+    f.state.branches_loading = true;
+    try f.start();
+    try f.click(b.id("branch.picker"));
+    try expect(f.state.chrome.branch_open and f.actions.len == 0);
 }
 
 test "branch resolution distinguishes detached, remote, unborn and conflicting refs" {

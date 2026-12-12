@@ -721,21 +721,23 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             const text_x = hdr_r.x + 31;
             const avail_w = @max(0, hdr_r.right() - text_x - 6 - spin_reserve);
             // A dedicated session worktree can be on a different branch from its project.
-            const in_project = b.same(project.ID, f.project.ID) and (f.thread.Worktree.len == 0 or b.same(f.thread.Worktree, project.Path));
+            const in_project = b.same(project.ID, f.project.ID) and (f.thread.Worktree.len == 0 or b.app.store.sameWorkspacePath(f.thread.Worktree, project.Path));
             const branch = if (in_project and f.s.branch_head != null) f.s.branch_head.?.name else std.mem.trim(u8, project.Branch, " \t\r\n");
             const show_branch = branch.len > 0 and !b.same(branch, name) and avail_w > 64;
             const name_full_w = try b.textWidth(c, name, 13.5, .medium);
-            var branch_w: f32 = 0;
-            if (show_branch) {
+            // Reserve space for a short branch only when the two labels compete.
+            // The branch itself can use all space left after the project name.
+            var name_w = avail_w;
+            if (show_branch and name_full_w + 2 + 6 + 76 > avail_w) {
                 var bline = try c.text.layoutLines(c.temp(), branch, .{ .px = 11 * c.scale, .weight = .regular, .mono = true }, 0, .none, false);
                 defer bline.deinit();
-                branch_w = @min(76, @ceil(bline.metrics.width / c.scale) + 2);
+                const reserve = @min(76, @ceil(bline.metrics.width / c.scale) + 2);
+                name_w = @max(36, avail_w - reserve - 6);
             }
-            const name_w = if (show_branch) @min(name_full_w + 2, @max(36, avail_w - branch_w - 6)) else avail_w;
             try paintHighlightedLabel(c, rect(text_x, hdr_r.y, name_w, hdr_r.h), name, query, 13.5, .medium, c.palette.text);
             if (show_branch) {
                 const bx = text_x + @min(name_w, name_full_w) + 6;
-                const bw = @min(branch_w, @max(0, hdr_r.right() - bx - 4 - spin_reserve));
+                const bw = @max(0, hdr_r.right() - bx - 4 - spin_reserve);
                 if (bw >= 16) {
                     try c.labelStyled(rect(bx, hdr_r.y, bw, hdr_r.h), branch, .{
                         .px = 11,
