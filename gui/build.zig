@@ -223,6 +223,8 @@ pub fn build(b: *std.Build) void {
         verify.dependOn(&suite.step);
         _ = moduleTestStep(b, b.fmt("test-{s}", .{name}), module, lib_path, daemon_exe_opt);
     }
+    const shared = b.dependency("shared", .{ .target = target, .optimize = view_opt });
+    app_ipc_mod.addImport("shared", shared.module("shared"));
 
     // ── Platform abstraction layer (strict OS boundary) ─────────────────────
     const platform = b.addModule("platform", .{
@@ -356,6 +358,8 @@ pub fn build(b: *std.Build) void {
     if (b.option([]const u8, "view-test", "View test root relative to gui/")) |view_test_path| {
         if (std.mem.eql(u8, view_test_path, "src/ui/mod.zig") or std.mem.eql(u8, view_test_path, "ui/mod.zig")) {
             view_test.dependOn(&liveTests(b, ui, "run live view test", lib_path, daemon_exe_opt).step);
+        } else if (std.mem.eql(u8, view_test_path, "src/platform/mod.zig") or std.mem.eql(u8, view_test_path, "platform/mod.zig")) {
+            view_test.dependOn(&liveTests(b, platform, "run platform tests", lib_path, daemon_exe_opt).step);
         } else {
             const view = b.createModule(.{
                 .root_source_file = b.path(view_test_path),

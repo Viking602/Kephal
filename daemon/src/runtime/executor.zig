@@ -185,7 +185,9 @@ const LiveSink = struct {
     thread_id: []const u8,
     run_id: []const u8,
     runtime_id: []const u8,
+    model: []const u8 = "",
     epoch: u64 = 0,
+    turn_start_ms: i64 = 0,
     outcome: ExecutionOutcome = .{},
     assistant_seq: i64 = 0,
     assistant_id: [64]u8 = undefined,
@@ -204,6 +206,20 @@ const LiveSink = struct {
     usage_seq: i64 = 0,
     usage_id: [64]u8 = undefined,
     usage_id_len: usize = 0,
+    usage_input: i64 = 0,
+    usage_output: i64 = 0,
+    usage_cache_read: i64 = 0,
+    usage_cache_write: i64 = 0,
+    usage_total: i64 = 0,
+    usage_cache_known: bool = false,
+    usage_context_tokens: i64 = 0,
+    usage_context_window: i64 = 0,
+    usage_duration_ms: i64 = 0,
+    usage_tok_per_sec: f64 = 0,
+    usage_service_tier: [32]u8 = undefined,
+    usage_service_tier_len: usize = 0,
+    usage_json: []u8 = &.{},
+    usage_has_data: bool = false,
     tool_seqs: std.StringHashMapUnmanaged(ToolState) = .empty,
     plan_seqs: std.StringHashMapUnmanaged(PlanState) = .empty,
     /// Set atomically by `tryDeliverSteer` so post-steer output closes any open
@@ -233,6 +249,7 @@ const LiveSink = struct {
         self.reasoning_buf.deinit(self.a);
         if (self.assistant_item_id.len > 0) self.a.free(self.assistant_item_id);
         if (self.reasoning_item_id.len > 0) self.a.free(self.reasoning_item_id);
+        if (self.usage_json.len > 0) self.a.free(self.usage_json);
         var it = self.tool_seqs.iterator();
         while (it.next()) |kv| {
             self.a.free(kv.key_ptr.*);
@@ -464,10 +481,47 @@ const LiveSink = struct {
                 );
             },
             .usage => {
-                self.outcome.input_tokens = ev.input_tokens;
-                self.outcome.output_tokens = ev.output_tokens;
-                const total = ev.input_tokens + ev.cache_read_tokens + ev.cache_write_tokens + ev.output_tokens;
-                if (total > 0 or ev.output_tokens > 0 or ev.context_tokens > 0) {
+                // Merge partial usage updates (e.g., mid-turn `usage_update` carrying context_tokens/context_window
+                // followed by final `session/prompt` result.usage carrying input/output/cache totals) so neither
+                // overwrites the other, and emit canonical snake_case JSON matching telemetry.zig.
+                const has_spend = ev.input_tokens > 0 or ev.output_tokens > 0 or ev.cache_read_tokens > 0 or ev.cache_write_tokens > 0 or ev.total_tokens > 0;
+                if (has_spend) {
+                    self.usage_input = ev.input_tokens;
+                    self.usage_output = ev.output_tokens;
+                    self.usage_cache_read = ev.cache_read_tokens;
+                    self.usage_cache_write = ev.cache_write_tokens;
+                    const sum = ev.input_tokens + ev.cache_read_tokens + ev.cache_write_tokens + ev.output_tokens;
+                    self.usage_total = if (ev.total_tokens > 0) @max(ev.total_tokens, sum) else sum;
+                    self.outcome.input_tokens = self.usage_input;
+                    self.outcome.output_tokens = self.usage_output;
+                }
+                if (ev.cache_known or ev.cache_read_tokens > 0 or ev.cache_write_tokens > 0) {
+                    self.usage_cache_known = true;
+                }
+                if (ev.context_tokens > 0) {
+                    self.usage_context_tokens = ev.context_tokens;
+                }
+                if (ev.context_window > 0) {
+                    self.usage_context_window = ev.context_window;
+                }
+                if (ev.service_tier.len > 0) {
+                    const n = @min(ev.service_tier.len, self.usage_service_tier.len);
+                    @memcpy(self.usage_service_tier[0..n], ev.service_tier[0..n]);
+                    self.usage_service_tier_len = n;
+                }
+
+                if (self.turn_start_ms > 0) {
+                    const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+                    if (now_ms > self.turn_start_ms) {
+                        self.usage_duration_ms = now_ms - self.turn_start_ms;
+                        if (self.usage_output > 0 and self.usage_duration_ms > 200) {
+                            self.usage_tok_per_sec = (@as(f64, @floatFromInt(self.usage_output)) * 1000.0) / @as(f64, @floatFromInt(self.usage_duration_ms));
+                        }
+                    }
+                }
+
+                if (self.usage_total > 0 or self.usage_output > 0 or self.usage_context_tokens > 0 or self.usage_context_window > 0) {
+                    self.usage_has_data = true;
                     if (self.usage_seq == 0) {
                         self.usage_seq = self.allocSeq();
                         const s = std.fmt.bufPrint(&self.usage_id, "{s}-usage", .{self.run_id}) catch "usage";
@@ -477,15 +531,29 @@ const LiveSink = struct {
                     defer ub.deinit(self.a);
                     var uf = true;
                     ub.beginObject(self.a) catch return;
-                    ub.fieldInt(self.a, &uf, "inputTokens", ev.input_tokens) catch return;
-                    ub.fieldInt(self.a, &uf, "outputTokens", ev.output_tokens) catch return;
-                    ub.fieldInt(self.a, &uf, "cacheReadTokens", ev.cache_read_tokens) catch return;
-                    ub.fieldInt(self.a, &uf, "cacheWriteTokens", ev.cache_write_tokens) catch return;
-                    ub.fieldBool(self.a, &uf, "cacheKnown", true) catch return;
-                    ub.fieldInt(self.a, &uf, "totalTokens", total) catch return;
-                    if (ev.context_tokens > 0) ub.fieldInt(self.a, &uf, "contextTokens", ev.context_tokens) catch return;
-                    if (ev.context_window > 0) ub.fieldInt(self.a, &uf, "contextWindow", ev.context_window) catch return;
+                    ub.fieldInt(self.a, &uf, "total_tokens", self.usage_total) catch return;
+                    ub.fieldInt(self.a, &uf, "input_tokens", self.usage_input) catch return;
+                    ub.fieldInt(self.a, &uf, "output_tokens", self.usage_output) catch return;
+                    ub.fieldInt(self.a, &uf, "cache_read_tokens", self.usage_cache_read) catch return;
+                    ub.fieldInt(self.a, &uf, "cache_write_tokens", self.usage_cache_write) catch return;
+                    ub.fieldBool(self.a, &uf, "cache_known", self.usage_cache_known) catch return;
+                    if (self.usage_context_tokens > 0) ub.fieldInt(self.a, &uf, "context_tokens", self.usage_context_tokens) catch return;
+                    if (self.usage_context_window > 0) ub.fieldInt(self.a, &uf, "context_window", self.usage_context_window) catch return;
+                    if (self.usage_duration_ms > 0) ub.fieldInt(self.a, &uf, "duration_ms", self.usage_duration_ms) catch return;
+                    if (self.usage_tok_per_sec > 0.0) {
+                        var tps_buf: [32]u8 = undefined;
+                        if (std.fmt.bufPrint(&tps_buf, "{d:.1}", .{self.usage_tok_per_sec})) |tps_s| {
+                            ub.fieldRaw(self.a, &uf, "tok_per_sec", tps_s) catch return;
+                        } else |_| {}
+                    }
+                    if (self.usage_service_tier_len > 0) {
+                        ub.fieldString(self.a, &uf, "service_tier", self.usage_service_tier[0..self.usage_service_tier_len]) catch return;
+                    }
                     ub.endObject(self.a) catch return;
+                    if (self.a.dupe(u8, ub.bytes())) |copy| {
+                        if (self.usage_json.len > 0) self.a.free(self.usage_json);
+                        self.usage_json = copy;
+                    } else |_| {}
                     self.upsertEntry(self.usage_id[0..self.usage_id_len], self.usage_seq, "usage", "Usage", ub.bytes(), "completed", "", "", null);
                 }
             },
@@ -746,6 +814,7 @@ fn runCodexLive(
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -1640,6 +1709,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -1863,7 +1933,8 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                                             }
                                         } else if (std.mem.eql(u8, kind, "agent_thought_chunk") or
                                             std.mem.eql(u8, kind, "tool_call") or
-                                            std.mem.eql(u8, kind, "tool_call_update"))
+                                            std.mem.eql(u8, kind, "tool_call_update") or
+                                            std.mem.eql(u8, kind, "plan"))
                                         {
                                             st.flushHeldWarning();
                                         }
@@ -1994,6 +2065,13 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                     st.sink.outcome.failed = true;
                     st.sink.outcome.error_message = emsg;
                 } else {
+                    if (obj.get("result")) |rv| if (rv == .object) {
+                        if (rv.object.get("usage")) |uv| if (uv == .object) {
+                            if (reg.acp.extractUsageEvent(uv.object)) |uev| {
+                                LiveSink.onEvent(st.sink, uev);
+                            }
+                        };
+                    };
                     st.flushHeldWarning();
                     LiveSink.onEvent(st.sink, .{ .kind = .completed });
                 }
@@ -2051,6 +2129,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -2392,6 +2471,13 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                         return;
                     }
                     if (err_msg) |emsg| return st.failOwned(emsg);
+                    if (obj.get("result")) |rv| if (rv == .object) {
+                        if (rv.object.get("usage")) |uv| if (uv == .object) {
+                            if (reg.acp.extractUsageEvent(uv.object)) |uev| {
+                                LiveSink.onEvent(st.sink, uev);
+                            }
+                        };
+                    };
                     LiveSink.onEvent(st.sink, .{ .kind = .completed });
                     st.phase = .done;
                 },
@@ -2540,6 +2626,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -2669,6 +2756,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
     });
     if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -2843,7 +2931,9 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         .thread_id = spec.thread_id,
         .run_id = spec.run_id,
         .runtime_id = spec.runtime,
+        .model = spec.model,
         .epoch = spec.epoch,
+        .turn_start_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds(),
     };
     defer {
         sink.outcome.deinit(a);
@@ -3010,6 +3100,24 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             rrb.endObject(a) catch return;
 
             daemon.store.updateRunJson(spec.run_id, final_state, rrb.bytes()) catch {};
+            if (sink.usage_has_data) {
+                const day_key = if (finished_at.len >= 10) finished_at[0..10] else "";
+                daemon.store.upsertRunUsage(
+                    spec.run_id,
+                    spec.thread_id,
+                    rt,
+                    spec.model,
+                    day_key,
+                    sink.usage_total,
+                    sink.usage_input,
+                    sink.usage_output,
+                    sink.usage_cache_read,
+                    sink.usage_cache_write,
+                    sink.usage_duration_ms,
+                    sink.usage_tok_per_sec,
+                    sink.usage_json,
+                ) catch {};
+            }
             if (persist_bound_session) {
                 daemon.updateThreadProviderIdLocked(spec.thread_id, sink.outcome.bound_session_id, finished_at);
             }
@@ -3048,6 +3156,7 @@ pub fn executeSubprocessTurn(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     });
     errdefer child.kill(io);
 
@@ -3072,6 +3181,7 @@ pub fn executeSubprocessTurn(
         runtimes: *reg.RuntimeRegistry,
         runtime_id: []const u8,
         dim_state: reg.dim.BlockStreamState = .{},
+        acp_local: ?*reg.acp.AcpAdapter = null,
         sink: *LiveSink,
 
         fn onLine(ptr: *anyopaque, line: []const u8) void {
@@ -3086,12 +3196,19 @@ pub fn executeSubprocessTurn(
             } else if (std.mem.eql(u8, c.runtime_id, "dim")) {
                 c.runtimes.dim_rt.handleWireNotification(line, &c.dim_state, ts) catch {};
             } else if (std.mem.eql(u8, c.runtime_id, "agy")) {
-                c.runtimes.acp_rt.handleAcpLine(line, ts) catch {};
+                if (c.acp_local) |ar| ar.handleAcpLine(line, ts) catch {};
             }
         }
     };
 
-    var lctx: LineCtx = .{ .runtimes = runtimes, .runtime_id = runtime_id, .sink = &sink };
+    var acp_local_opt: ?reg.acp.AcpAdapter = if (std.mem.eql(u8, runtime_id, "agy")) try reg.acp.AcpAdapter.init(a, "agy") else null;
+    defer if (acp_local_opt) |*ar| ar.deinit();
+    var lctx: LineCtx = .{
+        .runtimes = runtimes,
+        .runtime_id = runtime_id,
+        .acp_local = if (acp_local_opt) |*ar| ar else null,
+        .sink = &sink,
+    };
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
     if (child.stdout) |*out_file| {
@@ -3601,4 +3718,87 @@ test "codex turn with a custom chat provider reaches the upstream through the da
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "response.completed") != null);
     try std.testing.expectEqualStrings("Bearer sk-upstream", upstream.auth_buf[0..upstream.auth_len]);
     try std.testing.expect(!upstream.saw_proxy_token);
+}
+
+test "LiveSink merges partial usage_update and prompt result usage into snake_case JSON and persists run_usage" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-usage-test");
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/usage-proj\",\"Name\":\"Usage\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+
+    const t_req = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Runtime\":\"agy\",\"Model\":\"gemini-4-neon\"}}", .{parsed_p.value.ID});
+    defer a.free(t_req);
+    const t = try d.dispatchRpc("thread.create", "", t_req, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+    const tid = parsed_t.value.ID;
+
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = tid,
+        .run_id = "run-u1",
+        .runtime_id = "agy",
+        .model = "gemini-4-neon",
+        .epoch = 0,
+    };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+
+    // 1. Mid-turn usage_update sets context_tokens & context_window.
+    LiveSink.onEvent(&sink, .{ .kind = .usage, .context_tokens = 9844, .context_window = 1_048_576 });
+    // 2. Final session/prompt result.usage supplies spend without wiping context_tokens/context_window.
+    const prompt_usage_parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"inputTokens\":9823,\"outputTokens\":21,\"cachedReadTokens\":5000,\"cachedWriteTokens\":100,\"totalTokens\":9844}", .{});
+    defer prompt_usage_parsed.deinit();
+    const ev = reg.acp.extractUsageEvent(prompt_usage_parsed.value.object).?;
+    LiveSink.onEvent(&sink, ev);
+
+    try std.testing.expect(sink.usage_has_data);
+    try std.testing.expectEqual(@as(i64, 9844), sink.usage_context_tokens);
+    try std.testing.expectEqual(@as(i64, 1_048_576), sink.usage_context_window);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"context_tokens\":9844") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"context_window\":1048576") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"output_tokens\":21") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"cache_read_tokens\":5000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"cache_known\":true") != null);
+
+    // 3. Persist into run_usage and verify tail snapshot fallback carries context when timeline has no usage row.
+    try d.store.upsertRun("run-u1", tid, "completed", 1, "{\"ID\":\"run-u1\"}", "{\"ID\":\"run-u1\"}");
+    try d.store.upsertRunUsage("run-u1", tid, "agy", "gemini-4-neon", "2026-12-11", sink.usage_total, sink.usage_input, sink.usage_output, sink.usage_cache_read, sink.usage_cache_write, 1000, 21.0, sink.usage_json);
+    const page = try d.store.queryThreadTimelinePageAlloc(tid, 0, 0, 20);
+    defer a.free(page.entries_json);
+    const parsed_page = try shared.protocol.parse([]shared.protocol.Entry, a, page.entries_json);
+    defer parsed_page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed_page.value.len);
+    try std.testing.expectEqualStrings("usage", parsed_page.value[0].Kind);
+    try std.testing.expect(std.mem.indexOf(u8, parsed_page.value[0].Text, "\"context_tokens\":9844") != null);
+
+    // 4. Even if a thread's visible timeline window has no usage entry (e.g. >240 tool rows after last usage),
+    // `queryThreadTimelinePageAlloc` carries forward the latest `run_usage` record without shifting `view[0].seq`.
+    const t2_req = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Runtime\":\"agy\",\"Model\":\"gemini-4-neon\"}}", .{parsed_p.value.ID});
+    defer a.free(t2_req);
+    const t2 = try d.dispatchRpc("thread.create", "", t2_req, false);
+    defer t2.deinit(a);
+    const parsed_t2 = try shared.protocol.parse(shared.protocol.Thread, a, t2.body);
+    defer parsed_t2.deinit();
+    const tid2 = parsed_t2.value.ID;
+    try d.store.upsertRun("run-u2", tid2, "completed", 1, "{\"ID\":\"run-u2\"}", "{\"ID\":\"run-u2\"}");
+    try d.store.upsertTimelineEntry("e-in", tid2, "run-u2", 42, "{\"Seq\":42,\"ID\":\"e-in\",\"RunID\":\"run-u2\",\"Kind\":\"input\",\"Text\":\"hi\"}");
+    try d.store.upsertRunUsage("run-u2", tid2, "agy", "gemini-4-neon", "2026-12-11", 9844, 4723, 21, 5000, 100, 1000, 21.0, sink.usage_json);
+    const page2 = try d.store.queryThreadTimelinePageAlloc(tid2, 0, 0, 20);
+    defer a.free(page2.entries_json);
+    const parsed_page2 = try shared.protocol.parse([]shared.protocol.Entry, a, page2.entries_json);
+    defer parsed_page2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed_page2.value.len);
+    try std.testing.expectEqualStrings("e-in", parsed_page2.value[0].ID);
+    try std.testing.expectEqual(@as(i64, 42), parsed_page2.value[0].Seq);
+    try std.testing.expectEqualStrings("usage", parsed_page2.value[1].Kind);
+    try std.testing.expect(std.mem.indexOf(u8, parsed_page2.value[1].Text, "\"context_tokens\":9844") != null);
 }

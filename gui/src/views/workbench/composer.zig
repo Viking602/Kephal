@@ -696,7 +696,7 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     const max_w: f32 = if (new_session) 660 else 760;
     const width = @min(max_w, @max(1, pane.w - 44));
     const side_pad: f32 = if (width < 680) 11 else 15;
-    const metrics = d.editor.visualMetrics(1, 8, @intFromFloat(@max(1, (width - side_pad * 2 - 14) / 8)), 20);
+    const editor_content_h = w.measureEditorHeight(f.c, &d.editor, .{ .borderless = true }, @max(1, width - side_pad * 2 - 16), 1, 8);
     const target_file_h = attachmentTargetHeight(f, d.files.items, width);
     const file_h: f32 = if (s.att_visual_h > 0.5)
         s.att_visual_h
@@ -708,7 +708,7 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     const structured_h: f32 = if (d.delegations.items.len > 0 or d.skills.items.len > 0) 28 else 0;
     // Reserve 42px below the card: 8px gap + 24px workspace/branch strip + 10px margin.
     const below_reserve: f32 = @min(42, @max(28, pane.h * 0.14));
-    const natural_h = @max(115, metrics.height + 80) + file_h + ann_h + structured_h;
+    const natural_h = @max(118, @ceil(editor_content_h) + 80) + file_h + ann_h + structured_h;
 
     if (new_session) {
         const height = @min(@max(115, pane.h * 0.42), natural_h);
@@ -889,8 +889,7 @@ pub fn tryClipboardImagePaste(f: *b.Frame) !bool {
         return true;
     }
     if (f.c.window) |win| {
-        if (b.ui.platform.clipboardReadImagePng(f.c.a, win) catch null) |png| {
-            f.c.a.free(png);
+        if (b.ui.platform.clipboardHasImage(f.c.a, win)) {
             try f.emit(.paste_clipboard_image);
             return true;
         }
@@ -967,7 +966,7 @@ fn textArea(f: *b.Frame, r: b.R) !void {
             if (pt.y < s.dock_rect.bottom() - 42) ev.target = editor_id;
         }
     }
-    const options = w.EditorOptions{ .borderless = true, .placeholder = composerPlaceholder(f) };
+    const options = w.EditorOptions{ .borderless = true, .placeholder = composerPlaceholder(f), .auto_grow_lines = 8 };
     var start: usize = 0;
     for (routed, 0..) |ev, i| {
         if (ev.target != editor_id or ev.input != .key) continue;

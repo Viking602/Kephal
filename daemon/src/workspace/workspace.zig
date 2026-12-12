@@ -32,6 +32,7 @@ pub fn runCommand(a: Allocator, cwd: []const u8, argv: []const []const u8) !Comm
         .cwd = if (cwd.len > 0) .{ .path = cwd } else .inherit,
         .stdout_limit = .limited(16 << 20),
         .stderr_limit = .limited(2 << 20),
+        .create_no_window = true,
     });
     const code: u8 = switch (res.term) {
         .exited => |c| c,

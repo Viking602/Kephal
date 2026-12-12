@@ -144,8 +144,11 @@ pub const TurnEvent = struct {
     output_tokens: i64 = 0,
     cache_read_tokens: i64 = 0,
     cache_write_tokens: i64 = 0,
+    total_tokens: i64 = 0,
+    cache_known: bool = false,
     context_tokens: i64 = 0,
     context_window: i64 = 0,
+    service_tier: []const u8 = "",
 };
 
 pub const TurnSink = struct {

@@ -27,6 +27,7 @@ pub fn build(b: *std.Build) void {
         .name = "kephal-browser-engine",
         .root_module = engine_mod,
     });
+    if (os_tag == .windows) exe.subsystem = .windows;
     b.installArtifact(exe);
 
     const helper_mod = b.createModule(.{
@@ -47,6 +48,7 @@ pub fn build(b: *std.Build) void {
         .name = "kephal-browser-engine-helper",
         .root_module = helper_mod,
     });
+    if (os_tag == .windows) helper_exe.subsystem = .windows;
     b.installArtifact(helper_exe);
 
     const tests = b.addTest(.{ .root_module = engine_mod });

@@ -23,6 +23,7 @@ pub const PiAdapter = struct {
     msg_has_thinking_delta: bool = false,
     last_stop_reason: []u8 = &.{},
     last_error_msg: []u8 = &.{},
+    context_window: i64 = 0,
     tool_inputs: std.StringHashMapUnmanaged([]u8) = .empty,
 
     pub fn init(a: Allocator, exe: []const u8) !PiAdapter {
@@ -188,6 +189,10 @@ pub const PiAdapter = struct {
                     const sid = getStr(data, "sessionId");
                     const ref = if (sfile.len > 0) sfile else sid;
                     if (ref.len > 0) sink.emit(.{ .kind = .session_bound, .id = ref });
+                    if (getObj(data, "model")) |mobj| {
+                        const cw = getInt(mobj, "contextWindow");
+                        if (cw > 0) self.context_window = cw;
+                    }
                 }
             } else if (std.mem.eql(u8, cmd, "prompt")) {
                 if (getObj(obj, "data")) |data| {
@@ -264,7 +269,7 @@ pub const PiAdapter = struct {
                     }
                 }
             }
-            if (getObj(obj, "usage")) |u| emitPiUsage(u, sink);
+            if (getObj(obj, "usage")) |u| emitPiUsage(u, self.context_window, sink);
             return;
         }
 
@@ -296,7 +301,7 @@ pub const PiAdapter = struct {
             sink.emit(.{ .kind = .text_end });
             self.setStopReason(getStr(msg, "stopReason"));
             self.setErrorMsg(getStr(msg, "errorMessage"));
-            if (getObj(msg, "usage")) |u| emitPiUsage(u, sink);
+            if (getObj(msg, "usage")) |u| emitPiUsage(u, self.context_window, sink);
             return;
         }
 
@@ -370,20 +375,32 @@ pub const PiAdapter = struct {
     }
 };
 
-fn emitPiUsage(u: std.json.ObjectMap, sink: core.TurnSink) void {
+fn emitPiUsage(u: std.json.ObjectMap, fallback_window: i64, sink: core.TurnSink) void {
     const in_tok = getInt(u, "input");
     const out_tok = @max(getInt(u, "output"), getInt(u, "reasoning"));
     const cr = getInt(u, "cacheRead");
     const cw = getInt(u, "cacheWrite");
-    const ctx = in_tok + cr + cw;
-    if (in_tok > 0 or out_tok > 0 or ctx > 0) {
+    const raw_tot = getInt(u, "totalTokens");
+    const sum = in_tok + cr + cw + out_tok;
+    const tot = if (raw_tot > 0) @max(raw_tot, sum) else sum;
+    const win = blk: {
+        const w1 = getInt(u, "contextWindow");
+        if (w1 > 0) break :blk w1;
+        const w2 = getInt(u, "context_window");
+        if (w2 > 0) break :blk w2;
+        break :blk fallback_window;
+    };
+    if (tot > 0 or in_tok > 0 or out_tok > 0 or win > 0) {
         sink.emit(.{
             .kind = .usage,
             .input_tokens = in_tok,
             .output_tokens = out_tok,
             .cache_read_tokens = cr,
             .cache_write_tokens = cw,
-            .context_tokens = ctx,
+            .total_tokens = tot,
+            .cache_known = tot > 0,
+            .context_tokens = tot,
+            .context_window = win,
         });
     }
 }

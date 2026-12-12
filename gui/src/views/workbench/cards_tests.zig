@@ -58,6 +58,14 @@ test "semantic classifier extracts decoded targets, line ranges, patch counts an
         .{ .title = "update_steps", .text = plan_json, .cat = .plan, .target = "Inspect the timeline", .icon = .list_checks },
         .{ .kind = "reasoning", .title = "Thinking", .text = "Inspecting the layout\nOther details", .cat = .reasoning, .target = "Inspecting the layout", .icon = .brain },
         .{ .title = "unknown", .text = "{\"Arguments\":{\"unknown\":\"value\"}}", .cat = .other, .target = "value", .icon = .wrench },
+        .{ .title = "File /D:/code/Akivili/gui/src/platform/win32.zig", .text = "", .cat = .read, .target = "win32.zig", .icon = .file_text },
+        .{ .title = "File /D:/code/Akivili/browser-engine/build.zig", .text = "", .cat = .read, .target = "build.zig", .icon = .file_text },
+        .{ .title = "read · File /D:/code/Akivili/gui/src/main.zig", .text = "", .cat = .read, .target = "main.zig", .icon = .file_text },
+        .{ .title = "read · File /D:/code/Akivili/daemon/src/browser/browser.zig", .text = "", .cat = .read, .target = "browser.zig", .icon = .file_text },
+        .{ .title = "Shell · Stop-Process kephal-browser-engine", .text = "", .cat = .shell, .target = "Stop-Process kephal-browser-engine", .icon = .square_terminal },
+        .{ .title = "browser / navigate", .text = "{\"url\":\"https://example.com\"}", .cat = .browser, .target = "https://example.com", .icon = .globe },
+        .{ .title = "execute · git log -n 15 --oneline", .text = "", .cat = .shell, .target = "git log -n 15 --oneline", .icon = .square_terminal },
+        .{ .title = "git log -n 15 --oneline", .text = "", .cat = .other, .target = "git log -n 15 --oneline", .icon = .wrench },
     };
     for (cases) |case| {
         var info = tools.classify(.{ .Kind = case.kind, .Title = case.title, .Text = case.text });
@@ -70,6 +78,12 @@ test "semantic classifier extracts decoded targets, line ranges, patch counts an
             try eq(2, info.diff_add);
             try eq(1, info.diff_del);
         }
+    }
+    {
+        var edit_hint = tools.classify(.{ .Kind = "tool", .Title = "edit · File /D:/code/Akivili/gui/src/main.zig", .Text = "" });
+        defer edit_hint.deinit();
+        try eq(tools.ToolCategory.edit, edit_hint.category);
+        try strings("main.zig", edit_hint.target);
     }
     const segment = [_]b.p.Entry{ .{ .Title = "Read" }, .{ .Title = "Read" }, .{ .Title = "Read" }, .{ .Title = "Edit" }, .{ .Title = "Edit" }, .{ .Title = "Bash" }, .{ .Title = "Bash" }, .{ .Kind = "reasoning", .Text = "First note" }, .{ .Kind = "reasoning", .Text = "Second note" } };
     const en = try tools.summarizeSegment(a, &segment, .en);
@@ -240,6 +254,8 @@ test "compound shell reads count distinct paths, partial tool inputs keep a usef
         \\{"content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}
     ));
     try strings("done", try tools.outputPreview(alloc, .{ .Text = "{\"cmd\":\"zig build\"}\n{\"content\":[{\"text\":\"done\"}]}" }));
+    try strings("ok\nwarn", try tools.outputPreview(alloc, .{ .Text = "{\"cmd\":\"zig build\"}\n{\"stdout\":\"ok\",\"stderr\":\"warn\"}" }));
+    try strings("{\"files\":[\"a.zig\"]}", try tools.outputPreview(alloc, .{ .Text = "{\"path\":\".\"}\n{\"files\":[\"a.zig\"]}" }));
     try strings("", try tools.outputPreview(alloc, .{ .Title = "Bash", .Text = "{\"cmd\":\"zig build\"}" }));
 }
 
@@ -281,6 +297,7 @@ const Harness = struct {
     open_files: std.AutoHashMapUnmanaged(u64, void) = .empty,
     height: f32 = 0,
     plan_text: []const u8 = plan_json,
+    plan_run_cancelled: bool = false,
     run: ?b.p.Run = null,
     e: b.p.Entry = .{ .Title = "kephal:subagent", .Text = delegation, .Status = "running" },
     approval_item: b.p.Approval = approval,
@@ -305,8 +322,16 @@ const Harness = struct {
         var f = b.Frame{ .c = c, .s = &h.state, .store = &h.store, .snap = .{}, .run = h.run };
         const r = rect(16, 18, 600, 350);
         h.height = switch (h.mode) {
-            .plan => try plans.paintCard(&f, key, r, (try plans.parsePlan(c.temp(), .{ .Text = h.plan_text })).?, &h.expanded),
-            .dock => try plans.paintTopPulldown(&f, r, (try plans.parsePlan(c.temp(), .{ .Text = h.plan_text })).?, &h.expanded),
+            .plan => blk: {
+                var parsed = (try plans.parsePlan(c.temp(), .{ .Text = h.plan_text })).?;
+                parsed.run_cancelled = h.plan_run_cancelled;
+                break :blk try plans.paintCard(&f, key, r, parsed, &h.expanded);
+            },
+            .dock => blk: {
+                var parsed = (try plans.parsePlan(c.temp(), .{ .Text = h.plan_text })).?;
+                parsed.run_cancelled = h.plan_run_cancelled;
+                break :blk try plans.paintTopPulldown(&f, r, parsed, &h.expanded);
+            },
             .diff => try diffs.paintInlineDiff(&f, key, r, h.diff_text, 3),
             .files => try diffs.paintTurnChangesCard(&f, key, r, try diffs.parseTurnChanges(c.temp(), .{ .Text = patch }), &h.expanded, &h.open_files),
             .agent => try agents.paintCard(&f, key, r, h.e, true, &h.expanded),
@@ -584,4 +609,70 @@ test "RTX 5070 scrolling a bounded diff reveals later hunks without growing the 
     try expect(list.scroll_y == list.maxScroll() and list.scroll_y > 0);
     try eq(height, h.height);
     try expect(initial != try h.area(40, 22, 135, 56));
+}
+
+test "plan top shade blinks while in progress, switches to check on completion and x when cancelled incomplete" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var cancelled_plan = (try plans.parsePlan(alloc, .{ .Text =
+        \\{"steps":[{"step":"Step 1","status":"completed"},{"step":"Step 2","status":"in_progress"},{"step":"Step 3","status":"pending"}]}
+    })).?;
+    try expect(!cancelled_plan.isCancelledIncomplete());
+    cancelled_plan.run_cancelled = true;
+    try expect(cancelled_plan.isCancelledIncomplete());
+    try eq(plans.StepStatus.completed, cancelled_plan.effectiveStepStatus(cancelled_plan.steps[0]));
+    try eq(plans.StepStatus.cancelled, cancelled_plan.effectiveStepStatus(cancelled_plan.steps[1]));
+    try eq(plans.StepStatus.cancelled, cancelled_plan.effectiveStepStatus(cancelled_plan.steps[2]));
+
+    const explicit_cancelled = (try plans.parsePlan(alloc, .{ .Text =
+        \\{"steps":[{"step":"Step 1","status":"completed"},{"step":"Step 2","status":"cancelled"}]}
+    })).?;
+    try eq(1, explicit_cancelled.cancelled);
+    try expect(!explicit_cancelled.allDone());
+    try expect(explicit_cancelled.isCancelledIncomplete());
+
+    var done_even_if_cancelled = (try plans.parsePlan(alloc, .{ .Text =
+        \\{"steps":[{"step":"Step 1","status":"completed"},{"step":"Step 2","status":"completed"}]}
+    })).?;
+    done_even_if_cancelled.run_cancelled = true;
+    try expect(done_even_if_cancelled.allDone());
+    try expect(!done_even_if_cancelled.isCancelledIncomplete());
+
+    // Live Vulkan verification of blinking, checkmark, and cancelled X states on top pull-down tab.
+    var h = try Harness.init(.dock);
+    defer h.deinit();
+    h.t.ctx.scheduler.reduce_motion = false;
+    h.store.connected = true;
+    h.run = .{ .ID = "run-live", .State = "running" };
+    h.plan_text =
+        \\{"steps":[{"step":"Step 1","status":"completed"},{"step":"Step 2","status":"in_progress"},{"step":"Step 3","status":"pending"}]}
+    ;
+    try h.start();
+    try expect(h.t.frameRequested());
+    const tab_t0 = try h.area(280, 18, 76, 24);
+    try h.t.advance(450);
+    try expect(h.t.frameRequested());
+    const tab_t1 = try h.area(280, 18, 76, 24);
+    try expect(tab_t0 != tab_t1);
+
+    // Completed state: switches to checkmark and stops blinking.
+    h.plan_text =
+        \\{"steps":[{"step":"Step 1","status":"completed"},{"step":"Step 2","status":"completed"},{"step":"Step 3","status":"completed"}]}
+    ;
+    try h.t.frame();
+    try expect(!h.t.frameRequested());
+    const tab_done = try h.area(280, 18, 76, 24);
+    try expect(tab_done != tab_t0 and tab_done != tab_t1);
+
+    // Cancelled incomplete state: switches to X and stops blinking.
+    h.run = null;
+    h.plan_run_cancelled = true;
+    h.plan_text =
+        \\{"steps":[{"step":"Step 1","status":"completed"},{"step":"Step 2","status":"in_progress"},{"step":"Step 3","status":"pending"}]}
+    ;
+    try h.t.frame();
+    try expect(!h.t.frameRequested());
+    const tab_cancelled = try h.area(280, 18, 76, 24);
+    try expect(tab_cancelled != tab_done and tab_cancelled != tab_t0);
 }

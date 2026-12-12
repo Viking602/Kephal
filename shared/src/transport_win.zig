@@ -3,6 +3,7 @@
 //! and per-user DACL (`D:P(A;;GA;;;<sid>)`), reusing cached SID and OVERLAPPED Event handles.
 const std = @import("std");
 const builtin = @import("builtin");
+const lower = @import("unicode_lower.zig").lower;
 const Allocator = std.mem.Allocator;
 
 pub const is_supported = builtin.os.tag == .windows;
@@ -66,9 +67,11 @@ pub fn pipePathForSid(a: Allocator, sid: []const u8, data_dir: []const u8) ![]u8
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(sid);
     hash.update("/");
-    for (data_dir) |c| {
-        const lc = [_]u8{std.ascii.toLower(c)};
-        hash.update(&lc);
+    var it = (try std.unicode.Utf8View.init(data_dir)).iterator();
+    while (it.nextCodepoint()) |cp| {
+        var buf: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(lower(cp), &buf);
+        hash.update(buf[0..len]);
     }
     const hex = std.fmt.bytesToHex(hash.finalResult(), .lower);
     return std.fmt.allocPrint(a, "\\\\.\\pipe\\kephal-{s}", .{hex[0..28]});

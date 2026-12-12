@@ -96,7 +96,7 @@ pub const Env = struct {
     pub fn fakeRuntime(env: *Env, name: []const u8) !void {
         const path = try std.fs.path.join(env.a, &.{ env.bin_dir, name });
         defer env.a.free(path);
-        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = silent_runtime, .flags = .{ .permissions = .fromMode(0o755) } });
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = silent_runtime, .flags = .{ .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o755) } });
     }
 
     /// Starts `kephal daemon --data-dir <data_dir> <extra...>` and waits until it answers ping.

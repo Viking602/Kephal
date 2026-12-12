@@ -188,10 +188,19 @@ pub const Engine = struct {
         if (e.cache.get(key)) |g| return g;
         const face = e.faces.items[key.face].ptr;
         const scale = try setSize(face, key.quarter);
-        // Light-hinted outlines preserve natural stem proportions without TrueType
-        // horizontal grid-snapping bloat, while keeping color emoji strikes intact.
         const scalable_gray = (face.*.face_flags & ft.FT_FACE_FLAG_SCALABLE != 0) and (face.*.face_flags & ft.FT_FACE_FLAG_COLOR == 0);
-        const flags: c_int = if (scalable_gray) (ft.FT_LOAD_NO_BITMAP | ft.FT_LOAD_TARGET_LIGHT) else ft.FT_LOAD_COLOR;
+        // On low-DPI (<= 18 device px, e.g. 96 DPI Windows), vertical-only light
+        // hinting leaves <1 px vertical stems unhinted in X, causing faded/broken
+        // strokes on grayscale R8 masks. Normal auto-hinting snaps both X and Y
+        // stems cleanly without TrueType v35 faux-bold bloat, while >18 px (HiDPI
+        // and display headings) keeps light-hinted natural proportions.
+        const small_gray = scalable_gray and key.quarter <= 72;
+        const flags: c_int = if (!scalable_gray)
+            ft.FT_LOAD_COLOR
+        else if (small_gray)
+            (ft.FT_LOAD_NO_BITMAP | ft.FT_LOAD_FORCE_AUTOHINT | ft.FT_LOAD_TARGET_NORMAL)
+        else
+            (ft.FT_LOAD_NO_BITMAP | ft.FT_LOAD_TARGET_LIGHT);
         // Apply the shear to outlines before native antialiasing. Real italic
         // siblings and subsequent upright glyphs use the identity transform.
         var shear: ft.FT_Matrix = .{ .xx = 65536, .xy = 13930, .yx = 0, .yy = 65536 };
@@ -199,7 +208,7 @@ pub const Engine = struct {
         if (ft.FT_Load_Glyph(face, key.glyph, flags) != 0) return error.LoadGlyph;
         const slot = face.*.glyph;
         if (key.synth) ft.FT_GlyphSlot_Embolden(slot);
-        if (ft.FT_Render_Glyph(slot, if (scalable_gray) ft.FT_RENDER_MODE_LIGHT else ft.FT_RENDER_MODE_NORMAL) != 0) return error.Rasterize;
+        if (ft.FT_Render_Glyph(slot, if (scalable_gray and !small_gray) ft.FT_RENDER_MODE_LIGHT else ft.FT_RENDER_MODE_NORMAL) != 0) return error.Rasterize;
         const bmp = slot.*.bitmap;
         const color = bmp.pixel_mode == ft.FT_PIXEL_MODE_BGRA;
         const at = if (color) &e.color else &e.mask;
@@ -443,6 +452,8 @@ pub const Engine = struct {
         var count: c_uint = 0;
         const infos = hb.hb_buffer_get_glyph_infos(buf, &count);
         const pos = hb.hb_buffer_get_glyph_positions(buf, &count);
+        const fixed_hinted = r.style.spec.mono and r.key.quarter <= 72 and
+            (e.faces.items[r.key.face].ptr.*.face_flags & ft.FT_FACE_FLAG_FIXED_WIDTH != 0);
         var i: usize = 0;
         var upper = end;
         while (i < count) {
@@ -458,7 +469,10 @@ pub const Engine = struct {
                 var key = r.key;
                 key.glyph = infos[n].codepoint;
                 var g = try e.raster(key);
-                g.advance = num(pos[n].x_advance) / 64;
+                const hb_adv = num(pos[n].x_advance) / 64;
+                // Keep hinted integer cell advances for small fixed-width monospace
+                // faces so @round(x) in emitGlyph never squeezes adjacent glyphs together.
+                g.advance = if (fixed_hinted and hb_adv > 0 and g.advance > 0) g.advance else hb_adv;
                 g.bearing[0] += num(pos[n].x_offset) / 64;
                 g.bearing[1] += num(pos[n].y_offset) / 64;
                 try d.cells.append(d.arena.allocator(), .{ .start = cluster, .end = limit, .cp = scalar(d.text[cluster..]), .g = g, .x = d.width, .color = ink });
@@ -1213,4 +1227,46 @@ test "invalid and truncated UTF-8 bytes sanitize gracefully without failing shap
     try std.testing.expect(wrapped.lines.items.len >= 1);
     const metrics = try e.measure(bad, .{ .px = 14 }, 60);
     try std.testing.expect(metrics.width > 0 and metrics.line_count >= 1);
+}
+
+test "low-DPI small monospace and CJK keep solid vertical stems and integer non-overlapping mono advances" {
+    const a = std.testing.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    const mono_small = FontSpec{ .px = 11.5, .mono = true };
+    const u_glyph = try e.glyph('u', mono_small);
+    try std.testing.expect(u_glyph.rect[2] >= 4 and u_glyph.rect[3] >= 5);
+    // Check both left and right vertical stems of 'u' at mid-height stay solid
+    // (under vertical-only FT_LOAD_TARGET_LIGHT at 11.5px, the left stem faded out).
+    const mid_y = u_glyph.rect[1] + u_glyph.rect[3] / 2;
+    const row = e.mask.pixels[mid_y * e.mask.width + u_glyph.rect[0] ..][0..u_glyph.rect[2]];
+    const half = row.len / 2;
+    var left_peak: u8 = 0;
+    var right_peak: u8 = 0;
+    for (row[0..half]) |v| left_peak = @max(left_peak, v);
+    for (row[half..]) |v| right_peak = @max(right_peak, v);
+    try std.testing.expect(left_peak >= 170 and right_peak >= 170);
+
+    // Shaped small monospace line uses exact uniform integer cell advances so
+    // adjacent glyphs ('r'+'e', 'i'+'t', 'f'+'o') never collide on pixel rounding.
+    var line = try e.shapeSingleLine("agy exited before returning a response.", mono_small);
+    defer line.deinit();
+    const first_adv = line.data.cells.items[0].g.advance;
+    try std.testing.expectEqual(@round(first_adv), first_adv);
+    for (line.data.cells.items) |cell| {
+        try std.testing.expectEqual(first_adv, cell.g.advance);
+    }
+    // Verify consecutive non-space glyphs do not overlap horizontally on screen.
+    var prev_right: f32 = -1e9;
+    for (line.data.cells.items) |cell| {
+        if (cell.g.rect[2] == 0) continue;
+        const left = @round(cell.x + cell.g.bearing[0]);
+        try std.testing.expect(left >= prev_right);
+        prev_right = left + num(cell.g.rect[2]) * cell.g.scale;
+    }
+
+    // Small monospace ligatures and box-drawing characters shape cleanly.
+    var liga = try e.shapeSingleLine("a -> b != c === d ┌─┐", .{ .px = 12, .mono = true });
+    defer liga.deinit();
+    try std.testing.expect(liga.width > 0);
 }

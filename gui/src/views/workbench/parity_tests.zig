@@ -127,6 +127,10 @@ test "sidebar scope filter, running-only, magnetic snap-to-rail, rail flyout, na
     const active_runs = [_]b.p.Run{.{ .ID = "r1", .ThreadID = "t1", .State = "running" }};
     try f.applyData(.{ .Projects = &projs, .Threads = &ths, .Runs = &active_runs }, "t1");
     try f.start();
+    // Date bucket divider headers ("Today"/"Yesterday"/"Previous 7 days") are not emitted in the sidebar list.
+    for (f.state.side.rows.items) |side_row| {
+        try expect(side_row != .date_header);
+    }
 
     // Multi-project scope filter popover + Add project trigger
     try f.click(b.id("side.scope.open"));

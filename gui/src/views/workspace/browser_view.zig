@@ -332,7 +332,8 @@ pub const State = struct {
                 const x = num(v.at.x) / c.scale;
                 const y = num(v.at.y) / c.scale;
                 if (c.hitIdAt(x, y) != page_id) return false;
-                sink.emit(.{ .browser_wheel = .{ .tab_id = tab, .x = x - self.viewport.x, .y = y - self.viewport.y, .dx = v.dx * 40, .dy = v.dy * 40 } });
+                const px_per_unit: f32 = if (v.precise) 40 else 120;
+                sink.emit(.{ .browser_wheel = .{ .tab_id = tab, .x = x - self.viewport.x, .y = y - self.viewport.y, .dx = v.dx * px_per_unit, .dy = v.dy * px_per_unit, .precise = v.precise } });
             },
             else => return false,
         }

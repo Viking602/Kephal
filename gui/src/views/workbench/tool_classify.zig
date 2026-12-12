@@ -180,9 +180,20 @@ pub fn outputText(a: A, raw: []const u8) ![]const u8 {
             try parts.append(a, rest);
             break;
         }
+        const before_len = parts.items.len;
         const doc = try leadingJson(a, rest);
-        if (doc.root == .null) break;
+        if (doc.root == .null) {
+            try parts.append(a, rest);
+            break;
+        }
         try collectOutput(a, doc.root, 0, &parts);
+        if (parts.items.len == before_len) {
+            const consumed_len = rest.len - doc.trailing.len;
+            const raw_json = trim(rest[0..consumed_len]);
+            if (raw_json.len > 0 and !b.same(raw_json, "{}") and !b.same(raw_json, "[]")) {
+                try parts.append(a, raw_json);
+            }
+        }
         rest = doc.trailing;
     }
     return if (parts.items.len == 1) parts.items[0] else try std.mem.join(a, "\n", parts.items);
@@ -195,7 +206,18 @@ fn collectOutput(a: A, v: V, depth: usize, parts: *std.ArrayList([]const u8)) A.
             try parts.append(a, trim(v.string));
         },
         .array => for (v.array.items) |part| try collectOutput(a, part, depth + 1, parts),
-        .object => try collectOutput(a, field(v, &.{ "final_summary", "summary", "output", "result", "response", "content", "message", "text", "error", "detail", "structuredContent" }), depth + 1, parts),
+        .object => {
+            const primary = field(v, &.{ "final_summary", "summary", "output", "stdout", "result", "response", "content", "message", "text", "detail", "structuredContent" });
+            try collectOutput(a, primary, depth + 1, parts);
+            const err_val = field(v, &.{ "error", "stderr" });
+            if (err_val != .null) {
+                const prev = parts.items.len;
+                try collectOutput(a, err_val, depth + 1, parts);
+                if (prev > 0 and parts.items.len > prev and b.same(parts.items[prev - 1], parts.items[prev])) {
+                    _ = parts.orderedRemove(prev);
+                }
+            }
+        },
         else => {},
     }
 }
@@ -206,7 +228,7 @@ pub fn outputPreview(a: A, e: b.p.Entry) ![]const u8 {
     const retained = b.fallback(e.OutputTail, b.fallback(e.OutputHead, doc.trailing));
     const output = if (retained.len > 0) try outputText(a, retained) else blk: {
         var parts: std.ArrayList([]const u8) = .empty;
-        try collectOutput(a, field(doc.root, &.{ "output", "result", "response", "error" }), 0, &parts);
+        try collectOutput(a, field(doc.root, &.{ "output", "stdout", "result", "response", "error", "stderr" }), 0, &parts);
         break :blk try std.mem.join(a, "\n", parts.items);
     };
     var lines = std.mem.splitScalar(u8, output, '\n');
@@ -268,23 +290,34 @@ pub fn planSteps(v: V) V {
     return .null;
 }
 
-fn categoryFor(e: b.p.Entry, title: []const u8, doc: Payload) ToolCategory {
+fn isToolScope(raw_tool: []const u8, keyword: []const u8) bool {
+    if (std.mem.indexOfAny(u8, raw_tool, "\r\n") != null) return false;
+    if (!b.contains(raw_tool, keyword)) return false;
+    var rest = raw_tool;
+    while (std.mem.indexOf(u8, rest, " / ")) |cut| {
+        if (std.mem.indexOfScalar(u8, trim(rest[0..cut]), ' ') != null) return false;
+        rest = rest[cut + 3 ..];
+    }
+    return std.mem.indexOfScalar(u8, trim(rest), ' ') == null;
+}
+
+fn categoryFor(e: b.p.Entry, raw_tool: []const u8, title: []const u8, doc: Payload) ToolCategory {
     if (nameIs(e.Kind, "plan") or oneOf(title, &.{ "update_steps", "update_plan", "todo_write", "write_todos" })) return .plan;
     if (oneOf(e.Kind, &.{ "reasoning", "thinking" })) return .reasoning;
     if (nameIs(e.Kind, "subagent") or b.contains(title, "subagent") or b.contains(title, "collab:") or oneOf(title, &.{ "agent", "task", "delegate_task", "spawn_agent", "wait_agent", "send_input", "close_agent", "taskoutput", "list_agents" })) return .subagent;
     if (doc.args == .object and planSteps(doc.args) == .array) return .plan;
-    if (b.contains(title, "browser") or b.contains(e.Title, "browser")) return .browser;
-    if (b.contains(e.Title, "computer") or b.contains(string(doc.root, &.{ "server", "serverName" }), "computer") or b.contains(title, "cua")) return .computer;
-    if (b.contains(title, "web") or oneOf(title, &.{ "fetch_url", "open_url", "read_url_content" })) return .web;
+    if (isToolScope(title, "browser") or isToolScope(raw_tool, "browser")) return .browser;
+    if (isToolScope(title, "computer") or isToolScope(raw_tool, "computer") or b.contains(string(doc.root, &.{ "server", "serverName" }), "computer") or b.contains(title, "cua")) return .computer;
+    if (b.contains(title, "web") or oneOf(title, &.{ "fetch", "fetch_url", "open_url", "read_url_content" })) return .web;
     if (oneOf(title, &.{ "tool", "result" })) {
         if (std.meta.stringToEnum(ToolCategory, e.Kind)) |category| return category;
     }
     if (oneOf(title, &.{ "read", "read_file", "view_file", "view_file_outline", "image", "cat" })) return .read;
-    if (oneOf(title, &.{ "edit", "multiedit", "write", "file changes", "edit_file", "write_file", "apply_patch", "write_to_file", "replace_file_content", "multi_replace_file_content", "str_replace", "patch", "create_file", "delete_file", "remove_file" }) or nameIs(e.Kind, "changes")) return .edit;
+    if (oneOf(title, &.{ "edit", "multiedit", "write", "move", "delete", "file changes", "edit_file", "write_file", "apply_patch", "write_to_file", "replace_file_content", "multi_replace_file_content", "str_replace", "patch", "create_file", "delete_file", "remove_file" }) or nameIs(e.Kind, "changes")) return .edit;
     if (oneOf(title, &.{ "grep", "rg", "grep_search", "search", "glob", "find", "find_by_name", "ls", "list_dir", "list_directory", "file_search", "search_files" })) return .search;
-    if (oneOf(title, &.{ "bash", "shell", "terminal", "powershell", "exec_command", "run_command", "shell_command", "execute_command", "commandExecution" })) return .shell;
+    if (oneOf(title, &.{ "bash", "shell", "execute", "terminal", "powershell", "exec_command", "run_command", "shell_command", "execute_command", "commandExecution" })) return .shell;
     if (b.contains(e.Title, "mcp") or b.contains(e.Title, " / ") or nameIs(e.Kind, "mcp")) return .mcp;
-    if (oneOf(title, &.{ "thinking", "reasoning" })) return .reasoning;
+    if (oneOf(title, &.{ "thinking", "think", "reasoning" })) return .reasoning;
     return .other;
 }
 
@@ -542,6 +575,17 @@ fn editInfo(a: A, result: *ToolInfo, args: V, raw: []const u8) !void {
     if (result.target.len == 0 and std.mem.indexOf(u8, patch, "\n@@") != null) result.target = shortPath(preview(patch));
 }
 
+fn stripFilePrefix(raw: []const u8) []const u8 {
+    var path = trim(raw);
+    if (std.ascii.startsWithIgnoreCase(path, "File ")) {
+        path = trim(path["File ".len..]);
+    }
+    if (path.len >= 3 and path[0] == '/' and std.ascii.isAlphabetic(path[1]) and path[2] == ':') {
+        path = path[1..];
+    }
+    return path;
+}
+
 /// Use a frame/snapshot arena. The returned target can borrow either the entry or the arena.
 pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
     var title = trim(e.Title);
@@ -556,17 +600,22 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
     const doc = try payload(a, text);
     const args = doc.args;
     const sep = std.mem.indexOf(u8, title, " · ");
-    var tool = if (sep) |s| title[0..s] else b.fallback(title, e.Kind);
+    const acp_file_title = sep == null and std.ascii.startsWithIgnoreCase(title, "File ") and trim(title["File ".len..]).len > 0;
+    const raw_tool = if (acp_file_title) "read" else if (sep) |s| title[0..s] else b.fallback(title, e.Kind);
+    var tool = raw_tool;
     if (std.mem.lastIndexOf(u8, tool, " / ")) |i| tool = tool[i + 3 ..];
-    if (std.mem.lastIndexOf(u8, tool, ".")) |i| tool = tool[i + 1 ..];
+    if (std.mem.lastIndexOf(u8, tool, ".")) |i| {
+        if (std.mem.indexOfAny(u8, tool[0..i], " \t\r\n/\\") == null) tool = tool[i + 1 ..];
+    }
     if (std.mem.lastIndexOf(u8, tool, "__")) |i| tool = tool[i + 2 ..];
     const inner = string(doc.root, &.{ "toolName", "tool", "name" });
     if (oneOf(tool, &.{ "call_mcp_tool", "call_tool", "tool", "" }) and inner.len > 0) tool = inner;
-    var result = info(categoryFor(e, tool, doc));
-    const hint = if (sep) |s| trim(title[s + " · ".len ..]) else "";
+    var result = info(categoryFor(e, raw_tool, tool, doc));
+    const hint = if (acp_file_title) stripFilePrefix(title) else if (sep) |s| trim(title[s + " · ".len ..]) else "";
     switch (result.category) {
         .read => {
-            const full = b.fallback(string(args, path_fields), b.fallback(hint, if (doc.root == .null and doc.trailing.len == 0) try partialPath(a, e.Text) else preview(doc.trailing)));
+            const read_hint = stripFilePrefix(hint);
+            const full = b.fallback(string(args, path_fields), b.fallback(read_hint, if (doc.root == .null and doc.trailing.len == 0) try partialPath(a, e.Text) else preview(doc.trailing)));
             if (full.len > 0) result.read_paths = try a.dupe([]const u8, &.{full});
             const path = shortPath(full);
             result.target = path;
@@ -592,6 +641,7 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
                     if (extra.icon == .file_diff) result.icon = .file_diff;
                 }
             }
+            if (result.target.len == 0 and hint.len > 0) result.target = shortPath(stripFilePrefix(hint));
         },
         .shell => {
             const v = field(args, &.{ "command", "cmd", "commandLine", "script" });
@@ -626,13 +676,14 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
         },
         .reasoning => result.target = b.fallback(string(args, &.{ "summary", "text" }), doc.trailing),
         .other => {
-            // An unclassified tool shows its own name in place of the generic verb.
-            const name = displayName(title, sep, tool);
+            // A bare command has no separate tool name. Keep it as the activity detail.
+            const title_only = text.len == 0 and sep == null and std.mem.indexOfScalar(u8, title, ' ') != null;
+            const name = if (title_only) "" else displayName(title, sep, tool);
             if (name.len > 0) {
                 result.verb_en = name;
                 result.verb_zh = name;
             }
-            result.target = b.fallback(string(args, &.{ "description", "name", "target", "path", "query", "url" }), b.fallback(hint, argSummary(args)));
+            result.target = b.fallback(string(args, &.{ "description", "name", "target", "path", "query", "url" }), b.fallback(hint, if (title_only) title else argSummary(args)));
             if (name.len > 0 and std.mem.indexOf(u8, name, trim(result.target)) != null) result.target = "";
         },
     }

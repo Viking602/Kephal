@@ -639,7 +639,7 @@ pub const UiContext = struct {
                 c.focus_visible = true;
                 if (k.code == .c and k.mods.primary() and !k.mods.alt and !c.editorFocused()) {
                     if (try c.selectedText(a)) |bytes| {
-                        if (c.clipboard) |cb| try cb.write(cb.context, bytes) else if (c.window) |win| try win.clipboardWrite(bytes) else c.copy_request = bytes;
+                        if (c.clipboard) |cb| cb.write(cb.context, bytes) catch {} else if (c.window) |win| win.clipboardWrite(bytes) catch {} else c.copy_request = bytes;
                         return;
                     }
                 }
@@ -683,7 +683,8 @@ pub const UiContext = struct {
                 try c.feed(.blur);
             },
             .scroll => |s| {
-                if (s.dx != 0 or s.dy != 0) try c.feed(.{ .scroll = .{ .at = c.logical(s.at), .dy = -s.dy * 40, .source = if (s.precise) .trackpad else .wheel } });
+                const px_per_unit: f32 = if (s.precise) 40 else 120;
+                if (s.dx != 0 or s.dy != 0) try c.feed(.{ .scroll = .{ .at = c.logical(s.at), .dy = -s.dy * px_per_unit, .source = if (s.precise) .trackpad else .wheel } });
                 if (s.ended) try c.feed(.{ .end_trackpad = false });
             },
             .key_down => |k| {

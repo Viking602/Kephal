@@ -23,6 +23,7 @@ pub fn callToolAlloc(a: Allocator, bin: []const u8, name: []const u8, args_json:
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     });
     defer child.kill(io);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;

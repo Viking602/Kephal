@@ -105,21 +105,21 @@ fn parseUsage(a: A, raw: []const u8) !?Usage {
     const root = try jsonObject(a, s);
     if (root != .object) return null;
     const f = Fields{ .root = root, .usage = root.object.get("usage") orelse .null };
-    const read = f.count(&.{ "cache_read_tokens", "cache_read_input_tokens", "cached_input_tokens", "cached_tokens" });
-    const write = f.count(&.{ "cache_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens" });
-    const known = f.get(&.{"cache_known"});
-    const tps = f.get(&.{ "tok_per_sec", "tokens_per_sec" });
+    const read = f.count(&.{ "cache_read_tokens", "cacheReadTokens", "cachedReadTokens", "cache_read_input_tokens", "cached_input_tokens", "cachedInputTokens", "cached_tokens" });
+    const write = f.count(&.{ "cache_write_tokens", "cacheWriteTokens", "cachedWriteTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_input_tokens" });
+    const known = f.get(&.{ "cache_known", "cacheKnown" });
+    const tps = f.get(&.{ "tok_per_sec", "tokens_per_sec", "tokPerSec", "tokensPerSec" });
     const speed: f32 = switch (tps) {
         .integer => b.num(tps.integer),
         .float => @floatCast(tps.float),
         .string => std.fmt.parseFloat(f32, tps.string) catch 0,
         else => 0,
     };
-    const tier = f.get(&.{"service_tier"});
+    const tier = f.get(&.{ "service_tier", "serviceTier" });
     const m = Usage{
-        .total = f.count(&.{"total_tokens"}),
-        .input = f.count(&.{ "input_tokens", "prompt_tokens" }),
-        .output = f.count(&.{ "output_tokens", "completion_tokens" }),
+        .total = f.count(&.{ "total_tokens", "totalTokens" }),
+        .input = f.count(&.{ "input_tokens", "inputTokens", "prompt_tokens", "promptTokens" }),
+        .output = f.count(&.{ "output_tokens", "outputTokens", "completion_tokens", "completionTokens" }),
         .read = read,
         .write = write,
         .cache_known = (known == .bool and known.bool) or read > 0 or write > 0,
@@ -162,7 +162,7 @@ fn usableWindow(cw: b.p.ContextWindowInfo, selected: i64) i64 {
 }
 
 fn modelWindow(f: *b.Frame) !i64 {
-    const selected = if (f.s.compose.current != null) b.composer.selection(f) else b.Model{ .runtime = b.fallback(f.thread.Runtime, f.thread_model.runtime), .model = b.fallback(f.thread.Model, f.thread_model.model), .provider = f.thread.ProviderID };
+    const selected = if (f.s.compose.current != null) b.composer.selection(f) else b.Model{ .runtime = b.fallback(f.thread.Runtime, f.thread_model.runtime), .model = b.fallback(f.thread.Model, f.thread_model.model), .provider = f.thread_model.provider };
     for (f.s.runtimes) |rt| {
         const runtime = models.runtimeID(rt);
         if (!b.same(runtime, selected.runtime)) continue;
@@ -178,7 +178,7 @@ fn modelWindow(f: *b.Frame) !i64 {
         }
         break;
     }
-    if (selected.provider.len > 0) {
+    if (selected.provider.len > 0 or std.mem.indexOfScalar(u8, selected.model, '/') != null) {
         const catalog = try models.Catalog.init(f, selected, false);
         if (catalog.find(selected)) |row| if (row.context > 0) return usableWindow(.{ .max = row.context }, f.thread.ContextWindow);
     }
@@ -956,4 +956,22 @@ test "Vulkan context and session popovers anchor to their pills and dismiss on E
     try std.testing.expectEqual(1000000, state.telemetry_cache.stats.context_window);
     try std.testing.expectEqual(0, state.telemetry_cache.stats.context_percent);
     try std.testing.expect(!state.compose.ctx_pop_open and !state.stats_pop_open);
+}
+
+test "parseUsage decodes both snake_case and legacy camelCase daemon payloads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const camel = (try parseUsage(a, "{\"inputTokens\":9823,\"outputTokens\":21,\"cacheReadTokens\":5000,\"cacheWriteTokens\":100,\"cacheKnown\":true,\"totalTokens\":14944,\"contextTokens\":9844,\"contextWindow\":1048576,\"durationMs\":1500,\"tokPerSec\":14.0,\"serviceTier\":\"fast\"}")).?;
+    try std.testing.expectEqual(@as(i64, 9823), camel.input);
+    try std.testing.expectEqual(@as(i64, 21), camel.output);
+    try std.testing.expectEqual(@as(i64, 5000), camel.read);
+    try std.testing.expectEqual(@as(i64, 100), camel.write);
+    try std.testing.expect(camel.cache_known);
+    try std.testing.expectEqual(@as(i64, 14944), camel.total);
+    try std.testing.expectEqual(@as(i64, 9844), camel.context);
+    try std.testing.expectEqual(@as(i64, 1048576), camel.window);
+    try std.testing.expectEqual(@as(i64, 1500), camel.duration);
+    try std.testing.expectApproxEqAbs(@as(f32, 14.0), camel.speed, 0.01);
+    try std.testing.expectEqualStrings("fast", camel.tier);
 }

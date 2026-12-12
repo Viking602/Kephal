@@ -390,6 +390,7 @@ fn runShortCmdAlloc(a: Allocator, env_map: *const std.process.Environ.Map, timeo
         .stdout_limit = .limited(256 << 10),
         .stderr_limit = .limited(256 << 10),
         .timeout = timeout.toDeadline(io),
+        .create_no_window = true,
     }) catch |err| {
         return .{ .ok = false, .out = try a.dupe(u8, @errorName(err)) };
     };
@@ -684,7 +685,7 @@ fn installWorkerMain(args: WorkerArgs) void {
     if (tv.len > 0) env.map.put("CUA_DRIVER_RS_VERSION", tv) catch {};
 
     const argv: []const []const u8 = if (is_windows)
-        &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm " ++ cua_win_install_url ++ " | iex" }
+        &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", "irm " ++ cua_win_install_url ++ " | iex" }
     else
         &.{ "bash", "-c", "curl -fsSL " ++ cua_unix_install_url ++ " | bash" };
 
@@ -701,6 +702,7 @@ fn installWorkerMain(args: WorkerArgs) void {
         .stdout_limit = .limited(512 << 10),
         .stderr_limit = .limited(512 << 10),
         .timeout = timeout.toDeadline(tio),
+        .create_no_window = true,
     }) catch |err| {
         finishInstallJob(args.seq, "failed", @errorName(err));
         return;
@@ -950,6 +952,7 @@ pub fn openPermissionsSettings(a: Allocator, cfg: ComputerUseConfig) void {
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
+        .create_no_window = true,
     }) catch return;
     _ = child.wait(io) catch {};
 }

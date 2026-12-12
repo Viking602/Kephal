@@ -359,7 +359,7 @@ fn branchPopoverContent(c: *b.C, r: b.R) !void {
     if (list_r.contains(c.pointer)) {
         for (c.events.items) |ev| {
             if (ev.input == .scroll) {
-                s.chrome.branch_scroll = std.math.clamp(s.chrome.branch_scroll - ev.input.scroll.dy * 36, 0, max_scroll);
+                s.chrome.branch_scroll = std.math.clamp(s.chrome.branch_scroll + ev.input.scroll.dy, 0, max_scroll);
                 c.requestFrame();
             }
         }

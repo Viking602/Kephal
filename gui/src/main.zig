@@ -121,7 +121,7 @@ const Host = struct {
         _ = h.frame() catch |err| {
             logGuiError(d.io, d.config.dir, "live_resize.frame", err);
             if (d.c.renderer) |r| {
-                if (r.cb != null) r.abandon();
+                if (r.cb != null or r.backend.target.recording) r.abandon();
                 r.present_deferred = false;
                 r.backend.target.stale = true;
             }
@@ -165,7 +165,12 @@ const Host = struct {
         const now = @as(f64, @floatFromInt(h.frame_start)) / @as(f64, @floatFromInt(h.window.frequency));
         const renderer = d.c.renderer.?;
         if (renderer.present_deferred) {
-            if (!try renderer.retryPresent() or !d.frameRequested()) return .unchanged;
+            if (size.w != d.size.w or size.h != d.size.h) {
+                renderer.present_deferred = false;
+                renderer.backend.target.stale = true;
+            } else if (!try renderer.retryPresent() or !d.frameRequested()) {
+                return .unchanged;
+            }
         }
         const mode = try d.frame(size.w, size.h, kit.scene.number(h.window.dpi) / 96, now, true);
         if (profile_enabled and h.profile_frames < 5) {
@@ -260,7 +265,14 @@ const Host = struct {
             return 0;
         }
         const became_visible = !loop.was_visible;
-        if (became_visible or timer_fired) {
+        if (became_visible) {
+            if (d.c.renderer) |r| {
+                r.present_whole = true;
+                r.backend.target.stale = true;
+            }
+            d.c.requestFrame();
+            loop.allow_followup = true;
+        } else if (timer_fired) {
             d.c.requestFrame();
             loop.allow_followup = true;
         }
@@ -287,7 +299,7 @@ const Host = struct {
             const mode = h.frame() catch |err| {
                 logGuiError(d.io, d.config.dir, "dispatch.frame", err);
                 if (d.c.renderer) |r| {
-                    if (r.cb != null) r.abandon();
+                    if (r.cb != null or r.backend.target.recording) r.abandon();
                     r.present_deferred = false;
                     r.backend.target.stale = true;
                 }
@@ -927,4 +939,87 @@ test "initialWindowFromPrefs restores saved bounds, negative multi-monitor coord
     try std.testing.expectEqual(@as(?i32, 40), legacy_win.y);
     try std.testing.expectEqual(@as(?u32, null), legacy_win.dpi);
     try std.testing.expectEqual(@as(?bool, true), legacy_win.dark);
+}
+
+test "minimize then maximize recovers cleanly without spinning or freezing" {
+    if (builtin.os.tag != .windows) return;
+    var host: Host = .{ .smoke_mode = false };
+    try host.window.openConfigured(&host, Host.event, false, .{ .width = 960, .height = 640 });
+    defer {
+        host.wake_ready.store(false, .release);
+        host.window.close();
+    }
+    host.window.bringToFront();
+    const sz0 = host.window.size();
+    const renderer = try kit.vk_renderer.Renderer.openWithCache(host.window.surface(), sz0.w, sz0.h, kit.scene.number(host.window.dpi) / 96, null);
+    defer renderer.close();
+    var d = try root.Desktop.init(std.heap.c_allocator, std.testing.io, .{ .persist = false }, renderer);
+    defer d.deinit();
+    d.bind(&host.window);
+    host.desktop = &d;
+    defer host.desktop = null;
+    host.wake_ready.store(true, .release);
+
+    // Inject a live snapshot with an active running thread so animationRate() != 0.
+    d.store.connected = true;
+    try d.store.select("p", "view");
+    const sample = Host.bench_snapshot ++ ",\"Runs\":[{\"ThreadID\":\"t\",\"State\":\"running\"}]}";
+    try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, d.a, sample), "view");
+
+    var loop: Host.Loop = .{};
+    var due = true;
+    for (0..3) |_| {
+        const hz = try host.dispatch(&loop, due);
+        due = host.window.waitRate(hz != 0, hz);
+    }
+    try std.testing.expect(loop.was_visible);
+
+    // 1. Normal -> Minimize: rendering must pause at 0 Hz.
+    host.window.caption(.minimize);
+    kit.platform.sleepMs(100);
+    const hz_min = try host.dispatch(&loop, false);
+    try std.testing.expectEqual(@as(u32, 0), hz_min);
+    try std.testing.expect(!loop.was_visible);
+
+    // 2. Minimized -> Maximize: must become visible immediately and continue rendering frames.
+    host.window.caption(.maximize);
+    kit.platform.sleepMs(100);
+    const sub_before_max = renderer.queue_submissions;
+    const ser_before_max = d.c.serial;
+    due = false;
+    for (0..5) |_| {
+        const hz = try host.dispatch(&loop, due);
+        try std.testing.expect(loop.was_visible);
+        try std.testing.expect(hz > 0);
+        due = host.window.waitRate(true, hz);
+    }
+    try std.testing.expect(d.c.serial >= ser_before_max + 3);
+    try std.testing.expect(renderer.queue_submissions >= sub_before_max + 3);
+    try std.testing.expect(!renderer.present_deferred);
+
+    // 3. Maximized -> Minimize -> Restore back to maximized (same size): must force a fresh present and keep accepting input.
+    host.window.caption(.minimize);
+    kit.platform.sleepMs(100);
+    try std.testing.expectEqual(@as(u32, 0), try host.dispatch(&loop, false));
+    try std.testing.expect(!loop.was_visible);
+
+    host.window.bringToFront();
+    kit.platform.sleepMs(100);
+    const sub_before_rst = renderer.queue_submissions;
+    due = false;
+    for (0..5) |_| {
+        const hz = try host.dispatch(&loop, due);
+        try std.testing.expect(loop.was_visible);
+        try std.testing.expect(hz > 0);
+        due = host.window.waitRate(true, hz);
+    }
+    try std.testing.expect(renderer.queue_submissions >= sub_before_rst + 3);
+    try std.testing.expect(!renderer.present_deferred);
+
+    // 4. Subsequent input must process cleanly (not dropped with vis=false).
+    const ser_before_move = d.c.serial;
+    Host.event(&host, .{ .pointer_move = .{ .x = 200, .y = 200 } });
+    _ = try host.dispatch(&loop, true);
+    try std.testing.expect(loop.was_visible);
+    try std.testing.expect(d.c.serial > ser_before_move);
 }

@@ -158,7 +158,452 @@ pub fn revealPath(alloc: std.mem.Allocator, path: []const u8) !void {
     defer alloc.free(warg);
     if (@intFromPtr(w.ShellExecuteW(null, wide("open"), wide("explorer.exe"), warg, null, w.SW_SHOWNORMAL)) <= 32) return error.OpenLinkFailed;
 }
-pub fn clipboardReadImagePng(_: std.mem.Allocator, _: ?*Window) !?[]u8 {
+const max_clipboard_png_bytes: usize = 64 * 1024 * 1024;
+const max_clipboard_dib_bytes: usize = 256 * 1024 * 1024;
+const max_clipboard_image_edge: u32 = 16384;
+const max_clipboard_image_pixels: u64 = 64_000_000;
+const bi_alphabitfields: u32 = 6;
+const png_signature = "\x89PNG\r\n\x1a\n";
+
+var png_clipboard_fmt: std.atomic.Value(u32) = .init(0);
+
+fn pngClipboardFormat() u32 {
+    const cached = png_clipboard_fmt.load(.acquire);
+    if (cached != 0) return cached;
+    const fmt = w.RegisterClipboardFormatW(wide("PNG"));
+    if (fmt != 0) png_clipboard_fmt.store(fmt, .release);
+    return fmt;
+}
+
+fn openClipboardWithRetry(hwnd: w.HWND) bool {
+    var attempt: usize = 0;
+    while (attempt < 5) : (attempt += 1) {
+        if (w.OpenClipboard(hwnd) != 0) return true;
+        w.Sleep(2);
+    }
+    return false;
+}
+
+fn systemWheelLines() u32 {
+    var lines: w.UINT = 3;
+    if (w.SystemParametersInfoW(w.SPI_GETWHEELSCROLLLINES, 0, &lines, 0) == 0) return 3;
+    if (lines == 0xFFFFFFFF) return 12;
+    return std.math.clamp(lines, 1, 12);
+}
+
+fn isClipboardImageExt(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    inline for (.{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ico" }) |known| {
+        if (std.ascii.eqlIgnoreCase(ext, known)) return true;
+    }
+    return false;
+}
+
+fn firstClipboardImageDropPath(alloc: std.mem.Allocator) ?[]u8 {
+    const block = w.GetClipboardData(w.CF_HDROP) orelse return null;
+    const hdrop: w.HDROP = @ptrCast(@alignCast(block));
+    const count = w.DragQueryFileW(hdrop, 0xffffffff, null, 0);
+    const limit = @min(count, 64);
+    var idx: u32 = 0;
+    while (idx < limit) : (idx += 1) {
+        const n = w.DragQueryFileW(hdrop, idx, null, 0);
+        if (n == 0 or n > 32767) continue;
+        const buf = alloc.alloc(u16, n + 1) catch return null;
+        defer alloc.free(buf);
+        const got = w.DragQueryFileW(hdrop, idx, buf.ptr, n + 1);
+        if (got == 0) continue;
+        const utf8 = std.unicode.utf16LeToUtf8Alloc(alloc, buf[0..got]) catch continue;
+        if (isClipboardImageExt(utf8)) return utf8;
+        alloc.free(utf8);
+    }
+    return null;
+}
+
+fn readClipboardBytes(alloc: std.mem.Allocator, fmt: u32, max_bytes: usize) ?[]u8 {
+    const block = w.GetClipboardData(fmt) orelse return null;
+    const size = w.GlobalSize(block);
+    if (size == 0 or size > max_bytes) return null;
+    const ptr = w.GlobalLock(block) orelse return null;
+    defer _ = w.GlobalUnlock(block);
+    const src: [*]const u8 = @ptrCast(ptr);
+    return alloc.dupe(u8, src[0..size]) catch null;
+}
+
+fn trimPngToIend(bytes: []const u8) ?[]const u8 {
+    if (bytes.len < png_signature.len + 12 or !std.mem.startsWith(u8, bytes, png_signature)) return null;
+    var pos: usize = png_signature.len;
+    while (pos + 12 <= bytes.len) {
+        const chunk_len: usize = std.mem.readInt(u32, bytes[pos..][0..4], .big);
+        const chunk_type = bytes[pos + 4 ..][0..4];
+        const next = std.math.add(usize, pos + 12, chunk_len) catch return null;
+        if (next > bytes.len) return null;
+        pos = next;
+        if (std.mem.eql(u8, chunk_type, "IEND")) return bytes[0..pos];
+    }
+    return null;
+}
+
+fn writePngChunk(writer: *std.Io.Writer, chunk_type: *const [4]u8, payload: []const u8) !void {
+    var len_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_be, @intCast(payload.len), .big);
+    try writer.writeAll(&len_be);
+    try writer.writeAll(chunk_type);
+    try writer.writeAll(payload);
+    var crc = std.hash.Crc32.init();
+    crc.update(chunk_type);
+    crc.update(payload);
+    var crc_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_be, crc.final(), .big);
+    try writer.writeAll(&crc_be);
+}
+
+fn encodeRgbaToPng(alloc: std.mem.Allocator, width: u32, height: u32, rgba: []const u8) ![]u8 {
+    const row_bytes: usize = @as(usize, width) * 4;
+    if (width == 0 or height == 0 or rgba.len < row_bytes * @as(usize, height)) return error.InvalidImage;
+
+    const window = try alloc.alloc(u8, std.compress.flate.max_window_len);
+    defer alloc.free(window);
+    const filtered_row = try alloc.alloc(u8, row_bytes + 1);
+    defer alloc.free(filtered_row);
+
+    var idat = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+    defer idat.deinit();
+    var deflate = try std.compress.flate.Compress.init(&idat.writer, window, .zlib, .fastest);
+    for (0..height) |y| {
+        const row = rgba[y * row_bytes ..][0..row_bytes];
+        filtered_row[0] = 1; // PNG Sub filter for fast, compact UI screenshot compression
+        @memcpy(filtered_row[1..5], row[0..4]);
+        var i: usize = 4;
+        while (i < row_bytes) : (i += 1) {
+            filtered_row[1 + i] = row[i] -% row[i - 4];
+        }
+        try deflate.writer.writeAll(filtered_row);
+    }
+    try deflate.finish();
+
+    const compressed = idat.written();
+    var png = try std.Io.Writer.Allocating.initCapacity(alloc, compressed.len + 64);
+    errdefer png.deinit();
+    try png.writer.writeAll(png_signature);
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], height, .big);
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 6; // RGBA
+    ihdr[10] = 0; // deflate
+    ihdr[11] = 0; // standard filter
+    ihdr[12] = 0; // non-interlaced
+    try writePngChunk(&png.writer, "IHDR", &ihdr);
+    try writePngChunk(&png.writer, "IDAT", compressed);
+    try writePngChunk(&png.writer, "IEND", &.{});
+    return try png.toOwnedSlice();
+}
+
+fn extractMaskChannel(px: u32, mask: u32) u8 {
+    if (mask == 0) return 0;
+    const shift: u5 = @intCast(@ctz(mask));
+    const max_val: u32 = mask >> shift;
+    if (max_val == 0) return 0;
+    const val: u32 = (px & mask) >> shift;
+    if (max_val == 255) return @intCast(val);
+    return @intCast((@as(u64, val) * 255 + max_val / 2) / max_val);
+}
+
+fn dibToPngAlloc(alloc: std.mem.Allocator, dib: []const u8) !?[]u8 {
+    if (dib.len < 40) return null;
+    const header_size: usize = std.mem.readInt(u32, dib[0..4], .little);
+    if (header_size < 40 or header_size > dib.len) return null;
+
+    const raw_w = std.mem.readInt(i32, dib[4..8], .little);
+    const raw_h = std.mem.readInt(i32, dib[8..12], .little);
+    if (raw_w <= 0 or raw_h == 0) return null;
+    const top_down = raw_h < 0;
+    const abs_h: u64 = @abs(@as(i64, raw_h));
+    if (raw_w > max_clipboard_image_edge or abs_h > max_clipboard_image_edge) return null;
+    const width: u32 = @intCast(raw_w);
+    const height: u32 = @intCast(abs_h);
+    const pixel_count: u64 = @as(u64, width) * @as(u64, height);
+    if (pixel_count == 0 or pixel_count > max_clipboard_image_pixels) return null;
+
+    const bpp = std.mem.readInt(u16, dib[14..16], .little);
+    const compression = std.mem.readInt(u32, dib[16..20], .little);
+    const clr_used: usize = std.mem.readInt(u32, dib[32..36], .little);
+    if (bpp != 32 and bpp != 24 and bpp != 16 and bpp != 8) return null;
+    if (compression != w.BI_RGB and compression != w.BI_BITFIELDS and compression != bi_alphabitfields) return null;
+    if ((compression == w.BI_BITFIELDS or compression == bi_alphabitfields) and bpp != 32 and bpp != 16) return null;
+
+    var r_mask: u32 = if (bpp == 16) 0x7C00 else 0x00FF0000;
+    var g_mask: u32 = if (bpp == 16) 0x03E0 else 0x0000FF00;
+    var b_mask: u32 = if (bpp == 16) 0x001F else 0x000000FF;
+    var a_mask: u32 = if (bpp == 32) 0xFF000000 else 0;
+
+    var extra_mask_bytes: usize = 0;
+    if (compression == w.BI_BITFIELDS or compression == bi_alphabitfields) {
+        const mask_count: usize = if (compression == bi_alphabitfields) 4 else 3;
+        if (header_size == 40) {
+            extra_mask_bytes = mask_count * 4;
+            if (header_size + extra_mask_bytes > dib.len) return null;
+            r_mask = std.mem.readInt(u32, dib[40..44], .little);
+            g_mask = std.mem.readInt(u32, dib[44..48], .little);
+            b_mask = std.mem.readInt(u32, dib[48..52], .little);
+            a_mask = if (mask_count == 4) std.mem.readInt(u32, dib[52..56], .little) else 0;
+        } else if (header_size >= 52) {
+            r_mask = std.mem.readInt(u32, dib[40..44], .little);
+            g_mask = std.mem.readInt(u32, dib[44..48], .little);
+            b_mask = std.mem.readInt(u32, dib[48..52], .little);
+            a_mask = if (header_size >= 56) std.mem.readInt(u32, dib[52..56], .little) else 0;
+        } else return null;
+    }
+
+    const stride: usize = ((@as(usize, width) * bpp + 31) / 32) * 4;
+    const pixel_bytes: usize = std.math.mul(usize, stride, height) catch return null;
+    var pixel_offset: usize = header_size + extra_mask_bytes;
+    const palette_offset = pixel_offset;
+    var palette_entries: usize = 0;
+    if (bpp == 8) {
+        palette_entries = if (clr_used != 0) @min(clr_used, 256) else 256;
+        pixel_offset = std.math.add(usize, pixel_offset, palette_entries * 4) catch return null;
+    } else if (clr_used != 0) {
+        const pal_bytes = std.math.mul(usize, clr_used, 4) catch 0;
+        if (pal_bytes > 0 and pixel_offset + pal_bytes + pixel_bytes <= dib.len) {
+            pixel_offset += pal_bytes;
+        }
+    }
+    // Windows CF_DIB -> CF_DIBV5 clipboard synthesis can leave 12 duplicate mask bytes after the header.
+    if (header_size >= 52 and (compression == w.BI_BITFIELDS or compression == bi_alphabitfields) and
+        pixel_offset + 12 + pixel_bytes == dib.len and
+        std.mem.eql(u8, dib[40..52], dib[pixel_offset..][0..12]))
+    {
+        pixel_offset += 12;
+    }
+    const end_offset = std.math.add(usize, pixel_offset, pixel_bytes) catch return null;
+    if (end_offset > dib.len) return null;
+
+    const rgba = try alloc.alloc(u8, @intCast(pixel_count * 4));
+    defer alloc.free(rgba);
+    const pixels = dib[pixel_offset..end_offset];
+    const palette = if (palette_entries > 0) dib[palette_offset .. palette_offset + palette_entries * 4] else &.{};
+    var any_alpha = false;
+    const use_bitfields = compression == w.BI_BITFIELDS or compression == bi_alphabitfields;
+
+    for (0..height) |y| {
+        const src_y = if (top_down) y else (height - 1 - y);
+        const src_row = pixels[src_y * stride ..][0..stride];
+        const dst_row = rgba[y * @as(usize, width) * 4 ..][0 .. @as(usize, width) * 4];
+        switch (bpp) {
+            32 => {
+                if (!use_bitfields) {
+                    for (0..width) |x| {
+                        const s = x * 4;
+                        const alpha = src_row[s + 3];
+                        if (alpha != 0) any_alpha = true;
+                        dst_row[s + 0] = src_row[s + 2];
+                        dst_row[s + 1] = src_row[s + 1];
+                        dst_row[s + 2] = src_row[s + 0];
+                        dst_row[s + 3] = alpha;
+                    }
+                } else {
+                    for (0..width) |x| {
+                        const s = x * 4;
+                        const px = std.mem.readInt(u32, src_row[s..][0..4], .little);
+                        const alpha: u8 = if (a_mask != 0) extractMaskChannel(px, a_mask) else 255;
+                        if (a_mask != 0 and alpha != 0) any_alpha = true;
+                        dst_row[s + 0] = extractMaskChannel(px, r_mask);
+                        dst_row[s + 1] = extractMaskChannel(px, g_mask);
+                        dst_row[s + 2] = extractMaskChannel(px, b_mask);
+                        dst_row[s + 3] = alpha;
+                    }
+                }
+            },
+            24 => {
+                for (0..width) |x| {
+                    const s = x * 3;
+                    const d = x * 4;
+                    dst_row[d + 0] = src_row[s + 2];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s + 0];
+                    dst_row[d + 3] = 255;
+                }
+            },
+            16 => {
+                for (0..width) |x| {
+                    const s = x * 2;
+                    const d = x * 4;
+                    const px: u32 = std.mem.readInt(u16, src_row[s..][0..2], .little);
+                    const alpha: u8 = if (a_mask != 0) extractMaskChannel(px, a_mask) else 255;
+                    if (a_mask != 0 and alpha != 0) any_alpha = true;
+                    dst_row[d + 0] = extractMaskChannel(px, r_mask);
+                    dst_row[d + 1] = extractMaskChannel(px, g_mask);
+                    dst_row[d + 2] = extractMaskChannel(px, b_mask);
+                    dst_row[d + 3] = alpha;
+                }
+            },
+            8 => {
+                for (0..width) |x| {
+                    const d = x * 4;
+                    const idx: usize = src_row[x];
+                    if (idx < palette_entries) {
+                        const p = idx * 4;
+                        dst_row[d + 0] = palette[p + 2];
+                        dst_row[d + 1] = palette[p + 1];
+                        dst_row[d + 2] = palette[p + 0];
+                        dst_row[d + 3] = 255;
+                    } else {
+                        dst_row[d..][0..4].* = .{ 0, 0, 0, 255 };
+                    }
+                }
+            },
+            else => return null,
+        }
+    }
+
+    // PrintScreen, GDI BitBlt, and Paint frequently write 0x00 in the unused alpha byte
+    // of 32bpp CF_DIB screenshots. Treat an all-zero alpha channel as fully opaque.
+    if (((bpp == 32 and (!use_bitfields or a_mask != 0)) or (bpp == 16 and a_mask != 0)) and !any_alpha) {
+        var i: usize = 3;
+        while (i < rgba.len) : (i += 4) rgba[i] = 255;
+    }
+
+    return try encodeRgbaToPng(alloc, width, height, rgba);
+}
+
+const ClipboardWic = struct {
+    extern "kernel32" fn LoadLibraryExW([*:0]const u16, ?*anyopaque, u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn FreeLibrary(*anyopaque) callconv(.winapi) i32;
+    extern "kernel32" fn GetProcAddress(*anyopaque, [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "ole32" fn CoInitializeEx(?*anyopaque, u32) callconv(.winapi) i32;
+    extern "ole32" fn CoUninitialize() callconv(.winapi) void;
+
+    const Guid = std.os.windows.GUID;
+    const rgba32 = Guid.parse("{f5c7ad2d-6a8d-43dd-a7a8-a29935261ae9}");
+    const Com = extern struct {
+        vtable: [*]const *const anyopaque,
+        fn method(self: *Com, comptime index: usize, comptime T: type) T {
+            return @ptrCast(self.vtable[index]);
+        }
+        fn release(self: *Com) void {
+            _ = self.method(2, *const fn (*Com) callconv(.winapi) u32)(self);
+        }
+    };
+    const Factory = *const fn (u32, **Com) callconv(.winapi) i32;
+    const Convert = *const fn (*const Guid, *Com, **Com) callconv(.winapi) i32;
+    const CreateStream = *const fn (*Com, **Com) callconv(.winapi) i32;
+    const InitMemory = *const fn (*Com, [*]const u8, u32) callconv(.winapi) i32;
+    const DecodeStream = *const fn (*Com, *Com, ?*const Guid, u32, **Com) callconv(.winapi) i32;
+    const GetFrame = *const fn (*Com, u32, **Com) callconv(.winapi) i32;
+    const GetSize = *const fn (*Com, *u32, *u32) callconv(.winapi) i32;
+    const CopyPixels = *const fn (*Com, ?*const anyopaque, u32, u32, [*]u8) callconv(.winapi) i32;
+};
+
+fn decodeWicImageToPng(alloc: std.mem.Allocator, bytes: []const u8) !?[]u8 {
+    if (bytes.len == 0 or bytes.len > std.math.maxInt(u32)) return null;
+    const apartment = ClipboardWic.CoInitializeEx(null, 0);
+    if (apartment < 0 and @as(u32, @bitCast(apartment)) != 0x80010106) return null;
+    defer if (apartment >= 0) ClipboardWic.CoUninitialize();
+    const lib = ClipboardWic.LoadLibraryExW(wide("windowscodecs.dll"), null, 0x800) orelse return null;
+    defer _ = ClipboardWic.FreeLibrary(lib);
+    const factory_fn: ClipboardWic.Factory = @ptrCast(ClipboardWic.GetProcAddress(lib, "WICCreateImagingFactory_Proxy") orelse return null);
+    const convert_fn: ClipboardWic.Convert = @ptrCast(ClipboardWic.GetProcAddress(lib, "WICConvertBitmapSource") orelse return null);
+    var factory: *ClipboardWic.Com = undefined;
+    if (factory_fn(0x0236, &factory) < 0) return null;
+    defer factory.release();
+    var stream: *ClipboardWic.Com = undefined;
+    if (factory.method(14, ClipboardWic.CreateStream)(factory, &stream) < 0) return null;
+    defer stream.release();
+    if (stream.method(16, ClipboardWic.InitMemory)(stream, bytes.ptr, @intCast(bytes.len)) < 0) return null;
+    var decoder: *ClipboardWic.Com = undefined;
+    if (factory.method(4, ClipboardWic.DecodeStream)(factory, stream, null, 0, &decoder) < 0) return null;
+    defer decoder.release();
+    var frame: *ClipboardWic.Com = undefined;
+    if (decoder.method(13, ClipboardWic.GetFrame)(decoder, 0, &frame) < 0) return null;
+    defer frame.release();
+    var width: u32 = 0;
+    var height: u32 = 0;
+    if (frame.method(3, ClipboardWic.GetSize)(frame, &width, &height) < 0) return null;
+    if (width == 0 or height == 0 or width > max_clipboard_image_edge or height > max_clipboard_image_edge) return null;
+    const pixel_count: u64 = @as(u64, width) * @as(u64, height);
+    if (pixel_count > max_clipboard_image_pixels) return null;
+    var source: *ClipboardWic.Com = undefined;
+    if (convert_fn(&ClipboardWic.rgba32, frame, &source) < 0) return null;
+    defer source.release();
+    const rgba = try alloc.alloc(u8, @intCast(pixel_count * 4));
+    defer alloc.free(rgba);
+    if (source.method(7, ClipboardWic.CopyPixels)(source, null, width * 4, @intCast(rgba.len), rgba.ptr) < 0) return null;
+    return try encodeRgbaToPng(alloc, width, height, rgba);
+}
+
+pub fn clipboardHasImage(window: ?*Window) bool {
+    const png_fmt = pngClipboardFormat();
+    if (png_fmt != 0 and w.IsClipboardFormatAvailable(png_fmt) != 0) return true;
+    if (w.IsClipboardFormatAvailable(w.CF_DIBV5) != 0) return true;
+    if (w.IsClipboardFormatAvailable(w.CF_DIB) != 0) return true;
+    if (w.IsClipboardFormatAvailable(w.CF_HDROP) != 0) {
+        const hwnd = if (window) |wnd| wnd.hwnd else null;
+        if (!openClipboardWithRetry(hwnd)) return false;
+        defer _ = w.CloseClipboard();
+        if (firstClipboardImageDropPath(a)) |path| {
+            a.free(path);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn clipboardReadImagePng(alloc: std.mem.Allocator, window: ?*Window) !?[]u8 {
+    const hwnd = if (window) |wnd| wnd.hwnd else null;
+    const png_fmt = pngClipboardFormat();
+    var raw_png: ?[]u8 = null;
+    var raw_dib: ?[]u8 = null;
+    var drop_path: ?[]u8 = null;
+    defer {
+        if (raw_png) |buf| alloc.free(buf);
+        if (raw_dib) |buf| alloc.free(buf);
+        if (drop_path) |p| alloc.free(p);
+    }
+
+    // Copy raw clipboard bytes and close the clipboard immediately before any decode/encode.
+    {
+        if (!openClipboardWithRetry(hwnd)) return null;
+        defer _ = w.CloseClipboard();
+        if (png_fmt != 0) {
+            if (readClipboardBytes(alloc, png_fmt, max_clipboard_png_bytes)) |buf| {
+                raw_png = buf;
+            }
+        }
+        if (raw_png == null) {
+            if (readClipboardBytes(alloc, w.CF_DIBV5, max_clipboard_dib_bytes)) |buf| {
+                raw_dib = buf;
+            } else if (readClipboardBytes(alloc, w.CF_DIB, max_clipboard_dib_bytes)) |buf| {
+                raw_dib = buf;
+            }
+        }
+        if (raw_png == null and raw_dib == null) {
+            drop_path = firstClipboardImageDropPath(alloc);
+        }
+    }
+
+    if (raw_png) |buf| {
+        if (trimPngToIend(buf)) |trimmed| {
+            if (trimmed.len == buf.len) {
+                raw_png = null;
+                return buf;
+            }
+            return try alloc.dupe(u8, trimmed);
+        }
+    }
+    if (raw_dib) |dib| {
+        if (try dibToPngAlloc(alloc, dib)) |png| return png;
+    }
+    if (drop_path) |path| {
+        var threaded = std.Io.Threaded.init(alloc, .{});
+        defer threaded.deinit();
+        const file_bytes = std.Io.Dir.cwd().readFileAlloc(threaded.io(), path, alloc, .limited(max_clipboard_png_bytes)) catch return null;
+        defer alloc.free(file_bytes);
+        if (trimPngToIend(file_bytes)) |trimmed| {
+            return try alloc.dupe(u8, trimmed);
+        }
+        return try decodeWicImageToPng(alloc, file_bytes);
+    }
     return null;
 }
 const WinSpinLock = struct {
@@ -257,6 +702,7 @@ fn runWinNotify(job: *WinNotifyJob) void {
         defer threaded.deinit();
         const res = std.process.run(alloc, threaded.io(), .{
             .argv = &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded },
+            .create_no_window = true,
         }) catch break :blk false;
         defer alloc.free(res.stdout);
         defer alloc.free(res.stderr);
@@ -315,6 +761,7 @@ pub const Window = struct {
     frequency: i64 = 1,
     refresh_hz: u32 = 60,
     dpi: u32 = 96,
+    wheel_lines: u32 = 3,
     context: *anyopaque,
     handler: ui.Handler,
     title_height: i32 = 48,
@@ -406,6 +853,7 @@ pub const Window = struct {
         if (self.timer == null) self.timer = w.CreateWaitableTimerExW(null, null, 0, w.TIMER_ALL_ACCESS);
         self.monitor = w.MonitorFromWindow(self.hwnd, w.MONITOR_DEFAULTTONEAREST);
         self.refresh_hz = self.monitorRefreshRate();
+        self.wheel_lines = systemWheelLines();
         const show_cmd = if (smoke) w.SW_SHOWNOACTIVATE else if (initial.maximized) w.SW_SHOWMAXIMIZED else w.SW_SHOW;
         _ = w.ShowWindow(self.hwnd, show_cmd);
     }
@@ -422,6 +870,7 @@ pub const Window = struct {
         self.hwnd = null;
     }
     pub fn size(self: *const Window) ui.Size {
+        if (self.hwnd == null or self.isMinimized()) return .{ .w = 0, .h = 0 };
         var rect: w.RECT = .{};
         _ = w.GetClientRect(self.hwnd, &rect);
         return .{ .w = @intCast(@max(0, rect.right)), .h = @intCast(@max(0, rect.bottom)) };
@@ -454,9 +903,11 @@ pub const Window = struct {
         return false;
     }
     pub fn drawable(self: *const Window) bool {
-        if (self.isMinimized() or w.IsWindowVisible(self.hwnd) == 0) return false;
+        if (self.hwnd == null or self.isMinimized() or w.IsWindowVisible(self.hwnd) == 0) return false;
         var cloaked: u32 = 0;
         if (w.DwmGetWindowAttribute(self.hwnd, w.DWMWA_CLOAKED, &cloaked, @sizeOf(u32)) >= 0 and cloaked != 0) return false;
+        var rect: w.RECT = .{};
+        if (w.GetClientRect(self.hwnd, &rect) == 0 or rect.right <= rect.left or rect.bottom <= rect.top) return false;
         const dc = w.GetDC(self.hwnd) orelse return true;
         defer _ = w.ReleaseDC(self.hwnd, dc);
         var box: w.RECT = .{};
@@ -705,15 +1156,17 @@ pub const Window = struct {
         const dst: [*]u16 = @ptrCast(@alignCast(w.GlobalLock(block) orelse return error.Clipboard));
         @memcpy(dst[0 .. str.len + 1], str.ptr[0 .. str.len + 1]);
         _ = w.GlobalUnlock(block);
-        if (w.OpenClipboard(self.hwnd) == 0) return error.Clipboard;
+        if (!openClipboardWithRetry(self.hwnd)) return error.Clipboard;
         defer _ = w.CloseClipboard();
         if (w.EmptyClipboard() == 0 or w.SetClipboardData(w.CF_UNICODETEXT, block) == null) return error.Clipboard;
     }
     pub fn clipboardRead(self: *Window, allocator: std.mem.Allocator) ![]u8 {
-        if (w.OpenClipboard(self.hwnd) == 0) return error.Clipboard;
+        if (!openClipboardWithRetry(self.hwnd)) return error.Clipboard;
         defer _ = w.CloseClipboard();
-        const block = w.GetClipboardData(w.CF_UNICODETEXT) orelse return error.Clipboard;
-        const src: [*]const u16 = @ptrCast(@alignCast(w.GlobalLock(block) orelse return error.Clipboard));
+        // Non-text clipboards (images, files, empty) are normal; return empty text instead of
+        // erroring so text paste handlers never abort the frame.
+        const block = w.GetClipboardData(w.CF_UNICODETEXT) orelse return try allocator.dupe(u8, "");
+        const src: [*]const u16 = @ptrCast(@alignCast(w.GlobalLock(block) orelse return try allocator.dupe(u8, "")));
         defer _ = w.GlobalUnlock(block);
         return std.unicode.utf16LeToUtf8Alloc(allocator, std.mem.sliceTo(src[0 .. w.GlobalSize(block) / 2], 0));
     }
@@ -782,11 +1235,30 @@ pub const Window = struct {
         const self: *Window = @ptrFromInt(@as(usize, @bitCast(data)));
         switch (msg) {
             w.WM_NCCALCSIZE => {
-                if (wp != 0 and w.IsZoomed(hwnd) != 0) {
-                    var mon = w.MONITORINFO{ .cbSize = @sizeOf(w.MONITORINFO) };
-                    if (w.GetMonitorInfoW(w.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST), &mon) != 0) {
-                        const calc: *w.NCCALCSIZE_PARAMS = @ptrFromInt(@as(usize, @bitCast(lp)));
-                        calc.rgrc[0] = mon.rcWork;
+                if (lp != 0 and w.IsZoomed(hwnd) != 0 and w.IsIconic(hwnd) == 0) {
+                    const target_rect: *w.RECT = if (wp != 0)
+                        &(@as(*w.NCCALCSIZE_PARAMS, @ptrFromInt(@as(usize, @bitCast(lp)))).rgrc[0])
+                    else
+                        @ptrFromInt(@as(usize, @bitCast(lp)));
+                    const proposed = target_rect.*;
+                    if (proposed.right > proposed.left and proposed.bottom > proposed.top) {
+                        // Use the proposed destination rect rather than MonitorFromWindow(hwnd):
+                        // during minimized -> maximized or cross-monitor maximize transitions, the
+                        // HWND still sits at its old position (e.g. (-32000, -32000) when iconic),
+                        // which would pick the wrong monitor and place the client area outside the
+                        // visible window rect.
+                        var mon = w.MONITORINFO{ .cbSize = @sizeOf(w.MONITORINFO) };
+                        if (w.GetMonitorInfoW(w.MonitorFromRect(&proposed, w.MONITOR_DEFAULTTONEAREST), &mon) != 0) {
+                            const clamped = w.RECT{
+                                .left = @max(proposed.left, mon.rcWork.left),
+                                .top = @max(proposed.top, mon.rcWork.top),
+                                .right = @min(proposed.right, mon.rcWork.right),
+                                .bottom = @min(proposed.bottom, mon.rcWork.bottom),
+                            };
+                            if (clamped.right > clamped.left and clamped.bottom > clamped.top) {
+                                target_rect.* = clamped;
+                            }
+                        }
                     }
                 }
                 return 0;
@@ -861,10 +1333,12 @@ pub const Window = struct {
             w.WM_MOVE => self.send(.move),
             w.WM_DISPLAYCHANGE => self.refresh_hz = self.monitorRefreshRate(),
             w.WM_WINDOWPOSCHANGED => {
-                const monitor = w.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST);
-                if (self.monitor != monitor) {
-                    self.monitor = monitor;
-                    self.refresh_hz = self.monitorRefreshRate();
+                if (!self.isMinimized()) {
+                    const monitor = w.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST);
+                    if (self.monitor != monitor) {
+                        self.monitor = monitor;
+                        self.refresh_hz = self.monitorRefreshRate();
+                    }
                 }
                 // DefWindowProc delivers WM_SIZE and WM_MOVE for this change.
                 return w.DefWindowProcW(hwnd, msg, wp, lp);
@@ -905,7 +1379,12 @@ pub const Window = struct {
                 var pos = w.POINT{ .x = pt.x, .y = pt.y };
                 _ = w.ScreenToClient(hwnd, &pos);
                 const delta = @as(f32, @floatFromInt(signed(hi(wp)))) / 120;
-                self.send(.{ .scroll = .{ .at = .{ .x = pos.x, .y = pos.y }, .dx = if (msg == w.WM_MOUSEHWHEEL) delta else 0, .dy = if (msg == w.WM_MOUSEWHEEL) delta else 0 } });
+                const v_delta = delta * (@as(f32, @floatFromInt(self.wheel_lines)) / 3.0);
+                self.send(.{ .scroll = .{
+                    .at = .{ .x = pos.x, .y = pos.y },
+                    .dx = if (msg == w.WM_MOUSEHWHEEL) delta else 0,
+                    .dy = if (msg == w.WM_MOUSEWHEEL) v_delta else 0,
+                } });
             },
             w.WM_KEYDOWN, w.WM_KEYUP, w.WM_SYSKEYDOWN, w.WM_SYSKEYUP => {
                 const k = ui.Key{
@@ -939,6 +1418,7 @@ pub const Window = struct {
             w.WM_DROPFILES => self.drop(@ptrFromInt(wp)) catch {},
             w.WM_CLOSE => self.send(.close_requested),
             w.WM_SETTINGCHANGE, w.WM_THEMECHANGED => {
+                self.wheel_lines = systemWheelLines();
                 self.appearance_changed = true;
                 self.send(.wake);
             },
@@ -1031,4 +1511,257 @@ test "Native non-client hit testing follows painted exclusions and modal ownersh
     window.modal = true;
     try std.testing.expectEqual(@as(w.LRESULT, w.HTCLIENT), try Probe.hit(&window, 240, 20));
     try std.testing.expectEqual(@as(w.LRESULT, w.HTTOPLEFT), try Probe.hit(&window, 2, 2));
+}
+
+test "Win32 DIB-to-PNG conversion handles bottom-up all-zero-alpha, top-down RGBA, 24bpp padded and 16bpp bitfields" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // Helper: inflate the IDAT payload of a PNG and reconstruct PNG Sub-filtered scanlines.
+    const decodeTestPng = struct {
+        fn run(al: std.mem.Allocator, png: []const u8) !struct { w: u32, h: u32, rgba: []u8 } {
+            try t.expect(std.mem.startsWith(u8, png, png_signature));
+            const trimmed = trimPngToIend(png) orelse return error.InvalidPng;
+            try t.expectEqual(png.len, trimmed.len);
+            // Parse IHDR
+            const ihdr_len = std.mem.readInt(u32, png[8..12], .big);
+            try t.expectEqual(@as(u32, 13), ihdr_len);
+            try t.expectEqualStrings("IHDR", png[12..16]);
+            const width = std.mem.readInt(u32, png[16..20], .big);
+            const height = std.mem.readInt(u32, png[20..24], .big);
+            try t.expectEqual(@as(u8, 8), png[24]);
+            try t.expectEqual(@as(u8, 6), png[25]);
+
+            var idat_bytes: std.ArrayList(u8) = .empty;
+            defer idat_bytes.deinit(al);
+            var pos: usize = png_signature.len;
+            while (pos + 12 <= png.len) {
+                const len: usize = std.mem.readInt(u32, png[pos..][0..4], .big);
+                const ctype = png[pos + 4 ..][0..4];
+                const payload = png[pos + 8 ..][0..len];
+                var crc = std.hash.Crc32.init();
+                crc.update(ctype);
+                crc.update(payload);
+                try t.expectEqual(crc.final(), std.mem.readInt(u32, png[pos + 8 + len ..][0..4], .big));
+                if (std.mem.eql(u8, ctype, "IDAT")) try idat_bytes.appendSlice(al, payload);
+                pos += 12 + len;
+            }
+
+            var in_reader = std.Io.Reader.fixed(idat_bytes.items);
+            const dec_buf = try al.alloc(u8, std.compress.flate.max_window_len);
+            defer al.free(dec_buf);
+            var decomp = std.compress.flate.Decompress.init(&in_reader, .zlib, dec_buf);
+            const row_bytes: usize = @as(usize, width) * 4;
+            const scanline = try al.alloc(u8, row_bytes + 1);
+            defer al.free(scanline);
+            const rgba = try al.alloc(u8, row_bytes * height);
+            errdefer al.free(rgba);
+            for (0..height) |y| {
+                try decomp.reader.readSliceAll(scanline);
+                const filter = scanline[0];
+                const dst = rgba[y * row_bytes ..][0..row_bytes];
+                if (filter == 0) {
+                    @memcpy(dst, scanline[1..]);
+                } else if (filter == 1) {
+                    @memcpy(dst[0..4], scanline[1..5]);
+                    var i: usize = 4;
+                    while (i < row_bytes) : (i += 1) {
+                        dst[i] = scanline[1 + i] +% dst[i - 4];
+                    }
+                } else return error.UnexpectedFilter;
+            }
+            return .{ .w = width, .h = height, .rgba = rgba };
+        }
+    }.run;
+
+    // 1. 32bpp bottom-up BI_RGB with all-zero alpha (PrintScreen / Paint screenshot)
+    {
+        var dib: [40 + 2 * 2 * 4]u8 = @splat(0);
+        std.mem.writeInt(u32, dib[0..4], 40, .little);
+        std.mem.writeInt(i32, dib[4..8], 2, .little);
+        std.mem.writeInt(i32, dib[8..12], 2, .little); // bottom-up
+        std.mem.writeInt(u16, dib[12..14], 1, .little);
+        std.mem.writeInt(u16, dib[14..16], 32, .little);
+        // Bottom row (y=1): Blue, Green (BGRA with A=0)
+        dib[40..44].* = .{ 255, 0, 0, 0 };
+        dib[44..48].* = .{ 0, 255, 0, 0 };
+        // Top row (y=0): Red, White (BGRA with A=0)
+        dib[48..52].* = .{ 0, 0, 255, 0 };
+        dib[52..56].* = .{ 255, 255, 255, 0 };
+        const png = (try dibToPngAlloc(alloc, &dib)) orelse return error.ExpectedPng;
+        defer alloc.free(png);
+        const img = try decodeTestPng(alloc, png);
+        defer alloc.free(img.rgba);
+        try t.expectEqual(@as(u32, 2), img.w);
+        try t.expectEqual(@as(u32, 2), img.h);
+        // All-zero alpha must be promoted to opaque 255, and rows flipped to top-down RGBA.
+        try t.expectEqualSlices(u8, &.{
+            255, 0,   0,   255, 255, 255, 255, 255,
+            0,   0,   255, 255, 0,   255, 0,   255,
+        }, img.rgba);
+
+        // trimPngToIend strips trailing GlobalSize heap padding cleanly.
+        const padded = try alloc.alloc(u8, png.len + 11);
+        defer alloc.free(padded);
+        @memcpy(padded[0..png.len], png);
+        @memset(padded[png.len..], 0);
+        try t.expectEqual(png.len, trimPngToIend(padded).?.len);
+    }
+
+    // 2. 32bpp top-down with real alpha (preserves alpha=0 and alpha=128)
+    {
+        var dib: [40 + 2 * 4]u8 = @splat(0);
+        std.mem.writeInt(u32, dib[0..4], 40, .little);
+        std.mem.writeInt(i32, dib[4..8], 2, .little);
+        std.mem.writeInt(i32, dib[8..12], -1, .little); // top-down
+        std.mem.writeInt(u16, dib[12..14], 1, .little);
+        std.mem.writeInt(u16, dib[14..16], 32, .little);
+        dib[40..44].* = .{ 10, 20, 30, 0 };
+        dib[44..48].* = .{ 40, 50, 60, 128 };
+        const png = (try dibToPngAlloc(alloc, &dib)) orelse return error.ExpectedPng;
+        defer alloc.free(png);
+        const img = try decodeTestPng(alloc, png);
+        defer alloc.free(img.rgba);
+        try t.expectEqualSlices(u8, &.{ 30, 20, 10, 0, 60, 50, 40, 128 }, img.rgba);
+    }
+
+    // 3. 24bpp bottom-up with 4-byte row padding (1x2 -> stride=4, 1 pad byte per row)
+    {
+        var dib: [40 + 2 * 4]u8 = @splat(0);
+        std.mem.writeInt(u32, dib[0..4], 40, .little);
+        std.mem.writeInt(i32, dib[4..8], 1, .little);
+        std.mem.writeInt(i32, dib[8..12], 2, .little);
+        std.mem.writeInt(u16, dib[12..14], 1, .little);
+        std.mem.writeInt(u16, dib[14..16], 24, .little);
+        dib[40..43].* = .{ 1, 2, 3 }; // bottom pixel
+        dib[44..47].* = .{ 4, 5, 6 }; // top pixel
+        const png = (try dibToPngAlloc(alloc, &dib)) orelse return error.ExpectedPng;
+        defer alloc.free(png);
+        const img = try decodeTestPng(alloc, png);
+        defer alloc.free(img.rgba);
+        try t.expectEqualSlices(u8, &.{ 6, 5, 4, 255, 3, 2, 1, 255 }, img.rgba);
+    }
+
+    // 4. 16bpp BI_BITFIELDS RGB565
+    {
+        var dib: [40 + 12 + 4]u8 = @splat(0);
+        std.mem.writeInt(u32, dib[0..4], 40, .little);
+        std.mem.writeInt(i32, dib[4..8], 1, .little);
+        std.mem.writeInt(i32, dib[8..12], -1, .little);
+        std.mem.writeInt(u16, dib[12..14], 1, .little);
+        std.mem.writeInt(u16, dib[14..16], 16, .little);
+        std.mem.writeInt(u32, dib[16..20], w.BI_BITFIELDS, .little);
+        std.mem.writeInt(u32, dib[40..44], 0xF800, .little);
+        std.mem.writeInt(u32, dib[44..48], 0x07E0, .little);
+        std.mem.writeInt(u32, dib[48..52], 0x001F, .little);
+        std.mem.writeInt(u16, dib[52..54], 0xF800, .little); // pure red
+        const png = (try dibToPngAlloc(alloc, &dib)) orelse return error.ExpectedPng;
+        defer alloc.free(png);
+        const img = try decodeTestPng(alloc, png);
+        defer alloc.free(img.rgba);
+        try t.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, img.rgba);
+    }
+
+    // 5. WIC decode -> straight RGBA -> PNG encode (used for CF_HDROP non-PNG image files).
+    {
+        var bmp: [14 + 40 + 2 * 4]u8 = @splat(0);
+        bmp[0] = 'B';
+        bmp[1] = 'M';
+        std.mem.writeInt(u32, bmp[2..6], bmp.len, .little);
+        std.mem.writeInt(u32, bmp[10..14], 54, .little);
+        std.mem.writeInt(u32, bmp[14..18], 40, .little);
+        std.mem.writeInt(i32, bmp[18..22], 2, .little);
+        std.mem.writeInt(i32, bmp[22..26], -1, .little);
+        std.mem.writeInt(u16, bmp[26..28], 1, .little);
+        std.mem.writeInt(u16, bmp[28..30], 32, .little);
+        bmp[54..58].* = .{ 0, 128, 255, 255 }; // BGRA -> RGBA (255, 128, 0, 255)
+        bmp[58..62].* = .{ 255, 0, 64, 255 }; // BGRA -> RGBA (64, 0, 255, 255)
+        const png = (try decodeWicImageToPng(alloc, &bmp)) orelse return error.ExpectedWicPng;
+        defer alloc.free(png);
+        const img = try decodeTestPng(alloc, png);
+        defer alloc.free(img.rgba);
+        try t.expectEqual(@as(u32, 2), img.w);
+        try t.expectEqual(@as(u32, 1), img.h);
+        try t.expectEqualSlices(u8, &.{ 255, 128, 0, 255, 64, 0, 255, 255 }, img.rgba);
+    }
+
+    // 6. Invalid / truncated DIBs return null cleanly without crashing.
+    try t.expect((try dibToPngAlloc(alloc, "short")) == null);
+    var bad: [40]u8 = @splat(0);
+    std.mem.writeInt(u32, bad[0..4], 40, .little);
+    std.mem.writeInt(i32, bad[4..8], 10, .little);
+    std.mem.writeInt(i32, bad[8..12], 10, .little);
+    std.mem.writeInt(u16, bad[14..16], 32, .little);
+    try t.expect((try dibToPngAlloc(alloc, &bad)) == null);
+}
+
+test "Win32 drawable and client rect stay aligned across minimize to maximize and restore" {
+    const Probe = struct {
+        fn onEvent(_: *anyopaque, _: ui.Event) void {}
+        fn expectClientInsideWindow(win: *const Window) !void {
+            var wr: w.RECT = .{};
+            try std.testing.expect(w.GetWindowRect(win.hwnd, &wr) != 0);
+            const sz = win.size();
+            try std.testing.expect(sz.w > 0 and sz.h > 0);
+            var origin = w.POINT{ .x = 0, .y = 0 };
+            try std.testing.expect(w.ClientToScreen(win.hwnd, &origin) != 0);
+            const right = origin.x + @as(i32, @intCast(sz.w));
+            const bottom = origin.y + @as(i32, @intCast(sz.h));
+            try std.testing.expect(origin.x >= wr.left and origin.y >= wr.top);
+            try std.testing.expect(right <= wr.right and bottom <= wr.bottom);
+        }
+    };
+    var marker: u8 = 0;
+    var win: Window = undefined;
+    try win.openConfigured(&marker, Probe.onEvent, false, .{ .width = 800, .height = 600 });
+    defer win.close();
+    win.pump();
+    try std.testing.expect(win.drawable());
+    try Probe.expectClientInsideWindow(&win);
+
+    // Normal -> Minimize: must report non-drawable and 0x0 size.
+    win.caption(.minimize);
+    w.Sleep(100);
+    win.pump();
+    try std.testing.expect(win.isMinimized());
+    try std.testing.expect(!win.drawable());
+    try std.testing.expectEqual(ui.Size{ .w = 0, .h = 0 }, win.size());
+
+    // Minimized -> Maximize directly: client rect must stay inside the destination monitor's window rect.
+    win.caption(.maximize);
+    w.Sleep(100);
+    win.pump();
+    try std.testing.expect(!win.isMinimized());
+    try std.testing.expect(win.isMaximized());
+    try std.testing.expect(win.drawable());
+    try std.testing.expect(win.size().w > 800 and win.size().h > 600);
+    try Probe.expectClientInsideWindow(&win);
+
+    // Maximized -> Minimize -> Restore via bringToFront: client rect must stay aligned.
+    win.caption(.minimize);
+    w.Sleep(100);
+    win.pump();
+    try std.testing.expect(!win.drawable());
+
+    win.bringToFront();
+    w.Sleep(100);
+    win.pump();
+    try std.testing.expect(!win.isMinimized());
+    try std.testing.expect(win.isMaximized());
+    try std.testing.expect(win.drawable());
+    try Probe.expectClientInsideWindow(&win);
+
+    // Maximized -> Minimize -> Restore via WM_SYSCOMMAND(SC_RESTORE) (taskbar click): client rect must stay aligned.
+    win.caption(.minimize);
+    w.Sleep(100);
+    win.pump();
+    try std.testing.expect(!win.drawable());
+
+    _ = w.SendMessageW(win.hwnd, w.WM_SYSCOMMAND, w.SC_RESTORE, 0);
+    w.Sleep(100);
+    win.pump();
+    try std.testing.expect(!win.isMinimized());
+    try std.testing.expect(win.isMaximized());
+    try std.testing.expect(win.drawable());
+    try Probe.expectClientInsideWindow(&win);
 }

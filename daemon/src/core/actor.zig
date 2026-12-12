@@ -4747,8 +4747,8 @@ test "AGY & Pi live steering, run.promote default steer, and run.edit image atta
 
     const pi_steer_p = try std.fmt.allocPrint(
         a,
-        "{{\"ThreadID\":\"{s}\",\"RunID\":\"{s}\",\"Text\":\"look at this\",\"Attachments\":[{{\"name\":\"a.png\",\"path\":\"{s}\",\"mimeType\":\"image/png\",\"sizeBytes\":12}}]}}",
-        .{ pt.value.ID, pr1.value.ID, img_path },
+        "{{\"ThreadID\":\"{s}\",\"RunID\":\"{s}\",\"Text\":\"look at this\",\"Attachments\":[{{\"name\":\"a.png\",\"path\":{f},\"mimeType\":\"image/png\",\"sizeBytes\":12}}]}}",
+        .{ pt.value.ID, pr1.value.ID, std.json.fmt(img_path, .{}) },
     );
     defer a.free(pi_steer_p);
     const pi_steer_r = try d.dispatchRpc("run.steer", "", pi_steer_p, false);

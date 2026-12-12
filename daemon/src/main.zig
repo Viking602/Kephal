@@ -135,6 +135,7 @@ fn launchNativeGui(a: std.mem.Allocator, gui_exe: []const u8, self_exe: []const 
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
+        .create_no_window = true,
     });
     _ = try child.wait(io);
 }

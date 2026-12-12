@@ -13,6 +13,8 @@ pub const ClaudeAdapter = struct {
     executable: []u8,
     pool: core.ProcessPool,
     approvals: core.ApprovalGate = .{},
+    last_context_tokens: i64 = 0,
+    context_window: i64 = 0,
     /// Open tool_use content blocks of the current message, by block index.
     blocks: std.AutoHashMapUnmanaged(i64, ToolBlock) = .empty,
     /// Complete tool input JSON by tool_use id, kept until the tool_result arrives.
@@ -33,18 +35,26 @@ pub const ClaudeAdapter = struct {
     }
 
     pub fn deinit(self: *ClaudeAdapter) void {
+        self.resetTurnState();
+        self.blocks.deinit(self.allocator);
+        self.tool_inputs.deinit(self.allocator);
+        self.pool.deinit();
+        self.approvals.deinit(self.allocator);
+        self.allocator.free(self.executable);
+    }
+
+    pub fn resetTurnState(self: *ClaudeAdapter) void {
+        self.last_context_tokens = 0;
+        self.context_window = 0;
         var bit = self.blocks.valueIterator();
         while (bit.next()) |blk| self.freeBlock(blk);
-        self.blocks.deinit(self.allocator);
+        self.blocks.clearRetainingCapacity();
         var iit = self.tool_inputs.iterator();
         while (iit.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
             self.allocator.free(kv.value_ptr.*);
         }
-        self.tool_inputs.deinit(self.allocator);
-        self.pool.deinit();
-        self.approvals.deinit(self.allocator);
-        self.allocator.free(self.executable);
+        self.tool_inputs.clearRetainingCapacity();
     }
 
     fn freeBlock(self: *ClaudeAdapter, blk: *ToolBlock) void {
@@ -120,9 +130,16 @@ pub const ClaudeAdapter = struct {
     /// A complete tool_use block. Without partial messages this is the only place the tool appears.
     fn toolUseBlock(self: *ClaudeAdapter, item: std.json.ObjectMap, sink: core.TurnSink) !void {
         const id = getStr(item, "id");
-        if (id.len == 0 or self.knownTool(id)) return;
-        const input = if (item.get("input")) |v| try std.json.Stringify.valueAlloc(self.allocator, v, .{}) else try self.allocator.dupe(u8, "{}");
-        sink.emit(.{ .kind = .tool_start, .id = id, .title = getStr(item, "name"), .text = input, .status = "inProgress", .replace = true });
+        if (id.len == 0) return;
+        const known = self.knownTool(id);
+        const value = item.get("input") orelse .null;
+        if (known) {
+            // Fill an empty stream placeholder without overwriting streamed JSON or starting a second row.
+            const saved = self.tool_inputs.get(id) orelse return;
+            if (!std.mem.eql(u8, saved, "{}") or value == .null or (value == .object and value.object.count() == 0)) return;
+        }
+        const input = if (value != .null) try std.json.Stringify.valueAlloc(self.allocator, value, .{}) else try self.allocator.dupe(u8, "{}");
+        sink.emit(.{ .kind = if (known) .tool_update else .tool_start, .id = id, .title = getStr(item, "name"), .text = input, .status = "inProgress", .replace = true });
         self.saveToolInput(id, input);
     }
 
@@ -154,6 +171,22 @@ pub const ClaudeAdapter = struct {
         });
     }
 
+    fn noteMessageUsage(self: *ClaudeAdapter, u: std.json.ObjectMap, sink: core.TurnSink) void {
+        const inp = getInt(u, "input_tokens");
+        const cr = getInt(u, "cache_read_input_tokens");
+        const cw = getInt(u, "cache_creation_input_tokens");
+        const out_t = getInt(u, "output_tokens");
+        const ctx = inp + cr + cw + out_t;
+        if (ctx > 0) {
+            self.last_context_tokens = ctx;
+            sink.emit(.{
+                .kind = .usage,
+                .context_tokens = ctx,
+                .context_window = self.context_window,
+            });
+        }
+    }
+
     pub fn handleStreamLine(self: *ClaudeAdapter, line: []const u8, sink: core.TurnSink) !void {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, line, .{});
         defer parsed.deinit();
@@ -167,7 +200,11 @@ pub const ClaudeAdapter = struct {
         } else if (std.mem.eql(u8, kind, "stream_event")) {
             const ev = getObj(obj, "event") orelse return;
             const ev_type = getStr(ev, "type");
-            if (std.mem.eql(u8, ev_type, "content_block_delta")) {
+            if (std.mem.eql(u8, ev_type, "message_start")) {
+                if (getObj(ev, "message")) |msg| {
+                    if (getObj(msg, "usage")) |u| self.noteMessageUsage(u, sink);
+                }
+            } else if (std.mem.eql(u8, ev_type, "content_block_delta")) {
                 const delta = getObj(ev, "delta") orelse return;
                 const dt = getStr(delta, "type");
                 if (std.mem.eql(u8, dt, "text_delta")) {
@@ -188,25 +225,38 @@ pub const ClaudeAdapter = struct {
                 const cb = getObj(ev, "content_block") orelse return;
                 if (std.mem.eql(u8, getStr(cb, "type"), "tool_use")) {
                     const id = getStr(cb, "id");
-                    sink.emit(.{ .kind = .tool_start, .id = id, .title = getStr(cb, "name"), .status = "inProgress" });
-                    if (id.len > 0) try self.openBlock(getInt(ev, "index"), id);
+                    if (id.len == 0) return;
+                    try self.openBlock(getInt(ev, "index"), id);
+                    // Some runtimes send complete input here and never stream any deltas.
+                    const value = cb.get("input") orelse .null;
+                    const input = if (value == .null or (value == .object and value.object.count() == 0))
+                        null
+                    else
+                        try std.json.Stringify.valueAlloc(self.allocator, value, .{});
+                    sink.emit(.{ .kind = .tool_start, .id = id, .title = getStr(cb, "name"), .text = input orelse "", .status = "inProgress", .replace = input != null });
+                    if (input) |json| self.saveToolInput(id, json);
                 }
             } else if (std.mem.eql(u8, ev_type, "content_block_stop")) {
                 if (self.blocks.fetchRemove(getInt(ev, "index"))) |kv| {
                     var blk = kv.value;
                     defer self.freeBlock(&blk);
+                    if (blk.input.items.len == 0 and self.tool_inputs.contains(blk.id)) return;
                     // A tool with no input still stores an object, so its output never reads as arguments.
                     const input = if (blk.input.items.len > 0) try self.allocator.dupe(u8, blk.input.items) else try self.allocator.dupe(u8, "{}");
                     sink.emit(.{ .kind = .tool_update, .id = blk.id, .text = input, .status = "inProgress", .replace = true });
                     self.saveToolInput(blk.id, input);
+                } else {
+                    sink.emit(.{ .kind = .reasoning_end });
+                    sink.emit(.{ .kind = .text_end });
                 }
-                sink.emit(.{ .kind = .reasoning_end });
-                sink.emit(.{ .kind = .text_end });
             }
         } else if (std.mem.eql(u8, kind, "assistant") or std.mem.eql(u8, kind, "user")) {
             // Messages of a subagent carry its parent tool id. The author shows only top-level tool rows.
             if (getStr(obj, "parent_tool_use_id").len > 0) return;
             const msg = getObj(obj, "message") orelse return;
+            if (std.mem.eql(u8, kind, "assistant")) {
+                if (getObj(msg, "usage")) |u| self.noteMessageUsage(u, sink);
+            }
             const content = msg.get("content") orelse return;
             if (content != .array) return;
             for (content.array.items) |item| {
@@ -228,12 +278,51 @@ pub const ClaudeAdapter = struct {
                 .status = getStr(req, "subtype"),
             });
         } else if (std.mem.eql(u8, kind, "result")) {
+            var agg_in: i64 = 0;
+            var agg_out: i64 = 0;
+            var agg_cr: i64 = 0;
+            var agg_cw: i64 = 0;
+            if (getObj(obj, "modelUsage")) |mu_map| {
+                var it = mu_map.iterator();
+                while (it.next()) |kv| {
+                    if (kv.value_ptr.* != .object) continue;
+                    const mu = kv.value_ptr.object;
+                    const cw_v = getInt(mu, "contextWindow");
+                    if (cw_v > self.context_window) self.context_window = cw_v;
+                    agg_in += getInt(mu, "inputTokens");
+                    agg_out += getInt(mu, "outputTokens");
+                    agg_cr += getInt(mu, "cacheReadInputTokens");
+                    agg_cw += getInt(mu, "cacheCreationInputTokens");
+                }
+            }
+            var inp: i64 = 0;
+            var out_t: i64 = 0;
+            var cr: i64 = 0;
+            var cw: i64 = 0;
             if (getObj(obj, "usage")) |u| {
+                inp = getInt(u, "input_tokens");
+                out_t = getInt(u, "output_tokens");
+                cr = getInt(u, "cache_read_input_tokens");
+                cw = getInt(u, "cache_creation_input_tokens");
+            }
+            if (inp == 0 and out_t == 0 and cr == 0 and cw == 0) {
+                inp = agg_in;
+                out_t = agg_out;
+                cr = agg_cr;
+                cw = agg_cw;
+            }
+            const total = inp + cr + cw + out_t;
+            if (total > 0 or self.last_context_tokens > 0 or self.context_window > 0) {
                 sink.emit(.{
                     .kind = .usage,
-                    .input_tokens = getInt(u, "input_tokens"),
-                    .output_tokens = getInt(u, "output_tokens"),
-                    .cache_read_tokens = getInt(u, "cache_read_input_tokens"),
+                    .input_tokens = inp,
+                    .output_tokens = out_t,
+                    .cache_read_tokens = cr,
+                    .cache_write_tokens = cw,
+                    .total_tokens = total,
+                    .cache_known = total > 0,
+                    .context_tokens = if (self.last_context_tokens > 0) self.last_context_tokens else total,
+                    .context_window = self.context_window,
                 });
             }
             const is_err = if (obj.get("is_error")) |v| (v == .bool and v.bool) else false;
@@ -246,7 +335,7 @@ pub const ClaudeAdapter = struct {
     }
 };
 
-/// tool_result content is a string or an array of blocks. Text blocks join with newlines; other blocks are skipped.
+/// Join string and text blocks, preserving structured results when there is no text.
 fn toolResultTextAlloc(a: Allocator, content: ?std.json.Value) ![]u8 {
     const v = content orelse return a.dupe(u8, "");
     switch (v) {
@@ -255,12 +344,16 @@ fn toolResultTextAlloc(a: Allocator, content: ?std.json.Value) ![]u8 {
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(a);
             for (arr.items) |it| {
-                if (it != .object or !std.mem.eql(u8, getStr(it.object, "type"), "text")) continue;
-                const txt = getStr(it.object, "text");
+                const txt = switch (it) {
+                    .string => |text| text,
+                    .object => |obj| getStr(obj, "text"),
+                    else => continue,
+                };
                 if (txt.len == 0) continue;
                 if (out.items.len > 0) try out.append(a, '\n');
                 try out.appendSlice(a, txt);
             }
+            if (out.items.len == 0 and arr.items.len > 0) return std.json.Stringify.valueAlloc(a, v, .{});
             return out.toOwnedSlice(a);
         },
         .null => return a.dupe(u8, ""),
@@ -290,8 +383,22 @@ test "Claude native stream-json + control_request protocol" {
     defer a.free(ctrl);
     try std.testing.expect(std.mem.indexOf(u8, ctrl, "\"behavior\":\"allow\"") != null);
 
-    const Rec = struct { sid_ok: bool = false, appr: bool = false, done: bool = false };
-    var rec: Rec = .{};
+    const Rec = struct {
+        a: Allocator,
+        sid_ok: bool = false,
+        appr: bool = false,
+        done: bool = false,
+        ctx_tokens: i64 = 0,
+        ctx_window: i64 = 0,
+        cache_write: i64 = 0,
+        tool_end_ok: bool = false,
+        last_tool_text: []u8 = &.{},
+        fn deinit(self: *@This()) void {
+            if (self.last_tool_text.len > 0) self.a.free(self.last_tool_text);
+        }
+    };
+    var rec: Rec = .{ .a = a };
+    defer rec.deinit();
     const sink: core.TurnSink = .{
         .ctx = &rec,
         .emit_fn = struct {
@@ -300,6 +407,16 @@ test "Claude native stream-json + control_request protocol" {
                 switch (ev.kind) {
                     .session_bound => r.sid_ok = std.mem.eql(u8, ev.id, "sess-42"),
                     .approval_request => r.appr = std.mem.eql(u8, ev.title, "Bash"),
+                    .tool_end => {
+                        if (r.last_tool_text.len > 0) r.a.free(r.last_tool_text);
+                        r.last_tool_text = r.a.dupe(u8, ev.text) catch &.{};
+                        r.tool_end_ok = std.mem.eql(u8, ev.id, "tu_1") and std.mem.eql(u8, ev.status, "completed");
+                    },
+                    .usage => {
+                        if (ev.context_tokens > 0) r.ctx_tokens = ev.context_tokens;
+                        if (ev.context_window > 0) r.ctx_window = ev.context_window;
+                        if (ev.cache_write_tokens > 0) r.cache_write = ev.cache_write_tokens;
+                    },
                     .completed => r.done = true,
                     else => {},
                 }
@@ -308,9 +425,21 @@ test "Claude native stream-json + control_request protocol" {
     };
 
     try adapter.handleStreamLine("{\"type\":\"system\",\"session_id\":\"sess-42\"}", sink);
+    try adapter.handleStreamLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Bash\"}}}", sink);
+    try adapter.handleStreamLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}}", sink);
+    try adapter.handleStreamLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":0}}", sink);
+    try adapter.handleStreamLine("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\\n\"}]}]}}", sink);
+    try std.testing.expect(rec.tool_end_ok);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_tool_text, "\"command\":\"echo hi\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_tool_text, "hi") != null);
+    try adapter.handleStreamLine("{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":200,\"output_tokens\":80}}}", sink);
+    try std.testing.expectEqual(@as(i64, 6280), rec.ctx_tokens);
     try adapter.handleStreamLine("{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\"}}", sink);
-    try adapter.handleStreamLine("{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}", sink);
+    try adapter.handleStreamLine("{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":120,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":200},\"modelUsage\":{\"claude-opus-5-5\":{\"contextWindow\":1000000}}}", sink);
     try std.testing.expect(rec.sid_ok and rec.appr and rec.done);
+    try std.testing.expectEqual(@as(i64, 6280), rec.ctx_tokens);
+    try std.testing.expectEqual(@as(i64, 1_000_000), rec.ctx_window);
+    try std.testing.expectEqual(@as(i64, 200), rec.cache_write);
 }
 
 /// Test sink that stores tool rows the way the executor does: text appends, or replaces when `replace` is set.
@@ -393,4 +522,26 @@ test "Claude tool rows carry the streamed input, the tool_result output and an e
     const ls = rec.rows.get("toolu_ls").?;
     try std.testing.expectEqualStrings("{}\n- /repo/", ls.text.items);
     try std.testing.expectEqualStrings("completed", ls.status);
+}
+
+test "Claude keeps tool arguments supplied only at block start or in the final assistant message" {
+    const a = std.testing.allocator;
+    var adapter = try ClaudeAdapter.init(a, "claude");
+    defer adapter.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var rec: ToolRows = .{ .arena = arena.allocator() };
+    const wire =
+        \\{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"early","name":"Read","input":{"path":"a"}}}}
+        \\{"type":"stream_event","event":{"type":"content_block_stop","index":0}}
+        \\{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"late","name":"Read","input":{}}}}
+        \\{"type":"stream_event","event":{"type":"content_block_stop","index":1}}
+        \\{"type":"assistant","message":{"content":[{"type":"tool_use","id":"late","name":"Read","input":{"path":"b"}}]}}
+        \\{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"early","content":["one","two"]},{"type":"tool_result","tool_use_id":"late","content":"three"}]}}
+    ;
+    var it = std.mem.splitScalar(u8, wire, '\n');
+    while (it.next()) |line| try adapter.handleStreamLine(line, rec.sink());
+    try std.testing.expectEqualStrings("{\"path\":\"a\"}\none\ntwo", rec.rows.get("early").?.text.items);
+    try std.testing.expectEqualStrings("{\"path\":\"b\"}\nthree", rec.rows.get("late").?.text.items);
+    try std.testing.expectEqual(@as(usize, 0), adapter.tool_inputs.count());
 }

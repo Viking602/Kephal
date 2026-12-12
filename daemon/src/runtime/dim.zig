@@ -89,16 +89,130 @@ pub const DimAdapter = struct {
                 if (fresh.len > 0) sink.emit(.{ .kind = .text_delta, .text = fresh });
             }
         } else if (std.mem.eql(u8, method, "turn/toolStarted")) {
-            sink.emit(.{ .kind = .tool_start, .id = getStr(params, "callId"), .title = getStr(params, "name"), .status = "running" });
+            const inp = stringifyCompactAlloc(self.allocator, params.get("args") orelse params.get("input") orelse params.get("arguments")) catch &.{};
+            defer if (inp.len > 0) self.allocator.free(inp);
+            sink.emit(.{
+                .kind = .tool_start,
+                .id = getStr(params, "callId"),
+                .title = getStr(params, "name"),
+                .text = inp,
+                .status = "running",
+                .replace = inp.len > 0,
+            });
         } else if (std.mem.eql(u8, method, "turn/toolCompleted")) {
-            sink.emit(.{ .kind = .tool_end, .id = getStr(params, "callId"), .title = getStr(params, "name"), .status = getStr(params, "status") });
+            const raw_out = extractDimToolOutputAlloc(self.allocator, params) catch &.{};
+            defer if (raw_out.len > 0) self.allocator.free(raw_out);
+            const inp = stringifyCompactAlloc(self.allocator, params.get("args") orelse params.get("input") orelse params.get("arguments")) catch &.{};
+            defer if (inp.len > 0) self.allocator.free(inp);
+            const exit_code = getOptI32(params, "exitCode") orelse getOptI32(params, "exit_code") orelse blk: {
+                if (getObj(params, "result")) |ro| break :blk getOptI32(ro, "exitCode") orelse getOptI32(ro, "exit_code");
+                break :blk null;
+            };
+            const body = if (inp.len > 0 and raw_out.len > 0)
+                std.fmt.allocPrint(self.allocator, "{s}\n{s}", .{ inp, raw_out }) catch &.{}
+            else if (inp.len > 0)
+                self.allocator.dupe(u8, inp) catch &.{}
+            else if (raw_out.len > 0)
+                std.fmt.allocPrint(self.allocator, "\n{s}", .{raw_out}) catch &.{}
+            else
+                @as([]u8, &.{});
+            defer if (body.len > 0) self.allocator.free(body);
+            sink.emit(.{
+                .kind = .tool_end,
+                .id = getStr(params, "callId"),
+                .title = getStr(params, "name"),
+                .text = body,
+                .status = getStr(params, "status"),
+                .replace = inp.len > 0,
+                .exit_code = exit_code,
+            });
         } else if (std.mem.eql(u8, method, "turn/approvalRequested")) {
             sink.emit(.{ .kind = .approval_request, .id = getStr(params, "approvalId"), .title = getStr(params, "tool"), .text = getStr(params, "summary") });
+        } else if (std.mem.eql(u8, method, "turn/usage") or std.mem.eql(u8, method, "session/usage")) {
+            emitDimUsage(params, sink);
         } else if (std.mem.eql(u8, method, "turn/completed")) {
+            if (getObj(params, "usage")) |u| emitDimUsage(u, sink);
             sink.emit(.{ .kind = .completed, .status = getStr(params, "status") });
         }
     }
 };
+
+fn emitDimUsage(params: std.json.ObjectMap, sink: core.TurnSink) void {
+    const u = getObj(params, "usage") orelse params;
+    const inp = getIntAny(u, &.{ "inputTokens", "input_tokens" });
+    const out_t = getIntAny(u, &.{ "outputTokens", "output_tokens" });
+    const cr = getIntAny(u, &.{ "cacheReadTokens", "cache_read_tokens", "cachedInputTokens" });
+    const cw = getIntAny(u, &.{ "cacheWriteTokens", "cache_write_tokens" });
+    const raw_tot = getIntAny(u, &.{ "totalTokens", "total_tokens" });
+    const tot = if (raw_tot > 0) raw_tot else inp + cr + cw + out_t;
+    const ctx = getIntAny(u, &.{ "contextTokens", "context_tokens", "used" });
+    const win = getIntAny(u, &.{ "contextWindow", "context_window", "size" });
+    if (tot > 0 or ctx > 0 or win > 0) {
+        sink.emit(.{
+            .kind = .usage,
+            .input_tokens = inp,
+            .output_tokens = out_t,
+            .cache_read_tokens = cr,
+            .cache_write_tokens = cw,
+            .total_tokens = tot,
+            .cache_known = tot > 0,
+            .context_tokens = if (ctx > 0) ctx else tot,
+            .context_window = win,
+        });
+    }
+}
+
+fn stringifyCompactAlloc(a: Allocator, opt_v: ?std.json.Value) ![]u8 {
+    const v = opt_v orelse return &.{};
+    if (v == .null) return &.{};
+    if (v == .object and v.object.count() == 0) return &.{};
+    const s = try std.json.Stringify.valueAlloc(a, v, .{});
+    if (std.mem.eql(u8, s, "null") or std.mem.eql(u8, s, "{}")) {
+        a.free(s);
+        return &.{};
+    }
+    return s;
+}
+
+fn valueToTextAlloc(a: Allocator, v: std.json.Value) ![]u8 {
+    return switch (v) {
+        .null => &.{},
+        .string => |s| if (s.len > 0) try a.dupe(u8, s) else &.{},
+        else => stringifyCompactAlloc(a, v),
+    };
+}
+
+fn extractDimToolOutputAlloc(a: Allocator, params: std.json.ObjectMap) ![]u8 {
+    for ([_][]const u8{ "output", "stdout", "text", "result", "error", "stderr" }) |k| {
+        if (params.get(k)) |v| {
+            if (v == .object) {
+                for ([_][]const u8{ "output", "stdout", "text", "content", "result", "error", "stderr" }) |nk| {
+                    if (v.object.get(nk)) |nv| {
+                        const s = try valueToTextAlloc(a, nv);
+                        if (s.len > 0) return s;
+                    }
+                }
+            }
+            const s = try valueToTextAlloc(a, v);
+            if (s.len > 0) return s;
+        }
+    }
+    return &.{};
+}
+
+fn getOptI32(m: std.json.ObjectMap, k: []const u8) ?i32 {
+    const v = m.get(k) orelse return null;
+    if (v == .integer) return @intCast(std.math.clamp(v.integer, std.math.minInt(i32), std.math.maxInt(i32)));
+    return null;
+}
+
+fn getIntAny(m: std.json.ObjectMap, keys: []const []const u8) i64 {
+    for (keys) |k| {
+        const v = getInt(m, k);
+        if (v > 0) return v;
+    }
+    return 0;
+}
 
 fn getObj(m: std.json.ObjectMap, k: []const u8) ?std.json.ObjectMap {
     const v = m.get(k) orelse return null;
@@ -126,4 +240,36 @@ test "Dim native wire protocol UUIDv4 submission and deduplicated BlockStreamSta
     try std.testing.expectEqualStrings("hello", bs.applyProgress(0, "hello"));
     try std.testing.expectEqualStrings(" world", bs.applyProgress(2, "llo world"));
     try std.testing.expectEqualStrings("", bs.applyProgress(0, "hello"));
+
+    const Rec = struct {
+        a: Allocator,
+        started_text: []u8 = &.{},
+        ended_text: []u8 = &.{},
+        exit_code: ?i32 = null,
+        fn deinit(self: *@This()) void {
+            if (self.started_text.len > 0) self.a.free(self.started_text);
+            if (self.ended_text.len > 0) self.a.free(self.ended_text);
+        }
+    };
+    var rec: Rec = .{ .a = a };
+    defer rec.deinit();
+    const sink: core.TurnSink = .{
+        .ctx = &rec,
+        .emit_fn = struct {
+            fn f(ctx: *anyopaque, ev: core.TurnEvent) void {
+                const r: *Rec = @ptrCast(@alignCast(ctx));
+                if (ev.kind == .tool_start) {
+                    r.started_text = r.a.dupe(u8, ev.text) catch &.{};
+                } else if (ev.kind == .tool_end) {
+                    r.ended_text = r.a.dupe(u8, ev.text) catch &.{};
+                    r.exit_code = ev.exit_code;
+                }
+            }
+        }.f,
+    };
+    try adapter.handleWireNotification("{\"method\":\"turn/toolStarted\",\"params\":{\"callId\":\"c1\",\"name\":\"shell\",\"args\":{\"cmd\":\"ls\"}}}", &bs, sink);
+    try adapter.handleWireNotification("{\"method\":\"turn/toolCompleted\",\"params\":{\"callId\":\"c1\",\"name\":\"shell\",\"status\":\"completed\",\"result\":{\"output\":\"a.zig\\n\",\"exitCode\":0}}}", &bs, sink);
+    try std.testing.expect(std.mem.indexOf(u8, rec.started_text, "\"cmd\":\"ls\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.ended_text, "a.zig") != null);
+    try std.testing.expectEqual(@as(?i32, 0), rec.exit_code);
 }

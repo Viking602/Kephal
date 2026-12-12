@@ -4,24 +4,44 @@ const b = @import("mod.zig");
 const t = @import("tool_classify.zig");
 const rect = b.rect;
 
-pub const StepStatus = enum { pending, in_progress, completed, failed, skipped };
+pub const StepStatus = enum { pending, in_progress, completed, failed, cancelled, skipped };
 pub const Step = struct { text: []const u8, status: StepStatus };
 pub const PlanData = struct {
     steps: []const Step,
     explanation: []const u8 = "",
     completed: usize = 0,
     failed: usize = 0,
+    cancelled: usize = 0,
     skipped: usize = 0,
     active: ?usize = null,
+    run_cancelled: bool = false,
 
     pub fn allDone(plan: PlanData) bool {
         return plan.steps.len > 0 and plan.completed + plan.skipped == plan.steps.len;
     }
 
+    pub fn isCancelledIncomplete(plan: PlanData) bool {
+        if (plan.steps.len == 0 or plan.allDone()) return false;
+        return plan.run_cancelled or plan.cancelled > 0;
+    }
+
+    pub fn effectiveStepStatus(plan: PlanData, step: Step) StepStatus {
+        if (plan.run_cancelled and (step.status == .in_progress or step.status == .pending)) {
+            return .cancelled;
+        }
+        return step.status;
+    }
+
+    pub fn isTaskRunning(plan: PlanData, f: *const b.Frame) bool {
+        return plan.active != null and !plan.run_cancelled and !plan.allDone() and b.isAnimatingRun(f, f.run);
+    }
+
     pub fn current(plan: PlanData) ?Step {
-        if (plan.active) |i| return plan.steps[i];
-        for ([_]StepStatus{ .failed, .pending }) |status| {
-            for (plan.steps) |step| if (step.status == status) return step;
+        if (!plan.run_cancelled) {
+            if (plan.active) |i| return plan.steps[i];
+        }
+        for ([_]StepStatus{ .failed, .cancelled, .pending, .in_progress }) |status| {
+            for (plan.steps) |step| if (plan.effectiveStepStatus(step) == status) return step;
         }
         return if (plan.steps.len > 0) plan.steps[plan.steps.len - 1] else null;
     }
@@ -31,7 +51,8 @@ fn statusOf(s: []const u8) StepStatus {
     if (t.oneOf(s, &.{ "completed", "done", "complete", "success" })) return .completed;
     if (t.oneOf(s, &.{ "inProgress", "active", "running", "in progress" })) return .in_progress;
     if (t.oneOf(s, &.{ "failed", "error", "blocked" })) return .failed;
-    if (t.oneOf(s, &.{ "skipped", "cancelled", "canceled" })) return .skipped;
+    if (t.oneOf(s, &.{ "cancelled", "canceled", "interrupted", "aborted", "stopped" })) return .cancelled;
+    if (t.oneOf(s, &.{"skipped"})) return .skipped;
     return .pending;
 }
 
@@ -90,6 +111,7 @@ pub fn parsePlan(a: std.mem.Allocator, e: b.p.Entry) !?PlanData {
     for (data.steps, 0..) |step, i| switch (step.status) {
         .completed => data.completed += 1,
         .failed => data.failed += 1,
+        .cancelled => data.cancelled += 1,
         .skipped => data.skipped += 1,
         .in_progress => if (data.active == null) {
             data.active = i;
@@ -106,13 +128,65 @@ fn dot(c: *b.C, x: f32, y: f32, radius: f32, ink: b.w.Color) !void {
     try c.box(rect(x - radius, y - radius, 2 * radius, 2 * radius), radius, ink);
 }
 
+const blink_period_sec: f64 = 1.35;
+
+fn taskBlinkPhase(now: f64) f32 {
+    return @floatCast(@mod(now, blink_period_sec) / blink_period_sec);
+}
+
+fn taskBlinkWave(now: f64) f32 {
+    return 0.5 + 0.5 * @cos(2 * std.math.pi * taskBlinkPhase(now));
+}
+
+fn paintTaskBlinkDot(f: *b.Frame, center_x: f32, center_y: f32, radius: f32, color: b.w.Color, active: bool) !void {
+    const c = f.c;
+    const bounds = rect(center_x - 2.6 * radius, center_y - 2.6 * radius, 5.2 * radius, 5.2 * radius);
+    if (bounds.intersect(c.layer.clip).isEmpty()) return;
+    const animate = active and !c.instant_transition and !c.paused() and !c.scheduler.reduce_motion;
+    if (animate) {
+        c.animate();
+        const phase = taskBlinkPhase(c.workbench_time);
+        const wave = 0.5 + 0.5 * @cos(2 * std.math.pi * phase);
+        const fade = (1.0 - phase) * (1.0 - phase);
+        const outer = radius * (1.0 + 1.45 * phase);
+        const aura = rect(center_x - outer, center_y - outer, 2 * outer, 2 * outer);
+        try c.border(aura, outer, alpha(color, color[3] * 0.22 * fade), alpha(color, color[3] * 0.62 * fade), @max(@as(f32, 1.0), radius * 0.34));
+        const core_r = radius * (0.86 + 0.20 * wave);
+        const core = alpha(color, color[3] * (0.28 + 0.72 * wave));
+        try dot(c, center_x, center_y, core_r, core);
+    } else {
+        try dot(c, center_x, center_y, radius, color);
+    }
+}
+
+fn paintStatusGlyphBadge(c: *b.C, r: b.R, icon: b.w.IconId, ink: b.w.Color, inset_ratio: f32) !void {
+    const p = c.palette;
+    try c.border(r, r.h / 2, alpha(ink, if (p.dark) 0.22 else 0.14), alpha(ink, if (p.dark) 0.58 else 0.52), 1);
+    try c.icon(icon, r.inset(.all(r.w * inset_ratio)), ink);
+}
+
 fn orbit(f: *b.Frame, r: b.R, plan: PlanData) !void {
     const c = f.c;
+    if (plan.allDone()) {
+        try paintStatusGlyphBadge(c, r, .check, c.palette.success, 0.17);
+        return;
+    }
+    if (plan.isCancelledIncomplete()) {
+        try paintStatusGlyphBadge(c, r, .x, c.palette.fail_accent, 0.19);
+        return;
+    }
     const x = r.x + r.w / 2;
     const y = r.y + r.h / 2;
-    const ink = if (plan.failed > 0) c.palette.fail_accent else if (plan.allDone()) c.palette.success else c.palette.accent;
-    try c.border(r, r.h / 2, alpha(ink, 0.08), alpha(ink, 0.4), 1);
-    try b.live_shimmer.paintPulseDot(f, x, y, r.w * 0.25, ink, plan.active != null and plan.failed == 0 and b.isAnimatingRun(f, f.run));
+    const running = plan.isTaskRunning(f);
+    const ink = if (plan.failed > 0) c.palette.fail_accent else c.palette.accent;
+    if (running and !c.instant_transition and !c.paused() and !c.scheduler.reduce_motion) {
+        const wave = taskBlinkWave(c.workbench_time);
+        try c.border(r, r.h / 2, alpha(ink, 0.06 + 0.16 * wave), alpha(ink, 0.28 + 0.50 * wave), 1);
+        try paintTaskBlinkDot(f, x, y, r.w * 0.25, ink, true);
+    } else {
+        try c.border(r, r.h / 2, alpha(ink, 0.08), alpha(ink, 0.4), 1);
+        try dot(c, x, y, r.w * 0.25, ink);
+    }
 }
 
 fn pill(c: *b.C, r: b.R, label: []const u8, ink: b.w.Color, size: f32) !void {
@@ -125,19 +199,29 @@ fn pill(c: *b.C, r: b.R, label: []const u8, ink: b.w.Color, size: f32) !void {
 fn planProgressBadges(f: *b.Frame, r: b.R, plan: PlanData, prefix: ?[]const u8) !f32 {
     if (r.w <= 0) return r.x;
     const c = f.c;
+    const cancelled = plan.isCancelledIncomplete();
     const main = if (prefix) |label|
         try std.fmt.allocPrint(c.temp(), "{s} {d}/{d}", .{ label, plan.completed, plan.steps.len })
     else
         try std.fmt.allocPrint(c.temp(), "{d}/{d}", .{ plan.completed, plan.steps.len });
     const w = @min(r.w, 18 + try b.textWidth(c, main, 11, .medium));
-    try pill(c, rect(r.x, r.y, w, 22), main, if (plan.allDone()) c.palette.success else c.palette.accent, 11);
-    if (plan.failed + plan.skipped > 0) {
-        const fail = plan.failed > 0;
-        const label = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ if (fail) plan.failed else plan.skipped, if (fail) f.s.tr("failed", "失败") else f.s.tr("skipped", "跳过") });
+    const main_ink = if (plan.allDone()) c.palette.success else if (cancelled) c.palette.fail_accent else c.palette.accent;
+    try pill(c, rect(r.x, r.y, w, 22), main, main_ink, 11);
+    if (plan.failed > 0 or cancelled or plan.skipped > 0) {
+        const label = if (plan.failed > 0)
+            try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ plan.failed, f.s.tr("failed", "失败") })
+        else if (cancelled)
+            (if (plan.cancelled > 0 and !plan.run_cancelled)
+                try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ plan.cancelled, f.s.tr("cancelled", "取消") })
+            else
+                f.s.tr("Cancelled", "已取消"))
+        else
+            try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ plan.skipped, f.s.tr("skipped", "跳过") });
         const width = 18 + try b.textWidth(c, label, 11, .medium);
         if (w + 6 + width <= r.w) {
             const badge = rect(r.x + w + 6, r.y, width, 22);
-            try pill(c, badge, label, if (fail) c.palette.fail_accent else c.palette.text_subtle, 11);
+            const badge_ink = if (plan.failed > 0 or cancelled) c.palette.fail_accent else c.palette.text_subtle;
+            try pill(c, badge, label, badge_ink, 11);
             return badge.right();
         }
     }
@@ -159,10 +243,20 @@ fn inlineHeaderContent(f: *b.Frame, r: b.R, plan: PlanData, open: bool) !void {
     if (r.w < 22) return;
     const c = f.c;
     const p = c.palette;
-    const tile_color = if (plan.failed > 0) p.danger else if (plan.allDone()) p.success else p.accent;
+    const cancelled = plan.isCancelledIncomplete();
+    const running = plan.isTaskRunning(f);
+    const tile_color = if (plan.failed > 0 or cancelled) p.danger else if (plan.allDone()) p.success else p.accent;
     const tile = rect(r.x, r.y + (r.h - 22) / 2, 22, 22);
     try c.border(tile, 6.5, alpha(tile_color, if (p.dark) 0.18 else 0.11), alpha(tile_color, if (p.dark) 0.30 else 0.24), 1);
-    try c.icon(.list_checks, tile.inset(.all(4.75)), tile_color);
+    if (plan.allDone()) {
+        try c.icon(.check, tile.inset(.all(4.5)), tile_color);
+    } else if (cancelled) {
+        try c.icon(.x, tile.inset(.all(4.75)), tile_color);
+    } else if (running and !c.instant_transition and !c.paused() and !c.scheduler.reduce_motion) {
+        try paintTaskBlinkDot(f, tile.x + tile.w / 2, tile.y + tile.h / 2, 3.8, tile_color, true);
+    } else {
+        try c.icon(.list_checks, tile.inset(.all(4.75)), tile_color);
+    }
 
     const title = f.s.tr("Execution plan", "执行计划");
     const title_x = tile.right() + 8;
@@ -211,11 +305,12 @@ fn renderPlanStepRail(f: *b.Frame, area: b.R, plan: PlanData, clip: b.R) !void {
         const row = rect(area.x, area.y + b.num(i) * 36, area.w, 36);
         if (row.y >= clip.bottom()) break;
         if (row.bottom() <= clip.y) continue;
-        const active = step.status == .in_progress;
-        const failed = step.status == .failed;
-        const ink = switch (step.status) {
+        const status = plan.effectiveStepStatus(step);
+        const active = status == .in_progress;
+        const failed = status == .failed;
+        const ink = switch (status) {
             .completed => p.success,
-            .failed => p.danger,
+            .failed, .cancelled => p.danger,
             .in_progress => p.accent,
             else => p.border_strong,
         };
@@ -227,30 +322,41 @@ fn renderPlanStepRail(f: *b.Frame, area: b.R, plan: PlanData, clip: b.R) !void {
         const y = row.y + 18;
         if (i != 0) try c.box(rect(x - 0.75, row.y, 1.5, 12), 0, alpha(ink, 0.42));
         if (i + 1 < plan.steps.len) try c.box(rect(x - 0.75, y + 6, 1.5, 12), 0, alpha(ink, 0.42));
-        switch (step.status) {
+        switch (status) {
             .completed => {
-                try dot(c, x, y, 5.5, ink);
-                try dot(c, x, y, 2, p.surface_raised);
+                try paintStatusGlyphBadge(c, rect(x - 6, y - 6, 12, 12), .check, ink, 0.17);
             },
-            .failed, .in_progress => {
-                try dot(c, x, y, if (failed) 7.2 else 7.4, alpha(ink, 0.18));
-                try dot(c, x, y, if (failed) 4.3 else 4.1, ink);
+            .cancelled => {
+                try paintStatusGlyphBadge(c, rect(x - 6, y - 6, 12, 12), .x, ink, 0.19);
+            },
+            .failed => {
+                try paintStatusGlyphBadge(c, rect(x - 6, y - 6, 12, 12), .x, ink, 0.19);
+            },
+            .in_progress => {
+                if (!plan.run_cancelled and b.isAnimatingRun(f, f.run) and !c.instant_transition and !c.paused() and !c.scheduler.reduce_motion) {
+                    try paintTaskBlinkDot(f, x, y, 4.1, ink, true);
+                } else {
+                    try dot(c, x, y, 7.4, alpha(ink, 0.18));
+                    try dot(c, x, y, 4.1, ink);
+                }
             },
             .skipped => try dot(c, x, y, 4, alpha(p.text_subtle, 0.36)),
             .pending => try c.border(rect(x - 4.4, y - 4.4, 8.8, 8.8), 4.4, @splat(0), ink, 1.4),
         }
-        const state = switch (step.status) {
+        const state = switch (status) {
             .completed => f.s.tr("Completed", "已完成"),
             .failed => f.s.tr("Failed", "失败"),
+            .cancelled => f.s.tr("Cancelled", "已取消"),
             .in_progress => f.s.tr("In progress", "进行中"),
             .pending => f.s.tr("Not started", "未开始"),
             .skipped => f.s.tr("Skipped", "已跳过"),
         };
         const width = 16 + try b.textWidth(c, state, 11, .medium);
         const label = rect(row.right() - width - 8, y - 10, width, 20);
-        if (active or failed) try pill(c, label, state, ink, 10.5) else try c.labelStyled(label, state, .{ .px = 11, .color = if (step.status == .completed) ink else p.text_subtle, .align_x = .right });
-        const text_ink = switch (step.status) {
+        if (active or failed) try pill(c, label, state, ink, 10.5) else try c.labelStyled(label, state, .{ .px = 11, .color = if (status == .completed or status == .cancelled) ink else p.text_subtle, .align_x = .right });
+        const text_ink = switch (status) {
             .failed => p.danger,
+            .cancelled => b.ui.theme.mix(p.text_muted, p.danger, 0.32),
             .skipped => p.text_subtle,
             .completed => b.ui.theme.mix(p.text, p.text_muted, 0.22),
             .in_progress => p.text,
@@ -404,7 +510,16 @@ pub fn paintTopPulldown(f: *b.Frame, pane: b.R, plan: PlanData, expanded: *bool)
     try hangingGlass(c, tab, 10, false, elevated);
     try c.region(key, tab, true, .pointer);
     try orbit(f, rect(tab.x + 9, tab.y + 5.5, 13, 13), plan);
-    const ink = if (plan.allDone()) c.palette.success else if (plan.failed > 0) c.palette.fail_accent else c.palette.text;
+    const cancelled = plan.isCancelledIncomplete();
+    const running = plan.isTaskRunning(f);
+    const ink = if (plan.allDone())
+        c.palette.success
+    else if (cancelled or plan.failed > 0)
+        c.palette.fail_accent
+    else if (running and !c.instant_transition and !c.paused() and !c.scheduler.reduce_motion)
+        alpha(c.palette.accent, 0.72 + 0.28 * taskBlinkWave(c.workbench_time))
+    else
+        c.palette.text;
     try line.emit(c.scene, (tab.x + 27.5) * c.scale, (tab.y + 12) * c.scale + (line.ascent - line.descent) / 2, ink);
     try b.live_shimmer.paintDownChevron(c, rect(tab.right() - 21.5, tab.y + 6.25, 11.5, 11.5), progress, if (elevated) c.palette.text else c.palette.icon_muted);
     return edge - pane.y + tab.h;

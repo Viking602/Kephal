@@ -614,6 +614,76 @@ pub const Store = struct {
         self.cache.runs.invalidate(self.allocator);
     }
 
+    pub fn upsertRunUsage(
+        self: *Store,
+        run_id: []const u8,
+        thread_id: []const u8,
+        runtime: []const u8,
+        model: []const u8,
+        day_key: []const u8,
+        total_tokens: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+        duration_ms: i64,
+        tokens_per_sec: f64,
+        raw_text: []const u8,
+    ) !void {
+        if (run_id.len == 0 or thread_id.len == 0) return;
+        const sql =
+            \\INSERT OR REPLACE INTO run_usage(
+            \\  run_id, thread_id, runtime, model, day_key,
+            \\  total_tokens, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            \\  duration_ms, tokens_per_sec, raw_text
+            \\) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, run_id);
+        try sqlite.bindText(stmt.?, 2, thread_id);
+        try sqlite.bindText(stmt.?, 3, runtime);
+        try sqlite.bindText(stmt.?, 4, model);
+        try sqlite.bindText(stmt.?, 5, day_key);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 6, total_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 7, input_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 8, output_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 9, cache_read_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 10, cache_write_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 11, duration_ms);
+        _ = sqlite.sqlite3_bind_double(stmt.?, 12, tokens_per_sec);
+        try sqlite.bindText(stmt.?, 13, raw_text);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    fn latestRunUsageEntryJsonAlloc(self: *Store, thread_id: []const u8, anchor_seq: i64) ?[]u8 {
+        const sql = "SELECT run_id, raw_text FROM run_usage WHERE thread_id=? AND raw_text<>'' ORDER BY rowid DESC LIMIT 1";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK or stmt == null) return null;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        sqlite.bindText(stmt.?, 1, thread_id) catch return null;
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return null;
+        const rid = sqlite.columnSlice(stmt.?, 0);
+        const raw_text = sqlite.columnSlice(stmt.?, 1);
+        if (raw_text.len == 0) return null;
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(self.allocator);
+        var f = true;
+        rb.beginObject(self.allocator) catch return null;
+        rb.fieldInt(self.allocator, &f, "Seq", anchor_seq) catch return null;
+        var id_buf: [96]u8 = undefined;
+        const eid = std.fmt.bufPrint(&id_buf, "{s}-usage-ctx", .{if (rid.len > 0) rid else thread_id}) catch "usage-ctx";
+        rb.fieldString(self.allocator, &f, "ID", eid) catch return null;
+        if (rid.len > 0) rb.fieldString(self.allocator, &f, "RunID", rid) catch return null;
+        rb.fieldString(self.allocator, &f, "Kind", "usage") catch return null;
+        rb.fieldString(self.allocator, &f, "Title", "Usage") catch return null;
+        rb.fieldString(self.allocator, &f, "Text", raw_text) catch return null;
+        rb.fieldString(self.allocator, &f, "Status", "completed") catch return null;
+        rb.endObject(self.allocator) catch return null;
+        return rb.buf.toOwnedSlice(self.allocator) catch null;
+    }
+
     fn execDeleteBind(self: *Store, sql: []const u8, binds: []const []const u8) void {
         var stmt: ?*sqlite.Stmt = null;
         if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return;
@@ -1115,12 +1185,30 @@ pub const Store = struct {
             }
         }
 
+        // On an initial tail snapshot (`after_seq <= 0` and `before_seq <= 0`), if the visible
+        // window scrolled past the latest `usage` entry (e.g. long tool-heavy threads or legacy
+        // compacted runs), carry forward the thread's latest `run_usage` record right after the
+        // first row (preserving `view[0].Seq` for older-history pagination) so context % stays live.
+        var fallback_usage_raw: ?[]u8 = null;
+        defer if (fallback_usage_raw) |u| a.free(u);
+        if (after_seq <= 0 and before_seq <= 0 and view.len > 0) {
+            const has_usage_in_view = for (view) |it| {
+                if (std.mem.indexOf(u8, it.raw, "\"Kind\":\"usage\"") != null) break true;
+            } else false;
+            if (!has_usage_in_view) {
+                fallback_usage_raw = self.latestRunUsageEntryJsonAlloc(thread_id, view[0].seq);
+            }
+        }
+
         var rb: shared.json_raw.RawBuilder = .{};
         errdefer rb.deinit(a);
         try rb.beginArray(a);
         var first = true;
-        for (view) |it| {
+        for (view, 0..) |it, idx| {
             try rb.appendArrayRawItem(a, &first, it.raw);
+            if (idx == 0) {
+                if (fallback_usage_raw) |u_raw| try rb.appendArrayRawItem(a, &first, u_raw);
+            }
         }
         try rb.endArray(a);
         return .{ .entries_json = try rb.buf.toOwnedSlice(a), .has_older = has_older };

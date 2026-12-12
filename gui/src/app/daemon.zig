@@ -193,6 +193,8 @@ pub fn spawn(a: Allocator, io: std.Io, exe_path: []const u8, dir: []const u8, en
     defer file.close(io);
     var writer = file.writerStreaming(io, &.{});
     try writer.seekTo(try file.length(io));
+    // GUI fixtures must not start installed agent CLIs that outlive the temporary home.
+    if (builtin.is_test) try env.put("KEPHAL_TEST_RUNTIME_DIR", dir);
     for ([_][]const u8{ "CLAUDECODE", "CODEX_THREAD_ID", "KEPHAL_WORKSPACE_TOKEN", "KEPHAL_THREAD_ID", "OSC7577_TOKEN" }) |key| _ = env.swapRemove(key);
     return std.process.spawn(io, .{
         .argv = &.{ exe_path, "daemon", "--data-dir", dir },

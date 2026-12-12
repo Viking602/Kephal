@@ -4,6 +4,7 @@
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
+        .shared = .{ .path = "../shared" },
         .zui = .{
             .url = "https://github.com/bintis/zui/releases/download/v0.1.2/zui-0.1.2.tar.gz",
             .hash = "zui-0.1.2-lz4cWg_xBgDAeL_AJpaTCToS5zYT9FDR2eWo7lykMZAq",

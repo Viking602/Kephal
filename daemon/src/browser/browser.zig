@@ -1064,6 +1064,7 @@ pub const BrowserManager = struct {
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
+            .create_no_window = true,
         });
         errdefer child.kill(io);
 

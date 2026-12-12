@@ -463,7 +463,12 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .paste_clipboard_image => {
             if (try platform.clipboardReadImagePng(d.a, d.window)) |png| {
                 defer d.a.free(png);
-                const dir = if (d.config.dir.len > 0) d.config.dir else "/tmp";
+                const dir = if (d.config.dir.len > 0)
+                    d.config.dir
+                else if (@import("builtin").os.tag == .windows)
+                    (if (std.c.getenv("TEMP")) |env| std.mem.span(env) else if (std.c.getenv("TMP")) |env| std.mem.span(env) else ".")
+                else
+                    "/tmp";
                 const attach_dir = try std.fs.path.join(d.a, &.{ dir, "pasted-attachments" });
                 defer d.a.free(attach_dir);
                 std.Io.Dir.cwd().createDirPath(d.io, attach_dir) catch {};

@@ -767,6 +767,7 @@ pub const toastOverlay = @import("widget_overlays.zig").toastOverlay;
 pub const Toast = @import("widget_overlays.zig").Toast;
 pub const textInput = @import("widget_editor.zig").textInput;
 pub const textArea = @import("widget_editor.zig").textArea;
+pub const measureEditorHeight = @import("widget_editor.zig").measureContentHeight;
 pub const paintEditContextMenu = @import("widget_editor.zig").paintEditContextMenu;
 pub const EditorOptions = @import("widget_editor.zig").Options;
 pub const EditorResult = @import("widget_editor.zig").Result;
@@ -788,9 +789,13 @@ pub fn virtualListViewWithBg(c: *UiContext, id: u64, r: Rect, list: *core.virtua
     try c.region(id, r, true, .default);
     const rail = rect(r.right() - 8, r.y, 8, r.h);
     const thumb_id = childId(id, std.math.maxInt(usize));
+    var had_wheel = false;
     for (c.events.items) |e| {
         if (e.target == id) switch (e.input) {
-            .scroll => |s| list.onScroll(s.source, s.dy, c.dt),
+            .scroll => |s| {
+                list.onScroll(s.source, s.dy, c.dt);
+                if (s.source == .wheel) had_wheel = true;
+            },
             .end_trackpad => |momentum| list.endTrackpad(momentum),
             .key => |k| switch (k.code) {
                 .page_down => list.scrollTo(list.scroll_y + r.h),
@@ -819,13 +824,26 @@ pub fn virtualListViewWithBg(c: *UiContext, id: u64, r: Rect, list: *core.virtua
         if (list.target_y != list.scroll_y) list.scrollTo(list.target_y);
         list.endTrackpad(false);
         _ = list.tick(1);
-    } else if (!c.paused()) _ = list.tick(c.dt);
+    } else if (!c.paused()) {
+        // Waking from 0-FPS idle re-anchors c.now so c.dt is ~0 on the first frame.
+        // Step by half a display frame so wheel scrolling begins moving on Frame 1.
+        const step_dt: f64 = if (had_wheel and list.isWheelAnimating() and c.dt < 0.001)
+            0.5 / @as(f64, @floatFromInt(c.refreshRate()))
+        else
+            c.dt;
+        _ = list.tick(step_dt);
+    }
     if (list.needsFrame()) c.animate();
     const window = list.visibleRange(r.h, 0);
     try c.scene.pushClip(c.pixels(r), 0);
     defer c.scene.popClip() catch unreachable;
     if (render_bg) |bg| try bg(c, r);
-    var y = window.first_y - list.scroll_y;
+    // Snap the visible viewport origin to whole device pixels while keeping VirtualList.scroll_y
+    // high-precision for spring physics. Preserves exact anchor alignment (window.first_y - scroll_y)
+    // and guarantees every row, text baseline, code pill, and border translates by an exact
+    // integer pixel delta per frame with zero 1px breathing jitter.
+    const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+    var y = @round((window.first_y - list.scroll_y) * scale_f64) / scale_f64;
     for (window.first..window.last) |i| {
         const h = list.rowHeight(i);
         if (h > 0) try render_row(c, i, rect(r.x, r.y + @as(f32, @floatCast(y)), r.w, @floatCast(h)));

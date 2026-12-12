@@ -227,6 +227,7 @@ fn decodeViaCommand(a: Allocator, argv: []const []const u8, bytes: []const u8) !
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     }) catch return error.CodecUnavailable;
 
     var stdin_ctx = CliStdinCtx{

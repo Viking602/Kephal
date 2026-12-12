@@ -265,7 +265,9 @@ test "trust follows the package content" {
     try tmp.dir.writeFile(io(), .{ .sub_path = ".kephal/flows/p.json", .data = "{\"id\":\"p\"}" });
     const path = (try resolveAlloc(a, root, "p", .workflows)).?;
     defer a.free(path);
-    try std.testing.expect(std.mem.endsWith(u8, path, ".kephal/flows/p.json"));
+    const expected = try std.fs.path.join(a, &.{ root, ".kephal", "flows", "p.json" });
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, path);
     const same = (try resolveAlloc(a, root, ".kephal/flows/p.json", .workflows)).?;
     defer a.free(same);
     try std.testing.expectEqualStrings(path, same);

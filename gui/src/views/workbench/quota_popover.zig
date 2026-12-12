@@ -77,9 +77,17 @@ fn mergeQuota(runtime: ?b.p.QuotaInfo, provider: ?b.p.QuotaInfo) ?b.p.QuotaInfo 
     return quota;
 }
 
-fn isNonSubscriptionAuth(method: []const u8) bool {
-    const m = std.mem.trim(u8, method, " \t\r\n");
-    return eql(m, "api_key") or eql(m, "apikey") or eql(m, "openai_api_key") or eql(m, "gemini-api-key") or eql(m, "custom_providers") or eql(m, "codex_bridge") or eql(m, "none") or eql(m, "unknown");
+fn isNonOAuthAccount(id: []const u8, account: b.p.AccountInfo) bool {
+    if (!account.logged_in) return true;
+    const m = std.mem.trim(u8, account.auth_method, " \t\r\n");
+    const endpoint = std.mem.trim(u8, account.endpoint, " \t\r\n");
+    if (endpoint.len > 0 and !(eql(id, "dim") and eql(m, "oauth"))) return true;
+    return eql(m, "auth_token") or eql(m, "api_key") or eql(m, "apikey") or
+        eql(m, "openai_api_key") or eql(m, "anthropic_api_key") or
+        eql(m, "gemini-api-key") or eql(m, "gemini_api_key") or
+        eql(m, "custom_providers") or eql(m, "custom_provider") or
+        eql(m, "codex_bridge") or eql(m, "bearer") or eql(m, "token") or
+        eql(m, "none") or eql(m, "unknown");
 }
 
 fn runtimeProvider(f: *b.Frame, id: []const u8) !?Provider {
@@ -91,7 +99,7 @@ fn runtimeProvider(f: *b.Frame, id: []const u8) !?Provider {
         if (!isBalance(q) and eql(q.provider_id, id)) break q;
     } else row: {
         if (rt.Quota == null) {
-            if (!rt.Available or !account.logged_in or isNonSubscriptionAuth(account.auth_method)) return null;
+            if (!rt.Available or isNonOAuthAccount(id, account)) return null;
         }
         break :row Provider{};
     };
@@ -945,4 +953,17 @@ test "quota snapshot merges runtime and provider data in display order and local
     try t.expectEqualStrings("Claude account", authMethodDisplay(&s, "claude", "oauth"));
     for ([_][]const u8{ "Claude and GPT models", "Claude + GPT Models", "Claude & GPT Models" }) |group|
         try t.expectEqualStrings("Claude and GPT models · 5h", try bucketLabel(&f, rows[2], .{ .group = group, .label = "5h" }));
+
+    // Non-OAuth logins (auth_token, api_key, custom endpoint) are hidden from quota snapshot.
+    s.quotas = &.{};
+    s.runtimes = &.{
+        .{ .ID = "agy", .Available = true, .Account = .{ .logged_in = true, .auth_method = "google" } },
+        .{ .ID = "claude", .Available = true, .Account = .{ .logged_in = true, .auth_method = "auth_token", .endpoint = "http://127.0.0.1:3425" } },
+        .{ .ID = "codex", .Available = true, .Account = .{ .logged_in = true, .auth_method = "api_key" } },
+        .{ .ID = "dim", .Available = true, .Account = .{ .logged_in = true, .auth_method = "oauth", .endpoint = "https://relay.example.com" } },
+    };
+    const oauth_only = try providers(&f);
+    try t.expectEqual(@as(usize, 2), oauth_only.len);
+    try t.expectEqualStrings("agy", oauth_only[0].provider_id);
+    try t.expectEqualStrings("dim", oauth_only[1].provider_id);
 }

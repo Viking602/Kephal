@@ -63,27 +63,34 @@ fn isTerminalInputMethod(method: []const u8) bool {
         std.mem.eql(u8, method, "terminal.resize");
 }
 
+fn isFastQueryMethod(method: []const u8) bool {
+    const fast = [_][]const u8{
+        "sandbox.config.get",
+        "tern.config.get",
+        "relay.status",
+        "storage.stats",
+        "usage.stats",
+        "updater.status",
+        "providers.oauth.status",
+        "runtime.auth.status",
+        "runtime.install.status",
+        "extensions.get",
+        "extensions.plugin.badges",
+        "board.list",
+        "dag.studio.get",
+        "dag.run.list",
+    };
+    for (fast) |name| if (std.mem.eql(u8, method, name)) return true;
+    return false;
+}
+
 fn isBackgroundMethod(method: []const u8) bool {
     const bg = [_][]const u8{
         "probe",
         "providers.quotas",
-        "providers.oauth.status",
-        "runtime.auth.status",
-        "runtime.install.status",
-        "usage.stats",
-        "storage.stats",
-        "updater.status",
         "computer.status",
         "computer.list_tools",
         "computer.check_update",
-        "relay.status",
-        "sandbox.config.get",
-        "extensions.get",
-        "extensions.plugin.badges",
-        "tern.config.get",
-        "board.list",
-        "dag.studio.get",
-        "dag.run.list",
         "extensions.market",
         "extensions.pi_market.search",
         "sandbox.test",
@@ -101,7 +108,7 @@ fn isBackgroundMethod(method: []const u8) bool {
     return false;
 }
 
-const Lane = enum { fg, bg, input };
+const Lane = enum { fg, query, bg, input };
 
 pub const AsyncWorker = struct {
     allocator: Allocator,
@@ -109,6 +116,7 @@ pub const AsyncWorker = struct {
     mutex: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
     pending: Queue = .{},
+    query_pending: Queue = .{},
     bg_pending: Queue = .{},
     input_pending: Queue = .{},
     ready: Queue = .{},
@@ -116,9 +124,11 @@ pub const AsyncWorker = struct {
     notify_on_poll: std.atomic.Value(bool) = .init(false),
     next_ticket: u64 = 1,
     rpc_busy: bool = false,
+    query_busy: bool = false,
     bg_busy: bool = false,
     input_busy: bool = false,
     rpc_thread: std.Thread,
+    query_thread: ?std.Thread,
     bg_thread: ?std.Thread,
     input_thread: ?std.Thread,
     event_thread: ?std.Thread,
@@ -142,6 +152,7 @@ pub const AsyncWorker = struct {
             .allocator = a,
             .client = .{ .io = client.io, .data_dir = dir, .stop = &self.stopping },
             .rpc_thread = undefined,
+            .query_thread = null,
             .bg_thread = null,
             .input_thread = null,
             .event_thread = null,
@@ -153,6 +164,14 @@ pub const AsyncWorker = struct {
             self.stop();
             self.rpc_thread.join();
         }
+        // Separate fast interactive settings/studio queries from multi-second probes
+        // (`probe`, `computer.check_update`, `providers.quotas`) so tabs like Isolation
+        // never wait behind slow background scans or stall foreground chat snapshots.
+        self.query_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.query }) else null;
+        errdefer if (self.query_thread) |thread| {
+            self.stop();
+            thread.join();
+        };
         // Enable dedicated background-probe and terminal-input lanes for full daemon
         // workers so slow probes or heavy snapshots never head-of-line block keystrokes.
         self.bg_thread = if (after != null) try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.bg }) else null;
@@ -180,10 +199,12 @@ pub const AsyncWorker = struct {
     pub fn destroy(self: *AsyncWorker) void {
         self.stop();
         self.rpc_thread.join();
+        if (self.query_thread) |thread| thread.join();
         if (self.bg_thread) |thread| thread.join();
         if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
         while (self.pending.pop()) |node| node.deinit();
+        while (self.query_pending.pop()) |node| node.deinit();
         while (self.bg_pending.pop()) |node| node.deinit();
         while (self.input_pending.pop()) |node| node.deinit();
         while (self.ready.pop()) |node| node.deinit();
@@ -213,6 +234,8 @@ pub const AsyncWorker = struct {
         self.next_ticket += 1;
         if (self.input_thread != null and !streaming and isTerminalInputMethod(method)) {
             self.input_pending.push(node);
+        } else if (self.query_thread != null and !streaming and isFastQueryMethod(method)) {
+            self.query_pending.push(node);
         } else if (self.bg_thread != null and !streaming and isBackgroundMethod(method)) {
             self.bg_pending.push(node);
         } else {
@@ -256,11 +279,13 @@ pub const AsyncWorker = struct {
         const io = self.client.io;
         const queue = switch (lane) {
             .fg => &self.pending,
+            .query => &self.query_pending,
             .bg => &self.bg_pending,
             .input => &self.input_pending,
         };
         const busy = switch (lane) {
             .fg => &self.rpc_busy,
+            .query => &self.query_busy,
             .bg => &self.bg_busy,
             .input => &self.input_busy,
         };

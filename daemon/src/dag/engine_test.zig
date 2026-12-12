@@ -229,19 +229,19 @@ test "dag: CLI-facing daemon behavior: human wait, node log, isolation, trust, p
     try tmp.dir.writeFile(io(), .{ .sub_path = "proj/.kephal/flows/p.json", .data = pkg });
     const cwd = try std.fs.path.join(a, &.{ root, "proj" });
     defer a.free(cwd);
-    try std.testing.expectError(error.UntrustedProjectPackage, e.callf("dag.run.start", "{{\"target\":\"p\",\"cwd\":\"{s}\"}}", .{cwd}));
-    const listed = try e.callf("dag.trust.list", "{{\"cwd\":\"{s}\"}}", .{cwd});
+    try std.testing.expectError(error.UntrustedProjectPackage, e.callf("dag.run.start", "{{\"target\":\"p\",\"cwd\":{f}}}", .{std.json.fmt(cwd, .{})}));
+    const listed = try e.callf("dag.trust.list", "{{\"cwd\":{f}}}", .{std.json.fmt(cwd, .{})});
     defer a.free(listed);
     try std.testing.expect(std.mem.indexOf(u8, listed, "\"state\":\"untrusted\"") != null);
-    const set = try e.callf("dag.trust.set", "{{\"path\":\"p\",\"cwd\":\"{s}\"}}", .{cwd});
+    const set = try e.callf("dag.trust.set", "{{\"path\":\"p\",\"cwd\":{f}}}", .{std.json.fmt(cwd, .{})});
     defer a.free(set);
-    const p0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"p\",\"cwd\":\"{s}\"}}", .{cwd}));
+    const p0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"p\",\"cwd\":{f}}}", .{std.json.fmt(cwd, .{})}));
     defer p0.deinit();
     const p1 = try e.wait(p0.run().id, 30);
     defer p1.deinit();
     try std.testing.expectEqualStrings("completed", p1.run().state);
     try tmp.dir.writeFile(io(), .{ .sub_path = "proj/.kephal/flows/p.json", .data = "{\"id\":\"p\",\"nodes\":[]}" });
-    try std.testing.expectError(error.PackageChangedAfterTrust, e.callf("dag.run.start", "{{\"target\":\"p\",\"cwd\":\"{s}\"}}", .{cwd}));
+    try std.testing.expectError(error.PackageChangedAfterTrust, e.callf("dag.run.start", "{{\"target\":\"p\",\"cwd\":{f}}}", .{std.json.fmt(cwd, .{})}));
 }
 
 test "dag: a failing node stops its dependents" {

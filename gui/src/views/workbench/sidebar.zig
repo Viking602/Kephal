@@ -570,18 +570,11 @@ fn rebuild(f: *b.Frame) !void {
         const list = groups[i].items;
         const expanded = s.expanded_projects.contains(pkey) or query.len > 0 or single_scope or s.running_only;
         const limit = if (expanded or list.len <= s.max_visible_per_project) list.len else s.max_visible_per_project;
-        var prev_bucket: ?DateBucket = null;
         var emitted: usize = 0;
         for (list, 0..) |ti, idx| {
             const t = threads[ti];
             const is_active = b.same(t.ID, f.store.active_thread);
             if (idx >= limit and !is_active) continue;
-            if (classifyDate(t.LastActiveAt, f.s.now_unix)) |bucket| {
-                if (prev_bucket == null or prev_bucket.? != bucket) {
-                    try s.rows.append(alloc, .{ .date_header = bucket });
-                    prev_bucket = bucket;
-                }
-            }
             try s.rows.append(alloc, .{ .thread = ti });
             emitted += 1;
             if (!s.dag_tree.hidden and dag_runs.len > 0) {
@@ -599,15 +592,8 @@ fn rebuild(f: *b.Frame) !void {
         }
     };
 
-    var prev_orphan_bucket: ?DateBucket = null;
     for (groups[projects.len].items) |ti| {
         const t = threads[ti];
-        if (classifyDate(t.LastActiveAt, f.s.now_unix)) |bucket| {
-            if (prev_orphan_bucket == null or prev_orphan_bucket.? != bucket) {
-                try s.rows.append(alloc, .{ .date_header = bucket });
-                prev_orphan_bucket = bucket;
-            }
-        }
         try s.rows.append(alloc, .{ .thread = ti });
         if (!s.dag_tree.hidden and dag_runs.len > 0) {
             var dag_rows: std.ArrayList(dag_tree.DagRow) = .empty;
@@ -996,7 +982,7 @@ fn scopePopoverContent(c: *b.C, r: b.R) !void {
     if (list_r.contains(c.pointer)) {
         for (c.events.items) |ev| {
             if (ev.input == .scroll) {
-                s.scope_scroll = std.math.clamp(s.scope_scroll - ev.input.scroll.dy * 34, 0, max_scroll);
+                s.scope_scroll = std.math.clamp(s.scope_scroll + ev.input.scroll.dy, 0, max_scroll);
                 c.requestFrame();
             }
         }

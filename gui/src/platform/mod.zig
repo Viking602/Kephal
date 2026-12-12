@@ -208,6 +208,20 @@ pub fn revealPath(a: std.mem.Allocator, path: []const u8) !void {
     };
 }
 
+pub fn clipboardHasImage(a: std.mem.Allocator, window: ?*Window) bool {
+    return switch (builtin.os.tag) {
+        .windows => impl.clipboardHasImage(window),
+        .macos, .linux => blk: {
+            if (impl.clipboardReadImagePng(a, window) catch null) |png| {
+                a.free(png);
+                break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 pub fn clipboardReadImagePng(a: std.mem.Allocator, window: ?*Window) !?[]u8 {
     return switch (builtin.os.tag) {
         .windows, .macos, .linux => impl.clipboardReadImagePng(a, window),
@@ -352,4 +366,8 @@ test "VBlank modulo phase, scaled titlebar exclusions and resize corners" {
     try std.testing.expectEqual(Hit.bottom_right, hitTest(.{ .x = 797, .y = 599 }, 800, 600, 144, false, 44, 132));
     try std.testing.expectEqual(Hit.caption, hitTest(.{ .x = 350, .y = 30 }, 800, 600, 144, true, 44, 132));
     try std.testing.expectEqual(Hit.client, hitTest(.{ .x = 700, .y = 30 }, 800, 600, 144, true, 44, 132));
+}
+
+test {
+    if (builtin.os.tag == .windows) _ = impl;
 }

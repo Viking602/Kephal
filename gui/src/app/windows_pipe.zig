@@ -1,6 +1,6 @@
 const std = @import("std");
 const framing = @import("framing.zig");
-const lower = @import("unicode_lower.zig").lower;
+pub const pipePathForSid = @import("shared").transport_win.pipePathForSid;
 const Allocator = std.mem.Allocator;
 const Handle = *anyopaque;
 const invalid: Handle = @ptrFromInt(std.math.maxInt(usize));
@@ -45,20 +45,6 @@ fn currentSid(a: Allocator) ![]u8 {
     if (ConvertSidToStringSidW(sid.*, &sid_string) == 0) return error.InvalidSid;
     defer _ = LocalFree(@ptrCast(sid_string));
     return std.unicode.utf16LeToUtf8Alloc(a, std.mem.span(sid_string));
-}
-
-pub fn pipePathForSid(a: Allocator, sid: []const u8, dir: []const u8) ![]u8 {
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(sid);
-    hash.update("/");
-    var it = (try std.unicode.Utf8View.init(dir)).iterator();
-    while (it.nextCodepoint()) |cp| {
-        var buf: [4]u8 = undefined;
-        const len = try std.unicode.utf8Encode(lower(cp), &buf);
-        hash.update(buf[0..len]);
-    }
-    const hex = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    return std.fmt.allocPrint(a, "\\\\.\\pipe\\kephal-{s}", .{hex[0..28]});
 }
 
 fn remaining(deadline: u64) !u32 {

@@ -4,6 +4,7 @@
 //! the remote-host client tunnel are not in the Zig relay module, so `relay host`, `relay connect`
 //! and `relay ctl` are not commands here.
 const std = @import("std");
+const builtin = @import("builtin");
 const cli = @import("registry.zig");
 const args = @import("args.zig");
 const relay_mod = @import("../relay/relay.zig");
@@ -229,7 +230,10 @@ fn writePrivateFile(a: std.mem.Allocator, path: []const u8, body: []const u8) !v
     _ = a;
     const io = std.Io.Threaded.global_single_threaded.io();
     if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
-    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    const f = try std.Io.Dir.cwd().createFile(io, path, .{
+        .truncate = true,
+        .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+    });
     defer f.close(io);
     var w = f.writerStreaming(io, &.{});
     try w.interface.writeAll(body);
@@ -267,8 +271,10 @@ test "e2e: relay status, relay pair --out, relay pair through the daemon, and re
     defer local.deinit(a);
     try std.testing.expectEqual(@as(?u8, 0), local.code);
     try std.testing.expect(e2e.contains(local.stdout, "\"routingToken\": \"RT1\""));
-    const stat = try std.Io.Dir.cwd().statFile(io, out_path, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    if (builtin.os.tag != .windows) {
+        const stat = try std.Io.Dir.cwd().statFile(io, out_path, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    }
     const saved = try std.Io.Dir.cwd().readFileAlloc(io, out_path, a, .limited(1 << 20));
     defer a.free(saved);
     const cred = try std.json.parseFromSlice(CredentialJson, a, saved, .{});

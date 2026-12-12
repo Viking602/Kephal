@@ -18,6 +18,8 @@ pub const VirtualList = struct {
     const Motion = enum { idle, wheel, touch, momentum };
     const hide_delay = 0.55;
     const fade_duration = 0.22;
+    const wheel_omega = 26.0;
+    const wheel_kick = 0.45;
 
     allocator: std.mem.Allocator,
     rows: std.ArrayList(Row) = .empty,
@@ -259,10 +261,22 @@ pub const VirtualList = struct {
         self.showScrollbar();
         switch (input) {
             .wheel => {
-                const base = if (self.motion == .wheel) self.target_y else self.scroll_y;
+                const was_wheel = self.motion == .wheel;
+                const base = if (was_wheel) self.target_y else self.scroll_y;
                 self.target_y = self.destination(base + delta_px, delta_px);
-                self.velocity = 0;
-                self.motion = if (self.target_y != self.scroll_y) .wheel else .idle;
+                const diff = self.target_y - self.scroll_y;
+                if (diff == 0) {
+                    self.place(self.target_y);
+                } else {
+                    // Preserve momentum across rapid same-direction wheel clicks while bounding
+                    // velocity to omega * |diff| so the critically damped spring never overshoots.
+                    const max_v = wheel_omega * @abs(diff);
+                    const min_v = wheel_kick * max_v;
+                    const kept = if (was_wheel and diff * self.velocity > 0) @abs(self.velocity) else 0;
+                    const mag = std.math.clamp(@max(kept, min_v), 0, max_v);
+                    self.velocity = if (diff > 0) mag else -mag;
+                    self.motion = .wheel;
+                }
             },
             .trackpad => {
                 const before = self.scroll_y;
@@ -286,20 +300,32 @@ pub const VirtualList = struct {
         } else self.place(self.scroll_y);
     }
 
+    pub fn isWheelAnimating(self: *const VirtualList) bool {
+        return self.motion == .wheel;
+    }
+
     pub fn needsFrame(self: *const VirtualList) bool {
         return self.motion == .wheel or self.motion == .momentum or (self.grab_fraction == null and self.fade_remaining > 0);
     }
 
-    /// Advance by elapsed seconds. Exponential steps integrate arbitrary dt;
-    /// both motion and fade snap exactly to their resting states.
+    /// Advance by elapsed seconds. Analytical spring and exponential steps integrate
+    /// arbitrary dt cleanly and snap exactly to their resting states without overshoot.
     pub fn tick(self: *VirtualList, dt: f64) bool {
         if (!std.math.isFinite(dt) or dt <= 0) return self.needsFrame();
         switch (self.motion) {
             .wheel => {
-                const remaining = (self.target_y - self.scroll_y) * @exp(-16 * dt);
-                if (@abs(remaining) < 0.05) {
+                const x = self.scroll_y - self.target_y;
+                const v = self.velocity;
+                const e = @exp(-wheel_omega * dt);
+                const k = v + wheel_omega * x;
+                const x_next = (x + k * dt) * e;
+                const v_next = (v - wheel_omega * k * dt) * e;
+                if (@abs(x_next) < 0.25 and @abs(v_next) < 2.0 or (x != 0 and x * x_next <= 0)) {
                     self.place(self.target_y);
-                } else self.scroll_y = self.target_y - remaining;
+                } else {
+                    self.scroll_y = std.math.clamp(self.target_y + x_next, 0, self.maxScroll());
+                    self.velocity = v_next;
+                }
                 self.showScrollbar();
             },
             .momentum => {
@@ -577,4 +603,40 @@ test "100k variable-height rows: exact windows against an independent prefix arr
     std.debug.print("100k rows, {d} visibleRange calls: {d:.3} us/query ({d:.3} ms total)\n", .{ queries, mean_us, mean_us * queries / 1000 });
     // Batch average avoids imposing a worst-case OS scheduling guarantee.
     try std.testing.expect(mean_us < 100);
+}
+
+test "consecutive wheel notches preserve momentum without overshoot and settle cleanly" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(20);
+    try list.setItemCount(200);
+    list.setViewportHeight(200);
+
+    // Rapid consecutive downward notches should build continuous velocity and never overshoot.
+    list.onScroll(.wheel, 120, 0);
+    _ = list.tick(1.0 / 60.0);
+    const v_after_first = list.velocity;
+    try std.testing.expect(v_after_first > 0);
+    list.onScroll(.wheel, 120, 0);
+    try std.testing.expect(list.velocity >= v_after_first);
+    list.onScroll(.wheel, 120, 0);
+
+    var prev_y = list.scroll_y;
+    for (0..300) |_| {
+        _ = list.tick(1.0 / 120.0);
+        try std.testing.expect(list.scroll_y >= prev_y);
+        try std.testing.expect(list.scroll_y <= 360.0);
+        prev_y = list.scroll_y;
+    }
+    try std.testing.expectEqual(@as(f64, 360.0), list.scroll_y);
+    try std.testing.expect(!list.needsFrame());
+
+    // Slamming into maxScroll while moving fast must also never overshoot maxScroll.
+    list.scrollTo(list.maxScroll() - 25);
+    list.onScroll(.wheel, 500, 0);
+    for (0..200) |_| {
+        _ = list.tick(1.0 / 120.0);
+        try std.testing.expect(list.scroll_y <= list.maxScroll());
+    }
+    try std.testing.expectEqual(list.maxScroll(), list.scroll_y);
 }

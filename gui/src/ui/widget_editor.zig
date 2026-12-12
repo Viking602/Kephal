@@ -18,6 +18,9 @@ pub const Options = struct {
     leading_inset: f32 = 0,
     /// Extra logical px reserved on the right for an inline trailing control (e.g. password eye icon).
     trailing_inset: f32 = 0,
+    /// When > 0, indicates the surrounding container auto-grows up to this many visual lines
+    /// on the next frame, so internal scroll_y stays pinned at 0 while lines <= auto_grow_lines.
+    auto_grow_lines: usize = 0,
 };
 pub const Result = struct { changed: bool = false, submitted: bool = false, focused: bool = false, pasted_empty: bool = false, caret_screen_rect: ?draw.Rect = null };
 
@@ -81,13 +84,50 @@ fn rowFor(layout: fonts.Layout, byte: usize) usize {
     while (row > 0 and layout.lines.items[row].from > byte) row -= 1;
     return row;
 }
+const StableMetrics = struct { ascent: f32, descent: f32, line_height: f32 };
+fn stableMetrics(c: *C, font: fonts.FontSpec) !StableMetrics {
+    var spec = font;
+    spec.px *= c.scale;
+    // Probe both Latin and CJK so switching between placeholder, ASCII/Pinyin preedit,
+    // and committed CJK text never shifts the editor baseline or line height vertically.
+    var probe = try c.text.shapeSingleLine("M永", spec);
+    defer probe.deinit();
+    const lh = @ceil(@max(probe.line_height, probe.ascent + probe.descent));
+    const lead = @floor(@max(0, lh - (probe.ascent + probe.descent)) * 0.5);
+    return .{
+        .ascent = @round(probe.ascent + lead),
+        .descent = probe.descent,
+        .line_height = lh,
+    };
+}
 fn textLayout(c: *C, s: []const u8, o: Options, width: f32, multi: bool) !fonts.Layout {
     var spec = o.font;
     spec.px *= c.scale;
-    return c.text.layoutLines(c.temp(), s, spec, if (multi) @max(1, width) else 0, if (multi) .word else .none, false);
+    var l = try c.text.layoutLines(c.temp(), s, spec, if (multi) @max(1, width) else 0, if (multi) .word else .none, false);
+    if (stableMetrics(c, o.font)) |m| {
+        l.metrics.ascent = m.ascent;
+        l.metrics.descent = m.descent;
+        l.line_height = m.line_height;
+        l.metrics.height = m.line_height * draw.number(l.lines.items.len);
+    } else |_| {}
+    return l;
+}
+pub fn measureContentHeight(c: *C, e: *const Editor, o: Options, inner_width_dip: f32, min_lines: usize, max_lines: usize) f32 {
+    const m = stableMetrics(c, o.font) catch return draw.number(min_lines) * @ceil(o.font.px * 1.4);
+    const line_h_dip = m.line_height / c.scale;
+    const composition = e.composition();
+    const document = e.text();
+    const display = if (composition) |p|
+        std.mem.concat(c.temp(), u8, &.{ document[0..p.range.start], p.preedit, document[p.range.end..] }) catch document
+    else
+        document;
+    var l = textLayout(c, display, o, @max(1, inner_width_dip) * c.scale, true) catch return draw.number(min_lines) * line_h_dip;
+    defer l.deinit();
+    const lines = std.math.clamp(l.lines.items.len, min_lines, max_lines);
+    return draw.number(lines) * line_h_dip;
 }
 fn originY(q: draw.Rect, l: fonts.Layout, multi: bool, scroll: f32) f32 {
-    return q[1] + if (multi) -scroll else (q[3] - l.line_height) / 2;
+    return @round(q[1] + if (multi) -scroll else (q[3] - l.line_height) / 2);
 }
 fn pointerEdit(c: *C, e: *Editor, p: ctx.Point, q: draw.Rect, o: Options, multi: bool, hscroll: f32, clicks: usize, extend: bool) !void {
     const raw = e.text();
@@ -130,14 +170,22 @@ fn keyEdit(c: *C, e: *Editor, k: ctx.Key, mods: ctx.Mods, o: Options, multi: boo
     if (mods.primary()) switch (k) {
         .a => return e.selectAll(),
         .c, .x => {
-            if (!o.password and e.hasSelection() and try writeClipboard(c, e.selectedText()) and k == .x and !o.read_only) try e.deleteForward();
+            if (!o.password and e.hasSelection() and (writeClipboard(c, e.selectedText()) catch false) and k == .x and !o.read_only) try e.deleteForward();
             return;
         },
         .v => {
-            if (!o.read_only) if (try readClipboard(c)) |s| {
-                defer c.a.free(s);
-                try e.paste(s);
-            };
+            if (!o.read_only) {
+                if (readClipboard(c) catch null) |s| {
+                    defer c.a.free(s);
+                    if (s.len > 0) {
+                        try e.paste(s);
+                    } else {
+                        result.pasted_empty = true;
+                    }
+                } else {
+                    result.pasted_empty = true;
+                }
+            }
             return;
         },
         .z, .y => {
@@ -263,12 +311,12 @@ pub fn paintEditContextMenu(
         const prev_hash = std.hash.Wyhash.hash(0, e.text());
         switch (actions_buf[pick.index]) {
             .undo => _ = try e.undo(),
-            .cut => if (e.hasSelection() and try writeClipboard(c, e.selectedText())) try e.deleteForward(),
+            .cut => if (e.hasSelection() and (writeClipboard(c, e.selectedText()) catch false)) try e.deleteForward(),
             .copy => if (e.hasSelection()) {
-                _ = try writeClipboard(c, e.selectedText());
+                _ = writeClipboard(c, e.selectedText()) catch false;
             },
             .paste => {
-                if (try readClipboard(c)) |s| {
+                if (readClipboard(c) catch null) |s| {
                     defer c.a.free(s);
                     if (s.len > 0) {
                         try e.paste(s);
@@ -390,7 +438,10 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
     const caret_w = @max(1, @round(1.5 * c.scale));
     if (multi) {
         const content_h = draw.number(l.lines.items.len) * l.line_height / c.scale;
-        const max_scroll = @max(0, content_h - q[3] / c.scale);
+        const max_scroll = if (o.auto_grow_lines > 0 and l.lines.items.len <= o.auto_grow_lines)
+            0
+        else
+            @max(0, content_h - q[3] / c.scale);
         if (wheel_scrolled) {
             e.scroll_y = std.math.clamp(e.scroll_y, 0, max_scroll);
         } else if (had_interaction or result.changed) {

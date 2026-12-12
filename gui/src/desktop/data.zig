@@ -510,7 +510,13 @@ pub fn loadTab(d: *D, tab: root.settings.SettingsTab) !void {
             try d.rpc("computer.list_tools", null);
         },
         .relay => try d.rpc("relay.status", null),
-        .sandbox => try d.rpc("sandbox.config.get", .{}),
+        .sandbox => {
+            if (d.catalog.backends.len == 0) {
+                d.catalog.sandbox_status = "";
+                d.catalog.sandbox_test_result = null;
+            }
+            try d.rpc("sandbox.config.get", .{});
+        },
         .model_providers => {
             try d.rpc("settings.get", null);
             try d.rpc("providers.oauth.status", .{});
@@ -1020,8 +1026,12 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.rpc("computer.status", null) catch {};
             d.rpc("computer.check_update", .{ .force = false }) catch {};
             d.rpc("relay.status", null) catch {};
+            d.rpc("sandbox.config.get", .{}) catch {};
             d.rpc("extensions.plugin.badges", .{}) catch {};
             d.rpc("dag.run.list", .{ .limit = 20 }) catch {};
+            if (d.modal.open and d.modal.tab != .sandbox and d.modal.tab != .relay and d.modal.tab != .about) {
+                loadTab(d, d.modal.tab) catch {};
+            }
         }
     }
     if (revision != d.store.dirty_any) if (d.store.snapshot) |snap| {
@@ -1331,6 +1341,24 @@ fn reportUpdateCheck(d: *D, node: *const Item) void {
     d.noticeKind(.info, message);
 }
 
+fn setSandboxStatusError(d: *D, msg: Str) void {
+    const m = &d.catalog;
+    var err_arena = std.heap.ArenaAllocator.init(d.a);
+    const owned = err_arena.allocator().dupe(u8, msg) catch {
+        err_arena.deinit();
+        m.sandbox_test_result = null;
+        m.sandbox_status = "Failed to load isolation backends";
+        d.c.requestFrame();
+        return;
+    };
+    m.sandbox_test_result = null;
+    m.sandbox_status = owned;
+    const dest = &m.arenas[@backingInt(Slot.sandbox_test)];
+    if (dest.*) |*old| old.deinit();
+    dest.* = err_arena;
+    d.c.requestFrame();
+}
+
 fn consume(d: *D, node: *const Item) !void {
     switch (node.outcome) {
         .events => |batch| {
@@ -1402,6 +1430,9 @@ fn consume(d: *D, node: *const Item) !void {
             m.codex_reset_busy = false;
             m.codex_reset_error = @errorName(err);
         }
+        if (same(method, "sandbox.config.get") and (!isTransientDaemonError(err) or d.store.connected)) {
+            setSandboxStatusError(d, @errorName(err));
+        }
         if (same(method, "settings.save") or same(method, "tern.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) d.restarting = false;
         if (attach) stopTerminal(d);
@@ -1428,6 +1459,9 @@ fn consume(d: *D, node: *const Item) !void {
             const dest = &m.arenas[@backingInt(Slot.codex_reset)];
             if (dest.*) |*old| old.deinit();
             dest.* = err_arena;
+        }
+        if (same(method, "sandbox.config.get")) {
+            setSandboxStatusError(d, if (err.message.len > 0) err.message else err.code);
         }
         if (same(method, "settings.save") or same(method, "tern.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) d.restarting = false;
@@ -1509,7 +1543,7 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     // These results belong to the daemon, even when startup selects a different thread.
-    const global = same(method, "probe") or std.mem.startsWith(u8, method, "providers.") or std.mem.startsWith(u8, method, "tern.") or std.mem.startsWith(u8, method, "updater.") or std.mem.startsWith(u8, method, "computer.") or std.mem.startsWith(u8, method, "runtime.") or std.mem.startsWith(u8, method, "extensions.") or std.mem.startsWith(u8, method, "dag.") or attach or same(method, "terminal.stop");
+    const global = same(method, "probe") or std.mem.startsWith(u8, method, "providers.") or std.mem.startsWith(u8, method, "tern.") or std.mem.startsWith(u8, method, "updater.") or std.mem.startsWith(u8, method, "computer.") or std.mem.startsWith(u8, method, "runtime.") or std.mem.startsWith(u8, method, "extensions.") or std.mem.startsWith(u8, method, "dag.") or std.mem.startsWith(u8, method, "sandbox.") or std.mem.startsWith(u8, method, "relay.") or std.mem.startsWith(u8, method, "storage.") or std.mem.startsWith(u8, method, "usage.") or attach or same(method, "terminal.stop");
     if (!global and node.ticket < d.scope_start) return;
     // These polls only project the response body. A mutation that shares a
     // slot invalidates its comparison bytes when it replaces that slot below.
@@ -1682,7 +1716,15 @@ fn consume(d: *D, node: *const Item) !void {
             var map = try parse(p.Map(p.RuntimeInfo), a, bytes);
             const runtimes = map.map.values();
             const params = try parse(p.ProbeParams, a, node.params_json);
-            if (params.CachedOnly and runtimes.len < 5) {
+            const missing_models = blk: {
+                for (map.map.keys(), runtimes) |key, rt| {
+                    if (!rt.Available) continue;
+                    const is_core = same(key, "codex") or same(key, "agy") or same(key, "claude");
+                    if (is_core and (rt.Models == null or rt.Models.?.len == 0)) break :blk true;
+                }
+                break :blk false;
+            };
+            if (params.CachedOnly and (runtimes.len < 5 or missing_models)) {
                 try d.rpc("probe", .{});
                 if (runtimes.len < m.runtimes.len) return;
             }
@@ -1756,9 +1798,16 @@ fn consume(d: *D, node: *const Item) !void {
             break :out .relay;
         }
         if (same(method, "sandbox.config.get")) {
-            const v = try parse(p.SandboxCapabilities, a, bytes);
+            const v = parse(p.SandboxCapabilities, a, bytes) catch |err| {
+                setSandboxStatusError(d, @errorName(err));
+                return err;
+            };
             m.backends = v.backends orelse &.{};
             m.sandbox_policy_preview = v.policy_preview;
+            m.sandbox_status = if (m.backends.len == 0)
+                d.modal.local("No isolation backends reported by daemon.", "后端未返回任何隔离后端。")
+            else
+                "";
             break :out .sandbox;
         }
         if (same(method, "providers.quotas")) {

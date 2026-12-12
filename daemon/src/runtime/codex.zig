@@ -305,17 +305,31 @@ pub const CodexAdapter = struct {
             const usage = getObj(params, "tokenUsage");
             const last = getObj(usage, "last");
             const total = getObj(usage, "total");
-            const bucket = last orelse total;
-            const in_tok = getInt(bucket, "inputTokens");
-            const cached_tok = getInt(bucket, "cachedInputTokens");
-            const out_tok = @max(getInt(bucket, "outputTokens"), getInt(bucket, "reasoningOutputTokens"));
-            const tot_tok = getInt(bucket, "totalTokens");
-            const ctx_tok = if (tot_tok > 0) tot_tok else in_tok + out_tok;
+            // Cumulative turn spend comes from `total` (fallback `last`), while exact
+            // live context-window occupancy comes from the latest request (`last`).
+            const spend = total orelse last;
+            const in_tok = getInt(spend, "inputTokens");
+            const cached_tok = getInt(spend, "cachedInputTokens");
+            const cache_write = getInt(spend, "cacheCreationInputTokens");
+            const out_tok = @max(getInt(spend, "outputTokens"), getInt(spend, "reasoningOutputTokens"));
+            const uncached_in = if (in_tok >= cached_tok) in_tok - cached_tok else 0;
+            const raw_tot = getInt(spend, "totalTokens");
+            const tot_tok = if (raw_tot > 0) raw_tot else uncached_in + cached_tok + cache_write + out_tok;
+
+            const ctx_bucket = last orelse total;
+            const last_tot = getInt(ctx_bucket, "totalTokens");
+            const last_in = getInt(ctx_bucket, "inputTokens");
+            const last_out = @max(getInt(ctx_bucket, "outputTokens"), getInt(ctx_bucket, "reasoningOutputTokens"));
+            const ctx_tok = if (last_tot > 0) last_tot else last_in + last_out;
+
             sink.emit(.{
                 .kind = .usage,
-                .input_tokens = if (in_tok >= cached_tok) in_tok - cached_tok else 0,
+                .input_tokens = uncached_in,
                 .output_tokens = out_tok,
                 .cache_read_tokens = cached_tok,
+                .cache_write_tokens = cache_write,
+                .total_tokens = tot_tok,
+                .cache_known = tot_tok > 0 or uncached_in > 0 or cached_tok > 0 or cache_write > 0,
                 .context_tokens = ctx_tok,
                 .context_window = getInt(usage, "modelContextWindow"),
             });

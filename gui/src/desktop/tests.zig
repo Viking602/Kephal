@@ -2072,3 +2072,41 @@ test "branch from here forks through the message and opens the branch without se
         try t.expect(!std.mem.eql(u8, req.method, "run.send"));
     }
 }
+
+test "sandbox.config.get survives scope changes, surfaces errors instead of hanging, and parses Windows backends" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+
+    // 1. Daemon error on sandbox.config.get must populate sandbox_status rather than leaving "Loading...".
+    const err_resp = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"method_not_found","message":"MethodNotFound"}}
+    , "mock");
+    defer err_resp.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = 1, .method = "sandbox.config.get", .params_json = "{}", .outcome = .{ .rpc = err_resp } });
+    data.project(&d);
+    try t.expectEqual(@as(usize, 0), d.modal.data.sandbox_backends.len);
+    try t.expectEqualStrings("MethodNotFound", d.modal.data.sandbox_status);
+
+    // 2. Selecting the sandbox tab clears stale error and submits sandbox.config.get.
+    try actions.settingsAction(&d, .{ .select_tab = .sandbox });
+    const req_ticket = try expectRequest(&d, "sandbox.config.get", struct {}{});
+    data.project(&d);
+    try t.expectEqualStrings("", d.modal.data.sandbox_status);
+
+    // 3. Even if scope_start advances while sandbox.config.get is in flight, its global reply must not be dropped.
+    d.scope_start = req_ticket + 50;
+    const caps_json =
+        \\{"config":{"backend":"none","network":true},"backends":[{"id":"none","name":"None (host)","name_zh":"不隔离（宿主机）","desc":"Host","desc_zh":"宿主机","kind":"none","available":true,"implemented":true},{"id":"windows-sandbox","name":"Windows Sandbox","name_zh":"Windows Sandbox","desc":"Hyper-V","desc_zh":"Hyper-V","kind":"vm","available":false,"implemented":false,"reason":"Not installed","reason_zh":"未安装"},{"id":"wsl","name":"WSL","name_zh":"WSL","desc":"WSL","desc_zh":"WSL","kind":"vm","available":true,"implemented":false,"path":"C:\\WINDOWS\\system32\\wsl.exe","reason":"Detected; not supported yet","reason_zh":"已检测到，暂不支持"},{"id":"docker","name":"Docker","name_zh":"Docker","desc":"Docker","desc_zh":"Docker","kind":"container","available":false,"implemented":false,"reason":"Not installed","reason_zh":"未安装"}],"policy_preview":"No sandbox: processes run on the host with your full user rights."}
+    ;
+    try reply(&d, req_ticket, "sandbox.config.get", "{}", caps_json);
+    data.project(&d);
+    try t.expectEqual(@as(usize, 4), d.modal.data.sandbox_backends.len);
+    try t.expectEqualStrings("none", d.modal.data.sandbox_backends[0].id);
+    try t.expectEqualStrings("wsl", d.modal.data.sandbox_backends[2].id);
+    try t.expect(d.modal.data.sandbox_backends[2].available);
+    try t.expectEqualStrings("", d.modal.data.sandbox_status);
+    try t.expectEqualStrings("No sandbox: processes run on the host with your full user rights.", d.modal.data.sandbox_policy_preview);
+}

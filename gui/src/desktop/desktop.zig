@@ -1235,6 +1235,9 @@ pub const Desktop = struct {
         const c = d.c;
         const r = c.renderer;
         errdefer {
+            _ = c.input_arena.reset(.retain_capacity);
+            c.events = .empty;
+            c.copy_request = null;
             if (r) |renderer| if (renderer.cb != null) renderer.abandon();
             c.requestFrame();
         }

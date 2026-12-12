@@ -142,12 +142,29 @@ fn quotaProviderKey(raw: m.Str) m.Str {
     return m.fallback(m.protocol.canonicalRuntimeId(raw), raw);
 }
 
+fn isNonOAuthAccount(runtime_id: m.Str, account: m.protocol.AccountInfo) bool {
+    if (!account.logged_in) return true;
+    const method = std.mem.trim(u8, account.auth_method, " \t\r\n");
+    const endpoint = std.mem.trim(u8, account.endpoint, " \t\r\n");
+    if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return true;
+    for ([_]m.Str{
+        "auth_token",       "api_key",        "apikey",
+        "openai_api_key",   "anthropic_api_key", "gemini-api-key",
+        "gemini_api_key",   "custom_providers",  "custom_provider",
+        "codex_bridge",     "bearer",            "token",
+        "none",             "unknown",
+    }) |blocked| {
+        if (std.ascii.eqlIgnoreCase(method, blocked)) return true;
+    }
+    return false;
+}
+
 fn cockpitCards(allocator: std.mem.Allocator, data: *const m.SettingsData) ![]const CockpitCard {
     var cards: std.ArrayList(CockpitCard) = .empty;
     for (g.runtime_ids, g.runtime_names) |key, name| {
         const rt = g.runtime(data, key) orelse continue;
         const account = rt.Account orelse m.protocol.AccountInfo{};
-        if (rt.Quota == null and !account.logged_in) continue;
+        if (rt.Quota == null and isNonOAuthAccount(key, account)) continue;
         try cards.append(allocator, .{
             .builtin = true,
             .email = account.email,

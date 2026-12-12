@@ -747,10 +747,18 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
     }
 }
 
-fn officialAccount(account: b.p.AccountInfo) bool {
-    if (!account.logged_in or std.mem.trim(u8, account.endpoint, " \r\n\t").len > 0) return false;
+fn officialAccount(runtime_id: Str, account: b.p.AccountInfo) bool {
+    if (!account.logged_in) return false;
     const method = std.mem.trim(u8, account.auth_method, " \r\n\t");
-    for ([_]Str{ "custom_providers", "custom_provider", "codex_bridge", "auth_token", "api_key", "apikey", "openai_api_key", "anthropic_api_key", "gemini-api-key", "gemini_api_key", "none", "unknown" }) |blocked| {
+    const endpoint = std.mem.trim(u8, account.endpoint, " \r\n\t");
+    if (endpoint.len > 0 and !(std.ascii.eqlIgnoreCase(runtime_id, "dim") and std.ascii.eqlIgnoreCase(method, "oauth"))) return false;
+    for ([_]Str{
+        "custom_providers", "custom_provider",   "codex_bridge",
+        "auth_token",       "api_key",           "apikey",
+        "openai_api_key",   "anthropic_api_key", "gemini-api-key",
+        "gemini_api_key",   "bearer",            "token",
+        "none",             "unknown",
+    }) |blocked| {
         if (std.ascii.eqlIgnoreCase(method, blocked)) return false;
     }
     return true;
@@ -765,7 +773,7 @@ fn connectedGroup(f: *const b.Frame, group: models.Group) bool {
     for (f.s.runtimes) |runtime| {
         if (!group.custom and !b.same(models.runtimeID(runtime), group.provider_id)) continue;
         // Older discovery records provide a catalog without account metadata.
-        if (!group.custom and runtime.Account != null and (!runtime.Available or !officialAccount(runtime.Account.?))) continue;
+        if (!group.custom and runtime.Account != null and (!runtime.Available or !officialAccount(models.runtimeID(runtime), runtime.Account.?))) continue;
         for (runtime.Models orelse &.{}) |model| {
             if (model.id.len == 0) continue;
             if (if (group.custom) b.same(group.provider_id, model.custom_provider_id) else model.custom_provider_id.len == 0) return true;
@@ -1029,6 +1037,20 @@ test "model panel follows rail, model-only and window budgets" {
     try std.testing.expectEqual(b.core.geometry.Size{ .w = 320, .h = 320 }, panelSize(big, false, true));
     try std.testing.expectEqual(b.core.geometry.Size{ .w = 322, .h = 288 }, panelSize(rect(0, 0, 350, 380), true, false));
     try std.testing.expectEqual(b.core.geometry.Size{ .w = 304, .h = 280 }, panelSize(rect(0, 0, 302, 280), true, false));
+}
+
+test "officialAccount accepts OAuth logins and excludes non-OAuth auth_token, api_key, and custom endpoints" {
+    try std.testing.expect(officialAccount("agy", .{ .logged_in = true, .auth_method = "google" }));
+    try std.testing.expect(officialAccount("codex", .{ .logged_in = true, .auth_method = "chatgpt" }));
+    try std.testing.expect(officialAccount("claude", .{ .logged_in = true, .auth_method = "oauth_token" }));
+    try std.testing.expect(officialAccount("dim", .{ .logged_in = true, .auth_method = "oauth", .endpoint = "https://relay.example.com" }));
+    try std.testing.expect(!officialAccount("claude", .{ .logged_in = true, .auth_method = "auth_token", .endpoint = "http://127.0.0.1:3425" }));
+    try std.testing.expect(!officialAccount("claude", .{ .logged_in = true, .auth_method = "oauth_token", .endpoint = "http://127.0.0.1:3425" }));
+    try std.testing.expect(!officialAccount("codex", .{ .logged_in = true, .auth_method = "api_key" }));
+    try std.testing.expect(!officialAccount("agy", .{ .logged_in = false, .auth_method = "oauth" }));
+    try std.testing.expect(!officialAccount("codex", .{ .logged_in = true, .auth_method = "custom_providers" }));
+    try std.testing.expect(!officialAccount("pi", .{ .logged_in = true, .auth_method = "codex_bridge" }));
+    try std.testing.expect(!officialAccount("claude", .{ .logged_in = true, .auth_method = "none" }));
 }
 
 pub fn paint(f: *b.Frame, catalog: models.Catalog) !void {

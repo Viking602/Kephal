@@ -978,6 +978,7 @@ fn runShell(j: *Job) Outcome {
         .stdout = .{ .file = log },
         .stderr = .{ .file = log },
         .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
     }) catch |e| {
         log.close(io);
         return fail(ja, "spawn", e);

@@ -1233,3 +1233,104 @@ test "text input caret blinks on 530ms wake cadence, resets on typing, and cente
     try t.advance(530);
     try expect(hasAccentCaret(t.ctx, t.ctx.caret_screen_rect.?));
 }
+
+test "discrete wheel scrolls 120 DIP immediately on wake while trackpad stays 1:1 and failing clipboard paste never freezes" {
+    const t = try Tester.init(a, 240, 240, false);
+    defer t.deinit();
+    var lv = ListView{ .list = .init(a) };
+    defer lv.list.deinit();
+    lv.list.setEstimatedHeight(20);
+    t.setView(ListView.paint, &lv);
+    try t.frame();
+
+    // Discrete mouse wheel notch (precise=false) maps to 120 DIP and moves on Frame 1 even when dt == 0.
+    try t.ctx.platformEvent(.{ .scroll = .{ .at = .{ .x = 50, .y = 50 }, .dx = 0, .dy = -1, .precise = false } });
+    try t.frame();
+    try eq(@as(f64, 120), lv.list.target_y);
+    try expect(lv.list.scroll_y > 0 and lv.list.scroll_y < 120);
+    try expect(t.frameRequested());
+    for (0..120) |_| if (t.frameRequested()) try t.advance(16);
+    try eq(@as(f64, 120), lv.list.scroll_y);
+
+    // Precise trackpad delta keeps 40x (1:1 macOS contract) and applies immediately.
+    try t.ctx.platformEvent(.{ .scroll = .{ .at = .{ .x = 50, .y = 50 }, .dx = 0, .dy = -0.5, .precise = true } });
+    try t.frame();
+    try eq(@as(f64, 140), lv.list.scroll_y);
+
+    // Failing clipboard read (e.g. non-text/locked Windows clipboard) never fails paint and reports pasted_empty.
+    const FailingClipboard = struct {
+        fn read(_: *anyopaque, _: std.mem.Allocator) ![]u8 {
+            return error.Clipboard;
+        }
+        fn write(_: *anyopaque, _: []const u8) !void {
+            return error.Clipboard;
+        }
+    };
+    const PasteView = struct {
+        editor: core.editor_core.EditorCore,
+        pasted_empty: bool = false,
+        fn paint(c: *C, r: Rect) !void {
+            const s = state(@This(), c);
+            const res = try w.textArea(c, 95, r, &s.editor, .{});
+            s.pasted_empty = res.pasted_empty;
+        }
+    };
+    var pv = PasteView{ .editor = try .init(a, .{}) };
+    defer pv.editor.deinit();
+    var dummy: u8 = 0;
+    t.ctx.clipboard = .{ .context = &dummy, .read = FailingClipboard.read, .write = FailingClipboard.write };
+    t.setView(PasteView.paint, &pv);
+    try t.frame();
+    try t.click(20, 20);
+    try t.frame();
+    try t.keyDown(.v, .{ .ctrl = true });
+    try t.frame();
+    try expect(pv.pasted_empty);
+    try eq(@as(usize, 0), t.ctx.events.items.len);
+}
+
+test "editor baseline and caret stay pixel-locked across empty, ASCII, CJK, and IME preedit" {
+    const t = try Tester.init(a, 420, 180, false);
+    defer t.deinit();
+    const View = struct {
+        editor: core.editor_core.EditorCore,
+        multi: bool = true,
+        fn paint(c: *C, r: Rect) !void {
+            const s = state(@This(), c);
+            if (s.multi) {
+                _ = try w.textArea(c, 98, r, &s.editor, .{ .placeholder = "想问什么都可以…", .borderless = true, .auto_grow_lines = 8 });
+            } else {
+                _ = try w.textInput(c, 99, rect(10, 10, 300, 32), &s.editor, .{ .placeholder = "搜索…", .font = .{ .px = 13 } });
+            }
+        }
+    };
+    var v = View{ .editor = try .init(a, .{}) };
+    defer v.editor.deinit();
+    t.setView(View.paint, &v);
+    for ([_]bool{ true, false }) |multi| {
+        v.multi = multi;
+        try v.editor.setText("");
+        try t.frame();
+        try t.click(24, 24);
+        try t.frame();
+        const empty_caret = t.ctx.caret_screen_rect.?;
+
+        try t.textInput("abc");
+        try t.frame();
+        const ascii_caret = t.ctx.caret_screen_rect.?;
+        try eq(empty_caret[1], ascii_caret[1]);
+        try eq(empty_caret[3], ascii_caret[3]);
+
+        try t.imeUpdate("nihao", 5);
+        try t.frame();
+        const pre_caret = t.ctx.caret_screen_rect.?;
+        try eq(empty_caret[1], pre_caret[1]);
+        try eq(empty_caret[3], pre_caret[3]);
+
+        try t.imeCommit("你好");
+        try t.frame();
+        const cjk_caret = t.ctx.caret_screen_rect.?;
+        try eq(empty_caret[1], cjk_caret[1]);
+        try eq(empty_caret[3], cjk_caret[3]);
+    }
+}

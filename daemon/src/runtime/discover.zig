@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const shared = @import("shared");
 const version_check = @import("version.zig");
 const auth_probe = @import("auth.zig");
+const build_info = @import("../build_info.zig");
 const opencode = @import("opencode.zig");
 const Allocator = std.mem.Allocator;
 
@@ -96,6 +97,8 @@ pub fn findSpec(id: []const u8) ?*const RuntimeSpec {
 /// decoded from the native WTF-16 block (so non-ASCII user profile paths survive).
 pub const Env = struct {
     map: std.process.Environ.Map,
+    /// Limit discovery to the supplied PATH for isolated fixtures.
+    path_only: bool = false,
     /// Also consult the live Windows User/System registry PATH (disabled for hermetic tests).
     use_registry: bool = true,
     /// Also query upstream release endpoints for `LatestVersion` / `UpdateAvailable` (disabled for hermetic tests).
@@ -179,6 +182,7 @@ pub fn searchDirsAlloc(a: Allocator, env: *const Env) ![][]u8 {
         dirs.deinit(a);
     }
     if (env.get("PATH")) |p| try appendPathList(a, &dirs, p);
+    if (env.path_only) return dirs.toOwnedSlice(a);
 
     if (is_windows and env.use_registry) {
         if (registryPathAlloc(a, std.os.windows.HKEY_CURRENT_USER, "Environment")) |v| {
@@ -493,6 +497,7 @@ pub fn verifyExecutableAlloc(a: Allocator, path: []const u8, timeout_ms: i64, en
         .stdout_limit = .limited(256 << 10),
         .stderr_limit = .limited(256 << 10),
         .timeout = timeout.toDeadline(io),
+        .create_no_window = true,
     }) catch |err| {
         res.diagnostic = try std.fmt.allocPrint(a, "CLI found at {s} but `--version` failed: {s}", .{ path, @errorName(err) });
         return res;
@@ -528,6 +533,1341 @@ fn jsonIntField(obj: std.json.ObjectMap, key: []const u8) i64 {
         .float => |n| @intFromFloat(n),
         else => 0,
     };
+}
+
+fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn normalizeEffortToken(raw: []const u8) []const u8 {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "low")) return "low";
+    if (std.ascii.eqlIgnoreCase(t, "medium") or std.ascii.eqlIgnoreCase(t, "med")) return "medium";
+    if (std.ascii.eqlIgnoreCase(t, "high")) return "high";
+    if (std.ascii.eqlIgnoreCase(t, "xhigh") or std.ascii.eqlIgnoreCase(t, "extra_high") or std.ascii.eqlIgnoreCase(t, "extra-high")) return "xhigh";
+    if (std.ascii.eqlIgnoreCase(t, "max")) return "max";
+    if (std.ascii.eqlIgnoreCase(t, "ultra")) return "ultra";
+    return "";
+}
+
+fn normalizeServiceTierToken(raw: []const u8) []const u8 {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "standard") or std.ascii.eqlIgnoreCase(t, "default") or std.ascii.eqlIgnoreCase(t, "normal")) return "standard";
+    if (std.ascii.eqlIgnoreCase(t, "fast") or std.ascii.eqlIgnoreCase(t, "priority")) return "fast";
+    if (std.ascii.eqlIgnoreCase(t, "ultrafast") or std.ascii.eqlIgnoreCase(t, "ultra_fast") or std.ascii.eqlIgnoreCase(t, "ultra-fast")) return "ultrafast";
+    return "";
+}
+
+fn serviceTierDisplayName(tier: []const u8) []const u8 {
+    if (std.mem.eql(u8, tier, "fast")) return "Fast";
+    if (std.mem.eql(u8, tier, "ultrafast")) return "Ultrafast";
+    return "Standard";
+}
+
+/// Cross-platform watchdog that kills a probe child process if it exceeds `timeout_ms`.
+/// Essential on Windows where `std.posix.poll` is unavailable for child pipe handles.
+const ProbeWatchdog = struct {
+    done: std.atomic.Value(bool) = .init(false),
+    child: *std.process.Child,
+    io: std.Io,
+    timeout_ms: i64,
+
+    fn run(self: *ProbeWatchdog) void {
+        var waited: i64 = 0;
+        while (waited < self.timeout_ms and !self.done.load(.acquire)) : (waited += 50) {
+            std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch break;
+        }
+        if (!self.done.load(.acquire)) self.child.kill(self.io);
+    }
+};
+
+fn buildBatchOrDirectArgvAlloc(
+    temp: Allocator,
+    env: *std.process.Environ.Map,
+    path: []const u8,
+    extra_args: []const []const u8,
+) ![]const []const u8 {
+    const ext = std.fs.path.extension(path);
+    var list: std.ArrayList([]const u8) = .empty;
+    if (is_windows and (std.ascii.eqlIgnoreCase(ext, ".cmd") or std.ascii.eqlIgnoreCase(ext, ".bat"))) {
+        try env.put("KEPHAL_PROBE_CLI", try std.fmt.allocPrint(temp, "\"{s}\"", .{path}));
+        const system = try std.unicode.wtf16LeToWtf8Alloc(temp, std.os.windows.getSystemDirectoryWtf16Le());
+        const cmd = try std.fs.path.join(temp, &.{ system, "cmd.exe" });
+        try list.appendSlice(temp, &.{ cmd, "/d", "/v:off", "/c", "%KEPHAL_PROBE_CLI%" });
+    } else {
+        try list.append(temp, path);
+    }
+    try list.appendSlice(temp, extra_args);
+    return list.toOwnedSlice(temp);
+}
+
+// ── AGY live model discovery (`agy acp` + `agy models` fallback) ─────────────
+
+const AgyEffortSuffix = struct {
+    id_suffix: []const u8,
+    name_suffix: []const u8,
+    effort: []const u8,
+};
+
+const agy_effort_suffixes = [_]AgyEffortSuffix{
+    .{ .id_suffix = "-xhigh", .name_suffix = " (XHigh)", .effort = "xhigh" },
+    .{ .id_suffix = "-medium", .name_suffix = " (Medium)", .effort = "medium" },
+    .{ .id_suffix = "-high", .name_suffix = " (High)", .effort = "high" },
+    .{ .id_suffix = "-low", .name_suffix = " (Low)", .effort = "low" },
+    .{ .id_suffix = "-max", .name_suffix = " (Max)", .effort = "max" },
+};
+
+const agy_effort_order = [_][]const u8{ "low", "medium", "high", "xhigh", "max" };
+const agy_default_planners = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5" };
+const agy_default_executors = [_][]const u8{ "gemini-4-hydrogen", "claude-sonnet-5-5" };
+
+fn isAgyOrchestratorId(id: []const u8) bool {
+    return containsIgnoreCaseAscii(id, "orchestrator");
+}
+
+fn inferAgyContextWindow(id: []const u8) i64 {
+    if (containsIgnoreCaseAscii(id, "gemini") or containsIgnoreCaseAscii(id, "orchestrator") or containsIgnoreCaseAscii(id, "1m")) {
+        return 1_048_576;
+    }
+    if (containsIgnoreCaseAscii(id, "claude")) return 200_000;
+    return 1_048_576;
+}
+
+const AgyRawEntry = struct {
+    id: []const u8,
+    name: []const u8,
+};
+
+fn matchAgyEffortVariant(id: []const u8, name: []const u8) ?struct { base_id: []const u8, base_name: []const u8, effort: []const u8 } {
+    for (agy_effort_suffixes) |sfx| {
+        if (std.ascii.endsWithIgnoreCase(id, sfx.id_suffix)) {
+            const b_id = std.mem.trim(u8, id[0 .. id.len - sfx.id_suffix.len], " \t\r\n");
+            if (b_id.len == 0) continue;
+            const b_name = if (std.ascii.endsWithIgnoreCase(name, sfx.name_suffix))
+                std.mem.trim(u8, name[0 .. name.len - sfx.name_suffix.len], " \t\r\n")
+            else
+                std.mem.trim(u8, name, " \t\r\n");
+            return .{
+                .base_id = b_id,
+                .base_name = if (b_name.len > 0) b_name else b_id,
+                .effort = sfx.effort,
+            };
+        }
+    }
+    return null;
+}
+
+fn serializeAgyEntriesJsonAlloc(
+    a: Allocator,
+    entries: []const AgyRawEntry,
+    default_model_hint: []const u8,
+    default_effort_hint: []const u8,
+) ![]u8 {
+    if (entries.len == 0) return error.NoModelsListed;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const t = arena.allocator();
+
+    const Row = struct {
+        id: []const u8,
+        name: []const u8,
+        base_id: []const u8 = "",
+        base_name: []const u8 = "",
+        effort: []const u8 = "",
+        has_effort: bool = false,
+    };
+    var rows: std.ArrayList(Row) = .empty;
+    var base_counts: std.StringHashMapUnmanaged(usize) = .empty;
+
+    for (entries) |e| {
+        const id = std.mem.trim(u8, e.id, " \t\r\n");
+        if (id.len == 0) continue;
+        const name = std.mem.trim(u8, e.name, " \t\r\n");
+        if (matchAgyEffortVariant(id, if (name.len > 0) name else id)) |v| {
+            const lk = try std.ascii.allocLowerString(t, v.base_id);
+            const gop = try base_counts.getOrPut(t, lk);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+            try rows.append(t, .{
+                .id = id,
+                .name = if (name.len > 0) name else id,
+                .base_id = v.base_id,
+                .base_name = v.base_name,
+                .effort = v.effort,
+                .has_effort = true,
+            });
+        } else {
+            try rows.append(t, .{
+                .id = id,
+                .name = if (name.len > 0) name else id,
+            });
+        }
+    }
+
+    const ModelItem = struct {
+        id: []const u8,
+        name: []const u8,
+        efforts: std.ArrayList([]const u8) = .empty,
+        default_effort: []const u8 = "",
+        aliases: std.ArrayList([]const u8) = .empty,
+        is_default: bool = false,
+        is_orch: bool = false,
+    };
+
+    var collapsed: std.ArrayList(ModelItem) = .empty;
+    var idx_by_id: std.StringHashMapUnmanaged(usize) = .empty;
+
+    for (rows.items) |row| {
+        if (row.has_effort) {
+            const lk = try std.ascii.allocLowerString(t, row.base_id);
+            if ((base_counts.get(lk) orelse 0) >= 2) {
+                if (idx_by_id.get(lk)) |idx| {
+                    const has = for (collapsed.items[idx].efforts.items) |ef| {
+                        if (std.mem.eql(u8, ef, row.effort)) break true;
+                    } else false;
+                    if (!has) try collapsed.items[idx].efforts.append(t, row.effort);
+                    continue;
+                }
+                const idx = collapsed.items.len;
+                try idx_by_id.put(t, lk, idx);
+                var item = ModelItem{
+                    .id = row.base_id,
+                    .name = row.base_name,
+                    .default_effort = row.effort,
+                    .is_orch = isAgyOrchestratorId(row.base_id),
+                };
+                try item.efforts.append(t, row.effort);
+                try collapsed.append(t, item);
+                continue;
+            }
+        }
+        const lk = try std.ascii.allocLowerString(t, row.id);
+        if (idx_by_id.contains(lk)) continue;
+        try idx_by_id.put(t, lk, collapsed.items.len);
+        try collapsed.append(t, .{
+            .id = row.id,
+            .name = row.name,
+            .is_orch = isAgyOrchestratorId(row.id),
+        });
+    }
+    if (collapsed.items.len == 0) return error.NoModelsListed;
+
+    // Order efforts canonically (low -> medium -> high -> xhigh -> max) and apply default effort hint.
+    const hint_eff = normalizeEffortToken(default_effort_hint);
+    for (collapsed.items) |*item| {
+        if (item.efforts.items.len > 1) {
+            var ordered: std.ArrayList([]const u8) = .empty;
+            for (agy_effort_order) |lvl| {
+                for (item.efforts.items) |ef| {
+                    if (std.mem.eql(u8, ef, lvl)) {
+                        try ordered.append(t, lvl);
+                        break;
+                    }
+                }
+            }
+            item.efforts = ordered;
+        }
+        if (hint_eff.len > 0) {
+            for (item.efforts.items) |ef| {
+                if (std.mem.eql(u8, ef, hint_eff)) {
+                    item.default_effort = hint_eff;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Consolidate orchestrator variants into one entry with `aliases` and `orchestrator` planner/executor lists.
+    var orch_indices: std.ArrayList(usize) = .empty;
+    var non_orch_ids: std.ArrayList([]const u8) = .empty;
+    var live_by_lower: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (collapsed.items, 0..) |item, i| {
+        if (item.is_orch) {
+            try orch_indices.append(t, i);
+        } else {
+            try non_orch_ids.append(t, item.id);
+            try live_by_lower.put(t, try std.ascii.allocLowerString(t, item.id), item.id);
+        }
+    }
+
+    var final_models: std.ArrayList(ModelItem) = .empty;
+    var orch_planners: std.ArrayList([]const u8) = .empty;
+    var orch_executors: std.ArrayList([]const u8) = .empty;
+
+    if (orch_indices.items.len > 0) {
+        for (agy_default_planners) |want| {
+            if (live_by_lower.get(want)) |actual| try orch_planners.append(t, actual);
+        }
+        if (orch_planners.items.len == 0) try orch_planners.appendSlice(t, non_orch_ids.items);
+        for (agy_default_executors) |want| {
+            if (live_by_lower.get(want)) |actual| try orch_executors.append(t, actual);
+        }
+        if (orch_executors.items.len == 0) try orch_executors.appendSlice(t, non_orch_ids.items);
+
+        const first_idx = orch_indices.items[0];
+        for (collapsed.items, 0..) |item, i| {
+            if (i == first_idx) {
+                var primary = item;
+                if (orch_indices.items.len >= 2) {
+                    primary.name = "Orchestrator";
+                    for (orch_indices.items[1..]) |oidx| {
+                        try primary.aliases.append(t, collapsed.items[oidx].id);
+                    }
+                }
+                try final_models.append(t, primary);
+            } else if (!item.is_orch) {
+                try final_models.append(t, item);
+            }
+        }
+    } else {
+        try final_models.appendSlice(t, collapsed.items);
+    }
+
+    // Determine default model.
+    var matched_default = false;
+    const norm_hint = std.mem.trim(u8, default_model_hint, " \t\r\n");
+    if (norm_hint.len > 0) {
+        const hint_base = if (matchAgyEffortVariant(norm_hint, norm_hint)) |v| v.base_id else norm_hint;
+        for (final_models.items) |*m| {
+            if (std.ascii.eqlIgnoreCase(m.id, norm_hint) or std.ascii.eqlIgnoreCase(m.id, hint_base)) {
+                m.is_default = true;
+                matched_default = true;
+                break;
+            }
+            for (m.aliases.items) |al| {
+                if (std.ascii.eqlIgnoreCase(al, norm_hint)) {
+                    m.is_default = true;
+                    matched_default = true;
+                    break;
+                }
+            }
+            if (matched_default) break;
+        }
+    }
+    if (!matched_default and final_models.items.len > 0) final_models.items[0].is_default = true;
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.beginArray(a);
+    var first = true;
+    for (final_models.items) |m| {
+        if (!first) try rb.appendByte(a, ',') else first = false;
+        var mf = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &mf, "id", m.id);
+        try rb.fieldString(a, &mf, "name", m.name);
+        if (m.is_default) try rb.fieldBool(a, &mf, "is_default", true);
+        if (m.aliases.items.len > 0) {
+            try rb.fieldKey(a, &mf, "aliases");
+            try rb.beginArray(a);
+            var af = true;
+            for (m.aliases.items) |al| {
+                if (!af) try rb.appendByte(a, ',') else af = false;
+                try rb.appendQuoted(a, al);
+            }
+            try rb.endArray(a);
+        }
+        if (m.efforts.items.len > 0) {
+            try rb.fieldKey(a, &mf, "efforts");
+            try rb.beginArray(a);
+            var ef = true;
+            for (m.efforts.items) |ef_s| {
+                if (!ef) try rb.appendByte(a, ',') else ef = false;
+                try rb.appendQuoted(a, ef_s);
+            }
+            try rb.endArray(a);
+            if (m.default_effort.len > 0) try rb.fieldString(a, &mf, "default_effort", m.default_effort);
+        }
+        const cw = inferAgyContextWindow(m.id);
+        try rb.fieldKey(a, &mf, "context_window");
+        var cf = true;
+        try rb.beginObject(a);
+        try rb.fieldInt(a, &cf, "default", cw);
+        try rb.fieldInt(a, &cf, "max", cw);
+        try rb.endObject(a);
+        try rb.fieldBool(a, &mf, "reasoning", true);
+        try rb.fieldBool(a, &mf, "input_images", true);
+        try rb.fieldBool(a, &mf, "tool_calling", true);
+        if (m.is_orch and (orch_planners.items.len > 0 or orch_executors.items.len > 0)) {
+            try rb.fieldKey(a, &mf, "orchestrator");
+            var of = true;
+            try rb.beginObject(a);
+            if (orch_planners.items.len > 0) {
+                try rb.fieldKey(a, &of, "planners");
+                try rb.beginArray(a);
+                var pf = true;
+                for (orch_planners.items) |pl| {
+                    if (!pf) try rb.appendByte(a, ',') else pf = false;
+                    try rb.appendQuoted(a, pl);
+                }
+                try rb.endArray(a);
+                try rb.fieldString(a, &of, "default_planner", orch_planners.items[0]);
+            }
+            if (orch_executors.items.len > 0) {
+                try rb.fieldKey(a, &of, "executors");
+                try rb.beginArray(a);
+                var xf = true;
+                for (orch_executors.items) |ex| {
+                    if (!xf) try rb.appendByte(a, ',') else xf = false;
+                    try rb.appendQuoted(a, ex);
+                }
+                try rb.endArray(a);
+                try rb.fieldString(a, &of, "default_executor", orch_executors.items[0]);
+            }
+            try rb.endObject(a);
+        }
+        try rb.endObject(a);
+    }
+    try rb.endArray(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// Parse stdout from `agy models` (TSV or aligned-space columns) into Kephal `[]ModelInfo` JSON.
+pub fn parseAgyModelsOutputAlloc(a: Allocator, raw: []const u8) ![]u8 {
+    var entries: std.ArrayList(AgyRawEntry) = .empty;
+    defer entries.deinit(a);
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0 or line[0] == '[' or line[0] == '{') continue;
+        // Skip glog lines like `I1211 ...]` or headers/prompts.
+        if (line.len > 12 and (line[0] == 'I' or line[0] == 'W' or line[0] == 'E' or line[0] == 'F') and std.ascii.isDigit(line[1]) and std.mem.indexOfScalar(u8, line, ']') != null) continue;
+        var id: []const u8 = "";
+        var name: []const u8 = "";
+        if (std.mem.indexOfScalar(u8, line, '\t')) |tab| {
+            id = std.mem.trim(u8, line[0..tab], " \t");
+            name = std.mem.trim(u8, line[tab + 1 ..], " \t");
+        } else if (std.mem.indexOf(u8, line, "  ")) |sp| {
+            id = std.mem.trim(u8, line[0..sp], " \t");
+            name = std.mem.trim(u8, line[sp + 2 ..], " \t");
+        } else continue;
+        if (id.len == 0 or name.len == 0) continue;
+        if (std.mem.indexOfAny(u8, id, " \t") != null) continue;
+        if (std.ascii.eqlIgnoreCase(id, "id") or std.ascii.eqlIgnoreCase(id, "model")) continue;
+        try entries.append(a, .{ .id = id, .name = name });
+    }
+    return serializeAgyEntriesJsonAlloc(a, entries.items, "", "");
+}
+
+/// Parse AGY ACP `session/new` JSON-RPC response (`result.models.availableModels` + `result.configOptions`).
+pub fn parseAgyAcpSessionModelsAlloc(a: Allocator, result_obj: std.json.ObjectMap) ![]u8 {
+    var entries: std.ArrayList(AgyRawEntry) = .empty;
+    defer entries.deinit(a);
+
+    var default_model: []const u8 = "";
+    var default_effort: []const u8 = "";
+
+    // 1. Prefer `models.availableModels` because it contains every per-model effort variant.
+    if (result_obj.get("models")) |mv| if (mv == .object) {
+        const cur = jsonStrField(mv.object, "currentModelId");
+        if (cur.len > 0) default_model = cur;
+        if (mv.object.get("availableModels")) |av| if (av == .array) {
+            for (av.array.items) |it| {
+                if (it != .object) continue;
+                const mid = jsonStrField(it.object, "modelId");
+                const name = jsonStrField(it.object, "name");
+                if (mid.len > 0) try entries.append(a, .{ .id = mid, .name = if (name.len > 0) name else mid });
+            }
+        };
+    };
+
+    // 2. Inspect `configOptions` for canonical default model / thought_level and fallback options.
+    if (result_obj.get("configOptions")) |cv| if (cv == .array) {
+        for (cv.array.items) |opt_v| {
+            if (opt_v != .object) continue;
+            const cid = jsonStrField(opt_v.object, "id");
+            const cur = jsonStrField(opt_v.object, "currentValue");
+            if (std.mem.eql(u8, cid, "model")) {
+                if (cur.len > 0) default_model = cur;
+                if (entries.items.len == 0) {
+                    if (opt_v.object.get("options")) |opts| if (opts == .array) {
+                        for (opts.array.items) |o| {
+                            if (o != .object) continue;
+                            const val = jsonStrField(o.object, "value");
+                            const name = jsonStrField(o.object, "name");
+                            if (val.len > 0) try entries.append(a, .{ .id = val, .name = if (name.len > 0) name else val });
+                        }
+                    };
+                }
+            } else if (std.mem.eql(u8, cid, "thought_level")) {
+                if (cur.len > 0) default_effort = cur;
+            }
+        }
+    };
+
+    return serializeAgyEntriesJsonAlloc(a, entries.items, default_model, default_effort);
+}
+
+fn probeAgyModelsJsonAlloc(
+    a: Allocator,
+    path: []const u8,
+    base_env: *const std.process.Environ.Map,
+    settings: ?std.json.Value,
+    data_dir: []const u8,
+    timeout_ms: i64,
+) ![]u8 {
+    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
+        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+    } });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "agy", &.{"CLOUD_CODE_URL"});
+    defer env.deinit();
+    try env.put("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    try env.put("DISABLE_AUTOUPDATER", "1");
+    try env.put("BROWSER", "false");
+
+    const real_home = auth_probe.homeDirFromEnv(&env);
+    const probe_home = try auth_probe.prepareAgyProbeHomeAlloc(a, data_dir, real_home);
+    defer if (probe_home) |ph| {
+        if (ph.is_temp) std.Io.Dir.cwd().deleteTree(io, ph.dir) catch {};
+        a.free(ph.dir);
+    };
+    if (probe_home) |ph| {
+        try env.put("HOME", ph.dir);
+        if (is_windows) try env.put("USERPROFILE", ph.dir);
+    }
+    const cwd_path: ?[]const u8 = if (probe_home) |ph| ph.dir else real_home;
+
+    // 1. Primary: `agy acp` `initialize` + `session/new` (fast, zero LLM tokens, gives canonical defaults + efforts).
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const argv = try buildBatchOrDirectArgvAlloc(arena.allocator(), &env, path, &.{"acp"});
+        if (std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = if (cwd_path) |c| .{ .path = c } else .inherit,
+            .environ_map = &env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            .create_no_window = true,
+        })) |child_val| {
+            var child = child_val;
+            var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 6000) };
+            const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
+            defer {
+                wd.done.store(true, .release);
+                if (child.stdin) |*in_f| {
+                    in_f.close(io);
+                    child.stdin = null;
+                }
+                child.kill(io);
+                if (wth) |th| th.join();
+            }
+
+            if (child.stdin) |*in_f| {
+                const init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"kephal\",\"title\":\"Kephal\"}}}\n";
+                var rb: shared.json_raw.RawBuilder = .{};
+                defer rb.deinit(a);
+                var f = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &f, "jsonrpc", "2.0");
+                try rb.fieldInt(a, &f, "id", 2);
+                try rb.fieldString(a, &f, "method", "session/new");
+                try rb.fieldKey(a, &f, "params");
+                var pf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &pf, "cwd", cwd_path orelse "/tmp");
+                try rb.fieldRaw(a, &pf, "mcpServers", "[]");
+                try rb.endObject(a);
+                try rb.endObject(a);
+                try rb.appendByte(a, '\n');
+
+                in_f.writeStreamingAll(io, init_req) catch {};
+                in_f.writeStreamingAll(io, rb.bytes()) catch {};
+            }
+
+            if (child.stdout) |*out_f| {
+                var line_buf: std.ArrayList(u8) = .empty;
+                defer line_buf.deinit(a);
+                var chunk: [4096]u8 = undefined;
+                while (line_buf.items.len < (2 << 20)) {
+                    const n = out_f.readStreaming(io, &.{&chunk}) catch break;
+                    if (n == 0) break;
+                    line_buf.appendSlice(a, chunk[0..n]) catch break;
+                    while (std.mem.indexOfScalar(u8, line_buf.items, '\n')) |nl| {
+                        const line = std.mem.trim(u8, line_buf.items[0..nl], " \t\r");
+                        if (line.len > 0 and line[0] == '{') {
+                            if (std.json.parseFromSlice(std.json.Value, a, line, .{})) |parsed| {
+                                defer parsed.deinit();
+                                if (parsed.value == .object) {
+                                    const id_num = jsonIntField(parsed.value.object, "id");
+                                    if (id_num == 2) {
+                                        if (parsed.value.object.get("result")) |rv| if (rv == .object) {
+                                            if (parseAgyAcpSessionModelsAlloc(a, rv.object)) |json| return json else |_| {}
+                                        };
+                                        break;
+                                    }
+                                }
+                            } else |_| {}
+                        }
+                        const rest = line_buf.items.len - (nl + 1);
+                        if (rest > 0) std.mem.copyForwards(u8, line_buf.items[0..rest], line_buf.items[nl + 1 ..]);
+                        line_buf.items.len = rest;
+                    }
+                }
+            }
+        } else |_| {}
+    }
+
+    // 2. Fallback: `agy models` TSV output.
+    if (auth_probe.runCliAlloc(a, path, &.{"models"}, @min(@max(timeout_ms, 3000), 6000), &env, cwd_path)) |run_val| {
+        var run = run_val;
+        defer run.deinit(a);
+        if (run.stdout.len > 0) {
+            return parseAgyModelsOutputAlloc(a, run.stdout);
+        }
+    } else |_| {}
+    return error.NoModelsListed;
+}
+
+// ── Codex live model discovery (`codex app-server` + `codex debug models`) ───
+
+pub const CodexContextWindow = struct {
+    default: i64 = 0,
+    max: i64 = 0,
+    effective_percent: i64 = 0,
+};
+
+pub fn parseCodexDebugContextWindowsAlloc(a: Allocator, raw: []const u8) !std.StringHashMapUnmanaged(CodexContextWindow) {
+    var out: std.StringHashMapUnmanaged(CodexContextWindow) = .empty;
+    errdefer {
+        var it = out.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        out.deinit(a);
+    }
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '{') return out;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch return out;
+    defer parsed.deinit();
+    if (parsed.value != .object) return out;
+    const models_v = parsed.value.object.get("models") orelse return out;
+    if (models_v != .array) return out;
+    for (models_v.array.items) |item| {
+        if (item != .object) continue;
+        const slug = jsonStrField(item.object, "slug");
+        if (slug.len == 0) continue;
+        const cw = jsonIntField(item.object, "context_window");
+        const max_cw = jsonIntField(item.object, "max_context_window");
+        const eff_pct = jsonIntField(item.object, "effective_context_window_percent");
+        var nominal = if (cw > 0) cw else max_cw;
+        if (nominal <= 0) continue;
+        if (max_cw > 0) nominal = @min(nominal, max_cw);
+        const key = try std.ascii.allocLowerString(a, slug);
+        if (out.contains(key)) {
+            a.free(key);
+            continue;
+        }
+        try out.put(a, key, .{
+            .default = nominal,
+            .max = if (max_cw > 0) max_cw else nominal,
+            .effective_percent = eff_pct,
+        });
+    }
+    return out;
+}
+
+pub fn parseCodexModelListResultAlloc(
+    a: Allocator,
+    result_objs: []const std.json.ObjectMap,
+    windows: *const std.StringHashMapUnmanaged(CodexContextWindow),
+) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const t = arena.allocator();
+
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.beginArray(a);
+    var arr_first = true;
+    var count: usize = 0;
+
+    for (result_objs) |res_obj| {
+        const data_v = res_obj.get("data") orelse continue;
+        if (data_v != .array) continue;
+        for (data_v.array.items) |item_v| {
+            if (item_v != .object) continue;
+            const item = item_v.object;
+            if (item.get("hidden")) |hv| if (hv == .bool and hv.bool) continue;
+            const id_raw = jsonStrField(item, "model");
+            const id = if (id_raw.len > 0) id_raw else jsonStrField(item, "id");
+            if (id.len == 0) continue;
+            const lk = try std.ascii.allocLowerString(t, id);
+            if (seen.contains(lk)) continue;
+            try seen.put(t, lk, {});
+
+            const disp = jsonStrField(item, "displayName");
+            const name = if (disp.len > 0) disp else id;
+            const desc = jsonStrField(item, "description");
+            const is_def = if (item.get("isDefault")) |dv| (dv == .bool and dv.bool) else false;
+            const def_eff = normalizeEffortToken(jsonStrField(item, "defaultReasoningEffort"));
+
+            var efforts: std.ArrayList([]const u8) = .empty;
+            if (item.get("supportedReasoningEfforts")) |ev| if (ev == .array) {
+                for (ev.array.items) |ef_v| {
+                    const raw_ef = if (ef_v == .object) jsonStrField(ef_v.object, "reasoningEffort") else if (ef_v == .string) ef_v.string else "";
+                    const norm = normalizeEffortToken(raw_ef);
+                    if (norm.len == 0) continue;
+                    const dup = for (efforts.items) |ex| {
+                        if (std.mem.eql(u8, ex, norm)) break true;
+                    } else false;
+                    if (!dup) try efforts.append(t, norm);
+                }
+            };
+
+            const TierEntry = struct { tier: []const u8, name: []const u8, desc: []const u8 = "" };
+            var tiers: std.ArrayList(TierEntry) = .empty;
+            var has_extra_tier = false;
+            if (item.get("serviceTiers")) |stv| if (stv == .array) {
+                for (stv.array.items) |tv| {
+                    if (tv != .object) continue;
+                    const norm = normalizeServiceTierToken(jsonStrField(tv.object, "id"));
+                    if (norm.len == 0 or std.mem.eql(u8, norm, "standard")) continue;
+                    const dup = for (tiers.items) |ex| {
+                        if (std.mem.eql(u8, ex.tier, norm)) break true;
+                    } else false;
+                    if (!dup) {
+                        const tn = jsonStrField(tv.object, "name");
+                        try tiers.append(t, .{
+                            .tier = norm,
+                            .name = if (tn.len > 0) tn else serviceTierDisplayName(norm),
+                            .desc = jsonStrField(tv.object, "description"),
+                        });
+                        has_extra_tier = true;
+                    }
+                }
+            };
+            if (!has_extra_tier) {
+                if (item.get("additionalSpeedTiers")) |ast| if (ast == .array) {
+                    for (ast.array.items) |tv| {
+                        if (tv != .string) continue;
+                        const norm = normalizeServiceTierToken(tv.string);
+                        if (norm.len == 0 or std.mem.eql(u8, norm, "standard")) continue;
+                        const dup = for (tiers.items) |ex| {
+                            if (std.mem.eql(u8, ex.tier, norm)) break true;
+                        } else false;
+                        if (!dup) {
+                            try tiers.append(t, .{ .tier = norm, .name = serviceTierDisplayName(norm) });
+                            has_extra_tier = true;
+                        }
+                    }
+                };
+            }
+            const def_tier = normalizeServiceTierToken(jsonStrField(item, "defaultServiceTier"));
+
+            var input_images = false;
+            if (item.get("inputModalities")) |imv| if (imv == .array) {
+                for (imv.array.items) |m| {
+                    if (m == .string and std.ascii.eqlIgnoreCase(m.string, "image")) {
+                        input_images = true;
+                        break;
+                    }
+                }
+            };
+
+            if (!arr_first) try rb.appendByte(a, ',') else arr_first = false;
+            var mf = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &mf, "id", id);
+            try rb.fieldString(a, &mf, "name", name);
+            if (desc.len > 0) try rb.fieldString(a, &mf, "description", desc);
+            if (is_def) try rb.fieldBool(a, &mf, "is_default", true);
+            if (efforts.items.len > 0) {
+                try rb.fieldKey(a, &mf, "efforts");
+                try rb.beginArray(a);
+                var ef = true;
+                for (efforts.items) |e_tok| {
+                    if (!ef) try rb.appendByte(a, ',') else ef = false;
+                    try rb.appendQuoted(a, e_tok);
+                }
+                try rb.endArray(a);
+                if (def_eff.len > 0) try rb.fieldString(a, &mf, "default_effort", def_eff);
+            }
+            if (has_extra_tier) {
+                try rb.fieldKey(a, &mf, "service_tiers");
+                try rb.beginArray(a);
+                var tf = true;
+                // Always include Standard first, then Fast/Ultrafast.
+                try rb.appendArrayRawItem(a, &tf, "{\"tier\":\"standard\",\"name\":\"Standard\"}");
+                for (tiers.items) |tr| {
+                    try rb.appendByte(a, ',');
+                    var obj_f = true;
+                    try rb.beginObject(a);
+                    try rb.fieldString(a, &obj_f, "tier", tr.tier);
+                    try rb.fieldString(a, &obj_f, "name", tr.name);
+                    if (tr.desc.len > 0) try rb.fieldString(a, &obj_f, "description", tr.desc);
+                    try rb.endObject(a);
+                }
+                try rb.endArray(a);
+                try rb.fieldString(a, &mf, "default_service_tier", if (def_tier.len > 0) def_tier else "standard");
+            }
+            if (windows.get(lk)) |cw| {
+                try rb.fieldKey(a, &mf, "context_window");
+                var cf = true;
+                try rb.beginObject(a);
+                try rb.fieldInt(a, &cf, "default", cw.default);
+                try rb.fieldInt(a, &cf, "max", cw.max);
+                if (cw.effective_percent > 0) try rb.fieldInt(a, &cf, "effective_percent", cw.effective_percent);
+                try rb.endObject(a);
+            }
+            try rb.fieldBool(a, &mf, "reasoning", efforts.items.len > 0);
+            try rb.fieldBool(a, &mf, "input_images", input_images);
+            try rb.fieldBool(a, &mf, "tool_calling", true);
+            try rb.endObject(a);
+            count += 1;
+        }
+    }
+    try rb.endArray(a);
+    if (count == 0) {
+        rb.deinit(a);
+        return error.NoModelsListed;
+    }
+    return rb.buf.toOwnedSlice(a);
+}
+
+fn probeCodexModelsJsonAlloc(
+    a: Allocator,
+    path: []const u8,
+    base_env: *const std.process.Environ.Map,
+    settings: ?std.json.Value,
+    timeout_ms: i64,
+) ![]u8 {
+    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
+        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+    } });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
+    defer env.deinit();
+
+    // Run `codex debug models` concurrently to retrieve exact context window limits per slug.
+    const DebugJob = struct {
+        a: Allocator,
+        path: []const u8,
+        env: *const std.process.Environ.Map,
+        timeout_ms: i64,
+        windows: std.StringHashMapUnmanaged(CodexContextWindow) = .empty,
+
+        fn run(self: *@This()) void {
+            var threaded_d = std.Io.Threaded.init(self.a, .{ .environ = .{
+                .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+            } });
+            defer threaded_d.deinit();
+            const dio = threaded_d.io();
+            var d_arena = std.heap.ArenaAllocator.init(self.a);
+            defer d_arena.deinit();
+            var env_copy = self.env.clone(self.a) catch return;
+            defer env_copy.deinit();
+            const d_argv = buildBatchOrDirectArgvAlloc(d_arena.allocator(), &env_copy, self.path, &.{ "debug", "models" }) catch return;
+            var d_child = std.process.spawn(dio, .{
+                .argv = d_argv,
+                .environ_map = &env_copy,
+                .stdin = .ignore,
+                .stdout = .pipe,
+                .stderr = .ignore,
+                .create_no_window = true,
+            }) catch return;
+            var d_wd = ProbeWatchdog{ .child = &d_child, .io = dio, .timeout_ms = self.timeout_ms };
+            const d_wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&d_wd}) catch null;
+            defer {
+                d_wd.done.store(true, .release);
+                d_child.kill(dio);
+                if (d_wth) |th| th.join();
+            }
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.a);
+            if (d_child.stdout) |*out_f| {
+                var rbuf: [16384]u8 = undefined;
+                while (out.items.len < (4 << 20)) {
+                    const n = out_f.readStreaming(dio, &.{&rbuf}) catch break;
+                    if (n == 0) break;
+                    out.appendSlice(self.a, rbuf[0..n]) catch break;
+                }
+            }
+            if (out.items.len > 0) {
+                self.windows = parseCodexDebugContextWindowsAlloc(self.a, out.items) catch .empty;
+            }
+        }
+    };
+    var dbg_job: DebugJob = .{
+        .a = a,
+        .path = path,
+        .env = &env,
+        .timeout_ms = @min(@max(timeout_ms, 2500), 4000),
+    };
+    var dbg_th = std.Thread.spawn(.{}, DebugJob.run, .{&dbg_job}) catch null;
+    defer {
+        if (dbg_th) |th| th.join();
+        var kit = dbg_job.windows.keyIterator();
+        while (kit.next()) |k| a.free(k.*);
+        dbg_job.windows.deinit(a);
+    }
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const argv = try buildBatchOrDirectArgvAlloc(arena.allocator(), &env, path, &.{ "app-server", "--listen", "stdio://" });
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .create_no_window = true,
+    });
+    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 6000) };
+    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
+    defer {
+        wd.done.store(true, .release);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        child.kill(io);
+        if (wth) |th| th.join();
+    }
+
+    const req1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}\n";
+    var stdin_file = child.stdin orelse return error.MissingStdin;
+    var stdout_file = child.stdout orelse return error.MissingStdout;
+    try stdin_file.writeStreamingAll(io, req1);
+
+    var parsed_pages: std.ArrayList(std.json.Parsed(std.json.Value)) = .empty;
+    defer {
+        for (parsed_pages.items) |*p| p.deinit();
+        parsed_pages.deinit(a);
+    }
+    var page_objs: std.ArrayList(std.json.ObjectMap) = .empty;
+    defer page_objs.deinit(a);
+
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(a);
+    var chunk: [4096]u8 = undefined;
+    var next_rpc_id: i64 = 2;
+    var pages_fetched: usize = 0;
+    var sent_first = false;
+    var done = false;
+
+    while (!done and line_buf.items.len < (2 << 20)) {
+        const n = stdout_file.readStreaming(io, &.{&chunk}) catch break;
+        if (n == 0) break;
+        try line_buf.appendSlice(a, chunk[0..n]);
+
+        while (std.mem.indexOfScalar(u8, line_buf.items, '\n')) |nl| {
+            const line = std.mem.trim(u8, line_buf.items[0..nl], " \t\r");
+            if (line.len > 0 and line[0] == '{') {
+                if (std.json.parseFromSlice(std.json.Value, a, line, .{})) |parsed| {
+                    var keep = false;
+                    defer if (!keep) parsed.deinit();
+                    if (parsed.value == .object) {
+                        const id_num = jsonIntField(parsed.value.object, "id");
+                        if (id_num == 1 and !sent_first) {
+                            sent_first = true;
+                            stdin_file.writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/list\",\"params\":{}}\n") catch {
+                                done = true;
+                            };
+                        } else if (id_num == next_rpc_id) {
+                            pages_fetched += 1;
+                            var next_cursor: []const u8 = "";
+                            if (parsed.value.object.get("result")) |rv| if (rv == .object) {
+                                next_cursor = jsonStrField(rv.object, "nextCursor");
+                                try page_objs.append(a, rv.object);
+                                try parsed_pages.append(a, parsed);
+                                keep = true;
+                            };
+                            if (next_cursor.len > 0 and pages_fetched < 5) {
+                                next_rpc_id += 1;
+                                var rb: shared.json_raw.RawBuilder = .{};
+                                defer rb.deinit(a);
+                                var rf = true;
+                                try rb.beginObject(a);
+                                try rb.fieldString(a, &rf, "jsonrpc", "2.0");
+                                try rb.fieldInt(a, &rf, "id", next_rpc_id);
+                                try rb.fieldString(a, &rf, "method", "model/list");
+                                try rb.fieldKey(a, &rf, "params");
+                                var pf = true;
+                                try rb.beginObject(a);
+                                try rb.fieldString(a, &pf, "cursor", next_cursor);
+                                try rb.endObject(a);
+                                try rb.endObject(a);
+                                try rb.appendByte(a, '\n');
+                                stdin_file.writeStreamingAll(io, rb.bytes()) catch {
+                                    done = true;
+                                };
+                            } else {
+                                done = true;
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+            const rest = line_buf.items.len - (nl + 1);
+            if (rest > 0) std.mem.copyForwards(u8, line_buf.items[0..rest], line_buf.items[nl + 1 ..]);
+            line_buf.items.len = rest;
+            if (done) break;
+        }
+    }
+
+    if (dbg_th) |th| {
+        th.join();
+        dbg_th = null;
+    } else {
+        dbg_job.run();
+    }
+    return parseCodexModelListResultAlloc(a, page_objs.items, &dbg_job.windows);
+}
+
+// ── Claude Code live model discovery (`claude -p stream-json` initialize) ────
+
+fn formatClaudeModelNameAlloc(a: Allocator, value: []const u8, display_name: []const u8, description: []const u8) ![]u8 {
+    const desc = std.mem.trim(u8, description, " \t\r\n");
+    if (desc.len > 0) {
+        if (std.mem.indexOf(u8, desc, " \xc2\xb7 ")) |sep| {
+            const lead = std.mem.trim(u8, desc[0..sep], " \t\r\n");
+            if (lead.len > 0 and lead.len <= 32 and !std.ascii.startsWithIgnoreCase(lead, "use the default")) {
+                if (std.ascii.startsWithIgnoreCase(lead, "claude ")) return a.dupe(u8, lead);
+                return std.fmt.allocPrint(a, "Claude {s}", .{lead});
+            }
+        }
+    }
+    const dn = std.mem.trim(u8, display_name, " \t\r\n");
+    if (dn.len > 0) {
+        if (std.ascii.eqlIgnoreCase(dn, "opus") or std.ascii.eqlIgnoreCase(dn, "sonnet") or std.ascii.eqlIgnoreCase(dn, "haiku") or std.ascii.eqlIgnoreCase(dn, "fable")) {
+            return std.fmt.allocPrint(a, "Claude {s}", .{dn});
+        }
+        return a.dupe(u8, dn);
+    }
+    return a.dupe(u8, value);
+}
+
+fn inferClaudeContextWindow(value: []const u8, resolved: []const u8, desc: []const u8) i64 {
+    if (containsIgnoreCaseAscii(value, "[1m]") or containsIgnoreCaseAscii(value, "1m") or
+        containsIgnoreCaseAscii(resolved, "[1m]") or containsIgnoreCaseAscii(resolved, "1m") or
+        containsIgnoreCaseAscii(desc, "1m context"))
+    {
+        return 1_000_000;
+    }
+    return 200_000;
+}
+
+/// Parse Claude Code stream-json `control_response` NDJSON output into Kephal `[]ModelInfo` JSON.
+pub fn parseClaudeInitModelsAlloc(a: Allocator, stdout: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const t = arena.allocator();
+
+    var it = std.mem.splitScalar(u8, stdout, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] != '{') continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, t, line, .{}) catch continue;
+        if (parsed.value != .object) continue;
+        const root = parsed.value.object;
+        if (!std.mem.eql(u8, jsonStrField(root, "type"), "control_response")) continue;
+        const r1 = root.get("response") orelse continue;
+        if (r1 != .object) continue;
+        const r2 = r1.object.get("response") orelse continue;
+        if (r2 != .object) continue;
+        const models_v = r2.object.get("models") orelse continue;
+        if (models_v != .array or models_v.array.items.len == 0) continue;
+
+        var default_resolved: []const u8 = "";
+        var has_concrete = false;
+        for (models_v.array.items) |mv| {
+            if (mv != .object) continue;
+            const val = jsonStrField(mv.object, "value");
+            if (std.ascii.eqlIgnoreCase(val, "default")) {
+                default_resolved = jsonStrField(mv.object, "resolvedModel");
+            } else if (val.len > 0) {
+                has_concrete = true;
+            }
+        }
+
+        const Entry = struct {
+            id: []const u8,
+            name: []const u8,
+            resolved: []const u8,
+            desc: []const u8,
+            is_default: bool,
+            efforts: []const []const u8,
+            cw: i64,
+        };
+        var out_list: std.ArrayList(Entry) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var has_default = false;
+
+        for (models_v.array.items) |mv| {
+            if (mv != .object) continue;
+            const val = jsonStrField(mv.object, "value");
+            if (val.len == 0) continue;
+            if (has_concrete and std.ascii.eqlIgnoreCase(val, "default")) continue;
+            const lk = try std.ascii.allocLowerString(t, val);
+            if (seen.contains(lk)) continue;
+            try seen.put(t, lk, {});
+
+            const resolved = jsonStrField(mv.object, "resolvedModel");
+            const desc = jsonStrField(mv.object, "description");
+            const name = try formatClaudeModelNameAlloc(t, val, jsonStrField(mv.object, "displayName"), desc);
+
+            var effs: std.ArrayList([]const u8) = .empty;
+            if (mv.object.get("supportedEffortLevels")) |ev| if (ev == .array) {
+                for (ev.array.items) |item| {
+                    if (item != .string) continue;
+                    const norm = normalizeEffortToken(item.string);
+                    if (norm.len == 0) continue;
+                    const dup = for (effs.items) |ex| {
+                        if (std.mem.eql(u8, ex, norm)) break true;
+                    } else false;
+                    if (!dup) try effs.append(t, norm);
+                }
+            };
+            const is_def = default_resolved.len > 0 and resolved.len > 0 and std.ascii.eqlIgnoreCase(resolved, default_resolved);
+            if (is_def) has_default = true;
+
+            try out_list.append(t, .{
+                .id = val,
+                .name = name,
+                .resolved = resolved,
+                .desc = desc,
+                .is_default = is_def,
+                .efforts = effs.items,
+                .cw = inferClaudeContextWindow(val, resolved, desc),
+            });
+        }
+        if (out_list.items.len == 0) return error.NoModelsListed;
+        if (!has_default) out_list.items[0].is_default = true;
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        try rb.beginArray(a);
+        var arr_first = true;
+        for (out_list.items) |m| {
+            if (!arr_first) try rb.appendByte(a, ',') else arr_first = false;
+            var mf = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &mf, "id", m.id);
+            try rb.fieldString(a, &mf, "name", m.name);
+            if (m.resolved.len > 0) try rb.fieldString(a, &mf, "resolved_id", m.resolved);
+            if (m.desc.len > 0) try rb.fieldString(a, &mf, "description", m.desc);
+            if (m.is_default) try rb.fieldBool(a, &mf, "is_default", true);
+            if (m.efforts.len > 0) {
+                try rb.fieldKey(a, &mf, "efforts");
+                try rb.beginArray(a);
+                var ef = true;
+                for (m.efforts) |e_tok| {
+                    if (!ef) try rb.appendByte(a, ',') else ef = false;
+                    try rb.appendQuoted(a, e_tok);
+                }
+                try rb.endArray(a);
+            }
+            try rb.fieldKey(a, &mf, "context_window");
+            var cf = true;
+            try rb.beginObject(a);
+            try rb.fieldInt(a, &cf, "default", m.cw);
+            try rb.fieldInt(a, &cf, "max", m.cw);
+            try rb.endObject(a);
+            try rb.fieldBool(a, &mf, "reasoning", m.efforts.len > 0);
+            try rb.fieldBool(a, &mf, "input_images", true);
+            try rb.fieldBool(a, &mf, "tool_calling", true);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+        return rb.buf.toOwnedSlice(a);
+    }
+    return error.NoModelsListed;
+}
+
+fn probeClaudeModelsJsonAlloc(
+    a: Allocator,
+    path: []const u8,
+    base_env: *const std.process.Environ.Map,
+    settings: ?std.json.Value,
+    timeout_ms: i64,
+) ![]u8 {
+    var threaded = std.Io.Threaded.init(a, .{ .environ = .{
+        .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+    } });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try auth_probe.buildRuntimeEnvAlloc(a, base_env, settings, "claude", &.{ "CLAUDECODE", "CODEX_THREAD_ID" });
+    defer env.deinit();
+    if (env.get("DISABLE_AUTOUPDATER") == null) try env.put("DISABLE_AUTOUPDATER", "1");
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const argv = try buildBatchOrDirectArgvAlloc(arena.allocator(), &env, path, &.{
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--setting-sources",
+        "user",
+        "--strict-mcp-config",
+        "--mcp-config",
+        "{\"mcpServers\":{}}",
+        "--settings",
+        "{\"disableAllHooks\":true}",
+    });
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .create_no_window = true,
+    });
+    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = @min(@max(timeout_ms, 3000), 6000) };
+    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
+    defer {
+        wd.done.store(true, .release);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        child.kill(io);
+        if (wth) |th| th.join();
+    }
+
+    if (child.stdin) |*in_f| {
+        in_f.writeStreamingAll(io, "{\"type\":\"control_request\",\"request_id\":\"init_1\",\"request\":{\"subtype\":\"initialize\"}}\n") catch {};
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    if (child.stdout) |*out_f| {
+        var buf: [8192]u8 = undefined;
+        while (out.items.len < (2 << 20)) {
+            const n = out_f.readStreaming(io, &.{&buf}) catch break;
+            if (n == 0) break;
+            try out.appendSlice(a, buf[0..n]);
+            if (std.mem.indexOf(u8, out.items, "\"control_response\"") != null and
+                std.mem.indexOfScalarPos(u8, out.items, std.mem.indexOf(u8, out.items, "\"control_response\"").?, '\n') != null)
+            {
+                break;
+            }
+        }
+    }
+    return parseClaudeInitModelsAlloc(a, out.items);
+}
+
+// ── DimAgent live model discovery (JSON-RPC `provider.models.query`) ─────────
+
+/// Parse Dim daemon `provider.models.query` JSON-RPC result into Kephal `[]ModelInfo` JSON.
+pub fn parseDimModelsQueryAlloc(a: Allocator, line: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const t = arena.allocator();
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, t, std.mem.trim(u8, line, " \t\r\n"), .{});
+    if (parsed.value != .object) return error.NoModelsListed;
+    const res_v = parsed.value.object.get("result") orelse return error.NoModelsListed;
+    if (res_v != .object) return error.NoModelsListed;
+    const models_v = res_v.object.get("models") orelse return error.NoModelsListed;
+    if (models_v != .array or models_v.array.items.len == 0) return error.NoModelsListed;
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.beginArray(a);
+    var arr_first = true;
+    var count: usize = 0;
+
+    for (models_v.array.items) |row_v| {
+        if (row_v != .object) continue;
+        const row = row_v.object;
+        if (row.get("disabled")) |dv| if (dv == .bool and dv.bool) continue;
+        const m_v = row.get("model") orelse continue;
+        if (m_v != .object) continue;
+        const mobj = m_v.object;
+        if (jsonStrField(mobj, "unavailableReason").len > 0) continue;
+        const mid = jsonStrField(mobj, "id");
+        if (mid.len == 0) continue;
+        const prov_id = jsonStrField(row, "providerId");
+        const prov_name = jsonStrField(row, "providerName");
+        const full_id = if (prov_id.len > 0 and std.mem.indexOfScalar(u8, mid, '/') == null)
+            try std.fmt.allocPrint(t, "{s}/{s}", .{ prov_id, mid })
+        else
+            mid;
+        const raw_name = jsonStrField(mobj, "name");
+        const base_name = if (raw_name.len > 0) raw_name else mid;
+        const disp_name = if (prov_name.len > 0 and !containsIgnoreCaseAscii(base_name, prov_name))
+            try std.fmt.allocPrint(t, "{s} \xc2\xb7 {s}", .{ prov_name, base_name })
+        else
+            base_name;
+
+        var cw: i64 = 0;
+        var reasoning = false;
+        if (mobj.get("capabilities")) |cv| if (cv == .object) {
+            cw = jsonIntField(cv.object, "contextWindow");
+            if (cv.object.get("reasoning")) |rv| if (rv == .bool) {
+                reasoning = rv.bool;
+            };
+        };
+        var desc: []const u8 = "";
+        var efforts: std.ArrayList([]const u8) = .empty;
+        if (mobj.get("metadata")) |mdv| if (mdv == .object) {
+            desc = jsonStrField(mdv.object, "description");
+            if (mdv.object.get("reasoning")) |rv| if (rv == .object) {
+                if (rv.object.get("effortOptions")) |eov| if (eov == .array) {
+                    for (eov.array.items) |eo| {
+                        if (eo != .string) continue;
+                        const norm = normalizeEffortToken(eo.string);
+                        if (norm.len > 0) try efforts.append(t, norm);
+                    }
+                };
+            };
+        };
+
+        if (!arr_first) try rb.appendByte(a, ',') else arr_first = false;
+        var mf = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &mf, "id", full_id);
+        try rb.fieldString(a, &mf, "name", disp_name);
+        if (desc.len > 0) try rb.fieldString(a, &mf, "description", desc);
+        if (cw > 0) {
+            try rb.fieldKey(a, &mf, "context_window");
+            var cf = true;
+            try rb.beginObject(a);
+            try rb.fieldInt(a, &cf, "default", cw);
+            try rb.fieldInt(a, &cf, "max", cw);
+            try rb.endObject(a);
+        }
+        if (efforts.items.len > 0) {
+            try rb.fieldKey(a, &mf, "efforts");
+            try rb.beginArray(a);
+            var ef = true;
+            for (efforts.items) |e_tok| {
+                if (!ef) try rb.appendByte(a, ',') else ef = false;
+                try rb.appendQuoted(a, e_tok);
+            }
+            try rb.endArray(a);
+        }
+        try rb.fieldBool(a, &mf, "reasoning", reasoning or efforts.items.len > 0);
+        try rb.fieldBool(a, &mf, "tool_calling", true);
+        try rb.endObject(a);
+        count += 1;
+    }
+    try rb.endArray(a);
+    if (count == 0) {
+        rb.deinit(a);
+        return error.NoModelsListed;
+    }
+    return rb.buf.toOwnedSlice(a);
 }
 
 /// Parse Pi headless RPC `get_available_models` NDJSON stdout into a Kephal `[]ModelInfo` JSON array.
@@ -710,13 +2050,19 @@ fn probePiModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     });
+    const budget_ms: i64 = @max(timeout_ms, 2500);
+    var wd = ProbeWatchdog{ .child = &child, .io = io, .timeout_ms = budget_ms };
+    const wth = std.Thread.spawn(.{}, ProbeWatchdog.run, .{&wd}) catch null;
     defer {
+        wd.done.store(true, .release);
         if (child.stdin) |*in_f| {
             in_f.close(io);
             child.stdin = null;
         }
         child.kill(io);
+        if (wth) |th| th.join();
     }
 
     if (child.stdin) |*in_f| {
@@ -729,7 +2075,6 @@ fn probePiModelsJsonAlloc(
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     const limit: usize = 2 << 20;
-    const budget_ms: i64 = @max(timeout_ms, 2500);
     const deadline_ms: i64 = std.Io.Clock.awake.now(io).toMilliseconds() + budget_ms;
 
     if (child.stdout) |*out_f| {
@@ -790,6 +2135,7 @@ fn probeListModelsJsonAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     });
     defer {
         if (child.stdin) |*in_f| {
@@ -897,29 +2243,28 @@ fn probeRuntimeAlloc(
         }
     };
 
-    const ListModelsJob = struct {
+    const ModelsJob = struct {
         a: Allocator,
         spec: *const RuntimeSpec,
         path: []const u8,
         env: *const std.process.Environ.Map,
+        settings: ?std.json.Value,
         data_dir: []const u8,
         timeout_ms: i64,
         out: []u8 = &.{},
 
         fn run(self: *@This()) void {
-            self.out = probeListModelsJsonAlloc(self.a, self.spec, self.path, self.env, self.data_dir, self.timeout_ms) catch &.{};
-        }
-    };
-    const PiModelsJob = struct {
-        a: Allocator,
-        path: []const u8,
-        env: *const std.process.Environ.Map,
-        settings: ?std.json.Value,
-        timeout_ms: i64,
-        out: []u8 = &.{},
-
-        fn run(self: *@This()) void {
-            self.out = probePiModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch &.{};
+            if (std.mem.eql(u8, self.spec.id, "agy")) {
+                self.out = probeAgyModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.data_dir, self.timeout_ms) catch &.{};
+            } else if (std.mem.eql(u8, self.spec.id, "codex")) {
+                self.out = probeCodexModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch &.{};
+            } else if (std.mem.eql(u8, self.spec.id, "claude")) {
+                self.out = probeClaudeModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch &.{};
+            } else if (std.mem.eql(u8, self.spec.id, "pi")) {
+                self.out = probePiModelsJsonAlloc(self.a, self.path, self.env, self.settings, self.timeout_ms) catch &.{};
+            } else if (self.spec.models_argv.len > 0) {
+                self.out = probeListModelsJsonAlloc(self.a, self.spec, self.path, self.env, self.data_dir, self.timeout_ms) catch &.{};
+            }
         }
     };
 
@@ -940,28 +2285,24 @@ fn probeRuntimeAlloc(
         .timeout_ms = timeout_ms,
         .allow_cli = probe_auth_cli,
     };
-    var pi_models_job: PiModelsJob = .{
-        .a = a,
-        .path = path,
-        .env = child_env,
-        .settings = settings,
-        .timeout_ms = @min(@max(timeout_ms, 2500), 4000),
-    };
-    var list_models_job: ListModelsJob = .{
+    var models_job: ModelsJob = .{
         .a = a,
         .spec = spec,
         .path = path,
         .env = child_env,
+        .settings = settings,
         .data_dir = data_dir,
-        .timeout_ms = @min(@max(timeout_ms, 2500), 4000),
+        .timeout_ms = @min(@max(timeout_ms, 3000), 6000),
     };
 
-    const want_pi_models = probe_auth_cli and std.mem.eql(u8, spec.id, "pi");
+    const want_models = probe_auth_cli and (std.mem.eql(u8, spec.id, "agy") or
+        std.mem.eql(u8, spec.id, "codex") or
+        std.mem.eql(u8, spec.id, "claude") or
+        std.mem.eql(u8, spec.id, "pi") or
+        spec.models_argv.len > 0);
     const latest_th = if (probe_network) std.Thread.spawn(.{}, LatestJob.run, .{&latest_job}) catch null else null;
     const auth_th = std.Thread.spawn(.{}, AuthJob.run, .{&auth_job}) catch null;
-    const pi_models_th = if (want_pi_models) std.Thread.spawn(.{}, PiModelsJob.run, .{&pi_models_job}) catch null else null;
-    const want_list_models = probe_auth_cli and spec.models_argv.len > 0;
-    const list_models_th = if (want_list_models) std.Thread.spawn(.{}, ListModelsJob.run, .{&list_models_job}) catch null else null;
+    const models_th = if (want_models) std.Thread.spawn(.{}, ModelsJob.run, .{&models_job}) catch null else null;
 
     var res = try verifyExecutableAlloc(a, path, timeout_ms, child_env);
     errdefer res.deinit(a);
@@ -980,19 +2321,12 @@ fn probeRuntimeAlloc(
     }
     defer auth_job.out.deinit(a);
 
-    if (pi_models_th) |th| {
+    if (models_th) |th| {
         th.join();
-    } else if (want_pi_models and res.available) {
-        pi_models_job.run();
+    } else if (want_models and res.available) {
+        models_job.run();
     }
-    defer if (pi_models_job.out.len > 0) a.free(pi_models_job.out);
-
-    if (list_models_th) |th| {
-        th.join();
-    } else if (want_list_models and res.available) {
-        list_models_job.run();
-    }
-    defer if (list_models_job.out.len > 0) a.free(list_models_job.out);
+    defer if (models_job.out.len > 0) a.free(models_job.out);
 
     if (res.available) {
         if (latest_job.out.latest.len > 0) {
@@ -1008,12 +2342,9 @@ fn probeRuntimeAlloc(
             res.quota = auth_job.out.quota;
             auth_job.out.quota = null;
         }
-        if (pi_models_job.out.len > 0) {
-            res.models_json = pi_models_job.out;
-            pi_models_job.out = &.{};
-        } else if (list_models_job.out.len > 0) {
-            res.models_json = list_models_job.out;
-            list_models_job.out = &.{};
+        if (models_job.out.len > 0) {
+            res.models_json = models_job.out;
+            models_job.out = &.{};
         }
     }
     return res;
@@ -1178,6 +2509,14 @@ fn configuredExecutable(settings: ?std.json.Value, id: []const u8) []const u8 {
 pub fn probeAllJsonAlloc(a: Allocator, data_dir: []const u8, previous_json: []const u8, settings_json: []const u8, only: []const u8, timeout_ms: i64) ![]u8 {
     var env = try Env.initProcess(a);
     defer env.deinit();
+    // Restrict GUI integration tests to fixture executables even on hosts with a registry PATH.
+    if (env.get("KEPHAL_TEST_RUNTIME_DIR")) |dir| {
+        var fixture = Env.initEmpty(a);
+        defer fixture.deinit();
+        fixture.path_only = true;
+        try fixture.map.put("PATH", dir);
+        return probeAllWithEnvJsonAlloc(a, &fixture, data_dir, previous_json, settings_json, only, timeout_ms);
+    }
     return probeAllWithEnvJsonAlloc(a, &env, data_dir, previous_json, settings_json, only, timeout_ms);
 }
 
@@ -1471,4 +2810,112 @@ test "parseModelListJsonAlloc keeps provider/model lines only" {
     defer a.free(out);
     try testing.expectEqualStrings("[{\"id\":\"opencode/big-pickle\",\"name\":\"opencode/big-pickle\"},{\"id\":\"anthropic/claude-x\",\"name\":\"anthropic/claude-x\"}]", out);
     try testing.expectError(error.NoModelsListed, parseModelListJsonAlloc(a, "no models\n"));
+}
+
+test "parseAgyModelsOutputAlloc collapses effort variants and consolidates Orchestrator" {
+    const a = std.testing.allocator;
+    const raw =
+        "gemini-4-neon-high\tGemini 4 Neon (High)\n" ++
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n" ++
+        "gemini-4-neon-low\tGemini 4 Neon (Low)\n" ++
+        "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n" ++
+        "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n" ++
+        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n" ++
+        "gemini-pro-orchestrator\tOrchestrator (Carbon)\n" ++
+        "claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n" ++
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+    const json = try parseAgyModelsOutputAlloc(a, raw);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 4), parsed.value.array.items.len);
+
+    const neon = parsed.value.array.items[0].object;
+    try testing.expectEqualStrings("gemini-4-neon", neon.get("id").?.string);
+    try testing.expectEqualStrings("Gemini 4 Neon", neon.get("name").?.string);
+    try testing.expect(neon.get("is_default").?.bool);
+    try testing.expectEqual(@as(usize, 3), neon.get("efforts").?.array.items.len);
+    try testing.expectEqualStrings("low", neon.get("efforts").?.array.items[0].string);
+    try testing.expectEqualStrings("high", neon.get("efforts").?.array.items[1].string);
+    try testing.expectEqualStrings("xhigh", neon.get("efforts").?.array.items[2].string);
+    try testing.expectEqual(@as(i64, 1_048_576), neon.get("context_window").?.object.get("default").?.integer);
+
+    const orch = parsed.value.array.items[2].object;
+    try testing.expectEqualStrings("Orchestrator", orch.get("name").?.string);
+    try testing.expectEqual(@as(usize, 1), orch.get("aliases").?.array.items.len);
+    try testing.expectEqualStrings("gemini-pro-orchestrator", orch.get("aliases").?.array.items[0].string);
+    try testing.expect(orch.get("orchestrator") != null);
+}
+
+test "parseCodexModelListResultAlloc merges debug context windows and skips hidden models" {
+    const a = std.testing.allocator;
+    const dbg_raw =
+        \\{"models":[{"slug":"gpt-6.2-sol","context_window":500000,"max_context_window":872000,"effective_context_window_percent":95}]}
+    ;
+    var windows = try parseCodexDebugContextWindowsAlloc(a, dbg_raw);
+    defer {
+        var kit = windows.keyIterator();
+        while (kit.next()) |k| a.free(k.*);
+        windows.deinit(a);
+    }
+
+    const page_raw =
+        \\{"data":[
+        \\{"id":"gpt-6.2-sol","model":"gpt-6.2-sol","displayName":"GPT-6.2 Sol","hidden":false,"isDefault":true,"defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"},{"reasoningEffort":"xhigh"}],"serviceTiers":[{"id":"priority","name":"Fast"}],"defaultServiceTier":"standard","inputModalities":["text","image"]},
+        \\{"id":"secret-hidden","model":"secret-hidden","displayName":"Hidden","hidden":true}
+        \\]}
+    ;
+    const page = try std.json.parseFromSlice(std.json.Value, a, page_raw, .{});
+    defer page.deinit();
+    const pages = [_]std.json.ObjectMap{page.value.object};
+    const json = try parseCodexModelListResultAlloc(a, &pages, &windows);
+    defer a.free(json);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+    const m = parsed.value.array.items[0].object;
+    try testing.expectEqualStrings("gpt-6.2-sol", m.get("id").?.string);
+    try testing.expect(m.get("is_default").?.bool);
+    try testing.expect(m.get("input_images").?.bool);
+    try testing.expectEqual(@as(i64, 500_000), m.get("context_window").?.object.get("default").?.integer);
+    try testing.expectEqual(@as(i64, 872_000), m.get("context_window").?.object.get("max").?.integer);
+    try testing.expectEqual(@as(i64, 95), m.get("context_window").?.object.get("effective_percent").?.integer);
+    try testing.expectEqual(@as(usize, 2), m.get("service_tiers").?.array.items.len);
+}
+
+test "parseClaudeInitModelsAlloc extracts concrete models, default flag, efforts and 1M context" {
+    const a = std.testing.allocator;
+    const ndjson =
+        \\{"type":"system","subtype":"hook_started"}
+        \\{"type":"control_response","response":{"subtype":"success","request_id":"init_1","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default"},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus","description":"Opus 5.5 · Best for complex tasks","supportedEffortLevels":["low","medium","high","max"]},{"value":"sonnet[1m]","resolvedModel":"claude-sonnet-5-5[1m]","displayName":"Sonnet 1M","description":"Sonnet 5.5 · 1M context","supportedEffortLevels":["low","high"]}]}}}
+        \\
+    ;
+    const json = try parseClaudeInitModelsAlloc(a, ndjson);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
+    const opus = parsed.value.array.items[0].object;
+    try testing.expectEqualStrings("opus", opus.get("id").?.string);
+    try testing.expectEqualStrings("Claude Opus 5.5", opus.get("name").?.string);
+    try testing.expect(opus.get("is_default").?.bool);
+    try testing.expectEqual(@as(i64, 200_000), opus.get("context_window").?.object.get("default").?.integer);
+    const sonnet = parsed.value.array.items[1].object;
+    try testing.expectEqual(@as(i64, 1_000_000), sonnet.get("context_window").?.object.get("default").?.integer);
+}
+
+test "parseDimModelsQueryAlloc parses selectable Dim models and filters disabled rows" {
+    const a = std.testing.allocator;
+    const line =
+        \\{"jsonrpc":"2.0","id":2,"result":{"models":[{"providerId":"dim","providerName":"Dim","disabled":false,"model":{"id":"dim-pro","name":"Dim Pro","capabilities":{"contextWindow":262144,"reasoning":true},"metadata":{"description":"Fast model","reasoning":{"effortOptions":["low","high"]}}}},{"providerId":"dim","disabled":true,"model":{"id":"off","name":"Off"}}]}}
+    ;
+    const json = try parseDimModelsQueryAlloc(a, line);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+    const m = parsed.value.array.items[0].object;
+    try testing.expectEqualStrings("dim/dim-pro", m.get("id").?.string);
+    try testing.expectEqual(@as(i64, 262_144), m.get("context_window").?.object.get("max").?.integer);
 }

@@ -298,9 +298,10 @@ pub fn runCliAlloc(
         .argv = argv_list.items,
         .cwd = if (cwd) |c| .{ .path = c } else .inherit,
         .environ_map = if (batch_env) |*e| e else environ_map,
-        .stdout_limit = .limited(512 << 10),
-        .stderr_limit = .limited(256 << 10),
+        .stdout_limit = .limited(4 << 20),
+        .stderr_limit = .limited(512 << 10),
         .timeout = timeout.toDeadline(io),
+        .create_no_window = true,
     });
     defer a.free(run.stdout);
     defer a.free(run.stderr);
@@ -750,6 +751,7 @@ fn probeCodexRateLimitsAlloc(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     }) catch return null;
 
     const WatchCtx = struct {
@@ -1466,7 +1468,7 @@ fn ensureSymlinkIfExists(src: []const u8, dst: []const u8) void {
     std.Io.Dir.cwd().symLink(io, src, dst, .{}) catch {};
 }
 
-fn prepareAgyProbeHomeAlloc(a: Allocator, data_dir: []const u8, real_home: ?[]const u8) !?struct { dir: []u8, is_temp: bool } {
+pub fn prepareAgyProbeHomeAlloc(a: Allocator, data_dir: []const u8, real_home: ?[]const u8) !?struct { dir: []u8, is_temp: bool } {
     const home = real_home orelse return null;
     const io = std.Io.Threaded.global_single_threaded.io();
     var probe_home: []u8 = undefined;
@@ -1986,6 +1988,23 @@ fn probeDimStatusAlloc(
             defer a.free(raw);
             if (try parseDimAuthJsonAlloc(a, raw)) |acc| {
                 return .{ .account = acc };
+            }
+        }
+    }
+
+    // Fall back to the user's host DimCode v2/v1 auth store when Kephal's isolated profile has not signed in yet.
+    if (homeDirFromEnv(&env)) |home| {
+        for ([_][]const []const u8{
+            &.{ home, ".dimcode", "v2", "auth.json" },
+            &.{ home, ".dimcode", "auth.json" },
+        }) |parts| {
+            const host_auth = try std.fs.path.join(a, parts);
+            defer a.free(host_auth);
+            if (readFileLimitedAlloc(a, host_auth, 256 << 10)) |raw| {
+                defer a.free(raw);
+                if (try parseDimAuthJsonAlloc(a, raw)) |acc| {
+                    return .{ .account = acc };
+                }
             }
         }
     }

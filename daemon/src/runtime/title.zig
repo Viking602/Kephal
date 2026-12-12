@@ -581,6 +581,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = title_gen_timeout_ms } else null;
     const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
@@ -810,6 +811,7 @@ fn runClaudeTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = title_gen_timeout_ms } else null;
     const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
@@ -886,6 +888,7 @@ fn runPiTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = title_gen_timeout_ms } else null;
     const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
@@ -944,6 +947,7 @@ fn runAgyTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        .create_no_window = true,
     });
     var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = title_gen_timeout_ms } else null;
     const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;

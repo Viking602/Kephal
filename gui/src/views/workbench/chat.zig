@@ -276,6 +276,8 @@ pub const State = struct {
     running_task: ?usize = null,
     latest_tool: ?usize = null,
     run_key: ?u64 = null,
+    live_turn_key: ?u64 = null,
+    layout_sig: u64 = 0,
     observed_start: f64 = 0,
     displayed_seconds: i64 = 0,
     usage: std.AutoHashMapUnmanaged(usize, usize) = .empty,
@@ -745,9 +747,52 @@ fn planEntry(e: b.p.Entry) b.p.Entry {
     return entry;
 }
 
+fn isCancelledState(state: []const u8) bool {
+    return b.same(state, "cancelled") or b.same(state, "canceled") or b.same(state, "interrupted") or b.same(state, "aborted") or b.same(state, "stopped");
+}
+
+fn planRunCancelled(f: *const b.Frame, plan_index: usize) bool {
+    if (plan_index >= f.store.timeline.len) return false;
+    const e = f.store.timeline[plan_index];
+    if (isCancelledState(e.Status)) return true;
+    if (f.run) |run| {
+        if (e.RunID.len == 0 or b.same(e.RunID, run.ID)) {
+            return isCancelledState(run.State);
+        }
+    }
+    if (e.RunID.len > 0) {
+        for (f.snap.Runs orelse &.{}) |run| {
+            if (b.same(run.ID, e.RunID)) return isCancelledState(run.State);
+        }
+    }
+    for (f.store.timeline[plan_index + 1 ..]) |later| {
+        if (e.RunID.len > 0) {
+            if (later.RunID.len > 0 and !b.same(later.RunID, e.RunID)) continue;
+        } else if (inputEntry(later)) {
+            break;
+        }
+        if (b.same(later.Kind, "result") and isCancelledState(later.Status)) return true;
+    }
+    if (e.RunID.len == 0 and f.run == null and f.thread.ID.len > 0 and f.s.timeline.latest_plan == plan_index) {
+        var latest: ?b.p.Run = null;
+        var latest_ts: []const u8 = "";
+        for (f.snap.Runs orelse &.{}) |run| {
+            if (!b.same(run.ThreadID, f.thread.ID)) continue;
+            const ts = b.fallback(run.FinishedAt, b.fallback(run.StartedAt, run.CreatedAt));
+            if (latest == null or (ts.len > 0 and (latest_ts.len == 0 or std.mem.order(u8, ts, latest_ts) == .gt))) {
+                latest = run;
+                latest_ts = ts;
+            }
+        }
+        if (latest) |run| return isCancelledState(run.State);
+    }
+    return false;
+}
+
 pub fn activePlan(f: *b.Frame) !?plans.PlanData {
     const index = f.s.timeline.latest_plan orelse return null;
-    const plan = (try plans.parsePlan(f.c.temp(), planEntry(f.store.timeline[index]))) orelse return null;
+    var plan = (try plans.parsePlan(f.c.temp(), planEntry(f.store.timeline[index]))) orelse return null;
+    plan.run_cancelled = planRunCancelled(f, index);
     return if (!plan.allDone() or f.run != null or f.s.timeline.dock_expanded) plan else null;
 }
 
@@ -834,6 +879,11 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
                 try startTurnFold(f, g.key, false);
         }
         const want_open = !s.live_collapsed.contains(header.key);
+        if (header.expandable and want_open) {
+            s.live_turn_key = header.key;
+        } else if (s.live_turn_key == header.key) {
+            s.live_turn_key = null;
+        }
         const fold_p = s.turnFoldProgress(header.key, want_open);
         if (want_open or fold_p > 0.001) {
             for (body) |g| {
@@ -887,6 +937,12 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     if (has_receipt) {
         try s.segments.append(a, header);
         const want_open = s.expanded.contains(header.key);
+        if (s.live_turn_key == header.key) {
+            s.live_turn_key = null;
+            if (!want_open and header.expandable and !s.turn_folds.contains(header.key) and motionAllowed(f)) {
+                try startTurnFold(f, header.key, false);
+            }
+        }
         const fold_p = s.turnFoldProgress(header.key, want_open);
         if (want_open or fold_p > 0.001) for (body, 0..) |g, i| {
             if (!outsideReceipt(entries[g.start], i, first_reply, steered)) {
@@ -1392,8 +1448,8 @@ fn startTurnFold(f: *b.Frame, key: u64, open: bool) !void {
     const target: f64 = if (open) 1 else 0;
     const cur: f64 = s.turnFoldProgress(key, !open);
     const snap = c.paused() or c.instant_transition or c.scheduler.reduce_motion;
-    const dur: f64 = if (snap) 0 else if (open) 0.24 else 0.19;
-    const ease: b.core.motion.Easing = if (open) .disclosureOpen else .easeInOut;
+    const dur: f64 = if (snap) 0 else if (open) 0.26 else 0.28;
+    const ease: b.core.motion.Easing = if (open) .disclosureOpen else .easeInOutCubic;
     const tw = b.core.motion.Tween.init(if (snap) target else cur, target, dur, ease);
     try s.turn_folds.put(f.s.allocator, key, .{ .tween = tw, .open = open });
     if (tw.active and !c.paused()) c.animate();
@@ -1979,9 +2035,9 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     if (!open or progress < 0.85) {
         const title = try reasoningPreview(f, f.store.timeline[if (g.live) g.end - 1 else g.start]);
         const opacity = std.math.clamp((1 - progress) * 1.45, 0, 1);
-        try c.label(rect(chevron.right() + 6, r.y, head.right() - chevron.right() - 8, 24), title, 12, b.ui.theme.withAlpha(c.palette.text_subtle, c.palette.text_subtle[3] * opacity), false);
+        const preview_shift = progress * 4;
+        try c.label(rect(chevron.right() + 6 + preview_shift, r.y, @max(0, head.right() - chevron.right() - 8 - preview_shift), 24), title, 12, b.ui.theme.withAlpha(c.palette.text_subtle, c.palette.text_subtle[3] * opacity), false);
     }
-    const body_fade = try c.tween(b.keyId(g.key, "reason.body"), if (open) 1 else 0, 0.24, .easeOut);
     if (progress < 0.001) return head.h;
     const src = try reasoningSource(f, g);
     const p = try paced(f, g, src);
@@ -1994,7 +2050,9 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const first_body_clip = c.scene.clips.items.len;
     var height: f32 = 0;
     if (progress < 0.999) {
-        height = progress * try render.paintProse(f, g.key, doc, body, false, &s.markdown, font, ink, opts);
+        const full_h = try render.paintProse(f, g.key, doc, body, false, &s.markdown, font, ink, opts);
+        try s.disclosure_heights.put(f.s.allocator, g.key, full_h);
+        height = progress * full_h;
         const clip = c.layer.clip;
         c.layer.clip = clip.intersect(rect(body.x, body.y, body.w, height));
         defer c.layer.clip = clip;
@@ -2003,12 +2061,14 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
             const first_item = c.scene.items.items.len;
             const first_clip = c.scene.clips.items.len;
             _ = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
-            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, (1 - body_fade) * 4 * c.scale, 1, 1, 0, 0, body_fade);
+            const slide_y = -(1 - progress) * 10 * c.scale;
+            const body_op = std.math.clamp(progress * 1.25, 0, 1);
+            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, slide_y, 1, 1, 0, 0, body_op);
             try c.scene.popClip();
         }
     } else {
         height = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
-        c.scene.applyPoseAndOpacity(first_body_item, first_body_clip, 0, (1 - body_fade) * 4 * c.scale, 1, 1, 0, 0, body_fade);
+        try s.disclosure_heights.put(f.s.allocator, g.key, height);
     }
     if (s.arrival_times.get(g.key)) |at| {
         const age = c.now - at;
@@ -2356,9 +2416,9 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
         att_h = flow.heightUsed();
     }
 
-    // Measure multi-line text area height (2..6 lines).
-    const metrics = q.editor.visualMetrics(2, 6, @intFromFloat(@max(1, (inner_w - 8) / 8)), 20);
-    const ed_h = @max(@as(f32, 44), @min(@as(f32, 124), metrics.height + 6));
+    // Measure multi-line text area height (2..6 lines) using exact shaped line wrapping.
+    const ed_content_h = w.measureEditorHeight(c, &q.editor, .{ .borderless = true, .font = .{ .px = 13.5 } }, @max(1, inner_w - 16), 2, 6);
+    const ed_h = @max(@as(f32, 44), @ceil(ed_content_h) + 18);
     const toolbar_h: f32 = 26;
 
     var total_h: f32 = 10; // top pad
@@ -2451,6 +2511,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
         .placeholder = f.s.tr("Edit queued message…", "编辑排队消息…"),
         .borderless = true,
         .font = .{ .px = 13.5 },
+        .auto_grow_lines = 6,
     });
     if (q.focus_pending) {
         q.focus_pending = false;
@@ -2775,7 +2836,7 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, status: [
     var bottom = y + 26;
     if (!interrupted) {
         if (msg.len != 0) {
-            var layout = try c.text.layoutLines(c.temp(), msg, .{ .px = 11.5 * c.scale, .mono = true }, @max(1, right - left) * c.scale, .word, false);
+            var layout = try c.text.layoutLines(c.temp(), msg, .{ .px = 12.0 * c.scale, .mono = true }, @max(1, right - left) * c.scale, .word, false);
             defer layout.deinit();
             try layout.emitGlyphs(c.scene, left * c.scale, bottom * c.scale, p.fail_accent);
             bottom += layout.metrics.height / c.scale + 4;
@@ -3010,7 +3071,9 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             try checkAnnotationContextClick(f, key, rect(r.x, r.y, r.w, h), e, e.Text, blocks_before);
             try b.chat_annotations.paintMessagePins(f, key, rect(r.x, r.y, r.w, h));
         } else if (segment.kind == .plan) {
-            if (try plans.parsePlan(c.temp(), planEntry(e))) |plan| {
+            if (try plans.parsePlan(c.temp(), planEntry(e))) |parsed_plan| {
+                var plan = parsed_plan;
+                plan.run_cancelled = planRunCancelled(f, segment.start);
                 var expanded = s.plan_expanded.contains(key);
                 h = try plans.paintCard(f, key, r, plan, &expanded);
                 if (expanded != s.plan_expanded.contains(key)) try toggle(&s.plan_expanded, f, key);
@@ -3137,11 +3200,11 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         (if (i + 1 < queue_end) @as(f32, 10) else @as(f32, 6))
     else
         semanticGap(f, s, i, total);
-    const content_h = h + row_gap;
+    const content_h = snapHeight(c.scale, h + row_gap);
     const rk = rowKeyFor(f, s, failed_run, has_recovery, index, total, approval_end, recovery_end, now_end, queue_end);
     try s.row_heights.put(f.s.allocator, rk, content_h);
     if (folding_turn) {
-        const anim_content_h = content_h * turn_fold_p;
+        const anim_content_h = snapHeight(c.scale, content_h * turn_fold_p);
         const slide_y = -(1 - turn_fold_p) * 8 * c.scale;
         const op = std.math.clamp(turn_fold_p * 1.15, 0, 1);
         c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, slide_y, 1, 1, 0, 0, op);
@@ -3526,6 +3589,8 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.arrival_times.clearRetainingCapacity();
         s.disclosure_heights.clearRetainingCapacity();
         s.turn_folds.clearRetainingCapacity();
+        s.live_turn_key = null;
+        s.layout_sig = 0;
         s.revision = null;
         s.first_seq = null;
         s.measured_tail = @splat(null);
@@ -3696,11 +3761,18 @@ fn measureQueuedItemHeight(f: *b.Frame, run: b.p.Run, width: f32) !f32 {
     return top_pad + body_h + bot_pad + 4 + 22;
 }
 
+fn snapHeight(scale: f32, h: f32) f32 {
+    if (h <= 0) return 0;
+    const sc = @max(@as(f32, 1.0), scale);
+    return @ceil(h * sc) / sc;
+}
+
 /// Keep VirtualList heights aligned with each row's semantic key when segments
 /// or status rows are inserted/removed above queued messages, preventing
 /// 1-frame height-slot mismatches and vertical flicker.
 fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, recovery_end: usize, now_end: usize, queue_end: usize, tail: usize) !void {
     const s = &f.s.timeline;
+    const sc = f.c.scale;
     const old_top_pad = s.top_pad;
     s.top_pad = top_pad;
     try s.list.setItemCount(tail + 1);
@@ -3721,7 +3793,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
             s.list.updateItemHeight(0, top_pad + @as(f32, if (f.store.has_older) 44 else 0));
         } else if (slot_changed) {
             if (s.row_heights.get(k)) |known| {
-                s.list.updateItemHeight(idx, known * turn_fp + row_top);
+                s.list.updateItemHeight(idx, snapHeight(sc, known * turn_fp) + row_top);
             } else {
                 const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
                     26 + semanticGap(f, s, i, total)
@@ -3729,11 +3801,11 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
                     32 + 14
                 else
                     44;
-                s.list.updateItemHeight(idx, est * turn_fp + row_top);
+                s.list.updateItemHeight(idx, snapHeight(sc, est * turn_fp) + row_top);
             }
         } else if (has_turn_fold) {
             if (s.row_heights.get(k)) |known| {
-                s.list.updateItemHeight(idx, known * turn_fp + row_top);
+                s.list.updateItemHeight(idx, snapHeight(sc, known * turn_fp) + row_top);
             }
         } else if (idx == 0 and old_top_pad != top_pad) {
             if (s.row_heights.get(k)) |known| {
@@ -3745,6 +3817,175 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
         if (idx < old_len) s.row_keys.items[idx] = k else s.row_keys.appendAssumeCapacity(k);
     }
     s.row_keys.shrinkRetainingCapacity(tail + 1);
+}
+
+fn measureUserBubbleHeight(f: *b.Frame, width: f32, key: u64, entry: b.p.Entry) !f32 {
+    const c = f.c;
+    const bytes = tools.trim(entry.Text);
+    const files: []const b.p.Attachment = entry.Attachments orelse &.{};
+    const media = files.len > 0;
+    const only = media and bytes.len == 0;
+    const padx: f32 = if (only) 6 else if (media) 7 else 15;
+    const top: f32 = if (only) 6 else if (media) 7 else 10;
+    const bottom: f32 = if (only) 6 else 10;
+    const inner: f32 = if (media and !only) 6 else 0;
+    const available = @max(1, @min(580, width) - 2 * padx);
+    var text_h: f32 = 0;
+    if (bytes.len > 0) {
+        var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = f.s.chat_font_size * c.scale }, @max(1, available - 2 * inner) * c.scale, .word, false);
+        defer lay.deinit();
+        text_h = b.num(lay.lines.items.len) * (f.s.chat_font_size * 1.56);
+    }
+    const att_key = b.keyId(key, "attachments");
+    const media_h = if (media) try attachmentGrid(f, att_key, rect(0, 0, available, 0), files, false, false, null) else 0;
+    const gap: f32 = if (media and !only) 8 else 0;
+    return top + media_h + gap + text_h + bottom;
+}
+
+fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: usize) !?f32 {
+    const s = &f.s.timeline;
+    const c = f.c;
+    const g = s.segments.items[seg_idx];
+    const gap = semanticGap(f, s, seg_idx, total);
+    if (g.kind == .turn) return snapHeight(c.scale, 32 + gap);
+    if (g.start >= f.store.timeline.len) return null;
+    const entry = f.store.timeline[g.start];
+    if (inputEntry(entry)) {
+        return snapHeight(c.scale, (try measureUserBubbleHeight(f, width, g.key, entry)) + gap);
+    }
+    if (g.kind == .tools) {
+        const at = s.arrival_times.get(g.key) orelse -10;
+        const raw = std.math.clamp((c.now - at) / 0.28, 0, 1);
+        const inherited = s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
+        const unfolding = g.live and !(raw >= 1 or !motionAllowed(f) or inherited or (s.step_choice.get(g.key) orelse false));
+        const progress = s.turnFoldProgress(g.key, stepOpen(f, g));
+        const rows_h: f32 = @max(s.disclosure_heights.get(g.key) orelse 0, 28 * b.num(g.calls));
+        const th: f32 = if (unfolding)
+            26 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)))
+        else if (progress > 0.001) 26 + rows_h * progress else 26;
+        return snapHeight(c.scale, th + gap);
+    }
+    if (g.kind == .reasoning) {
+        const open = stepOpen(f, g);
+        const progress = s.turnFoldProgress(g.key, open);
+        var h: f32 = 24;
+        if (progress > 0.001) {
+            const src = try reasoningSource(f, g);
+            const pacer_shown: usize = if (g.live or s.streams.contains(g.key)) (try paced(f, g, src)).shown else src.len;
+            const doc = try document(f, g.key, src[0..pacer_shown]);
+            const body_w = @max(1, width - 32.75);
+            const font = @max(12, f.s.chat_font_size - 1.5);
+            const prose_h = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
+            try s.disclosure_heights.put(f.s.allocator, g.key, prose_h);
+            h = 24 + 2 + prose_h * progress;
+        }
+        if (entry.Attachments) |files| {
+            h += try attachments(f, b.keyId(g.key, "attachments"), rect(0, 0, width, 0), files, false, false);
+        }
+        return snapHeight(c.scale, h + gap);
+    }
+    if (g.kind == .entry) {
+        if (b.same(entry.Kind, "changes") or b.same(entry.Kind, "diagnostic") or b.same(entry.Kind, "hook") or b.same(entry.Kind, "result")) return null;
+        if (g.live or s.streams.contains(g.key)) return null;
+        const doc = try document(f, g.key, b.fallback(entry.Text, entry.Title));
+        const area = rect(0, 0, width, 0);
+        var h: f32 = if (!g.omit_avatar) 28 else 0;
+        h += try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
+        const has_usage = s.markdown.streaming_key != g.key and s.usage.contains(g.start);
+        h += if (has_usage) @as(f32, 24) else 6;
+        if (entry.Attachments) |files| {
+            h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
+        }
+        return snapHeight(c.scale, h + gap);
+    }
+    return null;
+}
+
+/// Pre-measure actively folding steps and unmeasured history rows around the viewport
+/// (especially strictly above scroll_y) so scrolling up and step folding stay anchor-locked
+/// with zero 1-frame jump or paint_offset shift.
+fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f32, total: usize) !void {
+    const s = &f.s.timeline;
+    const c = f.c;
+    const hist_off: usize = @intFromBool(s.history_slot);
+    if (total == 0) return;
+
+    var sig_h = std.hash.Wyhash.init(0x701e5a1e);
+    const wq: i32 = @intFromFloat(@round(width * 4));
+    const fq: i32 = @intFromFloat(@round(f.s.chat_font_size * 4));
+    const sq: i32 = @intFromFloat(@round(c.scale * 16));
+    sig_h.update(std.mem.asBytes(&[3]i32{ wq, fq, sq }));
+    const sig = sig_h.final();
+    if (s.layout_sig != sig) {
+        s.layout_sig = sig;
+        s.row_heights.clearRetainingCapacity();
+        s.measured_tail = @splat(null);
+    }
+
+    // 1. Always pre-update any segment actively animating its fold (e.g. auto-folded reasoning/tools)
+    //    regardless of following_bottom or position in the timeline.
+    if (s.turn_folds.count() > 0) {
+        for (0..total) |seg_idx| {
+            const g = s.segments.items[seg_idx];
+            if (!s.turn_folds.contains(g.key)) continue;
+            if (try measureSegmentContentHeight(f, width, seg_idx, total)) |content_h| {
+                const list_idx = seg_idx + hist_off;
+                const row_top: f32 = if (list_idx == 0) top_pad else 0;
+                const turn_fp: f32 = if (g.parent_turn != 0 and s.turn_folds.contains(g.parent_turn))
+                    s.turnFoldProgress(g.parent_turn, true)
+                else
+                    1.0;
+                try s.row_heights.put(f.s.allocator, g.key, content_h);
+                s.list.updateItemHeight(list_idx, snapHeight(c.scale, content_h * turn_fp) + row_top);
+            }
+        }
+    }
+
+    // 2. Pre-measure unmeasured rows inside the viewport and in an overscan buffer above/below
+    //    so upward scrolling hits exact cached heights before rows enter the screen.
+    s.list.setViewportHeight(viewport_h);
+    const vis = s.list.visibleRange(viewport_h, 0);
+    const overscan: f64 = @max(960.0, @abs(s.list.scroll_y - s.list.target_y) + 640.0);
+    const over = s.list.visibleRange(viewport_h, overscan);
+    var budget: usize = 24;
+
+    const measureIdx = struct {
+        fn run(fr: *b.Frame, w_dip: f32, tp: f32, tot: usize, ho: usize, list_idx: usize, rem: *usize) !void {
+            if (rem.* == 0 or list_idx < ho) return;
+            const seg_idx = list_idx - ho;
+            if (seg_idx >= tot) return;
+            const st = &fr.s.timeline;
+            const g = st.segments.items[seg_idx];
+            if (st.row_heights.contains(g.key)) return;
+            if (try measureSegmentContentHeight(fr, w_dip, seg_idx, tot)) |content_h| {
+                const row_top: f32 = if (list_idx == 0) tp else 0;
+                const turn_fp: f32 = if (g.parent_turn != 0 and st.turn_folds.contains(g.parent_turn))
+                    st.turnFoldProgress(g.parent_turn, true)
+                else
+                    1.0;
+                try st.row_heights.put(fr.s.allocator, g.key, content_h);
+                st.list.updateItemHeight(list_idx, snapHeight(fr.c.scale, content_h * turn_fp) + row_top);
+                rem.* -= 1;
+            }
+        }
+    }.run;
+
+    // Visible rows first so Frame 1 after a jump paints with zero paint_offset.
+    for (vis.first..vis.last) |idx| {
+        if (budget == 0) break;
+        try measureIdx(f, width, top_pad, total, hist_off, idx, &budget);
+    }
+    // Rows strictly above the viewport next (nearest to top edge first) so anchor_shift keeps screen locked.
+    var above_idx = vis.first;
+    while (above_idx > over.first and budget > 0) {
+        above_idx -= 1;
+        try measureIdx(f, width, top_pad, total, hist_off, above_idx, &budget);
+    }
+    // Rows just below the viewport last.
+    for (vis.last..over.last) |idx| {
+        if (budget == 0) break;
+        try measureIdx(f, width, top_pad, total, hist_off, idx, &budget);
+    }
 }
 
 // Pre-measure active streaming tail rows (reasoning + assistant), live unfold
@@ -3784,7 +4025,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 const th: f32 = if (unfolding)
                     26 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)))
                 else if (progress > 0.001) 26 + rows_h * progress else 26;
-                const content_h = th + gap;
+                const content_h = snapHeight(c.scale, th + gap);
                 try s.row_heights.put(f.s.allocator, g.key, content_h);
                 s.list.updateItemHeight(list_idx, content_h + row_top);
                 continue;
@@ -3825,7 +4066,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 if (entry.Attachments) |files| {
                     h += try attachments(f, b.keyId(g.key, "attachments"), rect(0, 0, width, 0), files, false, false);
                 }
-                const content_h = h + gap;
+                const content_h = snapHeight(c.scale, h + gap);
                 try s.row_heights.put(f.s.allocator, g.key, content_h);
                 s.list.updateItemHeight(list_idx, content_h + row_top);
                 s.measured_tail[slot_i] = stamp;
@@ -3865,7 +4106,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 if (entry.Attachments) |files| {
                     h += try attachments(f, b.keyId(g.key, "attachments"), area, files, false, false);
                 }
-                const content_h = h + gap;
+                const content_h = snapHeight(c.scale, h + gap);
                 try s.row_heights.put(f.s.allocator, g.key, content_h);
                 s.list.updateItemHeight(list_idx, content_h + row_top);
                 s.measured_tail[slot_i] = stamp;
@@ -3882,7 +4123,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
             32
         else
             32 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)));
-        const content_h = now_h + 14;
+        const content_h = snapHeight(c.scale, now_h + 14);
         const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, recovery_end, now_end, queue_end);
         try s.row_heights.put(f.s.allocator, nk, content_h);
         s.list.updateItemHeight(now_idx, content_h + row_top);
@@ -3899,7 +4140,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
             const row_top: f32 = if (list_idx == 0) top_pad else 0;
             const row_gap: f32 = if (i + 1 < queue_end) 10 else 6;
             const qh = try measureQueuedItemHeight(f, run, width);
-            const content_h = qh + row_gap;
+            const content_h = snapHeight(c.scale, qh + row_gap);
             const qk = b.keyId(b.id("chat.row.queue"), run.ID);
             try s.row_heights.put(f.s.allocator, qk, content_h);
             s.list.updateItemHeight(list_idx, content_h + row_top);
@@ -3964,6 +4205,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const queue_end = now_end + q_rows;
         const tail = count + @as(usize, @intFromBool(s.history_slot));
         try syncRowHeights(f, failed_run, has_recovery, top_pad, total, approval_end, recovery_end, now_end, queue_end, tail);
+        try premeasureAroundViewport(f, b.columnWidth(r), r.h, top_pad, total);
         try measureLiveTail(f, b.columnWidth(r), failed_run, has_recovery, top_pad, total, approval_end, recovery_end, now_end, queue_end);
         const list_first_item = c.scene.items.items.len;
         const list_first_clip = c.scene.clips.items.len;
@@ -4294,12 +4536,168 @@ test "completed turn progress header animates smoothly on both expand and collap
     try std.testing.expect(col_p > 0.05 and col_p < 0.95);
     try std.testing.expect(work.timeline.list.rowHeight(2) < full_h - 5);
 
-    // Finish collapse (~250ms): child rows unmount cleanly back to 3 segments.
-    for (0..18) |_| {
+    // Finish collapse (~350ms): child rows unmount cleanly back to 3 segments.
+    for (0..22) |_| {
         now += 1.0 / 60.0;
         try t_inst.ctx.beginFrame(1000, 700, 1, now);
         _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
         _ = try t_inst.ctx.finishFrame(false);
     }
     try std.testing.expectEqual(@as(usize, 3), work.timeline.segments.items.len);
+}
+
+test "thinking completion auto-fold and live turn completion animate smoothly without jumping" {
+    const a = std.testing.allocator;
+    const t_inst = try b.ui.tester.Tester.init(a, 1000, 700, false);
+    defer t_inst.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .zh_CN;
+    work.chat_font_size = 14;
+    work.auto_fold = true;
+
+    const s1 =
+        \\{"CutoffSeq":1,"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t1","ProjectID":"p1","Title":"Think Anim"}],"Runs":[{"ID":"run-1","ThreadID":"t1","State":"running","Runtime":"agy"}],"Timeline":[
+        \\  {"ID":"r1","Seq":1,"RunID":"run-1","Kind":"reasoning","Status":"streaming","StartedAt":"2026-12-10T23:50:00Z","Text":"First paragraph of deep reasoning.\n\nSecond paragraph explaining the layout and animation curves in detail.\n\nThird paragraph verifying smooth collapse height."}
+        \\]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, s1), "t1");
+
+    const viewport = rect(0, 0, 1000, 700);
+    var now: f64 = 1.0;
+    for (0..40) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    const rk = entryKey("t1", store.timeline[0]);
+    const open_h = work.timeline.list.rowHeight(1);
+    try std.testing.expect(open_h > 80);
+
+    // Next step starts -> thinking completes and begins smooth auto-fold animation!
+    const s2 =
+        \\{"CutoffSeq":2,"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t1","ProjectID":"p1","Title":"Think Anim"}],"Runs":[{"ID":"run-1","ThreadID":"t1","State":"running","Runtime":"agy"}],"Timeline":[
+        \\  {"ID":"r1","Seq":1,"RunID":"run-1","Kind":"reasoning","Status":"completed","StartedAt":"2026-12-10T23:50:00Z","EndedAt":"2026-12-10T23:50:09Z","Text":"First paragraph of deep reasoning.\n\nSecond paragraph explaining the layout and animation curves in detail.\n\nThird paragraph verifying smooth collapse height."},
+        \\  {"ID":"tl1","Seq":2,"RunID":"run-1","Kind":"tool","Title":"read_file","Status":"running","Text":"{\"Path\":\"gui/src/main.zig\"}"}
+        \\]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, s2), "t1");
+    now += 1.0 / 60.0;
+    try t_inst.ctx.beginFrame(1000, 700, 1, now);
+    _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+    _ = try t_inst.ctx.finishFrame(false);
+    try std.testing.expect(work.timeline.turn_folds.contains(rk));
+
+    // Mid-collapse (~115ms of 280ms): strictly between 0 and 1, row height shrinks smoothly!
+    for (0..7) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    const mid_p = work.timeline.turnFoldProgress(rk, false);
+    const mid_h = work.timeline.list.rowHeight(1);
+    try std.testing.expect(mid_p > 0.10 and mid_p < 0.90);
+    try std.testing.expect(mid_h > 35 and mid_h < open_h - 10);
+
+    // Finish collapse (~350ms): settles cleanly to folded header height (24 + 6 = 30).
+    for (0..22) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 30), work.timeline.list.rowHeight(1), 0.5);
+
+    // Turn settles -> live turn receipt also animates its collapse smoothly!
+    const s3 =
+        \\{"CutoffSeq":3,"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t1","ProjectID":"p1","Title":"Think Anim"}],"Runs":[],"Timeline":[
+        \\  {"ID":"r1","Seq":1,"RunID":"run-1","Kind":"reasoning","Status":"completed","StartedAt":"2026-12-10T23:50:00Z","EndedAt":"2026-12-10T23:50:09Z","Text":"First paragraph of deep reasoning."},
+        \\  {"ID":"tl1","Seq":2,"RunID":"run-1","Kind":"tool","Title":"read_file","Status":"completed","Text":"{\"Path\":\"gui/src/main.zig\"}"},
+        \\  {"ID":"a1","Seq":3,"RunID":"run-1","Kind":"assistant","Title":"agy","Status":"completed","Text":"Done."}
+        \\]}
+    ;
+    const tk = turnKey("t1", "run-1");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, s3), "t1");
+    now += 1.0 / 60.0;
+    try t_inst.ctx.beginFrame(1000, 700, 1, now);
+    _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+    _ = try t_inst.ctx.finishFrame(false);
+    try std.testing.expect(work.timeline.turn_folds.contains(tk));
+    for (0..6) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    const turn_mid = work.timeline.turnFoldProgress(tk, false);
+    try std.testing.expect(turn_mid > 0.05 and turn_mid < 0.95);
+    for (0..22) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    try std.testing.expectEqual(@as(usize, 2), work.timeline.segments.items.len);
+}
+
+test "activePlan detects cancelled run for incomplete plan and clears blink" {
+    const a = std.testing.allocator;
+    const t_inst = try b.ui.tester.Tester.init(a, 1000, 700, false);
+    defer t_inst.deinit();
+    t_inst.ctx.scheduler.reduce_motion = false;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "gui:1:1");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+
+    const running_json =
+        \\{"CutoffSeq":2,"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t1","ProjectID":"p1","Title":"Plan Cancel"}],"Runs":[{"ID":"run-1","ThreadID":"t1","State":"running"}],"Timeline":[
+        \\  {"ID":"pl1","Seq":1,"RunID":"run-1","Kind":"plan","Text":"{\"steps\":[{\"step\":\"Done\",\"status\":\"completed\"},{\"step\":\"Working\",\"status\":\"in_progress\"},{\"step\":\"Next\",\"status\":\"pending\"}]}"}
+        \\]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, running_json), "t1");
+    const viewport = rect(0, 0, 1000, 700);
+    try t_inst.ctx.beginFrame(1000, 700, 1, 1.0);
+    _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+    _ = try t_inst.ctx.finishFrame(false);
+    try std.testing.expect(t_inst.frameRequested());
+
+    // User cancels run while tasks are incomplete.
+    const cancelled_json =
+        \\{"CutoffSeq":3,"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t1","ProjectID":"p1","Title":"Plan Cancel"}],"Runs":[{"ID":"run-1","ThreadID":"t1","State":"cancelled"}],"Timeline":[
+        \\  {"ID":"pl1","Seq":1,"RunID":"run-1","Kind":"plan","Text":"{\"steps\":[{\"step\":\"Done\",\"status\":\"completed\"},{\"step\":\"Working\",\"status\":\"in_progress\"},{\"step\":\"Next\",\"status\":\"pending\"}]}"}
+        \\]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, cancelled_json), "t1");
+    var now: f64 = 1.5;
+    for (0..40) |_| {
+        now += 1.0 / 60.0;
+        try t_inst.ctx.beginFrame(1000, 700, 1, now);
+        _ = try b.paintChecked(t_inst.ctx, &work, &store, viewport);
+        _ = try t_inst.ctx.finishFrame(false);
+    }
+    try std.testing.expect(!t_inst.frameRequested());
+    const snap_val = store.snapshot.?.value;
+    var frame = b.Frame{
+        .c = t_inst.ctx,
+        .s = &work,
+        .store = &store,
+        .snap = snap_val,
+        .thread = snap_val.Threads.?[0],
+        .run = null,
+    };
+    const plan = (try activePlan(&frame)).?;
+    try std.testing.expect(plan.run_cancelled);
+    try std.testing.expect(plan.isCancelledIncomplete());
+    try std.testing.expectEqual(plans.StepStatus.completed, plan.effectiveStepStatus(plan.steps[0]));
+    try std.testing.expectEqual(plans.StepStatus.cancelled, plan.effectiveStepStatus(plan.steps[1]));
+    try std.testing.expectEqual(plans.StepStatus.cancelled, plan.effectiveStepStatus(plan.steps[2]));
 }
