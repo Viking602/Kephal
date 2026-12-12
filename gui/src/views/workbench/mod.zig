@@ -141,6 +141,7 @@ pub const WorkbenchAction = union(enum) {
     copy_text: []const u8,
     open_link: []const u8,
     open_external_link: []const u8,
+    reveal_link: []const u8,
     pick_attachments,
     pick_queue_edit_attachments,
     unarchive_thread: p.ArchiveThreadParams,

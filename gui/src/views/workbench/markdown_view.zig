@@ -193,6 +193,37 @@ pub fn fileTarget(url: []const u8) ?[]const u8 {
     for (extension[1..]) |ch| if (!std.ascii.isAlphanumeric(ch)) return null;
     return path;
 }
+
+/// Chat file links are URLs. Resolve them once in the same worktree for the
+/// preview, editor, system viewer and file manager. The result is relative
+/// to root and uses the forward slashes expected by workspace RPCs.
+pub fn workspaceFile(a: std.mem.Allocator, root: []const u8, url: []const u8) ![]const u8 {
+    const raw = fileTarget(url) orelse return error.InvalidFilePath;
+    if (root.len == 0) return error.NoActiveProject;
+    var decoded = std.Uri.percentDecodeInPlace(try a.dupe(u8, raw));
+    // Normalize encoded separators before checking containment, including
+    // Windows paths pasted into a conversation viewed on a Unix host.
+    for (decoded) |*ch| if (ch.* == '\\') {
+        ch.* = '/';
+    };
+    if (std.ascii.startsWithIgnoreCase(url, "file://")) {
+        if (decoded.len > 3 and decoded[0] == '/' and decoded[2] == ':') {
+            decoded = decoded[1..];
+        } else if (decoded.len > 0 and decoded[0] != '/') {
+            return error.FileOutsideWorkspace;
+        }
+    }
+    if (std.mem.indexOfAny(u8, decoded, "\x00\r\n") != null or !std.unicode.utf8ValidateSlice(decoded)) return error.InvalidFilePath;
+    if (std.mem.startsWith(u8, decoded, "//")) return error.FileOutsideWorkspace;
+    if (@import("builtin").os.tag == .windows and std.mem.indexOfScalar(u8, decoded, '"') != null) return error.InvalidFilePath;
+    const path = try std.fs.path.relativeAlloc(a, root, null, root, decoded);
+    for (path) |*ch| if (ch.* == '\\') {
+        ch.* = '/';
+    };
+    if (path.len == 0 or std.fs.path.isAbsolute(path) or b.same(path, "..") or std.mem.startsWith(u8, path, "../")) return error.FileOutsideWorkspace;
+    return path;
+}
+
 fn fileLabel(c: *b.C, path: []const u8, label: []const u8) ![]const u8 {
     const encoded = if (std.mem.findLastAny(u8, path, "/\\")) |i| path[i + 1 ..] else path;
     const filename = if (std.mem.indexOfScalar(u8, encoded, '%') != null) blk: {
@@ -1201,26 +1232,73 @@ fn listMarker(c: *b.C, block: md.Block, x: f32, baseline: f32, size: f32) !void 
     }
 }
 
-fn resolveLocalImagePath(f: *b.Frame, url: []const u8) !?[]const u8 {
-    if (!isSafeImageUrl(url)) return null;
-    if (std.ascii.startsWithIgnoreCase(url, "https://")) return null;
-    const path = fileTarget(url) orelse return null;
-    const root = b.fallback(f.thread.Worktree, f.project.Path);
-    if (!std.fs.path.isAbsolute(path) and root.len > 0) {
-        return try std.fs.path.join(f.c.temp(), &.{ root, path });
-    }
-    return path;
-}
-
 const InlineImage = struct {
     path: []const u8,
+    url: []const u8,
     alt: []const u8,
-    link: []const u8,
+    link: []const u8 = "",
+    local: bool,
     texture: ?b.image_lightbox.Texture = null,
     box: b.R = .{},
+    footer: b.R = .{},
     radius: f32 = 10,
     key: u64,
 };
+
+const BlockImages = struct {
+    gallery: std.ArrayList(InlineImage) = .empty,
+    has_text: bool = false,
+};
+
+fn inlineImage(f: *b.Frame, key: u64, doc: *const md.Document, span: md.InlineSpan) !?InlineImage {
+    const a = f.c.temp();
+    var alt = doc.text(span.text);
+    var url = doc.text(span.url orelse return null);
+    var link: []const u8 = "";
+    if (span.kind == .link and std.mem.startsWith(u8, alt, "![") and std.mem.endsWith(u8, alt, ")")) {
+        const split = std.mem.indexOf(u8, alt, "](") orelse return null;
+        link = url;
+        url = alt[split + 2 .. alt.len - 1];
+        alt = alt[2..split];
+    }
+    // Only explicit Markdown images may request network content. Following
+    // an ordinary web link, even one ending in .png, remains a user action.
+    const remote = std.ascii.startsWithIgnoreCase(url, "https://");
+    if (remote and span.kind != .image and link.len == 0) return null;
+    if (!isSafeImageUrl(url)) return null;
+    const path = if (remote) url else blk: {
+        const root = b.fallback(f.thread.Worktree, f.project.Path);
+        const file = workspaceFile(a, root, url) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        break :blk try std.fs.path.resolveAlloc(a, &.{ root, file });
+    };
+    return .{ .path = path, .url = url, .alt = b.fallback(alt, std.fs.path.basename(path)), .link = link, .local = !remote, .key = key };
+}
+
+// A label with emphasis or inline code can have several spans for one URL.
+// Keep prose selectable in mixed paragraphs and place their previews below.
+fn collectImages(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block) !BlockImages {
+    var result: BlockImages = .{};
+    var previous: ?md.Text = null;
+    for (block.spans.slice(doc.spans), 0..) |span, i| {
+        if (span.url) |ref| {
+            if (previous != null and std.meta.eql(previous.?, ref)) continue;
+            previous = ref;
+            if (try inlineImage(f, b.w.childId(key, i), doc, span)) |img| {
+                try result.gallery.append(f.c.temp(), img);
+                continue;
+            }
+        } else {
+            previous = null;
+            if (span.kind == .soft_break or span.kind == .hard_break or
+                (span.kind == .text and std.mem.trim(u8, doc.text(span.text), " \r\n\t").len == 0)) continue;
+        }
+        result.has_text = true;
+    }
+    return result;
+}
 
 const ThumbnailSize = struct { w: f32, h: f32, radius: f32 };
 fn imageDimensions(w: f32, h: f32, area_w: f32, group: bool) ThumbnailSize {
@@ -1231,56 +1309,56 @@ fn imageDimensions(w: f32, h: f32, area_w: f32, group: bool) ThumbnailSize {
     return .{ .w = w * scale, .h = h * scale, .radius = if (compact) 6 else 10 };
 }
 
-fn imageParagraph(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area: b.R, draw: bool) !?f32 {
+fn imageFooter(f: *b.Frame, img: InlineImage) !void {
     const c = f.c;
-    var images: std.ArrayList(InlineImage) = .empty;
-    for (block.spans.slice(doc.spans), 0..) |span, i| {
-        var alt = doc.text(span.text);
-        var url = if (span.url) |ref| doc.text(ref) else "";
-        var link: []const u8 = "";
-        switch (span.kind) {
-            .image => {},
-            .soft_break, .hard_break => continue,
-            .text => if (std.mem.trim(u8, alt, " \r\n\t").len == 0) continue else return null,
-            .link => {
-                if (!std.mem.startsWith(u8, alt, "![") or !std.mem.endsWith(u8, alt, ")")) return null;
-                const split = std.mem.indexOf(u8, alt, "](") orelse return null;
-                link = url;
-                url = alt[split + 2 .. alt.len - 1];
-                alt = alt[2..split];
-            },
-            else => return null,
-        }
-        if (!isSafeImageUrl(url)) return null;
-        const path = (try resolveLocalImagePath(f, url)) orelse url;
-        try images.append(c.temp(), .{ .path = path, .alt = b.fallback(alt, std.fs.path.basename(url)), .link = link, .key = b.w.childId(key, i) });
-    }
-    if (images.items.len == 0) return null;
+    const r = img.footer;
+    if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return;
+    const caption = f.s.tr("Show in folder", "打开目录");
+    const width = 30 + try b.textWidth(c, caption, 11.5, .medium);
+    const compact = r.w < width + 66;
+    const action = rect(r.right() - (if (compact) @as(f32, 24) else width), r.y, if (compact) 24 else width, 24);
+    const id = b.keyId(img.key, "reveal");
+    const hit = try c.control(id, action, true);
+    if (hit.clicked) try f.emit(.{ .reveal_link = img.url });
+    if (hit.hovered or (hit.focused and c.focus_visible)) try c.box(action, 6, c.palette.surface_hover);
+    const ink = if (hit.hovered or hit.focused) c.palette.accent else c.palette.text_muted;
+    try c.icon(.folder_open, rect(action.x + 6, action.y + 6, 12, 12), ink);
+    if (!compact) try c.labelWeight(rect(action.x + 23, r.y, action.w - 25, 24), caption, 11.5, .medium, ink, false);
+    if (compact and hit.hovered) try b.w.tooltip(c, action, caption);
+    const label = rect(r.x + 2, r.y, @max(0, action.x - r.x - 6), 24);
+    try c.label(label, std.fs.path.basename(img.path), 11.5, c.palette.text_subtle, false);
+}
+
+fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
+    const c = f.c;
     var x = area.x;
     var y = area.y + 4;
     var line_h: f32 = 0;
     var gallery: std.ArrayList(b.image_lightbox.GalleryItem) = .empty;
     var clicked: ?usize = null;
     var row_start: usize = 0;
-    for (images.items, 0..) |*img, i| {
+    for (images, 0..) |*img, i| {
         if (f.s.images) |*cache| img.texture = try cache.get(c, img.path, .full);
-        const dims: ThumbnailSize = if (img.texture) |tex| imageDimensions(b.num(tex.original_width), b.num(tex.original_height), area.w, images.items.len > 1) else .{ .w = @min(area.w, 38.5 + try b.textWidth(c, img.alt, 12, b.weight(560))), .h = @as(f32, 28), .radius = @as(f32, 8) };
-        if (x > area.x and x + dims.w > area.right()) {
-            for (images.items[row_start..i]) |*prev| prev.box.y += (line_h - prev.box.h) / 2;
+        const dims: ThumbnailSize = if (img.texture) |tex| imageDimensions(b.num(tex.original_width), b.num(tex.original_height), area.w, images.len > 1) else .{ .w = @min(area.w, 38.5 + try b.textWidth(c, img.alt, 12, b.weight(560))), .h = 28, .radius = 8 };
+        const footer = img.texture != null and img.local and img.link.len == 0 and area.w >= 28;
+        const width = if (footer) @min(area.w, @max(dims.w, 180)) else dims.w;
+        if (x > area.x and x + width > area.right()) {
+            alignImages(images[row_start..i], line_h);
             row_start = i;
             x = area.x;
             y += line_h + 8;
             line_h = 0;
         }
         img.box = rect(x, y, dims.w, dims.h);
+        if (footer) img.footer = rect(x, img.box.bottom() + 3, width, 24);
         img.radius = dims.radius;
-        x += dims.w + 8;
-        line_h = @max(line_h, dims.h);
+        x += width + 8;
+        line_h = @max(line_h, dims.h + (if (footer) @as(f32, 27) else 0));
     }
-    for (images.items[row_start..]) |*prev| prev.box.y += (line_h - prev.box.h) / 2;
-    if (draw) for (images.items) |img| {
+    alignImages(images[row_start..], line_h);
+    if (draw) for (images) |img| {
         const hit = try c.control(img.key, img.box, true);
-        if (c.contextClick(img.key) != null) f.context_link = b.fallback(img.link, img.path);
+        if (c.contextClick(img.key) != null) f.context_link = b.fallback(img.link, img.url);
         if (img.texture) |tex| {
             if (f.s.lightbox.open and f.s.lightbox.origin_key == img.key) f.s.lightbox.origin_rect = img.box;
             if (img.link.len == 0) {
@@ -1301,14 +1379,25 @@ fn imageParagraph(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Bloc
                 }
             }
         } else {
-            try c.border(img.box, 8, if (hit.hovered and img.link.len > 0) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
+            try c.border(img.box, 8, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
             try c.icon(if (img.link.len > 0) .external_link else .image, rect(img.box.x + 10, img.box.y + 7.75, 12.5, 12.5), c.palette.icon_muted);
             try c.labelWeight(rect(img.box.x + 28.5, img.box.y, @max(0, img.box.w - 38.5), 28), img.alt, 12, b.weight(560), c.palette.text, false);
+            if (hit.clicked and img.local and img.link.len == 0) try f.emit(.{ .open_link = img.url });
         }
+        try imageFooter(f, img);
         if (hit.clicked and img.link.len > 0) try f.emit(.{ .open_link = img.link });
     };
     if (clicked) |idx| try b.image_lightbox.openAttachmentGallery(f, gallery.items, idx);
     return y - area.y + line_h + 4;
+}
+
+fn alignImages(images: []InlineImage, height: f32) void {
+    for (images) |*img| {
+        const h = if (img.footer.h > 0) img.footer.bottom() - img.box.y else img.box.h;
+        const shift = (height - h) / 2;
+        img.box.y += shift;
+        img.footer.y += shift;
+    }
 }
 
 test "Markdown thumbnail bounds preserve aspect and badge radius" {
@@ -1412,10 +1501,6 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                 }
             },
             else => {
-                if (block.kind == .paragraph) if (try imageParagraph(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw)) |ih| {
-                    y += ih + gap;
-                    continue;
-                };
                 const heading = block.kind == .heading;
                 const list = block.kind == .list_item;
                 const level = std.math.clamp(block.level, 1, 6) - 1;
@@ -1428,41 +1513,52 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
                 const line_h = size * opts.line_height;
                 const weight: b.w.FontWeight = if (!heading) .regular else if (level == 0) b.weight(650) else b.weight(620);
                 const trail = if (heading) base * ([_]f32{ 0.45, 0.40, 0.34, 0.30, 0.28, 0.28 })[level] else if (list) base * 0.35 else gap;
-                if (state != null and opts.blockSettled(block.source.end)) {
-                    var bh = std.hash.Wyhash.init(0xbf10c4);
-                    bh.update(&.{ @backingInt(block.kind), block.level, @backingInt(weight) });
-                    bh.update(std.mem.asBytes(&size));
-                    const src_end = @min(doc.source.len, block.source.end);
-                    const src_start = @min(src_end, block.source.start);
-                    bh.update(doc.source[src_start..src_end]);
-                    const ck = makeFlowCacheKey(c, flow_area.w, line_h, bh.final(), prose);
-                    const cached = lookupCachedFlow(state, block_key, ck, c.serial) orelse blk: {
-                        var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
-                        flow.capture = true;
-                        try spans(&flow, doc, block.spans, size, weight, prose, opts);
-                        try flow.layout(false);
-                        break :blk try storeCachedFlow(state, f.s.allocator, block_key, &flow, ck, c.serial);
-                    };
-                    if (cached) |cf| {
-                        const block_bounds = rect(r.x, r.y + y, r.w, cf.height);
-                        const visible = !block_bounds.intersect(c.layer.clip).isEmpty();
-                        if (draw and (visible or selectionActive(c))) {
-                            if (visible and list) try listMarker(c, block, r.x + depth, flow_area.y + cf.first_baseline, size);
-                            if (visible and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, cf.height), 1.5, c.palette.border_strong);
-                            _ = try cf.paint(f, block_key, b.keyId(block_key, "text"), flow_area, true);
+                const images = if (block.kind == .paragraph or list or block.kind == .blockquote) try collectImages(f, block_key, doc, block) else BlockImages{};
+                const show_text = images.gallery.items.len == 0 or images.has_text;
+                y += if (show_text) text_block: {
+                    if (state != null and opts.blockSettled(block.source.end)) {
+                        var bh = std.hash.Wyhash.init(0xbf10c4);
+                        bh.update(&.{ @backingInt(block.kind), block.level, @backingInt(weight) });
+                        bh.update(std.mem.asBytes(&size));
+                        const src_end = @min(doc.source.len, block.source.end);
+                        const src_start = @min(src_end, block.source.start);
+                        bh.update(doc.source[src_start..src_end]);
+                        const ck = makeFlowCacheKey(c, flow_area.w, line_h, bh.final(), prose);
+                        const cached = lookupCachedFlow(state, block_key, ck, c.serial) orelse blk: {
+                            var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
+                            flow.capture = true;
+                            try spans(&flow, doc, block.spans, size, weight, prose, opts);
+                            try flow.layout(false);
+                            break :blk try storeCachedFlow(state, f.s.allocator, block_key, &flow, ck, c.serial);
+                        };
+                        if (cached) |cf| {
+                            const block_bounds = rect(r.x, r.y + y, r.w, cf.height);
+                            const visible = !block_bounds.intersect(c.layer.clip).isEmpty();
+                            if (draw and (visible or selectionActive(c))) {
+                                if (visible and list) try listMarker(c, block, r.x + depth, flow_area.y + cf.first_baseline, size);
+                                if (visible and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, cf.height), 1.5, c.palette.border_strong);
+                                _ = try cf.paint(f, block_key, b.keyId(block_key, "text"), flow_area, true);
+                            }
+                            break :text_block cf.height;
                         }
-                        y += cf.height + trail;
-                        continue;
                     }
+                    var flow = Flow.init(f, block_key, flow_area, line_h, draw);
+                    opts.bind(&flow, block.source.start);
+                    try spans(&flow, doc, block.spans, size, weight, prose, opts);
+                    try flow.layout(false);
+                    if (draw and list) try listMarker(c, block, r.x + depth, flow.first_baseline, size);
+                    if (draw and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, flow.height), 1.5, c.palette.border_strong);
+                    try flow.paint();
+                    break :text_block flow.height;
+                } else 0;
+                if (images.gallery.items.len != 0) {
+                    if (draw and !show_text and list) try listMarker(c, block, r.x + depth, flow_area.y + size, size);
+                    const image_area = rect(flow_area.x, r.y + y, flow_area.w, 0);
+                    const ih = try imageGroup(f, images.gallery.items, image_area, draw);
+                    if (draw and block.kind == .blockquote) try c.box(rect(r.x, image_area.y, 3, ih), 1.5, c.palette.border_strong);
+                    y += ih;
                 }
-                var flow = Flow.init(f, block_key, flow_area, line_h, draw);
-                opts.bind(&flow, block.source.start);
-                try spans(&flow, doc, block.spans, size, weight, prose, opts);
-                try flow.layout(false);
-                if (draw and list) try listMarker(c, block, r.x + depth, flow.first_baseline, size);
-                if (draw and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, flow.height), 1.5, c.palette.border_strong);
-                try flow.paint();
-                y += flow.height + trail;
+                y += trail;
             },
         }
     }

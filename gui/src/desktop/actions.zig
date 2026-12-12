@@ -121,24 +121,13 @@ fn workspaceRoot(d: *D) !Str {
     return error.NoActiveProject;
 }
 
-fn openChatLink(d: *D, url: Str, mode: enum { normal, external }) !void {
-    const raw = wb.markdown_view.fileTarget(url) orelse return platform.openUrl(d.a, url);
-    const a = d.c.temp();
-    const root_path = try workspaceRoot(d);
-    var decoded: Str = std.Uri.percentDecodeInPlace(try a.dupe(u8, raw));
-    if (std.ascii.startsWithIgnoreCase(url, "file://")) {
-        if (decoded.len > 3 and decoded[0] == '/' and decoded[2] == ':') {
-            decoded = decoded[1..];
-        } else if (decoded.len > 0 and decoded[0] != '/') {
-            decoded = try std.mem.concat(a, u8, &.{ "//", decoded });
-        }
+fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
+    if (wb.markdown_view.fileTarget(url) == null) {
+        if (mode == .reveal) return error.InvalidFilePath;
+        return platform.openUrl(d.a, url);
     }
-    if (std.mem.indexOfScalar(u8, decoded, 0) != null) return error.InvalidFilePath;
-    const path = try std.fs.path.relativeAlloc(a, root_path, null, root_path, decoded);
-    for (path) |*ch| if (ch.* == '\\') {
-        ch.* = '/';
-    };
-    if (path.len == 0 or std.fs.path.isAbsolute(path) or same(path, "..") or std.mem.startsWith(u8, path, "../")) return error.FileOutsideWorkspace;
+    const path = try wb.markdown_view.workspaceFile(d.c.temp(), try workspaceRoot(d), url);
+    if (mode == .reveal) return workspaceAction(d, .{ .reveal_file = path });
     if (mode == .external) return workspaceAction(d, .{ .open_external_file = path });
     var first: usize = 0;
     var last: usize = 0;
@@ -330,6 +319,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         },
         .open_link => |s| try openChatLink(d, s, .normal),
         .open_external_link => |s| try openChatLink(d, s, .external),
+        .reveal_link => |s| try openChatLink(d, s, .reveal),
         .pick_attachments => {
             const files = try platform.selectFiles(d.a, d.window);
             defer {
@@ -1102,7 +1092,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .open_dir => |path| try d.rpc("files", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path }),
         .reveal_file => |path| {
             const root_dir = workspaceRoot(d) catch "";
-            const full = if (std.fs.path.isAbsolute(path) or root_dir.len == 0) path else try std.fs.path.join(d.c.temp(), &.{ root_dir, path });
+            const full = if (std.fs.path.isAbsolute(path) or root_dir.len == 0) path else try std.fs.path.resolveAlloc(d.c.temp(), &.{ root_dir, path });
             try platform.revealPath(d.a, full);
         },
         .open_external_file => |path| {

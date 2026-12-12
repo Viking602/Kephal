@@ -548,9 +548,9 @@ pub fn paintContextMenu(f: *b.Frame) !void {
     const menu_id = b.id("chat.ann.menu");
     if (!st.context_open and !w.popoverMounted(c, menu_id)) return;
 
-    const Action = enum { open_external, add_to_chat, copy_sel, select_all, copy_full };
-    var items_buf: [4]w.RichMenuItem = undefined;
-    var actions_buf: [4]Action = undefined;
+    const Action = enum { open_external, reveal, add_to_chat, copy_sel, select_all, copy_full };
+    var items_buf: [5]w.RichMenuItem = undefined;
+    var actions_buf: [5]Action = undefined;
     var count: usize = 0;
 
     const copy_shortcut = if (@import("builtin").os.tag == .macos) "⌘C" else "Ctrl+C";
@@ -564,6 +564,14 @@ pub fn paintContextMenu(f: *b.Frame) !void {
         };
         actions_buf[count] = .open_external;
         count += 1;
+        if (b.markdown_view.fileTarget(st.context_link.items) != null) {
+            items_buf[count] = .{
+                .label = f.s.tr("Show in folder", "打开目录"),
+                .icon = .folder_open,
+            };
+            actions_buf[count] = .reveal;
+            count += 1;
+        }
     }
 
     if (st.context_has_selection) {
@@ -623,6 +631,7 @@ pub fn paintContextMenu(f: *b.Frame) !void {
     if (!choice.changed or choice.index >= count) return;
     switch (actions_buf[choice.index]) {
         .open_external => try f.emit(.{ .open_external_link = try c.temp().dupe(u8, st.context_link.items) }),
+        .reveal => try f.emit(.{ .reveal_link = try c.temp().dupe(u8, st.context_link.items) }),
         .add_to_chat => {
             var pin_x = st.context_rel_x;
             var pin_y = st.context_rel_y;

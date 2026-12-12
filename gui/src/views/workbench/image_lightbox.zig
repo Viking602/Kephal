@@ -823,8 +823,9 @@ fn metadata(c: *b.C, image: ?Texture, size: i64) ![]const u8 {
 
 fn paintChrome(c: *b.C, lb: *LightboxState, vp: b.R, image: ?Texture, path: []const u8, title: []const u8, cy: f32) !void {
     const file = path.len > 0;
+    const is_remote = std.ascii.startsWithIgnoreCase(path, "https://");
     const has_mermaid = !file and lb.mermaid_len > 0;
-    const top_w: f32 = if (file) 153 else if (has_mermaid) 85 else 42;
+    const top_w: f32 = if (is_remote) 119 else if (file) 153 else if (has_mermaid) 85 else 42;
     const insets = if (c.window) |win| win.titlebarInsets() else b.ui.platform.TitlebarInsets{};
     const info_x = vp.x + @max(20, insets.left + 16);
     const tools = rect(vp.right() - @max(20, insets.right + 16) - top_w, vp.y + 16, top_w, 38);
@@ -834,8 +835,10 @@ fn paintChrome(c: *b.C, lb: *LightboxState, vp: b.R, image: ?Texture, path: []co
     if (file) {
         if (try chromeButton(c, lb, b.id("lightbox.copy_path"), rect(x, y, 32, 32), .copy, "")) try copyPathToClipboard(c, path);
         x += 34;
-        if (try chromeButton(c, lb, b.id("lightbox.reveal"), rect(x, y, 32, 32), .folder_open, "")) b.ui.platform.revealPath(c.temp(), path) catch {};
-        x += 34;
+        if (!is_remote) {
+            if (try chromeButton(c, lb, b.id("lightbox.reveal"), rect(x, y, 32, 32), .folder_open, "")) b.ui.platform.revealPath(c.temp(), path) catch {};
+            x += 34;
+        }
         if (try chromeButton(c, lb, b.id("lightbox.open_ext"), rect(x, y, 32, 32), .external_link, "")) b.ui.platform.openPath(c.temp(), path) catch {};
         x += 37;
         try c.box(rect(x, y + 7, 1, 18), 0, b.ui.theme.rgba(186, 178, 245, 0.24));
