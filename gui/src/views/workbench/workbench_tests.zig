@@ -2407,6 +2407,79 @@ test "RTX 5070 plan shade follows the dragged tab, renders the shared orbital ch
     try eq(pane.y, (try f.region(b.id("chat.list"))).y);
 }
 
+test "workspace image paths use the same file for the preview, default app and folder" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const resolve = b.markdown_view.workspaceFile;
+    const win = @import("builtin").os.tag == .windows;
+    const root = if (win) "C:\\project" else "/project";
+    const url = if (win) "file:///C:/project/art/图%201.PNG" else "file:///project/art/图%201.PNG";
+    try strings("art/图 1.PNG", try resolve(alloc, root, url));
+    try strings("art/图 1.PNG", try resolve(alloc, root, "./art%5C图%201.PNG#L1"));
+    try strings("art/%20.png", try resolve(alloc, root, "art/%2520.png?raw=1"));
+    try std.testing.expectError(error.FileOutsideWorkspace, resolve(alloc, root, "art%5C..%5C..%5Cprivate.png"));
+    try std.testing.expectError(error.FileOutsideWorkspace, resolve(alloc, root, "file://host/share/img.png"));
+    try std.testing.expectError(error.InvalidFilePath, resolve(alloc, root, "https://example.org/test.png"));
+}
+
+test "ordinary image links use the worktree, open the gallery and reveal the original URL" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const name = "预览 图.svg";
+    try tmp.dir.writeFile(io, .{ .sub_path = "test.PNG", .data = test_png });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const full = try std.fs.path.join(a, &.{ root, name });
+    defer a.free(full);
+    const link = "%E9%A2%84%E8%A7%88%20%E5%9B%BE.svg?size=2#preview";
+    const response = b.p.Entry{ .ID = "preview", .Seq = 1, .Kind = "assistant", .Text = "[界面预览](" ++ link ++ ")\n\n附图 [PNG](test.PNG) 和 [网页](https://example.org/test.png)\n\n- ![附图](test.PNG)" };
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.images = .init(a, io);
+    defer f.state.deinitImages(f.t.ctx.renderer.?);
+    f.t.ctx.scheduler.reduce_motion = true;
+    f.state.language = .zh_CN;
+    try f.applyData(.{ .Projects = &.{.{ .ID = "p", .Path = "another-project" }}, .Threads = &.{.{ .ID = "t", .ProjectID = "p", .Worktree = root }}, .Timeline = &.{response} });
+    try f.start();
+    const body = b.chat.entryKey("t", response);
+    const img = b.w.childId(b.w.childId(body, 0), 0);
+    // The first frame may only have a link. A late texture must reflow
+    // the already visible message, including the paragraph below it.
+    try eq(@as(f32, 28), (try f.region(img)).h);
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data =
+        \\<svg width="640" height="320" viewBox="0 0 640 320" xmlns="http://www.w3.org/2000/svg"><rect width="640" height="320" fill="#72baf2"/></svg>
+    });
+    try f.t.advance(2200);
+    const r = try f.region(img);
+    try eq(@as(f32, 480), r.w);
+    try eq(@as(f32, 240), r.h);
+    try eq(@as(usize, 2), f.state.images.?.entries.count());
+    _ = try f.region(b.w.childId(b.w.childId(body, 2), 0));
+    const text_block = try selectable(f.t.ctx, b.keyId(b.w.childId(body, 1), "text"));
+    try expect(text_block.rect.y > r.bottom());
+    const folder = b.keyId(img, "reveal");
+    try expect((try f.region(folder)).y > r.bottom());
+    try f.click(folder);
+    try strings(link, (try f.one()).reveal_link);
+    try expect(!f.state.lightbox.open);
+    try f.t.ctx.feed(.{ .context = .{ .x = r.x + 8, .y = r.y + 8 } });
+    try f.t.frame();
+    try strings(link, f.state.timeline.annotations.context_link.items);
+    try f.t.frame();
+    try f.click(b.w.childId(b.id("chat.ann.menu"), 1));
+    try strings(link, (try f.one()).reveal_link);
+    try f.t.frame();
+    try f.click(img);
+    const lb = &f.state.lightbox;
+    try expect(lb.open);
+    try strings(full, lb.path_buf[0..lb.path_len]);
+    try f.click(b.id("lightbox.close"));
+    try f.t.frame();
+    try expect(!lb.open);
+}
+
 test "draft and timeline image thumbnails open the modal, and Tab accepts workspace file mentions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

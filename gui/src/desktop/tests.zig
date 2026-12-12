@@ -1606,6 +1606,9 @@ test "default-app chat links enforce the workspace boundary before opening a fil
     ), "t");
     try t.expectError(error.FileOutsideWorkspace, actions.workAction(&d, .{ .open_external_link = "%2e%2e/outside.txt" }));
     try t.expectError(error.InvalidFilePath, actions.workAction(&d, .{ .open_external_link = "docs/a%00b.txt" }));
+    try t.expectError(error.FileOutsideWorkspace, actions.workAction(&d, .{ .reveal_link = "%2e%2e/screenshot.png" }));
+    try t.expectError(error.InvalidFilePath, actions.workAction(&d, .{ .reveal_link = "docs/a%00b.png" }));
+    try t.expectError(error.InvalidFilePath, actions.workAction(&d, .{ .reveal_link = "https://example.org/demo.png" }));
 }
 
 test "a Markdown file citation opens its decoded workspace path and selects the cited lines" {
