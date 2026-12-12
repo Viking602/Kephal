@@ -494,10 +494,12 @@ pub const AppStore = struct {
             .connection => |err| {
                 self.setOnline(err == null);
                 self.last_error = err;
+                if (err == null and item.recovery_poll) self.refresh_snapshot = true;
                 self.retry_on_poll = false;
                 self.retry_settings_on_poll = false;
             },
             .events => |batch| {
+                if (!self.connected) self.last_error = null;
                 self.retry_on_poll = false;
                 self.retry_settings_on_poll = false;
                 self.setOnline(true);
@@ -650,6 +652,26 @@ test "disconnect and reconciliation park runs and identical snapshots retain bor
     try std.testing.expectEqual(0, store.active_runs.len);
     store.setOnline(true);
     try store.applySnapshot(try p.parse(p.Snapshot, a, live), "");
+    try std.testing.expectEqual(1, store.active_runs.len);
+}
+
+test "a healthy ping during an event outage requests fresh state without dropping active work" {
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    store.setOnline(true);
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":7,"Runs":[{"ID":"running-job","State":"running"}]}
+    ), "");
+    store.refresh_snapshot = false;
+    store.retry_on_poll = true;
+    try store.consumeCompletion(&.{
+        .allocator = a,
+        .outcome = .{ .connection = null },
+        .recovery_poll = true,
+    });
+    try std.testing.expect(store.connected and store.refresh_snapshot and !store.retry_on_poll);
+    try std.testing.expectEqual(7, store.timeline_cutoff);
     try std.testing.expectEqual(1, store.active_runs.len);
 }
 

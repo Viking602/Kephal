@@ -1014,13 +1014,14 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
     if (d.store.connected) {
         if (!prev_connected and d.was_connected) {
-            d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
+            if (d.recovering) d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
             // A daemon restart drops all sessions, so terminal mode checks the list again.
             if (d.work.surface == .terminal) d.terminal_ensure = true;
             // A spawn sent before the drop gets no reply.
             d.cli_spawn_in_flight = false;
             d.work.cli_starting = false;
         }
+        d.recovering = false;
         if (!prev_connected) {
             d.was_connected = true;
             d.rpc("updater.status", null) catch {};
@@ -1129,13 +1130,18 @@ pub fn completion(ctx: ?*anyopaque, node: *const Item) void {
     }
     consume(d, node) catch |err| d.notice(@errorName(err));
 }
-fn isTransientDaemonError(err: anyerror) bool {
+pub fn isTransientDaemonError(err: anyerror) bool {
     return switch (err) {
         error.FileNotFound,
         error.ConnectionRefused,
         error.DaemonUnavailable,
         error.BrokenPipe,
         error.ConnectionResetByPeer,
+        error.PipeClosed,
+        error.PipeOpenFailed,
+        error.Timeout,
+        error.DaemonStartTimeout,
+        error.DaemonShutdownTimeout,
         error.EndOfStream,
         error.Canceled,
         => true,
@@ -1403,7 +1409,10 @@ fn consume(d: *D, node: *const Item) !void {
             if (studio_dirty and !(tern_dirty and d.work.mode == .tern)) try loadStudio(d);
             return;
         },
-        .connection => return,
+        .connection => |err| {
+            if (err != null and node.recovery_poll) d.recovery_due = true;
+            return;
+        },
         .pending => unreachable,
         .rpc => {},
     }
@@ -1484,7 +1493,7 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (same(method, "shutdown")) {
-        try d.ensure(true);
+        try d.ensure(.restart);
         return;
     }
     const bytes = result.response.value.result.bytes;

@@ -15,6 +15,9 @@ pub const Completion = struct {
     params_json: []const u8 = "",
     timeout_ms: u32 = 0,
     streaming: bool = false,
+    /// Periodic recovery signal. A successful ping here requests a snapshot
+    /// while event polling is degraded; a failed ping requests a launcher probe.
+    recovery_poll: bool = false,
     outcome: union(enum) {
         pending,
         rpc: anyerror!rpc.CallResult,
@@ -109,6 +112,34 @@ fn isBackgroundMethod(method: []const u8) bool {
 }
 
 const Lane = enum { fg, query, bg, input };
+
+const PollRetry = struct {
+    next_ms: ?i64 = null,
+    delay_ms: i64 = 1000,
+
+    // Report the loss immediately to invalidate the store. Give a restarting
+    // daemon a short head start before asking the desktop to launch anything.
+    fn failed(self: *PollRetry, now_ms: i64) enum { lost, wait, retry } {
+        const next = self.next_ms orelse {
+            self.next_ms = now_ms + 400;
+            return .lost;
+        };
+        if (now_ms < next) return .wait;
+        self.next_ms = now_ms + self.delay_ms;
+        self.delay_ms = @min(15_000, self.delay_ms * 2);
+        return .retry;
+    }
+};
+
+test "offline polls give restart a grace period, then wake an idle desktop with bounded backoff" {
+    var retry: PollRetry = .{};
+    try std.testing.expect(retry.failed(0) == .lost);
+    try std.testing.expect(retry.failed(399) == .wait);
+    for ([_]i64{ 400, 1400, 3400, 7400, 15400, 30400, 45400 }) |when| {
+        try std.testing.expect(retry.failed(when - 1) == .wait);
+        try std.testing.expect(retry.failed(when) == .retry);
+    }
+}
 
 pub const AsyncWorker = struct {
     allocator: Allocator,
@@ -323,11 +354,20 @@ pub const AsyncWorker = struct {
         item.* = .{ .allocator = self.allocator, .outcome = .{ .rpc = result } };
         self.publish(item);
     }
+    fn backendReachable(self: *AsyncWorker, err: anyerror) bool {
+        switch (err) {
+            error.DaemonUnavailable, error.ConnectionRefused, error.FileNotFound, error.Canceled => return false,
+            else => {},
+        }
+        const pong = self.client.typed(p.ConnectInfo, self.allocator, "ping", "", null, 600) catch return false;
+        defer pong.deinit();
+        return std.mem.eql(u8, pong.value.Backend, "kephal");
+    }
     fn pollLoop(self: *AsyncWorker, initial: i64) void {
         const io = self.client.io;
         var after = initial;
         var online: ?bool = null;
-        var fail_count: u32 = 0;
+        var retry: PollRetry = .{};
         var spare: ?*Completion = null;
         defer if (spare) |node| node.deinit();
         while (!self.stopping.load(.acquire)) {
@@ -346,20 +386,26 @@ pub const AsyncWorker = struct {
             // store.connected = true and dispatching snapshot/settings/probe RPCs.
             const wait_ms: i64 = if (online == true) 1000 else 1;
             const batch = self.client.events(self.allocator, .{ .After = after, .WaitMillis = wait_ms, .ClientKind = "gui" }) catch |err| {
-                if (online != false and !self.stopping.load(.acquire)) {
-                    node.outcome = .{ .connection = err };
+                if (self.stopping.load(.acquire)) return;
+                const step = retry.failed(@intCast(std.Io.Clock.awake.now(io).toMilliseconds()));
+                if (step != .wait) {
+                    // A slow or invalid events reply need not imply process loss.
+                    // Keep the cursor and use snapshots until polling works again.
+                    const alive = self.backendReachable(err);
+                    if (self.stopping.load(.acquire)) return;
+                    node.outcome = .{ .connection = if (alive) null else err };
+                    node.recovery_poll = alive or step == .retry;
+                    online = alive;
+                    // A replacement daemon may have a new database and a lower sequence.
+                    if (!alive) after = 0;
                     spare = null;
                     self.publish(node);
                 }
-                online = false;
-                fail_count +|= 1;
-                // A replacement daemon may have a new database and a lower sequence.
-                after = 0;
-                const backoff_ms: i64 = if (fail_count <= 30) 35 else 200;
+                const backoff_ms: i64 = if (online == true) 500 else if (retry.delay_ms == 1000) 35 else 200;
                 io.sleep(.fromMilliseconds(backoff_ms), .awake) catch return;
                 continue;
             };
-            fail_count = 0;
+            retry = .{};
             const events = batch.value orelse &.{};
             const requested = self.notify_on_poll.swap(false, .acq_rel);
             if (events.len != 0) {

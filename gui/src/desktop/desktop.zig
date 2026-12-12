@@ -65,6 +65,8 @@ pub const Desktop = struct {
     start_done: std.atomic.Value(bool) = .init(false),
     start_error: ?anyerror = null,
     restarting: bool = false,
+    recovery_due: bool = false,
+    recovering: bool = false,
     work: wb.WorkbenchState,
     modal: settings.SettingsState,
     pane: workspace.WorkspaceState,
@@ -470,7 +472,7 @@ pub const Desktop = struct {
     }
     pub fn connect(d: *Desktop) !void {
         d.worker = try app.worker.AsyncWorker.create(d.a, .{ .io = d.io, .data_dir = d.config.dir }, 0, wake, d.window);
-        try d.ensure(false);
+        try d.ensure(.startup);
     }
     pub fn attachEarlyWorker(d: *Desktop, worker: *app.worker.AsyncWorker, snapshot_ticket: ?u64) !void {
         d.worker = worker;
@@ -478,17 +480,19 @@ pub const Desktop = struct {
             d.store.pending_snapshot = ticket;
             d.store.refresh_snapshot = false;
         }
-        try d.ensure(false);
+        try d.ensure(.startup);
     }
-    pub fn ensure(d: *Desktop, restart: bool) !void {
-        if (d.starter != null) return;
+    const Launch = enum { startup, restart, recover };
+
+    pub fn ensure(d: *Desktop, mode: Launch) !void {
+        if (d.quit or d.starter != null) return;
         d.start_done.store(false, .release);
-        d.starter = try std.Thread.spawn(.{}, startDaemon, .{ d, restart });
+        d.starter = try std.Thread.spawn(.{}, startDaemon, .{ d, mode });
     }
-    fn startDaemon(d: *Desktop, restart: bool) void {
+    fn startDaemon(d: *Desktop, mode: Launch) void {
         d.start_error = null;
         start: {
-            if (restart) {
+            if (mode == .restart) {
                 const client: app.ipc_client.Client = .{ .io = d.io, .data_dir = d.config.dir };
                 const end = std.Io.Clock.awake.now(d.io).toMilliseconds() + 10000;
                 while (std.Io.Clock.awake.now(d.io).toMilliseconds() < end) {
@@ -500,7 +504,9 @@ pub const Desktop = struct {
                     break :start;
                 }
             }
-            app.daemon.ensureDaemonWithBuild(d.a, d.config.daemon_exe, d.config.dir, d.store.local_build) catch |err| {
+            // Reconnection must never replace a live daemon, even if it is older.
+            const build = if (mode == .recover) "" else d.store.local_build;
+            app.daemon.ensureDaemonWithBuild(d.a, d.config.daemon_exe, d.config.dir, build) catch |err| {
                 d.start_error = err;
             };
         }
@@ -528,7 +534,9 @@ pub const Desktop = struct {
             d.starter.?.join();
             d.starter = null;
             d.restarting = false;
-            if (d.start_error) |err| d.notice(@errorName(err)) else {
+            if (d.start_error) |err| {
+                if (!d.recovering and !data.isTransientDaemonError(err)) d.notice(@errorName(err));
+            } else {
                 d.store.refresh_info = true;
                 d.store.refresh_snapshot = true;
                 d.store.refresh_settings = true;
@@ -544,6 +552,13 @@ pub const Desktop = struct {
         if (d.worker) |q| {
             const before = d.store.dirty_any;
             _ = try data.drainStore(d, q);
+            // A successful poll in the same batch supersedes an earlier failure.
+            if (d.recovery_due and !d.quit and !d.store.connected and !d.restarting and d.starter == null) {
+                if (!d.recovering) d.c.requestFrame();
+                d.recovering = true;
+                d.ensure(.recover) catch |err| d.notice(@errorName(err));
+            }
+            d.recovery_due = false;
             if (before != d.store.dirty_any) d.c.requestFrame();
         }
         d.drainNotifications();
@@ -1339,9 +1354,12 @@ pub const Desktop = struct {
         d.disconnect_retry_clicked = false;
         var toast_buf: [2]w.Toast = undefined;
         var toast_count: usize = 0;
-        if (d.worker != null and !d.store.connected and d.was_connected and !d.restarting) {
+        if (d.worker != null and !d.store.connected and d.recovering and !d.restarting) {
             toast_buf[toast_count] = .{
-                .text = d.work.tr("Backend disconnected · Reconnecting…", "后端已断开 · 正在重连…"),
+                .text = if (d.was_connected)
+                    d.work.tr("Restoring backend connection…", "正在恢复后端连接…")
+                else
+                    d.work.tr("Retrying backend startup…", "正在重新启动后端…"),
                 .id = wb.id("toast.disconnect"),
                 .kind = .warning,
                 .persistent = true,
@@ -1379,7 +1397,7 @@ pub const Desktop = struct {
         if (d.disconnect_retry_clicked) {
             d.store.refresh_info = true;
             d.store.refresh_snapshot = true;
-            d.ensure(false) catch |err| d.notice(@errorName(err));
+            d.ensure(.recover) catch |err| d.notice(@errorName(err));
         }
         if (!std.meta.eql(old_item, d.pane.git.selected_item)) if (d.pane.git.selected_item) |item| {
             // PR clicks already emit .github_select_pr; only trigger detail fetch for Issues here.

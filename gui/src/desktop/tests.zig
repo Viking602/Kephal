@@ -1173,7 +1173,7 @@ fn waitFor(d: *D, condition: Condition, old_pid: u32) !void {
     while (std.Io.Clock.awake.now(t.io).toMilliseconds() < deadline) {
         try d.drain();
         const done = switch (condition) {
-            .online => d.store.daemon_pid != null and d.store.snapshot != null and d.starter == null,
+            .online => d.store.connected and d.store.daemon_pid != null and d.store.snapshot != null and d.starter == null,
             .pi_fixture, .pi_updated => blk: {
                 const expected = if (condition == .pi_fixture) "1.8.0" else "1.10.0";
                 for (d.catalog.runtimes) |rt| {
@@ -1214,7 +1214,7 @@ fn waitFor(d: *D, condition: Condition, old_pid: u32) !void {
                 } else false;
                 break :blk state.value.settings.cli_terminal.program_resume == false and exists == (condition == .cli_and_provider_saved);
             },
-            .restarted => d.store.daemon_pid != null and d.store.daemon_pid.? != old_pid and !d.restarting and d.store.connected,
+            .restarted => d.store.daemon_pid != null and d.store.daemon_pid.? != old_pid and !d.restarting and d.store.connected and d.starter == null,
         };
         if (done) return;
         try t.io.sleep(.fromMilliseconds(10), .awake);
@@ -1233,6 +1233,44 @@ fn shutdownFixture(client: root.app.Client) void {
     stop.deinit();
     if (waiter) |*w| w.wait(10000);
 }
+fn fixtureDaemon() []const u8 {
+    if (std.c.getenv("KEPHAL_TEST_DAEMON_EXE")) |env| return std.mem.span(env);
+    return if (builtin.os.tag == .windows) "../bin/kephal.exe" else "../bin/kephal";
+}
+
+test "desktop recovers after a failed initial launch and an unexpected backend exit without manual retry" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(base);
+    const dir = try std.fs.path.join(t.allocator, &.{ base, "data" });
+    defer t.allocator.free(dir);
+    const name = if (builtin.os.tag == .windows) "recover.exe" else "recover";
+    const exe = try std.fs.path.join(t.allocator, &.{ base, name });
+    defer t.allocator.free(exe);
+    const client = root.app.Client{ .data_dir = dir, .io = t.io };
+    defer shutdownFixture(client);
+    var d = try D.init(t.allocator, t.io, .{ .dir = dir, .daemon_exe = exe }, null);
+    defer d.deinit();
+    d.bind(null);
+    try d.connect();
+    const deadline = std.Io.Clock.awake.now(t.io).toMilliseconds() + 5000;
+    while (!d.recovering or d.starter != null) {
+        if (std.Io.Clock.awake.now(t.io).toMilliseconds() >= deadline) return error.NoAutomaticRetry;
+        try d.drain();
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try t.expect(!d.store.connected and !d.was_connected);
+    try std.Io.Dir.cwd().copyFile(fixtureDaemon(), tmp.dir, name, t.io, .{});
+    try waitFor(&d, .online, 0);
+    try t.expect(!d.recovering);
+    const old = d.store.daemon_pid.?;
+    shutdownFixture(client);
+    try waitFor(&d, .restarted, old);
+    try t.expect(!d.recovering);
+    std.debug.print("Recovered cold start and backend loss (PID {d} -> {d})\n", .{ old, d.store.daemon_pid.? });
+}
+
 test "Isolated desktop daemon round trips and active backend replacement" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1266,12 +1304,7 @@ test "Isolated desktop daemon round trips and active backend replacement" {
     defer a.free(base);
     const dir = try std.fs.path.join(a, &.{ base, "data" });
     defer a.free(dir);
-    const src_exe = if (std.c.getenv("KEPHAL_TEST_DAEMON_EXE")) |env|
-        std.mem.span(env)
-    else if (builtin.os.tag == .windows)
-        "../bin/kephal.exe"
-    else
-        "../bin/kephal";
+    const src_exe = fixtureDaemon();
     const dst_exe = if (builtin.os.tag == .windows) "fixture.exe" else "fixture";
     try std.Io.Dir.cwd().copyFile(src_exe, tmp.dir, dst_exe, io, .{});
     const exe = try tmp.dir.realPathFileAlloc(io, dst_exe, a);
