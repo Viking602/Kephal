@@ -780,7 +780,7 @@ pub const Window = struct {
     monitor: w.HMONITOR = null,
     appearance_changed: bool = true,
     in_live_resize: bool = false,
-    app_icon: w.HICON = null,
+    app_icons: [2]w.HICON = .{ null, null },
     pending_show: enum { none, normal, maximized } = .none,
 
     pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
@@ -870,16 +870,16 @@ pub const Window = struct {
         _ = w.ShowWindow(self.hwnd, if (pending == .maximized) w.SW_SHOWMAXIMIZED else w.SW_SHOW);
     }
     pub fn close(self: *Window) void {
-        if (self.app_icon != null) {
-            _ = w.DestroyIcon(self.app_icon);
-            self.app_icon = null;
-        }
         if (self.timer != null) _ = w.CloseHandle(self.timer);
         if (self.hwnd != null) {
             _ = w.SetWindowLongPtrW(self.hwnd, w.GWLP_USERDATA, 0);
             _ = w.DestroyWindow(self.hwnd);
         }
         self.hwnd = null;
+        for (&self.app_icons) |*slot| {
+            if (slot.* != null) _ = w.DestroyIcon(slot.*);
+            slot.* = null;
+        }
     }
     pub fn size(self: *const Window) ui.Size {
         if (self.hwnd == null or self.isMinimized()) return .{ .w = 0, .h = 0 };
@@ -967,8 +967,15 @@ pub const Window = struct {
         return self.in_live_resize;
     }
     pub fn setBackgroundDark(_: *Window, _: bool) void {}
-    pub fn setAppIcon(self: *Window, rgba: []const u8, width: u32, height: u32) void {
-        if (self.hwnd == null or width == 0 or height == 0) return;
+    pub fn iconSize(self: *const Window, small: bool) u16 {
+        const px = w.GetSystemMetricsForDpi(if (small) w.SM_CXSMICON else w.SM_CXICON, self.dpi);
+        return @intCast(std.math.clamp(px, 16, 256));
+    }
+
+    pub fn setWindowIcon(self: *Window, rgba: []const u8, size_px: u16, small: bool) void {
+        if (self.hwnd == null or size_px == 0 or size_px > 256) return;
+        const width: u32 = size_px;
+        const height: u32 = size_px;
         const count = @as(usize, width) * @as(usize, height);
         if (rgba.len < count * 4) return;
         var bi = std.mem.zeroes(w.BITMAPV5HEADER);
@@ -989,23 +996,31 @@ pub const Window = struct {
         if (color_bmp == null or bits == null) return;
         defer _ = w.DeleteObject(color_bmp);
         const dst: [*]u8 = @ptrCast(bits.?);
+        // The shell can draw the monochrome AND mask when it scales an
+        // HICON. Its rows are WORD aligned, most significant pixel first.
+        const stride = ((width + 15) / 16) * 2;
+        var mask: [256 * 32]u8 = @splat(0);
         for (0..count) |i| {
             const o = i * 4;
             dst[o + 0] = rgba[o + 2];
             dst[o + 1] = rgba[o + 1];
             dst[o + 2] = rgba[o + 0];
             dst[o + 3] = rgba[o + 3];
+            if (rgba[o + 3] == 0) {
+                const x = i % width;
+                mask[(i / width) * stride + x / 8] |= @as(u8, 0x80) >> @intCast(x % 8);
+            }
         }
-        const mask_bmp = w.CreateBitmap(@intCast(width), @intCast(height), 1, 1, null);
+        const mask_bmp = w.CreateBitmap(@intCast(width), @intCast(height), 1, 1, &mask);
         if (mask_bmp == null) return;
         defer _ = w.DeleteObject(mask_bmp);
         var info = w.ICONINFO{ .fIcon = 1, .xHotspot = 0, .yHotspot = 0, .hbmMask = mask_bmp, .hbmColor = color_bmp };
         const icon = w.CreateIconIndirect(&info);
         if (icon == null) return;
-        _ = w.SendMessageW(self.hwnd, w.WM_SETICON, w.ICON_BIG, @intCast(@intFromPtr(icon)));
-        _ = w.SendMessageW(self.hwnd, w.WM_SETICON, w.ICON_SMALL, @intCast(@intFromPtr(icon)));
-        if (self.app_icon != null) _ = w.DestroyIcon(self.app_icon);
-        self.app_icon = icon;
+        const slot = &self.app_icons[@intFromBool(small)];
+        _ = w.SendMessageW(self.hwnd, w.WM_SETICON, if (small) w.ICON_SMALL else w.ICON_BIG, @intCast(@intFromPtr(icon)));
+        if (slot.* != null) _ = w.DestroyIcon(slot.*);
+        slot.* = icon;
     }
     pub fn refreshRate(self: *const Window) u32 {
         return self.refresh_hz;
@@ -1454,6 +1469,41 @@ pub const Window = struct {
         return 0;
     }
 };
+
+test "window icons have separate native sizes and transparent corners in the shell mask" {
+    const Probe = struct {
+        fn onEvent(_: *anyopaque, _: ui.Event) void {}
+    };
+    var probe = Probe{};
+    var window: Window = undefined;
+    try window.open(&probe, Probe.onEvent, true);
+    defer window.close();
+    for ([_]bool{ false, true }) |small| {
+        const px = window.iconSize(small);
+        const rgba = try std.testing.allocator.alloc(u8, @as(usize, px) * px * 4);
+        defer std.testing.allocator.free(rgba);
+        @memset(rgba, 255);
+        @memset(rgba[0..4], 0);
+        @memset(rgba[rgba.len - 4 ..], 0);
+        window.setWindowIcon(rgba, px, small);
+        const icon = window.app_icons[@intFromBool(small)];
+        try std.testing.expect(icon != null);
+        try std.testing.expectEqual(@intFromPtr(icon), @as(usize, @intCast(w.SendMessageW(window.hwnd, w.WM_GETICON, if (small) w.ICON_SMALL else w.ICON_BIG, 0))));
+        var info: w.ICONINFO = undefined;
+        try std.testing.expect(w.GetIconInfo(icon, &info) != 0);
+        defer _ = w.DeleteObject(info.hbmColor);
+        defer _ = w.DeleteObject(info.hbmMask);
+        var bitmap: w.BITMAP = undefined;
+        try std.testing.expect(w.GetObjectW(info.hbmMask, @sizeOf(w.BITMAP), &bitmap) != 0);
+        try std.testing.expectEqual(px, bitmap.bmWidth);
+        const stride: usize = @intCast(bitmap.bmWidthBytes);
+        var mask: [256 * 32]u8 = undefined;
+        try std.testing.expectEqual(@as(c_long, @intCast(stride * px)), w.GetBitmapBits(info.hbmMask, mask.len, &mask));
+        try std.testing.expectEqual(0x80, mask[0]);
+        try std.testing.expectEqual(0, mask[stride]);
+        try std.testing.expectEqual(@as(u8, 0x80) >> @intCast((px - 1) % 8), mask[(px - 1) * stride + (px - 1) / 8]);
+    }
+}
 
 test "Win32 UTF-16, composition lifecycle, wheel and posted wake dispatch" {
     const Probe = struct {

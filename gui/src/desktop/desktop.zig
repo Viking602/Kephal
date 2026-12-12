@@ -130,7 +130,7 @@ pub const Desktop = struct {
     new_perm_mode: Str = "",
     new_service_tier: Str = "",
     new_orchestrator: ?app.protocol.OrchestratorConfig = null,
-    last_app_icon_key: ?u8 = null,
+    last_app_icon_key: ?u32 = null,
     pub fn init(a: std.mem.Allocator, io: std.Io, config: Config, renderer: ?*draw.vk.Renderer) !Desktop {
         var prefs = if (config.persist)
             (app.prefs.load(a, io, config.dir) catch try app.protocol.parse(app.prefs.Prefs, a, "{}"))
@@ -817,22 +817,28 @@ pub const Desktop = struct {
         return pal.accent;
     }
     fn syncAppIcon(d: *Desktop, wnd: *Window, pal: ui.theme.Palette) void {
-        const key: u8 = (@as(u8, @intFromEnum(pal.preset)) << 1) | @intFromBool(pal.dark);
+        const windows = @import("builtin").os.tag == .windows;
+        const dpi: u32 = if (windows) wnd.dpi else 0;
+        const key = (dpi << 8) | (@as(u32, @backingInt(pal.preset)) << 1) | @intFromBool(pal.dark);
         if (d.last_app_icon_key == key) return;
+        // Task Manager reads the small window icon independently of the
+        // executable icon. Rasterize at both native sizes, including on DPI changes.
+        for (0..if (windows) @as(usize, 2) else 1) |index| {
+            const small = index == 1;
+            const icon_size: u16 = if (windows) wnd.iconSize(small) else 256;
+            const rgba = rich.kephal_brand.rasterizeAppIcon(
+                d.a,
+                icon_size,
+                colorToRgb(brandAccent(pal)),
+                colorToRgb(pal.canvas),
+                colorToRgb(pal.bg2),
+                pal.dark,
+                @import("builtin").os.tag == .macos,
+            ) catch return;
+            defer d.a.free(rgba);
+            if (windows) wnd.setWindowIcon(rgba, icon_size, small) else wnd.setAppIcon(rgba, icon_size, icon_size);
+        }
         d.last_app_icon_key = key;
-        const is_macos = @import("builtin").os.tag == .macos;
-        const icon_size: u16 = 256;
-        const rgba = rich.kephal_brand.rasterizeAppIcon(
-            d.a,
-            icon_size,
-            colorToRgb(brandAccent(pal)),
-            colorToRgb(pal.canvas),
-            colorToRgb(pal.bg2),
-            pal.dark,
-            is_macos,
-        ) catch return;
-        defer d.a.free(rgba);
-        wnd.setAppIcon(rgba, icon_size, icon_size);
     }
     pub fn overlay(d: *Desktop) bool {
         return d.work.lightbox.open or d.modal.open or d.modal.palette.open or d.modal.picker.open;
