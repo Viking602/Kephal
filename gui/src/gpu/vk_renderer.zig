@@ -507,6 +507,42 @@ pub const Renderer = struct {
         return handle;
     }
 
+    // The cutout of an outer shadow, and the unfilled center of an outline,
+    // contribute exactly zero under source-over. Keep corners and the AA fringe.
+    fn transparentCenter(list: *const VkDrawList, b: *const VkBatch) ?VkScissor {
+        if (b.count != 1 or b.effect_id != 0 or b.flags != 0 or (b.classes != 8 and b.classes != 4)) return null;
+        const i = &@as([*]align(1) const Instance, @ptrCast(list.instances.?))[b.start];
+        if (i.transform0[3] != 0 or i.params[1] != 0) return null;
+        const shadow = b.classes == 8;
+        if (shadow) {
+            if (i.params[0] != 1) return null;
+        } else if (i.params[0] != 0 or i.params[2] != 0 or i.color[3] != 0) return null;
+        const q = if (shadow) i.uv else i.rect;
+        var radius: f32 = 0;
+        var width: f32 = 0;
+        for (0..4) |j| {
+            radius = @max(radius, @abs(i.inner[j]), @abs(i.radii[j]));
+            if (!shadow) width = @max(width, @abs(i.uv[j]));
+        }
+        const pad = width + radius + 2;
+        if (q[2] <= 2 * pad or q[3] <= 2 * pad) return null;
+        return .{
+            .left = @intFromFloat(@ceil(q[0] + pad)),
+            .top = @intFromFloat(@ceil(q[1] + pad)),
+            .right = @intFromFloat(@floor(q[0] + q[2] - pad)),
+            .bottom = @intFromFloat(@floor(q[1] + q[3] - pad)),
+        };
+    }
+    fn drawBatch(r: *Renderer, b: *const VkBatch, hit: VkScissor, previous: *VkScissor) void {
+        const d = &r.backend.device.d;
+        if (!std.meta.eql(hit, previous.*)) {
+            d.vkCmdSetScissor(r.cb, 0, 1, &hit.rect());
+            previous.* = hit;
+        }
+        d.vkCmdDraw(r.cb, 4, b.count, 0, b.start);
+        r.current.draw_calls += 1;
+        r.current.instances += b.count;
+    }
     fn drawBuilt(r: *Renderer, im: *Image, list: *const VkDrawList, areas: []const VkScissor, mode: ClearMode, foreground: bool) !void {
         if (im.width != list.width or im.height != list.height) return error.ExtentMismatch;
         const full = VkScissor.full(list.width, list.height);
@@ -607,16 +643,22 @@ pub const Renderer = struct {
                 prev_set = batch;
             }
             if (b.flags & 8 != 0) r.bind(r.shaders.main_layout, 1, try r.shaderSet(b, uniforms));
+            const center = if (foreground) transparentCenter(list, b) else null;
             for (areas) |a| {
                 const hit = sc.intersect(a);
                 if (hit.empty()) continue;
-                if (!std.meta.eql(hit, prev_scissor)) {
-                    d.vkCmdSetScissor(r.cb, 0, 1, &hit.rect());
-                    prev_scissor = hit;
+                if (center) |inside| {
+                    const skip = hit.intersect(inside);
+                    if (std.meta.eql(skip, hit)) continue;
+                    // Only split when the avoided fragment work pays for the extra draws.
+                    if (skip.large()) {
+                        for (hit.outside(skip)) |strip| {
+                            if (!strip.empty()) r.drawBatch(b, strip, &prev_scissor);
+                        }
+                        continue;
+                    }
                 }
-                d.vkCmdDraw(r.cb, 4, b.count, 0, b.start);
-                r.current.draw_calls += 1;
-                r.current.instances += b.count;
+                r.drawBatch(b, hit, &prev_scissor);
             }
         }
     }

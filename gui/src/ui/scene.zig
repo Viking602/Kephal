@@ -1101,6 +1101,31 @@ test "foreground restores translucent pixels in place across disjoint changes an
     }
 }
 
+test "hollow foreground skips only transparent centers with asymmetric outlines and offset shadows" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 530, 300, 1);
+    defer r.close();
+    const ref = try R.open(null, 530, 300, 1);
+    defer ref.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    for (0..9) |frame| {
+        var s = Scene.init(a, 530, 300, .{ 0.2, 0.3, 0.5, 1 });
+        defer s.deinit();
+        try s.box(.{ 30, 22, 265, 238 }, 10, .{ 0.9, 0.4, 0.1, 0.62 });
+        s.scroll_base = s.items.items.len;
+        const y = 50.5 - number(frame) * 8.25;
+        const q: Rect = .{ 18.25, y, 474.5, 185 };
+        try s.shadow(.{ 26.5, y + 9.5, 474.5, 185 }, 16, .{ 0.1, 0.2, 0.7, 0.8 }, 12, q, frame == 3);
+        try s.border(q, 16, .{ 1, 0.1, 0.4, if (frame == 4) 0.5 else 0 }, .{ 0.1, 0.9, 0.3, 0.9 }, .{ 2, 8, 1.5, 4 }, frame == 5);
+        if (frame == 6) s.transformLast(.{ 0.9, 0.1, 1 }, .{ 0, 1, 0 });
+        if (frame >= 7) try s.backdropGlass(.{ 30, 155, 420, 100 }, 12, theme.palette(.spring_missive, false), 1);
+        _ = try s.render(r, &c, false);
+        if (frame == 1) try std.testing.expectEqual(8, r.stats.instances);
+        try expectWholePixels(&s, r, ref);
+    }
+}
+
 test "rounded scroll masks reuse exact pixel phases and respect viewport and ancestor edges" {
     const a = std.testing.allocator;
     const r = try R.open(null, 320, 240, 1);
