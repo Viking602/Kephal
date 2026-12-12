@@ -10,10 +10,7 @@ const id = m.id;
 const alpha = ui.theme.withAlpha;
 
 fn tokenCount(f: *m.Frame, count: i64) !m.Str {
-    const n: f64 = @floatFromInt(@max(0, count));
-    if (n >= 1e6) return f.fmt("{d:.1}M", .{n / 1e6});
-    if (n >= 1e3) return f.fmt("{d:.1}K", .{n / 1e3});
-    return f.fmt("{d}", .{@max(0, count)});
+    return @import("app").i18n.compactTokens(f.c.temp(), @intCast(@max(0, count)), f.s.language(), "K");
 }
 
 fn cacheHitRate(in_tok: i64, cache_read: i64, cache_write: i64) ?f64 {
@@ -363,7 +360,10 @@ pub fn paint(p: *Pane) !void {
     if (days.len == 0) {
         var windows: std.ArrayList(m.Str) = .empty;
         for (s.data.usage, [_]m.Str{ s.local("Today", "今日"), s.local("7 days", "近 7 天"), s.local("30 days", "近 30 天") }) |summary, period| {
-            if (summary) |v| try windows.append(c.temp(), try f.fmt("{s}  {d} {s}{s}", .{ period, v.tokens, s.local("tokens", "令牌"), if (v.cost_usd) |cost| try f.fmt(" · ${d:.2}", .{cost}) else "" }));
+            if (summary) |v| {
+                const count = try @import("app").i18n.compactTokens(c.temp(), v.tokens, s.language(), "K");
+                try windows.append(c.temp(), try f.fmt("{s}  {s} {s}{s}", .{ period, count, s.local("tokens", "令牌"), if (v.cost_usd) |cost| try f.fmt(" · ${d:.2}", .{cost}) else "" }));
+            }
         }
         if (windows.items.len > 0) try p.note(try std.mem.join(c.temp(), "     ·     ", windows.items));
     }

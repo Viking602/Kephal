@@ -1323,7 +1323,7 @@ test "RTX 5070 Usage renders quota dials, a seven-day reset schedule, telemetry 
     const rolling = try labelBounds(a, "5h 窗口", .{ .px = 12, .weight = .medium }, null);
     try t.expect(weekly.y > today.bottom() and rolling.y > weekly.bottom());
     const titles = [_]m.Str{ "累计令牌", "已完成回合", "平均速率", "活跃项目" };
-    const values = [_]m.Str{ "12.3K", "30", "42.5 tok/s", "3" };
+    const values = [_]m.Str{ "1.23万", "30", "42.5 tok/s", "3" };
     var prev_x: f32 = 0;
     for (titles, values) |title, value| {
         const heading = try labelBounds(a, title, .{ .px = 11.5, .weight = w.numericWeight(540) }, null);

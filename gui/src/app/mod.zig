@@ -9,5 +9,6 @@ pub const Client = ipc_client.Client;
 pub const AsyncWorker = ipc_client.AsyncWorker;
 pub const AppStore = store.AppStore;
 test {
+    _ = i18n;
     _ = @import("app_tests.zig");
 }

@@ -6,6 +6,41 @@ pub const Language = enum {
         return if (std.mem.eql(u8, value, "en")) .en else .zh_CN;
     }
 };
+
+/// Compact usage totals only. Context limits, rates and chart calculations
+/// retain their native units. Round once, using integer hundredths in Chinese.
+pub fn compactTokens(a: std.mem.Allocator, n: u64, language: Language, comptime kilo: []const u8) ![]const u8 {
+    if (language == .en) {
+        const value: f64 = @floatFromInt(n);
+        if (n >= 1_000_000) return std.fmt.allocPrint(a, "{d:.1}M", .{value / 1e6});
+        if (n >= 1_000) return std.fmt.allocPrint(a, "{d:.1}" ++ kilo, .{value / 1e3});
+    } else if (n >= 10_000) {
+        // Promote a rounded 10000万 to 1亿, including just below the boundary.
+        const large = n >= 100_000_000 - 50;
+        const unit: u64 = if (large) 1_000_000 else 100;
+        const suffix: []const u8 = if (large) "亿" else "万";
+        const hundredths = n / unit + @as(u64, @intFromBool(n % unit >= unit / 2));
+        const whole = hundredths / 100;
+        const fraction = hundredths % 100;
+        if (fraction == 0) return std.fmt.allocPrint(a, "{d}{s}", .{ whole, suffix });
+        if (fraction % 10 == 0) return std.fmt.allocPrint(a, "{d}.{d}{s}", .{ whole, fraction / 10, suffix });
+        return std.fmt.allocPrint(a, "{d}.{d:0>2}{s}", .{ whole, fraction, suffix });
+    }
+    return std.fmt.allocPrint(a, "{d}", .{n});
+}
+
+test "token totals localize at ten thousand and a hundred million without double rounding" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u64{ 0, 9999, 10_000, 12_345, 478_700, 1_800_000, 99_999_949, 99_999_950, 100_000_000, 4_001_700_000 }, [_][]const u8{ "0", "9999", "1万", "1.23万", "47.87万", "180万", "9999.99万", "1亿", "1亿", "40.02亿" }) |n, expected| {
+        try std.testing.expectEqualStrings(expected, try compactTokens(a, n, .zh_CN, "K"));
+    }
+    try std.testing.expectEqualStrings("12.3K", try compactTokens(a, 12345, .en, "K"));
+    try std.testing.expectEqualStrings("1.7k", try compactTokens(a, 1680, .en, "k"));
+    try std.testing.expectEqualStrings("4001.7M", try compactTokens(a, 4_001_700_000, .en, "K"));
+}
+
 const Pair = struct { en: []const u8, zh_CN: []const u8 };
 const catalog = .{
     .chat = Pair{ .en = "Chat", .zh_CN = "对话" },

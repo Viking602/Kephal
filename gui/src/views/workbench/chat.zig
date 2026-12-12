@@ -913,6 +913,9 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     if (live) {
         header.expandable = body.len > 0;
         for (body) |g| {
+            // A finished assistant step can still be followed by tools. Keep
+            // the receipt out of both measurement and paint until the run ends.
+            _ = s.usage.remove(g.start);
             header.calls += g.calls;
             header.edits += g.edits;
             header.notes += g.notes;
@@ -952,11 +955,15 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
     var first_time: ?i64 = null;
     var last_time: ?i64 = null;
     var final: ?usize = null;
+    var receipt: ?usize = null;
     var steered = false;
     for (body, 0..) |g, i| {
         const e = entries[g.start];
         if (inputEntry(e)) steered = true;
-        if (b.same(e.Kind, "assistant")) final = i;
+        if (b.same(e.Kind, "assistant")) {
+            final = i;
+            if (s.usage.fetchRemove(g.start)) |usage| receipt = usage.value;
+        }
         header.calls += g.calls;
         header.edits += g.edits;
         header.notes += g.notes;
@@ -969,7 +976,10 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
         }
     }
     if (duration == 0 and first_time != null and last_time != null) duration = @max(0, last_time.? - first_time.?);
-    if (duration == 0 and final != null) if (s.usage.get(body[final.?].start)) |i| {
+    // Some providers send cumulative usage before the last assistant
+    // message. Publish only the latest report below the final reply.
+    if (receipt) |i| try s.usage.put(a, body[final.?].start, i);
+    if (duration == 0) if (receipt) |i| {
         const usage = try tools.payload(f.c.temp(), entries[i].Text);
         duration = @intCast(@min(tools.number(usage.args, &.{ "duration_ms", "durationMs" }), std.math.maxInt(i64) / 1000) * 1000);
     };
@@ -1627,19 +1637,6 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const timed = g.live or g.duration_us > 0;
     const label = if (timed) try timeLabel(f, seconds, if (g.live) "Working for" else "Worked for", "已工作") else if (g.calls > 0) try countLabel(f, .tools, g.calls) else if (g.notes > 0) try countLabel(f, .thoughts, g.notes) else f.s.tr("Worked", "已工作");
     var right_edge = r.right();
-    if (g.live) {
-        const tel = try b.computeSessionTelemetry(f);
-        if (tel.tok_per_sec >= 1) {
-            const tps = try std.fmt.allocPrint(c.temp(), "{d:.0} tok/s", .{tel.tok_per_sec});
-            const tw = 14 + try b.textWidth(c, tps, 10.5, .medium);
-            if (right_edge - tw > r.x + 160) {
-                const pill = rect(right_edge - tw, r.y + 4, tw, 18);
-                try c.box(pill, 9, b.ui.theme.withAlpha(p.run_accent, 0.13));
-                try c.labelStyled(pill, tps, .{ .px = 10.5, .weight = .medium, .align_x = .center, .color = p.run_accent });
-                right_edge = pill.x - 6;
-            }
-        }
-    }
     if (!g.live and g.subagents.total > 0) {
         const available = try subagentChip(f, b.keyId(g.key, "subagents"), rect(r.x, head.y, right_edge - r.x, 26), g.subagents);
         right_edge = available.right();
@@ -2264,11 +2261,6 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     return head.h + 2 + height;
 }
 
-fn tokenCount(a: std.mem.Allocator, n: usize) ![]const u8 {
-    if (n >= 1_000_000) return std.fmt.allocPrint(a, "{d:.1}M", .{@as(f64, @floatFromInt(n)) / 1_000_000});
-    return if (n < 1000) std.fmt.allocPrint(a, "{d}", .{n}) else std.fmt.allocPrint(a, "{d:.1}k", .{@as(f64, @floatFromInt(n)) / 1000});
-}
-
 const UsageLine = struct {
     area: b.R,
     x: f32,
@@ -2330,8 +2322,8 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
         try line.part(c, tps, 11, .medium, p.text_muted, null, true);
     }
     var parts: std.ArrayList([]const u8) = .empty;
-    if (out_tok > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ f.s.tr("Output", "输出"), try tokenCount(a, out_tok) }));
-    if (total > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s} tok", .{ f.s.tr("Total", "总计"), try tokenCount(a, total) }));
+    if (out_tok > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ f.s.tr("Output", "输出"), try b.app.i18n.compactTokens(a, out_tok, f.s.language, "k") }));
+    if (total > 0) try parts.append(a, try std.fmt.allocPrint(a, "{s} {s} tok", .{ f.s.tr("Total", "总计"), try b.app.i18n.compactTokens(a, total, f.s.language, "k") }));
     if (seconds > 0) try parts.append(a, try std.fmt.allocPrint(a, "{d:.1}s", .{seconds}));
     for (parts.items) |part| {
         const txt = if (line.x > r.x) try std.mem.concat(a, u8, &.{ "· ", part }) else part;

@@ -175,6 +175,46 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
     }
     try expect(total_blur_passes > 0);
 }
+test "sidebar keeps mixed-script title glyphs, ink and ellipsis fixed on hover and selection" {
+    const ts = [_]b.p.Thread{
+        .{ .ID = "t", .ProjectID = "p", .Title = "修复Agent版本与登录信息异常以及后续问题跟进和验收" },
+        .{ .ID = "next", .ProjectID = "p", .Title = "other" },
+    };
+    for ([_]f32{ 1, 1.5 }) |scale| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        f.t.scale = scale;
+        f.state.language = .zh_CN;
+        f.t.ctx.scheduler.reduce_motion = true;
+        const snap = b.p.Snapshot{ .Projects = &projects, .Threads = &ts };
+        try f.applyData(snap);
+        try f.start();
+        const tile = try f.region(b.keyId(b.id("sidebar.row"), "t"));
+        var expected: ?u64 = null;
+        for (0..4) |step| {
+            if (step == 2) {
+                try f.store.select("p", "next");
+                const json = try std.json.Stringify.valueAlloc(a, snap, .{});
+                defer a.free(json);
+                try f.store.applySnapshot(try b.p.parse(b.p.Snapshot, a, json), "next");
+            }
+            if (step == 1 or step == 2) try f.t.moveMouse(tile.x + 50, tile.y + 5) else try f.t.moveMouse(0, 0);
+            try f.t.advance(32);
+            var hash = std.hash.Wyhash.init(0);
+            var glyphs: usize = 0;
+            for (f.t.ctx.scene.items.items) |item| {
+                const q = item.i.rect;
+                const x = (q[0] + q[2] / 2) / scale;
+                const y = (q[1] + q[3] / 2) / scale;
+                if (item.i.params[0] != 2 or y < tile.y or y >= tile.bottom() or x < tile.x + 36 or x >= tile.right() - 46) continue;
+                hash.update(std.mem.asBytes(&item.i));
+                glyphs += 1;
+            }
+            try expect(glyphs > 6);
+            if (expected) |ink| try eq(ink, hash.final()) else expected = hash.final();
+        }
+    }
+}
 test "session reveal retains the backdrop through rapid switches and matches a full repaint" {
     for ([_]f32{ 1, 1.5 }, [_]bool{ false, true }) |scale, dark| {
         var f = try Fixture.init();
@@ -2259,6 +2299,41 @@ const interleaved = [_]b.p.Entry{
     .{ .Seq = 7, .RunID = "run", .Kind = "usage", .Text = "{\"input_tokens\":1200,\"output_tokens\":480}" },
 };
 
+test "usage is shown below the reply only once the run has finished" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    f.t.ctx.scheduler.reduce_motion = true;
+    const timeline = [_]b.p.Entry{
+        .{ .Seq = 1, .RunID = "run", .Kind = "assistant", .Text = "需要检查一下", .Status = "completed", .EndedAt = "2026-12-01T01:00:04Z" },
+        .{ .Seq = 2, .RunID = "run", .Kind = "usage", .Text = "{\"output_tokens\":480,\"total_tokens\":1800000,\"duration_ms\":4000}" },
+    };
+    try f.apply(&timeline, true, &.{});
+    try f.start();
+    try eq(0, f.state.timeline.usage.count());
+    const key = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
+    const header = try f.region(key);
+    try std.testing.expectError(error.MissingRenderedGlyph, expectLabel(&f, header, "tok/s", 10.5, .medium));
+    try f.apply(&timeline, false, &.{});
+    try f.t.advance(500);
+    try eq(1, f.state.timeline.usage.count());
+    const reply = rowRect(&f, f.state.timeline.segments.items.len - 1);
+    const spec = b.ui.text.FontSpec{ .px = 11, .weight = .medium, .tnum = true };
+    try expectShapedLabel(&f, reply, "120 tok/s", spec);
+    try expectShapedLabel(&f, reply, "总计 180万 tok", spec);
+
+    const later = timeline ++ [_]b.p.Entry{
+        .{ .Seq = 3, .RunID = "run", .Kind = "assistant", .Text = "继续检查" },
+        .{ .Seq = 4, .RunID = "run", .Kind = "usage", .Text = "{\"output_tokens\":950,\"total_tokens\":2000000}" },
+        .{ .Seq = 5, .RunID = "run", .Kind = "assistant", .Text = "已经完成" },
+    };
+    try f.apply(&later, false, &.{});
+    try f.t.advance(500);
+    try eq(1, f.state.timeline.usage.count());
+    try eq(3, f.state.timeline.usage.get(4).?);
+    try expectShapedLabel(&f, rowRect(&f, f.state.timeline.segments.items.len - 1), "总计 200万 tok", spec);
+}
+
 test "RTX 5070 live reasoning merges full notes and stays expanded between independent tool disclosures" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -2347,7 +2422,7 @@ test "RTX 5070 settled receipt reveals default-open reasoning and separate tool 
     try expect(f.state.timeline.segments.items[1].omit_avatar);
     const reply = rowRect(&f, 1);
     try expectLabel(&f, rect(reply.x, reply.y, reply.w, 26), "reply", 15, .semibold);
-    try expectShapedLabel(&f, reply, "输出 480 · 总计 1.7k", .{ .px = 11, .weight = .medium, .tnum = true });
+    try expectShapedLabel(&f, reply, "输出 480 · 总计 1680", .{ .px = 11, .weight = .medium, .tnum = true });
     try f.click(key);
     try f.t.frame();
     try eq(6, f.state.timeline.segments.items.len);

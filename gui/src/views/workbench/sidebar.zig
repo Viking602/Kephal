@@ -812,7 +812,10 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             const trail_weight: w.FontWeight = if (waiting) .medium else .regular;
             var trail_layout = try c.text.layoutLines(c.temp(), trail_text, .{ .px = 11 * c.scale, .weight = trail_weight, .tnum = true }, 0, .none, false);
             defer trail_layout.deinit();
-            const trail_w: f32 = if (row_hover and !t.Archived) 48 else if (trail_text.len > 0) @ceil(trail_layout.metrics.width / c.scale) + 12 else if (s.seen.get(key) != hash(t.LastActiveAt)) 20 else 0;
+            // Time and hover actions share a slot. Swapping them must not
+            // reflow the title or move its ellipsis.
+            const info_w: f32 = if (trail_text.len > 0) @ceil(trail_layout.metrics.width / c.scale) + 12 else 20;
+            const trail_w = if (t.Archived) info_w else @max(48, info_w);
 
             try paintHighlightedLabel(
                 c,
@@ -820,8 +823,8 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
                 b.fallback(t.Title, f.s.tr("New thread", "新会话")),
                 query,
                 13.5,
-                if (selected or waiting or running) .medium else .regular,
-                if (selected or waiting or running or row_hover) c.palette.text else b.ui.theme.withAlpha(c.palette.text, 0.92),
+                .regular,
+                c.palette.text,
             );
 
             if (row_hover and !t.Archived) {
@@ -1152,7 +1155,7 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
             if (selected) try b.ui.glass.paintLiquidActivePill(c, tr_r, 8, 1);
             const rt = @import("model_catalog.zig").canonical(t.Runtime);
             if (rt.len > 0) try c.runtimeBrand(rt, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), null) else try c.icon(.message_square, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), c.palette.icon_muted);
-            try c.labelWeight(rect(tr_r.x + 28, tr_r.y, tr_r.w - 36, tr_r.h), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12.5, if (selected) .medium else .regular, c.palette.text, false);
+            try c.labelWeight(rect(tr_r.x + 28, tr_r.y, tr_r.w - 36, tr_r.h), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12.5, .regular, c.palette.text, false);
             if (hit.clicked) {
                 s.rail_flyout_project = null;
                 try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });

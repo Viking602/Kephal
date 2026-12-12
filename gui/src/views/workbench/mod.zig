@@ -449,12 +449,6 @@ pub fn computeSessionTelemetry(f: *Frame) !SessionTelemetry {
     return stats;
 }
 
-pub fn formatCompactTokens(a: std.mem.Allocator, n: i64) ![]const u8 {
-    if (n >= 1_000_000) return std.fmt.allocPrint(a, "{d:.1}M", .{@as(f64, @floatFromInt(n)) / 1_000_000.0});
-    if (n >= 1_000) return std.fmt.allocPrint(a, "{d:.1}k", .{@as(f64, @floatFromInt(n)) / 1_000.0});
-    return std.fmt.allocPrint(a, "{d}", .{n});
-}
-
 fn isWorkerRole(role: []const u8) bool {
     const r = std.mem.trim(u8, role, " \t\r\n");
     if (r.len == 0) return false;

@@ -559,7 +559,7 @@ fn contextContent(c: *b.C, panel: b.R) !void {
     }
     if (st.total_tokens > 0) {
         row.y += 24;
-        try keyValue(c, row, s.tr("Session cumulative", "会话累计用量"), try std.fmt.allocPrint(a, "{s} tok", .{try b.formatCompactTokens(a, st.total_tokens)}));
+        try keyValue(c, row, s.tr("Session cumulative", "会话累计用量"), try std.fmt.allocPrint(a, "{s} tok", .{try b.app.i18n.compactTokens(a, @intCast(st.total_tokens), s.language, "k")}));
     }
 }
 
@@ -591,7 +591,7 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
     const primary = if (st.running)
         try std.fmt.allocPrint(a, "{s} · {s}", .{ try turnLabel(f, st.turns), try duration(f, st.turn_duration_ms) })
     else if (st.total_tokens > 0)
-        try b.formatCompactTokens(a, st.total_tokens)
+        try b.app.i18n.compactTokens(a, @intCast(st.total_tokens), s.language, "k")
     else if (speed == 0)
         try std.fmt.allocPrint(a, "{d}{s} · {d}{s}", .{ @max(1, st.turns), s.tr(" turns", " 轮"), st.steps, s.tr(" steps", " 步") })
     else
@@ -721,7 +721,7 @@ const SessionPanel = struct {
 
         const width = (r.w - 14) / 3;
         var tile = rect(r.x, r.y + 29, width, 52);
-        try metricTile(c, tile, s.tr("Total tokens", "累计令牌"), if (st.total_tokens > 0) try b.formatCompactTokens(a, st.total_tokens) else "—", p.text);
+        try metricTile(c, tile, s.tr("Total tokens", "累计令牌"), if (st.total_tokens > 0) try b.app.i18n.compactTokens(a, @intCast(st.total_tokens), s.language, "k") else "—", p.text);
         tile.x += width + 7;
         try metricTile(c, tile, s.tr("Avg speed", "平均速率"), if (st.overall_speed > 0) try std.fmt.allocPrint(a, "{d:.0}/s", .{st.overall_speed}) else "—", p.accent);
         tile.x += width + 7;
