@@ -78,7 +78,7 @@ Build the single-file Windows installer
 .\packaging\windows\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
 ```
 
-Setup reuses the registered installation directory by default. Confirm the path to upgrade in place and keep your sessions and preferences. For a portable copy, select the folder containing `kephal.exe`. New installations default to `%LOCALAPPDATA%\Programs\Kephal`. Uninstall from **Installed apps** in Windows Settings.
+Setup reuses the registered installation directory by default. Choose **Yes** to install or upgrade in place and keep your sessions and preferences, **No** to select another directory, or **Cancel** to exit. For a portable copy, select the folder containing `kephal.exe`. New installations default to `%LOCALAPPDATA%\Programs\Kephal`. Uninstall from **Installed apps** in Windows Settings.
 
 For unattended installs, close the target copy first and pass `/S` or `-silent`. Optional flags include `-dir <path>`, `-no-launch` and `-no-shortcuts`. Use `-extract-only -dir <path>` for a portable copy without shortcuts or registry changes.
 

@@ -58,7 +58,7 @@ fn rollback(io: std.Io, changes: []const Change) bool {
     return restored;
 }
 
-pub fn install(a: Allocator, io: std.Io, exe: []const u8, dir: []const u8, shell: sys.Shell, hwnd: w.HWND, silent: bool, progress: *const fn (usize) void) !void {
+pub fn install(a: Allocator, io: std.Io, exe: []const u8, dir: []const u8, shell: sys.Shell, hwnd: w.HWND, silent: bool, progress: *const fn (usize, []const u8) void) !void {
     const cwd = std.Io.Dir.cwd();
     try checkDirectory(a, dir);
     try cwd.createDirPath(io, dir);
@@ -77,7 +77,7 @@ pub fn install(a: Allocator, io: std.Io, exe: []const u8, dir: []const u8, shell
     defer if (!keep_backup) cwd.deleteTree(io, work) catch {};
     const pending = try join(a, &.{ work, "new" });
     var stage = archive.Staging{ .arena = a, .progress = progress };
-    progress(2);
+    progress(2, "");
     _ = try archive.extract(std.heap.page_allocator, io, exe, pending, &stage);
     if (!try sys.installed(a, pending) or try sys.attributes(a, try join(a, &.{ pending, sys.gui })) == null) return error.WrongPackage;
 
@@ -117,7 +117,7 @@ pub fn install(a: Allocator, io: std.Io, exe: []const u8, dir: []const u8, shell
             try cwd.renamePreserve(try join(a, &.{ pending, rel }), cwd, dest, io);
             item.placed = true;
         }
-        progress(70 + (i + 1) * 26 / stage.files.items.len);
+        progress(70 + (i + 1) * 26 / stage.files.items.len, rel);
     }
     try shell.register(a, dir, stage.size);
 }

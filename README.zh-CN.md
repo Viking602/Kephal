@@ -78,7 +78,7 @@ Copy-Item daemon\zig-out\bin\kephal.exe bin\kephal.exe
 .\packaging\windows\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
 ```
 
-双击安装包后，安装程序会优先识别已登记的旧版。确认路径后点击「覆盖安装」即可保留会话和设置。旧版如果是解压使用的，点击「更改目录」，选择包含 `kephal.exe` 的目录。首次安装默认使用 `%LOCALAPPDATA%\Programs\Kephal`。可从 Windows 的「已安装的应用」中卸载。
+双击安装包后，安装程序会优先识别已登记的旧版。确认目录后点击「是」即可安装或覆盖旧版，保留会话和设置。点击「否」可选择其他目录，点击「取消」退出。要更新解压使用的旧版，请选择包含 `kephal.exe` 的目录。首次安装默认使用 `%LOCALAPPDATA%\Programs\Kephal`。可从 Windows 的「已安装的应用」中卸载。
 
 静默安装支持 `/S` 或 `-silent`，可搭配 `-dir <目录>`、`-no-launch` 和 `-no-shortcuts`。请先关闭目标目录中正在运行的程序。仅需解压时使用 `-extract-only -dir <目录>`，不会写入注册表或创建快捷方式。
 

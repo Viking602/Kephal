@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     if (os_tag == .windows) {
         const win = b.addTranslateC(.{ .root_source_file = b.path("src/win32.h"), .target = target, .optimize = optimize, .link_libc = true });
         mod.addImport("win32", win.createModule());
-        mod.addWin32ResourceFile(.{ .file = b.path("src/setup.rc") });
+        mod.addWin32ResourceFile(.{ .file = b.path("src/setup.rc"), .include_paths = &.{b.path("src")} });
         for ([_][]const u8{ "user32", "kernel32", "comctl32", "shell32", "ole32", "advapi32", "uuid" }) |lib| {
             mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
         }

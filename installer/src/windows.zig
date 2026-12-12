@@ -1,9 +1,9 @@
 const std = @import("std");
 const w = @import("win32");
-const options = @import("options");
+const archive = @import("main.zig");
 const sys = @import("system.zig");
 const files = @import("files.zig");
-const Options = @import("main.zig").Options;
+const Options = archive.Options;
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const Allocator = std.mem.Allocator;
 const title = wide(sys.app ++ " 安装程序");
@@ -17,31 +17,49 @@ const Setup = struct {
     shell: sys.Shell,
     dir: []const u8,
     hwnd: w.HWND = null,
-    busy: bool = false,
-    done: bool = false,
     percent: usize = 0,
 
     fn install(s: *Setup) !void {
         try files.install(s.a, s.io, s.exe, s.dir, s.shell, s.hwnd, s.opts.silent, progress);
-        progress(98);
+        progress(98, "");
         if (!s.opts.no_shortcuts) s.shell.shortcuts(s.a, s.dir, false) catch {
             if (!s.opts.silent) _ = w.MessageBoxW(s.hwnd, wide("安装已完成，但未能创建快捷方式。可从安装目录启动程序。"), title, w.MB_ICONWARNING);
         };
-        progress(100);
-        s.done = true;
+        progress(100, "");
     }
 
-    fn updatePath(s: *Setup) !void {
+    fn prompt(s: *Setup, bytes: u64) ![]const u8 {
         const upgrade = try sys.installed(s.a, s.dir);
-        _ = w.SetDlgItemTextW(s.hwnd, 102, if (upgrade) wide("已检测到旧版。覆盖安装将更新程序文件，保留会话和设置。") else wide("安装到当前用户目录。也可选择已有的 " ++ sys.app ++ " 目录进行覆盖安装。"));
-        _ = w.SetDlgItemTextW(s.hwnd, 103, try sys.toWide(s.a, s.dir));
-        _ = w.SetDlgItemTextW(s.hwnd, w.IDOK, if (upgrade) wide("覆盖安装") else wide("立即安装"));
-        _ = w.SetDlgItemTextW(s.hwnd, 108, wide("准备就绪"));
+        return std.fmt.allocPrint(s.a, "即将安装 " ++ sys.app ++ "（含内置 Chromium 浏览器引擎，约 {d} MB）。\r\n\r\n" ++
+            "{s}\r\n{s}\r\n\r\n" ++
+            "• 点击「是」{s}\r\n" ++
+            "• 点击「否」选择其他安装目录\r\n" ++
+            "• 点击「取消」退出安装", .{
+            @max(1, (bytes + (1 << 19)) >> 20),
+            if (upgrade) "已检测到旧版，覆盖安装将保留会话和设置。" else "默认安装目录",
+            s.dir,
+            if (upgrade) "覆盖安装到此目录" else "立即安装到此目录",
+        });
     }
 
-    fn browse(s: *Setup) !void {
-        var info = w.BROWSEINFOW{ .hwndOwner = s.hwnd, .lpszTitle = wide("选择已有的安装目录或新安装位置"), .ulFlags = w.BIF_RETURNONLYFSDIRS | w.BIF_NEWDIALOGSTYLE | w.BIF_EDITBOX };
-        const pidl = w.SHBrowseForFolderW(&info) orelse return;
+    fn confirm(s: *Setup, bytes: u64) !bool {
+        const text = try sys.toWide(s.a, try s.prompt(bytes));
+        switch (w.MessageBoxW(null, text, title, w.MB_YESNOCANCEL | w.MB_ICONQUESTION)) {
+            w.IDYES => return true,
+            w.IDNO => return s.browse(),
+            w.IDCANCEL => return false,
+            else => return error.DialogCreationFailed,
+        }
+    }
+
+    fn browse(s: *Setup) !bool {
+        var display: [w.MAX_PATH]u16 = undefined;
+        var info = w.BROWSEINFOW{
+            .pszDisplayName = &display,
+            .lpszTitle = wide("选择 " ++ sys.app ++ " 安装目录"),
+            .ulFlags = w.BIF_RETURNONLYFSDIRS | w.BIF_NEWDIALOGSTYLE | w.BIF_EDITBOX,
+        };
+        const pidl = w.SHBrowseForFolderW(&info) orelse return false;
         defer w.CoTaskMemFree(pidl);
         var buf: [w.MAX_PATH]u16 = undefined;
         if (w.SHGetPathFromIDListW(pidl, &buf) == 0) return error.InvalidDirectory;
@@ -50,15 +68,25 @@ const Setup = struct {
             selected
         else
             try join(s.a, &.{ selected, sys.app });
-        const previous = s.dir;
         s.dir = try sys.fullPath(s.a, candidate);
-        errdefer s.dir = previous;
-        try s.updatePath();
+        return true;
     }
 
-    fn setBusy(s: *Setup, busy: bool) void {
-        s.busy = busy;
-        for ([_]c_int{ w.IDOK, w.IDCANCEL, 104, 105, 106 }) |id| _ = w.EnableWindow(w.GetDlgItem(s.hwnd, id), @intFromBool(!busy));
+    fn installWithProgress(s: *Setup) !void {
+        const dialog = try createProgressWindow();
+        s.hwnd = dialog;
+        s.percent = 0;
+        active = s;
+        defer {
+            active = null;
+            s.hwnd = null;
+            _ = w.DestroyWindow(dialog);
+        }
+        const initial = try std.fmt.allocPrint(s.a, "正在校验并安装 " ++ sys.app ++ " 到\r\n{s}", .{s.dir});
+        _ = w.SetDlgItemTextW(dialog, 108, try sys.toWide(s.a, initial));
+        _ = w.ShowWindow(dialog, w.SW_SHOWNORMAL);
+        _ = w.UpdateWindow(dialog);
+        try s.install();
     }
 
     fn message(s: *Setup, err: anyerror) void {
@@ -76,64 +104,48 @@ const Setup = struct {
     }
 };
 
-// There is one modal dialog per installer process. Keep it responsive while
-// writing files. Its controls and close action are disabled during replacement.
+// The progress window only exists between confirmation and completion.
 var active: ?*Setup = null;
 
-fn progress(percent: usize) void {
+// MAKEINTRESOURCEW(1) is an integer ID, not an aligned UTF-16 string.
+extern "user32" fn LoadIconW(instance: w.HINSTANCE, resource_id: usize) callconv(.winapi) w.HICON;
+
+fn createProgressWindow() !w.HWND {
+    var controls = w.INITCOMMONCONTROLSEX{ .dwSize = @sizeOf(w.INITCOMMONCONTROLSEX), .dwICC = w.ICC_PROGRESS_CLASS };
+    if (w.InitCommonControlsEx(&controls) == 0) return error.DialogCreationFailed;
+    const instance = w.GetModuleHandleW(null);
+    const dialog = w.CreateDialogParamW(instance, @ptrFromInt(100), null, progressProc, 0) orelse return error.DialogCreationFailed;
+    _ = w.SetWindowTextW(dialog, title);
+    if (LoadIconW(instance, 1)) |icon| {
+        _ = w.SendMessageW(dialog, w.WM_SETICON, w.ICON_BIG, @bitCast(@intFromPtr(icon)));
+        _ = w.SendMessageW(dialog, w.WM_SETICON, w.ICON_SMALL, @bitCast(@intFromPtr(icon)));
+    }
+    _ = w.EnableMenuItem(w.GetSystemMenu(dialog, 0), w.SC_CLOSE, w.MF_BYCOMMAND | w.MF_GRAYED);
+    _ = w.SendDlgItemMessageW(dialog, 107, w.PBM_SETRANGE32, 0, 100);
+    return dialog;
+}
+
+fn progressProc(_: w.HWND, msg: w.UINT, _: w.WPARAM, _: w.LPARAM) callconv(.c) w.INT_PTR {
+    // Do not tear down the owner of file-in-use prompts in the middle of replacement.
+    return switch (msg) {
+        w.WM_INITDIALOG, w.WM_CLOSE, w.WM_COMMAND => 1,
+        else => 0,
+    };
+}
+
+fn progress(percent: usize, rel: []const u8) void {
     const s = active orelse return;
     if (s.percent == percent) return;
     s.percent = percent;
+    const phase: []const u8 = if (percent < 10) "正在校验安装包" else if (percent < 20) "正在解压安装包" else if (percent < 70) "正在释放文件" else if (percent < 98) "正在更新程序文件" else if (percent < 100) "正在完成安装" else "安装完成";
+    const text = std.fmt.allocPrint(s.a, "{s}（{d}%）\r\n{s}", .{ phase, percent, std.fs.path.basename(rel) }) catch return;
+    _ = w.SetDlgItemTextW(s.hwnd, 108, sys.toWide(s.a, text) catch return);
     _ = w.SendDlgItemMessageW(s.hwnd, 107, w.PBM_SETPOS, percent, 0);
-    const label = if (percent < 20) wide("正在校验安装包…") else if (percent < 70) wide("正在准备新版本…") else if (percent < 98) wide("正在更新程序文件…") else if (percent < 100) wide("正在设置快捷方式…") else wide("安装完成");
-    _ = w.SetDlgItemTextW(s.hwnd, 108, label);
     var msg: w.MSG = undefined;
     while (w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
         _ = w.TranslateMessage(&msg);
         _ = w.DispatchMessageW(&msg);
     }
-}
-
-fn dialogProc(hwnd: w.HWND, msg: w.UINT, wp: w.WPARAM, _: w.LPARAM) callconv(.c) w.INT_PTR {
-    const s = active orelse return 0;
-    switch (msg) {
-        w.WM_INITDIALOG => {
-            s.hwnd = hwnd;
-            _ = w.SetWindowTextW(hwnd, title);
-            _ = w.SetDlgItemTextW(hwnd, 101, wide(sys.app ++ "   " ++ options.version));
-            _ = w.CheckDlgButton(hwnd, 105, @intFromBool(!s.opts.no_shortcuts));
-            _ = w.CheckDlgButton(hwnd, 106, @intFromBool(!s.opts.no_launch));
-            s.updatePath() catch |err| {
-                s.message(err);
-                _ = w.EndDialog(hwnd, -2);
-            };
-        },
-        w.WM_COMMAND, w.WM_CLOSE => {
-            if (s.busy) return 1;
-            const id: u16 = if (msg == w.WM_CLOSE) w.IDCANCEL else @truncate(wp);
-            switch (id) {
-                w.IDCANCEL => _ = w.EndDialog(hwnd, w.IDCANCEL),
-                104 => s.browse() catch |err| s.message(err),
-                w.IDOK => {
-                    s.opts.no_shortcuts = w.IsDlgButtonChecked(hwnd, 105) != w.BST_CHECKED;
-                    s.opts.no_launch = w.IsDlgButtonChecked(hwnd, 106) != w.BST_CHECKED;
-                    s.setBusy(true);
-                    s.install() catch |err| {
-                        s.message(err);
-                        s.percent = 0;
-                        _ = w.SendDlgItemMessageW(hwnd, 107, w.PBM_SETPOS, 0, 0);
-                        _ = w.SetDlgItemTextW(hwnd, 108, wide("未完成安装，可重试或更改目录。"));
-                        s.setBusy(false);
-                        return 1;
-                    };
-                    _ = w.EndDialog(hwnd, w.IDOK);
-                },
-                else => return 0,
-            }
-        },
-        else => return 0,
-    }
-    return 1;
 }
 
 fn targetDir(a: Allocator, shell: sys.Shell, opts: Options, exe: []const u8) ![]const u8 {
@@ -191,14 +203,15 @@ fn execute(s: *Setup) !void {
     if (opts.silent) {
         try s.install();
     } else {
-        var controls = w.INITCOMMONCONTROLSEX{ .dwSize = @sizeOf(w.INITCOMMONCONTROLSEX), .dwICC = w.ICC_PROGRESS_CLASS };
-        _ = w.InitCommonControlsEx(&controls);
-        active = s;
-        defer active = null;
-        const result = w.DialogBoxParamW(w.GetModuleHandleW(null), @ptrFromInt(100), null, dialogProc, 0);
-        s.hwnd = null;
-        if (result == -1) return error.DialogCreationFailed;
-        if (!s.done) return;
+        const trailer = try archive.readTrailer(s.io, s.exe);
+        while (try s.confirm(trailer.uncompressed_bytes)) {
+            s.installWithProgress() catch |err| {
+                if (err == error.Cancelled) return;
+                s.message(err);
+                continue;
+            };
+            break;
+        } else return;
     }
     if (!s.opts.no_launch) {
         const target = try sys.toWide(a, try join(a, &.{ s.dir, sys.launcher }));
@@ -254,18 +267,35 @@ test "Windows upgrade detects a main-branch install, rolls back busy files, regi
     try t.expectEqualStrings(src, try targetDir(a, shell, .{ .dir = src }, exe));
     const payload = [_][]const u8{ sys.launcher, sys.gui, "obsolete.dll" };
     for (payload) |file| try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ src, file }), .data = "new version" });
-    _ = try @import("main.zig").pack(t.allocator, io, stub, src, exe);
+    const packed_info = try archive.pack(t.allocator, io, stub, src, exe);
     var setup = Setup{ .a = a, .io = io, .dir = dir, .shell = shell, .opts = .{ .silent = true, .no_launch = true }, .exe = exe };
     {
-        var controls = w.INITCOMMONCONTROLSEX{ .dwSize = @sizeOf(w.INITCOMMONCONTROLSEX), .dwICC = w.ICC_PROGRESS_CLASS };
-        _ = w.InitCommonControlsEx(&controls);
+        const trailer = try archive.readTrailer(io, exe);
+        try t.expectEqual(packed_info.raw, trailer.uncompressed_bytes);
+        const prompt = try setup.prompt(445 << 20);
+        for ([_][]const u8{ "445 MB", "覆盖安装", dir, "「是」", "「否」", "「取消」" }) |part| {
+            try t.expect(std.mem.indexOf(u8, prompt, part) != null);
+        }
+        var fresh = setup;
+        fresh.dir = try join(a, &.{ base, "new folder" });
+        const new_prompt = try fresh.prompt(445 << 20);
+        try t.expect(std.mem.indexOf(u8, new_prompt, "立即安装") != null);
+        try t.expect(std.mem.indexOf(u8, new_prompt, "覆盖安装") == null);
+
+        const dialog = try createProgressWindow();
+        defer _ = w.DestroyWindow(dialog);
+        try t.expect(w.IsWindowVisible(dialog) == 0);
+        try t.expect(w.GetDlgItem(dialog, w.IDOK) == null);
+        setup.hwnd = dialog;
         active = &setup;
         defer active = null;
-        const dialog = w.CreateDialogParamW(w.GetModuleHandleW(null), @ptrFromInt(100), null, dialogProc, 0) orelse return error.DialogCreationFailed;
-        defer _ = w.DestroyWindow(dialog);
-        var label: [32]u16 = undefined;
-        const n = w.GetDlgItemTextW(dialog, w.IDOK, &label, label.len);
-        try t.expectEqualStrings("覆盖安装", try std.unicode.utf16LeToUtf8Alloc(a, label[0..n]));
+        progress(45, "browser/locales/zh-CN.pak");
+        var label: [128]u16 = undefined;
+        const n = w.GetDlgItemTextW(dialog, 108, &label, label.len);
+        try t.expectEqualStrings("正在释放文件（45%）\r\nzh-CN.pak", try std.unicode.utf16LeToUtf8Alloc(a, label[0..n]));
+        try t.expectEqual(45, w.SendDlgItemMessageW(dialog, 107, w.PBM_GETPOS, 0, 0));
+        _ = w.SendMessageW(dialog, w.WM_CLOSE, 0, 0);
+        try t.expect(w.IsWindow(dialog) != 0);
     }
     setup.hwnd = null;
     {

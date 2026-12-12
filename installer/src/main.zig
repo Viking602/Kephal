@@ -133,6 +133,16 @@ pub fn pack(a: Allocator, io: std.Io, stub_path: []const u8, src_dir: []const u8
     return .{ .files = file_count, .raw = raw_buf.items.len, .compressed = comp.len };
 }
 
+/// Only read the trailer for the install prompt. Extraction still verifies the entire payload.
+pub fn readTrailer(io: std.Io, exe_path: []const u8) !Trailer {
+    const file = try std.Io.Dir.cwd().openFile(io, exe_path, .{});
+    defer file.close(io);
+    const size = try file.length(io);
+    var bytes: [trailer_size]u8 = undefined;
+    if (size < bytes.len or try file.readPositionalAll(io, &bytes, size - bytes.len) != bytes.len) return error.FileTooSmall;
+    return Trailer.decode(&bytes, size);
+}
+
 pub fn verifyPayload(a: Allocator, io: std.Io, exe_path: []const u8) !Trailer {
     const all = try readWholeFileAlloc(a, io, exe_path);
     defer a.free(all);
@@ -156,7 +166,7 @@ pub fn verifyAndExtract(a: Allocator, io: std.Io, exe_path: []const u8, dest_dir
 pub const Staging = struct {
     arena: Allocator,
     files: std.ArrayList([]const u8) = .empty,
-    progress: *const fn (usize) void,
+    progress: *const fn (usize, []const u8) void,
     size: u64 = 0,
 };
 
@@ -165,7 +175,7 @@ pub fn extract(a: Allocator, io: std.Io, exe_path: []const u8, dest_dir: []const
     defer a.free(all);
     const tr = try verifyBytes(all);
     const payload = all[@intCast(tr.payload_offset)..][0..@intCast(tr.payload_len)];
-    if (stage) |s| s.progress(10);
+    if (stage) |s| s.progress(10, "");
 
     const raw = try a.alloc(u8, @intCast(tr.uncompressed_bytes));
     defer a.free(raw);
@@ -193,7 +203,7 @@ pub fn extract(a: Allocator, io: std.Io, exe_path: []const u8, dest_dir: []const
         try writeWholeFile(io, target, data);
         if (stage) |s| {
             try s.files.append(s.arena, try s.arena.dupe(u8, rel));
-            s.progress(20 + pos * 50 / raw.len);
+            s.progress(20 + pos * 50 / raw.len, rel);
         }
         count += 1;
     }
