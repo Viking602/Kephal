@@ -42,10 +42,25 @@ pub fn systemPrefersDark() bool {
     return appearance.detect().dark;
 }
 
+// Threaded.init defaults to an empty environment. Clipboard clients need
+// the desktop socket and locale, but not credentials from the parent process.
+fn clipboardEnvironment(a: std.mem.Allocator) !std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(a);
+    errdefer env.deinit();
+    for ([_][:0]const u8{ "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "LANG", "LC_CTYPE", "LC_ALL" }) |key| {
+        if (std.c.getenv(key)) |value| try env.put(key, std.mem.span(value));
+    }
+    return env;
+}
+
 fn spawnAndCapture(a: std.mem.Allocator, argv: []const []const u8) ![]u8 {
+    return captureOutput(a, argv, null);
+}
+
+fn captureOutput(a: std.mem.Allocator, argv: []const []const u8, env: ?*const std.process.Environ.Map) ![]u8 {
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    const res = try std.process.run(a, threaded.io(), .{ .argv = argv });
+    const res = try std.process.run(a, threaded.io(), .{ .argv = argv, .environ_map = env });
     defer a.free(res.stderr);
     if (!res.term.success()) {
         a.free(res.stdout);
@@ -54,11 +69,12 @@ fn spawnAndCapture(a: std.mem.Allocator, argv: []const []const u8) ![]u8 {
     return res.stdout;
 }
 
-fn spawnWithStdin(argv: []const []const u8, payload: []const u8) !void {
+fn writeClipboardBytes(argv: []const []const u8, payload: []const u8, env: *const std.process.Environ.Map) !void {
     var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{});
     defer threaded.deinit();
     var child = std.process.spawn(threaded.io(), .{
         .argv = argv,
+        .environ_map = env,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -111,11 +127,13 @@ pub fn selectFiles(a: std.mem.Allocator, _: ?*Window) ![][]u8 {
 }
 
 pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
-    if (spawnAndCapture(a, &.{ "wl-paste", "--no-newline", "--type", "image/png" })) |raw| {
+    var env = try clipboardEnvironment(a);
+    defer env.deinit();
+    if (captureOutput(a, &.{ "wl-paste", "--no-newline", "--type", "image/png" }, &env)) |raw| {
         if (raw.len >= 8 and std.mem.eql(u8, raw[0..4], "\x89PNG")) return raw;
         a.free(raw);
     } else |_| {}
-    if (spawnAndCapture(a, &.{ "xclip", "-selection", "clipboard", "-t", "image/png", "-o" })) |raw| {
+    if (captureOutput(a, &.{ "xclip", "-selection", "clipboard", "-t", "image/png", "-o" }, &env)) |raw| {
         if (raw.len >= 8 and std.mem.eql(u8, raw[0..4], "\x89PNG")) return raw;
         a.free(raw);
     } else |_| {}
@@ -1719,14 +1737,18 @@ pub const Window = struct {
     }
 
     pub fn clipboardWrite(_: *Window, utf8: []const u8) !void {
-        spawnWithStdin(&.{"wl-copy"}, utf8) catch
-            spawnWithStdin(&.{ "xclip", "-selection", "clipboard" }, utf8) catch
+        var env = try clipboardEnvironment(std.heap.c_allocator);
+        defer env.deinit();
+        writeClipboardBytes(&.{"wl-copy"}, utf8, &env) catch
+            writeClipboardBytes(&.{ "xclip", "-selection", "clipboard" }, utf8, &env) catch
             return error.Clipboard;
     }
 
     pub fn clipboardRead(_: *Window, allocator: std.mem.Allocator) ![]u8 {
-        return spawnAndCapture(allocator, &.{ "wl-paste", "--no-newline" }) catch
-            spawnAndCapture(allocator, &.{ "xclip", "-o", "-selection", "clipboard" }) catch
+        var env = try clipboardEnvironment(allocator);
+        defer env.deinit();
+        return captureOutput(allocator, &.{ "wl-paste", "--no-newline" }, &env) catch
+            captureOutput(allocator, &.{ "xclip", "-o", "-selection", "clipboard" }, &env) catch
             error.Clipboard;
     }
 
@@ -2362,6 +2384,15 @@ pub const Window = struct {
         self.repeat_delay = delay;
     }
 };
+
+test "Linux clipboard helpers inherit the display and locale without unrelated process variables" {
+    var env = try clipboardEnvironment(std.testing.allocator);
+    defer env.deinit();
+    for ([_][:0]const u8{ "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "LANG" }) |key| {
+        if (std.c.getenv(key)) |value| try std.testing.expectEqualStrings(std.mem.span(value), env.get(key) orelse return error.MissingClipboardEnvironment);
+    }
+    try std.testing.expect(env.get("USER") == null);
+}
 
 test "Wayland text input follows the entered surface and editor, scales the caret and rejects retired batches" {
     const Trace = struct {
