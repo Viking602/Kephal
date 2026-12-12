@@ -947,6 +947,62 @@ test "initialWindowFromPrefs restores saved bounds, negative multi-monitor coord
     try std.testing.expectEqual(@as(?bool, true), legacy_win.dark);
 }
 
+test "Windows wheel frames with changing glass present directly and restore the canvas on pause" {
+    if (builtin.os.tag != .windows) return;
+    const a = std.testing.allocator;
+    var host: Host = .{ .smoke_mode = true };
+    try host.window.openConfigured(&host, Host.event, true, .{ .width = 960, .height = 600, .defer_show = true });
+    defer host.window.close();
+    const size = host.window.size();
+    const r = try kit.vk_renderer.Renderer.open(host.window.surface(), size.w, size.h, 1);
+    defer r.close();
+    r.direct_window = true;
+    var cache = kit.scene.Cache{ .allocator = a };
+    defer cache.deinit();
+    const stride: usize = size.w * 4;
+    const pixels = try a.alloc(u8, stride * size.h);
+    defer a.free(pixels);
+    const reference = try a.alloc(u8, pixels.len);
+    defer a.free(reference);
+    var direct: usize = 0;
+    for (0..40) |j| {
+        host.window.pump();
+        var s = kit.scene.Scene.init(a, size.w, size.h, .{ 0.94, 0.95, 0.93, 1 });
+        defer s.deinit();
+        try s.box(.{ 12, 12, 912, 562 }, 10, .{ 0.4, 0.1, 0.6, 0.2 });
+        const moving = j != 0 and j != 19 and j != 39;
+        if (moving) s.scroll_base = s.items.items.len;
+        for (0..14) |row| {
+            const y = 30 + kit.scene.number(row) * 36 - kit.scene.number(j % 9) * 3.125;
+            try s.box(.{ 180, y, if ((j + row) % 3 == 0) 60 else 194, 16 }, 2, .{ 0.2, 0.3, 0.4, 0.83 });
+        }
+        try s.backdropGlass(.{ 136, 393, 662, 132 }, 14, kit.theme.palette(.spring_missive, false), 1);
+        try s.box(.{ 735, 464, 32, 32 }, 16, .{ 0.1, 0.2, 0.4, 0.5 });
+        _ = try s.render(r, &cache, true);
+        const start = kit.platform.now();
+        while (r.present_deferred) {
+            if (kit.platform.now() - start > host.window.frequency * 2) return error.PresentTimedOut;
+            _ = try r.retryPresent();
+        }
+        if (r.pending_count != 0) {
+            try std.testing.expect(moving);
+            try std.testing.expectEqual(3, r.stats.blur_passes);
+            direct += 1;
+        }
+        if (j == 13 or !moving) {
+            _ = try s.render(r, &cache, false);
+            try std.testing.expectEqual(0, r.pending_count);
+            try r.readback(pixels, stride);
+            try r.begin();
+            try s.renderWhole(r, false);
+            try r.readback(reference, stride);
+            try std.testing.expectEqualSlices(u8, reference, pixels);
+        }
+        if (j == 19) r.backend.target.stale = true;
+    }
+    try std.testing.expect(direct > 0);
+}
+
 test "Windows session animation presents directly and repairs the retained surface on handoff" {
     if (builtin.os.tag != .windows) return;
     const a = std.testing.allocator;
