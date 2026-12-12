@@ -334,6 +334,7 @@ pub const State = struct {
     known_seeded: bool = false,
     known_entries: Set = .empty,
     arrival_times: std.AutoHashMapUnmanaged(u64, f64) = .empty,
+    tool_arrivals: std.array_hash_map.Auto(u64, ToolArrival) = .empty,
     disclosure_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
     turn_folds: std.AutoHashMapUnmanaged(u64, TurnFold) = .empty,
     fn turnFoldProgress(s: *const State, key: u64, want_open: bool) f32 {
@@ -418,6 +419,7 @@ pub const State = struct {
         s.row_keys.deinit(a);
         s.row_heights.deinit(a);
         s.arrival_times.deinit(a);
+        s.tool_arrivals.deinit(a);
         s.disclosure_heights.deinit(a);
         s.turn_folds.deinit(a);
     }
@@ -1018,6 +1020,9 @@ fn segments(f: *b.Frame) !usize {
     // first identifiable active item when history starts midway through a turn.
     const active_start = turn_start orelse first_active orelse last_work;
     const oldest = s.first_seq;
+    const animate_tools = s.known_seeded and f.run != null and !f.c.scheduler.reduce_motion and motionAllowed(f) and
+        !s.live_collapsed.contains(turnKey(f.store.active_thread, f.run.?.ID));
+    var new_calls: usize = 0;
     var raw: std.ArrayList(Segment) = .empty;
     var durations: std.StringHashMapUnmanaged(i64) = .empty;
     for (f.snap.Runs orelse &.{}) |run| {
@@ -1056,6 +1061,17 @@ fn segments(f: *b.Frame) !usize {
         const g = &raw.items[raw.items.len - 1];
         g.end = i + 1;
         if (kind == .tools) {
+            // The group keeps its first entry's key as more calls stream in.
+            // Seed closed and historical rows too, so expanding never replays them.
+            const step = toolStepKey(f, e);
+            const known = try s.known_entries.getOrPut(f.s.allocator, step);
+            if (!known.found_existing and animate_tools and active and (oldest == null or e.Seq >= oldest.?) and
+                (s.step_choice.get(g.key) orelse f.s.auto_fold))
+            {
+                const stagger = @as(f64, @floatFromInt(@min(new_calls, 3))) * 0.035;
+                try s.tool_arrivals.put(f.s.allocator, step, .{ .group = g.key, .at = f.c.now + stagger });
+                new_calls += 1;
+            }
             const tm = tool_meta.?;
             g.calls += 1;
             if (tm.category == .edit) g.edits += 1;
@@ -1381,19 +1397,60 @@ fn liveStatus(f: *b.Frame, key: u64, head: b.R, standalone: bool) !void {
     try traceDetail(f, key, x, area, item, 12, !waiting);
 }
 
-fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
+const ToolArrival = struct {
+    group: u64,
+    at: f64,
+    const duration = 0.24;
+
+    fn finished(self: ToolArrival, now: f64) bool {
+        return now - self.at >= duration;
+    }
+
+    fn progress(self: ToolArrival, now: f64) f32 {
+        return @floatCast(b.core.motion.Easing.sample(.softEase, std.math.clamp((now - self.at) / duration, 0, 1)));
+    }
+};
+
+fn toolStepKey(f: *b.Frame, e: b.p.Entry) u64 {
+    return w.childId(entryKey(f.store.active_thread, e), b.id("trace.step"));
+}
+
+fn toolRowsHeight(f: *b.Frame, g: Segment) f32 {
+    var h = 28 * b.num(g.calls);
+    for (f.s.timeline.tool_arrivals.values()) |arrival| {
+        if (arrival.group == g.key) h -= 28 * (1 - arrival.progress(f.c.now));
+    }
+    return @max(0, h);
+}
+
+fn toolHeight(f: *b.Frame, g: Segment) f32 {
+    const s = &f.s.timeline;
+    const header = if (g.live) 26 * statusProgress(f, g) else 26;
+    const fold = s.turnFoldProgress(g.key, stepOpen(f, g));
+    if (fold <= 0.001) return header;
+    return header + (toolRowsHeight(f, g) + (s.disclosure_heights.get(g.key) orelse 0)) * fold;
+}
+
+fn statusProgress(f: *b.Frame, group: ?Segment) f32 {
     const c = f.c;
     const s = &f.s.timeline;
     const at = if (group) |g| s.arrival_times.get(g.key) orelse -10 else s.tail_at;
     const duration: f64 = if (group != null) 0.28 else 0.24;
     const raw = std.math.clamp((c.now - at) / duration, 0, 1);
     const inherited = group != null and s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
-    if (raw >= 1 or !motionAllowed(f) or inherited or (group != null and (s.step_choice.get(group.?.key) orelse false))) {
+    if (raw >= 1 or c.scheduler.reduce_motion or !motionAllowed(f) or inherited or (group != null and (s.step_choice.get(group.?.key) orelse false))) return 1;
+    return @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw));
+}
+
+fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const u = statusProgress(f, group);
+    if (u >= 1) {
         if (group) |g| _ = s.arrival_times.remove(g.key);
         return if (group) |g| toolSegment(f, g, r) else nowLine(f, r);
     }
-    const u: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw));
-    const height = (if (group != null) @as(f32, 26) else 32) * u;
+    const height = if (group) |g| toolHeight(f, g) else 32 * u;
     const clip = c.layer.clip;
     c.layer.clip = clip.intersect(rect(r.x, r.y, r.w, height));
     defer c.layer.clip = clip;
@@ -1404,7 +1461,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
     const first = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
     _ = if (group) |g| try toolSegment(f, g, r) else try nowLine(f, r);
-    const opacity: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, @min(1, raw * 1.35)));
+    const opacity = @min(1, u * 1.15);
     c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, opacity);
     return height;
 }
@@ -1609,9 +1666,11 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const body = rect(r.x, head.bottom(), r.w, 0);
     const reveal = try ToolReveal.begin(c, body, progress);
     defer reveal.end(c);
-    const full_h = try steps(f, g, body, open);
-    try s.disclosure_heights.put(f.s.allocator, g.key, full_h);
-    return head.h + reveal.height(c, full_h);
+    const extra = try steps(f, g, body, open);
+    // Only cache the extra space taken by inspected output. Live row heights
+    // change every frame, including before the bottom anchor is measured.
+    try s.disclosure_heights.put(f.s.allocator, g.key, extra);
+    return head.h + reveal.height(c, toolRowsHeight(f, g) + extra);
 }
 
 // Measure the real output once, then clip the recorded draw commands to the
@@ -1640,11 +1699,15 @@ const ToolReveal = struct {
     }
 
     fn height(self: ToolReveal, c: *b.C, full_h: f32) f32 {
+        return self.heightWithSlide(c, full_h, -8);
+    }
+
+    fn heightWithSlide(self: ToolReveal, c: *b.C, full_h: f32, offset: f32) f32 {
         if (self.progress >= 1) return full_h;
         const h = full_h * self.progress;
         const r = self.body;
         c.scene.updateClipRect(self.clip, c.pixels(rect(r.x, r.y, r.w, h)));
-        const slide = -8 * (1 - self.progress) * c.scale;
+        const slide = offset * (1 - self.progress) * c.scale;
         c.scene.applyPoseAndOpacity(self.first_item, self.clip + 1, 0, slide, 1, 1, 0, 0, @min(1, self.progress * 1.15));
         return h;
     }
@@ -1708,10 +1771,13 @@ fn liveDelta(c: *b.C, key: u64, count: usize) !usize {
     return if (value >= b.num(count)) count else @intFromFloat(@round(@max(0, value)));
 }
 
+// Return only the additional height of opened details. Subtracting two screen
+// positions can leave a subpixel residue that rounds up to an extra pixel.
 fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
     var y = r.y;
+    var extra: f32 = 0;
     var previous: ?b.p.Entry = null;
     var next = g.start;
     while (next < g.end) {
@@ -1719,23 +1785,28 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         const e = f.store.timeline[index];
         next += 1;
         while (next < g.end and hiddenEntry(f.store.timeline[next])) next += 1;
-        const key = w.childId(entryKey(f.store.active_thread, e), b.id("trace.step"));
+        const key = toolStepKey(f, e);
+        const progress = if (s.tool_arrivals.get(key)) |a| a.progress(c.now) else 1;
         const tile = rect(r.x + 18, y, r.w - 20, 28);
         const inspected = s.inspected.contains(key);
         const visible = !tile.intersect(c.layer.clip).isEmpty();
         const prior = previous;
         previous = e;
         if (!visible and !inspected) {
-            y += tile.h;
+            y += tile.h * progress;
             continue;
         }
+        if (progress < 1) c.animate();
+        if (progress <= 0) continue;
+        const reveal = try ToolReveal.begin(c, rect(r.x, y, r.w, tile.h), progress);
+        defer reveal.end(c);
         const parallel = (prior != null and overlaps(prior.?, e, g.live)) or (next < g.end and overlaps(e, f.store.timeline[next], g.live));
         const tm = try cachedToolMeta(f, c.temp(), e, g.live);
         const info = tm.asToolInfo();
         const step_active = g.live and (s.latest == index or std.ascii.eqlIgnoreCase(e.Status, "running") or std.ascii.eqlIgnoreCase(e.Status, "in_progress") or std.ascii.eqlIgnoreCase(e.Status, "pending"));
         const status = Status.from(e, step_active);
         const running = g.live and status == .running;
-        const v: w.Interaction = if (visible and interactive) try c.control(key, tile, true) else .{};
+        const v: w.Interaction = if (visible and interactive and progress >= 1) try c.control(key, tile, true) else .{};
         if (visible) {
             if (v.hovered or v.focused or inspected) try c.box(tile, 7, c.palette.surface_hover);
             if (running) try b.live_shimmer.paintActivity(f, rect(tile.x + 2, y + 4, 20, 20), 13.5, info.icon, b.isAnimatingRun(f, f.run)) else try b.live_shimmer.paintGlyph(c, info.icon, rect(tile.x + 5.25, y + 7.25, 13.5, 13.5), c.palette.icon_muted);
@@ -1777,11 +1848,15 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
             };
             try c.labelWeight(rect(tile.right() - sw - 5, y, sw, tile.h), state, 12, .regular, badge_ink, false);
         }
-        y += tile.h;
-        if (inspected or v.clicked) y += try inspectionHeight(f, g, key, rect(tile.x + 26, y, tile.w - 36, 0), e, info, v.clicked);
+        y += reveal.heightWithSlide(c, tile.h, 6);
+        if (inspected or v.clicked) {
+            const details = try inspectionHeight(f, g, key, rect(tile.x + 26, y, tile.w - 36, 0), e, info, v.clicked);
+            y += details;
+            extra += details;
+        }
         if (parallel) try c.box(rect(r.x + 9, tile.y, 2, y - tile.y), 0, b.ui.theme.withAlpha(c.palette.run_accent, 0.45));
     }
-    return y - r.y;
+    return extra;
 }
 fn startsReasoningBody(text: []const u8) bool {
     if (text.len == 0) return false;
@@ -3646,6 +3721,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.known_seeded = false;
         s.known_entries.clearRetainingCapacity();
         s.arrival_times.clearRetainingCapacity();
+        s.tool_arrivals.clearRetainingCapacity();
         s.disclosure_heights.clearRetainingCapacity();
         s.turn_folds.clearRetainingCapacity();
         s.live_turn_key = null;
@@ -3701,6 +3777,14 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.revision = null;
     }
     stepTurnFolds(f);
+    if (s.tool_arrivals.count() != 0) {
+        const snap = f.c.scheduler.reduce_motion or !motionAllowed(f);
+        var i = s.tool_arrivals.count();
+        while (i > 0) {
+            i -= 1;
+            if (snap or s.tool_arrivals.values()[i].finished(f.c.now)) s.tool_arrivals.swapRemoveAt(i);
+        }
+    }
     if (s.revision != f.store.dirty_chat) {
         s.approvals.clearRetainingCapacity();
         for (f.snap.Approvals orelse &.{}, 0..) |a, i| {
@@ -3913,15 +3997,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
         return snapHeight(c.scale, (try measureUserBubbleHeight(f, width, g.key, entry)) + gap);
     }
     if (g.kind == .tools) {
-        const at = s.arrival_times.get(g.key) orelse -10;
-        const raw = std.math.clamp((c.now - at) / 0.28, 0, 1);
-        const inherited = s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
-        const unfolding = g.live and !(raw >= 1 or !motionAllowed(f) or inherited or (s.step_choice.get(g.key) orelse false));
-        const progress = s.turnFoldProgress(g.key, stepOpen(f, g));
-        const rows_h: f32 = @max(s.disclosure_heights.get(g.key) orelse 0, 28 * b.num(g.calls));
-        const th: f32 = if (unfolding)
-            26 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)))
-        else if (progress > 0.001) 26 + rows_h * progress else 26;
+        const th = toolHeight(f, g);
         return snapHeight(c.scale, th + gap);
     }
     if (g.kind == .reasoning) {
@@ -4073,17 +4149,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
             const gap = semanticGap(f, s, seg_idx, total);
 
             if (is_tools) {
-                // Same rule as unfoldStatus: a live step that arrives grows its 26 DIP header.
-                const at = s.arrival_times.get(g.key) orelse -10;
-                const raw = std.math.clamp((c.now - at) / 0.28, 0, 1);
-                const inherited = s.last_tail_paint <= at and at - s.last_tail_paint < 0.15;
-                const unfolding = g.live and !(raw >= 1 or !motionAllowed(f) or inherited or (s.step_choice.get(g.key) orelse false));
-                // Same rule as toolSegment: the header plus the step rows scaled by the fold.
-                const progress = s.turnFoldProgress(g.key, stepOpen(f, g));
-                const rows_h: f32 = @max(s.disclosure_heights.get(g.key) orelse 0, 28 * b.num(g.calls));
-                const th: f32 = if (unfolding)
-                    26 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)))
-                else if (progress > 0.001) 26 + rows_h * progress else 26;
+                const th = toolHeight(f, g);
                 const content_h = snapHeight(c.scale, th + gap);
                 try s.row_heights.put(f.s.allocator, g.key, content_h);
                 s.list.updateItemHeight(list_idx, content_h + row_top);
@@ -4177,11 +4243,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
         const now_i = recovery_end;
         const now_idx = now_i + hist_off;
         const row_top: f32 = if (now_idx == 0) top_pad else 0;
-        const raw = std.math.clamp((c.now - s.tail_at) / 0.24, 0, 1);
-        const now_h: f32 = if (raw >= 1 or !motionAllowed(f))
-            32
-        else
-            32 * @as(f32, @floatCast(b.core.motion.Easing.sample(.disclosureOpen, raw)));
+        const now_h = 32 * statusProgress(f, null);
         const content_h = snapHeight(c.scale, now_h + 14);
         const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, recovery_end, now_end, queue_end);
         try s.row_heights.put(f.s.allocator, nk, content_h);

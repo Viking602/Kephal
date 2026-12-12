@@ -1391,6 +1391,62 @@ test "RTX 5070 chronological tool segment expands into flat inspectable steps be
     try strings(rows[states.len].Text, (try f.one()).copy_text);
 }
 
+test "live calls rise individually, stagger a batch and never replay on status updates" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.auto_fold = true;
+    var rows = [_]b.p.Entry{
+        .{ .Seq = 1, .Kind = "input", .RunID = "run", .Text = "Check files" },
+        .{ .Seq = 2, .Kind = "tool", .RunID = "run", .Title = "shell", .Text = "git status", .Status = "running" },
+        .{ .Seq = 3, .Kind = "tool", .RunID = "run", .Title = "read_file", .Status = "completed" },
+        .{ .Seq = 4, .Kind = "tool", .RunID = "run", .Title = "shell", .Text = "git diff", .Status = "running" },
+        .{ .Seq = 5, .Kind = "tool", .RunID = "run", .Title = "shell", .Text = "git log", .Status = "running" },
+    };
+    try f.apply(rows[0..1], true, &.{});
+    try f.start();
+    for (0..20) |_| try f.t.advance(16);
+    const s = &f.state.timeline;
+    const group = b.chat.entryKey("t", rows[1]);
+    const first = b.w.childId(group, b.id("trace.step"));
+    const second = b.w.childId(b.chat.entryKey("t", rows[2]), b.id("trace.step"));
+    const third = b.w.childId(b.chat.entryKey("t", rows[3]), b.id("trace.step"));
+    try f.apply(rows[0..2], true, &.{});
+    try f.t.frame();
+    const initial = s.row_heights.get(group).?;
+    try expect(s.tool_arrivals.contains(first));
+    for (0..6) |_| try f.t.advance(16);
+    const lifting = s.row_heights.get(group).?;
+    try std.testing.expectError(error.MissingVisibleControl, f.region(first));
+    for (0..16) |_| try f.t.advance(16);
+    const single = s.row_heights.get(group).?;
+    try expect(initial < lifting and lifting < single);
+    const top = (try f.region(first)).y;
+    rows[1].Status = "completed";
+    try f.apply(rows[0..4], true, &.{});
+    try f.t.frame();
+    try eq(single, s.row_heights.get(group).?);
+    try expect(!s.tool_arrivals.contains(first));
+    try expect(s.tool_arrivals.get(second).?.at < s.tool_arrivals.get(third).?.at);
+    for (0..6) |_| try f.t.advance(16);
+    const partial = s.row_heights.get(group).?;
+    try expect(partial > single and partial < single + 56);
+    try eq(top, (try f.region(first)).y);
+    for (0..18) |_| try f.t.advance(16);
+    try eq(single + 56, s.row_heights.get(group).?);
+    try eq(top + 28, (try f.region(second)).y);
+    try eq(top + 56, (try f.region(third)).y);
+    rows[3].Status = "completed";
+    try f.apply(rows[0..4], true, &.{});
+    try f.t.frame();
+    try eq(@as(usize, 0), s.tool_arrivals.count());
+    f.t.ctx.scheduler.reduce_motion = true;
+    try f.apply(&rows, true, &.{});
+    try f.t.frame();
+    try eq(@as(usize, 0), s.tool_arrivals.count());
+    try eq(single + 84, s.row_heights.get(group).?);
+}
+
 test "live tool group and command output reveal progressively, reverse and respect reduced motion" {
     var f = try Fixture.init();
     defer f.deinit();
