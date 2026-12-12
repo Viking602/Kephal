@@ -40,9 +40,12 @@ pub fn move(t: *ext.Target, im: *Image, layout: vk.VkImageLayout) !void {
 pub const Span = struct { info: vk.VkDescriptorBufferInfo, bytes: []u8 };
 
 pub const FrameSlot = struct {
+    const sets_per_pool = 128;
+
     hosts: std.ArrayList(Buffer) = .empty,
     pools: std.ArrayList(vk.VkDescriptorPool) = .empty,
     pool_index: usize = 0,
+    sets_in_pool: u32 = 0,
     batch_sets: std.AutoHashMapUnmanaged([3]u64, vk.VkDescriptorSet) = .empty,
     scene_sets: std.AutoHashMapUnmanaged([9]u64, vk.VkDescriptorSet) = .empty,
     retired_images: std.ArrayList(Image) = .empty,
@@ -59,6 +62,7 @@ pub const FrameSlot = struct {
         const d = backend.device;
         s.collect(d);
         s.pool_index = 0;
+        s.sets_in_pool = 0;
         s.batch_sets.clearRetainingCapacity();
         s.scene_sets.clearRetainingCapacity();
         for (s.pools.items) |p| try check(backend.extra.vkResetDescriptorPool(d.handle, p, 0));
@@ -107,6 +111,12 @@ pub const FrameSlot = struct {
 
     pub fn descriptor(s: *FrameSlot, d: *Device, layout: vk.VkDescriptorSetLayout) !vk.VkDescriptorSet {
         while (true) {
+            // Some drivers allow allocations beyond maxSets. Keep the same
+            // bound on every backend without probing a full pool each frame.
+            if (s.sets_in_pool == sets_per_pool) {
+                s.pool_index += 1;
+                s.sets_in_pool = 0;
+            }
             if (s.pool_index == s.pools.items.len) {
                 try s.pools.ensureUnusedCapacity(alloc, 1);
                 const sizes = [_]vk.VkDescriptorPoolSize{
@@ -117,7 +127,7 @@ pub const FrameSlot = struct {
                 var p: vk.VkDescriptorPool = null;
                 try check(d.d.vkCreateDescriptorPool(d.handle, &.{
                     .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                    .maxSets = 128,
+                    .maxSets = sets_per_pool,
                     .poolSizeCount = sizes.len,
                     .pPoolSizes = &sizes,
                 }, null, &p));
@@ -130,9 +140,14 @@ pub const FrameSlot = struct {
                 .descriptorSetCount = 1,
                 .pSetLayouts = &layout,
             }, &set);
-            if (result == vk.VK_SUCCESS) return set;
+            if (result == vk.VK_SUCCESS) {
+                s.sets_in_pool += 1;
+                return set;
+            }
             if (result != vk.VK_ERROR_OUT_OF_POOL_MEMORY and result != vk.VK_ERROR_FRAGMENTED_POOL) return error.DescriptorAllocationFailed;
+            if (s.sets_in_pool == 0) return error.DescriptorAllocationFailed;
             s.pool_index += 1;
+            s.sets_in_pool = 0;
         }
     }
 };
