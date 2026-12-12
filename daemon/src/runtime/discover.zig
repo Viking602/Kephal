@@ -394,6 +394,7 @@ fn prepareChildEnv(a: Allocator, map: *std.process.Environ.Map, dirs: []const []
     try map.put("PATH", joined);
     // Version checks and title generation also launch CLIs outside the status probe.
     if (is_windows) try map.put("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    try @import("command_output.zig").prepareEnv(map);
 }
 
 /// A wrapper found through npm, Homebrew or the Windows registry can rely on a
@@ -442,26 +443,7 @@ fn firstLine(s: []const u8) []const u8 {
     return "";
 }
 
-/// CLI output on Windows may be in the console code page (e.g. GBK); JSON needs UTF-8.
-pub fn dupeUtf8Sanitized(a: Allocator, s: []const u8) ![]u8 {
-    const out = try a.dupe(u8, s);
-    if (std.unicode.utf8ValidateSlice(out)) return out;
-    var i: usize = 0;
-    while (i < out.len) {
-        const n = std.unicode.utf8ByteSequenceLength(out[i]) catch {
-            out[i] = '?';
-            i += 1;
-            continue;
-        };
-        if (i + n > out.len or !std.unicode.utf8ValidateSlice(out[i .. i + n])) {
-            out[i] = '?';
-            i += 1;
-            continue;
-        }
-        i += n;
-    }
-    return out;
-}
+pub const dupeUtf8Sanitized = @import("command_output.zig").dupeUtf8;
 
 /// Use only fixed, application-owned arguments here. Pass a batch shim path
 /// through the environment so cmd never expands metacharacters in the path.

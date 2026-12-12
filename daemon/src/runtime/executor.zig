@@ -172,12 +172,26 @@ const StderrCapture = struct {
         self.buf.deinit(self.a);
     }
 
-    fn trimmedSummary(self: *const StderrCapture) []const u8 {
+    fn trimmedSummary(self: *StderrCapture) []const u8 {
+        if (@import("command_output.zig").decodeIfNeeded(self.a, self.buf.items) catch null) |utf8| {
+            self.buf.deinit(self.a);
+            self.buf = .fromOwnedSlice(utf8);
+        }
         const raw = std.mem.trim(u8, self.buf.items, " \t\r\n");
         if (raw.len <= 600) return raw;
-        return std.mem.trim(u8, raw[0..600], " \t\r\n");
+        var end: usize = 600;
+        while (end > 0 and raw[end] & 0xc0 == 0x80) end -= 1;
+        return std.mem.trim(u8, raw[0..end], " \t\r\n");
     }
 };
+
+test "stderr summaries do not split a Chinese character at the byte limit" {
+    var cap: StderrCapture = .{ .a = std.testing.allocator, .io = std.testing.io, .file = undefined };
+    defer cap.deinit();
+    const prefix: [599]u8 = @splat('a');
+    try cap.buf.appendSlice(cap.a, prefix ++ "中文");
+    try std.testing.expectEqualStrings(&prefix, cap.trimmedSummary());
+}
 
 const LiveSink = struct {
     a: Allocator,

@@ -969,6 +969,7 @@ fn runShell(j: *Job) Outcome {
     if (j.script_path.len > 0) std.Io.Dir.cwd().writeFile(io, .{ .sub_path = j.script_path, .data = j.script_body }) catch |e| return fail(ja, "write script", e);
     var env = workspace.processEnviron().createMap(ja) catch |e| return fail(ja, "environment", e);
     for (j.env_extra) |kv| env.put(kv[0], kv[1]) catch {};
+    @import("../runtime/command_output.zig").prepareEnv(&env) catch |e| return fail(ja, "environment", e);
     const log = std.Io.Dir.cwd().createFile(io, j.log_path, .{ .truncate = true }) catch |e| return fail(ja, "create log", e);
     var child = std.process.spawn(io, .{
         .argv = j.argv,
@@ -1002,8 +1003,10 @@ fn runShell(j: *Job) Outcome {
     j.done.store(true, .release);
     if (wd) |t| t.join();
     const raw_out = std.Io.Dir.cwd().readFileAlloc(io, j.log_path, ja, .limited(4 << 20)) catch "";
+    const decoded = @import("../runtime/command_output.zig").decodeIfNeeded(ja, raw_out) catch null;
     // Windows shells end lines with CRLF; summaries and ports use LF.
-    const out_text = std.mem.replaceOwned(u8, ja, raw_out, "\r\n", "\n") catch raw_out;
+    const text = decoded orelse raw_out;
+    const out_text = std.mem.replaceOwned(u8, ja, text, "\r\n", "\n") catch text;
     if (j.cancel.load(.seq_cst)) return .cancelled;
     if (j.timed_out.load(.acquire)) return .{ .failed = std.fmt.allocPrint(ja, "timed out after {d}s", .{j.timeout_sec}) catch "timed out" };
     const t = term catch |e| return fail(ja, "wait", e);

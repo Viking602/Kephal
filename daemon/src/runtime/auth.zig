@@ -239,26 +239,6 @@ fn setIfEmpty(a: Allocator, slot: *[]u8, val: []const u8) !void {
     try replaceOwned(a, slot, val);
 }
 
-fn sanitizeUtf8Alloc(a: Allocator, s: []const u8) ![]u8 {
-    const out = try a.dupe(u8, s);
-    if (std.unicode.utf8ValidateSlice(out)) return out;
-    var i: usize = 0;
-    while (i < out.len) {
-        const n = std.unicode.utf8ByteSequenceLength(out[i]) catch {
-            out[i] = '?';
-            i += 1;
-            continue;
-        };
-        if (i + n > out.len or !std.unicode.utf8ValidateSlice(out[i .. i + n])) {
-            out[i] = '?';
-            i += 1;
-            continue;
-        }
-        i += n;
-    }
-    return out;
-}
-
 /// Run a CLI executable (supporting Windows `.cmd`/`.bat` shims safely) with bounded timeout.
 pub fn runCliAlloc(
     a: Allocator,
@@ -309,9 +289,9 @@ pub fn runCliAlloc(
         .exited => |c| c,
         else => 255,
     };
-    const stdout = try sanitizeUtf8Alloc(a, run.stdout);
+    const stdout = try @import("command_output.zig").dupeUtf8(a, run.stdout);
     errdefer a.free(stdout);
-    const stderr = try sanitizeUtf8Alloc(a, run.stderr);
+    const stderr = try @import("command_output.zig").dupeUtf8(a, run.stderr);
     return .{ .stdout = stdout, .stderr = stderr, .exit_code = code };
 }
 
