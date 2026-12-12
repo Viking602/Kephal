@@ -776,7 +776,9 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     defer renderer.close();
-    renderer.direct_window = builtin.os.tag == .windows;
+    // The Vulkan backends can retain individual swapchain images. Metal
+    // drawables are reacquired with an undefined layout on every frame.
+    renderer.direct_window = builtin.os.tag == .windows or builtin.os.tag == .linux;
     profMark(host.window.frequency, "Renderer.open");
     if (opts.smoke) if (init.environ_map.get("KEPHAL_SMOKE_PRESENT_MODE")) |value| {
         renderer.backend.target.mailbox = std.mem.eql(u8, value, "MAILBOX");
@@ -1001,6 +1003,67 @@ test "Windows wheel frames with changing glass present directly and restore the 
         if (j == 19) r.backend.target.stale = true;
     }
     try std.testing.expect(direct > 0);
+}
+
+test "a moving context menu can present over a partially stale backdrop and close cleanly" {
+    if (builtin.os.tag != .windows) return;
+    const a = std.testing.allocator;
+    var host: Host = .{ .smoke_mode = true };
+    try host.window.openConfigured(&host, Host.event, true, .{ .width = 800, .height = 520, .defer_show = true });
+    defer host.window.close();
+    const size = host.window.size();
+    const r = try kit.vk_renderer.Renderer.open(host.window.surface(), size.w, size.h, 1);
+    defer r.close();
+    r.direct_window = true;
+    var cache = kit.scene.Cache{ .allocator = a };
+    defer cache.deinit();
+    const stride: usize = size.w * 4;
+    const pixels = try a.alloc(u8, stride * size.h);
+    defer a.free(pixels);
+    const reference = try a.alloc(u8, pixels.len);
+    defer a.free(reference);
+    const palette = kit.theme.palette(.spring_missive, false);
+    const glass = kit.theme.regularGlass(palette, 150, 1, .{ 0.8, 0.9, 1, 0.6 }, 0.5, @splat(0));
+    const whole = try kit.vk_renderer.Renderer.open(null, size.w, size.h, 1);
+    defer whole.close();
+    var presented = false;
+    for (0..32) |i| {
+        host.window.pump();
+        var s = kit.scene.Scene.init(a, size.w, size.h, .{ 0.9, 0.9, 0.9, 1 });
+        defer s.deinit();
+        try s.box(.{ 20, 60, 140, 26 }, 9, .{ 0.2, 0.8, 0.3, 0.6 });
+        // A distant hover disappears just as the menu opens. It should
+        // never force the animated menu back through the whole canvas.
+        if (i == 0) try s.box(.{ 640, 22, 80, 28 }, 8, .{ 0.3, 0.5, 0.2, 1 });
+        try s.backdropGlass(.{ 204, 380, 480, 89 }, 14, palette, 1);
+        if (i < 31) {
+            var menu = kit.scene.Scene.init(a, size.w, size.h, s.clear);
+            defer menu.deinit();
+            try menu.menuGlass(.{ 54, 65, 150, 230 }, 12, glass, 6);
+            try menu.box(.{ 60, 80, 130, 24 }, 6, .{ 0.1, 0.3, 0.6, 0.3 });
+            const p = kit.scene.number(i + 1) / 31;
+            const scale = 0.94 + 0.06 * p;
+            menu.applyPoseAndOpacity(0, 0, 0, (p - 1) * 6, scale, scale, 54, 65, p);
+            try s.appendScene(&menu);
+        }
+        _ = try s.render(r, &cache, true);
+        const start = kit.platform.now();
+        while (r.present_deferred) {
+            if (kit.platform.now() - start > host.window.frequency * 2) return error.PresentTimedOut;
+            _ = try r.retryPresent();
+        }
+        if (r.pending_count != 0 and !r.valid_backdrop) presented = true;
+        if (i > 1 and i < 31) try std.testing.expectEqual(0, r.stats.blur_passes);
+        if (i >= 30) {
+            _ = try s.render(r, &cache, false);
+            try r.readback(pixels, stride);
+            try whole.begin();
+            try s.renderWhole(whole, false);
+            try whole.readback(reference, stride);
+            try std.testing.expectEqualSlices(u8, reference, pixels);
+        }
+    }
+    try std.testing.expect(presented);
 }
 
 test "Windows session animation presents directly and repairs the retained surface on handoff" {
