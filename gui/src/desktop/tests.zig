@@ -1364,6 +1364,33 @@ test "Isolated desktop daemon round trips and active backend replacement" {
     std.debug.print("Isolated daemon project, thread, file, board, storage and restart succeeded (PID {d} -> {d})\n", .{ old, d.store.daemon_pid.? });
 }
 
+test "Git pane preferences persist on release, reload and reset to automatic sizes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.d.bind(null);
+    f.d.config.dir = dir;
+    f.d.config.persist = true;
+    _ = try f.frame();
+    f.d.c.pressed = 123;
+    f.d.pane.git.layout = .{ .Branches = 196, .Details = 434.5, .Bottom = 261 };
+    _ = try f.frame();
+    try t.expect(f.d.prefs.value.GitLog.Branches == null);
+    f.d.c.pressed = null;
+    _ = try f.frame();
+    var restored = try D.init(t.allocator, t.io, .{ .dir = dir, .persist = true }, null);
+    defer restored.deinit();
+    try t.expectEqualDeep(f.d.pane.git.layout, restored.pane.git.layout);
+    f.d.pane.git.layout = .{};
+    _ = try f.frame();
+    const saved = try root.app.prefs.load(t.allocator, t.io, dir);
+    defer saved.deinit();
+    try t.expectEqualDeep(f.d.pane.git.layout, saved.value.GitLog);
+}
+
 test "Wallpaper upload, clarity veil, retained scene and atomic preferences" {
     var f = try Fixture.init();
     defer f.deinit();

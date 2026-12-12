@@ -160,6 +160,7 @@ pub const Desktop = struct {
         var pane = try workspace.WorkspaceState.init(a);
         errdefer pane.deinit();
         pane.files.split = prefs.value.DiffSplit;
+        pane.git.layout = prefs.value.GitLog;
         pane.tab = @fromBackingInt(@intCast(std.math.clamp(prefs.value.WorkspacePage, 0, 5)));
         if ((work.surface.usesSessions() or work.drawer_open) and pane.tab == .terminal) pane.tab = .files;
         var st = try studio.StudioState.init(a);
@@ -1412,6 +1413,10 @@ pub const Desktop = struct {
             data.loadPane(d) catch |err| d.notice(@errorName(err));
         }
         const p = &d.prefs.value;
+        if (d.c.pressed == null and !std.meta.eql(p.GitLog, d.pane.git.layout)) {
+            p.GitLog = d.pane.git.layout;
+            d.changed();
+        }
         const side_collapsed = d.work.side.mode != .expanded;
         const side_rail = d.work.side.mode == .rail;
         if (p.Sidebar != d.work.side.width or p.SidebarHidden != side_collapsed or p.SidebarRail != side_rail) {
