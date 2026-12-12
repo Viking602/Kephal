@@ -6,7 +6,7 @@ const hb = @import("harfbuzz");
 const windows = builtin.os.tag == .windows;
 const macos = builtin.os.tag == .macos;
 const linux = builtin.os.tag == .linux;
-const dw = @import("directwrite.zig");
+const dw = platform.directwrite;
 const platform = @import("platform");
 const System = if (windows) dw.System else void;
 const A = std.mem.Allocator;
@@ -85,15 +85,15 @@ pub const Catalog = struct {
         c.sans = if (macos)
             c.stock(.sans, false) orelse c.byName("Helvetica Neue", .regular, false, .sans) orelse c.stock(.cjk, false) orelse return error.NoSystemFonts
         else if (linux)
-            c.byName("Inter", .regular, false, .sans) orelse c.byName("Noto Sans", .regular, false, .sans) orelse c.byName("DejaVu Sans", .regular, false, .sans) orelse c.stock(.sans, false) orelse c.stock(.cjk, false) orelse return error.NoSystemFonts
+            c.byName("sans-serif", .regular, false, .sans) orelse c.byName("Noto Sans", .regular, false, .sans) orelse c.byName("DejaVu Sans", .regular, false, .sans) orelse c.stock(.sans, false) orelse c.stock(.cjk, false) orelse return error.NoSystemFonts
         else
-            c.byName("Segoe UI", .regular, false, .sans) orelse c.stock(.sans, false) orelse c.stock(.cjk, false) orelse return error.NoSystemFonts;
-        c.mono = c.byName("JetBrains Mono", .regular, false, .mono) orelse if (macos)
+            c.byName("Segoe UI", .regular, false, .sans) orelse c.byName("Tahoma", .regular, false, .sans) orelse c.byName("Arial", .regular, false, .sans) orelse c.stock(.sans, false) orelse c.stock(.cjk, false) orelse return error.NoSystemFonts;
+        c.mono = if (macos)
             c.stock(.mono, false) orelse c.byName("Menlo", .regular, false, .mono) orelse c.sans
         else if (linux)
-            c.byName("Noto Sans Mono", .regular, false, .mono) orelse c.byName("DejaVu Sans Mono", .regular, false, .mono) orelse c.stock(.mono, false) orelse c.sans
+            c.byName("monospace", .regular, false, .mono) orelse c.byName("DejaVu Sans Mono", .regular, false, .mono) orelse c.stock(.mono, false) orelse c.sans
         else
-            c.byName("Cascadia Mono", .regular, false, .mono) orelse c.byName("Consolas", .regular, false, .mono) orelse c.stock(.mono, false) orelse c.sans;
+            c.byName("Cascadia Mono", .regular, false, .mono) orelse c.byName("Consolas", .regular, false, .mono) orelse c.byName("Courier New", .regular, false, .mono) orelse c.stock(.mono, false) orelse c.sans;
         return c;
     }
     pub fn deinit(c: *Catalog) void {

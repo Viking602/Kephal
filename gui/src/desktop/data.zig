@@ -329,9 +329,6 @@ pub fn project(d: *D) void {
     if (d.os_fonts.len > 0) {
         view.ui_fonts = d.os_fonts;
         view.code_fonts = d.os_fonts;
-    } else if (d.modal.open) {
-        if (d.c.text.familyIndex("Inter") == null) view.ui_fonts = &.{ "", "Segoe UI" };
-        if (d.c.text.familyIndex("Cascadia Mono") == null) view.code_fonts = &.{ "", "JetBrains Mono", "OpenSI Mono", "Consolas" };
     }
     if (d.prefs.value.AutomationEnabled) |saved| {
         if (m.rules_dirty) {

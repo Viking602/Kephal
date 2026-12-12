@@ -743,15 +743,9 @@ pub fn notifyAsync(_: std.mem.Allocator, spec: ui.NotifySpec, tag: u64) void {
     thread.detach();
 }
 pub fn enumerateFontFamilies(alloc: std.mem.Allocator) ![]const []const u8 {
-    const defaults = [_][]const u8{
-        "OpenSI Mono",     "Segoe UI",    "Microsoft YaHei UI", "Cascadia Mono",
-        "Cascadia Code",   "Consolas",    "JetBrains Mono",     "Fira Code",
-        "Inter",           "Arial",       "Calibri",            "Georgia",
-        "Times New Roman", "Courier New",
-    };
-    const out = try alloc.alloc([]const u8, defaults.len);
-    for (defaults, out) |name, *dst| dst.* = try alloc.dupe(u8, name);
-    return out;
+    var system = try ui.directwrite.System.init();
+    defer system.deinit();
+    return system.families(alloc);
 }
 
 pub const Window = struct {

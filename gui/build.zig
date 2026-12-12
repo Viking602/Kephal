@@ -316,9 +316,9 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{.{ .name = "win", .module = kit_win }},
         });
-        ui.addImport("kit_com", kit_com);
+        platform.addImport("kit_com", kit_com);
         app_mod.addImport("kit_com", kit_com);
-        ui.linkSystemLibrary("dwrite", .{ .use_pkg_config = .no });
+        platform.linkSystemLibrary("dwrite", .{ .use_pkg_config = .no });
         if (dynamic_ft) ui.addObjectFile(.{ .cwd_relative = import_lib });
         if (hb_prefix) |dir| ui.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dir, "lib", "libharfbuzz.a" }) });
     } else {

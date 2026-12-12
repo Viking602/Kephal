@@ -93,7 +93,7 @@ fn appearance(p: *Pane) !void {
         p,
         id("ui.font"),
         s.tr(.ui_font),
-        s.local("Chat and interface text use JetBrains Mono for Latin letters and digits by default. Other scripts use system fonts.", "聊天和界面中的英文与数字默认使用 JetBrains Mono，中文沿用系统字体。"),
+        s.local("Chat and interface text follow your system font by default. Choose any installed or bundled font.", "聊天和界面默认跟随系统，可选择任意已安装字体或内置字体。"),
         false,
         true,
     );
@@ -101,7 +101,7 @@ fn appearance(p: *Pane) !void {
         p,
         id("code.font"),
         s.tr(.code_font),
-        s.local("Used for code blocks, inline code, terminal, editor, and file paths. Defaults to JetBrains Mono.", "用于代码块、行内代码、终端、编辑器与文件路径；默认使用 JetBrains Mono。"),
+        s.local("Code, the editor, terminal and file paths use the system monospace font by default.", "代码、编辑器、终端与文件路径默认使用系统等宽字体，也可自行选择。"),
         true,
         true,
     );

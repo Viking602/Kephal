@@ -781,25 +781,24 @@ const FontPopoverPayload = struct {
 };
 
 fn buildFontList(c: *w.UiContext, raw: []const m.Str, current: m.Str, code: bool) ![]const m.Str {
+    const bundled = [_]m.Str{ "OpenSI Mono", "JetBrains Mono" };
     var list: std.ArrayList(m.Str) = .empty;
-    try list.append(c.temp(), "");
-    if (code) {
-        try list.append(c.temp(), "OpenSI Mono");
-        try list.append(c.temp(), "JetBrains Mono");
+    try list.ensureTotalCapacity(c.temp(), raw.len + bundled.len + 2);
+    list.appendAssumeCapacity("");
+    if (code) list.appendSliceAssumeCapacity(&bundled);
+
+    // The platform supplies distinct families. Only check against the pinned
+    // rows, so scrolling a large font collection stays linear.
+    const pinned = list.items;
+    outer: for (raw) |name| {
+        for (pinned) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing, name)) continue :outer;
+        }
+        list.appendAssumeCapacity(name);
     }
-    for (raw) |name| {
-        if (name.len == 0) continue;
-        const dup = for (list.items) |existing| {
-            if (std.ascii.eqlIgnoreCase(existing, name)) break true;
-        } else false;
-        if (!dup) try list.append(c.temp(), name);
-    }
-    if (current.len > 0) {
-        const dup = for (list.items) |existing| {
-            if (std.ascii.eqlIgnoreCase(existing, current)) break true;
-        } else false;
-        if (!dup) try list.append(c.temp(), current);
-    }
+    for (list.items) |existing| {
+        if (std.ascii.eqlIgnoreCase(existing, current)) break;
+    } else list.appendAssumeCapacity(current);
     return list.items;
 }
 
@@ -840,7 +839,7 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     defer pane.restore();
     var shown: usize = 0;
     for (payload.fonts, 0..) |family, i| {
-        const display = if (family.len == 0) s.local("JetBrains Mono (default)", "JetBrains Mono (默认)") else family;
+        const display = if (family.len == 0) (if (payload.terminal != null) s.local("Use code font", "跟随代码字体") else s.local("System default", "系统默认")) else family;
         if (q.len > 0 and !matches(display, q) and !matches(family, q)) continue;
         if (i == 0 or (i > 0 and (shown == 0 or i == 1))) {
             const heading = pane.spacedRow(19, 0);
@@ -850,15 +849,18 @@ fn fontPopoverBody(c: *w.UiContext, r: w.Rect) !void {
         shown += 1;
         const row = pane.spacedRow(32, 0);
         if (row.intersect(pane.view).isEmpty()) continue;
-        const row_id = w.childId(payload.key, i);
+        // A machine can have more than 900 families. Keep row IDs out of
+        // the range used by the picker controls.
+        const row_id = w.childId(w.childId(payload.key, 902), i);
         const act = try c.control(row_id, row, true);
         const active = std.ascii.eqlIgnoreCase(family, payload.current);
         if (active or act.hovered) {
             try ui.glass.paintGlassRowHighlight(c, row, 8, if (active) 1 else 0, 1);
         }
         const text_r = row.inset(.{ .left = 8, .right = 24 });
-        try paintSampleInFont(c, rect(text_r.x, text_r.y, text_r.w * 0.64, 32), family, display, payload.code, if (active) pal.accent else pal.text, 12.5);
-        try paintSampleInFont(c, rect(text_r.x + text_r.w * 0.66, text_r.y, text_r.w * 0.34, 32), family, sample, payload.code, pal.text_muted, 11);
+        const preview = if (payload.terminal != null and family.len == 0) s.prefs.CodeFont else family;
+        try c.label(rect(text_r.x, text_r.y, text_r.w * 0.64, 32), display, 12.5, if (active) pal.accent else pal.text, false);
+        try paintSampleInFont(c, rect(text_r.x + text_r.w * 0.66, text_r.y, text_r.w * 0.34, 32), preview, sample, payload.code, pal.text_muted, 11);
         if (active) try c.icon(.check, rect(row.right() - 20, row.y + 9, 14, 14), pal.accent);
         if (act.clicked) {
             if (payload.terminal) |term| {
@@ -910,7 +912,7 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
     const pal = c.palette;
     const current = if (terminal) |term| term.font else if (code) s.prefs.CodeFont else s.prefs.UIFont;
     const has_reset = current.len > 0;
-    const display = if (current.len == 0) s.local("JetBrains Mono (default)", "JetBrains Mono (默认)") else current;
+    const display = if (current.len == 0) (if (terminal != null) s.local("Use code font", "跟随代码字体") else s.local("System default", "系统默认")) else current;
     const measured = try c.text.measure(display, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
     const pill_w = std.math.clamp(@ceil(measured.width / c.scale) + 38, 138, 248);
     const area_w = pill_w + (if (has_reset) @as(f32, 34) else 0);

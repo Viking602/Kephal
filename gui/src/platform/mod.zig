@@ -3,6 +3,7 @@
 //! behind this module so views, ui, app, and desktop remain platform-agnostic.
 const std = @import("std");
 const builtin = @import("builtin");
+pub const directwrite = if (builtin.os.tag == .windows) @import("directwrite.zig") else void;
 
 pub const Point = struct { x: i32, y: i32 };
 pub const Size = struct { w: u32, h: u32 };
@@ -358,6 +359,34 @@ pub fn hitTest(p: Point, w: i32, h: i32, dpi: u32, maximized: bool, title: i32, 
         if (r) return .right;
     }
     return if (p.y < pixels(title, dpi) and p.x < w - pixels(buttons, dpi)) .caption else .client;
+}
+
+test "Windows font picker lists selectable system families and both bundled faces" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const names = try enumerateFontFamilies(a);
+    defer {
+        for (names) |name| a.free(name);
+        a.free(names);
+    }
+    var system = try directwrite.System.init();
+    defer system.deinit();
+    var installed: usize = 0;
+    for (names) |name| {
+        try std.testing.expect(name.len != 0 and std.unicode.utf8ValidateSlice(name));
+        if (system.match(a, name, 400, false)) |resolved| {
+            a.free(resolved.path);
+            installed += 1;
+        }
+    }
+    try std.testing.expect(installed != 0);
+    for ([_][]const u8{ "OpenSI Mono", "JetBrains Mono" }) |expected| {
+        var count: usize = 0;
+        for (names) |name| {
+            if (std.ascii.eqlIgnoreCase(name, expected)) count += 1;
+        }
+        try std.testing.expectEqual(1, count);
+    }
 }
 
 test "VBlank modulo phase, scaled titlebar exclusions and resize corners" {

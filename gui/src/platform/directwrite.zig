@@ -9,6 +9,7 @@ const ok = com.ok;
 const Allocator = std.mem.Allocator;
 
 const iid_factory = com.guid("0439fc60-ca44-4994-8dee-3a9af7b732ec");
+const iid_face2 = com.guid("d8b768ff-64bc-4e66-982b-ec8e87f693f7");
 const iid_local = com.guid("b2d9f3ec-c9fe-4a11-a2ec-d86208f7c0a2");
 const iid_source = com.guid("688e1a58-5094-47c8-adc8-fbcea60ae92b");
 const iid_unknown = com.guid("00000000-0000-0000-c000-000000000046");
@@ -72,6 +73,7 @@ pub const System = struct {
     factory: *c.IDWriteFactory2,
     collection: *c.IDWriteFontCollection,
     mapper: *c.IDWriteFontFallback,
+    params: ?*c.IDWriteRenderingParams = null,
     locale: [85:0]u16 = @splat(0),
     pub fn init() error{Unavailable}!System {
         var factory: ?*c.IDWriteFactory2 = null;
@@ -86,13 +88,56 @@ pub const System = struct {
         if (!ok(call(factory.?, "GetSystemFontFallback", .{&mapper}))) return error.Unavailable;
         var s: System = .{ .factory = factory.?, .collection = collection.?, .mapper = mapper.? };
         _ = c.GetUserDefaultLocaleName(&s.locale, s.locale.len);
+        _ = call(s.factory, "CreateRenderingParams", .{&s.params});
         return s;
     }
 
     pub fn deinit(s: *System) void {
+        release(s.params);
         release(s.mapper);
         release(s.collection);
         release(s.factory);
+    }
+
+    // Enumerate the same collection that FindFamilyName resolves, including
+    // per-user installs. Keep one localized name per family, not per style.
+    pub fn families(s: *const System, a: Allocator) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |item| a.free(item);
+            out.deinit(a);
+        }
+        const count = call(s.collection, "GetFontFamilyCount", .{});
+        try out.ensureTotalCapacity(a, count);
+        for (0..count) |i| {
+            var family: ?*c.IDWriteFontFamily = null;
+            if (!ok(call(s.collection, "GetFontFamily", .{ i, &family }))) continue;
+            defer release(family);
+            var names: ?*c.IDWriteLocalizedStrings = null;
+            if (!ok(call(family.?, "GetFamilyNames", .{&names}))) continue;
+            defer release(names);
+            var index: u32 = 0;
+            var found: c.BOOL = 0;
+            for ([_][*:0]const u16{ &s.locale, std.unicode.utf8ToUtf16LeStringLiteral("en-us") }) |locale| {
+                if (ok(call(names.?, "FindLocaleName", .{ locale, &index, &found })) and found != 0) break;
+            } else index = 0;
+            var len: u32 = 0;
+            if (!ok(call(names.?, "GetStringLength", .{ index, &len })) or len == 0 or len >= 32768) continue;
+            const wide = try a.alloc(u16, len + 1);
+            defer a.free(wide);
+            if (!ok(call(names.?, "GetString", .{ index, wide.ptr, len + 1 }))) continue;
+            const name = std.unicode.utf16LeToUtf8Alloc(a, wide[0..len]) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            out.appendAssumeCapacity(name);
+        }
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.ascii.lessThanIgnoreCase(x, y);
+            }
+        }.less);
+        return try out.toOwnedSlice(a);
     }
 
     pub fn match(s: *const System, gpa: Allocator, family_name: []const u8, weight: u16, italic: bool) ?Resolved {

@@ -152,26 +152,14 @@ pub const Engine = struct {
             slot.* = null;
         };
     }
-    // Catalog never allocates the last u16 index. The mixed UI default needs
-    // its own key, distinct from explicitly choosing either of its faces.
-    const default_ui = std.math.maxInt(u16);
-
     pub fn fontKeys(e: *const Engine) [2]u16 {
-        return .{ e.preferred_sans orelse default_ui, e.preferred_mono orelse e.fonts.mono };
-    }
-
-    fn defaultUiFace(e: *const Engine, cp: u21) u16 {
-        // Use bundled JetBrains Mono for Latin text, ASCII punctuation and
-        // digits. The code font preference only controls explicit code spans.
-        if (cp < 128 or hb.hb_unicode_script(hb.hb_unicode_funcs_get_default(), cp) == hb.HB_SCRIPT_LATIN) return e.fonts.mono;
-        return e.fonts.sans;
+        return .{ e.preferred_sans orelse e.fonts.sans, e.preferred_mono orelse e.fonts.mono };
     }
 
     fn choose(e: *Engine, cp: u21, spec: FontSpec) Key {
-        const family = e.fontKeys()[@intFromBool(spec.mono)];
-        const lookup: Coverage = .{ .base = family, .cp = cp, .weight = spec.weight, .italic = spec.italic, .mono = spec.mono };
+        const base = e.fontKeys()[@intFromBool(spec.mono)];
+        const lookup: Coverage = .{ .base = base, .cp = cp, .weight = spec.weight, .italic = spec.italic, .mono = spec.mono };
         const idx = e.coverage.get(lookup) orelse blk: {
-            const base = if (family == default_ui) e.defaultUiFace(cp) else family;
             var idx = e.fonts.variant(base, spec.weight, spec.italic, spec.mono);
             if (ft.FT_Get_Char_Index(e.faces.items[idx].ptr, cp) == 0)
                 idx = e.fonts.fallback(cp, spec.weight, spec.italic, e.faces.items[base].name()) orelse idx;
@@ -1034,13 +1022,29 @@ fn emitGlyph(s: *scene.Scene, g: Glyph, x: f32, baseline: f32, ink: scene.Vec4) 
     if (q[2] == 0 or q[3] == 0) return;
     try s.glyph(.{ @round(x + g.bearing[0]), @round(baseline - g.bearing[1]), num(q[2]) * g.scale, num(q[3]) * g.scale }, .{ num(q[0]), num(q[1]), num(q[0] + q[2]), num(q[1] + q[3]) }, ink, g.is_color);
 }
-test "default UI uses bundled JetBrains Mono for Latin only and respects independent font overrides" {
+test "system defaults and independent font overrides survive shaping and reset" {
     const t = std.testing;
     var e = try Engine.init(t.allocator);
     defer e.deinit();
-    const jetbrains = e.familyIndex("JetBrains Mono") orelse return error.MissingBundledFace;
     const spec = FontSpec{ .px = 12.5 };
-    for ([_]u21{ 'W', 'i', 'é', '7', '/', '.', ' ' }) |cp| try t.expectEqual(jetbrains, e.choose(cp, spec).face);
+    const code = FontSpec{ .px = spec.px, .mono = true };
+    const sample = "Wi 0123";
+    const jetbrains = e.familyIndex("JetBrains Mono") orelse return error.MissingBundledFace;
+    try t.expectEqual(e.fonts.sans, e.choose('W', spec).face);
+    try t.expectEqual(e.fonts.mono, e.choose('W', code).face);
+    try t.expect(e.fonts.sans != jetbrains and e.fonts.mono != jetbrains);
+    var initial = try e.layoutLines(t.allocator, sample, spec, 240, .none, false);
+    defer initial.deinit();
+    if (builtin.os.tag == .windows) {
+        try t.expectEqualStrings("Segoe UI", e.faces.items[e.fonts.sans].name());
+        try t.expect(e.choose('中', spec).glyph != 0);
+    }
+    e.preferred_sans = jetbrains;
+    try t.expectEqual(jetbrains, e.choose('W', spec).face);
+    try t.expectEqual(e.fonts.mono, e.choose('W', code).face);
+    var custom = try e.layoutLines(t.allocator, sample, spec, 240, .none, false);
+    defer custom.deinit();
+    try t.expect(custom.metrics.width != initial.metrics.width);
     for ([_]FontWeight{ .regular, .medium, .semibold, .bold }) |weight| {
         for ([_]bool{ false, true }) |italic| {
             const key = e.choose('M', .{ .weight = weight, .italic = italic });
@@ -1050,27 +1054,13 @@ test "default UI uses bundled JetBrains Mono for Latin only and respects indepen
             try t.expect(!key.synth and !key.oblique);
         }
     }
-    const cjk = e.choose('中', spec);
-    try t.expect(cjk.face != jetbrains and cjk.glyph != 0);
-    const sample = "Wi 0123";
-    var initial = try e.layoutLines(t.allocator, sample, spec, 240, .none, false);
-    defer initial.deinit();
-    var code = try e.shapeSingleLine(sample, .{ .px = spec.px, .mono = true });
-    defer code.deinit();
-    try t.expectEqual(code.width, initial.metrics.width);
-    try t.expectEqual(@round(code.width), code.width);
-    // An explicit system face must not reuse the mixed default's shape or layout.
-    e.preferred_sans = e.fonts.sans;
-    try t.expectEqual(e.fonts.sans, e.choose('W', spec).face);
-    try t.expectEqual(cjk.face, e.choose('中', spec).face);
-    var system = try e.layoutLines(t.allocator, sample, spec, 240, .none, false);
-    defer system.deinit();
-    try t.expect(system.metrics.width != initial.metrics.width);
-    e.preferred_sans = null;
-    try t.expectEqual(initial.metrics.width, (try e.measure(sample, spec, 240)).width);
-    e.preferred_mono = e.familyIndex("OpenSI Mono") orelse return error.MissingBundledFace;
-    try t.expectEqual(e.preferred_mono.?, e.choose('W', .{ .mono = true }).face);
+    e.preferred_mono = e.fonts.sans;
+    try t.expectEqual(e.fonts.sans, e.choose('W', code).face);
     try t.expectEqual(jetbrains, e.choose('W', spec).face);
+    e.preferred_sans = e.familyIndex("");
+    e.preferred_mono = e.familyIndex("");
+    try t.expectEqual(initial.metrics.width, (try e.measure(sample, spec, 240)).width);
+    try t.expectEqual(e.fonts.mono, e.choose('W', code).face);
 }
 
 test "explicit Segoe and YaHei preferences resolve real Windows weight siblings" {
@@ -1286,10 +1276,11 @@ test "invalid and truncated UTF-8 bytes sanitize gracefully without failing shap
     try std.testing.expect(metrics.width > 0 and metrics.line_count >= 1);
 }
 
-test "low-DPI small monospace and CJK keep solid vertical stems and integer non-overlapping mono advances" {
+test "bundled small monospace keeps solid stems and integer non-overlapping advances" {
     const a = std.testing.allocator;
     var e = try Engine.init(a);
     defer e.deinit();
+    e.preferred_mono = e.familyIndex("JetBrains Mono") orelse return error.MissingBundledFace;
     const mono_small = FontSpec{ .px = 11.5, .mono = true };
     const u_glyph = try e.glyph('u', mono_small);
     try std.testing.expect(u_glyph.rect[2] >= 4 and u_glyph.rect[3] >= 5);

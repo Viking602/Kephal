@@ -1615,20 +1615,31 @@ test "Searchable Font Picker popover, live samples, Reset, Wallpaper Paste/Delet
     try t.expectEqualStrings("/tmp/my-bg.png", h.last.?.wallpaper_delete);
     // Live sample previews rendered
     try expectLabel(a, "Kephal built 12 projects and ran 345 tests.", .{ .px = 14 });
-    try expectLabel(a, "JetBrains Mono (default)", .{ .px = 12.5, .weight = .medium });
+    try expectLabel(a, "System default", .{ .px = 12.5, .weight = .medium });
     try expectLabel(a, "func resolveFont(name string) string { return \"0O1l != =>\" }", .{ .px = 12.5, .mono = true });
     // Open searchable Code Font picker popover, filter for "OpenSI", select it, then reset
     try click(a, m.id("code.font"));
     try t.expectEqual(@as(?u64, m.id("code.font")), h.s.font_picker_open);
     try a.textInput("OpenSI");
     try a.frame();
-    try click(a, w.childId(m.id("code.font"), 1));
+    try click(a, w.childId(w.childId(m.id("code.font"), 902), 1));
     try t.expectEqualStrings("OpenSI Mono", h.last.?.set_code_font);
     try t.expect(h.s.font_picker_open == null);
     try a.frame();
     // Explicit Reset-to-default button clears code font
     try click(a, w.childId(m.id("code.font"), 999));
     try t.expectEqualStrings("", h.last.?.set_code_font);
+
+    try a.frame();
+    try click(a, m.id("ui.font"));
+    try a.textInput("sf pro");
+    try a.frame();
+    try click(a, w.childId(w.childId(m.id("ui.font"), 902), 2));
+    try t.expectEqualStrings("SF Pro", h.last.?.set_ui_font);
+    try t.expectEqualStrings("", h.s.prefs.CodeFont);
+    try a.frame();
+    try click(a, w.childId(m.id("ui.font"), 999));
+    try t.expectEqualStrings("", h.last.?.set_ui_font);
 }
 
 test "Extensions opens Skills first, filters by agent and imports a matching host skill on tab four" {
