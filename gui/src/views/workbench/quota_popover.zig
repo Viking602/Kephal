@@ -159,20 +159,36 @@ fn remaining(bucket: Bucket) f32 {
     return @floatCast(std.math.clamp(100 - bucket.used_percent, 0, 100));
 }
 
-const Family = enum { gemini, claude_gpt, unknown };
+const Family = enum {
+    gemini,
+    claude,
+    gpt,
+    claude_gpt,
+    unknown,
+
+    fn covers(pool: Family, model: Family) bool {
+        return pool == model or (pool == .claude_gpt and (model == .claude or model == .gpt));
+    }
+};
 
 fn bucketFamily(bucket: Bucket) Family {
-    const fields = .{ bucket.group, bucket.id, bucket.label };
-    inline for (fields) |v| if (b.contains(v, "gemini")) return .gemini;
-    inline for (fields) |v| if (b.contains(v, "claude") or b.contains(v, "gpt") or b.contains(v, "3p")) return .claude_gpt;
+    for ([_][]const u8{ bucket.group, bucket.id, bucket.label }) |v| {
+        if (b.contains(v, "gemini")) return .gemini;
+        const claude = b.contains(v, "claude");
+        const gpt = b.contains(v, "gpt");
+        if ((claude and gpt) or b.contains(v, "3p")) return .claude_gpt;
+        if (claude) return .claude;
+        if (gpt) return .gpt;
+    }
     return .unknown;
 }
 
 fn modelFamily(raw: []const u8) Family {
     const model = std.mem.trim(u8, raw, " \t\r\n");
-    inline for (.{ "claude", "sonnet", "opus", "haiku", "gpt", "codex" }) |id| if (b.contains(model, id)) return .claude_gpt;
-    inline for (.{ "o1", "o3", "o4" }) |id| if (std.ascii.startsWithIgnoreCase(model, id)) return .claude_gpt;
-    return .gemini;
+    inline for (.{ "claude", "sonnet", "opus", "haiku" }) |id| if (b.contains(model, id)) return .claude;
+    if (b.contains(model, "gpt") or b.contains(model, "codex")) return .gpt;
+    inline for (.{ "o1", "o3", "o4" }) |id| if (std.ascii.startsWithIgnoreCase(model, id)) return .gpt;
+    return if (model.len == 0 or b.contains(model, "gemini")) .gemini else .unknown;
 }
 
 fn agyFamily(f: *b.Frame, q: Provider) Family {
@@ -200,24 +216,65 @@ fn tightest(q: Provider, family: Family) ?f32 {
     for (buckets(q)) |bucket| {
         const pct = remaining(bucket);
         all = @min(all orelse 100, pct);
-        if (family != .unknown and bucketFamily(bucket) == family) primary = @min(primary orelse 100, pct);
+        if (family != .unknown and bucketFamily(bucket).covers(family)) primary = @min(primary orelse 100, pct);
     }
     return primary orelse all;
 }
 
-fn summary(f: *b.Frame) ?f32 {
-    const model = b.composer.selection(f);
-    const selected = b.fallback(model.provider, models.canonical(model.runtime));
-    var overall: ?f32 = null;
-    var active: ?f32 = null;
-    for (f.quota_providers) |q| {
-        if (isBalance(q)) continue;
-        const pct = tightest(q, agyFamily(f, q)) orelse continue;
-        overall = @min(overall orelse 100, pct);
-        if (eql(q.provider_id, selected)) active = @min(active orelse 100, pct);
+fn selectedProvider(model: b.Model) []const u8 {
+    return b.fallback(model.provider, models.canonical(model.runtime));
+}
+
+// Codex reports <limitId>:primary and <limitId>:secondary. An ID may
+// name a separate model pool even when the two windows have the same label.
+fn modelLimit(model: []const u8, limit: []const u8) bool {
+    if (limit.len == 0 or model.len < limit.len) return false;
+    const start = model.len - limit.len;
+    if (start != 0 and model[start - 1] != '-') return false;
+    for (model[start..], limit) |ch, key| {
+        if (ch == '-' and (key == ' ' or key == '_')) continue;
+        if (std.ascii.toLower(ch) != std.ascii.toLower(key)) return false;
     }
-    if (overall) |pct| return if (pct <= 20) pct else active orelse pct;
-    return null;
+    return true;
+}
+
+fn summary(f: *b.Frame) ?f32 {
+    const selected = b.composer.selection(f);
+    const provider = selectedProvider(selected);
+    const model = if (std.mem.lastIndexOfScalar(u8, selected.model, '/')) |slash| selected.model[slash + 1 ..] else selected.model;
+    const agy = eql(provider, "agy");
+    const target = if (agy) modelFamily(model) else Family.unknown;
+    var specific: ?f32 = null;
+    var family: ?f32 = null;
+    var shared: ?f32 = null;
+    for (f.quota_providers) |q| {
+        if (isBalance(q) or !eql(q.provider_id, provider)) continue;
+        for (buckets(q)) |bucket| {
+            const group = std.mem.trim(u8, bucket.group, " \t\r\n");
+            const id = std.mem.sliceTo(bucket.id, ':');
+            const pct = remaining(bucket);
+            if ((!eql(group, provider) and modelLimit(model, group)) or
+                (!eql(id, provider) and modelLimit(model, id)))
+            {
+                specific = @min(specific orelse 100, pct);
+                continue;
+            }
+            if (agy) {
+                const pool = bucketFamily(bucket);
+                if (pool != .unknown) {
+                    if (pool.covers(target)) family = @min(family orelse 100, pct);
+                    continue;
+                }
+            }
+            if (eql(provider, "codex")) {
+                // Only the default pool is shared by ordinary Codex models.
+                if (id.len != bucket.id.len and !eql(id, "codex")) continue;
+                if (group.len != 0 and !eql(group, "codex") and !eql(id, "codex")) continue;
+            }
+            shared = @min(shared orelse 100, pct);
+        }
+    }
+    return specific orelse family orelse shared;
 }
 
 fn health(c: *b.C, pct: f32) Color {
@@ -293,15 +350,20 @@ fn pillColors(p: b.ui.theme.Palette) struct { bg: Color, hov: Color, track: Colo
     };
 }
 
-fn summaryTooltip(f: *b.Frame) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
+fn summaryTooltip(f: *b.Frame, pct: ?f32) ![]const u8 {
+    const selected = b.composer.selection(f);
+    const provider = selectedProvider(selected);
     const a = f.c.temp();
+    var out: std.ArrayList(u8) = .empty;
     for (f.quota_providers) |q| {
-        if (isBalance(q)) continue;
-        const pct = tightest(q, agyFamily(f, q)) orelse continue;
-        if (out.items.len > 0) try out.appendSlice(a, " · ");
-        try out.print(a, "{s} {d:.0}%", .{ name(q), @round(pct) });
-    }
+        if (!eql(q.provider_id, provider)) continue;
+        try out.appendSlice(a, name(q));
+        break;
+    } else try out.appendSlice(a, models.runtimeName(provider));
+    if (selected.model.len != 0) try out.print(a, " · {s}", .{selected.model});
+    if (pct) |value| {
+        try out.print(a, " · {d:.0}%", .{@round(value)});
+    } else try out.print(a, " · {s}", .{f.s.tr("No quota data", "暂无配额数据")});
     return out.items;
 }
 
@@ -339,7 +401,7 @@ pub fn headerPill(f: *b.Frame, right: f32, y: f32) !b.R {
         try percent(c, rect(r.right() - 44, y, 34, 28), value, if (value <= 20) ink else c.palette.text);
     }
     if (hit.hovered and !s.quota_open and !hit.focused) {
-        const tip = try summaryTooltip(f);
+        const tip = try summaryTooltip(f, pct);
         if (tip.len > 0) {
             const elapsed = c.now - c.hover_since;
             if (elapsed >= 0.45) try b.w.tooltip(c, r, tip) else c.scheduleWake(0.45 - elapsed);
@@ -632,7 +694,7 @@ fn section(c: *b.C, index: usize, area: b.R) !void {
     // Stable partition without copying the daemon's buckets or changing their order within a family.
     for ([_]bool{ true, false }) |primary| {
         for (buckets(q)) |bucket| {
-            if (family != .unknown and (bucketFamily(bucket) == family) != primary) continue;
+            if (family != .unknown and bucketFamily(bucket).covers(family) != primary) continue;
             try bucketRow(f, rect(r.x, y, r.w, 32), q, bucket, bi, entered);
             bi += 1;
             y += 32;
@@ -784,6 +846,70 @@ pub fn paint(f: *b.Frame) !void {
     };
 }
 
+test "header quota follows selections per thread and never borrows a different pool" {
+    const t = std.testing;
+    const tester = try b.ui.tester.Tester.init(t.allocator, 540, 400, false);
+    defer tester.deinit();
+    var s = try b.WorkbenchState.init(t.allocator);
+    defer s.deinit();
+    var store = try b.Store.init(t.allocator, "");
+    defer store.deinit();
+    s.language = .zh_CN;
+    var f = b.Frame{
+        .c = tester.ctx,
+        .s = &s,
+        .store = &store,
+        .snap = .{},
+        .quota_providers = &.{
+            .{ .provider_id = "codex", .quota = .{ .buckets = &.{
+                .{ .id = "codex:primary", .group = "Codex", .used_percent = 15 },
+                .{ .id = "codex:secondary", .group = "Codex", .used_percent = 34 },
+                .{ .id = "codex_spark:primary", .group = "Codex Spark", .used_percent = 96 },
+                .{ .id = "codex_spark:secondary", .group = "Codex Spark", .used_percent = 10 },
+            } } },
+            .{ .provider_id = "agy", .quota = .{ .buckets = &.{
+                .{ .group = "Gemini Models", .used_percent = 85 },
+                .{ .group = "Claude + GPT Models", .used_percent = 35 },
+                .{ .group = "Claude + GPT Models", .used_percent = 43 },
+            } } },
+            .{ .provider_id = "api", .kind = "balance", .balance = "$10" },
+        },
+    };
+    try store.select("p", "a");
+    f.thread = .{ .ID = "a", .Runtime = "codex", .Model = "gpt-6.3-astra" };
+    try s.compose.bind(&f);
+    try t.expectEqual(@as(?f32, 66), summary(&f));
+    try t.expectEqualStrings("Codex · gpt-6.3-astra · 66%", try summaryTooltip(&f, summary(&f)));
+    try s.compose.draft().setModel(.{ .runtime = "codex", .model = "gpt-5.3-codex-spark" });
+    try t.expectEqual(@as(?f32, 4), summary(&f));
+
+    try store.select("p", "b");
+    f.thread = .{ .ID = "b", .Runtime = "antigravity", .Model = "claude-sonnet" };
+    try s.compose.bind(&f);
+    try t.expectEqual(@as(?f32, 57), summary(&f));
+    try s.compose.draft().setModel(.{ .runtime = "agy", .model = "gemini-pro" });
+    try t.expectEqual(@as(?f32, 15), summary(&f));
+    try s.compose.draft().setModel(.{ .runtime = "codex", .provider = "api", .model = "gpt-6.3-astra" });
+    try t.expect(summary(&f) == null);
+    try t.expectEqualStrings("api · gpt-6.3-astra · 暂无配额数据", try summaryTooltip(&f, null));
+
+    try store.select("p", "a");
+    f.thread = .{ .ID = "a", .Runtime = "codex", .Model = "gpt-6.3-astra" };
+    try s.compose.bind(&f);
+    try t.expectEqual(@as(?f32, 4), summary(&f));
+    f.quota_providers = &.{.{ .provider_id = "agy", .quota = .{ .buckets = &.{.{ .group = "Gemini Models", .used_percent = 95 }} } }};
+    try t.expect(summary(&f) == null);
+    try s.compose.draft().setModel(.{ .runtime = "agy", .model = "claude-opus" });
+    try t.expect(summary(&f) == null);
+    f.quota_providers = &.{.{ .provider_id = "agy", .quota = .{ .buckets = &.{
+        .{ .group = "GPT Models", .used_percent = 100 },
+        .{ .group = "Claude Models", .used_percent = 25 },
+    } } }};
+    try t.expectEqual(@as(?f32, 75), summary(&f));
+    try s.compose.draft().setModel(.{ .runtime = "agy", .model = "gpt-6.3-astra" });
+    try t.expectEqual(@as(?f32, 0), summary(&f));
+}
+
 test "quota snapshot renders the active AGY family first, clips its body and replays its fill sweep" {
     const a = std.testing.allocator;
     const t = try b.ui.tester.Tester.init(a, 540, 400, false);
@@ -871,6 +997,7 @@ test "quota snapshot renders the active AGY family first, clips its body and rep
     s.quota_open = false;
     const critical = Bucket{ .label = "Key limit", .used_percent = 80 };
     s.quotas = &.{.{ .provider_id = "custom", .quota = .{ .buckets = &.{critical} } }};
+    try s.compose.draft().setModel(.{ .runtime = "agy", .provider = "custom", .model = "custom/chat" });
     try t.advance(2000);
     try std.testing.expectEqual(@as(?f32, 20), summary(&f));
     const fuel_id = b.id("hud.quota.fuel");

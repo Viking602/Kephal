@@ -637,7 +637,7 @@ fn quotaFillWidth(f: *Fixture, x: f32, y: f32, ink: b.w.Color) !f32 {
     return error.MissingBucketFill;
 }
 
-test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 392 DIP cockpit snapshot" {
+test "RTX 5070 quota pill follows the selected model and opens a scrollable 392 DIP cockpit snapshot" {
     var f = try Fixture.init();
     defer f.deinit();
     f.state.language = .zh_CN;
@@ -662,9 +662,13 @@ test "RTX 5070 quota pill prioritizes critical buckets and opens a scrollable 39
     try expectLabel(&f, pill, "配额速览", 11.5, .medium);
     const figures = b.ui.text.FontSpec{ .px = 11.5, .weight = .semibold, .tnum = true };
     try expectShapedLabel(&f, pill, "69%", figures);
-    other[0].used_percent = 80;
+    // Low quota on another provider must not replace the current model.
+    other[0].used_percent = 85;
     try f.t.frame();
-    try expectShapedLabel(&f, pill, "20%", figures);
+    try expectShapedLabel(&f, pill, "69%", figures);
+    try f.state.compose.draft().setModel(.{ .runtime = "codex", .provider = "custom", .model = "custom/core-model" });
+    try f.t.frame();
+    try expectShapedLabel(&f, pill, "15%", figures);
     try f.t.advance(60);
     const fuel_x = pill.x + 33 + try b.textWidth(f.t.ctx, "配额速览", 11.5, .medium);
     const bar = rect(fuel_x, pill.y + 11.75, 36, 4.5);
