@@ -1068,6 +1068,46 @@ fn expectWholePixels(s: *Scene, r: *R, reference: *R) !void {
     try std.testing.expectEqualSlices(u8, expected, pixels);
 }
 
+test "rounded scroll masks reuse exact pixel phases and respect viewport and ancestor edges" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 320, 240, 1);
+    defer r.close();
+    const reference = try R.open(null, 320, 240, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    var phases: [2]u64 = undefined;
+    for ([_]f32{ 62.25, 55.75, 48.25, 41.75, 34.25, 27.75, 20.25, 13.75, 6.25, 4.25, 3.25, 2.25 }, 0..) |y, j| {
+        var s = Scene.init(a, 320, 240, .{ 0.2, 0.35, 0.44, 1 });
+        defer s.deinit();
+        try s.box(.{ 0, 0, 320, 240 }, 0, .{ 0.6, 0.8, 0.9, 0.8 });
+        s.scroll_base = s.items.items.len;
+        try s.pushClip(.{ 4, 4, 312, 232 }, 22);
+        try s.pushClip(.{ 0, if (j < 8) 38 else 0, 320, 200 }, 0);
+        const x: f32 = if (j < 8) 60.5 else 5.5;
+        try s.pushClip(.{ x, y, 124, 54 }, if (j == 10) 5 else 13);
+        try s.box(.{ x - 2, y - 2, 128, 58 }, 0, .{ 0.9, 0.12, 0.23, 1 });
+        try s.popClip();
+        try s.pushClip(.{ 192, y + 36, 112, 76 }, 10);
+        try s.box(.{ 222, y + 60, 50, 20 }, 0, .{ 0.18, 0.71, 0.4, 1 });
+        try s.popClip();
+        try s.popClip();
+        try s.popClip();
+        _ = try s.render(r, &cache, false);
+        const mask = s.clips.items[2].mask;
+        try std.testing.expect(mask != 0);
+        try std.testing.expectEqual(0, s.clips.items[3].mask);
+        if (j < 2) {
+            phases[j] = mask;
+        } else if (j < 8) {
+            try std.testing.expectEqual(phases[j % 2], mask);
+            try std.testing.expectEqual(2, r.stats.instances);
+        }
+        try expectWholePixels(&s, r, reference);
+    }
+    try std.testing.expect(phases[0] != phases[1]);
+}
+
 test "scroll reuse keeps moving rows under live glass pixel-identical across stops, overlays and resize" {
     const a = std.testing.allocator;
     const r = try R.open(null, 384, 256, 1);
