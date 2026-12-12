@@ -1050,7 +1050,7 @@ fn notifyMain(a: Allocator, title: []u8, body: []u8) void {
         &.{ "osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body }
     else
         &.{ "notify-send", "-a", "Kephal", "-u", "critical", title, body };
-    var child = std.process.spawn(threaded.io(), .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return;
+    var child = std.process.spawn(threaded.io(), .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch return;
     _ = child.wait(threaded.io()) catch {};
 }
 

@@ -276,6 +276,7 @@ fn runOpener(a: Allocator, target: []u8) void {
     const io = threaded.io();
     var child = std.process.spawn(io, .{
         .argv = &.{ prog, target },
+        .create_no_window = true,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,

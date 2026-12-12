@@ -139,6 +139,8 @@ const win_pty = if (is_windows) struct {
 
     pub const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
     pub const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x00080000;
+    pub const STARTF_USESHOWWINDOW: DWORD = 0x00000001;
+    pub const SW_HIDE: u16 = 0;
     pub const STARTF_USESTDHANDLES: DWORD = 0x00000100;
     pub const INFINITE: DWORD = 0xFFFFFFFF;
 
@@ -503,7 +505,9 @@ pub const PtySession = struct {
         var si_ex: win_pty.STARTUPINFOEXW = .{
             .StartupInfo = .{
                 .cb = @sizeOf(win_pty.STARTUPINFOEXW),
-                .dwFlags = win_pty.STARTF_USESTDHANDLES,
+                // The shell must stay connected to ConPTY for in-app terminal I/O.
+                .dwFlags = win_pty.STARTF_USESTDHANDLES | win_pty.STARTF_USESHOWWINDOW,
+                .wShowWindow = win_pty.SW_HIDE,
                 .hStdInput = null,
                 .hStdOutput = null,
                 .hStdError = null,

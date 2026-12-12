@@ -18,6 +18,7 @@ pub const InitialWindow = struct {
     y: ?i32 = null,
     dpi: ?u32 = null,
     maximized: bool = false,
+    defer_show: bool = false,
     dark: ?bool = null,
 };
 pub const PathKind = enum { file, directory, new_directory };

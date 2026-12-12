@@ -388,10 +388,12 @@ pub fn findRuntimeExecutableAlloc(a: Allocator, spec: *const RuntimeSpec) !?[]u8
     return resolveRuntimeAlloc(a, spec, envOverrideExecutable(&env, spec), dirs, env.get("PATHEXT"));
 }
 
-fn setSearchPath(a: Allocator, map: *std.process.Environ.Map, dirs: []const []const u8) !void {
+fn prepareChildEnv(a: Allocator, map: *std.process.Environ.Map, dirs: []const []const u8) !void {
     const joined = try std.mem.join(a, &.{list_sep}, dirs);
     defer a.free(joined);
     try map.put("PATH", joined);
+    // Version checks and title generation also launch CLIs outside the status probe.
+    if (is_windows) try map.put("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
 }
 
 /// A wrapper found through npm, Homebrew or the Windows registry can rely on a
@@ -401,7 +403,7 @@ pub fn childEnvAlloc(a: Allocator) !std.process.Environ.Map {
     errdefer env.deinit();
     const dirs = try searchDirsAlloc(a, &env);
     defer freeDirs(a, dirs);
-    try setSearchPath(a, &env.map, dirs);
+    try prepareChildEnv(a, &env.map, dirs);
     try @import("../net/proxy.zig").applyCurrentToEnv(&env.map);
     return env.map;
 }
@@ -2531,7 +2533,7 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
     defer freeDirs(a, dirs);
     var child_env = try env.map.clone(a);
     defer child_env.deinit();
-    try setSearchPath(a, &child_env, dirs);
+    try prepareChildEnv(a, &child_env, dirs);
 
     var jobs: [runtime_specs.len]ProbeJob = undefined;
     var threads: [runtime_specs.len]?std.Thread = @splat(null);

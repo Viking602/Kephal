@@ -781,6 +781,7 @@ pub const Window = struct {
     appearance_changed: bool = true,
     in_live_resize: bool = false,
     app_icon: w.HICON = null,
+    pending_show: enum { none, normal, maximized } = .none,
 
     pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
         return self.openConfigured(ctx, cb, smoke, .{});
@@ -854,8 +855,19 @@ pub const Window = struct {
         self.monitor = w.MonitorFromWindow(self.hwnd, w.MONITOR_DEFAULTTONEAREST);
         self.refresh_hz = self.monitorRefreshRate();
         self.wheel_lines = systemWheelLines();
+        // Keep the HWND available to Vulkan without exposing an empty client area.
+        if (initial.defer_show) {
+            self.pending_show = if (initial.maximized) .maximized else .normal;
+            return;
+        }
         const show_cmd = if (smoke) w.SW_SHOWNOACTIVATE else if (initial.maximized) w.SW_SHOWMAXIMIZED else w.SW_SHOW;
         _ = w.ShowWindow(self.hwnd, show_cmd);
+    }
+    pub fn showAfterFirstPresent(self: *Window) void {
+        const pending = self.pending_show;
+        if (pending == .none) return;
+        self.pending_show = .none;
+        _ = w.ShowWindow(self.hwnd, if (pending == .maximized) w.SW_SHOWMAXIMIZED else w.SW_SHOW);
     }
     pub fn close(self: *Window) void {
         if (self.app_icon != null) {
@@ -899,8 +911,8 @@ pub const Window = struct {
     pub fn isMinimized(self: *const Window) bool {
         return w.IsIconic(self.hwnd) != 0;
     }
-    pub fn needsInitialPresent(_: *const Window) bool {
-        return false;
+    pub fn needsInitialPresent(self: *const Window) bool {
+        return self.pending_show != .none;
     }
     pub fn drawable(self: *const Window) bool {
         if (self.hwnd == null or self.isMinimized() or w.IsWindowVisible(self.hwnd) == 0) return false;
@@ -1713,8 +1725,13 @@ test "Win32 drawable and client rect stay aligned across minimize to maximize an
     };
     var marker: u8 = 0;
     var win: Window = undefined;
-    try win.openConfigured(&marker, Probe.onEvent, false, .{ .width = 800, .height = 600 });
+    try win.openConfigured(&marker, Probe.onEvent, false, .{ .width = 800, .height = 600, .defer_show = true });
     defer win.close();
+    try std.testing.expect(win.needsInitialPresent());
+    try std.testing.expect(w.IsWindowVisible(win.hwnd) == 0);
+    try Probe.expectClientInsideWindow(&win);
+    win.showAfterFirstPresent();
+    try std.testing.expect(!win.needsInitialPresent());
     win.pump();
     try std.testing.expect(win.drawable());
     try Probe.expectClientInsideWindow(&win);

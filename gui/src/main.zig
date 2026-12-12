@@ -250,7 +250,7 @@ const Host = struct {
         // Keep rendering whenever the window is visible on screen (even if unfocused,
         // e.g. side-by-side or on a second display); pause only when minimized or fully
         // occluded (`!h.window.drawable()`).
-        const bootstrap = h.frame_start == 0 or (h.window.needsInitialPresent() and d.c.renderer.?.present_deferred);
+        const bootstrap = h.frame_start == 0 or (h.window.needsInitialPresent() and (builtin.os.tag == .windows or d.c.renderer.?.present_deferred));
         const size = h.window.size();
         const resized = d.size.w != 0 and (size.w != d.size.w or size.h != d.size.h);
         const drawable = h.window.drawable();
@@ -312,6 +312,10 @@ const Host = struct {
                 return 0;
             };
             h.consecutive_frame_errors = 0;
+            if (builtin.os.tag == .windows and h.window.needsInitialPresent() and !d.c.renderer.?.present_deferred) {
+                h.window.showAfterFirstPresent();
+                profMark(h.window.frequency, "window.show");
+            }
             loop.last_unchanged = mode == .unchanged;
             if (d.c.serial != serial) loop.was_idle = false;
             if (!had_overlay and d.overlay() and d.c.requested) {
@@ -755,6 +759,7 @@ pub fn main(init: std.process.Init) !void {
         } else |_| {}
     }
 
+    initial_win.defer_show = builtin.os.tag == .windows and !opts.smoke;
     host.window.openConfigured(&host, Host.event, opts.smoke, initial_win) catch |err| {
         logGuiError(init.io, dir, "startup.window_open", err);
         return err;

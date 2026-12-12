@@ -33,7 +33,7 @@ pub fn build(b: *std.Build) void {
     const daemon_mod = daemonModule(b, deps);
 
     const is_dev = b.option(bool, "dev", "Build isolated dev-channel daemon binary (kephal-dev)") orelse false;
-    const windows_gui = b.option(bool, "windows-gui", "Use Windows GUI subsystem (no console window)") orelse false;
+    const windows_gui = b.option(bool, "windows-gui", "Use Windows GUI subsystem (no console window)") orelse (os_tag == .windows);
     addWindowsResource(b, daemon_mod, version, if (is_dev) "Kephal Dev" else "Kephal", if (is_dev) "kephal-dev.exe" else "kephal.exe");
 
     const exe = b.addExecutable(.{

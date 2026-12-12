@@ -343,7 +343,22 @@ pub fn buildRuntimeEnvAlloc(
             };
         }
     };
+    // Even "agy usage --json" can spawn a detached updater that opens its own
+    // terminal for a version check. CREATE_NO_WINDOW covers only our direct child.
+    if (is_windows and std.mem.eql(u8, runtime_id, "agy")) try env.put("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     return env;
+}
+
+test "Windows AGY status probes suppress the updater without changing the parent environment" {
+    if (!is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var parent = std.process.Environ.Map.init(a);
+    defer parent.deinit();
+    try parent.put("AGY_CLI_DISABLE_AUTO_UPDATE", "false");
+    var child = try buildRuntimeEnvAlloc(a, &parent, null, "agy", &.{});
+    defer child.deinit();
+    try std.testing.expectEqualStrings("true", child.get("AGY_CLI_DISABLE_AUTO_UPDATE").?);
+    try std.testing.expectEqualStrings("false", parent.get("AGY_CLI_DISABLE_AUTO_UPDATE").?);
 }
 
 fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
