@@ -1,0 +1,795 @@
+//! Keep one WorkbenchState per window. Dispatch the returned intents before
+//! replacing the store snapshot or beginning the next UI frame.
+const std = @import("std");
+pub const core = @import("core");
+pub const ui = @import("ui");
+pub const app = @import("app");
+pub const rich = @import("rich");
+pub const w = ui.widgets;
+pub const p = app.protocol;
+pub const Store = app.store.AppStore;
+pub const C = w.UiContext;
+pub const R = core.geometry.Rect;
+pub const rect = w.rect;
+pub const Point = core.geometry.Vec2;
+pub const quota_popover = @import("quota_popover.zig");
+pub const titlebar = @import("titlebar.zig");
+pub const sidebar = @import("sidebar.zig");
+pub const sidebar_dag_tree = @import("sidebar_dag_tree.zig");
+pub const cli_stage = @import("cli_stage.zig");
+pub const chat = @import("chat.zig");
+pub const chat_navigator = @import("chat_navigator.zig");
+pub const chat_annotations = @import("chat_annotations.zig");
+pub const composer = @import("composer.zig");
+pub const thinking_orb = @import("thinking_orb.zig");
+pub const markdown_view = @import("markdown_view.zig");
+pub const mermaid_view = @import("mermaid_view.zig");
+pub const image_lightbox = @import("image_lightbox.zig");
+pub const live_shimmer = @import("live_shimmer.zig");
+pub const subagent_card = @import("subagent_card.zig");
+pub const ask_card = @import("ask_card.zig");
+const plan_card = @import("plan_card.zig");
+pub const telemetry = @import("telemetry.zig");
+pub const attachment_names = @import("attachment_names.zig");
+pub const StudioMode = enum { chat, board, dag, hud, models, tern };
+pub const Model = struct { runtime: []const u8, model: []const u8, provider: []const u8 = "" };
+pub const SessionTelemetry = telemetry.SessionTelemetry;
+pub const MermaidBitmapLookup = *const fn (?*anyopaque, u64, bool) ?[]const u8;
+pub const CliTab = struct {
+    block_id: []const u8 = "",
+    title: []const u8 = "",
+    agent_kind: []const u8 = "shell",
+    host_kind: []const u8 = "builtin",
+    host_label: []const u8 = "",
+    shell_label: []const u8 = "",
+    cwd: []const u8 = "",
+    live: bool = false,
+    exited: bool = false,
+    program_status_color: ?w.Color = null,
+    project_id: []const u8 = "",
+};
+/// Which workbench the window shows. One value, never a second boolean.
+pub const Surface = enum(u8) {
+    /// Harness GUI: project and thread.
+    desktop,
+    /// TUI: sessions and launchpad. A project is optional.
+    cli,
+    /// Sessions only. Never a project.
+    terminal,
+
+    /// Reads the prefs and launch text: "desktop", "tui" or "terminal".
+    pub fn parse(text: []const u8) ?Surface {
+        for (std.enums.values(Surface)) |s| if (std.mem.eql(u8, text, s.name())) return s;
+        return null;
+    }
+    pub fn name(self: Surface) []const u8 {
+        return switch (self) {
+            .desktop => "desktop",
+            .cli => "tui",
+            .terminal => "terminal",
+        };
+    }
+    pub fn usesSessions(self: Surface) bool {
+        return self != .desktop;
+    }
+    pub fn chrome(self: Surface) Chrome {
+        return chrome_table[@backingInt(self)];
+    }
+    /// The only source of `project_id` for `tern.spawn`. A terminal session never has a project.
+    pub fn spawnProject(self: Surface, active_project: []const u8) []const u8 {
+        return if (self == .terminal) "" else active_project;
+    }
+};
+/// Which pref holds the sidebar state.
+pub const SidebarSlot = enum { shared, terminal };
+/// The window parts that each surface shows.
+pub const Chrome = struct {
+    project_chip: bool,
+    branch_chip: bool,
+    drawer: bool,
+    workspace_pane: bool,
+    quota_pill: bool,
+    plugin_badges: bool,
+    studio_nav: bool,
+    thread_list: bool,
+    launchpad: bool,
+    sidebar_slot: SidebarSlot,
+    /// A plain Ctrl chord goes to the shell; app chords need Shift (Cmd on macOS).
+    plain_ctrl_to_pty: bool,
+};
+const chrome_table = std.enums.directEnumArray(Surface, Chrome, 0, .{
+    .desktop = .{ .project_chip = true, .branch_chip = true, .drawer = true, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = true, .launchpad = false, .sidebar_slot = .shared, .plain_ctrl_to_pty = false },
+    .cli = .{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false },
+    .terminal = .{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .plugin_badges = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true },
+});
+pub const WorkbenchAction = union(enum) {
+    select_project: []const u8,
+    select_thread: struct { project: []const u8, thread: []const u8 },
+    new_thread: []const u8,
+    rename_thread: p.RenameThreadParams,
+    archive_thread: p.ArchiveThreadParams,
+    delete_thread: p.DeleteThreadParams,
+    send_message: p.TextParams,
+    steer_run: p.TextParams,
+    cancel_run: p.RunParams,
+    select_model: Model,
+    set_favorite_model: struct { model: Model, favorite: bool },
+    select_effort: []const u8,
+    decide_approval: p.ApprovalParams,
+    answer_ask_user: p.ApprovalParams,
+    open_settings,
+    open_command_palette,
+    open_project_picker,
+    toggle_theme_dark: Point,
+    switch_theme_preset: ui.theme.Preset,
+    toggle_workspace_pane,
+    toggle_drawer,
+    set_surface: Surface,
+    cli_spawn: struct { agent: []const u8, prompt: []const u8, project_id: []const u8 },
+    cli_select_tab: []const u8,
+    cli_close_tab: []const u8,
+    cli_reopen_tab: []const u8,
+    open_terminal_settings,
+    open_changes: []const u8,
+    switch_studio_mode: StudioMode,
+    refresh_quotas: bool,
+    set_context_window: struct { thread_id: []const u8 = "", tokens: i64 },
+    restart_daemon,
+    minimize,
+    maximize,
+    close,
+    copy_text: []const u8,
+    open_link: []const u8,
+    open_external_link: []const u8,
+    reveal_link: []const u8,
+    pick_attachments,
+    pick_queue_edit_attachments,
+    unarchive_thread: p.ArchiveThreadParams,
+    generate_thread_title: []const u8,
+    open_project_settings: []const u8,
+    filter_by_project: []const u8,
+    checkout_branch: struct { thread_id: []const u8 = "", project_id: []const u8 = "", branch: []const u8, remote: bool = false },
+    create_branch: struct { thread_id: []const u8 = "", project_id: []const u8 = "", branch: []const u8 },
+    refresh_branches: struct { thread_id: []const u8 = "", project_id: []const u8 = "" },
+    invoke_plugin_command: struct { plugin_id: []const u8, command: []const u8 },
+    open_updater,
+    open_usage_settings,
+    open_dag_run: struct { run_id: []const u8, open_logs: bool = false },
+    cancel_dag_run: []const u8,
+    close_dag_run: []const u8,
+    clear_dag_history,
+    set_permission_mode: struct { thread_id: []const u8 = "", mode: []const u8 },
+    set_service_tier: struct { thread_id: []const u8 = "", tier: []const u8 },
+    set_orchestrator: struct { thread_id: []const u8 = "", config: p.OrchestratorConfig },
+    set_workspace_mode: []const u8,
+    save_draft: struct { thread_id: []const u8 = "", text: []const u8 },
+    edit_queued_run: struct { run_id: []const u8, thread_id: []const u8 = "", text: []const u8 = "", attachments: ?[]const p.Attachment = null },
+    /// thread.fork at a history entry. With text: edit and resend, the branch stops before
+    /// the entry and the text is sent on the branch.
+    branch_thread: struct { thread_id: []const u8 = "", entry_id: []const u8, title: []const u8 = "", text: ?[]const u8 = null, attachments: ?[]const p.Attachment = null },
+    promote_queued_run: p.PromoteRunParams,
+    retry_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
+    continue_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
+    install_runtime: []const u8,
+    paste_clipboard_image,
+    preview_local_web: []const u8,
+    invoke_host_command: struct { action: []const u8, args: []const u8 = "" },
+    request_mermaid_bitmap: struct { hash: u64, source: []const u8, dark: bool },
+    nav_back,
+    nav_forward,
+};
+
+pub fn id(comptime key: []const u8) u64 {
+    return comptime std.hash.Wyhash.hash(0x776f726b, key);
+}
+pub fn keyId(parent: u64, key: []const u8) u64 {
+    return std.hash.Wyhash.hash(parent, key);
+}
+pub fn same(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+pub fn contains(s: []const u8, q: []const u8) bool {
+    return std.ascii.findIgnoreCase(s, q) != null;
+}
+pub fn fallback(s: []const u8, default: []const u8) []const u8 {
+    return if (s.len > 0) s else default;
+}
+pub fn num(i: anytype) f32 {
+    return @floatFromInt(i);
+}
+
+/// Resolve the design weight to a face supported by the active text engine.
+pub fn weight(comptime n: u16) w.FontWeight {
+    return w.numericWeight(n);
+}
+
+pub fn isAnimatingRun(f: *const Frame, maybe_run: ?p.Run) bool {
+    const run = maybe_run orelse return false;
+    if (!f.store.connected or !(same(run.State, "dispatching") or same(run.State, "running") or same(run.State, "cancelling"))) return false;
+    if (f.s.needs_reconcile and same(f.thread.ID, run.ThreadID)) return false;
+    return sidebar.waitBadge(f, run).len == 0;
+}
+
+pub fn textWidth(c: *C, label: []const u8, px: f32, face_weight: w.FontWeight) !f32 {
+    return specWidth(c, label, .{ .px = px, .weight = face_weight });
+}
+
+/// Width of a label that is drawn with tabular figures (drawTnumLabel, the
+/// live shimmer label, numeric quota labels). Fonts such as Inter and SF use
+/// proportional digits by default, so textWidth is too narrow for these labels
+/// and the draw call truncates them with an ellipsis.
+pub fn tnumWidth(c: *C, label: []const u8, px: f32, face_weight: w.FontWeight) !f32 {
+    return specWidth(c, label, .{ .px = px, .weight = face_weight, .tnum = true });
+}
+
+fn specWidth(c: *C, label: []const u8, spec: ui.text.FontSpec) !f32 {
+    var scaled = spec;
+    scaled.px *= c.scale;
+    var line = try c.text.layoutLines(c.temp(), label, scaled, 0, .none, false);
+    defer line.deinit();
+    return @ceil(line.metrics.width / c.scale);
+}
+
+/// Filter auto-worktree branches (e.g. `kephal/<tid>`, `wt-<tid>`) like Go's `displayThreadBranch`.
+pub fn displayThreadBranch(thread_branch: []const u8, thread_id: []const u8, project_branch: []const u8) []const u8 {
+    const b = std.mem.trim(u8, thread_branch, " \t\r\n");
+    if (b.len == 0) return std.mem.trim(u8, project_branch, " \t\r\n");
+    const is_auto = std.mem.startsWith(u8, b, "kephal/") or
+        std.mem.startsWith(u8, b, "kephal-") or
+        std.mem.startsWith(u8, b, "wt/") or
+        (thread_id.len >= 6 and std.mem.indexOf(u8, b, thread_id[0..@min(thread_id.len, 8)]) != null and
+        (std.mem.startsWith(u8, b, "wt-") or std.mem.startsWith(u8, b, "worktree/") or std.mem.startsWith(u8, b, "thread/")));
+    if (is_auto and project_branch.len > 0) return std.mem.trim(u8, project_branch, " \t\r\n");
+    return b;
+}
+
+pub fn searchField(c: *C, key: u64, r: R, editor: *core.editor_core.EditorCore, placeholder: []const u8, shortcut: bool) !w.EditorResult {
+    const focused = c.layout.focused == key;
+    const hovered = c.hovered == key or r.contains(c.pointer);
+    const pal = c.palette;
+    if (focused) {
+        try c.border(r.inset(.all(-2)), 10, @splat(0), ui.theme.withAlpha(pal.focus, if (pal.dark) 0.24 else 0.15), 2);
+    }
+    const bg = ui.glass.glassControlBg(pal, hovered or focused);
+    const rim = if (focused) ui.theme.withAlpha(pal.accent, 0.75) else if (hovered) pal.border_strong else ui.glass.glassCardBorder(pal);
+    try c.border(r, 8, bg, rim, 1);
+    try c.icon(.search, rect(r.x + 10, r.y + (r.h - 13) / 2, 13, 13), pal.icon_muted);
+    const has_text = editor.text().len > 0;
+    const trail_w: f32 = if (has_text) 24 else if (shortcut) 57 else 6;
+    const input = rect(r.x + 24, r.y, @max(0, r.w - 24 - trail_w), r.h);
+    if (has_text) {
+        const clear_r = rect(r.right() - 22, r.y + (r.h - 18) / 2, 18, 18);
+        const clear_hit = try c.control(w.childId(key, 0xC1EA), clear_r, true);
+        if (clear_hit.hovered) try c.box(clear_r, 9, ui.glass.glassHoverBg(pal));
+        try c.icon(.x, clear_r.inset(.all(3.5)), if (clear_hit.hovered) pal.text else pal.icon_muted);
+        if (clear_hit.clicked) {
+            try editor.setText("");
+            _ = c.layout.setFocus(key);
+            c.requestFrame();
+            return .{ .changed = true, .focused = true };
+        }
+    } else if (shortcut) {
+        try w.keycap(c, rect(r.right() - 54, r.y + (r.h - 20) / 2, 47, 20), "Ctrl M");
+    }
+    return w.textInput(c, key, input, editor, .{ .borderless = true, .placeholder = placeholder, .font = .{ .px = 12.5 } });
+}
+
+pub const WorkbenchState = struct {
+    allocator: std.mem.Allocator,
+    chat_font_size: f32 = 15,
+    /// Fold finished reasoning and tool steps while a turn runs (prefs AutoFoldSteps).
+    auto_fold: bool = true,
+    language: app.i18n.Language = .en,
+    mode: StudioMode = .chat,
+    last_runtime: []const u8 = "",
+    last_model: []const u8 = "",
+    last_provider: []const u8 = "",
+    last_effort: []const u8 = "",
+    wallpaper_visible: bool = false,
+    quotas: []const p.ProviderQuotaInfo = &.{},
+    quotas_loading: bool = false,
+    now_unix: i64 = 0,
+    stats_pop_open: bool = false,
+    stats_rect: R = .{},
+    quota_open: bool = false,
+    quota_rect: R = .{},
+    quota_list: core.virtual_list.VirtualList,
+    surface: Surface = .desktop,
+    cli_tabs: []const CliTab = &.{},
+    active_cli_block: []const u8 = "",
+    cli_composing: bool = false,
+    /// A `tern.spawn` is sent and its session is not in `cli_tabs` yet. The terminal empty card waits.
+    cli_starting: bool = false,
+    cli_agent: []const u8 = "shell",
+    cli_host_label: []const u8 = "",
+    cli_shell_label: []const u8 = "",
+    cli_prompt: core.editor_core.EditorCore,
+    cli_terminal_rect: R = .{},
+    cli_launch_list: core.virtual_list.VirtualList,
+    cli_tab_list: core.virtual_list.VirtualList,
+    drawer_open: bool = false,
+    drawer_rect: R = .{},
+    stage_rect: R = .{},
+    changes: struct { files: usize = 0, added: i64 = 0, removed: i64 = 0 } = .{},
+    board_count: usize = 0,
+    dag_count: usize = 0,
+    workspace_open: bool = false,
+    /// Share of the area to the right of the sidebar, from the user's split preference.
+    workspace_fraction: f32 = 0.38,
+    workspace_bottom: bool = false,
+    workspace_rect: R = .{},
+    /// Runtime catalog supplied by the host's runtime discovery response.
+    runtimes: []const p.RuntimeInfo = &.{},
+    dag_runs: []const p.DAGRunRecord = &.{},
+    plugin_badges: []const p.PluginBadge = &.{},
+    update_state: ?p.AppUpdateState = null,
+    settings_open: bool = false,
+    palette_open: bool = false,
+    branches: []const p.GitBranchInfo = &.{},
+    branch_head: ?p.GitHead = null,
+    branches_loading: bool = false,
+    branches_error: []const u8 = "",
+    workspace_mode: []const u8 = "local",
+    dragging_files: bool = false,
+    needs_reconcile: bool = false,
+    session_telemetry: SessionTelemetry = .{},
+    telemetry_cache: telemetry.Cache = .{},
+    draft_save_debounce_sec: f64 = 0.6,
+    mermaid_bitmaps: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    mermaid_bitmap_lookup: ?MermaidBitmapLookup = null,
+    mermaid_bitmap_ctx: ?*anyopaque = null,
+    subagent_drawer: subagent_card.DrawerState = .{},
+    images: ?image_lightbox.ImageCache = null,
+    lightbox: image_lightbox.LightboxState = .{},
+    mention_files: []const []const u8 = &.{},
+    side: sidebar.State,
+    timeline: chat.State,
+    compose: composer.State,
+    chrome: titlebar.State,
+    content_rect: R = .{},
+    prev_stage_mode: StudioMode = .chat,
+    prev_stage_cli: bool = false,
+    stage_inited: bool = false,
+    stage_trans_dir: f32 = 1,
+    stage_trans_horiz: bool = true,
+    last_error: ?anyerror = null,
+    scheduler: ?*core.motion.FrameScheduler = null,
+    /// Initialize once and deinit before destroying the window's UiContext.
+    pub fn init(a: std.mem.Allocator) !WorkbenchState {
+        var side = try sidebar.State.init(a);
+        errdefer side.deinit(a);
+        var prompt = try core.editor_core.EditorCore.init(a, .{ .multiline = false });
+        errdefer prompt.deinit();
+        var chrome = try titlebar.State.init(a);
+        errdefer chrome.deinit();
+        var timeline = try chat.State.init(a);
+        errdefer timeline.deinit(a);
+        var tabs = core.virtual_list.VirtualList.init(a);
+        tabs.setEstimatedHeight(46);
+        return .{
+            .allocator = a,
+            .quota_list = .init(a),
+            .side = side,
+            .timeline = timeline,
+            .compose = try composer.State.init(a),
+            .chrome = chrome,
+            .cli_tab_list = tabs,
+            .cli_launch_list = .init(a),
+            .cli_prompt = prompt,
+        };
+    }
+    pub fn deinitImages(s: *WorkbenchState, renderer: *ui.scene.vk.Renderer) void {
+        if (s.images) |*cache| cache.deinit(renderer) catch |err| std.log.err("Attachment texture cleanup failed: {s}", .{@errorName(err)});
+        s.images = null;
+    }
+    pub fn deinit(s: *WorkbenchState) void {
+        s.detach();
+        s.telemetry_cache.tier.deinit(s.allocator);
+        s.cli_prompt.deinit();
+        s.cli_launch_list.deinit();
+        s.cli_tab_list.deinit();
+        s.quota_list.deinit();
+        s.mermaid_bitmaps.deinit(s.allocator);
+        s.subagent_drawer.deinit(s.allocator);
+        s.chrome.deinit();
+        s.side.deinit(s.allocator);
+        s.timeline.deinit(s.allocator);
+        s.compose.deinit(s.allocator);
+        s.* = undefined;
+    }
+    /// Call when removing the entire view from the window's paint tree.
+    pub fn detach(s: *WorkbenchState) void {
+        if (s.scheduler) |sched| sched.unregister(s.motionId());
+        s.scheduler = null;
+    }
+    pub fn motionId(s: *WorkbenchState) u64 {
+        return w.childId(id("orbit"), @intFromPtr(s));
+    }
+    pub fn tr(s: *const WorkbenchState, en: []const u8, zh: []const u8) []const u8 {
+        return if (s.language == .en) en else zh;
+    }
+};
+
+pub const Frame = struct {
+    c: *C,
+    s: *WorkbenchState,
+    store: *const Store,
+    measured_telemetry: ?SessionTelemetry = null,
+    actions: std.ArrayList(WorkbenchAction) = .empty,
+    context_link: []const u8 = "",
+    snap: p.Snapshot,
+    thread: p.Thread = .{},
+    quota_providers: []const p.ProviderQuotaInfo = &.{},
+    thread_model: Model = .{ .runtime = "", .model = "" },
+    project: p.Project = .{},
+    run: ?p.Run = null,
+    pub fn get(c: *C) *Frame {
+        return @ptrCast(@alignCast(c.user_data.?));
+    }
+    pub fn branchHead(f: *const Frame) p.GitHead {
+        if (f.s.branch_head) |head| return head;
+        if (f.s.branches.len > 0) return p.GitHead.resolve("", false, "", f.s.branches);
+        if (f.s.branches_loading) return .{};
+        return .{ .name = if (f.s.mode == .chat)
+            displayThreadBranch(f.thread.Branch, f.thread.ID, f.project.Branch)
+        else
+            std.mem.trim(u8, f.project.Branch, " \t\r\n") };
+    }
+
+    pub fn emit(f: *Frame, action: WorkbenchAction) !void {
+        try f.actions.append(f.c.temp(), action);
+    }
+};
+
+pub fn stageColor(pal: ui.theme.Palette) ui.theme.Color {
+    return switch (pal.preset) {
+        .spring_missive => ui.theme.hex(if (pal.dark) 0x171E32 else 0xFCFBF8),
+        .nebula => ui.theme.hex(if (pal.dark) 0x120F28 else 0xFFFFFF),
+        .graphite => pal.surface,
+    };
+}
+
+pub const max_column_width: f32 = 780;
+pub fn columnWidth(pane: R) f32 {
+    return @min(max_column_width, @max(1, pane.w - 56));
+}
+
+pub fn computeSessionTelemetry(f: *Frame) !SessionTelemetry {
+    if (f.measured_telemetry) |stats| return stats;
+    const stats = try telemetry.measure(f);
+    f.measured_telemetry = stats;
+    return stats;
+}
+
+fn isWorkerRole(role: []const u8) bool {
+    const r = std.mem.trim(u8, role, " \t\r\n");
+    if (r.len == 0) return false;
+    return !std.ascii.eqlIgnoreCase(r, "main") and !std.ascii.eqlIgnoreCase(r, "primary") and !std.ascii.eqlIgnoreCase(r, "user");
+}
+
+fn stageOrder(mode: StudioMode, cli: bool) i32 {
+    return switch (mode) {
+        .chat => if (cli) 1 else 0,
+        .board => 2,
+        .dag => 3,
+        .hud => 4,
+        .models => 5,
+        .tern => 6,
+    };
+}
+
+fn header(f: *Frame, r: R) !void {
+    const c = f.c;
+    const s = f.s;
+    const p_pal = c.palette;
+    // Translucent stage-tinted header bg matching MyGo `atelier-island-hdr` (0.30 glass tint + 1px bottom hairline).
+    try c.box(r, 0, ui.theme.withAlpha(stageColor(p_pal), ui.theme.glassTint(0.30, p_pal.glass_level)));
+    try c.box(rect(r.x, r.bottom() - 1, r.w, 1), 0, p_pal.border_subtle);
+    if (s.mode != .chat) {
+        if ((try w.button(c, id("studio.back"), rect(r.x + 6, r.y + 5, 84, 30), .{ .label = s.tr("Chat", "对话"), .leading = .arrow_left, .variant = .ghost })).clicked) try f.emit(.{ .switch_studio_mode = .chat });
+        const label = switch (s.mode) {
+            .board => s.tr("Task Board", "任务看板"),
+            .dag => s.tr("DAG Studio", "DAG 编排"),
+            .hud => "HUD",
+            .tern => "Tern",
+            .models => s.tr("Models", "模型"),
+            .chat => unreachable,
+        };
+        try c.labelWeight(rect(r.x + 98, r.y, r.w - 114, r.h), label, 13, .medium, p_pal.text, false);
+        return;
+    }
+    var failed = false;
+    var needs_reconcile = s.needs_reconcile;
+    for (f.snap.Runs orelse &.{}) |run| {
+        if (!same(run.ThreadID, f.thread.ID)) continue;
+        if (same(run.State, "failed")) failed = true;
+        if (same(run.State, "needs_reconcile")) needs_reconcile = true;
+    }
+    const ink = if (f.run != null) p_pal.run_accent else if (needs_reconcile) p_pal.wait_accent else if (failed) p_pal.danger else p_pal.accent_fill;
+    const dot = rect(r.x + 16, r.y + (r.h - 7) / 2, 7, 7);
+    // Static 7x7 status dot with crisp 2px spread c@0.18 halo (MyGo `atelier-island-hdr`).
+    try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, 0.18));
+    try c.box(dot, 3.5, ink);
+    var edge = r.right() - 14;
+    if (s.changes.files > 0 and r.w > 230) {
+        const labels = [_][]const u8{
+            try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ s.changes.files, s.tr(if (s.changes.files == 1) "file" else "files", "个文件") }),
+            try std.fmt.allocPrint(c.temp(), "+{d}", .{s.changes.added}),
+            try std.fmt.allocPrint(c.temp(), "-{d}", .{s.changes.removed}),
+        };
+        const weights = [_]w.FontWeight{ .medium, .semibold, .semibold };
+        var widths: [3]f32 = undefined;
+        var width: f32 = 30;
+        for (labels, weights, &widths) |label, face_weight, *tw| {
+            tw.* = try textWidth(c, label, 11, face_weight);
+            width += tw.*;
+        }
+        const pill = rect(edge - width, r.y + (r.h - 24) / 2, width, 24);
+        const v = try c.control(id("header.changes"), pill, true);
+        const white = ui.theme.hex(0xffffff);
+        const bg = if (p_pal.dark)
+            ui.theme.withAlpha(white, if (v.hovered) 0.12 else 0.07)
+        else
+            ui.theme.withAlpha(white, if (v.hovered) 0.72 else 0.48);
+        const bd = if (c.focus_visible and v.focused)
+            p_pal.focus
+        else if (p_pal.dark)
+            ui.theme.withAlpha(white, if (v.hovered) 0.24 else 0.14)
+        else
+            ui.theme.withAlpha(white, if (v.hovered) 0.92 else 0.78);
+        try c.border(pill, 8, bg, bd, 1);
+        const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
+        var x = pill.x + 9;
+        for (labels, weights, widths, inks) |label, face_weight, tw, text_ink| {
+            try c.labelWeight(rect(x, pill.y, tw + 1, pill.h), label, 11, face_weight, text_ink, false);
+            x += tw + 6;
+        }
+        if (v.clicked) try f.emit(.{ .open_changes = "" });
+        edge = pill.x - 7;
+    }
+    const subagent_count = subagent_card.countForThread(f);
+    if (subagent_count > 0 and edge - r.x > 260) {
+        const slbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ s.tr("Agents", "子智能体"), subagent_count });
+        const sw = 28 + try textWidth(c, slbl, 11.5, .medium);
+        const sr = rect(edge - sw, r.y + 9, sw, 22);
+        const hit = try c.control(id("header.subagents"), sr, true);
+        const active = s.subagent_drawer.open;
+        try c.border(sr, 11, if (active) c.palette.accent_surface else ui.glass.glassControlBg(c.palette, hit.hovered), if (active) c.palette.accent else if (hit.hovered) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1);
+        try c.icon(.users, rect(sr.x + 7, sr.y + 4.5, 13, 13), if (active) c.palette.accent else c.palette.icon_muted);
+        try c.labelWeight(rect(sr.x + 23, sr.y, sw - 28, sr.h), slbl, 11.5, .medium, if (active) c.palette.accent else c.palette.text_muted, false);
+        if (hit.clicked) {
+            s.subagent_drawer.open = !s.subagent_drawer.open;
+            c.requestFrame();
+        }
+        edge = sr.x - 6;
+    }
+    edge = try telemetry.paintSessionPill(f, r, edge);
+    if (needs_reconcile and edge - r.x > 190) {
+        const lbl = s.tr("Needs reconcile", "待对账");
+        const bw = 18 + try textWidth(c, lbl, 11, .medium);
+        edge -= bw;
+        try w.badge(c, rect(edge, r.y + 10, bw, 20), lbl, .warning);
+        edge -= 6;
+    }
+    if ((isWorkerRole(f.thread.Role) or f.thread.TaskID.len > 0) and edge - r.x > 170) {
+        const lbl = if (f.thread.TaskID.len > 0 or std.ascii.eqlIgnoreCase(f.thread.Role, "worker")) s.tr("Worker", "工作线程") else f.thread.Role;
+        const bw = 18 + try textWidth(c, lbl, 11, .medium);
+        edge -= bw;
+        try w.badge(c, rect(edge, r.y + 10, bw, 20), lbl, .info);
+        edge -= 6;
+    }
+    try c.labelWeight(rect(dot.right() + 8, r.y, @max(0, edge - dot.right() - 18), r.h), fallback(f.thread.Title, s.tr("New thread", "新会话")), 13, weight(620), c.palette.text, false);
+}
+
+/// Rectangles are in client DIPs. Apply them to caption candidates after
+/// platform resize-border hit testing, using the same DPI scale as paint.
+pub fn titlebarExclusions(s: *const WorkbenchState) []const R {
+    return s.chrome.buttons[0..s.chrome.count];
+}
+
+pub fn paint(c: *C, s: *WorkbenchState, store: *const Store, viewport: R) []const WorkbenchAction {
+    return paintChecked(c, s, store, viewport) catch |err| {
+        s.last_error = err;
+        return &.{};
+    };
+}
+pub fn paintChecked(c: *C, s: *WorkbenchState, store: *const Store, viewport: R) ![]const WorkbenchAction {
+    c.wallpaper_visible = s.wallpaper_visible;
+    try ui.glass.paintThemeBackdrop(c, c.viewport, 0);
+    return paintOnBackdrop(c, s, store, viewport);
+}
+
+/// Desktop has already composed the window backdrop and optional wallpaper.
+pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport: R) ![]const WorkbenchAction {
+    s.cli_terminal_rect = .{};
+    s.last_error = null;
+    c.is_zh = s.language != .en;
+    if (s.scheduler != &c.scheduler) s.detach();
+    s.scheduler = &c.scheduler;
+    // While a modal is mounted the scheduler parks this request. Dismissing
+    // the last modal releases one frame so visible indicators can resume,
+    // even when neither focus nor hover has changed.
+    if (c.scheduler.modal_occludes_workbench and !c.scheduler.reduce_motion)
+        try c.scheduler.register(s.motionId(), .workbench, true)
+    else
+        c.scheduler.setActive(s.motionId(), false);
+    var f = Frame{ .c = c, .s = s, .store = store, .snap = if (store.snapshot) |snap| snap.value else .{} };
+    const caller = c.user_data;
+    c.user_data = &f;
+    defer c.user_data = caller;
+    try sidebar.prepare(&f);
+    try s.compose.bind(&f);
+    if (c.layout.focus_trap == null) for (c.events.items) |event| {
+        if (event.input == .key and event.input.key.mods.primary() and @backingInt(event.input.key.code) == 'K') try f.emit(.open_command_palette);
+    };
+    f.quota_providers = try quota_popover.providers(&f);
+    const y = try titlebar.paint(&f, viewport);
+    const body = rect(viewport.x + 10, y + 10, @max(0, viewport.w - 20), @max(0, viewport.bottom() - y - 20));
+    const width = try sidebar.paint(&f, body);
+    const side_space = if (width > 0) width + 10 else 0;
+    var stage = rect(body.x + side_space, body.y, @max(0, body.w - side_space), body.h);
+
+    // Coordinate Expand / Close chrome actions emitted by the Right Workspace Island header.
+    const ws_chrome = try c.memory(id("ws.chrome"));
+    if (ws_chrome.index == 1) {
+        ws_chrome.index = 0;
+        ws_chrome.flag = false;
+        if (s.workspace_open) try f.emit(.toggle_workspace_pane);
+    }
+    if (!s.workspace_open) ws_chrome.flag = false;
+    const ws_expanded = s.workspace_open and ws_chrome.flag;
+
+    // Right Workspace Island Reveal: 280ms .workspaceOpen open / 175ms .softEase close.
+    const ws_p = try c.tween(
+        id("ws.reveal"),
+        if (s.workspace_open) 1.0 else 0.0,
+        if (s.workspace_open) 0.280 else 0.175,
+        if (s.workspace_open) .workspaceOpen else .softEase,
+    );
+    const ws_exp = try c.tween(
+        id("ws.expand"),
+        if (ws_expanded) 1.0 else 0.0,
+        0.220,
+        .softEase,
+    );
+    const ws_reveal_mem = try c.memory(id("ws.reveal"));
+    ws_reveal_mem.scalar = 0;
+    s.workspace_rect = .{};
+    if (ws_p > 0.005) {
+        const fraction = std.math.clamp(s.workspace_fraction, 0.18, 0.8);
+        if (s.workspace_bottom and stage.h > 160) {
+            const base_h = (stage.h - 10) * fraction;
+            const full_h = base_h + (stage.h - base_h) * ws_exp;
+            const cur_h = full_h * ws_p;
+            const cur_gap = 10 * ws_p * (1 - ws_exp);
+            s.workspace_rect = rect(stage.x, stage.bottom() - cur_h, stage.w, cur_h);
+            stage.h = @max(0, stage.h - cur_h - cur_gap);
+        } else if (stage.w > 10) {
+            const available = stage.w - 10;
+            const main_min = @min(280, available * 0.58);
+            const base_w = @min(available - main_min, available * fraction);
+            const full_w = base_w + (stage.w - base_w) * ws_exp;
+            const cur_w = full_w * ws_p;
+            const cur_gap = 10 * ws_p * (1 - ws_exp);
+            s.workspace_rect = rect(stage.right() - cur_w, stage.y, cur_w, stage.h);
+            stage.w = @max(0, stage.w - cur_w - cur_gap);
+            ws_reveal_mem.scalar = full_w;
+        }
+    }
+    if (!s.workspace_rect.isEmpty()) {
+        const ws_first_item = c.scene.items.items.len;
+        const ws_first_clip = c.scene.clips.items.len;
+        try ui.glass.paintIslandGlass(c, s.workspace_rect, 14, .right_island);
+        if (ws_p < 0.999) {
+            c.scene.applyPoseAndOpacity(ws_first_item, ws_first_clip, 0, 0, 1, 1, 0, 0, std.math.clamp(ws_p, 0, 1));
+        }
+    }
+
+    // Track (mode, surface sessions) transitions for 200ms .softEase directional 14px slide.
+    const stage_tid = id("stage.trans");
+    if (!s.stage_inited) {
+        s.stage_inited = true;
+        s.prev_stage_mode = s.mode;
+        s.prev_stage_cli = s.surface.usesSessions();
+        (try c.memory(stage_tid)).tween = core.motion.Tween.init(1, 1, 0, .softEase);
+    } else if (s.prev_stage_mode != s.mode or s.prev_stage_cli != s.surface.usesSessions()) {
+        const prev_o = stageOrder(s.prev_stage_mode, s.prev_stage_cli);
+        const cur_o = stageOrder(s.mode, s.surface.usesSessions());
+        s.stage_trans_horiz = (s.prev_stage_mode == .chat and s.mode == .chat);
+        s.stage_trans_dir = if (cur_o >= prev_o) 1 else -1;
+        s.prev_stage_mode = s.mode;
+        s.prev_stage_cli = s.surface.usesSessions();
+        const tm = try c.memory(stage_tid);
+        if (c.paused() or c.instant_transition) {
+            tm.tween = core.motion.Tween.init(1, 1, 0, .softEase);
+        } else {
+            tm.tween = core.motion.Tween.init(0, 1, 0.200, .softEase);
+            c.animate();
+        }
+    }
+    const stage_p = try c.tween(stage_tid, 1.0, 0.200, .softEase);
+
+    const stage_visible = stage.w >= 4 and stage.h >= 4;
+    if (stage_visible) try ui.glass.paintIslandGlass(c, stage, 14, .stage);
+    s.stage_rect = stage;
+    s.content_rect = if (stage_visible) stage else .{};
+    s.drawer_rect = .{};
+    s.stats_rect = .{};
+    if (stage_visible) {
+        try c.scene.pushClip(c.pixels(stage.inset(.all(1))), 13 * c.scale);
+        defer c.scene.popClip() catch unreachable;
+        const stage_first_item = c.scene.items.items.len;
+        const stage_first_clip = c.scene.clips.items.len;
+        var pane = stage;
+        if (s.mode != .chat or (!s.surface.usesSessions() and f.thread.ID.len > 0)) {
+            const h = @min(pane.h, 40);
+            try header(&f, rect(pane.x, pane.y, pane.w, h));
+            pane.y += h;
+            pane.h -= h;
+        }
+        // Bottom Terminal Drawer Reveal: 220ms open / 175ms close .softEase; snap closed in CLI stage to avoid VT conflict.
+        if (!s.surface.chrome().drawer and s.mode == .chat) {
+            (try c.memory(id("drawer.reveal"))).tween = core.motion.Tween.init(0, 0, 0, .softEase);
+        } else {
+            const want_drawer = s.drawer_open and pane.h > 130;
+            const drawer_p = try c.tween(
+                id("drawer.reveal"),
+                if (want_drawer) 1.0 else 0.0,
+                if (want_drawer) 0.220 else 0.175,
+                .softEase,
+            );
+            if (drawer_p > 0.005 and pane.h > 130) {
+                const target_h = @min(260, pane.h * 0.38);
+                const h = target_h * drawer_p;
+                if (h > 2) {
+                    s.drawer_rect = rect(pane.x + 1, pane.bottom() - h, @max(0, pane.w - 2), h - 1);
+                    pane.h = @max(0, pane.h - h);
+                    try c.box(rect(pane.x, pane.bottom(), pane.w, 1), 0, ui.theme.withAlpha(c.palette.border_subtle, drawer_p));
+                }
+            }
+        }
+        s.content_rect = pane;
+        if (s.mode == .chat and s.surface.usesSessions() and !pane.isEmpty()) {
+            try cli_stage.paint(&f, pane);
+        } else if (s.mode == .chat and !pane.isEmpty() and f.project.ID.len == 0 and composer.isNewSessionCanvas(&f)) {
+            try chat.paintOpenProject(&f, pane);
+        } else if (s.mode == .chat and !pane.isEmpty()) {
+            const island = pane;
+            pane = try subagent_card.conversationRect(&f, island);
+            s.content_rect = pane;
+            if (!pane.isEmpty()) {
+                const dock = composer.bounds(&f, pane);
+                s.compose.dock_rect = dock;
+                const anchor = try chat.prepare(&f);
+                const plan = try chat.activePlan(&f);
+                try chat.paint(&f, pane, pane.bottom() - dock.y + 10, plan != null, anchor);
+                try composer.paint(&f, dock);
+                if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
+            }
+            try subagent_card.paintDrawer(&f, island);
+            try chat_annotations.paintSelectionPill(&f);
+            try chat_annotations.paintContextMenu(&f);
+        }
+        if (stage_p < 0.999) {
+            const offset = (1.0 - stage_p) * 14.0 * s.stage_trans_dir * c.scale;
+            const tx: f32 = if (s.stage_trans_horiz) offset else 0;
+            const ty: f32 = if (s.stage_trans_horiz) 0 else offset;
+            const op = std.math.clamp(0.35 + 0.65 * stage_p, 0.35, 1.0);
+            c.scene.applyPoseAndOpacity(stage_first_item, stage_first_clip, tx, ty, 1, 1, 0, 0, op);
+        }
+    }
+    if (s.stats_rect.isEmpty()) s.stats_pop_open = false else try telemetry.sessionPopover(&f);
+    try quota_popover.paint(&f);
+    try titlebar.paintOverlays(&f);
+    if (s.images) |*cache| try image_lightbox.paintLightbox(c, cache, &s.lightbox, viewport);
+    return f.actions.items;
+}
+test {
+    _ = @import("workbench_tests.zig");
+    _ = @import("motion_effects_tests.zig");
+    _ = @import("cards_tests.zig");
+    _ = @import("markdown_media_tests.zig");
+    _ = @import("parity_tests.zig");
+    _ = @import("chat_navigator_tests.zig");
+    _ = attachment_names;
+}

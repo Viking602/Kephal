@@ -1,0 +1,128 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const os_tag = target.result.os.tag;
+
+    const shared_dep = b.dependency("shared", .{ .target = target, .optimize = optimize });
+    const shared_mod = shared_dep.module("shared");
+
+    const assets_dep = b.dependency("assets", .{ .target = target, .optimize = optimize });
+    const assets_mod = assets_dep.module("assets");
+
+    // Compile static third-party C libraries (sqlite3 ~250k LOC, zstd, qrcodegen)
+    // once in ReleaseFast so they are shared across Debug/test/Release builds
+    // without triggering 20-30s C recompiles when switching optimize modes.
+    const tp_dep = b.dependency("third_party", .{ .target = target, .optimize = .ReleaseFast });
+    const sqlite_lib = tp_dep.artifact("kephal_sqlite3");
+    const zstd_lib = tp_dep.artifact("kephal_zstd");
+    const qr_lib = tp_dep.artifact("kephal_qrcodegen");
+
+    const version = b.option([]const u8, "version", "Application version stamped into the binary") orelse "0.2.0-zig";
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", version);
+    const deps: ModuleDeps = .{
+        .target = target,
+        .optimize = optimize,
+        .shared = shared_mod,
+        .assets = assets_mod,
+        .build_options = build_options,
+        .libs = &.{ sqlite_lib, zstd_lib, qr_lib },
+    };
+    const daemon_mod = daemonModule(b, deps);
+
+    const is_dev = b.option(bool, "dev", "Build isolated dev-channel daemon binary (kephal-dev)") orelse false;
+    const windows_gui = b.option(bool, "windows-gui", "Use Windows GUI subsystem (no console window)") orelse (os_tag == .windows);
+    addWindowsResource(b, daemon_mod, version, if (is_dev) "Kephal Dev" else "Kephal", if (is_dev) "kephal-dev.exe" else "kephal.exe");
+
+    const exe = b.addExecutable(.{
+        .name = if (is_dev) "kephal-dev" else "kephal",
+        .root_module = daemon_mod,
+    });
+    if (os_tag == .windows and windows_gui) exe.subsystem = .windows;
+    b.installArtifact(exe);
+
+    // The tests get their own module: the CLI end-to-end tests in src/cli/ read the path of the built
+    // binary from test_options, and that path depends on the exe, which is built from daemon_mod.
+    const test_mod = daemonModule(b, deps);
+    const test_options = b.addOptions();
+    test_options.addOptionPath("kephal_exe", exe.getEmittedBin());
+    test_mod.addOptions("test_options", test_options);
+    const tests = b.addTest(.{ .root_module = test_mod });
+    const run_tests = b.addRunArtifact(tests);
+    // No desktop notification for the human gates of test runs.
+    run_tests.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
+    const test_step = b.step("test", "Run daemon unit & integration tests");
+    test_step.dependOn(&run_tests.step);
+
+    // End-to-end CLI tests: the built kephal binary against a real daemon.
+    // The test runs in the directory of the binary and finds it by name.
+    const e2e_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/flow_e2e_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    e2e_mod.addImport("shared", shared_mod);
+    const run_e2e = b.addRunArtifact(b.addTest(.{ .root_module = e2e_mod }));
+    run_e2e.setCwd(exe.getEmittedBinDirectory());
+    run_e2e.setEnvironmentVariable("KEPHAL_E2E_EXE", if (os_tag == .windows) "kephal.exe" else exe.name);
+    run_e2e.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
+    test_step.dependOn(&run_e2e.step);
+}
+
+const ModuleDeps = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    shared: *std.Build.Module,
+    assets: *std.Build.Module,
+    build_options: *std.Build.Step.Options,
+    libs: []const *std.Build.Step.Compile,
+};
+
+/// The daemon root module (src/main.zig) with its imports and libraries.
+fn daemonModule(b: *std.Build, deps: ModuleDeps) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = deps.target,
+        .optimize = deps.optimize,
+        .link_libc = true,
+    });
+    mod.addImport("shared", deps.shared);
+    mod.addImport("assets", deps.assets);
+    mod.addOptions("build_options", deps.build_options);
+    for (deps.libs) |lib| mod.linkLibrary(lib);
+    const os_tag = deps.target.result.os.tag;
+    if (os_tag == .windows) {
+        for ([_][]const u8{ "advapi32", "ws2_32", "winhttp", "shell32", "ole32" }) |lib| {
+            mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
+        }
+    } else if (os_tag == .macos or os_tag == .linux) {
+        mod.linkSystemLibrary("curl", .{});
+    }
+    return mod;
+}
+
+/// Adds packaging/windows/kephal.rc (version info and icon). Non-Windows targets ignore it.
+fn addWindowsResource(b: *std.Build, mod: *std.Build.Module, version: []const u8, description: []const u8, file_name: []const u8) void {
+    var num = [4]u16{ 0, 0, 0, 0 };
+    var parts = std.mem.splitScalar(u8, version, '.');
+    for (&num) |*n| {
+        const part = parts.next() orelse break;
+        const end = std.mem.indexOfNone(u8, part, "0123456789") orelse part.len;
+        n.* = std.fmt.parseInt(u16, part[0..end], 10) catch 0;
+        if (end < part.len) break;
+    }
+    mod.addWin32ResourceFile(.{
+        .file = b.path("../packaging/windows/kephal.rc"),
+        .include_paths = &.{b.path("../packaging/windows")},
+        .flags = &.{
+            b.fmt("/dKEPHAL_VERSION_NUM={d},{d},{d},{d}", .{ num[0], num[1], num[2], num[3] }),
+            b.fmt("/dKEPHAL_FILE_VERSION_STR=\"{d}.{d}.{d}.{d}\"", .{ num[0], num[1], num[2], num[3] }),
+            b.fmt("/dKEPHAL_VERSION_STR=\"{s}\"", .{version}),
+            b.fmt("/dKEPHAL_FILE_DESCRIPTION=\"{s}\"", .{description}),
+            b.fmt("/dKEPHAL_ORIGINAL_FILENAME=\"{s}\"", .{file_name}),
+        },
+    });
+}

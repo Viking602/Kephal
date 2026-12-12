@@ -1,0 +1,1663 @@
+//! Layout and paint share the same glyph advances so row heights stay valid
+//! when a stream adds a fence, table row, or a word that wraps.
+const std = @import("std");
+const b = @import("mod.zig");
+const inline_flow = @import("inline_flow.zig");
+const Flow = inline_flow.Flow;
+const Style = inline_flow.Style;
+const md = b.rich.markdown;
+const syntax = b.rich.syntax;
+const mermaid = @import("mermaid_view.zig");
+const alpha = b.ui.theme.withAlpha;
+
+/// Optional lifetime for diagram choices across virtualized rows. A custom host can
+/// install a one-shot wake callback (deadline in UiContext.now seconds).
+pub const MarkdownState = struct {
+    source_blocks: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    details_open: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    mermaid_requested: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    fragments: std.AutoHashMapUnmanaged(u64, *md.Document) = .empty,
+    flow_cache: std.AutoHashMapUnmanaged(u64, inline_flow.CachedFlow) = .empty,
+    streaming_key: ?u64 = null,
+    wake_at: ?*const fn (*b.C, f64) void = null,
+
+    pub fn clearFlowCache(self: *MarkdownState) void {
+        var it = self.flow_cache.valueIterator();
+        while (it.next()) |cf| cf.deinit();
+        self.flow_cache.clearRetainingCapacity();
+    }
+    pub fn clearFragments(self: *MarkdownState, allocator: std.mem.Allocator) void {
+        var it = self.fragments.valueIterator();
+        while (it.next()) |ptr| {
+            ptr.*.deinit();
+            allocator.destroy(ptr.*);
+        }
+        self.fragments.clearRetainingCapacity();
+        self.clearFlowCache();
+    }
+    pub fn deinit(self: *MarkdownState, allocator: std.mem.Allocator) void {
+        self.clearFragments(allocator);
+        self.fragments.deinit(allocator);
+        self.flow_cache.deinit(allocator);
+        self.source_blocks.deinit(allocator);
+        self.details_open.deinit(allocator);
+        self.mermaid_requested.deinit(allocator);
+        self.* = .{};
+    }
+};
+
+fn selectionActive(c: *const b.C) bool {
+    return c.selection.state.anchor != null or c.selection.state.dragging;
+}
+
+fn themeSignature(c: *const b.C, prose: Ink) u64 {
+    var h = std.hash.Wyhash.init(0x517cc1b727220a95);
+    h.update(&.{ @intFromBool(c.palette.dark), @backingInt(c.palette.preset) });
+    h.update(std.mem.asBytes(&prose));
+    h.update(std.mem.asBytes(&c.palette.text));
+    h.update(std.mem.asBytes(&c.palette.accent));
+    h.update(std.mem.asBytes(&c.palette.accent2));
+    h.update(std.mem.asBytes(&c.palette.info));
+    h.update(std.mem.asBytes(&c.palette.ok_text));
+    h.update(std.mem.asBytes(&c.palette.wait_accent));
+    h.update(std.mem.asBytes(&c.palette.fail_accent));
+    h.update(std.mem.asBytes(&c.palette.inline_code_fg));
+    return h.final();
+}
+
+fn makeFlowCacheKey(c: *const b.C, area_w: f32, line: f32, content_hash: u64, prose: Ink) inline_flow.CacheKey {
+    const sans, const mono = c.text.fontKeys();
+    return .{
+        .width_q = @intFromFloat(@round(@max(0, area_w) * 4)),
+        .line_q = @intFromFloat(@round(@max(0, line) * 4)),
+        .scale_q = @intFromFloat(std.math.clamp(@round(c.scale * 16), 1, 65535)),
+        .font_sig = (@as(u32, sans) << 16) | mono,
+        .content_hash = content_hash,
+        .theme_sig = themeSignature(c, prose),
+    };
+}
+
+fn lookupCachedFlow(state: ?*MarkdownState, cache_id: u64, ck: inline_flow.CacheKey, serial: u64) ?*const inline_flow.CachedFlow {
+    const s = state orelse return null;
+    if (s.flow_cache.getPtr(cache_id)) |entry| {
+        if (std.meta.eql(entry.key, ck)) {
+            entry.touched = serial;
+            return entry;
+        }
+    }
+    return null;
+}
+
+fn storeCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_id: u64, flow: *const Flow, ck: inline_flow.CacheKey, serial: u64) !?*const inline_flow.CachedFlow {
+    const s = state orelse return null;
+    const max_cached_flows: usize = 1024;
+    if (s.flow_cache.count() >= max_cached_flows and !s.flow_cache.contains(cache_id)) {
+        // Evict stale off-screen blocks older than the current frame.
+        var removed: usize = 0;
+        var victims: [64]u64 = undefined;
+        var it = s.flow_cache.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.touched != serial and removed < victims.len) {
+                victims[removed] = kv.key_ptr.*;
+                removed += 1;
+            }
+        }
+        for (victims[0..removed]) |vk| {
+            if (s.flow_cache.fetchRemove(vk)) |gone| {
+                var cf = gone.value;
+                cf.deinit();
+            }
+        }
+    }
+    var next = try flow.toCached(allocator, ck, serial);
+    errdefer next.deinit();
+    const slot = try s.flow_cache.getOrPut(allocator, cache_id);
+    if (slot.found_existing) slot.value_ptr.deinit();
+    slot.value_ptr.* = next;
+    return slot.value_ptr;
+}
+const rect = b.rect;
+const Ink = b.w.Color;
+pub const ProseOptions = struct {
+    reveal: ?*const @import("stream_pacer.zig").StreamReveal = null,
+    offset: usize = 0,
+    projection: ?*const inline_flow.Projection = null,
+    line_height: f32 = 1.64,
+
+    fn bind(opts: ProseOptions, flow: *Flow, start: usize) void {
+        flow.projection = opts.projection;
+        flow.reveal = if (flow.draw) opts.reveal else null;
+        flow.source_cursor = opts.offset + start;
+    }
+
+    fn blockSettled(opts: ProseOptions, block_source_end: usize) bool {
+        const track = opts.reveal orelse return true;
+        const pos = opts.offset + block_source_end;
+        const orig_end = if (opts.projection) |proj| proj.original(pos) else pos;
+        return orig_end <= track.settledPrefix();
+    }
+};
+
+pub fn isLocalWebPreviewPath(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".html", ".htm", ".xhtml", ".svg" }) |cand| {
+        if (std.ascii.eqlIgnoreCase(ext, cand)) return true;
+    }
+    return false;
+}
+
+pub fn isSafeImageUrl(raw: []const u8) bool {
+    const url = std.mem.trim(u8, raw, " \t\r\n");
+    if (url.len == 0) return false;
+    if (std.ascii.startsWithIgnoreCase(url, "javascript:") or
+        std.ascii.startsWithIgnoreCase(url, "vbscript:") or
+        std.ascii.startsWithIgnoreCase(url, "data:") or
+        std.ascii.startsWithIgnoreCase(url, "http://"))
+        return false;
+    if (std.ascii.startsWithIgnoreCase(url, "https://")) {
+        const rest = url[8..];
+        const host_end = std.mem.indexOfAny(u8, rest, "/:?#") orelse rest.len;
+        const host = rest[0..host_end];
+        if (host.len == 0 or std.mem.indexOfScalar(u8, rest[0..host_end], '@') != null) return false;
+        if (std.ascii.eqlIgnoreCase(host, "localhost") or
+            std.ascii.endsWithIgnoreCase(host, ".localhost") or
+            std.ascii.endsWithIgnoreCase(host, ".local") or
+            std.ascii.endsWithIgnoreCase(host, ".internal") or
+            std.mem.startsWith(u8, host, "127.") or
+            std.mem.startsWith(u8, host, "10.") or
+            std.mem.startsWith(u8, host, "192.168.") or
+            std.mem.startsWith(u8, host, "169.254.") or
+            std.mem.startsWith(u8, host, "[::1]"))
+            return false;
+        return true;
+    }
+    const target = fileTarget(url) orelse return false;
+    const ext = std.fs.path.extension(target);
+    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg" }) |cand| {
+        if (std.ascii.eqlIgnoreCase(ext, cand)) return true;
+    }
+    return false;
+}
+
+pub fn fileTarget(url: []const u8) ?[]const u8 {
+    const scheme = std.ascii.startsWithIgnoreCase(url, "file://");
+    const path = url[if (scheme) @as(usize, 7) else 0 .. std.mem.findAny(u8, url, "#?") orelse url.len];
+    if (path.len == 0) return null;
+    if (scheme) return path;
+    if (std.mem.startsWith(u8, path, "//")) return null;
+    if (std.mem.indexOfScalar(u8, path, ':')) |i| {
+        if (!(i == 1 and std.ascii.isAlphabetic(path[0]) and path.len > 2 and (path[2] == '/' or path[2] == '\\'))) return null;
+    }
+    const extension = std.fs.path.extension(path);
+    if (extension.len < 2) return null;
+    for (extension[1..]) |ch| if (!std.ascii.isAlphanumeric(ch)) return null;
+    return path;
+}
+
+/// Chat file links are URLs. Resolve them once in the same worktree for the
+/// preview, editor, system viewer and file manager. The result is relative
+/// to root and uses the forward slashes expected by workspace RPCs.
+pub fn workspaceFile(a: std.mem.Allocator, root: []const u8, url: []const u8) ![]const u8 {
+    const raw = fileTarget(url) orelse return error.InvalidFilePath;
+    if (root.len == 0) return error.NoActiveProject;
+    var decoded = std.Uri.percentDecodeInPlace(try a.dupe(u8, raw));
+    // Normalize encoded separators before checking containment, including
+    // Windows paths pasted into a conversation viewed on a Unix host.
+    for (decoded) |*ch| if (ch.* == '\\') {
+        ch.* = '/';
+    };
+    if (std.ascii.startsWithIgnoreCase(url, "file://")) {
+        if (decoded.len > 3 and decoded[0] == '/' and decoded[2] == ':') {
+            decoded = decoded[1..];
+        } else if (decoded.len > 0 and decoded[0] != '/') {
+            return error.FileOutsideWorkspace;
+        }
+    }
+    if (std.mem.indexOfAny(u8, decoded, "\x00\r\n") != null or !std.unicode.utf8ValidateSlice(decoded)) return error.InvalidFilePath;
+    if (std.mem.startsWith(u8, decoded, "//")) return error.FileOutsideWorkspace;
+    if (@import("builtin").os.tag == .windows and std.mem.indexOfScalar(u8, decoded, '"') != null) return error.InvalidFilePath;
+    const path = try std.fs.path.relativeAlloc(a, root, null, root, decoded);
+    for (path) |*ch| if (ch.* == '\\') {
+        ch.* = '/';
+    };
+    if (path.len == 0 or std.fs.path.isAbsolute(path) or b.same(path, "..") or std.mem.startsWith(u8, path, "../")) return error.FileOutsideWorkspace;
+    return path;
+}
+
+fn fileLabel(c: *b.C, path: []const u8, label: []const u8) ![]const u8 {
+    const encoded = if (std.mem.findLastAny(u8, path, "/\\")) |i| path[i + 1 ..] else path;
+    const filename = if (std.mem.indexOfScalar(u8, encoded, '%') != null) blk: {
+        const decoded = std.Uri.percentDecodeInPlace(try c.temp().dupe(u8, encoded));
+        break :blk if (std.unicode.utf8ValidateSlice(decoded)) decoded else encoded;
+    } else encoded;
+    return if (std.mem.startsWith(u8, label, filename) and filename.len > 0) label else b.fallback(filename, label);
+}
+
+fn spans(flow: *Flow, doc: *const md.Document, range: md.Range, size: f32, weight: b.w.FontWeight, prose: Ink, opts: ProseOptions) !void {
+    const c = flow.f.c;
+    var prev_file: ?md.Text = null;
+    for (range.slice(doc.spans), range.start..) |span, index| {
+        const url = if (span.url) |ref| doc.text(ref) else null;
+        const control = b.w.childId(flow.key, index);
+        if (flow.reveal != null) {
+            if (span.text.buffer == .source) {
+                flow.source_cursor = opts.offset + span.text.range.start;
+            } else {
+                // Joined quote/list lines omit their Markdown prefixes.
+                const from = @min(doc.source.len, flow.source_cursor - opts.offset);
+                if (std.mem.indexOfPos(u8, doc.source, from, doc.text(span.text))) |at| flow.source_cursor = opts.offset + at;
+            }
+        }
+        if (span.url) |ref| {
+            if (fileTarget(url.?)) |path| {
+                if (prev_file == null or !std.meta.eql(prev_file.?, ref)) {
+                    const preview_web = isLocalWebPreviewPath(path);
+                    try flow.run(try fileLabel(c, path, doc.text(span.text)), .{ .size = size * 0.90, .weight = .medium, .file = path, .url = url, .preview_web = preview_web, .control = control }, c.palette.text);
+                }
+                prev_file = ref;
+                continue;
+            }
+        }
+        prev_file = null;
+        const code = span.kind == .code;
+        const style = Style{
+            .size = if (code) size * 0.875 else size,
+            .weight = if (span.style.strong or span.kind == .strong) .semibold else weight,
+            .italic = span.style.emphasis or span.kind == .emphasis,
+            .strike = span.style.strikethrough or span.kind == .strikethrough,
+            .mono = code,
+            .tnum = code,
+            .code = code,
+            .underline = url != null,
+            .url = url,
+            .control = control,
+        };
+        const bytes = switch (span.kind) {
+            .soft_break => " ",
+            .hard_break => "\n",
+            else => doc.text(span.text),
+        };
+        try flow.run(bytes, style, if (code) c.palette.inline_code_fg else if (url != null) c.palette.info else prose);
+    }
+}
+pub fn tokenInk(c: *b.C, kind: syntax.TokenKind) Ink {
+    return switch (kind) {
+        .keyword, .diff_hunk => c.palette.accent2,
+        .type_name, .func => c.palette.info,
+        .string, .diff_add => c.palette.ok_text,
+        .number, .property => c.palette.wait_accent,
+        .comment => c.palette.text_subtle,
+        .diff_del => c.palette.fail_accent,
+        else => c.palette.text,
+    };
+}
+fn mermaidLine(flow: *Flow, line: []const u8) !void {
+    var i: usize = 0;
+    while (i < line.len) {
+        const start = i;
+        const ch = line[i];
+        i += 1;
+        const kind: syntax.TokenKind = if (std.mem.startsWith(u8, line[start..], "%%")) k: {
+            i = line.len;
+            break :k .comment;
+        } else if (ch == '"' or ch == '|') k: {
+            while (i < line.len) {
+                const end = line[i] == ch and line[i - 1] != '\\';
+                i += 1;
+                if (end) break;
+            }
+            break :k .string;
+        } else if (std.mem.indexOfScalar(u8, "-=.><", ch) != null) k: {
+            while (i < line.len and std.mem.indexOfScalar(u8, "-=.><", line[i]) != null) i += 1;
+            break :k .keyword;
+        } else if (std.ascii.isAlphanumeric(ch) or ch >= 128 or ch == '_') k: {
+            while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] >= 128 or line[i] == '_')) i += 1;
+            const word = line[start..i];
+            for ([_][]const u8{ "flowchart", "graph", "sequenceDiagram", "subgraph", "end", "participant", "actor", "as", "LR", "RL", "TD", "BT", "TB" }) |kw| if (b.same(word, kw)) break :k .keyword;
+            break :k .type_name;
+        } else .plain;
+        try flow.run(line[start..i], .{ .mono = true, .tnum = true, .size = 12.5 }, tokenInk(flow.f.c, kind));
+    }
+}
+const PreparedCode = union(enum) {
+    cached: *const inline_flow.CachedFlow,
+    live: Flow,
+};
+
+fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []const u8, draw: bool, state: ?*MarkdownState, opts: ProseOptions, start: usize, source_end: usize) !PreparedCode {
+    const c = f.c;
+    const can_cache = state != null and opts.blockSettled(source_end);
+    if (can_cache) {
+        var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+        h.update(lang);
+        h.update(&.{0});
+        h.update(src);
+        const ck = makeFlowCacheKey(c, area.w, 19, h.final(), c.palette.text);
+        const cache_id = b.keyId(key, "code.body");
+        if (lookupCachedFlow(state, cache_id, ck, c.serial)) |cached| {
+            return .{ .cached = cached };
+        }
+        var flow = Flow.init(f, key, rect(0, 0, area.w, 0), 19, false);
+        flow.capture = true;
+        const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+        var lines = std.mem.splitScalar(u8, src, '\n');
+        var ls: syntax.LineState = .{};
+        while (lines.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (std.ascii.eqlIgnoreCase(lang, "mermaid")) {
+                try mermaidLine(&flow, line);
+            } else {
+                const tokens = try syntax.tokenizeLine(c.temp(), syntax.normalizeLanguage(lang), line, &ls);
+                for (tokens) |token| try flow.run(line[token.start..][0..token.len], style, tokenInk(c, token.kind));
+            }
+            try flow.run(raw[line.len..], style, c.palette.text);
+            if (lines.index != null) try flow.run("\n", style, c.palette.text);
+        }
+        try flow.layout(true);
+        if (try storeCachedFlow(state, f.s.allocator, cache_id, &flow, ck, c.serial)) |cached| {
+            return .{ .cached = cached };
+        }
+        return .{ .live = flow };
+    }
+    var flow = Flow.init(f, key, area, 19, draw);
+    opts.bind(&flow, start);
+    const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    var ls: syntax.LineState = .{};
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.ascii.eqlIgnoreCase(lang, "mermaid")) {
+            try mermaidLine(&flow, line);
+        } else {
+            const tokens = try syntax.tokenizeLine(c.temp(), syntax.normalizeLanguage(lang), line, &ls);
+            for (tokens) |token| try flow.run(line[token.start..][0..token.len], style, tokenInk(c, token.kind));
+        }
+        try flow.run(raw[line.len..], style, c.palette.text);
+        if (lines.index != null) try flow.run("\n", style, c.palette.text);
+    }
+    try flow.layout(true);
+    return .{ .live = flow };
+}
+fn alertInk(c: *b.C, alert: md.Alert) Ink {
+    return switch (alert) {
+        .note => c.palette.info,
+        .tip => c.palette.ok_text,
+        .important => c.palette.accent2,
+        .warning => c.palette.wait_accent,
+        .caution => c.palette.fail_accent,
+    };
+}
+fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R, draw: bool, state: ?*MarkdownState, prose: Ink, opts: ProseOptions) !f32 {
+    const c = f.c;
+    const columns = @max(1, block.alignments.len());
+    const width = r.w / b.num(columns);
+    const cells = block.cells.slice(doc.table_cells);
+    const cell_w = @max(0, width - 16);
+    const can_cache = state != null and opts.blockSettled(block.source.end);
+    const cell_keys: []inline_flow.CacheKey = if (can_cache) try c.temp().alloc(inline_flow.CacheKey, cells.len) else &.{};
+    const heights = try c.temp().alloc(f32, block.row_count);
+    @memset(heights, 32);
+    const aligns = block.alignments.slice(doc.alignments);
+    for (cells, 0..) |cell, idx| {
+        const cell_id = b.w.childId(b.keyId(key, "cell"), idx);
+        const weight: b.w.FontWeight = if (cell.header) .semibold else .regular;
+        const align_mode = aligns[cell.column];
+        if (can_cache) {
+            var h = std.hash.Wyhash.init(0x7a1b1e);
+            h.update(&.{ @intFromBool(cell.header), @backingInt(align_mode) });
+            h.update(doc.text(cell.text));
+            const ck = makeFlowCacheKey(c, cell_w, 13 * 1.64, h.final(), prose);
+            cell_keys[idx] = ck;
+            if (lookupCachedFlow(state, cell_id, ck, c.serial)) |cf| {
+                heights[cell.row] = @max(heights[cell.row], cf.height + 10);
+                continue;
+            }
+            var flow = Flow.init(f, key, rect(0, 0, cell_w, 0), 13 * 1.64, false);
+            flow.capture = true;
+            flow.alignment = align_mode;
+            try spans(&flow, doc, cell.spans, 13, weight, prose, opts);
+            try flow.layout(false);
+            _ = try storeCachedFlow(state, f.s.allocator, cell_id, &flow, ck, c.serial);
+            heights[cell.row] = @max(heights[cell.row], flow.height + 10);
+        } else {
+            var flow = Flow.init(f, key, rect(0, 0, cell_w, 0), 13 * 1.64, false);
+            try spans(&flow, doc, cell.spans, 13, weight, prose, opts);
+            try flow.layout(false);
+            heights[cell.row] = @max(heights[cell.row], flow.height + 10);
+        }
+    }
+    var total: f32 = 0;
+    for (heights) |h| total += h;
+    if (!draw or total == 0) return total;
+    const outer = rect(r.x, r.y, r.w, total);
+    if (outer.intersect(c.layer.clip).isEmpty() and !selectionActive(c)) return total;
+    try c.scene.pushClip(c.pixels(outer), 8 * c.scale);
+    defer c.scene.popClip() catch unreachable;
+    var y = r.y;
+    var index: usize = 0;
+    for (heights, 0..) |h, row| {
+        const fill = if (row == 0) c.palette.surface_raised else if (row % 2 == 0) alpha(c.palette.text, 0.035) else c.palette.surface;
+        try c.box(rect(r.x, y, r.w, h), 0, fill);
+        if (row > 0) try c.box(rect(r.x, y, r.w, 0.7), 0, c.palette.border_subtle);
+        while (index < cells.len and cells[index].row == row) : (index += 1) {
+            const cell = cells[index];
+            const col = rect(r.x + width * b.num(cell.column), y, width, h);
+            if (cell.column > 0) try c.box(rect(col.x, y, 0.7, h), 0, c.palette.border_subtle);
+            const inner = col.inset(.symmetric(8, 5));
+            const cell_sel_id = b.w.childId(b.keyId(key, "cell"), index);
+            // Only a column narrower than a single glyph needs its own mask.
+            if (inner.w < 20) try c.scene.pushClip(c.pixels(col), 0);
+            defer if (inner.w < 20) c.scene.popClip() catch unreachable;
+            if (can_cache) {
+                if (lookupCachedFlow(state, cell_sel_id, cell_keys[index], c.serial)) |cf| {
+                    _ = try cf.paint(f, key, cell_sel_id, inner, true);
+                    continue;
+                }
+            }
+            const weight: b.w.FontWeight = if (cell.header) .semibold else .regular;
+            var flow = Flow.init(f, key, inner, 13 * 1.64, true);
+            flow.alignment = aligns[cell.column];
+            opts.bind(&flow, cell.text.range.start);
+            flow.selection_id = cell_sel_id;
+            try spans(&flow, doc, cell.spans, 13, weight, prose, opts);
+            try flow.layout(false);
+            try flow.paint();
+        }
+        y += h;
+    }
+    try c.border(outer, 8, .{ 0, 0, 0, 0 }, c.palette.border, 1);
+    return total;
+}
+
+fn languageFile(lang: []const u8) ?[]const u8 {
+    return switch (syntax.normalizeLanguage(lang)) {
+        .plain => blk: {
+            for ([_]struct { []const u8, []const u8 }{
+                .{ "java", "code.java" },        .{ "kotlin", "code.kt" },     .{ "ruby", "code.rb" },
+                .{ "swift", "code.swift" },      .{ "php", "code.php" },       .{ "graphql", "code.graphql" },
+                .{ "vue", "code.vue" },          .{ "svelte", "code.svelte" }, .{ "scss", "code.scss" },
+                .{ "dockerfile", "Dockerfile" },
+            }) |entry| if (std.ascii.eqlIgnoreCase(lang, entry[0])) break :blk entry[1];
+            break :blk null;
+        },
+        .zig => "code.zig",
+        .go => "code.go",
+        .javascript => "code.js",
+        .typescript => "code.ts",
+        .tsx => "code.tsx",
+        .jsx => "code.jsx",
+        .python => "code.py",
+        .rust => "code.rs",
+        .json => "code.json",
+        .c => "code.c",
+        .cpp => "code.cpp",
+        .sh => "code.sh",
+        .powershell => "code.ps1",
+        .sql => "code.sql",
+        .markdown => "code.md",
+        .html => "code.html",
+        .css => "code.css",
+        .diff => "code.diff",
+        .toml => "code.toml",
+        .yaml => "code.yaml",
+    };
+}
+
+const CopyTimer = struct {
+    fn arm(c: *b.C, state: ?*MarkdownState, until: f64) !void {
+        // Feedback expiration is a one-shot state change even under reduced motion.
+        if (c.scheduler.reduce_motion and c.scheduler.window_visible and !(c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench)) {
+            if (c.next_wake_at == 0 or until < c.next_wake_at) c.next_wake_at = until;
+        } else c.scheduleWake(until - c.now);
+        if (state) |s| if (s.wake_at) |wake| {
+            const timer = try c.memory(b.id("markdown.copy.timer"));
+            const pending: f64 = @bitCast(timer.first);
+            if (pending > c.now and pending <= until) return;
+            timer.first = @bitCast(until);
+            wake(c, until);
+        };
+    }
+};
+pub fn copyFeedback(c: *b.C, state: ?*MarkdownState, key: u64, clicked: bool) !bool {
+    const feedback = try c.memory(key);
+    if (clicked) feedback.first = @bitCast(c.now + 1.6);
+    const until: f64 = @bitCast(feedback.first);
+    if (c.now >= until) return false;
+    try CopyTimer.arm(c, state, until);
+    return true;
+}
+test "copy feedback coexists with animation and an earlier deadline and expires with reduced motion" {
+    const c = try b.C.init(std.testing.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(160, 80, 1, 1);
+    c.animate();
+    c.scheduleWake(0.5);
+    const earlier = c.next_wake_at;
+    try std.testing.expect(try copyFeedback(c, null, 72, true));
+    try std.testing.expect(c.needsFrame());
+    try std.testing.expectEqual(earlier, c.next_wake_at);
+    c.scheduler.reduce_motion = true;
+    try c.beginFrame(160, 80, 1, 1.1);
+    try std.testing.expect(try copyFeedback(c, null, 72, false));
+    try std.testing.expectEqual(@as(f64, 2.6), c.next_wake_at);
+    try c.beginFrame(160, 80, 1, 2.6);
+    try std.testing.expect(!try copyFeedback(c, null, 72, false));
+    try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+}
+
+fn activated(c: *b.C, id: u64) bool {
+    for (c.events.items) |event| if (event.target == id) switch (event.input) {
+        .up => if (event.clicked) return true,
+        .key => |k| if (k.code == .space or k.code == .enter) return true,
+        else => {},
+    };
+    return false;
+}
+fn lookupMermaidBitmap(f: *b.Frame, hash: u64, dark: bool) ?[]const u8 {
+    if (f.s.mermaid_bitmaps.get(hash)) |path| return path;
+    if (f.s.mermaid_bitmap_lookup) |cb| return cb(f.s.mermaid_bitmap_ctx, hash, dark);
+    return null;
+}
+
+fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area: b.R, draw: bool, state: ?*MarkdownState, opts: ProseOptions) !f32 {
+    const c = f.c;
+    const lang = doc.text(block.language);
+    const src = doc.text(block.raw_code);
+    const light_spring = !block.is_mermaid and !c.palette.dark and c.palette.preset == .spring_missive;
+    const header_h: f32 = if (light_spring) 30 else 33;
+    const body = area.inset(.{ .left = 12, .right = 12, .top = header_h + 7 });
+    const diagram_id = b.w.childId(key, b.id("diagram"));
+    const source_id = b.w.childId(key, b.id("source"));
+    const zoom_id = b.w.childId(key, b.id("zoom"));
+    var source = false;
+    if (block.is_mermaid) {
+        const memory = try c.memory(source_id);
+        source = if (state) |s| s.source_blocks.contains(key) else memory.index != 0;
+        // Both passes project the routed click onto the same layout. Only paint commits it.
+        if (activated(c, source_id)) source = true;
+        if (activated(c, diagram_id)) source = false;
+        if (draw) {
+            if (state) |s| {
+                if (source) try s.source_blocks.put(f.s.allocator, key, {}) else _ = s.source_blocks.remove(key);
+            } else memory.index = @intFromBool(source);
+        }
+    }
+    const is_streaming = !block.closed or (state != null and state.?.streaming_key != null);
+    var layout: mermaid.Layout = undefined;
+    const diagram = block.is_mermaid and !source and try layout.prepareStreaming(c, src, is_streaming);
+    const mermaid_kind = if (block.is_mermaid) mermaid.detectDiagramKind(src) else mermaid.DiagramKind.unknown;
+    const is_hybrid_candidate = block.is_mermaid and !source and !diagram and !mermaid_kind.isNative() and mermaid_kind != .unknown;
+    const bmp_hash = if (is_hybrid_candidate) b.keyId(b.keyId(b.id("mermaid.bmp"), src), if (c.palette.dark) "dark" else "light") else 0;
+    const bmp_path = if (is_hybrid_candidate) lookupMermaidBitmap(f, bmp_hash, c.palette.dark) else null;
+    const bmp_tex = if (bmp_path) |bp| if (f.s.images) |*cache| try cache.get(c, bp, .full) else null else null;
+
+    const bmp_h: f32 = if (bmp_tex) |tex| blk: {
+        const aspect = b.num(tex.original_height) / @max(1, b.num(tex.original_width));
+        break :blk std.math.clamp(body.w * aspect, 80, 420);
+    } else 0;
+    const hybrid_banner_h: f32 = if (is_hybrid_candidate and bmp_tex == null) 30 else 0;
+    const code_area = rect(body.x, body.y + hybrid_banner_h, body.w, body.h);
+    var prepared_code: ?PreparedCode = null;
+    const body_h = if (diagram)
+        layout.height(body.w)
+    else if (bmp_tex != null)
+        bmp_h
+    else blk: {
+        prepared_code = try prepareCodeBody(f, key, code_area, src, lang, draw, state, opts, block.raw_code.range.start, block.source.end);
+        break :blk hybrid_banner_h + switch (prepared_code.?) {
+            .cached => |cf| cf.height,
+            .live => |*lf| lf.height,
+        };
+    };
+    const h = header_h + 15 + body_h;
+    if (!draw) return h;
+    const card = rect(area.x, area.y, area.w, h);
+    if (card.intersect(c.layer.clip).isEmpty() and !selectionActive(c)) return h;
+    const radius: f32 = if (light_spring) 11 else 10;
+    const q = c.pixels(card);
+    if (light_spring) try c.scene.shadow(.{ q[0], q[1] + 3 * c.scale, q[2], q[3] }, radius * c.scale, b.ui.theme.rgba(36, 42, 53, 0.04), 5 * c.scale, q, false);
+    try c.border(card, radius, c.palette.code_bg, c.palette.code_border, 1);
+    try c.scene.pushClip(c.pixels(card), radius * c.scale);
+    defer c.scene.popClip() catch unreachable;
+    const header = rect(card.x + 1, card.y + 1, card.w - 2, header_h);
+    if (light_spring) {
+        const qh = c.pixels(header);
+        try c.scene.linearOklab(qh, 0, .{ qh[0], qh[1], qh[0] + qh[2], qh[1] }, &.{ .{ .at = 0, .color = b.ui.theme.hex(0xF8F6F0) }, .{ .at = 1, .color = b.ui.theme.hex(0xF1FAF8) } });
+    } else try c.box(header, 0, c.palette.surface);
+    try c.box(rect(header.x, header.bottom(), header.w, 1), 0, if (light_spring) b.ui.theme.hex(0xECE8DD) else c.palette.code_border);
+    const compact = area.w < (if (block.is_mermaid) @as(f32, 310) else 160);
+    const copy_w: f32 = if (light_spring) 25 else if (compact) 30 else 82;
+    const copy = rect(card.right() - copy_w - @as(f32, if (light_spring) 10 else 6), card.y + 4, copy_w, if (light_spring) 22 else 26);
+    var controls_x = copy.x;
+    if (block.is_mermaid) {
+        const toggle = rect(@max(header.x, copy.x - 112), card.y + 5, @min(106, @max(0, copy.x - header.x - 6)), 24);
+        controls_x = toggle.x;
+        try c.border(toggle, 12, c.palette.code_bg, c.palette.border_subtle, 1);
+        for ([_]u64{ diagram_id, source_id }, [_][]const u8{ f.s.tr("Diagram", "图表"), f.s.tr("Code", "源码") }, 0..) |id, title, i| {
+            const w = (toggle.w - 4) / 2;
+            const item = rect(toggle.x + 2 + b.num(i) * w, toggle.y + 2, w, 20);
+            const v = try c.control(id, item, true);
+            const selected = source == (i == 1);
+            if (selected or v.hovered) try c.box(item, 10, if (selected) c.palette.surface_raised else c.palette.surface_hover);
+            try c.labelWeight(item, title, 11, .medium, if (selected) c.palette.text else c.palette.text_muted, true);
+        }
+        // Click-to-lightbox zoom button on rendered diagrams
+        if ((diagram or bmp_tex != null) and controls_x - header.x > 110) {
+            const zoom_r = rect(controls_x - 28, card.y + 5, 24, 24);
+            controls_x = zoom_r.x;
+            const zh = try b.w.iconButton(c, zoom_id, zoom_r, .maximize_2, .{ .tooltip = f.s.tr("Zoom diagram", "放大查看图表") });
+            if (zh.clicked) {
+                if (bmp_path) |bp| {
+                    f.s.lightbox.openImage(bp, "Mermaid");
+                } else {
+                    f.s.lightbox.openMermaid(src, "Mermaid");
+                }
+                f.s.lightbox.setOpenInput(c.focus_visible);
+                c.requestFrame();
+            }
+        }
+    }
+    if (controls_x - header.x > 26) {
+        const side: f32 = if (light_spring) 6.5 else 16;
+        const icon = rect(card.x + @as(f32, if (light_spring) 12 else 10), header.y + (header.h - side) / 2, side, side);
+        if (light_spring) try c.box(icon, side / 2, b.ui.theme.hex(0xB8904C)) else if (languageFile(lang)) |file| try c.fileIcon(file, icon) else try c.icon(if (block.is_mermaid) .workflow_dag else .code, icon, c.palette.icon_muted);
+        try c.labelStyled(rect(icon.right() + 7, header.y, controls_x - icon.right() - 12, header.h), if (block.is_mermaid) "Mermaid" else b.fallback(lang, f.s.tr("Code", "代码")), .{ .px = if (light_spring) 11 else 12, .mono = true, .weight = if (light_spring) b.weight(560) else .semibold, .color = c.palette.text_muted });
+    }
+    const copy_id = b.w.childId(key, b.id("copy"));
+    const v = try c.control(copy_id, copy, true);
+    if (v.clicked) try f.emit(.{ .copy_text = src });
+    const copied = try copyFeedback(c, state, copy_id, v.clicked);
+    if (v.hovered or (v.focused and c.focus_visible)) try c.box(copy, if (light_spring) 5 else 7, if (light_spring) b.ui.theme.hex(0xEEEBE0) else c.palette.surface_hover);
+    const ink = if (light_spring) b.ui.theme.hex(if (copied) 0x117A6D else 0x60697A) else if (copied) c.palette.ok_text else c.palette.text_muted;
+    const copy_side: f32 = if (light_spring) 11 else 14;
+    try c.icon(if (copied) .check else .copy, rect(copy.x + 7, copy.y + (copy.h - copy_side) / 2, copy_side, copy_side), ink);
+    if (!compact and !light_spring) try c.labelWeight(rect(copy.x + 27, copy.y, copy.w - 29, copy.h), if (copied) f.s.tr("Copied", "已复制") else f.s.tr("Copy", "复制"), 12, .medium, ink, false);
+
+    if (diagram) {
+        try layout.draw(c, body);
+    } else if (bmp_tex) |tex| {
+        const img_r = rect(body.x, body.y, body.w, bmp_h);
+        const hit = try c.control(b.w.childId(key, b.id("mermaid.img")), img_r, true);
+        try c.scene.image(c.pixels(img_r), 6 * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+        if (hit.clicked) {
+            if (bmp_path) |bp| {
+                f.s.lightbox.openImageFrom(bp, "Mermaid", img_r, 6, b.w.childId(key, b.id("mermaid.img")), 0);
+                f.s.lightbox.setOpenInput(c.focus_visible);
+            }
+            c.requestFrame();
+        }
+    } else {
+        if (is_hybrid_candidate) {
+            // Request desktop sidecar renderer once per hash
+            const already = if (state) |s| s.mermaid_requested.contains(bmp_hash) else false;
+            if (!already) {
+                if (state) |s| try s.mermaid_requested.put(f.s.allocator, bmp_hash, {});
+                try f.emit(.{ .request_mermaid_bitmap = .{ .hash = bmp_hash, .source = src, .dark = c.palette.dark } });
+            }
+            const banner = rect(body.x, body.y, body.w, 24);
+            try c.border(banner, 6, alpha(c.palette.info, 0.09), alpha(c.palette.info, 0.25), 1);
+            try c.icon(.sparkles, rect(banner.x + 7, banner.y + 5.5, 13, 13), c.palette.info);
+            const msg = try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ mermaid_kind.label(), f.s.tr("Sidecar diagram renderer requested", "已请求侧车渲染器生成图表") });
+            try c.label(rect(banner.x + 25, banner.y, @max(0, banner.w - 30), banner.h), msg, 11.5, c.palette.info, false);
+        }
+        if (prepared_code) |*pc| switch (pc.*) {
+            .cached => |cf| _ = try cf.paint(f, key, b.keyId(key, "text"), code_area, true),
+            .live => |*lf| try lf.paint(),
+        };
+    }
+    return h;
+}
+fn callout(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area: b.R, draw: bool, state: ?*MarkdownState, size: f32, prose: Ink, opts: ProseOptions) !f32 {
+    const c = f.c;
+    const alert = block.alert.?;
+    const ink = alertInk(c, alert);
+    const title, const icon: b.w.IconId = switch (alert) {
+        .note => .{ f.s.tr("Note", "提示"), .info },
+        .tip => .{ f.s.tr("Tip", "技巧"), .sparkles },
+        .important => .{ f.s.tr("Important", "重要"), .circle_alert },
+        .warning => .{ f.s.tr("Warning", "警告"), .alert_triangle },
+        .caution => .{ f.s.tr("Caution", "注意"), .shield_alert },
+    };
+    const body = area.inset(.{ .left = 17, .right = 14, .top = 35 });
+    const line_h = size * opts.line_height;
+    const can_cache = state != null and opts.blockSettled(block.source.end) and block.spans.len() > 0;
+    var cached_cf: ?*const inline_flow.CachedFlow = null;
+    var live_flow: ?Flow = null;
+    var body_h: f32 = 0;
+    if (block.spans.len() > 0) {
+        if (can_cache) {
+            var ch = std.hash.Wyhash.init(0xca11007);
+            ch.update(std.mem.asBytes(&size));
+            ch.update(doc.source[block.source.start..@min(doc.source.len, block.source.end)]);
+            const ck = makeFlowCacheKey(c, body.w, line_h, ch.final(), prose);
+            if (lookupCachedFlow(state, key, ck, c.serial)) |cf| {
+                cached_cf = cf;
+                body_h = cf.height;
+            } else {
+                var flow = Flow.init(f, key, rect(0, 0, body.w, 0), line_h, false);
+                flow.capture = true;
+                try spans(&flow, doc, block.spans, size, .regular, prose, opts);
+                try flow.layout(false);
+                cached_cf = try storeCachedFlow(state, f.s.allocator, key, &flow, ck, c.serial);
+                body_h = flow.height;
+            }
+        } else {
+            var flow = Flow.init(f, key, body, line_h, draw);
+            opts.bind(&flow, block.source.start);
+            try spans(&flow, doc, block.spans, size, .regular, prose, opts);
+            try flow.layout(false);
+            body_h = flow.height;
+            live_flow = flow;
+        }
+    }
+    const h = if (block.spans.len() == 0) @as(f32, 37) else 35 + body_h + 10;
+    if (draw) {
+        const card = rect(area.x, area.y, area.w, h);
+        if (card.intersect(c.layer.clip).isEmpty() and !selectionActive(c)) return h;
+        try c.border(card, 10, alpha(ink, 0.07), alpha(ink, 0.22), 1);
+        try c.scene.pushClip(c.pixels(card), 10 * c.scale);
+        defer c.scene.popClip() catch unreachable;
+        try c.box(rect(area.x, area.y, 3.5, h), 0, ink);
+        try c.icon(icon, rect(body.x, area.y + 10, 16, 16), ink);
+        try c.labelWeight(rect(body.x + 23, area.y + 6, body.w - 23, 24), title, 14, .bold, ink, false);
+        if (cached_cf) |cf| {
+            _ = try cf.paint(f, key, b.keyId(key, "text"), body, true);
+        } else if (live_flow) |*lf| {
+            try lf.paint();
+        }
+    }
+    return h;
+}
+const Attributes = std.StringHashMapUnmanaged([]const u8);
+fn attribute(attrs: Attributes, keys: []const []const u8) []const u8 {
+    for (keys) |key| if (attrs.get(key)) |v| if (v.len != 0) return v;
+    return "";
+}
+fn directiveChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_';
+}
+const Directive = struct { text: []const u8, len: usize };
+fn directive(a: std.mem.Allocator, src: []const u8, streaming: bool) !?Directive {
+    var i: usize = 0;
+    while (i < src.len and src[i] == ':') i += 1;
+    const colons = i;
+    if (colons > 3) return null;
+    while (i < src.len and directiveChar(src[i])) i += 1;
+    const tag = src[colons..i];
+    const partial = Directive{ .text = "", .len = src.len };
+    if (!std.ascii.startsWithIgnoreCase(tag, "codex-") and !std.ascii.eqlIgnoreCase(tag, "file-citation")) {
+        if (streaming and i == src.len and (std.ascii.startsWithIgnoreCase("codex-", tag) or std.ascii.startsWithIgnoreCase("file-citation", tag))) return partial;
+        return null;
+    }
+    var label: []const u8 = "";
+    if (i < src.len and src[i] == '[') {
+        const close = std.mem.indexOfScalarPos(u8, src, i + 1, ']') orelse return if (streaming) partial else null;
+        label = src[i + 1 .. close];
+        i = close + 1;
+    }
+    if (i == src.len) return if (streaming) partial else null;
+    if (src[i] != '{') return null;
+    i += 1;
+    var attrs: Attributes = .empty;
+    while (i < src.len and i <= 2048) {
+        if (src[i] == '}') break;
+        if (!directiveChar(src[i])) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < src.len and directiveChar(src[i])) i += 1;
+        const key = src[start..i];
+        while (i < src.len and std.ascii.isWhitespace(src[i])) i += 1;
+        if (i == src.len or src[i] != '=') continue;
+        i += 1;
+        while (i < src.len and std.ascii.isWhitespace(src[i])) i += 1;
+        if (i == src.len) break;
+        const quote: u8 = if (src[i] == '\'' or src[i] == '"') src[i] else 0;
+        if (quote != 0) i += 1;
+        const begin = i;
+        while (i < src.len and i <= 2048) : (i += 1) {
+            if (quote == 0 and (src[i] == '}' or std.ascii.isWhitespace(src[i]))) break;
+            if (quote != 0 and src[i] == quote) break;
+            if (quote != 0 and src[i] == '\\' and i + 1 < src.len and (src[i + 1] == quote or src[i + 1] == '\\')) i += 1;
+        }
+        try attrs.put(a, try std.ascii.allocLowerString(a, key), src[begin..i]);
+        if (quote != 0 and i < src.len) i += 1;
+    }
+    if (i >= src.len or src[i] != '}') return if (streaming and src.len <= 2048) partial else null;
+    i += 1;
+    if (colons == 3) {
+        var lines = std.mem.splitScalar(u8, src[i..], '\n');
+        if (std.mem.trim(u8, lines.next().?, " \t\r").len == 0) {
+            const begin = lines.index orelse src.len - i;
+            while (lines.next()) |line| {
+                const end = (lines.index orelse (src.len - i + 1)) - 1;
+                if (end - begin > 1024) break;
+                if (b.same(std.mem.trim(u8, line, " \r\t"), ":::")) {
+                    if (label.len == 0) label = std.mem.trim(u8, src[i + begin .. i + end - line.len], " \t\r\n");
+                    i += end;
+                    break;
+                }
+            }
+        }
+    }
+    label = b.fallback(label, attribute(attrs, &.{ "label", "title", "name", "text" }));
+    const target = attribute(attrs, &.{ "path", "file", "file_path", "filepath", "url", "href" });
+    if (target.len == 0) {
+        if (label.len == 0) {
+            const cmd = attribute(attrs, &.{ "command", "cmd" });
+            if (cmd.len == 0) return null;
+            label = try std.fmt.allocPrint(a, "\x60{s}\x60", .{try std.mem.replaceOwned(u8, a, cmd, "\x60", "'")});
+        }
+        return .{ .text = label, .len = i };
+    }
+    const uri = std.mem.indexOf(u8, target, "://") != null;
+    const path = try std.mem.replaceOwned(u8, a, target, "\\", "/");
+    const base = if (std.mem.findLastAny(u8, path, "/")) |j| path[j + 1 ..] else path;
+    label = b.fallback(label, base);
+    const start = attribute(attrs, &.{ "line", "line_number", "lines", "line_range", "start_line", "line_start" });
+    const end = attribute(attrs, &.{ "end_line", "line_end" });
+    var frag: []const u8 = "";
+    if (start.len > 0) {
+        const lo = std.mem.trimStart(u8, start, "Ll");
+        const hi = std.mem.trimStart(u8, end, "Ll");
+        const range = if (hi.len > 0 and !b.same(lo, hi)) try std.fmt.allocPrint(a, "{s}-{s}", .{ lo, hi }) else lo;
+        label = try std.fmt.allocPrint(a, "{s}:{s}", .{ label, range });
+        frag = if (hi.len > 0 and !b.same(lo, hi)) try std.fmt.allocPrint(a, "#L{s}-L{s}", .{ lo, hi }) else try std.fmt.allocPrint(a, "#L{s}", .{lo});
+    }
+    const sheet = attribute(attrs, &.{ "sheet", "sheet_name" });
+    const slide = attribute(attrs, &.{ "slide", "slide_number" });
+    const page = attribute(attrs, &.{ "page", "page_number" });
+    if (sheet.len > 0) label = try std.fmt.allocPrint(a, "{s} · {s}", .{ label, sheet });
+    if (slide.len > 0) label = try std.fmt.allocPrint(a, "{s} · Slide {s}", .{ label, slide }) else if (page.len > 0) label = try std.fmt.allocPrint(a, "{s} · p.{s}", .{ label, page });
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    try w.writeByte('[');
+    for (label) |ch| {
+        if (ch == '\\' or ch == '[' or ch == ']') try w.writeByte('\\');
+        try w.writeByte(ch);
+    }
+    try w.writeAll("](");
+    if (!uri and std.mem.startsWith(u8, path, "/")) try w.writeAll("file://") else if (!uri and path.len > 2 and path[1] == ':' and path[2] == '/') try w.writeAll("file:///");
+    for (path) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, if (uri) "/:-._~%#?=&+" else "/:-._~", ch) != null) try w.writeByte(ch) else try w.print("%{X:0>2}", .{ch});
+    }
+    if (std.mem.indexOfScalar(u8, path, '#') == null) try w.writeAll(frag);
+    try w.writeByte(')');
+    return .{ .text = out.written(), .len = i };
+}
+
+fn extractHtmlAttr(tag: []const u8, attr: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i + attr.len + 1 < tag.len) : (i += 1) {
+        if (i > 0 and (std.ascii.isAlphanumeric(tag[i - 1]) or tag[i - 1] == '-' or tag[i - 1] == '_')) continue;
+        if (!std.ascii.startsWithIgnoreCase(tag[i..], attr)) continue;
+        var j = i + attr.len;
+        while (j < tag.len and std.ascii.isWhitespace(tag[j])) j += 1;
+        if (j >= tag.len or tag[j] != '=') continue;
+        j += 1;
+        while (j < tag.len and std.ascii.isWhitespace(tag[j])) j += 1;
+        if (j >= tag.len) return "";
+        const q = tag[j];
+        if (q == '"' or q == '\'') {
+            j += 1;
+            const start = j;
+            while (j < tag.len and tag[j] != q) j += 1;
+            return tag[start..j];
+        } else {
+            const start = j;
+            while (j < tag.len and !std.ascii.isWhitespace(tag[j]) and tag[j] != '>' and tag[j] != '/') j += 1;
+            return tag[start..j];
+        }
+    }
+    return "";
+}
+
+fn firstSrcsetUrl(srcset: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, srcset, " \t\r\n");
+    const first_item = if (std.mem.indexOfScalar(u8, trimmed, ',')) |ci| trimmed[0..ci] else trimmed;
+    const item = std.mem.trim(u8, first_item, " \t\r\n");
+    const end = std.mem.indexOfAny(u8, item, " \t") orelse item.len;
+    return item[0..end];
+}
+
+/// Rewrites `<picture>` (selecting dark/light `<source>` for `dark`) and `<img>` tags
+/// outside fenced code blocks into standard Markdown `![alt](src)` image syntax.
+pub fn normalizePictureHtml(a: std.mem.Allocator, src: []const u8, dark: bool) ![]const u8 {
+    return normalizePictures(a, src, dark, null);
+}
+
+fn normalizePictures(a: std.mem.Allocator, src: []const u8, dark: bool, mapping: ?*inline_flow.Projection) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, src, '<') == null) return src;
+    if (std.ascii.findIgnoreCase(src, "<picture") == null and std.ascii.findIgnoreCase(src, "<img") == null) return src;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    var in_fence = false;
+    while (i < src.len) {
+        // Track fenced code blocks line-by-line
+        if (i == 0 or src[i - 1] == '\n') {
+            const line_end = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
+            const trimmed = std.mem.trimStart(u8, src[i..line_end], " \t");
+            if (std.mem.startsWith(u8, trimmed, "```") or std.mem.startsWith(u8, trimmed, "~~~")) {
+                in_fence = !in_fence;
+                try out.appendSlice(a, src[i..@min(src.len, line_end + 1)]);
+                i = @min(src.len, line_end + 1);
+                continue;
+            }
+        }
+        if (in_fence) {
+            try out.append(a, src[i]);
+            i += 1;
+            continue;
+        }
+        if (src[i] == '`') {
+            var n = i + 1;
+            while (n < src.len and src[n] == '`') n += 1;
+            if (std.mem.indexOfPos(u8, src, n, src[i..n])) |close| {
+                const end = close + (n - i);
+                try out.appendSlice(a, src[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if (src[i] == '<' and std.ascii.startsWithIgnoreCase(src[i..], "<picture")) {
+            if (std.ascii.findIgnoreCase(src[i..], "</picture>")) |rel_end| {
+                const block = src[i .. i + rel_end + 10];
+                var dark_src: []const u8 = "";
+                var light_src: []const u8 = "";
+                var fallback_src: []const u8 = "";
+                var alt_text: []const u8 = "";
+                var p: usize = 0;
+                while (p < block.len) {
+                    const lt = std.mem.indexOfScalarPos(u8, block, p, '<') orelse break;
+                    const gt = std.mem.indexOfScalarPos(u8, block, lt + 1, '>') orelse break;
+                    const tag = block[lt .. gt + 1];
+                    if (std.ascii.startsWithIgnoreCase(tag, "<source")) {
+                        const media = extractHtmlAttr(tag, "media");
+                        const srcset = firstSrcsetUrl(extractHtmlAttr(tag, "srcset"));
+                        if (srcset.len > 0) {
+                            if (b.contains(media, "dark")) dark_src = srcset else if (b.contains(media, "light")) light_src = srcset;
+                        }
+                    } else if (std.ascii.startsWithIgnoreCase(tag, "<img")) {
+                        fallback_src = extractHtmlAttr(tag, "src");
+                        alt_text = extractHtmlAttr(tag, "alt");
+                    }
+                    p = gt + 1;
+                }
+                const start = out.items.len;
+                const chosen = if (dark) b.fallback(dark_src, fallback_src) else b.fallback(light_src, fallback_src);
+                if (chosen.len > 0) {
+                    try out.appendSlice(a, "![");
+                    try out.appendSlice(a, alt_text);
+                    try out.appendSlice(a, "](");
+                    try out.appendSlice(a, chosen);
+                    try out.append(a, ')');
+                }
+                if (mapping) |m| try m.pictures.append(a, .{ .start = start, .end = out.items.len, .original_start = i, .original_end = i + rel_end + 10 });
+                i += rel_end + 10;
+                continue;
+            }
+        }
+        if (src[i] == '<' and std.ascii.startsWithIgnoreCase(src[i..], "<img")) {
+            if (std.mem.indexOfScalarPos(u8, src, i + 4, '>')) |gt| {
+                const tag = src[i .. gt + 1];
+                const img_src = extractHtmlAttr(tag, "src");
+                const alt_text = extractHtmlAttr(tag, "alt");
+                if (img_src.len > 0) {
+                    const start = out.items.len;
+                    try out.appendSlice(a, "![");
+                    try out.appendSlice(a, alt_text);
+                    try out.appendSlice(a, "](");
+                    try out.appendSlice(a, img_src);
+                    try out.append(a, ')');
+                    if (mapping) |m| try m.pictures.append(a, .{ .start = start, .end = out.items.len, .original_start = i, .original_end = gt + 1 });
+                    i = gt + 1;
+                    continue;
+                }
+            }
+        }
+        try out.append(a, src[i]);
+        i += 1;
+    }
+    return try out.toOwnedSlice(a);
+}
+
+pub const DetailsSegment = struct {
+    is_details: bool = false,
+    default_open: bool = false,
+    summary: []const u8 = "",
+    body: []const u8 = "",
+};
+
+/// Splits top-level `<details [open]><summary>...</summary>body</details>` blocks
+/// outside fenced code blocks. Returns null if no `<details>` block is present.
+pub fn splitDetailsSegments(a: std.mem.Allocator, src: []const u8) !?[]const DetailsSegment {
+    if (std.mem.indexOfScalar(u8, src, '<') == null) return null;
+    if (std.ascii.findIgnoreCase(src, "<details") == null) return null;
+    var segs: std.ArrayList(DetailsSegment) = .empty;
+    errdefer segs.deinit(a);
+    var cursor: usize = 0;
+    var i: usize = 0;
+    var in_fence = false;
+    var found = false;
+
+    while (i < src.len) {
+        if (i == 0 or src[i - 1] == '\n') {
+            const line_end = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
+            const trimmed = std.mem.trimStart(u8, src[i..line_end], " \t");
+            if (std.mem.startsWith(u8, trimmed, "```") or std.mem.startsWith(u8, trimmed, "~~~")) {
+                in_fence = !in_fence;
+                i = @min(src.len, line_end + 1);
+                continue;
+            }
+        }
+        if (in_fence) {
+            i += 1;
+            continue;
+        }
+        if (src[i] == '<' and std.ascii.startsWithIgnoreCase(src[i..], "<details")) {
+            const open_gt = std.mem.indexOfScalarPos(u8, src, i + 8, '>') orelse {
+                i += 1;
+                continue;
+            };
+            const open_tag = src[i .. open_gt + 1];
+            const close_rel = std.ascii.findIgnoreCase(src[open_gt + 1 ..], "</details>") orelse {
+                i += 1;
+                continue;
+            };
+            const inner_start = open_gt + 1;
+            const inner_end = inner_start + close_rel;
+            const prose_before = std.mem.trim(u8, src[cursor..i], " \t\r\n");
+            if (prose_before.len > 0) try segs.append(a, .{ .is_details = false, .body = prose_before });
+
+            const inner = src[inner_start..inner_end];
+            var summary: []const u8 = "Details";
+            var body = inner;
+            if (std.ascii.findIgnoreCase(inner, "<summary")) |s_start| {
+                if (std.mem.indexOfScalarPos(u8, inner, s_start + 8, '>')) |s_gt| {
+                    if (std.ascii.findIgnoreCase(inner[s_gt + 1 ..], "</summary>")) |s_end_rel| {
+                        summary = std.mem.trim(u8, inner[s_gt + 1 .. s_gt + 1 + s_end_rel], " \t\r\n");
+                        const after = s_gt + 1 + s_end_rel + 10;
+                        body = std.mem.trim(u8, inner[after..], " \t\r\n");
+                    }
+                }
+            }
+            const default_open = std.ascii.findIgnoreCase(open_tag, " open") != null;
+            try segs.append(a, .{
+                .is_details = true,
+                .default_open = default_open,
+                .summary = b.fallback(summary, "Details"),
+                .body = std.mem.trim(u8, body, " \t\r\n"),
+            });
+            found = true;
+            i = inner_end + 10;
+            cursor = i;
+            continue;
+        }
+        i += 1;
+    }
+    if (!found) {
+        segs.deinit(a);
+        return null;
+    }
+    const tail = std.mem.trim(u8, src[cursor..], " \t\r\n");
+    if (tail.len > 0) try segs.append(a, .{ .is_details = false, .body = tail });
+    return try segs.toOwnedSlice(a);
+}
+
+// Projected Markdown and <details> children share the same incremental parser
+// as a normal reply. Stable pointers survive nested projections growing the map.
+fn fragmentDocument(f: *b.Frame, key: u64, source: []const u8, state: ?*MarkdownState) !*md.Document {
+    const a = if (state != null) f.s.allocator else f.c.temp();
+    if (state) |s| {
+        if (s.fragments.get(key)) |doc| {
+            if (std.mem.startsWith(u8, source, doc.source)) {
+                if (source.len > doc.source.len) try doc.feed(source[doc.source.len..]);
+            } else {
+                const next = try md.parse(a, source);
+                doc.deinit();
+                doc.* = next;
+            }
+            return doc;
+        }
+    }
+    const doc = try a.create(md.Document);
+    errdefer a.destroy(doc);
+    doc.* = try md.parse(a, source);
+    errdefer doc.deinit();
+    if (state) |s| try s.fragments.put(a, key, doc);
+    return doc;
+}
+
+fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*MarkdownState, mapping: ?*inline_flow.Projection) !*const md.Document {
+    const a = f.c.temp();
+    var src = doc.source;
+    const pic_norm = try normalizePictures(a, src, f.c.palette.dark, mapping);
+    const rewrote_html = !b.same(pic_norm, src);
+    if (rewrote_html) src = pic_norm;
+
+    const entries = f.store.timeline;
+    const streaming_key = if (state) |s| s.streaming_key else null;
+    const streaming = if (streaming_key) |active| active == key else f.run != null and entries.len > 0 and b.chat.entryKey(f.store.active_thread, entries[entries.len - 1]) == key;
+    var limit = src.len;
+    // A network chunk can end between the bytes of a scalar.
+    if (limit > 0 and src[limit - 1] >= 128) {
+        var lead = limit - 1;
+        while (lead > 0 and src[lead] & 0xc0 == 0x80) lead -= 1;
+        const len = std.unicode.utf8ByteSequenceLength(src[lead]) catch 1;
+        if (len > limit - lead) limit = lead;
+    }
+    const has_directive = std.ascii.findIgnoreCase(src, ":codex-") != null or std.ascii.findIgnoreCase(src, ":file-citation") != null;
+    if (!rewrote_html and !streaming and !has_directive and limit == src.len) return doc;
+
+    const working_doc = if (rewrote_html)
+        try fragmentDocument(f, b.keyId(key, "picture-projection"), src[0..limit], state)
+    else
+        doc;
+    if (!streaming and !has_directive and limit == src.len) return working_doc;
+
+    var buf: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var i: usize = 0;
+    for (working_doc.blocks) |block| {
+        const end = @min(limit, block.source.end);
+        if (block.kind == .code_block or block.kind == .frontmatter) {
+            i = @max(i, end);
+            continue;
+        }
+        i = @max(i, block.source.start);
+        while (i < end) {
+            const ch = src[i];
+            if (ch == '\\') {
+                i += 2;
+                continue;
+            }
+            if (ch == '\x60') {
+                var n = i + 1;
+                while (n < end and src[n] == ch) n += 1;
+                if (std.mem.indexOfPos(u8, src[0..end], n, src[i..n])) |j| i = j + n - i else i = n;
+                continue;
+            }
+            if (ch == ':' and (i == 0 or (!directiveChar(src[i - 1]) and src[i - 1] != '/' and src[i - 1] != ':'))) {
+                if (try directive(a, src[i..limit], streaming)) |d| {
+                    try buf.appendSlice(a, src[copied..i]);
+                    const start = buf.items.len;
+                    try buf.appendSlice(a, d.text);
+                    if (mapping) |m| try m.directives.append(a, .{ .start = start, .end = buf.items.len, .original_start = i, .original_end = i + d.len });
+                    i += d.len;
+                    copied = i;
+                    continue;
+                }
+            }
+            // Hold a partial destination / label at the live tail, including inside GFM cells.
+            if (streaming and ch == '[' and end == limit) {
+                const close = std.mem.indexOfScalarPos(u8, src[0..end], i + 1, ']');
+                if (close == null or close.? + 1 == end or
+                    (src[close.? + 1] == '(' and std.mem.indexOfScalarPos(u8, src[0..end], close.? + 2, ')') == null))
+                {
+                    limit = if (i > 0 and src[i - 1] == '!') i - 1 else i;
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    if (copied == 0 and limit == src.len) return working_doc;
+    const shown = if (copied != 0) blk: {
+        try buf.appendSlice(a, src[copied..limit]);
+        break :blk buf.items;
+    } else src[0..limit];
+    return fragmentDocument(f, b.keyId(key, "directive-projection"), shown, state);
+}
+
+pub fn paint(f: *b.Frame, key: u64, doc: *const md.Document, r: b.R, draw: bool) !f32 {
+    return paintWithState(f, key, doc, r, draw, null);
+}
+fn listMarker(c: *b.C, block: md.Block, x: f32, baseline: f32, size: f32) !void {
+    const mid = baseline - size * 0.32;
+    if (block.task != .none) {
+        const box = rect(x + 1, mid - 5.5, 11, 11);
+        const checked = block.task == .checked;
+        try c.border(box, 3, if (checked) c.palette.accent else c.palette.surface, c.palette.accent, 1 / c.scale);
+        if (checked) try c.icon(.check, box, c.palette.surface);
+    } else if (block.ordered) {
+        const number = try std.fmt.allocPrint(c.temp(), "{d}.", .{block.number});
+        var line = try c.text.shapeSingleLine(number, .{ .px = size * c.scale, .tnum = true });
+        defer line.deinit();
+        try line.emit(c.scene, (x + 18) * c.scale - line.width, baseline * c.scale, c.palette.text_muted);
+    } else {
+        const d: f32 = if (block.indent_depth == 0) 4.5 else 4;
+        try c.box(rect(x + 4, mid - d / 2, d, d), d / 2, c.palette.accent);
+    }
+}
+
+const InlineImage = struct {
+    path: []const u8,
+    url: []const u8,
+    alt: []const u8,
+    link: []const u8 = "",
+    local: bool,
+    texture: ?b.image_lightbox.Texture = null,
+    box: b.R = .{},
+    footer: b.R = .{},
+    radius: f32 = 10,
+    key: u64,
+};
+
+const BlockImages = struct {
+    gallery: std.ArrayList(InlineImage) = .empty,
+    has_text: bool = false,
+};
+
+fn inlineImage(f: *b.Frame, key: u64, doc: *const md.Document, span: md.InlineSpan) !?InlineImage {
+    const a = f.c.temp();
+    var alt = doc.text(span.text);
+    var url = doc.text(span.url orelse return null);
+    var link: []const u8 = "";
+    if (span.kind == .link and std.mem.startsWith(u8, alt, "![") and std.mem.endsWith(u8, alt, ")")) {
+        const split = std.mem.indexOf(u8, alt, "](") orelse return null;
+        link = url;
+        url = alt[split + 2 .. alt.len - 1];
+        alt = alt[2..split];
+    }
+    // Only explicit Markdown images may request network content. Following
+    // an ordinary web link, even one ending in .png, remains a user action.
+    const remote = std.ascii.startsWithIgnoreCase(url, "https://");
+    if (remote and span.kind != .image and link.len == 0) return null;
+    if (!isSafeImageUrl(url)) return null;
+    const path = if (remote) url else blk: {
+        const root = b.fallback(f.thread.Worktree, f.project.Path);
+        const file = workspaceFile(a, root, url) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        break :blk try std.fs.path.resolveAlloc(a, &.{ root, file });
+    };
+    return .{ .path = path, .url = url, .alt = b.fallback(alt, std.fs.path.basename(path)), .link = link, .local = !remote, .key = key };
+}
+
+// A label with emphasis or inline code can have several spans for one URL.
+// Keep prose selectable in mixed paragraphs and place their previews below.
+fn collectImages(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block) !BlockImages {
+    var result: BlockImages = .{};
+    var previous: ?md.Text = null;
+    for (block.spans.slice(doc.spans), 0..) |span, i| {
+        if (span.url) |ref| {
+            if (previous != null and std.meta.eql(previous.?, ref)) continue;
+            previous = ref;
+            if (try inlineImage(f, b.w.childId(key, i), doc, span)) |img| {
+                try result.gallery.append(f.c.temp(), img);
+                continue;
+            }
+        } else {
+            previous = null;
+            if (span.kind == .soft_break or span.kind == .hard_break or
+                (span.kind == .text and std.mem.trim(u8, doc.text(span.text), " \r\n\t").len == 0)) continue;
+        }
+        result.has_text = true;
+    }
+    return result;
+}
+
+const ThumbnailSize = struct { w: f32, h: f32, radius: f32 };
+fn imageDimensions(w: f32, h: f32, area_w: f32, group: bool) ThumbnailSize {
+    const compact = w <= 260 and h <= 44;
+    const max_w: f32 = if (compact or group) 260 else 480;
+    const max_h: f32 = if (compact) 44 else if (group) 200 else 320;
+    const scale = @min(1, @min(area_w, max_w) / @max(1, w), max_h / @max(1, h));
+    return .{ .w = w * scale, .h = h * scale, .radius = if (compact) 6 else 10 };
+}
+
+fn imageFooter(f: *b.Frame, img: InlineImage) !void {
+    const c = f.c;
+    const r = img.footer;
+    if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return;
+    const caption = f.s.tr("Show in folder", "打开目录");
+    const width = 30 + try b.textWidth(c, caption, 11.5, .medium);
+    const compact = r.w < width + 66;
+    const action = rect(r.right() - (if (compact) @as(f32, 24) else width), r.y, if (compact) 24 else width, 24);
+    const id = b.keyId(img.key, "reveal");
+    const hit = try c.control(id, action, true);
+    if (hit.clicked) try f.emit(.{ .reveal_link = img.url });
+    if (hit.hovered or (hit.focused and c.focus_visible)) try c.box(action, 6, c.palette.surface_hover);
+    const ink = if (hit.hovered or hit.focused) c.palette.accent else c.palette.text_muted;
+    try c.icon(.folder_open, rect(action.x + 6, action.y + 6, 12, 12), ink);
+    if (!compact) try c.labelWeight(rect(action.x + 23, r.y, action.w - 25, 24), caption, 11.5, .medium, ink, false);
+    if (compact and hit.hovered) try b.w.tooltip(c, action, caption);
+    const label = rect(r.x + 2, r.y, @max(0, action.x - r.x - 6), 24);
+    try c.label(label, std.fs.path.basename(img.path), 11.5, c.palette.text_subtle, false);
+}
+
+fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
+    const c = f.c;
+    var x = area.x;
+    var y = area.y + 4;
+    var line_h: f32 = 0;
+    var gallery: std.ArrayList(b.image_lightbox.GalleryItem) = .empty;
+    var clicked: ?usize = null;
+    var row_start: usize = 0;
+    for (images, 0..) |*img, i| {
+        if (f.s.images) |*cache| img.texture = try cache.get(c, img.path, .full);
+        const dims: ThumbnailSize = if (img.texture) |tex| imageDimensions(b.num(tex.original_width), b.num(tex.original_height), area.w, images.len > 1) else .{ .w = @min(area.w, 38.5 + try b.textWidth(c, img.alt, 12, b.weight(560))), .h = 28, .radius = 8 };
+        const footer = img.texture != null and img.local and img.link.len == 0 and area.w >= 28;
+        const width = if (footer) @min(area.w, @max(dims.w, 180)) else dims.w;
+        if (x > area.x and x + width > area.right()) {
+            alignImages(images[row_start..i], line_h);
+            row_start = i;
+            x = area.x;
+            y += line_h + 8;
+            line_h = 0;
+        }
+        img.box = rect(x, y, dims.w, dims.h);
+        if (footer) img.footer = rect(x, img.box.bottom() + 3, width, 24);
+        img.radius = dims.radius;
+        x += width + 8;
+        line_h = @max(line_h, dims.h + (if (footer) @as(f32, 27) else 0));
+    }
+    alignImages(images[row_start..], line_h);
+    if (draw) for (images) |img| {
+        const hit = try c.control(img.key, img.box, true);
+        if (c.contextClick(img.key) != null) f.context_link = b.fallback(img.link, img.url);
+        if (img.texture) |tex| {
+            if (f.s.lightbox.open and f.s.lightbox.origin_key == img.key) f.s.lightbox.origin_rect = img.box;
+            if (img.link.len == 0) {
+                if (hit.clicked) clicked = gallery.items.len;
+                try gallery.append(c.temp(), .{ .path = img.path, .title = img.alt, .tile = img.box, .key = img.key, .size = 0, .radius = img.radius });
+            }
+            if (!f.s.lightbox.isOriginHidden(img.key, c.scheduler.reduce_motion)) {
+                const press = try c.tween(b.keyId(img.key, "press"), if (hit.pressed and !c.scheduler.reduce_motion) 1 else 0, 0.14, .easeOut);
+                const box = img.box.inset(.symmetric(img.box.w * 0.02 * press, img.box.h * 0.02 * press));
+                try c.scene.image(c.pixels(box), img.radius * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+                if (img.radius > 6) {
+                    try c.border(box, img.radius, @splat(0), c.palette.border_subtle, 1);
+                    if (img.link.len == 0 and hit.hovered and box.w >= 34 and box.h >= 34) {
+                        const zoom = rect(box.right() - 34, box.y + 8, 26, 26);
+                        try c.box(zoom, 7, b.ui.theme.rgba(15, 23, 42, 0.72));
+                        try c.icon(.maximize_2, zoom.inset(.all(6.5)), b.ui.theme.hex(0xffffff));
+                    }
+                }
+            }
+        } else {
+            try c.border(img.box, 8, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
+            try c.icon(if (img.link.len > 0) .external_link else .image, rect(img.box.x + 10, img.box.y + 7.75, 12.5, 12.5), c.palette.icon_muted);
+            try c.labelWeight(rect(img.box.x + 28.5, img.box.y, @max(0, img.box.w - 38.5), 28), img.alt, 12, b.weight(560), c.palette.text, false);
+            if (hit.clicked and img.local and img.link.len == 0) try f.emit(.{ .open_link = img.url });
+        }
+        try imageFooter(f, img);
+        if (hit.clicked and img.link.len > 0) try f.emit(.{ .open_link = img.link });
+    };
+    if (clicked) |idx| try b.image_lightbox.openAttachmentGallery(f, gallery.items, idx);
+    return y - area.y + line_h + 4;
+}
+
+fn alignImages(images: []InlineImage, height: f32) void {
+    for (images) |*img| {
+        const h = if (img.footer.h > 0) img.footer.bottom() - img.box.y else img.box.h;
+        const shift = (height - h) / 2;
+        img.box.y += shift;
+        img.footer.y += shift;
+    }
+}
+
+test "Markdown thumbnail bounds preserve aspect and badge radius" {
+    const single = imageDimensions(1000, 500, 600, false);
+    try std.testing.expectEqual(@as(f32, 480), single.w);
+    const group = imageDimensions(500, 1000, 600, true);
+    try std.testing.expectEqual(@as(f32, 200), group.h);
+    try std.testing.expectEqual(@as(f32, 6), imageDimensions(220, 40, 600, true).radius);
+}
+
+pub fn paintWithState(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState) !f32 {
+    return paintProse(f, key, raw, r, draw, state, f.s.chat_font_size, f.c.palette.text, .{});
+}
+
+pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink, opts: ProseOptions) !f32 {
+    // Handle collapsible <details>/<summary> GFM blocks cleanly before normal block rendering.
+    if (try splitDetailsSegments(f.c.temp(), raw.source)) |segs| {
+        const c = f.c;
+        const gap = base * 0.55;
+        var y: f32 = 0;
+        for (segs, 0..) |seg, si| {
+            const skey = b.w.childId(b.keyId(key, "details.seg"), si);
+            var sub_opts = opts;
+            if (seg.body.len != 0) sub_opts.offset += @intFromPtr(seg.body.ptr) - @intFromPtr(raw.source.ptr);
+            if (!seg.is_details) {
+                const sub = try fragmentDocument(f, skey, seg.body, state);
+                y += try paintBlocks(f, skey, sub, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, sub_opts);
+            } else {
+                const head_id = b.w.childId(skey, b.id("details"));
+                const mem = try c.memory(head_id);
+                var is_open = if (state) |s| s.details_open.get(head_id) orelse seg.default_open else if (mem.index == 0) seg.default_open else mem.index == 2;
+                if (activated(c, head_id)) is_open = !is_open;
+                if (draw) {
+                    if (state) |s| {
+                        try s.details_open.put(f.s.allocator, head_id, is_open);
+                    } else mem.index = if (is_open) 2 else 1;
+                }
+                const header_h: f32 = 34;
+                var body_h: f32 = 0;
+                const sub_doc: ?*md.Document = if (is_open and seg.body.len > 0) blk: {
+                    const sd = try fragmentDocument(f, skey, seg.body, state);
+                    body_h = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), false, state, base, prose, sub_opts);
+                    break :blk sd;
+                } else null;
+                const total_h = header_h + (if (is_open and body_h > 0) body_h + 14 else 0);
+                if (draw) {
+                    const card = rect(r.x, r.y + y, r.w, total_h);
+                    try c.border(card, 10, c.palette.surface, c.palette.border_subtle, 1);
+                    const head_r = rect(card.x + 1, card.y + 1, card.w - 2, header_h - 1);
+                    const hit = try c.control(head_id, head_r, true);
+                    if (hit.hovered or hit.focused) try c.box(head_r, 9, c.palette.surface_hover);
+                    try b.live_shimmer.paintChevron(c, rect(head_r.x + 10, head_r.y + 11, 12, 12), if (is_open) 1 else 0);
+                    try c.labelWeight(rect(head_r.x + 28, head_r.y, @max(0, head_r.w - 38), head_r.h), seg.summary, 13, .medium, c.palette.text, false);
+                    if (is_open) {
+                        if (sub_doc) |sd| {
+                            try c.box(rect(card.x + 10, card.y + header_h, card.w - 20, 1), 0, c.palette.border_subtle);
+                            _ = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), true, state, base, prose, sub_opts);
+                        }
+                    }
+                }
+                y += total_h + gap;
+            }
+        }
+        return y;
+    }
+    return paintBlocks(f, key, raw, r, draw, state, base, prose, opts);
+}
+
+fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: bool, state: ?*MarkdownState, base: f32, prose: Ink, options: ProseOptions) !f32 {
+    var opts = options;
+    var mapping = inline_flow.Projection{ .base = opts.offset };
+    const doc = try displayDocument(f, key, raw, state, if (draw and opts.reveal != null) &mapping else null);
+    if (mapping.pictures.items.len + mapping.directives.items.len != 0) opts.projection = &mapping;
+    const c = f.c;
+    const gap = base * 0.55;
+    var y: f32 = 0;
+    for (doc.blocks, 0..) |block, i| {
+        const block_key = b.w.childId(key, i);
+        switch (block.kind) {
+            .code_block => y += (try codeCard(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, opts)) + gap,
+            .alert => y += (try callout(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, opts)) + gap,
+            .thematic_break => {
+                if (draw) try c.box(rect(r.x, r.y + y + 7, r.w, 1), 0, c.palette.border);
+                y += 16;
+            },
+            .table => {
+                y += try table(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, prose, opts);
+                y += gap;
+            },
+            .frontmatter => {
+                for (block.fields.slice(doc.fields), 0..) |field, j| {
+                    var flow = Flow.init(f, b.w.childId(block_key, j), rect(r.x, r.y + y, r.w, 0), 20, draw);
+                    opts.bind(&flow, field.key.range.start);
+                    try flow.run(doc.text(field.key), .{ .mono = true, .tnum = true, .size = 12.5 }, c.palette.accent);
+                    try flow.run("  ", .{}, c.palette.text);
+                    flow.source_cursor = opts.offset + field.value.range.start;
+                    try flow.run(doc.text(field.value), .{ .size = 13 }, c.palette.text_muted);
+                    try flow.layout(false);
+                    try flow.paint();
+                    y += flow.height;
+                }
+            },
+            else => {
+                const heading = block.kind == .heading;
+                const list = block.kind == .list_item;
+                const level = std.math.clamp(block.level, 1, 6) - 1;
+                const size = if (heading) base * ([_]f32{ 1.35, 1.22, 1.11, 1.05, 1, 1 })[level] else base;
+                if (heading and i > 0) y += base * ([_]f32{ 0.95, 0.85, 0.72, 0.62, 0.55, 0.55 })[level];
+                const depth = if (list) @min(b.num(block.indent_depth) * 18, r.w * 0.4) else 0;
+                const gutter: f32 = if (list) (if (block.ordered and block.task == .none) @as(f32, 22) else 16) else if (block.kind == .blockquote) 15 else 0;
+                const indent = depth + gutter;
+                const flow_area = rect(r.x + indent, r.y + y, @max(0, r.w - indent), 0);
+                const line_h = size * opts.line_height;
+                const weight: b.w.FontWeight = if (!heading) .regular else if (level == 0) b.weight(650) else b.weight(620);
+                const trail = if (heading) base * ([_]f32{ 0.45, 0.40, 0.34, 0.30, 0.28, 0.28 })[level] else if (list) base * 0.35 else gap;
+                const images = if (block.kind == .paragraph or list or block.kind == .blockquote) try collectImages(f, block_key, doc, block) else BlockImages{};
+                const show_text = images.gallery.items.len == 0 or images.has_text;
+                y += if (show_text) text_block: {
+                    if (state != null and opts.blockSettled(block.source.end)) {
+                        var bh = std.hash.Wyhash.init(0xbf10c4);
+                        bh.update(&.{ @backingInt(block.kind), block.level, @backingInt(weight) });
+                        bh.update(std.mem.asBytes(&size));
+                        const src_end = @min(doc.source.len, block.source.end);
+                        const src_start = @min(src_end, block.source.start);
+                        bh.update(doc.source[src_start..src_end]);
+                        const ck = makeFlowCacheKey(c, flow_area.w, line_h, bh.final(), prose);
+                        const cached = lookupCachedFlow(state, block_key, ck, c.serial) orelse blk: {
+                            var flow = Flow.init(f, block_key, rect(0, 0, flow_area.w, 0), line_h, false);
+                            flow.capture = true;
+                            try spans(&flow, doc, block.spans, size, weight, prose, opts);
+                            try flow.layout(false);
+                            break :blk try storeCachedFlow(state, f.s.allocator, block_key, &flow, ck, c.serial);
+                        };
+                        if (cached) |cf| {
+                            const block_bounds = rect(r.x, r.y + y, r.w, cf.height);
+                            const visible = !block_bounds.intersect(c.layer.clip).isEmpty();
+                            if (draw and (visible or selectionActive(c))) {
+                                if (visible and list) try listMarker(c, block, r.x + depth, flow_area.y + cf.first_baseline, size);
+                                if (visible and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, cf.height), 1.5, c.palette.border_strong);
+                                _ = try cf.paint(f, block_key, b.keyId(block_key, "text"), flow_area, true);
+                            }
+                            break :text_block cf.height;
+                        }
+                    }
+                    var flow = Flow.init(f, block_key, flow_area, line_h, draw);
+                    opts.bind(&flow, block.source.start);
+                    try spans(&flow, doc, block.spans, size, weight, prose, opts);
+                    try flow.layout(false);
+                    if (draw and list) try listMarker(c, block, r.x + depth, flow.first_baseline, size);
+                    if (draw and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, flow.height), 1.5, c.palette.border_strong);
+                    try flow.paint();
+                    break :text_block flow.height;
+                } else 0;
+                if (images.gallery.items.len != 0) {
+                    if (draw and !show_text and list) try listMarker(c, block, r.x + depth, flow_area.y + size, size);
+                    const image_area = rect(flow_area.x, r.y + y, flow_area.w, 0);
+                    const ih = try imageGroup(f, images.gallery.items, image_area, draw);
+                    if (draw and block.kind == .blockquote) try c.box(rect(r.x, image_area.y, 3, ih), 1.5, c.palette.border_strong);
+                    y += ih;
+                }
+                y += trail;
+            },
+        }
+    }
+    return y;
+}
+
+test "narrow Markdown wraps CJK closers across styles and oversized capsules only at grapheme boundaries on RTX 5070" {
+    const a = std.testing.allocator;
+    const unicode = @import("unicode");
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        width: f32 = 0,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            const r = rect(8, 8, self.width, 0);
+            const measured = try paint(&frame, 72, &self.doc, r, false);
+            try std.testing.expectEqual(measured, try paint(&frame, 72, &self.doc, r, true));
+        }
+    };
+    var fixture = Test{
+        .work = try b.WorkbenchState.init(a),
+        .store = try b.Store.init(a, "test"),
+        .doc = try md.parse(a, "甲乙**丙**，丁戊。**己**）庚：辛；壬！癸？甲》乙】丙、丁。\x60éééé👩‍💻éééééé\x60，结束。"),
+    };
+    defer fixture.work.deinit();
+    defer fixture.store.deinit();
+    defer fixture.doc.deinit();
+    const t = try b.ui.tester.Tester.init(a, 300, 800, true);
+    defer t.deinit();
+    t.setView(Test.draw, &fixture);
+    for ([_]f32{ 18, 35, 53, 76, 97 }, 0..) |width, i| {
+        fixture.width = width;
+        t.scale = if (i % 2 == 0) 1 else 1.5;
+        try t.frame();
+        try std.testing.expect(std.mem.sliceTo(&t.stats.adapter_name, 0).len > 0);
+        const block = t.ctx.selection.state.blocks.items[0];
+        const h = fixture.work.chat_font_size * 1.64;
+        const n: usize = @intFromFloat(@round(block.rect.h / h));
+        try std.testing.expect(n > 2);
+        var clusters = try unicode.graphemes(block.text);
+        var boundary: usize = 0;
+        var prev: usize = 0;
+        for (0..n) |row| {
+            const start = block.callbacks.hit.?(block.callbacks.ctx, &block, .{ block.rect.x, block.rect.y + (b.num(row) + 0.5) * h });
+            if (row == 0) try std.testing.expectEqual(0, start) else try std.testing.expect(start > prev);
+            prev = start;
+            while (boundary < start) boundary += clusters.next().?.len;
+            try std.testing.expectEqual(boundary, start);
+            for ([_][]const u8{ "，", "。", "：", "；", "！", "？", "）", "》", "】", "、" }) |closer| {
+                try std.testing.expect(!std.mem.startsWith(u8, block.text[start..], closer));
+            }
+        }
+    }
+}
+
+test "MarkdownState flow_cache hits across vertical scroll and preserves selection and height parity" {
+    const a = std.testing.allocator;
+    const Test = struct {
+        work: b.WorkbenchState,
+        store: b.Store,
+        doc: md.Document,
+        md_state: MarkdownState = .{},
+        scroll_y: f32 = 8,
+        last_h: f32 = 0,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
+            const r = rect(12, self.scroll_y, 520, 0);
+            self.last_h = try paintWithState(&frame, 901, &self.doc, r, true, &self.md_state);
+        }
+    };
+    var fixture = Test{
+        .work = try b.WorkbenchState.init(a),
+        .store = try b.Store.init(a, "test"),
+        .doc = try md.parse(a, "First paragraph with `code` and **bold**.\n\n```zig\nconst x: usize = 42;\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n"),
+    };
+    defer fixture.md_state.deinit(a);
+    defer fixture.work.deinit();
+    defer fixture.store.deinit();
+    defer fixture.doc.deinit();
+    const t = try b.ui.tester.Tester.init(a, 600, 500, true);
+    defer t.deinit();
+    t.setView(Test.draw, &fixture);
+    try t.frame();
+    const h1 = fixture.last_h;
+    try std.testing.expect(h1 > 80);
+    const cached_count = fixture.md_state.flow_cache.count();
+    try std.testing.expect(cached_count >= 5); // paragraph + code body + 4 table cells
+    const blocks1 = t.ctx.selection.state.blocks.items.len;
+    try std.testing.expect(blocks1 >= 5);
+
+    // Scroll vertically: cache entry count stays stable, height & selectable block count match identically.
+    fixture.scroll_y = -24;
+    t.ctx.requestFrame();
+    try t.frame();
+    try std.testing.expectEqual(h1, fixture.last_h);
+    try std.testing.expectEqual(cached_count, fixture.md_state.flow_cache.count());
+    try std.testing.expectEqual(blocks1, t.ctx.selection.state.blocks.items.len);
+}

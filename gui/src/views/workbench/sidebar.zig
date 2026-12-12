@@ -1,0 +1,2009 @@
+const std = @import("std");
+const b = @import("mod.zig");
+const w = b.w;
+const rect = b.rect;
+const dag_tree = @import("sidebar_dag_tree.zig");
+const Editor = b.core.editor_core.EditorCore;
+const A = std.mem.Allocator;
+
+pub const DateBucket = enum {
+    today,
+    yesterday,
+    prev_7_days,
+    older,
+
+    pub fn label(self: DateBucket, s: *const b.WorkbenchState) []const u8 {
+        return switch (self) {
+            .today => s.tr("Today", "今天"),
+            .yesterday => s.tr("Yesterday", "昨天"),
+            .prev_7_days => s.tr("Previous 7 days", "最近 7 天"),
+            .older => s.tr("Older", "更早"),
+        };
+    }
+};
+
+pub const NavItem = struct {
+    project: []u8,
+    thread: []u8,
+
+    fn deinit(self: *NavItem, a: A) void {
+        a.free(self.project);
+        a.free(self.thread);
+    }
+};
+
+const Row = union(enum) {
+    project: usize,
+    thread: usize,
+    date_header: DateBucket,
+    project_overflow: struct { project_index: usize, hidden_count: usize, expanded: bool },
+    dag: dag_tree.DagRow,
+};
+
+const CliRow = union(enum) {
+    tab: usize,
+    dag: dag_tree.DagRow,
+};
+
+const Index = std.AutoHashMapUnmanaged(u64, usize);
+
+pub const State = struct {
+    mode: enum { expanded, rail, hidden } = .expanded,
+    /// Sidebar of the terminal surface. Separate from `mode`, so Desktop and TUI keep their own sidebar state.
+    terminal_open: bool = false,
+    width: f32 = 264,
+    drag_active: bool = false,
+    drag_start_collapsed: bool = false,
+    drag_start_x: f32 = 0,
+    drag_raw_w: f32 = 264,
+    last_grip_click: f64 = -10,
+    expand_in_compact: bool = false,
+    search_open: bool = false,
+    focus_search: bool = false,
+    presets_open: bool = false,
+    running_only: bool = false,
+    scope_open: bool = false,
+    scope_anchor: b.R = .{},
+    scope_search: Editor,
+    scope_scroll: f32 = 0,
+    project_filter_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    expanded_projects: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    max_visible_per_project: usize = 5,
+    rail_flyout_project: ?u64 = null,
+    rail_flyout_anchor: b.R = .{},
+    nav_history: std.ArrayList(NavItem) = .empty,
+    nav_index: usize = 0,
+    nav_last_seen_thread: u64 = 0,
+    nav_suppress_record: bool = false,
+    dag_tree: dag_tree.TreeState = .{},
+    cli_rows: std.ArrayList(CliRow) = .empty,
+    search: Editor,
+    rename: Editor,
+    list: b.core.virtual_list.VirtualList,
+    rows: std.ArrayList(Row) = .empty,
+    projects: Index = .empty,
+    threads: Index = .empty,
+    runs: Index = .empty,
+    collapsed: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    seen: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    revision: ?u64 = null,
+    active_run_count: usize = 0,
+    activity_revision: ?u64 = null,
+    wait_phases: std.AutoHashMapUnmanaged(u64, WaitPhase) = .empty,
+    filter_hash: ?u64 = null,
+    menu: bool = false,
+    renaming: bool = false,
+    archive_confirm_open: bool = false,
+    confirm_archive_from_menu: bool = false,
+    delete_confirm_open: bool = false,
+    target: u64 = 0,
+    anchor: b.R = .{},
+    sel_row_index: ?usize = null,
+    sel_list_rect: b.R = .{},
+    sel_pill_painted: bool = false,
+    sel_last_scroll: f64 = 0,
+    sel_last_y: f32 = 0,
+    sel_last_h: f32 = 36,
+    sel_tracked: bool = false,
+    cli_glide_row_index: ?usize = null,
+    cli_glide_list_rect: b.R = .{},
+    cli_glide_painted: bool = false,
+    cli_glide_last_scroll: f64 = 0,
+    cli_glide_last_y: f32 = 0,
+    cli_glide_last_h: f32 = 42,
+    cli_glide_tracked: bool = false,
+
+    pub fn showSearch(s: *State) void {
+        s.mode = .expanded;
+        s.search_open = true;
+        s.focus_search = true;
+    }
+
+    pub fn canGoBack(s: *const State) bool {
+        return s.nav_history.items.len > 1 and s.nav_index > 0;
+    }
+
+    pub fn canGoForward(s: *const State) bool {
+        return s.nav_history.items.len > 1 and s.nav_index + 1 < s.nav_history.items.len;
+    }
+
+    pub fn recordNavigation(s: *State, a: A, project: []const u8, thread: []const u8) !void {
+        if (thread.len == 0) return;
+        const h = hash(thread);
+        if (s.nav_last_seen_thread == h) return;
+        s.nav_last_seen_thread = h;
+        if (s.nav_suppress_record) {
+            s.nav_suppress_record = false;
+            return;
+        }
+        // Truncate any forward entries after nav_index.
+        if (s.nav_history.items.len > 0 and s.nav_index + 1 < s.nav_history.items.len) {
+            for (s.nav_history.items[s.nav_index + 1 ..]) |*item| item.deinit(a);
+            s.nav_history.shrinkRetainingCapacity(s.nav_index + 1);
+        }
+        const p_copy = try a.dupe(u8, project);
+        errdefer a.free(p_copy);
+        const t_copy = try a.dupe(u8, thread);
+        errdefer a.free(t_copy);
+        try s.nav_history.append(a, .{ .project = p_copy, .thread = t_copy });
+        // Bound history length cleanly.
+        if (s.nav_history.items.len > 64) {
+            var oldest = s.nav_history.orderedRemove(0);
+            oldest.deinit(a);
+        }
+        s.nav_index = s.nav_history.items.len - 1;
+    }
+
+    pub fn init(a: A) !State {
+        var search = try Editor.init(a, .{ .multiline = false });
+        errdefer search.deinit();
+        var rename = try Editor.init(a, .{ .multiline = false });
+        errdefer rename.deinit();
+        var scope_search = try Editor.init(a, .{ .multiline = false });
+        errdefer scope_search.deinit();
+        var list = b.core.virtual_list.VirtualList.init(a);
+        list.setEstimatedHeight(38);
+        return .{ .search = search, .rename = rename, .scope_search = scope_search, .list = list };
+    }
+
+    pub fn deinit(s: *State, a: A) void {
+        s.search.deinit();
+        s.rename.deinit();
+        s.scope_search.deinit();
+        s.list.deinit();
+        s.dag_tree.deinit(a);
+        for (s.nav_history.items) |*item| item.deinit(a);
+        s.nav_history.deinit(a);
+        inline for (.{ "rows", "cli_rows", "projects", "threads", "runs", "wait_phases", "seen", "collapsed", "project_filter_ids", "expanded_projects" }) |name|
+            @field(s, name).deinit(a);
+    }
+};
+
+fn hash(key: []const u8) u64 {
+    return b.keyId(b.id("sidebar.row"), key);
+}
+
+/// Parses an RFC 3339 date prefix (YYYY-MM-DD) into days since Unix epoch.
+fn parseDateDays(raw: []const u8) ?i64 {
+    if (raw.len < 10 or raw[4] != '-' or raw[7] != '-') return null;
+    const year = std.fmt.parseUnsigned(u16, raw[0..4], 10) catch return null;
+    const month = std.fmt.parseUnsigned(u8, raw[5..7], 10) catch return null;
+    const day = std.fmt.parseUnsigned(u8, raw[8..10], 10) catch return null;
+    if (year <= 1 or month == 0 or month > 12 or day == 0 or day > 31) return null;
+    const y = @as(i64, year) - @intFromBool(month <= 2);
+    const mo = @as(i64, month) + (if (month <= 2) @as(i64, 9) else -3);
+    return 365 * y + @divFloor(y, 4) - @divFloor(y, 100) + @divFloor(y, 400) + @divFloor(153 * mo + 2, 5) + day - 719469;
+}
+
+/// Parses an RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SS...) into Unix seconds.
+fn parseIsoUnix(raw: []const u8) ?i64 {
+    const days = parseDateDays(raw) orelse return null;
+    var secs: i64 = days * 86400;
+    if (raw.len >= 19 and (raw[10] == 'T' or raw[10] == 't' or raw[10] == ' ') and raw[13] == ':' and raw[16] == ':') {
+        const hh = std.fmt.parseUnsigned(u8, raw[11..13], 10) catch 0;
+        const mm = std.fmt.parseUnsigned(u8, raw[14..16], 10) catch 0;
+        const ss = std.fmt.parseUnsigned(u8, raw[17..19], 10) catch 0;
+        if (hh < 24 and mm < 60 and ss <= 60) {
+            secs += @as(i64, hh) * 3600 + @as(i64, mm) * 60 + @as(i64, ss);
+        }
+        // Handle explicit ±HH:MM timezone suffix if present after seconds/fractional seconds.
+        var tz_idx: usize = 19;
+        if (tz_idx < raw.len and raw[tz_idx] == '.') {
+            tz_idx += 1;
+            while (tz_idx < raw.len and std.ascii.isDigit(raw[tz_idx])) tz_idx += 1;
+        }
+        if (tz_idx + 6 <= raw.len and (raw[tz_idx] == '+' or raw[tz_idx] == '-') and raw[tz_idx + 3] == ':') {
+            const tzh = std.fmt.parseUnsigned(u8, raw[tz_idx + 1 .. tz_idx + 3], 10) catch 0;
+            const tzm = std.fmt.parseUnsigned(u8, raw[tz_idx + 4 .. tz_idx + 6], 10) catch 0;
+            const off = @as(i64, tzh) * 3600 + @as(i64, tzm) * 60;
+            secs += if (raw[tz_idx] == '+') -off else off;
+        }
+    }
+    return secs;
+}
+
+fn formatRelativeTime(f: *const b.Frame, last_active_at: []const u8) ![]const u8 {
+    if (f.s.now_unix <= 0 or last_active_at.len < 10) return "";
+    const at = parseIsoUnix(last_active_at) orelse return "";
+    const diff = f.s.now_unix - at;
+    const en = f.s.language == .en;
+    if (diff < 60) return if (en) "now" else "刚刚";
+    const mins = @divTrunc(diff, 60);
+    if (mins < 60) return if (en)
+        std.fmt.allocPrint(f.c.temp(), "{d}m", .{mins})
+    else
+        std.fmt.allocPrint(f.c.temp(), "{d}分钟", .{mins});
+    const hours = @divTrunc(mins, 60);
+    if (hours < 24) return if (en)
+        std.fmt.allocPrint(f.c.temp(), "{d}h", .{hours})
+    else
+        std.fmt.allocPrint(f.c.temp(), "{d}小时", .{hours});
+    const days = @divTrunc(hours, 24);
+    if (days < 30) return if (en)
+        std.fmt.allocPrint(f.c.temp(), "{d}d", .{days})
+    else
+        std.fmt.allocPrint(f.c.temp(), "{d}天", .{days});
+    const months = @max(@as(i64, 1), @divTrunc(days, 30));
+    return if (en)
+        std.fmt.allocPrint(f.c.temp(), "{d}mo", .{months})
+    else
+        std.fmt.allocPrint(f.c.temp(), "{d}月", .{months});
+}
+
+const WaitPhase = enum {
+    none,
+    approval,
+    confirmation,
+    tool,
+
+    fn badge(phase: WaitPhase, s: *const b.WorkbenchState) []const u8 {
+        return switch (phase) {
+            .none => "",
+            .approval => s.tr("Awaiting approval", "等待审批"),
+            .confirmation => s.tr("Needs confirmation", "需要确认"),
+            .tool => s.tr("Waiting", "等待中"),
+        };
+    }
+};
+
+fn waitPhase(f: *const b.Frame, run: b.p.Run) WaitPhase {
+    if (b.same(run.State, "needs_reconcile")) return .confirmation;
+    for (f.snap.Approvals orelse &.{}) |ap| {
+        if (b.same(ap.ThreadID, run.ThreadID) and (ap.RunID.len == 0 or b.same(ap.RunID, run.ID)) and
+            (ap.State.len == 0 or b.same(ap.State, "pending")) and ap.Decision.len == 0 and !b.ask_card.isNonblockingApproval(ap)) return .approval;
+    }
+    const entries: []const b.p.Entry = if (b.same(run.ThreadID, f.store.active_thread)) f.store.timeline else if (f.snap.ExtraTimelines) |others| blk: {
+        if (others.map.get(run.ThreadID)) |history| break :blk history.Entries orelse &.{};
+        break :blk &.{};
+    } else &.{};
+    var it = std.mem.reverseIterator(entries);
+    while (it.next()) |entry| {
+        if (!b.same(entry.RunID, run.ID)) continue;
+        if (entry.EndedAt.len != 0 or !(b.same(entry.Kind, "tool") or b.same(entry.Kind, "subagent"))) continue;
+        if (b.same(entry.Status, "human_wait") or b.same(entry.Status, "blocked")) return .tool;
+        const agent_wait = b.subagent_card.isAgentWait(entry.Title);
+        if (b.same(entry.Status, "waiting") or entry.Status.len == 0 or b.same(entry.Status, "inProgress") or b.same(entry.Status, "running")) {
+            if (agent_wait and b.subagent_card.hasRunningChild(f, run, entries)) return .none;
+            return if (agent_wait or b.same(entry.Status, "waiting")) .tool else .none;
+        }
+    }
+    return .none;
+}
+
+pub fn waitBadge(f: *const b.Frame, run: b.p.Run) []const u8 {
+    const phase = f.s.side.wait_phases.get(hash(run.ThreadID)) orelse waitPhase(f, run);
+    return phase.badge(f.s);
+}
+
+fn elapsedLabel(f: *const b.Frame, run: b.p.Run) ![]const u8 {
+    const start = parseIsoUnix(b.fallback(run.StartedAt, run.CreatedAt)) orelse return "";
+    if (f.s.now_unix <= 0) return "";
+    const secs: u64 = @intCast(@max(0, f.s.now_unix - start));
+    const en = f.s.language == .en;
+    if (secs < 60) return if (en) std.fmt.allocPrint(f.c.temp(), "{d}s", .{secs}) else std.fmt.allocPrint(f.c.temp(), "{d} 秒", .{secs});
+    const hours = secs / 3600;
+    const mins = secs / 60 % 60;
+    if (hours > 0) {
+        if (mins == 0) return if (en) std.fmt.allocPrint(f.c.temp(), "{d}h", .{hours}) else std.fmt.allocPrint(f.c.temp(), "{d} 小时", .{hours});
+        return if (en) std.fmt.allocPrint(f.c.temp(), "{d}h {d}m", .{ hours, mins }) else std.fmt.allocPrint(f.c.temp(), "{d} 小时 {d} 分", .{ hours, mins });
+    }
+    if (secs % 60 == 0) return if (en) std.fmt.allocPrint(f.c.temp(), "{d}m", .{mins}) else std.fmt.allocPrint(f.c.temp(), "{d} 分", .{mins});
+    return if (en) std.fmt.allocPrint(f.c.temp(), "{d}m {d}s", .{ mins, secs % 60 }) else std.fmt.allocPrint(f.c.temp(), "{d} 分 {d} 秒", .{ mins, secs % 60 });
+}
+
+fn sidebarSectionDividerColor(p: b.ui.theme.Palette) w.Color {
+    if (p.dark) return b.ui.theme.rgba(255, 255, 255, 0.15);
+    return switch (p.preset) {
+        .graphite => b.ui.theme.rgba(22, 26, 34, 0.15),
+        .spring_missive => b.ui.theme.rgba(42, 46, 54, 0.16),
+        .nebula => b.ui.theme.rgba(34, 26, 82, 0.15),
+    };
+}
+
+fn paintEtchedDivider(c: *b.C, x: f32, y: f32, width: f32) !void {
+    if (width <= 0) return;
+    const line_col = sidebarSectionDividerColor(c.palette);
+    const bevel_col = if (c.palette.dark) b.ui.theme.rgba(0, 0, 0, 0.28) else b.ui.theme.rgba(255, 255, 255, 0.68);
+    try c.box(rect(x, y, width, 1), 0, line_col);
+    try c.box(rect(x, y + 1, width, 1), 0, bevel_col);
+}
+
+/// Crisp Codex-style 12px mini arc ring spinner for running sidebar sessions.
+fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
+    const c = f.c;
+    if (rect(cx - radius, cy - radius, radius * 2, radius * 2).intersect(c.layer.clip).isEmpty()) return;
+    const p = c.palette;
+    const arc_col: w.Color = switch (p.preset) {
+        .graphite => b.ui.theme.withAlpha(p.text, 0.78),
+        .nebula => if (p.dark) b.ui.theme.hex(0xA78BFA) else p.primary,
+        .spring_missive => p.run_accent,
+    };
+    const track_alpha: f32 = if (p.dark) 0.24 else 0.18;
+    const stroke: f32 = 1.6;
+    const d = radius * 2;
+    try c.border(rect(cx - radius, cy - radius, d, d), radius, .{ 0, 0, 0, 0 }, b.ui.theme.withAlpha(arc_col, track_alpha), stroke * 0.92);
+    const paused = c.scheduler.isPaused(.workbench);
+    if (!paused) c.animate();
+    const base_angle: f32 = if (paused) 0 else @floatCast(@mod(c.workbench_time, 1.05) / 1.05 * (2.0 * std.math.pi));
+    const sweep: f32 = 0.75 * std.math.pi;
+    const steps: usize = 12;
+    const ring_r = radius - stroke * 0.45;
+    const dot_r = stroke * 0.52;
+    for (0..steps) |i| {
+        const frac = b.num(i) / b.num(steps - 1);
+        const ang = base_angle - (1.0 - frac) * sweep;
+        const px = cx + ring_r * @cos(ang);
+        const py = cy + ring_r * @sin(ang);
+        const op = 0.28 + 0.72 * frac;
+        try c.box(rect(px - dot_r, py - dot_r, dot_r * 2, dot_r * 2), dot_r, b.ui.theme.withAlpha(arc_col, op));
+    }
+}
+
+fn prepareThreadGlide(f: *b.Frame, list_r: b.R) void {
+    const s = &f.s.side;
+    var active_idx: ?usize = null;
+    if (!f.s.surface.usesSessions() and f.s.mode == .chat and f.store.active_thread.len > 0) {
+        const threads = f.snap.Threads orelse &.{};
+        for (s.rows.items, 0..) |item, idx| {
+            switch (item) {
+                .thread => |ti| if (ti < threads.len and b.same(threads[ti].ID, f.store.active_thread)) {
+                    active_idx = idx;
+                    break;
+                },
+                else => {},
+            }
+        }
+    }
+    s.sel_row_index = active_idx;
+    s.sel_list_rect = list_r;
+    s.sel_pill_painted = false;
+}
+
+fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
+    const s = &f.s.side;
+    if (s.sel_pill_painted) return;
+    s.sel_pill_painted = true;
+    const c = f.c;
+    const list_r = s.sel_list_rect;
+    if (list_r.isEmpty()) return;
+
+    const scroll_dy = s.list.scroll_y - s.sel_last_scroll;
+    s.sel_last_scroll = s.list.scroll_y;
+    const y_id = b.id("sidebar.sel.y");
+    if (scroll_dy != 0) {
+        const ym = try c.memory(y_id);
+        if (ym.spring) |*sp| {
+            sp.value -= scroll_dy;
+            sp.target -= scroll_dy;
+        }
+        s.sel_last_y -= @floatCast(scroll_dy);
+    }
+
+    const has_target = s.sel_row_index != null;
+    const alpha_val = try c.tween(b.id("sidebar.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
+    var pill_y = s.sel_last_y;
+    var pill_h = s.sel_last_h;
+    if (s.sel_row_index) |idx| {
+        const target_y: f32 = list_r.y + @as(f32, @floatCast(s.list.rowOffset(idx) - s.list.scroll_y)) + 1.0;
+        const target_h: f32 = @max(10, @as(f32, @floatCast(s.list.rowHeight(idx))) - 2.0);
+        if (!s.sel_tracked or alpha_val <= 0.01) {
+            (try c.memory(y_id)).spring = b.core.motion.Spring.fromDurationBounce(target_y, 0.26, 0.08, 0.25);
+            s.sel_tracked = true;
+        }
+        pill_y = try c.springWith(y_id, 0.26, 0.08, 0.25, target_y);
+        pill_h = target_h;
+        s.sel_last_y = pill_y;
+        s.sel_last_h = pill_h;
+    } else if (alpha_val <= 0.01) {
+        s.sel_tracked = false;
+    }
+    if (alpha_val > 0.01 and pill_h > 10) {
+        const rail = list_r.w < 60;
+        const inset_x: f32 = if (rail) 1 else 6;
+        const pill_r = rect(list_r.x + inset_x, pill_y, @max(0, list_r.w - 2 * inset_x), pill_h);
+        // The list scissor crops the full pill and its shadow as a row scrolls out.
+        if (!pill_r.intersect(list_r).isEmpty()) {
+            if ((try c.memory(y_id)).spring) |spring| {
+                if (spring.active) c.scene.moving_column = .{
+                    .first = c.scene.items.items.len,
+                    .right = @intFromFloat(@ceil(list_r.right() * c.scale)),
+                };
+            }
+            try b.ui.glass.paintLiquidActivePill(c, pill_r, 8.5, alpha_val);
+        }
+    }
+}
+
+fn syncRowHeights(f: *b.Frame) !void {
+    const s = &f.s.side;
+    if (s.list.itemCount() != s.rows.items.len) try s.list.setItemCount(s.rows.items.len);
+    for (s.rows.items, 0..) |item, i| {
+        const h: f32 = switch (item) {
+            .project => 34,
+            .thread => 38,
+            .date_header => 26,
+            .project_overflow => 28,
+            .dag => 36,
+        };
+        s.list.updateItemHeight(i, h);
+    }
+}
+
+pub fn classifyDate(last_active_at: []const u8, now_unix: i64) ?DateBucket {
+    if (now_unix <= 0 or last_active_at.len < 10) return null;
+    const item_days = parseDateDays(last_active_at) orelse return null;
+    const today_days = @divFloor(now_unix, 86400);
+    const diff = today_days - item_days;
+    if (diff <= 0) return .today;
+    if (diff == 1) return .yesterday;
+    if (diff <= 7) return .prev_7_days;
+    return .older;
+}
+
+pub fn prepare(f: *b.Frame) !void {
+    const s = &f.s.side;
+    const a = f.s.allocator;
+    const projects = f.snap.Projects orelse &.{};
+    const threads = f.snap.Threads orelse &.{};
+    const runs_changed = s.active_run_count != f.store.active_runs.len;
+    if (runs_changed or s.revision != f.store.dirty_sidebar) {
+        s.projects.clearRetainingCapacity();
+        s.threads.clearRetainingCapacity();
+        s.runs.clearRetainingCapacity();
+        for (projects, 0..) |p, i| try s.projects.put(a, hash(p.ID), i);
+        for (threads, 0..) |t, i| {
+            const key = hash(t.ID);
+            try s.threads.put(a, key, i);
+            const seen = try s.seen.getOrPut(a, key);
+            if (!seen.found_existing) seen.value_ptr.* = hash(t.LastActiveAt);
+        }
+        for (f.store.active_runs, 0..) |run, i| try s.runs.put(a, hash(run.ThreadID), i);
+        s.active_run_count = f.store.active_runs.len;
+        s.revision = f.store.dirty_sidebar;
+        s.filter_hash = null;
+    }
+    if (runs_changed or s.activity_revision != f.store.dirty_chat) {
+        s.wait_phases.clearRetainingCapacity();
+        // Reconciliation is stationary and therefore absent from the active-run index.
+        for (f.snap.Runs orelse &.{}) |run| {
+            const key = hash(run.ThreadID);
+            if (b.same(run.State, "needs_reconcile")) {
+                try s.wait_phases.put(a, key, .confirmation);
+            } else {
+                _ = s.wait_phases.remove(key);
+            }
+        }
+        for (f.store.active_runs) |run| try s.wait_phases.put(a, hash(run.ThreadID), waitPhase(f, run));
+        s.activity_revision = f.store.dirty_chat;
+    }
+    if (s.threads.get(hash(f.store.active_thread))) |i| {
+        f.thread = threads[i];
+        if (s.seen.getPtr(hash(f.thread.ID))) |seen| seen.* = hash(f.thread.LastActiveAt);
+        try s.recordNavigation(a, f.thread.ProjectID, f.thread.ID);
+    }
+    if (s.projects.get(hash(b.fallback(f.store.active_project, f.thread.ProjectID)))) |i| f.project = projects[i];
+    if (s.runs.get(hash(f.store.active_thread))) |i| f.run = f.store.active_runs[i];
+}
+
+fn projectMatchesScope(s: *const State, project_id: []const u8) bool {
+    if (s.project_filter_ids.count() == 0) return true;
+    return s.project_filter_ids.contains(hash(project_id));
+}
+
+fn filterFingerprint(f: *const b.Frame) u64 {
+    const s = &f.s.side;
+    var h = std.hash.Wyhash.init(0x51deba2);
+    h.update(std.mem.asBytes(&s.running_only));
+    h.update(s.search.text());
+    const fcount = s.project_filter_ids.count();
+    h.update(std.mem.asBytes(&fcount));
+    var it = s.project_filter_ids.keyIterator();
+    var xor_ids: u64 = 0;
+    while (it.next()) |k| xor_ids ^= k.*;
+    h.update(std.mem.asBytes(&xor_ids));
+    const ecount = s.expanded_projects.count();
+    h.update(std.mem.asBytes(&ecount));
+    const dlen = f.s.dag_runs.len;
+    h.update(std.mem.asBytes(&dlen));
+    for (f.s.dag_runs) |dr| {
+        h.update(dr.id);
+        h.update(dr.state);
+    }
+    const dexp = s.dag_tree.expanded.count();
+    h.update(std.mem.asBytes(&dexp));
+    h.update(std.mem.asBytes(&f.s.now_unix));
+    h.update(f.store.active_thread);
+    return h.final();
+}
+
+fn rebuild(f: *b.Frame) !void {
+    const s = &f.s.side;
+    const query = s.search.text();
+    const stamp = filterFingerprint(f);
+    if (s.filter_hash == stamp) return;
+    const a = f.c.temp();
+    const alloc = f.s.allocator;
+    s.rows.clearRetainingCapacity();
+    const projects = f.snap.Projects orelse &.{};
+    const threads = f.snap.Threads orelse &.{};
+    const groups = try a.alloc(std.ArrayList(usize), projects.len + 1);
+    @memset(groups, .empty);
+    for (threads, 0..) |t, i| {
+        if (t.Archived) continue;
+        if (std.ascii.eqlIgnoreCase(t.Role, "dag_node") or std.ascii.eqlIgnoreCase(t.Role, "dag-node") or std.ascii.eqlIgnoreCase(t.Role, "dag")) continue;
+        const pi = s.projects.get(hash(t.ProjectID)) orelse projects.len;
+        if (pi < projects.len and projects[pi].Archived) continue;
+        if (!projectMatchesScope(s, t.ProjectID)) continue;
+        if (s.running_only and !s.runs.contains(hash(t.ID))) continue;
+        if (query.len > 0 and !b.contains(t.Title, query) and !b.contains(t.Branch, query) and !b.contains(t.Model, query) and !b.contains(t.Runtime, query) and !(pi < projects.len and b.contains(projects[pi].Name, query))) continue;
+        try groups[pi].append(a, i);
+    }
+
+    const dag_runs = f.s.dag_runs;
+    const placed_dags = try a.alloc(bool, dag_runs.len);
+    @memset(placed_dags, false);
+
+    // Emit project groups with optional date headers, collapsible overflow, and nested DAG runs.
+    const single_scope = s.project_filter_ids.count() == 1;
+    for ([_]bool{ true, false }) |pinned| for (projects, 0..) |p, i| {
+        if (p.Pinned != pinned) continue;
+        if (!projectMatchesScope(s, p.ID)) continue;
+        if (groups[i].items.len == 0 and (p.Archived or s.running_only or !b.contains(p.Name, query))) continue;
+        const pkey = hash(p.ID);
+        try s.rows.append(alloc, .{ .project = i });
+        if (s.collapsed.contains(pkey) and query.len == 0 and !s.running_only) continue;
+
+        const list = groups[i].items;
+        const expanded = s.expanded_projects.contains(pkey) or query.len > 0 or single_scope or s.running_only;
+        const limit = if (expanded or list.len <= s.max_visible_per_project) list.len else s.max_visible_per_project;
+        var emitted: usize = 0;
+        for (list, 0..) |ti, idx| {
+            const t = threads[ti];
+            const is_active = b.same(t.ID, f.store.active_thread);
+            if (idx >= limit and !is_active) continue;
+            try s.rows.append(alloc, .{ .thread = ti });
+            emitted += 1;
+            if (!s.dag_tree.hidden and dag_runs.len > 0) {
+                var dag_rows: std.ArrayList(dag_tree.DagRow) = .empty;
+                const ck = try std.fmt.allocPrint(a, "thread:{s}", .{t.ID});
+                try dag_tree.appendCallerRows(a, a, dag_runs, ck, &s.dag_tree.expanded, placed_dags, &dag_rows);
+                for (dag_rows.items) |dr| try s.rows.append(alloc, .{ .dag = dr });
+            }
+        }
+        if (list.len > s.max_visible_per_project and query.len == 0 and !single_scope) {
+            const hidden = list.len -| emitted;
+            if (hidden > 0 or expanded) {
+                try s.rows.append(alloc, .{ .project_overflow = .{ .project_index = i, .hidden_count = hidden, .expanded = expanded } });
+            }
+        }
+    };
+
+    for (groups[projects.len].items) |ti| {
+        const t = threads[ti];
+        try s.rows.append(alloc, .{ .thread = ti });
+        if (!s.dag_tree.hidden and dag_runs.len > 0) {
+            var dag_rows: std.ArrayList(dag_tree.DagRow) = .empty;
+            const ck = try std.fmt.allocPrint(a, "thread:{s}", .{t.ID});
+            try dag_tree.appendCallerRows(a, a, dag_runs, ck, &s.dag_tree.expanded, placed_dags, &dag_rows);
+            for (dag_rows.items) |dr| try s.rows.append(alloc, .{ .dag = dr });
+        }
+    }
+
+    // Append orphan DAG runs (e.g. started from CLI or an unshown thread)
+    if (!s.dag_tree.hidden and dag_runs.len > 0) {
+        var orphan_rows: std.ArrayList(dag_tree.DagRow) = .empty;
+        try dag_tree.appendOrphanRows(a, a, dag_runs, &s.dag_tree.expanded, placed_dags, &orphan_rows);
+        for (orphan_rows.items) |dr| try s.rows.append(alloc, .{ .dag = dr });
+    }
+
+    s.filter_hash = stamp;
+}
+
+fn paintHighlightedLabel(c: *b.C, r: b.R, text: []const u8, query: []const u8, px: f32, weight: w.FontWeight, ink: w.Color) !void {
+    if (query.len > 0) {
+        if (std.ascii.findIgnoreCase(text, query)) |pos| {
+            const prefix_w = if (pos > 0) try b.textWidth(c, text[0..pos], px, weight) else 0;
+            const match_w = try b.textWidth(c, text[pos .. pos + query.len], px, weight);
+            if (prefix_w < r.w) {
+                const hx = r.x + prefix_w - 1;
+                const hw = @min(@max(0, r.right() - hx), match_w + 3);
+                if (hw > 2) {
+                    const hl = rect(hx, r.y + (r.h - (px + 4)) / 2, hw, px + 4);
+                    try c.box(hl, 4, c.palette.highlight_bg);
+                }
+            }
+        }
+    }
+    try c.labelWeight(r, text, px, weight, ink, false);
+}
+
+fn row(c: *b.C, index: usize, r: b.R) !void {
+    const f = b.Frame.get(c);
+    const s = &f.s.side;
+    try paintThreadGlideIfNeeded(f);
+    const rail = r.w < 60;
+    const tile = r.inset(.symmetric(if (rail) 1 else 6, 1));
+    const query = s.search.text();
+    switch (s.rows.items[index]) {
+        .date_header => |bucket| {
+            if (rail) return;
+            try c.labelWeight(rect(tile.x + 16, tile.y + 4, tile.w - 24, tile.h - 4), bucket.label(f.s), 11, .medium, c.palette.text_subtle, false);
+        },
+        .project_overflow => |ov| {
+            if (rail) return;
+            const project = f.snap.Projects.?[ov.project_index];
+            const pkey = hash(project.ID);
+            const key = b.keyId(b.id("side.more"), project.ID);
+            const v = try c.control(key, tile, true);
+            if (v.hovered or v.focused) try c.box(tile, 7, c.palette.sidebar_row_hover);
+            if (v.clicked) {
+                if (!s.expanded_projects.remove(pkey)) try s.expanded_projects.put(f.s.allocator, pkey, {});
+                s.filter_hash = null;
+                c.requestFrame();
+            }
+            const lbl = if (ov.expanded)
+                f.s.tr("Show less", "收起")
+            else if (f.s.language == .en)
+                try std.fmt.allocPrint(c.temp(), "Show {d} more", .{ov.hidden_count})
+            else
+                try std.fmt.allocPrint(c.temp(), "展开另外 {d} 个", .{ov.hidden_count});
+            try c.icon(if (ov.expanded) .chevron_up else .chevron_down, rect(tile.x + 17, tile.y + (tile.h - 12) / 2, 12, 12), c.palette.text_subtle);
+            try c.labelWeight(rect(tile.x + 35, tile.y, tile.w - 42, tile.h), lbl, 12, .medium, c.palette.text_subtle, false);
+        },
+        .dag => |dag_item| {
+            try dag_tree.paintRow(f, &s.dag_tree, dag_item, r);
+        },
+        .project => |i| {
+            const project = f.snap.Projects.?[i];
+            const project_key = hash(project.ID);
+            const key = b.keyId(b.id("side.project"), project.ID);
+            if (rail) {
+                const v = try c.control(key, tile, true);
+                const hover = tile.contains(c.pointer) and c.layout.focus_trap == null;
+                if (hover or v.clicked) {
+                    s.rail_flyout_project = project_key;
+                    s.rail_flyout_anchor = tile;
+                }
+                if (hover or s.rail_flyout_project == project_key) try c.box(tile, 8, c.palette.sidebar_row_hover);
+                const folded = s.collapsed.contains(project_key);
+                try c.icon(if (folded) .folder else .folder_open, rect(tile.x + (tile.w - 16) / 2, tile.y + (tile.h - 16) / 2, 16, 16), if (s.rail_flyout_project == project_key) c.palette.accent else c.palette.icon_muted);
+                return;
+            }
+            // Project header h=32, r=8: .folder_open/.folder (15.5px), 13.5px semibold name,
+            // inline monospace branch (11px), always-visible subtle trailing SquarePen (28×28, 14px).
+            const hdr_r = rect(tile.x, tile.y, @max(0, tile.w - 30), tile.h);
+            const v = try c.control(key, hdr_r, true);
+            if (v.clicked) {
+                if (!s.collapsed.remove(project_key)) try s.collapsed.put(f.s.allocator, project_key, {});
+                s.filter_hash = null;
+                c.requestFrame();
+            }
+            if (v.hovered or v.focused) try c.box(hdr_r, 8, c.palette.sidebar_row_hover);
+            const folded = s.collapsed.contains(project_key);
+            const folder_icon: w.IconId = if (folded) .folder else .folder_open;
+            const icon_ink = if (v.hovered) c.palette.text else c.palette.icon_muted;
+            try c.icon(folder_icon, rect(hdr_r.x + 8, hdr_r.y + (hdr_r.h - 15.5) / 2, 15.5, 15.5), icon_ink);
+
+            const name = b.fallback(project.Name, project.Path);
+            var has_live_collapsed = false;
+            if (folded) {
+                for (f.store.active_runs) |run| {
+                    if (!b.isAnimatingRun(f, run)) continue;
+                    if (s.threads.get(hash(run.ThreadID))) |ti| {
+                        if (b.same(f.snap.Threads.?[ti].ProjectID, project.ID)) {
+                            has_live_collapsed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            const spin_reserve: f32 = if (has_live_collapsed) 20 else 0;
+            const text_x = hdr_r.x + 31;
+            const avail_w = @max(0, hdr_r.right() - text_x - 6 - spin_reserve);
+            // A dedicated session worktree can be on a different branch from its project.
+            const in_project = b.same(project.ID, f.project.ID) and (f.thread.Worktree.len == 0 or b.app.store.sameWorkspacePath(f.thread.Worktree, project.Path));
+            const branch = if (in_project and f.s.branch_head != null) f.s.branch_head.?.name else std.mem.trim(u8, project.Branch, " \t\r\n");
+            const show_branch = branch.len > 0 and !b.same(branch, name) and avail_w > 64;
+            const name_full_w = try b.textWidth(c, name, 13.5, .medium);
+            // Reserve space for a short branch only when the two labels compete.
+            // The branch itself can use all space left after the project name.
+            var name_w = avail_w;
+            if (show_branch and name_full_w + 2 + 6 + 76 > avail_w) {
+                var bline = try c.text.layoutLines(c.temp(), branch, .{ .px = 11 * c.scale, .weight = .regular, .mono = true }, 0, .none, false);
+                defer bline.deinit();
+                const reserve = @min(76, @ceil(bline.metrics.width / c.scale) + 2);
+                name_w = @max(36, avail_w - reserve - 6);
+            }
+            try paintHighlightedLabel(c, rect(text_x, hdr_r.y, name_w, hdr_r.h), name, query, 13.5, .medium, c.palette.text);
+            if (show_branch) {
+                const bx = text_x + @min(name_w, name_full_w) + 6;
+                const bw = @max(0, hdr_r.right() - bx - 4 - spin_reserve);
+                if (bw >= 16) {
+                    try c.labelStyled(rect(bx, hdr_r.y, bw, hdr_r.h), branch, .{
+                        .px = 11,
+                        .mono = true,
+                        .color = b.ui.theme.withAlpha(c.palette.text_subtle, 0.68),
+                    });
+                }
+            } else if (project.HasChanges) {
+                const dx = text_x + @min(name_w, name_full_w) + 5;
+                if (dx + 4 < hdr_r.right() - spin_reserve) {
+                    try c.box(rect(dx, hdr_r.y + (hdr_r.h - 4) / 2, 4, 4), 2, c.palette.wait_accent);
+                }
+            }
+            if (has_live_collapsed) {
+                try paintMiniArcSpinner(f, hdr_r.right() - 10, hdr_r.y + hdr_r.h / 2, 5.0);
+            }
+
+            // Always-visible subtle trailing SquarePen (28×28, 14px) new-session button.
+            const add_key = w.childId(key, 1);
+            const add = rect(tile.right() - 28, tile.y + (tile.h - 28) / 2, 28, 28);
+            const pen = try c.control(add_key, add, true);
+            if (pen.hovered or pen.focused) try c.box(add, 7, c.palette.sidebar_row_hover);
+            const pen_ink = if (pen.hovered or pen.focused) c.palette.text else b.ui.theme.withAlpha(c.palette.text_subtle, 0.75);
+            try c.icon(.square_pen, rect(add.x + 7, add.y + 7, 14, 14), pen_ink);
+            if (pen.hovered) {
+                const elapsed = c.now - c.hover_since;
+                if (elapsed >= 0.5) try w.tooltip(c, add, f.s.tr("New session", "新建会话")) else c.scheduleWake(0.5 - elapsed);
+            }
+            if (pen.clicked) try f.emit(.{ .new_thread = project.ID });
+        },
+        .thread => |i| {
+            const t = f.snap.Threads.?[i];
+            const runtime = @import("model_catalog.zig").canonical(t.Runtime);
+            const key = hash(t.ID);
+            const v = try c.control(key, tile, true);
+            if (v.clicked) try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
+            if (c.contextClick(key)) |pt| {
+                s.target = key;
+                s.anchor = rect(pt.x, pt.y, 1, 1);
+                s.menu = true;
+            }
+            const selected = b.same(t.ID, f.store.active_thread);
+            if (selected) {
+                if (!s.sel_pill_painted) try b.ui.glass.paintLiquidActivePill(c, tile, 8.5, 1);
+            } else if (v.hovered) {
+                try c.box(tile, 8.5, c.palette.sidebar_row_hover);
+            }
+            const run: ?b.p.Run = if (s.runs.get(key)) |run_index| f.store.active_runs[run_index] else null;
+            const badge = (s.wait_phases.get(key) orelse WaitPhase.none).badge(f.s);
+            const waiting = badge.len != 0;
+            const running = !waiting and b.isAnimatingRun(f, run);
+            if (rail) {
+                const mark = rect(tile.x + (tile.w - 24) / 2, tile.y + (tile.h - 24) / 2, 24, 24);
+                if (waiting) try c.box(mark.inset(.all(8.75)), 3.25, c.palette.wait_accent) else if (running) try paintMiniArcSpinner(f, mark.x + 12, mark.y + 12, 6.0) else if (runtime.len > 0) try c.agentTile(runtime, mark, false) else try c.icon(.message_square, mark.inset(.all(3)), c.palette.icon_muted);
+                return;
+            }
+
+            // Leading 18×18 icon slot: animated 12px mini arc spinner while working,
+            // amber dot when awaiting approval, 14.5px brand logo when idle.
+            const slot_cx = tile.x + 21;
+            const slot_cy = tile.y + tile.h / 2;
+            if (waiting) {
+                try c.box(rect(slot_cx - 6.5, slot_cy - 6.5, 13, 13), 6.5, b.ui.theme.withAlpha(c.palette.wait_accent, 0.20));
+                try c.box(rect(slot_cx - 3.25, slot_cy - 3.25, 6.5, 6.5), 3.25, c.palette.wait_accent);
+            } else if (running) {
+                try paintMiniArcSpinner(f, slot_cx, slot_cy, 6.0);
+            } else {
+                const mark = rect(slot_cx - 7.25, slot_cy - 7.25, 14.5, 14.5);
+                if (runtime.len > 0) try c.runtimeBrand(runtime, mark, null) else try c.icon(.message_square, mark, c.palette.icon_muted);
+            }
+
+            const row_hover = tile.contains(c.pointer) and c.layout.focus_trap == null;
+            const duration = if (running) try elapsedLabel(f, run.?) else "";
+            const rel_time = if (duration.len == 0 and !waiting) try formatRelativeTime(f, t.LastActiveAt) else "";
+            const trail_text = b.fallback(badge, b.fallback(duration, rel_time));
+            const trail_weight: w.FontWeight = if (waiting) .medium else .regular;
+            var trail_layout = try c.text.layoutLines(c.temp(), trail_text, .{ .px = 11 * c.scale, .weight = trail_weight, .tnum = true }, 0, .none, false);
+            defer trail_layout.deinit();
+            // Time and hover actions share a slot. Swapping them must not
+            // reflow the title or move its ellipsis.
+            const info_w: f32 = if (trail_text.len > 0) @ceil(trail_layout.metrics.width / c.scale) + 12 else 20;
+            const trail_w = if (t.Archived) info_w else @max(48, info_w);
+
+            try paintHighlightedLabel(
+                c,
+                rect(tile.x + 38, tile.y, @max(0, tile.w - 38 - trail_w), tile.h),
+                b.fallback(t.Title, f.s.tr("New thread", "新会话")),
+                query,
+                13.5,
+                .regular,
+                c.palette.text,
+            );
+
+            if (row_hover and !t.Archived) {
+                const can_settle = !running and !waiting;
+                if (can_settle) {
+                    const arch_btn = rect(tile.right() - 44, tile.y + (tile.h - 20) / 2, 20, 20);
+                    const ab_hit = try c.control(b.keyId(key, "archive_btn"), arch_btn, true);
+                    if (ab_hit.hovered) try c.box(arch_btn, 6, b.ui.glass.glassHoverBg(c.palette));
+                    try c.icon(.archive, arch_btn.inset(.all(3.5)), if (ab_hit.hovered) c.palette.text else c.palette.text_muted);
+                    if (ab_hit.hovered) {
+                        const elapsed = c.now - c.hover_since;
+                        if (elapsed >= 0.45) try w.tooltip(c, arch_btn, f.s.tr("Archive session", "归档会话")) else c.scheduleWake(0.45 - elapsed);
+                    }
+                    if (ab_hit.clicked) {
+                        s.target = key;
+                        s.anchor = arch_btn;
+                        s.archive_confirm_open = true;
+                    }
+                }
+                const more_btn = rect(tile.right() - 22, tile.y + (tile.h - 20) / 2, 20, 20);
+                const mb_hit = try c.control(b.keyId(key, "more_btn"), more_btn, true);
+                if (mb_hit.hovered) try c.box(more_btn, 6, b.ui.glass.glassHoverBg(c.palette));
+                try c.icon(.ellipsis, more_btn.inset(.all(3.5)), if (mb_hit.hovered) c.palette.text else c.palette.text_muted);
+                if (mb_hit.hovered) {
+                    const elapsed = c.now - c.hover_since;
+                    if (elapsed >= 0.45) try w.tooltip(c, more_btn, f.s.tr("More actions", "更多操作")) else c.scheduleWake(0.45 - elapsed);
+                }
+                if (mb_hit.clicked) {
+                    s.target = key;
+                    s.anchor = more_btn;
+                    s.menu = true;
+                }
+            } else if (trail_text.len > 0) {
+                const trail_color: w.Color = if (waiting) c.palette.wait_accent else if (!running)
+                    b.ui.theme.withAlpha(c.palette.text_subtle, 0.72)
+                else switch (c.palette.preset) {
+                    .graphite => c.palette.text_muted,
+                    .nebula => if (c.palette.dark) b.ui.theme.hex(0xC4B5FD) else b.ui.theme.withAlpha(c.palette.primary, 0.90),
+                    .spring_missive => b.ui.theme.withAlpha(c.palette.run_accent, 0.88),
+                };
+                try trail_layout.emitGlyphs(c.scene, (tile.right() - 6) * c.scale - trail_layout.metrics.width, (tile.y + tile.h / 2) * c.scale - trail_layout.line_height / 2, trail_color);
+            } else if (s.seen.get(key) != hash(t.LastActiveAt)) {
+                try c.box(rect(tile.right() - 14, tile.y + (tile.h - 6) / 2, 6, 6), 3, c.palette.accent);
+            }
+        },
+    }
+}
+
+fn renameContent(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    const s = &f.s.side;
+    const edit = try w.textInput(c, b.id("rename.input"), rect(r.x + 8, r.y + 8, r.w - 16, 32), &s.rename, .{});
+    const ok = (try w.button(c, b.id("rename.save"), rect(r.right() - 98, r.y + 47, 90, 30), .{ .label = f.s.tr("Rename", "重命名"), .variant = .primary })).clicked;
+    if (edit.submitted or ok) {
+        const title = std.mem.trim(u8, s.rename.text(), " \t\r\n");
+        if (title.len == 0) return;
+        const i = s.threads.get(s.target) orelse return;
+        try f.emit(.{ .rename_thread = .{ .ThreadID = f.snap.Threads.?[i].ID, .Title = try c.temp().dupe(u8, title) } });
+        s.renaming = false;
+    }
+}
+
+fn archiveConfirmContent(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    const s = &f.s.side;
+    const i = s.threads.get(s.target) orelse {
+        s.archive_confirm_open = false;
+        return;
+    };
+    const t = f.snap.Threads.?[i];
+    try c.icon(.archive, rect(r.x + 12, r.y + 12, 16, 16), c.palette.warning);
+    try c.labelWeight(rect(r.x + 34, r.y + 10, r.w - 46, 20), f.s.tr("Archive this session?", "确认归档此会话？"), 13, .semibold, c.palette.text, false);
+    try c.label(rect(r.x + 12, r.y + 34, r.w - 24, 22), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12, c.palette.text_muted, false);
+    if ((try w.button(c, b.id("archive.cancel"), rect(r.right() - 168, r.bottom() - 38, 76, 28), .{ .label = f.s.tr("Cancel", "取消"), .variant = .ghost })).clicked) {
+        s.archive_confirm_open = false;
+        c.requestFrame();
+    }
+    if ((try w.button(c, b.id("archive.confirm"), rect(r.right() - 86, r.bottom() - 38, 76, 28), .{ .label = f.s.tr("Archive", "归档"), .variant = .primary })).clicked) {
+        try f.emit(.{ .archive_thread = .{ .ThreadID = t.ID } });
+        s.archive_confirm_open = false;
+        c.requestFrame();
+    }
+}
+
+/// Delete asks first. The daemon refuses to delete a thread with an active run, so for such a
+/// thread the dialog shows the stop-first message and has no Delete button.
+fn deleteConfirmContent(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    const s = &f.s.side;
+    const i = s.threads.get(s.target) orelse {
+        s.delete_confirm_open = false;
+        return;
+    };
+    const t = f.snap.Threads.?[i];
+    const tr = b.app.i18n.tr;
+    const lang = f.s.language;
+    const blocked = if (s.runs.get(s.target)) |run_index| runBlocksDelete(f.store.active_runs[run_index].State) else false;
+    try c.icon(.trash, rect(r.x + 12, r.y + 12, 16, 16), if (blocked) c.palette.warning else c.palette.danger);
+    try c.labelWeight(rect(r.x + 34, r.y + 10, r.w - 46, 20), tr(lang, .delete_session_title), 13, .semibold, c.palette.text, false);
+    try c.label(rect(r.x + 12, r.y + 34, r.w - 24, 22), tr(lang, if (blocked) .delete_session_running else .delete_session_body), 12, c.palette.text_muted, false);
+    if (blocked) {
+        if ((try w.button(c, b.id("delete.close"), rect(r.right() - 86, r.bottom() - 38, 76, 28), .{ .label = tr(lang, .close), .variant = .ghost })).clicked) {
+            s.delete_confirm_open = false;
+            c.requestFrame();
+        }
+        return;
+    }
+    if ((try w.button(c, b.id("delete.cancel"), rect(r.right() - 168, r.bottom() - 38, 76, 28), .{ .label = tr(lang, .cancel), .variant = .ghost })).clicked) {
+        s.delete_confirm_open = false;
+        c.requestFrame();
+    }
+    if ((try w.button(c, b.id("delete.confirm"), rect(r.right() - 86, r.bottom() - 38, 76, 28), .{ .label = tr(lang, .delete), .variant = .danger })).clicked) {
+        try f.emit(.{ .delete_thread = .{ .ThreadID = t.ID } });
+        s.delete_confirm_open = false;
+        c.requestFrame();
+    }
+}
+
+/// The run states for which the daemon refuses `thread.delete`.
+fn runBlocksDelete(state: []const u8) bool {
+    for ([_][]const u8{ "dispatching", "running", "cancelling", "needs_reconcile" }) |blocking| if (b.same(state, blocking)) return true;
+    return false;
+}
+
+fn scopePopoverContent(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    const s = &f.s.side;
+    const projects = f.snap.Projects orelse &.{};
+    const threads = f.snap.Threads orelse &.{};
+    var y = r.y + 8;
+    const sr = try b.searchField(c, b.id("side.scope.search"), rect(r.x + 8, y, r.w - 16, 30), &s.scope_search, f.s.tr("Filter projects…", "筛选项目…"), false);
+    if (sr.changed) s.scope_scroll = 0;
+    y += 36;
+    const query = s.scope_search.text();
+
+    // "All projects" option
+    const all_r = rect(r.x + 6, y, r.w - 12, 30);
+    const all_selected = s.project_filter_ids.count() == 0;
+    const all_hit = try c.control(b.id("side.scope.all"), all_r, true);
+    if (all_selected or all_hit.hovered) try b.ui.glass.paintGlassRowHighlight(c, all_r, 8, if (all_selected) 1 else 0, 1);
+    try c.icon(.layers, rect(all_r.x + 8, all_r.y + 8, 14, 14), if (all_selected) c.palette.accent else c.palette.icon_muted);
+    try c.labelWeight(rect(all_r.x + 28, all_r.y, all_r.w - 52, all_r.h), f.s.tr("All projects", "全部项目"), 12.5, .medium, c.palette.text, false);
+    if (all_selected) try c.icon(.check, rect(all_r.right() - 22, all_r.y + 8, 14, 14), c.palette.accent);
+    if (all_hit.clicked) {
+        s.project_filter_ids.clearRetainingCapacity();
+        s.filter_hash = null;
+        s.scope_open = false;
+        try f.emit(.{ .filter_by_project = "" });
+        c.requestFrame();
+    }
+    y += 34;
+
+    var matched: std.ArrayList(usize) = .empty;
+    for (projects, 0..) |proj, idx| {
+        if (proj.Archived) continue;
+        const name = b.fallback(proj.Name, proj.Path);
+        if (query.len > 0 and !b.contains(name, query) and !b.contains(proj.Path, query)) continue;
+        try matched.append(c.temp(), idx);
+    }
+
+    const list_r = rect(r.x, y, r.w, @max(0, r.bottom() - 42 - y));
+    const total_h = b.num(matched.items.len) * 32;
+    const max_scroll = @max(0, total_h - list_r.h);
+    if (list_r.contains(c.pointer)) {
+        for (c.events.items) |ev| {
+            if (ev.input == .scroll) {
+                s.scope_scroll = std.math.clamp(s.scope_scroll + ev.input.scroll.dy, 0, max_scroll);
+                c.requestFrame();
+            }
+        }
+    }
+    s.scope_scroll = std.math.clamp(s.scope_scroll, 0, max_scroll);
+
+    const shift_held = c.shift_down;
+
+    {
+        const prev_clip = c.layer.clip;
+        const prev_wheel = c.layer.wheel;
+        const clipped = list_r.intersect(prev_clip);
+        try c.scene.pushClip(c.pixels(clipped), 0);
+        c.layer.clip = clipped;
+        c.layer.wheel = b.id("side.scope.scroll");
+        defer {
+            c.layer.clip = prev_clip;
+            c.layer.wheel = prev_wheel;
+            c.scene.popClip() catch unreachable;
+        }
+        var py = list_r.y - s.scope_scroll;
+        for (matched.items) |idx| {
+            const proj = projects[idx];
+            const name = b.fallback(proj.Name, proj.Path);
+            const pr = rect(r.x + 6, py, r.w - 12, 30);
+            py += 32;
+            if (pr.bottom() < list_r.y or pr.y > list_r.bottom()) continue;
+            const pk = hash(proj.ID);
+            const checked = s.project_filter_ids.contains(pk);
+            const hit = try c.control(w.childId(b.id("side.scope.item"), idx), pr, true);
+            if (checked or hit.hovered) try b.ui.glass.paintGlassRowHighlight(c, pr, 8, if (checked) 1 else 0, 1);
+            try c.icon(.folder_git, rect(pr.x + 8, pr.y + 8, 14, 14), if (checked) c.palette.accent else c.palette.icon_muted);
+            var tcount: usize = 0;
+            for (threads) |th| if (!th.Archived and b.same(th.ProjectID, proj.ID)) {
+                tcount += 1;
+            };
+            const cnt_str = try std.fmt.allocPrint(c.temp(), "{d}", .{tcount});
+            const cnt_w: f32 = if (tcount > 0) 20 else 0;
+            try c.labelWeight(rect(pr.x + 28, pr.y, @max(0, pr.w - 54 - cnt_w), pr.h), name, 12.5, if (checked) .medium else .regular, c.palette.text, false);
+            if (tcount > 0) try c.labelStyled(rect(pr.right() - 24 - cnt_w, pr.y, cnt_w, pr.h), cnt_str, .{ .px = 11, .mono = true, .align_x = .right, .color = c.palette.text_subtle });
+            if (checked) try c.icon(.check, rect(pr.right() - 22, pr.y + 8, 14, 14), c.palette.accent);
+            if (hit.clicked) {
+                if (shift_held) {
+                    if (!s.project_filter_ids.remove(pk)) try s.project_filter_ids.put(f.s.allocator, pk, {});
+                } else {
+                    const was_sole = checked and s.project_filter_ids.count() == 1;
+                    s.project_filter_ids.clearRetainingCapacity();
+                    if (!was_sole) try s.project_filter_ids.put(f.s.allocator, pk, {});
+                    s.scope_open = false;
+                }
+                s.filter_hash = null;
+                try f.emit(.{ .filter_by_project = if (s.project_filter_ids.contains(pk)) proj.ID else "" });
+                c.requestFrame();
+            }
+        }
+    }
+
+    try c.box(rect(r.x + 8, r.bottom() - 38, r.w - 16, 1), 0, c.palette.border_subtle);
+    if ((try w.button(c, b.id("side.scope.add"), rect(r.x + 8, r.bottom() - 33, r.w - 16, 28), .{ .label = f.s.tr("Add project", "添加项目"), .leading = .folder_plus, .variant = .ghost })).clicked) {
+        s.scope_open = false;
+        try f.emit(.open_project_picker);
+    }
+}
+
+fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
+    const c = f.c;
+    const s = &f.s.side;
+    const pkey = s.rail_flyout_project orelse return;
+    const pi = s.projects.get(pkey) orelse {
+        s.rail_flyout_project = null;
+        return;
+    };
+    const project = f.snap.Projects.?[pi];
+    const threads = f.snap.Threads orelse &.{};
+
+    var matched: std.ArrayList(usize) = .empty;
+    for (threads, 0..) |t, ti| {
+        if (!t.Archived and b.same(t.ProjectID, project.ID)) try matched.append(c.temp(), ti);
+    }
+    const max_rows = @min(matched.items.len, 8);
+    const pop_h: f32 = 46 + @max(@as(f32, 34), b.num(max_rows) * 32 + 8);
+    const pop_x = rail_area.right() + 6;
+    const pop_y = std.math.clamp(s.rail_flyout_anchor.y - 4, c.viewport.y + 10, @max(c.viewport.y + 10, c.viewport.bottom() - pop_h - 10));
+    const pop = rect(pop_x, pop_y, @min(256, @max(140, c.viewport.right() - pop_x - 10)), pop_h);
+
+    // Dismiss on Escape or click outside rail + flyout
+    for (c.events.items) |ev| {
+        if (ev.input == .key and ev.input.key.code == .escape) {
+            s.rail_flyout_project = null;
+            _ = c.state.remove(b.id("side.rail.flyout.enter"));
+            return;
+        }
+        if (ev.input == .down) {
+            const pt = ev.input.down;
+            if (!pop.contains(pt) and !rail_area.contains(pt)) {
+                s.rail_flyout_project = null;
+                _ = c.state.remove(b.id("side.rail.flyout.enter"));
+                return;
+            }
+        }
+    }
+    // Also close when pointer leaves both rail and flyout cleanly
+    const bridge = rect(rail_area.x, @min(rail_area.y, pop.y), pop.right() - rail_area.x, @max(rail_area.bottom(), pop.bottom()) - @min(rail_area.y, pop.y));
+    if (c.pointer.x >= 0 and !bridge.contains(c.pointer)) {
+        s.rail_flyout_project = null;
+        _ = c.state.remove(b.id("side.rail.flyout.enter"));
+        return;
+    }
+
+    try c.pushOverlay(null, false);
+    defer c.popOverlay();
+    const fly_first = c.scene.items.items.len;
+    const fly_clips = c.scene.clips.items.len;
+    const fly_anim = try c.memory(b.id("side.rail.flyout.enter"));
+    const fly_snap = c.paused() or c.instant_transition or c.serial <= 1;
+    const pkey_idx: usize = @truncate(pkey);
+    if (fly_anim.tween == null or fly_anim.index != pkey_idx) {
+        fly_anim.index = pkey_idx;
+        fly_anim.tween = .init(0, 1, 0.16, .softEase);
+    } else _ = fly_anim.tween.?.step(c.dt);
+    if (fly_snap) fly_anim.tween.?.snap();
+    const fly_p: f32 = @floatCast(fly_anim.tween.?.value);
+    if (fly_anim.tween.?.active) c.animate();
+    defer if (fly_p < 0.999) {
+        const dx = if (c.scheduler.reduce_motion) @as(f32, 0) else -(1 - fly_p) * 6 * c.scale;
+        c.scene.applyPoseAndOpacity(fly_first, fly_clips, dx, 0, 1, 1, 0, 0, fly_p);
+    };
+
+    try c.region(b.id("side.rail.flyout"), pop, false, .default);
+    try b.ui.glass.paintOverlayGlass(c, pop, 12, .popover);
+    try c.icon(.folder_git, rect(pop.x + 11, pop.y + 12, 15, 15), c.palette.accent);
+    try c.labelWeight(rect(pop.x + 31, pop.y + 8, pop.w - 68, 22), b.fallback(project.Name, project.Path), 13, .semibold, c.palette.text, false);
+    if ((try w.iconButton(c, b.id("side.rail.flyout.new"), rect(pop.right() - 32, pop.y + 7, 24, 24), .plus, .{ .tooltip = f.s.tr("New thread", "新建会话") })).clicked) {
+        s.rail_flyout_project = null;
+        try f.emit(.{ .new_thread = project.ID });
+        return;
+    }
+    try c.box(rect(pop.x + 8, pop.y + 36, pop.w - 16, 1), 0, c.palette.border_subtle);
+    var y = pop.y + 42;
+    if (matched.items.len == 0) {
+        try c.label(rect(pop.x + 12, y, pop.w - 24, 26), f.s.tr("No active threads", "暂无活跃会话"), 12, c.palette.text_subtle, false);
+    } else {
+        var hover_rel: ?b.R = null;
+        for (matched.items[0..max_rows], 0..) |ti, idx| {
+            const t = threads[ti];
+            if (!b.same(t.ID, f.store.active_thread) and c.hovered == w.childId(b.id("side.rail.flyout.row"), idx)) {
+                hover_rel = rect(6, 42 + b.num(idx) * 32, pop.w - 12, 30);
+                break;
+            }
+        }
+        const fly_hl = try c.slidingHighlight(b.id("side.rail.flyout.hl"), hover_rel, c.focus_visible);
+        if (fly_hl.alpha > 0.01 and !fly_hl.r.isEmpty()) {
+            const hl_r = rect(pop.x + fly_hl.r.x, pop.y + fly_hl.r.y, fly_hl.r.w, fly_hl.r.h);
+            try c.box(hl_r, 8, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, c.palette.sidebar_row_hover[3] * fly_hl.alpha));
+        }
+        for (matched.items[0..max_rows], 0..) |ti, idx| {
+            const t = threads[ti];
+            const tr_r = rect(pop.x + 6, y, pop.w - 12, 30);
+            const hit = try c.control(w.childId(b.id("side.rail.flyout.row"), idx), tr_r, true);
+            const selected = b.same(t.ID, f.store.active_thread);
+            if (selected) try b.ui.glass.paintLiquidActivePill(c, tr_r, 8, 1);
+            const rt = @import("model_catalog.zig").canonical(t.Runtime);
+            if (rt.len > 0) try c.runtimeBrand(rt, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), null) else try c.icon(.message_square, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), c.palette.icon_muted);
+            try c.labelWeight(rect(tr_r.x + 28, tr_r.y, tr_r.w - 36, tr_r.h), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12.5, .regular, c.palette.text, false);
+            if (hit.clicked) {
+                s.rail_flyout_project = null;
+                try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
+                return;
+            }
+            y += 32;
+        }
+    }
+}
+
+fn flatRow(f: *b.Frame, id: u64, r: b.R, icon: w.IconId, label: []const u8, active: bool, reserve: f32) !bool {
+    const c = f.c;
+    const v = try c.control(id, r, true);
+    const active_t = try c.tween(w.childId(id, 776), if (active) 1.0 else 0.0, 0.16, .softEase);
+    const hover_t = try c.tween(w.childId(id, 777), if (!active and (v.hovered or v.focused)) 1.0 else 0.0, 0.14, .softEase);
+    if (active_t > 0.005) {
+        try c.box(r, 8.5, b.ui.theme.withAlpha(c.palette.sidebar_row_selected, c.palette.sidebar_row_selected[3] * active_t));
+    } else if (hover_t > 0.005) {
+        try c.box(r, 8.5, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, c.palette.sidebar_row_hover[3] * hover_t));
+    }
+    const compact = r.w < 90;
+    const ix = if (label.len == 0) r.x + (r.w - 15.5) / 2 else r.x + (if (compact) @as(f32, 4) else 10);
+    const text_x = ix + (if (compact) @as(f32, 21) else 25.5);
+    try c.icon(icon, rect(ix, r.y + (r.h - 15.5) / 2, 15.5, 15.5), if (active) c.palette.accent else c.palette.icon_muted);
+    if (label.len != 0) try c.labelWeight(rect(text_x, r.y, @max(0, r.right() - text_x - 2 - reserve), r.h), label, 13.5, .medium, c.palette.text, false);
+    return v.clicked;
+}
+
+fn modeNav(f: *b.Frame, area: b.R, y: f32) !f32 {
+    const c = f.c;
+    for ([_]b.StudioMode{ .board, .dag }, 0..) |mode, i| {
+        const active = f.s.mode == mode;
+        const label = if (i == 0) f.s.tr("Task Board", "任务看板") else f.s.tr("DAG Studio", "DAG 编排");
+        const r = rect(area.x + 10, y + b.num(i) * 36, area.w - 20, 34);
+        const count = if (i == 0) f.s.board_count else f.s.dag_count;
+        const badge = if (count > 0) try std.fmt.allocPrint(c.temp(), "{d}", .{count}) else "";
+        const bw = if (badge.len > 0) 12 + try b.textWidth(c, badge, 11, .medium) else 0;
+        if (try flatRow(f, if (i == 0) b.id("side.board") else b.id("side.dag"), r, if (i == 0) .layers else .git_fork, label, active, bw))
+            try f.emit(.{ .switch_studio_mode = if (active) .chat else mode });
+        if (badge.len > 0) {
+            const pill = rect(r.right() - bw - 6, r.y + 8, bw, 18);
+            try c.box(pill, 9, if (active) c.palette.accent_surface else c.palette.surface_raised);
+            try c.labelWeight(pill, badge, 11, .medium, if (active) c.palette.accent else c.palette.text_muted, true);
+        }
+    }
+    try paintEtchedDivider(c, area.x, y + 76, area.w);
+    return y + 78;
+}
+
+fn rebuildCliRows(f: *b.Frame) !void {
+    const s = &f.s.side;
+    const alloc = f.s.allocator;
+    const temp = f.c.temp();
+    s.cli_rows.clearRetainingCapacity();
+
+    // The terminal surface shows one flat list: no DAG rows, no project scope, no running filter.
+    const term = f.s.surface.chrome().sidebar_slot == .terminal;
+    const dag_runs = if (term) &.{} else f.s.dag_runs;
+    const placed_dags = try temp.alloc(bool, dag_runs.len);
+    @memset(placed_dags, false);
+
+    for (f.s.cli_tabs, 0..) |tab, i| {
+        if (!term and s.running_only and (!tab.live or tab.exited)) continue;
+        if (!term and tab.project_id.len > 0 and !projectMatchesScope(s, tab.project_id)) continue;
+        // Skip DAG node terminals when their parent run exists in dag_runs.
+        const maybe_run_id = dag_tree.runIdFromTabTitle(tab.title);
+        if (maybe_run_id.len > 0) {
+            var owned_by_dag = false;
+            for (dag_runs) |dr| if (b.same(dr.id, maybe_run_id)) {
+                owned_by_dag = true;
+                break;
+            };
+            if (owned_by_dag) continue;
+        }
+        try s.cli_rows.append(alloc, .{ .tab = i });
+        if (!s.dag_tree.hidden and dag_runs.len > 0) {
+            var dag_rows: std.ArrayList(dag_tree.DagRow) = .empty;
+            const ck = try std.fmt.allocPrint(temp, "cli:{s}", .{tab.block_id});
+            try dag_tree.appendCallerRows(temp, temp, dag_runs, ck, &s.dag_tree.expanded, placed_dags, &dag_rows);
+            for (dag_rows.items) |dr| try s.cli_rows.append(alloc, .{ .dag = dr });
+        }
+    }
+    if (!s.dag_tree.hidden and dag_runs.len > 0) {
+        var orphan_rows: std.ArrayList(dag_tree.DagRow) = .empty;
+        try dag_tree.appendOrphanRows(temp, temp, dag_runs, &s.dag_tree.expanded, placed_dags, &orphan_rows);
+        for (orphan_rows.items) |dr| try s.cli_rows.append(alloc, .{ .dag = dr });
+    }
+}
+
+fn cliRow(c: *b.C, index: usize, r: b.R) !void {
+    const f = b.Frame.get(c);
+    try b.cli_stage.paintTabGlideIfNeeded(f);
+    switch (f.s.side.cli_rows.items[index]) {
+        .tab => |ti| try b.cli_stage.tabRow(c, ti, r),
+        .dag => |dag_item| try dag_tree.paintRow(f, &f.s.side.dag_tree, dag_item, r),
+    }
+}
+
+fn threadList(f: *b.Frame, r: b.R) !void {
+    if (!f.s.surface.chrome().thread_list) {
+        if (r.isEmpty()) return;
+        try rebuildCliRows(f);
+        if (f.s.side.cli_rows.items.len == 0) {
+            if (r.w >= 60) try f.c.label(rect(r.x + 12, r.y, r.w - 24, 32), f.s.tr("No running terminals", "暂无运行中的终端"), 12, f.c.palette.text_subtle, false);
+        } else {
+            b.cli_stage.prepareTabGlide(f, r);
+            try w.virtualListView(f.c, b.id("cli.tabs"), r, &f.s.cli_tab_list, f.s.side.cli_rows.items.len, cliRow);
+        }
+        return;
+    }
+    try rebuild(f);
+    try syncRowHeights(f);
+    if (!r.isEmpty()) {
+        prepareThreadGlide(f, r);
+        try w.virtualListView(f.c, b.id("side.list"), r, &f.s.side.list, f.s.side.rows.items.len, row);
+    }
+}
+
+fn themeButton(f: *b.Frame, slot: b.R) !void {
+    const c = f.c;
+    const key = w.childId(b.id("side.utility"), 3);
+    const v = try c.control(key, slot, true);
+    if (v.hovered or v.focused) try c.box(slot, 8.5, c.palette.sidebar_row_hover);
+    if (v.focused and c.focus_visible) try c.border(slot, 8.5, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+    try c.icon(if (c.palette.dark) .sun else .moon, rect(slot.x + (slot.w - 15.5) / 2, slot.y + (slot.h - 15.5) / 2, 15.5, 15.5), if (v.hovered) c.palette.text else c.palette.icon_muted);
+    if (v.hovered) {
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.5) try w.tooltip(c, slot, f.s.tr("Change theme", "切换主题")) else c.scheduleWake(0.5 - elapsed);
+    }
+    if (v.clicked)
+        try f.emit(.{ .toggle_theme_dark = .{ .x = slot.x + slot.w / 2, .y = slot.y + slot.h / 2 } });
+    if (c.contextClick(key) != null) f.s.side.presets_open = true;
+    const preset = try w.contextMenu(c, b.id("presets"), slot, &.{ "FireFly", "Nebula Glass", "Graphite" }, @backingInt(c.palette.preset), &f.s.side.presets_open);
+    if (preset.changed) try f.emit(.{ .switch_theme_preset = @fromBackingInt(@intCast(preset.index)) });
+}
+
+fn utilityIconButton(c: *b.C, key: u64, slot: b.R, icon: w.IconId, active: bool, badge_dot: bool, tip: []const u8) !w.Interaction {
+    const v = try c.control(key, slot, true);
+    if (active) {
+        try c.border(slot, 8.5, b.ui.glass.glassActivePillBg(c.palette), b.ui.theme.withAlpha(c.palette.accent_fill, 0.34), 1);
+    } else if (v.hovered) {
+        try c.box(slot, 8.5, b.ui.glass.glassHoverBg(c.palette));
+    }
+    if (v.focused and c.focus_visible) try c.border(slot, 8.5, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+    const fg = if (active) c.palette.accent else if (v.hovered) c.palette.text else c.palette.icon_muted;
+    try c.icon(icon, rect(slot.x + (slot.w - 15.5) / 2, slot.y + (slot.h - 15.5) / 2, 15.5, 15.5), fg);
+    if (badge_dot) {
+        try c.box(rect(slot.right() - 7.5, slot.y + 4.5, 5, 5), 2.5, c.palette.accent);
+    }
+    if (v.hovered and !v.focused and tip.len > 0) {
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.5) try w.tooltip(c, slot, tip) else c.scheduleWake(0.5 - elapsed);
+    }
+    return v;
+}
+
+fn paintRail(f: *b.Frame, area: b.R) !void {
+    const c = f.c;
+    const s = f.s;
+    const top = area.y + 7;
+    const well_x = area.x + (area.w - 40) / 2;
+    const btn_x = area.x + (area.w - 32) / 2;
+    const has_changes = s.changes.files > 0;
+    const has_subagents = b.subagent_card.countForThread(f) > 0;
+
+    try c.border(rect(well_x, top, 40, 240), 11, c.palette.sidebar_control, c.palette.border_subtle, 1);
+    const icons = [_]w.IconId{ .plus, .message_square, .layers, .terminal, .git_fork, .folder, .sparkles };
+    const keys = [_]u64{ b.id("new.thread"), b.id("sidebar.toggle"), b.id("side.board"), b.id("rail.cli"), b.id("side.dag"), w.childId(b.id("side.utility"), 1), w.childId(b.id("side.utility"), 2) };
+    const tips = [_][]const u8{ if (s.surface.usesSessions()) s.tr("New terminal", "新建终端") else s.tr("New session", "新建会话"), s.tr("Show sidebar", "展开侧栏"), s.tr("Task Board", "任务看板"), s.tr("Terminal", "终端"), s.tr("DAG Studio", "DAG 编排"), s.tr("Workspace", "工作区"), s.tr("Subagents", "子智能体") };
+    for (icons, keys, tips, 0..) |icon, key, tip, i| {
+        const y = top + 5 + 33 * b.num(i);
+        const slot = rect(btn_x, y, 32, 32);
+        const active = switch (i) {
+            1 => s.mode == .chat and !s.surface.usesSessions(),
+            2 => s.mode == .board,
+            3 => s.mode == .chat and s.surface.usesSessions(),
+            4 => s.mode == .dag,
+            5 => s.workspace_open,
+            6 => s.subagent_drawer.open,
+            else => false,
+        };
+        const dot = (i == 5 and has_changes) or (i == 6 and has_subagents);
+        if (i == 0) try c.border(slot, 8.5, c.palette.surface_raised, c.palette.border_subtle, 1);
+        if ((try utilityIconButton(c, key, slot, icon, active, dot, tip)).clicked) switch (i) {
+            0 => if (s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project }),
+            1 => {
+                if (s.mode != .chat) try f.emit(.{ .switch_studio_mode = .chat });
+                if (s.surface.usesSessions()) try f.emit(.{ .set_surface = .desktop });
+                s.side.mode = .expanded;
+                s.side.expand_in_compact = true;
+                s.side.rail_flyout_project = null;
+                c.requestFrame();
+            },
+            2 => try f.emit(.{ .switch_studio_mode = if (active) .chat else .board }),
+            3 => try f.emit(.{ .set_surface = if (active) .desktop else .cli }),
+            4 => try f.emit(.{ .switch_studio_mode = if (active) .chat else .dag }),
+            5 => try f.emit(.toggle_workspace_pane),
+            else => {
+                s.subagent_drawer.open = !s.subagent_drawer.open;
+                c.requestFrame();
+            },
+        };
+    }
+    const foot = area.bottom() - 114;
+    try c.box(rect(area.x + 12, top + 246, @max(0, area.w - 24), 1), 0, sidebarSectionDividerColor(c.palette));
+    try threadList(f, rect(area.x + 4, top + 252, @max(0, area.w - 8), @max(0, foot - top - 256)));
+    try c.box(rect(area.x + 12, foot, @max(0, area.w - 24), 1), 0, sidebarSectionDividerColor(c.palette));
+    try c.border(rect(well_x, foot + 5, 40, 104), 11, c.palette.sidebar_control, c.palette.border_subtle, 1);
+    if ((try utilityIconButton(c, w.childId(b.id("side.utility"), 0), rect(btn_x, foot + 8, 32, 32), .search, s.palette_open, false, s.tr("Command palette (Ctrl+K)", "命令面板 (Ctrl+K)"))).clicked) try f.emit(.open_command_palette);
+    try themeButton(f, rect(btn_x, foot + 41, 32, 32));
+    if ((try utilityIconButton(c, b.id("side.settings"), rect(btn_x, foot + 74, 32, 32), .settings, s.settings_open, false, s.tr("Settings (Ctrl+,)", "设置 (Ctrl+,)"))).clicked) try f.emit(.open_settings);
+}
+
+fn scopeTriggerLabel(f: *b.Frame) ![]const u8 {
+    const s = &f.s.side;
+    const projects = f.snap.Projects orelse &.{};
+    const selected_count = s.project_filter_ids.count();
+    if (selected_count == 0) {
+        return f.s.tr("All projects", "全部项目");
+    }
+    if (selected_count == 1) {
+        for (projects) |pr| if (s.project_filter_ids.contains(hash(pr.ID))) return b.fallback(pr.Name, pr.Path);
+    }
+    return std.fmt.allocPrint(f.c.temp(), "{d} {s}", .{ selected_count, f.s.tr("projects", "个项目") });
+}
+
+fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
+    const c = f.c;
+    const s = &f.s.side;
+    const projects = f.snap.Projects orelse &.{};
+    var active_projects: usize = 0;
+    for (projects) |pr| if (!pr.Archived) {
+        active_projects += 1;
+    };
+    var y = start_y + 4;
+
+    // Shared searchable project scope strip (h=30, r=8, borderless transparent at rest) + Add project button
+    if (active_projects > 0) {
+        const trigger_r = rect(area.x + 10, y, @max(0, area.w - 52), 30);
+        s.scope_anchor = trigger_r;
+        const hit = try c.control(b.id("side.scope.open"), trigger_r, true);
+        const filtered = s.project_filter_ids.count() > 0;
+        if (s.scope_open) {
+            try c.box(trigger_r, 8, c.palette.sidebar_row_hover);
+        } else if (filtered) {
+            try c.border(trigger_r, 8, c.palette.accent_surface, b.ui.theme.withAlpha(c.palette.accent_fill, 0.28), 1);
+        } else if (hit.hovered) {
+            try c.box(trigger_r, 8, c.palette.sidebar_row_hover);
+        }
+        if (hit.focused and c.focus_visible) try c.border(trigger_r, 8, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+
+        try c.icon(.folder, rect(trigger_r.x + 7, trigger_r.y + (trigger_r.h - 14.5) / 2, 14.5, 14.5), if (filtered) c.palette.accent else c.palette.text_subtle);
+        const count_str = try std.fmt.allocPrint(c.temp(), "{d}", .{active_projects});
+        var cnt_line = try c.text.layoutLines(c.temp(), count_str, .{ .px = 11.5 * c.scale, .weight = .regular, .tnum = true }, 0, .none, false);
+        defer cnt_line.deinit();
+        const cnt_w = @ceil(cnt_line.metrics.width / c.scale);
+        const chev_x = trigger_r.right() - 18.5;
+        const cnt_x = chev_x - 5 - cnt_w;
+        const lbl = try scopeTriggerLabel(f);
+        try c.labelWeight(rect(trigger_r.x + 28, trigger_r.y, @max(0, cnt_x - trigger_r.x - 32), trigger_r.h), lbl, 13, .medium, if (filtered or hit.hovered or s.scope_open) c.palette.text else c.palette.text_muted, false);
+        try cnt_line.emitGlyphs(c.scene, cnt_x * c.scale, (trigger_r.y + trigger_r.h / 2) * c.scale - cnt_line.line_height / 2, b.ui.theme.withAlpha(c.palette.text_subtle, 0.78));
+        try c.icon(.chevrons_up_down, rect(chev_x, trigger_r.y + (trigger_r.h - 12.5) / 2, 12.5, 12.5), c.palette.text_subtle);
+        if (hit.clicked) {
+            s.scope_open = !s.scope_open;
+            if (s.scope_open) try s.scope_search.setText("");
+            c.requestFrame();
+        }
+
+        const add_r = rect(area.right() - 38, y + 1, 28, 28);
+        const add_hit = try c.control(b.id("side.add_project"), add_r, true);
+        if (add_hit.hovered) try c.box(add_r, 7.5, c.palette.sidebar_row_hover);
+        if (add_hit.focused and c.focus_visible) try c.border(add_r, 7.5, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+        try c.icon(.folder_plus, rect(add_r.x + 6.5, add_r.y + 6.5, 15, 15), if (add_hit.hovered) c.palette.text else c.palette.icon_muted);
+        if (add_hit.hovered) {
+            const elapsed = c.now - c.hover_since;
+            if (elapsed >= 0.5) try w.tooltip(c, add_r, f.s.tr("Add project", "添加项目")) else c.scheduleWake(0.5 - elapsed);
+        }
+        if (add_hit.clicked) try f.emit(.open_project_picker);
+        y += 34;
+    }
+
+    // Always render "In progress · N" & borderless "Running only" toggle (h=24, r=7)
+    const live_count: usize = if (f.s.surface.usesSessions()) blk: {
+        var n: usize = 0;
+        for (f.s.cli_tabs) |tab| if (tab.live and !tab.exited) {
+            n += 1;
+        };
+        break :blk n;
+    } else s.runs.count();
+    const bar = rect(area.x + 12, y, area.w - 22, 24);
+    const count_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("In progress", "进行中"), live_count });
+    const toggle_lbl = f.s.tr("Running only", "仅看运行中");
+    const tw = @min(bar.w * 0.56, 18 + try b.textWidth(c, toggle_lbl, 11.5, .medium));
+    const toggle_r = rect(bar.right() - tw, bar.y, tw, 24);
+    const hit = try c.control(b.id("side.running_only"), toggle_r, true);
+    if (s.running_only) {
+        try c.border(toggle_r, 7, b.ui.theme.withAlpha(c.palette.accent_fill, 0.14), b.ui.theme.withAlpha(c.palette.accent_fill, 0.32), 1);
+    } else if (hit.hovered) {
+        try c.box(toggle_r, 7, c.palette.sidebar_row_hover);
+    }
+    if (hit.focused and c.focus_visible) try c.border(toggle_r, 7, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+    const toggle_ink = if (s.running_only) c.palette.accent else if (hit.hovered) c.palette.text else c.palette.text_subtle;
+    try c.labelWeight(toggle_r, toggle_lbl, 11.5, .medium, toggle_ink, true);
+    if (hit.clicked) {
+        s.running_only = !s.running_only;
+        s.filter_hash = null;
+        c.requestFrame();
+    }
+    var cnt_x = bar.x + 2;
+    if (live_count > 0) {
+        const dot_col: w.Color = switch (c.palette.preset) {
+            .graphite => b.ui.theme.withAlpha(c.palette.text, 0.75),
+            .nebula => c.palette.primary,
+            .spring_missive => c.palette.run_accent,
+        };
+        try c.box(rect(cnt_x, bar.y + 9, 6, 6), 3, dot_col);
+        cnt_x += 12;
+    }
+    try c.labelWeight(
+        rect(cnt_x, bar.y, @max(0, toggle_r.x - cnt_x - 6), bar.h),
+        count_lbl,
+        11.5,
+        .medium,
+        if (live_count > 0) c.palette.text else b.ui.theme.withAlpha(c.palette.text_subtle, 0.84),
+        false,
+    );
+    y += 28;
+    return y;
+}
+
+/// True when the sidebar of the current surface takes no width.
+pub fn isHidden(s: *const b.WorkbenchState) bool {
+    return switch (s.surface.chrome().sidebar_slot) {
+        .shared => s.side.mode == .hidden,
+        .terminal => !s.side.terminal_open,
+    };
+}
+
+/// Opens the sidebar of the current surface. The terminal surface leaves the shared state as it is.
+pub fn show(s: *b.WorkbenchState) void {
+    switch (s.surface.chrome().sidebar_slot) {
+        .shared => s.side.mode = .expanded,
+        .terminal => s.side.terminal_open = true,
+    }
+}
+
+/// Sidebar of the terminal surface: absent until opened, fixed width, no rail and no resize grip.
+fn paintTerminalSide(f: *b.Frame, r: b.R) !f32 {
+    if (!f.s.side.terminal_open) return 0;
+    const width = @min(terminal_side_w, @max(0, r.w - 220));
+    if (width < 1) return 0;
+    const area = rect(r.x, r.y, width, r.h);
+    try b.ui.glass.paintIslandGlass(f.c, area, 14, .sidebar);
+    try paintShelf(f, area);
+    return width;
+}
+const terminal_side_w: f32 = 264;
+
+pub fn paint(f: *b.Frame, r: b.R) !f32 {
+    const s = &f.s.side;
+    if (f.s.surface.chrome().sidebar_slot == .terminal) return paintTerminalSide(f, r);
+    const c = f.c;
+    if (c.layout.focus_trap == null) for (c.events.items) |e| {
+        if (e.input != .key) continue;
+        if (f.s.surface.usesSessions() and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'N') {
+            try b.cli_stage.newSession(f);
+        } else if (!f.s.surface.usesSessions() and e.input.key.mods.primary() and @backingInt(e.input.key.code) == 'F') {
+            s.showSearch();
+        } else if (e.target == b.id("side.search") and e.input.key.code == .escape) {
+            try s.search.setText("");
+            s.search_open = false;
+        }
+    };
+    if (s.focus_search and c.layout.focus_trap == null) {
+        s.focus_search = false;
+        c.layout.focused = b.id("side.search");
+        s.search.selectAll();
+    }
+    const rail_w: f32 = 48;
+    const min_side_w: f32 = 216;
+    const default_side_w: f32 = 264;
+    const max_side_w: f32 = @max(min_side_w, @min(@as(f32, 380), r.w - 220));
+    const snap_threshold: f32 = 148;
+    const expand_drag_min: f32 = 108;
+
+    const compact = r.w < 590 or (f.s.workspace_open and !f.s.workspace_bottom and r.w - s.width < 490);
+    if (!compact) s.expand_in_compact = false;
+    const was_rail = s.mode == .rail or (compact and !s.expand_in_compact and !s.search_open and s.search.text().len == 0);
+
+    const grip = b.id("side.resize");
+    var grip_released = false;
+    var grip_clicked = false;
+    var double_clicked = false;
+    var direct_resize = false;
+    for (c.events.items) |e| if (e.target == grip) {
+        switch (e.input) {
+            .down => |pt| {
+                if (c.now - s.last_grip_click <= 0.35) {
+                    double_clicked = true;
+                    s.last_grip_click = -10;
+                    s.drag_active = false;
+                    s.mode = .expanded;
+                    s.expand_in_compact = true;
+                    s.width = default_side_w;
+                    s.rail_flyout_project = null;
+                    c.requestFrame();
+                } else {
+                    s.last_grip_click = c.now;
+                    s.drag_active = false;
+                    s.drag_start_collapsed = was_rail;
+                    s.drag_start_x = pt.x;
+                    s.drag_raw_w = if (was_rail) rail_w else std.math.clamp(s.width, min_side_w, max_side_w);
+                }
+            },
+            .move => |pt| if (e.dragging and !double_clicked) {
+                if (!s.drag_active and @abs(pt.x - s.drag_start_x) < 3.0) continue;
+                s.drag_active = true;
+                direct_resize = true;
+                s.last_grip_click = -10;
+                s.drag_raw_w = pt.x - r.x;
+                const live_w = std.math.clamp(s.drag_raw_w, rail_w, max_side_w);
+                if (live_w >= min_side_w) s.width = live_w;
+                c.requestFrame();
+            },
+            .up => {
+                grip_released = true;
+                grip_clicked = e.clicked;
+            },
+            .key => |k| switch (k.code) {
+                .left => {
+                    if (!was_rail) {
+                        const next = s.width - 16;
+                        if (next < min_side_w) {
+                            s.mode = .rail;
+                            s.rail_flyout_project = null;
+                        } else {
+                            s.width = next;
+                        }
+                        c.requestFrame();
+                    }
+                },
+                .right => {
+                    if (was_rail) {
+                        s.mode = .expanded;
+                        s.expand_in_compact = true;
+                        s.rail_flyout_project = null;
+                    } else {
+                        s.width = @min(s.width + 16, max_side_w);
+                    }
+                    c.requestFrame();
+                },
+                .enter, .space => {
+                    if (was_rail) {
+                        s.mode = .expanded;
+                        s.expand_in_compact = true;
+                        s.rail_flyout_project = null;
+                        c.requestFrame();
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+    };
+    if (s.drag_active and (grip_released or c.pressed != grip)) {
+        const live_w = std.math.clamp(s.drag_raw_w, rail_w, max_side_w);
+        if (!s.drag_start_collapsed) {
+            if (live_w < snap_threshold) {
+                s.mode = .rail;
+                s.rail_flyout_project = null;
+                direct_resize = false;
+            } else {
+                s.mode = .expanded;
+                s.width = @max(live_w, min_side_w);
+                direct_resize = true;
+            }
+        } else {
+            if (live_w >= expand_drag_min) {
+                s.mode = .expanded;
+                s.expand_in_compact = true;
+                s.rail_flyout_project = null;
+                if (live_w >= min_side_w) {
+                    s.width = live_w;
+                    direct_resize = true;
+                } else {
+                    direct_resize = false;
+                }
+            } else {
+                s.mode = .rail;
+                direct_resize = false;
+            }
+        }
+        s.drag_active = false;
+        c.requestFrame();
+    } else if (grip_clicked and !double_clicked and was_rail) {
+        // Single-clicking the splitter grabber pill while collapsed in rail mode
+        // immediately restores the expanded sidebar.
+        s.last_grip_click = -10;
+        s.mode = .expanded;
+        s.expand_in_compact = true;
+        s.rail_flyout_project = null;
+        c.requestFrame();
+    }
+
+    const rail = s.mode == .rail or (compact and !s.expand_in_compact and !s.search_open and s.search.text().len == 0);
+    const expanded_w = @min(@max(min_side_w, s.width), max_side_w);
+    const expanded = !rail and s.mode != .hidden;
+    const live_drag_w: f32 = if (!s.drag_start_collapsed)
+        (if (s.drag_raw_w < snap_threshold) std.math.clamp(s.drag_raw_w, rail_w, snap_threshold) else std.math.clamp(s.drag_raw_w, min_side_w, max_side_w))
+    else
+        std.math.clamp(s.drag_raw_w, rail_w, max_side_w);
+    const target_w: f32 = if (s.mode == .hidden) 0 else if (s.drag_active) live_drag_w else if (rail) rail_w else expanded_w;
+    const width_id = b.id("sidebar.w");
+    if (s.drag_active or direct_resize or (c.pressed == grip and expanded)) (try c.memory(width_id)).tween = b.core.motion.Tween.init(target_w, target_w, 0, .softEase);
+    const width = @max(0, try c.tween(width_id, target_w, if (expanded) 0.220 else 0.175, .softEase));
+    if (width < 1) return 0;
+    const area = rect(r.x, r.y, width, r.h);
+    try b.ui.glass.paintIslandGlass(c, area, 14, .sidebar);
+
+    // Keep the 10px resize splitter interactive in BOTH expanded and collapsed rail modes
+    // so dragging right (>= 108px) or clicking/double-clicking always restores the sidebar,
+    // and render the centered vertical floating grabber pill matching MyGo 1:1.
+    if (s.mode != .hidden) {
+        const gutter = rect(area.right(), r.y, 10, r.h);
+        try c.region(grip, gutter, true, .resize_horizontal);
+        const grip_hov = c.hovered == grip;
+        const grip_foc = c.layout.focused == grip and c.focus_visible;
+        const in_snap = s.drag_active and ((!s.drag_start_collapsed and width < snap_threshold) or (s.drag_start_collapsed and width >= expand_drag_min));
+        const pill_w: f32 = if (in_snap) 3.5 else 3.0;
+        const raw_pill_h: f32 = if (in_snap) 68.0 else if (s.drag_active) 58.0 else 44.0;
+        const pill_h = @min(raw_pill_h, @max(@as(f32, 0), gutter.h - 24));
+        const pill_col = if (in_snap)
+            c.palette.accent
+        else if (s.drag_active)
+            c.palette.accent_fill
+        else if (grip_foc)
+            b.ui.theme.withAlpha(c.palette.accent_fill, 0.85)
+        else if (grip_hov)
+            b.ui.theme.withAlpha(c.palette.border_strong, 0.85)
+        else
+            b.ui.theme.withAlpha(c.palette.border_strong, if (rail) 0.65 else 0.48);
+        if ((grip_hov or grip_foc or s.drag_active) and pill_h > 0) {
+            try c.box(rect(gutter.x + (gutter.w - pill_w) / 2, gutter.y + (gutter.h - pill_h) / 2, pill_w, pill_h), pill_w / 2, pill_col);
+        }
+    }
+    const clip = c.layer.clip;
+    c.layer.clip = clip.intersect(area);
+    defer c.layer.clip = clip;
+    try c.scene.pushClip(c.pixels(area.inset(.all(1))), 13 * c.scale);
+    defer c.scene.popClip() catch unreachable;
+
+    const content_alpha = std.math.clamp((width - 48.0) / 132.0, 0.0, 1.0);
+    const rail_alpha = std.math.clamp((152.0 - width) / 84.0, 0.0, 1.0);
+    const settled_collapsed = rail and width <= rail_w + 0.5;
+    const settled_expanded = expanded and width >= expanded_w - 1.5;
+
+    if (settled_collapsed) {
+        try paintRail(f, rect(area.x, area.y, rail_w, area.h));
+    } else if (settled_expanded) {
+        s.rail_flyout_project = null;
+        try paintShelf(f, area);
+    } else {
+        // Smooth morph cross-fade without layout reflow or hard 150px pop.
+        if (content_alpha > 0.01) {
+            const first_item = c.scene.items.items.len;
+            const first_clip = c.scene.clips.items.len;
+            const reg_start = c.layer.regions.items.len;
+            try paintShelf(f, rect(area.x, area.y, @max(width, expanded_w), area.h));
+            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, content_alpha);
+            if (!expanded) c.layer.regions.shrinkRetainingCapacity(reg_start);
+        }
+        if (rail_alpha > 0.01) {
+            const first_item = c.scene.items.items.len;
+            const first_clip = c.scene.clips.items.len;
+            const reg_start = c.layer.regions.items.len;
+            try paintRail(f, rect(area.x, area.y, rail_w, area.h));
+            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, rail_alpha);
+            if (expanded) c.layer.regions.shrinkRetainingCapacity(reg_start);
+        }
+        if (expanded) s.rail_flyout_project = null;
+    }
+
+    if (rail and s.rail_flyout_project != null) try paintRailFlyout(f, area);
+    _ = try w.popover(c, b.id("side.scope.pop"), s.scope_anchor, .{ .w = 248, .h = 264 }, &s.scope_open, scopePopoverContent);
+    try dag_tree.paintContextMenu(f, &s.dag_tree);
+
+    if (s.threads.get(s.target)) |i| {
+        const t = f.snap.Threads.?[i];
+        const proj = if (s.projects.get(hash(t.ProjectID))) |pi| f.snap.Projects.?[pi] else b.p.Project{};
+        const is_filtered = s.project_filter_ids.count() == 1 and s.project_filter_ids.contains(hash(t.ProjectID));
+        const menu_items = [_][]const u8{
+            f.s.tr("Rename", "重命名"),
+            if (t.Archived) f.s.tr("Unarchive", "取消归档") else f.s.tr("Archive", "归档"),
+            f.s.tr("Delete", "删除"),
+            f.s.tr("Generate Title", "生成标题"),
+            if (is_filtered) f.s.tr("Clear project filter", "取消项目筛选") else f.s.tr("Filter by project", "仅看此项目"),
+            f.s.tr("Open project settings", "项目设置"),
+            f.s.tr("Copy branch name", "复制分支名"),
+            f.s.tr("Copy worktree path", "复制工作目录路径"),
+        };
+        const choice = try w.contextMenu(c, b.id("thread.menu"), s.anchor, &menu_items, std.math.maxInt(usize), &s.menu);
+        if (choice.changed) switch (choice.index) {
+            0 => {
+                try s.rename.setText(t.Title);
+                s.rename.selectAll();
+                s.renaming = true;
+            },
+            1 => if (t.Archived) {
+                try f.emit(.{ .unarchive_thread = .{ .ThreadID = t.ID } });
+            } else if (s.confirm_archive_from_menu) {
+                s.archive_confirm_open = true;
+            } else {
+                try f.emit(.{ .archive_thread = .{ .ThreadID = t.ID } });
+            },
+            2 => s.delete_confirm_open = true,
+            3 => try f.emit(.{ .generate_thread_title = t.ID }),
+            4 => {
+                const pk = hash(t.ProjectID);
+                if (is_filtered) {
+                    s.project_filter_ids.clearRetainingCapacity();
+                    try f.emit(.{ .filter_by_project = "" });
+                } else {
+                    s.project_filter_ids.clearRetainingCapacity();
+                    try s.project_filter_ids.put(f.s.allocator, pk, {});
+                    try f.emit(.{ .filter_by_project = t.ProjectID });
+                }
+                s.filter_hash = null;
+                c.requestFrame();
+            },
+            5 => try f.emit(.{ .open_project_settings = t.ProjectID }),
+            6 => {
+                const br = if (b.same(t.ID, f.thread.ID)) f.branchHead().name else b.fallback(t.Branch, proj.Branch);
+                if (br.len > 0) try f.emit(.{ .copy_text = br });
+            },
+            else => {
+                const wt = b.fallback(t.Worktree, proj.Path);
+                if (wt.len > 0) try f.emit(.{ .copy_text = wt });
+            },
+        };
+        _ = try w.popover(c, b.id("rename.pop"), s.anchor, .{ .w = 260, .h = 84 }, &s.renaming, renameContent);
+        _ = try w.popover(c, b.id("archive.confirm.pop"), s.anchor, .{ .w = 260, .h = 104 }, &s.archive_confirm_open, archiveConfirmContent);
+        const delete_pop = b.id("delete.confirm.pop");
+        if (s.delete_confirm_open or w.popoverMounted(c, delete_pop)) {
+            const lang = f.s.language;
+            const body_w = try b.textWidth(c, b.app.i18n.tr(lang, .delete_session_body), 12, .regular);
+            const running_w = try b.textWidth(c, b.app.i18n.tr(lang, .delete_session_running), 12, .regular);
+            const title_w = try b.textWidth(c, b.app.i18n.tr(lang, .delete_session_title), 13, .semibold);
+            const pop_w = @max(320, @ceil(@max(body_w, running_w) + 26), @ceil(title_w + 48));
+            _ = try w.popover(c, delete_pop, s.anchor, .{ .w = pop_w, .h = 104 }, &s.delete_confirm_open, deleteConfirmContent);
+        }
+    } else {
+        s.menu = false;
+        s.renaming = false;
+        s.archive_confirm_open = false;
+        s.delete_confirm_open = false;
+    }
+    return width;
+}
+
+fn paintShelf(f: *b.Frame, area: b.R) !void {
+    const c = f.c;
+    const s = &f.s.side;
+    const chrome = f.s.surface.chrome();
+    const term = chrome.sidebar_slot == .terminal;
+    const width = area.w;
+    var y = area.y + 10;
+
+    // Right controls: Back / Forward history (when history > 1) + Sidebar collapse toggle (.panel_left_close 32×32 r=8.5)
+    var right_edge = area.right() - 10;
+    const toggle = rect(right_edge - 32, y + 1, 32, 32);
+    // The terminal sidebar opens in the same frame as the title bar "Show sidebar" click, so its
+    // collapse button needs its own id: a shared id would read that click as a collapse.
+    if ((try utilityIconButton(c, if (term) b.id("side.collapse") else b.id("sidebar.toggle"), toggle, .panel_left_close, false, false, f.s.tr("Collapse sidebar", "收起侧栏"))).clicked) {
+        if (term) s.terminal_open = false else s.mode = .rail;
+        c.requestFrame();
+    }
+    right_edge = toggle.x - 2;
+    if (chrome.thread_list and s.nav_history.items.len > 1 and width >= 220) {
+        const fwd_r = rect(right_edge - 24, y + 5, 24, 24);
+        if ((try w.iconButton(c, b.id("side.nav.forward"), fwd_r, .arrow_right, .{ .disabled = !s.canGoForward(), .tooltip = f.s.tr("Forward", "前进") })).clicked and s.canGoForward()) {
+            s.nav_index += 1;
+            const dest = s.nav_history.items[s.nav_index];
+            s.nav_suppress_record = true;
+            try f.emit(.nav_forward);
+            try f.emit(.{ .select_thread = .{ .project = try c.temp().dupe(u8, dest.project), .thread = try c.temp().dupe(u8, dest.thread) } });
+        }
+        const back_r = rect(fwd_r.x - 26, y + 5, 24, 24);
+        if ((try w.iconButton(c, b.id("side.nav.back"), back_r, .arrow_left, .{ .disabled = !s.canGoBack(), .tooltip = f.s.tr("Back", "后退") })).clicked and s.canGoBack()) {
+            s.nav_index -= 1;
+            const dest = s.nav_history.items[s.nav_index];
+            s.nav_suppress_record = true;
+            try f.emit(.nav_back);
+            try f.emit(.{ .select_thread = .{ .project = try c.temp().dupe(u8, dest.project), .thread = try c.temp().dupe(u8, dest.thread) } });
+        }
+        right_edge = back_r.x - 4;
+    }
+
+    const new = rect(area.x + 10, y, @max(0, right_edge - area.x - 14), 34);
+    const shortcut_lbl = if (term) (if (@import("builtin").os.tag == .macos) "⇧⌘N" else "Ctrl+Shift+N") else if (@import("builtin").os.tag == .macos) "⌘N" else "Ctrl+N";
+    // App chords need Shift in the terminal surface, because a plain Ctrl chord goes to the shell.
+    const shortcut_w: f32 = if (term) (if (@import("builtin").os.tag == .macos) 38 else 78) else if (@import("builtin").os.tag == .macos) 28 else 46;
+    const show_shortcut = new.w >= (if (term) @as(f32, 175) else 145);
+    if (try flatRow(f, b.id("new.thread"), new, if (f.s.surface.usesSessions()) .plus else .square_pen, if (f.s.surface.usesSessions()) f.s.tr("New terminal", "新建终端") else f.s.tr("New session", "新建会话"), false, if (show_shortcut) shortcut_w + 6 else 4)) {
+        if (term) {
+            // The terminal surface has no launchpad: the row starts a shell at once.
+            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.store.active_project) } });
+        } else if (f.s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project });
+    }
+    if (show_shortcut) try c.labelStyled(rect(new.right() - shortcut_w - 7, new.y, shortcut_w, 34), shortcut_lbl, .{
+        .px = 10.5,
+        .mono = true,
+        .align_x = .right,
+        .color = b.ui.theme.withAlpha(c.palette.text_subtle, 0.68),
+    });
+    y += 36;
+    if (!f.s.surface.usesSessions() and (s.search_open or s.search.text().len != 0)) {
+        const search_id = b.id("side.search");
+        const focused = c.layout.focused == search_id;
+        const field = rect(area.x + 10, y, width - 20, 32);
+        try c.border(field, 9, c.palette.surface, if (focused) c.palette.focus else c.palette.border_subtle, if (focused) 1.25 else 1 / c.scale);
+        try c.icon(.search, rect(field.x + 9, y + (field.h - 15) / 2, 15, 15), c.palette.icon_muted);
+        _ = try w.textInput(c, search_id, rect(field.x + 24, y, @max(0, field.w - 54), 32), &s.search, .{ .borderless = true, .placeholder = f.s.tr("Search threads", "搜索会话") });
+        if ((try w.iconButton(c, b.id("side.search.clear"), rect(field.right() - 28, y + 3, 26, 26), .x, .{})).clicked) {
+            try s.search.setText("");
+            s.search_open = false;
+            c.requestFrame();
+        }
+        y += 36;
+    }
+    if (chrome.studio_nav) y = try modeNav(f, area, y);
+    if (!term) y = try paintScopeAndFilterBar(f, area, y);
+    if (f.s.surface.usesSessions()) {
+        const hdr = rect(area.x + 12, y, area.w - 22, 28);
+        var live_terms: usize = 0;
+        for (f.s.cli_tabs) |tab| if (tab.live and !tab.exited) {
+            live_terms += 1;
+        };
+        const term_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("Terminals", "终端会话"), f.s.cli_tabs.len });
+        var tx = hdr.x + 3;
+        if (live_terms > 0) {
+            try c.box(rect(tx, hdr.y + 11, 6, 6), 3, c.palette.success);
+            tx += 11;
+        }
+        var rx = hdr.right();
+        if ((try w.iconButton(c, b.id("cli.side.settings"), rect(rx - 26, hdr.y + 1, 26, 26), .sliders_horizontal, .{ .tooltip = f.s.tr("CLI terminal settings", "终端设置"), .icon_size = 13 })).clicked) {
+            try f.emit(.open_terminal_settings);
+        }
+        rx -= 28;
+        if ((try w.iconButton(c, b.id("cli.side.shell"), rect(rx - 26, hdr.y + 1, 26, 26), .plus, .{ .tooltip = f.s.tr("Quick local shell", "快速打开本地 Shell"), .icon_size = 13.5 })).clicked) {
+            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.project.ID) } });
+        }
+        rx -= 30;
+        try c.labelWeight(rect(tx, hdr.y, @max(0, rx - tx), hdr.h), term_lbl, 12, .medium, c.palette.text_muted, false);
+        y += 28;
+    }
+    const dock_y = area.bottom() - 44;
+    try threadList(f, rect(area.x + 3, y, width - 6, @max(0, dock_y - y)));
+
+    // Bottom utility footer: natural-width Settings button + four 32×32 r=8.5 icon buttons
+    try c.box(rect(area.x, dock_y, width, 1), 0, sidebarSectionDividerColor(c.palette));
+    const settings_lbl = f.s.tr("Settings", "设置");
+    const settings_tw = try b.textWidth(c, settings_lbl, 13, .medium);
+    // The terminal surface keeps only the theme button: no command palette, workspace or subagents.
+    const utility = !term;
+    const right_group_w: f32 = if (utility) 4 * 32 + 3 * 2 else 32; // 134px or 32px
+    const settings_max_w = @max(36, width - 20 - right_group_w - 6);
+    const settings_w = @min(settings_max_w, 38 + settings_tw);
+    const settings_r = rect(area.x + 10, dock_y + 6, settings_w, 32);
+    const sv = try c.control(b.id("side.settings"), settings_r, true);
+    if (f.s.settings_open) {
+        try c.border(settings_r, 8.5, b.ui.glass.glassActivePillBg(c.palette), b.ui.theme.withAlpha(c.palette.accent_fill, 0.34), 1);
+    } else if (sv.hovered) {
+        try c.box(settings_r, 8.5, b.ui.glass.glassHoverBg(c.palette));
+    }
+    if (sv.focused and c.focus_visible) try c.border(settings_r, 8.5, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+    try c.icon(.settings, rect(settings_r.x + 9, settings_r.y + 8.5, 15, 15), if (f.s.settings_open) c.palette.accent else if (sv.hovered) c.palette.text else c.palette.icon_muted);
+    try c.labelWeight(rect(settings_r.x + 31.5, settings_r.y, @max(0, settings_r.w - 38), settings_r.h), settings_lbl, 13, .medium, if (f.s.settings_open or sv.hovered) c.palette.text else c.palette.text_muted, false);
+    if (sv.hovered and !sv.focused) {
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.5) try w.tooltip(c, settings_r, f.s.tr("Settings (Ctrl+,)", "设置 (Ctrl+,)")) else c.scheduleWake(0.5 - elapsed);
+    }
+    if (sv.clicked) try f.emit(.open_settings);
+
+    const has_changes = f.s.changes.files > 0;
+    const has_subagents = b.subagent_card.countForThread(f) > 0;
+    const icons = [_]w.IconId{ .search, .folder, .sparkles };
+    const tips = [_][]const u8{ f.s.tr("Command palette (Ctrl+K)", "命令面板 (Ctrl+K)"), f.s.tr("Workspace (Ctrl+\\)", "工作区 (Ctrl+\\)"), f.s.tr("Subagents", "子智能体") };
+    const util_start_x = area.right() - 10 - right_group_w;
+    if (utility) for (icons, 0..) |icon, i| {
+        const slot = rect(util_start_x + 34 * b.num(i), dock_y + 6, 32, 32);
+        const id = w.childId(b.id("side.utility"), i);
+        const active = (i == 0 and f.s.palette_open) or (i == 1 and f.s.workspace_open) or (i == 2 and f.s.subagent_drawer.open);
+        const dot = (i == 1 and has_changes) or (i == 2 and has_subagents);
+        const v = try utilityIconButton(c, id, slot, icon, active, dot, tips[i]);
+        if (v.clicked) switch (i) {
+            0 => try f.emit(.open_command_palette),
+            1 => try f.emit(.toggle_workspace_pane),
+            else => {
+                f.s.subagent_drawer.open = !f.s.subagent_drawer.open;
+                c.requestFrame();
+            },
+        };
+    };
+    try themeButton(f, rect(util_start_x + @as(f32, if (utility) 34 * 3 else 0), dock_y + 6, 32, 32));
+}
+
+test "sidebar activity phases gate wakes and report live duration" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var store = try b.Store.init(a, "sidebar-test");
+    defer store.deinit();
+    try store.select("p", "t");
+    store.connected = true;
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    try c.beginFrame(240, 200, 1, 10);
+    var run = b.p.Run{ .ID = "r", .ThreadID = "t", .State = "needs_reconcile", .StartedAt = "1970-01-01T00:01:00Z" };
+    try std.testing.expectEqualStrings("Needs confirmation", waitBadge(&f, run));
+    try std.testing.expect(!b.isAnimatingRun(&f, run));
+    run.State = "running";
+    f.snap.Approvals = &.{.{ .RunID = "r", .ThreadID = "t", .State = "pending" }};
+    try std.testing.expectEqualStrings("Awaiting approval", waitBadge(&f, run));
+    try std.testing.expect(!b.isAnimatingRun(&f, run));
+    f.snap.Approvals = null;
+    store.timeline = &.{.{ .RunID = "r", .Kind = "tool", .Title = "wait_agent", .Status = "inProgress" }};
+    try std.testing.expectEqualStrings("Waiting", waitBadge(&f, run));
+    try std.testing.expect(!b.isAnimatingRun(&f, run));
+    store.timeline = &.{};
+    try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+    try std.testing.expect(b.isAnimatingRun(&f, run));
+    state.now_unix = 185;
+    try std.testing.expectEqualStrings("2m 5s", try elapsedLabel(&f, run));
+    try paintMiniArcSpinner(&f, 50, 50, 6);
+    try std.testing.expect(c.needsFrame());
+    try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+    c.scheduler.window_focused = false;
+    try c.beginFrame(240, 200, 1, 10.1);
+    try paintMiniArcSpinner(&f, 50, 50, 6);
+    try std.testing.expect(c.needsFrame());
+    c.scheduler.window_visible = false;
+    try c.beginFrame(240, 200, 1, 10.2);
+    try paintMiniArcSpinner(&f, 50, 50, 6);
+    try std.testing.expect(!c.needsFrame());
+    try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+}

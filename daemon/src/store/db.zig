@@ -1,0 +1,2043 @@
+//! SQLite WAL Store + 6-Domain SegmentCache (Zero-Double-Serde Snapshot Engine).
+//! - Direct C-ABI `sqlite3.c`: 0 intermediate Go/Zig structs when serving Snapshot domains!
+//! - Tracks per-domain monotonic `rev: u64` + pre-assembled raw JSON array byte slices.
+//! - Serves BOTH legacy v1 full JSON Snapshot AND v2 `RawSegments` (skipping unchanged domains).
+const std = @import("std");
+const builtin = @import("builtin");
+const shared = @import("shared");
+const c_libs = @import("../c_libs.zig");
+const sqlite = c_libs.sqlite;
+const migrations = @import("migrations.zig");
+const archive = @import("archive.zig");
+const Allocator = std.mem.Allocator;
+
+const UsageLocalTime = extern struct {
+    second: c_int,
+    minute: c_int,
+    hour: c_int,
+    day: c_int,
+    month: c_int,
+    year: c_int,
+    weekday: c_int,
+    yearday: c_int,
+    dst: c_int,
+    offset: c_long,
+    zone: ?[*:0]const u8,
+
+    extern "c" fn _localtime64_s(out: *UsageLocalTime, stamp: *const i64) c_int;
+    extern "c" fn localtime_r(stamp: *const std.c.time_t, out: *UsageLocalTime) ?*UsageLocalTime;
+
+    fn from(stamp: i64) ?UsageLocalTime {
+        if (stamp <= 0 or stamp > 253402300799) return null;
+        var res: UsageLocalTime = std.mem.zeroes(UsageLocalTime);
+        if (builtin.os.tag == .windows) {
+            if (_localtime64_s(&res, &stamp) != 0) return null;
+        } else {
+            const raw = std.math.cast(std.c.time_t, stamp) orelse return null;
+            _ = localtime_r(&raw, &res) orelse return null;
+        }
+        return res;
+    }
+};
+
+fn daysFromCivil(y_in: i32, mo: u8, d: u8) i64 {
+    const y: i64 = @as(i64, y_in) - @as(i64, @intFromBool(mo <= 2));
+    const era = @divFloor(y, 400);
+    const yoe: u64 = @intCast(y - era * 400);
+    const m_adj: u64 = if (mo > 2) @as(u64, mo) - 3 else @as(u64, mo) + 9;
+    const doy = (153 * m_adj + 2) / 5 + @as(u64, d) - 1;
+    const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
+}
+
+fn civilFromDays(z_in: i64) struct { y: i32, m: u8, d: u8 } {
+    const z = z_in + 719468;
+    const era = @divFloor(z, 146097);
+    const doe: u64 = @intCast(z - era * 146097);
+    const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const y_raw: i64 = @as(i64, @intCast(yoe)) + era * 400;
+    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const mp = (5 * doy + 2) / 153;
+    const d: u8 = @intCast(doy - (153 * mp + 2) / 5 + 1);
+    const mo: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9);
+    const y: i32 = @intCast(y_raw + @as(i64, @intFromBool(mo <= 2)));
+    return .{ .y = y, .m = mo, .d = d };
+}
+
+/// Parses RFC3339 (`2026-12-10T14:23:01.123Z` or `+08:00`) into Unix milliseconds.
+fn parseRfc3339Ms(raw: []const u8) ?i64 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len < 19 or s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != ' ') or s[13] != ':' or s[16] != ':') return null;
+    const yr = std.fmt.parseInt(i32, s[0..4], 10) catch return null;
+    const mo = std.fmt.parseInt(u8, s[5..7], 10) catch return null;
+    const da = std.fmt.parseInt(u8, s[8..10], 10) catch return null;
+    const hh = std.fmt.parseInt(i64, s[11..13], 10) catch return null;
+    const mm = std.fmt.parseInt(i64, s[14..16], 10) catch return null;
+    const ss = std.fmt.parseInt(i64, s[17..19], 10) catch return null;
+    if (mo < 1 or mo > 12 or da < 1 or da > 31 or yr < 1970) return null;
+    var i: usize = 19;
+    var frac_ms: i64 = 0;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        var scale: i64 = 100;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
+            if (scale > 0) {
+                frac_ms += @as(i64, s[i] - '0') * scale;
+                scale = @divTrunc(scale, 10);
+            }
+        }
+    }
+    var tz_off_sec: i64 = 0;
+    if (i < s.len) {
+        if (s[i] == '+' or s[i] == '-') {
+            const sign: i64 = if (s[i] == '-') -1 else 1;
+            const rem = s[i + 1 ..];
+            if (rem.len >= 5 and rem[2] == ':') {
+                const tzh = std.fmt.parseInt(i64, rem[0..2], 10) catch 0;
+                const tzm = std.fmt.parseInt(i64, rem[3..5], 10) catch 0;
+                tz_off_sec = sign * (tzh * 3600 + tzm * 60);
+            } else if (rem.len >= 4) {
+                const tzh = std.fmt.parseInt(i64, rem[0..2], 10) catch 0;
+                const tzm = std.fmt.parseInt(i64, rem[2..4], 10) catch 0;
+                tz_off_sec = sign * (tzh * 3600 + tzm * 60);
+            }
+        }
+    }
+    const day_sec = daysFromCivil(yr, mo, da) * 86400 + hh * 3600 + mm * 60 + ss - tz_off_sec;
+    return day_sec * 1000 + frac_ms;
+}
+
+fn formatLocalDateBuf(lt: UsageLocalTime, buf: *[10]u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+        @as(u32, @intCast(@max(0, lt.year + 1900))),
+        @as(u8, @intCast(@max(1, lt.month + 1))),
+        @as(u8, @intCast(@max(1, lt.day))),
+    }) catch "1970-01-01";
+}
+
+fn appendFieldF64OneDec(rb: *shared.json_raw.RawBuilder, a: Allocator, first: *bool, key: []const u8, val: f64) !void {
+    try rb.fieldKey(a, first, key);
+    var tmp: [32]u8 = undefined;
+    const s = std.fmt.bufPrint(&tmp, "{d:.1}", .{val}) catch "0.0";
+    try rb.appendRaw(a, s);
+}
+
+pub const DomainSlot = struct {
+    rev: u64 = 1,
+    valid: bool = false,
+    bytes: []u8 = &.{},
+
+    pub fn invalidate(self: *DomainSlot, a: Allocator) void {
+        self.rev += 1;
+        if (self.bytes.len > 0) a.free(self.bytes);
+        self.bytes = &.{};
+        self.valid = false;
+    }
+
+    pub fn deinit(self: *DomainSlot, a: Allocator) void {
+        if (self.bytes.len > 0) a.free(self.bytes);
+        self.bytes = &.{};
+        self.valid = false;
+    }
+};
+
+/// 6-Domain Snapshot SegmentCache:
+///   [0] projects, [1] threads, [2] runs, [3] approvals, [4] tasks, [5] browser_rev (scalar)
+pub const SegmentCache = struct {
+    projects: DomainSlot = .{},
+    threads: DomainSlot = .{},
+    runs: DomainSlot = .{},
+    approvals: DomainSlot = .{},
+    tasks: DomainSlot = .{},
+    browser_rev: u64 = 0,
+
+    pub fn deinit(self: *SegmentCache, a: Allocator) void {
+        self.projects.deinit(a);
+        self.threads.deinit(a);
+        self.runs.deinit(a);
+        self.approvals.deinit(a);
+        self.tasks.deinit(a);
+    }
+
+    pub fn revs(self: *const SegmentCache) [6]u64 {
+        return .{
+            self.projects.rev,
+            self.threads.rev,
+            self.runs.rev,
+            self.approvals.rev,
+            self.tasks.rev,
+            self.browser_rev,
+        };
+    }
+};
+
+pub const Store = struct {
+    allocator: Allocator,
+    db: *sqlite.Db,
+    dir: []u8,
+    cache: SegmentCache = .{},
+    rb: shared.json_raw.RawBuilder = .{},
+
+    pub fn open(a: Allocator, dir: []const u8) !Store {
+        const dir_copy = try a.dupe(u8, dir);
+        errdefer a.free(dir_copy);
+
+        const is_mem = std.mem.eql(u8, dir, ":memory:");
+        const db_path = if (is_mem)
+            try a.dupeSentinel(u8, ":memory:", 0)
+        else blk: {
+            const p = try std.fs.path.join(a, &.{ dir, "kephal.sqlite" });
+            defer a.free(p);
+            break :blk try a.dupeSentinel(u8, p, 0);
+        };
+        defer a.free(db_path);
+
+        var db: ?*sqlite.Db = null;
+        const flags = sqlite.OPEN_READWRITE | sqlite.OPEN_CREATE | sqlite.OPEN_URI | sqlite.OPEN_FULLMUTEX;
+        if (sqlite.sqlite3_open_v2(db_path.ptr, &db, flags, null) != sqlite.OK or db == null) {
+            if (db) |d| _ = sqlite.sqlite3_close_v2(d);
+            return error.SqliteOpenFailed;
+        }
+        errdefer _ = sqlite.sqlite3_close_v2(db.?);
+        _ = sqlite.sqlite3_busy_timeout(db.?, 10_000);
+
+        const backup_dir: ?[]u8 = if (is_mem) null else try std.fs.path.join(a, &.{ dir, "backups" });
+        defer if (backup_dir) |b| a.free(b);
+        try migrations.migrate(db.?, a, backup_dir);
+
+        return .{
+            .allocator = a,
+            .db = db.?,
+            .dir = dir_copy,
+        };
+    }
+
+    pub fn close(self: *Store) void {
+        self.cache.deinit(self.allocator);
+        self.rb.deinit(self.allocator);
+        _ = sqlite.sqlite3_close_v2(self.db);
+        self.allocator.free(self.dir);
+    }
+
+    pub fn maxEventSeq(self: *Store) !i64 {
+        const sql = "SELECT COALESCE(MAX(seq),0) FROM events";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) return sqlite.sqlite3_column_int64(stmt.?, 0);
+        return 0;
+    }
+
+    pub fn emitEvent(self: *Store, kind: []const u8, source: []const u8, thread_id: []const u8, run_id: []const u8, epoch: i64, entry_seq: ?i64) !i64 {
+        var id_raw: [12]u8 = undefined;
+        std.Io.Threaded.global_single_threaded.io().randomSecure(&id_raw) catch @memset(&id_raw, 0x33);
+        const event_id = std.fmt.bytesToHex(id_raw, .lower);
+        var at_buf: [32]u8 = undefined;
+        const now_ms = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+        const at = std.fmt.bufPrint(&at_buf, "{d}", .{now_ms}) catch "0";
+
+        const sql = "INSERT INTO events(event_id,kind,source,thread_id,run_id,epoch,at,schema_version,entry_seq) VALUES(?,?,?,?,?,?,?,1,?)";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, &event_id);
+        try sqlite.bindText(stmt.?, 2, kind);
+        try sqlite.bindText(stmt.?, 3, source);
+        try sqlite.bindText(stmt.?, 4, thread_id);
+        try sqlite.bindText(stmt.?, 5, run_id);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 6, epoch);
+        try sqlite.bindText(stmt.?, 7, at);
+        if (entry_seq) |es| {
+            _ = sqlite.sqlite3_bind_int64(stmt.?, 8, es);
+        } else {
+            _ = sqlite.sqlite3_bind_null(stmt.?, 8);
+        }
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        return sqlite.sqlite3_last_insert_rowid(self.db);
+    }
+
+    /// Raw-JSON array query helper: reads single BLOB/TEXT column straight into `[]u8`
+    /// with ZERO JSON unmarshal and ZERO reflection marshal!
+    pub fn queryRawJsonArray(self: *Store, sql: []const u8, binds: []const []const u8) ![]u8 {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        for (binds, 0..) |b, i| {
+            try sqlite.bindText(stmt.?, @intCast(i + 1), b);
+        }
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(self.allocator);
+        try rb.beginArray(self.allocator);
+        var first = true;
+        while (true) {
+            const rc = sqlite.sqlite3_step(stmt.?);
+            if (rc == sqlite.ROW) {
+                const raw = sqlite.columnSlice(stmt.?, 0);
+                if (raw.len > 0) try rb.appendArrayRawItem(self.allocator, &first, raw);
+            } else if (rc == sqlite.DONE) {
+                break;
+            } else {
+                return error.SqliteStepFailed;
+            }
+        }
+        try rb.endArray(self.allocator);
+        return rb.buf.toOwnedSlice(self.allocator);
+    }
+
+    // ── Write Primitives (auto-invalidate exact SegmentCache domain) ─────────
+
+    pub fn upsertProject(self: *Store, id: []const u8, path: []const u8, json_data: []const u8) !void {
+        const sql = "INSERT INTO projects(id,path,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path, data=excluded.data";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        try sqlite.bindText(stmt.?, 2, path);
+        try sqlite.bindBlob(stmt.?, 3, json_data);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        self.cache.projects.invalidate(self.allocator);
+    }
+
+    pub fn upsertThread(self: *Store, id: []const u8, project_id: []const u8, worktree: []const u8, ordinal: i64, storage_tier: []const u8, last_active_at: []const u8, json_data: []const u8, summary_json: []const u8) !void {
+        const sql =
+            \\INSERT INTO threads(id,project_id,worktree,ordinal,storage_tier,last_active_at,data,summary_json) VALUES(?,?,?,?,?,?,?,?)
+            \\ON CONFLICT(id) DO UPDATE SET
+            \\  worktree=excluded.worktree,
+            \\  ordinal=excluded.ordinal,
+            \\  storage_tier=excluded.storage_tier,
+            \\  last_active_at=CASE WHEN excluded.last_active_at<>'' THEN excluded.last_active_at ELSE threads.last_active_at END,
+            \\  data=excluded.data,
+            \\  summary_json=excluded.summary_json
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        try sqlite.bindText(stmt.?, 2, project_id);
+        try sqlite.bindText(stmt.?, 3, worktree);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 4, ordinal);
+        try sqlite.bindText(stmt.?, 5, if (storage_tier.len > 0) storage_tier else "warm");
+        try sqlite.bindText(stmt.?, 6, last_active_at);
+        try sqlite.bindBlob(stmt.?, 7, json_data);
+        try sqlite.bindBlob(stmt.?, 8, summary_json);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        self.cache.threads.invalidate(self.allocator);
+    }
+
+    pub fn upsertRun(self: *Store, id: []const u8, thread_id: []const u8, state: []const u8, ordinal: i64, json_data: []const u8, summary_json: []const u8) !void {
+        const sql =
+            \\INSERT INTO runs(id,thread_id,state,ordinal,data,summary_json) VALUES(?,?,?,?,?,?)
+            \\ON CONFLICT(id) DO UPDATE SET state=excluded.state, ordinal=excluded.ordinal, data=excluded.data, summary_json=excluded.summary_json
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        try sqlite.bindText(stmt.?, 2, thread_id);
+        try sqlite.bindText(stmt.?, 3, state);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 4, ordinal);
+        try sqlite.bindBlob(stmt.?, 5, json_data);
+        try sqlite.bindBlob(stmt.?, 6, summary_json);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        self.cache.runs.invalidate(self.allocator);
+    }
+
+    pub fn upsertTimelineEntry(self: *Store, id: []const u8, thread_id: []const u8, run_id: []const u8, seq: i64, json_data: []const u8) !void {
+        const sql =
+            \\INSERT INTO timeline(id,thread_id,seq,data,run_id) VALUES(?,?,?,?,?)
+            \\ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, data=excluded.data, run_id=excluded.run_id
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        try sqlite.bindText(stmt.?, 2, thread_id);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 3, seq);
+        try sqlite.bindBlob(stmt.?, 4, json_data);
+        try sqlite.bindText(stmt.?, 5, run_id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// Insert or update one approval row. `cachedApprovals` lists the rows whose
+    /// state is `pending`; any other state takes the row off the approval cards.
+    pub fn upsertApproval(self: *Store, id: []const u8, run_id: []const u8, state: []const u8, json_data: []const u8) !void {
+        const sql = "INSERT INTO approvals(id,run_id,state,data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, data=excluded.data";
+        try self.execWrite(sql, &.{ id, run_id, state }, json_data);
+        self.cache.approvals.invalidate(self.allocator);
+    }
+
+    /// Store an artifact body that belongs to a run.
+    pub fn insertArtifact(self: *Store, id: []const u8, run_id: []const u8, json_data: []const u8) !void {
+        try self.execWrite("INSERT INTO artifacts(id,run_id,data) VALUES(?,?,?)", &.{ id, run_id }, json_data);
+    }
+
+    /// The next free revision number of a published artifact name in a thread.
+    pub fn nextArtifactRevision(self: *Store, thread_id: []const u8, name: []const u8) !i64 {
+        const sql = "SELECT COALESCE(MAX(revision),0)+1 FROM published_artifacts WHERE thread_id=? AND name=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        try sqlite.bindText(stmt.?, 2, name);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return error.SqliteStepFailed;
+        return sqlite.sqlite3_column_int64(stmt.?, 0);
+    }
+
+    /// Publish an artifact as revision `revision` of `name` in `thread_id`.
+    pub fn insertPublishedArtifact(self: *Store, thread_id: []const u8, name: []const u8, revision: i64, artifact_id: []const u8, json_data: []const u8) !void {
+        const sql = "INSERT INTO published_artifacts(thread_id,name,revision,artifact_id,data) VALUES(?,?,?,?,?)";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        try sqlite.bindText(stmt.?, 2, name);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 3, revision);
+        try sqlite.bindText(stmt.?, 4, artifact_id);
+        try sqlite.bindBlob(stmt.?, 5, json_data);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// Run one write statement: `texts` bind to the first parameters, `blob` to the last.
+    fn execWrite(self: *Store, sql: []const u8, texts: []const []const u8, blob: []const u8) !void {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        for (texts, 0..) |t, i| try sqlite.bindText(stmt.?, @intCast(i + 1), t);
+        try sqlite.bindBlob(stmt.?, @intCast(texts.len + 1), blob);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    fn isSafeArchiveThreadId(thread_id: []const u8) bool {
+        if (thread_id.len == 0 or thread_id.len > 128) return false;
+        for (thread_id) |ch| {
+            if (ch == '/' or ch == '\\' or ch == 0) return false;
+        }
+        return std.mem.indexOf(u8, thread_id, "..") == null;
+    }
+
+    fn readArchiveBytesAlloc(self: *Store, thread_id: []const u8) ?[]u8 {
+        if (self.dir.len == 0 or std.mem.eql(u8, self.dir, ":memory:")) return null;
+        if (!isSafeArchiveThreadId(thread_id)) return null;
+        const fname = std.fmt.allocPrint(self.allocator, "{s}.karc", .{thread_id}) catch return null;
+        defer self.allocator.free(fname);
+        const path = std.fs.path.join(self.allocator, &.{ self.dir, "archives", fname }) catch return null;
+        defer self.allocator.free(path);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        return std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(64 << 20)) catch null;
+    }
+
+    pub fn nextTimelineSeq(self: *Store, thread_id: []const u8) i64 {
+        const sql =
+            \\SELECT MAX(
+            \\  COALESCE((SELECT MAX(seq) FROM timeline WHERE thread_id=?), 0),
+            \\  COALESCE((SELECT MAX(max_seq) FROM timeline_chunks WHERE thread_id=?), 0)
+            \\) + 1
+        ;
+        var next_seq: i64 = 1;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
+            defer _ = sqlite.sqlite3_finalize(stmt.?);
+            if (sqlite.bindText(stmt.?, 1, thread_id)) |_| {
+                if (sqlite.bindText(stmt.?, 2, thread_id)) |_| {
+                    if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                        next_seq = sqlite.sqlite3_column_int64(stmt.?, 0);
+                    }
+                } else |_| {}
+            } else |_| {}
+        }
+        if (next_seq <= 1) {
+            if (self.readArchiveBytesAlloc(thread_id)) |karc_bytes| {
+                defer self.allocator.free(karc_bytes);
+                if (archive.decodeRangeAlloc(self.allocator, karc_bytes, std.math.minInt(i64), std.math.maxInt(i64))) |lines_val| {
+                    var lines = lines_val;
+                    defer {
+                        for (lines.items) |it| self.allocator.free(it);
+                        lines.deinit(self.allocator);
+                    }
+                    var max_arch_seq: i64 = 0;
+                    for (lines.items) |line| {
+                        const meta = parseEntryMeta(self.allocator, line);
+                        if (meta.id.len > 0) self.allocator.free(meta.id);
+                        if (meta.seq > max_arch_seq) max_arch_seq = meta.seq;
+                    }
+                    if (max_arch_seq + 1 > next_seq) next_seq = max_arch_seq + 1;
+                } else |_| {}
+            }
+        }
+        return next_seq;
+    }
+
+    fn querySingleBlobAlloc(self: *Store, sql: []const u8, key: []const u8) !?[]u8 {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, key);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return null;
+        return try self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 0));
+    }
+
+    pub fn getProjectJsonAlloc(self: *Store, id: []const u8) !?[]u8 {
+        return self.querySingleBlobAlloc("SELECT data FROM projects WHERE id=? LIMIT 1", id);
+    }
+
+    pub fn findProjectByPathAlloc(self: *Store, path: []const u8) !?[]u8 {
+        return self.querySingleBlobAlloc("SELECT data FROM projects WHERE path=? LIMIT 1", path);
+    }
+
+    pub fn getThreadJsonAlloc(self: *Store, id: []const u8) !?[]u8 {
+        return self.querySingleBlobAlloc("SELECT data FROM threads WHERE id=? LIMIT 1", id);
+    }
+
+    pub fn getRunJsonAlloc(self: *Store, id: []const u8) !?[]u8 {
+        return self.querySingleBlobAlloc("SELECT data FROM runs WHERE id=? LIMIT 1", id);
+    }
+
+    pub fn getActiveRunJsonForThreadAlloc(self: *Store, thread_id: []const u8) !?[]u8 {
+        return self.querySingleBlobAlloc(
+            "SELECT data FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile') ORDER BY ordinal ASC, rowid ASC LIMIT 1",
+            thread_id,
+        );
+    }
+
+    pub fn getNextQueuedRunJsonForThreadAlloc(self: *Store, thread_id: []const u8) !?[]u8 {
+        return self.querySingleBlobAlloc(
+            "SELECT data FROM runs WHERE thread_id=? AND state='queued' ORDER BY ordinal ASC, rowid ASC LIMIT 1",
+            thread_id,
+        );
+    }
+
+    /// Global monotonic ordinal across ALL runs (matching Go store so `cachedRuns`
+    /// `ORDER BY ordinal DESC` never drops newly created runs on fresh threads).
+    pub fn nextRunOrdinal(self: *Store, _: []const u8) i64 {
+        const sql = "SELECT COALESCE(MAX(ordinal),0)+1 FROM runs";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return 1;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) return sqlite.sqlite3_column_int64(stmt.?, 0);
+        return 1;
+    }
+
+    pub fn minQueuedOrdinal(self: *Store, thread_id: []const u8) i64 {
+        const sql = "SELECT COALESCE(MIN(ordinal),1) FROM runs WHERE thread_id=? AND state='queued'";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return 1;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        sqlite.bindText(stmt.?, 1, thread_id) catch return 1;
+        if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) return sqlite.sqlite3_column_int64(stmt.?, 0);
+        return 1;
+    }
+
+    pub fn updateRunOrdinal(self: *Store, id: []const u8, ordinal: i64) !void {
+        const sql = "UPDATE runs SET ordinal=? WHERE id=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 1, ordinal);
+        try sqlite.bindText(stmt.?, 2, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        self.cache.runs.invalidate(self.allocator);
+    }
+
+    /// Reconcile any active runs left behind by a previously crashed daemon so threads do not stay locked.
+    pub fn reconcileOrphanedRunsOnStartup(self: *Store) void {
+        const sql = "SELECT id, data FROM runs WHERE state IN ('dispatching','running','cancelling')";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+
+        const Entry = struct { id: []u8, data: []u8 };
+        var orphans: std.ArrayList(Entry) = .empty;
+        defer {
+            for (orphans.items) |it| {
+                self.allocator.free(it.id);
+                self.allocator.free(it.data);
+            }
+            orphans.deinit(self.allocator);
+        }
+        while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+            const rid = self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 0)) catch continue;
+            const raw = self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 1)) catch {
+                self.allocator.free(rid);
+                continue;
+            };
+            orphans.append(self.allocator, .{ .id = rid, .data = raw }) catch {
+                self.allocator.free(rid);
+                self.allocator.free(raw);
+            };
+        }
+        for (orphans.items) |it| {
+            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, it.data, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const arena = parsed.arena.allocator();
+            parsed.value.object.put(arena, "State", .{ .string = "interrupted" }) catch continue;
+            parsed.value.object.put(arena, "Detail", .{ .string = "Interrupted by previous daemon shutdown" }) catch {};
+            const updated = std.json.Stringify.valueAlloc(self.allocator, parsed.value, .{}) catch continue;
+            defer self.allocator.free(updated);
+            self.updateRunJson(it.id, "interrupted", updated) catch {};
+        }
+    }
+
+    pub fn updateProjectJson(self: *Store, id: []const u8, json_data: []const u8) !void {
+        const sql = "UPDATE projects SET data=? WHERE id=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindBlob(stmt.?, 1, json_data);
+        try sqlite.bindText(stmt.?, 2, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        self.cache.projects.invalidate(self.allocator);
+    }
+
+    pub fn updateThreadJson(self: *Store, id: []const u8, json_data: []const u8) !void {
+        const sql = "UPDATE threads SET data=?, summary_json=? WHERE id=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindBlob(stmt.?, 1, json_data);
+        try sqlite.bindBlob(stmt.?, 2, json_data);
+        try sqlite.bindText(stmt.?, 3, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        self.cache.threads.invalidate(self.allocator);
+    }
+
+    pub fn updateRunJson(self: *Store, id: []const u8, state: []const u8, json_data: []const u8) !void {
+        const sql = "UPDATE runs SET state=?, data=?, summary_json=? WHERE id=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, state);
+        try sqlite.bindBlob(stmt.?, 2, json_data);
+        try sqlite.bindBlob(stmt.?, 3, json_data);
+        try sqlite.bindText(stmt.?, 4, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        self.cache.runs.invalidate(self.allocator);
+    }
+
+    pub fn upsertRunUsage(
+        self: *Store,
+        run_id: []const u8,
+        thread_id: []const u8,
+        runtime: []const u8,
+        model: []const u8,
+        day_key: []const u8,
+        total_tokens: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+        duration_ms: i64,
+        tokens_per_sec: f64,
+        raw_text: []const u8,
+    ) !void {
+        if (run_id.len == 0 or thread_id.len == 0) return;
+        const sql =
+            \\INSERT OR REPLACE INTO run_usage(
+            \\  run_id, thread_id, runtime, model, day_key,
+            \\  total_tokens, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            \\  duration_ms, tokens_per_sec, raw_text
+            \\) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, run_id);
+        try sqlite.bindText(stmt.?, 2, thread_id);
+        try sqlite.bindText(stmt.?, 3, runtime);
+        try sqlite.bindText(stmt.?, 4, model);
+        try sqlite.bindText(stmt.?, 5, day_key);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 6, total_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 7, input_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 8, output_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 9, cache_read_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 10, cache_write_tokens);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 11, duration_ms);
+        _ = sqlite.sqlite3_bind_double(stmt.?, 12, tokens_per_sec);
+        try sqlite.bindText(stmt.?, 13, raw_text);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    fn latestRunUsageEntryJsonAlloc(self: *Store, thread_id: []const u8, anchor_seq: i64) ?[]u8 {
+        const sql = "SELECT run_id, raw_text FROM run_usage WHERE thread_id=? AND raw_text<>'' ORDER BY rowid DESC LIMIT 1";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK or stmt == null) return null;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        sqlite.bindText(stmt.?, 1, thread_id) catch return null;
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return null;
+        const rid = sqlite.columnSlice(stmt.?, 0);
+        const raw_text = sqlite.columnSlice(stmt.?, 1);
+        if (raw_text.len == 0) return null;
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(self.allocator);
+        var f = true;
+        rb.beginObject(self.allocator) catch return null;
+        rb.fieldInt(self.allocator, &f, "Seq", anchor_seq) catch return null;
+        var id_buf: [96]u8 = undefined;
+        const eid = std.fmt.bufPrint(&id_buf, "{s}-usage-ctx", .{if (rid.len > 0) rid else thread_id}) catch "usage-ctx";
+        rb.fieldString(self.allocator, &f, "ID", eid) catch return null;
+        if (rid.len > 0) rb.fieldString(self.allocator, &f, "RunID", rid) catch return null;
+        rb.fieldString(self.allocator, &f, "Kind", "usage") catch return null;
+        rb.fieldString(self.allocator, &f, "Title", "Usage") catch return null;
+        rb.fieldString(self.allocator, &f, "Text", raw_text) catch return null;
+        rb.fieldString(self.allocator, &f, "Status", "completed") catch return null;
+        rb.endObject(self.allocator) catch return null;
+        return rb.buf.toOwnedSlice(self.allocator) catch null;
+    }
+
+    fn execDeleteBind(self: *Store, sql: []const u8, binds: []const []const u8) void {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        for (binds, 0..) |b, i| {
+            sqlite.bindText(stmt.?, @intCast(i + 1), b) catch return;
+        }
+        _ = sqlite.sqlite3_step(stmt.?);
+    }
+
+    /// Every row a thread owns, children before parents so each statement holds under
+    /// `foreign_keys=ON`. Each statement binds the thread id once, as `?1`.
+    /// Rows of other threads that point at this thread's tasks, runs or artifacts go too.
+    /// `blobs` rows stay: they are content-addressed and shared; only the `thread_blobs` links go.
+    /// DAG history stays: an attempt or node state that used the thread loses the link instead.
+    const thread_owned_rows = [_][]const u8{
+        "DELETE FROM mailbox_notes WHERE sender_thread_id=?1 OR target_thread_id=?1 OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1)",
+        "DELETE FROM messages WHERE sender_thread_id=?1 OR target_thread_id=?1 OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1)",
+        "DELETE FROM reviews WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1) OR task_id IN (SELECT id FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1)",
+        "DELETE FROM tasks WHERE source_thread_id=?1 OR target_thread_id=?1 OR worker_thread_id=?1",
+        "DELETE FROM published_artifacts WHERE thread_id=?1 OR artifact_id IN (SELECT id FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1))",
+        "DELETE FROM artifacts WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM outbox WHERE run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM leases WHERE thread_id=?1 OR run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM run_usage WHERE thread_id=?1 OR run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "UPDATE dag_node_states SET last_run_id='' WHERE last_run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "UPDATE dag_node_attempts SET thread_id='', run_id='' WHERE thread_id=?1 OR run_id IN (SELECT id FROM runs WHERE thread_id=?1)",
+        "DELETE FROM events WHERE thread_id=?1",
+        "DELETE FROM timeline WHERE thread_id=?1",
+        "DELETE FROM timeline_chunks WHERE thread_id=?1",
+        "DELETE FROM thread_blobs WHERE thread_id=?1",
+        "DELETE FROM runs WHERE thread_id=?1",
+        "DELETE FROM threads WHERE id=?1",
+    };
+
+    /// Permanently delete one thread and every row it owns, in one transaction.
+    /// A thread with an active run is refused with `error.ThreadRunning` and stays complete.
+    /// Subagent worker threads stay: they are threads of their own in the list.
+    pub fn deleteThread(self: *Store, id: []const u8) !void {
+        try sqlite.exec(self.db, "BEGIN IMMEDIATE");
+        errdefer sqlite.exec(self.db, "ROLLBACK") catch {};
+        if (!try self.hasRow("SELECT 1 FROM threads WHERE id=?1", id)) return error.NotFound;
+        if (try self.hasRow("SELECT 1 FROM runs WHERE thread_id=?1 AND state IN ('dispatching','running','cancelling','needs_reconcile')", id))
+            return error.ThreadRunning;
+        for (thread_owned_rows) |sql| try self.stepBound(sql, id);
+        try sqlite.exec(self.db, "COMMIT");
+
+        self.cache.threads.invalidate(self.allocator);
+        self.cache.runs.invalidate(self.allocator);
+        self.cache.approvals.invalidate(self.allocator);
+        self.cache.tasks.invalidate(self.allocator);
+        self.deleteArchiveFile(id);
+    }
+
+    fn hasRow(self: *Store, sql: []const u8, id: []const u8) !bool {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        return switch (sqlite.sqlite3_step(stmt.?)) {
+            sqlite.ROW => true,
+            sqlite.DONE => false,
+            else => error.SqliteStepFailed,
+        };
+    }
+
+    fn stepBound(self: *Store, sql: []const u8, id: []const u8) !void {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// The cold-tier `.karc` copy of a deleted thread's timeline (read by `readArchiveBytesAlloc`).
+    fn deleteArchiveFile(self: *Store, thread_id: []const u8) void {
+        if (self.dir.len == 0 or std.mem.eql(u8, self.dir, ":memory:") or !isSafeArchiveThreadId(thread_id)) return;
+        const fname = std.fmt.allocPrint(self.allocator, "{s}.karc", .{thread_id}) catch return;
+        defer self.allocator.free(fname);
+        const path = std.fs.path.join(self.allocator, &.{ self.dir, "archives", fname }) catch return;
+        defer self.allocator.free(path);
+        std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
+    }
+
+    /// Remove a project and all its associated threads from SQLite (never touches files on disk).
+    pub fn deleteProject(self: *Store, id: []const u8) !void {
+        const exists = try self.getProjectJsonAlloc(id);
+        if (exists) |buf| self.allocator.free(buf) else return error.NotFound;
+
+        var tids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (tids.items) |t| self.allocator.free(t);
+            tids.deinit(self.allocator);
+        }
+        const sql = "SELECT id FROM threads WHERE project_id=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
+            defer _ = sqlite.sqlite3_finalize(stmt.?);
+            sqlite.bindText(stmt.?, 1, id) catch {};
+            while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                const tid = sqlite.columnSlice(stmt.?, 0);
+                if (tid.len > 0) try tids.append(self.allocator, try self.allocator.dupe(u8, tid));
+            }
+        }
+        for (tids.items) |tid| {
+            self.deleteThread(tid) catch {};
+        }
+        self.execDeleteBind("DELETE FROM projects WHERE id=?", &.{id});
+        self.cache.projects.invalidate(self.allocator);
+    }
+
+    /// Find an existing unstarted empty thread (0 runs, 0 timeline entries, empty ProviderID/Draft)
+    /// for a project so repeated "New session" clicks do not accumulate ghost placeholder rows.
+    pub fn findReusableEmptyThreadJsonAlloc(self: *Store, project_id: []const u8) !?[]u8 {
+        const sql =
+            \\SELECT t.data FROM threads t
+            \\WHERE t.project_id=?
+            \\  AND COALESCE(json_extract(t.data,'$.ProviderID'),'')=''
+            \\  AND COALESCE(json_extract(t.data,'$.Draft'),'')=''
+            \\  AND COALESCE(json_extract(t.data,'$.Archived'),0)=0
+            \\  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.thread_id=t.id)
+            \\  AND NOT EXISTS (SELECT 1 FROM timeline tl WHERE tl.thread_id=t.id)
+            \\  AND NOT EXISTS (SELECT 1 FROM timeline_chunks tc WHERE tc.thread_id=t.id)
+            \\ORDER BY t.ordinal DESC LIMIT 1
+        ;
+        return self.querySingleBlobAlloc(sql, project_id);
+    }
+
+    /// Sweep orphan unstarted empty placeholder threads on daemon startup (0 runs, 0 timeline,
+    /// no ProviderID, no Draft, not archived) so aborted/uncreated sessions never linger forever.
+    pub fn pruneUnstartedThreads(self: *Store) void {
+        var tids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (tids.items) |t| self.allocator.free(t);
+            tids.deinit(self.allocator);
+        }
+        const sql =
+            \\SELECT t.id FROM threads t
+            \\WHERE COALESCE(json_extract(t.data,'$.ProviderID'),'')=''
+            \\  AND COALESCE(json_extract(t.data,'$.Draft'),'')=''
+            \\  AND COALESCE(json_extract(t.data,'$.Archived'),0)=0
+            \\  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.thread_id=t.id)
+            \\  AND NOT EXISTS (SELECT 1 FROM timeline tl WHERE tl.thread_id=t.id)
+            \\  AND NOT EXISTS (SELECT 1 FROM timeline_chunks tc WHERE tc.thread_id=t.id)
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+            const tid = sqlite.columnSlice(stmt.?, 0);
+            if (tid.len > 0) tids.append(self.allocator, self.allocator.dupe(u8, tid) catch continue) catch {};
+        }
+        for (tids.items) |tid| {
+            self.deleteThread(tid) catch {};
+        }
+    }
+
+    /// Idempotent command receipt lookup. Returns null if command ID has not executed yet.
+    pub fn lookupCommandReceipt(self: *Store, id: []const u8, fingerprint: []const u8) !?[]u8 {
+        const sql = "SELECT fingerprint, result FROM commands WHERE id=?";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return null;
+        const fp = sqlite.columnSlice(stmt.?, 0);
+        if (!std.mem.eql(u8, fp, fingerprint)) return error.CommandConflict;
+        return try self.allocator.dupe(u8, sqlite.columnSlice(stmt.?, 1));
+    }
+
+    pub fn saveCommandReceipt(self: *Store, id: []const u8, fingerprint: []const u8, result: []const u8) !void {
+        const sql = "INSERT OR IGNORE INTO commands(id,fingerprint,result) VALUES(?,?,?)";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, id);
+        try sqlite.bindText(stmt.?, 2, fingerprint);
+        try sqlite.bindBlob(stmt.?, 3, result);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    // ── Cached 6-Domain Segment Readers (Zero Unmarshal / Zero Reflect) ──────
+
+    pub fn cachedProjects(self: *Store) ![]const u8 {
+        if (!self.cache.projects.valid) {
+            self.cache.projects.bytes = try self.queryRawJsonArray(
+                "SELECT data FROM projects WHERE id!='__dag_headless__' ORDER BY path",
+                &.{},
+            );
+            self.cache.projects.valid = true;
+        }
+        return self.cache.projects.bytes;
+    }
+
+    /// Read up to `max_parts` user `"input"` messages from a thread's timeline in chronological order,
+    /// joined by `\n` (matching Go `backend/internal/app/title.go:278-289`).
+    pub fn queryFirstUserInputsAlloc(self: *Store, thread_id: []const u8, max_parts: usize) ![]u8 {
+        if (thread_id.len == 0 or max_parts == 0) return self.allocator.dupe(u8, "");
+        const sql =
+            \\SELECT COALESCE(json_extract(CAST(data AS TEXT),'$.Text'),'')
+            \\FROM timeline
+            \\WHERE thread_id=?
+            \\  AND COALESCE(json_extract(CAST(data AS TEXT),'$.Kind'),'')='input'
+            \\ORDER BY seq ASC
+            \\LIMIT 16
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(self.allocator);
+        var count: usize = 0;
+        while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW and count < max_parts) {
+            const raw = sqlite.columnSlice(stmt.?, 0);
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            if (count > 0) try buf.append(self.allocator, '\n');
+            try buf.appendSlice(self.allocator, trimmed);
+            count += 1;
+        }
+        return buf.toOwnedSlice(self.allocator);
+    }
+
+    pub fn cachedThreads(self: *Store) ![]const u8 {
+        if (!self.cache.threads.valid) {
+            // Matches Go `backend/internal/store/queries.go:432-435`
+            self.cache.threads.bytes = try self.queryRawJsonArray(
+                \\SELECT COALESCE(t.summary_json, t.data) FROM threads t
+                \\WHERE COALESCE(json_extract(CAST(t.data AS TEXT),'$.Role'),'') NOT IN ('dag-node','dag-node-readonly')
+                \\ORDER BY t.ordinal DESC
+            ,
+                &.{},
+            );
+            self.cache.threads.valid = true;
+        }
+        return self.cache.threads.bytes;
+    }
+
+    pub fn cachedRuns(self: *Store) ![]const u8 {
+        if (!self.cache.runs.valid) {
+            self.cache.runs.bytes = try self.queryRawJsonArray(
+                \\SELECT CASE WHEN state='queued' THEN data ELSE COALESCE(summary_json, data) END FROM runs
+                \\WHERE state IN ('dispatching','running','cancelling','needs_reconcile','queued')
+                \\   OR id IN (SELECT id FROM runs ORDER BY ordinal DESC LIMIT 256)
+                \\ORDER BY ordinal DESC
+            ,
+                &.{},
+            );
+            self.cache.runs.valid = true;
+        }
+        return self.cache.runs.bytes;
+    }
+
+    pub fn cachedApprovals(self: *Store) ![]const u8 {
+        if (!self.cache.approvals.valid) {
+            self.cache.approvals.bytes = try self.queryRawJsonArray(
+                "SELECT data FROM approvals WHERE state='pending' ORDER BY id",
+                &.{},
+            );
+            self.cache.approvals.valid = true;
+        }
+        return self.cache.approvals.bytes;
+    }
+
+    pub fn cachedTasks(self: *Store) ![]const u8 {
+        if (!self.cache.tasks.valid) {
+            self.cache.tasks.bytes = try self.queryRawJsonArray(
+                "SELECT COALESCE(summary_json, data) FROM tasks ORDER BY ordinal DESC LIMIT 64",
+                &.{},
+            );
+            self.cache.tasks.valid = true;
+        }
+        return self.cache.tasks.bytes;
+    }
+
+    pub const TimelinePage = struct {
+        entries_json: []u8,
+        has_older: bool,
+    };
+
+    const RawTimelineItem = struct {
+        id: []u8,
+        seq: i64,
+        raw: []u8,
+        from_hot: bool,
+    };
+
+    fn deinitRawTimelineItems(a: Allocator, list: *std.ArrayList(RawTimelineItem)) void {
+        for (list.items) |it| {
+            a.free(it.id);
+            a.free(it.raw);
+        }
+        list.deinit(a);
+    }
+
+    fn lessBySeq(_: void, lhs: RawTimelineItem, rhs: RawTimelineItem) bool {
+        if (lhs.seq != rhs.seq) return lhs.seq < rhs.seq;
+        return std.mem.order(u8, lhs.id, rhs.id) == .lt;
+    }
+
+    fn parseEntryMeta(a: Allocator, raw: []const u8) struct { id: []u8, seq: i64 } {
+        const Meta = struct { ID: []const u8 = "", Seq: i64 = 0 };
+        if (std.json.parseFromSlice(Meta, a, raw, .{ .ignore_unknown_fields = true })) |parsed| {
+            defer parsed.deinit();
+            return .{ .id = a.dupe(u8, parsed.value.ID) catch &.{}, .seq = parsed.value.Seq };
+        } else |_| {}
+        return .{ .id = &.{}, .seq = 0 };
+    }
+
+    fn appendChunkLines(
+        a: Allocator,
+        out: *std.ArrayList(RawTimelineItem),
+        codec: []const u8,
+        payload: []const u8,
+        after_seq: i64,
+        before_seq: i64,
+    ) !usize {
+        if (payload.len == 0) return 0;
+        const decoded: []u8 = if (std.mem.eql(u8, codec, "zstd"))
+            c_libs.zstd.decompressAlloc(a, payload, 32 << 20) catch return 0
+        else if (codec.len == 0 or std.mem.eql(u8, codec, "raw") or std.mem.eql(u8, codec, "none"))
+            try a.dupe(u8, payload)
+        else
+            return 0;
+        defer a.free(decoded);
+
+        var added: usize = 0;
+        var lines = std.mem.splitScalar(u8, decoded, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \r\t");
+            if (trimmed.len < 2 or trimmed[0] != '{') continue;
+            const meta = parseEntryMeta(a, trimmed);
+            if (meta.seq <= after_seq or meta.seq >= before_seq) {
+                if (meta.id.len > 0) a.free(meta.id);
+                continue;
+            }
+            const raw_dup = a.dupe(u8, trimmed) catch {
+                if (meta.id.len > 0) a.free(meta.id);
+                return error.OutOfMemory;
+            };
+            out.append(a, .{
+                .id = meta.id,
+                .seq = meta.seq,
+                .raw = raw_dup,
+                .from_hot = false,
+            }) catch {
+                if (meta.id.len > 0) a.free(meta.id);
+                a.free(raw_dup);
+                return error.OutOfMemory;
+            };
+            added += 1;
+        }
+        return added;
+    }
+
+    /// Query chronological timeline page merging BOTH hot `timeline` rows and warm-tier
+    /// `timeline_chunks` (zstd/raw NDJSON), deduplicating by `ID` (hot wins).
+    pub fn queryThreadTimelinePageAlloc(
+        self: *Store,
+        thread_id: []const u8,
+        after_seq: i64,
+        before_seq: i64,
+        limit_in: i64,
+    ) !TimelinePage {
+        const a = self.allocator;
+        if (thread_id.len == 0) return .{ .entries_json = try a.dupe(u8, "[]"), .has_older = false };
+        const limit: usize = @intCast(@max(1, @min(limit_in, 1000)));
+        const upper: i64 = if (before_seq > 0) before_seq else std.math.maxInt(i64);
+
+        var items: std.ArrayList(RawTimelineItem) = .empty;
+        defer deinitRawTimelineItems(a, &items);
+
+        // 1. Hot rows from `timeline`
+        {
+            const sql = if (after_seq > 0)
+                "SELECT id, seq, data FROM timeline WHERE thread_id=? AND seq>? ORDER BY seq ASC LIMIT ?"
+            else
+                "SELECT id, seq, data FROM timeline WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+            defer _ = sqlite.sqlite3_finalize(stmt.?);
+            try sqlite.bindText(stmt.?, 1, thread_id);
+            if (after_seq > 0) {
+                _ = sqlite.sqlite3_bind_int64(stmt.?, 2, after_seq);
+                _ = sqlite.sqlite3_bind_int64(stmt.?, 3, @intCast(limit));
+            } else {
+                _ = sqlite.sqlite3_bind_int64(stmt.?, 2, upper);
+                _ = sqlite.sqlite3_bind_int64(stmt.?, 3, @intCast(limit + 1));
+            }
+            while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                const raw_id = sqlite.columnSlice(stmt.?, 0);
+                const seq = sqlite.sqlite3_column_int64(stmt.?, 1);
+                const raw_data = sqlite.columnSlice(stmt.?, 2);
+                if (raw_data.len == 0) continue;
+                const id_dup = try a.dupe(u8, raw_id);
+                errdefer a.free(id_dup);
+                const data_dup = try a.dupe(u8, raw_data);
+                errdefer a.free(data_dup);
+                try items.append(a, .{ .id = id_dup, .seq = seq, .raw = data_dup, .from_hot = true });
+            }
+        }
+
+        // 2. Warm chunks from `timeline_chunks` (compacted runs in shared/warm DBs)
+        var has_older_chunks = false;
+        {
+            const sql = if (after_seq > 0)
+                "SELECT codec, payload FROM timeline_chunks WHERE thread_id=? AND max_seq>? ORDER BY min_seq ASC"
+            else
+                "SELECT codec, payload FROM timeline_chunks WHERE thread_id=? AND min_seq<? ORDER BY max_seq DESC";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                sqlite.bindText(stmt.?, 1, thread_id) catch {};
+                _ = sqlite.sqlite3_bind_int64(stmt.?, 2, if (after_seq > 0) after_seq else upper);
+                var chunk_entries: usize = 0;
+                while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    if (after_seq <= 0 and chunk_entries >= limit + 1) {
+                        has_older_chunks = true;
+                        break;
+                    }
+                    const codec = sqlite.columnSlice(stmt.?, 0);
+                    const payload = sqlite.columnSlice(stmt.?, 1);
+                    chunk_entries += try appendChunkLines(a, &items, codec, payload, if (after_seq > 0) after_seq else std.math.minInt(i64), upper);
+                }
+            }
+        }
+
+        // 2b. Cold-tier `.karc` seekable archive (auto-archived threads on disk)
+        if (items.items.len < limit + 1) {
+            if (self.readArchiveBytesAlloc(thread_id)) |karc_bytes| {
+                defer a.free(karc_bytes);
+                const lower = if (after_seq > 0) after_seq else std.math.minInt(i64);
+                if (archive.decodeRangeAlloc(a, karc_bytes, lower, upper)) |arch_lines_val| {
+                    var arch_lines = arch_lines_val;
+                    defer {
+                        for (arch_lines.items) |line| a.free(line);
+                        arch_lines.deinit(a);
+                    }
+                    for (arch_lines.items) |line| {
+                        const trimmed = std.mem.trim(u8, line, " \r\t");
+                        if (trimmed.len < 2 or trimmed[0] != '{') continue;
+                        const meta = parseEntryMeta(a, trimmed);
+                        if (meta.seq <= lower or meta.seq >= upper) {
+                            if (meta.id.len > 0) a.free(meta.id);
+                            continue;
+                        }
+                        const raw_dup = a.dupe(u8, trimmed) catch {
+                            if (meta.id.len > 0) a.free(meta.id);
+                            return error.OutOfMemory;
+                        };
+                        items.append(a, .{
+                            .id = meta.id,
+                            .seq = meta.seq,
+                            .raw = raw_dup,
+                            .from_hot = false,
+                        }) catch {
+                            if (meta.id.len > 0) a.free(meta.id);
+                            a.free(raw_dup);
+                            return error.OutOfMemory;
+                        };
+                    }
+                } else |_| {}
+            }
+        }
+
+        // 3. Deduplicate by ID (prefer hot rows over warm/archive rows) and sort chronologically.
+        var by_id: std.StringHashMapUnmanaged(usize) = .empty;
+        defer by_id.deinit(a);
+        var deduped: std.ArrayList(RawTimelineItem) = .empty;
+        defer deduped.deinit(a); // borrows slices owned by `items`
+        for (items.items) |it| {
+            if (it.id.len == 0) {
+                try deduped.append(a, it);
+                continue;
+            }
+            if (by_id.get(it.id)) |idx| {
+                if (it.from_hot and !deduped.items[idx].from_hot) {
+                    deduped.items[idx] = it;
+                }
+            } else {
+                try by_id.put(a, it.id, deduped.items.len);
+                try deduped.append(a, it);
+            }
+        }
+        std.mem.sort(RawTimelineItem, deduped.items, {}, lessBySeq);
+
+        var has_older = false;
+        var view = deduped.items;
+        if (after_seq > 0) {
+            if (view.len > limit) view = view[0..limit];
+        } else {
+            if (view.len > limit) {
+                has_older = true;
+                view = view[view.len - limit ..];
+            } else if (has_older_chunks) {
+                has_older = true;
+            }
+        }
+
+        // On an initial tail snapshot (`after_seq <= 0` and `before_seq <= 0`), if the visible
+        // window scrolled past the latest `usage` entry (e.g. long tool-heavy threads or legacy
+        // compacted runs), carry forward the thread's latest `run_usage` record right after the
+        // first row (preserving `view[0].Seq` for older-history pagination) so context % stays live.
+        var fallback_usage_raw: ?[]u8 = null;
+        defer if (fallback_usage_raw) |u| a.free(u);
+        if (after_seq <= 0 and before_seq <= 0 and view.len > 0) {
+            const has_usage_in_view = for (view) |it| {
+                if (std.mem.indexOf(u8, it.raw, "\"Kind\":\"usage\"") != null) break true;
+            } else false;
+            if (!has_usage_in_view) {
+                fallback_usage_raw = self.latestRunUsageEntryJsonAlloc(thread_id, view[0].seq);
+            }
+        }
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        try rb.beginArray(a);
+        var first = true;
+        for (view, 0..) |it, idx| {
+            try rb.appendArrayRawItem(a, &first, it.raw);
+            if (idx == 0) {
+                if (fallback_usage_raw) |u_raw| try rb.appendArrayRawItem(a, &first, u_raw);
+            }
+        }
+        try rb.endArray(a);
+        return .{ .entries_json = try rb.buf.toOwnedSlice(a), .has_older = has_older };
+    }
+
+    pub fn queryThreadTimelineRaw(self: *Store, thread_id: []const u8, after_seq: i64, limit: i64) ![]u8 {
+        const page = try self.queryThreadTimelinePageAlloc(thread_id, after_seq, 0, limit);
+        return page.entries_json;
+    }
+
+    /// A client cursor further behind than this gets a full page (Go deltaPageCap).
+    const delta_page_cap: i64 = 1000;
+
+    /// Timeline rows of `thread_id` that events after the event seq `cursor` changed,
+    /// as a JSON array. Null when one of those events has no entry (a run or thread
+    /// lifecycle change, a removal): then only a full page is correct. DraftSaved and
+    /// QuotaUpdated never touch the timeline, so they keep the delta.
+    pub fn changedTimelineEntriesAlloc(self: *Store, thread_id: []const u8, cursor: i64) !?[]u8 {
+        if (thread_id.len == 0) return null;
+        {
+            const sql = "SELECT EXISTS(SELECT 1 FROM events WHERE seq>? AND (thread_id=? OR thread_id='') AND entry_seq IS NULL AND kind NOT IN ('DraftSaved','QuotaUpdated'))";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+            defer _ = sqlite.sqlite3_finalize(stmt.?);
+            _ = sqlite.sqlite3_bind_int64(stmt.?, 1, cursor);
+            try sqlite.bindText(stmt.?, 2, thread_id);
+            if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return error.SqliteStepFailed;
+            if (sqlite.sqlite3_column_int64(stmt.?, 0) != 0) return null;
+        }
+        const sql = "SELECT data FROM timeline WHERE thread_id=? AND seq IN (SELECT CASE WHEN entry_seq=0 THEN seq ELSE entry_seq END FROM events WHERE seq>? AND thread_id=?) ORDER BY seq";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 2, cursor);
+        try sqlite.bindText(stmt.?, 3, thread_id);
+        const a = self.allocator;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.append(a, '[');
+        var first = true;
+        while (true) {
+            const rc = sqlite.sqlite3_step(stmt.?);
+            if (rc == sqlite.DONE) break;
+            if (rc != sqlite.ROW) return error.SqliteStepFailed;
+            if (!first) try out.append(a, ',');
+            first = false;
+            try out.appendSlice(a, sqlite.columnSlice(stmt.?, 0));
+        }
+        try out.append(a, ']');
+        return try out.toOwnedSlice(a);
+    }
+
+    /// Assemble full v1 JSON Snapshot straight from cached raw byte segments (0 Unmarshal / 0 reflect Marshal!).
+    /// `cursor` is the CutoffSeq of the last snapshot that the client applied for this
+    /// thread (TimelineCursors), or 0. With a recent cursor the timeline is a delta.
+    pub fn buildSnapshotV1JsonAlloc(self: *Store, thread_id: []const u8, after_seq: i64, cursor: i64) ![]u8 {
+        const cutoff = try self.maxEventSeq();
+        const projects = try self.cachedProjects();
+        const threads = try self.cachedThreads();
+        const runs = try self.cachedRuns();
+        const approvals = try self.cachedApprovals();
+        const tasks = try self.cachedTasks();
+        const use_cursor = after_seq == 0 and cursor > 0 and cursor <= cutoff and cutoff - cursor <= delta_page_cap;
+        const delta = if (use_cursor) try self.changedTimelineEntriesAlloc(thread_id, cursor) else null;
+        const page: TimelinePage = if (delta) |entries|
+            .{ .entries_json = entries, .has_older = false }
+        else
+            try self.queryThreadTimelinePageAlloc(thread_id, after_seq, 0, 240);
+        defer self.allocator.free(page.entries_json);
+
+        self.rb.reset(self.allocator);
+        var first = true;
+        try self.rb.beginObject(self.allocator);
+        try self.rb.fieldInt(self.allocator, &first, "CutoffSeq", cutoff);
+        try self.rb.fieldInt(self.allocator, &first, "BrowserRevision", self.cache.browser_rev);
+        try self.rb.fieldRaw(self.allocator, &first, "Projects", projects);
+        try self.rb.fieldRaw(self.allocator, &first, "Threads", threads);
+        try self.rb.fieldRaw(self.allocator, &first, "Runs", runs);
+        try self.rb.fieldRaw(self.allocator, &first, "Timeline", page.entries_json);
+        try self.rb.fieldBool(self.allocator, &first, "TimelineDelta", after_seq > 0 or delta != null);
+        try self.rb.fieldRaw(self.allocator, &first, "Approvals", approvals);
+        try self.rb.fieldBool(self.allocator, &first, "HasOlder", page.has_older);
+        try self.rb.fieldRaw(self.allocator, &first, "Tasks", tasks);
+        try self.rb.endObject(self.allocator);
+        return self.allocator.dupe(u8, self.rb.bytes());
+    }
+
+    /// Assemble v2 `RawSegments` binary payload: skips any domain whose rev matches `known_revs`!
+    pub fn buildSnapshotV2SegmentsAlloc(self: *Store, thread_id: []const u8, after_seq: i64, known_revs: [6]u64) ![]u8 {
+        const cutoff = try self.maxEventSeq();
+        var enc: shared.frame.RawSegmentsEncoder = .{};
+        defer enc.deinit(self.allocator);
+        try enc.begin(self.allocator, cutoff, self.cache.browser_rev);
+
+        if (known_revs[0] != self.cache.projects.rev) {
+            try enc.addSegment(self.allocator, .{ .domain = .projects, .rev = self.cache.projects.rev, .bytes = try self.cachedProjects() });
+        }
+        if (known_revs[1] != self.cache.threads.rev) {
+            try enc.addSegment(self.allocator, .{ .domain = .threads, .rev = self.cache.threads.rev, .bytes = try self.cachedThreads() });
+        }
+        if (known_revs[2] != self.cache.runs.rev) {
+            try enc.addSegment(self.allocator, .{ .domain = .runs, .rev = self.cache.runs.rev, .bytes = try self.cachedRuns() });
+        }
+        if (known_revs[3] != self.cache.approvals.rev) {
+            try enc.addSegment(self.allocator, .{ .domain = .approvals, .rev = self.cache.approvals.rev, .bytes = try self.cachedApprovals() });
+        }
+        if (known_revs[4] != self.cache.tasks.rev) {
+            try enc.addSegment(self.allocator, .{ .domain = .tasks, .rev = self.cache.tasks.rev, .bytes = try self.cachedTasks() });
+        }
+        if (thread_id.len > 0) {
+            const page = try self.queryThreadTimelinePageAlloc(thread_id, after_seq, 0, 240);
+            defer self.allocator.free(page.entries_json);
+            try enc.addSegment(self.allocator, .{
+                .domain = .timeline,
+                .flags = .{ .delta = after_seq > 0, .has_older = page.has_older },
+                .rev = @intCast(@max(0, cutoff)),
+                .bytes = page.entries_json,
+            });
+        }
+        return self.allocator.dupe(u8, enc.finish());
+    }
+
+    pub fn queryEventsRawJsonAlloc(self: *Store, after: i64) ![]u8 {
+        const sql = "SELECT seq,event_id,kind,source,thread_id,run_id,epoch,at,schema_version FROM events WHERE seq>? ORDER BY seq LIMIT 256";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 1, after);
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(self.allocator);
+        try rb.beginArray(self.allocator);
+        var af = true;
+        while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+            if (!af) try rb.appendByte(self.allocator, ',') else af = false;
+            var f = true;
+            try rb.beginObject(self.allocator);
+            try rb.fieldInt(self.allocator, &f, "seq", sqlite.sqlite3_column_int64(stmt.?, 0));
+            try rb.fieldString(self.allocator, &f, "event_id", sqlite.columnSlice(stmt.?, 1));
+            try rb.fieldString(self.allocator, &f, "kind", sqlite.columnSlice(stmt.?, 2));
+            try rb.fieldString(self.allocator, &f, "source", sqlite.columnSlice(stmt.?, 3));
+            try rb.fieldString(self.allocator, &f, "thread_id", sqlite.columnSlice(stmt.?, 4));
+            try rb.fieldString(self.allocator, &f, "run_id", sqlite.columnSlice(stmt.?, 5));
+            try rb.fieldInt(self.allocator, &f, "execution_epoch", sqlite.sqlite3_column_int64(stmt.?, 6));
+            try rb.fieldString(self.allocator, &f, "timestamp", sqlite.columnSlice(stmt.?, 7));
+            try rb.fieldInt(self.allocator, &f, "schema_version", sqlite.sqlite3_column_int64(stmt.?, 8));
+            try rb.endObject(self.allocator);
+        }
+        try rb.endArray(self.allocator);
+        return rb.buf.toOwnedSlice(self.allocator);
+    }
+
+    /// Resolve a workspace directory path from thread worktree or project path in SQLite.
+    pub fn resolveWorkspaceDirAlloc(self: *Store, project_id: []const u8, thread_id: []const u8) !?[]u8 {
+        var pid_owned: ?[]u8 = null;
+        defer if (pid_owned) |p| self.allocator.free(p);
+        var pid = project_id;
+
+        if (thread_id.len > 0) {
+            const sql = "SELECT COALESCE(worktree,''), COALESCE(project_id,'') FROM threads WHERE id=? LIMIT 1";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                try sqlite.bindText(stmt.?, 1, thread_id);
+                if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    const wt = sqlite.columnSlice(stmt.?, 0);
+                    if (wt.len > 0) return try self.allocator.dupe(u8, wt);
+                    const tpid = sqlite.columnSlice(stmt.?, 1);
+                    if (pid.len == 0 and tpid.len > 0) {
+                        pid_owned = try self.allocator.dupe(u8, tpid);
+                        pid = pid_owned.?;
+                    }
+                }
+            }
+        }
+
+        if (pid.len > 0) {
+            const sql = "SELECT COALESCE(path,'') FROM projects WHERE id=? LIMIT 1";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                try sqlite.bindText(stmt.?, 1, pid);
+                if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    const p = sqlite.columnSlice(stmt.?, 0);
+                    if (p.len > 0) return try self.allocator.dupe(u8, p);
+                }
+            }
+        }
+        return null;
+    }
+
+    fn queryScalarI64(self: *Store, sql: []const u8) i64 {
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return 0;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) return sqlite.sqlite3_column_int64(stmt.?, 0);
+        return 0;
+    }
+
+    pub fn queryUsageStatsJsonAlloc(self: *Store) ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        const projects_count = self.queryScalarI64("SELECT COUNT(*) FROM projects WHERE id!='__dag_headless__'");
+
+        const now_sec = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
+        const today_lt = UsageLocalTime.from(now_sec) orelse UsageLocalTime{
+            .second = 0,
+            .minute = 0,
+            .hour = 0,
+            .day = 1,
+            .month = 0,
+            .year = 126,
+            .weekday = 4,
+            .yearday = 0,
+            .dst = 0,
+            .offset = 0,
+            .zone = null,
+        };
+        const today_civil = daysFromCivil(today_lt.year + 1900, @intCast(today_lt.month + 1), @intCast(today_lt.day));
+        const start_civil = today_civil - 29;
+
+        const DayBucket = struct {
+            date: [10]u8 = undefined,
+            turns: i64 = 0,
+            total_tokens: i64 = 0,
+            input_tokens: i64 = 0,
+            output_tokens: i64 = 0,
+            cache_read_tokens: i64 = 0,
+            cache_write_tokens: i64 = 0,
+        };
+        var daily: [30]DayBucket = @splat(.{});
+        var day_index: std.StringHashMapUnmanaged(usize) = .empty;
+        for (0..30) |i| {
+            const c = civilFromDays(start_civil + @as(i64, @intCast(i)));
+            _ = std.fmt.bufPrint(&daily[i].date, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(@max(0, c.y))), c.m, c.d }) catch {};
+            try day_index.put(tmp, daily[i].date[0..10], i);
+        }
+
+        var hourly_turns: [24]i64 = @splat(0);
+        var weekday_turns: [7]i64 = @splat(0);
+
+        const ThreadMeta = struct {
+            runtime: []const u8,
+            model: []const u8,
+            project_id: []const u8,
+        };
+        var thread_map: std.StringHashMapUnmanaged(ThreadMeta) = .empty;
+
+        const RtAccum = struct {
+            runtime: []const u8,
+            threads: i64 = 0,
+            turns: i64 = 0,
+            total_tokens: i64 = 0,
+            input_tokens: i64 = 0,
+            output_tokens: i64 = 0,
+            cache_read_tokens: i64 = 0,
+            cache_write_tokens: i64 = 0,
+            speed_sum: f64 = 0,
+            speed_count: usize = 0,
+            dur_ms: i64 = 0,
+        };
+        var rt_map: std.StringHashMapUnmanaged(*RtAccum) = .empty;
+        const canonical_rts = [_][]const u8{ "codex", "claude", "agy", "pi", "dim" };
+        for (canonical_rts) |cid| {
+            const slot = try tmp.create(RtAccum);
+            slot.* = .{ .runtime = cid };
+            try rt_map.put(tmp, cid, slot);
+        }
+
+        const ProjAccum = struct {
+            project_id: []const u8,
+            threads: i64 = 0,
+            turns: i64 = 0,
+            total_tokens: i64 = 0,
+        };
+        var proj_map: std.StringHashMapUnmanaged(*ProjAccum) = .empty;
+
+        const ModelAccum = struct {
+            runtime: []const u8,
+            model: []const u8,
+            turns: i64 = 0,
+            total_tokens: i64 = 0,
+            input_tokens: i64 = 0,
+            output_tokens: i64 = 0,
+            cache_read_tokens: i64 = 0,
+            cache_write_tokens: i64 = 0,
+            speed_sum: f64 = 0,
+            speed_count: usize = 0,
+            dur_ms: i64 = 0,
+        };
+        var model_map: std.StringHashMapUnmanaged(*ModelAccum) = .empty;
+
+        const ensureRt = struct {
+            fn run(alloc: Allocator, map: *std.StringHashMapUnmanaged(*RtAccum), raw: []const u8) !*RtAccum {
+                const tr = std.mem.trim(u8, raw, " \t\r\n");
+                const key = if (tr.len > 0) try std.ascii.allocLowerString(alloc, tr) else "unknown";
+                if (map.get(key)) |existing| return existing;
+                const slot = try alloc.create(RtAccum);
+                slot.* = .{ .runtime = key };
+                try map.put(alloc, key, slot);
+                return slot;
+            }
+        }.run;
+
+        const ensureProj = struct {
+            fn run(alloc: Allocator, map: *std.StringHashMapUnmanaged(*ProjAccum), pid: []const u8) !?*ProjAccum {
+                if (pid.len == 0 or std.mem.eql(u8, pid, "__dag_headless__")) return null;
+                if (map.get(pid)) |existing| return existing;
+                const key = try alloc.dupe(u8, pid);
+                const slot = try alloc.create(ProjAccum);
+                slot.* = .{ .project_id = key };
+                try map.put(alloc, key, slot);
+                return slot;
+            }
+        }.run;
+
+        const ensureModel = struct {
+            fn run(alloc: Allocator, map: *std.StringHashMapUnmanaged(*ModelAccum), rt: []const u8, model_raw: []const u8) !?*ModelAccum {
+                const trimmed = std.mem.trim(u8, model_raw, " \t\r\n");
+                if (trimmed.len == 0) return null;
+                const lower_m = try std.ascii.allocLowerString(alloc, trimmed);
+                const key = try std.fmt.allocPrint(alloc, "{s}\x00{s}", .{ rt, lower_m });
+                if (map.get(key)) |existing| return existing;
+                const slot = try alloc.create(ModelAccum);
+                slot.* = .{ .runtime = rt, .model = try alloc.dupe(u8, trimmed) };
+                try map.put(alloc, key, slot);
+                return slot;
+            }
+        }.run;
+
+        var threads_count: i64 = 0;
+        {
+            const sql = "SELECT id, project_id, COALESCE(json_extract(CAST(data AS TEXT),'$.Runtime'),''), COALESCE(json_extract(CAST(data AS TEXT),'$.Model'),'') FROM threads";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK and stmt != null) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    threads_count += 1;
+                    const tid = try tmp.dupe(u8, sqlite.columnSlice(stmt.?, 0));
+                    const pid = try tmp.dupe(u8, sqlite.columnSlice(stmt.?, 1));
+                    const rt_raw = sqlite.columnSlice(stmt.?, 2);
+                    const model_raw = sqlite.columnSlice(stmt.?, 3);
+                    const ra = try ensureRt(tmp, &rt_map, rt_raw);
+                    ra.threads += 1;
+                    if (try ensureProj(tmp, &proj_map, pid)) |ps| ps.threads += 1;
+                    try thread_map.put(tmp, tid, .{
+                        .runtime = ra.runtime,
+                        .model = try tmp.dupe(u8, std.mem.trim(u8, model_raw, " \t\r\n")),
+                        .project_id = pid,
+                    });
+                }
+            }
+        }
+
+        const RunMeta = struct {
+            thread_id: []const u8,
+            day_key: []const u8,
+            dur_ms: i64,
+        };
+        var run_map: std.StringHashMapUnmanaged(RunMeta) = .empty;
+        var completed_runs: i64 = 0;
+        var active_runs: i64 = 0;
+        var failed_runs: i64 = 0;
+        var total_duration_ms: i64 = 0;
+
+        {
+            const sql = "SELECT id, thread_id, state, COALESCE(json_extract(CAST(data AS TEXT),'$.CreatedAt'),''), COALESCE(json_extract(CAST(data AS TEXT),'$.StartedAt'),''), COALESCE(json_extract(CAST(data AS TEXT),'$.FinishedAt'),'') FROM runs";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK and stmt != null) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    const rid = try tmp.dupe(u8, sqlite.columnSlice(stmt.?, 0));
+                    const tid = try tmp.dupe(u8, sqlite.columnSlice(stmt.?, 1));
+                    const state = sqlite.columnSlice(stmt.?, 2);
+                    const created_ms = parseRfc3339Ms(sqlite.columnSlice(stmt.?, 3));
+                    const started_ms = parseRfc3339Ms(sqlite.columnSlice(stmt.?, 4));
+                    const finished_ms = parseRfc3339Ms(sqlite.columnSlice(stmt.?, 5));
+                    const ts_ms = created_ms orelse started_ms orelse finished_ms;
+
+                    var day_key: []const u8 = "";
+                    var lt_opt: ?UsageLocalTime = null;
+                    if (ts_ms) |ms| {
+                        if (UsageLocalTime.from(@divTrunc(ms, 1000))) |lt| {
+                            lt_opt = lt;
+                            var dbuf: [10]u8 = undefined;
+                            day_key = try tmp.dupe(u8, formatLocalDateBuf(lt, &dbuf));
+                        }
+                    }
+                    var dur_ms: i64 = 0;
+                    if (started_ms != null and finished_ms != null and finished_ms.? > started_ms.?) {
+                        dur_ms = finished_ms.? - started_ms.?;
+                    }
+                    try run_map.put(tmp, rid, .{ .thread_id = tid, .day_key = day_key, .dur_ms = dur_ms });
+
+                    if (std.mem.eql(u8, state, "completed")) {
+                        completed_runs += 1;
+                    } else if (std.mem.eql(u8, state, "running") or std.mem.eql(u8, state, "dispatching") or std.mem.eql(u8, state, "cancelling")) {
+                        active_runs += 1;
+                    } else if (std.mem.eql(u8, state, "failed") or std.mem.eql(u8, state, "error") or std.mem.eql(u8, state, "interrupted")) {
+                        failed_runs += 1;
+                    }
+                    if (dur_ms > 0) total_duration_ms += dur_ms;
+
+                    if (!std.mem.eql(u8, state, "queued") and !std.mem.eql(u8, state, "cancelled")) {
+                        if (day_key.len > 0) {
+                            if (day_index.get(day_key)) |idx| daily[idx].turns += 1;
+                        }
+                        if (lt_opt) |lt| {
+                            if (lt.hour >= 0 and lt.hour < 24) hourly_turns[@intCast(lt.hour)] += 1;
+                            const wd: usize = @intCast(@mod(lt.weekday + 6, 7));
+                            weekday_turns[wd] += 1;
+                        }
+                        if (thread_map.get(tid)) |tm| {
+                            const ra = try ensureRt(tmp, &rt_map, tm.runtime);
+                            ra.turns += 1;
+                            if (dur_ms > 0) ra.dur_ms += dur_ms;
+                            if (try ensureProj(tmp, &proj_map, tm.project_id)) |ps| ps.turns += 1;
+                            if (try ensureModel(tmp, &model_map, tm.runtime, tm.model)) |ma| {
+                                ma.turns += 1;
+                                if (dur_ms > 0) ma.dur_ms += dur_ms;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var total_tokens: i64 = 0;
+        var input_tokens: i64 = 0;
+        var output_tokens: i64 = 0;
+        var cache_read_tokens: i64 = 0;
+        var cache_write_tokens: i64 = 0;
+        var usage_dur_ms: i64 = 0;
+        var global_speed_sum: f64 = 0;
+        var global_speed_count: usize = 0;
+
+        {
+            const sql = "SELECT run_id, thread_id, day_key, total_tokens, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms, tokens_per_sec FROM run_usage";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK and stmt != null) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    const rid = sqlite.columnSlice(stmt.?, 0);
+                    var tid = sqlite.columnSlice(stmt.?, 1);
+                    const stored_day = sqlite.columnSlice(stmt.?, 2);
+                    var tot = sqlite.sqlite3_column_int64(stmt.?, 3);
+                    const inp = sqlite.sqlite3_column_int64(stmt.?, 4);
+                    const out_t = sqlite.sqlite3_column_int64(stmt.?, 5);
+                    const cr = sqlite.sqlite3_column_int64(stmt.?, 6);
+                    const cw = sqlite.sqlite3_column_int64(stmt.?, 7);
+                    const dms = sqlite.sqlite3_column_int64(stmt.?, 8);
+                    const tps = sqlite.sqlite3_column_double(stmt.?, 9);
+
+                    if (tot == 0 and (inp > 0 or cr > 0 or cw > 0 or out_t > 0)) {
+                        tot = inp + cr + cw + out_t;
+                    }
+                    total_tokens += tot;
+                    input_tokens += inp;
+                    output_tokens += out_t;
+                    cache_read_tokens += cr;
+                    cache_write_tokens += cw;
+                    if (dms > 0) usage_dur_ms += dms;
+                    if (tps > 0 and !std.math.isNan(tps) and !std.math.isInf(tps)) {
+                        global_speed_sum += tps;
+                        global_speed_count += 1;
+                    }
+
+                    var day_key: []const u8 = stored_day;
+                    if (rid.len > 0) {
+                        if (run_map.get(rid)) |rm| {
+                            if (tid.len == 0) tid = rm.thread_id;
+                            if (rm.day_key.len > 0) day_key = rm.day_key;
+                        }
+                    }
+                    if (day_key.len > 0) {
+                        if (day_index.get(day_key)) |idx| {
+                            daily[idx].total_tokens += tot;
+                            daily[idx].input_tokens += inp;
+                            daily[idx].output_tokens += out_t;
+                            daily[idx].cache_read_tokens += cr;
+                            daily[idx].cache_write_tokens += cw;
+                        }
+                    }
+                    if (thread_map.get(tid)) |tm| {
+                        const ra = try ensureRt(tmp, &rt_map, tm.runtime);
+                        ra.total_tokens += tot;
+                        ra.input_tokens += inp;
+                        ra.output_tokens += out_t;
+                        ra.cache_read_tokens += cr;
+                        ra.cache_write_tokens += cw;
+                        if (tps > 0 and !std.math.isNan(tps) and !std.math.isInf(tps)) {
+                            ra.speed_sum += tps;
+                            ra.speed_count += 1;
+                        }
+                        if (try ensureProj(tmp, &proj_map, tm.project_id)) |ps| ps.total_tokens += tot;
+                        if (try ensureModel(tmp, &model_map, tm.runtime, tm.model)) |ma| {
+                            ma.total_tokens += tot;
+                            ma.input_tokens += inp;
+                            ma.output_tokens += out_t;
+                            ma.cache_read_tokens += cr;
+                            ma.cache_write_tokens += cw;
+                            if (tps > 0 and !std.math.isNan(tps) and !std.math.isInf(tps)) {
+                                ma.speed_sum += tps;
+                                ma.speed_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (usage_dur_ms > total_duration_ms) total_duration_ms = usage_dur_ms;
+        var avg_tok_per_sec: f64 = 0;
+        if (global_speed_count > 0) {
+            avg_tok_per_sec = @round((global_speed_sum / @as(f64, @floatFromInt(global_speed_count))) * 10.0) / 10.0;
+        } else if (output_tokens > 0 and total_duration_ms >= 500) {
+            avg_tok_per_sec = @round((@as(f64, @floatFromInt(output_tokens)) / (@as(f64, @floatFromInt(total_duration_ms)) / 1000.0)) * 10.0) / 10.0;
+        }
+
+        // Collect sorted lists
+        var rts_out: std.ArrayList(*RtAccum) = .empty;
+        for (canonical_rts) |cid| {
+            if (rt_map.get(cid)) |ra| try rts_out.append(tmp, ra);
+        }
+        var rt_it = rt_map.iterator();
+        while (rt_it.next()) |kv| {
+            const k = kv.key_ptr.*;
+            var is_canon = false;
+            for (canonical_rts) |cid| if (std.mem.eql(u8, k, cid)) {
+                is_canon = true;
+                break;
+            };
+            const ra = kv.value_ptr.*;
+            if (!is_canon and (ra.threads > 0 or ra.turns > 0 or ra.total_tokens > 0)) {
+                try rts_out.append(tmp, ra);
+            }
+        }
+
+        var models_out: std.ArrayList(*ModelAccum) = .empty;
+        var m_it = model_map.valueIterator();
+        while (m_it.next()) |mp| {
+            if (mp.*.turns > 0 or mp.*.total_tokens > 0) try models_out.append(tmp, mp.*);
+        }
+        std.mem.sort(*ModelAccum, models_out.items, {}, struct {
+            fn lt(_: void, x: *ModelAccum, y: *ModelAccum) bool {
+                if (x.total_tokens != y.total_tokens) return x.total_tokens > y.total_tokens;
+                if (x.turns != y.turns) return x.turns > y.turns;
+                return std.mem.lessThan(u8, x.model, y.model);
+            }
+        }.lt);
+
+        var projs_out: std.ArrayList(*ProjAccum) = .empty;
+        var p_it = proj_map.valueIterator();
+        while (p_it.next()) |pp| try projs_out.append(tmp, pp.*);
+        std.mem.sort(*ProjAccum, projs_out.items, {}, struct {
+            fn lt(_: void, x: *ProjAccum, y: *ProjAccum) bool {
+                if (x.total_tokens != y.total_tokens) return x.total_tokens > y.total_tokens;
+                if (x.turns != y.turns) return x.turns > y.turns;
+                if (x.threads != y.threads) return x.threads > y.threads;
+                return std.mem.lessThan(u8, x.project_id, y.project_id);
+            }
+        }.lt);
+
+        const a = self.allocator;
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldInt(a, &f, "projects", projects_count);
+        try rb.fieldInt(a, &f, "threads", threads_count);
+        try rb.fieldInt(a, &f, "completed_runs", completed_runs);
+        try rb.fieldInt(a, &f, "active_runs", active_runs);
+        try rb.fieldInt(a, &f, "failed_runs", failed_runs);
+        try rb.fieldInt(a, &f, "total_tokens", total_tokens);
+        try rb.fieldInt(a, &f, "input_tokens", input_tokens);
+        try rb.fieldInt(a, &f, "output_tokens", output_tokens);
+        try rb.fieldInt(a, &f, "cache_read_tokens", cache_read_tokens);
+        try rb.fieldInt(a, &f, "cache_write_tokens", cache_write_tokens);
+        try rb.fieldInt(a, &f, "total_duration_ms", total_duration_ms);
+        try appendFieldF64OneDec(&rb, a, &f, "avg_tok_per_sec", avg_tok_per_sec);
+
+        try rb.fieldKey(a, &f, "daily");
+        try rb.beginArray(a);
+        for (daily, 0..) |d, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var fd = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &fd, "date", d.date[0..10]);
+            try rb.fieldInt(a, &fd, "turns", d.turns);
+            try rb.fieldInt(a, &fd, "total_tokens", d.total_tokens);
+            try rb.fieldInt(a, &fd, "input_tokens", d.input_tokens);
+            try rb.fieldInt(a, &fd, "output_tokens", d.output_tokens);
+            try rb.fieldInt(a, &fd, "cache_read_tokens", d.cache_read_tokens);
+            try rb.fieldInt(a, &fd, "cache_write_tokens", d.cache_write_tokens);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "hourly_turns");
+        try rb.beginArray(a);
+        for (hourly_turns, 0..) |hv, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var b: [24]u8 = undefined;
+            try rb.appendRaw(a, std.fmt.bufPrint(&b, "{d}", .{hv}) catch "0");
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "weekday_turns");
+        try rb.beginArray(a);
+        for (weekday_turns, 0..) |wv, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var b: [24]u8 = undefined;
+            try rb.appendRaw(a, std.fmt.bufPrint(&b, "{d}", .{wv}) catch "0");
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "by_runtime");
+        try rb.beginArray(a);
+        for (rts_out.items, 0..) |ra, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var rt_tps: f64 = 0;
+            if (ra.speed_count > 0) {
+                rt_tps = @round((ra.speed_sum / @as(f64, @floatFromInt(ra.speed_count))) * 10.0) / 10.0;
+            } else if (ra.output_tokens > 0 and ra.dur_ms >= 500) {
+                rt_tps = @round((@as(f64, @floatFromInt(ra.output_tokens)) / (@as(f64, @floatFromInt(ra.dur_ms)) / 1000.0)) * 10.0) / 10.0;
+            }
+            var fr = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &fr, "runtime", ra.runtime);
+            try rb.fieldInt(a, &fr, "threads", ra.threads);
+            try rb.fieldInt(a, &fr, "turns", ra.turns);
+            try rb.fieldInt(a, &fr, "total_tokens", ra.total_tokens);
+            try rb.fieldInt(a, &fr, "input_tokens", ra.input_tokens);
+            try rb.fieldInt(a, &fr, "output_tokens", ra.output_tokens);
+            try rb.fieldInt(a, &fr, "cache_read_tokens", ra.cache_read_tokens);
+            try rb.fieldInt(a, &fr, "cache_write_tokens", ra.cache_write_tokens);
+            try appendFieldF64OneDec(&rb, a, &fr, "avg_tok_per_sec", rt_tps);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "by_model");
+        try rb.beginArray(a);
+        for (models_out.items, 0..) |ma, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var m_tps: f64 = 0;
+            if (ma.speed_count > 0) {
+                m_tps = @round((ma.speed_sum / @as(f64, @floatFromInt(ma.speed_count))) * 10.0) / 10.0;
+            } else if (ma.output_tokens > 0 and ma.dur_ms >= 500) {
+                m_tps = @round((@as(f64, @floatFromInt(ma.output_tokens)) / (@as(f64, @floatFromInt(ma.dur_ms)) / 1000.0)) * 10.0) / 10.0;
+            }
+            var fm = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &fm, "runtime", ma.runtime);
+            try rb.fieldString(a, &fm, "model", ma.model);
+            try rb.fieldInt(a, &fm, "turns", ma.turns);
+            try rb.fieldInt(a, &fm, "total_tokens", ma.total_tokens);
+            try rb.fieldInt(a, &fm, "input_tokens", ma.input_tokens);
+            try rb.fieldInt(a, &fm, "cache_read_tokens", ma.cache_read_tokens);
+            try rb.fieldInt(a, &fm, "cache_write_tokens", ma.cache_write_tokens);
+            try appendFieldF64OneDec(&rb, a, &fm, "avg_tok_per_sec", m_tps);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        try rb.fieldKey(a, &f, "by_project");
+        try rb.beginArray(a);
+        for (projs_out.items, 0..) |ps, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            var fp = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &fp, "project_id", ps.project_id);
+            try rb.fieldInt(a, &fp, "threads", ps.threads);
+            try rb.fieldInt(a, &fp, "turns", ps.turns);
+            try rb.fieldInt(a, &fp, "total_tokens", ps.total_tokens);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        try rb.endObject(a);
+        return rb.buf.toOwnedSlice(a);
+    }
+
+    pub fn queryStorageStatsJsonAlloc(self: *Store) ![]u8 {
+        const active_threads = self.queryScalarI64("SELECT COUNT(*) FROM threads");
+        const hot_rows = self.queryScalarI64("SELECT COUNT(*) FROM timeline");
+        const ev_rows = self.queryScalarI64("SELECT COUNT(*) FROM events");
+        const cmd_rows = self.queryScalarI64("SELECT COUNT(*) FROM commands");
+        var db_bytes: i64 = 0;
+        var wal_bytes: i64 = 0;
+        if (!std.mem.eql(u8, self.dir, ":memory:")) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            if (std.fs.path.join(self.allocator, &.{ self.dir, "kephal.sqlite" })) |p| {
+                defer self.allocator.free(p);
+                if (std.Io.Dir.cwd().statFile(io, p, .{})) |st| db_bytes = @intCast(st.size) else |_| {}
+            } else |_| {}
+            if (std.fs.path.join(self.allocator, &.{ self.dir, "kephal.sqlite-wal" })) |p| {
+                defer self.allocator.free(p);
+                if (std.Io.Dir.cwd().statFile(io, p, .{})) |st| wal_bytes = @intCast(st.size) else |_| {}
+            } else |_| {}
+        }
+        return std.fmt.allocPrint(
+            self.allocator,
+            "{{\"store\":{{\"db_bytes\":{d},\"wal_bytes\":{d},\"hot_timeline_rows\":{d},\"active_threads\":{d},\"event_rows\":{d},\"command_rows\":{d}}},\"attachments_bytes\":0,\"total_managed_bytes\":{d},\"storage_config\":{{}}}}",
+            .{ db_bytes, wal_bytes, hot_rows, active_threads, ev_rows, cmd_rows, db_bytes + wal_bytes },
+        );
+    }
+};
+
+test "v1 snapshot sends a timeline delta after a cursor and a full page after a lifecycle event" {
+    const a = std.testing.allocator;
+    var st = try Store.open(a, ":memory:");
+    defer st.close();
+    try st.upsertProject("p1", "/repo", "{\"ID\":\"p1\",\"Name\":\"Kephal\",\"Path\":\"/repo\"}");
+    try st.upsertThread("t1", "p1", "/repo", 1, "warm", "", "{\"ID\":\"t1\",\"ProjectID\":\"p1\"}", "{\"ID\":\"t1\",\"ProjectID\":\"p1\"}");
+    try st.upsertTimelineEntry("e1", "t1", "r1", 1, "{\"ID\":\"e1\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"go\"}");
+    const cursor = try st.emitEvent("RunStarted", "test", "t1", "r1", 1, 1);
+    try st.upsertTimelineEntry("e2", "t1", "r1", 2, "{\"ID\":\"e2\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"hi\"}");
+    _ = try st.emitEvent("EntryUpdated", "test", "t1", "r1", 1, 2);
+    _ = try st.emitEvent("DraftSaved", "host", "t1", "", 0, null);
+
+    const delta_json = try st.buildSnapshotV1JsonAlloc("t1", 0, cursor);
+    defer a.free(delta_json);
+    const delta = try shared.protocol.parse(shared.protocol.Snapshot, a, delta_json);
+    defer delta.deinit();
+    try std.testing.expect(delta.value.TimelineDelta);
+    try std.testing.expectEqual(@as(usize, 1), delta.value.Timeline.?.len);
+    try std.testing.expectEqualStrings("e2", delta.value.Timeline.?[0].ID);
+
+    // A lifecycle event without an entry can remove rows, so the client gets a full page.
+    _ = try st.emitEvent("RunFinished", "core", "t1", "r1", 1, null);
+    const full_json = try st.buildSnapshotV1JsonAlloc("t1", 0, cursor);
+    defer a.free(full_json);
+    const full = try shared.protocol.parse(shared.protocol.Snapshot, a, full_json);
+    defer full.deinit();
+    try std.testing.expect(!full.value.TimelineDelta);
+    try std.testing.expectEqual(@as(usize, 2), full.value.Timeline.?.len);
+}
+
+test "SQLite 001..011 migrations + 6-domain SegmentCache skip + zero-double-serde v1/v2 snapshots" {
+    const a = std.testing.allocator;
+    var st = try Store.open(a, ":memory:");
+    defer st.close();
+
+    try st.upsertProject("p1", "/repo", "{\"ID\":\"p1\",\"Name\":\"Kephal\",\"Path\":\"/repo\"}");
+    try st.upsertThread("t1", "p1", "/repo", 1, "warm", "", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Title\":\"Hi\",\"Draft\":\"secret\"}", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Title\":\"Hi\"}");
+    try st.upsertTimelineEntry("e1", "t1", "r1", 1, "{\"ID\":\"e1\",\"ThreadID\":\"t1\",\"Seq\":1,\"Kind\":\"user\",\"Text\":\"go\"}");
+    _ = try st.emitEvent("EntryCreated", "test", "t1", "r1", 1, 1);
+
+    // 1. v1 JSON Snapshot parses straight into shared.protocol.Snapshot
+    const v1_json = try st.buildSnapshotV1JsonAlloc("t1", 0, 0);
+    defer a.free(v1_json);
+    const parsed = try shared.protocol.parse(shared.protocol.Snapshot, a, v1_json);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.Projects.?.len);
+    try std.testing.expectEqualStrings("Kephal", parsed.value.Projects.?[0].Name);
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.Timeline.?.len);
+
+    // 2. v2 RawSegments skips all 5 static domains when client revs match!
+    const revs = st.cache.revs();
+    const v2_full = try st.buildSnapshotV2SegmentsAlloc("t1", 0, .{ 0, 0, 0, 0, 0, 0 });
+    defer a.free(v2_full);
+    const full_view = try shared.frame.RawSegmentsView.parse(v2_full);
+    try std.testing.expectEqual(@as(u16, 6), full_view.count); // 5 static + timeline
+
+    const v2_skip = try st.buildSnapshotV2SegmentsAlloc("t1", 1, revs);
+    defer a.free(v2_skip);
+    const skip_view = try shared.frame.RawSegmentsView.parse(v2_skip);
+    try std.testing.expectEqual(@as(u16, 1), skip_view.count); // ONLY delta timeline!
+    try std.testing.expect(!skip_view.mask.projects);
+    try std.testing.expect(skip_view.mask.timeline);
+
+    // 3. UsageStats aggregates runs + run_usage across daily, hourly, runtime, model, project
+    try sqlite.exec(st.db, "UPDATE threads SET data='{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"codex\",\"Model\":\"gpt-5.4\"}' WHERE id='t1'");
+    try sqlite.exec(st.db, "INSERT INTO runs(id,thread_id,state,ordinal,data) VALUES('r1','t1','completed',1,'{\"ID\":\"r1\",\"ThreadID\":\"t1\",\"State\":\"completed\",\"CreatedAt\":\"2026-12-10T10:00:00Z\",\"StartedAt\":\"2026-12-10T10:00:00Z\",\"FinishedAt\":\"2026-12-10T10:00:10Z\"}')");
+    try sqlite.exec(st.db, "INSERT INTO run_usage(run_id,thread_id,runtime,model,day_key,total_tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,duration_ms,tokens_per_sec) VALUES('r1','t1','codex','gpt-5.4','2026-12-10',10000,1000,500,8500,0,10000,50.0)");
+    const stats_json = try st.queryUsageStatsJsonAlloc();
+    defer a.free(stats_json);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"total_tokens\":10000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"cache_read_tokens\":8500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"completed_runs\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"model\":\"gpt-5.4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"project_id\":\"p1\"") != null);
+}
+
+test "Store reads warm timeline_chunks + cold .karc archive and sets has_older on v2 snapshots" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    var st = try Store.open(a, dir);
+    defer st.close();
+
+    try st.upsertProject("p1", "/repo", "{\"ID\":\"p1\",\"Name\":\"Kephal\",\"Path\":\"/repo\"}");
+    try st.upsertThread("t-arch", "p1", "/repo", 1, "archived", "", "{\"ID\":\"t-arch\",\"ProjectID\":\"p1\",\"Title\":\"Old\"}", "{\"ID\":\"t-arch\",\"ProjectID\":\"p1\",\"Title\":\"Old\"}");
+
+    // Write a cold .karc archive for t-arch (seq 10, 20)
+    const arch_entries = [_][]const u8{
+        "{\"ID\":\"a1\",\"ThreadID\":\"t-arch\",\"Seq\":10,\"Kind\":\"input\",\"Text\":\"archived q\"}",
+        "{\"ID\":\"a2\",\"ThreadID\":\"t-arch\",\"Seq\":20,\"Kind\":\"assistant\",\"Text\":\"archived ans\"}",
+    };
+    const arch_seqs = [_]i64{ 10, 20 };
+    const karc = try archive.encodeArchiveAlloc(a, &arch_entries, &arch_seqs, false);
+    defer a.free(karc);
+    try tmp.dir.createDirPath(io, "archives");
+    try tmp.dir.writeFile(io, .{ .sub_path = "archives/t-arch.karc", .data = karc });
+
+    // nextTimelineSeq respects archive max seq
+    try std.testing.expectEqual(@as(i64, 21), st.nextTimelineSeq("t-arch"));
+
+    // Page query reads archive entries cleanly
+    const page1 = try st.queryThreadTimelinePageAlloc("t-arch", 0, 0, 1);
+    defer a.free(page1.entries_json);
+    try std.testing.expect(page1.has_older);
+    try std.testing.expect(std.mem.indexOf(u8, page1.entries_json, "archived ans") != null);
+
+    // Hot timeline entry overrides/merges with archive
+    try st.upsertTimelineEntry("h3", "t-arch", "r2", 30, "{\"ID\":\"h3\",\"ThreadID\":\"t-arch\",\"Seq\":30,\"Kind\":\"input\",\"Text\":\"new q\"}");
+    const page2 = try st.queryThreadTimelinePageAlloc("t-arch", 0, 0, 10);
+    defer a.free(page2.entries_json);
+    try std.testing.expect(!page2.has_older);
+    const idx1 = std.mem.indexOf(u8, page2.entries_json, "archived q") orelse return error.MissingArchive1;
+    const idx2 = std.mem.indexOf(u8, page2.entries_json, "archived ans") orelse return error.MissingArchive2;
+    const idx3 = std.mem.indexOf(u8, page2.entries_json, "new q") orelse return error.MissingHot3;
+    try std.testing.expect(idx1 < idx2 and idx2 < idx3);
+}

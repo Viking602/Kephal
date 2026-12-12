@@ -1,0 +1,466 @@
+const std = @import("std");
+const KitFeatures = @import("third_party/zui_kit/features.zig").Features;
+
+fn liveTests(
+    b: *std.Build,
+    module: *std.Build.Module,
+    name: []const u8,
+    lib_path: ?[]const u8,
+    daemon_exe: ?[]const u8,
+) *std.Build.Step.Run {
+    const run = std.Build.Step.Run.create(b, name);
+    run.addArtifactArg(b.addTest(.{ .root_module = module }));
+    run.setCwd(b.path("."));
+    run.stdio = .inherit;
+    if (lib_path) |path| {
+        const env_key = switch (module.resolved_target.?.result.os.tag) {
+            .windows => "PATH",
+            .macos => "DYLD_LIBRARY_PATH",
+            else => "LD_LIBRARY_PATH",
+        };
+        run.setEnvironmentVariable(env_key, path);
+    }
+    if (daemon_exe) |exe| run.setEnvironmentVariable("KEPHAL_TEST_DAEMON_EXE", exe);
+    return run;
+}
+
+/// `zig build test-<module>` runs one test module with no order dependency on
+/// another suite. In `zig build test` the GPU suites run in a chain, so a failed
+/// suite skips the later ones; make test-gui and CI run these steps one by one
+/// instead, so each module reports its own result. All steps share one cache.
+fn moduleTestStep(
+    b: *std.Build,
+    step_name: []const u8,
+    module: *std.Build.Module,
+    lib_path: ?[]const u8,
+    daemon_exe: ?[]const u8,
+) *std.Build.Step.Run {
+    const run = liveTests(b, module, b.fmt("run {s}", .{step_name}), lib_path, daemon_exe);
+    b.step(step_name, b.fmt("Run only the {s} suite", .{step_name})).dependOn(&run.step);
+    return run;
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const fast_build = b.option(
+        bool,
+        "fast-build",
+        "Optimize GPU/rendering/rich/UI/workbench at ReleaseFast and view glue at ReleaseSmall (fast local builds without Debug -O0 slowdown)",
+    ) orelse false;
+    const hot_opt: std.builtin.OptimizeMode = if (fast_build) .ReleaseFast else optimize;
+    const view_opt: std.builtin.OptimizeMode = if (fast_build) .ReleaseSmall else optimize;
+    const os_tag = target.result.os.tag;
+
+    const dep = b.dependency("zui", .{ .target = target, .optimize = hot_opt });
+    const zui = dep.module("zui");
+    const vulkan = zui.import_table.get("vulkan").?;
+
+    const unicode = b.createModule(.{
+        .root_source_file = b.path("third_party/zui_kit/unicode/unicode.zig"),
+        .target = target,
+        .optimize = hot_opt,
+    });
+    const kit_selection = b.createModule(.{
+        .root_source_file = b.path("third_party/zui_kit/interact/selection.zig"),
+        .target = target,
+        .optimize = hot_opt,
+        .imports = &.{
+            .{ .name = "unicode", .module = unicode },
+            .{ .name = "../units.zig", .module = zui },
+        },
+    });
+    const kit_popover = b.createModule(.{
+        .root_source_file = b.path("third_party/zui_kit/overlays/popover.zig"),
+        .target = target,
+        .optimize = hot_opt,
+        .imports = &.{
+            .{ .name = "../units.zig", .module = zui },
+        },
+    });
+    // Kit feature flags: every Features field, at its kit default.
+    const kit_options = b.addOptions();
+    const kit_defaults: KitFeatures = .{};
+    inline for (@typeInfo(KitFeatures).@"struct".field_names) |name| {
+        kit_options.addOption(@FieldType(KitFeatures, name), name, @field(kit_defaults, name));
+    }
+    const kit_features = b.createModule(.{
+        .root_source_file = b.path("third_party/zui_kit/features.zig"),
+        .target = target,
+        .optimize = hot_opt,
+        .imports = &.{
+            .{ .name = "kit_options", .module = kit_options.createModule() },
+        },
+    });
+    const kit_appearance = b.createModule(.{
+        .root_source_file = b.path("third_party/zui_kit/window/appearance.zig"),
+        .target = target,
+        .optimize = hot_opt,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "../features.zig", .module = kit_features },
+        },
+    });
+
+    const ft_lib = b.option([]const u8, "freetype-import-lib", "Windows FreeType import library");
+    const daemon_exe_opt = b.option([]const u8, "daemon-exe", "Path to kephal Go daemon binary for live IPC/desktop tests");
+    const ghostty_vt_dir = b.option([]const u8, "ghostty-vt-dir", "Directory containing libghostty-vt shared library");
+
+    const static_ft = b.graph.environ_map.get("ZUI_FREETYPE") orelse b.graph.environ_map.get("RYN_FREETYPE");
+    const ft_prefix = b.option([]const u8, "freetype-prefix", "FreeType installation prefix") orelse
+        b.graph.environ_map.get("KEPHAL_FREETYPE_PREFIX") orelse
+        static_ft orelse
+        (if (b.graph.search_prefixes.items.len > 0)
+            b.graph.search_prefixes.items[0]
+        else if (ft_lib) |path|
+            std.fs.path.dirname(std.fs.path.dirname(path) orelse "")
+        else
+            null);
+    const hb_prefix = b.option([]const u8, "harfbuzz-prefix", "HarfBuzz installation prefix") orelse
+        b.graph.environ_map.get("KEPHAL_HARFBUZZ_PREFIX") orelse
+        (if (os_tag == .windows)
+            b.graph.environ_map.get("ZUI_WINDOWS_HARFBUZZ")
+        else if (os_tag == .macos)
+            b.graph.environ_map.get("ZUI_MACOS_HARFBUZZ")
+        else
+            null) orelse
+        b.graph.environ_map.get("ZUI_HARFBUZZ") orelse
+        ft_prefix;
+
+    const dynamic_ft = os_tag == .windows and static_ft == null;
+    const import_lib = if (dynamic_ft)
+        ft_lib orelse b.pathJoin(&.{ ft_prefix orelse @panic("supply a FreeType search prefix or KEPHAL_FREETYPE_PREFIX"), "lib", "libfreetype.dll.a" })
+    else
+        "";
+
+    // Runtime search paths for test execution.
+    // IMPORTANT on macOS: never add /opt/homebrew/lib to DYLD_LIBRARY_PATH because
+    // Homebrew libJPEG/libTIFF/libPNG conflict with Apple's system ImageIO framework.
+    const repo_bin = b.root.joinString(b.allocator, "../bin") catch @panic("OOM");
+    const lib_path: ?[]const u8 = switch (os_tag) {
+        .windows => blk: {
+            var path = b.fmt("{s};{s}", .{ repo_bin, b.graph.environ_map.get("PATH") orelse "" });
+            if (ghostty_vt_dir) |dir| path = b.fmt("{s};{s}", .{ dir, path });
+            for (b.graph.search_prefixes.items) |prefix| path = b.fmt("{s};{s}", .{ b.pathJoin(&.{ prefix, "bin" }), path });
+            if (ft_prefix) |dir| path = b.fmt("{s};{s}", .{ b.pathJoin(&.{ dir, "bin" }), path });
+            break :blk path;
+        },
+        .macos => blk: {
+            var path = if (b.graph.environ_map.get("DYLD_LIBRARY_PATH")) |existing|
+                b.fmt("{s}:{s}", .{ repo_bin, existing })
+            else
+                repo_bin;
+            if (ghostty_vt_dir) |dir| path = b.fmt("{s}:{s}", .{ dir, path });
+            for (b.graph.search_prefixes.items) |prefix| {
+                path = b.fmt("{s}:{s}", .{ path, b.pathJoin(&.{ prefix, "opt", "molten-vk", "lib" }) });
+            }
+            break :blk path;
+        },
+        .linux => blk: {
+            var path = if (b.graph.environ_map.get("LD_LIBRARY_PATH")) |existing|
+                b.fmt("{s}:{s}", .{ repo_bin, existing })
+            else
+                repo_bin;
+            if (ghostty_vt_dir) |dir| path = b.fmt("{s}:{s}", .{ dir, path });
+            break :blk path;
+        },
+        else => null,
+    };
+
+    const verify = b.step("test", "Run GPU, core, rich, app, view, UI, and desktop tests");
+    const all = b.step("test-all", "Run all test suites including live smoke test");
+    all.dependOn(verify);
+
+    // ── GPU renderer module ─────────────────────────────────────────────────
+    const vk = b.createModule(.{
+        .root_source_file = b.path("src/gpu/vk_renderer.zig"),
+        .target = target,
+        .optimize = hot_opt,
+        .link_libc = true,
+    });
+    vk.addImport("zui", zui);
+    vk.addImport("vulkan", vulkan);
+    if (dynamic_ft) {
+        vk.addObjectFile(.{ .cwd_relative = import_lib });
+    } else if (os_tag != .windows) {
+        vk.linkSystemLibrary("freetype", .{});
+    }
+    const vk_run = liveTests(b, vk, "run live Vulkan tests", lib_path, daemon_exe_opt);
+    verify.dependOn(&vk_run.step);
+    _ = moduleTestStep(b, "test-vk", vk, lib_path, daemon_exe_opt);
+
+    // ── Core, Rich, App foundation modules ──────────────────────────────────
+    const app_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = view_opt,
+        .link_libc = true,
+    });
+
+    var core_mod: *std.Build.Module = undefined;
+    var rich_mod: *std.Build.Module = undefined;
+    var app_ipc_mod: *std.Build.Module = undefined;
+
+    for ([_][]const u8{ "core", "rich", "app" }) |name| {
+        const mod_opt = if (std.mem.eql(u8, name, "app")) view_opt else hot_opt;
+        const module = b.addModule(name, .{
+            .root_source_file = b.path(b.fmt("src/{s}/mod.zig", .{name})),
+            .target = target,
+            .optimize = mod_opt,
+            .link_libc = true,
+        });
+        if (os_tag == .macos and std.mem.eql(u8, name, "rich")) {
+            module.linkFramework("ImageIO", .{});
+            module.linkFramework("CoreGraphics", .{});
+            module.linkFramework("CoreFoundation", .{});
+        }
+        module.addImport("unicode", unicode);
+        app_mod.addImport(name, module);
+        if (std.mem.eql(u8, name, "core")) core_mod = module;
+        if (std.mem.eql(u8, name, "rich")) rich_mod = module;
+        if (std.mem.eql(u8, name, "app")) app_ipc_mod = module;
+        const suite = liveTests(b, module, b.fmt("run {s} tests", .{name}), lib_path, daemon_exe_opt);
+        verify.dependOn(&suite.step);
+        _ = moduleTestStep(b, b.fmt("test-{s}", .{name}), module, lib_path, daemon_exe_opt);
+    }
+    const shared = b.dependency("shared", .{ .target = target, .optimize = view_opt });
+    app_ipc_mod.addImport("shared", shared.module("shared"));
+
+    // ── Platform abstraction layer (strict OS boundary) ─────────────────────
+    const platform = b.addModule("platform", .{
+        .root_source_file = b.path("src/platform/mod.zig"),
+        .target = target,
+        .optimize = view_opt,
+        .link_libc = true,
+    });
+    platform.addImport("core", core_mod);
+    platform.addImport("zui", zui);
+    platform.addImport("kit_appearance", kit_appearance);
+
+    if (os_tag == .windows) {
+        const win = b.addTranslateC(.{
+            .root_source_file = b.path("src/platform/win32.h"),
+            .target = target,
+            .optimize = view_opt,
+            .link_libc = true,
+        });
+        platform.addImport("win32", win.createModule());
+        for ([_][]const u8{
+            "user32", "gdi32", "dwmapi", "imm32", "shell32", "comdlg32", "ole32", "advapi32", "ws2_32",
+        }) |lib_name| {
+            platform.linkSystemLibrary(lib_name, .{ .use_pkg_config = .no });
+        }
+    } else if (os_tag == .macos) {
+        platform.addCSourceFile(.{
+            .file = b.path("src/platform/macos.m"),
+            .flags = &.{"-fobjc-arc"},
+        });
+        for ([_][]const u8{
+            "Cocoa", "QuartzCore", "Metal", "Foundation", "CoreGraphics", "CoreText", "CoreFoundation", "UserNotifications",
+        }) |fw| {
+            platform.linkFramework(fw, .{});
+        }
+    }
+
+    // ── UI toolkit module ───────────────────────────────────────────────────
+    const ui = b.addModule("ui", .{
+        .root_source_file = b.path("src/ui/mod.zig"),
+        .target = target,
+        .optimize = hot_opt,
+        .link_libc = true,
+    });
+    ui.addImport("platform", platform);
+    ui.addImport("vk", vk);
+    ui.addImport("zui", zui);
+    ui.addImport("core", core_mod);
+    ui.addImport("rich", rich_mod);
+    ui.addImport("unicode", unicode);
+    ui.addImport("kit_selection", kit_selection);
+    ui.addImport("kit_popover", kit_popover);
+    ui.addImport("kit_appearance", kit_appearance);
+
+    const ft = b.addTranslateC(.{
+        .root_source_file = b.path("src/ui/freetype.h"),
+        .target = target,
+        .optimize = hot_opt,
+        .link_libc = true,
+    });
+    // Without a prefix, Linux asks pkg-config: header dirs differ per distro (NixOS has no /usr/include).
+    if (ft_prefix) |dir| ft.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "freetype2" }) }) else if (os_tag == .linux) ft.linkSystemLibrary("freetype2", .{ .use_pkg_config = .force });
+    const freetype = ft.createModule();
+    ui.addImport("freetype", freetype);
+    app_mod.addImport("freetype", freetype);
+
+    const hb = b.addTranslateC(.{
+        .root_source_file = b.path("src/ui/harfbuzz.h"),
+        .target = target,
+        .optimize = hot_opt,
+        .link_libc = true,
+    });
+    if (hb_prefix) |dir| hb.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "harfbuzz" }) }) else if (os_tag == .linux) hb.linkSystemLibrary("harfbuzz", .{ .use_pkg_config = .force });
+    const harfbuzz = hb.createModule();
+    ui.addImport("harfbuzz", harfbuzz);
+    app_mod.addImport("harfbuzz", harfbuzz);
+
+    if (os_tag == .windows) {
+        const kit_win = b.addTranslateC(.{
+            .root_source_file = b.path("third_party/zui_kit/window/win.h"),
+            .target = target,
+            .optimize = hot_opt,
+            .link_libc = true,
+        }).createModule();
+        const kit_com = b.createModule(.{
+            .root_source_file = b.path("third_party/zui_kit/platform/com.zig"),
+            .target = target,
+            .optimize = hot_opt,
+            .link_libc = true,
+            .imports = &.{.{ .name = "win", .module = kit_win }},
+        });
+        platform.addImport("kit_com", kit_com);
+        app_mod.addImport("kit_com", kit_com);
+        platform.linkSystemLibrary("dwrite", .{ .use_pkg_config = .no });
+        if (dynamic_ft) ui.addObjectFile(.{ .cwd_relative = import_lib });
+        if (hb_prefix) |dir| ui.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dir, "lib", "libharfbuzz.a" }) });
+    } else {
+        ui.linkSystemLibrary("freetype", .{});
+        ui.linkSystemLibrary("harfbuzz", .{});
+    }
+
+    app_mod.addImport("platform", platform);
+    app_mod.addImport("zui", zui);
+    app_mod.addImport("vulkan", vulkan);
+    app_mod.addImport("ui", ui);
+    app_mod.addImport("unicode", unicode);
+    app_mod.addImport("kit_selection", kit_selection);
+    app_mod.addImport("kit_popover", kit_popover);
+    app_mod.addImport("kit_appearance", kit_appearance);
+
+    // ── Views (strictly platform-agnostic — no win32/OS imports) ────────────
+    // Optimize workbench at hot_opt so chat timeline, markdown flow, and scrolling stay 120 FPS even in fast-build.
+    var last_view_run = vk_run;
+    for ([_][]const u8{ "workbench", "settings", "workspace", "studio" }) |name| {
+        const view = b.addModule(name, .{
+            .root_source_file = b.path(b.fmt("src/views/{s}/mod.zig", .{name})),
+            .target = target,
+            .optimize = if (std.mem.eql(u8, name, "workbench")) hot_opt else view_opt,
+        });
+        inline for (.{ "ui", "core", "rich", "app", "unicode", "kit_selection", "kit_popover" }) |module_name| {
+            view.addImport(module_name, app_mod.import_table.get(module_name).?);
+        }
+        app_mod.addImport(name, view);
+        const suite = liveTests(b, view, b.fmt("run {s} tests", .{name}), lib_path, daemon_exe_opt);
+        suite.step.dependOn(&last_view_run.step);
+        last_view_run = suite;
+        _ = moduleTestStep(b, b.fmt("test-{s}", .{name}), view, lib_path, daemon_exe_opt);
+    }
+
+    const view_test = b.step("view-test", "Run a single view test on the live GPU");
+    if (b.option([]const u8, "view-test", "View test root relative to gui/")) |view_test_path| {
+        if (std.mem.eql(u8, view_test_path, "src/ui/mod.zig") or std.mem.eql(u8, view_test_path, "ui/mod.zig")) {
+            view_test.dependOn(&liveTests(b, ui, "run live view test", lib_path, daemon_exe_opt).step);
+        } else if (std.mem.eql(u8, view_test_path, "src/platform/mod.zig") or std.mem.eql(u8, view_test_path, "platform/mod.zig")) {
+            view_test.dependOn(&liveTests(b, platform, "run platform tests", lib_path, daemon_exe_opt).step);
+        } else {
+            const view = b.createModule(.{
+                .root_source_file = b.path(view_test_path),
+                .target = target,
+                .optimize = view_opt,
+                .link_libc = true,
+            });
+            var imports = app_mod.import_table.iterator();
+            while (imports.next()) |entry| view.addImport(entry.key_ptr.*, entry.value_ptr.*);
+            view.addImport("vk", vk);
+            view_test.dependOn(&liveTests(b, view, "run live view test", lib_path, daemon_exe_opt).step);
+        }
+    } else {
+        view_test.dependOn(&b.addFail("Supply -Dview-test=src/views/<view>/<test>.zig").step);
+    }
+
+    // ── Native GUI executables (release + isolated dev) ─────────────────────
+    if (os_tag == .macos) app_mod.addRPathSpecial("@executable_path");
+    if (os_tag == .linux) app_mod.addRPathSpecial("$ORIGIN");
+    const version = b.option([]const u8, "version", "Application version for the Windows version resource") orelse "0.2.0-zig";
+    addWindowsResource(b, app_mod, version, "Kephal", "kephal-gui.exe");
+
+    const exe = b.addExecutable(.{ .name = "kephal-gui", .root_module = app_mod });
+    if (os_tag == .windows) exe.subsystem = .windows;
+    const install = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install.step);
+    const gui_step = b.step("gui", "Build the native desktop application");
+    gui_step.dependOn(&install.step);
+
+    const exe_dev = b.addExecutable(.{ .name = "kephal-gui-dev", .root_module = app_mod });
+    if (os_tag == .windows) exe_dev.subsystem = .windows;
+    const install_dev = b.addInstallArtifact(exe_dev, .{});
+    const gui_dev_step = b.step("gui-dev", "Build the isolated dev native desktop application");
+    gui_dev_step.dependOn(&install_dev.step);
+
+    if (dynamic_ft) {
+        const dll = b.addInstallFileWithDir(
+            .{ .cwd_relative = b.pathJoin(&.{ ft_prefix.?, "bin", "libfreetype.dll" }) },
+            .bin,
+            "libfreetype.dll",
+        );
+        install.step.dependOn(&dll.step);
+        install_dev.step.dependOn(&dll.step);
+    }
+
+    const ui_run = liveTests(b, ui, "run live UI tests", lib_path, daemon_exe_opt);
+    ui_run.step.dependOn(&last_view_run.step);
+    _ = moduleTestStep(b, "test-ui", ui, lib_path, daemon_exe_opt);
+
+    const platform_run = liveTests(b, platform, "run platform tests", lib_path, daemon_exe_opt);
+    verify.dependOn(&platform_run.step);
+    _ = moduleTestStep(b, "test-platform", platform, lib_path, daemon_exe_opt);
+
+    const desktop_run = liveTests(b, app_mod, "run native desktop tests", lib_path, daemon_exe_opt);
+    const desktop_solo = moduleTestStep(b, "test-desktop", app_mod, lib_path, daemon_exe_opt);
+    const private_home = b.root.joinString(b.allocator, ".zig-cache/desktop-test-home") catch @panic("OOM");
+    for ([_][]const u8{
+        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    }) |key| {
+        desktop_run.setEnvironmentVariable(key, private_home);
+        desktop_solo.setEnvironmentVariable(key, private_home);
+    }
+    desktop_run.step.dependOn(&ui_run.step);
+    verify.dependOn(&desktop_run.step);
+
+    // Live GPU smoke test step (available on Windows and macOS)
+    const smoke_step = b.step("smoke-test", "Run live GPU desktop smoke test");
+    if (os_tag == .windows or os_tag == .macos) {
+        const smoke = b.addRunArtifact(exe_dev);
+        smoke.addArg("--smoke-test");
+        smoke.addArg("--no-daemon");
+        smoke.stdio = .inherit;
+        if (lib_path) |path| {
+            smoke.setEnvironmentVariable(if (os_tag == .windows) "PATH" else "DYLD_LIBRARY_PATH", path);
+        }
+        smoke_step.dependOn(&smoke.step);
+        all.dependOn(&smoke.step);
+    } else {
+        smoke_step.dependOn(&b.addFail("Live GPU smoke test requires Windows or macOS display session").step);
+    }
+}
+
+/// Adds packaging/windows/kephal.rc (version info and icon). Non-Windows targets ignore it.
+fn addWindowsResource(b: *std.Build, mod: *std.Build.Module, version: []const u8, description: []const u8, file_name: []const u8) void {
+    var num = [4]u16{ 0, 0, 0, 0 };
+    var parts = std.mem.splitScalar(u8, version, '.');
+    for (&num) |*n| {
+        const part = parts.next() orelse break;
+        const end = std.mem.indexOfNone(u8, part, "0123456789") orelse part.len;
+        n.* = std.fmt.parseInt(u16, part[0..end], 10) catch 0;
+        if (end < part.len) break;
+    }
+    mod.addWin32ResourceFile(.{
+        .file = b.path("../packaging/windows/kephal.rc"),
+        .include_paths = &.{b.path("../packaging/windows")},
+        .flags = &.{
+            b.fmt("/dKEPHAL_VERSION_NUM={d},{d},{d},{d}", .{ num[0], num[1], num[2], num[3] }),
+            b.fmt("/dKEPHAL_FILE_VERSION_STR=\"{d}.{d}.{d}.{d}\"", .{ num[0], num[1], num[2], num[3] }),
+            b.fmt("/dKEPHAL_VERSION_STR=\"{s}\"", .{version}),
+            b.fmt("/dKEPHAL_FILE_DESCRIPTION=\"{s}\"", .{description}),
+            b.fmt("/dKEPHAL_ORIGINAL_FILENAME=\"{s}\"", .{file_name}),
+        },
+    });
+}

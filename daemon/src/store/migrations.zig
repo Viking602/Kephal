@@ -1,0 +1,366 @@
+//! SQLite schema migrations 001..010 (100% compatible with existing Go kephal.sqlite)
+//! plus Migration 011 (non-destructive normalized snapshot columns for zero-json_remove reads).
+const std = @import("std");
+const sqlite = @import("../c_libs.zig").sqlite;
+const Allocator = std.mem.Allocator;
+
+pub const current_version: i64 = 10;
+
+pub const sql_001: [:0]const u8 =
+    \\CREATE TABLE projects (
+    \\  id TEXT PRIMARY KEY,
+    \\  path TEXT NOT NULL UNIQUE,
+    \\  data BLOB NOT NULL
+    \\);
+    \\CREATE TABLE threads (
+    \\  id TEXT PRIMARY KEY,
+    \\  project_id TEXT NOT NULL REFERENCES projects(id),
+    \\  worktree TEXT NOT NULL UNIQUE,
+    \\  ordinal INTEGER NOT NULL,
+    \\  data BLOB NOT NULL
+    \\);
+    \\CREATE TABLE runs (
+    \\  id TEXT PRIMARY KEY,
+    \\  thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  state TEXT NOT NULL,
+    \\  ordinal INTEGER NOT NULL,
+    \\  data BLOB NOT NULL
+    \\);
+    \\CREATE INDEX runs_by_thread ON runs(thread_id, ordinal);
+    \\CREATE UNIQUE INDEX one_active_run ON runs(thread_id)
+    \\  WHERE state IN ('dispatching', 'running', 'cancelling', 'needs_reconcile');
+    \\CREATE TABLE leases (
+    \\  worktree TEXT PRIMARY KEY,
+    \\  run_id TEXT NOT NULL UNIQUE REFERENCES runs(id)
+    \\);
+    \\CREATE TABLE events (
+    \\  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    \\  event_id TEXT NOT NULL UNIQUE,
+    \\  kind TEXT NOT NULL,
+    \\  source TEXT NOT NULL,
+    \\  thread_id TEXT NOT NULL,
+    \\  run_id TEXT NOT NULL,
+    \\  epoch INTEGER NOT NULL,
+    \\  at TEXT NOT NULL,
+    \\  schema_version INTEGER NOT NULL
+    \\);
+    \\CREATE TABLE timeline (
+    \\  id TEXT PRIMARY KEY,
+    \\  thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  seq INTEGER NOT NULL,
+    \\  data BLOB NOT NULL
+    \\);
+    \\CREATE INDEX timeline_by_thread ON timeline(thread_id, seq DESC);
+    \\CREATE TABLE outbox (
+    \\  run_id TEXT PRIMARY KEY REFERENCES runs(id),
+    \\  state TEXT NOT NULL,
+    \\  ordinal INTEGER NOT NULL
+    \\);
+    \\CREATE INDEX outbox_pending ON outbox(state, ordinal);
+    \\CREATE TABLE approvals (
+    \\  id TEXT PRIMARY KEY,
+    \\  run_id TEXT NOT NULL REFERENCES runs(id),
+    \\  state TEXT NOT NULL,
+    \\  data BLOB NOT NULL
+    \\);
+    \\CREATE INDEX approvals_by_run ON approvals(run_id, state);
+    \\CREATE TABLE artifacts (
+    \\  id TEXT PRIMARY KEY,
+    \\  run_id TEXT NOT NULL REFERENCES runs(id),
+    \\  data BLOB NOT NULL
+    \\);
+    \\CREATE TABLE commands (
+    \\  id TEXT PRIMARY KEY,
+    \\  fingerprint TEXT NOT NULL,
+    \\  result BLOB NOT NULL
+    \\);
+;
+
+pub const sql_002: [:0]const u8 =
+    \\CREATE TABLE tasks (
+    \\  id TEXT PRIMARY KEY,
+    \\  source_thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  target_thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  worker_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id),
+    \\  ordinal INTEGER NOT NULL,
+    \\  data BLOB NOT NULL
+    \\);
+    \\CREATE INDEX tasks_source ON tasks(source_thread_id, ordinal);
+    \\CREATE INDEX tasks_target ON tasks(target_thread_id, ordinal);
+    \\CREATE TABLE messages (
+    \\  id TEXT PRIMARY KEY,
+    \\  task_id TEXT NOT NULL REFERENCES tasks(id),
+    \\  sender_thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  target_thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  kind TEXT NOT NULL,
+    \\  UNIQUE(task_id, kind)
+    \\);
+;
+
+pub const sql_003: [:0]const u8 =
+    \\CREATE TABLE reviews (
+    \\  id TEXT PRIMARY KEY,
+    \\  task_id TEXT NOT NULL REFERENCES tasks(id),
+    \\  run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
+    \\  attempt INTEGER NOT NULL,
+    \\  data BLOB NOT NULL,
+    \\  UNIQUE(task_id, attempt)
+    \\);
+;
+
+pub const sql_004: [:0]const u8 =
+    \\CREATE TABLE published_artifacts (
+    \\  thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  name TEXT NOT NULL,
+    \\  revision INTEGER NOT NULL,
+    \\  artifact_id TEXT NOT NULL UNIQUE REFERENCES artifacts(id),
+    \\  data BLOB NOT NULL,
+    \\  PRIMARY KEY(thread_id, name, revision)
+    \\);
+    \\CREATE TABLE mailbox_notes (
+    \\  id TEXT PRIMARY KEY,
+    \\  task_id TEXT NOT NULL REFERENCES tasks(id),
+    \\  sender_thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  target_thread_id TEXT NOT NULL REFERENCES threads(id)
+    \\);
+;
+
+pub const sql_005: [:0]const u8 =
+    \\CREATE TABLE threads_new (
+    \\  id TEXT PRIMARY KEY,
+    \\  project_id TEXT NOT NULL REFERENCES projects(id),
+    \\  worktree TEXT NOT NULL,
+    \\  ordinal INTEGER NOT NULL,
+    \\  data BLOB NOT NULL
+    \\);
+    \\INSERT INTO threads_new(id, project_id, worktree, ordinal, data)
+    \\  SELECT id, project_id, worktree, ordinal, data FROM threads;
+    \\DROP TABLE threads;
+    \\ALTER TABLE threads_new RENAME TO threads;
+    \\CREATE INDEX threads_by_worktree ON threads(worktree);
+;
+
+pub const sql_006: [:0]const u8 =
+    \\CREATE TABLE leases_new (
+    \\  thread_id TEXT PRIMARY KEY REFERENCES threads(id),
+    \\  run_id TEXT NOT NULL UNIQUE REFERENCES runs(id)
+    \\);
+    \\INSERT OR IGNORE INTO leases_new(thread_id, run_id)
+    \\  SELECT runs.thread_id, leases.run_id FROM leases
+    \\  JOIN runs ON runs.id = leases.run_id;
+    \\DROP TABLE leases;
+    \\ALTER TABLE leases_new RENAME TO leases;
+;
+
+pub const sql_007: [:0]const u8 =
+    \\ALTER TABLE events ADD COLUMN entry_seq INTEGER;
+;
+
+pub const sql_008: [:0]const u8 =
+    \\ALTER TABLE timeline ADD COLUMN run_id TEXT;
+    \\CREATE INDEX timeline_by_thread_run ON timeline(
+    \\    thread_id, coalesce(run_id, json_extract(data, '$.RunID')), seq DESC
+    \\);
+    \\CREATE INDEX events_by_run_timing ON events(run_id, seq)
+    \\    WHERE kind IN ('RunDispatching', 'RunFinished');
+;
+
+pub const sql_009: [:0]const u8 =
+    \\CREATE INDEX IF NOT EXISTS threads_by_tier_active ON threads(storage_tier, last_active_at);
+    \\CREATE TABLE IF NOT EXISTS timeline_chunks (
+    \\  id INTEGER PRIMARY KEY AUTOINCREMENT,
+    \\  thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  run_id TEXT NOT NULL,
+    \\  min_seq INTEGER NOT NULL,
+    \\  max_seq INTEGER NOT NULL,
+    \\  entry_count INTEGER NOT NULL,
+    \\  codec TEXT NOT NULL DEFAULT 'zstd',
+    \\  raw_bytes INTEGER NOT NULL,
+    \\  payload BLOB NOT NULL
+    \\);
+    \\CREATE INDEX IF NOT EXISTS timeline_chunks_by_thread ON timeline_chunks(thread_id, max_seq DESC);
+    \\CREATE INDEX IF NOT EXISTS timeline_chunks_by_run ON timeline_chunks(thread_id, run_id);
+    \\CREATE TABLE IF NOT EXISTS run_usage (
+    \\  run_id TEXT PRIMARY KEY REFERENCES runs(id),
+    \\  thread_id TEXT NOT NULL,
+    \\  runtime TEXT NOT NULL DEFAULT '',
+    \\  model TEXT NOT NULL DEFAULT '',
+    \\  day_key TEXT NOT NULL DEFAULT '',
+    \\  total_tokens INTEGER NOT NULL DEFAULT 0,
+    \\  input_tokens INTEGER NOT NULL DEFAULT 0,
+    \\  output_tokens INTEGER NOT NULL DEFAULT 0,
+    \\  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    \\  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    \\  duration_ms INTEGER NOT NULL DEFAULT 0,
+    \\  tokens_per_sec REAL NOT NULL DEFAULT 0,
+    \\  raw_text TEXT NOT NULL DEFAULT ''
+    \\);
+    \\CREATE INDEX IF NOT EXISTS run_usage_by_thread ON run_usage(thread_id);
+    \\CREATE INDEX IF NOT EXISTS run_usage_by_day ON run_usage(day_key);
+    \\CREATE TABLE IF NOT EXISTS blobs (
+    \\  digest TEXT PRIMARY KEY,
+    \\  kind TEXT NOT NULL,
+    \\  codec TEXT NOT NULL DEFAULT 'raw',
+    \\  size_bytes INTEGER NOT NULL DEFAULT 0,
+    \\  ref_count INTEGER NOT NULL DEFAULT 1,
+    \\  created_at TEXT NOT NULL
+    \\);
+    \\CREATE TABLE IF NOT EXISTS thread_blobs (
+    \\  thread_id TEXT NOT NULL REFERENCES threads(id),
+    \\  digest TEXT NOT NULL REFERENCES blobs(digest),
+    \\  pinned INTEGER NOT NULL DEFAULT 0,
+    \\  PRIMARY KEY(thread_id, digest)
+    \\);
+;
+
+pub const sql_010: [:0]const u8 =
+    \\CREATE TABLE IF NOT EXISTS dag_runs (
+    \\    id TEXT PRIMARY KEY,
+    \\    kind TEXT NOT NULL DEFAULT 'flow',
+    \\    workflow_id TEXT NOT NULL,
+    \\    workflow_name TEXT NOT NULL,
+    \\    project_id TEXT NOT NULL DEFAULT '',
+    \\    cwd TEXT NOT NULL DEFAULT '',
+    \\    goal TEXT NOT NULL DEFAULT '',
+    \\    props_json TEXT NOT NULL DEFAULT '{}',
+    \\    snapshot_json TEXT NOT NULL,
+    \\    state TEXT NOT NULL,
+    \\    terminal_ports_json TEXT NOT NULL DEFAULT '[]',
+    \\    summary TEXT NOT NULL DEFAULT '',
+    \\    run_dir TEXT NOT NULL DEFAULT '',
+    \\    caller_kind TEXT NOT NULL DEFAULT 'cli',
+    \\    caller_pane_id TEXT NOT NULL DEFAULT '',
+    \\    human_timeout_sec INTEGER NOT NULL DEFAULT 300,
+    \\    error TEXT NOT NULL DEFAULT '',
+    \\    created_at INTEGER NOT NULL,
+    \\    updated_at INTEGER NOT NULL,
+    \\    ended_at INTEGER
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_dag_runs_state_updated ON dag_runs(state, updated_at DESC);
+    \\CREATE INDEX IF NOT EXISTS idx_dag_runs_project ON dag_runs(project_id, created_at DESC);
+    \\CREATE TABLE IF NOT EXISTS dag_node_states (
+    \\    dag_run_id TEXT NOT NULL REFERENCES dag_runs(id) ON DELETE CASCADE,
+    \\    node_id TEXT NOT NULL,
+    \\    state TEXT NOT NULL,
+    \\    attempts INTEGER NOT NULL DEFAULT 0,
+    \\    iterations INTEGER NOT NULL DEFAULT 0,
+    \\    last_ports_json TEXT NOT NULL DEFAULT '[]',
+    \\    last_summary TEXT NOT NULL DEFAULT '',
+    \\    last_run_id TEXT NOT NULL DEFAULT '',
+    \\    last_output_rel TEXT NOT NULL DEFAULT '',
+    \\    blocked_since INTEGER,
+    \\    notified_at INTEGER,
+    \\    updated_at INTEGER NOT NULL,
+    \\    PRIMARY KEY (dag_run_id, node_id)
+    \\);
+    \\CREATE TABLE IF NOT EXISTS dag_node_attempts (
+    \\    dag_run_id TEXT NOT NULL REFERENCES dag_runs(id) ON DELETE CASCADE,
+    \\    node_id TEXT NOT NULL,
+    \\    attempt INTEGER NOT NULL,
+    \\    iteration INTEGER NOT NULL DEFAULT 1,
+    \\    thread_id TEXT NOT NULL DEFAULT '',
+    \\    run_id TEXT NOT NULL DEFAULT '',
+    \\    state TEXT NOT NULL,
+    \\    selected_ports_json TEXT NOT NULL DEFAULT '[]',
+    \\    summary TEXT NOT NULL DEFAULT '',
+    \\    output_rel TEXT NOT NULL DEFAULT '',
+    \\    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    \\    error TEXT NOT NULL DEFAULT '',
+    \\    started_at INTEGER NOT NULL,
+    \\    ended_at INTEGER,
+    \\    duration_ms INTEGER NOT NULL DEFAULT 0,
+    \\    PRIMARY KEY (dag_run_id, node_id, attempt)
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_dag_node_attempts_run_id ON dag_node_attempts(run_id);
+;
+
+/// Migration 011: Non-destructive pre-trimmed summary columns so Snapshot reads never run
+/// `json_remove(CAST(data AS TEXT), ...)` on hot loops while preserving full rollback to Go.
+pub const sql_011: [:0]const u8 =
+    \\UPDATE threads SET summary_json = json_remove(CAST(data AS TEXT),'$.Draft') WHERE summary_json IS NULL;
+    \\UPDATE runs SET summary_json = CASE WHEN state='queued' THEN CAST(data AS TEXT) ELSE json_remove(CAST(data AS TEXT),'$.Input') END WHERE summary_json IS NULL;
+    \\UPDATE tasks SET summary_json = json_remove(CAST(data AS TEXT),'$.Contract','$.Request','$.Check') WHERE summary_json IS NULL;
+;
+
+const all_migrations = [_][:0]const u8{
+    sql_001, sql_002, sql_003, sql_004, sql_005,
+    sql_006, sql_007, sql_008, sql_009, sql_010,
+};
+
+fn queryInt(db: *sqlite.Db, sql: []const u8) !i64 {
+    var stmt: ?*sqlite.Stmt = null;
+    if (sqlite.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+    defer _ = sqlite.sqlite3_finalize(stmt.?);
+    if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return 0;
+    return sqlite.sqlite3_column_int64(stmt.?, 0);
+}
+
+fn addColumnIfMissing(db: *sqlite.Db, a: Allocator, table: []const u8, col: []const u8, decl: []const u8) !void {
+    const check_sql = try std.fmt.allocPrint(a, "SELECT COUNT(*) FROM pragma_table_info('{s}') WHERE name='{s}'", .{ table, col });
+    defer a.free(check_sql);
+    if (try queryInt(db, check_sql) > 0) return;
+    const alter_sql = try std.fmt.allocPrint(a, "ALTER TABLE {s} ADD COLUMN {s} {s};", .{ table, col, decl });
+    defer a.free(alter_sql);
+    const z = try a.dupeSentinel(u8, alter_sql, 0);
+    defer a.free(z);
+    try sqlite.exec(db, z);
+}
+
+pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
+    var ver = try queryInt(db, "PRAGMA user_version");
+    if (ver == 0) {
+        sqlite.exec(db, "PRAGMA auto_vacuum=INCREMENTAL;") catch {};
+    }
+    try sqlite.exec(db, "PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=16777216; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
+
+    if (ver > current_version) return error.DatabaseTooNew;
+
+    if (ver < current_version) {
+        // Backup existing database before advancing schema version.
+        if (ver > 0) {
+            if (backup_dir) |bdir| {
+                const bak = try std.fmt.allocPrint(a, "VACUUM INTO '{s}/kephal-schema-{d}.sqlite';", .{ bdir, ver });
+                defer a.free(bak);
+                const z = try a.dupeSentinel(u8, bak, 0);
+                defer a.free(z);
+                sqlite.exec(db, z) catch {};
+            }
+        }
+
+        try sqlite.exec(db, "PRAGMA foreign_keys=OFF;");
+        errdefer sqlite.exec(db, "PRAGMA foreign_keys=ON;") catch {};
+
+        while (ver < current_version) {
+            const next_ver: usize = @intCast(ver + 1);
+            try sqlite.exec(db, "BEGIN IMMEDIATE;");
+            errdefer sqlite.exec(db, "ROLLBACK;") catch {};
+
+            if (next_ver == 9) {
+                try addColumnIfMissing(db, a, "threads", "storage_tier", "TEXT NOT NULL DEFAULT 'hot'");
+                try addColumnIfMissing(db, a, "threads", "last_active_at", "TEXT NOT NULL DEFAULT ''");
+                try addColumnIfMissing(db, a, "threads", "archived_at", "TEXT NOT NULL DEFAULT ''");
+                try addColumnIfMissing(db, a, "threads", "archive_mode", "TEXT NOT NULL DEFAULT ''");
+                try addColumnIfMissing(db, a, "threads", "archive_digest", "TEXT NOT NULL DEFAULT ''");
+                try addColumnIfMissing(db, a, "threads", "archive_bytes", "INTEGER NOT NULL DEFAULT 0");
+            }
+
+            try sqlite.exec(db, all_migrations[next_ver - 1]);
+
+            const set_ver = try std.fmt.allocPrint(a, "PRAGMA user_version={d};", .{next_ver});
+            defer a.free(set_ver);
+            const set_ver_z = try a.dupeSentinel(u8, set_ver, 0);
+            defer a.free(set_ver_z);
+            try sqlite.exec(db, set_ver_z);
+            try sqlite.exec(db, "COMMIT;");
+            ver = @intCast(next_ver);
+        }
+
+        try sqlite.exec(db, "PRAGMA foreign_keys=ON;");
+    }
+
+    // Non-destructive fast-snapshot columns (kept at user_version=10 for 100% Go rollback compatibility).
+    try addColumnIfMissing(db, a, "threads", "summary_json", "BLOB");
+    try addColumnIfMissing(db, a, "runs", "summary_json", "BLOB");
+    try addColumnIfMissing(db, a, "tasks", "summary_json", "BLOB");
+    try sqlite.exec(db, sql_011);
+}

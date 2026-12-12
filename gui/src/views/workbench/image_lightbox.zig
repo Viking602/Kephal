@@ -1,0 +1,1061 @@
+//! Renderer-owned textures for local attachments + full gallery image/Mermaid lightbox.
+//! Destroy the cache before its renderer.
+const std = @import("std");
+const b = @import("mod.zig");
+const Renderer = b.ui.scene.vk.Renderer;
+const decode = b.rich.image_decode;
+const rect = b.rect;
+const remote = @import("remote_image.zig");
+
+pub const ImageSize = enum { thumbnail, full };
+pub const Texture = struct {
+    handle: u64,
+    width: u32,
+    height: u32,
+    original_width: u32,
+    original_height: u32,
+    size_bytes: i64 = 0,
+    is_svg: bool = false,
+};
+const Entry = struct {
+    textures: [2]?Texture = .{ null, null },
+    in_flight: [2]bool = .{ false, false },
+    retry_after: f64 = 0,
+    remote_retry_delay: f64 = 8,
+};
+
+const DecodeJob = struct {
+    path: []u8,
+    size: ImageSize,
+};
+
+const DecodedResult = struct {
+    path: []u8,
+    size: ImageSize,
+    ok: bool = false,
+    size_bytes: i64 = 0,
+    is_svg: bool = false,
+    pixels: []u8 = &.{},
+    width: u32 = 0,
+    height: u32 = 0,
+    original_width: u32 = 0,
+    original_height: u32 = 0,
+
+    fn deinit(self: *DecodedResult, a: std.mem.Allocator) void {
+        a.free(self.path);
+        if (self.pixels.len > 0) a.free(self.pixels);
+    }
+};
+
+pub fn isSvgPath(path: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(std.fs.path.extension(path[0 .. std.mem.indexOfAny(u8, path, "?#") orelse path.len]), ".svg");
+}
+
+// Read intrinsic SVG dimensions before choosing the thumbnail or full-resolution raster.
+fn svgSize(bytes: []const u8) [2]u32 {
+    const start = std.mem.indexOf(u8, bytes, "<svg") orelse return .{ 24, 24 };
+    var tag = bytes[start + 4 ..];
+    var width: ?f64 = null;
+    var height: ?f64 = null;
+    var intrinsic = [2]f64{ 24, 24 };
+    while (true) {
+        tag = std.mem.trimStart(u8, tag, " \t\r\n");
+        if (tag.len == 0 or tag[0] == '>' or tag[0] == '/') break;
+        const eq = std.mem.indexOfScalar(u8, tag, '=') orelse break;
+        const name = std.mem.trimEnd(u8, tag[0..eq], " \t\r\n");
+        tag = std.mem.trimStart(u8, tag[eq + 1 ..], " \t\r\n");
+        if (tag.len == 0 or (tag[0] != '\'' and tag[0] != '"')) break;
+        const end = std.mem.indexOfScalarPos(u8, tag, 1, tag[0]) orelse break;
+        const raw = tag[1..end];
+        tag = tag[end + 1 ..];
+        if (b.same(name, "viewBox")) {
+            var parts = std.mem.tokenizeAny(u8, raw, " ,\t\r\n");
+            _ = parts.next();
+            _ = parts.next();
+            const w = std.fmt.parseFloat(f64, parts.next() orelse continue) catch continue;
+            const h = std.fmt.parseFloat(f64, parts.next() orelse continue) catch continue;
+            if (std.math.isFinite(w) and w > 0 and std.math.isFinite(h) and h > 0) intrinsic = .{ std.math.clamp(w, 0.000001, std.math.maxInt(u32)), std.math.clamp(h, 0.000001, std.math.maxInt(u32)) };
+        } else if (b.same(name, "width") or b.same(name, "height")) {
+            const px = if (std.mem.endsWith(u8, raw, "px")) raw[0 .. raw.len - 2] else raw;
+            const n = std.fmt.parseFloat(f64, px) catch continue;
+            if (std.math.isFinite(n) and n > 0) {
+                if (b.same(name, "width")) width = n else height = n;
+            }
+        }
+    }
+    const ratio = intrinsic[0] / intrinsic[1];
+    const w = width orelse if (height) |h| h * ratio else intrinsic[0];
+    const h = height orelse w / ratio;
+    return .{ @intFromFloat(std.math.clamp(@round(w), 1, std.math.maxInt(u32))), @intFromFloat(std.math.clamp(@round(h), 1, std.math.maxInt(u32))) };
+}
+
+fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, size: ImageSize) !struct { pixels: []u8, width: u32, height: u32, original_width: u32, original_height: u32, is_svg: bool } {
+    const header = std.mem.trimStart(u8, bytes[0..@min(256, bytes.len)], " \t\r\n");
+    if (isSvgPath(path) or std.mem.startsWith(u8, header, "<svg") or (std.mem.startsWith(u8, header, "<?xml") and std.mem.indexOf(u8, header, "<svg") != null)) {
+        const px: u16 = if (size == .thumbnail) 256 else 1024;
+        const natural = svgSize(bytes);
+        const factor = b.num(px) / b.num(@max(natural[0], natural[1]));
+        const width: u16 = @intFromFloat(@max(1, @round(b.num(natural[0]) * factor)));
+        const height: u16 = @intFromFloat(@max(1, @round(b.num(natural[1]) * factor)));
+        const rgba = try b.rich.svg.rasterizeRgba(a, bytes, width, height, .{ 255, 255, 255, 255 }, true);
+        return .{
+            .pixels = rgba,
+            .width = width,
+            .height = height,
+            .original_width = natural[0],
+            .original_height = natural[1],
+            .is_svg = true,
+        };
+    }
+    var img = try decode.decode(a, bytes);
+    errdefer img.deinit(a);
+    const ow = img.width;
+    const oh = img.height;
+    const limit: u32 = if (size == .thumbnail) 256 else 2048;
+    try decode.downscaleToFit(a, &img, limit, limit);
+    return .{
+        .pixels = img.pixels,
+        .width = img.width,
+        .height = img.height,
+        .original_width = ow,
+        .original_height = oh,
+        .is_svg = false,
+    };
+}
+
+const AsyncDecoder = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    window: ?*b.ui.platform.Window,
+    mutex: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    pending: std.ArrayList(DecodeJob) = .empty,
+    ready: std.ArrayList(DecodedResult) = .empty,
+    stopping: bool = false,
+    thread: std.Thread,
+
+    fn start(a: std.mem.Allocator, io: std.Io, window: ?*b.ui.platform.Window) !*AsyncDecoder {
+        const self = try a.create(AsyncDecoder);
+        errdefer a.destroy(self);
+        self.* = .{ .allocator = a, .io = io, .window = window, .thread = undefined };
+        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        return self;
+    }
+
+    fn destroy(self: *AsyncDecoder) void {
+        self.mutex.lockUncancelable(self.io);
+        self.stopping = true;
+        self.cv.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        self.thread.join();
+        for (self.pending.items) |job| self.allocator.free(job.path);
+        self.pending.deinit(self.allocator);
+        for (self.ready.items) |*res| res.deinit(self.allocator);
+        self.ready.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+
+    fn enqueue(self: *AsyncDecoder, path: []const u8, size: ImageSize) !void {
+        const duped = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(duped);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.stopping) return error.DecoderStopped;
+        try self.pending.append(self.allocator, .{ .path = duped, .size = size });
+        self.cv.broadcast(self.io);
+    }
+
+    fn takeReady(self: *AsyncDecoder) std.ArrayList(DecodedResult) {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const batch = self.ready;
+        self.ready = .empty;
+        return batch;
+    }
+
+    fn workerLoop(self: *AsyncDecoder) void {
+        const a = self.allocator;
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            while (self.pending.items.len == 0 and !self.stopping) self.cv.waitUncancelable(self.io, &self.mutex);
+            if (self.stopping) {
+                self.mutex.unlock(self.io);
+                return;
+            }
+            const job = self.pending.orderedRemove(0);
+            self.mutex.unlock(self.io);
+
+            var res = DecodedResult{ .path = job.path, .size = job.size };
+            blk: {
+                const bytes = (if (std.ascii.startsWithIgnoreCase(job.path, "https://")) remote.fetch(a, self.io, job.path) else std.Io.Dir.cwd().readFileAlloc(self.io, job.path, a, .limited(128 << 20))) catch break :blk;
+                defer a.free(bytes);
+                const img = decodeFileBytes(a, job.path, bytes, job.size) catch break :blk;
+                res.ok = true;
+                res.size_bytes = @intCast(bytes.len);
+                res.is_svg = img.is_svg;
+                res.pixels = img.pixels;
+                res.width = img.width;
+                res.height = img.height;
+                res.original_width = img.original_width;
+                res.original_height = img.original_height;
+            }
+
+            self.mutex.lockUncancelable(self.io);
+            self.ready.append(a, res) catch {
+                var tmp = res;
+                tmp.deinit(a);
+            };
+            const win = self.window;
+            self.mutex.unlock(self.io);
+            if (win) |w| w.postWake();
+        }
+    }
+};
+
+pub const ImageCache = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    entries: std.StringHashMapUnmanaged(Entry) = .empty,
+    decoder: ?*AsyncDecoder = null,
+    gallery_storage: std.heap.ArenaAllocator.State = .{},
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io) ImageCache {
+        return .{ .allocator = allocator, .io = io };
+    }
+    pub fn deinit(self: *ImageCache, renderer: *Renderer) !void {
+        if (self.decoder) |dec| {
+            dec.destroy();
+            self.decoder = null;
+        }
+        self.gallery_storage.promote(self.allocator).deinit();
+        self.gallery_storage = .{};
+        var failure: ?anyerror = null;
+        var it = self.entries.iterator();
+        while (it.next()) |kv| for (&kv.value_ptr.textures) |*slot| {
+            if (slot.*) |texture| {
+                renderer.resources.drop(texture.handle) catch |err| {
+                    failure = err;
+                };
+                slot.* = null;
+            }
+        };
+        var paths = self.entries.keyIterator();
+        while (paths.next()) |path| self.allocator.free(path.*);
+        self.entries.deinit(self.allocator);
+        self.entries = .empty;
+        if (failure) |err| return err;
+    }
+
+    fn drainDecoded(self: *ImageCache, c: *b.C, r: *Renderer) !void {
+        const dec = self.decoder orelse return;
+        var batch = dec.takeReady();
+        defer {
+            for (batch.items) |*item| item.deinit(self.allocator);
+            batch.deinit(self.allocator);
+        }
+        for (batch.items) |item| {
+            const entry = self.entries.getPtr(item.path) orelse continue;
+            const idx = @backingInt(item.size);
+            entry.in_flight[idx] = false;
+            if (!item.ok) {
+                if (std.ascii.startsWithIgnoreCase(item.path, "https://")) {
+                    // Only a subsequent visible paint can retry. A network
+                    // failure never keeps the renderer awake on its own.
+                    entry.retry_after = c.now + entry.remote_retry_delay;
+                    entry.remote_retry_delay = @min(300, entry.remote_retry_delay * 2);
+                } else entry.retry_after = c.now + 2;
+                continue;
+            }
+            if (item.width == 0 or item.height == 0) {
+                entry.retry_after = c.now + 5;
+                continue;
+            }
+            if (r.cb == null) r.begin() catch {
+                entry.retry_after = c.now + 2;
+                continue;
+            };
+            const handle = r.uploadImage(0, item.width, item.height, 2, .{ .x = 0, .y = 0, .w = item.width, .h = item.height }, item.pixels, @as(usize, item.width) * 4) catch {
+                entry.retry_after = c.now + 5;
+                continue;
+            };
+            entry.remote_retry_delay = 8;
+            entry.retry_after = 0;
+            entry.textures[idx] = .{
+                .handle = handle,
+                .width = item.width,
+                .height = item.height,
+                .original_width = item.original_width,
+                .original_height = item.original_height,
+                .is_svg = item.is_svg,
+                .size_bytes = item.size_bytes,
+            };
+        }
+    }
+
+    pub fn get(self: *ImageCache, c: *b.C, path: []const u8, size: ImageSize) !?Texture {
+        const r = c.renderer orelse return null;
+        if (path.len == 0) return null;
+        try self.drainDecoded(c, r);
+        const entry = self.entries.getPtr(path) orelse fresh: {
+            const key = try self.allocator.dupe(u8, path);
+            errdefer self.allocator.free(key);
+            const kv = try self.entries.getOrPut(self.allocator, key);
+            kv.value_ptr.* = .{};
+            break :fresh kv.value_ptr;
+        };
+        const idx = @backingInt(size);
+        const slot = &entry.textures[idx];
+        if (slot.*) |image| return image;
+        if (c.now < entry.retry_after) return null;
+        if (c.window != null or std.ascii.startsWithIgnoreCase(path, "https://")) {
+            if (!entry.in_flight[idx]) {
+                if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
+                entry.in_flight[idx] = true;
+                self.decoder.?.enqueue(path, size) catch {
+                    entry.in_flight[idx] = false;
+                };
+            }
+            return null;
+        }
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(128 << 20)) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                entry.retry_after = c.now + 2;
+                return null;
+            },
+        };
+        defer self.allocator.free(bytes);
+        const img = decodeFileBytes(self.allocator, path, bytes, size) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                entry.retry_after = c.now + 2;
+                return null;
+            },
+        };
+        defer self.allocator.free(img.pixels);
+        if (r.cb == null) try r.begin();
+        const handle = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
+        slot.* = .{
+            .handle = handle,
+            .width = img.width,
+            .height = img.height,
+            .original_width = img.original_width,
+            .original_height = img.original_height,
+            .is_svg = img.is_svg,
+            .size_bytes = @intCast(bytes.len),
+        };
+        return slot.*;
+    }
+};
+
+pub fn isImage(file: b.p.Attachment) bool {
+    if (std.ascii.startsWithIgnoreCase(file.mimeType, "image/")) return true;
+    const ext = std.fs.path.extension(b.fallback(file.path, file.name));
+    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico" }) |s| if (std.ascii.eqlIgnoreCase(ext, s)) return true;
+    return false;
+}
+
+pub const AttachmentLayout = struct {
+    area: b.R,
+    x: f32 = 0,
+    y: f32 = 0,
+    row_height: f32 = 0,
+
+    pub fn next(self: *AttachmentLayout, image: bool) b.R {
+        const width = @min(self.area.w, if (image) @as(f32, 48) else 135);
+        const height: f32 = if (image) 48 else 24;
+        return self.place(width, height);
+    }
+
+    pub fn place(self: *AttachmentLayout, tile_width: f32, tile_height: f32) b.R {
+        const width = @min(self.area.w, tile_width);
+        const height = tile_height * width / @max(1, tile_width);
+        if (self.x > 0 and self.x + width > self.area.w) {
+            self.y += self.row_height + 6;
+            self.x = 0;
+            self.row_height = 0;
+        }
+        const tile = rect(self.area.x + self.x, self.area.y + self.y, width, height);
+        self.x += width + 6;
+        self.row_height = @max(self.row_height, height);
+        return tile;
+    }
+    pub fn heightUsed(self: AttachmentLayout) f32 {
+        return self.y + self.row_height;
+    }
+};
+
+pub fn attachmentPath(f: *b.Frame, file: b.p.Attachment) ![]const u8 {
+    const root = b.fallback(f.thread.Worktree, f.project.Path);
+    if (file.path.len > 0 and !std.fs.path.isAbsolute(file.path) and root.len > 0)
+        return std.fs.path.join(f.c.temp(), &.{ root, file.path });
+    return file.path;
+}
+
+pub const GalleryItem = struct {
+    path: []const u8,
+    title: []const u8,
+    tile: b.R,
+    key: u64,
+    size: i64,
+    radius: f32 = 10,
+};
+
+pub fn openAttachmentGallery(f: *b.Frame, items: []const GalleryItem, index: usize) !void {
+    const item = items[index];
+    const lb = &f.s.lightbox;
+    if (items.len == 1) {
+        lb.openImageFrom(item.path, item.title, item.tile, item.radius, item.key, item.size);
+    } else {
+        // Paths and tile bounds are assembled during layout. Own the gallery across frames.
+        const cache = &f.s.images.?;
+        var arena = std.heap.ArenaAllocator.init(cache.allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const saved = try a.dupe(GalleryItem, items);
+        const paths = try a.alloc([]const u8, items.len);
+        for (saved, paths) |*it, *path| {
+            it.path = try a.dupe(u8, it.path);
+            it.title = try a.dupe(u8, it.title);
+            path.* = it.path;
+        }
+        lb.openGalleryFrom(paths, index, item.title, item.tile, item.radius, item.key, item.size);
+        lb.gallery_items = saved;
+        cache.gallery_storage.promote(cache.allocator).deinit();
+        cache.gallery_storage = arena.state;
+    }
+    lb.setOpenInput(f.c.focus_visible);
+    f.c.requestFrame();
+}
+
+pub fn attachmentThumbnail(f: *b.Frame, key: u64, r: b.R, file: b.p.Attachment) !void {
+    const path = try attachmentPath(f, file);
+    if (try sourceThumbnail(f, key, r, path, file.name, false)) {
+        f.s.lightbox.openImageFrom(path, file.name, r, 10, key, file.sizeBytes);
+        f.s.lightbox.setOpenInput(f.c.focus_visible);
+        f.c.requestFrame();
+    }
+}
+
+pub fn sourceThumbnail(f: *b.Frame, key: u64, r: b.R, path: []const u8, title: []const u8, message: bool) !bool {
+    const lb = &f.s.lightbox;
+    if (lb.open and lb.origin_key == key) lb.origin_rect = r;
+    if (lb.isOriginHidden(key, f.c.scheduler.reduce_motion))
+        return (try f.c.control(key, r, true)).clicked;
+    const first = f.c.scene.items.items.len;
+    const clicked = try drawThumbnail(f.c, &f.s.images.?, key, r, path, title, message);
+    if (clicked and !f.c.scheduler.reduce_motion) {
+        f.c.scene.applyPoseAndOpacity(first, f.c.scene.clips.items.len, 0, 0, 1, 1, 0, 0, 0);
+    }
+    return clicked;
+}
+
+pub fn paintThumbnail(c: *b.C, cache: *ImageCache, key: u64, r: b.R, path: []const u8, label: []const u8) !bool {
+    return drawThumbnail(c, cache, key, r, path, label, false);
+}
+
+fn drawThumbnail(c: *b.C, cache: *ImageCache, key: u64, r: b.R, path: []const u8, label: []const u8, contain_extreme: bool) !bool {
+    if (r.intersect(c.layer.clip).isEmpty()) return false;
+    const img = try cache.get(c, path, .thumbnail);
+    const v = try c.control(key, r, img != null);
+    try c.box(r, 10, c.palette.surface_raised);
+    if (img) |i| {
+        const ratio = r.w / r.h;
+        const native = b.num(i.original_width) / b.num(i.original_height);
+        const u = @min(1, ratio / native);
+        const vv = @min(1, native / ratio);
+        if (contain_extreme and (native > 2.5 or native < 0.45)) {
+            const dest = rect(r.x + (1 - vv) * r.w / 2, r.y + (1 - u) * r.h / 2, vv * r.w, u * r.h);
+            try c.scene.pushClip(c.pixels(r), 10 * c.scale);
+            defer c.scene.popClip() catch unreachable;
+            try c.scene.image(c.pixels(dest), 0, i.handle, .{ 0, 0, 1, 1 }, i.handle);
+        } else try c.scene.image(c.pixels(r), 10 * c.scale, i.handle, .{ (1 - u) / 2, (1 - vv) / 2, (1 + u) / 2, (1 + vv) / 2 }, i.handle);
+        if (v.hovered or (v.focused and c.focus_visible)) {
+            const side = @min(28, @min(r.w, r.h));
+            const lens = rect(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
+            try c.box(lens, side / 2, .{ 0, 0, 0, 0.56 });
+            try c.icon(.zoom_in, lens.inset(.all(side * 0.20)), .{ 1, 1, 1, 1 });
+        }
+    } else {
+        const side = @min(24, @min(r.w, r.h));
+        const caption = label.len != 0 and r.h > side + 26;
+        try c.fileIcon(path, rect(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2 - if (caption) @as(f32, 8) else 0, side, side));
+        if (caption) try c.label(rect(r.x + 4, r.bottom() - 22, r.w - 8, 19), label, 11, c.palette.text_muted, true);
+    }
+    try c.border(r, 10, .{ 0, 0, 0, 0 }, if (v.hovered) c.palette.accent else c.palette.border_subtle, 1);
+    return img != null and v.clicked;
+}
+
+pub const LightboxState = struct {
+    open: bool = false,
+    path_buf: [512]u8 = undefined,
+    path_len: usize = 0,
+    title_buf: [128]u8 = undefined,
+    title_len: usize = 0,
+    mermaid_buf: [4096]u8 = undefined,
+    mermaid_len: usize = 0,
+    gallery: []const []const u8 = &.{},
+    gallery_index: usize = 0,
+    gallery_items: []const GalleryItem = &.{},
+    gallery_source: ?struct { index: usize, tile: b.R, key: u64, size: i64 } = null,
+    origin_rect: ?b.R = null,
+    origin_radius: f32 = 10,
+    origin_key: u64 = 0,
+    file_size_bytes: i64 = 0,
+    closing_active: bool = false,
+    closing_path: [512]u8 = undefined,
+    closing_title: [128]u8 = undefined,
+    closing_origin_rect: ?b.R = null,
+    closing_origin_radius: f32 = 10,
+    closing_origin_key: u64 = 0,
+    closing_zoom: f32 = 1,
+    closing_pan_x: f32 = 0,
+    closing_pan_y: f32 = 0,
+    closing_rotation: u2 = 0,
+    morph_started: bool = false,
+    slide_started: bool = false,
+    morph: b.core.motion.Tween = .init(0, 0, 0, .linear),
+    gallery_slide_dir: f32 = 0,
+    gallery_slide_tween: b.core.motion.Tween = .init(1, 1, 0, .softEase),
+    last_click_at: f64 = -1,
+    last_click_pos: b.Point = .{},
+    drag_start: ?b.Point = null,
+    drag_moved: bool = false,
+    rotation: u2 = 0,
+    actual_size: bool = false,
+    natural_zoom: f32 = 1,
+    zoom: f32 = 1,
+    pan_x: f32 = 0,
+    pan_y: f32 = 0,
+    drag_at: ?b.Point = null,
+
+    fn setActivePath(lb: *LightboxState, path: []const u8, title: []const u8) void {
+        if (path.len == 0 or path.len > lb.path_buf.len) return;
+        @memcpy(lb.path_buf[0..path.len], path);
+        lb.path_len = path.len;
+        const name = b.fallback(title, std.fs.path.basename(path));
+        var n = @min(name.len, lb.title_buf.len);
+        while (n < name.len and n > 0 and name[n] & 0xc0 == 0x80) n -= 1;
+        @memcpy(lb.title_buf[0..n], name[0..n]);
+        lb.title_len = n;
+    }
+
+    fn clearContent(lb: *LightboxState) void {
+        lb.* = .{};
+    }
+
+    pub fn openImage(lb: *LightboxState, path: []const u8, title: []const u8) void {
+        lb.openImageFrom(path, title, null, 10, 0, 0);
+    }
+
+    pub fn openImageFrom(lb: *LightboxState, path: []const u8, title: []const u8, origin_rect: ?b.R, origin_radius: f32, origin_key: u64, size_bytes: i64) void {
+        const start = if (lb.closing_active and origin_key == lb.closing_origin_key and b.same(path, lb.closing_path[0..lb.path_len])) lb.morph.value else 0;
+        lb.clearContent();
+        lb.setActivePath(path, title);
+        if (lb.path_len == 0) return;
+        lb.open = true;
+        lb.origin_rect = origin_rect;
+        lb.origin_radius = origin_radius;
+        lb.origin_key = origin_key;
+        lb.file_size_bytes = size_bytes;
+        lb.morph = .init(start, 1, 0.320 * @max(0.35, 1 - start), .softEase);
+    }
+
+    pub fn setOpenInput(lb: *LightboxState, keyboard: bool) void {
+        const duration: f64 = if (keyboard) 0.230 else 0.320;
+        lb.morph.duration = duration * @max(0.35, 1 - lb.morph.from);
+    }
+
+    pub fn openGallery(lb: *LightboxState, paths: []const []const u8, index: usize, title: []const u8) void {
+        lb.openGalleryFrom(paths, index, title, null, 10, 0, 0);
+    }
+
+    pub fn openGalleryFrom(lb: *LightboxState, paths: []const []const u8, index: usize, title: []const u8, origin_rect: ?b.R, origin_radius: f32, origin_key: u64, size_bytes: i64) void {
+        if (paths.len == 0) return lb.clearContent();
+        const idx = @min(index, paths.len - 1);
+        lb.openImageFrom(paths[idx], title, origin_rect, origin_radius, origin_key, size_bytes);
+        lb.gallery = paths;
+        lb.gallery_index = idx;
+        if (origin_rect) |tile| lb.gallery_source = .{ .index = idx, .tile = tile, .key = origin_key, .size = size_bytes };
+    }
+
+    pub fn isOriginHidden(lb: *const LightboxState, key: u64, reduce_motion: bool) bool {
+        if (reduce_motion or key == 0) return false;
+        if (lb.open) return lb.origin_key == key and lb.rotation == 0 and lb.zoom <= 1.05 and validOrigin(lb.origin_rect);
+        return lb.closing_active and lb.closing_origin_key == key and validOrigin(lb.closing_origin_rect);
+    }
+
+    pub fn openMermaid(lb: *LightboxState, source: []const u8, title: []const u8) void {
+        lb.clearContent();
+        if (source.len == 0 or source.len > lb.mermaid_buf.len) return;
+        @memcpy(lb.mermaid_buf[0..source.len], source);
+        lb.mermaid_len = source.len;
+        const name = b.fallback(title, "Mermaid");
+        const n = @min(name.len, lb.title_buf.len);
+        @memcpy(lb.title_buf[0..n], name[0..n]);
+        lb.title_len = n;
+        lb.open = true;
+        lb.morph = .init(0, 1, 0.320, .softEase);
+    }
+
+    pub fn stepGallery(lb: *LightboxState, delta: i32) void {
+        lb.stepGalleryInput(delta, false);
+    }
+
+    fn stepGalleryInput(lb: *LightboxState, delta: i32, keyboard: bool) void {
+        if (lb.gallery.len <= 1) return;
+        const len: i64 = @intCast(lb.gallery.len);
+        const cur: i64 = @intCast(lb.gallery_index);
+        const next: usize = @intCast(@mod(cur + delta, len));
+        if (next == lb.gallery_index or lb.gallery[next].len == 0 or lb.gallery[next].len > lb.path_buf.len) return;
+        lb.gallery_index = next;
+        lb.slide_started = false;
+        lb.gallery_slide_dir = if (delta < 0) -1 else 1;
+        lb.gallery_slide_tween = .init(0, 1, if (keyboard) 0.155 else 0.200, .softEase);
+        lb.morph.snap();
+        lb.last_click_at = -1;
+        lb.reset();
+        const item = if (next < lb.gallery_items.len) lb.gallery_items[next] else null;
+        lb.origin_radius = if (item) |it| it.radius else lb.origin_radius;
+        lb.origin_rect = if (item) |it| it.tile else null;
+        lb.origin_key = if (item) |it| it.key else 0;
+        lb.file_size_bytes = if (item) |it| it.size else 0;
+        if (item == null) if (lb.gallery_source) |source| {
+            if (source.index == next) {
+                lb.origin_rect = source.tile;
+                lb.origin_key = source.key;
+                lb.file_size_bytes = source.size;
+            }
+        };
+        lb.setActivePath(lb.gallery[next], if (item) |it| it.title else "");
+    }
+
+    pub fn rotate90(lb: *LightboxState) void {
+        lb.rotation +%= 1;
+        lb.fit();
+    }
+
+    pub fn close(lb: *LightboxState) void {
+        lb.closeInput(false);
+    }
+
+    fn closeInput(lb: *LightboxState, keyboard: bool) void {
+        if (!lb.open) return;
+        lb.closing_active = true;
+        lb.closing_path = lb.path_buf;
+        lb.closing_title = lb.title_buf;
+        lb.closing_origin_rect = if (lb.rotation == 0 and lb.zoom <= 1.05) lb.origin_rect else null;
+        lb.closing_origin_radius = lb.origin_radius;
+        lb.closing_origin_key = lb.origin_key;
+        lb.closing_rotation = lb.rotation;
+        lb.closing_zoom = lb.zoom;
+        lb.closing_pan_x = lb.pan_x;
+        lb.closing_pan_y = lb.pan_y;
+        lb.morph_started = false;
+        const duration: f64 = if (keyboard) 0.200 else 0.260;
+        lb.morph.retargetProportional(0, duration, duration * 0.35, .softEase);
+        lb.gallery_slide_tween.snap();
+        lb.open = false;
+        lb.drag_at = null;
+    }
+
+    pub fn reset(lb: *LightboxState) void {
+        lb.rotation = 0;
+        lb.fit();
+    }
+
+    fn fit(lb: *LightboxState) void {
+        lb.zoom = 1;
+        lb.actual_size = false;
+        lb.pan_x = 0;
+        lb.pan_y = 0;
+    }
+
+    fn zoomAt(lb: *LightboxState, factor: f32, x: f32, y: f32) void {
+        const zoom = std.math.clamp(lb.zoom * factor, 0.25, 8);
+        const ratio = zoom / lb.zoom;
+        lb.pan_x = x - ratio * (x - lb.pan_x);
+        lb.pan_y = y - ratio * (y - lb.pan_y);
+        lb.zoom = zoom;
+        lb.actual_size = false;
+    }
+};
+
+const modal_id = b.id("lightbox");
+const image_id = b.id("lightbox.image");
+const close_id = b.id("lightbox.close");
+const step: f32 = 1.35;
+
+fn dismiss(c: *b.C, lb: *LightboxState) void {
+    lb.closeInput(c.focus_visible);
+    c.requestFrame();
+}
+
+fn copyPathToClipboard(c: *b.C, path: []const u8) !void {
+    if (path.len == 0) return;
+    if (c.clipboard) |cb| {
+        cb.write(cb.context, path) catch {};
+    } else if (c.window) |win| {
+        win.clipboardWrite(path) catch {};
+    } else {
+        c.copy_request = try c.temp().dupe(u8, path);
+    }
+}
+
+fn validOrigin(origin: ?b.R) bool {
+    const r = origin orelse return false;
+    return r.w > 0 and r.h > 0;
+}
+
+fn unit(v: f32) f32 {
+    return std.math.clamp(v, 0, 1);
+}
+
+fn lightboxInput(c: *b.C, lb: *LightboxState, cx: f32, cy: f32) void {
+    for (c.events.items) |e| switch (e.input) {
+        .key => |key| {
+            if (c.layout.focus_trap != modal_id) continue;
+            if (e.target == close_id and (key.code == .enter or key.code == .space)) return dismiss(c, lb);
+            switch (@backingInt(key.code)) {
+                27 => return dismiss(c, lb),
+                37 => if (lb.gallery_index > 0) lb.stepGalleryInput(-1, true),
+                39 => if (lb.gallery_index + 1 < lb.gallery.len) lb.stepGalleryInput(1, true),
+                'R', 'r' => if (lb.path_len != 0) lb.rotate90(),
+                187, 107, 43 => lb.zoomAt(step, 0, 0),
+                189, 109, 45 => lb.zoomAt(1 / step, 0, 0),
+                48, 96 => lb.fit(),
+                49, 97 => toggleActual(lb),
+                else => {},
+            }
+        },
+        .scroll => |w| if (e.target == image_id) {
+            lb.zoomAt(std.math.pow(f32, step, std.math.clamp(-w.dy / 100, -4, 4)), w.at.x - cx, w.at.y - cy);
+        },
+        .down => |p| if (e.target == image_id) {
+            lb.drag_at = p;
+            lb.drag_start = p;
+            lb.drag_moved = false;
+        },
+        .move => |p| if (e.target == image_id and e.dragging) {
+            if (lb.drag_at) |last| {
+                const dx = p.x - lb.drag_start.?.x;
+                const dy = p.y - lb.drag_start.?.y;
+                lb.drag_moved = lb.drag_moved or dx * dx + dy * dy > 16;
+                if (lb.drag_moved) {
+                    lb.pan_x += p.x - last.x;
+                    lb.pan_y += p.y - last.y;
+                    lb.drag_at = p;
+                }
+            }
+        },
+        .up => |p| {
+            lb.drag_at = null;
+            if (!e.clicked) continue;
+            if (e.target == modal_id or e.target == close_id) return dismiss(c, lb);
+            if (e.target == image_id and !lb.drag_moved) {
+                const dx = p.x - lb.last_click_pos.x;
+                const dy = p.y - lb.last_click_pos.y;
+                if (c.now - lb.last_click_at <= 0.45 and dx * dx + dy * dy <= 16) {
+                    if (lb.zoom > 1.05) lb.fit() else lb.zoomAt(@max(2, lb.natural_zoom) / lb.zoom, p.x - cx, p.y - cy);
+                    lb.last_click_at = -1;
+                } else {
+                    lb.last_click_at = c.now;
+                    lb.last_click_pos = p;
+                }
+            }
+        },
+        .blur => lb.drag_at = null,
+        else => {},
+    };
+}
+
+fn toggleActual(lb: *LightboxState) void {
+    if (lb.actual_size) return lb.fit();
+    lb.zoomAt(lb.natural_zoom / lb.zoom, 0, 0);
+    lb.actual_size = true;
+}
+
+fn glassPill(c: *b.C, key: u64, r: b.R) !void {
+    try c.region(key, r, false, .default);
+    try c.border(r, r.h / 2, b.ui.theme.hex(0x14102c), b.ui.theme.rgba(186, 178, 245, 0.24), 1);
+}
+
+fn chromeButton(c: *b.C, lb: *const LightboxState, key: u64, r: b.R, icon: ?b.w.IconId, label: []const u8) !bool {
+    const hit = try c.control(key, r, lb.open);
+    if (hit.hovered or (hit.focused and c.focus_visible)) try c.box(r, r.h / 2, .{ 1, 1, 1, 0.13 });
+    if (icon) |id| {
+        try c.icon(id, rect(r.x + (r.w - 16.5) / 2, r.y + (r.h - 16.5) / 2, 16.5, 16.5), .{ 1, 1, 1, 1 });
+    } else try c.labelWeight(r, label, 12, .medium, .{ 1, 1, 1, 1 }, true);
+    if (hit.hovered and lb.open) {
+        const tip = if (icon) |mark| switch (mark) {
+            .rotate_ccw => "Rotate left",
+            .rotate_cw => "Rotate right (R)",
+            .zoom_out => "Zoom out (−)",
+            .zoom_in => "Zoom in (+)",
+            .copy => "Copy path",
+            .folder_open => "Reveal in folder",
+            .external_link => "Open with system app",
+            .x => "Close (Esc)",
+            .chevron_left => "Previous image (←)",
+            .chevron_right => "Next image (→)",
+            else => "",
+        } else if (key == b.id("lightbox.reset")) "Fit to screen" else "Actual size / Fit";
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.5) try b.w.tooltip(c, r, tip) else c.scheduleWake(0.5 - elapsed);
+    }
+    if (hit.clicked) c.requestFrame();
+    return hit.clicked;
+}
+
+fn metadata(c: *b.C, image: ?Texture, size: i64) ![]const u8 {
+    const img = image orelse return "";
+    const n = if (size > 0) size else img.size_bytes;
+    const bytes = if (n >= 1 << 20)
+        try std.fmt.allocPrint(c.temp(), " · {d:.1} MB", .{@as(f64, @floatFromInt(n)) / (1 << 20)})
+    else if (n >= 1 << 10)
+        try std.fmt.allocPrint(c.temp(), " · {d:.0} KB", .{@as(f64, @floatFromInt(n)) / (1 << 10)})
+    else if (n > 0)
+        try std.fmt.allocPrint(c.temp(), " · {d} B", .{n})
+    else
+        "";
+    return std.fmt.allocPrint(c.temp(), "· {d} × {d}{s}", .{ img.original_width, img.original_height, bytes });
+}
+
+fn paintChrome(c: *b.C, lb: *LightboxState, vp: b.R, image: ?Texture, path: []const u8, title: []const u8, cy: f32) !void {
+    const file = path.len > 0;
+    const is_remote = std.ascii.startsWithIgnoreCase(path, "https://");
+    const has_mermaid = !file and lb.mermaid_len > 0;
+    const top_w: f32 = if (is_remote) 119 else if (file) 153 else if (has_mermaid) 85 else 42;
+    const insets = if (c.window) |win| win.titlebarInsets() else b.ui.platform.TitlebarInsets{};
+    const info_x = vp.x + @max(20, insets.left + 16);
+    const tools = rect(vp.right() - @max(20, insets.right + 16) - top_w, vp.y + 16, top_w, 38);
+    try glassPill(c, b.id("lightbox.actions"), tools);
+    var x = tools.x + 5;
+    const y = tools.y + 3;
+    if (file) {
+        if (try chromeButton(c, lb, b.id("lightbox.copy_path"), rect(x, y, 32, 32), .copy, "")) try copyPathToClipboard(c, path);
+        x += 34;
+        if (!is_remote) {
+            if (try chromeButton(c, lb, b.id("lightbox.reveal"), rect(x, y, 32, 32), .folder_open, "")) b.ui.platform.revealPath(c.temp(), path) catch {};
+            x += 34;
+        }
+        if (try chromeButton(c, lb, b.id("lightbox.open_ext"), rect(x, y, 32, 32), .external_link, "")) b.ui.platform.openPath(c.temp(), path) catch {};
+        x += 37;
+        try c.box(rect(x, y + 7, 1, 18), 0, b.ui.theme.rgba(186, 178, 245, 0.24));
+        x += 6;
+    } else if (has_mermaid) {
+        if (try chromeButton(c, lb, b.id("lightbox.copy_source"), rect(x, y, 32, 32), .copy, "")) try copyPathToClipboard(c, lb.mermaid_buf[0..lb.mermaid_len]);
+        x += 37;
+        try c.box(rect(x, y + 7, 1, 18), 0, b.ui.theme.rgba(186, 178, 245, 0.24));
+        x += 6;
+    }
+    _ = try chromeButton(c, lb, close_id, rect(x, y, 32, 32), .x, "");
+
+    const dimensions = try metadata(c, image, lb.file_size_bytes);
+    const details = if (lb.gallery.len > 1)
+        try std.fmt.allocPrint(c.temp(), "{s} · {d} / {d}", .{ dimensions, lb.gallery_index + 1, lb.gallery.len })
+    else
+        dimensions;
+    const title_w = try b.textWidth(c, title, 12.5, b.weight(580));
+    const meta_metrics = try c.text.measure(details, .{ .px = 11.5 * c.scale, .mono = true, .tnum = true }, 0);
+    const meta_w = @ceil(meta_metrics.width / c.scale);
+    const info = rect(info_x, tools.y, @max(0, @min(560, tools.x - info_x - 12, 58.5 + title_w + meta_w)), 38);
+    if (info.w >= 40) {
+        try glassPill(c, b.id("lightbox.info"), info);
+        const mark = rect(info.x + 14, info.y + 11.75, 14.5, 14.5);
+        if (file) try c.fileIcon(path, mark) else try c.icon(.workflow_dag, mark, .{ 1, 1, 1, 1 });
+        const mw = @min(meta_w, @max(0, info.w - 58.5 - @min(title_w, 60)));
+        try c.labelWeight(rect(info.x + 36.5, info.y, @max(0, info.w - 58.5 - mw), 38), title, 12.5, b.weight(580), b.ui.theme.hex(0xf4f6fa), false);
+        try b.composer.drawTnumLabel(c, rect(info.right() - mw - 14, info.y, mw, 38), details, 11.5, .regular, true, b.ui.theme.rgba(226, 232, 240, 0.72));
+    }
+    if (image != null or lb.mermaid_len != 0) {
+        const width: f32 = if (file) 245 else 172;
+        const bar = rect(vp.x + (vp.w - width) / 2, vp.bottom() - 62, width, 42);
+        try glassPill(c, b.id("lightbox.tools"), bar);
+        x = bar.x + 4;
+        const by = bar.y + 5;
+        if (file) {
+            if (try chromeButton(c, lb, b.id("lightbox.rotate_ccw"), rect(x, by, 32, 32), .rotate_ccw, "")) {
+                lb.rotation -%= 1;
+                lb.fit();
+            }
+            if (try chromeButton(c, lb, b.id("lightbox.rotate"), rect(x + 32, by, 32, 32), .rotate_cw, "")) lb.rotate90();
+            try c.box(rect(x + 68, by + 7, 1, 18), 0, .{ 1, 1, 1, 0.18 });
+            x += 73;
+        }
+        if (try chromeButton(c, lb, b.id("lightbox.minus"), rect(x, by, 32, 32), .zoom_out, "")) lb.zoomAt(1 / step, 0, 0);
+        const pct = try std.fmt.allocPrint(c.temp(), "{d}%", .{@as(u32, @intFromFloat(@round(lb.zoom / @max(0.001, lb.natural_zoom) * 100)))});
+        if (try chromeButton(c, lb, b.id("lightbox.reset"), rect(x + 32, by, 54, 32), null, pct)) lb.fit();
+        if (try chromeButton(c, lb, b.id("lightbox.plus"), rect(x + 86, by, 32, 32), .zoom_in, "")) lb.zoomAt(step, 0, 0);
+        if (try chromeButton(c, lb, b.id("lightbox.actual"), rect(x + 118, by, 46, 32), null, if (lb.actual_size) "Fit" else "1:1")) toggleActual(lb);
+    }
+    if (lb.gallery.len > 1) {
+        for ([_]i32{ -1, 1 }) |dir| {
+            const left = dir < 0;
+            if ((left and lb.gallery_index == 0) or (!left and lb.gallery_index + 1 == lb.gallery.len)) continue;
+            const r = rect(if (left) vp.x + 20 else vp.right() - 60, cy - 20, 40, 40);
+            const id = if (left) b.id("lightbox.prev") else b.id("lightbox.next");
+            try glassPill(c, b.w.childId(id, 1), r);
+            if (try chromeButton(c, lb, id, r.inset(.all(4)), if (left) .chevron_left else .chevron_right, "")) lb.stepGalleryInput(dir, c.focus_visible);
+        }
+    }
+}
+
+pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: b.R) !void {
+    if (!lb.open and !lb.closing_active) return;
+    const stage = viewport.inset(.{ .top = 68, .bottom = 76, .left = 32, .right = 32 });
+    const cx = stage.x + stage.w / 2;
+    const cy = stage.y + stage.h / 2;
+    if (lb.open) lightboxInput(c, lb, cx, cy);
+
+    const rm = c.scheduler.reduce_motion;
+    if (rm) {
+        lb.morph.duration = 0.15;
+        lb.morph.easing = .easeOut;
+        lb.gallery_slide_tween.duration = 0.15;
+        lb.gallery_slide_tween.easing = .easeOut;
+    }
+    if (c.instant_transition) {
+        lb.morph.snap();
+        lb.gallery_slide_tween.snap();
+    } else {
+        // The first paint can follow a long idle period. Start each clock on that paint.
+        if (lb.morph_started) _ = lb.morph.step(c.dt);
+        if (lb.slide_started) _ = lb.gallery_slide_tween.step(c.dt);
+        lb.morph_started = true;
+        lb.slide_started = true;
+    }
+    const closing = lb.closing_active;
+    if (closing and !lb.morph.active) {
+        lb.clearContent();
+        c.requestFrame();
+        return;
+    }
+    if (lb.morph.active or lb.gallery_slide_tween.active) c.active[1] = true;
+    const k: f32 = @floatCast(lb.morph.value);
+    const u: f32 = @floatCast(lb.morph.elapsed / @max(0.001, lb.morph.duration));
+    const backdrop = if (rm or !closing) k else unit(1 - u / 0.72);
+    const chrome = if (rm) k else if (closing) unit(1 - u / 0.30) else unit((k - 0.48) / 0.52);
+    try c.pushOverlay(if (lb.open) modal_id else null, lb.open);
+    defer c.popOverlay();
+    c.layer.topmost = true;
+    c.layer.interactive = lb.open;
+    c.layer.motion_layer = .overlay;
+    c.layer.wheel = if (lb.open) image_id else null;
+    if (lb.open) {
+        try c.region(modal_id, viewport, false, .default);
+        if (c.layout.focus_trap != modal_id) c.layer.initial_focus = close_id;
+    }
+    if (backdrop > 0) {
+        try c.box(viewport, 0, b.ui.theme.rgba(6, 4, 16, 0.86 * backdrop));
+    }
+    const path = if (closing) lb.closing_path[0..lb.path_len] else lb.path_buf[0..lb.path_len];
+    const title = if (closing) lb.closing_title[0..lb.title_len] else lb.title_buf[0..lb.title_len];
+    // Paint the cached thumbnail at full geometry while the full resolution upload is in flight.
+    const image = (try cache.get(c, path, .full)) orelse if (cache.entries.get(path)) |entry| entry.textures[0] else null;
+    const origin = if (closing) lb.closing_origin_rect else lb.origin_rect;
+    const hero = !rm and validOrigin(origin) and !origin.?.intersect(viewport).isEmpty() and image != null;
+    const slide: f32 = @floatCast(lb.gallery_slide_tween.value);
+    const alpha = (if (hero) @as(f32, 1) else if (closing or rm) k else unit(u / 0.35)) * (if (rm) slide else 0.25 + 0.75 * slide);
+    const zoom = if (closing) lb.closing_zoom else lb.zoom;
+    const rotation = if (closing) lb.closing_rotation else lb.rotation;
+    var pan_x = if (closing) lb.closing_pan_x else lb.pan_x;
+    var pan_y = if (closing) lb.closing_pan_y else lb.pan_y;
+    const first = c.scene.items.items.len;
+    const clips = c.scene.clips.items.len;
+    const fallback_scale: f32 = if (rm) 1 else 0.94 + 0.06 * k;
+    if (lb.mermaid_len > 0) {
+        var layout: b.mermaid_view.Layout = undefined;
+        if (try layout.prepare(c, lb.mermaid_buf[0..lb.mermaid_len])) {
+            const fit = @min(stage.w / @max(1, layout.extent.w), stage.h / @max(1, layout.extent.h));
+            lb.natural_zoom = 1 / @max(0.01, fit);
+            const width = layout.extent.w * fit * zoom * fallback_scale;
+            const height = layout.extent.h * fit * zoom * fallback_scale;
+            const mx = @max(0, (width - stage.w) / 2);
+            const my = @max(0, (height - stage.h) / 2);
+            pan_x = std.math.clamp(pan_x, -mx, mx);
+            pan_y = std.math.clamp(pan_y, -my, my);
+            const dest = rect(cx - width / 2 + pan_x, cy - height / 2 + pan_y, width, height);
+            try c.region(image_id, dest.intersect(stage), false, .grab);
+            try c.scene.pushClip(c.pixels(stage), 0);
+            defer c.scene.popClip() catch unreachable;
+            try c.border(dest.outset(.all(12)), 12, c.palette.panel_opaque, c.palette.border_subtle, 1);
+            try layout.draw(c, dest);
+        }
+    } else if (image) |img| {
+        const swapped = rotation % 2 != 0;
+        const w = b.num(if (swapped) img.original_height else img.original_width);
+        const h = b.num(if (swapped) img.original_width else img.original_height);
+        const fit = @max(0.001, @min(1, @min(stage.w / w, stage.h / h)));
+        lb.natural_zoom = 1 / fit;
+        const fit_w = w * fit;
+        const fit_h = h * fit;
+        const mx = @max(0, (fit_w * zoom - stage.w) / 2);
+        const my = @max(0, (fit_h * zoom - stage.h) / 2);
+        pan_x = std.math.clamp(pan_x, -mx, mx);
+        pan_y = std.math.clamp(pan_y, -my, my);
+        var x = cx + pan_x;
+        var y = cy + pan_y;
+        var sc = fallback_scale;
+        var radius: f32 = 6;
+        if (hero) {
+            const o = origin.?;
+            const start = std.math.clamp(@min(o.w / fit_w, o.h / fit_h), 0.05, 1);
+            sc = start + (1 - start) * k;
+            x += (o.x + o.w / 2 - cx) * (1 - k);
+            y += (o.y + o.h / 2 - cy) * (1 - k);
+            const origin_radius = if (closing) lb.closing_origin_radius else lb.origin_radius;
+            radius = origin_radius + (6 - origin_radius) * k;
+        }
+        if (!rm) x += (1 - slide) * 32 * lb.gallery_slide_dir;
+        const width = fit_w * zoom * sc;
+        const height = fit_h * zoom * sc;
+        const frame = rect(x - width / 2, y - height / 2, width, height);
+        const dw = if (swapped) height else width;
+        const dh = if (swapped) width else height;
+        const dest = rect(x - dw / 2, y - dh / 2, dw, dh);
+        try c.region(image_id, frame.intersect(viewport), false, if (lb.drag_at == null) .grab else .grabbing);
+        const q = c.pixels(frame);
+        try c.scene.shadow(.{ q[0], q[1] + 14 * c.scale, q[2], q[3] }, radius * c.scale, .{ 0, 0, 0, 0.48 * k }, 22 * c.scale, q, false);
+        try c.scene.image(c.pixels(dest), radius * c.scale, img.handle, .{ 0, 0, 1, 1 }, img.handle);
+        if (rotation != 0) {
+            const angle = b.num(rotation) * (std.math.pi / 2.0);
+            const cs = @cos(angle);
+            const sn = @sin(angle);
+            const px = x * c.scale;
+            const py = y * c.scale;
+            c.scene.transformLast(.{ cs, -sn, px - cs * px + sn * py }, .{ sn, cs, py - sn * px - cs * py });
+        }
+        try c.border(frame, radius, .{ 0, 0, 0, 0 }, .{ 1, 1, 1, 0.12 * k }, 1);
+    } else try c.icon(.image_off, rect(cx - 18, cy - 18, 36, 36), .{ 1, 1, 1, 0.8 });
+    if (!closing) {
+        lb.pan_x = pan_x;
+        lb.pan_y = pan_y;
+    }
+    c.scene.applyPoseAndOpacity(first, clips, 0, 0, 1, 1, 0, 0, alpha);
+    const chrome_first = c.scene.items.items.len;
+    try paintChrome(c, lb, viewport, image, path, title, viewport.y + viewport.h / 2);
+    c.scene.applyPoseAndOpacity(chrome_first, c.scene.clips.items.len, 0, 0, 1, 1, 0, 0, chrome);
+}
+
+test "lightbox durations follow activation source and remaining travel" {
+    var lb = LightboxState{};
+    lb.openImage("cat.png", "Cat");
+    try std.testing.expectEqual(@as(f64, 0.320), lb.morph.duration);
+    lb.setOpenInput(true);
+    try std.testing.expectEqual(@as(f64, 0.230), lb.morph.duration);
+    lb.morph.value = 0.25;
+    lb.closeInput(false);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.260 * 0.35), lb.morph.duration, 1e-8);
+    lb.openImage("cat.png", "Cat");
+    try std.testing.expectApproxEqAbs(@as(f64, 0.320 * 0.75), lb.morph.duration, 1e-8);
+    try std.testing.expectEqual(b.core.motion.Easing.softEase, lb.morph.easing);
+    const paths = [_][]const u8{ "cat.png", "dog.png" };
+    lb.openGallery(&paths, 0, "Cat");
+    lb.stepGalleryInput(1, true);
+    try std.testing.expectEqual(@as(f64, 0.155), lb.gallery_slide_tween.duration);
+    lb.stepGallery(-1);
+    try std.testing.expectEqual(@as(f64, 0.2), lb.gallery_slide_tween.duration);
+    lb.closeInput(true);
+    try std.testing.expectEqual(@as(f64, 0.2), lb.morph.duration);
+}

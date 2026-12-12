@@ -3,6 +3,9 @@
 /.file/
 /docs/design-spec/
 /$prof
+.zig-cache/
+zig-out/
+zig-pkg/
 *.syso
 *.p12
 *.cer

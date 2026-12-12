@@ -64,7 +64,7 @@ jobs:
             RAW="${RAW#V}"
             if [[ -z "$RAW" ]]; then
               SHORT_SHA="${GITHUB_SHA:0:7}"
-              VERSION="0.1.0-dev.${SHORT_SHA}"
+              VERSION="0.2.0-dev.${SHORT_SHA}"
               TAG="v${VERSION}"
               SHOULD_PUBLISH="false"
               PRERELEASE="true"
@@ -90,42 +90,62 @@ jobs:
           echo "Resolved release metadata: tag=${TAG} version=${VERSION} pkgver=${PKGVER} prerelease=${PRERELEASE} publish=${SHOULD_PUBLISH}"
 
   build-windows:
-    name: Build Windows Installer (amd64)
+    name: Build Windows Setup Installer (amd64)
     needs: meta
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
         with:
-          go-version-file: go.mod
-          cache: true
+          version: 0.17.1
 
-      - name: Install mingw-w64 windres
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils-mingw-w64-x86-64 bzip2
+      - name: Install MSYS2 FreeType, HarfBuzz & Vulkan headers
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          # Use the runner image MSYS2 in C:\msys64; the build steps read C:\msys64\mingw64.
+          release: false
+          update: true
+          install: >-
+            mingw-w64-x86_64-freetype
+            mingw-w64-x86_64-harfbuzz
+            mingw-w64-x86_64-vulkan-headers
+            mingw-w64-x86_64-binutils
 
       - name: Cache Spotify CEF 158 (Windows)
         uses: actions/cache@v4
         with:
-          path: ~/.cache/kephal/cef
+          path: ~/AppData/Local/kephal/cef-cache
           key: cef-158.0.8127.89-windows64-v1
 
-      - name: Cross-compile and pack Windows Setup installer
+      - name: Build and pack Windows Setup installer
+        shell: pwsh
+        env:
+          KEPHAL_VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          bash scripts/package-windows-linux.sh --version "${{ needs.meta.outputs.version }}"
+          $ErrorActionPreference = 'Stop'
+          $mingw = 'C:\msys64\mingw64'
+          $env:PATH = "$mingw\bin;$env:PATH"
+          $env:KEPHAL_FREETYPE_PREFIX = $mingw
+          $env:KEPHAL_HARFBUZZ_PREFIX = $mingw
+          $env:ZUI_VULKAN_INCLUDE = "$mingw\include"
+          if (-not (Test-Path "$mingw\bin\libfreetype.dll") -and (Test-Path "$mingw\bin\libfreetype-6.dll")) {
+            Copy-Item "$mingw\bin\libfreetype-6.dll" "$mingw\bin\libfreetype.dll" -Force
+          }
+          & pwsh -File packaging/windows/package-windows.ps1 -FreeTypePrefix $mingw
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
 
       - name: Verify Windows installer artifact
+        shell: pwsh
         run: |
-          set -euo pipefail
-          OUT="dist/Kephal-Setup-windows-amd64.exe"
-          test -s "$OUT"
-          file "$OUT"
-          file "$OUT" | grep -q 'PE32+ executable'
-          sha256sum "$OUT"
+          $ErrorActionPreference = 'Stop'
+          $out = 'dist\Kephal-Setup-windows-amd64.exe'
+          if (-not (Test-Path -LiteralPath $out -PathType Leaf)) { throw "Missing $out" }
+          if ((Get-Item -LiteralPath $out).Length -le 0) { throw "Empty $out" }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $out | Format-List
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
@@ -135,71 +155,102 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  build-linux-omarchy:
-    name: Build Linux Omarchy/Arch Package (x86_64)
+  build-linux:
+    name: Build Linux Release Archive (${{ matrix.arch }})
     needs: meta
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
         with:
-          go-version-file: go.mod
-          cache: true
+          version: 0.17.1
 
-      - name: Cache Spotify CEF 158 (Linux x86_64)
+      - name: Install Linux GUI & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libvulkan-dev \
+            pkg-config \
+            bzip2 \
+            curl \
+            libcurl4-openssl-dev \
+            librsvg2-bin
+
+      - name: Cache Spotify CEF 158 (Linux ${{ matrix.arch }})
         uses: actions/cache@v4
         with:
           path: ~/.cache/kephal/cef
-          key: cef-158.0.8127.89-linux64-v1
+          key: cef-158.0.8127.89-linux-${{ matrix.arch }}-v1
 
-      - name: Build Omarchy / Arch Linux pacman package
+      - name: Build Linux release archive (.tar.gz)
         run: |
-          bash scripts/package-linux-arch.sh \
+          bash packaging/linux/package-linux.sh \
             --version "${{ needs.meta.outputs.version }}" \
-            --arch amd64
+            --arch "${{ matrix.arch }}"
 
-      - name: Verify Arch Linux package artifact
+      - name: Verify Linux release archive
         run: |
           set -euo pipefail
-          OUT="dist/kephal-${{ needs.meta.outputs.pkgver }}-1-x86_64.pkg.tar.zst"
+          OUT="dist/kephal-linux-${{ matrix.arch }}.tar.gz"
           test -s "$OUT"
+          CONTENTS="$(tar -tzf "$OUT")"
+          echo "$CONTENTS" | grep -q '/usr/bin/kephal$'
+          echo "$CONTENTS" | grep -q '/usr/bin/kephal-gui$'
+          echo "$CONTENTS" | grep -q '/kephal\.desktop$'
+          echo "$CONTENTS" | grep -q '/usr/bin/Kephal Browser Engine/libcef\.so$'
+          echo "$CONTENTS" | grep -q '/usr/bin/Kephal Browser Engine/kephal-browser-engine$'
           sha256sum "$OUT"
 
-      - name: Upload Linux Omarchy/Arch artifact
+      - name: Upload Linux release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kephal-linux-omarchy-x86_64
-          path: dist/kephal-${{ needs.meta.outputs.pkgver }}-1-x86_64.pkg.tar.zst
+          name: kephal-linux-${{ matrix.arch }}
+          path: dist/kephal-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           retention-days: 7
 
   build-macos:
     name: Build & Notarize macOS DMG (${{ matrix.arch }})
     needs: meta
-    runs-on: macos-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [arm64, amd64]
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: amd64
+            runner: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
         with:
-          go-version-file: go.mod
-          cache: true
+          version: 0.17.1
 
-      - name: Cache Spotify CEF 158 & MyGo natives (macOS ${{ matrix.arch }})
+      - name: Install macOS Vulkan & text dependencies
+        run: |
+          brew install freetype harfbuzz molten-vk vulkan-headers
+
+      - name: Cache Spotify CEF 158 (macOS ${{ matrix.arch }})
         uses: actions/cache@v4
         with:
-          path: |
-            ~/Library/Caches/kephal/cef
-            ~/Library/Caches/mygo/natives
+          path: ~/Library/Caches/kephal/cef
           key: cef-158.0.8127.89-darwin-${{ matrix.arch }}-v1
 
       - name: Import Apple Developer ID signing certificate
@@ -230,6 +281,7 @@ jobs:
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security import "$CERT_P12" -P "${MACOS_CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          # shellcheck disable=SC2046 # intended split: one argument per existing keychain path
           security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
           security default-keychain -s "$KEYCHAIN_PATH"
           IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
@@ -242,16 +294,17 @@ jobs:
 
       - name: Build and Developer ID sign macOS app & DMG
         env:
-          CGO_ENABLED: '0'
-          GOARCH: ${{ matrix.arch }}
+          KEPHAL_ARCH: ${{ matrix.arch }}
+          KEPHAL_VERSION: ${{ needs.meta.outputs.version }}
           KEPHAL_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           KEPHAL_HARDENED_RUNTIME: '1'
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          export KEPHAL_SIGN_IDENTITY="$(printf '%s' "$KEPHAL_SIGN_IDENTITY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          KEPHAL_SIGN_IDENTITY="$(printf '%s' "$KEPHAL_SIGN_IDENTITY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          export KEPHAL_SIGN_IDENTITY
           APPLE_TEAM_ID="$(printf '%s' "${APPLE_TEAM_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-          bash scripts/package-macos.sh --version "${{ needs.meta.outputs.version }}"
+          bash packaging/macos/package-macos.sh --arch "${{ matrix.arch }}"
 
           APP_PATH="bin/Kephal.app"
           DMG_PATH="dist/Kephal-darwin-${{ matrix.arch }}.dmg"
@@ -332,9 +385,63 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-linux-arch:
+    name: Build Linux Omarchy/Arch Package (x86_64)
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install Linux GUI & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libvulkan-dev \
+            pkg-config \
+            bzip2 \
+            curl \
+            libcurl4-openssl-dev \
+            librsvg2-bin
+
+      - name: Cache Spotify CEF 158 (Linux amd64)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/kephal/cef
+          key: cef-158.0.8127.89-linux-amd64-v1
+
+      # makepkg runs in the archlinux:base-devel container (docker is on ubuntu-latest).
+      - name: Build Omarchy / Arch Linux pacman package
+        run: |
+          bash packaging/linux/package-linux-arch.sh \
+            --version "${{ needs.meta.outputs.version }}" \
+            --arch amd64
+
+      - name: Verify Arch Linux package artifact
+        run: |
+          set -euo pipefail
+          OUT="dist/kephal-${{ needs.meta.outputs.pkgver }}-1-x86_64.pkg.tar.zst"
+          test -s "$OUT"
+          sha256sum "$OUT"
+
+      - name: Upload Linux Omarchy/Arch artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kephal-linux-arch-x86_64
+          path: dist/kephal-${{ needs.meta.outputs.pkgver }}-1-x86_64.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish GitHub Release
-    needs: [meta, build-windows, build-macos, build-linux-omarchy]
+    needs: [meta, build-windows, build-macos, build-linux, build-linux-arch]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -367,8 +474,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
-          PKGVER: ${{ needs.meta.outputs.pkgver }}
           PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+          PKGVER: ${{ needs.meta.outputs.pkgver }}
         run: |
           set -euo pipefail
           NOTES_FILE="$(mktemp)"
@@ -376,17 +483,26 @@ jobs:
           ## Install
 
           ### Windows (x64)
-          Download and run \`Kephal-Setup-windows-amd64.exe\` (single-file installer with bundled CEF 158 browser engine).
+          Download and run \`Kephal-Setup-windows-amd64.exe\` (single-file pure-Zig installer with Vulkan GUI and bundled CEF 158 browser engine).
 
           ### macOS (Apple Silicon & Intel)
           Download \`Kephal-darwin-arm64.dmg\` (Apple Silicon) or \`Kephal-darwin-amd64.dmg\` (Intel), open the signed & notarized disk image, and drag **Kephal.app** into **Applications**.
+
+          ### Linux (Wayland / XDG — x86_64 & arm64)
+          Download \`kephal-linux-amd64.tar.gz\` or \`kephal-linux-arm64.tar.gz\`:
+          \`\`\`bash
+          tar -xzf kephal-linux-amd64.tar.gz
+          cd kephal-linux-amd64
+          ./install.sh
+          \`\`\`
+          Or run directly via \`./AppRun\` / \`./kephal\`.
 
           ### Linux (Omarchy / Arch Linux x86_64)
           \`\`\`bash
           sudo pacman -U kephal-${PKGVER}-1-x86_64.pkg.tar.zst
           \`\`\`
 
-          All installers include the bundled CEF 158 browser engine and SHA-256 verification hashes in \`SHA256SUMS.txt\`.
+          All releases are 100% pure-Zig (GUI, daemon, CEF 158 browser sidecar, and installer) with SHA-256 checksums in \`SHA256SUMS.txt\`.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

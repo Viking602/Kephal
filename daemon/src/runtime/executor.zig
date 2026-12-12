@@ -1,0 +1,3841 @@
+//! Live Subprocess Turn Executor connecting all 5 independent Runtime protocols
+//! (`codex`, `claude`, `pi`, `dim`, plus standalone fallback `acp` for `agy`) to Core Actor:
+//! spawns real CLI child processes with full bidirectional JSON-RPC/stream handshakes,
+//! streams deltas in-place into SQLite timeline with full chronological multi-segment fidelity,
+//! forwards image/file attachments, captures stderr diagnostics, persists bound ProviderIDs,
+//! and broadcasts events.
+const std = @import("std");
+const builtin = @import("builtin");
+const shared = @import("shared");
+const build_info = @import("../build_info.zig");
+const reg = @import("registry.zig");
+const discover = @import("discover.zig");
+const thread_lock = @import("thread_lock.zig");
+const providers = @import("../providers/providers.zig");
+const core = reg.core;
+const opencode = reg.opencode;
+const Daemon = @import("../core/actor.zig").Daemon;
+const Allocator = std.mem.Allocator;
+
+const max_inline_image_bytes: usize = 15 << 20;
+
+pub const ExecutionOutcome = struct {
+    completed: bool = false,
+    failed: bool = false,
+    cancelled: bool = false,
+    text_bytes: usize = 0,
+    reasoning_bytes: usize = 0,
+    tool_events: usize = 0,
+    input_tokens: i64 = 0,
+    output_tokens: i64 = 0,
+    bound_session_id: []u8 = &.{},
+    error_message: []u8 = &.{},
+
+    pub fn deinit(self: *ExecutionOutcome, a: Allocator) void {
+        if (self.bound_session_id.len > 0) a.free(self.bound_session_id);
+        if (self.error_message.len > 0) a.free(self.error_message);
+        self.bound_session_id = &.{};
+        self.error_message = &.{};
+    }
+};
+
+pub const LiveTurnSpec = struct {
+    thread_id: []u8,
+    run_id: []u8,
+    writer_id: []u8,
+    epoch: u64 = 0,
+    runtime: []u8,
+    model: []u8,
+    effort: []u8,
+    permission_mode: []u8,
+    service_tier: []u8,
+    provider_id: []u8,
+    cwd: []u8,
+    prompt: []u8,
+    attachments: []core.OwnedAttachment = &.{},
+    created_at: []u8,
+    started_at: []u8,
+    /// The thread is a branch made by thread.fork (it has ForkedFrom).
+    branch: bool = false,
+
+    pub fn deinit(self: *LiveTurnSpec, a: Allocator) void {
+        a.free(self.thread_id);
+        a.free(self.run_id);
+        a.free(self.writer_id);
+        a.free(self.runtime);
+        a.free(self.model);
+        a.free(self.effort);
+        a.free(self.permission_mode);
+        a.free(self.service_tier);
+        a.free(self.provider_id);
+        a.free(self.cwd);
+        a.free(self.prompt);
+        for (self.attachments) |*att| att.deinit(a);
+        if (self.attachments.len > 0) a.free(self.attachments);
+        a.free(self.created_at);
+        a.free(self.started_at);
+    }
+};
+
+pub fn formatIsoNowAlloc(a: Allocator) ![]u8 {
+    var buf: [32]u8 = undefined;
+    const s = formatIsoNowBuf(&buf);
+    return a.dupe(u8, s);
+}
+
+fn formatIsoNowBuf(buf: *[32]u8) []const u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const secs_i64 = std.Io.Clock.real.now(io).toSeconds();
+    const secs: u64 = if (secs_i64 > 0) @intCast(secs_i64) else 0;
+    const es = std.time.epoch.EpochSeconds{ .secs = secs };
+    const ed = es.getEpochDay();
+    const yd = ed.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    }) catch "1970-01-01T00:00:00Z";
+}
+
+/// Resolve an agent CLI executable path from probe_cache.json, common user/homebrew paths, or PATH.
+pub fn resolveRuntimeExeAlloc(a: Allocator, probe_json: []const u8, runtime_id: []const u8) ![]u8 {
+    // 1. Check probe_cache / probe_json for exact probed path
+    if (probe_json.len > 2) {
+        if (std.json.parseFromSlice(std.json.Value, a, probe_json, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (parsed.value.object.get(runtime_id)) |rt_v| {
+                    if (rt_v == .object) {
+                        if (rt_v.object.get("Path")) |pv| {
+                            if (pv == .string and pv.string.len > 0) {
+                                const io = std.Io.Threaded.global_single_threaded.io();
+                                if (std.Io.Dir.cwd().statFile(io, pv.string, .{})) |_| {
+                                    return a.dupe(u8, pv.string);
+                                } else |_| {}
+                            }
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    }
+
+    if (discover.findSpec(runtime_id)) |spec| {
+        if (try discover.findRuntimeExecutableAlloc(a, spec)) |path| return path;
+    }
+    return a.dupe(u8, if (std.mem.eql(u8, runtime_id, "dim")) "dimcode" else runtime_id);
+}
+
+pub const buildChildEnv = discover.childEnvAlloc;
+
+/// Asynchronous bounded stderr drainer so child processes never block on a full stderr pipe
+/// and fatal CLI startup/runtime errors are always captured for user diagnostics.
+const StderrCapture = struct {
+    a: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    buf: std.ArrayList(u8) = .empty,
+    thread: ?std.Thread = null,
+
+    const max_bytes: usize = 16 << 10;
+
+    fn start(self: *StderrCapture) void {
+        self.thread = std.Thread.spawn(.{}, drainLoop, .{self}) catch null;
+    }
+
+    fn drainLoop(self: *StderrCapture) void {
+        var tmp: [2048]u8 = undefined;
+        while (true) {
+            const n = self.file.readStreaming(self.io, &.{&tmp}) catch break;
+            if (n == 0) break;
+            if (self.buf.items.len < max_bytes) {
+                const take = @min(n, max_bytes - self.buf.items.len);
+                self.buf.appendSlice(self.a, tmp[0..take]) catch {};
+            }
+        }
+    }
+
+    fn finish(self: *StderrCapture) void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        self.file.close(self.io);
+    }
+
+    fn deinit(self: *StderrCapture) void {
+        self.buf.deinit(self.a);
+    }
+
+    fn trimmedSummary(self: *StderrCapture) []const u8 {
+        if (@import("command_output.zig").decodeIfNeeded(self.a, self.buf.items) catch null) |utf8| {
+            self.buf.deinit(self.a);
+            self.buf = .fromOwnedSlice(utf8);
+        }
+        const raw = std.mem.trim(u8, self.buf.items, " \t\r\n");
+        if (raw.len <= 600) return raw;
+        var end: usize = 600;
+        while (end > 0 and raw[end] & 0xc0 == 0x80) end -= 1;
+        return std.mem.trim(u8, raw[0..end], " \t\r\n");
+    }
+};
+
+test "stderr summaries do not split a Chinese character at the byte limit" {
+    var cap: StderrCapture = .{ .a = std.testing.allocator, .io = std.testing.io, .file = undefined };
+    defer cap.deinit();
+    const prefix: [599]u8 = @splat('a');
+    try cap.buf.appendSlice(cap.a, prefix ++ "中文");
+    try std.testing.expectEqualStrings(&prefix, cap.trimmedSummary());
+}
+
+const LiveSink = struct {
+    a: Allocator,
+    daemon: *Daemon,
+    thread_id: []const u8,
+    run_id: []const u8,
+    runtime_id: []const u8,
+    model: []const u8 = "",
+    epoch: u64 = 0,
+    turn_start_ms: i64 = 0,
+    outcome: ExecutionOutcome = .{},
+    assistant_seq: i64 = 0,
+    assistant_id: [64]u8 = undefined,
+    assistant_id_len: usize = 0,
+    assistant_item_id: []u8 = &.{},
+    assistant_started_at: [32]u8 = undefined,
+    assistant_started_len: usize = 0,
+    assistant_buf: std.ArrayList(u8) = .empty,
+    reasoning_seq: i64 = 0,
+    reasoning_id: [64]u8 = undefined,
+    reasoning_id_len: usize = 0,
+    reasoning_item_id: []u8 = &.{},
+    reasoning_started_at: [32]u8 = undefined,
+    reasoning_started_len: usize = 0,
+    reasoning_buf: std.ArrayList(u8) = .empty,
+    usage_seq: i64 = 0,
+    usage_id: [64]u8 = undefined,
+    usage_id_len: usize = 0,
+    usage_input: i64 = 0,
+    usage_output: i64 = 0,
+    usage_cache_read: i64 = 0,
+    usage_cache_write: i64 = 0,
+    usage_total: i64 = 0,
+    usage_cache_known: bool = false,
+    usage_context_tokens: i64 = 0,
+    usage_context_window: i64 = 0,
+    usage_duration_ms: i64 = 0,
+    usage_tok_per_sec: f64 = 0,
+    usage_service_tier: [32]u8 = undefined,
+    usage_service_tier_len: usize = 0,
+    usage_json: []u8 = &.{},
+    usage_has_data: bool = false,
+    tool_seqs: std.StringHashMapUnmanaged(ToolState) = .empty,
+    plan_seqs: std.StringHashMapUnmanaged(PlanState) = .empty,
+    /// Set atomically by `tryDeliverSteer` so post-steer output closes any open
+    /// pre-steer assistant/reasoning bubble and opens a fresh block strictly below
+    /// the steering bubble in chronological order.
+    pending_steer_split: std.atomic.Value(bool) = .init(false),
+
+    const ToolState = struct {
+        seq: i64,
+        title: []u8,
+        output: std.ArrayList(u8) = .empty,
+        started_at: [32]u8 = undefined,
+        started_len: usize = 0,
+        exit_code: ?i32 = null,
+        done: bool = false,
+    };
+
+    const PlanState = struct {
+        seq: i64,
+        text: std.ArrayList(u8) = .empty,
+        started_at: [32]u8 = undefined,
+        started_len: usize = 0,
+    };
+
+    fn deinit(self: *LiveSink) void {
+        self.assistant_buf.deinit(self.a);
+        self.reasoning_buf.deinit(self.a);
+        if (self.assistant_item_id.len > 0) self.a.free(self.assistant_item_id);
+        if (self.reasoning_item_id.len > 0) self.a.free(self.reasoning_item_id);
+        if (self.usage_json.len > 0) self.a.free(self.usage_json);
+        var it = self.tool_seqs.iterator();
+        while (it.next()) |kv| {
+            self.a.free(kv.key_ptr.*);
+            self.a.free(kv.value_ptr.title);
+            kv.value_ptr.output.deinit(self.a);
+        }
+        self.tool_seqs.deinit(self.a);
+        var pit = self.plan_seqs.iterator();
+        while (pit.next()) |kv| {
+            self.a.free(kv.key_ptr.*);
+            kv.value_ptr.text.deinit(self.a);
+        }
+        self.plan_seqs.deinit(self.a);
+    }
+
+    fn setItemId(self: *LiveSink, slot: *[]u8, id: []const u8) void {
+        if (slot.*.len > 0) self.a.free(slot.*);
+        slot.* = if (id.len > 0) (self.a.dupe(u8, id) catch &.{}) else &.{};
+    }
+
+    fn onEvent(ctx_ptr: *anyopaque, ev: core.TurnEvent) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+        switch (ev.kind) {
+            .text_delta, .reasoning_delta, .tool_start, .plan_update => {
+                if (self.pending_steer_split.swap(false, .acq_rel)) {
+                    self.finishReasoningIfOpen();
+                    self.finishAssistantIfOpen();
+                }
+            },
+            else => {},
+        }
+        switch (ev.kind) {
+            .session_bound => {
+                if (ev.id.len > 0) {
+                    if (self.outcome.bound_session_id.len > 0) self.a.free(self.outcome.bound_session_id);
+                    self.outcome.bound_session_id = self.a.dupe(u8, ev.id) catch &.{};
+                }
+            },
+            .text_delta => {
+                if (ev.text.len == 0) return;
+                self.finishReasoningIfOpen();
+                if (self.assistant_seq != 0 and ev.id.len > 0 and self.assistant_item_id.len > 0 and !std.mem.eql(u8, ev.id, self.assistant_item_id)) {
+                    self.finishAssistantIfOpen();
+                }
+                self.outcome.text_bytes += ev.text.len;
+                if (self.assistant_seq == 0) {
+                    self.assistant_buf.clearRetainingCapacity();
+                    self.assistant_seq = self.allocSeq();
+                    const s = std.fmt.bufPrint(&self.assistant_id, "{s}-asst-{d}", .{ self.run_id, self.assistant_seq }) catch "asst";
+                    self.assistant_id_len = s.len;
+                    const ts = formatIsoNowBuf(&self.assistant_started_at);
+                    self.assistant_started_len = ts.len;
+                    self.setItemId(&self.assistant_item_id, ev.id);
+                } else if (self.assistant_item_id.len == 0 and ev.id.len > 0) {
+                    self.setItemId(&self.assistant_item_id, ev.id);
+                }
+                self.assistant_buf.appendSlice(self.a, ev.text) catch return;
+                self.upsertEntry(
+                    self.assistant_id[0..self.assistant_id_len],
+                    self.assistant_seq,
+                    "assistant",
+                    "",
+                    self.assistant_buf.items,
+                    "inProgress",
+                    self.assistant_started_at[0..self.assistant_started_len],
+                    "",
+                    null,
+                );
+            },
+            .text_end => {
+                self.finishReasoningIfOpen();
+                if (self.assistant_seq != 0) {
+                    if (self.assistant_buf.items.len == 0 and ev.text.len > 0) {
+                        self.outcome.text_bytes += ev.text.len;
+                        self.assistant_buf.appendSlice(self.a, ev.text) catch {};
+                    }
+                    self.finishAssistantIfOpen();
+                } else if (ev.text.len > 0) {
+                    self.outcome.text_bytes += ev.text.len;
+                    const seq = self.allocSeq();
+                    var eid_buf: [64]u8 = undefined;
+                    const eid = std.fmt.bufPrint(&eid_buf, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
+                    var ts_buf: [32]u8 = undefined;
+                    const ts = formatIsoNowBuf(&ts_buf);
+                    self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, null);
+                }
+            },
+            .reasoning_delta => {
+                if (ev.text.len == 0) return;
+                self.finishAssistantIfOpen();
+                if (self.reasoning_seq != 0 and ev.id.len > 0 and self.reasoning_item_id.len > 0 and !std.mem.eql(u8, ev.id, self.reasoning_item_id)) {
+                    self.finishReasoningIfOpen();
+                }
+                self.outcome.reasoning_bytes += ev.text.len;
+                if (self.reasoning_seq == 0) {
+                    self.reasoning_buf.clearRetainingCapacity();
+                    self.reasoning_seq = self.allocSeq();
+                    const s = std.fmt.bufPrint(&self.reasoning_id, "{s}-reason-{d}", .{ self.run_id, self.reasoning_seq }) catch "reason";
+                    self.reasoning_id_len = s.len;
+                    const ts = formatIsoNowBuf(&self.reasoning_started_at);
+                    self.reasoning_started_len = ts.len;
+                    self.setItemId(&self.reasoning_item_id, ev.id);
+                } else if (self.reasoning_item_id.len == 0 and ev.id.len > 0) {
+                    self.setItemId(&self.reasoning_item_id, ev.id);
+                }
+                self.reasoning_buf.appendSlice(self.a, ev.text) catch return;
+                self.upsertEntry(
+                    self.reasoning_id[0..self.reasoning_id_len],
+                    self.reasoning_seq,
+                    "reasoning",
+                    "Thinking",
+                    self.reasoning_buf.items,
+                    "inProgress",
+                    self.reasoning_started_at[0..self.reasoning_started_len],
+                    "",
+                    null,
+                );
+            },
+            .reasoning_end => {
+                if (self.reasoning_seq != 0) {
+                    if (self.reasoning_buf.items.len == 0 and ev.text.len > 0) {
+                        self.outcome.reasoning_bytes += ev.text.len;
+                        self.reasoning_buf.appendSlice(self.a, ev.text) catch {};
+                    }
+                    self.finishReasoningIfOpen();
+                } else if (ev.text.len > 0) {
+                    self.outcome.reasoning_bytes += ev.text.len;
+                    const seq = self.allocSeq();
+                    var eid_buf: [64]u8 = undefined;
+                    const eid = std.fmt.bufPrint(&eid_buf, "{s}-reason-{d}", .{ self.run_id, seq }) catch "reason";
+                    var ts_buf: [32]u8 = undefined;
+                    const ts = formatIsoNowBuf(&ts_buf);
+                    self.upsertEntry(eid, seq, "reasoning", "Thinking", ev.text, "completed", ts, ts, null);
+                }
+            },
+            .tool_start, .tool_update, .tool_end => {
+                self.outcome.tool_events += 1;
+                const tid = if (ev.id.len > 0) ev.id else "tool";
+                const gop = self.tool_seqs.getOrPut(self.a, tid) catch return;
+                if (!gop.found_existing) {
+                    // Close open text/reasoning blocks BEFORE allocating the tool seq so
+                    // timeline order strictly stays `[asst 1] -> [tool] -> [asst 2]`.
+                    self.finishAssistantIfOpen();
+                    self.finishReasoningIfOpen();
+                    const k_dup = self.a.dupe(u8, tid) catch {
+                        _ = self.tool_seqs.remove(tid);
+                        return;
+                    };
+                    gop.key_ptr.* = k_dup;
+                    var ts_state: ToolState = .{
+                        .seq = self.allocSeq(),
+                        .title = self.a.dupe(u8, if (ev.title.len > 0) ev.title else "tool") catch &.{},
+                    };
+                    const ts = formatIsoNowBuf(&ts_state.started_at);
+                    ts_state.started_len = ts.len;
+                    gop.value_ptr.* = ts_state;
+                } else if (ev.title.len > 0 and !std.mem.eql(u8, gop.value_ptr.title, ev.title)) {
+                    const next_title = self.a.dupe(u8, ev.title) catch gop.value_ptr.title;
+                    if (next_title.ptr != gop.value_ptr.title.ptr) {
+                        self.a.free(gop.value_ptr.title);
+                        gop.value_ptr.title = next_title;
+                    }
+                }
+                if (ev.text.len > 0) {
+                    if (ev.replace) {
+                        gop.value_ptr.output.clearRetainingCapacity();
+                    }
+                    gop.value_ptr.output.appendSlice(self.a, ev.text) catch {};
+                }
+                if (ev.exit_code) |ec| gop.value_ptr.exit_code = ec;
+                const is_done = ev.kind == .tool_end;
+                if (is_done) gop.value_ptr.done = true;
+
+                var eid_buf: [96]u8 = undefined;
+                const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, gop.value_ptr.seq }) catch "tool";
+                const st: []const u8 = if (is_done) blk: {
+                    if (ev.status.len == 0 or std.ascii.eqlIgnoreCase(ev.status, "running") or std.ascii.eqlIgnoreCase(ev.status, "inProgress")) {
+                        break :blk if (gop.value_ptr.exit_code != null and gop.value_ptr.exit_code.? != 0) "failed" else "completed";
+                    }
+                    break :blk ev.status;
+                } else "inProgress";
+                var end_buf: [32]u8 = undefined;
+                const ended = if (is_done) formatIsoNowBuf(&end_buf) else "";
+                // A diagnostic can span multiple deltas. Repair the assembled
+                // shell output once, before persisting and broadcasting it.
+                const output = gop.value_ptr.output.items;
+                const title = gop.value_ptr.title;
+                const repaired = if (is_done and (std.mem.startsWith(u8, title, "Shell · ") or std.mem.eql(u8, title, "Shell")))
+                    shared.shell_output.repairAlloc(self.a, output) catch null
+                else
+                    null;
+                defer if (repaired) |text| self.a.free(text);
+                self.upsertEntry(
+                    eid,
+                    gop.value_ptr.seq,
+                    "tool",
+                    gop.value_ptr.title,
+                    repaired orelse output,
+                    st,
+                    gop.value_ptr.started_at[0..gop.value_ptr.started_len],
+                    ended,
+                    gop.value_ptr.exit_code,
+                );
+            },
+            .plan_update => {
+                const pid = if (ev.id.len > 0) ev.id else "turn-plan";
+                const gop = self.plan_seqs.getOrPut(self.a, pid) catch return;
+                if (!gop.found_existing) {
+                    const k_dup = self.a.dupe(u8, pid) catch {
+                        _ = self.plan_seqs.remove(pid);
+                        return;
+                    };
+                    gop.key_ptr.* = k_dup;
+                    var ps: PlanState = .{ .seq = self.allocSeq() };
+                    const ts = formatIsoNowBuf(&ps.started_at);
+                    ps.started_len = ts.len;
+                    gop.value_ptr.* = ps;
+                }
+                if (ev.text.len > 0) {
+                    if (ev.replace) gop.value_ptr.text.clearRetainingCapacity();
+                    gop.value_ptr.text.appendSlice(self.a, ev.text) catch {};
+                }
+                var eid_buf: [96]u8 = undefined;
+                const eid = std.fmt.bufPrint(&eid_buf, "{s}-plan-{d}", .{ self.run_id, gop.value_ptr.seq }) catch "plan";
+                const st = if (ev.status.len > 0) ev.status else "inProgress";
+                var end_buf: [32]u8 = undefined;
+                const ended = if (std.mem.eql(u8, st, "completed")) formatIsoNowBuf(&end_buf) else "";
+                self.upsertEntry(
+                    eid,
+                    gop.value_ptr.seq,
+                    "plan",
+                    if (ev.title.len > 0) ev.title else "Plan",
+                    gop.value_ptr.text.items,
+                    st,
+                    gop.value_ptr.started_at[0..gop.value_ptr.started_len],
+                    ended,
+                    null,
+                );
+            },
+            .usage => {
+                // Merge partial usage updates (e.g., mid-turn `usage_update` carrying context_tokens/context_window
+                // followed by final `session/prompt` result.usage carrying input/output/cache totals) so neither
+                // overwrites the other, and emit canonical snake_case JSON matching telemetry.zig.
+                const has_spend = ev.input_tokens > 0 or ev.output_tokens > 0 or ev.cache_read_tokens > 0 or ev.cache_write_tokens > 0 or ev.total_tokens > 0;
+                if (has_spend) {
+                    self.usage_input = ev.input_tokens;
+                    self.usage_output = ev.output_tokens;
+                    self.usage_cache_read = ev.cache_read_tokens;
+                    self.usage_cache_write = ev.cache_write_tokens;
+                    const sum = ev.input_tokens +| ev.cache_read_tokens +| ev.cache_write_tokens +| ev.output_tokens;
+                    self.usage_total = if (ev.total_tokens > 0) @max(ev.total_tokens, sum) else sum;
+                    self.outcome.input_tokens = self.usage_input;
+                    self.outcome.output_tokens = self.usage_output;
+                }
+                if (ev.cache_known or ev.cache_read_tokens > 0 or ev.cache_write_tokens > 0) {
+                    self.usage_cache_known = true;
+                }
+                if (ev.context_tokens > 0) {
+                    self.usage_context_tokens = ev.context_tokens;
+                }
+                if (ev.context_window > 0) {
+                    self.usage_context_window = ev.context_window;
+                }
+                if (ev.service_tier.len > 0) {
+                    const n = @min(ev.service_tier.len, self.usage_service_tier.len);
+                    @memcpy(self.usage_service_tier[0..n], ev.service_tier[0..n]);
+                    self.usage_service_tier_len = n;
+                }
+
+                if (self.turn_start_ms > 0) {
+                    const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+                    if (now_ms > self.turn_start_ms) {
+                        self.usage_duration_ms = now_ms - self.turn_start_ms;
+                        if (self.usage_output > 0 and self.usage_duration_ms > 500) {
+                            self.usage_tok_per_sec = (@as(f64, @floatFromInt(self.usage_output)) * 1000.0) / @as(f64, @floatFromInt(self.usage_duration_ms));
+                        }
+                    }
+                }
+
+                if (self.usage_total > 0 or self.usage_output > 0 or self.usage_context_tokens > 0 or self.usage_context_window > 0) {
+                    self.usage_has_data = true;
+                    if (self.usage_seq == 0) {
+                        self.usage_seq = self.allocSeq();
+                        const s = std.fmt.bufPrint(&self.usage_id, "{s}-usage", .{self.run_id}) catch "usage";
+                        self.usage_id_len = s.len;
+                    }
+                    var ub: shared.json_raw.RawBuilder = .{};
+                    defer ub.deinit(self.a);
+                    var uf = true;
+                    ub.beginObject(self.a) catch return;
+                    if (std.mem.eql(u8, self.runtime_id, "codex")) ub.fieldString(self.a, &uf, "usage_scope", "turn") catch return;
+                    ub.fieldInt(self.a, &uf, "total_tokens", self.usage_total) catch return;
+                    ub.fieldInt(self.a, &uf, "input_tokens", self.usage_input) catch return;
+                    ub.fieldInt(self.a, &uf, "output_tokens", self.usage_output) catch return;
+                    ub.fieldInt(self.a, &uf, "cache_read_tokens", self.usage_cache_read) catch return;
+                    ub.fieldInt(self.a, &uf, "cache_write_tokens", self.usage_cache_write) catch return;
+                    ub.fieldBool(self.a, &uf, "cache_known", self.usage_cache_known) catch return;
+                    if (self.usage_context_tokens > 0) ub.fieldInt(self.a, &uf, "context_tokens", self.usage_context_tokens) catch return;
+                    if (self.usage_context_window > 0) ub.fieldInt(self.a, &uf, "context_window", self.usage_context_window) catch return;
+                    if (self.usage_duration_ms > 0) ub.fieldInt(self.a, &uf, "duration_ms", self.usage_duration_ms) catch return;
+                    if (self.usage_tok_per_sec > 0.0) {
+                        var tps_buf: [32]u8 = undefined;
+                        if (std.fmt.bufPrint(&tps_buf, "{d:.1}", .{self.usage_tok_per_sec})) |tps_s| {
+                            ub.fieldRaw(self.a, &uf, "tok_per_sec", tps_s) catch return;
+                        } else |_| {}
+                    }
+                    if (self.usage_service_tier_len > 0) {
+                        ub.fieldString(self.a, &uf, "service_tier", self.usage_service_tier[0..self.usage_service_tier_len]) catch return;
+                    }
+                    ub.endObject(self.a) catch return;
+                    if (self.a.dupe(u8, ub.bytes())) |copy| {
+                        if (self.usage_json.len > 0) self.a.free(self.usage_json);
+                        self.usage_json = copy;
+                    } else |_| {}
+                    self.upsertEntry(self.usage_id[0..self.usage_id_len], self.usage_seq, "usage", "Usage", ub.bytes(), "completed", "", "", null);
+                }
+            },
+            .completed => {
+                self.finishReasoningIfOpen();
+                if (self.assistant_seq != 0) {
+                    self.finishAssistantIfOpen();
+                } else if (ev.text.len > 0 and self.outcome.text_bytes == 0) {
+                    self.outcome.text_bytes += ev.text.len;
+                    const seq = self.allocSeq();
+                    var eid_buf: [64]u8 = undefined;
+                    const eid = std.fmt.bufPrint(&eid_buf, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
+                    var ts_buf: [32]u8 = undefined;
+                    const ts = formatIsoNowBuf(&ts_buf);
+                    self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, null);
+                }
+                self.finishOpenTools("completed");
+                self.outcome.completed = true;
+            },
+            .failed => {
+                self.finishReasoningIfOpen();
+                self.finishAssistantIfOpen();
+                self.finishOpenTools("failed");
+                self.outcome.failed = true;
+                if (ev.text.len > 0) {
+                    if (self.outcome.error_message.len > 0) self.a.free(self.outcome.error_message);
+                    self.outcome.error_message = self.a.dupe(u8, ev.text) catch &.{};
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn finishAssistantIfOpen(self: *LiveSink) void {
+        if (self.assistant_seq != 0) {
+            var end_buf: [32]u8 = undefined;
+            const ended = formatIsoNowBuf(&end_buf);
+            self.upsertEntry(
+                self.assistant_id[0..self.assistant_id_len],
+                self.assistant_seq,
+                "assistant",
+                "",
+                self.assistant_buf.items,
+                "completed",
+                self.assistant_started_at[0..self.assistant_started_len],
+                ended,
+                null,
+            );
+            self.assistant_seq = 0;
+            self.assistant_buf.clearRetainingCapacity();
+            self.setItemId(&self.assistant_item_id, "");
+        }
+    }
+
+    fn finishReasoningIfOpen(self: *LiveSink) void {
+        if (self.reasoning_seq != 0) {
+            var end_buf: [32]u8 = undefined;
+            const ended = formatIsoNowBuf(&end_buf);
+            self.upsertEntry(
+                self.reasoning_id[0..self.reasoning_id_len],
+                self.reasoning_seq,
+                "reasoning",
+                "Thinking",
+                self.reasoning_buf.items,
+                "completed",
+                self.reasoning_started_at[0..self.reasoning_started_len],
+                ended,
+                null,
+            );
+            self.reasoning_seq = 0;
+            self.reasoning_buf.clearRetainingCapacity();
+            self.setItemId(&self.reasoning_item_id, "");
+        }
+    }
+
+    fn finishOpenTools(self: *LiveSink, status: []const u8) void {
+        var end_buf: [32]u8 = undefined;
+        const ended = formatIsoNowBuf(&end_buf);
+        var it = self.tool_seqs.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.done) continue;
+            kv.value_ptr.done = true;
+            var eid_buf: [96]u8 = undefined;
+            const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, kv.value_ptr.seq }) catch "tool";
+            self.upsertEntry(
+                eid,
+                kv.value_ptr.seq,
+                "tool",
+                kv.value_ptr.title,
+                kv.value_ptr.output.items,
+                status,
+                kv.value_ptr.started_at[0..kv.value_ptr.started_len],
+                ended,
+                kv.value_ptr.exit_code,
+            );
+        }
+    }
+
+    fn allocSeq(self: *LiveSink) i64 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.daemon.actor_mu.lockUncancelable(io);
+        defer self.daemon.actor_mu.unlock(io);
+        if (!self.daemon.isCurrentWriterLocked(self.thread_id, self.run_id, self.epoch)) return 0;
+        return self.daemon.store.nextTimelineSeq(self.thread_id);
+    }
+
+    fn upsertEntry(
+        self: *LiveSink,
+        eid: []const u8,
+        seq: i64,
+        kind: []const u8,
+        title: []const u8,
+        text: []const u8,
+        status: []const u8,
+        started_at: []const u8,
+        ended_at: []const u8,
+        exit_code: ?i32,
+    ) void {
+        if (seq <= 0) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.daemon.actor_mu.lockUncancelable(io);
+        defer self.daemon.actor_mu.unlock(io);
+        if (!self.daemon.isCurrentWriterLocked(self.thread_id, self.run_id, self.epoch)) return;
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        var f = true;
+        rb.beginObject(self.a) catch return;
+        rb.fieldString(self.a, &f, "ID", eid) catch return;
+        rb.fieldString(self.a, &f, "ThreadID", self.thread_id) catch return;
+        rb.fieldString(self.a, &f, "RunID", self.run_id) catch return;
+        rb.fieldInt(self.a, &f, "Seq", seq) catch return;
+        rb.fieldString(self.a, &f, "Kind", kind) catch return;
+        if (title.len > 0) rb.fieldString(self.a, &f, "Title", title) catch return;
+        rb.fieldString(self.a, &f, "Text", text) catch return;
+        if (status.len > 0) rb.fieldString(self.a, &f, "Status", status) catch return;
+        if (started_at.len > 0) rb.fieldString(self.a, &f, "StartedAt", started_at) catch return;
+        if (ended_at.len > 0) rb.fieldString(self.a, &f, "EndedAt", ended_at) catch return;
+        if (exit_code) |ec| rb.fieldInt(self.a, &f, "ExitCode", @as(i64, ec)) catch return;
+        rb.endObject(self.a) catch return;
+
+        self.daemon.store.upsertTimelineEntry(eid, self.thread_id, self.run_id, seq, rb.bytes()) catch return;
+        const ev_seq = self.daemon.store.emitEvent("EntryUpdated", self.runtime_id, self.thread_id, self.run_id, @as(i64, @intCast(self.epoch)), seq) catch seq;
+        self.daemon.event_cv.broadcast(io);
+        self.daemon.broadcastDelta(ev_seq, .{ .timeline = true }, self.thread_id, .entry_upsert, rb.bytes());
+    }
+};
+
+pub fn writeJsonLine(io: std.Io, file: *std.Io.File, line: []const u8) !void {
+    var w = file.writerStreaming(io, &.{});
+    try w.interface.writeAll(line);
+    try w.interface.writeAll("\n");
+}
+
+pub fn jsonIdEquals(val: std.json.Value, want: i64) bool {
+    return switch (val) {
+        .integer => |i| i == want,
+        else => false,
+    };
+}
+
+fn isAgyPromptResponseId(val: std.json.Value, prompt_rpc_id: i64) bool {
+    return switch (val) {
+        .integer => |i| i == prompt_rpc_id or i >= 100,
+        else => false,
+    };
+}
+
+pub fn extractJsonErrorAlloc(a: Allocator, obj: std.json.ObjectMap) ?[]u8 {
+    const ev = obj.get("error") orelse return null;
+    if (ev == .object) {
+        if (ev.object.get("message")) |mv| {
+            if (mv == .string and mv.string.len > 0) return a.dupe(u8, mv.string) catch null;
+        }
+    } else if (ev == .string and ev.string.len > 0) {
+        return a.dupe(u8, ev.string) catch null;
+    }
+    return a.dupe(u8, "RPC error") catch null;
+}
+
+pub fn readBase64ImageAlloc(a: Allocator, io: std.Io, path: []const u8) !?[]u8 {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_inline_image_bytes)) catch return null;
+    defer a.free(raw);
+    if (raw.len == 0) return null;
+    const enc = std.base64.standard.Encoder;
+    const out = try a.alloc(u8, enc.calcSize(raw.len));
+    _ = enc.encode(out, raw);
+    return out;
+}
+
+fn mapEffortToPiThinking(effort: []const u8) []const u8 {
+    const e = std.mem.trim(u8, effort, " \t\r\n");
+    if (e.len == 0) return "";
+    if (std.ascii.eqlIgnoreCase(e, "low")) return "low";
+    if (std.ascii.eqlIgnoreCase(e, "medium")) return "medium";
+    if (std.ascii.eqlIgnoreCase(e, "high")) return "high";
+    if (std.ascii.eqlIgnoreCase(e, "xhigh")) return "xhigh";
+    if (std.ascii.eqlIgnoreCase(e, "max") or std.ascii.eqlIgnoreCase(e, "ultra")) return "max";
+    if (std.ascii.eqlIgnoreCase(e, "minimal")) return "minimal";
+    if (std.ascii.eqlIgnoreCase(e, "off") or std.ascii.eqlIgnoreCase(e, "none")) return "off";
+    return "";
+}
+
+fn looksLikeFilePath(s: []const u8) bool {
+    if (s.len == 0) return false;
+    return std.ascii.endsWithIgnoreCase(s, ".jsonl") or
+        std.mem.indexOfAny(u8, s, "/\\") != null or
+        std.fs.path.isAbsolute(s);
+}
+
+/// Drive a live Codex `app-server --listen stdio://` turn via native JSON-RPC 2.0 handshake.
+fn runCodexLive(
+    a: Allocator,
+    daemon: *Daemon,
+    spec: *const LiveTurnSpec,
+    exe: []const u8,
+    sink: *LiveSink,
+    lock_guard: *thread_lock.TurnLockGuard,
+) !void {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try buildChildEnv(a);
+    defer env.deinit();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try argv.appendSlice(a, &.{ exe, "app-server", "--listen", "stdio://" });
+    const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
+    if (full_access) {
+        try argv.appendSlice(a, &.{ "-c", "approval_policy=never", "-c", "sandbox_mode=danger-full-access" });
+    }
+    var eff_arg: ?[]u8 = null;
+    defer if (eff_arg) |e| a.free(e);
+    if (spec.effort.len > 0) {
+        eff_arg = try std.fmt.allocPrint(a, "model_reasoning_effort={s}", .{spec.effort});
+        try argv.appendSlice(a, &.{ "-c", eff_arg.? });
+    }
+    try argv.appendSlice(a, &.{ "-c", "model_reasoning_summary=detailed" });
+    if (std.mem.eql(u8, spec.service_tier, "fast")) {
+        try argv.appendSlice(a, &.{ "-c", "features.fast_mode=true", "-c", "service_tier=fast" });
+    } else if (std.mem.eql(u8, spec.service_tier, "ultrafast")) {
+        try argv.appendSlice(a, &.{ "-c", "features.ultrafast_mode=true", "-c", "service_tier=ultrafast" });
+    }
+
+    // A custom Chat Completions model goes through the daemon provider proxy.
+    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+    defer daemon.allocator.free(settings_snap);
+    const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model);
+    defer if (route) |r| r.deinit(a);
+    if (route) |r| try argv.appendSlice(a, r.args);
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
+    });
+    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
+    var stderr_cap: ?StderrCapture = null;
+    if (child.stderr) |err_f| {
+        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+        child.stderr = null;
+        stderr_cap.?.start();
+    }
+    defer {
+        daemon.unregisterCodexControl(spec.run_id);
+        daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        const group_pid = child.id;
+        child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+        if (stderr_cap) |*cap| {
+            cap.finish();
+            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
+                const detail = cap.trimmedSummary();
+                if (detail.len > 0) {
+                    sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+                }
+            }
+            cap.deinit();
+        }
+    }
+
+    var codex_rt = try reg.codex.CodexAdapter.init(a, exe);
+    defer codex_rt.deinit();
+
+    var stdin_f = child.stdin orelse return error.MissingStdin;
+    var stdout_f = child.stdout orelse return error.MissingStdout;
+
+    // 1. initialize (id=1)
+    try writeJsonLine(io, &stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}");
+
+    const State = struct {
+        a: Allocator,
+        io: std.Io,
+        daemon: *Daemon,
+        lock_guard: *thread_lock.TurnLockGuard,
+        stdin_f: *std.Io.File,
+        codex_rt: *reg.codex.CodexAdapter,
+        usage: reg.codex.TurnUsage,
+        spec: *const LiveTurnSpec,
+        sink: *LiveSink,
+        full_access: bool,
+        phase: enum { wait_init, wait_thread, wait_turn, done } = .wait_init,
+        tried_fresh_thread: bool = false,
+        bound_thread_id: []u8 = &.{},
+
+        fn sendThreadOpen(st: *@This(), method: []const u8, rpc_id: i64, include_resume_id: bool) void {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(st.a);
+            var f = true;
+            rb.beginObject(st.a) catch return;
+            rb.fieldString(st.a, &f, "jsonrpc", "2.0") catch return;
+            rb.fieldInt(st.a, &f, "id", rpc_id) catch return;
+            rb.fieldString(st.a, &f, "method", method) catch return;
+            rb.fieldKey(st.a, &f, "params") catch return;
+            var pf = true;
+            rb.beginObject(st.a) catch return;
+            if (include_resume_id and st.spec.provider_id.len > 0) {
+                rb.fieldString(st.a, &pf, "threadId", st.spec.provider_id) catch return;
+            }
+            if (st.spec.cwd.len > 0) rb.fieldString(st.a, &pf, "cwd", st.spec.cwd) catch return;
+            if (st.spec.model.len > 0) rb.fieldString(st.a, &pf, "model", st.spec.model) catch return;
+            if (st.full_access) {
+                rb.fieldString(st.a, &pf, "approvalPolicy", "never") catch return;
+                rb.fieldString(st.a, &pf, "sandbox", "danger-full-access") catch return;
+            }
+            rb.endObject(st.a) catch return;
+            rb.endObject(st.a) catch return;
+            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+        }
+
+        fn sendTurnStart(st: *@This()) void {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(st.a);
+            var f = true;
+            rb.beginObject(st.a) catch return;
+            rb.fieldString(st.a, &f, "jsonrpc", "2.0") catch return;
+            rb.fieldInt(st.a, &f, "id", @as(i64, 3)) catch return;
+            rb.fieldString(st.a, &f, "method", "turn/start") catch return;
+            rb.fieldKey(st.a, &f, "params") catch return;
+            var pf = true;
+            rb.beginObject(st.a) catch return;
+            rb.fieldString(st.a, &pf, "threadId", st.bound_thread_id) catch return;
+            rb.fieldString(st.a, &pf, "clientUserMessageId", st.spec.run_id) catch return;
+            if (st.spec.model.len > 0) rb.fieldString(st.a, &pf, "model", st.spec.model) catch return;
+            if (st.spec.effort.len > 0) rb.fieldString(st.a, &pf, "effort", st.spec.effort) catch return;
+            rb.fieldString(st.a, &pf, "summary", "detailed") catch return;
+            if (std.mem.eql(u8, st.spec.service_tier, "fast") or std.mem.eql(u8, st.spec.service_tier, "ultrafast")) {
+                rb.fieldString(st.a, &pf, "serviceTier", st.spec.service_tier) catch return;
+            }
+            rb.fieldKey(st.a, &pf, "input") catch return;
+            reg.codex.CodexAdapter.appendTurnInputArray(st.a, &rb, st.spec.prompt, st.spec.attachments) catch return;
+            rb.endObject(st.a) catch return;
+            rb.endObject(st.a) catch return;
+            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+        }
+
+        fn onLine(ptr: *anyopaque, line: []const u8) void {
+            const st: *@This() = @ptrCast(@alignCast(ptr));
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0 or trimmed[0] != '{') return;
+
+            const parsed = std.json.parseFromSlice(std.json.Value, st.a, trimmed, .{}) catch return;
+            defer parsed.deinit();
+            if (parsed.value != .object) return;
+            const obj = parsed.value.object;
+
+            // Server-initiated request (has both method and id) -> auto-approve in full-access/auto mode
+            if (obj.get("method")) |mv| {
+                if (mv == .string) {
+                    if (obj.get("id")) |id_v| {
+                        if (std.mem.indexOf(u8, mv.string, "requestApproval") != null) {
+                            const id_json = std.json.Stringify.valueAlloc(st.a, id_v, .{}) catch return;
+                            defer st.a.free(id_json);
+                            const dec = if (st.full_access) "accept" else "decline";
+                            const reply = std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"decision\":\"{s}\"}}}}", .{ id_json, dec }) catch return;
+                            defer st.a.free(reply);
+                            writeJsonLine(st.io, st.stdin_f, reply) catch {};
+                            return;
+                        }
+                    }
+
+                    // Capture turn ID from `turn/started` notification so live `turn/steer` & `turn/interrupt` work immediately.
+                    if (std.mem.eql(u8, mv.string, "turn/started")) {
+                        if (obj.get("params")) |pv| {
+                            if (pv == .object) {
+                                if (pv.object.get("turn")) |tv| {
+                                    if (tv == .object) {
+                                        if (tv.object.get("id")) |tid_v| {
+                                            if (tid_v == .string and tid_v.string.len > 0) {
+                                                st.daemon.updateCodexTurnId(st.spec.run_id, tid_v.string);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Capture fatal non-retrying `error` notification message in case stream ends without `turn/completed`.
+                    if (std.mem.eql(u8, mv.string, "error")) {
+                        if (obj.get("params")) |pv| {
+                            if (pv == .object) {
+                                const will_retry = if (pv.object.get("willRetry")) |wr| (wr == .bool and wr.bool) else false;
+                                if (!will_retry) {
+                                    if (extractJsonErrorAlloc(st.a, pv.object)) |emsg| {
+                                        if (st.sink.outcome.error_message.len > 0) st.a.free(st.sink.outcome.error_message);
+                                        st.sink.outcome.error_message = emsg;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    const turn_sink: core.TurnSink = .{ .ctx = st.sink, .emit_fn = LiveSink.onEvent };
+                    st.codex_rt.handleNotificationLine(trimmed, turn_sink, &st.usage) catch {};
+                    if (st.sink.outcome.completed or st.sink.outcome.failed) st.phase = .done;
+                    return;
+                }
+            }
+
+            // Response to our JSON-RPC requests
+            const id_val = obj.get("id") orelse return;
+            if (st.phase == .wait_init and jsonIdEquals(id_val, 1)) {
+                if (extractJsonErrorAlloc(st.a, obj)) |emsg| {
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = emsg;
+                    st.phase = .done;
+                    return;
+                }
+                writeJsonLine(st.io, st.stdin_f, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}") catch {};
+                st.phase = .wait_thread;
+                if (st.spec.provider_id.len > 0) {
+                    st.sendThreadOpen("thread/resume", 2, true);
+                } else {
+                    st.tried_fresh_thread = true;
+                    st.sendThreadOpen("thread/start", 2, false);
+                }
+                return;
+            }
+            if (st.phase == .wait_thread and (jsonIdEquals(id_val, 2) or jsonIdEquals(id_val, 20))) {
+                if (extractJsonErrorAlloc(st.a, obj)) |emsg| {
+                    if (!st.tried_fresh_thread) {
+                        st.a.free(emsg);
+                        st.tried_fresh_thread = true;
+                        st.usage = .{};
+                        st.sendThreadOpen("thread/start", 20, false);
+                        return;
+                    }
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = emsg;
+                    st.phase = .done;
+                    return;
+                }
+                if (obj.get("result")) |rv| {
+                    if (rv == .object) {
+                        if (rv.object.get("thread")) |tv| {
+                            if (tv == .object) {
+                                if (tv.object.get("id")) |tid_v| {
+                                    if (tid_v == .string and tid_v.string.len > 0) {
+                                        st.bound_thread_id = st.a.dupe(u8, tid_v.string) catch &.{};
+                                        LiveSink.onEvent(st.sink, .{ .kind = .session_bound, .id = st.bound_thread_id });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (st.bound_thread_id.len == 0) {
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = st.a.dupe(u8, "Codex returned empty thread ID") catch &.{};
+                    st.phase = .done;
+                    return;
+                }
+                // Upgrade cross-process session lock BEFORE sending `turn/start` so newly bound rollouts are strictly locked.
+                st.lock_guard.upgradeSessionLock("codex", st.bound_thread_id, st.spec.writer_id, st.spec.thread_id, st.spec.run_id, st.spec.epoch) catch {
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = st.a.dupe(u8, "Another writer holds the lock for this Codex session; aborting before turn/start") catch &.{};
+                    st.phase = .done;
+                    return;
+                };
+                st.usage.thread_id = st.bound_thread_id;
+                st.daemon.registerCodexControlWithSplit(st.spec.run_id, st.spec.thread_id, st.spec.epoch, st.io, st.stdin_f, st.bound_thread_id, &st.sink.pending_steer_split);
+                st.phase = .wait_turn;
+                st.sendTurnStart();
+                return;
+            }
+            if (st.phase == .wait_turn and jsonIdEquals(id_val, 3)) {
+                if (extractJsonErrorAlloc(st.a, obj)) |emsg| {
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = emsg;
+                    st.phase = .done;
+                    return;
+                }
+                if (obj.get("result")) |rv| {
+                    if (rv == .object) {
+                        if (rv.object.get("turn")) |tv| {
+                            if (tv == .object) {
+                                if (tv.object.get("id")) |tid_v| {
+                                    if (tid_v == .string and tid_v.string.len > 0) {
+                                        st.usage.started(tid_v.string);
+                                        st.daemon.updateCodexTurnId(st.spec.run_id, tid_v.string);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    var st: State = .{
+        .a = a,
+        .io = io,
+        .daemon = daemon,
+        .lock_guard = lock_guard,
+        .stdin_f = &stdin_f,
+        .codex_rt = &codex_rt,
+        .usage = .{ .resumed = spec.provider_id.len > 0, .thread_id = spec.provider_id },
+        .spec = spec,
+        .sink = sink,
+        .full_access = full_access,
+    };
+    defer if (st.bound_thread_id.len > 0) a.free(st.bound_thread_id);
+
+    var scanner: core.NdjsonScanner = .{};
+    defer scanner.deinit(a);
+    var buf: [8192]u8 = undefined;
+    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id)) {
+        const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
+        if (n == 0) break;
+        try scanner.feed(a, buf[0..n], &st, State.onLine);
+    }
+    daemon.unregisterCodexControl(spec.run_id);
+    stdin_f.close(io);
+    child.stdin = null;
+}
+
+fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return std.mem.trimEnd(u8, s[0..end], " \t\r\n");
+}
+
+fn isSafeAgySessionId(sid: []const u8) bool {
+    if (sid.len == 0 or sid.len > 128) return false;
+    for (sid) |ch| {
+        if (ch == '/' or ch == '\\' or ch == 0) return false;
+    }
+    return std.mem.indexOf(u8, sid, "..") == null;
+}
+
+fn stripAgyWarningPrefix(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const warn_utf8 = "\xe2\x9a\xa0"; // ⚠
+    if (!std.mem.startsWith(u8, trimmed, warn_utf8)) return null;
+    var rest = trimmed[warn_utf8.len..];
+    const vs16 = "\xef\xb8\x8f";
+    if (std.mem.startsWith(u8, rest, vs16)) rest = rest[vs16.len..];
+    const msg = std.mem.trim(u8, rest, " \t\r\n");
+    return if (msg.len > 0) msg else null;
+}
+
+fn isAgyWarningBanner(msg: []const u8) bool {
+    if (msg.len == 0 or msg.len > 1024) return false;
+    for ([_][]const u8{
+        "quota",
+        "429",
+        "resource_exhausted",
+        "resource exhausted",
+        "rate limit",
+        "too many requests",
+        "capacity exhausted",
+        "credits depleted",
+        "usage limit",
+        "verification required",
+        "verify your account",
+        "permission denied",
+        "permission_denied",
+        "forbidden",
+        "403",
+        "unauthenticated",
+        "not logged in",
+        "not signed in",
+        "invalid_argument",
+        "invalid argument",
+        "thought signature",
+        "thought_signature",
+        "signature",
+        "failed_precondition",
+        "precondition required",
+        "not found",
+        "not_found",
+        "trajectory",
+        "failed to load",
+        "failed to construct executor",
+        "unknown model key",
+        "network issue",
+        "error connecting",
+        "failed to connect",
+        "something went wrong",
+        "request failed",
+        "stream error",
+        "model error",
+        "server error",
+        "context length exceeded",
+        "prompt is too long",
+    }) |kw| {
+        if (containsIgnoreCaseAscii(msg, kw)) return true;
+    }
+    return false;
+}
+
+fn isAgyNonRecoverableAccountOrQuotaError(msg: []const u8) bool {
+    for ([_][]const u8{
+        "quota",
+        "429",
+        "resource_exhausted",
+        "resource exhausted",
+        "rate limit",
+        "too many requests",
+        "credits depleted",
+        "usage limit",
+        "verification required",
+        "verify your account",
+        "not logged in",
+        "not signed in",
+        "unauthenticated",
+        "you are not logged into",
+    }) |kw| {
+        if (containsIgnoreCaseAscii(msg, kw)) return true;
+    }
+    return false;
+}
+
+fn isAgyRecoverableSessionError(msg: []const u8) bool {
+    if (msg.len == 0) return false;
+    if (isAgyNonRecoverableAccountOrQuotaError(msg)) return false;
+    for ([_][]const u8{
+        "invalid_argument",
+        "invalid argument",
+        "thought",
+        "signature",
+        "trajectory",
+        "session",
+        "conversation",
+        "not found",
+        "not_found",
+        "404",
+        "400",
+        "bad request",
+        "failed_precondition",
+        "precondition",
+        "permission_denied",
+        "permission denied",
+        "forbidden",
+        "403",
+        "corrupt",
+        "decrypt",
+        "mismatch",
+        "account",
+        "owner",
+        "unauthorized",
+        "history",
+        "failed to load",
+        "cannot load",
+    }) |kw| {
+        if (containsIgnoreCaseAscii(msg, kw)) return true;
+    }
+    return false;
+}
+
+fn ensureSymlinkPath(io: std.Io, target: []const u8, link_path: []const u8) void {
+    if (builtin.os.tag == .windows) return;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.Io.Dir.cwd().readLink(io, link_path, &buf)) |n| {
+        if (std.mem.eql(u8, buf[0..n], target)) return;
+        std.Io.Dir.cwd().deleteFile(io, link_path) catch return;
+    } else |_| {
+        // If a real non-symlink file/dir already exists, leave it intact rather than destroying data.
+        if (std.Io.Dir.cwd().statFile(io, link_path, .{})) |_| return else |_| {}
+    }
+    std.Io.Dir.cwd().symLink(io, target, link_path, .{}) catch {};
+}
+
+fn removeSymlinkIfExists(io: std.Io, link_path: []const u8) void {
+    if (builtin.os.tag == .windows) return;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.Io.Dir.cwd().readLink(io, link_path, &buf)) |_| {
+        std.Io.Dir.cwd().deleteFile(io, link_path) catch {};
+    } else |_| {}
+}
+
+fn copyFileIfMissing(a: Allocator, io: std.Io, src: []const u8, dst: []const u8) void {
+    if (std.Io.Dir.cwd().statFile(io, dst, .{})) |_| return else |_| {}
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, src, a, .limited(128 << 20)) catch return;
+    defer a.free(raw);
+    if (std.fs.path.dirname(dst)) |parent| {
+        std.Io.Dir.cwd().createDirPath(io, parent) catch return;
+    }
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = raw }) catch {};
+}
+
+fn copyDirIfMissing(a: Allocator, io: std.Io, src_dir: []const u8, dst_dir: []const u8) void {
+    if (std.Io.Dir.cwd().statFile(io, dst_dir, .{})) |_| return else |_| {}
+    var dir = std.Io.Dir.cwd().openDir(io, src_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    std.Io.Dir.cwd().createDirPath(io, dst_dir) catch return;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        const s_child = std.fs.path.join(a, &.{ src_dir, entry.name }) catch continue;
+        defer a.free(s_child);
+        const d_child = std.fs.path.join(a, &.{ dst_dir, entry.name }) catch continue;
+        defer a.free(d_child);
+        switch (entry.kind) {
+            .directory => copyDirIfMissing(a, io, s_child, d_child),
+            .file => copyFileIfMissing(a, io, s_child, d_child),
+            else => {},
+        }
+    }
+}
+
+const AgyProfilePaths = struct {
+    gemini_dir: []u8,
+    brain_dir: []u8,
+
+    fn deinit(self: *AgyProfilePaths, a: Allocator) void {
+        a.free(self.gemini_dir);
+        a.free(self.brain_dir);
+    }
+};
+
+/// Prepare Kephal's shared AGY ACP profile (`<data_dir>/runtime-profiles/agy/acp`) whose
+/// mutable session dirs (`conversations`, `brain`, `annotations`, `implicit`,
+/// `persistent_terminals`) link into `<data_dir>/runtime-profiles/agy/state`, while OAuth
+/// credentials & CLI assets link to `~/.gemini/antigravity-cli`.
+/// Also imports a missing session `.db` from `~/.gemini/antigravity-cli/conversations/` into
+/// `state/` so conversations created either standalone or under Kephal resume seamlessly.
+fn prepareAgyProfileDirAlloc(
+    a: Allocator,
+    io: std.Io,
+    data_dir: []const u8,
+    env: *const std.process.Environ.Map,
+    provider_id: []const u8,
+) !?AgyProfilePaths {
+    if (builtin.os.tag == .windows) return null;
+    if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return null;
+    const home = env.get("HOME") orelse return null;
+    if (home.len == 0) return null;
+
+    const gemini_dir = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "acp" });
+    errdefer a.free(gemini_dir);
+    const config_dir = try std.fs.path.join(a, &.{ gemini_dir, "config" });
+    defer a.free(config_dir);
+    const app_dir = try std.fs.path.join(a, &.{ gemini_dir, "antigravity-cli" });
+    defer a.free(app_dir);
+    const state_root = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "agy", "state" });
+    defer a.free(state_root);
+
+    std.Io.Dir.cwd().createDirPath(io, config_dir) catch return null;
+    std.Io.Dir.cwd().createDirPath(io, app_dir) catch return null;
+    std.Io.Dir.cwd().createDirPath(io, state_root) catch return null;
+
+    for ([_][]const u8{ "conversations", "brain", "annotations", "implicit", "persistent_terminals" }) |sub| {
+        const target = try std.fs.path.join(a, &.{ state_root, sub });
+        defer a.free(target);
+        std.Io.Dir.cwd().createDirPath(io, target) catch {};
+        const link_p = try std.fs.path.join(a, &.{ app_dir, sub });
+        defer a.free(link_p);
+        ensureSymlinkPath(io, target, link_p);
+    }
+
+    const real_app = try std.fs.path.join(a, &.{ home, ".gemini", "antigravity-cli" });
+    defer a.free(real_app);
+    for ([_][]const u8{ "antigravity-oauth-token", "installation_id", "bin", "builtin" }) |name| {
+        const src = try std.fs.path.join(a, &.{ real_app, name });
+        defer a.free(src);
+        const dst = try std.fs.path.join(a, &.{ app_dir, name });
+        defer a.free(dst);
+        if (std.Io.Dir.cwd().statFile(io, src, .{})) |_| {
+            ensureSymlinkPath(io, src, dst);
+        } else |_| {
+            if (std.mem.eql(u8, name, "antigravity-oauth-token")) {
+                removeSymlinkIfExists(io, dst);
+            }
+        }
+    }
+
+    // Bridge any existing session saved in `~/.gemini/antigravity-cli` into `state/` when missing.
+    if (isSafeAgySessionId(provider_id)) {
+        const db_name = try std.fmt.allocPrint(a, "{s}.db", .{provider_id});
+        defer a.free(db_name);
+        const state_db = try std.fs.path.join(a, &.{ state_root, "conversations", db_name });
+        defer a.free(state_db);
+        const has_in_state = if (std.Io.Dir.cwd().statFile(io, state_db, .{})) |_| true else |_| false;
+        if (!has_in_state) {
+            const real_db = try std.fs.path.join(a, &.{ real_app, "conversations", db_name });
+            defer a.free(real_db);
+            if (std.Io.Dir.cwd().statFile(io, real_db, .{})) |_| {
+                copyFileIfMissing(a, io, real_db, state_db);
+                for ([_][]const u8{ "-wal", "-shm" }) |sfx| {
+                    const s_aux = try std.fmt.allocPrint(a, "{s}{s}", .{ real_db, sfx });
+                    defer a.free(s_aux);
+                    const d_aux = try std.fmt.allocPrint(a, "{s}{s}", .{ state_db, sfx });
+                    defer a.free(d_aux);
+                    copyFileIfMissing(a, io, s_aux, d_aux);
+                }
+                const ann_name = try std.fmt.allocPrint(a, "{s}.pbtxt", .{provider_id});
+                defer a.free(ann_name);
+                const real_ann = try std.fs.path.join(a, &.{ real_app, "annotations", ann_name });
+                defer a.free(real_ann);
+                const state_ann = try std.fs.path.join(a, &.{ state_root, "annotations", ann_name });
+                defer a.free(state_ann);
+                copyFileIfMissing(a, io, real_ann, state_ann);
+
+                const real_brain = try std.fs.path.join(a, &.{ real_app, "brain", provider_id });
+                defer a.free(real_brain);
+                const state_brain = try std.fs.path.join(a, &.{ state_root, "brain", provider_id });
+                defer a.free(state_brain);
+                copyDirIfMissing(a, io, real_brain, state_brain);
+            } else |_| {}
+        }
+    }
+
+    const brain_dir = try std.fs.path.join(a, &.{ state_root, "brain" });
+    return .{ .gemini_dir = gemini_dir, .brain_dir = brain_dir };
+}
+
+fn runtimeDisplayName(rt: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(rt, "agy")) return "AGY";
+    if (std.ascii.eqlIgnoreCase(rt, "codex")) return "Codex";
+    if (std.ascii.eqlIgnoreCase(rt, "claude")) return "Claude Code";
+    if (std.ascii.eqlIgnoreCase(rt, "pi")) return "Pi";
+    if (std.ascii.eqlIgnoreCase(rt, "dim")) return "DimAgent";
+    if (std.ascii.eqlIgnoreCase(rt, "opencode")) return "OpenCode";
+    return if (rt.len > 0) rt else "Agent";
+}
+
+/// How a turn gets the earlier conversation of its thread.
+pub const ContextPlan = enum {
+    /// Resume the runtime session that this thread bound on an earlier turn
+    /// (claude --resume, codex thread/resume, pi --session, ACP session/resume).
+    resume_session,
+    /// New session; the runner adds the Kephal history itself (AGY session/new handoff).
+    runner_handoff,
+    /// New session for a branch; the first prompt carries the copied Kephal history.
+    prompt_handoff,
+    /// New session with no earlier conversation to carry.
+    fresh,
+};
+
+/// A branch never holds the session id of its parent (thread.fork drops it), so it can
+/// only resume a session that it bound itself.
+pub fn contextPlan(runtime: []const u8, provider_id: []const u8, branch: bool) ContextPlan {
+    if (provider_id.len > 0) return .resume_session;
+    if (std.ascii.eqlIgnoreCase(runtime, "agy")) return .runner_handoff;
+    return if (branch) .prompt_handoff else .fresh;
+}
+
+/// Build a structured, budget-bounded `<session_handoff>` prompt from Kephal's persisted
+/// SQLite timeline (`timeline` + warm `timeline_chunks` + cold `.karc` archives) whenever a
+/// runtime must continue an existing conversation on a fresh session (for example after
+/// switching AGY accounts, missing native `.db` cache, or switching runtimes).
+/// Returns `null` when there are no prior conversation entries (fresh Turn 1).
+pub fn buildSessionHandoffPromptAlloc(
+    a: Allocator,
+    daemon: *Daemon,
+    spec: *const LiveTurnSpec,
+    latest_user_prompt: []const u8,
+) !?[]u8 {
+    const timeline_json: []u8 = blk: {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        daemon.actor_mu.lockUncancelable(io);
+        defer daemon.actor_mu.unlock(io);
+        const page = daemon.store.queryThreadTimelinePageAlloc(spec.thread_id, 0, 0, 500) catch return null;
+        break :blk page.entries_json;
+    };
+    defer a.free(timeline_json);
+    if (timeline_json.len <= 2) return null;
+
+    const HandoffEntry = struct {
+        ID: []const u8 = "",
+        RunID: []const u8 = "",
+        Kind: []const u8 = "",
+        Title: []const u8 = "",
+        Text: []const u8 = "",
+        Status: []const u8 = "",
+    };
+    const parsed = std.json.parseFromSlice([]const HandoffEntry, a, timeline_json, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+
+    const Item = struct {
+        role: []const u8,
+        text: []const u8,
+        tools: std.ArrayList([]const u8) = .empty,
+        note: []const u8 = "",
+    };
+    var items: std.ArrayList(Item) = .empty;
+    defer {
+        for (items.items) |*it| it.tools.deinit(a);
+        items.deinit(a);
+    }
+    var pending_tools: std.ArrayList([]const u8) = .empty;
+    defer pending_tools.deinit(a);
+
+    for (parsed.value) |e| {
+        if (spec.run_id.len > 0 and std.mem.eql(u8, e.RunID, spec.run_id)) continue;
+        if (std.mem.eql(u8, e.Kind, "input") or std.mem.eql(u8, e.Kind, "user")) {
+            const txt = std.mem.trim(u8, e.Text, " \t\r\n");
+            if (txt.len == 0) continue;
+            pending_tools.clearRetainingCapacity();
+            try items.append(a, .{ .role = "User", .text = txt });
+        } else if (std.mem.eql(u8, e.Kind, "steer")) {
+            if (std.mem.eql(u8, e.Status, "declined") or std.mem.eql(u8, e.Status, "not_delivered")) continue;
+            const txt = std.mem.trim(u8, e.Text, " \t\r\n");
+            if (txt.len == 0) continue;
+            try items.append(a, .{ .role = "User (steering)", .text = txt });
+        } else if (std.mem.eql(u8, e.Kind, "tool")) {
+            const title = std.mem.trim(u8, e.Title, " \t\r\n");
+            if (title.len > 0) {
+                try pending_tools.append(a, truncateUtf8(title, 96));
+            }
+        } else if (std.mem.eql(u8, e.Kind, "assistant")) {
+            const txt = std.mem.trim(u8, e.Text, " \t\r\n");
+            if (txt.len == 0) continue;
+            if (stripAgyWarningPrefix(txt)) |wmsg| {
+                if (isAgyWarningBanner(wmsg)) continue;
+            }
+            var item: Item = .{ .role = "Assistant", .text = txt };
+            if (pending_tools.items.len > 0) {
+                try item.tools.appendSlice(a, pending_tools.items);
+                pending_tools.clearRetainingCapacity();
+            }
+            try items.append(a, item);
+        } else if (std.mem.eql(u8, e.Kind, "task")) {
+            const txt = std.mem.trim(u8, e.Text, " \t\r\n");
+            const title = std.mem.trim(u8, e.Title, " \t\r\n");
+            const body = if (txt.len > 0) txt else title;
+            if (body.len == 0) continue;
+            try items.append(a, .{ .role = "Delegated task", .text = body });
+        } else if (std.mem.eql(u8, e.Kind, "result")) {
+            if (std.mem.eql(u8, e.Status, "failed") or std.mem.eql(u8, e.Status, "interrupted")) {
+                if (pending_tools.items.len > 0) {
+                    if (items.items.len > 0 and std.mem.eql(u8, items.items[items.items.len - 1].role, "Assistant")) {
+                        try items.items[items.items.len - 1].tools.appendSlice(a, pending_tools.items);
+                    } else {
+                        var item: Item = .{ .role = "Assistant", .text = "(performed tool actions before stopping)" };
+                        try item.tools.appendSlice(a, pending_tools.items);
+                        try items.append(a, item);
+                    }
+                    pending_tools.clearRetainingCapacity();
+                }
+                if (items.items.len > 0) {
+                    items.items[items.items.len - 1].note = e.Status;
+                }
+            }
+        }
+    }
+    if (pending_tools.items.len > 0 and items.items.len > 0) {
+        try items.items[items.items.len - 1].tools.appendSlice(a, pending_tools.items);
+    }
+    if (items.items.len == 0) return null;
+
+    const recent_count: usize = 8;
+    const recent_max_bytes: usize = 2400;
+    const earlier_max_bytes: usize = 340;
+    const max_budget_bytes: usize = 24_000;
+    const max_tools_per_block: usize = 6;
+
+    const split: usize = if (items.items.len > recent_count) items.items.len - recent_count else 0;
+    const earlier = items.items[0..split];
+    const recent = items.items[split..];
+
+    const target_name = runtimeDisplayName(spec.runtime);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+
+    try out.appendSlice(a, "<session_handoff source_agent=\"");
+    try out.appendSlice(a, target_name);
+    try out.appendSlice(a, "\" target_agent=\"");
+    try out.appendSlice(a, target_name);
+    try out.appendSlice(a, "\">\n");
+    try out.appendSlice(a, "You are seamlessly continuing an existing ");
+    try out.appendSlice(a, target_name);
+    try out.appendSlice(a, " coding session in the same workspace whose previous native session could not be resumed (for example, after switching accounts or when local session state changed). Treat the prior conversation history below as your own session context: do NOT ask the user to repeat it and do NOT restart from scratch; directly continue the work.\n");
+    if (spec.cwd.len > 0) {
+        try out.appendSlice(a, "\nWorkspace: ");
+        try out.appendSlice(a, spec.cwd);
+        try out.append(a, '\n');
+    }
+
+    // Build recent section first so we know remaining budget for earlier summary lines.
+    var recent_buf: std.ArrayList(u8) = .empty;
+    defer recent_buf.deinit(a);
+    try recent_buf.appendSlice(a, "\nRecent conversation history:\n");
+    for (recent, 0..) |it, idx| {
+        if (idx > 0) try recent_buf.appendSlice(a, "\n\n");
+        try recent_buf.appendSlice(a, it.role);
+        try recent_buf.appendSlice(a, ":\n");
+        const clipped = truncateUtf8(it.text, recent_max_bytes);
+        try recent_buf.appendSlice(a, clipped);
+        if (clipped.len < it.text.len) try recent_buf.appendSlice(a, "...");
+        if (it.tools.items.len > 0) {
+            try recent_buf.appendSlice(a, "\n[Tools: ");
+            const shown = @min(it.tools.items.len, max_tools_per_block);
+            for (it.tools.items[0..shown], 0..) |tn, ti| {
+                if (ti > 0) try recent_buf.appendSlice(a, "; ");
+                try recent_buf.appendSlice(a, tn);
+            }
+            if (it.tools.items.len > shown) {
+                var extra_buf: [32]u8 = undefined;
+                const extra_s = std.fmt.bufPrint(&extra_buf, "; +{d} more", .{it.tools.items.len - shown}) catch "";
+                try recent_buf.appendSlice(a, extra_s);
+            }
+            try recent_buf.append(a, ']');
+        }
+        if (it.note.len > 0) {
+            try recent_buf.appendSlice(a, "\n[Turn status: ");
+            try recent_buf.appendSlice(a, it.note);
+            try recent_buf.append(a, ']');
+        }
+    }
+
+    if (earlier.len > 0) {
+        const used = out.items.len + recent_buf.items.len + 96;
+        var remaining: usize = if (max_budget_bytes > used) max_budget_bytes - used else 0;
+        var rev_lines: std.ArrayList([]u8) = .empty;
+        defer {
+            for (rev_lines.items) |ln| a.free(ln);
+            rev_lines.deinit(a);
+        }
+        var i: usize = earlier.len;
+        while (i > 0) {
+            i -= 1;
+            const it = earlier[i];
+            var lb: std.ArrayList(u8) = .empty;
+            errdefer lb.deinit(a);
+            try lb.appendSlice(a, "- ");
+            try lb.appendSlice(a, it.role);
+            try lb.appendSlice(a, ": ");
+            // Flatten newlines/tabs into single spaces up to earlier_max_bytes
+            var prev_space = true;
+            var written: usize = 0;
+            for (it.text) |ch| {
+                if (written >= earlier_max_bytes) break;
+                if (ch == '\n' or ch == '\r' or ch == '\t' or ch == ' ') {
+                    if (!prev_space) {
+                        try lb.append(a, ' ');
+                        written += 1;
+                        prev_space = true;
+                    }
+                } else {
+                    try lb.append(a, ch);
+                    written += 1;
+                    prev_space = false;
+                }
+            }
+            // Ensure UTF-8 validity if we stopped mid-character
+            while (lb.items.len > 0 and (lb.items[lb.items.len - 1] & 0xC0) == 0x80) {
+                lb.items.len -= 1;
+            }
+            if (lb.items.len > 0 and (lb.items[lb.items.len - 1] & 0x80) != 0 and (lb.items[lb.items.len - 1] & 0xC0) == 0xC0) {
+                lb.items.len -= 1;
+            }
+            if (it.tools.items.len > 0) {
+                var tb: [32]u8 = undefined;
+                const ts = std.fmt.bufPrint(&tb, " [{d} tool actions]", .{it.tools.items.len}) catch "";
+                try lb.appendSlice(a, ts);
+            }
+            if (remaining < lb.items.len + 1) {
+                lb.deinit(a);
+                break;
+            }
+            remaining -= lb.items.len + 1;
+            try rev_lines.append(a, try lb.toOwnedSlice(a));
+        }
+        const omitted = earlier.len - rev_lines.items.len;
+        if (omitted > 0) {
+            var hdr_buf: [128]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&hdr_buf, "\nEarlier conversation summary ({d} older messages omitted to fit context budget):\n", .{omitted}) catch "\nEarlier conversation summary:\n";
+            try out.appendSlice(a, hdr);
+        } else {
+            try out.appendSlice(a, "\nEarlier conversation summary:\n");
+        }
+        var j: usize = rev_lines.items.len;
+        while (j > 0) {
+            j -= 1;
+            try out.appendSlice(a, rev_lines.items[j]);
+            try out.append(a, '\n');
+        }
+    }
+
+    try out.appendSlice(a, recent_buf.items);
+    try out.appendSlice(a, "\n</session_handoff>\n\n<latest_user_message>\n");
+    try out.appendSlice(a, std.mem.trim(u8, latest_user_prompt, " \t\r\n"));
+    try out.appendSlice(a, "\n</latest_user_message>");
+    return try out.toOwnedSlice(a);
+}
+
+/// Drive a live AGY ACP (`agy acp`) turn via standalone fallback ACP JSON-RPC 2.0 handshake.
+fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try buildChildEnv(a);
+    defer env.deinit();
+    _ = env.swapRemove("CLAUDECODE");
+    _ = env.swapRemove("CODEX_THREAD_ID");
+    try env.put("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    try env.put("DISABLE_AUTOUPDATER", "1");
+    try env.put("PYTHONUTF8", "1");
+    try env.put("PYTHONIOENCODING", "utf-8");
+
+    var profile = try prepareAgyProfileDirAlloc(a, io, daemon.data_dir, &env, spec.provider_id);
+    defer if (profile) |*p| p.deinit(a);
+    if (profile) |p| {
+        try env.put("KEPHAL_AGY_BRAIN_DIR", p.brain_dir);
+    }
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try argv.appendSlice(a, &.{ exe, "acp" });
+    if (profile) |p| {
+        try argv.appendSlice(a, &.{ "--gemini-dir", p.gemini_dir });
+    }
+    if (spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access")) {
+        try argv.append(a, "--dangerously-skip-permissions");
+    }
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
+    });
+    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
+    var stderr_cap: ?StderrCapture = null;
+    if (child.stderr) |err_f| {
+        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+        child.stderr = null;
+        stderr_cap.?.start();
+    }
+    defer {
+        daemon.unregisterCodexControl(spec.run_id);
+        daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        const group_pid = child.id;
+        child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+        if (stderr_cap) |*cap| {
+            cap.finish();
+            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
+                const detail = cap.trimmedSummary();
+                if (detail.len > 0) sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+            }
+            cap.deinit();
+        }
+    }
+
+    var acp_rt = try reg.acp.AcpAdapter.init(a, exe);
+    defer acp_rt.deinit();
+
+    var stdin_f = child.stdin orelse return error.MissingStdin;
+    var stdout_f = child.stdout orelse return error.MissingStdout;
+
+    try writeJsonLine(io, &stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"kephal\",\"title\":\"Kephal\"}}}");
+
+    const State = struct {
+        a: Allocator,
+        io: std.Io,
+        daemon: *Daemon,
+        stdin_f: *std.Io.File,
+        acp_rt: *reg.acp.AcpAdapter,
+        spec: *const LiveTurnSpec,
+        sink: *LiveSink,
+        phase: enum { wait_init, wait_session, wait_model, wait_effort, wait_prompt, done } = .wait_init,
+        tried_load: bool = false,
+        tried_fresh: bool = false,
+        use_handoff: bool = false,
+        config_rpc_id: i64 = 3,
+        prompt_rpc_id: i64 = 5,
+        in_flight: std.atomic.Value(i32) = .init(0),
+        session_id: []u8 = &.{},
+        held_warning_raw: std.ArrayList(u8) = .empty,
+        held_warning_msg: []u8 = &.{},
+
+        fn deinit(st: *@This()) void {
+            if (st.session_id.len > 0) st.a.free(st.session_id);
+            st.held_warning_raw.deinit(st.a);
+            if (st.held_warning_msg.len > 0) st.a.free(st.held_warning_msg);
+        }
+
+        fn clearHeldWarning(st: *@This()) void {
+            st.held_warning_raw.clearRetainingCapacity();
+            if (st.held_warning_msg.len > 0) {
+                st.a.free(st.held_warning_msg);
+                st.held_warning_msg = &.{};
+            }
+        }
+
+        fn flushHeldWarning(st: *@This()) void {
+            if (st.held_warning_raw.items.len == 0) return;
+            LiveSink.onEvent(st.sink, .{ .kind = .text_delta, .text = st.held_warning_raw.items });
+            st.clearHeldWarning();
+        }
+
+        fn sendSessionOpen(st: *@This(), method: []const u8, rpc_id: i64, include_sid: bool) void {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(st.a);
+            var f = true;
+            rb.beginObject(st.a) catch return;
+            rb.fieldString(st.a, &f, "jsonrpc", "2.0") catch return;
+            rb.fieldInt(st.a, &f, "id", rpc_id) catch return;
+            rb.fieldString(st.a, &f, "method", method) catch return;
+            rb.fieldKey(st.a, &f, "params") catch return;
+            var pf = true;
+            rb.beginObject(st.a) catch return;
+            if (include_sid and st.spec.provider_id.len > 0) rb.fieldString(st.a, &pf, "sessionId", st.spec.provider_id) catch return;
+            rb.fieldString(st.a, &pf, "cwd", if (st.spec.cwd.len > 0) st.spec.cwd else "/tmp") catch return;
+            rb.fieldRaw(st.a, &pf, "mcpServers", "[]") catch return;
+            rb.endObject(st.a) catch return;
+            rb.endObject(st.a) catch return;
+            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+        }
+
+        fn sendConfigOption(st: *@This(), rpc_id: i64, config_id: []const u8, value: []const u8) void {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(st.a);
+            var f = true;
+            rb.beginObject(st.a) catch return;
+            rb.fieldString(st.a, &f, "jsonrpc", "2.0") catch return;
+            rb.fieldInt(st.a, &f, "id", rpc_id) catch return;
+            rb.fieldString(st.a, &f, "method", "session/set_config_option") catch return;
+            rb.fieldKey(st.a, &f, "params") catch return;
+            var pf = true;
+            rb.beginObject(st.a) catch return;
+            rb.fieldString(st.a, &pf, "sessionId", st.session_id) catch return;
+            rb.fieldString(st.a, &pf, "configId", config_id) catch return;
+            rb.fieldString(st.a, &pf, "value", value) catch return;
+            rb.endObject(st.a) catch return;
+            rb.endObject(st.a) catch return;
+            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+        }
+
+        fn sendPrompt(st: *@This()) void {
+            const base_text = if (std.mem.trim(u8, st.spec.prompt, " \t\r\n").len == 0 and st.spec.attachments.len > 0)
+                "Please inspect the attachments."
+            else
+                st.spec.prompt;
+            const full_prompt = core.appendAttachmentPathsAlloc(st.a, base_text, st.spec.attachments) catch return;
+            defer st.a.free(full_prompt);
+            var handoff_owned: ?[]u8 = null;
+            defer if (handoff_owned) |h| st.a.free(h);
+            const final_prompt: []const u8 = if (st.use_handoff) blk: {
+                handoff_owned = buildSessionHandoffPromptAlloc(st.a, st.daemon, st.spec, full_prompt) catch null;
+                break :blk handoff_owned orelse full_prompt;
+            } else full_prompt;
+            const req = st.acp_rt.buildPromptRequestAlloc(st.prompt_rpc_id, st.session_id, final_prompt) catch return;
+            defer st.a.free(req);
+            st.in_flight.store(1, .release);
+            st.daemon.registerAgyControl(
+                st.spec.run_id,
+                st.spec.thread_id,
+                st.spec.epoch,
+                st.io,
+                st.stdin_f,
+                st.session_id,
+                &st.in_flight,
+                &st.sink.pending_steer_split,
+            );
+            st.phase = .wait_prompt;
+            writeJsonLine(st.io, st.stdin_f, req) catch {
+                st.in_flight.store(0, .release);
+            };
+        }
+
+        fn startFreshSessionFallback(st: *@This()) void {
+            st.clearHeldWarning();
+            if (st.session_id.len > 0) {
+                st.a.free(st.session_id);
+                st.session_id = &.{};
+            }
+            st.tried_fresh = true;
+            st.use_handoff = true;
+            st.config_rpc_id = 30;
+            st.prompt_rpc_id = 50;
+            st.phase = .wait_session;
+            st.sendSessionOpen("session/new", 20, false);
+        }
+
+        fn onLine(ptr: *anyopaque, line: []const u8) void {
+            const st: *@This() = @ptrCast(@alignCast(ptr));
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0 or trimmed[0] != '{') return;
+            const parsed = std.json.parseFromSlice(std.json.Value, st.a, trimmed, .{}) catch return;
+            defer parsed.deinit();
+            if (parsed.value != .object) return;
+            const obj = parsed.value.object;
+
+            if (obj.get("method")) |mv| {
+                if (mv == .string) {
+                    if (std.mem.eql(u8, mv.string, "session/request_permission")) {
+                        if (obj.get("id")) |id_v| {
+                            const id_json = std.json.Stringify.valueAlloc(st.a, id_v, .{}) catch return;
+                            defer st.a.free(id_json);
+                            var opt_id: []const u8 = "allow_once";
+                            if (obj.get("params")) |pv| {
+                                if (pv == .object) {
+                                    if (pv.object.get("options")) |ov| {
+                                        if (ov == .array and ov.array.items.len > 0 and ov.array.items[0] == .object) {
+                                            if (ov.array.items[0].object.get("optionId")) |oid| {
+                                                if (oid == .string and oid.string.len > 0) opt_id = oid.string;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            const reply = std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"outcome\":{{\"outcome\":\"selected\",\"optionId\":\"{s}\"}}}}}}", .{ id_json, opt_id }) catch return;
+                            defer st.a.free(reply);
+                            writeJsonLine(st.io, st.stdin_f, reply) catch {};
+                            return;
+                        }
+                    }
+                    // Ignore session/update replay notifications while opening/loading a session so
+                    // `session/load` history replay is never duplicated into Kephal's live timeline.
+                    if (st.phase != .wait_prompt) return;
+
+                    if (std.mem.eql(u8, mv.string, "session/update")) {
+                        if (obj.get("params")) |pv| {
+                            if (pv == .object) {
+                                if (pv.object.get("update")) |uv| {
+                                    if (uv == .object) {
+                                        const kind = if (uv.object.get("sessionUpdate")) |kv| (if (kv == .string) kv.string else "") else "";
+                                        if (std.mem.eql(u8, kind, "agent_message_chunk")) {
+                                            const txt = if (uv.object.get("content")) |cv|
+                                                (if (cv == .object) (if (cv.object.get("text")) |tv| (if (tv == .string) tv.string else "") else "") else "")
+                                            else
+                                                "";
+                                            if (txt.len == 0) return;
+                                            if (st.held_warning_raw.items.len > 0 and std.mem.trim(u8, txt, " \t\r\n").len == 0) {
+                                                st.held_warning_raw.appendSlice(st.a, txt) catch {};
+                                                return;
+                                            }
+                                            st.flushHeldWarning();
+                                            if (stripAgyWarningPrefix(txt)) |wmsg| {
+                                                if (isAgyWarningBanner(wmsg)) {
+                                                    st.held_warning_raw.appendSlice(st.a, txt) catch {};
+                                                    st.held_warning_msg = st.a.dupe(u8, wmsg) catch &.{};
+                                                    return;
+                                                }
+                                            }
+                                        } else if (std.mem.eql(u8, kind, "agent_thought_chunk") or
+                                            std.mem.eql(u8, kind, "tool_call") or
+                                            std.mem.eql(u8, kind, "tool_call_update") or
+                                            std.mem.eql(u8, kind, "plan"))
+                                        {
+                                            st.flushHeldWarning();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    const turn_sink: core.TurnSink = .{ .ctx = st.sink, .emit_fn = LiveSink.onEvent };
+                    st.acp_rt.handleAcpLine(trimmed, turn_sink) catch {};
+                    return;
+                }
+            }
+
+            const id_val = obj.get("id") orelse return;
+            if (st.phase == .wait_init and jsonIdEquals(id_val, 1)) {
+                if (extractJsonErrorAlloc(st.a, obj)) |emsg| {
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = emsg;
+                    st.phase = .done;
+                    return;
+                }
+                st.phase = .wait_session;
+                if (st.spec.provider_id.len > 0) {
+                    st.sendSessionOpen("session/resume", 2, true);
+                } else {
+                    st.tried_fresh = true;
+                    st.use_handoff = true;
+                    st.sendSessionOpen("session/new", 20, false);
+                }
+                return;
+            }
+            if (st.phase == .wait_session and (jsonIdEquals(id_val, 2) or jsonIdEquals(id_val, 21) or jsonIdEquals(id_val, 20))) {
+                if (extractJsonErrorAlloc(st.a, obj)) |emsg| {
+                    if (jsonIdEquals(id_val, 2) and !st.tried_load and st.spec.provider_id.len > 0) {
+                        st.a.free(emsg);
+                        st.tried_load = true;
+                        st.sendSessionOpen("session/load", 21, true);
+                        return;
+                    }
+                    if (!st.tried_fresh) {
+                        st.a.free(emsg);
+                        st.startFreshSessionFallback();
+                        return;
+                    }
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = emsg;
+                    st.phase = .done;
+                    return;
+                }
+                if (st.session_id.len > 0) {
+                    st.a.free(st.session_id);
+                    st.session_id = &.{};
+                }
+                if (obj.get("result")) |rv| {
+                    if (rv == .object) {
+                        if (rv.object.get("sessionId")) |sv| {
+                            if (sv == .string and sv.string.len > 0) {
+                                st.session_id = st.a.dupe(u8, sv.string) catch &.{};
+                            }
+                        }
+                    }
+                }
+                if (st.session_id.len == 0 and !st.tried_fresh and st.spec.provider_id.len > 0) {
+                    st.session_id = st.a.dupe(u8, st.spec.provider_id) catch &.{};
+                }
+                if (st.session_id.len == 0) {
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = st.a.dupe(u8, "AGY ACP returned empty sessionId") catch &.{};
+                    st.phase = .done;
+                    return;
+                }
+                LiveSink.onEvent(st.sink, .{ .kind = .session_bound, .id = st.session_id });
+                if (st.spec.model.len > 0) {
+                    st.phase = .wait_model;
+                    st.sendConfigOption(st.config_rpc_id, "model", st.spec.model);
+                } else if (st.spec.effort.len > 0) {
+                    st.phase = .wait_effort;
+                    st.sendConfigOption(st.config_rpc_id + 1, "thought_level", st.spec.effort);
+                } else {
+                    st.sendPrompt();
+                }
+                return;
+            }
+            if (st.phase == .wait_model and jsonIdEquals(id_val, st.config_rpc_id)) {
+                if (st.spec.effort.len > 0) {
+                    st.phase = .wait_effort;
+                    st.sendConfigOption(st.config_rpc_id + 1, "thought_level", st.spec.effort);
+                } else {
+                    st.sendPrompt();
+                }
+                return;
+            }
+            if (st.phase == .wait_effort and jsonIdEquals(id_val, st.config_rpc_id + 1)) {
+                st.sendPrompt();
+                return;
+            }
+            if (st.phase == .wait_prompt and isAgyPromptResponseId(id_val, st.prompt_rpc_id)) {
+                const is_steer_resp = !jsonIdEquals(id_val, st.prompt_rpc_id);
+                const remaining = st.in_flight.fetchSub(1, .acq_rel) - 1;
+                var err_msg = extractJsonErrorAlloc(st.a, obj);
+                if (err_msg == null and st.held_warning_msg.len > 0) {
+                    var stop_reason: []const u8 = "";
+                    if (obj.get("result")) |rv| {
+                        if (rv == .object) {
+                            if (rv.object.get("stopReason")) |sv| {
+                                if (sv == .string) stop_reason = sv.string;
+                            }
+                        }
+                    }
+                    if (stop_reason.len == 0 or std.mem.eql(u8, stop_reason, "end_turn")) {
+                        err_msg = st.a.dupe(u8, st.held_warning_msg) catch null;
+                        st.clearHeldWarning();
+                    }
+                }
+                if (remaining > 0) {
+                    // Superseded initial prompt (or earlier steer) finished while a newer
+                    // steering prompt is still streaming — stay alive until all settle!
+                    if (err_msg) |emsg| st.a.free(emsg);
+                    return;
+                }
+                if (err_msg) |emsg| {
+                    if (!is_steer_resp and !st.tried_fresh and st.sink.outcome.text_bytes == 0 and st.sink.outcome.tool_events == 0 and isAgyRecoverableSessionError(emsg)) {
+                        st.a.free(emsg);
+                        st.startFreshSessionFallback();
+                        return;
+                    }
+                    st.sink.outcome.failed = true;
+                    st.sink.outcome.error_message = emsg;
+                } else {
+                    if (obj.get("result")) |rv| if (rv == .object) {
+                        if (rv.object.get("usage")) |uv| if (uv == .object) {
+                            if (reg.acp.extractUsageEvent(uv.object)) |uev| {
+                                LiveSink.onEvent(st.sink, uev);
+                            }
+                        };
+                    };
+                    st.flushHeldWarning();
+                    LiveSink.onEvent(st.sink, .{ .kind = .completed });
+                }
+                st.phase = .done;
+            }
+        }
+    };
+
+    var st: State = .{ .a = a, .io = io, .daemon = daemon, .stdin_f = &stdin_f, .acp_rt = &acp_rt, .spec = spec, .sink = sink };
+    defer st.deinit();
+    var scanner: core.NdjsonScanner = .{};
+    defer scanner.deinit(a);
+    var buf: [8192]u8 = undefined;
+    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id)) {
+        const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
+        if (n == 0) break;
+        try scanner.feed(a, buf[0..n], &st, State.onLine);
+    }
+    stdin_f.close(io);
+    child.stdin = null;
+}
+
+/// Drive a live OpenCode turn over `opencode acp` (ACP JSON-RPC 2.0 on stdin and stdout).
+/// Requests in order: initialize (1); session/resume (2) when the thread has a bound
+/// session, else session/new (20); session/set_config_option for the model (30) when
+/// the run names one; session/set_config_option for the effort (31) when the run names
+/// one and the session offers a config option of category `thought_level`; session/prompt (5). If the resume fails, the driver opens a new
+/// session and sends the Kephal history handoff with the prompt.
+/// A session/request_permission becomes a Kephal approval card, unless the permission
+/// mode answers it (see `opencode.autoDecision`).
+fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try buildChildEnv(a);
+    defer env.deinit();
+    _ = env.swapRemove("CLAUDECODE");
+    _ = env.swapRemove("CODEX_THREAD_ID");
+    try opencode.applyProfileEnv(a, io, daemon.data_dir, &env);
+
+    // Per-turn grant for the Kephal MCP bridges. It goes to the bridges through their
+    // environment, so it does not show in the process list.
+    var grant_raw: [32]u8 = undefined;
+    try io.randomSecure(&grant_raw);
+    const grant = std.fmt.bytesToHex(grant_raw, .lower);
+    const mcp_json = try opencode.mcpServersJsonAlloc(a, daemon.self_exe, daemon.data_dir, spec.thread_id, &grant);
+    defer a.free(mcp_json);
+
+    var child = try std.process.spawn(io, .{
+        .argv = &[_][]const u8{ exe, "acp" },
+        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
+    });
+    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
+    var stderr_cap: ?StderrCapture = null;
+    if (child.stderr) |err_f| {
+        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+        child.stderr = null;
+        stderr_cap.?.start();
+    }
+    defer {
+        daemon.unregisterCodexControl(spec.run_id);
+        daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        child.kill(io);
+        if (stderr_cap) |*cap| {
+            cap.finish();
+            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
+                const detail = cap.trimmedSummary();
+                if (detail.len > 0) sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+            }
+            cap.deinit();
+        }
+    }
+
+    var acp_rt = try reg.acp.AcpAdapter.init(a, exe);
+    defer acp_rt.deinit();
+
+    var stdin_f = child.stdin orelse return error.MissingStdin;
+    var stdout_f = child.stdout orelse return error.MissingStdout;
+
+    try writeJsonLine(io, &stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"kephal\",\"title\":\"Kephal\"}}}");
+
+    const State = struct {
+        a: Allocator,
+        io: std.Io,
+        daemon: *Daemon,
+        stdin_f: *std.Io.File,
+        acp_rt: *reg.acp.AcpAdapter,
+        spec: *const LiveTurnSpec,
+        sink: *LiveSink,
+        mcp_json: []const u8,
+        phase: enum { wait_init, wait_session, wait_config, wait_prompt, done } = .wait_init,
+        in_flight: std.atomic.Value(i32) = .init(0),
+        session_id: []u8 = &.{},
+        tried_fresh: bool = false,
+        use_handoff: bool = false,
+        /// Id of the session config option of category thought_level, or empty.
+        effort_config_id: []u8 = &.{},
+        model_sent: bool = false,
+        effort_sent: bool = false,
+
+        const resume_rpc_id: i64 = 2;
+        const new_rpc_id: i64 = 20;
+        const model_rpc_id: i64 = 30;
+        const effort_rpc_id: i64 = 31;
+        const prompt_rpc_id: i64 = 5;
+        const approval_ttl_ms: i64 = 5 * 60 * 1000;
+
+        fn deinit(st: *@This()) void {
+            if (st.session_id.len > 0) st.a.free(st.session_id);
+            if (st.effort_config_id.len > 0) st.a.free(st.effort_config_id);
+        }
+
+        /// Ends the turn as failed. Takes ownership of `msg`.
+        fn failOwned(st: *@This(), msg: []u8) void {
+            st.sink.outcome.failed = true;
+            if (st.sink.outcome.error_message.len > 0) st.a.free(st.sink.outcome.error_message);
+            st.sink.outcome.error_message = msg;
+            st.phase = .done;
+        }
+
+        fn fail(st: *@This(), msg: []const u8) void {
+            st.failOwned(st.a.dupe(u8, msg) catch &.{});
+        }
+
+        fn sendSessionOpen(st: *@This(), method: []const u8, rpc_id: i64, include_sid: bool) void {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(st.a);
+            var f = true;
+            rb.beginObject(st.a) catch return st.fail("OpenCode request build failed");
+            rb.fieldString(st.a, &f, "jsonrpc", "2.0") catch return;
+            rb.fieldInt(st.a, &f, "id", rpc_id) catch return;
+            rb.fieldString(st.a, &f, "method", method) catch return;
+            rb.fieldKey(st.a, &f, "params") catch return;
+            var pf = true;
+            rb.beginObject(st.a) catch return;
+            if (include_sid) rb.fieldString(st.a, &pf, "sessionId", st.spec.provider_id) catch return;
+            // ACP requires an absolute cwd. The Kephal data dir is absolute on every OS.
+            rb.fieldString(st.a, &pf, "cwd", if (st.spec.cwd.len > 0) st.spec.cwd else st.daemon.data_dir) catch return;
+            rb.fieldRaw(st.a, &pf, "mcpServers", st.mcp_json) catch return;
+            rb.endObject(st.a) catch return;
+            rb.endObject(st.a) catch return;
+            st.phase = .wait_session;
+            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+        }
+
+        fn sendConfig(st: *@This(), rpc_id: i64, config_id: []const u8, value: []const u8) void {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(st.a);
+            var f = true;
+            rb.beginObject(st.a) catch return st.fail("OpenCode request build failed");
+            rb.fieldString(st.a, &f, "jsonrpc", "2.0") catch return;
+            rb.fieldInt(st.a, &f, "id", rpc_id) catch return;
+            rb.fieldString(st.a, &f, "method", "session/set_config_option") catch return;
+            rb.fieldKey(st.a, &f, "params") catch return;
+            var pf = true;
+            rb.beginObject(st.a) catch return;
+            rb.fieldString(st.a, &pf, "sessionId", st.session_id) catch return;
+            rb.fieldString(st.a, &pf, "configId", config_id) catch return;
+            rb.fieldString(st.a, &pf, "value", value) catch return;
+            rb.endObject(st.a) catch return;
+            rb.endObject(st.a) catch return;
+            st.phase = .wait_config;
+            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+        }
+
+        /// Sends the next session setting, or the prompt when no setting is left.
+        /// A rejected setting leaves the session default in place; the turn still runs.
+        fn configureOrPrompt(st: *@This()) void {
+            if (!st.model_sent and st.spec.model.len > 0) {
+                st.model_sent = true;
+                return st.sendConfig(model_rpc_id, "model", st.spec.model);
+            }
+            if (!st.effort_sent and st.spec.effort.len > 0 and st.effort_config_id.len > 0) {
+                st.effort_sent = true;
+                return st.sendConfig(effort_rpc_id, st.effort_config_id, st.spec.effort);
+            }
+            st.sendPrompt();
+        }
+
+        /// Remembers the id of the reasoning-level option that session/new or session/resume offers.
+        fn noteConfigOptions(st: *@This(), result: std.json.ObjectMap) void {
+            const opts = result.get("configOptions") orelse return;
+            if (opts != .array) return;
+            for (opts.array.items) |o| {
+                if (o != .object) continue;
+                const cat = jsonObjStr(o.object, "category");
+                const id = jsonObjStr(o.object, "id");
+                if (std.mem.eql(u8, cat, "thought_level") and id.len > 0) {
+                    if (st.effort_config_id.len > 0) st.a.free(st.effort_config_id);
+                    st.effort_config_id = st.a.dupe(u8, id) catch &.{};
+                    return;
+                }
+            }
+        }
+
+        fn sendPrompt(st: *@This()) void {
+            const base_text = if (std.mem.trim(u8, st.spec.prompt, " \t\r\n").len == 0 and st.spec.attachments.len > 0)
+                "Please inspect the attachments."
+            else
+                st.spec.prompt;
+            const full_prompt = core.appendAttachmentPathsAlloc(st.a, base_text, st.spec.attachments) catch return st.fail("OpenCode prompt build failed");
+            defer st.a.free(full_prompt);
+            var handoff_owned: ?[]u8 = null;
+            defer if (handoff_owned) |h| st.a.free(h);
+            const final_prompt: []const u8 = if (st.use_handoff) blk: {
+                handoff_owned = buildSessionHandoffPromptAlloc(st.a, st.daemon, st.spec, full_prompt) catch null;
+                break :blk handoff_owned orelse full_prompt;
+            } else full_prompt;
+            const req = buildOpenCodePromptAlloc(st.a, st.io, prompt_rpc_id, st.session_id, final_prompt, st.spec.attachments) catch return st.fail("OpenCode prompt build failed");
+            defer st.a.free(req);
+            st.in_flight.store(1, .release);
+            // ACP control: run.steer sends another session/prompt, run.cancel sends session/cancel.
+            st.daemon.registerAgyControl(st.spec.run_id, st.spec.thread_id, st.spec.epoch, st.io, st.stdin_f, st.session_id, &st.in_flight, &st.sink.pending_steer_split);
+            st.phase = .wait_prompt;
+            writeJsonLine(st.io, st.stdin_f, req) catch {};
+        }
+
+        fn reply(st: *@This(), id_v: std.json.Value, result_json: []const u8) void {
+            const id_json = std.json.Stringify.valueAlloc(st.a, id_v, .{}) catch return;
+            defer st.a.free(id_json);
+            const line = std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},{s}}}", .{ id_json, result_json }) catch return;
+            defer st.a.free(line);
+            writeJsonLine(st.io, st.stdin_f, line) catch {};
+        }
+
+        fn answerPermission(st: *@This(), obj: std.json.ObjectMap, id_v: std.json.Value) void {
+            const params: ?std.json.ObjectMap = if (obj.get("params")) |pv| (if (pv == .object) pv.object else null) else null;
+            const tool: ?std.json.ObjectMap = if (params) |p| (if (p.get("toolCall")) |tv| (if (tv == .object) tv.object else null) else null) else null;
+            const options: ?std.json.Value = if (params) |p| p.get("options") else null;
+            const kind = jsonObjStr(tool, "kind");
+            const decision = opencode.autoDecision(st.spec.permission_mode, kind) orelse st.askUser(obj, tool);
+            const option_id = opencode.pickPermissionOption(options, decision);
+            if (option_id.len == 0 or decision == .timeout) {
+                st.reply(id_v, "\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}");
+                return;
+            }
+            const opt_json = std.json.Stringify.valueAlloc(st.a, option_id, .{}) catch return;
+            defer st.a.free(opt_json);
+            const result = std.fmt.allocPrint(st.a, "\"result\":{{\"outcome\":{{\"outcome\":\"selected\",\"optionId\":{s}}}}}", .{opt_json}) catch return;
+            defer st.a.free(result);
+            st.reply(id_v, result);
+        }
+
+        /// Shows the request as a timeline entry and an approval card, then waits for
+        /// `approval.decide`, run cancellation, or the TTL.
+        fn askUser(st: *@This(), obj: std.json.ObjectMap, tool: ?std.json.ObjectMap) core.ApprovalDecision {
+            const gate_a = opencode.approvals_allocator;
+            const uuid = core.newUuidV4();
+            const approval_id: []const u8 = &uuid;
+            opencode.approvals.register(gate_a, approval_id) catch return .deny;
+
+            const title_raw = jsonObjStr(tool, "title");
+            const title = if (title_raw.len > 0) title_raw else "OpenCode asks for permission";
+            var raw_input: []u8 = &.{};
+            defer if (raw_input.len > 0) st.a.free(raw_input);
+            if (tool) |t| if (t.get("rawInput")) |ri| {
+                raw_input = std.json.Stringify.valueAlloc(st.a, ri, .{}) catch &.{};
+            };
+            const detail = truncateUtf8(raw_input, 3000);
+            var digest_hex: [32]u8 = undefined;
+            {
+                const params_json = if (obj.get("params")) |pv| std.json.Stringify.valueAlloc(st.a, pv, .{}) catch null else null;
+                defer if (params_json) |pj| st.a.free(pj);
+                var sum: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(params_json orelse "", &sum, .{});
+                digest_hex = std.fmt.bytesToHex(sum[0..16].*, .lower);
+            }
+
+            // Close open text so the card sorts after the text and the tool call before it.
+            st.sink.finishReasoningIfOpen();
+            st.sink.finishAssistantIfOpen();
+            const seq = st.sink.allocSeq();
+            var eid_buf: [96]u8 = undefined;
+            const eid = std.fmt.bufPrint(&eid_buf, "{s}-approval-{d}", .{ st.spec.run_id, seq }) catch "approval";
+            var ts_buf: [32]u8 = undefined;
+            const ts = formatIsoNowBuf(&ts_buf);
+            st.sink.upsertEntry(eid, seq, "approval", title, detail, "pending", ts, "", null);
+            publishOpenCodeApproval(st.a, st.daemon, st.spec, approval_id, "pending", title, detail, &digest_hex, "", ts);
+
+            const clock_io = std.Io.Threaded.global_single_threaded.io();
+            const deadline = std.Io.Clock.awake.now(clock_io).toMilliseconds() + approval_ttl_ms;
+            var decision: core.ApprovalDecision = .pending;
+            while (true) {
+                decision = opencode.approvals.waitSlice(gate_a, approval_id, 250);
+                if (decision != .pending) break;
+                if (st.daemon.isRunCancelled(st.spec.run_id)) {
+                    opencode.approvals.forget(gate_a, approval_id);
+                    decision = .deny;
+                    break;
+                }
+                if (std.Io.Clock.awake.now(clock_io).toMilliseconds() >= deadline) {
+                    opencode.approvals.forget(gate_a, approval_id);
+                    decision = .timeout;
+                    break;
+                }
+            }
+            const state: []const u8 = switch (decision) {
+                .allow_once, .allow_always => "approved",
+                .timeout => "expired",
+                else => "declined",
+            };
+            var end_buf: [32]u8 = undefined;
+            const ended = formatIsoNowBuf(&end_buf);
+            publishOpenCodeApproval(st.a, st.daemon, st.spec, approval_id, state, title, detail, &digest_hex, @tagName(decision), ended);
+            st.sink.upsertEntry(eid, seq, "approval", title, detail, state, ts, ended, null);
+            return decision;
+        }
+
+        fn onLine(ptr: *anyopaque, line: []const u8) void {
+            const st: *@This() = @ptrCast(@alignCast(ptr));
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0 or trimmed[0] != '{') return;
+            const parsed = std.json.parseFromSlice(std.json.Value, st.a, trimmed, .{}) catch return;
+            defer parsed.deinit();
+            if (parsed.value != .object) return;
+            const obj = parsed.value.object;
+
+            if (obj.get("method")) |mv| {
+                if (mv != .string) return;
+                if (std.mem.eql(u8, mv.string, "session/request_permission")) {
+                    if (obj.get("id")) |id_v| st.answerPermission(obj, id_v);
+                    return;
+                }
+                if (std.mem.eql(u8, mv.string, "session/update")) {
+                    // History that session/resume replays is already in the Kephal timeline.
+                    if (st.phase != .wait_prompt) return;
+                    const turn_sink: core.TurnSink = .{ .ctx = st.sink, .emit_fn = LiveSink.onEvent };
+                    st.acp_rt.handleAcpLine(trimmed, turn_sink) catch {};
+                    return;
+                }
+                // Kephal offers no client methods (fs, terminal). Refuse other requests so OpenCode does not wait.
+                if (obj.get("id")) |id_v| st.reply(id_v, "\"error\":{\"code\":-32601,\"message\":\"method not supported by Kephal\"}");
+                return;
+            }
+
+            const id_val = obj.get("id") orelse return;
+            switch (st.phase) {
+                .wait_init => {
+                    if (!jsonIdEquals(id_val, 1)) return;
+                    if (extractJsonErrorAlloc(st.a, obj)) |emsg| return st.failOwned(emsg);
+                    if (st.spec.provider_id.len > 0) {
+                        st.sendSessionOpen("session/resume", resume_rpc_id, true);
+                    } else {
+                        st.tried_fresh = true;
+                        st.sendSessionOpen("session/new", new_rpc_id, false);
+                    }
+                },
+                .wait_session => {
+                    if (!jsonIdEquals(id_val, resume_rpc_id) and !jsonIdEquals(id_val, new_rpc_id)) return;
+                    if (extractJsonErrorAlloc(st.a, obj)) |emsg| {
+                        if (st.tried_fresh) return st.failOwned(emsg);
+                        // The bound session is gone: continue on a new session with the Kephal history.
+                        st.a.free(emsg);
+                        st.tried_fresh = true;
+                        st.use_handoff = true;
+                        st.sendSessionOpen("session/new", new_rpc_id, false);
+                        return;
+                    }
+                    var sid: []const u8 = "";
+                    if (obj.get("result")) |rv| {
+                        if (rv == .object) {
+                            if (rv.object.get("sessionId")) |sv| {
+                                if (sv == .string) sid = sv.string;
+                            }
+                            st.noteConfigOptions(rv.object);
+                        }
+                    }
+                    // session/resume answers without a sessionId: the session is the one we sent.
+                    if (sid.len == 0 and jsonIdEquals(id_val, resume_rpc_id)) sid = st.spec.provider_id;
+                    if (sid.len == 0) return st.fail("OpenCode returned an empty sessionId");
+                    st.session_id = st.a.dupe(u8, sid) catch return st.fail("out of memory");
+                    LiveSink.onEvent(st.sink, .{ .kind = .session_bound, .id = st.session_id });
+                    st.configureOrPrompt();
+                },
+                .wait_config => {
+                    if (jsonIdEquals(id_val, model_rpc_id) or jsonIdEquals(id_val, effort_rpc_id)) st.configureOrPrompt();
+                },
+                .wait_prompt => {
+                    if (!isAgyPromptResponseId(id_val, prompt_rpc_id)) return;
+                    const remaining = st.in_flight.fetchSub(1, .acq_rel) - 1;
+                    const err_msg = extractJsonErrorAlloc(st.a, obj);
+                    if (remaining > 0) {
+                        // A steer prompt is still running. The turn ends when the last prompt ends.
+                        if (err_msg) |m| st.a.free(m);
+                        return;
+                    }
+                    if (err_msg) |emsg| return st.failOwned(emsg);
+                    if (obj.get("result")) |rv| if (rv == .object) {
+                        if (rv.object.get("usage")) |uv| if (uv == .object) {
+                            if (reg.acp.extractUsageEvent(uv.object)) |uev| {
+                                LiveSink.onEvent(st.sink, uev);
+                            }
+                        };
+                    };
+                    LiveSink.onEvent(st.sink, .{ .kind = .completed });
+                    st.phase = .done;
+                },
+                .done => {},
+            }
+        }
+    };
+
+    var st: State = .{ .a = a, .io = io, .daemon = daemon, .stdin_f = &stdin_f, .acp_rt = &acp_rt, .spec = spec, .sink = sink, .mcp_json = mcp_json };
+    defer st.deinit();
+    var scanner: core.NdjsonScanner = .{};
+    defer scanner.deinit(a);
+    var buf: [8192]u8 = undefined;
+    while (st.phase != .done and !daemon.isRunCancelled(spec.run_id)) {
+        const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
+        if (n == 0) break;
+        try scanner.feed(a, buf[0..n], &st, State.onLine);
+    }
+    stdin_f.close(io);
+    child.stdin = null;
+}
+
+/// ACP session/prompt with one text block, then one block per attachment: an image block
+/// (base64) for a readable image, else a resource_link to the file. The text also names
+/// every attachment path, so a model that ignores the blocks can still read the files.
+fn buildOpenCodePromptAlloc(a: Allocator, io: std.Io, rpc_id: i64, session_id: []const u8, text: []const u8, attachments: []const core.OwnedAttachment) ![]u8 {
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &f, "jsonrpc", "2.0");
+    try rb.fieldInt(a, &f, "id", rpc_id);
+    try rb.fieldString(a, &f, "method", "session/prompt");
+    try rb.fieldKey(a, &f, "params");
+    var pf = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &pf, "sessionId", session_id);
+    try rb.fieldKey(a, &pf, "prompt");
+    try rb.appendRaw(a, "[{\"type\":\"text\",\"text\":");
+    try rb.appendQuoted(a, text);
+    try rb.appendRaw(a, "}");
+    for (attachments) |att| {
+        const p = std.mem.trim(u8, att.path, " \t\r\n");
+        if (p.len == 0) continue;
+        const name = if (att.name.len > 0) att.name else std.fs.path.basename(p);
+        const mime = core.imageMimeFor(att.mime_type, p, name);
+        if (mime.len > 0) {
+            if (try readBase64ImageAlloc(a, io, p)) |b64| {
+                defer a.free(b64);
+                try rb.appendRaw(a, ",{\"type\":\"image\",\"mimeType\":");
+                try rb.appendQuoted(a, mime);
+                try rb.appendRaw(a, ",\"data\":");
+                try rb.appendQuoted(a, b64);
+                try rb.appendRaw(a, "}");
+                continue;
+            }
+        }
+        const uri = try std.fmt.allocPrint(a, "file://{s}", .{p});
+        defer a.free(uri);
+        try rb.appendRaw(a, ",{\"type\":\"resource_link\",\"uri\":");
+        try rb.appendQuoted(a, uri);
+        try rb.appendRaw(a, ",\"name\":");
+        try rb.appendQuoted(a, name);
+        try rb.appendRaw(a, "}");
+    }
+    try rb.appendRaw(a, "]");
+    try rb.endObject(a);
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
+fn jsonObjStr(obj: ?std.json.ObjectMap, key: []const u8) []const u8 {
+    const o = obj orelse return "";
+    const v = o.get(key) orelse return "";
+    return if (v == .string) v.string else "";
+}
+
+/// Writes one approval row (protocol.Approval shape) and pushes it to subscribers.
+fn publishOpenCodeApproval(
+    a: Allocator,
+    daemon: *Daemon,
+    spec: *const LiveTurnSpec,
+    id: []const u8,
+    state: []const u8,
+    title: []const u8,
+    detail: []const u8,
+    digest: []const u8,
+    decision: []const u8,
+    at: []const u8,
+) void {
+    var rb: shared.json_raw.RawBuilder = .{};
+    defer rb.deinit(a);
+    var f = true;
+    rb.beginObject(a) catch return;
+    rb.fieldString(a, &f, "ID", id) catch return;
+    rb.fieldString(a, &f, "RunID", spec.run_id) catch return;
+    rb.fieldString(a, &f, "ThreadID", spec.thread_id) catch return;
+    rb.fieldString(a, &f, "State", state) catch return;
+    rb.fieldString(a, &f, "Kind", "permission") catch return;
+    rb.fieldString(a, &f, "Title", title) catch return;
+    rb.fieldString(a, &f, "Detail", detail) catch return;
+    rb.fieldString(a, &f, "Digest", digest) catch return;
+    rb.fieldString(a, &f, "Decision", decision) catch return;
+    rb.fieldString(a, &f, "At", at) catch return;
+    rb.endObject(a) catch return;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    daemon.actor_mu.lockUncancelable(io);
+    defer daemon.actor_mu.unlock(io);
+    if (!daemon.isCurrentWriterLocked(spec.thread_id, spec.run_id, spec.epoch)) return;
+    daemon.store.upsertApproval(id, spec.run_id, state, rb.bytes()) catch return;
+    const kind = if (std.mem.eql(u8, state, "pending")) "ApprovalRequested" else "ApprovalResolved";
+    const ev_seq = daemon.store.emitEvent(kind, opencode.runtime_id, spec.thread_id, spec.run_id, @as(i64, @intCast(spec.epoch)), null) catch 0;
+    daemon.event_cv.broadcast(io);
+    daemon.broadcastDelta(ev_seq, .{ .approvals = true }, spec.thread_id, .approval_upsert, rb.bytes());
+}
+
+/// Drive a live Claude Code (`claude -p --input-format stream-json --output-format stream-json`) turn.
+fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try buildChildEnv(a);
+    defer env.deinit();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try argv.appendSlice(a, &.{ exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages" });
+    if (spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access")) {
+        try argv.appendSlice(a, &.{ "--permission-mode", "bypassPermissions", "--dangerously-skip-permissions" });
+    } else if (std.mem.eql(u8, spec.permission_mode, "accept-edits")) {
+        try argv.appendSlice(a, &.{ "--permission-mode", "acceptEdits" });
+    } else if (std.mem.eql(u8, spec.permission_mode, "plan")) {
+        try argv.appendSlice(a, &.{ "--permission-mode", "plan" });
+    }
+    if (spec.provider_id.len > 0) try argv.appendSlice(a, &.{ "--resume", spec.provider_id });
+    if (spec.model.len > 0) try argv.appendSlice(a, &.{ "--model", spec.model });
+    if (spec.effort.len > 0) try argv.appendSlice(a, &.{ "--effort", spec.effort });
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
+    });
+    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
+    var stderr_cap: ?StderrCapture = null;
+    if (child.stderr) |err_f| {
+        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+        child.stderr = null;
+        stderr_cap.?.start();
+    }
+    defer {
+        daemon.unregisterCodexControl(spec.run_id);
+        daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        const group_pid = child.id;
+        child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+        if (stderr_cap) |*cap| {
+            cap.finish();
+            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
+                const detail = cap.trimmedSummary();
+                if (detail.len > 0) sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+            }
+            cap.deinit();
+        }
+    }
+
+    var claude_rt = try reg.claude.ClaudeAdapter.init(a, exe);
+    defer claude_rt.deinit();
+
+    if (child.stdin) |*in_f| {
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(a);
+        if (spec.attachments.len == 0) {
+            try rb.appendRaw(a, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":");
+            try rb.appendQuoted(a, spec.prompt);
+            try rb.appendRaw(a, "}}");
+        } else {
+            try rb.appendRaw(a, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[");
+            var first_blk = true;
+            for (spec.attachments) |att| {
+                const mime = core.imageMimeFor(att.mime_type, att.path, att.name);
+                if (mime.len == 0 or att.path.len == 0) continue;
+                const b64_opt = try readBase64ImageAlloc(a, io, att.path);
+                if (b64_opt) |b64| {
+                    defer a.free(b64);
+                    if (!first_blk) try rb.appendByte(a, ',') else first_blk = false;
+                    try rb.appendRaw(a, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
+                    try rb.appendQuoted(a, mime);
+                    try rb.appendRaw(a, ",\"data\":");
+                    try rb.appendQuoted(a, b64);
+                    try rb.appendRaw(a, "}}");
+                }
+            }
+            const base_text = if (std.mem.trim(u8, spec.prompt, " \t\r\n").len == 0)
+                "Please inspect the attachments."
+            else
+                spec.prompt;
+            const full_text = try core.appendAttachmentPathsAlloc(a, base_text, spec.attachments);
+            defer a.free(full_text);
+            if (!first_blk) try rb.appendByte(a, ',');
+            try rb.appendRaw(a, "{\"type\":\"text\",\"text\":");
+            try rb.appendQuoted(a, full_text);
+            try rb.appendRaw(a, "}]}}");
+        }
+        try writeJsonLine(io, in_f, rb.bytes());
+        in_f.close(io);
+        child.stdin = null;
+    }
+
+    const Ctx = struct { rt: *reg.claude.ClaudeAdapter, sink: *LiveSink };
+    var cctx: Ctx = .{ .rt = &claude_rt, .sink = sink };
+    var scanner: core.NdjsonScanner = .{};
+    defer scanner.deinit(a);
+    if (child.stdout) |*out_f| {
+        var buf: [8192]u8 = undefined;
+        while (!sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+            const n = out_f.readStreaming(io, &.{&buf}) catch break;
+            if (n == 0) break;
+            try scanner.feed(a, buf[0..n], &cctx, struct {
+                fn onLine(ptr: *anyopaque, line: []const u8) void {
+                    const c: *Ctx = @ptrCast(@alignCast(ptr));
+                    const ts: core.TurnSink = .{ .ctx = c.sink, .emit_fn = LiveSink.onEvent };
+                    c.rt.handleStreamLine(line, ts) catch {};
+                }
+            }.onLine);
+        }
+    }
+}
+
+/// Drive a live Pi (`pi --mode rpc`) turn with clean extension isolation, `get_state` session binding,
+/// native base64 image forwarding, thinking level mapping, UI auto-replies, and stderr diagnostics.
+fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var env = try buildChildEnv(a);
+    defer env.deinit();
+    try env.put("PI_SKIP_VERSION_CHECK", "1");
+    try env.put("PYTHONUTF8", "1");
+    try env.put("PYTHONIOENCODING", "utf-8");
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    // Isolate from unmanaged host ~/.pi/agent extensions (which can fail startup when expired/broken),
+    // matching Go `pi_materializer.go` clean startup flags while still using Pi's auth.json OAuth logins.
+    try argv.appendSlice(a, &.{ exe, "--mode", "rpc", "--no-extensions", "--no-themes", "--no-prompt-templates", "--no-approve" });
+    if (spec.model.len > 0) try argv.appendSlice(a, &.{ "--model", spec.model });
+    const thinking = mapEffortToPiThinking(spec.effort);
+    if (thinking.len > 0) try argv.appendSlice(a, &.{ "--thinking", thinking });
+    if (spec.provider_id.len > 0) {
+        const usable = if (looksLikeFilePath(spec.provider_id))
+            (if (std.Io.Dir.cwd().statFile(io, spec.provider_id, .{})) |_| true else |_| false)
+        else
+            true;
+        if (usable) try argv.appendSlice(a, &.{ "--session", spec.provider_id });
+    }
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = thread_lock.child_pgid,
+        .create_no_window = true,
+    });
+    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
+    var stderr_cap: ?StderrCapture = null;
+    if (child.stderr) |err_f| {
+        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+        child.stderr = null;
+        stderr_cap.?.start();
+    }
+    defer {
+        daemon.unregisterCodexControl(spec.run_id);
+        daemon.unregisterActivePid(spec.run_id);
+        if (child.stdin) |*in_f| {
+            in_f.close(io);
+            child.stdin = null;
+        }
+        const group_pid = child.id;
+        child.kill(io);
+        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+        if (stderr_cap) |*cap| {
+            cap.finish();
+            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
+                const detail = cap.trimmedSummary();
+                if (detail.len > 0) sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+            }
+            cap.deinit();
+        }
+    }
+
+    var pi_rt = try reg.pi.PiAdapter.init(a, exe);
+    defer pi_rt.deinit();
+
+    // Prepare prompt payload & base64 images upfront so we send immediately after `get_state` completes.
+    var img_inputs: std.ArrayList(reg.pi.PiImageInput) = .empty;
+    defer {
+        for (img_inputs.items) |im| a.free(im.base64_data);
+        img_inputs.deinit(a);
+    }
+    var non_images: std.ArrayList(core.OwnedAttachment) = .empty;
+    defer non_images.deinit(a);
+    for (spec.attachments) |att| {
+        const mime = core.imageMimeFor(att.mime_type, att.path, att.name);
+        if (mime.len > 0 and att.path.len > 0) {
+            if (try readBase64ImageAlloc(a, io, att.path)) |b64| {
+                try img_inputs.append(a, .{ .mime_type = mime, .base64_data = b64 });
+                continue;
+            }
+        }
+        try non_images.append(a, att);
+    }
+    const base_msg = if (std.mem.trim(u8, spec.prompt, " \t\r\n").len == 0 and img_inputs.items.len > 0)
+        "Please inspect the attached image(s)."
+    else
+        spec.prompt;
+    const prompt_text = try core.appendAttachmentPathsAlloc(a, base_msg, non_images.items);
+    defer a.free(prompt_text);
+    const prompt_cmd = try pi_rt.buildPromptCommandWithImagesAlloc("p1", prompt_text, img_inputs.items);
+    defer a.free(prompt_cmd);
+
+    var stdin_f = child.stdin orelse return error.MissingStdin;
+    var stdout_f = child.stdout orelse return error.MissingStdout;
+
+    // 1. Handshake with `get_state` first so we capture `sessionFile`/`sessionId` and verify Pi initialized cleanly.
+    try writeJsonLine(io, &stdin_f, "{\"id\":\"init-state\",\"type\":\"get_state\"}");
+
+    const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
+    const Ctx = struct {
+        a: Allocator,
+        io: std.Io,
+        daemon: *Daemon,
+        spec: *const LiveTurnSpec,
+        stdin_f: *std.Io.File,
+        rt: *reg.pi.PiAdapter,
+        sink: *LiveSink,
+        prompt_cmd: []const u8,
+        prompt_sent: bool = false,
+        full_access: bool,
+
+        fn onLine(ptr: *anyopaque, line: []const u8) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0 or trimmed[0] != '{') return;
+
+            // Inspect line for `init-state` completion and `extension_ui_request` auto-reply.
+            if (std.json.parseFromSlice(std.json.Value, c.a, trimmed, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    const obj = parsed.value.object;
+                    const t = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+                    if (std.mem.eql(u8, t, "extension_ui_request")) {
+                        const req_id = if (obj.get("id")) |v| (if (v == .string) v.string else "") else "";
+                        const method = if (obj.get("method")) |v| (if (v == .string) v.string else "") else "";
+                        if (req_id.len > 0 and (std.mem.eql(u8, method, "confirm") or std.mem.eql(u8, method, "select") or std.mem.eql(u8, method, "input") or std.mem.eql(u8, method, "editor"))) {
+                            const reply = if (std.mem.eql(u8, method, "confirm"))
+                                (c.rt.buildUiResponseAlloc(req_id, c.full_access, "") catch null)
+                            else
+                                (std.fmt.allocPrint(c.a, "{{\"type\":\"extension_ui_response\",\"id\":\"{s}\",\"cancelled\":true}}", .{req_id}) catch null);
+                            if (reply) |r| {
+                                defer c.a.free(r);
+                                writeJsonLine(c.io, c.stdin_f, r) catch {};
+                            }
+                            return;
+                        }
+                    }
+                    const ts: core.TurnSink = .{ .ctx = c.sink, .emit_fn = LiveSink.onEvent };
+                    c.rt.handleEventLine(trimmed, ts) catch {};
+                    if (!c.prompt_sent and std.mem.eql(u8, t, "response")) {
+                        const rid = if (obj.get("id")) |v| (if (v == .string) v.string else "") else "";
+                        const ok = if (obj.get("success")) |v| (v == .bool and v.bool) else false;
+                        if (std.mem.eql(u8, rid, "init-state") and ok and !c.sink.outcome.failed) {
+                            c.prompt_sent = true;
+                            c.daemon.registerPiControl(
+                                c.spec.run_id,
+                                c.spec.thread_id,
+                                c.spec.epoch,
+                                c.io,
+                                c.stdin_f,
+                                &c.sink.pending_steer_split,
+                            );
+                            writeJsonLine(c.io, c.stdin_f, c.prompt_cmd) catch {
+                                c.sink.outcome.failed = true;
+                                c.sink.outcome.error_message = c.a.dupe(u8, "Failed to write prompt to Pi RPC stdin.") catch &.{};
+                            };
+                        }
+                    }
+                    return;
+                }
+            } else |_| {}
+
+            const ts: core.TurnSink = .{ .ctx = c.sink, .emit_fn = LiveSink.onEvent };
+            c.rt.handleEventLine(trimmed, ts) catch {};
+        }
+    };
+
+    var pctx: Ctx = .{
+        .a = a,
+        .io = io,
+        .daemon = daemon,
+        .spec = spec,
+        .stdin_f = &stdin_f,
+        .rt = &pi_rt,
+        .sink = sink,
+        .prompt_cmd = prompt_cmd,
+        .full_access = full_access,
+    };
+    var scanner: core.NdjsonScanner = .{};
+    defer scanner.deinit(a);
+    var buf: [8192]u8 = undefined;
+    while (!sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+        const n = stdout_f.readStreaming(io, &.{&buf}) catch break;
+        if (n == 0) break;
+        try scanner.feed(a, buf[0..n], &pctx, Ctx.onLine);
+    }
+    stdin_f.close(io);
+    child.stdin = null;
+}
+
+/// Spawned on a detached worker thread by `run.send` so the IPC RPC returns immediately.
+/// Enforces single-writer ownership via cross-process `TurnLockGuard` + monotonic writer `epoch`,
+/// and NEVER releases the thread lease or drains queued runs until AFTER the child process exits.
+pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
+    const a = daemon.allocator;
+    defer {
+        spec.deinit(a);
+        a.destroy(spec);
+        _ = daemon.active_runs.fetchSub(1, .acq_rel);
+    }
+
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = daemon,
+        .thread_id = spec.thread_id,
+        .run_id = spec.run_id,
+        .runtime_id = spec.runtime,
+        .model = spec.model,
+        .epoch = spec.epoch,
+        .turn_start_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds(),
+    };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+
+    const rt = if (spec.runtime.len > 0) spec.runtime else "codex";
+
+    // Acquire cross-process thread + session lock BEFORE spawning any runtime subprocess.
+    var lock_guard: ?thread_lock.TurnLockGuard = null;
+    {
+        var attempts: usize = 0;
+        while (attempts < 60) : (attempts += 1) {
+            if (daemon.isRunCancelled(spec.run_id) or !daemon.isCurrentWriter(spec.thread_id, spec.run_id, spec.epoch)) {
+                sink.outcome.cancelled = true;
+                break;
+            }
+            if (thread_lock.TurnLockGuard.tryAcquire(
+                a,
+                daemon.data_dir,
+                spec.thread_id,
+                rt,
+                spec.provider_id,
+                spec.writer_id,
+                spec.run_id,
+                spec.epoch,
+            )) |g| {
+                lock_guard = g;
+                break;
+            } else |err| {
+                if (err != error.LockBusy) {
+                    sink.outcome.failed = true;
+                    sink.outcome.error_message = std.fmt.allocPrint(a, "Failed to acquire thread lock: {s}", .{@errorName(err)}) catch &.{};
+                    break;
+                }
+                const sleep_io = std.Io.Threaded.global_single_threaded.io();
+                std.Io.sleep(sleep_io, .fromMilliseconds(50), .awake) catch {};
+            }
+        }
+        if (lock_guard == null and !sink.outcome.cancelled and !sink.outcome.failed) {
+            sink.outcome.failed = true;
+            sink.outcome.error_message = a.dupe(u8, "Another writer holds the exclusive lock for this thread or Codex session.") catch &.{};
+        }
+    }
+    defer if (lock_guard) |*g| g.release();
+
+    if (!sink.outcome.cancelled and !sink.outcome.failed) {
+        const exe = blk: {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            daemon.actor_mu.lockUncancelable(io);
+            const pcopy = a.dupe(u8, daemon.probe_json) catch "";
+            daemon.actor_mu.unlock(io);
+            defer if (pcopy.len > 0) a.free(pcopy);
+            break :blk resolveRuntimeExeAlloc(a, pcopy, rt) catch a.dupe(u8, rt) catch return;
+        };
+        defer a.free(exe);
+
+        // A branch opens a new runtime session; its first prompt carries the copied history.
+        var user_prompt: ?[]u8 = null;
+        if (contextPlan(rt, spec.provider_id, spec.branch) == .prompt_handoff) {
+            if (buildSessionHandoffPromptAlloc(a, daemon, spec, spec.prompt) catch null) |hp| {
+                user_prompt = spec.prompt;
+                spec.prompt = hp;
+            }
+        }
+        defer if (user_prompt) |up| {
+            a.free(spec.prompt);
+            spec.prompt = up;
+        };
+
+        const run_err: ?anyerror = blk: {
+            if (std.mem.eql(u8, rt, "codex")) {
+                runCodexLive(a, daemon, spec, exe, &sink, &lock_guard.?) catch |err| break :blk err;
+            } else if (std.mem.eql(u8, rt, "agy")) {
+                runAgyLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+            } else if (std.mem.eql(u8, rt, "claude")) {
+                runClaudeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+            } else if (std.mem.eql(u8, rt, "pi")) {
+                runPiLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+            } else if (std.mem.eql(u8, rt, opencode.runtime_id)) {
+                runOpenCodeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+            } else {
+                sink.outcome.failed = true;
+                sink.outcome.error_message = std.fmt.allocPrint(a, "Runtime '{s}' live runner is not active on this host yet.", .{rt}) catch &.{};
+            }
+            break :blk null;
+        };
+
+        if (daemon.isRunCancelled(spec.run_id)) {
+            sink.finishReasoningIfOpen();
+            sink.finishAssistantIfOpen();
+            sink.finishOpenTools("interrupted");
+            sink.outcome.cancelled = true;
+            sink.outcome.failed = false;
+        } else if (run_err) |err| {
+            sink.finishReasoningIfOpen();
+            sink.finishAssistantIfOpen();
+            sink.finishOpenTools("failed");
+            sink.outcome.failed = true;
+            if (sink.outcome.error_message.len == 0) {
+                sink.outcome.error_message = std.fmt.allocPrint(a, "Failed to run {s} ({s}): {s}", .{ rt, exe, @errorName(err) }) catch &.{};
+            }
+        } else if (!sink.outcome.completed and !sink.outcome.failed) {
+            if (sink.outcome.text_bytes > 0) {
+                LiveSink.onEvent(&sink, .{ .kind = .completed });
+            } else {
+                sink.finishReasoningIfOpen();
+                sink.finishOpenTools("failed");
+                sink.outcome.failed = true;
+                if (sink.outcome.error_message.len == 0) {
+                    sink.outcome.error_message = std.fmt.allocPrint(a, "{s} exited before returning a response.", .{rt}) catch &.{};
+                }
+            }
+        }
+    }
+
+    const final_state = if (sink.outcome.cancelled) "cancelled" else if (sink.outcome.failed) "failed" else "completed";
+    if (sink.outcome.failed or sink.outcome.cancelled) {
+        const seq = sink.allocSeq();
+        var eid_buf: [64]u8 = undefined;
+        const eid = std.fmt.bufPrint(&eid_buf, "{s}-result-{d}", .{ spec.run_id, seq }) catch "res";
+        const msg = if (sink.outcome.error_message.len > 0)
+            sink.outcome.error_message
+        else if (sink.outcome.cancelled)
+            "Cancelled"
+        else
+            "Run failed";
+        var ts_buf: [32]u8 = undefined;
+        const ts = formatIsoNowBuf(&ts_buf);
+        sink.upsertEntry(eid, seq, "result", final_state, msg, final_state, ts, ts, null);
+    }
+
+    // Persist final Run state + bound ProviderID on thread + emit RunFinished (fenced by writer epoch!)
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        daemon.actor_mu.lockUncancelable(io);
+        defer daemon.actor_mu.unlock(io);
+
+        if (daemon.isCurrentWriterLocked(spec.thread_id, spec.run_id, spec.epoch)) {
+            const finished_at = formatIsoNowAlloc(a) catch a.dupe(u8, "") catch return;
+            defer a.free(finished_at);
+
+            const persist_bound_session = sink.outcome.bound_session_id.len > 0 and (
+                (!sink.outcome.failed and !sink.outcome.cancelled) or
+                sink.outcome.text_bytes > 0 or
+                sink.outcome.tool_events > 0
+            );
+            var rrb: shared.json_raw.RawBuilder = .{};
+            defer rrb.deinit(a);
+            var rf = true;
+            rrb.beginObject(a) catch return;
+            rrb.fieldString(a, &rf, "ID", spec.run_id) catch return;
+            rrb.fieldString(a, &rf, "ThreadID", spec.thread_id) catch return;
+            rrb.fieldString(a, &rf, "Kind", "agent") catch return;
+            rrb.fieldString(a, &rf, "Input", spec.prompt) catch return;
+            rrb.fieldString(a, &rf, "ProviderID", if (persist_bound_session) sink.outcome.bound_session_id else spec.provider_id) catch return;
+            rrb.fieldString(a, &rf, "WriterID", spec.writer_id) catch return;
+            rrb.fieldString(a, &rf, "Detail", sink.outcome.error_message) catch return;
+            rrb.fieldString(a, &rf, "State", final_state) catch return;
+            rrb.fieldInt(a, &rf, "Epoch", @as(i64, @intCast(spec.epoch))) catch return;
+            rrb.fieldString(a, &rf, "CreatedAt", spec.created_at) catch return;
+            rrb.fieldString(a, &rf, "StartedAt", spec.started_at) catch return;
+            rrb.fieldString(a, &rf, "FinishedAt", finished_at) catch return;
+            rrb.endObject(a) catch return;
+
+            daemon.store.updateRunJson(spec.run_id, final_state, rrb.bytes()) catch {};
+            if (sink.usage_has_data) {
+                const day_key = if (finished_at.len >= 10) finished_at[0..10] else "";
+                daemon.store.upsertRunUsage(
+                    spec.run_id,
+                    spec.thread_id,
+                    rt,
+                    spec.model,
+                    day_key,
+                    sink.usage_total,
+                    sink.usage_input,
+                    sink.usage_output,
+                    sink.usage_cache_read,
+                    sink.usage_cache_write,
+                    sink.usage_duration_ms,
+                    sink.usage_tok_per_sec,
+                    sink.usage_json,
+                ) catch {};
+            }
+            if (persist_bound_session) {
+                daemon.updateThreadProviderIdLocked(spec.thread_id, sink.outcome.bound_session_id, finished_at);
+            }
+            const ev_seq = daemon.store.emitEvent("RunFinished", rt, spec.thread_id, spec.run_id, @as(i64, @intCast(spec.epoch)), null) catch 0;
+            daemon.event_cv.broadcast(io);
+            daemon.broadcastDelta(ev_seq, .{ .runs = true, .threads = true }, spec.thread_id, .run_upsert, rrb.bytes());
+        }
+    }
+
+    // Release OS cross-process locks AFTER child has completely exited and DB finalized,
+    // THEN release thread lease and start the next queued run (if any).
+    if (lock_guard) |*g| g.release();
+    lock_guard = null;
+    daemon.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+}
+
+/// Legacy single-command subprocess turn helper (retained for unit tests).
+pub fn executeSubprocessTurn(
+    a: Allocator,
+    daemon: *Daemon,
+    runtimes: *reg.RuntimeRegistry,
+    runtime_id: []const u8,
+    argv: []const []const u8,
+    cwd: []const u8,
+    stdin_payload: []const u8,
+    thread_id: []const u8,
+    run_id: []const u8,
+) !ExecutionOutcome {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = if (cwd.len > 0) .{ .path = cwd } else .inherit,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .create_no_window = true,
+    });
+    errdefer child.kill(io);
+
+    if (child.stdin) |*in_file| {
+        if (stdin_payload.len > 0) {
+            try writeJsonLine(io, in_file, stdin_payload);
+        }
+        in_file.close(io);
+        child.stdin = null;
+    }
+
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = daemon,
+        .thread_id = thread_id,
+        .run_id = run_id,
+        .runtime_id = runtime_id,
+    };
+    defer sink.deinit();
+
+    const LineCtx = struct {
+        runtimes: *reg.RuntimeRegistry,
+        codex_usage: reg.codex.TurnUsage = .{},
+        runtime_id: []const u8,
+        dim_state: reg.dim.BlockStreamState = .{},
+        acp_local: ?*reg.acp.AcpAdapter = null,
+        sink: *LiveSink,
+
+        fn onLine(ptr: *anyopaque, line: []const u8) void {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            const ts: core.TurnSink = .{ .ctx = c.sink, .emit_fn = LiveSink.onEvent };
+            if (std.mem.eql(u8, c.runtime_id, "codex")) {
+                c.runtimes.codex_rt.handleNotificationLine(line, ts, &c.codex_usage) catch {};
+            } else if (std.mem.eql(u8, c.runtime_id, "claude")) {
+                c.runtimes.claude_rt.handleStreamLine(line, ts) catch {};
+            } else if (std.mem.eql(u8, c.runtime_id, "pi")) {
+                c.runtimes.pi_rt.handleEventLine(line, ts) catch {};
+            } else if (std.mem.eql(u8, c.runtime_id, "dim")) {
+                c.runtimes.dim_rt.handleWireNotification(line, &c.dim_state, ts) catch {};
+            } else if (std.mem.eql(u8, c.runtime_id, "agy")) {
+                if (c.acp_local) |ar| ar.handleAcpLine(line, ts) catch {};
+            }
+        }
+    };
+
+    var acp_local_opt: ?reg.acp.AcpAdapter = if (std.mem.eql(u8, runtime_id, "agy")) try reg.acp.AcpAdapter.init(a, "agy") else null;
+    defer if (acp_local_opt) |*ar| ar.deinit();
+    var lctx: LineCtx = .{
+        .runtimes = runtimes,
+        .runtime_id = runtime_id,
+        .acp_local = if (acp_local_opt) |*ar| ar else null,
+        .sink = &sink,
+    };
+    var scanner: core.NdjsonScanner = .{};
+    defer scanner.deinit(a);
+    if (child.stdout) |*out_file| {
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            const n = out_file.readStreaming(io, &.{&buf}) catch break;
+            if (n == 0) break;
+            try scanner.feed(a, buf[0..n], &lctx, LineCtx.onLine);
+        }
+    }
+    _ = child.wait(io) catch {};
+    const out = sink.outcome;
+    sink.outcome = .{};
+    return out;
+}
+
+test "Live subprocess turn execution streams multi-segment Codex events chronologically into SQLite timeline" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    var rts = try reg.RuntimeRegistry.init(a);
+    defer rts.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/exec-test\",\"Name\":\"Exec\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+
+    const tc_params = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Live\",\"Runtime\":\"codex\"}}", .{parsed_p.value.ID});
+    defer a.free(tc_params);
+    const t = try d.dispatchRpc("thread.create", "", tc_params, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+
+    const events =
+        \\{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r1","delta":"checking"}}
+        \\{"method":"item/completed","params":{"item":{"id":"r1","type":"reasoning","summary":["checking"]}}}
+        \\{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"First segment."}}
+        \\{"method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","text":"First segment."}}}
+        \\{"method":"item/started","params":{"item":{"id":"c1","type":"commandExecution","command":"echo ok"}}}
+        \\{"method":"item/completed","params":{"item":{"id":"c1","type":"commandExecution","command":"echo ok","aggregatedOutput":"ok\n","exitCode":0,"status":"completed"}}}
+        \\{"method":"item/started","params":{"item":{"id":"c2","type":"commandExecution","command":"powershell.exe -Command rg foo {a,b}"}}}
+        \\{"method":"item/commandExecution/outputDelta","params":{"itemId":"c2","delta":"����λ�� ��:16 �ַ�: 219\r\n+ rg foo {a,b}\r\n+          ~\r\n�����б���ȱ�ٲ�����\r\n"}}
+        \\{"method":"item/commandExecution/outputDelta","params":{"itemId":"c2","delta":"    + CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException\r\n    + FullyQualifiedErrorId : MissingArgument\r\n"}}
+        \\{"method":"item/completed","params":{"item":{"id":"c2","type":"commandExecution","command":"powershell.exe -Command rg foo {a,b}","exitCode":1,"status":"failed"}}}
+        \\{"method":"item/agentMessage/delta","params":{"itemId":"m2","delta":"Second segment after tool!"}}
+        \\{"method":"item/completed","params":{"item":{"id":"m2","type":"agentMessage","text":"Second segment after tool!"}}}
+        \\{"method":"turn/completed","params":{"turn":{"status":"completed"}}}
+        \\
+    ;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "events.jsonl", .data = events });
+    const cwd = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(cwd);
+    // Resolve cat through PATH: hosts such as NixOS have no /bin/cat.
+    var env = try discover.Env.initProcess(a);
+    defer env.deinit();
+    const dirs = try discover.searchDirsAlloc(a, &env);
+    defer discover.freeDirs(a, dirs);
+    const cat = try discover.resolveInDirsAlloc(a, "cat", dirs, null);
+    defer if (cat) |cat_path| a.free(cat_path);
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd.exe", "/d", "/c", "type events.jsonl" } else &.{ cat orelse return error.CatNotOnPath, "events.jsonl" };
+    var outcome = try executeSubprocessTurn(a, d, &rts, "codex", argv, cwd, "", parsed_t.value.ID, "run-live-1");
+    defer outcome.deinit(a);
+    try std.testing.expect(outcome.completed);
+    try std.testing.expectEqual(@as(usize, 40), outcome.text_bytes);
+    try std.testing.expectEqual(@as(usize, 8), outcome.reasoning_bytes);
+
+    const tl = try d.store.queryThreadTimelineRaw(parsed_t.value.ID, 0, 20);
+    defer a.free(tl);
+    const i_first = std.mem.indexOf(u8, tl, "First segment.") orelse return error.MissingFirstSegment;
+    const i_tool = std.mem.indexOf(u8, tl, "Shell · echo ok") orelse return error.MissingTool;
+    try std.testing.expect(std.mem.indexOf(u8, tl, "所在位置 行:16 字符: 219") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "参数列表中缺少参量。") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "\u{fffd}") == null);
+    const i_second = std.mem.indexOf(u8, tl, "Second segment after tool!") orelse return error.MissingSecondSegment;
+    try std.testing.expect(i_first < i_tool);
+    try std.testing.expect(i_tool < i_second);
+}
+
+test "AGY warning banner and recoverable session error classification" {
+    const quota_msg = stripAgyWarningPrefix("\n\xe2\x9a\xa0 Individual quota reached. Resets in 45h.\n").?;
+    try std.testing.expect(isAgyWarningBanner(quota_msg));
+    try std.testing.expect(!isAgyRecoverableSessionError(quota_msg));
+
+    const sig_msg = stripAgyWarningPrefix("\n\xe2\x9a\xa0 INVALID_ARGUMENT: invalid thought signature from another account\n").?;
+    try std.testing.expect(isAgyWarningBanner(sig_msg));
+    try std.testing.expect(isAgyRecoverableSessionError(sig_msg));
+
+    try std.testing.expect(isAgyRecoverableSessionError("trajectory 6613e264 not found"));
+    try std.testing.expect(!isAgyRecoverableSessionError("Verification Required (HTTP 403)"));
+    try std.testing.expect(stripAgyWarningPrefix("Normal markdown text") == null);
+}
+
+test "buildSessionHandoffPromptAlloc formats prior conversation history and excludes current run" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/handoff-test\",\"Name\":\"Handoff\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+
+    const tc_params = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"AGY Hist\",\"Runtime\":\"agy\"}}", .{parsed_p.value.ID});
+    defer a.free(tc_params);
+    const t = try d.dispatchRpc("thread.create", "", tc_params, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast(parsed_t.value.ID),
+        .run_id = @constCast("run-2"),
+        .writer_id = @constCast("w2"),
+        .epoch = 2,
+        .runtime = @constCast("agy"),
+        .model = @constCast("gemini-4-neon"),
+        .effort = @constCast("high"),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast("old-agy-sid"),
+        .cwd = @constCast("/tmp/handoff-test"),
+        .prompt = @constCast("continue from previous turn"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+
+    // Turn 1 with empty history returns null
+    const empty_h = try buildSessionHandoffPromptAlloc(a, d, &spec, "first question");
+    try std.testing.expect(empty_h == null);
+
+    // Populate prior run history (plus a noise quota banner and the current run's input which must be excluded)
+    try d.store.upsertTimelineEntry("e1", parsed_t.value.ID, "run-1", 1, "{\"ID\":\"e1\",\"RunID\":\"run-1\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"Explain the OAuth bug\"}");
+    try d.store.upsertTimelineEntry("e2", parsed_t.value.ID, "run-1", 2, "{\"ID\":\"e2\",\"RunID\":\"run-1\",\"Seq\":2,\"Kind\":\"tool\",\"Title\":\"read auth.zig\"}");
+    try d.store.upsertTimelineEntry("e3", parsed_t.value.ID, "run-1", 3, "{\"ID\":\"e3\",\"RunID\":\"run-1\",\"Seq\":3,\"Kind\":\"assistant\",\"Text\":\"Found stale auth_url after completion.\"}");
+    try d.store.upsertTimelineEntry("e4", parsed_t.value.ID, "run-err", 4, "{\"ID\":\"e4\",\"RunID\":\"run-err\",\"Seq\":4,\"Kind\":\"assistant\",\"Text\":\"\\n\xe2\x9a\xa0 Individual quota reached.\\n\"}");
+    try d.store.upsertTimelineEntry("e5", parsed_t.value.ID, "run-2", 5, "{\"ID\":\"e5\",\"RunID\":\"run-2\",\"Seq\":5,\"Kind\":\"input\",\"Text\":\"continue from previous turn\"}");
+
+    const handoff = (try buildSessionHandoffPromptAlloc(a, d, &spec, "continue from previous turn")).?;
+    defer a.free(handoff);
+    try std.testing.expect(std.mem.indexOf(u8, handoff, "<session_handoff source_agent=\"AGY\" target_agent=\"AGY\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handoff, "Explain the OAuth bug") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handoff, "Found stale auth_url after completion.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handoff, "[Tools: read auth.zig]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, handoff, "Individual quota reached") == null);
+    try std.testing.expect(std.mem.indexOf(u8, handoff, "<latest_user_message>\ncontinue from previous turn\n</latest_user_message>") != null);
+}
+
+test "runAgyLive recovers historical messages via session/load replay suppression and account-switch handoff fallback" {
+    if (builtin.os.tag == .windows) return;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/agy-live-test\",\"Name\":\"AgyLive\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+
+    const tc_params = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"AGY Switch\",\"Runtime\":\"agy\"}}", .{parsed_p.value.ID});
+    defer a.free(tc_params);
+    const t = try d.dispatchRpc("thread.create", "", tc_params, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+
+    // Seed prior turn history in SQLite
+    try d.store.upsertTimelineEntry("h1", parsed_t.value.ID, "r0", 1, "{\"ID\":\"h1\",\"RunID\":\"r0\",\"Seq\":1,\"Kind\":\"input\",\"Text\":\"Prior secret context: alpha-42\"}");
+    try d.store.upsertTimelineEntry("h2", parsed_t.value.ID, "r0", 2, "{\"ID\":\"h2\",\"RunID\":\"r0\",\"Seq\":2,\"Kind\":\"assistant\",\"Text\":\"Acknowledged alpha-42.\"}");
+
+    // Mock AGY ACP binary:
+    // - session/resume succeeds on old-sid
+    // - first session/prompt fails with account-switch thought signature error
+    // - client recovers with session/new + <session_handoff> containing "alpha-42" -> succeeds!
+    const script =
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+        \\      ;;
+        \\    *'"method":"session/resume"'*)
+        \\      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"session not found"}}'
+        \\      ;;
+        \\    *'"method":"session/load"'*)
+        \\      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old-sid","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"STALE_REPLAY_MUST_NOT_DUPLICATE"}}}}'
+        \\      printf '%s\n' '{"jsonrpc":"2.0","id":21,"result":{"sessionId":"old-sid"}}'
+        \\      ;;
+        \\    *'"method":"session/new"'*)
+        \\      printf '%s\n' '{"jsonrpc":"2.0","id":20,"result":{"sessionId":"fresh-sid-after-switch"}}'
+        \\      ;;
+        \\    *'"method":"session/prompt"'*)
+        \\      case "$line" in
+        \\        *'"id":5,'*)
+        \\          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old-sid","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ INVALID_ARGUMENT: thought_signature mismatch across account\n"}}}}'
+        \\          printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
+        \\          ;;
+        \\        *'"id":50,'*)
+        \\          case "$line" in
+        \\            *alpha-42*)
+        \\              printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fresh-sid-after-switch","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered history alpha-42!"}}}}'
+        \\              printf '%s\n' '{"jsonrpc":"2.0","id":50,"result":{"stopReason":"end_turn"}}'
+        \\              ;;
+        \\            *)
+        \\              printf '%s\n' '{"jsonrpc":"2.0","id":50,"error":{"code":-32603,"message":"missing handoff history"}}'
+        \\              ;;
+        \\          esac
+        \\          ;;
+        \\      esac
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-agy", .data = script });
+    const mock_exe = try std.fs.path.join(a, &.{ cwd, "mock-agy" });
+    defer a.free(mock_exe);
+    const mock_z = try a.dupeSentinel(u8, mock_exe, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast(parsed_t.value.ID),
+        .run_id = @constCast("run-recover"),
+        .writer_id = @constCast("w-rec"),
+        .epoch = 1,
+        .runtime = @constCast("agy"),
+        .model = @constCast(""),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast("old-sid"),
+        .cwd = @constCast(cwd),
+        .prompt = @constCast("What was the secret code?"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = spec.thread_id,
+        .run_id = spec.run_id,
+        .runtime_id = "agy",
+        .epoch = 0,
+    };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+
+    try runAgyLive(a, d, &spec, mock_exe, &sink);
+    try std.testing.expect(sink.outcome.completed);
+    try std.testing.expect(!sink.outcome.failed);
+    try std.testing.expectEqualStrings("fresh-sid-after-switch", sink.outcome.bound_session_id);
+
+    const tl = try d.store.queryThreadTimelineRaw(parsed_t.value.ID, 0, 20);
+    defer a.free(tl);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "Recovered history alpha-42!") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "STALE_REPLAY_MUST_NOT_DUPLICATE") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "thought_signature mismatch") == null);
+}
+
+
+test "run cancel terminates the runtime process group, including grandchildren" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/agy-cancel-test\",\"Name\":\"AgyCancel\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+    const tc_params = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"AGY Cancel\",\"Runtime\":\"agy\"}}", .{parsed_p.value.ID});
+    defer a.free(tc_params);
+    const t = try d.dispatchRpc("thread.create", "", tc_params, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+
+    // Mock AGY binary: on session/prompt it starts a grandchild that holds no
+    // pipe of the turn, records the grandchild pid, and then waits for input.
+    const pid_path = try std.fs.path.join(a, &.{ cwd, "grandchild.pid" });
+    defer a.free(pid_path);
+    const script = try std.mem.concat(a, u8, &.{
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  rest=${line#*\"id\":}; id=${rest%%[!0-9]*}
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+        \\    *'"method":"session/new"'*)
+        \\      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"cancel-sid\"}}" ;;
+        \\    *'"method":"session/prompt"'*)
+        \\      sleep 300 </dev/null >/dev/null 2>&1 &
+        \\      echo $! > '
+        ,
+        pid_path,
+        \\.tmp'
+        \\      mv '
+        ,
+        pid_path,
+        \\.tmp' '
+        ,
+        pid_path,
+        \\'
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    });
+    defer a.free(script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-agy", .data = script });
+    const mock_exe = try std.fs.path.join(a, &.{ cwd, "mock-agy" });
+    defer a.free(mock_exe);
+    const mock_z = try a.dupeSentinel(u8, mock_exe, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast(parsed_t.value.ID),
+        .run_id = @constCast("run-cancel-tree"),
+        .writer_id = @constCast("w-cancel"),
+        .epoch = 1,
+        .runtime = @constCast("agy"),
+        .model = @constCast(""),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast(cwd),
+        .prompt = @constCast("start a grandchild"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = spec.thread_id,
+        .run_id = spec.run_id,
+        .runtime_id = "agy",
+        .epoch = 0,
+    };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+    const Runner = struct {
+        fn run(ra: Allocator, rd: *Daemon, rspec: *const LiveTurnSpec, exe: []const u8, rsink: *LiveSink) void {
+            runAgyLive(ra, rd, rspec, exe, rsink) catch {};
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Runner.run, .{ a, d, &spec, mock_exe, &sink });
+
+    var gpid: std.c.pid_t = 0;
+    var spin: usize = 0;
+    while (spin < 1000 and gpid <= 0) : (spin += 1) {
+        if (tmp.dir.readFileAlloc(io, "grandchild.pid", a, .limited(64))) |raw| {
+            defer a.free(raw);
+            gpid = std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, raw, " \r\n"), 10) catch 0;
+        } else |_| {}
+        if (gpid <= 0) std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    if (gpid <= 0) {
+        d.cancelActiveRun(spec.run_id);
+        th.join();
+        return error.GrandchildNotStarted;
+    }
+    try std.testing.expect(std.c.kill(gpid, @enumFromInt(0)) == 0);
+
+    d.cancelActiveRun(spec.run_id);
+    th.join();
+
+    var gone = false;
+    spin = 0;
+    while (spin < 300) : (spin += 1) {
+        if (!processAlive(gpid)) {
+            gone = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    if (!gone) _ = std.c.kill(gpid, std.c.SIG.KILL);
+    try std.testing.expect(gone);
+}
+
+/// True while pid names a process that is not a zombie. A killed grandchild is
+/// reparented to init, so it can stay a zombie for a short time.
+fn processAlive(pid: std.c.pid_t) bool {
+    if (std.c.kill(pid, @enumFromInt(0)) != 0) return false;
+    if (builtin.os.tag != .linux) return true;
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return true;
+    var stat_buf: [512]u8 = undefined;
+    const stat = std.Io.Dir.cwd().readFile(std.testing.io, path, &stat_buf) catch return false;
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return true;
+    if (close + 2 >= stat.len) return true;
+    const state = stat[close + 2];
+    return state != 'Z' and state != 'X';
+}
+
+test "codex turn with a custom chat provider reaches the upstream through the daemon proxy" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const http = @import("../net/http.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Fake Chat Completions upstream. It records the auth headers it gets.
+    const Upstream = struct {
+        auth_buf: [64]u8 = undefined,
+        auth_len: usize = 0,
+        saw_proxy_token: bool = false,
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const auth = req.header("Authorization") orelse "";
+            const n = @min(auth.len, self.auth_buf.len);
+            @memcpy(self.auth_buf[0..n], auth[0..n]);
+            self.auth_len = n;
+            self.saw_proxy_token = req.header(providers.proxy_token_header) != null;
+            http.LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 200, "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"hello from upstream\"}}]}\n\ndata: [DONE]\n\n");
+        }
+    };
+    var upstream: Upstream = .{};
+    const up_srv = try http.LoopbackServer.start(a, &upstream, Upstream.handle);
+    defer up_srv.stop();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    defer providers.stopSharedProxy();
+    const settings = try std.fmt.allocPrint(a, "{{\"settings\":{{\"model_providers\":[{{\"id\":\"fake\",\"api\":\"openai-completions\",\"base_url\":\"http://127.0.0.1:{d}/v1\",\"api_key\":\"sk-upstream\",\"enabled\":true,\"models\":[{{\"id\":\"fake-chat\",\"enabled\":true}}]}}]}}}}", .{up_srv.port});
+    d.allocator.free(d.settings_json);
+    d.settings_json = settings;
+
+    // Mock Codex: record argv, read the initialize request, then exit.
+    const args_path = try std.fs.path.join(a, &.{ cwd, "codex-args.txt" });
+    defer a.free(args_path);
+    const script = try std.fmt.allocPrint(a, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{s}'\nread -r line\nexit 0\n", .{args_path});
+    defer a.free(script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-codex", .data = script });
+    const mock_exe = try std.fs.path.join(a, &.{ cwd, "mock-codex" });
+    defer a.free(mock_exe);
+    const mock_z = try a.dupeSentinel(u8, mock_exe, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast("t-proxy"),
+        .run_id = @constCast("run-proxy"),
+        .writer_id = @constCast("w-proxy"),
+        .epoch = 1,
+        .runtime = @constCast("codex"),
+        .model = @constCast("fake-chat"),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast(cwd),
+        .prompt = @constCast("hi"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    var sink: LiveSink = .{ .a = a, .daemon = d, .thread_id = spec.thread_id, .run_id = spec.run_id, .runtime_id = "codex", .epoch = 0 };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+    var guard: thread_lock.TurnLockGuard = .{ .allocator = a, .lock_dir = &.{} };
+    defer guard.release();
+    runCodexLive(a, d, &spec, mock_exe, &sink, &guard) catch {};
+
+    // The daemon pointed Codex at its proxy.
+    const args = try tmp.dir.readFileAlloc(io, "codex-args.txt", a, .limited(1 << 16));
+    defer a.free(args);
+    const url_key = "model_providers.kephal-fake.base_url=\"";
+    const url_at = (std.mem.indexOf(u8, args, url_key) orelse return error.NoProxyRoute) + url_key.len;
+    const url_end = std.mem.indexOfScalarPos(u8, args, url_at, '"') orelse return error.NoProxyRoute;
+    const tok_key = "\" = \"";
+    const tok_at = (std.mem.indexOf(u8, args, tok_key) orelse return error.NoProxyToken) + tok_key.len;
+    const tok_end = std.mem.indexOfScalarPos(u8, args, tok_at, '"') orelse return error.NoProxyToken;
+    try std.testing.expect(std.mem.indexOf(u8, args, "model_provider=\"kephal-fake\"") != null);
+
+    // A Codex Responses request to that URL reaches the upstream with the key swapped in.
+    const req_url = try std.fmt.allocPrint(a, "{s}/responses", .{args[url_at..url_end]});
+    defer a.free(req_url);
+    var resp = try http.fetch(a, .{
+        .method = "POST",
+        .url = req_url,
+        .headers = &.{.{ .name = providers.proxy_token_header, .value = args[tok_at..tok_end] }},
+        .body = "{\"model\":\"fake-chat\",\"input\":\"hi\",\"stream\":true}",
+        .timeout_ms = 5000,
+    });
+    defer resp.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "hello from upstream") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "response.completed") != null);
+    try std.testing.expectEqualStrings("Bearer sk-upstream", upstream.auth_buf[0..upstream.auth_len]);
+    try std.testing.expect(!upstream.saw_proxy_token);
+}
+
+test "LiveSink merges partial usage_update and prompt result usage into snake_case JSON and persists run_usage" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-usage-test");
+    defer d.deinit();
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/usage-proj\",\"Name\":\"Usage\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+
+    const t_req = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Runtime\":\"agy\",\"Model\":\"gemini-4-neon\"}}", .{parsed_p.value.ID});
+    defer a.free(t_req);
+    const t = try d.dispatchRpc("thread.create", "", t_req, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+    const tid = parsed_t.value.ID;
+
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = tid,
+        .run_id = "run-u1",
+        .runtime_id = "agy",
+        .model = "gemini-4-neon",
+        .epoch = 0,
+    };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+
+    // 1. Mid-turn usage_update sets context_tokens & context_window.
+    LiveSink.onEvent(&sink, .{ .kind = .usage, .context_tokens = 9844, .context_window = 1_048_576 });
+    // 2. Final session/prompt result.usage supplies spend without wiping context_tokens/context_window.
+    const prompt_usage_parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"inputTokens\":9823,\"outputTokens\":21,\"cachedReadTokens\":5000,\"cachedWriteTokens\":100,\"totalTokens\":9844}", .{});
+    defer prompt_usage_parsed.deinit();
+    const ev = reg.acp.extractUsageEvent(prompt_usage_parsed.value.object).?;
+    LiveSink.onEvent(&sink, ev);
+
+    try std.testing.expect(sink.usage_has_data);
+    try std.testing.expectEqual(@as(i64, 9844), sink.usage_context_tokens);
+    try std.testing.expectEqual(@as(i64, 1_048_576), sink.usage_context_window);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"context_tokens\":9844") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"context_window\":1048576") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"output_tokens\":21") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"cache_read_tokens\":5000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"cache_known\":true") != null);
+
+    // 3. Persist into run_usage and verify tail snapshot fallback carries context when timeline has no usage row.
+    try d.store.upsertRun("run-u1", tid, "completed", 1, "{\"ID\":\"run-u1\"}", "{\"ID\":\"run-u1\"}");
+    try d.store.upsertRunUsage("run-u1", tid, "agy", "gemini-4-neon", "2026-12-11", sink.usage_total, sink.usage_input, sink.usage_output, sink.usage_cache_read, sink.usage_cache_write, 1000, 21.0, sink.usage_json);
+    const page = try d.store.queryThreadTimelinePageAlloc(tid, 0, 0, 20);
+    defer a.free(page.entries_json);
+    const parsed_page = try shared.protocol.parse([]shared.protocol.Entry, a, page.entries_json);
+    defer parsed_page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed_page.value.len);
+    try std.testing.expectEqualStrings("usage", parsed_page.value[0].Kind);
+    try std.testing.expect(std.mem.indexOf(u8, parsed_page.value[0].Text, "\"context_tokens\":9844") != null);
+
+    // 4. Even if a thread's visible timeline window has no usage entry (e.g. >240 tool rows after last usage),
+    // `queryThreadTimelinePageAlloc` carries forward the latest `run_usage` record without shifting `view[0].seq`.
+    const t2_req = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Runtime\":\"agy\",\"Model\":\"gemini-4-neon\"}}", .{parsed_p.value.ID});
+    defer a.free(t2_req);
+    const t2 = try d.dispatchRpc("thread.create", "", t2_req, false);
+    defer t2.deinit(a);
+    const parsed_t2 = try shared.protocol.parse(shared.protocol.Thread, a, t2.body);
+    defer parsed_t2.deinit();
+    const tid2 = parsed_t2.value.ID;
+    try d.store.upsertRun("run-u2", tid2, "completed", 1, "{\"ID\":\"run-u2\"}", "{\"ID\":\"run-u2\"}");
+    try d.store.upsertTimelineEntry("e-in", tid2, "run-u2", 42, "{\"Seq\":42,\"ID\":\"e-in\",\"RunID\":\"run-u2\",\"Kind\":\"input\",\"Text\":\"hi\"}");
+    try d.store.upsertRunUsage("run-u2", tid2, "agy", "gemini-4-neon", "2026-12-11", 9844, 4723, 21, 5000, 100, 1000, 21.0, sink.usage_json);
+    const page2 = try d.store.queryThreadTimelinePageAlloc(tid2, 0, 0, 20);
+    defer a.free(page2.entries_json);
+    const parsed_page2 = try shared.protocol.parse([]shared.protocol.Entry, a, page2.entries_json);
+    defer parsed_page2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed_page2.value.len);
+    try std.testing.expectEqualStrings("e-in", parsed_page2.value[0].ID);
+    try std.testing.expectEqual(@as(i64, 42), parsed_page2.value[0].Seq);
+    try std.testing.expectEqualStrings("usage", parsed_page2.value[1].Kind);
+    try std.testing.expect(std.mem.indexOf(u8, parsed_page2.value[1].Text, "\"context_tokens\":9844") != null);
+}

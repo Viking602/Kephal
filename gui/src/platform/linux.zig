@@ -1,0 +1,2533 @@
+//! Linux desktop backend (Wayland surface + XDG shell + wl_seat/pointer/keyboard
+//! + text-input-v3 + libxkbcommon + Fontconfig + POSIX clocks + XDG helpers).
+//! Dynamically resolves libwayland-client, libxkbcommon, and libfontconfig at
+//! runtime so builds stay portable across Wayland distributions (Arch/Omarchy,
+//! Ubuntu, Fedora, NixOS) with zero mandatory compile-time header dependencies.
+const std = @import("std");
+const builtin = @import("builtin");
+const ui = @import("mod.zig");
+const WaylandIme = @import("wayland_ime.zig").State;
+const appearance = @import("kit_appearance");
+const Rect = @import("core").geometry.Rect;
+
+pub fn now() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+pub fn tickMs() u64 {
+    return @intCast(@max(0, @divTrunc(now(), 1_000_000)));
+}
+
+pub fn threadCpuNs() !u64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) != 0) return error.ThreadTimesUnavailable;
+    return @intCast(@as(i64, ts.sec) * std.time.ns_per_s + ts.nsec);
+}
+
+pub fn sleepMs(ms: u32) void {
+    var req = std.c.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast(@as(u64, ms % 1000) * std.time.ns_per_ms),
+    };
+    _ = std.c.nanosleep(&req, null);
+}
+
+pub fn currentPid() u32 {
+    return @intCast(std.c.getpid());
+}
+
+pub fn systemPrefersDark() bool {
+    return appearance.detect().dark;
+}
+
+// Threaded.init defaults to an empty environment. Clipboard clients need
+// the desktop socket and locale, but not credentials from the parent process.
+fn clipboardEnvironment(a: std.mem.Allocator) !std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(a);
+    errdefer env.deinit();
+    for ([_][:0]const u8{ "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "LANG", "LC_CTYPE", "LC_ALL" }) |key| {
+        if (std.c.getenv(key)) |value| try env.put(key, std.mem.span(value));
+    }
+    return env;
+}
+
+fn spawnAndCapture(a: std.mem.Allocator, argv: []const []const u8) ![]u8 {
+    return captureOutput(a, argv, null);
+}
+
+fn captureOutput(a: std.mem.Allocator, argv: []const []const u8, env: ?*const std.process.Environ.Map) ![]u8 {
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const res = try std.process.run(a, threaded.io(), .{ .argv = argv, .environ_map = env });
+    defer a.free(res.stderr);
+    if (!res.term.success()) {
+        a.free(res.stdout);
+        return error.CommandFailed;
+    }
+    return res.stdout;
+}
+
+fn writeClipboardBytes(argv: []const []const u8, payload: []const u8, env: *const std.process.Environ.Map) !void {
+    var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    var child = std.process.spawn(threaded.io(), .{
+        .argv = argv,
+        .environ_map = env,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.CommandFailed;
+    if (child.stdin) |*stdin| {
+        var buf: [1024]u8 = undefined;
+        var writer = stdin.writer(threaded.io(), &buf);
+        writer.interface.writeAll(payload) catch {};
+        writer.interface.flush() catch {};
+        stdin.close(threaded.io());
+        child.stdin = null;
+    }
+    const term = child.wait(threaded.io()) catch return error.CommandFailed;
+    if (!term.success()) return error.CommandFailed;
+}
+
+pub fn openUrl(a: std.mem.Allocator, url: []const u8) !void {
+    const out = spawnAndCapture(a, &.{ "xdg-open", url }) catch return error.OpenLinkFailed;
+    a.free(out);
+}
+
+pub fn openPath(a: std.mem.Allocator, path: []const u8) !void {
+    const out = spawnAndCapture(a, &.{ "xdg-open", path }) catch return error.OpenLinkFailed;
+    a.free(out);
+}
+
+pub fn revealPath(a: std.mem.Allocator, path: []const u8) !void {
+    const dir = std.fs.path.dirname(path) orelse path;
+    const out = spawnAndCapture(a, &.{ "xdg-open", dir }) catch return error.OpenLinkFailed;
+    a.free(out);
+}
+
+pub fn selectFiles(a: std.mem.Allocator, _: ?*Window) ![][]u8 {
+    if (spawnAndCapture(a, &.{ "zenity", "--file-selection", "--multiple", "--separator=\n" })) |raw| {
+        defer a.free(raw);
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |p| a.free(p);
+            out.deinit(a);
+        }
+        var it = std.mem.splitScalar(u8, raw, '\n');
+        while (it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, "\r\n");
+            if (trimmed.len == 0) continue;
+            try out.append(a, try a.dupe(u8, trimmed));
+        }
+        return try out.toOwnedSlice(a);
+    } else |_| {}
+    return &.{};
+}
+
+pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
+    var env = try clipboardEnvironment(a);
+    defer env.deinit();
+    if (captureOutput(a, &.{ "wl-paste", "--no-newline", "--type", "image/png" }, &env)) |raw| {
+        if (raw.len >= 8 and std.mem.eql(u8, raw[0..4], "\x89PNG")) return raw;
+        a.free(raw);
+    } else |_| {}
+    if (captureOutput(a, &.{ "xclip", "-selection", "clipboard", "-t", "image/png", "-o" }, &env)) |raw| {
+        if (raw.len >= 8 and std.mem.eql(u8, raw[0..4], "\x89PNG")) return raw;
+        a.free(raw);
+    } else |_| {}
+    return null;
+}
+
+const LinuxSpinLock = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+    fn lock(self: *LinuxSpinLock) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+    fn unlock(self: *LinuxSpinLock) void {
+        self.locked.store(false, .release);
+    }
+};
+
+var linux_notify_mu: LinuxSpinLock = .{};
+var linux_notify_window: ?*Window = null;
+var linux_notify_ctx: ?*anyopaque = null;
+var linux_notify_outcome: ?ui.NotifyOutcomeFn = null;
+
+pub fn setNotificationHandlers(window: ?*Window, ctx: ?*anyopaque, on_outcome: ?ui.NotifyOutcomeFn, _: ?ui.NotifyClickFn) void {
+    linux_notify_mu.lock();
+    defer linux_notify_mu.unlock();
+    linux_notify_window = window;
+    linux_notify_ctx = ctx;
+    linux_notify_outcome = on_outcome;
+}
+
+fn reportLinuxNotify(tag: u64, outcome: ui.NotifyOutcome) void {
+    linux_notify_mu.lock();
+    const cb = linux_notify_outcome;
+    const ctx = linux_notify_ctx;
+    const wnd = linux_notify_window;
+    linux_notify_mu.unlock();
+    if (cb) |f| f(ctx, tag, outcome);
+    if (wnd) |win| win.postWake();
+}
+
+const LinuxNotifyJob = struct {
+    title: []u8,
+    body: []u8,
+    urgency: ui.NotifyUrgency,
+    tag: u64,
+};
+
+fn runLinuxNotify(job: *LinuxNotifyJob) void {
+    const a = std.heap.c_allocator;
+    defer {
+        a.free(job.title);
+        a.free(job.body);
+        a.destroy(job);
+    }
+    const dbus = std.c.getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (dbus == null or std.mem.span(dbus.?).len == 0) {
+        reportLinuxNotify(job.tag, .unavailable);
+        return;
+    }
+    const hints = if (job.urgency == .critical) "{'urgency': <byte 2>}" else "{'urgency': <byte 1>}";
+    if (spawnAndCapture(a, &.{
+        "gdbus",                          "call",                          "--session",
+        "--dest",                         "org.freedesktop.Notifications", "--object-path",
+        "/org/freedesktop/Notifications", "--method",                      "org.freedesktop.Notifications.Notify",
+        "Kephal",                         "0",                             "",
+        job.title,                        job.body,                        "[]",
+        hints,                            "0",
+    })) |out| {
+        a.free(out);
+        reportLinuxNotify(job.tag, .ok);
+        return;
+    } else |_| {}
+    const urg_str = if (job.urgency == .critical) "critical" else "normal";
+    if (spawnAndCapture(a, &.{ "notify-send", "-a", "Kephal", "-u", urg_str, job.title, job.body })) |out| {
+        a.free(out);
+        reportLinuxNotify(job.tag, .ok);
+        return;
+    } else |_| {}
+    reportLinuxNotify(job.tag, .unavailable);
+}
+
+pub fn notifyAsync(_: std.mem.Allocator, spec: ui.NotifySpec, tag: u64) void {
+    const a = std.heap.c_allocator;
+    const job = a.create(LinuxNotifyJob) catch {
+        reportLinuxNotify(tag, .unavailable);
+        return;
+    };
+    const title_src = if (spec.title.len > 0) spec.title else "Kephal";
+    const body_owned = if (spec.subtitle.len > 0 and spec.body.len > 0)
+        std.fmt.allocPrint(a, "{s} — {s}", .{ spec.subtitle, spec.body }) catch null
+    else if (spec.subtitle.len > 0)
+        a.dupe(u8, spec.subtitle) catch null
+    else
+        a.dupe(u8, spec.body) catch null;
+    const title_owned = a.dupe(u8, title_src) catch null;
+    if (title_owned == null or body_owned == null) {
+        if (title_owned) |t| a.free(t);
+        if (body_owned) |b| a.free(b);
+        a.destroy(job);
+        reportLinuxNotify(tag, .unavailable);
+        return;
+    }
+    job.* = .{ .title = title_owned.?, .body = body_owned.?, .urgency = spec.urgency, .tag = tag };
+    const thread = std.Thread.spawn(.{}, runLinuxNotify, .{job}) catch {
+        a.free(job.title);
+        a.free(job.body);
+        a.destroy(job);
+        reportLinuxNotify(tag, .unavailable);
+        return;
+    };
+    thread.detach();
+}
+
+pub fn selectPath(a: std.mem.Allocator, _: ?*Window, kind: ui.PathKind) !?[]u8 {
+    const zenity_argv: []const []const u8 = switch (kind) {
+        .file => &.{ "zenity", "--file-selection" },
+        .directory => &.{ "zenity", "--file-selection", "--directory" },
+        .new_directory => &.{ "zenity", "--file-selection", "--save", "--title=New project folder" },
+    };
+    if (spawnAndCapture(a, zenity_argv)) |raw| {
+        defer a.free(raw);
+        const trimmed = std.mem.trimEnd(u8, raw, "\r\n");
+        if (trimmed.len == 0) return null;
+        return try a.dupe(u8, trimmed);
+    } else |_| {}
+
+    const kdialog_argv: []const []const u8 = switch (kind) {
+        .file => &.{ "kdialog", "--getopenfilename" },
+        .directory => &.{ "kdialog", "--getexistingdirectory" },
+        .new_directory => &.{ "kdialog", "--getsavefilename" },
+    };
+    if (spawnAndCapture(a, kdialog_argv)) |raw| {
+        defer a.free(raw);
+        const trimmed = std.mem.trimEnd(u8, raw, "\r\n");
+        if (trimmed.len == 0) return null;
+        return try a.dupe(u8, trimmed);
+    } else |_| {}
+    return null;
+}
+
+// ── Dynamic Fontconfig wrapper ──────────────────────────────────────────────
+
+const FcPattern = opaque {};
+const FcCharSet = opaque {};
+const FcObjectSet = opaque {};
+const FcFontSet = extern struct {
+    nfont: c_int,
+    sfont: c_int,
+    fonts: [*]?*FcPattern,
+};
+
+const FcApi = struct {
+    lib: std.DynLib,
+    pattern_create: *const fn () callconv(.c) ?*FcPattern,
+    pattern_destroy: *const fn (*FcPattern) callconv(.c) void,
+    pattern_add_string: *const fn (*FcPattern, [*:0]const u8, [*:0]const u8) callconv(.c) c_int,
+    pattern_add_integer: *const fn (*FcPattern, [*:0]const u8, c_int) callconv(.c) c_int,
+    pattern_add_charset: *const fn (*FcPattern, [*:0]const u8, *FcCharSet) callconv(.c) c_int,
+    pattern_get_string: *const fn (*FcPattern, [*:0]const u8, c_int, *[*:0]const u8) callconv(.c) c_int,
+    pattern_get_integer: *const fn (*FcPattern, [*:0]const u8, c_int, *c_int) callconv(.c) c_int,
+    config_substitute: *const fn (?*anyopaque, *FcPattern, c_int) callconv(.c) c_int,
+    default_substitute: *const fn (*FcPattern) callconv(.c) void,
+    font_match: *const fn (?*anyopaque, *FcPattern, *c_int) callconv(.c) ?*FcPattern,
+    charset_create: *const fn () callconv(.c) ?*FcCharSet,
+    charset_destroy: *const fn (*FcCharSet) callconv(.c) void,
+    charset_add_char: *const fn (*FcCharSet, u32) callconv(.c) c_int,
+    object_set_create: *const fn () callconv(.c) ?*FcObjectSet,
+    object_set_add: *const fn (*FcObjectSet, [*:0]const u8) callconv(.c) c_int,
+    object_set_destroy: *const fn (*FcObjectSet) callconv(.c) void,
+    font_list: *const fn (?*anyopaque, *FcPattern, *FcObjectSet) callconv(.c) ?*FcFontSet,
+    font_set_destroy: *const fn (*FcFontSet) callconv(.c) void,
+
+    fn open() ?FcApi {
+        var lib = std.DynLib.open("libfontconfig.so.1") catch return null;
+        errdefer lib.close();
+        return .{
+            .lib = lib,
+            .pattern_create = lib.lookup(*const fn () callconv(.c) ?*FcPattern, "FcPatternCreate") orelse return null,
+            .pattern_destroy = lib.lookup(*const fn (*FcPattern) callconv(.c) void, "FcPatternDestroy") orelse return null,
+            .pattern_add_string = lib.lookup(*const fn (*FcPattern, [*:0]const u8, [*:0]const u8) callconv(.c) c_int, "FcPatternAddString") orelse return null,
+            .pattern_add_integer = lib.lookup(*const fn (*FcPattern, [*:0]const u8, c_int) callconv(.c) c_int, "FcPatternAddInteger") orelse return null,
+            .pattern_add_charset = lib.lookup(*const fn (*FcPattern, [*:0]const u8, *FcCharSet) callconv(.c) c_int, "FcPatternAddCharSet") orelse return null,
+            .pattern_get_string = lib.lookup(*const fn (*FcPattern, [*:0]const u8, c_int, *[*:0]const u8) callconv(.c) c_int, "FcPatternGetString") orelse return null,
+            .pattern_get_integer = lib.lookup(*const fn (*FcPattern, [*:0]const u8, c_int, *c_int) callconv(.c) c_int, "FcPatternGetInteger") orelse return null,
+            .config_substitute = lib.lookup(*const fn (?*anyopaque, *FcPattern, c_int) callconv(.c) c_int, "FcConfigSubstitute") orelse return null,
+            .default_substitute = lib.lookup(*const fn (*FcPattern) callconv(.c) void, "FcDefaultSubstitute") orelse return null,
+            .font_match = lib.lookup(*const fn (?*anyopaque, *FcPattern, *c_int) callconv(.c) ?*FcPattern, "FcFontMatch") orelse return null,
+            .charset_create = lib.lookup(*const fn () callconv(.c) ?*FcCharSet, "FcCharSetCreate") orelse return null,
+            .charset_destroy = lib.lookup(*const fn (*FcCharSet) callconv(.c) void, "FcCharSetDestroy") orelse return null,
+            .charset_add_char = lib.lookup(*const fn (*FcCharSet, u32) callconv(.c) c_int, "FcCharSetAddChar") orelse return null,
+            .object_set_create = lib.lookup(*const fn () callconv(.c) ?*FcObjectSet, "FcObjectSetCreate") orelse return null,
+            .object_set_add = lib.lookup(*const fn (*FcObjectSet, [*:0]const u8) callconv(.c) c_int, "FcObjectSetAdd") orelse return null,
+            .object_set_destroy = lib.lookup(*const fn (*FcObjectSet) callconv(.c) void, "FcObjectSetDestroy") orelse return null,
+            .font_list = lib.lookup(*const fn (?*anyopaque, *FcPattern, *FcObjectSet) callconv(.c) ?*FcFontSet, "FcFontList") orelse return null,
+            .font_set_destroy = lib.lookup(*const fn (*FcFontSet) callconv(.c) void, "FcFontSetDestroy") orelse return null,
+        };
+    }
+
+    fn close(self: *FcApi) void {
+        self.lib.close();
+    }
+};
+
+fn fcWeight(weight: u16) c_int {
+    if (weight <= 350) return 50; // FC_WEIGHT_LIGHT
+    if (weight <= 450) return 80; // FC_WEIGHT_REGULAR
+    if (weight <= 550) return 100; // FC_WEIGHT_MEDIUM
+    if (weight <= 650) return 180; // FC_WEIGHT_DEMIBOLD
+    return 200; // FC_WEIGHT_BOLD
+}
+
+fn fcExtract(fc: *const FcApi, a: std.mem.Allocator, matched: *FcPattern) ?ui.FontLookup {
+    var file: [*:0]const u8 = undefined;
+    if (fc.pattern_get_string(matched, "file", 0, &file) != 0) return null;
+    var index: c_int = 0;
+    _ = fc.pattern_get_integer(matched, "index", 0, &index);
+    const path = a.dupeSentinel(u8, std.mem.span(file), 0) catch return null;
+    return .{ .path = path, .index = index, .ps_name = &.{} };
+}
+
+pub fn matchFont(a: std.mem.Allocator, family: []const u8, weight: u16, italic: bool) ?ui.FontLookup {
+    if (family.len == 0) return null;
+    var fc = FcApi.open() orelse return null;
+    defer fc.close();
+    const pat = fc.pattern_create() orelse return null;
+    defer fc.pattern_destroy(pat);
+    const fam_z = a.dupeSentinel(u8, family, 0) catch return null;
+    defer a.free(fam_z);
+    _ = fc.pattern_add_string(pat, "family", fam_z.ptr);
+    _ = fc.pattern_add_integer(pat, "weight", fcWeight(weight));
+    _ = fc.pattern_add_integer(pat, "slant", if (italic) 100 else 0);
+    _ = fc.config_substitute(null, pat, 0);
+    fc.default_substitute(pat);
+    var res: c_int = 0;
+    const matched = fc.font_match(null, pat, &res) orelse return null;
+    defer fc.pattern_destroy(matched);
+    return fcExtract(&fc, a, matched);
+}
+
+pub fn fallbackFont(a: std.mem.Allocator, cp: u21, weight: u16, italic: bool, family: []const u8) ?ui.FontLookup {
+    var fc = FcApi.open() orelse return null;
+    defer fc.close();
+    const pat = fc.pattern_create() orelse return null;
+    defer fc.pattern_destroy(pat);
+    const cs = fc.charset_create() orelse return null;
+    defer fc.charset_destroy(cs);
+    _ = fc.charset_add_char(cs, cp);
+    _ = fc.pattern_add_charset(pat, "charset", cs);
+    if (family.len > 0) {
+        if (a.dupeSentinel(u8, family, 0)) |fam_z| {
+            defer a.free(fam_z);
+            _ = fc.pattern_add_string(pat, "family", fam_z.ptr);
+        } else |_| {}
+    }
+    _ = fc.pattern_add_integer(pat, "weight", fcWeight(weight));
+    _ = fc.pattern_add_integer(pat, "slant", if (italic) 100 else 0);
+    _ = fc.config_substitute(null, pat, 0);
+    fc.default_substitute(pat);
+    var res: c_int = 0;
+    const matched = fc.font_match(null, pat, &res) orelse return null;
+    defer fc.pattern_destroy(matched);
+    return fcExtract(&fc, a, matched);
+}
+
+pub fn enumerateFontFamilies(a: std.mem.Allocator) ![]const []const u8 {
+    var fc = FcApi.open() orelse return &.{};
+    defer fc.close();
+    const pat = fc.pattern_create() orelse return &.{};
+    defer fc.pattern_destroy(pat);
+    const os = fc.object_set_create() orelse return &.{};
+    defer fc.object_set_destroy(os);
+    _ = fc.object_set_add(os, "family");
+    const set = fc.font_list(null, pat, os) orelse return &.{};
+    defer fc.font_set_destroy(set);
+
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(a);
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (list.items) |item| a.free(item);
+        list.deinit(a);
+    }
+    const count: usize = @intCast(@max(0, set.nfont));
+    for (0..count) |i| {
+        const entry = set.fonts[i] orelse continue;
+        var name: [*:0]const u8 = undefined;
+        if (fc.pattern_get_string(entry, "family", 0, &name) != 0) continue;
+        const slice = std.mem.span(name);
+        if (slice.len == 0 or seen.contains(slice)) continue;
+        const duped = try a.dupe(u8, slice);
+        try seen.put(a, duped, {});
+        try list.append(a, duped);
+    }
+    return try list.toOwnedSlice(a);
+}
+
+// ── Dynamic libxkbcommon wrapper ────────────────────────────────────────────
+
+const XkbContext = opaque {};
+const XkbKeymap = opaque {};
+const XkbState = opaque {};
+
+const xkb_keymap_format_text_v1: u32 = 1;
+const xkb_state_mods_effective: u32 = 1 << 3;
+
+const XkbApi = struct {
+    lib: std.DynLib,
+    context_new: *const fn (u32) callconv(.c) ?*XkbContext,
+    context_unref: *const fn (*XkbContext) callconv(.c) void,
+    keymap_new_from_string: *const fn (*XkbContext, [*:0]const u8, u32, u32) callconv(.c) ?*XkbKeymap,
+    keymap_unref: *const fn (*XkbKeymap) callconv(.c) void,
+    keymap_key_repeats: ?*const fn (*XkbKeymap, u32) callconv(.c) c_int,
+    state_new: *const fn (*XkbKeymap) callconv(.c) ?*XkbState,
+    state_unref: *const fn (*XkbState) callconv(.c) void,
+    state_update_mask: *const fn (*XkbState, u32, u32, u32, u32, u32, u32) callconv(.c) u32,
+    state_key_get_one_sym: *const fn (*XkbState, u32) callconv(.c) u32,
+    state_key_get_utf8: *const fn (*XkbState, u32, [*]u8, usize) callconv(.c) c_int,
+    state_mod_name_is_active: *const fn (*XkbState, [*:0]const u8, u32) callconv(.c) c_int,
+
+    fn open() ?XkbApi {
+        var lib = std.DynLib.open("libxkbcommon.so.0") catch
+            std.DynLib.open("libxkbcommon.so") catch
+            return null;
+        errdefer lib.close();
+        return .{
+            .lib = lib,
+            .context_new = lib.lookup(*const fn (u32) callconv(.c) ?*XkbContext, "xkb_context_new") orelse return null,
+            .context_unref = lib.lookup(*const fn (*XkbContext) callconv(.c) void, "xkb_context_unref") orelse return null,
+            .keymap_new_from_string = lib.lookup(*const fn (*XkbContext, [*:0]const u8, u32, u32) callconv(.c) ?*XkbKeymap, "xkb_keymap_new_from_string") orelse return null,
+            .keymap_unref = lib.lookup(*const fn (*XkbKeymap) callconv(.c) void, "xkb_keymap_unref") orelse return null,
+            .keymap_key_repeats = lib.lookup(*const fn (*XkbKeymap, u32) callconv(.c) c_int, "xkb_keymap_key_repeats"),
+            .state_new = lib.lookup(*const fn (*XkbKeymap) callconv(.c) ?*XkbState, "xkb_state_new") orelse return null,
+            .state_unref = lib.lookup(*const fn (*XkbState) callconv(.c) void, "xkb_state_unref") orelse return null,
+            .state_update_mask = lib.lookup(*const fn (*XkbState, u32, u32, u32, u32, u32, u32) callconv(.c) u32, "xkb_state_update_mask") orelse return null,
+            .state_key_get_one_sym = lib.lookup(*const fn (*XkbState, u32) callconv(.c) u32, "xkb_state_key_get_one_sym") orelse return null,
+            .state_key_get_utf8 = lib.lookup(*const fn (*XkbState, u32, [*]u8, usize) callconv(.c) c_int, "xkb_state_key_get_utf8") orelse return null,
+            .state_mod_name_is_active = lib.lookup(*const fn (*XkbState, [*:0]const u8, u32) callconv(.c) c_int, "xkb_state_mod_name_is_active") orelse return null,
+        };
+    }
+
+    fn close(self: *XkbApi) void {
+        self.lib.close();
+    }
+};
+
+// ── Wayland Client ABI & Stable XDG-Shell Wire Protocol ─────────────────────
+
+const WlDisplay = opaque {};
+const WlProxy = opaque {};
+
+const WlArray = extern struct {
+    size: usize,
+    alloc: usize,
+    data: ?*anyopaque,
+};
+
+const WlMessage = extern struct {
+    name: [*:0]const u8,
+    signature: [*:0]const u8,
+    types: [*]const ?*const WlInterface,
+};
+
+const WlInterface = extern struct {
+    name: [*:0]const u8,
+    version: c_int,
+    method_count: c_int,
+    methods: ?[*]const WlMessage,
+    event_count: c_int,
+    events: ?[*]const WlMessage,
+};
+
+const WlArgument = extern union {
+    i: i32,
+    u: u32,
+    f: i32,
+    s: ?[*:0]const u8,
+    o: ?*WlProxy,
+    n: u32,
+    a: ?*WlArray,
+    h: i32,
+};
+
+const wl_marshal_flag_destroy: u32 = 1 << 0;
+
+// Linux input-event-codes.h pointer buttons
+const btn_left: u32 = 0x110;
+const btn_right: u32 = 0x111;
+const btn_middle: u32 = 0x112;
+const btn_side: u32 = 0x113;
+const btn_extra: u32 = 0x114;
+
+// wl_seat capabilities
+const wl_seat_cap_pointer: u32 = 1;
+const wl_seat_cap_keyboard: u32 = 2;
+
+// wl_pointer axis / source constants
+const wl_pointer_axis_vertical: u32 = 0;
+const wl_pointer_axis_horizontal: u32 = 1;
+const wl_pointer_axis_source_wheel: u32 = 0;
+const wl_pointer_axis_source_finger: u32 = 1;
+const wl_pointer_axis_source_continuous: u32 = 2;
+
+// wl_keyboard constants
+const wl_keyboard_keymap_format_xkb_v1: u32 = 1;
+const wl_keyboard_key_state_released: u32 = 0;
+const wl_keyboard_key_state_pressed: u32 = 1;
+
+// wl_output mode flags
+const wl_output_mode_current: u32 = 0x1;
+
+// xdg_toplevel states
+const xdg_toplevel_state_maximized: u32 = 1;
+const xdg_toplevel_state_fullscreen: u32 = 2;
+const xdg_toplevel_state_activated: u32 = 4;
+
+// xdg_toplevel resize edges
+const xdg_toplevel_resize_edge_top: u32 = 1;
+const xdg_toplevel_resize_edge_bottom: u32 = 2;
+const xdg_toplevel_resize_edge_left: u32 = 4;
+const xdg_toplevel_resize_edge_top_left: u32 = 5;
+const xdg_toplevel_resize_edge_bottom_left: u32 = 6;
+const xdg_toplevel_resize_edge_right: u32 = 8;
+const xdg_toplevel_resize_edge_top_right: u32 = 9;
+const xdg_toplevel_resize_edge_bottom_right: u32 = 10;
+
+// Stable xdg-shell (v1/v2) interface descriptors matching xdg-shell.xml.
+const null_types = [_]?*const WlInterface{ null, null, null, null };
+const xdg_wm_base_get_xdg_surface_types = [_]?*const WlInterface{ &xdg_surface_interface, null };
+const xdg_surface_get_toplevel_types = [_]?*const WlInterface{&xdg_toplevel_interface};
+
+const xdg_wm_base_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "create_positioner", .signature = "n", .types = &null_types },
+    .{ .name = "get_xdg_surface", .signature = "no", .types = &xdg_wm_base_get_xdg_surface_types },
+    .{ .name = "pong", .signature = "u", .types = &null_types },
+};
+
+const xdg_wm_base_events = [_]WlMessage{
+    .{ .name = "ping", .signature = "u", .types = &null_types },
+};
+
+const xdg_wm_base_interface = WlInterface{
+    .name = "xdg_wm_base",
+    .version = 2,
+    .method_count = xdg_wm_base_requests.len,
+    .methods = &xdg_wm_base_requests,
+    .event_count = xdg_wm_base_events.len,
+    .events = &xdg_wm_base_events,
+};
+
+const xdg_surface_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "get_toplevel", .signature = "n", .types = &xdg_surface_get_toplevel_types },
+    .{ .name = "get_popup", .signature = "n?oo", .types = &null_types },
+    .{ .name = "set_window_geometry", .signature = "iiii", .types = &null_types },
+    .{ .name = "ack_configure", .signature = "u", .types = &null_types },
+};
+
+const xdg_surface_events = [_]WlMessage{
+    .{ .name = "configure", .signature = "u", .types = &null_types },
+};
+
+const xdg_surface_interface = WlInterface{
+    .name = "xdg_surface",
+    .version = 2,
+    .method_count = xdg_surface_requests.len,
+    .methods = &xdg_surface_requests,
+    .event_count = xdg_surface_events.len,
+    .events = &xdg_surface_events,
+};
+
+const xdg_toplevel_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "set_parent", .signature = "?o", .types = &null_types },
+    .{ .name = "set_title", .signature = "s", .types = &null_types },
+    .{ .name = "set_app_id", .signature = "s", .types = &null_types },
+    .{ .name = "show_window_menu", .signature = "ouii", .types = &null_types },
+    .{ .name = "move", .signature = "ou", .types = &null_types },
+    .{ .name = "resize", .signature = "ouu", .types = &null_types },
+    .{ .name = "set_max_size", .signature = "ii", .types = &null_types },
+    .{ .name = "set_min_size", .signature = "ii", .types = &null_types },
+    .{ .name = "set_maximized", .signature = "", .types = &null_types },
+    .{ .name = "unset_maximized", .signature = "", .types = &null_types },
+    .{ .name = "set_fullscreen", .signature = "?o", .types = &null_types },
+    .{ .name = "unset_fullscreen", .signature = "", .types = &null_types },
+    .{ .name = "set_minimized", .signature = "", .types = &null_types },
+};
+
+const xdg_toplevel_events = [_]WlMessage{
+    .{ .name = "configure", .signature = "iia", .types = &null_types },
+    .{ .name = "close", .signature = "", .types = &null_types },
+};
+
+const xdg_toplevel_interface = WlInterface{
+    .name = "xdg_toplevel",
+    .version = 2,
+    .method_count = xdg_toplevel_requests.len,
+    .methods = &xdg_toplevel_requests,
+    .event_count = xdg_toplevel_events.len,
+    .events = &xdg_toplevel_events,
+};
+
+// text-input-unstable-v3.xml, interface version 1. The wire signatures
+// must include unused requests too, since their positions define the opcodes.
+const text_input_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "enable", .signature = "", .types = &null_types },
+    .{ .name = "disable", .signature = "", .types = &null_types },
+    .{ .name = "set_surrounding_text", .signature = "sii", .types = &null_types },
+    .{ .name = "set_text_change_cause", .signature = "u", .types = &null_types },
+    .{ .name = "set_content_type", .signature = "uu", .types = &null_types },
+    .{ .name = "set_cursor_rectangle", .signature = "iiii", .types = &null_types },
+    .{ .name = "commit", .signature = "", .types = &null_types },
+};
+const text_input_events = [_]WlMessage{
+    .{ .name = "enter", .signature = "o", .types = &null_types },
+    .{ .name = "leave", .signature = "o", .types = &null_types },
+    .{ .name = "preedit_string", .signature = "?sii", .types = &null_types },
+    .{ .name = "commit_string", .signature = "?s", .types = &null_types },
+    .{ .name = "delete_surrounding_text", .signature = "uu", .types = &null_types },
+    .{ .name = "done", .signature = "u", .types = &null_types },
+};
+const text_input_interface = WlInterface{
+    .name = "zwp_text_input_v3",
+    .version = 1,
+    .method_count = text_input_requests.len,
+    .methods = &text_input_requests,
+    .event_count = text_input_events.len,
+    .events = &text_input_events,
+};
+const get_text_input_types = [_]?*const WlInterface{ &text_input_interface, null };
+const text_manager_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "get_text_input", .signature = "no", .types = &get_text_input_types },
+};
+const text_manager_interface = WlInterface{
+    .name = "zwp_text_input_manager_v3",
+    .version = 1,
+    .method_count = text_manager_requests.len,
+    .methods = &text_manager_requests,
+    .event_count = 0,
+    .events = null,
+};
+
+const TextInputListener = extern struct {
+    enter: *const fn (?*anyopaque, *WlProxy, ?*WlProxy) callconv(.c) void,
+    leave: *const fn (?*anyopaque, *WlProxy, ?*WlProxy) callconv(.c) void,
+    preedit_string: *const fn (?*anyopaque, *WlProxy, ?[*:0]const u8, i32, i32) callconv(.c) void,
+    commit_string: *const fn (?*anyopaque, *WlProxy, ?[*:0]const u8) callconv(.c) void,
+    delete_surrounding_text: *const fn (?*anyopaque, *WlProxy, u32, u32) callconv(.c) void,
+    done: *const fn (?*anyopaque, *WlProxy, u32) callconv(.c) void,
+};
+
+// Wayland listener vtables (must remain static for the lifetime of proxies).
+const WlRegistryListener = extern struct {
+    global: *const fn (?*anyopaque, *WlProxy, u32, [*:0]const u8, u32) callconv(.c) void,
+    global_remove: *const fn (?*anyopaque, *WlProxy, u32) callconv(.c) void,
+};
+
+const WlSurfaceListener = extern struct {
+    enter: *const fn (?*anyopaque, *WlProxy, *WlProxy) callconv(.c) void,
+    leave: *const fn (?*anyopaque, *WlProxy, *WlProxy) callconv(.c) void,
+    preferred_buffer_scale: *const fn (?*anyopaque, *WlProxy, i32) callconv(.c) void,
+    preferred_buffer_transform: *const fn (?*anyopaque, *WlProxy, u32) callconv(.c) void,
+};
+
+const WlOutputListener = extern struct {
+    geometry: *const fn (?*anyopaque, *WlProxy, i32, i32, i32, i32, i32, [*:0]const u8, [*:0]const u8, i32) callconv(.c) void,
+    mode: *const fn (?*anyopaque, *WlProxy, u32, i32, i32, i32) callconv(.c) void,
+    done: *const fn (?*anyopaque, *WlProxy) callconv(.c) void,
+    scale: *const fn (?*anyopaque, *WlProxy, i32) callconv(.c) void,
+    name: *const fn (?*anyopaque, *WlProxy, [*:0]const u8) callconv(.c) void,
+    description: *const fn (?*anyopaque, *WlProxy, [*:0]const u8) callconv(.c) void,
+};
+
+const WlSeatListener = extern struct {
+    capabilities: *const fn (?*anyopaque, *WlProxy, u32) callconv(.c) void,
+    name: *const fn (?*anyopaque, *WlProxy, [*:0]const u8) callconv(.c) void,
+};
+
+const WlPointerListener = extern struct {
+    enter: *const fn (?*anyopaque, *WlProxy, u32, ?*WlProxy, i32, i32) callconv(.c) void,
+    leave: *const fn (?*anyopaque, *WlProxy, u32, ?*WlProxy) callconv(.c) void,
+    motion: *const fn (?*anyopaque, *WlProxy, u32, i32, i32) callconv(.c) void,
+    button: *const fn (?*anyopaque, *WlProxy, u32, u32, u32, u32) callconv(.c) void,
+    axis: *const fn (?*anyopaque, *WlProxy, u32, u32, i32) callconv(.c) void,
+    frame: *const fn (?*anyopaque, *WlProxy) callconv(.c) void,
+    axis_source: *const fn (?*anyopaque, *WlProxy, u32) callconv(.c) void,
+    axis_stop: *const fn (?*anyopaque, *WlProxy, u32, u32) callconv(.c) void,
+    axis_discrete: *const fn (?*anyopaque, *WlProxy, u32, i32) callconv(.c) void,
+};
+
+const WlKeyboardListener = extern struct {
+    keymap: *const fn (?*anyopaque, *WlProxy, u32, i32, u32) callconv(.c) void,
+    enter: *const fn (?*anyopaque, *WlProxy, u32, ?*WlProxy, *WlArray) callconv(.c) void,
+    leave: *const fn (?*anyopaque, *WlProxy, u32, ?*WlProxy) callconv(.c) void,
+    key: *const fn (?*anyopaque, *WlProxy, u32, u32, u32, u32) callconv(.c) void,
+    modifiers: *const fn (?*anyopaque, *WlProxy, u32, u32, u32, u32, u32) callconv(.c) void,
+    repeat_info: *const fn (?*anyopaque, *WlProxy, i32, i32) callconv(.c) void,
+};
+
+const XdgWmBaseListener = extern struct {
+    ping: *const fn (?*anyopaque, *WlProxy, u32) callconv(.c) void,
+};
+
+const XdgSurfaceListener = extern struct {
+    configure: *const fn (?*anyopaque, *WlProxy, u32) callconv(.c) void,
+};
+
+const XdgToplevelListener = extern struct {
+    configure: *const fn (?*anyopaque, *WlProxy, i32, i32, *WlArray) callconv(.c) void,
+    close: *const fn (?*anyopaque, *WlProxy) callconv(.c) void,
+};
+
+const WlApi = struct {
+    lib: std.DynLib,
+    display_connect: *const fn (?[*:0]const u8) callconv(.c) ?*WlDisplay,
+    display_disconnect: *const fn (*WlDisplay) callconv(.c) void,
+    display_dispatch_pending: *const fn (*WlDisplay) callconv(.c) c_int,
+    display_flush: *const fn (*WlDisplay) callconv(.c) c_int,
+    display_prepare_read: *const fn (*WlDisplay) callconv(.c) c_int,
+    display_read_events: *const fn (*WlDisplay) callconv(.c) c_int,
+    display_cancel_read: *const fn (*WlDisplay) callconv(.c) void,
+    display_get_fd: *const fn (*WlDisplay) callconv(.c) c_int,
+    display_roundtrip: *const fn (*WlDisplay) callconv(.c) c_int,
+    proxy_marshal_array_flags: ?*const fn (*WlProxy, u32, ?*const WlInterface, u32, u32, ?[*]WlArgument) callconv(.c) ?*WlProxy,
+    proxy_marshal_array: *const fn (*WlProxy, u32, ?[*]WlArgument) callconv(.c) void,
+    proxy_marshal_array_constructor: *const fn (*WlProxy, u32, ?[*]WlArgument, *const WlInterface) callconv(.c) ?*WlProxy,
+    proxy_marshal_array_constructor_versioned: *const fn (*WlProxy, u32, ?[*]WlArgument, *const WlInterface, u32) callconv(.c) ?*WlProxy,
+    proxy_add_listener: *const fn (*WlProxy, *const anyopaque, ?*anyopaque) callconv(.c) c_int,
+    proxy_destroy: *const fn (*WlProxy) callconv(.c) void,
+    proxy_get_version: *const fn (*WlProxy) callconv(.c) u32,
+    iface_registry: *const WlInterface,
+    iface_compositor: *const WlInterface,
+    iface_surface: *const WlInterface,
+    iface_seat: *const WlInterface,
+    iface_pointer: *const WlInterface,
+    iface_keyboard: *const WlInterface,
+    iface_output: *const WlInterface,
+
+    fn open() !WlApi {
+        var lib = std.DynLib.open("libwayland-client.so.0") catch
+            std.DynLib.open("libwayland-client.so") catch
+            return error.WaylandUnavailable;
+        errdefer lib.close();
+        return .{
+            .lib = lib,
+            .display_connect = lib.lookup(*const fn (?[*:0]const u8) callconv(.c) ?*WlDisplay, "wl_display_connect") orelse return error.WaylandUnavailable,
+            .display_disconnect = lib.lookup(*const fn (*WlDisplay) callconv(.c) void, "wl_display_disconnect") orelse return error.WaylandUnavailable,
+            .display_dispatch_pending = lib.lookup(*const fn (*WlDisplay) callconv(.c) c_int, "wl_display_dispatch_pending") orelse return error.WaylandUnavailable,
+            .display_flush = lib.lookup(*const fn (*WlDisplay) callconv(.c) c_int, "wl_display_flush") orelse return error.WaylandUnavailable,
+            .display_prepare_read = lib.lookup(*const fn (*WlDisplay) callconv(.c) c_int, "wl_display_prepare_read") orelse return error.WaylandUnavailable,
+            .display_read_events = lib.lookup(*const fn (*WlDisplay) callconv(.c) c_int, "wl_display_read_events") orelse return error.WaylandUnavailable,
+            .display_cancel_read = lib.lookup(*const fn (*WlDisplay) callconv(.c) void, "wl_display_cancel_read") orelse return error.WaylandUnavailable,
+            .display_get_fd = lib.lookup(*const fn (*WlDisplay) callconv(.c) c_int, "wl_display_get_fd") orelse return error.WaylandUnavailable,
+            .display_roundtrip = lib.lookup(*const fn (*WlDisplay) callconv(.c) c_int, "wl_display_roundtrip") orelse return error.WaylandUnavailable,
+            .proxy_marshal_array_flags = lib.lookup(*const fn (*WlProxy, u32, ?*const WlInterface, u32, u32, ?[*]WlArgument) callconv(.c) ?*WlProxy, "wl_proxy_marshal_array_flags"),
+            .proxy_marshal_array = lib.lookup(*const fn (*WlProxy, u32, ?[*]WlArgument) callconv(.c) void, "wl_proxy_marshal_array") orelse return error.WaylandUnavailable,
+            .proxy_marshal_array_constructor = lib.lookup(*const fn (*WlProxy, u32, ?[*]WlArgument, *const WlInterface) callconv(.c) ?*WlProxy, "wl_proxy_marshal_array_constructor") orelse return error.WaylandUnavailable,
+            .proxy_marshal_array_constructor_versioned = lib.lookup(*const fn (*WlProxy, u32, ?[*]WlArgument, *const WlInterface, u32) callconv(.c) ?*WlProxy, "wl_proxy_marshal_array_constructor_versioned") orelse return error.WaylandUnavailable,
+            .proxy_add_listener = lib.lookup(*const fn (*WlProxy, *const anyopaque, ?*anyopaque) callconv(.c) c_int, "wl_proxy_add_listener") orelse return error.WaylandUnavailable,
+            .proxy_destroy = lib.lookup(*const fn (*WlProxy) callconv(.c) void, "wl_proxy_destroy") orelse return error.WaylandUnavailable,
+            .proxy_get_version = lib.lookup(*const fn (*WlProxy) callconv(.c) u32, "wl_proxy_get_version") orelse return error.WaylandUnavailable,
+            .iface_registry = lib.lookup(*const WlInterface, "wl_registry_interface") orelse return error.WaylandUnavailable,
+            .iface_compositor = lib.lookup(*const WlInterface, "wl_compositor_interface") orelse return error.WaylandUnavailable,
+            .iface_surface = lib.lookup(*const WlInterface, "wl_surface_interface") orelse return error.WaylandUnavailable,
+            .iface_seat = lib.lookup(*const WlInterface, "wl_seat_interface") orelse return error.WaylandUnavailable,
+            .iface_pointer = lib.lookup(*const WlInterface, "wl_pointer_interface") orelse return error.WaylandUnavailable,
+            .iface_keyboard = lib.lookup(*const WlInterface, "wl_keyboard_interface") orelse return error.WaylandUnavailable,
+            .iface_output = lib.lookup(*const WlInterface, "wl_output_interface") orelse return error.WaylandUnavailable,
+        };
+    }
+
+    fn close(self: *WlApi) void {
+        self.lib.close();
+    }
+
+    fn marshal(self: *const WlApi, proxy: *WlProxy, opcode: u32, args: ?[*]WlArgument) void {
+        if (self.proxy_marshal_array_flags) |f| {
+            _ = f(proxy, opcode, null, self.proxy_get_version(proxy), 0, args);
+        } else {
+            self.proxy_marshal_array(proxy, opcode, args);
+        }
+    }
+
+    fn marshalDestroy(self: *const WlApi, proxy: *WlProxy, opcode: u32) void {
+        if (self.proxy_marshal_array_flags) |f| {
+            _ = f(proxy, opcode, null, self.proxy_get_version(proxy), wl_marshal_flag_destroy, null);
+        } else {
+            self.proxy_marshal_array(proxy, opcode, null);
+            self.proxy_destroy(proxy);
+        }
+    }
+
+    fn marshalConstructor(
+        self: *const WlApi,
+        proxy: *WlProxy,
+        opcode: u32,
+        iface: *const WlInterface,
+        args: ?[*]WlArgument,
+    ) ?*WlProxy {
+        if (self.proxy_marshal_array_flags) |f| {
+            return f(proxy, opcode, iface, self.proxy_get_version(proxy), 0, args);
+        }
+        return self.proxy_marshal_array_constructor(proxy, opcode, args, iface);
+    }
+
+    fn marshalConstructorVersioned(
+        self: *const WlApi,
+        proxy: *WlProxy,
+        opcode: u32,
+        iface: *const WlInterface,
+        version: u32,
+        args: ?[*]WlArgument,
+    ) ?*WlProxy {
+        if (self.proxy_marshal_array_flags) |f| {
+            return f(proxy, opcode, iface, version, 0, args);
+        }
+        return self.proxy_marshal_array_constructor_versioned(proxy, opcode, args, iface, version);
+    }
+
+    fn registryBind(self: *const WlApi, registry: *WlProxy, name: u32, iface: *const WlInterface, version: u32) ?*WlProxy {
+        var args = [_]WlArgument{
+            .{ .u = name },
+            .{ .s = iface.name },
+            .{ .u = version },
+            .{ .o = null },
+        };
+        return self.marshalConstructorVersioned(registry, 0, iface, version, &args);
+    }
+
+    fn clampVersion(advertised: u32, iface: *const WlInterface, max_supported: u32) u32 {
+        const iface_ver: u32 = @intCast(@max(1, iface.version));
+        return @max(1, @min(advertised, @min(iface_ver, max_supported)));
+    }
+};
+
+// ── Wayland Coordinate, Button, Scroll & Key Mapping Helpers ────────────────
+
+fn wlFixedToF32(fixed: i32) f32 {
+    return @as(f32, @floatFromInt(fixed)) / 256.0;
+}
+
+fn mapLinuxButton(button: u32) ?ui.Button {
+    return switch (button) {
+        btn_left => .left,
+        btn_right => .right,
+        btn_middle => .middle,
+        btn_side => .x1,
+        btn_extra => .x2,
+        else => null,
+    };
+}
+
+fn scrollDeltaFromWayland(axis_px: f32, source: u32, horizontal: bool) f32 {
+    // Win32 / macOS emit positive dy for scrolling UP (towards top of document)
+    // and negative dy for scrolling DOWN, scaled so 1 wheel notch = 1.0 (40 DIPs
+    // in UiContext.platformEvent). Wayland wl_pointer.axis emits positive values
+    // for scrolling DOWN/RIGHT in surface-local pixels (~15px per mouse detent).
+    const divisor: f32 = switch (source) {
+        wl_pointer_axis_source_finger, wl_pointer_axis_source_continuous => 40.0,
+        else => 15.0,
+    };
+    const scaled = axis_px / divisor;
+    return if (horizontal) scaled else -scaled;
+}
+
+const MappedKey = struct {
+    code: u32,
+    extended: bool = false,
+};
+
+fn keysymToVk(sym: u32) MappedKey {
+    return switch (sym) {
+        0xff08 => .{ .code = 8 }, // BackSpace
+        0xff09, 0xfe20 => .{ .code = 9 }, // Tab / ISO_Left_Tab
+        0xff0d => .{ .code = 13 }, // Return
+        0xff8d => .{ .code = 13, .extended = true }, // KP_Enter
+        0xff1b => .{ .code = 27 }, // Escape
+        0x0020 => .{ .code = 32 }, // space
+        0xff55, 0xff9a => .{ .code = 33, .extended = true }, // Page_Up
+        0xff56, 0xff9b => .{ .code = 34, .extended = true }, // Page_Down
+        0xff57, 0xff9c => .{ .code = 35, .extended = true }, // End
+        0xff50, 0xff95 => .{ .code = 36, .extended = true }, // Home
+        0xff51, 0xff96 => .{ .code = 37, .extended = true }, // Left
+        0xff52, 0xff97 => .{ .code = 38, .extended = true }, // Up
+        0xff53, 0xff98 => .{ .code = 39, .extended = true }, // Right
+        0xff54, 0xff99 => .{ .code = 40, .extended = true }, // Down
+        0xff63, 0xff9e => .{ .code = 45, .extended = true }, // Insert
+        0xffff, 0xff9f => .{ .code = 46, .extended = true }, // Delete
+        0xffbe...0xffc9 => .{ .code = 112 + (sym - 0xffbe) }, // F1..F12
+        'a'...'z' => .{ .code = sym - ('a' - 'A') },
+        'A'...'Z' => .{ .code = sym },
+        '0'...'9' => .{ .code = sym },
+        ';', ':' => .{ .code = 0xBA },
+        '=', '+' => .{ .code = 0xBB },
+        ',', '<' => .{ .code = 0xBC },
+        '-', '_' => .{ .code = 0xBD },
+        '.', '>' => .{ .code = 0xBE },
+        '/', '?' => .{ .code = 0xBF },
+        '`', '~' => .{ .code = 0xC0 },
+        '[', '{' => .{ .code = 0xDB },
+        '\\', '|' => .{ .code = 0xDC },
+        ']', '}' => .{ .code = 0xDD },
+        '\'', '"' => .{ .code = 0xDE },
+        else => .{ .code = 0 },
+    };
+}
+
+fn evdevToVk(key: u32) MappedKey {
+    return switch (key) {
+        1 => .{ .code = 27 }, // KEY_ESC
+        2...10 => .{ .code = '1' + (key - 2) },
+        11 => .{ .code = '0' },
+        12 => .{ .code = 0xBD }, // KEY_MINUS
+        13 => .{ .code = 0xBB }, // KEY_EQUAL
+        14 => .{ .code = 8 }, // KEY_BACKSPACE
+        15 => .{ .code = 9 }, // KEY_TAB
+        16 => .{ .code = 'Q' },
+        17 => .{ .code = 'W' },
+        18 => .{ .code = 'E' },
+        19 => .{ .code = 'R' },
+        20 => .{ .code = 'T' },
+        21 => .{ .code = 'Y' },
+        22 => .{ .code = 'U' },
+        23 => .{ .code = 'I' },
+        24 => .{ .code = 'O' },
+        25 => .{ .code = 'P' },
+        26 => .{ .code = 0xDB }, // KEY_LEFTBRACE
+        27 => .{ .code = 0xDD }, // KEY_RIGHTBRACE
+        28 => .{ .code = 13 }, // KEY_ENTER
+        30 => .{ .code = 'A' },
+        31 => .{ .code = 'S' },
+        32 => .{ .code = 'D' },
+        33 => .{ .code = 'F' },
+        34 => .{ .code = 'G' },
+        35 => .{ .code = 'H' },
+        36 => .{ .code = 'J' },
+        37 => .{ .code = 'K' },
+        38 => .{ .code = 'L' },
+        39 => .{ .code = 0xBA }, // KEY_SEMICOLON
+        40 => .{ .code = 0xDE }, // KEY_APOSTROPHE
+        41 => .{ .code = 0xC0 }, // KEY_GRAVE
+        43 => .{ .code = 0xDC }, // KEY_BACKSLASH
+        44 => .{ .code = 'Z' },
+        45 => .{ .code = 'X' },
+        46 => .{ .code = 'C' },
+        47 => .{ .code = 'V' },
+        48 => .{ .code = 'B' },
+        49 => .{ .code = 'N' },
+        50 => .{ .code = 'M' },
+        51 => .{ .code = 0xBC }, // KEY_COMMA
+        52 => .{ .code = 0xBE }, // KEY_DOT
+        53 => .{ .code = 0xBF }, // KEY_SLASH
+        57 => .{ .code = 32 }, // KEY_SPACE
+        59...68 => .{ .code = 112 + (key - 59) }, // KEY_F1..KEY_F10
+        87 => .{ .code = 122 }, // KEY_F11
+        88 => .{ .code = 123 }, // KEY_F12
+        96 => .{ .code = 13, .extended = true }, // KEY_KPENTER
+        102 => .{ .code = 36, .extended = true }, // KEY_HOME
+        103 => .{ .code = 38, .extended = true }, // KEY_UP
+        104 => .{ .code = 33, .extended = true }, // KEY_PAGEUP
+        105 => .{ .code = 37, .extended = true }, // KEY_LEFT
+        106 => .{ .code = 39, .extended = true }, // KEY_RIGHT
+        107 => .{ .code = 35, .extended = true }, // KEY_END
+        108 => .{ .code = 40, .extended = true }, // KEY_DOWN
+        109 => .{ .code = 34, .extended = true }, // KEY_PAGEDOWN
+        110 => .{ .code = 45, .extended = true }, // KEY_INSERT
+        111 => .{ .code = 46, .extended = true }, // KEY_DELETE
+        else => .{ .code = 0 },
+    };
+}
+
+fn mapWaylandKey(evdev_key: u32, keysym: u32) MappedKey {
+    const from_sym = keysymToVk(keysym);
+    if (from_sym.code != 0) return from_sym;
+    return evdevToVk(evdev_key);
+}
+
+fn hitToXdgResizeEdge(hit: ui.Hit) ?u32 {
+    return switch (hit) {
+        .top => xdg_toplevel_resize_edge_top,
+        .bottom => xdg_toplevel_resize_edge_bottom,
+        .left => xdg_toplevel_resize_edge_left,
+        .top_left => xdg_toplevel_resize_edge_top_left,
+        .bottom_left => xdg_toplevel_resize_edge_bottom_left,
+        .right => xdg_toplevel_resize_edge_right,
+        .top_right => xdg_toplevel_resize_edge_top_right,
+        .bottom_right => xdg_toplevel_resize_edge_bottom_right,
+        .client, .caption => null,
+    };
+}
+
+// ── Non-blocking Wakeup Channel (eventfd with pipe fallback) ────────────────
+
+const WakeChannel = struct {
+    read_fd: std.c.fd_t = -1,
+    write_fd: std.c.fd_t = -1,
+    is_eventfd: bool = false,
+
+    fn open() !WakeChannel {
+        if (builtin.os.tag == .linux) {
+            const efd = std.c.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+            if (efd >= 0) {
+                return .{ .read_fd = efd, .write_fd = efd, .is_eventfd = true };
+            }
+        }
+        var fds: [2]std.c.fd_t = .{ -1, -1 };
+        if (builtin.os.tag == .linux) {
+            const rc = std.os.linux.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true });
+            if (std.os.linux.errno(rc) == .SUCCESS) {
+                return .{ .read_fd = fds[0], .write_fd = fds[1], .is_eventfd = false };
+            }
+        }
+        if (std.c.pipe(&fds) != 0) return error.WakePipeFailed;
+        setNonBlocking(fds[0]);
+        setNonBlocking(fds[1]);
+        return .{ .read_fd = fds[0], .write_fd = fds[1], .is_eventfd = false };
+    }
+
+    fn setNonBlocking(fd: std.c.fd_t) void {
+        const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        if (flags >= 0) {
+            const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+            _ = std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock);
+        }
+        _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    }
+
+    fn close(self: *WakeChannel) void {
+        if (self.is_eventfd) {
+            if (self.read_fd >= 0) _ = std.c.close(self.read_fd);
+        } else {
+            if (self.read_fd >= 0) _ = std.c.close(self.read_fd);
+            if (self.write_fd >= 0) _ = std.c.close(self.write_fd);
+        }
+        self.* = .{};
+    }
+
+    fn signal(self: *const WakeChannel) void {
+        if (self.write_fd < 0) return;
+        if (self.is_eventfd) {
+            const one: u64 = 1;
+            _ = std.c.write(self.write_fd, std.mem.asBytes(&one), @sizeOf(u64));
+        } else {
+            const byte = [1]u8{1};
+            _ = std.c.write(self.write_fd, &byte, 1);
+        }
+    }
+
+    fn drain(self: *const WakeChannel) bool {
+        if (self.read_fd < 0) return false;
+        if (self.is_eventfd) {
+            var count: u64 = 0;
+            return std.c.read(self.read_fd, std.mem.asBytes(&count), @sizeOf(u64)) == @sizeOf(u64);
+        }
+        var drained = false;
+        var buf: [64]u8 = undefined;
+        while (true) {
+            const n = std.c.read(self.read_fd, &buf, buf.len);
+            if (n > 0) {
+                drained = true;
+                continue;
+            }
+            break;
+        }
+        return drained;
+    }
+};
+
+// ── Wayland Window Backend (zui v0.1.2 VK_KHR_wayland_surface contract) ─────
+
+pub const Window = struct {
+    wl: ?WlApi = null,
+    display: ?*WlDisplay = null,
+    registry: ?*WlProxy = null,
+    compositor: ?*WlProxy = null,
+    wl_surface: ?*WlProxy = null,
+    xdg_wm_base: ?*WlProxy = null,
+    xdg_surface: ?*WlProxy = null,
+    xdg_toplevel: ?*WlProxy = null,
+    seat: ?*WlProxy = null,
+    pointer: ?*WlProxy = null,
+    keyboard: ?*WlProxy = null,
+    seat_name: ?u32 = null,
+    text_manager: ?*WlProxy = null,
+    text_manager_name: ?u32 = null,
+    text_input: ?*WlProxy = null,
+    ime: WaylandIme = .{},
+    outputs: std.ArrayList(Output) = .empty,
+    seen_surface_enter: bool = false,
+    preferred_scale: ?i32 = null,
+    mapped: bool = false,
+
+    xkb: ?XkbApi = null,
+    xkb_ctx: ?*XkbContext = null,
+    xkb_keymap: ?*XkbKeymap = null,
+    xkb_state: ?*XkbState = null,
+
+    wake: WakeChannel = .{},
+    dpi: u32 = 96,
+    scale_factor: i32 = 1,
+    frequency: i64 = 1_000_000_000,
+    refresh_hz: u32 = 60,
+    logical_width: u32 = 1600,
+    logical_height: u32 = 1020,
+    width: u32 = 1600,
+    height: u32 = 1020,
+    normal_width: u32 = 1600,
+    normal_height: u32 = 1020,
+    pending_width: i32 = 0,
+    pending_height: i32 = 0,
+    pending_maximized: bool = false,
+    pending_fullscreen: bool = false,
+    pending_activated: bool = false,
+    configured: bool = false,
+    initialized: bool = false,
+    maximized: bool = false,
+    fullscreen: bool = false,
+    minimized: bool = false,
+    has_focus: bool = false,
+
+    context: *anyopaque = undefined,
+    handler: ui.Handler = undefined,
+    title_height: i32 = 50,
+    caption_buttons_width: i32 = 138,
+    caption_exclusions: []const Rect = &.{},
+    modal: bool = false,
+    cursor: ui.Cursor = .arrow,
+    timer_deadline_ns: ?i64 = null,
+    frame_start: i64 = 0,
+    timer_fired: bool = false,
+
+    // Pointer state
+    pointer_x: i32 = 0,
+    pointer_y: i32 = 0,
+    pointer_enter_serial: u32 = 0,
+    last_caption_click_ms: u64 = 0,
+    axis_dx: f32 = 0,
+    axis_dy: f32 = 0,
+    axis_source: u32 = wl_pointer_axis_source_wheel,
+    axis_pending: bool = false,
+
+    // Keyboard modifier & repeat state
+    mod_shift: bool = false,
+    mod_ctrl: bool = false,
+    mod_alt: bool = false,
+    mod_super: bool = false,
+    repeat_rate: i32 = 25,
+    repeat_delay: i32 = 400,
+    repeat_evdev: ?u32 = null,
+    repeat_deadline_ms: ?u64 = null,
+
+    const Output = struct {
+        name: u32,
+        proxy: *WlProxy,
+        entered: bool = false,
+        hz: u32 = 60,
+        scale: i32 = 1,
+    };
+
+    const registry_listener = WlRegistryListener{
+        .global = onRegistryGlobal,
+        .global_remove = onRegistryGlobalRemove,
+    };
+    const surface_listener = WlSurfaceListener{
+        .enter = onSurfaceEnter,
+        .leave = onSurfaceLeave,
+        .preferred_buffer_scale = onSurfacePreferredBufferScale,
+        .preferred_buffer_transform = onSurfacePreferredBufferTransform,
+    };
+    const output_listener = WlOutputListener{
+        .geometry = onOutputGeometry,
+        .mode = onOutputMode,
+        .done = onOutputDone,
+        .scale = onOutputScale,
+        .name = onOutputName,
+        .description = onOutputDescription,
+    };
+    const seat_listener = WlSeatListener{
+        .capabilities = onSeatCapabilities,
+        .name = onSeatName,
+    };
+    const pointer_listener = WlPointerListener{
+        .enter = onPointerEnter,
+        .leave = onPointerLeave,
+        .motion = onPointerMotion,
+        .button = onPointerButton,
+        .axis = onPointerAxis,
+        .frame = onPointerFrame,
+        .axis_source = onPointerAxisSource,
+        .axis_stop = onPointerAxisStop,
+        .axis_discrete = onPointerAxisDiscrete,
+    };
+    const keyboard_listener = WlKeyboardListener{
+        .keymap = onKeyboardKeymap,
+        .enter = onKeyboardEnter,
+        .leave = onKeyboardLeave,
+        .key = onKeyboardKey,
+        .modifiers = onKeyboardModifiers,
+        .repeat_info = onKeyboardRepeatInfo,
+    };
+    const text_input_listener = TextInputListener{
+        .enter = onTextEnter,
+        .leave = onTextLeave,
+        .preedit_string = onPreedit,
+        .commit_string = onCommitString,
+        .delete_surrounding_text = onDeleteSurrounding,
+        .done = onTextDone,
+    };
+    const xdg_wm_base_listener = XdgWmBaseListener{
+        .ping = onXdgWmBasePing,
+    };
+    const xdg_surface_listener = XdgSurfaceListener{
+        .configure = onXdgSurfaceConfigure,
+    };
+    const xdg_toplevel_listener = XdgToplevelListener{
+        .configure = onXdgToplevelConfigure,
+        .close = onXdgToplevelClose,
+    };
+
+    pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
+        return self.openConfigured(ctx, cb, smoke, .{});
+    }
+
+    pub fn openConfigured(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool, initial: ui.InitialWindow) !void {
+        const saved_scale: u32 = if (initial.dpi) |d| @max(1, (d + 48) / 96) else 1;
+        const init_w: u32 = if (initial.width) |w_px| @max(if (smoke) @as(u32, 1) else 740, (w_px + saved_scale - 1) / saved_scale) else if (smoke) 800 else 1600;
+        const init_h: u32 = if (initial.height) |h_px| @max(if (smoke) @as(u32, 1) else 560, (h_px + saved_scale - 1) / saved_scale) else if (smoke) 570 else 1020;
+        self.* = .{
+            .context = ctx,
+            .handler = cb,
+            .logical_width = init_w,
+            .logical_height = init_h,
+            .width = init_w,
+            .height = init_h,
+            .normal_width = initial.width orelse init_w,
+            .normal_height = initial.height orelse init_h,
+        };
+        errdefer self.close();
+
+        self.wake = try WakeChannel.open();
+
+        if (XkbApi.open()) |xkb_api| {
+            self.xkb = xkb_api;
+            self.xkb_ctx = xkb_api.context_new(0);
+        }
+
+        const api = try WlApi.open();
+        self.wl = api;
+
+        const display = api.display_connect(null) orelse return error.WaylandDisplayUnavailable;
+        self.display = display;
+
+        // 1. Obtain wl_registry and discover compositor, xdg_wm_base, wl_seat, wl_output.
+        var reg_args = [_]WlArgument{.{ .o = null }};
+        const registry = api.marshalConstructor(@ptrCast(display), 1, api.iface_registry, &reg_args) orelse
+            return error.WaylandRegistryFailed;
+        self.registry = registry;
+        _ = api.proxy_add_listener(registry, &registry_listener, self);
+        if (api.display_roundtrip(display) < 0) return error.WaylandRoundtripFailed;
+
+        const compositor = self.compositor orelse return error.WaylandCompositorUnavailable;
+        const wm_base = self.xdg_wm_base orelse return error.XdgShellUnavailable;
+
+        // 2. Create wl_surface -> xdg_surface -> xdg_toplevel.
+        var surf_args = [_]WlArgument{.{ .o = null }};
+        const wl_surface = api.marshalConstructor(compositor, 0, api.iface_surface, &surf_args) orelse
+            return error.WaylandSurfaceFailed;
+        self.wl_surface = wl_surface;
+        _ = api.proxy_add_listener(wl_surface, &surface_listener, self);
+
+        var xdg_surf_args = [_]WlArgument{ .{ .o = null }, .{ .o = wl_surface } };
+        const xdg_surface = api.marshalConstructor(wm_base, 2, &xdg_surface_interface, &xdg_surf_args) orelse
+            return error.XdgSurfaceFailed;
+        self.xdg_surface = xdg_surface;
+        _ = api.proxy_add_listener(xdg_surface, &xdg_surface_listener, self);
+
+        var top_args = [_]WlArgument{.{ .o = null }};
+        const xdg_toplevel = api.marshalConstructor(xdg_surface, 1, &xdg_toplevel_interface, &top_args) orelse
+            return error.XdgToplevelFailed;
+        self.xdg_toplevel = xdg_toplevel;
+        _ = api.proxy_add_listener(xdg_toplevel, &xdg_toplevel_listener, self);
+
+        // Configure title, app_id (matching StartupWMClass=kephal), and minimum window size.
+        var title_args = [_]WlArgument{.{ .s = "Kephal" }};
+        api.marshal(xdg_toplevel, 2, &title_args); // xdg_toplevel.set_title
+        var app_id_args = [_]WlArgument{.{ .s = "kephal" }};
+        api.marshal(xdg_toplevel, 3, &app_id_args); // xdg_toplevel.set_app_id
+        var min_args = [_]WlArgument{ .{ .i = 740 }, .{ .i = 560 } };
+        api.marshal(xdg_toplevel, 8, &min_args); // xdg_toplevel.set_min_size
+        if (initial.maximized and !smoke) {
+            self.maximized = true;
+            api.marshal(xdg_toplevel, 9, null); // xdg_toplevel.set_maximized
+        }
+
+        // Initial empty commit triggers compositor's first xdg_surface.configure.
+        api.marshal(wl_surface, 6, null); // wl_surface.commit
+        _ = api.display_flush(display);
+
+        // Roundtrip to receive initial configure, seat capabilities, output mode/scale, and keymap.
+        var roundtrips: usize = 0;
+        while (roundtrips < 4) : (roundtrips += 1) {
+            if (api.display_roundtrip(display) < 0) break;
+            if (self.configured and (self.keyboard == null or self.xkb_state != null or self.xkb_ctx == null)) break;
+        }
+        self.applyScaleFactor(self.scale_factor, false);
+        self.initialized = true;
+    }
+
+    pub fn close(self: *Window) void {
+        self.initialized = false;
+        self.mapped = false;
+        self.repeat_evdev = null;
+        self.repeat_deadline_ms = null;
+
+        if (self.xkb) |*xkb| {
+            if (self.xkb_state) |s| xkb.state_unref(s);
+            if (self.xkb_keymap) |km| xkb.keymap_unref(km);
+            if (self.xkb_ctx) |c| xkb.context_unref(c);
+            xkb.close();
+        }
+        self.xkb_state = null;
+        self.xkb_keymap = null;
+        self.xkb_ctx = null;
+        self.xkb = null;
+
+        if (self.wl) |*api| {
+            self.releaseSeat(api);
+            self.releaseTextManager(api);
+            self.ime.deinit();
+            for (self.outputs.items) |output| releaseOutput(api, output.proxy);
+            self.outputs.deinit(std.heap.c_allocator);
+            self.outputs = .empty;
+            if (self.xdg_toplevel) |top| {
+                api.marshalDestroy(top, 0); // xdg_toplevel.destroy
+                self.xdg_toplevel = null;
+            }
+            if (self.xdg_surface) |xs| {
+                api.marshalDestroy(xs, 0); // xdg_surface.destroy
+                self.xdg_surface = null;
+            }
+            if (self.wl_surface) |surf| {
+                api.marshalDestroy(surf, 0); // wl_surface.destroy
+                self.wl_surface = null;
+            }
+            if (self.xdg_wm_base) |wm| {
+                api.marshalDestroy(wm, 0); // xdg_wm_base.destroy
+                self.xdg_wm_base = null;
+            }
+            if (self.compositor) |comp| {
+                api.proxy_destroy(comp);
+                self.compositor = null;
+            }
+            if (self.registry) |reg| {
+                api.proxy_destroy(reg);
+                self.registry = null;
+            }
+            if (self.display) |d| {
+                _ = api.display_flush(d);
+                api.display_disconnect(d);
+            }
+            api.close();
+        }
+        self.display = null;
+        self.wl = null;
+        self.wake.close();
+    }
+
+    pub fn size(self: *const Window) ui.Size {
+        return .{ .w = self.width, .h = self.height };
+    }
+
+    pub fn surface(self: *Window) @import("zui").Surface {
+        return .{
+            .display = if (self.display) |d| @ptrCast(d) else @ptrFromInt(1),
+            .window = if (self.wl_surface) |s| @ptrCast(s) else @ptrFromInt(1),
+        };
+    }
+
+    pub fn resize(self: *Window, width: u32, height: u32) void {
+        const s: u32 = @intCast(@max(1, self.scale_factor));
+        self.width = width;
+        self.height = height;
+        self.logical_width = @max(1, (width + s - 1) / s);
+        self.logical_height = @max(1, (height + s - 1) / s);
+        if (self.wl) |api| {
+            if (self.xdg_surface) |xs| {
+                var geom = [_]WlArgument{
+                    .{ .i = 0 },
+                    .{ .i = 0 },
+                    .{ .i = @intCast(self.logical_width) },
+                    .{ .i = @intCast(self.logical_height) },
+                };
+                api.marshal(xs, 3, &geom); // xdg_surface.set_window_geometry
+            }
+            if (self.display) |d| _ = api.display_flush(d);
+        }
+        if (self.initialized) self.send(.{ .resize = .{ .w = width, .h = height } });
+    }
+
+    pub fn caption(self: *Window, action: ui.CaptionAction) void {
+        switch (action) {
+            .close => self.send(.close_requested),
+            .minimize => {
+                self.minimized = true;
+                if (self.wl) |api| {
+                    if (self.xdg_toplevel) |top| api.marshal(top, 13, null); // set_minimized
+                    if (self.display) |d| _ = api.display_flush(d);
+                }
+            },
+            .maximize => {
+                const want_max = !self.maximized;
+                self.maximized = want_max;
+                if (self.wl) |api| {
+                    if (self.xdg_toplevel) |top| {
+                        // 9 = set_maximized, 10 = unset_maximized
+                        api.marshal(top, if (want_max) 9 else 10, null);
+                    }
+                    if (self.display) |d| _ = api.display_flush(d);
+                }
+            },
+        }
+    }
+
+    pub fn bringToFront(_: *Window) void {}
+
+    pub fn titlebarInsets(_: *const Window) ui.TitlebarInsets {
+        return .{ .left = 0, .right = 0, .native_window_controls = false };
+    }
+
+    pub fn refreshRate(self: *const Window) u32 {
+        return self.refresh_hz;
+    }
+
+    pub fn needsInitialPresent(self: *const Window) bool {
+        return self.configured and !self.minimized and !self.seen_surface_enter;
+    }
+    pub fn drawable(self: *const Window) bool {
+        return self.mapped and !self.minimized;
+    }
+
+    pub fn focused(self: *const Window) bool {
+        return self.has_focus;
+    }
+
+    fn setFocused(self: *Window, value: bool) void {
+        if (self.has_focus == value) return;
+        self.has_focus = value;
+        self.send(.{ .focus_change = value });
+    }
+
+    pub fn takeAppearanceChanged(_: *Window) bool {
+        return false;
+    }
+
+    pub fn beginFrame(self: *Window, ts: i64) void {
+        self.frame_start = ts;
+    }
+
+    pub fn isMinimized(self: *const Window) bool {
+        return self.minimized;
+    }
+
+    pub fn isMaximized(self: *const Window) bool {
+        return self.maximized;
+    }
+
+    pub fn bounds(self: *const Window) ?ui.Bounds {
+        if (self.maximized or self.fullscreen) {
+            return .{ .x = 0, .y = 0, .w = @intCast(self.normal_width), .h = @intCast(self.normal_height) };
+        }
+        return .{ .x = 0, .y = 0, .w = @intCast(self.width), .h = @intCast(self.height) };
+    }
+
+    pub fn setPosition(_: *Window, _: i32, _: i32) void {}
+    pub fn inLiveResize(_: *const Window) bool {
+        return false;
+    }
+    pub fn setBackgroundDark(_: *Window, _: bool) void {}
+    pub fn setAppIcon(_: *Window, _: []const u8, _: u32, _: u32) void {}
+
+    fn scheduleWakeAt(self: *Window, at: i64) void {
+        self.timer_deadline_ns = @min(self.timer_deadline_ns orelse at, at);
+    }
+
+    pub fn scheduleWakeAfterMs(self: *Window, delay_ms: u32) void {
+        self.scheduleWakeAt(now() + @as(i64, @max(1, delay_ms)) * std.time.ns_per_ms);
+    }
+
+    pub fn scheduleFrameWake(self: *Window, delay_sec: f64) void {
+        const start = if (self.frame_start == 0) now() else self.frame_start;
+        self.scheduleWakeAt(start +| ui.wakeTicks(delay_sec, self.frequency));
+    }
+
+    pub fn cancelWake(self: *Window) void {
+        self.timer_deadline_ns = null;
+        self.timer_fired = false;
+    }
+
+    pub fn takeTimerFired(self: *Window) bool {
+        const fired = self.timer_fired;
+        self.timer_fired = false;
+        return fired;
+    }
+
+    pub fn postWake(self: *const Window) void {
+        self.wake.signal();
+    }
+
+    pub fn pump(self: *Window) void {
+        const clock = now();
+        if (self.timer_deadline_ns) |deadline| {
+            if (clock >= deadline) {
+                self.timer_deadline_ns = null;
+                self.timer_fired = true;
+                self.send(.wake);
+            }
+        }
+        self.pumpKeyRepeat(@intCast(@divTrunc(clock, std.time.ns_per_ms)));
+        if (self.wake.drain()) {
+            self.send(.wake);
+        }
+        if (self.wl) |api| if (self.display) |d| {
+            while (api.display_prepare_read(d) != 0) {
+                if (api.display_dispatch_pending(d) < 0) {
+                    self.send(.close_requested);
+                    return;
+                }
+            }
+            _ = api.display_flush(d);
+            var wl_pfd = [_]std.c.pollfd{.{
+                .fd = api.display_get_fd(d),
+                .events = std.c.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.c.poll(&wl_pfd, 1, 0);
+            if (rc > 0 and (wl_pfd[0].revents & std.c.POLL.IN) != 0) {
+                _ = api.display_read_events(d);
+            } else {
+                api.display_cancel_read(d);
+            }
+            if (rc > 0 and (wl_pfd[0].revents & (std.c.POLL.ERR | std.c.POLL.HUP)) != 0) {
+                self.send(.close_requested);
+                return;
+            }
+            _ = api.display_dispatch_pending(d);
+            _ = api.display_flush(d);
+        };
+    }
+
+    pub fn wait(self: *Window, animate: bool) bool {
+        return self.waitRate(animate, 0);
+    }
+
+    pub fn waitRate(self: *Window, animate: bool, max_hz: u32) bool {
+        const frame_due = self.frame_start + ui.framePeriod(self.frequency, self.refresh_hz, max_hz);
+        var deadline = self.timer_deadline_ns;
+        if (animate) deadline = @min(deadline orelse frame_due, frame_due);
+        if (self.repeat_deadline_ms) |repeat_ms| {
+            const repeat_ns: i64 = @intCast(repeat_ms * std.time.ns_per_ms);
+            deadline = @min(deadline orelse repeat_ns, repeat_ns);
+        }
+        var fds: [2]std.c.pollfd = undefined;
+        var count: usize = 0;
+        if (self.wake.read_fd >= 0) {
+            fds[count] = .{ .fd = self.wake.read_fd, .events = std.c.POLL.IN, .revents = 0 };
+            count += 1;
+        }
+        var wl_idx: ?usize = null;
+        if (self.wl) |api| if (self.display) |d| {
+            if (api.display_prepare_read(d) != 0) {
+                if (api.display_dispatch_pending(d) < 0) self.send(.close_requested);
+                return animate and now() >= frame_due;
+            }
+            var wl_events: i16 = std.c.POLL.IN;
+            if (api.display_flush(d) < 0) {
+                if (std.c._errno().* == @backingInt(std.c.E.AGAIN)) {
+                    wl_events |= std.c.POLL.OUT;
+                }
+            }
+            wl_idx = count;
+            fds[count] = .{ .fd = api.display_get_fd(d), .events = wl_events, .revents = 0 };
+            count += 1;
+        };
+
+        var timeout: std.c.timespec = undefined;
+        if (deadline) |at| {
+            const ns = @max(0, at - now());
+            timeout = .{ .sec = @intCast(@divTrunc(ns, std.time.ns_per_s)), .nsec = @intCast(@mod(ns, std.time.ns_per_s)) };
+        }
+        const rc = std.c.ppoll(&fds, @intCast(count), if (deadline != null) &timeout else null, null);
+        if (wl_idx) |idx| {
+            const api = self.wl.?;
+            const d = self.display.?;
+            const revents = fds[idx].revents;
+            if (rc > 0 and (revents & std.c.POLL.IN) != 0) {
+                _ = api.display_read_events(d);
+            } else {
+                api.display_cancel_read(d);
+            }
+            if (rc > 0 and (revents & std.c.POLL.OUT) != 0) {
+                _ = api.display_flush(d);
+            }
+            if (rc > 0 and (revents & (std.c.POLL.ERR | std.c.POLL.HUP)) != 0) {
+                self.send(.close_requested);
+                return false;
+            }
+        }
+        return animate and now() >= frame_due;
+    }
+
+    pub fn monitorRefreshRate(self: *const Window) u32 {
+        return self.refresh_hz;
+    }
+
+    pub fn setCursor(self: *Window, shape: ui.Cursor) void {
+        self.cursor = shape;
+    }
+
+    pub fn setImeTarget(self: *Window, target: ?ui.ImeTarget) void {
+        self.ime.target = target;
+        self.syncTextInput();
+    }
+
+    fn bindTextInput(self: *Window) void {
+        const api = self.wl orelse return;
+        const manager = self.text_manager orelse return;
+        const seat = self.seat orelse return;
+        if (self.text_input != null) return;
+        var args = [_]WlArgument{ .{ .o = null }, .{ .o = seat } };
+        const input = api.marshalConstructor(manager, 1, &text_input_interface, &args) orelse return;
+        if (api.proxy_add_listener(input, &text_input_listener, self) != 0) {
+            api.marshalDestroy(input, 0);
+            return;
+        }
+        self.text_input = input;
+    }
+
+    fn commitTextInput(self: *Window, input: *WlProxy) void {
+        self.wl.?.marshal(input, 7, null);
+        self.ime.serial +%= 1;
+    }
+
+    fn syncTextInput(self: *Window) void {
+        const input = self.text_input orelse return;
+        const api = &self.wl.?;
+        const next = self.ime.logicalTarget(self.scale_factor);
+        if (self.ime.active) |previous| {
+            if (next == null or !WaylandIme.sameEditor(previous, next.?)) {
+                api.marshal(input, 2, null); // disable the old editor
+                self.commitTextInput(input);
+                self.ime.deactivate();
+            } else if (self.ime.defer_updates or std.meta.eql(previous.caret, next.?.caret)) return;
+        }
+        const target = next orelse return;
+        if (self.ime.active == null) {
+            api.marshal(input, 1, null); // enable
+            const hint: u32 = if (target.password) 0x40 | 0x80 else if (target.multiline) 0x200 else 0;
+            var content = [_]WlArgument{ .{ .u = hint }, .{ .u = if (target.password) 8 else 0 } };
+            api.marshal(input, 5, &content); // set_content_type
+        }
+        const r = target.caret;
+        var rect = [_]WlArgument{ .{ .i = r.x }, .{ .i = r.y }, .{ .i = r.w }, .{ .i = r.h } };
+        api.marshal(input, 6, &rect); // set_cursor_rectangle
+        self.commitTextInput(input);
+        self.ime.active = target;
+    }
+
+    fn leaveTextInput(self: *Window) void {
+        if (self.ime.composing and self.initialized) self.send(.ime_end);
+        self.ime.deactivate();
+        self.ime.entered = false;
+    }
+
+    fn releaseTextInput(self: *Window, api: *const WlApi) void {
+        self.leaveTextInput();
+        if (self.text_input) |input| api.marshalDestroy(input, 0);
+        self.text_input = null;
+        self.ime.serial = 0;
+        self.ime.retired_serial = null;
+    }
+
+    fn releaseTextManager(self: *Window, api: *const WlApi) void {
+        if (self.text_input != null) self.releaseTextInput(api);
+        if (self.text_manager) |manager| api.marshalDestroy(manager, 0);
+        self.text_manager = null;
+        self.text_manager_name = null;
+    }
+
+    fn releaseSeat(self: *Window, api: *const WlApi) void {
+        self.releaseTextInput(api);
+        self.releasePointer(api);
+        self.releaseKeyboard(api);
+        if (self.seat) |seat| {
+            if (api.proxy_get_version(seat) >= 5) api.marshalDestroy(seat, 3) else api.proxy_destroy(seat);
+        }
+        self.seat = null;
+        self.seat_name = null;
+    }
+
+    pub fn clipboardWrite(_: *Window, utf8: []const u8) !void {
+        var env = try clipboardEnvironment(std.heap.c_allocator);
+        defer env.deinit();
+        writeClipboardBytes(&.{"wl-copy"}, utf8, &env) catch
+            writeClipboardBytes(&.{ "xclip", "-selection", "clipboard" }, utf8, &env) catch
+            return error.Clipboard;
+    }
+
+    pub fn clipboardRead(_: *Window, allocator: std.mem.Allocator) ![]u8 {
+        var env = try clipboardEnvironment(allocator);
+        defer env.deinit();
+        return captureOutput(allocator, &.{ "wl-paste", "--no-newline" }, &env) catch
+            captureOutput(allocator, &.{ "xclip", "-o", "-selection", "clipboard" }, &env) catch
+            error.Clipboard;
+    }
+
+    // ── Internal helpers & Wayland protocol listeners ───────────────────────
+
+    fn send(self: *Window, event: ui.Event) void {
+        self.handler(self.context, event);
+    }
+
+    fn fromData(data: ?*anyopaque) ?*Window {
+        const ptr = data orelse return null;
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn releasePointer(self: *Window, api: *const WlApi) void {
+        if (self.pointer) |p| {
+            if (api.proxy_get_version(p) >= 3) {
+                api.marshalDestroy(p, 1); // wl_pointer.release
+            } else {
+                api.proxy_destroy(p);
+            }
+            self.pointer = null;
+        }
+    }
+
+    fn releaseKeyboard(self: *Window, api: *const WlApi) void {
+        if (self.keyboard) |kb| {
+            if (api.proxy_get_version(kb) >= 3) {
+                api.marshalDestroy(kb, 0); // wl_keyboard.release
+            } else {
+                api.proxy_destroy(kb);
+            }
+            self.keyboard = null;
+        }
+    }
+
+    fn applyScaleFactor(self: *Window, factor: i32, notify_events: bool) void {
+        const clamped = std.math.clamp(factor, 1, 8);
+        const new_dpi: u32 = @intCast(clamped * 96);
+        const new_w = self.logical_width * @as(u32, @intCast(clamped));
+        const new_h = self.logical_height * @as(u32, @intCast(clamped));
+        const dpi_changed = new_dpi != self.dpi;
+        const size_changed = new_w != self.width or new_h != self.height;
+        self.scale_factor = clamped;
+        self.dpi = new_dpi;
+        self.width = new_w;
+        self.height = new_h;
+        if (self.wl) |api| {
+            if (self.wl_surface) |surf| {
+                if (api.proxy_get_version(surf) >= 3) {
+                    var scale_args = [_]WlArgument{.{ .i = clamped }};
+                    api.marshal(surf, 8, &scale_args); // wl_surface.set_buffer_scale
+                }
+            }
+        }
+        if (notify_events and self.initialized) {
+            if (dpi_changed) self.send(.{ .dpi_change = new_dpi });
+            if (size_changed) self.send(.{ .resize = .{ .w = new_w, .h = new_h } });
+        }
+    }
+
+    fn pointerPixels(self: *const Window, fixed_x: i32, fixed_y: i32) ui.Point {
+        const s: f32 = @floatFromInt(@max(1, self.scale_factor));
+        return .{
+            .x = @intFromFloat(@round(wlFixedToF32(fixed_x) * s)),
+            .y = @intFromFloat(@round(wlFixedToF32(fixed_y) * s)),
+        };
+    }
+
+    fn flushScroll(self: *Window) void {
+        if (!self.axis_pending) return;
+        const dx = self.axis_dx;
+        const dy = self.axis_dy;
+        self.axis_dx = 0;
+        self.axis_dy = 0;
+        self.axis_pending = false;
+        if (dx == 0 and dy == 0) return;
+        self.send(.{ .scroll = .{
+            .at = .{ .x = self.pointer_x, .y = self.pointer_y },
+            .dx = dx,
+            .dy = dy,
+        } });
+    }
+
+    fn hitTestPoint(self: *const Window, pt: ui.Point) ui.Hit {
+        const hit = ui.hitTest(
+            pt,
+            @intCast(self.width),
+            @intCast(self.height),
+            self.dpi,
+            self.maximized or self.fullscreen,
+            self.title_height,
+            self.caption_buttons_width,
+        );
+        if (hit == .caption) {
+            if (self.modal) return .client;
+            const scale = @as(f32, @floatFromInt(self.dpi)) / 96.0;
+            const dip_x = @as(f32, @floatFromInt(pt.x)) / scale;
+            const dip_y = @as(f32, @floatFromInt(pt.y)) / scale;
+            for (self.caption_exclusions) |r| {
+                if (r.contains(.{ .x = dip_x, .y = dip_y })) return .client;
+            }
+        }
+        return hit;
+    }
+
+    fn emitKeyEvent(self: *Window, evdev_key: u32, down: bool, repeated: bool) void {
+        const xkb_keycode = evdev_key + 8;
+        var keysym: u32 = 0;
+        if (self.xkb) |xkb| {
+            if (self.xkb_state) |state| {
+                keysym = xkb.state_key_get_one_sym(state, xkb_keycode);
+            }
+        }
+        const mapped = mapWaylandKey(evdev_key, keysym);
+        const k = ui.Key{
+            .code = mapped.code,
+            .scan = @truncate(evdev_key),
+            .extended = mapped.extended,
+            .repeated = repeated,
+            .shift = self.mod_shift,
+            .ctrl = self.mod_ctrl,
+            .alt = self.mod_alt,
+            .super = self.mod_super,
+        };
+        self.send(if (down) .{ .key_down = k } else .{ .key_up = k });
+
+        // Unconsumed keys still arrive through wl_keyboard when an IME is
+        // available. Keep XKB for those keys, but never echo a live preedit.
+        if (down and !self.ime.composing and !self.mod_ctrl and !self.mod_alt and !self.mod_super) {
+            if (self.xkb) |xkb| {
+                if (self.xkb_state) |state| {
+                    var utf8_buf: [64]u8 = undefined;
+                    const n = xkb.state_key_get_utf8(state, xkb_keycode, &utf8_buf, utf8_buf.len);
+                    if (n > 0) {
+                        const len: usize = @min(@as(usize, @intCast(n)), utf8_buf.len - 1);
+                        if (!(len == 1 and (utf8_buf[0] < 0x20 or utf8_buf[0] == 0x7f))) {
+                            self.send(.{ .text_input = utf8_buf[0..len] });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn pumpKeyRepeat(self: *Window, cur_ms: u64) void {
+        const evdev = self.repeat_evdev orelse return;
+        const deadline = self.repeat_deadline_ms orelse return;
+        if (self.repeat_rate <= 0) {
+            self.repeat_deadline_ms = null;
+            return;
+        }
+        if (cur_ms < deadline) return;
+        const interval_ms: u64 = @max(1, @as(u64, @intCast(@divTrunc(1000, self.repeat_rate))));
+        var next_deadline = deadline;
+        var steps: usize = 0;
+        while (cur_ms >= next_deadline and steps < 8) : (steps += 1) {
+            self.emitKeyEvent(evdev, true, true);
+            next_deadline += interval_ms;
+            if (self.repeat_evdev == null) return;
+        }
+        self.repeat_deadline_ms = if (next_deadline <= cur_ms) cur_ms + interval_ms else next_deadline;
+    }
+
+    // ── Wayland C callbacks ─────────────────────────────────────────────────
+
+    fn onRegistryGlobal(data: ?*anyopaque, registry: *WlProxy, name: u32, interface_z: [*:0]const u8, version: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const api = self.wl orelse return;
+        const iface_name = std.mem.span(interface_z);
+
+        if (std.mem.eql(u8, iface_name, "wl_compositor") and self.compositor == null) {
+            const ver = WlApi.clampVersion(version, api.iface_compositor, 6);
+            self.compositor = api.registryBind(registry, name, api.iface_compositor, ver);
+        } else if (std.mem.eql(u8, iface_name, "xdg_wm_base") and self.xdg_wm_base == null) {
+            const ver = WlApi.clampVersion(version, &xdg_wm_base_interface, 2);
+            if (api.registryBind(registry, name, &xdg_wm_base_interface, ver)) |wm| {
+                self.xdg_wm_base = wm;
+                _ = api.proxy_add_listener(wm, &xdg_wm_base_listener, self);
+            }
+        } else if (std.mem.eql(u8, iface_name, "wl_seat") and self.seat == null) {
+            const ver = WlApi.clampVersion(version, api.iface_seat, 7);
+            if (api.registryBind(registry, name, api.iface_seat, ver)) |seat| {
+                self.seat = seat;
+                self.seat_name = name;
+                _ = api.proxy_add_listener(seat, &seat_listener, self);
+                self.bindTextInput();
+            }
+        } else if (std.mem.eql(u8, iface_name, "zwp_text_input_manager_v3") and self.text_manager == null) {
+            if (api.registryBind(registry, name, &text_manager_interface, 1)) |manager| {
+                self.text_manager = manager;
+                self.text_manager_name = name;
+                self.bindTextInput();
+            }
+        } else if (std.mem.eql(u8, iface_name, "wl_output")) {
+            const ver = WlApi.clampVersion(version, api.iface_output, 4);
+            if (api.registryBind(registry, name, api.iface_output, ver)) |out| {
+                self.outputs.append(std.heap.c_allocator, .{ .name = name, .proxy = out }) catch {
+                    releaseOutput(&api, out);
+                    return;
+                };
+                _ = api.proxy_add_listener(out, &output_listener, self);
+            }
+        }
+    }
+
+    fn releaseOutput(api: *const WlApi, proxy: *WlProxy) void {
+        if (api.proxy_get_version(proxy) >= 3) api.marshalDestroy(proxy, 0) else api.proxy_destroy(proxy);
+    }
+
+    fn onRegistryGlobalRemove(data: ?*anyopaque, _: *WlProxy, name: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (self.text_manager_name == name) return self.releaseTextManager(&self.wl.?);
+        if (self.seat_name == name) {
+            self.releaseSeat(&self.wl.?);
+            self.repeat_evdev = null;
+            self.repeat_deadline_ms = null;
+            self.setFocused(false);
+            return;
+        }
+        for (self.outputs.items, 0..) |output, i| {
+            if (output.name != name) continue;
+            releaseOutput(&self.wl.?, output.proxy);
+            _ = self.outputs.orderedRemove(i);
+            self.updateOutputs();
+            return;
+        }
+    }
+
+    fn outputFor(self: *Window, proxy: *WlProxy) ?*Output {
+        for (self.outputs.items) |*output| if (output.proxy == proxy) return output;
+        return null;
+    }
+
+    fn updateOutputs(self: *Window) void {
+        var hz: u32 = 0;
+        var scale: i32 = 1;
+        for (self.outputs.items) |output| {
+            if (!output.entered) continue;
+            hz = @max(hz, output.hz);
+            scale = @max(scale, output.scale);
+        }
+        self.mapped = self.configured and hz != 0;
+        if (hz == 0 and self.outputs.items.len != 0) {
+            hz = self.outputs.items[0].hz;
+            scale = self.outputs.items[0].scale;
+        }
+        self.refresh_hz = if (hz != 0) hz else 60;
+        const factor = self.preferred_scale orelse scale;
+        if (factor != self.scale_factor) self.applyScaleFactor(factor, true);
+    }
+
+    fn onSurfaceEnter(data: ?*anyopaque, _: *WlProxy, proxy: *WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const output = self.outputFor(proxy) orelse return;
+        output.entered = true;
+        self.seen_surface_enter = true;
+        self.updateOutputs();
+    }
+    fn onSurfaceLeave(data: ?*anyopaque, _: *WlProxy, proxy: *WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const output = self.outputFor(proxy) orelse return;
+        output.entered = false;
+        self.updateOutputs();
+    }
+    fn onSurfacePreferredBufferScale(data: ?*anyopaque, _: *WlProxy, factor: i32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (factor > 0) {
+            self.preferred_scale = factor;
+            self.updateOutputs();
+        }
+    }
+    fn onSurfacePreferredBufferTransform(_: ?*anyopaque, _: *WlProxy, _: u32) callconv(.c) void {}
+
+    fn onOutputGeometry(_: ?*anyopaque, _: *WlProxy, _: i32, _: i32, _: i32, _: i32, _: i32, _: [*:0]const u8, _: [*:0]const u8, _: i32) callconv(.c) void {}
+    fn onOutputMode(data: ?*anyopaque, proxy: *WlProxy, flags: u32, _: i32, _: i32, refresh: i32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if ((flags & wl_output_mode_current) != 0 and refresh > 0) {
+            const output = self.outputFor(proxy) orelse return;
+            output.hz = @intCast(std.math.clamp(@divTrunc(@as(i64, refresh) + 500, 1000), 1, 1000));
+            self.updateOutputs();
+        }
+    }
+    fn onOutputDone(_: ?*anyopaque, _: *WlProxy) callconv(.c) void {}
+    fn onOutputScale(data: ?*anyopaque, proxy: *WlProxy, factor: i32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (factor > 0) {
+            const output = self.outputFor(proxy) orelse return;
+            output.scale = factor;
+            self.updateOutputs();
+        }
+    }
+    fn onOutputName(_: ?*anyopaque, _: *WlProxy, _: [*:0]const u8) callconv(.c) void {}
+    fn onOutputDescription(_: ?*anyopaque, _: *WlProxy, _: [*:0]const u8) callconv(.c) void {}
+
+    fn onXdgWmBasePing(data: ?*anyopaque, wm_base: *WlProxy, serial: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const api = self.wl orelse return;
+        var args = [_]WlArgument{.{ .u = serial }};
+        api.marshal(wm_base, 3, &args); // xdg_wm_base.pong
+        if (self.display) |d| _ = api.display_flush(d);
+    }
+
+    fn onXdgToplevelConfigure(data: ?*anyopaque, _: *WlProxy, width: i32, height: i32, states: *WlArray) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        self.pending_width = width;
+        self.pending_height = height;
+        var max_state = false;
+        var full_state = false;
+        var act_state = false;
+        if (states.data) |raw| {
+            const n = states.size / @sizeOf(u32);
+            const slice: [*]const u32 = @ptrCast(@alignCast(raw));
+            for (slice[0..n]) |st| {
+                if (st == xdg_toplevel_state_maximized) max_state = true;
+                if (st == xdg_toplevel_state_fullscreen) full_state = true;
+                if (st == xdg_toplevel_state_activated) act_state = true;
+            }
+        }
+        self.pending_maximized = max_state;
+        self.pending_fullscreen = full_state;
+        self.pending_activated = act_state;
+    }
+
+    fn onXdgToplevelClose(data: ?*anyopaque, _: *WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        self.send(.close_requested);
+    }
+
+    fn onXdgSurfaceConfigure(data: ?*anyopaque, xdg_surface: *WlProxy, serial: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const api = self.wl orelse return;
+        var ack_args = [_]WlArgument{.{ .u = serial }};
+        api.marshal(xdg_surface, 4, &ack_args); // xdg_surface.ack_configure
+
+        self.maximized = self.pending_maximized;
+        self.fullscreen = self.pending_fullscreen;
+        if (self.pending_activated) self.minimized = false;
+        if (self.keyboard == null) self.setFocused(self.pending_activated);
+
+        const scale: u32 = @intCast(@max(1, self.scale_factor));
+        const next_lw: u32 = if (self.pending_width > 0) @intCast(self.pending_width) else self.logical_width;
+        const next_lh: u32 = if (self.pending_height > 0) @intCast(self.pending_height) else self.logical_height;
+        const next_w = next_lw * scale;
+        const next_h = next_lh * scale;
+        const changed = next_w != self.width or next_h != self.height or !self.configured;
+        self.logical_width = next_lw;
+        self.logical_height = next_lh;
+        self.width = next_w;
+        self.height = next_h;
+        if (!self.maximized and !self.fullscreen) {
+            self.normal_width = next_w;
+            self.normal_height = next_h;
+        }
+        self.configured = true;
+        self.updateOutputs();
+
+        var geom = [_]WlArgument{
+            .{ .i = 0 },
+            .{ .i = 0 },
+            .{ .i = @intCast(next_lw) },
+            .{ .i = @intCast(next_lh) },
+        };
+        api.marshal(xdg_surface, 3, &geom); // xdg_surface.set_window_geometry
+        if (self.display) |d| _ = api.display_flush(d);
+
+        if (changed and self.initialized) {
+            self.send(.{ .resize = .{ .w = next_w, .h = next_h } });
+        }
+    }
+
+    fn onSeatCapabilities(data: ?*anyopaque, seat: *WlProxy, caps: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const api = self.wl orelse return;
+
+        if ((caps & wl_seat_cap_pointer) != 0) {
+            if (self.pointer == null) {
+                var args = [_]WlArgument{.{ .o = null }};
+                if (api.marshalConstructor(seat, 0, api.iface_pointer, &args)) |p| {
+                    self.pointer = p;
+                    _ = api.proxy_add_listener(p, &pointer_listener, self);
+                }
+            }
+        } else {
+            self.releasePointer(&api);
+        }
+
+        if ((caps & wl_seat_cap_keyboard) != 0) {
+            if (self.keyboard == null) {
+                var args = [_]WlArgument{.{ .o = null }};
+                if (api.marshalConstructor(seat, 1, api.iface_keyboard, &args)) |kb| {
+                    self.keyboard = kb;
+                    _ = api.proxy_add_listener(kb, &keyboard_listener, self);
+                }
+            }
+        } else {
+            self.releaseKeyboard(&api);
+            self.repeat_evdev = null;
+            self.repeat_deadline_ms = null;
+            self.setFocused(self.pending_activated);
+        }
+    }
+
+    fn onSeatName(_: ?*anyopaque, _: *WlProxy, _: [*:0]const u8) callconv(.c) void {}
+
+    fn onPointerEnter(data: ?*anyopaque, _: *WlProxy, serial: u32, _: ?*WlProxy, sx: i32, sy: i32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        self.pointer_enter_serial = serial;
+        const pt = self.pointerPixels(sx, sy);
+        self.pointer_x = pt.x;
+        self.pointer_y = pt.y;
+        self.send(.{ .pointer_move = pt });
+    }
+
+    fn onPointerLeave(data: ?*anyopaque, _: *WlProxy, _: u32, _: ?*WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        self.flushScroll();
+        self.send(.pointer_leave);
+    }
+
+    fn onPointerMotion(data: ?*anyopaque, _: *WlProxy, _: u32, sx: i32, sy: i32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const pt = self.pointerPixels(sx, sy);
+        self.pointer_x = pt.x;
+        self.pointer_y = pt.y;
+        self.send(.{ .pointer_move = pt });
+    }
+
+    fn onPointerButton(data: ?*anyopaque, _: *WlProxy, serial: u32, _: u32, button: u32, state: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const mapped = mapLinuxButton(button) orelse return;
+        const down = state != 0;
+        const pt = ui.Point{ .x = self.pointer_x, .y = self.pointer_y };
+
+        // Native Wayland CSD interactive move / resize / double-click maximize
+        if (down and mapped == .left) {
+            const hit = self.hitTestPoint(pt);
+            if (hit == .caption) {
+                const now_ms = tickMs();
+                if (now_ms -| self.last_caption_click_ms <= 350) {
+                    self.last_caption_click_ms = 0;
+                    self.caption(.maximize);
+                    return;
+                }
+                self.last_caption_click_ms = now_ms;
+                if (self.wl) |api| if (self.xdg_toplevel) |top| if (self.seat) |seat| {
+                    var move_args = [_]WlArgument{ .{ .o = seat }, .{ .u = serial } };
+                    api.marshal(top, 5, &move_args); // xdg_toplevel.move
+                    if (self.display) |d| _ = api.display_flush(d);
+                    return;
+                };
+            } else if (hitToXdgResizeEdge(hit)) |edge| {
+                if (self.wl) |api| if (self.xdg_toplevel) |top| if (self.seat) |seat| {
+                    var resize_args = [_]WlArgument{ .{ .o = seat }, .{ .u = serial }, .{ .u = edge } };
+                    api.marshal(top, 6, &resize_args); // xdg_toplevel.resize
+                    if (self.display) |d| _ = api.display_flush(d);
+                    return;
+                };
+            }
+        }
+
+        const ev = ui.Pointer{ .at = pt, .button = mapped };
+        self.send(if (down) .{ .pointer_down = ev } else .{ .pointer_up = ev });
+    }
+
+    fn onPointerAxis(data: ?*anyopaque, pointer: *WlProxy, _: u32, axis: u32, value: i32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const px = wlFixedToF32(value);
+        if (axis == wl_pointer_axis_vertical) {
+            self.axis_dy += scrollDeltaFromWayland(px, self.axis_source, false);
+            self.axis_pending = true;
+        } else if (axis == wl_pointer_axis_horizontal) {
+            self.axis_dx += scrollDeltaFromWayland(px, self.axis_source, true);
+            self.axis_pending = true;
+        }
+        if (self.wl) |api| {
+            if (api.proxy_get_version(pointer) < 5) self.flushScroll();
+        }
+    }
+
+    fn onPointerFrame(data: ?*anyopaque, _: *WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        self.flushScroll();
+        self.axis_source = wl_pointer_axis_source_wheel;
+    }
+
+    fn onPointerAxisSource(data: ?*anyopaque, _: *WlProxy, source: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        self.axis_source = source;
+    }
+
+    fn onPointerAxisStop(_: ?*anyopaque, _: *WlProxy, _: u32, _: u32) callconv(.c) void {}
+    fn onPointerAxisDiscrete(_: ?*anyopaque, _: *WlProxy, _: u32, _: i32) callconv(.c) void {}
+
+    fn onTextEnter(data: ?*anyopaque, input: *WlProxy, surface_ptr: ?*WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input != self.text_input or surface_ptr == null or surface_ptr != self.wl_surface) return;
+        self.ime.entered = true;
+        self.syncTextInput();
+    }
+
+    fn onTextLeave(data: ?*anyopaque, input: *WlProxy, _: ?*WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input == self.text_input) self.leaveTextInput();
+    }
+
+    fn onPreedit(data: ?*anyopaque, input: *WlProxy, value: ?[*:0]const u8, begin: i32, end: i32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input == self.text_input) self.ime.setPreedit(value, begin, end);
+    }
+
+    fn onCommitString(data: ?*anyopaque, input: *WlProxy, value: ?[*:0]const u8) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input == self.text_input) self.ime.setCommit(value);
+    }
+
+    fn onDeleteSurrounding(_: ?*anyopaque, _: *WlProxy, _: u32, _: u32) callconv(.c) void {
+        // We don't advertise set_surrounding_text support. Never infer a
+        // deletion from byte counts without the corresponding text snapshot.
+    }
+
+    fn onTextDone(data: ?*anyopaque, input: *WlProxy, serial: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (input != self.text_input or self.ime.active == null) return;
+        if (self.ime.preedit.items.len != 0 or self.ime.commit.items.len != 0) {
+            self.repeat_evdev = null;
+            self.repeat_deadline_ms = null;
+        }
+        self.ime.done(serial, self.context, self.handler);
+        self.syncTextInput();
+    }
+
+    fn onKeyboardKeymap(data: ?*anyopaque, _: *WlProxy, format: u32, fd: i32, size_u32: u32) callconv(.c) void {
+        defer _ = std.c.close(fd);
+        const self = fromData(data) orelse return;
+        if (format != wl_keyboard_keymap_format_xkb_v1 or size_u32 == 0) return;
+        const xkb = self.xkb orelse return;
+        const ctx = self.xkb_ctx orelse return;
+
+        const map_len: usize = @intCast(size_u32);
+        const mapped = std.c.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        if (mapped == std.c.MAP_FAILED) return;
+        defer _ = std.c.munmap(@alignCast(mapped), map_len);
+
+        const str: [*:0]const u8 = @ptrCast(mapped);
+        const keymap = xkb.keymap_new_from_string(ctx, str, xkb_keymap_format_text_v1, 0) orelse return;
+        const state = xkb.state_new(keymap) orelse {
+            xkb.keymap_unref(keymap);
+            return;
+        };
+        if (self.xkb_state) |old_state| xkb.state_unref(old_state);
+        if (self.xkb_keymap) |old_km| xkb.keymap_unref(old_km);
+        self.xkb_keymap = keymap;
+        self.xkb_state = state;
+    }
+
+    fn onKeyboardEnter(data: ?*anyopaque, _: *WlProxy, _: u32, _: ?*WlProxy, _: *WlArray) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        self.setFocused(true);
+    }
+
+    fn onKeyboardLeave(data: ?*anyopaque, _: *WlProxy, _: u32, _: ?*WlProxy) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        self.repeat_evdev = null;
+        self.repeat_deadline_ms = null;
+        self.mod_shift = false;
+        self.mod_ctrl = false;
+        self.mod_alt = false;
+        self.mod_super = false;
+        self.setFocused(false);
+    }
+
+    fn onKeyboardKey(data: ?*anyopaque, _: *WlProxy, _: u32, _: u32, key: u32, state: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (state == wl_keyboard_key_state_pressed) {
+            self.emitKeyEvent(key, true, false);
+            var repeats = true;
+            if (self.xkb) |xkb| {
+                if (self.xkb_keymap) |km| {
+                    if (xkb.keymap_key_repeats) |fn_rep| {
+                        repeats = fn_rep(km, key + 8) != 0;
+                    }
+                }
+            }
+            if (repeats and !self.ime.composing and self.repeat_rate > 0 and self.repeat_delay > 0) {
+                self.repeat_evdev = key;
+                self.repeat_deadline_ms = tickMs() + @as(u64, @intCast(self.repeat_delay));
+            } else {
+                self.repeat_evdev = null;
+                self.repeat_deadline_ms = null;
+            }
+        } else if (state == wl_keyboard_key_state_released) {
+            if (self.repeat_evdev) |held| {
+                if (held == key) {
+                    self.repeat_evdev = null;
+                    self.repeat_deadline_ms = null;
+                }
+            }
+            self.emitKeyEvent(key, false, false);
+        }
+    }
+
+    fn onKeyboardModifiers(
+        data: ?*anyopaque,
+        _: *WlProxy,
+        _: u32,
+        mods_depressed: u32,
+        mods_latched: u32,
+        mods_locked: u32,
+        group: u32,
+    ) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (self.xkb) |xkb| {
+            if (self.xkb_state) |state| {
+                _ = xkb.state_update_mask(state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                self.mod_shift = xkb.state_mod_name_is_active(state, "Shift", xkb_state_mods_effective) > 0;
+                self.mod_ctrl = xkb.state_mod_name_is_active(state, "Control", xkb_state_mods_effective) > 0;
+                self.mod_alt = xkb.state_mod_name_is_active(state, "Mod1", xkb_state_mods_effective) > 0;
+                self.mod_super = xkb.state_mod_name_is_active(state, "Mod4", xkb_state_mods_effective) > 0;
+                return;
+            }
+        }
+        // Standard XKB/evdev fallback modifier bits when xkb_state is unavailable.
+        self.mod_shift = (mods_depressed & (1 << 0)) != 0;
+        self.mod_ctrl = (mods_depressed & (1 << 2)) != 0;
+        self.mod_alt = (mods_depressed & (1 << 3)) != 0;
+        self.mod_super = (mods_depressed & (1 << 6)) != 0;
+    }
+
+    fn onKeyboardRepeatInfo(data: ?*anyopaque, _: *WlProxy, rate: i32, delay: i32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        self.repeat_rate = rate;
+        self.repeat_delay = delay;
+    }
+};
+
+test "Linux clipboard helpers inherit the display and locale without unrelated process variables" {
+    var env = try clipboardEnvironment(std.testing.allocator);
+    defer env.deinit();
+    for ([_][:0]const u8{ "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "LANG" }) |key| {
+        if (std.c.getenv(key)) |value| try std.testing.expectEqualStrings(std.mem.span(value), env.get(key) orelse return error.MissingClipboardEnvironment);
+    }
+    try std.testing.expect(env.get("USER") == null);
+}
+
+test "Wayland text input follows the entered surface and editor, scales the caret and rejects retired batches" {
+    const Trace = struct {
+        requests: std.ArrayList(u8) = .empty,
+        edits: usize = 0,
+        fn request(proxy: *WlProxy, op: u32, args: ?[*]WlArgument) callconv(.c) void {
+            const trace: *@This() = @ptrCast(@alignCast(proxy));
+            const a = std.testing.allocator;
+            const buf = &trace.requests;
+            switch (op) {
+                1 => buf.appendSlice(a, "enable ") catch unreachable,
+                2 => buf.appendSlice(a, "disable ") catch unreachable,
+                5 => buf.print(a, "type({d},{d}) ", .{ args.?[0].u, args.?[1].u }) catch unreachable,
+                6 => buf.print(a, "rect({d},{d},{d},{d}) ", .{ args.?[0].i, args.?[1].i, args.?[2].i, args.?[3].i }) catch unreachable,
+                7 => buf.appendSlice(a, "commit ") catch unreachable,
+                else => unreachable,
+            }
+        }
+        fn event(ctx: *anyopaque, ev: ui.Event) void {
+            const trace: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .ime_composition, .ime_commit, .ime_end => trace.edits += 1,
+                else => unreachable,
+            }
+        }
+    };
+    var trace: Trace = .{};
+    defer trace.requests.deinit(std.testing.allocator);
+    var api: WlApi = undefined;
+    api.proxy_marshal_array_flags = null;
+    api.proxy_marshal_array = Trace.request;
+    const surface: *WlProxy = @ptrFromInt(1);
+    const input: *WlProxy = @ptrCast(&trace);
+    var win: Window = .{ .wl = api, .wl_surface = surface, .initialized = true, .context = &trace, .handler = Trace.event, .scale_factor = 2 };
+    defer win.ime.deinit();
+    const field = ui.ImeTarget{ .id = 11, .caret = .{ .x = 41, .y = 13, .w = 1, .h = 33 }, .multiline = true };
+    win.setImeTarget(field); // No manager, ordinary keyboard remains usable.
+    win.text_input = input;
+    Window.onTextEnter(&win, input, @ptrFromInt(2));
+    try std.testing.expectEqual(0, trace.requests.items.len);
+    Window.onTextEnter(&win, input, surface);
+    win.setImeTarget(field);
+    try std.testing.expectEqualStrings("enable type(512,0) rect(20,6,1,17) commit ", trace.requests.items);
+    trace.requests.clearRetainingCapacity();
+    win.repeat_evdev = 42;
+    Window.onPreedit(&win, input, "ni", 2, 2);
+    Window.onTextDone(&win, input, 1);
+    try std.testing.expect(win.ime.composing and win.repeat_evdev == null);
+    Window.onCommitString(&win, input, "你");
+    win.setImeTarget(.{ .id = 12, .caret = field.caret, .password = true });
+    try std.testing.expectEqualStrings("disable commit enable type(192,8) rect(20,6,1,17) commit ", trace.requests.items);
+    Window.onCommitString(&win, input, "好");
+    Window.onTextDone(&win, input, 1);
+    try std.testing.expectEqual(1, trace.edits);
+    Window.onPreedit(&win, input, "pin", 3, 3);
+    Window.onTextDone(&win, input, 3);
+    Window.onTextLeave(&win, input, surface);
+    Window.onCommitString(&win, input, "拼");
+    Window.onTextDone(&win, input, 3);
+    try std.testing.expectEqual(3, trace.edits); // two preedits and one cancel
+    try std.testing.expect(!win.ime.composing and win.ime.active == null);
+    trace.requests.clearRetainingCapacity();
+    win.setImeTarget(null);
+    Window.onTextEnter(&win, input, surface);
+    try std.testing.expectEqual(0, trace.requests.items.len);
+}
+
+test "Wayland follows entered outputs, including mode changes and the last leave" {
+    var window: Window = .{ .configured = true };
+    defer window.outputs.deinit(std.testing.allocator);
+    const internal: *WlProxy = @ptrFromInt(1);
+    const external: *WlProxy = @ptrFromInt(2);
+    try window.outputs.appendSlice(std.testing.allocator, &.{
+        .{ .name = 1, .proxy = internal }, .{ .name = 2, .proxy = external },
+    });
+    Window.onOutputMode(&window, internal, wl_output_mode_current, 0, 0, 119880);
+    Window.onOutputMode(&window, external, wl_output_mode_current, 0, 0, 239760);
+    try std.testing.expect(!window.drawable() and window.needsInitialPresent());
+    Window.onSurfaceEnter(&window, internal, internal);
+    try std.testing.expect(window.drawable() and !window.needsInitialPresent());
+    try std.testing.expectEqual(120, window.refreshRate());
+    Window.onSurfaceEnter(&window, internal, external);
+    try std.testing.expectEqual(240, window.refreshRate());
+    Window.onOutputMode(&window, external, wl_output_mode_current, 0, 0, 165000);
+    try std.testing.expectEqual(165, window.refreshRate());
+    Window.onSurfaceLeave(&window, internal, external);
+    try std.testing.expectEqual(120, window.refreshRate());
+    Window.onSurfaceLeave(&window, internal, internal);
+    try std.testing.expect(!window.drawable() and !window.needsInitialPresent());
+}
+
+test "Wayland coalesces sub-millisecond deadlines and parks until a widget wake" {
+    const Probe = struct {
+        fn event(_: *anyopaque, _: ui.Event) void {}
+    };
+    var ctx: u8 = 0;
+    var window: Window = .{ .handler = Probe.event, .context = &ctx, .refresh_hz = 360 };
+    const start = now();
+    window.beginFrame(start);
+    window.scheduleFrameWake(0.004);
+    window.scheduleFrameWake(0.00025);
+    window.scheduleFrameWake(0.003);
+    try std.testing.expectEqual(start + 250_000, window.timer_deadline_ns.?);
+    try std.testing.expect(!window.waitRate(false, 0));
+    window.pump();
+    try std.testing.expect(window.takeTimerFired());
+    try std.testing.expect(!window.takeTimerFired());
+    window.scheduleFrameWake(0.000125);
+    window.cancelWake();
+    try std.testing.expect(window.timer_deadline_ns == null);
+    try std.testing.expect(window.waitRate(true, 0));
+    try std.testing.expect(now() >= start + ui.framePeriod(window.frequency, 360, 0));
+}
+
+test "Wayland key, button, scroll and fixed-point conversions match platform contract" {
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(Window);
+    try std.testing.expectEqual(@as(f32, 12.5), wlFixedToF32(12 * 256 + 128));
+    try std.testing.expectEqual(@as(?ui.Button, .left), mapLinuxButton(btn_left));
+    try std.testing.expectEqual(@as(?ui.Button, .right), mapLinuxButton(btn_right));
+    try std.testing.expectEqual(@as(?ui.Button, .middle), mapLinuxButton(btn_middle));
+    try std.testing.expectEqual(@as(?ui.Button, null), mapLinuxButton(0x999));
+
+    // Downward wheel tick (+15px on Wayland) -> -1.0 dy (matching Win32/macOS)
+    try std.testing.expectEqual(@as(f32, -1.0), scrollDeltaFromWayland(15.0, wl_pointer_axis_source_wheel, false));
+    try std.testing.expectEqual(@as(f32, 1.0), scrollDeltaFromWayland(15.0, wl_pointer_axis_source_wheel, true));
+
+    // Semantic VK codes matching macos.m, win32.zig, desktop.zig, and browser.zig
+    try std.testing.expectEqual(@as(u32, 27), mapWaylandKey(1, 0xff1b).code);
+    try std.testing.expectEqual(@as(u32, 13), mapWaylandKey(28, 0xff0d).code);
+    try std.testing.expectEqual(@as(u32, 'K'), mapWaylandKey(37, 'k').code);
+    try std.testing.expectEqual(@as(u32, 0xBC), mapWaylandKey(51, ',').code);
+    try std.testing.expectEqual(@as(u32, 0xDC), mapWaylandKey(43, '\\').code);
+    try std.testing.expectEqual(@as(u32, 37), mapWaylandKey(105, 0xff51).code);
+    try std.testing.expect(mapWaylandKey(105, 0xff51).extended);
+    // Non-Latin keysym falls back to physical evdev keycode for shortcuts
+    try std.testing.expectEqual(@as(u32, 'K'), mapWaylandKey(37, 0x06cc).code);
+}

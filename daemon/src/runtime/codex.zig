@@ -1,0 +1,722 @@
+//! Independent Native Codex Protocol Module (`codex app-server` JSON-RPC 2.0).
+//! Preserves 100% of Codex-native items, reasoning deltas, command/file-change events,
+//! MCP/web/subagent tools, plan updates, usage telemetry, approval requests, and localImage inputs.
+//! Shares ONLY process pooling/framing/approval primitives from `runtime/core.zig`.
+const std = @import("std");
+const shared = @import("shared");
+const core = @import("core.zig");
+const Allocator = std.mem.Allocator;
+
+pub const runtime_id = "codex";
+
+const Tokens = struct {
+    input: i64 = 0,
+    read: i64 = 0,
+    write: i64 = 0,
+    output: i64 = 0,
+    total: i64 = 0,
+
+    fn parse(bucket: ?std.json.ObjectMap) Tokens {
+        const read = @max(0, getInt(bucket, "cachedInputTokens"));
+        const input = @max(read, getInt(bucket, "inputTokens")) - read;
+        const write = @max(0, getInt(bucket, "cacheCreationInputTokens"));
+        const output = @max(0, getInt(bucket, "outputTokens"), getInt(bucket, "reasoningOutputTokens"));
+        return .{
+            .input = input,
+            .read = read,
+            .write = write,
+            .output = output,
+            .total = @max(getInt(bucket, "totalTokens"), input +| read +| write +| output),
+        };
+    }
+
+    fn add(self: *Tokens, step: Tokens) void {
+        inline for (@typeInfo(Tokens).@"struct".field_names) |name| @field(self, name) +|= @field(step, name);
+    }
+
+    fn delta(self: Tokens, previous: Tokens, last: Tokens) Tokens {
+        // A reset (e.g. compaction) invalidates the previous baseline.
+        if (self.total < previous.total or self.output < previous.output) return last;
+        var result: Tokens = .{};
+        inline for (@typeInfo(Tokens).@"struct".field_names) |name| {
+            const current = @field(self, name);
+            const prior = @field(previous, name);
+            @field(result, name) = if (current >= prior and current > 0) current - prior else @field(last, name);
+        }
+        return result;
+    }
+};
+
+/// One tracker per turn, never shared by concurrent users of the adapter.
+pub const TurnUsage = struct {
+    thread_id: []const u8 = "",
+    turn_key: ?u64 = null,
+    resumed: bool = false,
+    previous: ?Tokens = null,
+    spend: Tokens = .{},
+
+    pub fn started(self: *TurnUsage, id: []const u8) void {
+        if (id.len > 0) self.turn_key = std.hash.Wyhash.hash(0, id);
+    }
+
+    fn sample(self: *TurnUsage, params: ?std.json.ObjectMap) ?core.TurnEvent {
+        const thread = getStr(params, "threadId");
+        if (thread.len > 0 and self.thread_id.len > 0 and !std.mem.eql(u8, thread, self.thread_id)) return null;
+        const usage = getObj(params, "tokenUsage") orelse return null;
+        const total = Tokens.parse(getObj(usage, "total"));
+        const last = Tokens.parse(getObj(usage, "last"));
+        // thread/resume can replay the preceding turn before turn/start is acknowledged.
+        // Even its "last" belongs to history. Only retain the cumulative baseline.
+        if (self.resumed and self.turn_key == null) {
+            if (total.total > 0) self.previous = total;
+            return null;
+        }
+        const id = getStr(params, "turnId");
+        if (self.turn_key) |key| {
+            if (id.len > 0 and std.hash.Wyhash.hash(0, id) != key) return null;
+        }
+        var step = last;
+        if (total.total > 0) {
+            if (self.previous) |previous| {
+                if (std.meta.eql(total, previous)) return null;
+                step = total.delta(previous, last);
+            } else if (!self.resumed and self.spend.total == 0 and last.total == 0) {
+                step = total;
+            }
+            self.previous = total;
+        } else if (last.total > 0) {
+            // A last-only report was counted directly. Don't count it again
+            // when the next cumulative sample arrives.
+            self.previous = null;
+        }
+        self.spend.add(step);
+        const window = getInt(usage, "modelContextWindow");
+        if (step.total == 0 and last.total == 0 and window <= 0) return null;
+        return .{
+            .kind = .usage,
+            .input_tokens = self.spend.input,
+            .output_tokens = self.spend.output,
+            .cache_read_tokens = self.spend.read,
+            .cache_write_tokens = self.spend.write,
+            .total_tokens = self.spend.total,
+            .cache_known = self.spend.total > 0,
+            .context_tokens = last.total,
+            .context_window = window,
+        };
+    }
+};
+
+pub const CodexAdapter = struct {
+    allocator: Allocator,
+    executable: []u8,
+    pool: core.ProcessPool,
+    approvals: core.ApprovalGate = .{},
+
+    pub fn init(a: Allocator, exe: []const u8) !CodexAdapter {
+        return .{
+            .allocator = a,
+            .executable = try a.dupe(u8, if (exe.len > 0) exe else "codex"),
+            .pool = .{ .allocator = a },
+        };
+    }
+
+    pub fn deinit(self: *CodexAdapter) void {
+        self.pool.deinit();
+        self.approvals.deinit(self.allocator);
+        self.allocator.free(self.executable);
+    }
+
+    /// Append a Codex `input` JSON array containing text + `localImage` items for image attachments
+    /// and path annotations for non-image files (matching Go `buildCodexTurnInputs`).
+    pub fn appendTurnInputArray(
+        a: Allocator,
+        rb: *shared.json_raw.RawBuilder,
+        prompt: []const u8,
+        attachments: []const core.OwnedAttachment,
+    ) !void {
+        var non_images: std.ArrayList(core.OwnedAttachment) = .empty;
+        defer non_images.deinit(a);
+        var image_paths: std.ArrayList([]const u8) = .empty;
+        defer image_paths.deinit(a);
+
+        for (attachments) |att| {
+            const p = std.mem.trim(u8, att.path, " \t\r\n");
+            if (p.len == 0) continue;
+            if (core.imageMimeFor(att.mime_type, p, att.name).len > 0) {
+                try image_paths.append(a, p);
+            } else {
+                try non_images.append(a, att);
+            }
+        }
+
+        const with_files = try core.appendAttachmentPathsAlloc(a, prompt, non_images.items);
+        defer a.free(with_files);
+        const body = if (std.mem.trim(u8, with_files, " \t\r\n").len == 0 and image_paths.items.len > 0)
+            "Please inspect the attached image(s)."
+        else
+            with_files;
+
+        try rb.beginArray(a);
+        var first = true;
+        if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+            if (!first) try rb.appendByte(a, ',') else first = false;
+            try rb.appendRaw(a, "{\"type\":\"text\",\"text\":");
+            try rb.appendQuoted(a, body);
+            try rb.appendByte(a, '}');
+        }
+        for (image_paths.items) |img_path| {
+            if (!first) try rb.appendByte(a, ',') else first = false;
+            try rb.appendRaw(a, "{\"type\":\"localImage\",\"path\":");
+            try rb.appendQuoted(a, img_path);
+            try rb.appendByte(a, '}');
+        }
+        try rb.endArray(a);
+    }
+
+    /// Encode a Codex native `turn/start` JSON-RPC 2.0 request.
+    pub fn buildTurnStartRequestAlloc(self: *const CodexAdapter, id: i64, thread_session: []const u8, req: core.TurnRequest) ![]u8 {
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(self.allocator);
+        var f = true;
+        try rb.beginObject(self.allocator);
+        try rb.fieldString(self.allocator, &f, "jsonrpc", "2.0");
+        try rb.fieldInt(self.allocator, &f, "id", id);
+        try rb.fieldString(self.allocator, &f, "method", "turn/start");
+        try rb.fieldKey(self.allocator, &f, "params");
+        var pf = true;
+        try rb.beginObject(self.allocator);
+        try rb.fieldString(self.allocator, &pf, "threadId", thread_session);
+        if (req.model.len > 0) try rb.fieldString(self.allocator, &pf, "model", req.model);
+        if (req.effort.len > 0) try rb.fieldString(self.allocator, &pf, "effort", req.effort);
+        try rb.fieldKey(self.allocator, &pf, "input");
+        try appendTurnInputArray(self.allocator, &rb, req.prompt, &.{});
+        try rb.endObject(self.allocator);
+        try rb.endObject(self.allocator);
+        return rb.buf.toOwnedSlice(self.allocator);
+    }
+
+    /// Parse a single Codex `app-server` JSON-RPC notification line and emit full-fidelity TurnEvents.
+    pub fn handleNotificationLine(self: *const CodexAdapter, line: []const u8, sink: core.TurnSink, tracker: *TurnUsage) !void {
+        const a = self.allocator;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const obj = parsed.value.object;
+        const method = if (obj.get("method")) |m| (if (m == .string) m.string else return) else return;
+        const params = if (obj.get("params")) |p| (if (p == .object) p.object else null) else null;
+
+        if (std.mem.eql(u8, method, "turn/started")) {
+            const thread = getStr(params, "threadId");
+            if (thread.len == 0 or tracker.thread_id.len == 0 or std.mem.eql(u8, thread, tracker.thread_id))
+                tracker.started(getStr(getObj(params, "turn"), "id"));
+        } else if (std.mem.eql(u8, method, "item/agentMessage/delta")) {
+            const delta = getStr(params, "delta");
+            if (delta.len > 0) sink.emit(.{ .kind = .text_delta, .id = getStr(params, "itemId"), .text = delta });
+        } else if (std.mem.eql(u8, method, "item/reasoning/summaryTextDelta") or std.mem.eql(u8, method, "item/reasoning/textDelta")) {
+            const delta = getStr(params, "delta");
+            if (delta.len > 0) sink.emit(.{ .kind = .reasoning_delta, .id = getStr(params, "itemId"), .text = delta });
+        } else if (std.mem.eql(u8, method, "item/reasoning/summaryPartAdded")) {
+            const idx = getInt(params, "summaryIndex");
+            const iid = getStr(params, "itemId");
+            if (iid.len > 0 and idx > 0) {
+                sink.emit(.{ .kind = .reasoning_delta, .id = iid, .text = "\n\n" });
+            }
+        } else if (std.mem.eql(u8, method, "item/plan/delta")) {
+            const delta = getStr(params, "delta");
+            const iid = getStr(params, "itemId");
+            if (iid.len > 0 and delta.len > 0) {
+                sink.emit(.{ .kind = .plan_update, .id = iid, .title = "Plan", .text = delta, .status = "inProgress", .replace = false });
+            }
+        } else if (std.mem.eql(u8, method, "turn/plan/updated")) {
+            if (params) |pm| {
+                const raw = std.json.Stringify.valueAlloc(a, std.json.Value{ .object = pm }, .{}) catch return;
+                defer a.free(raw);
+                sink.emit(.{ .kind = .plan_update, .id = "turn-plan", .title = "Plan", .text = raw, .status = "inProgress", .replace = true });
+            }
+        } else if (std.mem.eql(u8, method, "item/commandExecution/outputDelta") or std.mem.eql(u8, method, "item/fileChange/outputDelta")) {
+            const delta = getStr(params, "delta");
+            const iid = getStr(params, "itemId");
+            if (iid.len > 0 and delta.len > 0) {
+                sink.emit(.{ .kind = .tool_update, .id = iid, .text = delta, .status = "inProgress", .replace = false });
+            }
+        } else if (std.mem.eql(u8, method, "item/commandExecution/terminalInteraction")) {
+            const iid = getStr(params, "itemId");
+            const stdin_txt = std.mem.trim(u8, getStr(params, "stdin"), " \t\r\n");
+            if (iid.len > 0 and stdin_txt.len > 0) {
+                const msg = std.fmt.allocPrint(a, "\n> {s}\n", .{stdin_txt}) catch return;
+                defer a.free(msg);
+                sink.emit(.{ .kind = .tool_update, .id = iid, .text = msg, .status = "inProgress", .replace = false });
+            }
+        } else if (std.mem.eql(u8, method, "item/mcpToolCall/progress")) {
+            const iid = getStr(params, "itemId");
+            const msg_txt = std.mem.trim(u8, getStr(params, "message"), " \t\r\n");
+            if (iid.len > 0 and msg_txt.len > 0) {
+                const msg = std.fmt.allocPrint(a, "\n{s}", .{msg_txt}) catch return;
+                defer a.free(msg);
+                sink.emit(.{ .kind = .tool_update, .id = iid, .text = msg, .status = "inProgress", .replace = false });
+            }
+        } else if (std.mem.eql(u8, method, "item/fileChange/patchUpdated")) {
+            const iid = getStr(params, "itemId");
+            if (iid.len > 0) {
+                const formatted = formatFileChangesAlloc(a, if (params) |pm| pm.get("changes") else null) catch return;
+                defer a.free(formatted);
+                if (formatted.len > 0) {
+                    sink.emit(.{ .kind = .tool_update, .id = iid, .title = "File changes", .text = formatted, .status = "inProgress", .replace = true });
+                }
+            }
+        } else if (std.mem.eql(u8, method, "item/started") or std.mem.eql(u8, method, "item/completed")) {
+            const done = std.mem.eql(u8, method, "item/completed");
+            const item = getObj(params, "item") orelse return;
+            const iid = getStr(item, "id");
+            const kind = getStr(item, "type");
+            if (iid.len == 0) return;
+
+            if (std.mem.eql(u8, kind, "agentMessage")) {
+                if (done) {
+                    sink.emit(.{ .kind = .text_end, .id = iid, .text = getStr(item, "text"), .status = "completed" });
+                }
+                return;
+            }
+            if (std.mem.eql(u8, kind, "reasoning")) {
+                if (done) {
+                    const summary = extractReasoningTextAlloc(a, item) catch &.{};
+                    defer if (summary.len > 0) a.free(summary);
+                    sink.emit(.{ .kind = .reasoning_end, .id = iid, .text = summary, .status = "completed" });
+                }
+                return;
+            }
+            if (std.mem.eql(u8, kind, "plan")) {
+                const txt = getStr(item, "text");
+                sink.emit(.{
+                    .kind = .plan_update,
+                    .id = iid,
+                    .title = "Plan",
+                    .text = txt,
+                    .status = if (done) "completed" else "inProgress",
+                    .replace = txt.len > 0,
+                });
+                return;
+            }
+
+            const raw_status = getStr(item, "status");
+            const ev_kind: core.TurnEventKind = if (done) .tool_end else .tool_start;
+            const status: []const u8 = if (raw_status.len > 0)
+                raw_status
+            else if (done)
+                "completed"
+            else
+                "inProgress";
+
+            if (std.mem.eql(u8, kind, "commandExecution")) {
+                const cmd = std.mem.trim(u8, getStr(item, "command"), " \t\r\n");
+                const title_buf = if (cmd.len > 0)
+                    std.fmt.allocPrint(a, "Shell · {s}", .{cmd}) catch null
+                else
+                    null;
+                defer if (title_buf) |tb| a.free(tb);
+                const title: []const u8 = title_buf orelse "Shell";
+                const out = getStr(item, "aggregatedOutput");
+                const exit_code = getOptI32(item, "exitCode");
+                sink.emit(.{
+                    .kind = ev_kind,
+                    .id = iid,
+                    .title = title,
+                    .text = out,
+                    .status = status,
+                    .replace = out.len > 0,
+                    .exit_code = exit_code,
+                });
+            } else if (std.mem.eql(u8, kind, "fileChange")) {
+                const diff_txt = formatFileChangesAlloc(a, item.get("changes")) catch &.{};
+                defer if (diff_txt.len > 0) a.free(diff_txt);
+                sink.emit(.{
+                    .kind = ev_kind,
+                    .id = iid,
+                    .title = "File changes",
+                    .text = diff_txt,
+                    .status = status,
+                    .replace = diff_txt.len > 0,
+                });
+            } else if (std.mem.eql(u8, kind, "mcpToolCall")) {
+                const srv = getStr(item, "server");
+                const tool = getStr(item, "tool");
+                const title_buf = if (srv.len > 0 and tool.len > 0)
+                    std.fmt.allocPrint(a, "{s} / {s}", .{ srv, tool }) catch null
+                else
+                    null;
+                defer if (title_buf) |tb| a.free(tb);
+                const title: []const u8 = title_buf orelse (if (tool.len > 0) tool else if (srv.len > 0) srv else "MCP");
+                const body = joinRawJsonPartsAlloc(a, &.{ item.get("arguments"), item.get("result"), item.get("error") }) catch &.{};
+                defer if (body.len > 0) a.free(body);
+                sink.emit(.{
+                    .kind = ev_kind,
+                    .id = iid,
+                    .title = title,
+                    .text = body,
+                    .status = status,
+                    .replace = body.len > 0,
+                });
+            } else if (std.mem.eql(u8, kind, "webSearch")) {
+                const q = getStr(item, "query");
+                const body = if (q.len > 0)
+                    a.dupe(u8, q) catch &.{}
+                else
+                    joinRawJsonPartsAlloc(a, &.{ item.get("action"), item.get("results") }) catch &.{};
+                defer if (body.len > 0) a.free(body);
+                sink.emit(.{
+                    .kind = ev_kind,
+                    .id = iid,
+                    .title = "Web search",
+                    .text = body,
+                    .status = status,
+                    .replace = body.len > 0,
+                });
+            } else if (std.mem.eql(u8, kind, "dynamicToolCall") or
+                std.mem.eql(u8, kind, "functionCallOutput") or
+                std.mem.eql(u8, kind, "imageView") or
+                std.mem.eql(u8, kind, "imageGeneration") or
+                std.mem.eql(u8, kind, "collabAgentToolCall") or
+                std.mem.eql(u8, kind, "subAgentActivity"))
+            {
+                const tool_name = getStr(item, "tool");
+                const name = getStr(item, "name");
+                const path_s = getStr(item, "path");
+                const title_buf = if (std.mem.eql(u8, kind, "collabAgentToolCall"))
+                    std.fmt.allocPrint(a, "collab:{s}", .{if (tool_name.len > 0) tool_name else "spawnAgent"}) catch null
+                else if (std.mem.eql(u8, kind, "imageView") and path_s.len > 0)
+                    std.fmt.allocPrint(a, "Image · {s}", .{path_s}) catch null
+                else
+                    null;
+                defer if (title_buf) |tb| a.free(tb);
+                const title: []const u8 = title_buf orelse (if (tool_name.len > 0) tool_name else if (name.len > 0) name else kind);
+                // Collaboration items keep the task, receiver IDs and per-agent
+                // states beside the arguments. Wait results use those IDs to
+                // finish the original delegation, including after a replay.
+                const body = if (std.mem.eql(u8, kind, "collabAgentToolCall") or std.mem.eql(u8, kind, "subAgentActivity"))
+                    try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = item }, .{})
+                else
+                    joinRawJsonPartsAlloc(a, &.{ item.get("arguments"), item.get("output"), item.get("contentItems"), item.get("result"), item.get("error") }) catch &.{};
+                defer if (body.len > 0) a.free(body);
+                sink.emit(.{
+                    .kind = ev_kind,
+                    .id = iid,
+                    .title = title,
+                    .text = if (body.len > 0) body else path_s,
+                    .status = status,
+                    .replace = body.len > 0 or path_s.len > 0,
+                });
+            }
+        } else if (std.mem.eql(u8, method, "item/commandExecution/requestApproval") or std.mem.eql(u8, method, "item/fileChange/requestApproval")) {
+            sink.emit(.{ .kind = .approval_request, .id = getStr(params, "itemId"), .title = method, .text = getStr(params, "command") });
+        } else if (std.mem.eql(u8, method, "thread/tokenUsage/updated")) {
+            if (tracker.sample(params)) |ev| sink.emit(ev);
+        } else if (std.mem.eql(u8, method, "turn/completed")) {
+            const turn = getObj(params, "turn");
+            const status = getStr(turn, "status");
+            if (std.mem.eql(u8, status, "failed")) {
+                const emsg = getStr(getObj(turn, "error"), "message");
+                sink.emit(.{ .kind = .failed, .status = status, .text = if (emsg.len > 0) emsg else "Codex reported a failed turn." });
+            } else if (std.mem.eql(u8, status, "interrupted")) {
+                sink.emit(.{ .kind = .failed, .status = status, .text = "Codex confirmed interruption." });
+            } else {
+                sink.emit(.{ .kind = .completed, .status = status });
+            }
+        }
+    }
+};
+
+fn formatFileChangesAlloc(a: Allocator, val_opt: ?std.json.Value) ![]u8 {
+    const val = val_opt orelse return &.{};
+    if (val != .array or val.array.items.len == 0) return &.{};
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (val.array.items) |ch| {
+        if (ch != .object) continue;
+        const path = getStr(ch.object, "path");
+        const diff = getStr(ch.object, "diff");
+        if (path.len == 0 and diff.len == 0) continue;
+        if (out.items.len > 0) try out.appendSlice(a, "\n\n");
+        if (path.len > 0) {
+            try out.print(a, "--- a/{s}\n+++ b/{s}\n", .{ path, path });
+        }
+        if (diff.len > 0) try out.appendSlice(a, diff);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn extractReasoningTextAlloc(a: Allocator, item: std.json.ObjectMap) ![]u8 {
+    if (item.get("summary")) |sv| {
+        if (sv == .array and sv.array.items.len > 0) {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(a);
+            for (sv.array.items) |part| {
+                if (part == .string) {
+                    const t = std.mem.trim(u8, part.string, " \t\r\n");
+                    if (t.len == 0) continue;
+                    if (out.items.len > 0) try out.appendSlice(a, "\n\n");
+                    try out.appendSlice(a, t);
+                }
+            }
+            if (out.items.len > 0) return out.toOwnedSlice(a);
+            out.deinit(a);
+        }
+    }
+    if (item.get("content")) |cv| {
+        if (cv == .array and cv.array.items.len > 0) {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(a);
+            for (cv.array.items) |part| {
+                const s: []const u8 = if (part == .string)
+                    part.string
+                else if (part == .object)
+                    getStr(part.object, "text")
+                else
+                    "";
+                const t = std.mem.trim(u8, s, " \t\r\n");
+                if (t.len == 0) continue;
+                if (out.items.len > 0) try out.appendSlice(a, "\n\n");
+                try out.appendSlice(a, t);
+            }
+            if (out.items.len > 0) return out.toOwnedSlice(a);
+            out.deinit(a);
+        } else if (cv == .string and cv.string.len > 0) {
+            return a.dupe(u8, cv.string);
+        }
+    }
+    const txt = getStr(item, "text");
+    if (txt.len > 0) return a.dupe(u8, txt);
+    return &.{};
+}
+
+fn joinRawJsonPartsAlloc(a: Allocator, parts: []const ?std.json.Value) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (parts) |opt| {
+        const v = opt orelse continue;
+        if (v == .null) continue;
+        const s: []u8 = if (v == .string)
+            try a.dupe(u8, std.mem.trim(u8, v.string, " \t\r\n"))
+        else
+            try std.json.Stringify.valueAlloc(a, v, .{});
+        defer a.free(s);
+        if (s.len == 0 or std.mem.eql(u8, s, "null") or std.mem.eql(u8, s, "{}") or std.mem.eql(u8, s, "[]")) continue;
+        if (out.items.len > 0) try out.append(a, '\n');
+        try out.appendSlice(a, s);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn getObj(m: ?std.json.ObjectMap, k: []const u8) ?std.json.ObjectMap {
+    const map = m orelse return null;
+    const v = map.get(k) orelse return null;
+    return if (v == .object) v.object else null;
+}
+fn getStr(m: ?std.json.ObjectMap, k: []const u8) []const u8 {
+    const map = m orelse return "";
+    const v = map.get(k) orelse return "";
+    return if (v == .string) v.string else "";
+}
+fn getInt(m: ?std.json.ObjectMap, k: []const u8) i64 {
+    const map = m orelse return 0;
+    const v = map.get(k) orelse return 0;
+    return if (v == .integer) v.integer else 0;
+}
+fn getOptI32(m: ?std.json.ObjectMap, k: []const u8) ?i32 {
+    const map = m orelse return null;
+    const v = map.get(k) orelse return null;
+    return if (v == .integer) @intCast(std.math.clamp(v.integer, std.math.minInt(i32), std.math.maxInt(i32))) else null;
+}
+
+test "Codex native JSON-RPC protocol parses text, reasoning, tool details, usage, and turn completion" {
+    const a = std.testing.allocator;
+    var adapter = try CodexAdapter.init(a, "codex");
+    defer adapter.deinit();
+
+    const req = try adapter.buildTurnStartRequestAlloc(7, "thr-9", .{
+        .thread_id = "t1",
+        .run_id = "r1",
+        .prompt = "fix bug",
+        .cwd = "/repo",
+        .model = "gpt-5.4",
+        .effort = "high",
+    });
+    defer a.free(req);
+    try std.testing.expect(std.mem.indexOf(u8, req, "\"method\":\"turn/start\"") != null);
+
+    const Rec = struct {
+        texts: usize = 0,
+        text_ends: usize = 0,
+        reasons: usize = 0,
+        tools: usize = 0,
+        shell_title_ok: bool = false,
+        shell_out_ok: bool = false,
+        exit_ok: bool = false,
+        done: bool = false,
+        tokens: i64 = 0,
+    };
+    var rec: Rec = .{};
+    const sink: core.TurnSink = .{
+        .ctx = &rec,
+        .emit_fn = struct {
+            fn f(ctx: *anyopaque, ev: core.TurnEvent) void {
+                const r: *Rec = @ptrCast(@alignCast(ctx));
+                switch (ev.kind) {
+                    .text_delta => r.texts += 1,
+                    .text_end => r.text_ends += 1,
+                    .reasoning_delta => r.reasons += 1,
+                    .tool_start => {
+                        r.tools += 1;
+                        if (std.mem.eql(u8, ev.title, "Shell · ls -la")) r.shell_title_ok = true;
+                    },
+                    .tool_end => {
+                        r.tools += 1;
+                        if (std.mem.indexOf(u8, ev.text, "README.md") != null) r.shell_out_ok = true;
+                        if (ev.exit_code != null and ev.exit_code.? == 0) r.exit_ok = true;
+                    },
+                    .usage => r.tokens = ev.input_tokens + ev.cache_read_tokens + ev.output_tokens,
+                    .completed => r.done = true,
+                    else => {},
+                }
+            }
+        }.f,
+    };
+
+    var tracker: TurnUsage = .{};
+    try adapter.handleNotificationLine("{\"method\":\"item/reasoning/summaryTextDelta\",\"params\":{\"itemId\":\"1\",\"delta\":\"think\"}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"2\",\"delta\":\"hello\"}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"2\",\"type\":\"agentMessage\",\"text\":\"hello\"}}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"item/started\",\"params\":{\"item\":{\"id\":\"3\",\"type\":\"commandExecution\",\"command\":\"ls -la\"}}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"3\",\"type\":\"commandExecution\",\"command\":\"ls -la\",\"aggregatedOutput\":\"README.md\\n\",\"exitCode\":0,\"status\":\"completed\"}}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"last\":{\"inputTokens\":100,\"cachedInputTokens\":20,\"outputTokens\":50}}}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}", sink, &tracker);
+
+    try std.testing.expectEqual(@as(usize, 1), rec.texts);
+    try std.testing.expectEqual(@as(usize, 1), rec.text_ends);
+    try std.testing.expectEqual(@as(usize, 1), rec.reasons);
+    try std.testing.expectEqual(@as(usize, 2), rec.tools);
+    try std.testing.expect(rec.shell_title_ok and rec.shell_out_ok and rec.exit_ok);
+    try std.testing.expectEqual(@as(i64, 150), rec.tokens);
+    try std.testing.expect(rec.done);
+}
+
+test "Codex collaboration keeps the receiver, prompt and wait result across tool boundaries" {
+    var adapter = try CodexAdapter.init(std.testing.allocator, "codex");
+    defer adapter.deinit();
+    var tracker: TurnUsage = .{};
+    const Recorder = struct {
+        spawn: bool = false,
+        wait: bool = false,
+
+        fn emit(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.kind != .tool_end or !ev.replace) return;
+            const parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, ev.text, .{}) catch return;
+            defer parsed.deinit();
+            const item = parsed.value.object;
+            if (std.mem.eql(u8, ev.title, "collab:spawnAgent")) {
+                const ids = item.get("receiverThreadIds") orelse return;
+                r.spawn = std.mem.eql(u8, getStr(item, "prompt"), "Review docs") and std.mem.eql(u8, ids.array.items[0].string, "child");
+            } else if (std.mem.eql(u8, ev.title, "collab:wait")) {
+                const state = getObj(getObj(item, "agentsStates"), "child");
+                r.wait = std.mem.eql(u8, getStr(state, "message"), "OK");
+            }
+        }
+    };
+    var rec: Recorder = .{};
+    const sink = core.TurnSink{ .ctx = &rec, .emit_fn = Recorder.emit };
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"item":{"id":"s","type":"collabAgentToolCall","tool":"spawnAgent","receiverThreadIds":["child"],"prompt":"Review docs","status":"completed"}}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"item":{"id":"w","type":"collabAgentToolCall","tool":"wait","agentsStates":{"child":{"status":"completed","message":"OK"}}}}}
+    , sink, &tracker);
+    try std.testing.expect(rec.spawn and rec.wait);
+}
+
+test "Codex resume replay, duplicates and other turns do not inflate this turn's output" {
+    var adapter = try CodexAdapter.init(std.testing.allocator, "codex");
+    defer adapter.deinit();
+    const Recorder = struct {
+        n: usize = 0,
+        usage: core.TurnEvent = .{ .kind = .usage },
+
+        fn record(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.kind != .usage) return;
+            r.usage = ev;
+            r.n += 1;
+        }
+    };
+    var r: Recorder = .{};
+    const sink = core.TurnSink{ .ctx = &r, .emit_fn = Recorder.record };
+    var tracker: TurnUsage = .{ .resumed = true, .thread_id = "t" };
+    const old =
+        \\{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"old","tokenUsage":{"total":{"inputTokens":57761597,"cachedInputTokens":57017472,"outputTokens":149352},"last":{"outputTokens":93}}}}
+    ;
+    try adapter.handleNotificationLine(old, sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"turn/started","params":{"threadId":"t","turn":{"id":"new"}}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(old, sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"thread/tokenUsage/updated","params":{"threadId":"another","turnId":"new","tokenUsage":{"total":{"outputTokens":999999},"last":{"outputTokens":10}}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(0, r.n);
+    const next =
+        \\{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"new","tokenUsage":{"total":{"inputTokens":57762597,"cachedInputTokens":57018272,"outputTokens":150758},"last":{"inputTokens":500,"outputTokens":700},"modelContextWindow":272000}}}
+    ;
+    try adapter.handleNotificationLine(next, sink, &tracker);
+    try adapter.handleNotificationLine(next, sink, &tracker);
+    try std.testing.expectEqual(1, r.n);
+    try std.testing.expectEqual(1406, r.usage.output_tokens);
+    try std.testing.expectEqual(200, r.usage.input_tokens);
+    try std.testing.expectEqual(800, r.usage.cache_read_tokens);
+    try std.testing.expectEqual(2406, r.usage.total_tokens);
+    try std.testing.expectEqual(1200, r.usage.context_tokens);
+    try std.testing.expectEqual(272000, r.usage.context_window);
+    try adapter.handleNotificationLine(
+        \\{"method":"thread/tokenUsage/updated","params":{"turnId":"new","tokenUsage":{"total":{"inputTokens":57762697,"cachedInputTokens":57018272,"outputTokens":150800},"last":{"inputTokens":100,"outputTokens":42}}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(1448, r.usage.output_tokens);
+    try std.testing.expectEqual(142, r.usage.context_tokens);
+}
+
+test "Codex without a resume baseline counts only last, survives resets and handles partial reports" {
+    const Fixture = struct {
+        fn sample(t: *TurnUsage, raw: []const u8) !?core.TurnEvent {
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+            defer parsed.deinit();
+            return t.sample(parsed.value.object);
+        }
+    };
+    var tracker = TurnUsage{ .resumed = true };
+    tracker.started("new");
+    const first = (try Fixture.sample(&tracker,
+        \\{"tokenUsage":{"total":{"outputTokens":149352},"last":{"inputTokens":200,"cachedInputTokens":130,"outputTokens":25}}}
+    )).?;
+    try std.testing.expectEqual(25, first.output_tokens);
+    try std.testing.expectEqual(70, first.input_tokens);
+    const reset = (try Fixture.sample(&tracker,
+        \\{"tokenUsage":{"total":{"outputTokens":4},"last":{"outputTokens":4,"reasoningOutputTokens":2}}}
+    )).?;
+    try std.testing.expectEqual(29, reset.output_tokens);
+    const partial = (try Fixture.sample(&tracker,
+        \\{"tokenUsage":{"last":{"outputTokens":3}}}
+    )).?;
+    try std.testing.expectEqual(32, partial.output_tokens);
+    const resumed = (try Fixture.sample(&tracker,
+        \\{"tokenUsage":{"total":{"outputTokens":13},"last":{"outputTokens":6}}}
+    )).?;
+    try std.testing.expectEqual(38, resumed.output_tokens);
+    var no_last = TurnUsage{ .resumed = true };
+    no_last.started("new");
+    const total_only =
+        \\{"tokenUsage":{"total":{"outputTokens":134754}}}
+    ;
+    try std.testing.expect(try Fixture.sample(&no_last, total_only) == null);
+    try std.testing.expectEqual(10, (try Fixture.sample(&no_last,
+        \\{"tokenUsage":{"total":{"outputTokens":134764}}}
+    )).?.output_tokens);
+    var fresh: TurnUsage = .{};
+    try std.testing.expectEqual(134754, (try Fixture.sample(&fresh, total_only)).?.output_tokens);
+}

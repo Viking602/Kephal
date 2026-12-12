@@ -1,0 +1,677 @@
+[
+  {
+    "ID": "openai",
+    "Name": "OpenAI",
+    "Category": "openai",
+    "API": "openai-responses",
+    "BaseURL": "https://api.openai.com/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "gpt-5.4",
+        "name": "GPT-5.4",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "context_window": 400000,
+        "max_tokens": 32768,
+        "input_images": true
+      },
+      {
+        "id": "gpt-5.3-codex",
+        "name": "GPT-5.3 Codex",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "context_window": 400000,
+        "max_tokens": 32768,
+        "input_images": true
+      }
+    ],
+    "KeyPlaceholder": "sk-..."
+  },
+  {
+    "ID": "anthropic-compat",
+    "Name": "Anthropic",
+    "Category": "anthropic",
+    "API": "anthropic-messages",
+    "BaseURL": "https://api.anthropic.com",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "claude-sonnet-4-6",
+        "name": "Claude Sonnet 4.6",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "context_window": 200000,
+        "max_tokens": 16384,
+        "input_images": true
+      },
+      {
+        "id": "claude-opus-4-6",
+        "name": "Claude Opus 4.6",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "context_window": 200000,
+        "max_tokens": 16384,
+        "input_images": true
+      }
+    ],
+    "KeyPlaceholder": "sk-ant-..."
+  },
+  {
+    "ID": "opencode-go",
+    "Name": "OpenCode Go",
+    "Category": "openai",
+    "API": "multi",
+    "BaseURL": "https://opencode.ai/inference/go",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "kimi-k3.1-pro",
+        "name": "Kimi K3.1 Pro",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "context_window": 1048576,
+        "max_tokens": 1048576,
+        "input_images": true,
+        "native_endpoints": [
+          "/v1/chat/completions"
+        ]
+      },
+      {
+        "id": "glm-5.4",
+        "name": "GLM-5.4",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "context_window": 1000000,
+        "max_tokens": 131072,
+        "input_images": true,
+        "native_endpoints": [
+          "/v1/chat/completions"
+        ]
+      },
+      {
+        "id": "minimax-m4",
+        "name": "MiniMax M4",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "context_window": 1000000,
+        "max_tokens": 262144,
+        "input_images": true,
+        "native_endpoints": [
+          "/v1/chat/completions",
+          "/v1/messages"
+        ]
+      },
+      {
+        "id": "deepseek-v4.1-flash",
+        "name": "DeepSeek V4.1 Flash",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "context_window": 1000000,
+        "max_tokens": 384000,
+        "input_images": true,
+        "native_endpoints": [
+          "/v1/chat/completions"
+        ]
+      },
+      {
+        "id": "gpt-6-luna",
+        "name": "GPT-6 Luna",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "context_window": 1050000,
+        "max_tokens": 128000,
+        "input_images": true,
+        "native_endpoints": [
+          "/v1/responses"
+        ]
+      },
+      {
+        "id": "claude-haiku-5-5",
+        "name": "Claude Haiku 5.5",
+        "enabled": true,
+        "reasoning": true,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "context_window": 1000000,
+        "max_tokens": 128000,
+        "input_images": true,
+        "native_endpoints": [
+          "/v1/messages"
+        ]
+      }
+    ],
+    "KeyPlaceholder": "oc_sk_..."
+  },
+  {
+    "ID": "google",
+    "Name": "Google Gemini",
+    "Category": "openai",
+    "API": "google-generative-ai",
+    "BaseURL": "https://generativelanguage.googleapis.com/v1beta",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "gemini-2.5-pro",
+        "name": "Gemini 2.5 Pro",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 1000000,
+        "max_tokens": 65536,
+        "input_images": true
+      },
+      {
+        "id": "gemini-2.5-flash",
+        "name": "Gemini 2.5 Flash",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 1000000,
+        "max_tokens": 65536,
+        "input_images": true
+      }
+    ],
+    "KeyPlaceholder": "AIza..."
+  },
+  {
+    "ID": "deepseek",
+    "Name": "DeepSeek",
+    "Category": "openai",
+    "API": "multi",
+    "BaseURL": "https://api.deepseek.com/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "deepseek-chat",
+        "name": "DeepSeek V3",
+        "enabled": true,
+        "context_window": 128000,
+        "max_tokens": 8192
+      },
+      {
+        "id": "deepseek-reasoner",
+        "name": "DeepSeek R1",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 128000,
+        "max_tokens": 16384
+      }
+    ],
+    "KeyPlaceholder": "sk-..."
+  },
+  {
+    "ID": "openrouter",
+    "Name": "OpenRouter",
+    "Category": "openai",
+    "API": "multi",
+    "BaseURL": "https://openrouter.ai/api/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "openai/gpt-5.4",
+        "name": "GPT-5.4",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 400000,
+        "max_tokens": 32768,
+        "input_images": true
+      },
+      {
+        "id": "deepseek/deepseek-r1",
+        "name": "DeepSeek R1",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 128000,
+        "max_tokens": 16384
+      }
+    ],
+    "KeyPlaceholder": "sk-or-v1-..."
+  },
+  {
+    "ID": "zhipu",
+    "Name": "Zhipu GLM",
+    "Category": "openai",
+    "API": "multi",
+    "BaseURL": "https://open.bigmodel.cn/api/paas/v4",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "glm-4.7",
+        "name": "GLM-4.7",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 200000,
+        "max_tokens": 16384
+      }
+    ],
+    "KeyPlaceholder": "sk-..."
+  },
+  {
+    "ID": "kimi",
+    "Name": "Kimi Coding",
+    "Category": "openai",
+    "API": "multi",
+    "BaseURL": "https://api.kimi.com/coding/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "kimi-for-coding",
+        "name": "Kimi for Coding",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 256000,
+        "max_tokens": 32768
+      }
+    ],
+    "KeyPlaceholder": "sk-kimi-..."
+  },
+  {
+    "ID": "minimax",
+    "Name": "MiniMax",
+    "Category": "openai",
+    "API": "multi",
+    "BaseURL": "https://api.minimaxi.com/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "MiniMax-M2.5",
+        "name": "MiniMax M2.5",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 204800,
+        "max_tokens": 16384
+      }
+    ],
+    "KeyPlaceholder": "sk-..."
+  },
+  {
+    "ID": "qwen",
+    "Name": "Qwen (DashScope)",
+    "Category": "openai",
+    "API": "multi",
+    "BaseURL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "qwen3-coder-plus",
+        "name": "Qwen3 Coder Plus",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 256000,
+        "max_tokens": 16384
+      },
+      {
+        "id": "qwen-vl-max",
+        "name": "Qwen VL Max",
+        "enabled": true,
+        "context_window": 128000,
+        "max_tokens": 8192,
+        "input_images": true
+      }
+    ],
+    "KeyPlaceholder": "sk-..."
+  },
+  {
+    "ID": "volcengine",
+    "Name": "Volcengine Ark",
+    "Category": "openai",
+    "API": "openai-completions",
+    "BaseURL": "https://ark.cn-beijing.volces.com/api/v3",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "doubao-seed-1-6",
+        "name": "Doubao Seed 1.6",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 256000,
+        "max_tokens": 16384,
+        "input_images": true
+      }
+    ],
+    "KeyPlaceholder": "ark-..."
+  },
+  {
+    "ID": "siliconflow",
+    "Name": "SiliconFlow",
+    "Category": "openai",
+    "API": "multi",
+    "BaseURL": "https://api.siliconflow.cn/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "deepseek-ai/DeepSeek-V3",
+        "name": "DeepSeek V3",
+        "enabled": true,
+        "context_window": 128000,
+        "max_tokens": 8192
+      }
+    ],
+    "KeyPlaceholder": "sk-..."
+  },
+  {
+    "ID": "xai",
+    "Name": "xAI",
+    "Category": "openai",
+    "API": "openai-completions",
+    "BaseURL": "https://api.x.ai/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "grok-4",
+        "name": "Grok 4",
+        "enabled": true,
+        "reasoning": true,
+        "context_window": 256000,
+        "max_tokens": 16384,
+        "input_images": true
+      }
+    ],
+    "KeyPlaceholder": "xai-..."
+  },
+  {
+    "ID": "groq",
+    "Name": "Groq",
+    "Category": "openai",
+    "API": "openai-completions",
+    "BaseURL": "https://api.groq.com/openai/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "llama-3.3-70b-versatile",
+        "name": "Llama 3.3 70B",
+        "enabled": true,
+        "context_window": 128000,
+        "max_tokens": 8192
+      }
+    ],
+    "KeyPlaceholder": "gsk_..."
+  },
+  {
+    "ID": "mistral",
+    "Name": "Mistral",
+    "Category": "openai",
+    "API": "openai-completions",
+    "BaseURL": "https://api.mistral.ai/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "devstral-medium-latest",
+        "name": "Devstral Medium",
+        "enabled": true,
+        "context_window": 128000,
+        "max_tokens": 16384
+      }
+    ],
+    "KeyPlaceholder": "sk-..."
+  },
+  {
+    "ID": "ollama",
+    "Name": "Ollama (Local)",
+    "Category": "local",
+    "API": "openai-completions",
+    "BaseURL": "http://localhost:11434/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": [
+      {
+        "id": "qwen2.5-coder:32b",
+        "name": "Qwen 2.5 Coder 32B",
+        "enabled": true,
+        "context_window": 128000,
+        "max_tokens": 8192
+      }
+    ],
+    "KeyPlaceholder": "ollama"
+  },
+  {
+    "ID": "lmstudio",
+    "Name": "LM Studio (Local)",
+    "Category": "local",
+    "API": "openai-completions",
+    "BaseURL": "http://127.0.0.1:1234/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": null,
+    "KeyPlaceholder": "lm-studio"
+  },
+  {
+    "ID": "vllm",
+    "Name": "vLLM (Self-hosted)",
+    "Category": "local",
+    "API": "openai-completions",
+    "BaseURL": "http://127.0.0.1:8000/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": null,
+    "KeyPlaceholder": "EMPTY"
+  },
+  {
+    "ID": "newapi",
+    "Name": "New API / One API",
+    "Category": "gateway",
+    "API": "multi",
+    "BaseURL": "https://your-relay.example.com/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": null,
+    "KeyPlaceholder": "sk-..."
+  },
+  {
+    "ID": "magpie",
+    "Name": "Magpie (Local Gateway)",
+    "Category": "gateway",
+    "API": "magpie",
+    "BaseURL": "http://127.0.0.1:3425",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": null,
+    "KeyPlaceholder": "magpie (local) or sk-magpie-..."
+  },
+  {
+    "ID": "custom-anthropic",
+    "Name": "Custom Anthropic Compatible",
+    "Category": "local",
+    "API": "anthropic-messages",
+    "BaseURL": "https://api.example.com",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "claude",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": null,
+    "KeyPlaceholder": "sk-ant-..."
+  },
+  {
+    "ID": "custom-responses",
+    "Name": "Custom Codex Responses",
+    "Category": "local",
+    "API": "openai-responses",
+    "BaseURL": "https://api.example.com/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": null,
+    "KeyPlaceholder": "sk-..."
+  },
+  {
+    "ID": "custom",
+    "Name": "Custom OpenAI Compatible",
+    "Category": "local",
+    "API": "openai-completions",
+    "BaseURL": "https://api.example.com/v1",
+    "ProtocolURLs": null,
+    "DefaultAgents": [
+      "codex",
+      "pi",
+      "dim"
+    ],
+    "DefaultModels": null,
+    "KeyPlaceholder": "sk-..."
+  }
+]

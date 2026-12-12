@@ -1,0 +1,15 @@
+#pragma code_page(65001)
+#include <windows.h>
+
+1 24 "setup.manifest"
+
+// Compact progress window, sized in dialog units so it follows monitor DPI.
+100 DIALOGEX 0, 0, 265, 58
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_TOPMOST
+CAPTION "Kephal"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "", 108, 11, 10, 243, 21, SS_NOPREFIX | SS_ENDELLIPSIS
+    CONTROL "", 107, "msctls_progress32", WS_CHILD | WS_VISIBLE, 11, 36, 243, 12
+END

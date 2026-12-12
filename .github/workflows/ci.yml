@@ -1,0 +1,387 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect Changed Modules
+    runs-on: ubuntu-latest
+    outputs:
+      core: ${{ steps.filter.outputs.core }}
+      gui: ${{ steps.filter.outputs.gui }}
+      protocol: ${{ steps.filter.outputs.protocol }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute affected monorepo areas
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            {
+              echo "core=true"
+              echo "gui=true"
+              echo "protocol=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            CHANGED="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" || true)"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+              {
+                echo "core=true"
+                echo "gui=true"
+                echo "protocol=true"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED="$(git diff --name-only "$BEFORE" "$GITHUB_SHA" || true)"
+          fi
+
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          CORE="false"
+          GUI="false"
+          PROTOCOL="false"
+          if echo "$CHANGED" | grep -Eq '^(daemon/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)'; then
+            CORE="true"
+          fi
+          if echo "$CHANGED" | grep -Eq '^(gui/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)'; then
+            GUI="true"
+          fi
+          if echo "$CHANGED" | grep -Eq '^(protocol/|shared/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)'; then
+            PROTOCOL="true"
+          fi
+
+          {
+            echo "core=${CORE}"
+            echo "gui=${GUI}"
+            echo "protocol=${PROTOCOL}"
+          } >> "$GITHUB_OUTPUT"
+
+  core-zig-test:
+    name: Pure-Zig Daemon, Browser Engine & Shared Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install Linux daemon build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+
+      - name: Test shared, daemon, browser-engine, and installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd shared && zig build test)
+          (cd installer && zig build test)
+          (cd browser-engine && zig build test && zig build -Doptimize=ReleaseFast)
+          (cd daemon && zig build test && zig build -Doptimize=ReleaseFast)
+
+  gui-check:
+    name: Zig GUI Build & Unit Checks (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.gui == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install Linux native GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            pkg-config \
+            desktop-file-utils
+
+      - name: Install macOS native GUI build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install freetype harfbuzz molten-vk vulkan-headers
+
+      - name: Install Windows MSYS2 FreeType, HarfBuzz & Vulkan headers
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          # Use the runner image MSYS2 in C:\msys64; the build steps read C:\msys64\mingw64.
+          release: false
+          update: true
+          install: >-
+            mingw-w64-x86_64-freetype
+            mingw-w64-x86_64-harfbuzz
+            mingw-w64-x86_64-vulkan-headers
+            mingw-w64-x86_64-binutils
+
+      - name: Syntax check Zig sources (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in gui daemon browser-engine shared installer; do
+            while IFS= read -r -d '' file; do
+              zig ast-check "$file"
+            done < <(find "$dir/src" -name '*.zig' -print0)
+          done
+
+      - name: Build daemon and GUI (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            BREW_PREFIX="$(brew --prefix)"
+            ZUI_VULKAN_INCLUDE="$(brew --prefix vulkan-headers)/include"
+            flags=(--search-prefix "$BREW_PREFIX")
+          else
+            ZUI_VULKAN_INCLUDE=/usr/include
+          fi
+          export ZUI_VULKAN_INCLUDE
+          # The rich and desktop tests load the pinned libghostty-vt build.
+          KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
+          # The app IPC and desktop tests start this daemon.
+          (cd daemon && zig build -Doptimize=ReleaseSmall)
+          {
+            echo "ZUI_VULKAN_INCLUDE=$ZUI_VULKAN_INCLUDE"
+            echo "KEPHAL_GHOSTTY_VT_LIB=$KEPHAL_GHOSTTY_VT_LIB"
+            echo "KEPHAL_DAEMON_EXE=$GITHUB_WORKSPACE/daemon/zig-out/bin/kephal"
+            echo "GUI_ZIG_FLAGS=${flags[*]}"
+          } >> "$GITHUB_ENV"
+          cd gui
+          zig build gui -Doptimize=ReleaseSafe "${flags[@]}"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            zig test src/rich/image_decode.zig -lc -framework ImageIO -framework CoreGraphics -framework CoreFoundation
+          else
+            zig test src/rich/image_decode.zig -lc
+          fi
+
+      # One step per GUI test module (gui/build.zig moduleTestStep). Each step
+      # runs even when an earlier one failed, so one module cannot hide another.
+      - name: GUI tests vk (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-vk "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests core (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-core "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests rich (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-rich "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests app (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-app "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests platform (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-platform "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests workbench (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-workbench "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests settings (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-settings "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests workspace (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-workspace "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests studio (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-studio "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests ui (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-ui "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: GUI tests desktop (Linux / macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: gui
+        run: |
+          read -ra flags <<< "$GUI_ZIG_FLAGS"
+          zig build test-desktop "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+
+      - name: Check Linux packaging scripts
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n packaging/linux/package-linux.sh
+          bash -n scripts/build-gui-linux.sh
+          bash -n scripts/fetch-ghostty-vt.sh
+          desktop-file-validate packaging/linux/kephal.desktop
+
+      - name: Build GUI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mingw = 'C:\msys64\mingw64'
+          $env:PATH = "$mingw\bin;$env:PATH"
+          if (-not (Test-Path "$mingw\bin\libfreetype.dll") -and (Test-Path "$mingw\bin\libfreetype-6.dll")) {
+            Copy-Item "$mingw\bin\libfreetype-6.dll" "$mingw\bin\libfreetype.dll" -Force
+          }
+          & pwsh -File scripts/build-gui-windows.ps1 `
+            -FreeTypePrefix $mingw `
+            -HarfBuzzPrefix $mingw `
+            -VulkanInclude "$mingw\include" `
+            -GuiOnly
+          if ($LASTEXITCODE -ne 0) { throw "Windows GUI build failed" }
+          Test-Path -LiteralPath "bin\kephal-gui.exe"
+          if (-not (Test-Path -LiteralPath "bin\ghostty-vt.dll")) { throw "ghostty-vt.dll is missing beside kephal-gui.exe" }
+
+  protocol-contract:
+    name: Protocol Golden Fixture Contract (Pure Zig)
+    needs: changes
+    if: needs.changes.outputs.protocol == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Validate JSON fixture syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          for fixture in protocol/rpc-fixtures/*.json; do
+            echo "Validating JSON syntax: $fixture"
+            python3 -m json.tool "$fixture" >/dev/null
+          done
+
+      - name: Verify Zig GUI protocol schemas match fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_TEST="$(mktemp /tmp/protocol-contract-XXXXXX.zig)"
+          trap 'rm -f "$TMP_TEST"' EXIT
+          cat > "$TMP_TEST" <<'ZIGTEST'
+          const std = @import("std");
+          const protocol = @import("protocol");
+
+          test "golden fixtures decode cleanly into Zig protocol structs" {
+              const a = std.testing.allocator;
+
+              const ci = try protocol.parse(protocol.ConnectInfo, a, @embedFile("connect_info"));
+              defer ci.deinit();
+              try std.testing.expectEqualStrings("kephal", ci.value.Backend);
+              try std.testing.expect(ci.value.Version.len > 0);
+              try std.testing.expect(ci.value.BuildID.len > 0);
+
+              const upd = try protocol.parse(protocol.AppUpdateState, a, @embedFile("updater_status"));
+              defer upd.deinit();
+              try std.testing.expect(upd.value.check.update_available);
+              try std.testing.expect(upd.value.check.latest != null);
+              try std.testing.expectEqualStrings("0.3.0", upd.value.check.latest.?.version);
+              try std.testing.expectEqualStrings("downloading", upd.value.job.status);
+
+              const comp = try protocol.parse(protocol.ComputerState, a, @embedFile("computer_status"));
+              defer comp.deinit();
+              try std.testing.expect(comp.value.config.enabled);
+              try std.testing.expect(comp.value.status.installed);
+              try std.testing.expectEqualStrings("granted", comp.value.status.permission_state.accessibility);
+          }
+          ZIGTEST
+          zig test \
+            --dep protocol --dep connect_info --dep updater_status --dep computer_status \
+            -Mroot="$TMP_TEST" \
+            -Mprotocol=gui/src/app/protocol.zig \
+            -Mconnect_info=protocol/rpc-fixtures/connect_info.json \
+            -Mupdater_status=protocol/rpc-fixtures/updater_status.json \
+            -Mcomputer_status=protocol/rpc-fixtures/computer_status.json

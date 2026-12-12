@@ -1,0 +1,688 @@
+const std = @import("std");
+const b = @import("mod.zig");
+const w = b.w;
+const rect = b.rect;
+const Editor = b.core.editor_core.EditorCore;
+pub const height = 40;
+
+pub const State = struct {
+    buttons: [32]b.R = undefined,
+    count: usize = 0,
+    maximize_rect: ?b.R = null,
+    branch_open: bool = false,
+    branch_rect: b.R = .{},
+    branch_search: Editor,
+    branch_scroll: f32 = 0,
+    /// Menu of the mode control in the title bar.
+    mode_open: bool = false,
+
+    pub fn init(a: std.mem.Allocator) !State {
+        return .{ .branch_search = try Editor.init(a, .{ .multiline = false }) };
+    }
+    pub fn deinit(s: *State) void {
+        s.branch_search.deinit();
+    }
+    fn hit(s: *State, r: b.R) b.R {
+        if (s.count < s.buttons.len) {
+            s.buttons[s.count] = r;
+            s.count += 1;
+        }
+        return r;
+    }
+};
+
+fn maximized(c: *b.C) bool {
+    if (c.window) |window| return window.isMaximized();
+    return false;
+}
+
+fn topbarSoftPillColors(p: b.ui.theme.Palette) struct { bg: w.Color, hov: w.Color, proj_bd: w.Color } {
+    if (p.dark) {
+        return .{
+            .bg = b.ui.theme.rgba(255, 255, 255, 0.08),
+            .hov = b.ui.theme.rgba(255, 255, 255, 0.13),
+            .proj_bd = b.ui.theme.rgba(255, 255, 255, 0.16),
+        };
+    }
+    if (p.preset == .graphite) {
+        return .{
+            .bg = b.ui.theme.rgba(255, 255, 255, 0.36),
+            .hov = b.ui.theme.rgba(255, 255, 255, 0.58),
+            .proj_bd = b.ui.theme.rgba(255, 255, 255, 0.62),
+        };
+    }
+    return .{
+        .bg = b.ui.theme.rgba(255, 255, 255, 0.44),
+        .hov = b.ui.theme.rgba(255, 255, 255, 0.68),
+        .proj_bd = b.ui.theme.rgba(255, 255, 255, 0.70),
+    };
+}
+
+fn glassChoiceTrackColors(p: b.ui.theme.Palette) b.ui.glass.ChoiceTrack {
+    return b.ui.glass.choiceTrackColors(p);
+}
+
+fn monoTextWidth(c: *b.C, label: []const u8, px: f32, weight: w.FontWeight) !f32 {
+    var line = try c.text.layoutLines(c.temp(), label, .{ .px = px * c.scale, .weight = weight, .mono = true }, 0, .none, false);
+    defer line.deinit();
+    return @ceil(line.metrics.width / c.scale);
+}
+
+fn paintBrand(c: *b.C, x: f32, bar: b.R) !f32 {
+    var line = try c.text.layoutLines(c.temp(), "Kephal", .{ .px = 14 * c.scale, .weight = b.weight(660) }, 0, .none, false);
+    defer line.deinit();
+    for (line.cells.items, 0..) |*cell, i| cell.x -= 0.2 * c.scale * b.num(i);
+    try line.emitGlyphs(c.scene, x * c.scale, (bar.y + bar.h / 2) * c.scale - line.line_height / 2, c.palette.text);
+    return line.metrics.width / c.scale - 1;
+}
+
+fn projectChip(f: *b.Frame, r: b.R, label: []const u8, named: bool) !bool {
+    const c = f.c;
+    const soft = topbarSoftPillColors(c.palette);
+    const v: w.Interaction = if (named) .{} else try c.control(b.id("project.picker"), f.s.chrome.hit(r), true);
+    const fill: w.Color = if (named) @splat(0) else if (v.hovered) soft.hov else soft.bg;
+    const bd: w.Color = if (named) soft.proj_bd else if (v.focused and c.focus_visible) c.palette.focus else if (v.hovered) c.palette.border else @splat(0);
+    try c.border(r, 13, fill, bd, 1);
+    const side: f32 = if (named) 12 else 12.5;
+    try c.icon(if (named) .folder else .folder_plus, rect(r.x + 10, r.y + (r.h - side) / 2, side, side), c.palette.text_muted);
+    const offset = 10 + side + 5.5;
+    try c.labelWeight(rect(r.x + offset, r.y, @max(0, r.w - offset - 10), r.h), label, 12, b.weight(560), c.palette.text, false);
+    return v.clicked;
+}
+
+fn branchChip(f: *b.Frame, r: b.R, label: []const u8, open: bool) !bool {
+    const c = f.c;
+    const s = f.s;
+    const v = try c.control(b.id("branch.picker"), s.chrome.hit(r), true);
+    const soft = topbarSoftPillColors(c.palette);
+    const highlighted = v.hovered or open;
+    const fill = if (highlighted) soft.hov else soft.bg;
+    const bd: w.Color = if (v.focused and c.focus_visible)
+        c.palette.focus
+    else if (highlighted)
+        c.palette.border
+    else
+        .{ 0, 0, 0, 0 };
+    try c.border(r, 13, fill, bd, 1);
+    if (s.branches_loading and s.branch_head == null) {
+        try b.live_shimmer.paintSpinningLoader(f, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted, f.store.connected);
+    } else {
+        try c.icon(.git_branch, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted);
+    }
+    const trail: f32 = if (r.w >= 54) 22 else 8;
+    try c.labelStyled(rect(r.x + 27.5, r.y, @max(0, r.w - 27.5 - trail), r.h), label, .{
+        .px = 11.5,
+        .weight = b.weight(560),
+        .mono = true,
+        .color = c.palette.text,
+    });
+    if (r.w >= 54) try c.icon(.chevron_down, rect(r.right() - 19, r.y + (r.h - 10.5) / 2, 10.5, 10.5), c.palette.text_subtle);
+    if (v.hovered and !open and !v.focused) {
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.45) try w.tooltip(c, r, s.tr("Switch Git branch", "切换 Git 分支")) else c.scheduleWake(0.45 - elapsed);
+    }
+    return v.clicked;
+}
+
+fn dockToggleButton(c: *b.C, key: u64, r: b.R, icon: w.IconId, active: bool, tip: []const u8) !w.Interaction {
+    const v = try c.control(key, r, true);
+    const soft = topbarSoftPillColors(c.palette);
+    if (active or v.hovered) try c.box(r, 8, soft.bg);
+    if (v.focused and c.focus_visible) try c.border(r, 8, .{ 0, 0, 0, 0 }, c.palette.focus, 1.5);
+    const fg = if (active or v.hovered) c.palette.text else c.palette.text_muted;
+    try c.icon(icon, rect(r.x + (r.w - 15) / 2, r.y + (r.h - 15) / 2, 15, 15), fg);
+    if (v.hovered and !v.focused and tip.len > 0) {
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.5) try w.tooltip(c, r, tip) else c.scheduleWake(0.5 - elapsed);
+    }
+    return v;
+}
+
+fn badgeToneColor(pal: b.ui.theme.Palette, tone: []const u8) w.Color {
+    if (std.ascii.eqlIgnoreCase(tone, "success") or std.ascii.eqlIgnoreCase(tone, "ok")) return pal.ok_text;
+    if (std.ascii.eqlIgnoreCase(tone, "warning") or std.ascii.eqlIgnoreCase(tone, "warn")) return pal.wait_accent;
+    if (std.ascii.eqlIgnoreCase(tone, "danger") or std.ascii.eqlIgnoreCase(tone, "error")) return pal.fail_accent;
+    if (std.ascii.eqlIgnoreCase(tone, "info")) return pal.info;
+    if (std.ascii.eqlIgnoreCase(tone, "accent")) return pal.accent;
+    return pal.text_muted;
+}
+
+fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
+    const daemon = if (f.store.daemon) |d| d.value else b.p.ConnectInfo{};
+    if (!(f.store.connected and f.store.outdated_version and b.same(daemon.Backend, "kephal"))) return;
+    if (edge.* - 26 - 6 < min_x) return;
+
+    const c = f.c;
+    const s = f.s;
+    const p = c.palette;
+    const idle = daemon.ActiveJobs == 0 and daemon.ActiveRuns == 0 and daemon.ActiveDAGRuns == 0 and f.store.active_runs.len == 0;
+    const r = s.chrome.hit(rect(edge.* - 26, bar_y + 7, 26, 26));
+    const key = if (idle) b.id("restart") else b.id("restart.busy");
+    const v = try c.control(key, r, idle);
+    const hovered = v.hovered or c.hovered == key;
+    const ink = p.warning;
+    const bg = if (idle)
+        b.ui.theme.withAlpha(ink, if (hovered) 0.20 else 0.11)
+    else
+        b.ui.theme.withAlpha(p.surface, if (p.dark) 0.55 else 0.72);
+    const rim = if (idle)
+        b.ui.theme.withAlpha(ink, if (hovered) 0.48 else 0.30)
+    else
+        p.border_subtle;
+    try c.border(r, 8, bg, rim, 1);
+    if (v.focused and c.focus_visible) try c.border(r, 8, .{ 0, 0, 0, 0 }, p.focus, 1.5);
+    try c.icon(.refresh_cw, rect(r.x + (r.w - 14) / 2, r.y + (r.h - 14) / 2, 14, 14), if (idle) ink else p.text_muted);
+
+    // Compact amber notification dot at the top-right corner of the icon button.
+    const dot_r = rect(r.right() - 6.5, r.y + 3, 5.5, 5.5);
+    try c.box(dot_r.inset(.all(-1)), 3.75, if (p.dark) p.panel_opaque else p.surface_raised);
+    try c.box(dot_r, 2.75, ink);
+
+    if (hovered and !v.focused) {
+        const tip = if (idle)
+            s.tr("Newer backend available · Click to restart", "有新版本后端可用 · 点击重启后端")
+        else
+            s.tr("Newer backend available · Restart after active tasks finish", "有新版本后端可用 · 当前任务结束后可重启");
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.35) try w.tooltip(c, r, tip) else c.scheduleWake(0.35 - elapsed);
+    }
+    if (v.clicked and idle) try f.emit(.restart_daemon);
+    edge.* = r.x - 6;
+}
+
+fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
+    const upd = f.s.update_state orelse return;
+    const job = upd.job;
+    const downloading = b.same(job.status, "downloading") or b.same(job.status, "verifying") or b.same(job.status, "installing");
+    const ready = job.can_restart or b.same(job.status, "ready_to_restart") or b.same(job.status, "ready") or b.same(job.status, "restarting");
+    const downloaded = !ready and b.same(job.status, "downloaded");
+    const available = upd.check.update_available;
+    if (!downloading and !ready and !downloaded and !available) return;
+
+    const c = f.c;
+    const s = f.s;
+    const p = c.palette;
+    const pct: u32 = @intFromFloat(std.math.clamp(@round(job.progress * 100.0), 0, 100));
+    const label = if (downloading)
+        try std.fmt.allocPrint(c.temp(), "{s} {d}%", .{ s.tr("Updating", "更新中"), pct })
+    else if (ready)
+        s.tr("Restart to update", "重启以更新")
+    else if (downloaded)
+        s.tr("Open installer", "打开安装包")
+    else if (upd.check.latest) |rel| blk: {
+        const raw_ver = b.fallback(rel.version, rel.tag_name);
+        const clean_ver = std.mem.trimStart(u8, raw_ver, "vV");
+        break :blk if (clean_ver.len > 0) try std.fmt.allocPrint(c.temp(), "{s} v{s}", .{ s.tr("Update", "更新"), clean_ver }) else s.tr("Update available", "有新版本");
+    } else s.tr("Update available", "有新版本");
+
+    const width = @min(172, 30 + try b.textWidth(c, label, 11.5, b.weight(600)));
+    if (edge.* - width - 6 < min_x) return;
+    const r = s.chrome.hit(rect(edge.* - width, bar_y + 6, width, 28));
+    const hit = try c.control(b.id("updater.pill"), r, true);
+    const ink = if (ready or downloaded) p.ok_text else p.accent;
+    const bg = if (hit.hovered) b.ui.theme.withAlpha(ink, 0.22) else b.ui.theme.withAlpha(ink, 0.13);
+    try c.border(r, 14, bg, b.ui.theme.withAlpha(ink, 0.36), 1);
+    const icon: w.IconId = if (ready) .rotate_cw else if (downloaded) .external_link else .arrow_up_circle;
+    try c.icon(icon, rect(r.x + 8.5, r.y + (r.h - 12.5) / 2, 12.5, 12.5), ink);
+    try b.composer.drawTnumLabel(c, rect(r.x + 25, r.y, @max(0, r.w - 33), r.h), label, 11.5, b.weight(600), false, ink);
+    if (hit.hovered and !hit.focused) {
+        const tip = if (ready)
+            s.tr("Restart Kephal to apply the downloaded update", "重启 Kephal 以应用已下载的更新")
+        else if (downloaded)
+            s.tr("Open the downloaded Kephal installer", "打开已下载的 Kephal 安装包")
+        else
+            s.tr("Click to download and install the latest Kephal update", "点击下载并安装最新版本 Kephal");
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.4) try w.tooltip(c, r, tip) else c.scheduleWake(0.4 - elapsed);
+    }
+    if (hit.clicked) try f.emit(.open_updater);
+    edge.* = r.x - 6;
+}
+
+fn paintPluginBadges(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
+    const c = f.c;
+    const s = f.s;
+    var i: usize = s.plugin_badges.len;
+    while (i > 0) {
+        i -= 1;
+        const badge = s.plugin_badges[i];
+        const text = if (badge.label.len > 0 and badge.value.len > 0)
+            try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ badge.label, badge.value })
+        else
+            b.fallback(badge.label, badge.value);
+        if (text.len == 0) continue;
+        const width = @min(152, 30 + try b.textWidth(c, text, 11, b.weight(580)));
+        if (edge.* - width - 6 < min_x) break;
+        const r = s.chrome.hit(rect(edge.* - width, bar_y + 7, width, 26));
+        const key = w.childId(b.id("plugin.badge"), i);
+        const clickable = badge.command.len > 0;
+        const hit = try c.control(key, r, clickable);
+        const ink = badgeToneColor(c.palette, badge.tone);
+        const bg = if (hit.hovered and clickable) b.ui.theme.withAlpha(ink, 0.18) else b.ui.theme.withAlpha(ink, 0.10);
+        const rim = if (hit.focused and c.focus_visible) c.palette.focus else b.ui.theme.withAlpha(ink, if (hit.hovered and clickable) 0.42 else 0.24);
+        try c.border(r, 8, bg, rim, 1);
+        try c.icon(.puzzle, rect(r.x + 8, r.y + (r.h - 11.5) / 2, 11.5, 11.5), ink);
+        try b.composer.drawTnumLabel(c, rect(r.x + 23, r.y, @max(0, r.w - 30), r.h), text, 11, b.weight(580), false, ink);
+        if (hit.hovered and badge.tooltip.len > 0) {
+            const elapsed = c.now - c.hover_since;
+            if (elapsed >= 0.4) try w.tooltip(c, r, badge.tooltip) else c.scheduleWake(0.4 - elapsed);
+        }
+        if (hit.clicked and clickable) {
+            try f.emit(.{ .invoke_plugin_command = .{ .plugin_id = badge.plugin_id, .command = badge.command } });
+        }
+        edge.* = r.x - 6;
+    }
+}
+
+fn branchPopoverContent(c: *b.C, r: b.R) !void {
+    const f = b.Frame.get(c);
+    const s = f.s;
+    const p = c.palette;
+    var y = r.y + 8;
+
+    const head = f.branchHead();
+
+    // Header: "Git branches · N" + Copy + Refresh (matching Go git_branch.go)
+    {
+        const hdr_r = rect(r.x + 10, y, r.w - 20, 24);
+        const hdr_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ s.tr("Git branches", "Git 分支"), s.branches.len });
+        try c.labelWeight(rect(hdr_r.x, hdr_r.y, @max(0, hdr_r.w - 52), hdr_r.h), hdr_lbl, 11.5, b.weight(600), p.text_muted, false);
+        const ref_r = rect(hdr_r.right() - 22, hdr_r.y + 1, 22, 22);
+        if ((try w.iconButton(c, b.id("branch.refresh"), ref_r, .refresh_cw, .{ .tooltip = s.tr("Refresh branches", "刷新分支"), .icon_size = 12.5 })).clicked) {
+            try f.emit(.{ .refresh_branches = .{ .thread_id = f.thread.ID, .project_id = f.project.ID } });
+        }
+        if (head.name.len > 0) {
+            const copy_r = rect(ref_r.x - 24, hdr_r.y + 1, 22, 22);
+            if ((try w.iconButton(c, b.id("branch.copy"), copy_r, .copy, .{ .tooltip = s.tr("Copy branch name", "复制分支名"), .icon_size = 12.5 })).clicked) {
+                try f.emit(.{ .copy_text = head.name });
+            }
+        }
+        y += 28;
+    }
+
+    const search_res = try b.searchField(c, b.id("branch.search"), rect(r.x + 8, y, r.w - 16, 30), &s.chrome.branch_search, s.tr("Filter or create branch…", "搜索或新建分支…"), false);
+    if (search_res.changed) s.chrome.branch_scroll = 0;
+    y += 36;
+
+    const query = std.mem.trim(u8, s.chrome.branch_search.text(), " \t\r\n");
+
+    if (s.branches_error.len > 0) {
+        const er = rect(r.x + 8, y, r.w - 16, 26);
+        try c.box(er, 7, p.danger_surface);
+        try c.label(er.inset(.symmetric(8, 0)), s.branches_error, 11.5, p.fail_accent, false);
+        y += 30;
+    }
+
+    if (s.branches_loading and s.branches.len == 0) {
+        try b.live_shimmer.paintSpinningLoader(f, rect(r.x + 14, y + 6, 14, 14), p.accent, s.chrome.branch_open and f.store.connected);
+        try c.label(rect(r.x + 34, y, r.w - 44, 26), s.tr("Loading branches…", "正在加载分支…"), 12, p.text_subtle, false);
+        return;
+    }
+
+    var local_exact = false;
+    var local_list: std.ArrayList(usize) = .empty;
+    var remote_list: std.ArrayList(usize) = .empty;
+    for (s.branches, 0..) |br, idx| {
+        if (!br.remote and b.same(br.name, query)) local_exact = true;
+        if (query.len > 0 and !b.contains(br.name, query)) continue;
+        if (br.remote) try remote_list.append(c.temp(), idx) else try local_list.append(c.temp(), idx);
+    }
+
+    const can_create = query.len > 0 and query[0] != '-' and !local_exact and std.mem.indexOfAny(u8, query, " \t\r\n") == null;
+    if (search_res.submitted) {
+        if (local_list.items.len + remote_list.items.len == 1) {
+            const only_bi = if (local_list.items.len == 1) local_list.items[0] else remote_list.items[0];
+            const br = s.branches[only_bi];
+            const is_cur = head.isCurrent(br);
+            const other_wt = !br.remote and br.worktree.len > 0 and !is_cur;
+            if (!other_wt) {
+                s.chrome.branch_open = false;
+                if (!is_cur) try f.emit(.{ .checkout_branch = .{ .thread_id = f.thread.ID, .project_id = f.project.ID, .branch = br.name, .remote = br.remote } });
+                c.requestFrame();
+                return;
+            }
+        }
+        if (can_create) {
+            s.chrome.branch_open = false;
+            try f.emit(.{ .create_branch = .{ .thread_id = f.thread.ID, .project_id = f.project.ID, .branch = try c.temp().dupe(u8, query) } });
+            return;
+        }
+    }
+
+    const footer_reserve: f32 = if (can_create) 44 else 8;
+    const list_r = rect(r.x, y, r.w, @max(0, r.bottom() - footer_reserve - y));
+    const row_step: f32 = 34;
+    const total_h: f32 = b.num(local_list.items.len) * row_step +
+        (if (remote_list.items.len > 0) @as(f32, 22) + b.num(remote_list.items.len) * row_step else 0);
+    const max_scroll = @max(0, total_h - list_r.h);
+    const scroll_id = b.id("branch.list.scroll");
+    if (list_r.contains(c.pointer)) {
+        for (c.events.items) |ev| {
+            if (ev.input == .scroll) {
+                s.chrome.branch_scroll = std.math.clamp(s.chrome.branch_scroll + ev.input.scroll.dy, 0, max_scroll);
+                c.requestFrame();
+            }
+        }
+    }
+    s.chrome.branch_scroll = std.math.clamp(s.chrome.branch_scroll, 0, max_scroll);
+
+    {
+        const prev_clip = c.layer.clip;
+        const prev_wheel = c.layer.wheel;
+        const clipped = list_r.intersect(prev_clip);
+        try c.scene.pushClip(c.pixels(clipped), 0);
+        c.layer.clip = clipped;
+        c.layer.wheel = scroll_id;
+        defer {
+            c.layer.clip = prev_clip;
+            c.layer.wheel = prev_wheel;
+            c.scene.popClip() catch unreachable;
+        }
+
+        var cy = list_r.y - s.chrome.branch_scroll;
+        for (local_list.items) |bi| {
+            const br = s.branches[bi];
+            const row_r = rect(r.x + 6, cy, r.w - 12, 32);
+            cy += row_step;
+            if (row_r.bottom() < list_r.y or row_r.y > list_r.bottom()) continue;
+            const is_cur = head.isCurrent(br);
+            const other_wt = !br.remote and br.worktree.len > 0 and !is_cur;
+            const hit = try c.control(w.childId(b.id("branch.opt"), bi), row_r, !other_wt);
+            if (is_cur or (hit.hovered and !other_wt)) {
+                try b.ui.glass.paintGlassRowHighlight(c, row_r, 8, if (is_cur) 1 else 0, 1);
+            }
+            const first_item = c.scene.items.items.len;
+            const first_clip = c.scene.clips.items.len;
+            try c.icon(.git_branch, rect(row_r.x + 8, row_r.y + 9.5, 13, 13), if (is_cur) p.accent else p.icon_muted);
+            const tag_w: f32 = if (other_wt) 84 else if (is_cur) 22 else 6;
+            try c.labelStyled(rect(row_r.x + 26, row_r.y, @max(0, row_r.w - 28 - tag_w), row_r.h), br.name, .{
+                .px = 12,
+                .mono = true,
+                .weight = if (is_cur) b.weight(620) else b.weight(500),
+                .color = if (other_wt) p.text_subtle else p.text,
+            });
+            if (other_wt) {
+                try c.labelStyled(rect(row_r.right() - 82, row_r.y, 76, row_r.h), s.tr("Other worktree", "其他工作树"), .{ .px = 10, .align_x = .right, .color = p.text_subtle });
+                c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, 0.55);
+            } else if (is_cur) {
+                try c.icon(.check, rect(row_r.right() - 20, row_r.y + 9.5, 13, 13), p.accent);
+            }
+            if (hit.clicked and !other_wt) {
+                s.chrome.branch_open = false;
+                if (!is_cur) try f.emit(.{ .checkout_branch = .{ .thread_id = f.thread.ID, .project_id = f.project.ID, .branch = br.name, .remote = false } });
+                c.requestFrame();
+                return;
+            }
+        }
+
+        if (remote_list.items.len > 0) {
+            if (cy + 20 >= list_r.y and cy <= list_r.bottom()) {
+                try c.labelWeight(rect(r.x + 12, cy + 2, r.w - 24, 18), s.tr("Remote branches", "远程分支"), 10.5, .medium, p.text_subtle, false);
+            }
+            cy += 22;
+            for (remote_list.items) |bi| {
+                const br = s.branches[bi];
+                const row_r = rect(r.x + 6, cy, r.w - 12, 32);
+                cy += row_step;
+                if (row_r.bottom() < list_r.y or row_r.y > list_r.bottom()) continue;
+                const hit = try c.control(w.childId(b.id("branch.opt"), bi), row_r, true);
+                if (hit.hovered) try b.ui.glass.paintGlassRowHighlight(c, row_r, 8, 0, 1);
+                try c.icon(.git_branch, rect(row_r.x + 8, row_r.y + 9.5, 13, 13), p.icon_muted);
+                try c.labelStyled(rect(row_r.x + 26, row_r.y, @max(0, row_r.w - 34), row_r.h), br.name, .{ .px = 12, .mono = true, .color = p.text_muted });
+                if (hit.clicked) {
+                    s.chrome.branch_open = false;
+                    try f.emit(.{ .checkout_branch = .{ .thread_id = f.thread.ID, .project_id = f.project.ID, .branch = br.name, .remote = true } });
+                    c.requestFrame();
+                    return;
+                }
+            }
+        }
+
+        if (local_list.items.len == 0 and remote_list.items.len == 0 and !can_create) {
+            try c.label(rect(r.x + 12, list_r.y + 6, r.w - 24, 24), s.tr("No matching branches", "无匹配分支"), 12, p.text_subtle, true);
+        }
+    }
+
+    if (can_create) {
+        const cr = rect(r.x + 8, r.bottom() - 36, r.w - 16, 30);
+        const hit = try c.control(b.id("branch.create"), cr, true);
+        try c.border(cr, 8, if (hit.hovered) b.ui.theme.withAlpha(p.accent, 0.20) else p.accent_surface, b.ui.theme.withAlpha(p.accent, 0.35), 1);
+        try c.icon(.plus, rect(cr.x + 8, cr.y + 8, 14, 14), p.accent);
+        const clbl = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ s.tr("Create & switch branch", "新建并切换分支"), query });
+        try c.labelWeight(rect(cr.x + 26, cr.y, @max(0, cr.w - 32), cr.h), clbl, 12, .medium, p.accent, false);
+        if (hit.clicked) {
+            s.chrome.branch_open = false;
+            try f.emit(.{ .create_branch = .{ .thread_id = f.thread.ID, .project_id = f.project.ID, .branch = try c.temp().dupe(u8, query) } });
+            c.requestFrame();
+        }
+    }
+}
+
+pub fn paintOverlays(f: *b.Frame) !void {
+    const s = f.s;
+    _ = try w.popover(f.c, b.id("branch.pop"), s.chrome.branch_rect, .{ .w = 304, .h = 330 }, &s.chrome.branch_open, branchPopoverContent);
+}
+
+fn workspaceTarget(f: *b.Frame) bool {
+    return f.s.mode == .chat;
+}
+
+const ModeRow = struct { icon: w.IconId, en: []const u8, zh: []const u8 };
+/// One row of the mode control for each `b.Surface`, in enum order.
+const mode_rows = std.enums.directEnumArray(b.Surface, ModeRow, 0, .{
+    .desktop = .{ .icon = .message_square, .en = "Desktop", .zh = "桌面" },
+    .cli = .{ .icon = .sparkles, .en = "TUI", .zh = "TUI" },
+    .terminal = .{ .icon = .terminal, .en = "Pure Terminal", .zh = "纯终端" },
+});
+
+/// Opens the mode menu. `Desktop.shortcut` calls it for Ctrl+Shift+M (Cmd+Shift+M on macOS) and
+/// consumes the key, so the chord does not reach the terminal or the composer.
+pub fn openModeMenu(s: *b.WorkbenchState) void {
+    s.chrome.mode_open = true;
+}
+
+/// Mode control: a chip that shows the current surface and opens a menu with one row for each surface.
+/// A row emits `.set_surface`.
+fn paintModeChip(f: *b.Frame, edge: *f32, bar: b.R) !void {
+    const c = f.c;
+    const s = f.s;
+    const current = mode_rows[@backingInt(s.surface)];
+    const label = s.tr(current.en, current.zh);
+    var live = false;
+    var live_ink = c.palette.success;
+    for (s.cli_tabs) |tab| if (tab.live and !tab.exited) {
+        live = true;
+        if (tab.program_status_color) |color| live_ink = color;
+    };
+    const dot_p = try c.tween(b.id("cli.live_dot"), if (s.surface.usesSessions() and live) 1.0 else 0.0, 0.20, .softEase);
+    const label_w = try b.textWidth(c, label, 11.5, b.weight(600));
+    const dot_w: f32 = if (dot_p > 0.01) 9.5 * dot_p else 0;
+    const width = 31 + label_w + dot_w + 31;
+    if (edge.* - width < bar.x + 14) return;
+    const r = s.chrome.hit(rect(edge.* - width, bar.y + (bar.h - 26) / 2, width, 26));
+    edge.* = r.x - 8;
+
+    const v = try c.control(b.id("mode.chip"), r, true);
+    var opened = false;
+    if (v.clicked) {
+        s.chrome.mode_open = !s.chrome.mode_open;
+        opened = s.chrome.mode_open;
+        c.requestFrame();
+    }
+    const soft = topbarSoftPillColors(c.palette);
+    const active = s.chrome.mode_open or v.hovered;
+    const bd: w.Color = if (v.focused and c.focus_visible) c.palette.focus else if (active) c.palette.border else @splat(0);
+    try c.border(r, 13, if (active) soft.hov else soft.bg, bd, 1);
+    try c.icon(current.icon, rect(r.x + 10, r.y + (r.h - 14) / 2, 14, 14), c.palette.text);
+    try c.labelWeight(rect(r.x + 31, r.y, label_w + 2, r.h), label, 11.5, b.weight(600), c.palette.text, false);
+    if (dot_w > 0) try c.box(rect(r.x + 31 + label_w + 4, r.y + (r.h - 5.5) / 2, 5.5, 5.5), 2.75, b.ui.theme.withAlpha(live_ink, live_ink[3] * dot_p));
+    try c.icon(.chevron_down, rect(r.right() - 19, r.y + (r.h - 10.5) / 2, 10.5, 10.5), c.palette.text_subtle);
+    if (v.hovered and !s.chrome.mode_open) {
+        const elapsed = c.now - c.hover_since;
+        const tip = if (@import("builtin").os.tag == .macos) s.tr("Switch mode (⇧⌘M)", "切换模式 (⇧⌘M)") else s.tr("Switch mode (Ctrl+Shift+M)", "切换模式 (Ctrl+Shift+M)");
+        if (elapsed >= 0.5) try w.tooltip(c, r, tip) else c.scheduleWake(0.5 - elapsed);
+    }
+
+    var items: [mode_rows.len]w.RichMenuItem = undefined;
+    for (mode_rows, &items) |row, *item| item.* = .{ .label = s.tr(row.en, row.zh), .icon = row.icon };
+    const picked = try w.richContextMenu(c, b.id("mode.menu"), r, &items, &s.chrome.mode_open, .{ .min_width = 188, .opened_this_frame = opened });
+    if (picked.changed and picked.index < items.len) {
+        const next = std.enums.values(b.Surface)[picked.index];
+        if (next != s.surface) try f.emit(.{ .set_surface = next });
+    }
+}
+
+pub fn paint(f: *b.Frame, view: b.R) !f32 {
+    const c = f.c;
+    const s = f.s;
+    const insets = if (c.window) |window| window.titlebarInsets() else b.ui.platform.TitlebarInsets{};
+    const insets_h: f32 = if (@hasField(@TypeOf(insets), "height")) insets.height else 0;
+    const bar_h: f32 = if (insets.left > 0 and insets_h > 0 and insets_h < height) insets_h else height;
+    const side_margin: f32 = if (insets.left > 0 and insets_h > 0 and insets_h < height) 0 else 10;
+    const top_margin: f32 = if (insets.left > 0 and insets_h > 0)
+        (if (insets_h < height) @as(f32, 0) else @max(2, (insets_h - height) / 2))
+    else
+        10;
+    const bar = rect(view.x + side_margin, view.y + top_margin, @max(0, view.w - 2 * side_margin), bar_h);
+    s.chrome.count = 0;
+    s.chrome.maximize_rect = null;
+    try b.ui.glass.paintIslandGlass(c, bar, 14, .toolbar);
+
+    var edge = if (!insets.native_window_controls)
+        bar.right() - 6
+    else if (insets.right > 0)
+        @min(bar.right() - 12, view.right() - insets.right - 8)
+    else
+        bar.right() - 12;
+
+    if (!insets.native_window_controls) {
+        const win_focused = if (c.window) |window| window.focused() else true;
+        const idle_fg = if (win_focused) c.palette.text_muted else b.ui.theme.withAlpha(c.palette.text_subtle, 0.72);
+        const cap_y = bar.y + (bar.h - 28) / 2;
+        inline for (.{ .{ "close", .window_close }, .{ "maximize", .maximize }, .{ "minimize", .minimize } }) |spec| {
+            edge -= 32;
+            const is_close = comptime b.same(spec[0], "close");
+            const is_max = comptime b.same(spec[0], "maximize");
+            const icon: w.IconId = if (is_max) (if (maximized(c)) .restore else .maximize) else spec[1];
+            const tip = switch (icon) {
+                .maximize => s.tr("Maximize", "最大化"),
+                .restore => s.tr("Restore", "向下还原"),
+                .minimize => s.tr("Minimize", "最小化"),
+                else => s.tr("Close", "关闭"),
+            };
+            const btn_rect = s.chrome.hit(rect(edge, cap_y, 32, 28));
+            if (is_max) s.chrome.maximize_rect = btn_rect;
+            const v = try c.control(b.id(spec[0]), btn_rect, true);
+            if (is_close) {
+                const hover_bg = if (v.pressed) b.ui.theme.withAlpha(b.ui.theme.hex(0xC42B1C), 0.84) else if (v.hovered) b.ui.theme.hex(0xC42B1C) else b.ui.theme.Color{ 0, 0, 0, 0 };
+                if (hover_bg[3] > 0) try c.box(btn_rect, 8, hover_bg);
+                if (v.focused and c.focus_visible) try c.border(btn_rect, 8, hover_bg, c.palette.focus, 1.5);
+                const fg = if (v.hovered or v.pressed) b.ui.theme.Color{ 1, 1, 1, 1 } else idle_fg;
+                try c.icon(.window_close, rect(btn_rect.x + 10.25, btn_rect.y + 8.25, 11.5, 11.5), fg);
+                if (v.hovered and !v.pressed) {
+                    const elapsed = c.now - c.hover_since;
+                    if (elapsed >= 0.5) try w.tooltip(c, btn_rect, tip) else c.scheduleWake(0.5 - elapsed);
+                }
+                if (v.clicked) try f.emit(.close);
+            } else {
+                const hov_bg = if (c.palette.dark) b.ui.theme.rgba(255, 255, 255, 0.11) else b.ui.theme.rgba(20, 24, 34, 0.075);
+                const prs_bg = if (c.palette.dark) b.ui.theme.rgba(255, 255, 255, 0.17) else b.ui.theme.rgba(20, 24, 34, 0.13);
+                const bg = if (v.pressed) prs_bg else if (v.hovered) hov_bg else b.ui.theme.Color{ 0, 0, 0, 0 };
+                if (bg[3] > 0) try c.box(btn_rect, 8, bg);
+                if (v.focused and c.focus_visible) try c.border(btn_rect, 8, bg, c.palette.focus, 1.5);
+                const fg = if (v.hovered or v.pressed) c.palette.text else idle_fg;
+                try c.icon(icon, rect(btn_rect.x + 10.25, btn_rect.y + 8.25, 11.5, 11.5), fg);
+                if (v.hovered and !v.pressed) {
+                    const elapsed = c.now - c.hover_since;
+                    if (elapsed >= 0.5) try w.tooltip(c, btn_rect, tip) else c.scheduleWake(0.5 - elapsed);
+                }
+                if (v.clicked) try f.emit(@unionInit(b.WorkbenchAction, spec[0], {}));
+            }
+            edge -= 2;
+        }
+        // Leading 1×14px vertical divider before Windows caption controls
+        edge -= 5;
+        try c.box(rect(edge, bar.y + (bar.h - 14) / 2, 1, 14), 0, b.ui.theme.withAlpha(c.palette.border_strong, 0.36));
+        edge -= 10;
+    }
+
+    {
+        const slot = rect(edge - 56, bar.y + (bar.h - 28) / 2, 56, 28);
+        const show_right = workspaceTarget(f) and s.surface.chrome().workspace_pane;
+        if (f.thread.ID.len != 0 and s.mode == .chat and s.surface.chrome().drawer) {
+            const drawer_r = s.chrome.hit(rect(if (show_right) slot.x else slot.right() - 26, slot.y + 1, 26, 26));
+            if ((try dockToggleButton(c, b.id("drawer.toggle"), drawer_r, .panel_bottom, s.drawer_open, s.tr("Toggle Git log (Ctrl+J)", "切换 Git 提交记录 (Ctrl+J)"))).clicked) try f.emit(.toggle_drawer);
+        }
+        if (show_right) {
+            const ws_r = s.chrome.hit(rect(slot.right() - 26, slot.y + 1, 26, 26));
+            if ((try dockToggleButton(c, b.id("workspace.toggle"), ws_r, .panel_right, s.workspace_open, s.tr("Toggle workspace panel (Ctrl+\\)", "切换工作区 (Ctrl+\\)"))).clicked) try f.emit(.toggle_workspace_pane);
+        }
+        edge = slot.x - 8;
+    }
+
+    if (view.w >= 960 and f.quota_providers.len > 0 and s.surface.chrome().quota_pill) {
+        s.quota_rect = try b.quota_popover.headerPill(f, edge, bar.y + (bar.h - 28) / 2);
+        if (!s.quota_rect.isEmpty()) {
+            _ = s.chrome.hit(s.quota_rect);
+            edge = s.quota_rect.x - 8;
+        }
+    } else {
+        s.quota_rect = .{};
+        s.quota_open = false;
+    }
+
+    if (bar.w >= 280) try paintModeChip(f, &edge, bar);
+
+    var x = if (insets.left > 0) @max(bar.x + 14, view.x + insets.left + 12) else bar.x + 14;
+    if (b.sidebar.isHidden(s) and edge - x >= 28) {
+        const toggle = s.chrome.hit(rect(x, bar.y + (bar.h - 28) / 2, 28, 28));
+        if ((try w.iconButton(c, b.id("sidebar.toggle"), toggle, .panel_left, .{ .tooltip = s.tr("Show sidebar", "展开侧栏") })).clicked) b.sidebar.show(s);
+        x += 34;
+    }
+    if (edge - x >= 34) try c.kephalMark(rect(x, bar.y + (bar.h - 17) / 2, 34, 17));
+    x += 34 + 8;
+    if (edge - x >= 50) x += try paintBrand(c, x, bar);
+    x += 8;
+    const project_name = std.mem.trim(u8, f.project.Name, " \t\r\n");
+    const branch_name = f.branchHead().name;
+    const checking_branch = s.branches_loading and s.branch_head == null and
+        (f.project.GitRoot.len > 0 or f.project.Branch.len > 0 or f.thread.Branch.len > 0);
+    const has_section = s.surface.chrome().project_chip and (project_name.len != 0 or branch_name.len != 0 or s.mode != .chat);
+    if (has_section and edge - x >= 62) {
+        try c.box(rect(x + 1, bar.y + (bar.h - 13) / 2, 1, 13), 0, b.ui.theme.withAlpha(c.palette.border_strong, 0.42));
+        x += 11;
+        const named = project_name.len != 0;
+        const name = if (named) project_name else s.tr("Open project", "打开项目");
+        const label_cap: f32 = if (view.w < 920) 112 else 168;
+        const width = @min(edge - x, (if (named) @as(f32, 37.5) else 38) + @min(label_cap, try b.textWidth(c, name, 12, b.weight(560))));
+        if (try projectChip(f, rect(x, bar.y + (bar.h - 26) / 2, width, 26), name, named)) try f.emit(.open_project_picker);
+        x += width + 8;
+        if (s.surface.chrome().branch_chip and (branch_name.len > 0 or checking_branch) and edge - x >= 58) {
+            const shown = if (branch_name.len > 0) branch_name else "…";
+            const branch_cap: f32 = if (view.w < 920) 92 else 148;
+            const bw = @min(edge - x, 50 + @min(branch_cap, try monoTextWidth(c, shown, 11.5, .medium)));
+            const br_rect = rect(x, bar.y + (bar.h - 26) / 2, bw, 26);
+            s.chrome.branch_rect = br_rect;
+            if (try branchChip(f, br_rect, shown, s.chrome.branch_open)) {
+                s.chrome.branch_open = !s.chrome.branch_open;
+                if (s.chrome.branch_open) {
+                    try s.chrome.branch_search.setText("");
+                    if (!s.branches_loading and ((s.branch_head == null and s.branches.len == 0) or s.branches_error.len > 0)) {
+                        try f.emit(.{ .refresh_branches = .{ .thread_id = f.thread.ID, .project_id = f.project.ID } });
+                    }
+                }
+                c.requestFrame();
+            }
+            x += bw + 8;
+        } else {
+            s.chrome.branch_open = false;
+        }
+    } else s.chrome.branch_open = false;
+
+    // Render compact outdated-backend icon alert, App Updater pill, and Plugin Badges inside the titlebar.
+    try paintBackendRestartIcon(f, &edge, x + 8, bar.y);
+    try paintUpdaterPill(f, &edge, x + 8, bar.y);
+    if (view.w >= 1060 and s.surface.chrome().plugin_badges) try paintPluginBadges(f, &edge, x + 8, bar.y);
+
+    return bar.bottom();
+}

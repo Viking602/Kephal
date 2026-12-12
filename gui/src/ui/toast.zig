@@ -1,0 +1,349 @@
+const std = @import("std");
+const w = @import("widgets.zig");
+const theme = @import("theme.zig");
+const glass = @import("glass.zig");
+const Rect = w.Rect;
+const rect = w.rect;
+
+pub const ToastKind = enum { info, success, warning, err };
+
+pub const ToastItem = struct {
+    pub const Kind = ToastKind;
+
+    text: []const u8,
+    /// A producer-owned identity survives text and deadline updates.
+    id: ?u64 = null,
+    /// Absolute monotonic time by which the unhovered toast has fully retracted.
+    expires_at: f64 = 0,
+    tone: w.Tone = .info,
+    kind: ?ToastKind = null,
+    /// The overlay clears the producer's flag after its hover-adjusted exit.
+    active: ?*bool = null,
+    /// Persistent toasts remain visible until dismissed or cleared (e.g. disconnect banner).
+    persistent: bool = false,
+    /// Optional semantic icon override (e.g. `.wifi` for reconnect toast).
+    icon: ?w.IconId = null,
+    /// Optional inline action button label (e.g. "Retry" / "重试").
+    action_label: []const u8 = "",
+    /// Set to true when the user clicks the inline action button.
+    action_clicked: ?*bool = null,
+
+    fn semantic(item: ToastItem) ToastKind {
+        return item.kind orelse switch (item.tone) {
+            .success => .success,
+            .warning => .warning,
+            .danger => .err,
+            else => .info,
+        };
+    }
+
+    fn identity(item: ToastItem) u64 {
+        if (item.id) |id| return id;
+        const seed = if (item.persistent) 0x746f617374 else std.hash.Wyhash.hash(0x746f617374, std.mem.asBytes(&item.expires_at));
+        return std.hash.Wyhash.hash(seed ^ @backingInt(item.semantic()), item.text);
+    }
+};
+
+const Phase = enum(usize) { fresh, enter, hold, hover, leave, dismissed, refresh };
+const enter_ms = 280;
+const leave_ms = 220;
+const resume_ms = 850;
+
+fn drop(t: f32) f32 {
+    const x = std.math.clamp(t, 0, 1) - 1;
+    return 1 + 1.85 * x * x * x + 0.85 * x * x;
+}
+
+fn retract(t: f32) f32 {
+    const x = std.math.clamp(t, 0, 1);
+    return x * x * (0.4 + 0.6 * x);
+}
+
+fn millis(seconds: f64) usize {
+    return std.math.lossyCast(usize, @round(seconds * 1000));
+}
+
+fn ratio(ms: usize, duration: f32) f32 {
+    return @as(f32, @floatFromInt(ms)) / duration;
+}
+
+// Store only the phase, clock mark (ms) and manual exit amplitude in the
+// context's per-widget memory. Its normal end-of-frame sweep owns their lifetime.
+const Timing = struct {
+    phase: Phase,
+    mark: usize,
+    leave_from: f32,
+
+    fn load(m: *const @import("widget_context.zig").Memory) Timing {
+        return .{ .phase = @fromBackingInt(@intCast(m.index)), .mark = m.first, .leave_from = m.scroll_x };
+    }
+    fn save(t: Timing, m: *@import("widget_context.zig").Memory) void {
+        m.index = @backingInt(t.phase);
+        m.first = t.mark;
+        m.scroll_x = t.leave_from;
+    }
+
+    fn position(t: *Timing, now: usize, item: ToastItem, flat: bool, hovered: bool) f32 {
+        const legacy = item.kind == null and item.expires_at > 0 and item.active == null;
+        if (t.phase == .fresh) {
+            t.mark = if (legacy) millis(item.expires_at) else now;
+            t.phase = if (legacy) .hold else .enter;
+            t.leave_from = 1;
+        }
+        if (t.phase == .enter or t.phase == .refresh) {
+            const refreshing = t.phase == .refresh;
+            const duration: usize = if (refreshing) 170 else enter_ms;
+            const age = now -| t.mark;
+            if (age < duration and !flat) {
+                const pos = drop(ratio(age, @floatFromInt(duration)));
+                return if (refreshing) 0.86 + 0.14 * pos else pos;
+            }
+            t.phase = .hold;
+            const hold: usize = switch (item.semantic()) {
+                .info, .success => 2300,
+                .warning, .err => 3800,
+            };
+            t.mark += hold + (if (flat) @as(usize, 0) else duration + leave_ms);
+        }
+        if (t.phase == .hover and !hovered) {
+            t.phase = .hold;
+            t.mark = now + resume_ms + @as(usize, if (flat) 0 else leave_ms);
+        }
+        if (t.phase == .hold) {
+            if (item.persistent) {
+                if (hovered) t.phase = .hover;
+            } else if (now >= t.mark) {
+                t.phase = .dismissed;
+            } else if (hovered) {
+                t.phase = .hover;
+            } else if (!flat and t.mark - now <= leave_ms) {
+                t.phase = .leave;
+            }
+        }
+        if (t.phase == .leave) {
+            if (now < t.mark and !flat) return t.leave_from * (1 - retract(1 - ratio(t.mark - now, leave_ms)));
+            t.phase = .dismissed;
+        }
+        return if (t.phase == .dismissed) 0 else 1;
+    }
+};
+
+fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.IconId, action_r: Rect, action_hot: bool, close: Rect, hot: bool, opacity: f32, scale_val: f32) !void {
+    const first = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+    const rad: f32 = 19;
+    const q = c.pixels(r);
+    var shadow = q;
+    shadow[1] += 10 * c.scale;
+    try c.scene.shadow(shadow, rad * c.scale, glass.liquidGlassShadow(c.palette), 14 * c.scale, q, false);
+    const fill = theme.withAlpha(theme.mix(c.palette.panel_opaque, accent, if (c.palette.dark) 0.14 else 0.08), 0.96);
+    try c.border(r, rad, fill, theme.withAlpha(accent, if (c.palette.dark) 0.42 else 0.34), 1);
+    const badge = rect(r.x + 12, r.y + (r.h - 22) / 2, 22, 22);
+    try c.box(badge, 11, theme.withAlpha(accent, if (c.palette.dark) 0.18 else 0.14));
+    try c.icon(icon, badge.inset(.all(4.25)), accent);
+    const text_right = if (!action_r.isEmpty()) action_r.x - 8 else close.x - 8;
+    var lines = try c.text.layoutLines(c.temp(), item.text, .{ .px = 12.5 * c.scale, .weight = w.numericWeight(580) }, @max(1, text_right - badge.right() - 9) * c.scale, .word, false);
+    defer lines.deinit();
+    lines.line_height = 12.5 * 1.38 * c.scale;
+    const text_h = @as(f32, @floatFromInt(lines.metrics.line_count)) * lines.line_height;
+    try lines.emitGlyphs(c.scene, (badge.right() + 9) * c.scale, (r.y + r.h / 2) * c.scale - text_h / 2, c.palette.text);
+    if (!action_r.isEmpty()) {
+        try c.border(action_r, 12, if (action_hot) theme.withAlpha(accent, 0.24) else theme.withAlpha(accent, 0.14), theme.withAlpha(accent, 0.36), 1);
+        if (icon == .wifi_off) try c.icon(.refresh, rect(action_r.x + 8, action_r.y + 6.5, 11, 11), accent);
+        try c.labelWeight(action_r.inset(.{ .left = if (icon == .wifi_off) 17 else 0 }), item.action_label, 11.5, w.numericWeight(600), accent, true);
+    }
+    if (hot) try c.box(close, 11, glass.glassHoverBg(c.palette));
+    try c.icon(.x, close.inset(.all(5.25)), c.palette.text_muted);
+    // Apply enter/exit scale & opacity uniformly across glass, glyphs and shadows.
+    c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, scale_val, scale_val, (r.x + r.w * 0.5) * c.scale, (r.y + r.h * 0.5) * c.scale, std.math.clamp(opacity, 0, 1));
+}
+
+pub fn paint(c: *w.UiContext, viewport: Rect, toasts: []const ToastItem) !void {
+    const clip = viewport.intersect(c.viewport);
+    if (toasts.len == 0 or clip.isEmpty()) return;
+    try c.pushOverlay(null, false);
+    defer c.popOverlay();
+    c.layer.topmost = true;
+    c.layer.motion_layer = .overlay;
+    c.layer.clip = clip;
+    try c.scene.pushClip(c.pixels(clip), 0);
+    defer c.scene.popClip() catch unreachable;
+    var y = viewport.y + 12;
+    for (toasts, 0..) |item, index| {
+        if (item.text.len == 0) continue;
+        const key = item.identity();
+        // Identical simultaneous notifications still get independent close buttons.
+        var occurrence: usize = 0;
+        for (toasts[0..index]) |older| if (older.identity() == key) {
+            occurrence += 1;
+        };
+        const id = w.childId(key, occurrence);
+        const slot = w.childId(0x746f617374736c74, if (item.active) |ptr| @intFromPtr(ptr) else index);
+        const prev = c.state.get(slot);
+        const track = try c.memory(slot);
+        const content_hash = std.hash.Wyhash.hash(key ^ @backingInt(item.semantic()), item.text);
+        const version = if (!item.persistent and item.id != null and item.expires_at > 0) std.hash.Wyhash.hash(content_hash, std.mem.asBytes(&item.expires_at)) else content_hash;
+        const replacement = if (prev) |old| old.seen + 1 == c.serial and old.first != version and old.flag else false;
+        track.first = @intCast(version);
+        const old_seen = if (c.state.get(id)) |old| old.seen else 0;
+        const m = try c.memory(id);
+        var t = if (old_seen + 1 < c.serial or (prev != null and !prev.?.flag and prev.?.first != version)) Timing{ .phase = .fresh, .mark = 0, .leave_from = 1 } else Timing.load(m);
+        if (replacement) t = .{ .phase = .refresh, .mark = millis(c.now), .leave_from = 1 };
+        defer {
+            c.state.getPtr(slot).?.flag = t.phase != .dismissed;
+            t.save(c.state.getPtr(id).?);
+            if (t.phase == .dismissed) if (item.active) |active| {
+                active.* = false;
+            };
+        }
+        const now = millis(c.now);
+        const expiry = millis(item.expires_at);
+        if (item.kind == null and item.active == null and item.expires_at > 0 and !item.persistent and t.phase == .fresh and now >= expiry) t.phase = .dismissed;
+        if (t.phase == .dismissed) continue;
+        const measured = try c.text.measure(item.text, .{ .px = 12.5 * c.scale, .weight = w.numericWeight(580) }, 0);
+        const disconnect = item.id == std.hash.Wyhash.hash(0x776f726b, "toast.disconnect") or (item.persistent and item.semantic() == .warning);
+        const action_w: f32 = if (item.action_label.len > 0) blk: {
+            const am = try c.text.measure(item.action_label, .{ .px = 11.5 * c.scale, .weight = .medium }, 0);
+            break :blk @max(52, am.width / c.scale + @as(f32, if (disconnect) 34 else 18));
+        } else 0;
+        const width = @min(std.math.clamp(viewport.w - 40, 220, 620), 87 + measured.width / c.scale + (if (action_w > 0) action_w + 10 else 0));
+        const text_width = @max(1, width - 83 - (if (action_w > 0) action_w + 10 else 0));
+        const wrapped = try c.text.measure(item.text, .{ .px = 12.5 * c.scale, .weight = w.numericWeight(580) }, text_width * c.scale);
+        const height = @max(38, @as(f32, @floatFromInt(wrapped.line_count)) * 12.5 * 1.38 + 16);
+        const target = rect(viewport.x + (viewport.w - width) / 2, y, width, height);
+        if (target.intersect(clip).isEmpty()) continue;
+        const close_id = w.childId(id, 0);
+        const action_id = w.childId(id, 1);
+        const hovered = c.hovered == id or c.hovered == close_id or (action_w > 0 and c.hovered == action_id);
+        const pos = t.position(now, item, c.scheduler.reduce_motion, hovered);
+        if (t.phase == .dismissed) continue;
+        const r = rect(target.x, target.y - 60 * (1 - pos), width, height);
+        y += height + 8;
+        if (pos > 0 and !r.intersect(clip).isEmpty()) {
+            try c.region(id, r, false, .default);
+            const close = rect(r.right() - 32, r.y + (r.h - 22) / 2, 22, 22);
+            const press = try c.control(close_id, close, true);
+            const action_r = if (action_w > 0) rect(close.x - action_w - 6, r.y + (r.h - 24) / 2, action_w, 24) else rect(0, 0, 0, 0);
+            const action_press = if (action_w > 0) try c.control(action_id, action_r, true) else w.Interaction{};
+            if (action_press.clicked) {
+                if (item.action_clicked) |flag| flag.* = true;
+            }
+            if (press.clicked and t.phase != .leave) {
+                if (c.scheduler.reduce_motion) {
+                    t.phase = .dismissed;
+                    c.requestFrame();
+                    continue;
+                }
+                t.phase = .leave;
+                t.mark = now + leave_ms;
+                t.leave_from = @min(1, pos);
+            }
+            const accent, const default_icon: w.IconId = switch (item.semantic()) {
+                .info => .{ c.palette.accent, .info },
+                .success => .{ c.palette.success, .check_circle },
+                .warning => .{ c.palette.warning, if (disconnect) .wifi_off else .alert_triangle },
+                .err => .{ c.palette.danger, .alert_triangle },
+            };
+            const icon = item.icon orelse default_icon;
+            const scale_min: f32 = if (t.phase == .leave) 0.955 else 0.95;
+            const scale_val: f32 = if (c.scheduler.reduce_motion) 1.0 else scale_min + (1.0 - scale_min) * pos;
+            try drawPill(c, r, item, accent, icon, action_r, action_press.hovered, close, press.hovered, pos, scale_val);
+        }
+        // Only spin frames during active enter/leave motion; schedule a single OS wake during stationary hold!
+        if (t.phase == .enter or t.phase == .refresh or t.phase == .leave) {
+            c.animate();
+        } else if (t.phase == .hold and !item.persistent) {
+            const leave_in_ms = (t.mark -| (if (c.scheduler.reduce_motion) @as(usize, 0) else leave_ms)) -| now;
+            if (leave_in_ms == 0) {
+                c.animate();
+            } else {
+                c.scheduleWake(@as(f64, @floatFromInt(leave_in_ms)) / 1000.0);
+            }
+        }
+    }
+}
+
+test "persistent toast keeps its retry target between pointer down and up" {
+    const Fixture = struct {
+        retried: bool = false,
+        fn view(c: *w.UiContext, viewport: Rect) !void {
+            const f: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try paint(c, viewport, &.{.{
+                .id = 42,
+                .text = "Disconnected",
+                .kind = .warning,
+                .persistent = true,
+                .expires_at = c.now + 3600,
+                .action_label = "Retry",
+                .action_clicked = &f.retried,
+            }});
+        }
+    };
+    const t = try @import("tester.zig").Tester.init(std.testing.allocator, 500, 160, false);
+    defer t.deinit();
+    var f = Fixture{};
+    t.setView(Fixture.view, &f);
+    try t.frame();
+    try t.advance(140);
+    try std.testing.expect(t.frameRequested());
+    try t.advance(200);
+    try std.testing.expect(!t.frameRequested());
+    const action_id = w.childId(w.childId(42, 0), 1);
+    const r = for (t.ctx.layout.regions.items) |hit| {
+        if (hit.id == action_id) break hit.rect;
+    } else return error.MissingRetry;
+    const x = r.x + r.w / 2;
+    const y = r.y + r.h / 2;
+    try t.mouseDown(x, y);
+    try t.advance(50);
+    try t.mouseUp(x, y);
+    try t.advance(50);
+    try std.testing.expect(f.retried);
+}
+
+test "hold begins after entry and refresh settles from 86 percent" {
+    for ([_]ToastKind{ .info, .err }, [_]usize{ 2300, 3800 }) |kind, hold| {
+        const item = ToastItem{ .kind = kind, .text = "message" };
+        var t = Timing{ .phase = .fresh, .mark = 0, .leave_from = 0 };
+        try std.testing.expectEqual(@as(f32, 0), t.position(1000, item, false, false));
+        try std.testing.expectEqual(@as(f32, 1), t.position(1280, item, false, false));
+        _ = t.position(1279 + hold, item, false, false);
+        try std.testing.expectEqual(Phase.hold, t.phase);
+        _ = t.position(1280 + hold, item, false, false);
+        try std.testing.expectEqual(Phase.leave, t.phase);
+        try std.testing.expectEqual(@as(f32, 0), t.position(1500 + hold, item, false, false));
+        t = .{ .phase = .refresh, .mark = 100, .leave_from = 1 };
+        try std.testing.expectApproxEqAbs(@as(f32, 0.86), t.position(100, item, false, false), 0.0001);
+        try std.testing.expectEqual(@as(f32, 1), t.position(270, item, false, false));
+        try std.testing.expectEqual(@as(usize, 270 + leave_ms) + hold, t.mark);
+    }
+}
+
+test "legacy toast on a modal presents during its hold and sleeps until its exit deadline" {
+    const Fixture = struct {
+        open: bool = true,
+        fn paintFrame(c: *w.UiContext, viewport: Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            _ = try w.glassModal(c, viewport, rect(8, 8, 280, 120), .{ .id = 77, .open = &self.open });
+            try paint(c, viewport, &.{.{ .text = "Saved", .expires_at = 1 }});
+        }
+    };
+    const a = std.testing.allocator;
+    const tester = try @import("tester.zig").Tester.init(a, 320, 180, true);
+    defer tester.deinit();
+    var f = Fixture{};
+    tester.setView(Fixture.paintFrame, &f);
+    try tester.frame();
+    const shown = try tester.readbackBGRA(a);
+    defer a.free(shown);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.78), tester.ctx.next_wake_at, 0.002);
+    try std.testing.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+    try tester.advance(800);
+    try std.testing.expect(tester.ctx.animationRate() > 0);
+    try tester.advance(300);
+    const expired = try tester.readbackBGRA(a);
+    defer a.free(expired);
+    try std.testing.expect(!std.mem.eql(u8, shown, expired));
+    try std.testing.expect(!tester.frameRequested());
+    try std.testing.expectEqual(@as(f64, 0), tester.ctx.next_wake_at);
+}

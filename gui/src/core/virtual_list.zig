@@ -1,0 +1,642 @@
+//! Vertical scrolling in logical pixels. Heights and document offsets use f64
+//! so fractional positioning survives long timelines. Viewport rectangles use
+//! local coordinates; subtract scroll_y before converting a row's Y to f32.
+const std = @import("std");
+const Rect = @import("geometry.zig").Rect;
+
+/// Half-open row interval [first, last). first_y is a document coordinate.
+pub const VisibleWindow = struct { first: usize, last: usize, first_y: f64, total_height: f64 };
+pub const Scrollbar = struct { track: Rect, thumb: Rect };
+pub const ScrollInput = enum { wheel, trackpad };
+
+pub const VirtualList = struct {
+    const Row = struct {
+        // Negative indicates that this row still uses the shared estimate.
+        measured: f64 = -1,
+        sum: f64 = 0,
+    };
+    const Motion = enum { idle, wheel, touch, momentum };
+    const hide_delay = 0.55;
+    const fade_duration = 0.22;
+    const wheel_omega = 26.0;
+    const wheel_kick = 0.45;
+
+    allocator: std.mem.Allocator,
+    rows: std.ArrayList(Row) = .empty,
+    estimated_height: f64 = 32,
+    scroll_y: f64 = 0,
+    viewport_h: f64 = 0,
+    preserve_anchor: bool = true,
+    stick_to_bottom: bool = false,
+    following_bottom: bool = true,
+    bottom_threshold: f64 = 24,
+    scrollbar_alpha: f32 = 0,
+
+    target_y: f64 = 0,
+    velocity: f64 = 0,
+    motion: Motion = .idle,
+    fade_remaining: f64 = 0,
+    grab_fraction: ?f64 = null,
+
+    pub fn init(allocator: std.mem.Allocator) VirtualList {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *VirtualList) void {
+        self.rows.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn itemCount(self: *const VirtualList) usize {
+        return self.rows.items.len;
+    }
+
+    fn lowBit(n: usize) usize {
+        return n & (0 -% n);
+    }
+
+    /// Sum of the first count rows. count may equal itemCount().
+    pub fn rowOffset(self: *const VirtualList, count: usize) f64 {
+        var remaining = @min(count, self.itemCount());
+        var end: usize = 0;
+        var sum: f64 = 0;
+        // Use the same left-to-right addition order as prefixBound. Otherwise
+        // a rounded decimal height can put rowOffset(i) one ULP inside row i-1.
+        while (remaining != 0) {
+            const block = std.math.floorPowerOfTwo(usize, remaining);
+            end += block;
+            sum += self.rows.items[end - 1].sum;
+            remaining -= block;
+        }
+        return sum;
+    }
+
+    /// Call only for a valid row, for example while walking a VisibleWindow.
+    pub fn rowHeight(self: *const VirtualList, index: usize) f64 {
+        const measured = self.rows.items[index].measured;
+        return if (measured >= 0) measured else self.estimated_height;
+    }
+
+    pub fn totalHeight(self: *const VirtualList) f64 {
+        return self.rowOffset(self.itemCount());
+    }
+
+    pub fn maxScroll(self: *const VirtualList) f64 {
+        return @max(0, self.totalHeight() - self.viewport_h);
+    }
+
+    /// Grow/shrink the tail. Existing measurements survive, including when a
+    /// newly appended Fenwick node covers measured rows from the old prefix.
+    pub fn setItemCount(self: *VirtualList, count: usize) !void {
+        const old = self.itemCount();
+        if (count == old) return;
+        const old_total = self.totalHeight();
+        try self.rows.resize(self.allocator, count);
+        if (count > old) {
+            for (old..count) |index| {
+                const end = index + 1;
+                const start = end - lowBit(end);
+                const new_rows = end - @max(old, start);
+                const old_sum = if (start < old) old_total - self.rowOffset(start) else 0;
+                self.rows.items[index] = .{ .sum = old_sum + self.estimated_height * @as(f64, @floatFromInt(new_rows)) };
+            }
+        }
+        self.adjustAfterMutation(0);
+    }
+
+    /// Insert unmeasured rows at the start, retaining all previous heights
+    /// and the visible row's screen position. Rebuilds the index in O(N).
+    pub fn prependItems(self: *VirtualList, count: usize) !void {
+        if (count == 0) return;
+        const old = self.itemCount();
+        const new = std.math.add(usize, old, count) catch return error.OutOfMemory;
+        try self.rows.resize(self.allocator, new);
+        @memmove(self.rows.items[count..], self.rows.items[0..old]);
+        @memset(self.rows.items[0..count], .{});
+        self.rebuild();
+        const shift = if (old > 0) self.estimated_height * @as(f64, @floatFromInt(count)) else 0;
+        self.adjustAfterMutation(shift);
+    }
+
+    fn rebuild(self: *VirtualList) void {
+        for (self.rows.items, 0..) |*row, i| row.sum = self.rowHeight(i);
+        for (self.rows.items, 1..) |row, i| {
+            const parent = i + lowBit(i);
+            if (parent <= self.itemCount()) self.rows.items[parent - 1].sum += row.sum;
+        }
+    }
+
+    /// Updates only unmeasured heights. Invalid/nonpositive estimates are ignored.
+    pub fn setEstimatedHeight(self: *VirtualList, height: f64) void {
+        if (!std.math.isFinite(height) or height <= 0 or height == self.estimated_height) return;
+        const anchor = self.prefixBound(self.scroll_y, true);
+        const before = self.rowOffset(anchor);
+        self.estimated_height = height;
+        self.rebuild();
+        self.adjustAfterMutation(self.rowOffset(anchor) - before);
+    }
+
+    /// O(log N). A zero measurement collapses the row. Stale indices and
+    /// invalid measurements are ignored. Anchor preservation is configurable.
+    pub fn updateItemHeight(self: *VirtualList, index: usize, height: f64) void {
+        if (index >= self.itemCount() or !std.math.isFinite(height) or height < 0) return;
+        const difference = height - self.rowHeight(index);
+        self.rows.items[index].measured = height;
+        if (difference == 0) return;
+        const above = self.rowOffset(index + 1) <= self.scroll_y;
+        var i = index + 1;
+        while (i <= self.itemCount()) : (i += lowBit(i)) self.rows.items[i - 1].sum += difference;
+        self.adjustAfterMutation(if (above) difference else 0);
+    }
+
+    fn adjustAfterMutation(self: *VirtualList, anchor_shift: f64) void {
+        const limit = self.maxScroll();
+        if (self.stick_to_bottom and self.following_bottom) {
+            // Remeasurement may move the destination while scrolling to the tail.
+            if (self.motion == .wheel) {
+                self.scroll_y = std.math.clamp(self.scroll_y + anchor_shift, 0, limit);
+                self.target_y = limit;
+            } else self.place(limit);
+        } else {
+            const delta = if (self.preserve_anchor) anchor_shift else 0;
+            self.scroll_y = std.math.clamp(self.scroll_y + delta, 0, limit);
+            self.target_y = std.math.clamp(self.target_y + delta, 0, limit);
+        }
+        if (limit == 0) {
+            self.place(0);
+            self.grab_fraction = null;
+            self.fade_remaining = 0;
+            self.scrollbar_alpha = 0;
+        }
+    }
+
+    /// Returns largest count with prefix <= y (inclusive) or < y (exclusive).
+    fn prefixBound(self: *const VirtualList, y: f64, inclusive: bool) usize {
+        const n = self.itemCount();
+        if (n == 0) return 0;
+        var step = std.math.floorPowerOfTwo(usize, n);
+        var count: usize = 0;
+        var sum: f64 = 0;
+        while (step > 0) : (step >>= 1) {
+            const next = count + step;
+            if (next > n) continue;
+            const next_sum = sum + self.rows.items[next - 1].sum;
+            if (next_sum < y or (inclusive and next_sum == y)) {
+                count = next;
+                sum = next_sum;
+            }
+        }
+        return count;
+    }
+
+    pub fn setViewportHeight(self: *VirtualList, height: f64) void {
+        if (!std.math.isFinite(height)) return;
+        const clamped = @max(0, height);
+        if (self.viewport_h != clamped) {
+            self.viewport_h = clamped;
+            self.adjustAfterMutation(0);
+        }
+    }
+
+    /// Two Fenwick descents find both viewport edges in O(log N). Rendering
+    /// can then advance by rowHeight(i) without another tree lookup.
+    pub fn visibleRange(self: *VirtualList, viewport_h: f64, overscan_px: f64) VisibleWindow {
+        self.setViewportHeight(viewport_h);
+        const total = self.totalHeight();
+        const overscan = if (std.math.isFinite(overscan_px)) @max(0, overscan_px) else 0;
+        const start = @max(0, self.scroll_y - overscan);
+        const end = @min(total, self.scroll_y + self.viewport_h + overscan);
+        const first = self.prefixBound(start, true);
+        const last = if (self.viewport_h > 0 and end > start)
+            @min(self.itemCount(), self.prefixBound(end, false) + 1)
+        else
+            first;
+        return .{ .first = first, .last = last, .first_y = self.rowOffset(first), .total_height = total };
+    }
+
+    /// Enabling follow explicitly jumps to the tail. Upward input disengages
+    /// even within bottom_threshold; only subsequent downward input re-arms it.
+    pub fn setStickToBottom(self: *VirtualList, enabled: bool) void {
+        self.stick_to_bottom = enabled;
+        self.following_bottom = enabled;
+        if (enabled) self.place(self.maxScroll());
+    }
+
+    fn place(self: *VirtualList, y: f64) void {
+        self.scroll_y = y;
+        self.target_y = y;
+        self.velocity = 0;
+        self.motion = .idle;
+    }
+
+    fn destination(self: *VirtualList, desired: f64, direction: f64) f64 {
+        const limit = self.maxScroll();
+        const clamped = std.math.clamp(desired, 0, limit);
+        if (self.stick_to_bottom and direction != 0) {
+            self.following_bottom = direction > 0 and limit - clamped <= @max(0, self.bottom_threshold);
+            if (self.following_bottom) return limit;
+        }
+        return clamped;
+    }
+
+    fn showScrollbar(self: *VirtualList) void {
+        if (self.maxScroll() > 0) {
+            self.fade_remaining = hide_delay + fade_duration;
+            self.scrollbar_alpha = 1;
+        }
+    }
+
+    /// An immediate user-directed scroll (keyboard, search result, scrollbar).
+    pub fn scrollTo(self: *VirtualList, y: f64) void {
+        if (!std.math.isFinite(y)) return;
+        self.place(self.destination(y, y - self.scroll_y));
+        self.showScrollbar();
+    }
+
+    /// Positive deltas move toward the end. Wheel deltas are pixels after
+    /// platform notch scaling. A trackpad sample is 1:1 until endTrackpad().
+    pub fn onScroll(self: *VirtualList, input: ScrollInput, delta_px: f64, sample_dt: f64) void {
+        if (!std.math.isFinite(delta_px) or delta_px == 0) return;
+        self.grab_fraction = null;
+        self.showScrollbar();
+        switch (input) {
+            .wheel => {
+                const was_wheel = self.motion == .wheel;
+                const base = if (was_wheel) self.target_y else self.scroll_y;
+                self.target_y = self.destination(base + delta_px, delta_px);
+                const diff = self.target_y - self.scroll_y;
+                if (diff == 0) {
+                    self.place(self.target_y);
+                } else {
+                    // Preserve momentum across rapid same-direction wheel clicks while bounding
+                    // velocity to omega * |diff| so the critically damped spring never overshoots.
+                    const max_v = wheel_omega * @abs(diff);
+                    const min_v = wheel_kick * max_v;
+                    const kept = if (was_wheel and diff * self.velocity > 0) @abs(self.velocity) else 0;
+                    const mag = std.math.clamp(@max(kept, min_v), 0, max_v);
+                    self.velocity = if (diff > 0) mag else -mag;
+                    self.motion = .wheel;
+                }
+            },
+            .trackpad => {
+                const before = self.scroll_y;
+                self.scroll_y = self.destination(before + delta_px, delta_px);
+                self.target_y = self.scroll_y;
+                self.velocity = if (std.math.isFinite(sample_dt) and sample_dt > 0)
+                    (self.scroll_y - before) / @max(0.001, sample_dt)
+                else
+                    0;
+                self.motion = .touch;
+            },
+        }
+    }
+
+    /// Request generated momentum when the host does not send native momentum
+    /// samples. For native momentum, feed those deltas and end with false.
+    pub fn endTrackpad(self: *VirtualList, synthesize_momentum: bool) void {
+        if (self.motion != .touch) return;
+        if (synthesize_momentum and @abs(self.velocity) >= 2) {
+            self.motion = .momentum;
+        } else self.place(self.scroll_y);
+    }
+
+    pub fn isWheelAnimating(self: *const VirtualList) bool {
+        return self.motion == .wheel;
+    }
+
+    pub fn needsFrame(self: *const VirtualList) bool {
+        return self.motion == .wheel or self.motion == .momentum or (self.grab_fraction == null and self.fade_remaining > 0);
+    }
+
+    /// Advance by elapsed seconds. Analytical spring and exponential steps integrate
+    /// arbitrary dt cleanly and snap exactly to their resting states without overshoot.
+    pub fn tick(self: *VirtualList, dt: f64) bool {
+        if (!std.math.isFinite(dt) or dt <= 0) return self.needsFrame();
+        switch (self.motion) {
+            .wheel => {
+                const x = self.scroll_y - self.target_y;
+                const v = self.velocity;
+                const e = @exp(-wheel_omega * dt);
+                const k = v + wheel_omega * x;
+                const x_next = (x + k * dt) * e;
+                const v_next = (v - wheel_omega * k * dt) * e;
+                if (@abs(x_next) < 0.25 and @abs(v_next) < 2.0 or (x != 0 and x * x_next <= 0)) {
+                    self.place(self.target_y);
+                } else {
+                    self.scroll_y = std.math.clamp(self.target_y + x_next, 0, self.maxScroll());
+                    self.velocity = v_next;
+                }
+                self.showScrollbar();
+            },
+            .momentum => {
+                const factor = @exp(-8 * dt);
+                const requested = self.scroll_y + self.velocity * (1 - factor) / 8;
+                self.scroll_y = self.destination(requested, self.velocity);
+                self.velocity *= factor;
+                self.target_y = self.scroll_y;
+                if (self.scroll_y != requested or @abs(self.velocity) < 2) self.place(self.scroll_y);
+                self.showScrollbar();
+            },
+            .touch, .idle => {},
+        }
+        if (self.grab_fraction == null) {
+            self.fade_remaining = @max(0, self.fade_remaining - dt);
+            self.scrollbar_alpha = @floatCast(@min(1, self.fade_remaining / fade_duration));
+        }
+        return self.needsFrame();
+    }
+
+    /// Insets the track on all sides. Returns null if the document fits or
+    /// the usable track is empty. Both rects are in the caller's coordinate space.
+    pub fn scrollbarGeometry(self: *const VirtualList, bounds: Rect, padding: f32, min_thumb: f32) ?Scrollbar {
+        const pad = @max(0, padding);
+        const track = bounds.inset(.all(pad));
+        const total = self.totalHeight();
+        if (track.isEmpty() or self.viewport_h <= 0 or self.viewport_h >= total) return null;
+        const thumb_h: f32 = @floatCast(std.math.clamp(@as(f64, track.h) * self.viewport_h / total, @as(f64, @min(track.h, @max(0, min_thumb))), @as(f64, track.h)));
+        const travel = track.h - thumb_h;
+        const ratio = self.scroll_y / (total - self.viewport_h);
+        return .{ .track = track, .thumb = .{ .x = track.x, .y = track.y + travel * @as(f32, @floatCast(ratio)), .w = track.w, .h = thumb_h } };
+    }
+
+    pub fn beginThumbDrag(self: *VirtualList, pointer_y: f32, bar: Scrollbar) bool {
+        if (bar.thumb.h <= 0 or pointer_y < bar.thumb.y or pointer_y >= bar.thumb.bottom() or bar.track.h <= bar.thumb.h) return false;
+        self.place(self.scroll_y);
+        self.grab_fraction = (pointer_y - bar.thumb.y) / bar.thumb.h;
+        self.showScrollbar();
+        return true;
+    }
+
+    fn moveThumb(self: *VirtualList, pointer_y: f32, bar: Scrollbar, grab: f64) void {
+        const travel = bar.track.h - bar.thumb.h;
+        if (travel <= 0) return;
+        const thumb_start = @as(f64, pointer_y) - bar.track.y - grab * bar.thumb.h;
+        const ratio = std.math.clamp(thumb_start / travel, 0, 1);
+        self.scrollTo(ratio * self.maxScroll());
+    }
+
+    pub fn dragThumb(self: *VirtualList, pointer_y: f32, bar: Scrollbar) void {
+        self.moveThumb(pointer_y, bar, self.grab_fraction orelse return);
+    }
+
+    pub fn endThumbDrag(self: *VirtualList) void {
+        if (self.grab_fraction == null) return;
+        self.grab_fraction = null;
+        self.showScrollbar();
+    }
+
+    pub fn jumpTrack(self: *VirtualList, pointer_y: f32, bar: Scrollbar) void {
+        self.moveThumb(pointer_y, bar, 0.5);
+    }
+};
+
+test "window uses half-open boundaries, handles collapsed rows and fractional overscan" {
+    const expect = std.testing.expectEqual;
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(10);
+    try expect(VisibleWindow{ .first = 0, .last = 0, .first_y = 0, .total_height = 0 }, list.visibleRange(10, 0));
+    try list.setItemCount(6);
+    list.updateItemHeight(0, 0);
+    list.updateItemHeight(3, 0);
+    list.updateItemHeight(5, 0);
+    try expect(VisibleWindow{ .first = 1, .last = 2, .first_y = 0, .total_height = 30 }, list.visibleRange(10, 0));
+    list.scrollTo(10);
+    try expect(VisibleWindow{ .first = 2, .last = 3, .first_y = 10, .total_height = 30 }, list.visibleRange(10, 0));
+    try expect(VisibleWindow{ .first = 1, .last = 5, .first_y = 0, .total_height = 30 }, list.visibleRange(10, 0.125));
+    list.scrollTo(20);
+    try expect(VisibleWindow{ .first = 4, .last = 5, .first_y = 20, .total_height = 30 }, list.visibleRange(10, 0));
+    const hidden = list.visibleRange(0, 1000);
+    try expect(hidden.first, hidden.last);
+}
+
+test "decimal row origins round-trip and subpixel positions survive long timelines" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(0.1);
+    try list.setItemCount(1001);
+    list.setViewportHeight(0.05);
+    for (0..1000) |i| {
+        list.scrollTo(list.rowOffset(i));
+        try std.testing.expectEqual(i, list.visibleRange(0.05, 0).first);
+    }
+    list.setEstimatedHeight(64_000);
+    list.scrollTo(list.rowOffset(965) + 0.125);
+    const window = list.visibleRange(90, 0);
+    try std.testing.expectEqual(@as(usize, 965), window.first);
+    try std.testing.expectEqual(@as(f64, 0.125), list.scroll_y - window.first_y);
+}
+
+test "measured heights survive estimate changes, append, truncate and prepend" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(10);
+    try list.setItemCount(5);
+    list.updateItemHeight(0, 20);
+    list.updateItemHeight(2, 10); // Explicitly measured at the estimate.
+    try list.setItemCount(17);
+    try std.testing.expectEqual(@as(f64, 180), list.totalHeight());
+    list.setViewportHeight(20);
+    list.scrollTo(55);
+    list.setEstimatedHeight(15);
+    try std.testing.expectEqual(@as(f64, 65), list.scroll_y);
+    try std.testing.expectEqual(@as(f64, 255), list.totalHeight());
+    try list.setItemCount(7);
+    try list.setItemCount(16);
+    try std.testing.expectEqual(@as(f64, 240), list.totalHeight());
+    try list.prependItems(4);
+    try std.testing.expectEqual(@as(f64, 125), list.scroll_y);
+    try std.testing.expectEqual(@as(f64, 300), list.totalHeight());
+    try std.testing.expectEqual(@as(f64, 20), list.rowHeight(4));
+    try std.testing.expectEqual(@as(f64, 10), list.rowHeight(6));
+    try list.setItemCount(0);
+    try std.testing.expectEqual(@as(f64, 0), list.scroll_y);
+    try std.testing.expect(!list.needsFrame());
+}
+
+test "height mutation preserves a partially visible anchor and pending wheel target" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(20);
+    try list.setItemCount(100);
+    list.setViewportHeight(75);
+    list.scrollTo(103.25);
+    list.onScroll(.wheel, 100, 0);
+    list.updateItemHeight(2, 48.5);
+    const window = list.visibleRange(75, 0);
+    try std.testing.expectEqual(@as(usize, 5), window.first);
+    try std.testing.expectEqual(@as(f64, 3.25), list.scroll_y - window.first_y);
+    try std.testing.expectEqual(@as(f64, 231.75), list.target_y);
+    list.updateItemHeight(70, 90);
+    try std.testing.expectEqual(@as(f64, 131.75), list.scroll_y);
+    list.preserve_anchor = false;
+    list.updateItemHeight(1, 0);
+    try std.testing.expectEqual(@as(f64, 131.75), list.scroll_y);
+}
+
+test "sticky bottom streams, disengages on one upward pixel, and re-engages near bottom" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(20);
+    try list.setItemCount(10);
+    list.setViewportHeight(50);
+    list.setStickToBottom(true);
+    list.updateItemHeight(9, 53);
+    try std.testing.expectEqual(@as(f64, 183), list.scroll_y);
+    list.onScroll(.trackpad, -1, 0.01);
+    list.endTrackpad(false);
+    try std.testing.expect(!list.following_bottom);
+    list.updateItemHeight(9, 58);
+    try std.testing.expectEqual(@as(f64, 182), list.scroll_y);
+    list.onScroll(.trackpad, 1, 0.01);
+    try std.testing.expect(list.following_bottom);
+    try std.testing.expectEqual(@as(f64, 188), list.scroll_y);
+    try list.setItemCount(11);
+    try std.testing.expectEqual(@as(f64, 208), list.scroll_y);
+    list.onScroll(.wheel, -1, 0);
+    try std.testing.expect(!list.following_bottom);
+    list.updateItemHeight(10, 22);
+    try std.testing.expectEqual(@as(f64, 208), list.scroll_y);
+    list.onScroll(.wheel, 1, 0);
+    try std.testing.expect(list.following_bottom);
+    _ = list.tick(1);
+    try std.testing.expectEqual(@as(f64, 210), list.scroll_y);
+}
+
+test "wheel smoothing, trackpad direct input and frame-independent momentum reach idle" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    try list.setItemCount(1000);
+    list.setViewportHeight(200);
+    list.onScroll(.wheel, 120, 0);
+    list.onScroll(.wheel, 120, 0);
+    try std.testing.expectEqual(@as(f64, 0), list.scroll_y);
+    try std.testing.expect(list.tick(1.0 / 60.0));
+    try std.testing.expect(list.scroll_y > 0 and list.scroll_y < 240);
+    for (0..400) |_| _ = list.tick(1.0 / 120.0);
+    try std.testing.expectEqual(@as(f64, 240), list.scroll_y);
+    try std.testing.expect(!list.needsFrame());
+    list.onScroll(.trackpad, 11.25, 0.0125);
+    try std.testing.expectEqual(@as(f64, 251.25), list.scroll_y);
+    _ = list.tick(0.025);
+    try std.testing.expectEqual(@as(f64, 251.25), list.scroll_y);
+    list.endTrackpad(true);
+    _ = list.tick(0.1);
+    const analytical_y = 251.25 + 900 * (1 - @exp(@as(f64, -0.8))) / 8;
+    try std.testing.expectApproxEqAbs(analytical_y, list.scroll_y, 1e-8);
+    for (0..300) |_| _ = list.tick(1.0 / 90.0);
+    try std.testing.expect(!list.needsFrame());
+    try std.testing.expectEqual(@as(f32, 0), list.scrollbar_alpha);
+}
+
+test "scrollbar respects padding, minimum thumb, grab offset, track jump and fade" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    const track = Rect{ .x = 8, .y = 20, .w = 14, .h = 200 };
+    list.setViewportHeight(100);
+    try std.testing.expect(list.scrollbarGeometry(track, 2, 30) == null);
+    try list.setItemCount(1000);
+    var bar = list.scrollbarGeometry(track, 2, 30).?;
+    try std.testing.expectEqual(Rect{ .x = 10, .y = 22, .w = 10, .h = 30 }, bar.thumb);
+    try std.testing.expect(!list.beginThumbDrag(21, bar));
+    try std.testing.expect(list.beginThumbDrag(32, bar));
+    try std.testing.expect(!list.needsFrame());
+    list.dragThumb(115, bar);
+    try std.testing.expectApproxEqAbs(list.maxScroll() / 2, list.scroll_y, 0.001);
+    bar = list.scrollbarGeometry(track, 2, 30).?;
+    try std.testing.expectEqual(@as(f32, 105), bar.thumb.y);
+    list.dragThumb(1000, bar);
+    try std.testing.expectEqual(list.maxScroll(), list.scroll_y);
+    list.endThumbDrag();
+    list.jumpTrack(120, bar);
+    try std.testing.expectApproxEqAbs(list.maxScroll() / 2, list.scroll_y, 0.001);
+    try std.testing.expect(list.tick(0.65));
+    try std.testing.expect(list.scrollbar_alpha > 0 and list.scrollbar_alpha < 1);
+    try std.testing.expect(!list.tick(0.15));
+}
+
+test "100k variable-height rows: exact windows against an independent prefix array and timed queries" {
+    const count = 100_000;
+    const queries = 20_000;
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    try list.setItemCount(count);
+    const prefix = try std.testing.allocator.alloc(f64, count + 1);
+    defer std.testing.allocator.free(prefix);
+    prefix[0] = 0;
+    for (0..count) |i| {
+        const h = 8.5 + @as(f64, @floatFromInt((i * 37) % 153)) / 4;
+        list.updateItemHeight(i, h);
+        prefix[i + 1] = prefix[i] + h;
+    }
+    const viewport = 540;
+    const overscan = 83;
+    list.setViewportHeight(viewport);
+    try std.testing.expectEqual(prefix[count], list.totalHeight());
+    // Generate input positions independently of the Fenwick index. Test both
+    // queried boundaries by walking the reference array from each known row.
+    const offsets = try std.testing.allocator.alloc(f64, queries);
+    defer std.testing.allocator.free(offsets);
+    var expected_checksum: usize = 0;
+    for (offsets, 0..) |*y, q| {
+        const row = (q * 60413) % (count - 100);
+        y.* = prefix[row] + 0.25;
+        var first = row;
+        while (first > 0 and prefix[first] > y.* - overscan) first -= 1;
+        var last = row + 1;
+        while (last < count and prefix[last] < y.* + viewport + overscan) last += 1;
+        list.scrollTo(y.*);
+        const w = list.visibleRange(viewport, overscan);
+        try std.testing.expectEqual(VisibleWindow{ .first = first, .last = last, .first_y = prefix[first], .total_height = prefix[count] }, w);
+        expected_checksum += first + last;
+    }
+    var checksum: usize = 0;
+    const start = std.Io.Clock.awake.now(std.testing.io);
+    for (offsets) |y| {
+        list.scroll_y = y;
+        const w = list.visibleRange(viewport, overscan);
+        checksum += w.first + w.last;
+    }
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+    try std.testing.expectEqual(expected_checksum, checksum);
+    const mean_us = @as(f64, @floatFromInt(elapsed)) / (queries * 1000);
+    std.debug.print("100k rows, {d} visibleRange calls: {d:.3} us/query ({d:.3} ms total)\n", .{ queries, mean_us, mean_us * queries / 1000 });
+    // Batch average avoids imposing a worst-case OS scheduling guarantee.
+    try std.testing.expect(mean_us < 100);
+}
+
+test "consecutive wheel notches preserve momentum without overshoot and settle cleanly" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(20);
+    try list.setItemCount(200);
+    list.setViewportHeight(200);
+
+    // Rapid consecutive downward notches should build continuous velocity and never overshoot.
+    list.onScroll(.wheel, 120, 0);
+    _ = list.tick(1.0 / 60.0);
+    const v_after_first = list.velocity;
+    try std.testing.expect(v_after_first > 0);
+    list.onScroll(.wheel, 120, 0);
+    try std.testing.expect(list.velocity >= v_after_first);
+    list.onScroll(.wheel, 120, 0);
+
+    var prev_y = list.scroll_y;
+    for (0..300) |_| {
+        _ = list.tick(1.0 / 120.0);
+        try std.testing.expect(list.scroll_y >= prev_y);
+        try std.testing.expect(list.scroll_y <= 360.0);
+        prev_y = list.scroll_y;
+    }
+    try std.testing.expectEqual(@as(f64, 360.0), list.scroll_y);
+    try std.testing.expect(!list.needsFrame());
+
+    // Slamming into maxScroll while moving fast must also never overshoot maxScroll.
+    list.scrollTo(list.maxScroll() - 25);
+    list.onScroll(.wheel, 500, 0);
+    for (0..200) |_| {
+        _ = list.tick(1.0 / 120.0);
+        try std.testing.expect(list.scroll_y <= list.maxScroll());
+    }
+    try std.testing.expectEqual(list.maxScroll(), list.scroll_y);
+}

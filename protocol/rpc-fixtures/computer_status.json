@@ -1,0 +1,31 @@
+{
+  "config": {
+    "enabled": true,
+    "driver_path": "/usr/local/bin/cua-driver",
+    "disable_auto_check": false
+  },
+  "status": {
+    "installed": true,
+    "binary_path": "/usr/local/bin/cua-driver",
+    "version": "0.4.1",
+    "daemon_running": true,
+    "daemon_pid": 42190,
+    "permission_state": {
+      "platform": "darwin",
+      "required": true,
+      "status": "granted",
+      "accessibility": "granted",
+      "screen_recording": "granted",
+      "screen_recording_capturable": "granted",
+      "can_grant": true
+    }
+  },
+  "update": {
+    "current_version": "0.4.1",
+    "latest_version": "0.4.2",
+    "update_available": true
+  },
+  "install": {
+    "status": "idle"
+  }
+}
