@@ -279,7 +279,7 @@ pub fn shortPath(raw: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
 }
 
-pub const path_fields: []const []const u8 = &.{ "file_path", "path", "absolutePath", "targetFile", "uri", "filename" };
+pub const path_fields: []const []const u8 = &.{ "file_path", "path", "absolutePath", "targetFile", "uri", "filename", "notebook_path" };
 
 /// Locate a plan in a tool-call envelope without mistaking a subagent's "_steps" for one.
 pub fn planSteps(v: V) V {
@@ -324,8 +324,8 @@ fn categoryFor(e: b.p.Entry, raw_tool: []const u8, title: []const u8, doc: Paylo
         if (std.meta.stringToEnum(ToolCategory, e.Kind)) |category| return category;
     }
     if (oneOf(title, &.{ "read", "read_file", "view_file", "view_file_outline", "image", "imageView", "view_image", "cat" })) return .read;
-    if (oneOf(title, &.{ "edit", "multiedit", "write", "move", "delete", "edit_file", "write_file", "apply_patch", "write_to_file", "replace_file_content", "multi_replace_file_content", "str_replace", "patch", "create_file", "delete_file", "remove_file" })) return .edit;
-    if (oneOf(title, &.{ "grep", "rg", "grep_search", "search", "glob", "find", "find_by_name", "ls", "list_dir", "list_directory", "file_search", "search_files" })) return .search;
+    if (oneOf(title, &.{ "edit", "multiedit", "notebook_edit", "write", "move", "delete", "edit_file", "write_file", "apply_patch", "write_to_file", "replace_file_content", "multi_replace_file_content", "str_replace", "patch", "create_file", "delete_file", "remove_file" })) return .edit;
+    if (oneOf(title, &.{ "grep", "rg", "grep_search", "search", "glob", "find", "find_by_name", "ls", "list", "list_dir", "list_directory", "file_search", "search_files" })) return .search;
     if (doc.args == .object and planSteps(doc.args) == .array) return .plan;
     if (b.contains(e.Title, "mcp") or b.contains(e.Title, " / ") or nameIs(e.Kind, "mcp")) return .mcp;
     if (oneOf(title, &.{ "thinking", "think", "reasoning" })) return .reasoning;
@@ -428,8 +428,7 @@ fn commandPreview(script: []const u8) []const u8 {
 fn shellCommand(a: A, raw: []const u8, command: *ToolInfo) ![]const u8 {
     const script = trim(raw);
     var rest = script;
-    var exe = std.fs.path.basenameWindows(nextWord(&rest));
-    if (std.ascii.endsWithIgnoreCase(exe, ".exe")) exe = exe[0 .. exe.len - 4];
+    const exe = executableName(nextWord(&rest));
     if (oneOf(exe, &.{ "powershell", "pwsh", "cmd", "bash", "sh", "zsh", "fish" })) {
         command.tool_name = if (nameIs(exe, "powershell")) "PowerShell" else exe;
         while (rest.len > 0) {
@@ -474,6 +473,37 @@ fn expandOperand(a: A, paths: *std.ArrayList([]const u8), word: []const u8, dept
     return true;
 }
 
+fn executableName(word: []const u8) []const u8 {
+    const exe = std.fs.path.basenameWindows(word);
+    return if (std.ascii.endsWithIgnoreCase(exe, ".exe")) exe[0 .. exe.len - 4] else exe;
+}
+
+fn shellOperation(exe: []const u8) ToolCategory {
+    if (oneOf(exe, &.{ "set-content", "add-content", "out-file", "new-item", "remove-item", "move-item", "copy-item", "rename-item" })) return .edit;
+    if (oneOf(exe, &.{ "sed", "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type" })) return .read;
+    if (oneOf(exe, &.{ "rg", "grep", "egrep", "fgrep", "ag", "ack", "findstr", "select-string", "sls", "find", "fd", "ls", "dir", "get-childitem" })) return .search;
+    return .shell;
+}
+
+// Older ACP history can contain only the command in the title. Limit inference
+// to command syntax and known executables so human descriptions stay intact.
+fn bareCommand(title: []const u8) bool {
+    if (title.len == 0 or std.mem.indexOfAny(u8, title, " \t\r\n") == null) return false;
+    if (title[0] == '$' or std.mem.startsWith(u8, title, "@'") or std.mem.startsWith(u8, title, "@\"") or
+        std.ascii.startsWithIgnoreCase(title, "[Console]::") or std.mem.startsWith(u8, title, "& ") or
+        (title[0] == '#' and std.mem.indexOfScalar(u8, title, '\n') != null)) return true;
+    var rest = title;
+    const word = nextWord(&rest);
+    // "Bash {"command":...}" is a stored tool with structured arguments.
+    if (std.mem.startsWith(u8, rest, "{\"") or b.same(rest, "{}")) return false;
+    if (std.fs.path.isAbsoluteWindows(word) and std.ascii.endsWithIgnoreCase(word, ".exe")) return true;
+    const exe = executableName(word);
+    return shellOperation(exe) != .shell or oneOf(exe, &.{
+        "powershell",      "pwsh",        "cmd",      "bash",        "sh",         "zsh",          "fish",     "git",     "zig", "python", "python3", "node", "npm", "tar",
+        "get-ciminstance", "get-process", "get-item", "get-command", "write-host", "write-output", "add-type", "foreach",
+    });
+}
+
 fn shellInfo(a: A, raw: []const u8) !ToolInfo {
     var command = info(.shell);
     var cmd = try shellCommand(a, raw, &command);
@@ -490,12 +520,12 @@ fn shellInfo(a: A, raw: []const u8) !ToolInfo {
             break;
         }
     }
-    var exe = std.fs.path.basenameWindows(nextWord(&rest));
-    if (std.ascii.endsWithIgnoreCase(exe, ".exe")) exe = exe[0 .. exe.len - 4];
+    const exe = executableName(nextWord(&rest));
     // A decoded shell command may start with a PowerShell type literal
     // such as [IO.File] or a script block. Neither is an argument JSON blob.
     command.target = boundedLine(firstLine(cmd));
-    if (oneOf(exe, &.{ "set-content", "add-content", "out-file", "new-item", "remove-item", "move-item", "copy-item", "rename-item" })) {
+    const op = shellOperation(exe);
+    if (op == .edit) {
         var edit = info(.edit);
         edit.tool_name = exe;
         while (rest.len > 0) {
@@ -510,8 +540,8 @@ fn shellInfo(a: A, raw: []const u8) !ToolInfo {
         return command;
     }
     const sed = nameIs(exe, "sed");
-    const read = sed or oneOf(exe, &.{ "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type" });
-    const search = oneOf(exe, &.{ "rg", "grep", "egrep", "fgrep", "ag", "ack", "findstr", "select-string", "sls", "find", "fd", "ls", "dir", "get-childitem" });
+    const read = op == .read;
+    const search = op == .search;
     if (!read and !search) return command;
     var paths: std.ArrayList([]const u8) = .empty;
     var sed_range = sed;
@@ -612,7 +642,7 @@ pub const EditBlock = struct {
 
     pub fn parse(a: A, v: V) !EditBlock {
         const old = try textLines(a, string(v, &.{ "old_string", "oldText", "target", "TargetContent" }));
-        const new = try textLines(a, string(v, &.{ "new_string", "newText", "replacement", "ReplacementContent", "FileContent", "CodeContent", "content" }));
+        const new = try textLines(a, string(v, &.{ "new_string", "newText", "replacement", "ReplacementContent", "FileContent", "CodeContent", "new_source", "content" }));
         const limit = @min(old.len, new.len);
         var prefix: usize = 0;
         while (prefix < limit and b.same(old[prefix], new[prefix])) prefix += 1;
@@ -667,14 +697,14 @@ fn editInfo(a: A, result: *ToolInfo, args: V, raw: []const u8) !void {
     const files = if (args == .array) args else field(args, &.{ "files", "changes" });
     if (files == .array) for (files.array.items) |file| {
         if (result.target.len == 0) result.target = shortPath(string(file, path_fields));
-        const patch = string(file, &.{ "diff", "patch", "unified_diff" });
+        const patch = string(file, &.{ "diff", "patch", "patch_text", "unified_diff" });
         var parsed = info(.edit);
         if (patch.len > 0) patchStats(&parsed, patch);
         result.diff_add +|= if (field(file, &.{ "additions", "added" }) == .null) parsed.diff_add else number(file, &.{ "additions", "added" });
         result.diff_del +|= if (field(file, &.{ "deletions", "removed", "deleted" }) == .null) parsed.diff_del else number(file, &.{ "deletions", "removed", "deleted" });
         if (parsed.icon == .file_diff) result.icon = .file_diff;
     };
-    patchStats(result, b.fallback(string(args, &.{ "diff", "patch", "unified_diff", "input", "output" }), raw));
+    patchStats(result, b.fallback(string(args, &.{ "diff", "patch", "patch_text", "unified_diff", "input", "output" }), raw));
 }
 
 fn patchStats(result: *ToolInfo, patch: []const u8) void {
@@ -721,6 +751,17 @@ fn stripFilePrefix(raw: []const u8) []const u8 {
 /// Use a frame/snapshot arena. The returned target can borrow either the entry or the arena.
 pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
     var title = trim(e.Title);
+    if (e.Text.len == 0 and nameIs(e.Kind, "tool") and std.mem.indexOf(u8, title, " · ") == null) {
+        // These historical ACP events have no plan payload to render as a card.
+        const steps = nameIs(title, "Run update_steps");
+        if (steps or nameIs(title, "Run manage_task")) return .{
+            .category = .other,
+            .icon = .list_checks,
+            .verb_en = if (steps) "Update plan" else "Manage task",
+            .verb_zh = if (steps) "更新计划" else "管理任务",
+        };
+        if (bareCommand(title)) return shellInfo(a, title);
+    }
     var text = e.Text;
     // Some archived entries put the argument object directly after the tool name.
     if (std.mem.indexOf(u8, title, " {")) |start| {
@@ -803,10 +844,18 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
             }
         },
         .search => {
-            result.listing = oneOf(tool, &.{ "ls", "list_dir", "list_directory" });
-            result.target = string(args, &.{ "pattern", "query", "queryString", "searchTerm", "path", "directory", "searchDirectory", "directoryPath" });
+            result.listing = oneOf(tool, &.{ "ls", "list", "list_dir", "list_directory" });
+            result.target = string(args, &.{ "pattern", "query", "queryString", "searchTerm", "path", "directory", "searchDirectory", "directoryPath", "searchPath", "include" });
         },
-        .web, .browser => result.target = string(args, &.{ "url", "uri", "query", "searchTerm", "title", "action" }),
+        .web, .browser => {
+            const search = oneOf(tool, &.{ "web search", "web_search" });
+            if (search) {
+                result.verb_en = "Web search";
+                result.verb_zh = "联网搜索";
+            }
+            result.target = string(args, &.{ "url", "uri", "query", "searchTerm", "title", "action" });
+            if (search and result.target.len == 0 and doc.root == .null and hint.len == 0) result.target = preview(text);
+        },
         .subagent => result.target = string(args, &.{ "role", "title", "nickname", "agentPath", "description", "task_name", "subagent_type", "agent_type", "recipient", "prompt", "message" }),
         .mcp => {
             const server = string(doc.root, &.{ "server", "serverName" });

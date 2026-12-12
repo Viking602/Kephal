@@ -65,7 +65,7 @@ test "semantic classifier extracts decoded targets, line ranges, patch counts an
         .{ .title = "Shell · Stop-Process kephal-browser-engine", .text = "", .cat = .shell, .target = "Stop-Process kephal-browser-engine", .icon = .square_terminal },
         .{ .title = "browser / navigate", .text = "{\"url\":\"https://example.com\"}", .cat = .browser, .target = "https://example.com", .icon = .globe },
         .{ .title = "execute · git log -n 15 --oneline", .text = "", .cat = .shell, .target = "git log -n 15 --oneline", .icon = .square_terminal },
-        .{ .title = "git log -n 15 --oneline", .text = "", .cat = .other, .target = "git log -n 15 --oneline", .icon = .wrench },
+        .{ .title = "git log -n 15 --oneline", .text = "", .cat = .shell, .target = "git log -n 15 --oneline", .icon = .square_terminal },
     };
     for (cases) |case| {
         var info = tools.classify(.{ .Kind = case.kind, .Title = case.title, .Text = case.text });
@@ -126,6 +126,31 @@ test "unclassified tool rows keep the runtime tool name and a short argument sum
     const empty = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "", .Text = "{\"widget\":\"alpha\"}" });
     try strings("Tool", empty.verb_en);
     try strings("alpha", empty.target);
+}
+
+test "tool summaries handle archived ACP commands and structured inputs across runtimes" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const Case = struct { []const u8, []const u8, tools.ToolCategory, []const u8, []const u8 };
+    for ([_]Case{
+        .{ "Run update_steps", "", .other, "更新计划", "" },
+        .{ "Run manage_task", "", .other, "管理任务", "" },
+        .{ "Write-Host 'mcp / server'", "", .shell, "执行命令", "Write-Host 'mcp / server'" },
+        .{ "rg -n 'abc' src", "", .search, "搜索", "abc" },
+        .{ "Get-Content -Raw a.zig | Set-Content b.zig", "", .edit, "编辑", "b.zig" },
+        .{ "Bash {\"command\":\"cat /tmp/App.vue\"}", "", .read, "读取", "App.vue" },
+        .{ "shell", "{\"cmd\":\"/bin/zsh -lc 'git status'\"}", .shell, "执行命令", "git status" },
+        .{ "Web search", "zig build windows", .web, "联网搜索", "zig build windows" },
+        .{ "NotebookEdit", "{\"notebook_path\":\"/src/main.ipynb\",\"new_source\":\"print(1)\"}", .edit, "编辑", "main.ipynb" },
+        .{ "list", "{\"path\":\"src\"}", .search, "搜索", "src" },
+    }) |case| {
+        const item = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = case[0], .Text = case[1] });
+        try eq(case[2], item.category);
+        try strings(case[3], item.verb_zh);
+        try strings(case[4], item.target);
+        try expect(!item.is_plan_update);
+    }
 }
 
 test "Claude tool rows read their target from the stored input and keep the output" {

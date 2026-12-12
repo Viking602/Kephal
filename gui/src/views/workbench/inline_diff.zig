@@ -311,7 +311,7 @@ fn appendEdit(a: A, out: *std.ArrayList(u8), v: std.json.Value) !void {
 }
 
 fn editPatch(a: A, v: std.json.Value) ![]const u8 {
-    const diff = t.string(v, &.{ "diff", "patch", "unified_diff" });
+    const diff = t.string(v, &.{ "diff", "patch", "patch_text", "unified_diff" });
     if (diff.len != 0) return diff;
     var out: std.ArrayList(u8) = .empty;
     const chunks = t.field(v, &.{ "edits", "replacementChunks" });
@@ -481,7 +481,7 @@ pub fn stepFiles(a: A, e: b.p.Entry, fallback_path: []const u8) ![]const FileCha
         for (parts) |part| if (part.diff.len > 0) try files.append(a, part);
         if (files.items.len > 0) return files.items;
         const doc = try t.payload(a, raw);
-        for ([_][]const u8{ t.string(doc.args, &.{ "diff", "patch", "unified_diff" }), doc.trailing, try t.outputText(a, raw) }) |patch| {
+        for ([_][]const u8{ t.string(doc.args, &.{ "diff", "patch", "patch_text", "unified_diff" }), doc.trailing, try t.outputText(a, raw) }) |patch| {
             if (std.mem.startsWith(u8, patch, "@@") or std.mem.startsWith(u8, patch, "diff --git ") or
                 std.mem.startsWith(u8, patch, "--- ") or std.mem.startsWith(u8, patch, "*** Begin Patch"))
             {
