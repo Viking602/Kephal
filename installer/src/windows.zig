@@ -18,12 +18,13 @@ const Setup = struct {
     dir: []const u8,
     hwnd: w.HWND = null,
     percent: usize = 0,
+    shortcut_failed: bool = false,
 
     fn install(s: *Setup) !void {
         try files.install(s.a, s.io, s.exe, s.dir, s.shell, s.hwnd, s.opts.silent, progress);
         progress(98, "");
         if (!s.opts.no_shortcuts) s.shell.shortcuts(s.a, s.dir, false) catch {
-            if (!s.opts.silent) _ = w.MessageBoxW(s.hwnd, wide("安装已完成，但未能创建快捷方式。可从安装目录启动程序。"), title, w.MB_ICONWARNING);
+            s.shortcut_failed = true;
         };
         progress(100, "");
     }
@@ -73,12 +74,10 @@ const Setup = struct {
     }
 
     fn installWithProgress(s: *Setup) !void {
-        const dialog = try createProgressWindow();
+        const dialog = try createProgressWindow(progressProc);
         s.hwnd = dialog;
         s.percent = 0;
-        active = s;
         defer {
-            active = null;
             s.hwnd = null;
             _ = w.DestroyWindow(dialog);
         }
@@ -86,7 +85,15 @@ const Setup = struct {
         _ = w.SetDlgItemTextW(dialog, 108, try sys.toWide(s.a, initial));
         _ = w.ShowWindow(dialog, w.SW_SHOWNORMAL);
         _ = w.UpdateWindow(dialog);
-        try s.install();
+        try s.installInBackground();
+        if (s.shortcut_failed) _ = w.MessageBoxW(dialog, wide("安装已完成，但未能创建快捷方式。可从安装目录启动程序。"), title, w.MB_ICONWARNING);
+    }
+
+    fn installInBackground(s: *Setup) !void {
+        var job = InstallJob{ .setup = s };
+        const thread = try std.Thread.spawn(.{}, InstallJob.run, .{&job});
+        pumpUntilDone(thread);
+        try job.result;
     }
 
     fn message(s: *Setup, err: anyerror) void {
@@ -104,17 +111,55 @@ const Setup = struct {
     }
 };
 
-// The progress window only exists between confirmation and completion.
-var active: ?*Setup = null;
+// Only the installer thread accesses the setup arena while the dialog pumps
+// messages. SendMessage copies the label to the control before returning.
+threadlocal var active: ?*Setup = null;
+
+const InstallJob = struct {
+    setup: *Setup,
+    result: anyerror!void = undefined,
+
+    fn run(job: *InstallJob) void {
+        const com = w.CoInitializeEx(null, w.COINIT_APARTMENTTHREADED);
+        defer if (com >= 0) w.CoUninitialize();
+        active = job.setup;
+        defer active = null;
+        job.setup.shortcut_failed = false;
+        job.result = job.setup.install();
+    }
+};
+
+// Keep the dialog alive through completion, including rollback. Waiting on
+// the thread itself avoids polling and cannot lose a completion message.
+fn pumpUntilDone(thread: std.Thread) void {
+    const handles = [_]w.HANDLE{thread.getHandle()};
+    var quit: ?c_int = null;
+    while (true) {
+        const result = w.MsgWaitForMultipleObjectsEx(handles.len, &handles, w.INFINITE, w.QS_ALLINPUT, w.MWMO_INPUTAVAILABLE);
+        if (result == w.WAIT_OBJECT_0) break;
+        if (result == w.WAIT_FAILED and w.WaitForSingleObject(handles[0], 10) == w.WAIT_OBJECT_0) break;
+        var msg: w.MSG = undefined;
+        while (w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
+            if (msg.message == w.WM_QUIT) {
+                quit = @bitCast(@as(u32, @truncate(msg.wParam)));
+                continue;
+            }
+            _ = w.TranslateMessage(&msg);
+            _ = w.DispatchMessageW(&msg);
+        }
+    }
+    thread.join();
+    if (quit) |code| w.PostQuitMessage(code);
+}
 
 // MAKEINTRESOURCEW(1) is an integer ID, not an aligned UTF-16 string.
 extern "user32" fn LoadIconW(instance: w.HINSTANCE, resource_id: usize) callconv(.winapi) w.HICON;
 
-fn createProgressWindow() !w.HWND {
+fn createProgressWindow(proc: w.DLGPROC) !w.HWND {
     var controls = w.INITCOMMONCONTROLSEX{ .dwSize = @sizeOf(w.INITCOMMONCONTROLSEX), .dwICC = w.ICC_PROGRESS_CLASS };
     if (w.InitCommonControlsEx(&controls) == 0) return error.DialogCreationFailed;
     const instance = w.GetModuleHandleW(null);
-    const dialog = w.CreateDialogParamW(instance, @ptrFromInt(100), null, progressProc, 0) orelse return error.DialogCreationFailed;
+    const dialog = w.CreateDialogParamW(instance, @ptrFromInt(100), null, proc, 0) orelse return error.DialogCreationFailed;
     _ = w.SetWindowTextW(dialog, title);
     if (LoadIconW(instance, 1)) |icon| {
         _ = w.SendMessageW(dialog, w.WM_SETICON, w.ICON_BIG, @bitCast(@intFromPtr(icon)));
@@ -125,10 +170,20 @@ fn createProgressWindow() !w.HWND {
     return dialog;
 }
 
-fn progressProc(_: w.HWND, msg: w.UINT, _: w.WPARAM, _: w.LPARAM) callconv(.c) w.INT_PTR {
+fn closeAnswer(hwnd: w.HWND, force: bool, consent: bool) w.INT_PTR {
+    if (consent) _ = w.SetDlgItemTextW(hwnd, 108, if (force)
+        wide("正在结束剩余的后台进程…\r\n进程退出后将继续安装。")
+    else
+        wide("正在等待 " ++ sys.app ++ " 退出…\r\n进程退出后将继续安装。"));
+    _ = w.SetWindowLongPtrW(hwnd, w.DWLP_MSGRESULT, @intFromBool(consent));
+    return 1;
+}
+
+fn progressProc(hwnd: w.HWND, msg: w.UINT, param: w.WPARAM, _: w.LPARAM) callconv(.c) w.INT_PTR {
     // Do not tear down the owner of file-in-use prompts in the middle of replacement.
     return switch (msg) {
         w.WM_INITDIALOG, w.WM_CLOSE, w.WM_COMMAND => 1,
+        sys.confirm_close_msg => closeAnswer(hwnd, param != 0, sys.confirmClose(hwnd, param != 0)),
         else => 0,
     };
 }
@@ -141,11 +196,6 @@ fn progress(percent: usize, rel: []const u8) void {
     const text = std.fmt.allocPrint(s.a, "{s}（{d}%）\r\n{s}", .{ phase, percent, std.fs.path.basename(rel) }) catch return;
     _ = w.SetDlgItemTextW(s.hwnd, 108, sys.toWide(s.a, text) catch return);
     _ = w.SendDlgItemMessageW(s.hwnd, 107, w.PBM_SETPOS, percent, 0);
-    var msg: w.MSG = undefined;
-    while (w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
-        _ = w.TranslateMessage(&msg);
-        _ = w.DispatchMessageW(&msg);
-    }
 }
 
 fn targetDir(a: Allocator, shell: sys.Shell, opts: Options, exe: []const u8) ![]const u8 {
@@ -282,7 +332,7 @@ test "Windows upgrade detects a main-branch install, rolls back busy files, regi
         try t.expect(std.mem.indexOf(u8, new_prompt, "立即安装") != null);
         try t.expect(std.mem.indexOf(u8, new_prompt, "覆盖安装") == null);
 
-        const dialog = try createProgressWindow();
+        const dialog = try createProgressWindow(progressProc);
         defer _ = w.DestroyWindow(dialog);
         try t.expect(w.IsWindowVisible(dialog) == 0);
         try t.expect(w.GetDlgItem(dialog, w.IDOK) == null);

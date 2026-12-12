@@ -125,6 +125,36 @@ fn closeWindow(hwnd: w.HWND, pid: w.LPARAM) callconv(.c) w.WINBOOL {
     return 1;
 }
 
+// The progress dialog owns the prompts. Uninstall has no progress window
+// and already runs on the UI thread.
+pub const confirm_close_msg = w.WM_APP + 1;
+
+pub fn confirmClose(hwnd: w.HWND, force: bool) bool {
+    const text = if (force)
+        wide("仍有后台进程在使用安装文件。强制结束可能中断任务。\n\n是否结束所选目录中剩余的进程并继续？")
+    else
+        wide("所选目录中的 " ++ app ++ " 正在运行。请先保存工作。\n\n是否关闭该版本并继续？");
+    const icon: c_int = if (force) w.MB_ICONWARNING else w.MB_ICONQUESTION;
+    return w.MessageBoxW(hwnd, text, wide(app), @intCast(w.MB_YESNO | icon | w.MB_DEFBUTTON2)) == w.IDYES;
+}
+
+fn askClose(hwnd: w.HWND, force: bool) bool {
+    if (hwnd == null) return confirmClose(null, force);
+    return w.SendMessageW(hwnd, confirm_close_msg, @intFromBool(force), 0) == 1;
+}
+
+fn waitForExit(handles: []const w.HANDLE, timeout_ms: u32) !bool {
+    const until = w.GetTickCount64() + timeout_ms;
+    for (handles) |h| {
+        switch (w.WaitForSingleObject(h, @intCast(until -| w.GetTickCount64()))) {
+            w.WAIT_OBJECT_0 => continue,
+            w.WAIT_TIMEOUT => return false,
+            else => return error.ProcessCheckFailed,
+        }
+    }
+    return true;
+}
+
 // Scope process handling to this install. Other portable installations and Dev may be live.
 pub fn closeApps(a: Allocator, dir: []const u8, hwnd: w.HWND, silent: bool) !void {
     const names = [_][]const u8{ launcher, gui, "Kephal Browser Engine\\kephal-browser-engine.exe", "Kephal Browser Engine\\kephal-browser-engine-helper.exe" };
@@ -152,18 +182,20 @@ pub fn closeApps(a: Allocator, dir: []const u8, hwnd: w.HWND, silent: bool) !voi
     }
     if (handles.items.len == 0) return;
     if (silent) return error.ApplicationRunning;
-    if (w.MessageBoxW(hwnd, wide("所选目录中的 " ++ app ++ " 正在运行。请先保存工作。\n\n是否关闭该版本并继续？"), wide(app), w.MB_YESNO | w.MB_ICONQUESTION | w.MB_DEFBUTTON2) != w.IDYES) return error.Cancelled;
+    if (!askClose(hwnd, false)) return error.Cancelled;
     for (handles.items) |h| _ = w.EnumWindows(closeWindow, w.GetProcessId(h));
-    const until = w.GetTickCount64() + 3500;
+    if (try waitForExit(handles.items, 3500)) return;
+    if (!askClose(hwnd, true)) return error.Cancelled;
+    // Signal every remaining process first, then share one deadline across
+    // the group, including any browser helpers.
     for (handles.items) |h| {
-        if (w.WaitForSingleObject(h, @intCast(until -| w.GetTickCount64())) == w.WAIT_OBJECT_0) continue;
-        if (w.MessageBoxW(hwnd, wide("仍有后台进程在使用安装文件。强制结束可能中断任务。\n\n是否结束所选目录中剩余的进程并继续？"), wide(app), w.MB_YESNO | w.MB_ICONWARNING | w.MB_DEFBUTTON2) != w.IDYES) return error.Cancelled;
-        for (handles.items) |active| {
-            if (w.WaitForSingleObject(active, 0) == w.WAIT_OBJECT_0) continue;
-            const terminate = w.OpenProcess(w.PROCESS_TERMINATE, 0, w.GetProcessId(active)) orelse return error.ApplicationRunning;
-            defer _ = w.CloseHandle(terminate);
-            if (w.TerminateProcess(terminate, 0) == 0 or w.WaitForSingleObject(active, 2000) != w.WAIT_OBJECT_0) return error.ApplicationRunning;
-        }
-        break;
+        if (w.WaitForSingleObject(h, 0) == w.WAIT_OBJECT_0) continue;
+        const terminate = w.OpenProcess(w.PROCESS_TERMINATE, 0, w.GetProcessId(h)) orelse {
+            if (w.WaitForSingleObject(h, 0) == w.WAIT_OBJECT_0) continue;
+            return error.ApplicationRunning;
+        };
+        defer _ = w.CloseHandle(terminate);
+        if (w.TerminateProcess(terminate, 0) == 0 and w.WaitForSingleObject(h, 0) != w.WAIT_OBJECT_0) return error.ApplicationRunning;
     }
+    if (!try waitForExit(handles.items, 2000)) return error.ApplicationRunning;
 }
