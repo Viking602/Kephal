@@ -832,8 +832,9 @@ test "older history requests deduplicate, retry, prepend and stop at exhaustion"
     try t.expectEqual(82, params.value.Before);
     try t.expectEqual(80, params.value.Limit);
     try reply(&d, page.ticket, page.method, page.params_json,
-        \\{"Entries":[{"ID":"a","Seq":3},{"ID":"b","Seq":82,"Text":"stale"}],"HasOlder":true}
+        \\{"Entries":[{"ID":"a","Seq":3,"Kind":"subagent"},{"ID":"b","Seq":82,"Kind":"peer","Text":"stale"}],"HasOlder":true}
     );
+    try t.expectEqual(1, d.store.timeline_agent_count);
     try t.expectEqual(3, d.store.oldest_seq);
     try t.expectEqual(2, d.store.timeline.len);
     try t.expectEqualStrings("live", d.store.timeline[1].Text);

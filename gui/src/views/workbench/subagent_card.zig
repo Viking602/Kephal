@@ -255,11 +255,8 @@ pub const DrawerState = struct {
     }
 };
 
-pub fn isSubagentEntry(e: b.p.Entry) bool {
-    if (b.same(e.Kind, "subagent")) return true;
-    if (!b.same(e.Kind, "tool")) return false;
-    return b.contains(e.Title, "subagent") or b.contains(e.Title, "spawn_agent") or b.contains(e.Title, "delegate_task") or b.contains(e.Title, "collab:") or b.same(e.Title, "Agent");
-}
+pub const isSubagentEntry = b.p.Entry.isSubagentEntry;
+pub const isPeerMessage = b.p.Entry.isPeerMessage;
 
 pub fn isAgentWait(title: []const u8) bool {
     return t.oneOf(title, &.{ "wait", "wait_agent", "waitAgent", "collab:wait" });
@@ -287,17 +284,8 @@ pub fn isAgentControl(e: b.p.Entry) bool {
     return b.same(e.Kind, "tool") and (isAgentWait(e.Title) or t.oneOf(e.Title, &.{ "list_agents", "close_agent", "send_input", "taskoutput" }) or isPeerMessage(e));
 }
 
-pub fn isPeerMessage(e: b.p.Entry) bool {
-    if (b.same(e.Kind, "peer") or b.same(e.Kind, "handoff")) return true;
-    if (b.same(e.Kind, "tool") and (b.contains(e.Title, "send_message") or b.contains(e.Title, "message_send"))) return true;
-    return false;
-}
-
 pub fn countForThread(f: *const b.Frame) usize {
-    var count: usize = 0;
-    for (f.store.timeline) |e| {
-        if (isSubagentEntry(e) or isPeerMessage(e)) count += 1;
-    }
+    var count = f.store.timeline_agent_count;
     const tid = f.store.active_thread;
     if (tid.len > 0) {
         for (f.snap.Tasks orelse &.{}) |task| {

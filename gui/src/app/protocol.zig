@@ -212,6 +212,26 @@ pub const Entry = struct {
     OutputTail: String = "",
     OutputLines: i64 = 0,
     OutputBytes: i64 = 0,
+
+    pub fn isSubagentEntry(e: Entry) bool {
+        if (std.mem.eql(u8, e.Kind, "subagent")) return true;
+        if (!std.mem.eql(u8, e.Kind, "tool")) return false;
+        return std.mem.eql(u8, e.Title, "Agent") or
+            std.ascii.findIgnoreCase(e.Title, "subagent") != null or
+            std.ascii.findIgnoreCase(e.Title, "spawn_agent") != null or
+            std.ascii.findIgnoreCase(e.Title, "delegate_task") != null or
+            std.ascii.findIgnoreCase(e.Title, "collab:") != null;
+    }
+
+    pub fn isPeerMessage(e: Entry) bool {
+        return std.mem.eql(u8, e.Kind, "peer") or std.mem.eql(u8, e.Kind, "handoff") or
+            (std.mem.eql(u8, e.Kind, "tool") and (std.ascii.findIgnoreCase(e.Title, "send_message") != null or
+                std.ascii.findIgnoreCase(e.Title, "message_send") != null));
+    }
+
+    pub fn agentCount(e: Entry) usize {
+        return @intFromBool(e.isSubagentEntry() or e.isPeerMessage());
+    }
 };
 
 pub const ThreadTimeline = struct {

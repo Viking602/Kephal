@@ -117,6 +117,9 @@ pub const AppStore = struct {
     oldest_seq: i64 = 0,
     pending_history: ?u64 = null,
     timeline_rows: std.ArrayList(p.Entry) = .empty,
+    // Both navigation bars need this on every animation frame. Update it
+    // alongside the owned rows, including replacements and older pages.
+    timeline_agent_count: usize = 0,
     timeline_index: std.StringHashMapUnmanaged(usize) = .empty,
     timeline_arena: std.heap.ArenaAllocator = undefined,
     tail_arena: std.heap.ArenaAllocator = undefined,
@@ -172,6 +175,7 @@ pub const AppStore = struct {
     }
     fn clearTimeline(self: *AppStore) void {
         self.timeline_rows.clearRetainingCapacity();
+        self.timeline_agent_count = 0;
         self.timeline_index.clearRetainingCapacity();
         _ = self.timeline_arena.reset(.retain_capacity);
         _ = self.tail_arena.reset(.retain_capacity);
@@ -223,9 +227,14 @@ pub const AppStore = struct {
         var next_rows: std.ArrayList(p.Entry) = .empty;
         errdefer next_rows.deinit(self.allocator);
         try next_rows.ensureTotalCapacity(self.allocator, rows.len);
-        for (rows) |row| next_rows.appendAssumeCapacity(try copyRow(fa, row));
+        var agents: usize = 0;
+        for (rows) |row| {
+            next_rows.appendAssumeCapacity(try copyRow(fa, row));
+            agents += row.agentCount();
+        }
         self.timeline_rows.deinit(self.allocator);
         self.timeline_rows = next_rows;
+        self.timeline_agent_count = agents;
         self.timeline_arena.deinit();
         self.timeline_arena = fresh_arena;
         _ = self.tail_arena.reset(.retain_capacity);
@@ -386,9 +395,12 @@ pub const AppStore = struct {
                 const floor: i64 = if (self.has_older and self.timeline_rows.items.len > 0) self.timeline_rows.items[0].Seq else 0;
                 if (fast_tail_replace) {
                     const last_idx = self.timeline_rows.items.len - 1;
+                    // The previous title may be owned by the arena we reset below.
+                    const previous = self.timeline_rows.items[last_idx].agentCount();
                     if (!self.tail_in_tail_arena) self.timeline_stale_bytes += self.timeline_rows.items[last_idx].Text.len;
                     _ = self.tail_arena.reset(.retain_capacity);
                     const owned = try copyRow(self.tail_arena.allocator(), fresh_timeline[0]);
+                    self.timeline_agent_count = self.timeline_agent_count - previous + owned.agentCount();
                     self.timeline_rows.items[last_idx] = owned;
                     self.tail_in_tail_arena = true;
                 } else {
@@ -401,6 +413,7 @@ pub const AppStore = struct {
                                 const old_seq = self.timeline_rows.items[idx].Seq;
                                 self.timeline_stale_bytes += self.timeline_rows.items[idx].Text.len;
                                 const owned = try copyRow(self.timeline_arena.allocator(), row);
+                                self.timeline_agent_count = self.timeline_agent_count - self.timeline_rows.items[idx].agentCount() + owned.agentCount();
                                 self.timeline_rows.items[idx] = owned;
                                 if (owned.Seq != old_seq) need_sort = true;
                             }
@@ -409,6 +422,7 @@ pub const AppStore = struct {
                         const owned = try copyRow(self.timeline_arena.allocator(), row);
                         const new_idx = self.timeline_rows.items.len;
                         try self.timeline_rows.append(self.allocator, owned);
+                        self.timeline_agent_count += owned.agentCount();
                         if (owned.ID.len > 0) try self.timeline_index.put(self.allocator, owned.ID, new_idx);
                         if (new_idx > 0 and owned.Seq < self.timeline_rows.items[new_idx - 1].Seq) need_sort = true;
                     }
@@ -533,6 +547,7 @@ pub const AppStore = struct {
                                 dst.* = try copyRow(self.timeline_arena.allocator(), row);
                             }
                             try self.timeline_rows.insertSlice(self.allocator, 0, owned_prefix);
+                            for (owned_prefix) |entry| self.timeline_agent_count += entry.agentCount();
                             try self.rebuildTimelineIndex();
                         }
                         self.timeline = self.timeline_rows.items;
@@ -691,6 +706,35 @@ test "empty timeline delta advances the cursor without dirtying panes or losing 
     try std.testing.expectEqual(rev, store.dirty_sidebar);
     try std.testing.expect(store.dirty_workspace > rev);
     try std.testing.expectEqualStrings("a", store.timeline[0].ID);
+}
+
+test "agent event count follows full snapshots, in-place edits, appends and thread changes" {
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":2,"Timeline":[{"ID":"a","Seq":1,"Kind":"tool","Title":"spawn_agent"},{"ID":"b","Seq":2,"Kind":"input","Title":"send_message"}]}
+    ), "");
+    try std.testing.expectEqual(1, store.timeline_agent_count);
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":3,"TimelineDelta":true,"Timeline":[{"ID":"b","Seq":2,"Kind":"tool","Title":"Collab:Send_Message"}]}
+    ), "");
+    // A tool matching both agent and peer criteria still counts only once.
+    try std.testing.expectEqual(2, store.timeline_agent_count);
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":4,"TimelineDelta":true,"Timeline":[{"ID":"b","Seq":2,"Kind":"tool","Title":"read"}]}
+    ), "");
+    try std.testing.expectEqual(1, store.timeline_agent_count);
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":5,"TimelineDelta":true,"Timeline":[{"ID":"a","Seq":1,"Kind":"assistant"},{"ID":"d","Seq":4,"Kind":"peer"},{"ID":"c","Seq":3,"Kind":"subagent"}]}
+    ), "");
+    try std.testing.expectEqual(2, store.timeline_agent_count);
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":6,"Timeline":[{"ID":"e","Seq":5,"Kind":"handoff"}]}
+    ), "");
+    try std.testing.expectEqual(1, store.timeline_agent_count);
+    try store.select("project", "another");
+    try std.testing.expectEqual(0, store.timeline_agent_count);
 }
 
 test "streaming tail deltas update in O(delta) without copying or invalidating earlier history rows" {
