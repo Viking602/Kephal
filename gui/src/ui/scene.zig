@@ -1068,6 +1068,39 @@ fn expectWholePixels(s: *Scene, r: *R, reference: *R) !void {
     try std.testing.expectEqualSlices(u8, expected, pixels);
 }
 
+test "foreground restores translucent pixels in place across disjoint changes and empty lists" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 481, 225, 1);
+    defer r.close();
+    const ref = try R.open(null, 481, 225, 1);
+    defer ref.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    for (0..6) |frame| {
+        var s = Scene.init(a, 481, 225, .{ 0.1, 0.3, 0.6, 0.25 });
+        defer s.deinit();
+        try s.gradient(.{ 0, 0, 481, 225 }, 0, false, .{ 0, 0, 425, 210 }, &.{
+            .{ .at = 0, .color = .{ 0.9, 0.6, 0.3, 0.7 } },
+            .{ .at = 1, .color = .{ 0.3, 0.4, 0.7, 0.1 } },
+        });
+        s.scroll_base = s.items.items.len;
+        if (frame != 3) {
+            const step = number(frame) * 2.5;
+            try s.box(.{ -3, step, 154, 146 }, 8, .{ 1, 0.1, 0.3, 0.38 });
+            try s.box(.{ 336 - step, 85, 150, 146 }, 13, .{ 0.1, 0.7, 1, 0.6 });
+        } else {
+            // Keep the split point while the last visible foreground disappears.
+            try s.box(.{ 600, 20, 8, 8 }, 0, @splat(1));
+        }
+        _ = try s.render(r, &c, false);
+        if (frame == 1 or frame == 2) {
+            try std.testing.expectEqual(2, r.damage.items.len);
+            try std.testing.expectEqual(0, r.copy_regions.items.len);
+        }
+        try expectWholePixels(&s, r, ref);
+    }
+}
+
 test "rounded scroll masks reuse exact pixel phases and respect viewport and ancestor edges" {
     const a = std.testing.allocator;
     const r = try R.open(null, 320, 240, 1);

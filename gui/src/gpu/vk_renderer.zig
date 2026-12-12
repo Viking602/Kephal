@@ -45,6 +45,9 @@ pub const VkScissor = extern struct {
     pub fn empty(a: VkScissor) bool {
         return a.left >= a.right or a.top >= a.bottom;
     }
+    fn large(a: VkScissor) bool {
+        return !a.empty() and @as(i64, a.right - a.left) * (a.bottom - a.top) >= 20_000;
+    }
     fn combine(a: VkScissor, b: VkScissor) VkScissor {
         return .{ .left = @min(a.left, b.left), .top = @min(a.top, b.top), .right = @max(a.right, b.right), .bottom = @max(a.bottom, b.bottom) };
     }
@@ -419,11 +422,35 @@ pub const Renderer = struct {
         });
         d.vkCmdSetViewport(r.cb, 0, 1, &.{ .width = @floatFromInt(im.width), .height = @floatFromInt(im.height), .maxDepth = 1 });
     }
-    fn mainRendering(r: *Renderer, im: *Image, list: *const VkDrawList, desc: vk.VkDescriptorSet, area: VkScissor, clear: bool) !void {
+    fn mainRendering(r: *Renderer, im: *Image, list: *const VkDrawList, desc: vk.VkDescriptorSet, area: VkScissor, clear: bool, restore: []const VkScissor) !void {
+        const d = &r.backend.device.d;
+        var source: vk.VkDescriptorSet = null;
+        if (restore.len != 0) {
+            const saved = &r.resources.backdrop_image;
+            try res.move(r.backend.target, saved, res.read);
+            source = try r.set(r.shaders.pass_set_layout);
+            r.writeSet(source, 0, &.{saved.view}, &.{}, 0);
+        }
         try res.move(r.backend.target, im, res.color);
         r.rendering(im, area, if (clear) vk.VK_ATTACHMENT_LOAD_OP_CLEAR else vk.VK_ATTACHMENT_LOAD_OP_LOAD, list.clear_rgba);
+        // Restore the dirty pixels as the first layer of this render pass.
+        // At 1:1 the downsample shader fetches one texel with blending off.
+        // No transfer round trip, and no restore when resuming after glass.
+        if (restore.len != 0) {
+            var p = std.mem.zeroes(VkPass);
+            p.down = 1;
+            p.limit = .{ @intCast(list.width - 1), @intCast(list.height - 1) };
+            d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, r.shaders.down_pipe);
+            r.bind(r.shaders.pass_layout, 0, source);
+            d.vkCmdPushConstants(r.cb, r.shaders.pass_layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, @sizeOf(VkPass), &p);
+            for (restore) |box| {
+                d.vkCmdSetScissor(r.cb, 0, 1, &box.rect());
+                d.vkCmdDraw(r.cb, 4, 1, 0, 0);
+                r.current.draw_calls += 1;
+            }
+        }
         const globals = [4]f32{ @floatFromInt(list.width), @floatFromInt(list.height), 0, 0 };
-        r.backend.device.d.vkCmdPushConstants(r.cb, r.shaders.main_layout, pipes.stages, 0, 16, &globals);
+        d.vkCmdPushConstants(r.cb, r.shaders.main_layout, pipes.stages, 0, 16, &globals);
         r.bind(r.shaders.main_layout, 0, desc);
     }
 
@@ -494,7 +521,17 @@ pub const Renderer = struct {
         var scene = try r.sceneSet(list, &buffers, r.backdropView());
         const d = &r.backend.device.d;
         const clear = mode == .clear_whole or (mode == .clear_areas and areas.len == 1);
-        try r.mainRendering(im, list, scene, render_area, clear);
+        // A small hover/animation update doesn't justify setting up a full-screen pipeline.
+        var restore: []const VkScissor = &.{};
+        if (foreground) {
+            for (areas) |box| {
+                if (box.large()) {
+                    restore = areas;
+                    break;
+                }
+            } else try r.copy(&r.resources.backdrop_image, im, areas);
+        }
+        try r.mainRendering(im, list, scene, render_area, clear, restore);
         var rendering_active = true;
         defer if (rendering_active) d.vkCmdEndRendering(r.cb);
         if (mode == .clear_areas and !clear) {
@@ -547,7 +584,7 @@ pub const Renderer = struct {
                         try r.readBackdrop(im, bk);
                         scene = try r.sceneSet(list, &buffers, r.backdropView());
                     }
-                    try r.mainRendering(im, list, scene, render_area, false);
+                    try r.mainRendering(im, list, scene, render_area, false, &.{});
                     rendering_active = true;
                     pipeline = null;
                     prev_set = null;
@@ -715,8 +752,9 @@ pub const Renderer = struct {
                     if (!r.valid_backdrop) return error.MissingBackdrop;
                     if (prefix) |list| try r.drawBuilt(backdrop_image, list, areas, .clear_areas, false);
                 }
-                try r.copy(backdrop_image, surface_image, areas);
-                if (suffix) |list| if (list.batch_count > 0) try r.drawBuilt(surface_image, list, areas, .load_keep, true);
+                if (suffix != null and suffix.?.batch_count > 0) {
+                    try r.drawBuilt(surface_image, suffix.?, areas, .load_keep, true);
+                } else try r.copy(backdrop_image, surface_image, areas);
                 r.valid_backdrop = true;
             },
             else => return error.InvalidMode,
