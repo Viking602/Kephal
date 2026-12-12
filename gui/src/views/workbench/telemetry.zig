@@ -51,6 +51,7 @@ const Usage = struct {
     window: i64 = 0,
     speed: f32 = 0,
     duration: i64 = 0,
+    legacy_codex: bool = false,
     tier: []const u8 = "",
 
     fn accumulate(m: Usage, st: *SessionTelemetry) void {
@@ -95,6 +96,13 @@ fn jsonObject(a: A, raw: []const u8) !Value {
     return if (v == .object) v else .null;
 }
 
+pub fn usageRate(output: u64, duration_ms: u64, reported: f64) f64 {
+    if (output <= 0 or (duration_ms > 0 and duration_ms <= 500)) return 0;
+    if (reported > 0 and std.math.isFinite(reported)) return reported;
+    if (duration_ms <= 500) return 0;
+    return 1000 * @as(f64, @floatFromInt(output)) / @as(f64, @floatFromInt(duration_ms));
+}
+
 fn parseUsage(a: A, raw: []const u8) !?Usage {
     const s = std.mem.trim(u8, raw, " \t\r\n");
     if (s.len == 0) return null;
@@ -116,17 +124,20 @@ fn parseUsage(a: A, raw: []const u8) !?Usage {
         else => 0,
     };
     const tier = f.get(&.{ "service_tier", "serviceTier" });
+    const output = f.count(&.{ "output_tokens", "outputTokens", "completion_tokens", "completionTokens" });
+    const duration_ms = f.count(&.{ "duration_ms", "durationMs" });
     const m = Usage{
         .total = f.count(&.{ "total_tokens", "totalTokens" }),
         .input = f.count(&.{ "input_tokens", "inputTokens", "prompt_tokens", "promptTokens" }),
-        .output = f.count(&.{ "output_tokens", "outputTokens", "completion_tokens", "completionTokens" }),
+        .output = output,
         .read = read,
         .write = write,
         .cache_known = (known == .bool and known.bool) or read > 0 or write > 0,
         .context = f.count(&.{ "context_tokens", "contextTokens" }),
         .window = f.count(&.{ "context_window", "contextWindow" }),
-        .duration = f.count(&.{ "duration_ms", "durationMs" }),
-        .speed = if (std.math.isFinite(speed)) @max(0, speed) else 0,
+        .duration = duration_ms,
+        .speed = @floatCast(usageRate(@intCast(output), @intCast(duration_ms), speed)),
+        .legacy_codex = !root.object.contains("usage_scope") and root.object.contains("cache_write_tokens") and root.object.contains("cache_known"),
         .tier = if (tier == .string) tier.string else "",
     };
     if (m.total > 0 or m.input > 0 or m.output > 0 or m.read > 0 or m.write > 0 or m.context > 0 or m.window > 0 or m.speed > 0) return m;
@@ -268,12 +279,15 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
             }
         } else if (b.same(e.Kind, "usage")) {
             const m = try parseUsage(a, e.Text) orelse continue;
-            has_usage = true;
             if (m.context > 0) {
                 st.context_tokens = m.context;
                 st.context_exact = true;
             }
             if (m.window > 0 and (thread.ContextWindowSeq == 0 or e.Seq > thread.ContextWindowSeq)) st.context_window = m.window;
+            // An older daemon may still be streaming thread-wide counters after
+            // a GUI restart. Preserve context but estimate live output from text.
+            if (active != null and b.same(e.RunID, active.?.ID) and b.same(thread.Runtime, "codex") and m.legacy_codex) continue;
+            has_usage = true;
             if (e.RunID.len > 0) try usage_by_run.put(e.RunID, m) else m.accumulate(&st);
         } else if (b.same(e.Kind, "assistant") and active != null and b.same(active.?.ID, e.RunID)) {
             live_tokens +|= estimateTokens(e.Text);
@@ -331,7 +345,7 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
     if (st.context_window > 0) st.context_percent = std.math.clamp(100 * b.num(st.context_tokens) / b.num(st.context_window), 0, 100);
     st.overall_speed = if (st.output_tokens > 0 and st.total_duration_ms > 500) 1000 * b.num(st.output_tokens) / b.num(st.total_duration_ms) else st.turn_speed;
     if (!has_usage and st.overall_speed == 0) st.overall_speed = supplied.tok_per_sec;
-    st.tok_per_sec = if (st.running and st.turn_speed > 0) st.turn_speed else st.overall_speed;
+    st.tok_per_sec = if (st.running) st.turn_speed else st.overall_speed;
     st.has_data = st.turns > 0 or st.steps > 0 or st.total_tokens > 0 or st.running;
     return st;
 }
@@ -859,6 +873,28 @@ test "active speed uses live output until usage arrives and elapsed time exclude
     try std.testing.expectEqual(150, exact.total_tokens);
     try std.testing.expectEqual(@as(f32, 30.5), exact.tok_per_sec);
     try std.testing.expectApproxEqAbs(@as(f32, 50.0 / 6.0), exact.overall_speed, 0.001);
+}
+
+test "live Codex speed never reuses a previous turn or the thread's cumulative output" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const thread = b.p.Thread{ .ID = "t", .Runtime = "codex" };
+    const run = b.p.Run{ .ThreadID = "t", .ID = "new", .StartedAt = "1970-01-01T00:00:01Z" };
+    const entries = [_]b.p.Entry{
+        .{ .Kind = "usage", .RunID = "old", .Text = "{\"output_tokens\":149352,\"duration_ms\":1021411,\"tok_per_sec\":146.2}" },
+        .{ .Kind = "usage", .RunID = "new", .Text = "{\"output_tokens\":149352,\"cache_known\":true,\"cache_write_tokens\":0,\"duration_ms\":1108,\"tok_per_sec\":134754,\"context_tokens\":171299}" },
+        .{ .Kind = "usage", .RunID = "new", .Text = "{\"usage_scope\":\"turn\",\"output_tokens\":1406,\"duration_ms\":55789,\"cache_write_tokens\":0,\"cache_known\":true}" },
+    };
+    const waiting = try buildSessionStats(arena.allocator(), thread, entries[0..2], &.{run}, run, 2, 272000, .{});
+    try std.testing.expect(waiting.overall_speed > 0);
+    try std.testing.expectEqual(0, waiting.tok_per_sec);
+    try std.testing.expectEqual(0, waiting.turn_output);
+    try std.testing.expectEqual(171299, waiting.context_tokens);
+    const sample = try buildSessionStats(arena.allocator(), thread, &entries, &.{run}, run, 57, 272000, .{});
+    try std.testing.expectEqual(1406, sample.turn_output);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.2), sample.tok_per_sec, 0.01);
+    try std.testing.expectEqual(0, usageRate(33, 100, 330));
+    try std.testing.expectEqual(0, usageRate(0, 3000, 90));
 }
 
 test "model window resolution honors capacity, reserved headroom, provider families and compact units" {

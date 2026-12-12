@@ -490,7 +490,7 @@ const LiveSink = struct {
                     self.usage_output = ev.output_tokens;
                     self.usage_cache_read = ev.cache_read_tokens;
                     self.usage_cache_write = ev.cache_write_tokens;
-                    const sum = ev.input_tokens + ev.cache_read_tokens + ev.cache_write_tokens + ev.output_tokens;
+                    const sum = ev.input_tokens +| ev.cache_read_tokens +| ev.cache_write_tokens +| ev.output_tokens;
                     self.usage_total = if (ev.total_tokens > 0) @max(ev.total_tokens, sum) else sum;
                     self.outcome.input_tokens = self.usage_input;
                     self.outcome.output_tokens = self.usage_output;
@@ -514,7 +514,7 @@ const LiveSink = struct {
                     const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
                     if (now_ms > self.turn_start_ms) {
                         self.usage_duration_ms = now_ms - self.turn_start_ms;
-                        if (self.usage_output > 0 and self.usage_duration_ms > 200) {
+                        if (self.usage_output > 0 and self.usage_duration_ms > 500) {
                             self.usage_tok_per_sec = (@as(f64, @floatFromInt(self.usage_output)) * 1000.0) / @as(f64, @floatFromInt(self.usage_duration_ms));
                         }
                     }
@@ -531,6 +531,7 @@ const LiveSink = struct {
                     defer ub.deinit(self.a);
                     var uf = true;
                     ub.beginObject(self.a) catch return;
+                    if (std.mem.eql(u8, self.runtime_id, "codex")) ub.fieldString(self.a, &uf, "usage_scope", "turn") catch return;
                     ub.fieldInt(self.a, &uf, "total_tokens", self.usage_total) catch return;
                     ub.fieldInt(self.a, &uf, "input_tokens", self.usage_input) catch return;
                     ub.fieldInt(self.a, &uf, "output_tokens", self.usage_output) catch return;
@@ -862,6 +863,7 @@ fn runCodexLive(
         lock_guard: *thread_lock.TurnLockGuard,
         stdin_f: *std.Io.File,
         codex_rt: *reg.codex.CodexAdapter,
+        usage: reg.codex.TurnUsage,
         spec: *const LiveTurnSpec,
         sink: *LiveSink,
         full_access: bool,
@@ -978,7 +980,7 @@ fn runCodexLive(
                     }
 
                     const turn_sink: core.TurnSink = .{ .ctx = st.sink, .emit_fn = LiveSink.onEvent };
-                    st.codex_rt.handleNotificationLine(trimmed, turn_sink) catch {};
+                    st.codex_rt.handleNotificationLine(trimmed, turn_sink, &st.usage) catch {};
                     if (st.sink.outcome.completed or st.sink.outcome.failed) st.phase = .done;
                     return;
                 }
@@ -1008,6 +1010,7 @@ fn runCodexLive(
                     if (!st.tried_fresh_thread) {
                         st.a.free(emsg);
                         st.tried_fresh_thread = true;
+                        st.usage = .{};
                         st.sendThreadOpen("thread/start", 20, false);
                         return;
                     }
@@ -1043,6 +1046,7 @@ fn runCodexLive(
                     st.phase = .done;
                     return;
                 };
+                st.usage.thread_id = st.bound_thread_id;
                 st.daemon.registerCodexControlWithSplit(st.spec.run_id, st.spec.thread_id, st.spec.epoch, st.io, st.stdin_f, st.bound_thread_id, &st.sink.pending_steer_split);
                 st.phase = .wait_turn;
                 st.sendTurnStart();
@@ -1061,6 +1065,7 @@ fn runCodexLive(
                             if (tv == .object) {
                                 if (tv.object.get("id")) |tid_v| {
                                     if (tid_v == .string and tid_v.string.len > 0) {
+                                        st.usage.started(tid_v.string);
                                         st.daemon.updateCodexTurnId(st.spec.run_id, tid_v.string);
                                     }
                                 }
@@ -1079,6 +1084,7 @@ fn runCodexLive(
         .lock_guard = lock_guard,
         .stdin_f = &stdin_f,
         .codex_rt = &codex_rt,
+        .usage = .{ .resumed = spec.provider_id.len > 0, .thread_id = spec.provider_id },
         .spec = spec,
         .sink = sink,
         .full_access = full_access,
@@ -3179,6 +3185,7 @@ pub fn executeSubprocessTurn(
 
     const LineCtx = struct {
         runtimes: *reg.RuntimeRegistry,
+        codex_usage: reg.codex.TurnUsage = .{},
         runtime_id: []const u8,
         dim_state: reg.dim.BlockStreamState = .{},
         acp_local: ?*reg.acp.AcpAdapter = null,
@@ -3188,7 +3195,7 @@ pub fn executeSubprocessTurn(
             const c: *@This() = @ptrCast(@alignCast(ptr));
             const ts: core.TurnSink = .{ .ctx = c.sink, .emit_fn = LiveSink.onEvent };
             if (std.mem.eql(u8, c.runtime_id, "codex")) {
-                c.runtimes.codex_rt.handleNotificationLine(line, ts) catch {};
+                c.runtimes.codex_rt.handleNotificationLine(line, ts, &c.codex_usage) catch {};
             } else if (std.mem.eql(u8, c.runtime_id, "claude")) {
                 c.runtimes.claude_rt.handleStreamLine(line, ts) catch {};
             } else if (std.mem.eql(u8, c.runtime_id, "pi")) {

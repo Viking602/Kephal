@@ -604,6 +604,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
         io: std.Io,
         stdin_f: *std.Io.File,
         codex_rt: *reg.codex.CodexAdapter,
+        usage: reg.codex.TurnUsage = .{},
         model: []const u8,
         cwd: []const u8,
         prompt: []const u8,
@@ -649,7 +650,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
                         }
                     }
                     const turn_sink: core.TurnSink = .{ .ctx = st.collector, .emit_fn = TitleCollector.onEvent };
-                    st.codex_rt.handleNotificationLine(trimmed, turn_sink) catch {};
+                    st.codex_rt.handleNotificationLine(trimmed, turn_sink, &st.usage) catch {};
                     if (st.collector.completed or st.collector.failed) st.phase = .done;
                     return;
                 }

@@ -2136,11 +2136,11 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const speed_fields = &.{ "tok_per_sec", "tokens_per_sec" };
     const usage_speed = tools.field(usage, speed_fields);
     const speed = if (usage_speed == .null) tools.field(doc.args, speed_fields) else usage_speed;
-    const rate: f64 = switch (speed) {
+    const rate = b.telemetry.usageRate(out_tok, dur_ms, switch (speed) {
         .float => speed.float,
         .integer => @floatFromInt(speed.integer),
-        else => if (seconds > 0) @as(f64, @floatFromInt(out_tok)) / seconds else 0,
-    };
+        else => 0,
+    });
     var line = UsageLine{ .area = r, .x = r.x, .y = r.y };
     if (rate > 0) {
         const tps = if (rate >= 100) try std.fmt.allocPrint(a, "{d:.0} tok/s", .{rate}) else try std.fmt.allocPrint(a, "{d:.1} tok/s", .{rate});

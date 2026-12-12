@@ -9,6 +9,103 @@ const Allocator = std.mem.Allocator;
 
 pub const runtime_id = "codex";
 
+const Tokens = struct {
+    input: i64 = 0,
+    read: i64 = 0,
+    write: i64 = 0,
+    output: i64 = 0,
+    total: i64 = 0,
+
+    fn parse(bucket: ?std.json.ObjectMap) Tokens {
+        const read = @max(0, getInt(bucket, "cachedInputTokens"));
+        const input = @max(read, getInt(bucket, "inputTokens")) - read;
+        const write = @max(0, getInt(bucket, "cacheCreationInputTokens"));
+        const output = @max(0, getInt(bucket, "outputTokens"), getInt(bucket, "reasoningOutputTokens"));
+        return .{
+            .input = input,
+            .read = read,
+            .write = write,
+            .output = output,
+            .total = @max(getInt(bucket, "totalTokens"), input +| read +| write +| output),
+        };
+    }
+
+    fn add(self: *Tokens, step: Tokens) void {
+        inline for (@typeInfo(Tokens).@"struct".field_names) |name| @field(self, name) +|= @field(step, name);
+    }
+
+    fn delta(self: Tokens, previous: Tokens, last: Tokens) Tokens {
+        // A reset (e.g. compaction) invalidates the previous baseline.
+        if (self.total < previous.total or self.output < previous.output) return last;
+        var result: Tokens = .{};
+        inline for (@typeInfo(Tokens).@"struct".field_names) |name| {
+            const current = @field(self, name);
+            const prior = @field(previous, name);
+            @field(result, name) = if (current >= prior and current > 0) current - prior else @field(last, name);
+        }
+        return result;
+    }
+};
+
+/// One tracker per turn, never shared by concurrent users of the adapter.
+pub const TurnUsage = struct {
+    thread_id: []const u8 = "",
+    turn_key: ?u64 = null,
+    resumed: bool = false,
+    previous: ?Tokens = null,
+    spend: Tokens = .{},
+
+    pub fn started(self: *TurnUsage, id: []const u8) void {
+        if (id.len > 0) self.turn_key = std.hash.Wyhash.hash(0, id);
+    }
+
+    fn sample(self: *TurnUsage, params: ?std.json.ObjectMap) ?core.TurnEvent {
+        const thread = getStr(params, "threadId");
+        if (thread.len > 0 and self.thread_id.len > 0 and !std.mem.eql(u8, thread, self.thread_id)) return null;
+        const usage = getObj(params, "tokenUsage") orelse return null;
+        const total = Tokens.parse(getObj(usage, "total"));
+        const last = Tokens.parse(getObj(usage, "last"));
+        // thread/resume can replay the preceding turn before turn/start is acknowledged.
+        // Even its "last" belongs to history. Only retain the cumulative baseline.
+        if (self.resumed and self.turn_key == null) {
+            if (total.total > 0) self.previous = total;
+            return null;
+        }
+        const id = getStr(params, "turnId");
+        if (self.turn_key) |key| {
+            if (id.len > 0 and std.hash.Wyhash.hash(0, id) != key) return null;
+        }
+        var step = last;
+        if (total.total > 0) {
+            if (self.previous) |previous| {
+                if (std.meta.eql(total, previous)) return null;
+                step = total.delta(previous, last);
+            } else if (!self.resumed and self.spend.total == 0 and last.total == 0) {
+                step = total;
+            }
+            self.previous = total;
+        } else if (last.total > 0) {
+            // A last-only report was counted directly. Don't count it again
+            // when the next cumulative sample arrives.
+            self.previous = null;
+        }
+        self.spend.add(step);
+        const window = getInt(usage, "modelContextWindow");
+        if (step.total == 0 and last.total == 0 and window <= 0) return null;
+        return .{
+            .kind = .usage,
+            .input_tokens = self.spend.input,
+            .output_tokens = self.spend.output,
+            .cache_read_tokens = self.spend.read,
+            .cache_write_tokens = self.spend.write,
+            .total_tokens = self.spend.total,
+            .cache_known = self.spend.total > 0,
+            .context_tokens = last.total,
+            .context_window = window,
+        };
+    }
+};
+
 pub const CodexAdapter = struct {
     allocator: Allocator,
     executable: []u8,
@@ -99,7 +196,7 @@ pub const CodexAdapter = struct {
     }
 
     /// Parse a single Codex `app-server` JSON-RPC notification line and emit full-fidelity TurnEvents.
-    pub fn handleNotificationLine(self: *const CodexAdapter, line: []const u8, sink: core.TurnSink) !void {
+    pub fn handleNotificationLine(self: *const CodexAdapter, line: []const u8, sink: core.TurnSink, tracker: *TurnUsage) !void {
         const a = self.allocator;
         const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
         defer parsed.deinit();
@@ -108,7 +205,11 @@ pub const CodexAdapter = struct {
         const method = if (obj.get("method")) |m| (if (m == .string) m.string else return) else return;
         const params = if (obj.get("params")) |p| (if (p == .object) p.object else null) else null;
 
-        if (std.mem.eql(u8, method, "item/agentMessage/delta")) {
+        if (std.mem.eql(u8, method, "turn/started")) {
+            const thread = getStr(params, "threadId");
+            if (thread.len == 0 or tracker.thread_id.len == 0 or std.mem.eql(u8, thread, tracker.thread_id))
+                tracker.started(getStr(getObj(params, "turn"), "id"));
+        } else if (std.mem.eql(u8, method, "item/agentMessage/delta")) {
             const delta = getStr(params, "delta");
             if (delta.len > 0) sink.emit(.{ .kind = .text_delta, .id = getStr(params, "itemId"), .text = delta });
         } else if (std.mem.eql(u8, method, "item/reasoning/summaryTextDelta") or std.mem.eql(u8, method, "item/reasoning/textDelta")) {
@@ -302,37 +403,7 @@ pub const CodexAdapter = struct {
         } else if (std.mem.eql(u8, method, "item/commandExecution/requestApproval") or std.mem.eql(u8, method, "item/fileChange/requestApproval")) {
             sink.emit(.{ .kind = .approval_request, .id = getStr(params, "itemId"), .title = method, .text = getStr(params, "command") });
         } else if (std.mem.eql(u8, method, "thread/tokenUsage/updated")) {
-            const usage = getObj(params, "tokenUsage");
-            const last = getObj(usage, "last");
-            const total = getObj(usage, "total");
-            // Cumulative turn spend comes from `total` (fallback `last`), while exact
-            // live context-window occupancy comes from the latest request (`last`).
-            const spend = total orelse last;
-            const in_tok = getInt(spend, "inputTokens");
-            const cached_tok = getInt(spend, "cachedInputTokens");
-            const cache_write = getInt(spend, "cacheCreationInputTokens");
-            const out_tok = @max(getInt(spend, "outputTokens"), getInt(spend, "reasoningOutputTokens"));
-            const uncached_in = if (in_tok >= cached_tok) in_tok - cached_tok else 0;
-            const raw_tot = getInt(spend, "totalTokens");
-            const tot_tok = if (raw_tot > 0) raw_tot else uncached_in + cached_tok + cache_write + out_tok;
-
-            const ctx_bucket = last orelse total;
-            const last_tot = getInt(ctx_bucket, "totalTokens");
-            const last_in = getInt(ctx_bucket, "inputTokens");
-            const last_out = @max(getInt(ctx_bucket, "outputTokens"), getInt(ctx_bucket, "reasoningOutputTokens"));
-            const ctx_tok = if (last_tot > 0) last_tot else last_in + last_out;
-
-            sink.emit(.{
-                .kind = .usage,
-                .input_tokens = uncached_in,
-                .output_tokens = out_tok,
-                .cache_read_tokens = cached_tok,
-                .cache_write_tokens = cache_write,
-                .total_tokens = tot_tok,
-                .cache_known = tot_tok > 0 or uncached_in > 0 or cached_tok > 0 or cache_write > 0,
-                .context_tokens = ctx_tok,
-                .context_window = getInt(usage, "modelContextWindow"),
-            });
+            if (tracker.sample(params)) |ev| sink.emit(ev);
         } else if (std.mem.eql(u8, method, "turn/completed")) {
             const turn = getObj(params, "turn");
             const status = getStr(turn, "status");
@@ -504,13 +575,14 @@ test "Codex native JSON-RPC protocol parses text, reasoning, tool details, usage
         }.f,
     };
 
-    try adapter.handleNotificationLine("{\"method\":\"item/reasoning/summaryTextDelta\",\"params\":{\"itemId\":\"1\",\"delta\":\"think\"}}", sink);
-    try adapter.handleNotificationLine("{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"2\",\"delta\":\"hello\"}}", sink);
-    try adapter.handleNotificationLine("{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"2\",\"type\":\"agentMessage\",\"text\":\"hello\"}}}", sink);
-    try adapter.handleNotificationLine("{\"method\":\"item/started\",\"params\":{\"item\":{\"id\":\"3\",\"type\":\"commandExecution\",\"command\":\"ls -la\"}}}", sink);
-    try adapter.handleNotificationLine("{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"3\",\"type\":\"commandExecution\",\"command\":\"ls -la\",\"aggregatedOutput\":\"README.md\\n\",\"exitCode\":0,\"status\":\"completed\"}}}", sink);
-    try adapter.handleNotificationLine("{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"last\":{\"inputTokens\":100,\"cachedInputTokens\":20,\"outputTokens\":50}}}}", sink);
-    try adapter.handleNotificationLine("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}", sink);
+    var tracker: TurnUsage = .{};
+    try adapter.handleNotificationLine("{\"method\":\"item/reasoning/summaryTextDelta\",\"params\":{\"itemId\":\"1\",\"delta\":\"think\"}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"2\",\"delta\":\"hello\"}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"2\",\"type\":\"agentMessage\",\"text\":\"hello\"}}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"item/started\",\"params\":{\"item\":{\"id\":\"3\",\"type\":\"commandExecution\",\"command\":\"ls -la\"}}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"3\",\"type\":\"commandExecution\",\"command\":\"ls -la\",\"aggregatedOutput\":\"README.md\\n\",\"exitCode\":0,\"status\":\"completed\"}}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"tokenUsage\":{\"last\":{\"inputTokens\":100,\"cachedInputTokens\":20,\"outputTokens\":50}}}}", sink, &tracker);
+    try adapter.handleNotificationLine("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}", sink, &tracker);
 
     try std.testing.expectEqual(@as(usize, 1), rec.texts);
     try std.testing.expectEqual(@as(usize, 1), rec.text_ends);
@@ -519,4 +591,92 @@ test "Codex native JSON-RPC protocol parses text, reasoning, tool details, usage
     try std.testing.expect(rec.shell_title_ok and rec.shell_out_ok and rec.exit_ok);
     try std.testing.expectEqual(@as(i64, 150), rec.tokens);
     try std.testing.expect(rec.done);
+}
+
+test "Codex resume replay, duplicates and other turns do not inflate this turn's output" {
+    var adapter = try CodexAdapter.init(std.testing.allocator, "codex");
+    defer adapter.deinit();
+    const Recorder = struct {
+        n: usize = 0,
+        usage: core.TurnEvent = .{ .kind = .usage },
+
+        fn record(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.kind != .usage) return;
+            r.usage = ev;
+            r.n += 1;
+        }
+    };
+    var r: Recorder = .{};
+    const sink = core.TurnSink{ .ctx = &r, .emit_fn = Recorder.record };
+    var tracker: TurnUsage = .{ .resumed = true, .thread_id = "t" };
+    const old =
+        \\{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"old","tokenUsage":{"total":{"inputTokens":57761597,"cachedInputTokens":57017472,"outputTokens":149352},"last":{"outputTokens":93}}}}
+    ;
+    try adapter.handleNotificationLine(old, sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"turn/started","params":{"threadId":"t","turn":{"id":"new"}}}
+    , sink, &tracker);
+    try adapter.handleNotificationLine(old, sink, &tracker);
+    try adapter.handleNotificationLine(
+        \\{"method":"thread/tokenUsage/updated","params":{"threadId":"another","turnId":"new","tokenUsage":{"total":{"outputTokens":999999},"last":{"outputTokens":10}}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(0, r.n);
+    const next =
+        \\{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"new","tokenUsage":{"total":{"inputTokens":57762597,"cachedInputTokens":57018272,"outputTokens":150758},"last":{"inputTokens":500,"outputTokens":700},"modelContextWindow":272000}}}
+    ;
+    try adapter.handleNotificationLine(next, sink, &tracker);
+    try adapter.handleNotificationLine(next, sink, &tracker);
+    try std.testing.expectEqual(1, r.n);
+    try std.testing.expectEqual(1406, r.usage.output_tokens);
+    try std.testing.expectEqual(200, r.usage.input_tokens);
+    try std.testing.expectEqual(800, r.usage.cache_read_tokens);
+    try std.testing.expectEqual(2406, r.usage.total_tokens);
+    try std.testing.expectEqual(1200, r.usage.context_tokens);
+    try std.testing.expectEqual(272000, r.usage.context_window);
+    try adapter.handleNotificationLine(
+        \\{"method":"thread/tokenUsage/updated","params":{"turnId":"new","tokenUsage":{"total":{"inputTokens":57762697,"cachedInputTokens":57018272,"outputTokens":150800},"last":{"inputTokens":100,"outputTokens":42}}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(1448, r.usage.output_tokens);
+    try std.testing.expectEqual(142, r.usage.context_tokens);
+}
+
+test "Codex without a resume baseline counts only last, survives resets and handles partial reports" {
+    const Fixture = struct {
+        fn sample(t: *TurnUsage, raw: []const u8) !?core.TurnEvent {
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+            defer parsed.deinit();
+            return t.sample(parsed.value.object);
+        }
+    };
+    var tracker = TurnUsage{ .resumed = true };
+    tracker.started("new");
+    const first = (try Fixture.sample(&tracker,
+        \\{"tokenUsage":{"total":{"outputTokens":149352},"last":{"inputTokens":200,"cachedInputTokens":130,"outputTokens":25}}}
+    )).?;
+    try std.testing.expectEqual(25, first.output_tokens);
+    try std.testing.expectEqual(70, first.input_tokens);
+    const reset = (try Fixture.sample(&tracker,
+        \\{"tokenUsage":{"total":{"outputTokens":4},"last":{"outputTokens":4,"reasoningOutputTokens":2}}}
+    )).?;
+    try std.testing.expectEqual(29, reset.output_tokens);
+    const partial = (try Fixture.sample(&tracker,
+        \\{"tokenUsage":{"last":{"outputTokens":3}}}
+    )).?;
+    try std.testing.expectEqual(32, partial.output_tokens);
+    const resumed = (try Fixture.sample(&tracker,
+        \\{"tokenUsage":{"total":{"outputTokens":13},"last":{"outputTokens":6}}}
+    )).?;
+    try std.testing.expectEqual(38, resumed.output_tokens);
+    var no_last = TurnUsage{ .resumed = true };
+    no_last.started("new");
+    const total_only =
+        \\{"tokenUsage":{"total":{"outputTokens":134754}}}
+    ;
+    try std.testing.expect(try Fixture.sample(&no_last, total_only) == null);
+    try std.testing.expectEqual(10, (try Fixture.sample(&no_last,
+        \\{"tokenUsage":{"total":{"outputTokens":134764}}}
+    )).?.output_tokens);
+    var fresh: TurnUsage = .{};
+    try std.testing.expectEqual(134754, (try Fixture.sample(&fresh, total_only)).?.output_tokens);
 }
