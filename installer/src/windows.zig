@@ -270,6 +270,92 @@ fn execute(s: *Setup) !void {
     }
 }
 
+// Lock an executable in the test directory without running application code,
+// starting the user's daemon or opening a console.
+fn busyFixture(s: *Setup, path: []const u8) !w.HANDLE {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.deleteFile(s.io, path);
+    try cwd.copyFile(try std.process.executablePathAlloc(s.io, s.a), cwd, path, s.io, .{});
+    var startup = w.STARTUPINFOW{ .cb = @sizeOf(w.STARTUPINFOW) };
+    var child: w.PROCESS_INFORMATION = undefined;
+    try std.testing.expect(w.CreateProcessW(try sys.toWide(s.a, path), null, null, null, 0, w.CREATE_SUSPENDED | w.CREATE_NO_WINDOW, null, null, &startup, &child) != 0);
+    _ = w.CloseHandle(child.hThread);
+    return child.hProcess;
+}
+
+fn releaseFixture(handle: w.HANDLE) void {
+    if (w.WaitForSingleObject(handle, 0) == w.WAIT_TIMEOUT) {
+        _ = w.TerminateProcess(handle, 0);
+        _ = w.WaitForSingleObject(handle, 2000);
+    }
+    _ = w.CloseHandle(handle);
+}
+
+// Run the real installer with a hidden progress dialog. Only the answers to
+// its two prompts are scripted, so this also exercises cross-thread replies.
+fn checkBusyUpgrade(setup: *Setup, old: []const u8) !void {
+    const t = std.testing;
+    const Probe = struct {
+        var ticks: usize = 0;
+        var prompts: usize = 0;
+        var allow_force = false;
+        var exit_during_wait: w.HANDLE = null;
+        fn proc(hwnd: w.HWND, msg: w.UINT, param: w.WPARAM, lp: w.LPARAM) callconv(.c) w.INT_PTR {
+            if (msg == sys.confirm_close_msg) {
+                prompts += 1;
+                if (param == 0) {
+                    _ = w.SetTimer(hwnd, 1, 50, null);
+                } else {
+                    _ = w.KillTimer(hwnd, 1);
+                }
+                return closeAnswer(hwnd, param != 0, param == 0 or allow_force);
+            }
+            if (msg == w.WM_TIMER and param == 1) {
+                ticks += 1;
+                if (exit_during_wait) |child| {
+                    _ = w.TerminateProcess(child, 0);
+                    exit_during_wait = null;
+                    _ = w.KillTimer(hwnd, 1);
+                }
+            }
+            return progressProc(hwnd, msg, param, lp);
+        }
+    };
+    const a = setup.a;
+    const child = try busyFixture(setup, old);
+    defer releaseFixture(child);
+
+    try t.expectError(error.ApplicationRunning, setup.install());
+    var interactive = setup.*;
+    interactive.opts.silent = false;
+    interactive.hwnd = try createProgressWindow(Probe.proc);
+    defer _ = w.DestroyWindow(interactive.hwnd);
+    try t.expectError(error.Cancelled, interactive.installInBackground());
+    try t.expectEqual(2, Probe.prompts);
+    try t.expect(Probe.ticks >= 10);
+    try t.expect(w.WaitForSingleObject(child, 0) == w.WAIT_TIMEOUT);
+    var label: [128]u16 = undefined;
+    const n = w.GetDlgItemTextW(interactive.hwnd, 108, &label, label.len);
+    try t.expect(std.mem.startsWith(u8, try std.unicode.utf16LeToUtf8Alloc(a, label[0..n]), "正在等待 " ++ sys.app));
+
+    // The process exits within the grace period. Don't ask to force it.
+    Probe.exit_during_wait = child;
+    try interactive.installInBackground();
+    try t.expectEqual(3, Probe.prompts);
+    try t.expect(w.WaitForSingleObject(child, 0) == w.WAIT_OBJECT_0);
+
+    const launcher = try busyFixture(setup, old);
+    defer releaseFixture(launcher);
+    const gui = try busyFixture(setup, try join(a, &.{ setup.dir, sys.gui }));
+    defer releaseFixture(gui);
+    Probe.allow_force = true;
+    try interactive.installInBackground();
+    try t.expectEqual(5, Probe.prompts);
+    try t.expect(w.WaitForSingleObject(launcher, 0) == w.WAIT_OBJECT_0);
+    try t.expect(w.WaitForSingleObject(gui, 0) == w.WAIT_OBJECT_0);
+    try t.expectEqual(100, w.SendDlgItemMessageW(interactive.hwnd, 107, w.PBM_GETPOS, 0, 0));
+}
+
 test "Windows upgrade detects a main-branch install, rolls back busy files, registers shortcuts and preserves user files" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -357,7 +443,7 @@ test "Windows upgrade detects a main-branch install, rolls back busy files, regi
         try t.expectEqualStrings("previous version", try cwd.readFileAlloc(io, old, a, .limited(1024)));
         try t.expect(try sys.attributes(a, try join(a, &.{ dir, sys.gui })) == null);
     }
-    try execute(&setup);
+    try checkBusyUpgrade(&setup, old);
     try t.expectEqualStrings("new version", try cwd.readFileAlloc(io, old, a, .limited(1024)));
     try t.expectEqualStrings("MZ-Test", try cwd.readFileAlloc(io, uninstall, a, .limited(1024)));
     for ([_][]const u8{ desktop, programs }) |path| try t.expect(try sys.attributes(a, try join(a, &.{ path, sys.app ++ ".lnk" })) != null);
