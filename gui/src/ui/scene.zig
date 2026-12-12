@@ -374,7 +374,12 @@ pub const Scene = struct {
                 @abs(xx) + @abs(xy),
                 @abs(yx) + @abs(yy),
             }, pad);
-            it.classes = 1;
+            // Keep the original fractional transform and opacity. Scaling and
+            // composed affine poses still use the fully general pipeline.
+            it.classes = if (nx0 == 1 and nx1 == 0 and ny0 == 0 and ny1 == 1)
+                vk.translatedClass(it.classes)
+            else
+                1;
         }
     }
 
@@ -777,7 +782,8 @@ pub const Scene = struct {
             b.count = 1;
             b.bounds = it.area;
             b.scissor = Box.full(s.width, s.height);
-            b.classes = it.classes;
+            // Keep whole renders on the original path for pixel comparisons.
+            b.classes = if (!cached and it.classes & 1 != 0) 1 else it.classes;
             b.flags = it.flags;
             b.image = it.image;
             b.effect_id = it.effect;
@@ -1098,6 +1104,31 @@ test "foreground restores translucent pixels in place across disjoint changes an
             try std.testing.expectEqual(0, r.copy_regions.items.len);
         }
         try expectWholePixels(&s, r, ref);
+    }
+}
+
+test "fractional translation preserves rounded clips, shadows, dashed outlines and opacity" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 320, 240, 1);
+    defer r.close();
+    const reference = try R.open(null, 320, 240, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    for ([_]f32{ 0.125, 4.5, -9.75, 1.25, 0 }, 0..) |shift, j| {
+        var s = Scene.init(a, 320, 240, .{ 0.22, 0.4, 0.48, 1 });
+        defer s.deinit();
+        try s.box(.{ 8, 5, 185, 160 }, 12, .{ 0.7, 0.3, 0.1, 0.9 });
+        s.scroll_base = s.items.items.len;
+        try s.pushClip(.{ 10, 10, 290, 215 }, 14);
+        const q: Rect = .{ 22.5, 34.25, 271, 154.75 };
+        const radius: f32 = if (j % 2 == 0) 15 else -15;
+        try s.shadow(.{ 24, 41.75, 271, 154.75 }, radius, .{ 0, 0.2, 0.1, 0.5 }, 8, q, j == 1);
+        try s.box(q, radius, .{ 0.8, 0.3, 0.4, 0.6 });
+        try s.border(q, radius, @splat(0), .{ 1, 0.9, 0.8, 0.7 }, .{ 1, 2, 3, 4 }, j == 2);
+        s.applyPoseAndOpacity(s.scroll_base.?, 0, shift / 2, shift, 1, 1, 0, 0, 0.25 + number(j) * 0.18);
+        _ = try s.render(r, &cache, false);
+        try expectWholePixels(&s, r, reference);
     }
 }
 

@@ -8,6 +8,7 @@ const pipes = @import("vk_shaders.zig");
 const alloc = ext.alloc;
 const Image = ext.Image;
 pub const UploadRect = res.UploadRect;
+pub const translatedClass = pipes.translatedClass;
 pub const theme_wave_shader = @embedFile("shaders/theme_wave.spv");
 
 pub const Instance = extern struct {

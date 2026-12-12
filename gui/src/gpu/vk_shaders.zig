@@ -15,9 +15,20 @@ fn embedded(comptime name: []const u8) []align(4) const u8 {
     return &data.bytes;
 }
 
+// Bit 0 enables local coordinates. A translated solid box needs the
+// general rectangle path too, since the solid-only path uses screen space.
+pub fn translatedClass(base: u32) u32 {
+    return switch (base) {
+        2, 4 => 1 | 4,
+        8, 16 => 1 | base,
+        else => 1,
+    };
+}
+
 pub fn constants(key: PipeKey) [8]u32 {
-    if (key.classes & 1 != 0 or key.classes >= 128) return @splat(1);
+    if (key.classes == 1 or key.classes >= 128) return @splat(1);
     var spec: [8]u32 = @splat(0);
+    spec[0] = key.classes & 1;
     spec[1] = @intFromBool(key.continuous);
     for (spec[2..], 1..) |*v, bit| v.* = (key.classes >> @intCast(bit)) & 1;
     return spec;
@@ -94,6 +105,9 @@ pub const Shaders = struct {
         try s.register(1, 1, &.{});
         try s.register(2, 2, &.{});
         _ = try s.get(.{ .classes = 1, .continuous = false, .mode = .over });
+        for ([_]u32{ 4, 8, 16 }) |base| {
+            _ = try s.get(.{ .classes = translatedClass(base), .continuous = false, .mode = .over });
+        }
     }
 
     pub fn exportCache(s: *const Shaders, a: std.mem.Allocator) ![]u8 {

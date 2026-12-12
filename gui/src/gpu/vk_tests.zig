@@ -5,6 +5,10 @@ test "ABI and fragment specialization" {
     try std.testing.expectEqual(224, @sizeOf(renderer.Instance));
     try std.testing.expectEqual(48, @sizeOf(renderer.VkPass));
     try std.testing.expectEqual(16, @sizeOf(renderer.VkScissor));
+    try std.testing.expectEqual(renderer.translatedClass(4), renderer.translatedClass(2));
+    try std.testing.expectEqual([8]u32{ 1, 0, 0, 1, 0, 0, 0, 0 }, pipes.constants(.{ .classes = renderer.translatedClass(2), .continuous = false, .mode = .over }));
+    try std.testing.expectEqual([8]u32{ 1, 1, 0, 0, 0, 1, 0, 0 }, pipes.constants(.{ .classes = renderer.translatedClass(16), .continuous = true, .mode = .over }));
+    try std.testing.expectEqual(@as([8]u32, @splat(1)), pipes.constants(.{ .classes = renderer.translatedClass(64), .continuous = false, .mode = .over }));
     try std.testing.expectEqual([8]u32{ 0, 1, 1, 0, 1, 0, 0, 1 }, pipes.constants(.{ .classes = 0b1001010, .continuous = true, .mode = .over }));
 }
 
