@@ -55,8 +55,9 @@ pub const VkBackend = struct {
         const t = if (canvas) |c| c.target else try headlessTarget(width, height);
         errdefer if (canvas == null) closeHeadless(t);
         t.images = 3;
-        // ZUI falls back to FIFO when MAILBOX is unavailable.
-        t.mailbox = true;
+        // Windows already paces submissions against the monitor. MAILBOX
+        // can block vkQueuePresentKHR for several refreshes on that path.
+        t.mailbox = builtin.os.tag != .windows;
         const d = t.device;
         var props: vk.VkPhysicalDeviceProperties = undefined;
         d.i.vkGetPhysicalDeviceProperties(d.physical, &props);
@@ -154,7 +155,10 @@ pub const VkBackend = struct {
     pub fn commands(b: *VkBackend) !vk.VkCommandBuffer {
         const t = b.target;
         const s = &t.slots[(t.slot + 1) % t.slots.len];
-        if (!t.recording and b.canvas != null and t.slots[t.slot].pending)
+        // Windows FIFO uses the same two independent command, upload and
+        // descriptor slots as offscreen rendering. Wait for the slot we are
+        // about to reset, allowing the previous submission to finish in parallel.
+        if (!t.recording and b.canvas != null and t.mailbox and t.slots[t.slot].pending)
             try check(b.device.d.vkWaitForFences(b.device.handle, 1, &t.slots[t.slot].fence, 1, std.math.maxInt(u64)));
         if (!t.recording and s.pending) try check(b.device.d.vkWaitForFences(b.device.handle, 1, &s.fence, 1, std.math.maxInt(u64)));
         return t.commands();
