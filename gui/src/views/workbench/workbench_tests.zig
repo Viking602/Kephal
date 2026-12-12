@@ -1795,6 +1795,51 @@ test "FireFly Light packaging conversation has two settled traces, branded repli
     try eq([2]usize{ 5, 5 }, bullets);
 }
 
+test "chat context menu opens the exact file, mail or web target and clears it on plain text" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const file = "file:///D:/work%20tree/dist/Kephal-Setup.exe#L2";
+    const mail = "mailto:hello@example.org?subject=Kephal";
+    const web = "https://example.org/guide";
+    const response = b.p.Entry{
+        .Seq = 1,
+        .Kind = "assistant",
+        .Text = "下载 [安装包](" ++ file ++ ") [邮件](" ++ mail ++ ") [帮助](" ++ web ++ ")\n\n运行 `dist/kephal.exe`",
+    };
+    try f.apply(&.{response}, false, &.{});
+    try f.start();
+    const c = f.t.ctx;
+    const body = b.chat.entryKey("t", response);
+    const menu = b.id("chat.ann.menu");
+    const goals = [_][]const u8{ file, mail, web, "dist/kephal.exe" };
+    var index: usize = 0;
+    for (f.state.timeline.docs.getPtr(body).?.doc.spans, 0..) |span, i| {
+        if (span.url == null and span.kind != .code) continue;
+        const r = if (span.kind == .code) blk: {
+            const block = try selectable(c, b.keyId(b.w.childId(body, 1), "text"));
+            const range = (try block.callbacks.rects.?(block.callbacks.ctx, c.temp(), &block, .{ "运行 ".len, "运行 dist/kephal.exe".len }))[0];
+            break :blk rect(range.x, range.y, range.w, range.h);
+        } else try f.region(b.w.childId(b.w.childId(b.w.childId(body, 0), i), 0));
+        try c.feed(.{ .context = .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 } });
+        try f.t.frame();
+        try eq(@as(usize, 0), f.actions.len);
+        try strings(goals[index], f.state.timeline.annotations.context_link.items);
+        try f.t.frame();
+        try f.click(b.w.childId(menu, 0));
+        try strings(goals[index], (try f.one()).open_external_link);
+        try f.t.frame();
+        index += 1;
+    }
+    try eq(goals.len, index);
+    const text = try f.region(b.keyId(b.w.childId(body, 0), "text"));
+    try c.feed(.{ .context = .{ .x = text.x + 2, .y = text.y + 8 } });
+    try f.t.frame();
+    try expect(f.state.timeline.annotations.context_open);
+    try strings("", f.state.timeline.annotations.context_link.items);
+    try f.click(b.w.childId(menu, 2));
+    try strings(response.Text, (try f.one()).copy_text);
+}
+
 test "chat drag across styled Chinese, inline code and a nested list copies exact UTF-8 and preserves file activation" {
     var f = try Fixture.init();
     defer f.deinit();

@@ -39,6 +39,7 @@ pub const AnnotationState = struct {
     context_entry_key: u64 = 0,
     context_quote: std.ArrayList(u8) = .empty,
     context_full_text: std.ArrayList(u8) = .empty,
+    context_link: std.ArrayList(u8) = .empty,
     context_has_selection: bool = false,
     context_first_block_id: u64 = 0,
     context_last_block_id: u64 = 0,
@@ -59,6 +60,7 @@ pub const AnnotationState = struct {
         self.context_entry_id.deinit(a);
         self.context_quote.deinit(a);
         self.context_full_text.deinit(a);
+        self.context_link.deinit(a);
         self.sel_entry_id.deinit(a);
         self.* = .{};
     }
@@ -144,6 +146,7 @@ pub const AnnotationState = struct {
         entry_key: u64,
         selected_text: []const u8,
         full_text: []const u8,
+        link: []const u8,
         first_block_id: u64,
         last_block_id: u64,
     ) !void {
@@ -156,6 +159,8 @@ pub const AnnotationState = struct {
         try self.context_quote.appendSlice(a, trimmed_sel);
         self.context_full_text.clearRetainingCapacity();
         try self.context_full_text.appendSlice(a, trimmed_full);
+        self.context_link.clearRetainingCapacity();
+        if (canOpenWithDefault(link)) try self.context_link.appendSlice(a, link);
         self.context_has_selection = trimmed_sel.len > 0;
         self.context_first_block_id = first_block_id;
         self.context_last_block_id = last_block_id;
@@ -528,16 +533,22 @@ pub fn paintSelectionPill(f: *b.Frame) !void {
     trans.apply(c, pill, anchor_bounds, first_item, first_clip);
 }
 
-/// Paints the message right-click Liquid Glass context menu matching MyGo 1:1:
-/// - With selection: "Add to conversation" | "Copy  Ctrl+C" | "Copy full text"
-/// - Without selection: "Copy (disabled)  Ctrl+C", "Select all" | "Copy full text"
+fn canOpenWithDefault(link: []const u8) bool {
+    if (link.len == 0 or std.mem.indexOfAny(u8, link, "\x00\r\n") != null) return false;
+    for ([_][]const u8{ "https://", "http://", "mailto:" }) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(link, prefix)) return link.len > prefix.len;
+    }
+    return b.markdown_view.fileTarget(link) != null;
+}
+
+/// The link belongs to the clicked fragment, independent of any text selection.
 pub fn paintContextMenu(f: *b.Frame) !void {
     const c = f.c;
     const st = &f.s.timeline.annotations;
     const menu_id = b.id("chat.ann.menu");
     if (!st.context_open and !w.popoverMounted(c, menu_id)) return;
 
-    const Action = enum { add_to_chat, copy_sel, select_all, copy_full };
+    const Action = enum { open_external, add_to_chat, copy_sel, select_all, copy_full };
     var items_buf: [4]w.RichMenuItem = undefined;
     var actions_buf: [4]Action = undefined;
     var count: usize = 0;
@@ -546,9 +557,18 @@ pub fn paintContextMenu(f: *b.Frame) !void {
     const can_add = f.thread.ID.len > 0;
     const has_full = st.context_full_text.items.len > 0;
 
+    if (st.context_link.items.len > 0) {
+        items_buf[count] = .{
+            .label = f.s.tr("Open with default app", "使用默认程序打开"),
+            .icon = .external_link,
+        };
+        actions_buf[count] = .open_external;
+        count += 1;
+    }
+
     if (st.context_has_selection) {
         if (can_add) {
-            items_buf[count] = .{ .label = f.s.tr("Add to conversation", "添加到对话") };
+            items_buf[count] = .{ .label = f.s.tr("Add to conversation", "添加到对话"), .separator_before = count > 0 };
             actions_buf[count] = .add_to_chat;
             count += 1;
         }
@@ -573,6 +593,7 @@ pub fn paintContextMenu(f: *b.Frame) !void {
             .label = f.s.tr("Copy", "复制"),
             .shortcut = copy_shortcut,
             .enabled = false,
+            .separator_before = count > 0,
         };
         actions_buf[count] = .copy_sel;
         count += 1;
@@ -601,6 +622,7 @@ pub fn paintContextMenu(f: *b.Frame) !void {
     });
     if (!choice.changed or choice.index >= count) return;
     switch (actions_buf[choice.index]) {
+        .open_external => try f.emit(.{ .open_external_link = try c.temp().dupe(u8, st.context_link.items) }),
         .add_to_chat => {
             var pin_x = st.context_rel_x;
             var pin_y = st.context_rel_y;

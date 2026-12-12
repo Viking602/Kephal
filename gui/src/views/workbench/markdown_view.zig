@@ -1281,6 +1281,7 @@ fn imageParagraph(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Bloc
     for (images.items[row_start..]) |*prev| prev.box.y += (line_h - prev.box.h) / 2;
     if (draw) for (images.items) |img| {
         const hit = try c.control(img.key, img.box, true);
+        if (c.contextClick(img.key) != null) f.context_link = b.fallback(img.link, img.path);
         if (img.texture) |tex| {
             if (f.s.lightbox.open and f.s.lightbox.origin_key == img.key) f.s.lightbox.origin_rect = img.box;
             if (img.link.len == 0) {

@@ -121,7 +121,7 @@ fn workspaceRoot(d: *D) !Str {
     return error.NoActiveProject;
 }
 
-fn openChatLink(d: *D, url: Str) !void {
+fn openChatLink(d: *D, url: Str, mode: enum { normal, external }) !void {
     const raw = wb.markdown_view.fileTarget(url) orelse return platform.openUrl(d.a, url);
     const a = d.c.temp();
     const root_path = try workspaceRoot(d);
@@ -133,11 +133,13 @@ fn openChatLink(d: *D, url: Str) !void {
             decoded = try std.mem.concat(a, u8, &.{ "//", decoded });
         }
     }
+    if (std.mem.indexOfScalar(u8, decoded, 0) != null) return error.InvalidFilePath;
     const path = try std.fs.path.relativeAlloc(a, root_path, null, root_path, decoded);
     for (path) |*ch| if (ch.* == '\\') {
         ch.* = '/';
     };
     if (path.len == 0 or std.fs.path.isAbsolute(path) or same(path, "..") or std.mem.startsWith(u8, path, "../")) return error.FileOutsideWorkspace;
+    if (mode == .external) return workspaceAction(d, .{ .open_external_file = path });
     var first: usize = 0;
     var last: usize = 0;
     if (std.mem.indexOf(u8, url, "#L")) |i| {
@@ -326,7 +328,8 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             try cb.write(cb.context, s);
             d.noticeKind(.success, d.work.tr("Copied", "已复制"));
         },
-        .open_link => |s| try openChatLink(d, s),
+        .open_link => |s| try openChatLink(d, s, .normal),
+        .open_external_link => |s| try openChatLink(d, s, .external),
         .pick_attachments => {
             const files = try platform.selectFiles(d.a, d.window);
             defer {

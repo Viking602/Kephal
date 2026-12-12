@@ -512,19 +512,32 @@ pub const Flow = struct {
         }
         if (needs_clip) try c.scene.pushClip(c.pixels(bounds), 0);
         defer if (needs_clip) c.scene.popClip() catch unreachable;
+        const text_context = c.contextClick(flow.selection_id);
         for (flow.fragments.items) |frag| {
             const s = frag.run.style;
             const box = frag.box;
             if (box.intersect(c.layer.clip).isEmpty()) continue;
             var hit: b.w.Interaction = .{};
             if (s.url) |url| {
-                hit = try c.control(b.w.childId(s.control, frag.start - frag.run.control_start), box.intersect(bounds), true);
+                const link_id = b.w.childId(s.control, frag.start - frag.run.control_start);
+                hit = try c.control(link_id, box.intersect(bounds), true);
+                if (c.contextClick(link_id) != null) flow.f.context_link = url;
                 if (hit.clicked) {
                     if (s.preview_web and s.file != null) {
                         try flow.f.emit(.{ .preview_local_web = s.file.? });
                     } else {
                         try flow.f.emit(.{ .open_link = url });
                     }
+                }
+            } else if (s.code and text_context != null and box.contains(text_context.?)) {
+                // A wrapped inline path still refers to the whole code span.
+                const code = flow.bytes.items[frag.run.start..frag.run.end];
+                const ext = std.fs.path.extension(code);
+                if (std.mem.indexOfAny(u8, code, "/\\") != null or
+                    std.ascii.startsWithIgnoreCase(code, "mailto:") or
+                    (ext.len > 1 and std.ascii.isAlphabetic(ext[1]) and std.mem.indexOfAny(u8, code, " \t") == null))
+                {
+                    flow.f.context_link = code;
                 }
             }
             const first = c.scene.items.items.len;

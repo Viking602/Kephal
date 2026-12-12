@@ -1420,6 +1420,20 @@ test "workspace file replies replace mention paths and changing scope drops old 
     try t.expectEqual(@as(usize, 0), d.work.mention_files.len);
 }
 
+test "default-app chat links enforce the workspace boundary before opening a file" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    try d.store.select("p", "t");
+    try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator,
+        \\{"Projects":[{"ID":"p","Path":"C:/project"}],"Threads":[{"ID":"t","ProjectID":"p","Worktree":"C:/work tree"}]}
+    ), "t");
+    try t.expectError(error.FileOutsideWorkspace, actions.workAction(&d, .{ .open_external_link = "%2e%2e/outside.txt" }));
+    try t.expectError(error.InvalidFilePath, actions.workAction(&d, .{ .open_external_link = "docs/a%00b.txt" }));
+}
+
 test "a Markdown file citation opens its decoded workspace path and selects the cited lines" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

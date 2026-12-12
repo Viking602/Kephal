@@ -2947,6 +2947,7 @@ fn checkAnnotationContextClick(f: *b.Frame, key: u64, row_rect: b.R, e: b.p.Entr
                 key,
                 selected,
                 full,
+                f.context_link,
                 range_meta.first,
                 range_meta.last,
             );
