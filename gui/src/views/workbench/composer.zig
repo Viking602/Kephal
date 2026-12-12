@@ -1674,7 +1674,7 @@ fn paintWorkspaceBranchStrip(f: *b.Frame, strip: b.R) !void {
         s.worktree_open = next_open;
     }
 
-    const branch = b.displayThreadBranch(f.thread.Branch, f.thread.ID, f.project.Branch);
+    const branch = f.branchHead().name;
     if (branch.len > 0) {
         const met = try c.text.measure(branch, .{ .px = 11.5 * c.scale, .mono = true }, @max(40, strip.w * 0.36) * c.scale);
         const bw = @min(@max(0, strip.right() - wt_r.right() - 12), 20 + @ceil(met.width / c.scale));

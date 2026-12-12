@@ -325,6 +325,7 @@ pub const WorkbenchState = struct {
     settings_open: bool = false,
     palette_open: bool = false,
     branches: []const p.GitBranchInfo = &.{},
+    branch_head: ?p.GitHead = null,
     branches_loading: bool = false,
     branches_error: []const u8 = "",
     workspace_mode: []const u8 = "local",
@@ -424,6 +425,16 @@ pub const Frame = struct {
     pub fn get(c: *C) *Frame {
         return @ptrCast(@alignCast(c.user_data.?));
     }
+    pub fn branchHead(f: *const Frame) p.GitHead {
+        if (f.s.branch_head) |head| return head;
+        if (f.s.branches.len > 0) return p.GitHead.resolve("", false, "", f.s.branches);
+        if (f.s.branches_loading) return .{};
+        return .{ .name = if (f.s.mode == .chat)
+            displayThreadBranch(f.thread.Branch, f.thread.ID, f.project.Branch)
+        else
+            std.mem.trim(u8, f.project.Branch, " \t\r\n") };
+    }
+
     pub fn emit(f: *Frame, action: WorkbenchAction) !void {
         try f.actions.append(f.c.temp(), action);
     }

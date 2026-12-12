@@ -16,6 +16,48 @@ const view_rows = [_]b.p.Entry{
     .{ .ID = "tool", .Seq = 3, .Kind = "tool", .Title = "Run renderer tests", .RunID = "run", .Status = "inProgress", .Text = "zig build test", .OutputHead = "33 assertions passed" },
     .{ .ID = "agent", .Seq = 4, .Kind = "tool", .Title = "collab:spawnAgent", .Status = "completed", .Text = "Measured scene coverage" },
 };
+test "live Git HEAD alone drives the branch chip, selection, copy and checkout" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var saved = threads;
+    saved[0].Branch = "main";
+    try f.applyData(.{ .Projects = &projects, .Threads = &saved });
+    const branches = [_]b.p.GitBranchInfo{
+        .{ .name = "feat/zui-gui", .current = true, .worktree = "D:/code/Akivili" },
+        .{ .name = "main" },
+    };
+    f.state.branches = &branches;
+    f.state.branch_head = b.p.GitHead.resolve("feat/zui-gui", false, "177b64e", &branches);
+    try f.start();
+    try expectFontLabel(&f, try f.region(b.id("branch.picker")), "feat/zui-gui", 11.5, b.weight(560), true);
+    try f.click(b.id("branch.picker"));
+    try expect((try f.one()) == .refresh_branches);
+    try f.t.advance(210);
+    try expectFontLabel(&f, try f.region(b.w.childId(b.id("branch.opt"), 0)), "feat/zui-gui", 12, b.weight(620), true);
+    try expectFontLabel(&f, try f.region(b.w.childId(b.id("branch.opt"), 1)), "main", 12, b.weight(500), true);
+    try f.click(b.id("branch.copy"));
+    try strings("feat/zui-gui", (try f.one()).copy_text);
+    try f.click(b.w.childId(b.id("branch.opt"), 1));
+    try strings("main", (try f.one()).checkout_branch.branch);
+}
+
+test "branch resolution distinguishes detached, remote, unborn and conflicting refs" {
+    const GitHead = b.p.GitHead;
+    const refs = [_]b.p.GitBranchInfo{
+        .{ .name = "main", .current = true, .remote = true },
+        .{ .name = "feat/zui-gui", .current = true },
+        .{ .name = "main" },
+    };
+    const head = GitHead.resolve("main", false, "", &refs);
+    try expect(!head.isCurrent(refs[0]) and !head.isCurrent(refs[1]) and head.isCurrent(refs[2]));
+    try strings("feat/zui-gui", GitHead.resolve("", false, "", &refs).name);
+    try strings("initial", GitHead.resolve("initial", false, "", &.{}).name);
+    try strings("", GitHead.resolve("", false, "", &.{}).name);
+    const detached = GitHead.resolve("HEAD", true, "abc123456789", &refs);
+    try strings("abc1234", detached.name);
+    try expect(!detached.isCurrent(.{ .name = "abc1234", .current = true }));
+}
+
 const Fixture = struct {
     state: b.WorkbenchState,
     store: b.Store,

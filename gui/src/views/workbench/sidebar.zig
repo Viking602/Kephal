@@ -720,7 +720,9 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             const spin_reserve: f32 = if (has_live_collapsed) 20 else 0;
             const text_x = hdr_r.x + 31;
             const avail_w = @max(0, hdr_r.right() - text_x - 6 - spin_reserve);
-            const branch = std.mem.trim(u8, project.Branch, " \t\r\n");
+            // A dedicated session worktree can be on a different branch from its project.
+            const in_project = b.same(project.ID, f.project.ID) and (f.thread.Worktree.len == 0 or b.same(f.thread.Worktree, project.Path));
+            const branch = if (in_project and f.s.branch_head != null) f.s.branch_head.?.name else std.mem.trim(u8, project.Branch, " \t\r\n");
             const show_branch = branch.len > 0 and !b.same(branch, name) and avail_w > 64;
             const name_full_w = try b.textWidth(c, name, 13.5, .medium);
             var branch_w: f32 = 0;
@@ -1787,7 +1789,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
             },
             5 => try f.emit(.{ .open_project_settings = t.ProjectID }),
             6 => {
-                const br = b.fallback(t.Branch, proj.Branch);
+                const br = if (b.same(t.ID, f.thread.ID)) f.branchHead().name else b.fallback(t.Branch, proj.Branch);
                 if (br.len > 0) try f.emit(.{ .copy_text = br });
             },
             else => {

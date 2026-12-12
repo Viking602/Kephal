@@ -1355,6 +1355,30 @@ pub const GitBranchesResult = struct {
     branches: ?[]const GitBranchInfo = null,
 };
 
+/// A successful Git query owns the answer even for an empty repository
+/// or detached HEAD. A saved thread branch describes an earlier snapshot.
+pub const GitHead = struct {
+    name: String = "",
+    detached: bool = false,
+
+    pub fn resolve(current: String, detached: bool, commit: String, branches: []const GitBranchInfo) GitHead {
+        const name = std.mem.trim(u8, current, " \t\r\n");
+        if (detached) return .{
+            .name = if (commit.len > 0) commit[0..@min(commit.len, 7)] else if (name.len > 0) name else "HEAD",
+            .detached = true,
+        };
+        if (name.len > 0) return .{ .name = name };
+        for (branches) |br| {
+            if (br.current and !br.remote) return .{ .name = br.name };
+        }
+        return .{};
+    }
+
+    pub fn isCurrent(head: GitHead, br: GitBranchInfo) bool {
+        return !head.detached and !br.remote and head.name.len != 0 and std.mem.eql(u8, head.name, br.name);
+    }
+};
+
 pub const GitBranchInfo = struct {
     name: String = "",
     current: bool = false,

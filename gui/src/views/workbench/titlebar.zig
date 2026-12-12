@@ -104,7 +104,7 @@ fn branchChip(f: *b.Frame, r: b.R, label: []const u8, open: bool) !bool {
     else
         .{ 0, 0, 0, 0 };
     try c.border(r, 13, fill, bd, 1);
-    if (s.branches_loading and !open) {
+    if (s.branches_loading and s.branch_head == null and !open) {
         try b.live_shimmer.paintSpinningLoader(f, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted, f.store.connected);
     } else {
         try c.icon(.git_branch, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted);
@@ -280,7 +280,7 @@ fn branchPopoverContent(c: *b.C, r: b.R) !void {
     const p = c.palette;
     var y = r.y + 8;
 
-    const current_branch = b.displayThreadBranch(f.thread.Branch, f.thread.ID, f.project.Branch);
+    const head = f.branchHead();
 
     // Header: "Git branches · N" + Copy + Refresh (matching Go git_branch.go)
     {
@@ -291,10 +291,10 @@ fn branchPopoverContent(c: *b.C, r: b.R) !void {
         if ((try w.iconButton(c, b.id("branch.refresh"), ref_r, .refresh_cw, .{ .tooltip = s.tr("Refresh branches", "刷新分支"), .icon_size = 12.5 })).clicked) {
             try f.emit(.{ .refresh_branches = .{ .thread_id = f.thread.ID, .project_id = f.project.ID } });
         }
-        if (current_branch.len > 0) {
+        if (head.name.len > 0) {
             const copy_r = rect(ref_r.x - 24, hdr_r.y + 1, 22, 22);
             if ((try w.iconButton(c, b.id("branch.copy"), copy_r, .copy, .{ .tooltip = s.tr("Copy branch name", "复制分支名"), .icon_size = 12.5 })).clicked) {
-                try f.emit(.{ .copy_text = current_branch });
+                try f.emit(.{ .copy_text = head.name });
             }
         }
         y += 28;
@@ -333,7 +333,7 @@ fn branchPopoverContent(c: *b.C, r: b.R) !void {
         if (local_list.items.len + remote_list.items.len == 1) {
             const only_bi = if (local_list.items.len == 1) local_list.items[0] else remote_list.items[0];
             const br = s.branches[only_bi];
-            const is_cur = br.current or b.same(br.name, current_branch);
+            const is_cur = head.isCurrent(br);
             const other_wt = !br.remote and br.worktree.len > 0 and !is_cur;
             if (!other_wt) {
                 s.chrome.branch_open = false;
@@ -385,7 +385,7 @@ fn branchPopoverContent(c: *b.C, r: b.R) !void {
             const row_r = rect(r.x + 6, cy, r.w - 12, 32);
             cy += row_step;
             if (row_r.bottom() < list_r.y or row_r.y > list_r.bottom()) continue;
-            const is_cur = br.current or b.same(br.name, current_branch);
+            const is_cur = head.isCurrent(br);
             const other_wt = !br.remote and br.worktree.len > 0 and !is_cur;
             const hit = try c.control(w.childId(b.id("branch.opt"), bi), row_r, !other_wt);
             if (is_cur or (hit.hovered and !other_wt)) {
@@ -644,7 +644,9 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
     if (edge - x >= 50) x += try paintBrand(c, x, bar);
     x += 8;
     const project_name = std.mem.trim(u8, f.project.Name, " \t\r\n");
-    const branch_name = std.mem.trim(u8, if (s.mode == .chat) b.displayThreadBranch(f.thread.Branch, f.thread.ID, f.project.Branch) else f.project.Branch, " \t\r\n");
+    const branch_name = f.branchHead().name;
+    const checking_branch = s.branches_loading and s.branch_head == null and
+        (f.project.GitRoot.len > 0 or f.project.Branch.len > 0 or f.thread.Branch.len > 0);
     const has_section = s.surface.chrome().project_chip and (project_name.len != 0 or branch_name.len != 0 or s.mode != .chat);
     if (has_section and edge - x >= 62) {
         try c.box(rect(x + 1, bar.y + (bar.h - 13) / 2, 1, 13), 0, b.ui.theme.withAlpha(c.palette.border_strong, 0.42));
@@ -655,8 +657,8 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         const width = @min(edge - x, (if (named) @as(f32, 37.5) else 38) + @min(label_cap, try b.textWidth(c, name, 12, b.weight(560))));
         if (try projectChip(f, rect(x, bar.y + (bar.h - 26) / 2, width, 26), name, named)) try f.emit(.open_project_picker);
         x += width + 8;
-        if (s.surface.chrome().branch_chip and branch_name.len > 0 and edge - x >= 58) {
-            const shown = branch_name;
+        if (s.surface.chrome().branch_chip and (branch_name.len > 0 or checking_branch) and edge - x >= 58) {
+            const shown = if (branch_name.len > 0) branch_name else "…";
             const branch_cap: f32 = if (view.w < 920) 92 else 148;
             const bw = @min(edge - x, 50 + @min(branch_cap, try monoTextWidth(c, shown, 11.5, .medium)));
             const br_rect = rect(x, bar.y + (bar.h - 26) / 2, bw, 26);

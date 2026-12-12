@@ -3816,7 +3816,7 @@ fn welcomeTags(f: *b.Frame, area: b.R, draw: bool) !f32 {
     const t = f.thread;
     const model = b.composer.selection(f);
     var tags: std.ArrayList(WelcomeTag) = .empty;
-    const branch = b.fallback(t.Branch, f.project.Branch);
+    const branch = f.branchHead().name;
     try tags.append(c.temp(), .{ .label = b.fallback(branch, f.s.tr("Local folder", "本地文件夹")), .icon = if (branch.len > 0) .git_branch else .folder, .kind = .branch, .ink = p.text_muted, .fill = p.surface, .border = p.border_subtle, .weight = .regular, .px = 12, .height = 22, .radius = 3, .gap = 5, .glyph = 12 });
     const catalog = try @import("model_catalog.zig").Catalog.init(f, model, false);
     const catalog_row = catalog.find(model);

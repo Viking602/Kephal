@@ -1054,11 +1054,12 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
     try c.box(rect(bar_r.x, bar_r.bottom() - 1, bar_r.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
 
     const branches = s.log.branches orelse &.{};
+    const head = protocol.GitHead.resolve(s.log.current_branch, s.log.detached, s.log.head_hash, branches);
     const labels = try c.temp().alloc(str, branches.len);
     var current: usize = branches.len;
     for (branches, labels, 0..) |b, *label, i| {
         label.* = b.name;
-        if (b.current or std.mem.eql(u8, s.log.current_branch, b.name)) current = i;
+        if (head.isCurrent(b)) current = i;
     }
 
     const btn_y = r.y + 6;
@@ -1164,7 +1165,7 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
     } else {
         try c.border(branch_rect, 7, p.surface, p.border_subtle, 1 / c.scale);
         try c.icon(.git_branch, rect(branch_rect.x + 7, branch_rect.y + 7, 12, 12), p.icon_muted);
-        try c.labelStyled(branch_rect.inset(.{ .left = 22, .right = 6 }), if (s.log.current_branch.len != 0) s.log.current_branch else tr(s.language, "Branches", "分支"), .{ .px = 11.5, .mono = true, .color = p.text_muted, .ellipsis = true });
+        try c.labelStyled(branch_rect.inset(.{ .left = 22, .right = 6 }), if (head.name.len != 0) head.name else tr(s.language, "Branches", "分支"), .{ .px = 11.5, .mono = true, .color = p.text_muted, .ellipsis = true });
     }
     left_x = branch_rect.right() + 6;
 
@@ -1274,6 +1275,7 @@ fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
     try c.box(r, 0, ui.theme.withAlpha(p.surface, if (p.dark) 0.25 else 0.30));
     const list_r = rect(r.x + 6, r.y + 6, @max(0, r.w - 12), @max(0, r.h - 12));
     const branches = s.log.branches orelse &.{};
+    const head = protocol.GitHead.resolve(s.log.current_branch, s.log.detached, s.log.head_hash, branches);
     const wheel = id("sidebar.branch.scroll");
     const old_clip = c.layer.clip;
     const old_wheel = c.layer.wheel;
@@ -1317,8 +1319,8 @@ fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
         if (selected or hit.hovered) try ui.glass.paintGlassRowHighlight(c, row, 7, if (selected) 1 else 0, 1);
         try c.icon(.git_branch, rect(row.x + 8, row.y + 7.5, 13, 13), if (selected) p.accent else p.icon_muted);
         try c.labelWeight(rect(row.x + 26, row.y, 44, row.h), "HEAD", 12, if (selected) .semibold else .medium, if (selected) p.text else p.text_muted, false);
-        if (s.log.current_branch.len > 0 and row.w > 96) {
-            try c.labelStyled(rect(row.x + 70, row.y, row.w - 76, row.h), s.log.current_branch, .{
+        if (head.name.len > 0 and row.w > 96) {
+            try c.labelStyled(rect(row.x + 70, row.y, row.w - 76, row.h), head.name, .{
                 .px = 11,
                 .mono = true,
                 .align_x = .right,
@@ -1356,7 +1358,7 @@ fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
             if (@intFromBool(br.remote) != group) continue;
             const row = rect(list_r.x, y, list_r.w, 26);
             const selected = std.mem.eql(u8, s.log.branch_filter, br.name);
-            const is_cur = br.current or (!br.remote and std.mem.eql(u8, s.log.current_branch, br.name));
+            const is_cur = head.isCurrent(br);
             const can_checkout = !is_cur;
             const can_delete = !is_cur and !br.remote;
             const trail_w: f32 = (if (can_checkout) @as(f32, 20) else 0) + (if (can_delete) @as(f32, 20) else 0);
