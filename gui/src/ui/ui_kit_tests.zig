@@ -425,6 +425,58 @@ const EditorView = struct {
         _ = try w.textArea(c, 91, r, &s.editor, .{ .placeholder = "Type here", .borderless = s.borderless });
     }
 };
+test "native IME keeps Chinese preedit out of the document and follows writable editor focus" {
+    const Fields = struct {
+        first: core.editor_core.EditorCore,
+        second: core.editor_core.EditorCore,
+        readonly: core.editor_core.EditorCore,
+        fn paint(c: *C, _: Rect) !void {
+            const s = state(@This(), c);
+            _ = try w.textInput(c, 10, rect(0, 0, 240, 32), &s.first, .{});
+            _ = try w.textArea(c, 20, rect(0, 40, 240, 70), &s.second, .{});
+            _ = try w.textInput(c, 30, rect(0, 120, 240, 32), &s.readonly, .{ .read_only = true });
+        }
+    };
+    const t = try Tester.init(a, 250, 160, false);
+    defer t.deinit();
+    var s = Fields{ .first = try .init(a, .{}), .second = try .init(a, .{}), .readonly = try .init(a, .{}) };
+    defer s.readonly.deinit();
+    defer s.first.deinit();
+    defer s.second.deinit();
+    t.setView(Fields.paint, &s);
+    try t.frame();
+    try expect(t.ctx.ime_target == null);
+    try t.click(12, 12);
+    try t.frame();
+    try expect(t.ctx.ime_target.?.id == 10 and !t.ctx.ime_target.?.multiline);
+    try t.ctx.platformEvent(.{ .ime_composition = .{ .text = "ni hao", .caret = 6 } });
+    try t.frame();
+    try std.testing.expectEqualStrings("", s.first.text());
+    try expect(t.ctx.preedit_underlines == 1);
+    try t.ctx.platformEvent(.{ .ime_commit = "你好" });
+    try t.ctx.platformEvent(.{ .ime_composition = .{ .text = "世", .caret = 3 } });
+    try t.frame();
+    try std.testing.expectEqualStrings("你好", s.first.text());
+    try t.click(12, 52);
+    if (@import("builtin").os.tag == .linux) try t.ctx.platformEvent(.{ .ime_commit = "旧" });
+    try t.frame();
+    try expect(s.first.composition() == null);
+    try expect(t.ctx.ime_target.?.id == 20 and t.ctx.ime_target.?.multiline);
+    try std.testing.expectEqualStrings("", s.second.text());
+    try t.ctx.platformEvent(.{ .ime_composition = .{ .text = "shi", .caret = 3, .hide_caret = true } });
+    try t.frame();
+    if (@import("builtin").os.tag == .linux) try expect(!try t.ctx.caretBlink(20, true, 3, false, true));
+    try t.ctx.platformEvent(.ime_end);
+    try t.frame();
+    try expect(s.second.composition() == null and s.second.text().len == 0);
+    try t.ctx.platformEvent(.{ .ime_commit = "世界" });
+    try t.frame();
+    try std.testing.expectEqualStrings("世界", s.second.text());
+    try t.click(12, 132);
+    try t.frame();
+    try expect(t.ctx.ime_target == null);
+}
+
 test "text area routes UTF-8, preedit marks, IMM caret, clipboard, drag selection and undo redo" {
     const t = try Tester.init(a, 300, 110, true);
     defer t.deinit();
