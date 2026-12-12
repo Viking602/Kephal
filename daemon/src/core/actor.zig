@@ -113,7 +113,6 @@ pub const Daemon = struct {
     /// Routes RPCs that wait (tool.ask_user, tool.subagent_wait). `dispatchRpc` calls it
     /// before it takes `actor_mu`; the router returns null for every other method.
     blocking_router: ?ExtraRpcFn = null,
-    listener: ?shared.transport.Listener = null,
     pid_mu: std.Io.Mutex = .init,
     /// Serializes live runtime CLI probes (`probe` RPC) so concurrent GUI refreshes share one pass.
     probe_mu: std.Io.Mutex = .init,
@@ -382,7 +381,6 @@ pub const Daemon = struct {
     pub fn deinit(self: *Daemon) void {
         self.stopping.store(true, .release);
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
-        if (self.listener) |*ln| ln.close();
         self.install_mgr.deinit();
         {
             const io = std.Io.Threaded.global_single_threaded.io();
@@ -3639,16 +3637,20 @@ pub const Daemon = struct {
     }
 
     /// Start accepting both legacy v1 AND persistent multiplexed v2 connections.
-    pub fn serve(self: *Daemon) !void {
-        self.listener = try shared.transport.Listener.bind(self.allocator, self.data_dir);
+    pub fn serve(self: *Daemon, listener: *shared.transport.Listener) !void {
         while (!self.stopping.load(.acquire)) {
-            const conn = self.listener.?.accept() catch {
+            var conn = listener.accept() catch {
                 if (self.stopping.load(.acquire)) break;
                 continue;
             };
+            // The shutdown handler dials us to unblock accept. Don't create
+            // another detached client while the daemon is being torn down.
+            if (self.stopping.load(.acquire)) {
+                conn.close(self.allocator);
+                break;
+            }
             const ctx = self.allocator.create(ConnCtx) catch {
-                var c = conn;
-                c.close(self.allocator);
+                conn.close(self.allocator);
                 continue;
             };
             ctx.* = .{ .daemon = self, .conn = conn };

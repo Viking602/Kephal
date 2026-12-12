@@ -213,7 +213,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "daemon")) {
         const io = std.Io.Threaded.global_single_threaded.io();
-        std.Io.Dir.cwd().createDirPath(io, data_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, data_dir);
+        // A second launch must lose ownership before opening the store and
+        // reconciling "orphaned" runs that the first daemon is still serving.
+        var listener = try shared.transport.Listener.bind(a, data_dir);
+        defer listener.close();
         const bid = try computeBuildIdAlloc(a, self_exe);
         defer a.free(bid);
         const d = try actor.Daemon.init(a, data_dir, version, bid, self_exe);
@@ -222,7 +226,7 @@ pub fn main(init: std.process.Init) !void {
         defer subs.deinit();
         subs.attach(d);
         if (exit_with_parent) try cli.args.exitWithParent(data_dir);
-        try d.serve();
+        try d.serve(&listener);
         return;
     }
 

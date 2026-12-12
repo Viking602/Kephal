@@ -218,6 +218,17 @@ const chain =
     \\ "edges":[{"from":"a","fromPort":"next","to":"b"},{"from":"b","fromPort":"next","to":"c"}]}
 ;
 
+test "a competing daemon never opens the database before taking ownership" {
+    var e = try Env.init();
+    defer e.deinit();
+    var owner = try shared.transport.Listener.bind(a, e.data);
+    defer owner.close();
+    const duplicate = try e.kephal(&.{"daemon"});
+    defer duplicate.deinit();
+    try std.testing.expect(duplicate.code != 0);
+    try std.testing.expectError(error.FileNotFound, e.tmp.dir.access(io(), "data/kephal.sqlite", .{}));
+}
+
 test "e2e: flow run, wait, status, logs, cancel, gates, trust, isolation" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     _ = try exePath();
