@@ -1,6 +1,7 @@
 pub const frame = @import("frame.zig");
 pub const json_raw = @import("json_raw.zig");
 pub const protocol = @import("protocol.zig");
+pub const shell_output = @import("shell_output.zig");
 pub const shm_ring = @import("shm_ring.zig");
 pub const transport = @import("transport.zig");
 pub const transport_unix = @import("transport_unix.zig");
@@ -11,6 +12,7 @@ test {
     _ = frame;
     _ = json_raw;
     _ = protocol;
+    _ = shell_output;
     _ = shm_ring;
     _ = transport;
     _ = transport_unix;

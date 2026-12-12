@@ -344,6 +344,18 @@ test "turn file statistics, per-file patch boundaries, paths and subagent wire v
     try expect(!ask.optionLabel("Normal").recommended);
 }
 
+test "tool preview repairs historical PowerShell errors in plain and retained output" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const fields = "\n    + CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException\n    + FullyQualifiedErrorId : TerminatorExpectedAtEndOfString";
+    const raw = "�ַ���ȱ����ֹ��: \"��" ++ fields;
+    const fixed = "字符串缺少终止符: \"。" ++ fields;
+    const alloc = arena.allocator();
+    try strings(fixed, try tools.outputPreview(alloc, .{ .Title = "Shell · powershell.exe", .Text = raw }));
+    try strings(fixed, try tools.outputPreview(alloc, .{ .Title = "run_command", .OutputTail = raw }));
+    try strings("正常中文 🧪", try tools.outputPreview(alloc, .{ .Text = "正常中文 🧪" }));
+}
+
 test "compound shell reads count distinct paths, partial tool inputs keep a useful target, retained output is decoded" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

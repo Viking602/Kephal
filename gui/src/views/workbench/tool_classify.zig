@@ -232,11 +232,15 @@ fn collectOutput(a: A, v: V, depth: usize, parts: *std.ArrayList([]const u8)) A.
 pub fn outputPreview(a: A, e: b.p.Entry) ![]const u8 {
     const doc = try payload(a, e.Text);
     const retained = b.fallback(e.OutputTail, b.fallback(e.OutputHead, doc.trailing));
-    const output = if (retained.len > 0) try outputText(a, retained) else blk: {
+    const raw = if (retained.len > 0) try outputText(a, retained) else blk: {
         var parts: std.ArrayList([]const u8) = .empty;
         try collectOutput(a, field(doc.root, &.{ "output", "stdout", "result", "response", "error", "stderr" }), 0, &parts);
         break :blk try std.mem.join(a, "\n", parts.items);
     };
+    // Bound work during animated expansion. Keep enough lookahead past the
+    // 4 KiB preview for a trailing PowerShell error ID.
+    const sample = raw[0..@min(raw.len, 8192)];
+    const output = try b.app.shell_output.repairAlloc(a, sample) orelse raw;
     var lines = std.mem.splitScalar(u8, output, '\n');
     var end: usize = 0;
     for (0..16) |_| {

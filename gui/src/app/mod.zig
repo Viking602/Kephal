@@ -2,6 +2,7 @@ pub const ipc_client = @import("ipc_client.zig");
 pub const daemon = @import("daemon.zig");
 pub const worker = @import("worker.zig");
 pub const protocol = @import("protocol.zig");
+pub const shell_output = @import("shared").shell_output;
 pub const prefs = @import("prefs.zig");
 pub const i18n = @import("i18n.zig");
 pub const store = @import("store.zig");

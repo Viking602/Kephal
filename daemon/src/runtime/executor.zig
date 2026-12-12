@@ -447,12 +447,21 @@ const LiveSink = struct {
                 } else "inProgress";
                 var end_buf: [32]u8 = undefined;
                 const ended = if (is_done) formatIsoNowBuf(&end_buf) else "";
+                // A diagnostic can span multiple deltas. Repair the assembled
+                // shell output once, before persisting and broadcasting it.
+                const output = gop.value_ptr.output.items;
+                const title = gop.value_ptr.title;
+                const repaired = if (is_done and (std.mem.startsWith(u8, title, "Shell · ") or std.mem.eql(u8, title, "Shell")))
+                    shared.shell_output.repairAlloc(self.a, output) catch null
+                else
+                    null;
+                defer if (repaired) |text| self.a.free(text);
                 self.upsertEntry(
                     eid,
                     gop.value_ptr.seq,
                     "tool",
                     gop.value_ptr.title,
-                    gop.value_ptr.output.items,
+                    repaired orelse output,
                     st,
                     gop.value_ptr.started_at[0..gop.value_ptr.started_len],
                     ended,
@@ -3272,6 +3281,10 @@ test "Live subprocess turn execution streams multi-segment Codex events chronolo
         \\{"method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","text":"First segment."}}}
         \\{"method":"item/started","params":{"item":{"id":"c1","type":"commandExecution","command":"echo ok"}}}
         \\{"method":"item/completed","params":{"item":{"id":"c1","type":"commandExecution","command":"echo ok","aggregatedOutput":"ok\n","exitCode":0,"status":"completed"}}}
+        \\{"method":"item/started","params":{"item":{"id":"c2","type":"commandExecution","command":"powershell.exe -Command rg foo {a,b}"}}}
+        \\{"method":"item/commandExecution/outputDelta","params":{"itemId":"c2","delta":"����λ�� ��:16 �ַ�: 219\r\n+ rg foo {a,b}\r\n+          ~\r\n�����б���ȱ�ٲ�����\r\n"}}
+        \\{"method":"item/commandExecution/outputDelta","params":{"itemId":"c2","delta":"    + CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException\r\n    + FullyQualifiedErrorId : MissingArgument\r\n"}}
+        \\{"method":"item/completed","params":{"item":{"id":"c2","type":"commandExecution","command":"powershell.exe -Command rg foo {a,b}","exitCode":1,"status":"failed"}}}
         \\{"method":"item/agentMessage/delta","params":{"itemId":"m2","delta":"Second segment after tool!"}}
         \\{"method":"item/completed","params":{"item":{"id":"m2","type":"agentMessage","text":"Second segment after tool!"}}}
         \\{"method":"turn/completed","params":{"turn":{"status":"completed"}}}
@@ -3300,6 +3313,9 @@ test "Live subprocess turn execution streams multi-segment Codex events chronolo
     defer a.free(tl);
     const i_first = std.mem.indexOf(u8, tl, "First segment.") orelse return error.MissingFirstSegment;
     const i_tool = std.mem.indexOf(u8, tl, "Shell · echo ok") orelse return error.MissingTool;
+    try std.testing.expect(std.mem.indexOf(u8, tl, "所在位置 行:16 字符: 219") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "参数列表中缺少参量。") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "\u{fffd}") == null);
     const i_second = std.mem.indexOf(u8, tl, "Second segment after tool!") orelse return error.MissingSecondSegment;
     try std.testing.expect(i_first < i_tool);
     try std.testing.expect(i_tool < i_second);
