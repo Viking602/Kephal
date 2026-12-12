@@ -173,11 +173,13 @@ try {
     $packerCli = Join-Path $packageRoot 'kephal-packer.exe'
     Push-Location (Join-Path $source 'installer')
     try {
-        & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu -Dwindows-gui=true "-Dversion=$Version"
+        $installerArgs = @('build', '-Doptimize=ReleaseFast', '-Dtarget=x86_64-windows-gnu', "-Dversion=$Version")
+        if ($Dev) { $installerArgs += '-Ddev=true' }
+        & $zig @installerArgs -Dwindows-gui=true
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer GUI stub build failed' }
         Copy-Item -LiteralPath 'zig-out/bin/kephal-installer.exe' -Destination $stubGui -Force
 
-        & $zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu "-Dversion=$Version"
+        & $zig @installerArgs
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer packer build failed' }
         Copy-Item -LiteralPath 'zig-out/bin/kephal-installer.exe' -Destination $packerCli -Force
     } finally { Pop-Location }

@@ -1,0 +1,319 @@
+const std = @import("std");
+const w = @import("win32");
+const options = @import("options");
+const sys = @import("system.zig");
+const files = @import("files.zig");
+const Options = @import("main.zig").Options;
+const wide = std.unicode.utf8ToUtf16LeStringLiteral;
+const Allocator = std.mem.Allocator;
+const title = wide(sys.app ++ " 安装程序");
+const join = std.fs.path.join;
+
+const Setup = struct {
+    a: Allocator,
+    io: std.Io,
+    exe: []const u8,
+    opts: Options,
+    shell: sys.Shell,
+    dir: []const u8,
+    hwnd: w.HWND = null,
+    busy: bool = false,
+    done: bool = false,
+    percent: usize = 0,
+
+    fn install(s: *Setup) !void {
+        try files.install(s.a, s.io, s.exe, s.dir, s.shell, s.hwnd, s.opts.silent, progress);
+        progress(98);
+        if (!s.opts.no_shortcuts) s.shell.shortcuts(s.a, s.dir, false) catch {
+            if (!s.opts.silent) _ = w.MessageBoxW(s.hwnd, wide("安装已完成，但未能创建快捷方式。可从安装目录启动程序。"), title, w.MB_ICONWARNING);
+        };
+        progress(100);
+        s.done = true;
+    }
+
+    fn updatePath(s: *Setup) !void {
+        const upgrade = try sys.installed(s.a, s.dir);
+        _ = w.SetDlgItemTextW(s.hwnd, 102, if (upgrade) wide("已检测到旧版。覆盖安装将更新程序文件，保留会话和设置。") else wide("安装到当前用户目录。也可选择已有的 " ++ sys.app ++ " 目录进行覆盖安装。"));
+        _ = w.SetDlgItemTextW(s.hwnd, 103, try sys.toWide(s.a, s.dir));
+        _ = w.SetDlgItemTextW(s.hwnd, w.IDOK, if (upgrade) wide("覆盖安装") else wide("立即安装"));
+        _ = w.SetDlgItemTextW(s.hwnd, 108, wide("准备就绪"));
+    }
+
+    fn browse(s: *Setup) !void {
+        var info = w.BROWSEINFOW{ .hwndOwner = s.hwnd, .lpszTitle = wide("选择已有的安装目录或新安装位置"), .ulFlags = w.BIF_RETURNONLYFSDIRS | w.BIF_NEWDIALOGSTYLE | w.BIF_EDITBOX };
+        const pidl = w.SHBrowseForFolderW(&info) orelse return;
+        defer w.CoTaskMemFree(pidl);
+        var buf: [w.MAX_PATH]u16 = undefined;
+        if (w.SHGetPathFromIDListW(pidl, &buf) == 0) return error.InvalidDirectory;
+        const selected = try std.unicode.utf16LeToUtf8Alloc(s.a, std.mem.sliceTo(&buf, 0));
+        const candidate = if (std.ascii.eqlIgnoreCase(std.fs.path.basename(selected), sys.app) or try sys.installed(s.a, selected))
+            selected
+        else
+            try join(s.a, &.{ selected, sys.app });
+        const previous = s.dir;
+        s.dir = try sys.fullPath(s.a, candidate);
+        errdefer s.dir = previous;
+        try s.updatePath();
+    }
+
+    fn setBusy(s: *Setup, busy: bool) void {
+        s.busy = busy;
+        for ([_]c_int{ w.IDOK, w.IDCANCEL, 104, 105, 106 }) |id| _ = w.EnableWindow(w.GetDlgItem(s.hwnd, id), @intFromBool(!busy));
+    }
+
+    fn message(s: *Setup, err: anyerror) void {
+        if (err == error.Cancelled) return;
+        const hint: []const u8 = switch (err) {
+            error.UnrelatedDirectory => "请选择空目录或已有的 " ++ sys.app ++ " 安装目录。",
+            error.UnsafeDirectory, error.InvalidDirectory => "请选择有效的安装目录，不能使用链接或重定向目录。",
+            error.Sha256Mismatch, error.ZstdDecompressFailed, error.TrailerNotFound => "安装包已损坏，请重新下载安装包。",
+            error.ApplicationRunning, error.AccessDenied, error.FileBusy, error.SharingViolation => "请退出目标目录中正在运行的程序，并检查目录写入权限后重试。",
+            error.NoSpaceLeft => "请释放磁盘空间后重试。",
+            else => "请检查安装目录和可用磁盘空间后重试。",
+        };
+        const msg = std.fmt.allocPrint(s.a, "{s}失败。\n\n{s}\n{s}\n\n{s}", .{ if (s.opts.uninstall) "卸载" else "安装", hint, s.dir, @errorName(err) }) catch return;
+        _ = w.MessageBoxW(s.hwnd, sys.toWide(s.a, msg) catch return, title, w.MB_ICONERROR);
+    }
+};
+
+// There is one modal dialog per installer process. Keep it responsive while
+// writing files. Its controls and close action are disabled during replacement.
+var active: ?*Setup = null;
+
+fn progress(percent: usize) void {
+    const s = active orelse return;
+    if (s.percent == percent) return;
+    s.percent = percent;
+    _ = w.SendDlgItemMessageW(s.hwnd, 107, w.PBM_SETPOS, percent, 0);
+    const label = if (percent < 20) wide("正在校验安装包…") else if (percent < 70) wide("正在准备新版本…") else if (percent < 98) wide("正在更新程序文件…") else if (percent < 100) wide("正在设置快捷方式…") else wide("安装完成");
+    _ = w.SetDlgItemTextW(s.hwnd, 108, label);
+    var msg: w.MSG = undefined;
+    while (w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
+        _ = w.TranslateMessage(&msg);
+        _ = w.DispatchMessageW(&msg);
+    }
+}
+
+fn dialogProc(hwnd: w.HWND, msg: w.UINT, wp: w.WPARAM, _: w.LPARAM) callconv(.c) w.INT_PTR {
+    const s = active orelse return 0;
+    switch (msg) {
+        w.WM_INITDIALOG => {
+            s.hwnd = hwnd;
+            _ = w.SetWindowTextW(hwnd, title);
+            _ = w.SetDlgItemTextW(hwnd, 101, wide(sys.app ++ "   " ++ options.version));
+            _ = w.CheckDlgButton(hwnd, 105, @intFromBool(!s.opts.no_shortcuts));
+            _ = w.CheckDlgButton(hwnd, 106, @intFromBool(!s.opts.no_launch));
+            s.updatePath() catch |err| {
+                s.message(err);
+                _ = w.EndDialog(hwnd, -2);
+            };
+        },
+        w.WM_COMMAND, w.WM_CLOSE => {
+            if (s.busy) return 1;
+            const id: u16 = if (msg == w.WM_CLOSE) w.IDCANCEL else @truncate(wp);
+            switch (id) {
+                w.IDCANCEL => _ = w.EndDialog(hwnd, w.IDCANCEL),
+                104 => s.browse() catch |err| s.message(err),
+                w.IDOK => {
+                    s.opts.no_shortcuts = w.IsDlgButtonChecked(hwnd, 105) != w.BST_CHECKED;
+                    s.opts.no_launch = w.IsDlgButtonChecked(hwnd, 106) != w.BST_CHECKED;
+                    s.setBusy(true);
+                    s.install() catch |err| {
+                        s.message(err);
+                        s.percent = 0;
+                        _ = w.SendDlgItemMessageW(hwnd, 107, w.PBM_SETPOS, 0, 0);
+                        _ = w.SetDlgItemTextW(hwnd, 108, wide("未完成安装，可重试或更改目录。"));
+                        s.setBusy(false);
+                        return 1;
+                    };
+                    _ = w.EndDialog(hwnd, w.IDOK);
+                },
+                else => return 0,
+            }
+        },
+        else => return 0,
+    }
+    return 1;
+}
+
+fn targetDir(a: Allocator, shell: sys.Shell, opts: Options, exe: []const u8) ![]const u8 {
+    if (opts.dir.len != 0) return sys.fullPath(a, opts.dir);
+    const parent = std.fs.path.dirname(exe) orelse return error.InvalidDirectory;
+    if (opts.uninstall) return sys.fullPath(a, parent);
+    if (try shell.location(a)) |dir| {
+        if (try sys.installed(a, dir)) return dir;
+    }
+    const standard = try join(a, &.{ try sys.knownFolder(a, w.CSIDL_LOCAL_APPDATA), "Programs", sys.app });
+    if (try sys.installed(a, standard)) return standard;
+    const portable = try join(a, &.{ parent, sys.app });
+    if (try sys.installed(a, portable)) return portable;
+    return standard;
+}
+
+pub fn run(a: Allocator, io: std.Io, exe: []const u8, opts_in: Options) !void {
+    var opts = opts_in;
+    if (std.ascii.eqlIgnoreCase(std.fs.path.basename(exe), "uninstall.exe")) opts.uninstall = true;
+    _ = w.SetProcessDPIAware();
+    const com = w.CoInitializeEx(null, w.COINIT_APARTMENTTHREADED);
+    defer if (com >= 0) w.CoUninitialize();
+    var root: w.HKEY = null;
+    if (w.RegOpenCurrentUser(w.KEY_READ | w.KEY_WRITE, &root) != 0) return error.RegistryOpenFailed;
+    defer _ = w.RegCloseKey(root);
+    const shell = sys.Shell{
+        .root = root,
+        .desktop = sys.knownFolder(a, w.CSIDL_DESKTOPDIRECTORY) catch "",
+        .programs = sys.knownFolder(a, w.CSIDL_PROGRAMS) catch "",
+    };
+    var s = Setup{ .a = a, .io = io, .exe = exe, .opts = opts, .shell = shell, .dir = opts.dir };
+    execute(&s) catch |err| {
+        if (!opts.silent) s.message(err);
+        return err;
+    };
+}
+
+fn execute(s: *Setup) !void {
+    const a = s.a;
+    const opts = s.opts;
+    s.dir = try targetDir(a, s.shell, opts, s.exe);
+    const mutex = w.CreateMutexW(null, 0, wide("Local\\KephalSetup-" ++ sys.app)) orelse return error.SetupMutexFailed;
+    defer _ = w.CloseHandle(mutex);
+    if (w.GetLastError() == w.ERROR_ALREADY_EXISTS) return error.AnotherSetupRunning;
+    if (opts.uninstall) {
+        if (!opts.silent) {
+            const text = try std.fmt.allocPrint(a, "确定卸载 {s} 吗？\n\n{s}\n\n会话、设置和自行添加的文件将保留。", .{ sys.app, s.dir });
+            if (w.MessageBoxW(null, try sys.toWide(a, text), wide(sys.app ++ " 卸载程序"), w.MB_YESNO | w.MB_ICONQUESTION | w.MB_DEFBUTTON2) != w.IDYES) return;
+        }
+        files.uninstall(a, s.io, s.dir, s.shell, opts.silent) catch |err| if (err == error.Cancelled) return else return err;
+        if (!opts.silent) _ = w.MessageBoxW(null, wide("卸载完成。"), wide(sys.app), w.MB_ICONINFORMATION);
+        return files.removeStub(a, s.io, s.dir, s.exe);
+    }
+
+    if (opts.silent) {
+        try s.install();
+    } else {
+        var controls = w.INITCOMMONCONTROLSEX{ .dwSize = @sizeOf(w.INITCOMMONCONTROLSEX), .dwICC = w.ICC_PROGRESS_CLASS };
+        _ = w.InitCommonControlsEx(&controls);
+        active = s;
+        defer active = null;
+        const result = w.DialogBoxParamW(w.GetModuleHandleW(null), @ptrFromInt(100), null, dialogProc, 0);
+        s.hwnd = null;
+        if (result == -1) return error.DialogCreationFailed;
+        if (!s.done) return;
+    }
+    if (!s.opts.no_launch) {
+        const target = try sys.toWide(a, try join(a, &.{ s.dir, sys.launcher }));
+        if (@intFromPtr(w.ShellExecuteW(null, wide("open"), target, null, try sys.toWide(a, s.dir), w.SW_SHOWNORMAL)) <= 32 and !opts.silent)
+            _ = w.MessageBoxW(null, wide("安装已完成。请从安装目录手动启动程序。"), title, w.MB_ICONWARNING);
+    }
+}
+
+test "Windows upgrade detects a main-branch install, rolls back busy files, registers shortcuts and preserves user files" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    const cwd = std.Io.Dir.cwd();
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    const base = try temp.dir.realPathFileAlloc(io, ".", a);
+    const dir = try join(a, &.{ base, "旧安装 Kephal" });
+    const src = try join(a, &.{ base, "stage" });
+    const desktop = try join(a, &.{ base, "Desktop" });
+    const programs = try join(a, &.{ base, "Programs" });
+    for ([_][]const u8{ dir, src, desktop, programs }) |path| try cwd.createDirPath(io, path);
+
+    // An isolated key tree and shortcut folders, never the actual app registration.
+    var root: w.HKEY = null;
+    try t.expect(w.RegOpenCurrentUser(w.KEY_READ | w.KEY_WRITE, &root) == 0);
+    defer _ = w.RegCloseKey(root);
+    var nonce: [12]u8 = undefined;
+    io.random(&nonce);
+    const key = try sys.toWide(a, "Software\\KephalSetupTest-" ++ std.fmt.bytesToHex(nonce, .lower));
+    var sandbox: w.HKEY = null;
+    var disposition: u32 = 0;
+    try t.expect(w.RegCreateKeyExW(root, key, 0, null, 0, w.KEY_ALL_ACCESS, null, &sandbox, &disposition) == 0);
+    try t.expect(disposition == w.REG_CREATED_NEW_KEY);
+    defer _ = w.RegDeleteTreeW(root, key);
+    defer _ = w.RegCloseKey(sandbox);
+    const shell = sys.Shell{ .root = sandbox, .desktop = desktop, .programs = programs };
+    const com = w.CoInitializeEx(null, w.COINIT_APARTMENTTHREADED);
+    defer if (com >= 0) w.CoUninitialize();
+
+    const stub = try join(a, &.{ base, "stub" });
+    const exe = try join(a, &.{ base, "setup.exe" });
+    const old = try join(a, &.{ dir, sys.launcher });
+    const user = try join(a, &.{ dir, "preferences.json" });
+    const uninstall = try join(a, &.{ dir, "uninstall.exe" });
+    try cwd.writeFile(io, .{ .sub_path = stub, .data = "MZ-Test" });
+    try cwd.writeFile(io, .{ .sub_path = old, .data = "previous version" });
+    try cwd.writeFile(io, .{ .sub_path = user, .data = "keep me" });
+    try cwd.writeFile(io, .{ .sub_path = uninstall, .data = "previous uninstaller" });
+    try shell.register(a, dir, 100);
+    try t.expectEqualStrings(dir, try targetDir(a, shell, .{}, exe));
+    try t.expectEqualStrings(src, try targetDir(a, shell, .{ .dir = src }, exe));
+    const payload = [_][]const u8{ sys.launcher, sys.gui, "obsolete.dll" };
+    for (payload) |file| try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ src, file }), .data = "new version" });
+    _ = try @import("main.zig").pack(t.allocator, io, stub, src, exe);
+    var setup = Setup{ .a = a, .io = io, .dir = dir, .shell = shell, .opts = .{ .silent = true, .no_launch = true }, .exe = exe };
+    {
+        var controls = w.INITCOMMONCONTROLSEX{ .dwSize = @sizeOf(w.INITCOMMONCONTROLSEX), .dwICC = w.ICC_PROGRESS_CLASS };
+        _ = w.InitCommonControlsEx(&controls);
+        active = &setup;
+        defer active = null;
+        const dialog = w.CreateDialogParamW(w.GetModuleHandleW(null), @ptrFromInt(100), null, dialogProc, 0) orelse return error.DialogCreationFailed;
+        defer _ = w.DestroyWindow(dialog);
+        var label: [32]u16 = undefined;
+        const n = w.GetDlgItemTextW(dialog, w.IDOK, &label, label.len);
+        try t.expectEqualStrings("覆盖安装", try std.unicode.utf16LeToUtf8Alloc(a, label[0..n]));
+    }
+    setup.hwnd = null;
+    {
+        // The last file is locked. Everything already replaced must be restored.
+        const lock = w.CreateFileW(try sys.toWide(a, uninstall), w.GENERIC_READ, w.FILE_SHARE_READ, null, w.OPEN_EXISTING, 0, null);
+        try t.expect(lock != w.INVALID_HANDLE_VALUE);
+        defer _ = w.CloseHandle(lock);
+        if (setup.install()) |_| return error.ExpectedSharingViolation else |_| {}
+        try t.expectEqualStrings("previous version", try cwd.readFileAlloc(io, old, a, .limited(1024)));
+        try t.expect(try sys.attributes(a, try join(a, &.{ dir, sys.gui })) == null);
+    }
+    try execute(&setup);
+    try t.expectEqualStrings("new version", try cwd.readFileAlloc(io, old, a, .limited(1024)));
+    try t.expectEqualStrings("MZ-Test", try cwd.readFileAlloc(io, uninstall, a, .limited(1024)));
+    for ([_][]const u8{ desktop, programs }) |path| try t.expect(try sys.attributes(a, try join(a, &.{ path, sys.app ++ ".lnk" })) != null);
+    try cwd.deleteFile(io, try join(a, &.{ src, "obsolete.dll" }));
+    _ = try @import("main.zig").pack(t.allocator, io, stub, src, exe);
+    try execute(&setup);
+    try t.expect(try sys.attributes(a, try join(a, &.{ dir, "obsolete.dll" })) == null);
+    try files.uninstall(a, io, dir, shell, true);
+    try files.removeStub(a, io, dir, exe);
+    try t.expect(try sys.attributes(a, old) == null);
+    try t.expect(try shell.location(a) == null);
+    try t.expectEqualStrings("keep me", try cwd.readFileAlloc(io, user, a, .limited(1024)));
+    for ([_][]const u8{ desktop, programs }) |path| try t.expect(try sys.attributes(a, try join(a, &.{ path, sys.app ++ ".lnk" })) == null);
+
+    // Optional release check, using the real installer payload and copies of
+    // the original executables under the same isolated Windows shell root.
+    if (t.environ.getWindows(wide("KEPHAL_TEST_SETUP"))) |setup_path| {
+        setup.exe = try std.unicode.utf16LeToUtf8Alloc(a, setup_path);
+        const old_path = t.environ.getWindows(wide("KEPHAL_TEST_PREVIOUS")) orelse return error.MissingPreviousInstallation;
+        const previous = try std.unicode.utf16LeToUtf8Alloc(a, old_path);
+        for ([_][]const u8{ sys.launcher, "uninstall.exe" }) |file| {
+            try cwd.copyFile(try join(a, &.{ previous, file }), cwd, try join(a, &.{ dir, file }), io, .{});
+        }
+        try shell.register(a, dir, 100);
+        try t.expectEqualStrings(dir, try targetDir(a, shell, .{}, setup.exe));
+        try execute(&setup);
+        const installed_gui = try join(a, &.{ dir, sys.gui });
+        const expected_gui = t.environ.getWindows(wide("KEPHAL_TEST_GUI")) orelse return error.MissingGui;
+        try t.expectEqualSlices(u8, try cwd.readFileAlloc(io, try std.unicode.utf16LeToUtf8Alloc(a, expected_gui), a, .limited(128 << 20)), try cwd.readFileAlloc(io, installed_gui, a, .limited(128 << 20)));
+        try t.expect(try sys.attributes(a, try join(a, &.{ dir, "Kephal Browser Engine", "libcef.dll" })) != null);
+        try t.expectEqualStrings("keep me", try cwd.readFileAlloc(io, user, a, .limited(1024)));
+        try t.expectEqualStrings(dir, (try shell.location(a)).?);
+        try files.uninstall(a, io, dir, shell, true);
+        try files.removeStub(a, io, dir, setup.exe);
+        try t.expect(try sys.attributes(a, installed_gui) == null);
+        try t.expectEqualStrings("keep me", try cwd.readFileAlloc(io, user, a, .limited(1024)));
+        std.debug.print("Windows package: legacy executable upgrade, GUI byte comparison, bundled CEF, registration and uninstall passed\n", .{});
+    }
+}

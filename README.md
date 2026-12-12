@@ -71,12 +71,16 @@ Copy-Item daemon\zig-out\bin\kephal.exe bin\kephal.exe
 .\bin\kephal.exe
 ```
 
-To build a portable Windows archive (including `LICENSE`, `README.md`, and third-party dependency licenses):
+Build the single-file Windows installer
 
 ```powershell
 .\packaging\windows\package-windows.ps1         # -> dist/Kephal-Setup-windows-amd64.exe (all-in-one installer with bundled CEF 158 browser engine)
 .\packaging\windows\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
 ```
+
+Setup reuses the registered installation directory by default. Confirm the path to upgrade in place and keep your sessions and preferences. For a portable copy, select the folder containing `kephal.exe`. New installations default to `%LOCALAPPDATA%\Programs\Kephal`. Uninstall from **Installed apps** in Windows Settings.
+
+For unattended installs, close the target copy first and pass `/S` or `-silent`. Optional flags include `-dir <path>`, `-no-launch` and `-no-shortcuts`. Use `-extract-only -dir <path>` for a portable copy without shortcuts or registry changes.
 
 #### macOS
 

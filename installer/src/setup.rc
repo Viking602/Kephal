@@ -1,0 +1,20 @@
+#pragma code_page(65001)
+#include <windows.h>
+
+100 DIALOGEX 0, 0, 330, 172
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Kephal"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    ICON 1, -1, 14, 14, 24, 24
+    LTEXT "", 101, 48, 12, 268, 14
+    LTEXT "", 102, 48, 28, 268, 23
+    EDITTEXT 103, 14, 55, 248, 16, ES_AUTOHSCROLL | ES_READONLY
+    PUSHBUTTON "更改目录", 104, 267, 54, 49, 18
+    CONTROL "创建桌面和开始菜单快捷方式", 105, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 79, 166, 12
+    CONTROL "安装后启动", 106, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 193, 79, 123, 12
+    CONTROL "", 107, "msctls_progress32", WS_BORDER, 14, 101, 302, 8
+    LTEXT "", 108, 14, 115, 302, 20
+    DEFPUSHBUTTON "安装", IDOK, 182, 141, 70, 19
+    PUSHBUTTON "取消", IDCANCEL, 258, 141, 58, 19
+END

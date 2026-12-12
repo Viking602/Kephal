@@ -71,12 +71,16 @@ Copy-Item daemon\zig-out\bin\kephal.exe bin\kephal.exe
 .\bin\kephal.exe
 ```
 
-生成 Windows 便携压缩包（自动包含 `LICENSE`、`README.md` 与第三方依赖许可）：
+生成 Windows 单文件安装程序
 
 ```powershell
 .\packaging\windows\package-windows.ps1         # -> dist/Kephal-Setup-windows-amd64.exe（单文件安装包，内含 CEF 158 浏览器引擎）
 .\packaging\windows\package-windows.ps1 -Dev    # -> dist/Kephal-Dev-Setup-windows-amd64.exe
 ```
+
+双击安装包后，安装程序会优先识别已登记的旧版。确认路径后点击「覆盖安装」即可保留会话和设置。旧版如果是解压使用的，点击「更改目录」，选择包含 `kephal.exe` 的目录。首次安装默认使用 `%LOCALAPPDATA%\Programs\Kephal`。可从 Windows 的「已安装的应用」中卸载。
+
+静默安装支持 `/S` 或 `-silent`，可搭配 `-dir <目录>`、`-no-launch` 和 `-no-shortcuts`。请先关闭目标目录中正在运行的程序。仅需解压时使用 `-extract-only -dir <目录>`，不会写入注册表或创建快捷方式。
 
 #### macOS
 

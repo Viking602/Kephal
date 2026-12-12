@@ -1,6 +1,4 @@
-//! Pure-Zig Kephal Single-File Self-Extracting Installer (`kephal-installer`).
-//! Supports `-pack -stub <exe> -src <dir> -out <setup.exe>`, `-verify`, and `-extract-only -dir <dst>`
-//! using a Zstd-compressed binary archive + 64-byte `KEPHSFX1` SHA-256 trailer.
+//! Windows Setup, packer and portable extraction for Kephal's KEPHSFX1 archive.
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -37,7 +35,7 @@ pub const Trailer = struct {
         const len = std.mem.readInt(u64, buf[16..24], .little);
         const raw = std.mem.readInt(u64, buf[24..32], .little);
         if (off == 0 or len == 0) return error.InvalidTrailerBounds;
-        if (off + len + trailer_size != file_size) return error.TrailerBoundsMismatch;
+        if (off +| len +| trailer_size != file_size or raw > 1024 << 20) return error.TrailerBoundsMismatch;
         var sha: [32]u8 = undefined;
         @memcpy(&sha, buf[32..64]);
         return .{ .payload_offset = off, .payload_len = len, .uncompressed_bytes = raw, .payload_sha256 = sha };
@@ -46,10 +44,10 @@ pub const Trailer = struct {
 
 pub fn isSafeRelPath(rel: []const u8) bool {
     if (rel.len == 0 or std.fs.path.isAbsolute(rel)) return false;
-    if (std.mem.indexOfScalar(u8, rel, 0) != null) return false;
+    if (std.mem.indexOfAny(u8, rel, "\x00\r\n:") != null) return false;
     var it = std.mem.splitAny(u8, rel, "/\\");
     while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return false;
+        if (seg.len == 0 or seg[seg.len - 1] == '.' or seg[seg.len - 1] == ' ') return false;
     }
     return true;
 }
@@ -60,7 +58,7 @@ fn readWholeFileAlloc(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
 
 fn writeWholeFile(io: std.Io, path: []const u8, data: []const u8) !void {
     if (std.fs.path.dirname(path)) |dir| {
-        if (dir.len > 0) std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+        if (dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, dir);
     }
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
@@ -138,6 +136,10 @@ pub fn pack(a: Allocator, io: std.Io, stub_path: []const u8, src_dir: []const u8
 pub fn verifyPayload(a: Allocator, io: std.Io, exe_path: []const u8) !Trailer {
     const all = try readWholeFileAlloc(a, io, exe_path);
     defer a.free(all);
+    return verifyBytes(all);
+}
+
+fn verifyBytes(all: []const u8) !Trailer {
     if (all.len < trailer_size) return error.FileTooSmall;
     const tr = try Trailer.decode(all[all.len - trailer_size ..], all.len);
     const payload = all[@intCast(tr.payload_offset)..][0..@intCast(tr.payload_len)];
@@ -148,14 +150,22 @@ pub fn verifyPayload(a: Allocator, io: std.Io, exe_path: []const u8) !Trailer {
 }
 
 pub fn verifyAndExtract(a: Allocator, io: std.Io, exe_path: []const u8, dest_dir: []const u8) !usize {
+    return extract(a, io, exe_path, dest_dir, null);
+}
+
+pub const Staging = struct {
+    arena: Allocator,
+    files: std.ArrayList([]const u8) = .empty,
+    progress: *const fn (usize) void,
+    size: u64 = 0,
+};
+
+pub fn extract(a: Allocator, io: std.Io, exe_path: []const u8, dest_dir: []const u8, stage: ?*Staging) !usize {
     const all = try readWholeFileAlloc(a, io, exe_path);
     defer a.free(all);
-    if (all.len < trailer_size) return error.FileTooSmall;
-    const tr = try Trailer.decode(all[all.len - trailer_size ..], all.len);
+    const tr = try verifyBytes(all);
     const payload = all[@intCast(tr.payload_offset)..][0..@intCast(tr.payload_len)];
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
-    if (!std.mem.eql(u8, &digest, &tr.payload_sha256)) return error.Sha256Mismatch;
+    if (stage) |s| s.progress(10);
 
     const raw = try a.alloc(u8, @intCast(tr.uncompressed_bytes));
     defer a.free(raw);
@@ -163,7 +173,7 @@ pub fn verifyAndExtract(a: Allocator, io: std.Io, exe_path: []const u8, dest_dir
     if (ZSTD_isError(dec_len) != 0 or dec_len != raw.len) return error.ZstdDecompressFailed;
     if (raw.len < 4 or !std.mem.eql(u8, raw[0..4], &archive_magic)) return error.BadArchiveMagic;
 
-    std.Io.Dir.cwd().createDirPath(io, dest_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, dest_dir);
     var pos: usize = 4;
     var count: usize = 0;
     while (pos < raw.len) {
@@ -171,7 +181,7 @@ pub fn verifyAndExtract(a: Allocator, io: std.Io, exe_path: []const u8, dest_dir
         const name_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
         const data_len = std.mem.readInt(u64, raw[pos + 4 ..][0..8], .little);
         pos += 12;
-        if (pos + name_len + data_len > raw.len) return error.TruncatedArchive;
+        if (name_len > raw.len - pos or data_len > raw.len - pos - name_len) return error.TruncatedArchive;
         const rel = raw[pos..][0..name_len];
         pos += name_len;
         const data = raw[pos..][0..@intCast(data_len)];
@@ -181,10 +191,28 @@ pub fn verifyAndExtract(a: Allocator, io: std.Io, exe_path: []const u8, dest_dir
         const target = try std.fs.path.join(a, &.{ dest_dir, rel });
         defer a.free(target);
         try writeWholeFile(io, target, data);
+        if (stage) |s| {
+            try s.files.append(s.arena, try s.arena.dupe(u8, rel));
+            s.progress(20 + pos * 50 / raw.len);
+        }
         count += 1;
+    }
+    if (stage) |s| {
+        s.size = tr.uncompressed_bytes;
+        try writeWholeFile(io, try std.fs.path.join(s.arena, &.{ dest_dir, "uninstall.exe" }), all[0..@intCast(tr.payload_offset)]);
+        try s.files.append(s.arena, "uninstall.exe");
     }
     return count;
 }
+
+pub const Options = struct {
+    dir: []const u8 = "",
+    silent: bool = false,
+    extract_only: bool = false,
+    uninstall: bool = false,
+    no_launch: bool = false,
+    no_shortcuts: bool = false,
+};
 
 fn writeOut(io: std.Io, s: []const u8) void {
     std.Io.File.stdout().writeStreamingAll(io, s) catch {};
@@ -193,16 +221,14 @@ fn writeOut(io: std.Io, s: []const u8) void {
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = init.io;
 
     var pack_mode = false;
     var verify_mode = false;
     var stub_path: []const u8 = "";
     var src_dir: []const u8 = "";
     var out_path: []const u8 = "";
-    var dest_dir: []const u8 = "";
+    var opts: Options = .{};
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -222,8 +248,18 @@ pub fn main(init: std.process.Init) !void {
             out_path = args[i];
         } else if ((std.mem.eql(u8, arg, "-dir") or std.mem.eql(u8, arg, "--dir")) and i + 1 < args.len) {
             i += 1;
-            dest_dir = args[i];
-        }
+            opts.dir = args[i];
+        } else if (std.mem.eql(u8, arg, "-extract-only") or std.mem.eql(u8, arg, "--extract-only")) {
+            opts.extract_only = true;
+        } else if (std.mem.eql(u8, arg, "-uninstall") or std.mem.eql(u8, arg, "--uninstall")) {
+            opts.uninstall = true;
+        } else if (std.mem.eql(u8, arg, "-no-launch") or std.mem.eql(u8, arg, "--no-launch")) {
+            opts.no_launch = true;
+        } else if (std.mem.eql(u8, arg, "-no-shortcuts") or std.mem.eql(u8, arg, "--no-shortcuts")) {
+            opts.no_shortcuts = true;
+        } else if (std.mem.eql(u8, arg, "-silent") or std.mem.eql(u8, arg, "--silent") or std.ascii.eqlIgnoreCase(arg, "/S") or std.ascii.eqlIgnoreCase(arg, "/SILENT")) {
+            opts.silent = true;
+        } else return error.InvalidArgument;
     }
 
     if (pack_mode) {
@@ -245,7 +281,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const target_dir = if (dest_dir.len > 0) dest_dir else "./Kephal";
+    if (builtin.os.tag == .windows and !opts.extract_only) {
+        return @import("windows.zig").run(init.arena.allocator(), io, self_exe, opts);
+    }
+    if (opts.uninstall) return error.InvalidArgument;
+    const target_dir = if (opts.dir.len > 0) opts.dir else "./Kephal";
     const n = try verifyAndExtract(a, io, self_exe, target_dir);
     const line = try std.fmt.allocPrint(a, "Installed {d} files to {s}\n", .{ n, target_dir });
     defer a.free(line);
@@ -258,27 +298,42 @@ test "installer pack -> verify -> extract roundtrip with Zstd and SHA-256" {
     defer threaded.deinit();
     const io = threaded.io();
 
-    const base = "/tmp/kephal-installer-zig-test";
-    std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const root = arena.allocator();
+    const stub = try std.fs.path.join(root, &.{ base, "stub.bin" });
+    const source = try std.fs.path.join(root, &.{ base, "src" });
+    const setup = try std.fs.path.join(root, &.{ base, "setup.exe" });
+    const dest = try std.fs.path.join(root, &.{ base, "out" });
 
-    try writeWholeFile(io, base ++ "/stub.bin", "MZ-STUB-HEADER");
-    try writeWholeFile(io, base ++ "/src/kephal.txt", "hello-kephal");
-    try writeWholeFile(io, base ++ "/src/sub/data.bin", "payload-1234567890");
+    try writeWholeFile(io, stub, "MZ-STUB-HEADER");
+    try writeWholeFile(io, try std.fs.path.join(root, &.{ source, "kephal.txt" }), "hello-kephal");
+    try writeWholeFile(io, try std.fs.path.join(root, &.{ source, "sub", "data.bin" }), "payload-1234567890");
 
-    const packed_info = try pack(a, io, base ++ "/stub.bin", base ++ "/src", base ++ "/setup.exe");
+    const packed_info = try pack(a, io, stub, source, setup);
     try std.testing.expectEqual(@as(usize, 2), packed_info.files);
 
-    const tr = try verifyPayload(a, io, base ++ "/setup.exe");
+    const tr = try verifyPayload(a, io, setup);
     try std.testing.expectEqual(@as(u64, 14), tr.payload_offset);
 
-    const extracted = try verifyAndExtract(a, io, base ++ "/setup.exe", base ++ "/out");
+    const extracted = try verifyAndExtract(a, io, setup, dest);
     try std.testing.expectEqual(@as(usize, 2), extracted);
 
-    const c1 = try readWholeFileAlloc(a, io, base ++ "/out/kephal.txt");
+    const c1 = try readWholeFileAlloc(a, io, try std.fs.path.join(root, &.{ dest, "kephal.txt" }));
     defer a.free(c1);
     try std.testing.expectEqualStrings("hello-kephal", c1);
 
     try std.testing.expect(!isSafeRelPath("../evil"));
     try std.testing.expect(!isSafeRelPath("/etc/passwd"));
+    try std.testing.expect(!isSafeRelPath("docs\\..\\oops"));
+    try std.testing.expect(!isSafeRelPath("c:outside"));
+    try std.testing.expect(!isSafeRelPath("a\nb"));
+}
+
+test {
+    if (builtin.os.tag == .windows) _ = @import("windows.zig");
 }
