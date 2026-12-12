@@ -18,7 +18,7 @@ pub const FontSpec = struct {
     tnum: bool = false,
     liga: bool = true,
 };
-const Key = struct { face: u16, glyph: u32, quarter: u16, synth: bool, oblique: bool, phase: u3 = 0 };
+const Key = struct { face: u16, glyph: u32, size_64: u32, synth: bool, oblique: bool, phase: u3 = 0 };
 const Coverage = struct { base: u16, cp: u21, weight: FontWeight, italic: bool, mono: bool };
 pub const Glyph = struct { face_idx: u16, glyph_id: u32, rect: [4]u32, bearing: [2]f32, advance: f32, scale: f32, is_color: bool };
 const Atlas = struct {
@@ -170,32 +170,38 @@ pub const Engine = struct {
             break :blk idx;
         };
         const face = e.faces.items[idx];
-        return .{ .face = idx, .glyph = ft.FT_Get_Char_Index(face.ptr, cp), .quarter = @intFromFloat(std.math.clamp(@round(spec.px * 4), 1, 65535)), .synth = catalog.numeric(spec.weight) >= 600 and face.actual_weight < 600, .oblique = spec.italic and !face.italic() };
+        // 12.5 DIP at 125% is 15.625 px. Keep FreeType's 26.6 precision
+        // for native fonts so zooming does not change the run's advances.
+        const size_64: u32 = if (face.native != null)
+            @intFromFloat(std.math.clamp(@round(spec.px * 64), 16, 65535 * 16))
+        else
+            @as(u32, @intFromFloat(std.math.clamp(@round(spec.px * 4), 1, 65535))) * 16;
+        return .{ .face = idx, .glyph = ft.FT_Get_Char_Index(face.ptr, cp), .size_64 = size_64, .synth = catalog.numeric(spec.weight) >= 600 and face.actual_weight < 600, .oblique = spec.italic and !face.italic() };
     }
-    fn setSize(face: ft.FT_Face, quarter: u16) !f32 {
-        if (ft.FT_Set_Char_Size(face, 0, @as(c_long, quarter) * 16, 72, 72) == 0) return 1;
+    fn setSize(face: ft.FT_Face, size_64: u32) !f32 {
+        if (ft.FT_Set_Char_Size(face, 0, @intCast(size_64), 72, 72) == 0) return 1;
         var nearest: c_int = 0;
         var diff: f32 = 1e10;
         for (0..@intCast(face.*.num_fixed_sizes)) |j| {
-            const v = @abs(num(face.*.available_sizes[j].y_ppem) / 64 - num(quarter) / 4);
+            const v = @abs(num(face.*.available_sizes[j].y_ppem) / 64 - num(size_64) / 64);
             if (v < diff) {
                 diff = v;
                 nearest = @intCast(j);
             }
         }
         if (diff == 1e10 or ft.FT_Select_Size(face, nearest) != 0) return error.FontSize;
-        return (num(quarter) / 4) / (num(face.*.available_sizes[@intCast(nearest)].y_ppem) / 64);
+        return (num(size_64) / 64) / (num(face.*.available_sizes[@intCast(nearest)].y_ppem) / 64);
     }
     pub fn glyph(e: *Engine, cp: u21, spec: FontSpec) !Glyph {
         if (!std.math.isFinite(spec.px) or spec.px <= 0) return error.FontSize;
         return e.raster(e.choose(cp, spec));
     }
     fn nativeGlyph(e: *Engine, key: Key) !?Glyph {
-        const native = e.faces.items[key.face].native orelse return null;
+        const native = if (e.faces.items[key.face].native) |*face| face else return null;
         const system = if (e.fonts.system) |*s| s else return null;
         if (key.glyph > std.math.maxInt(u16) or key.synth or key.oblique) return null;
         const phase = num(key.phase) / 8;
-        const bmp = try native.raster(system, &e.mask_scratch, e.a, @intCast(key.glyph), num(key.quarter) / 4, phase) orelse return null;
+        const bmp = try native.raster(system, &e.mask_scratch, e.a, @intCast(key.glyph), num(key.size_64) / 64, phase) orelse return null;
         var g = Glyph{
             .face_idx = key.face,
             .glyph_id = key.glyph,
@@ -226,14 +232,14 @@ pub const Engine = struct {
             }
         }
         const face = e.faces.items[key.face].ptr;
-        const scale = try setSize(face, key.quarter);
+        const scale = try setSize(face, key.size_64);
         const scalable_gray = (face.*.face_flags & ft.FT_FACE_FLAG_SCALABLE != 0) and (face.*.face_flags & ft.FT_FACE_FLAG_COLOR == 0);
         // On low-DPI (<= 18 device px, e.g. 96 DPI Windows), vertical-only light
         // hinting leaves <1 px vertical stems unhinted in X, causing faded/broken
         // strokes on grayscale R8 masks. Normal auto-hinting snaps both X and Y
         // stems cleanly without TrueType v35 faux-bold bloat, while >18 px (HiDPI
         // and display headings) keeps light-hinted natural proportions.
-        const small_gray = scalable_gray and key.quarter <= 72;
+        const small_gray = scalable_gray and key.size_64 <= 18 * 64;
         const flags: c_int = if (!scalable_gray)
             ft.FT_LOAD_COLOR
         else if (small_gray)
@@ -456,14 +462,14 @@ pub const Engine = struct {
     fn fontMetrics(e: *Engine, d: *ShapeData, key: Key) !void {
         if (builtin.os.tag == .windows) if (e.faces.items[key.face].native) |native| {
             const m = native.metrics;
-            const unit = num(key.quarter) / (4 * num(m.designUnitsPerEm));
+            const unit = num(key.size_64) / (64 * num(m.designUnitsPerEm));
             d.ascent = @max(d.ascent, num(m.ascent) * unit);
             d.descent = @max(d.descent, num(m.descent) * unit);
             d.line_height = @max(d.line_height, (num(m.ascent) + num(m.descent) + num(m.lineGap)) * unit);
             return;
         };
         const face = e.faces.items[key.face].ptr;
-        const scale = try setSize(face, key.quarter);
+        const scale = try setSize(face, key.size_64);
         const m = face.*.size.*.metrics;
         d.ascent = @max(d.ascent, num(m.ascender) * scale / 64);
         d.descent = @max(d.descent, -num(m.descender) * scale / 64);
@@ -477,9 +483,13 @@ pub const Engine = struct {
         const font = e.faces.items[r.key.face].hb_font;
         // Keep native advances in design units until placement. Rounding
         // each glyph to 1/64 px (or a whole pixel) accumulates across a line.
-        const native = e.faces.items[r.key.face].native != null;
-        const scale: c_int = if (native) @intCast(hb.hb_face_get_upem(hb.hb_font_get_face(font)) * 64) else @as(c_int, r.key.quarter) * 16;
-        const unit = num(r.key.quarter) / (4 * num(scale));
+        const native = builtin.os.tag == .windows and e.fonts.system != null and e.faces.items[r.key.face].native != null;
+        const positions: u8 = if (native and !r.key.synth and !r.key.oblique)
+            e.faces.items[r.key.face].native.?.positions(&e.fonts.system.?, num(r.key.size_64) / 64)
+        else
+            1;
+        const scale: c_int = if (native) @intCast(hb.hb_face_get_upem(hb.hb_font_get_face(font)) * 64) else @intCast(r.key.size_64);
+        const unit = num(r.key.size_64) / (64 * num(scale));
         hb.hb_font_set_scale(font, scale, scale);
         const buf = e.buffer;
         hb.hb_buffer_clear_contents(buf);
@@ -507,7 +517,7 @@ pub const Engine = struct {
         const infos = hb.hb_buffer_get_glyph_infos(buf, &count);
         const pos = hb.hb_buffer_get_glyph_positions(buf, &count);
         // A fixed-pitch face can also be used for ordinary UI text.
-        const fixed_hinted = !native and r.key.quarter <= 72 and
+        const fixed_hinted = !native and r.key.size_64 <= 18 * 64 and
             (e.faces.items[r.key.face].ptr.*.face_flags & ft.FT_FACE_FLAG_FIXED_WIDTH != 0);
         var i: usize = 0;
         var upper = end;
@@ -524,12 +534,7 @@ pub const Engine = struct {
                 var key = r.key;
                 key.glyph = infos[n].codepoint;
                 const offset = num(pos[n].x_offset) * unit;
-                if (native and !key.synth and !key.oblique) {
-                    // DirectWrite places natural grayscale masks at eighths of
-                    // a pixel. Keep that phase in the atlas, independent of scroll.
-                    const x_pos = d.width + offset;
-                    key.phase = @truncate(@as(u8, @intFromFloat(@round((x_pos - @floor(x_pos)) * 8))));
-                }
+                key.phase = glyphPhase(d.width + offset, positions);
                 var g = try e.raster(key);
                 const hb_adv = num(pos[n].x_advance) * unit;
                 // Keep hinted integer cell advances for small fixed-width monospace
@@ -1074,6 +1079,22 @@ fn appendRects(out: *std.ArrayList(scene.Rect), a: A, stops: []const Stop, cells
     }
     out.shrinkRetainingCapacity(used);
 }
+// Keys use eighths of a pixel. Round directly to the font's grid, then
+// encode the result. Rounding to eighths first can move a quarter-pixel mask.
+fn glyphPhase(x: f32, positions: u8) u3 {
+    if (positions <= 1) return 0;
+    const snap: u8 = @intFromFloat(@round((x - @floor(x)) * num(positions)));
+    return @truncate(snap * (8 / positions));
+}
+
+test "grayscale phases respect font grids and carry at the next whole pixel" {
+    try std.testing.expectEqual(4, glyphPhase(24.609375, 4));
+    try std.testing.expectEqual(5, glyphPhase(24.609375, 8));
+    try std.testing.expectEqual(2, glyphPhase(7.32421875, 4));
+    try std.testing.expectEqual(0, glyphPhase(3.96, 8));
+    try std.testing.expectEqual(6, glyphPhase(-0.25, 4));
+    try std.testing.expectEqual(0, glyphPhase(1.5, 1));
+}
 fn emitGlyph(s: *scene.Scene, g: Glyph, x: f32, baseline: f32, ink: scene.Vec4) !void {
     const q = g.rect;
     if (q[2] == 0 or q[3] == 0) return;
@@ -1139,6 +1160,10 @@ test "Windows natural metrics keep fractional code advances and primary line met
     var line = try e.shapeSingleLine(code, spec);
     defer line.deinit();
     try t.expectApproxEqAbs(advance * code.len, line.width, 0.001);
+    for ([_]f32{ 1.25, 1.5 }) |zoom| {
+        const scaled = try e.measure(code, .{ .px = spec.px * zoom, .mono = true }, 0);
+        try t.expectApproxEqAbs(line.width * zoom, scaled.width, 0.001);
+    }
     for (line.data.cells.items, 0..) |part, i| try t.expectApproxEqAbs(advance * num(i), part.x, 0.001);
 
     const text = FontSpec{ .px = 14 };

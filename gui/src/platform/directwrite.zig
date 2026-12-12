@@ -200,6 +200,35 @@ pub const System = struct {
 pub const Face = struct {
     handle: *c.IDWriteFontFace2,
     metrics: c.DWRITE_FONT_METRICS,
+    last_grid: ?Grid = null,
+
+    const Grid = struct {
+        px: f32,
+        mode: c.DWRITE_RENDERING_MODE,
+        fit: c.DWRITE_GRID_FIT_MODE,
+    };
+
+    fn rendering(face: *Face, system: *const System, px: f32) Grid {
+        if (face.last_grid) |grid| if (grid.px == px) return grid;
+        var mode: c.DWRITE_RENDERING_MODE = 0;
+        var fit: c.DWRITE_GRID_FIT_MODE = 0;
+        const recommended = call(face.handle, "IDWriteFontFace2_GetRecommendedRenderingMode", .{
+            px, 96.0, 96.0, null, 0, c.DWRITE_OUTLINE_THRESHOLD_ANTIALIASED, c.DWRITE_MEASURING_MODE_NATURAL, system.params, &mode, &fit,
+        });
+        if (!ok(recommended) or mode == 0 or mode == c.DWRITE_RENDERING_MODE_OUTLINE) mode = c.DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
+        const grid = Grid{ .px = px, .mode = mode, .fit = fit };
+        face.last_grid = grid;
+        return grid;
+    }
+
+    /// Number of distinct grayscale mask positions in one device pixel.
+    pub fn positions(face: *Face, system: *const System, px: f32) u8 {
+        return switch (face.rendering(system, px).mode) {
+            c.DWRITE_RENDERING_MODE_ALIASED, c.DWRITE_RENDERING_MODE_GDI_CLASSIC, c.DWRITE_RENDERING_MODE_GDI_NATURAL => 1,
+            c.DWRITE_RENDERING_MODE_NATURAL => 8,
+            else => 4,
+        };
+    }
 
     pub fn open(s: *const System, a: Allocator, path: []const u8, index: u32) ?Face {
         const wide = std.unicode.utf8ToUtf16LeAllocZ(a, path) catch return null;
@@ -236,7 +265,7 @@ pub const Face = struct {
 
     /// Grayscale coverage works on translucent surfaces. Only the temporary
     /// tightly packed mask is needed before copying into the shared R8 atlas.
-    pub fn raster(face: Face, system: *const System, scratch: *std.ArrayList(u8), a: Allocator, id: u16, px: f32, x: f32) !?Mask {
+    pub fn raster(face: *Face, system: *const System, scratch: *std.ArrayList(u8), a: Allocator, id: u16, px: f32, x: f32) !?Mask {
         var gm: c.DWRITE_GLYPH_METRICS = .{};
         if (!ok(call(face.handle, "GetDesignGlyphMetrics", .{ &id, 1, &gm, 0 }))) return null;
         const advance = @as(f32, @floatFromInt(gm.advanceWidth)) * px / @as(f32, @floatFromInt(face.metrics.designUnitsPerEm));
@@ -247,15 +276,10 @@ pub const Face = struct {
             .glyphIndices = &id,
             .glyphAdvances = &advance,
         };
-        var mode: c.DWRITE_RENDERING_MODE = 0;
-        var fit: c.DWRITE_GRID_FIT_MODE = 0;
-        const recommended = call(face.handle, "IDWriteFontFace2_GetRecommendedRenderingMode", .{
-            px, 96.0, 96.0, null, 0, c.DWRITE_OUTLINE_THRESHOLD_ANTIALIASED, c.DWRITE_MEASURING_MODE_NATURAL, system.params, &mode, &fit,
-        });
-        if (!ok(recommended) or mode == 0 or mode == c.DWRITE_RENDERING_MODE_OUTLINE) mode = c.DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
+        const grid = face.rendering(system, px);
         var analysis: ?*c.IDWriteGlyphRunAnalysis = null;
         if (!ok(call(system.factory, "IDWriteFactory2_CreateGlyphRunAnalysis", .{
-            &run, null, mode, c.DWRITE_MEASURING_MODE_NATURAL, fit, c.DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, x, 0.0, &analysis,
+            &run, null, grid.mode, c.DWRITE_MEASURING_MODE_NATURAL, grid.fit, c.DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, x, 0.0, &analysis,
         }))) return null;
         defer release(analysis);
         const texture = c.DWRITE_TEXTURE_ALIASED_1x1;
