@@ -2555,6 +2555,34 @@ test "usage is shown below the reply only once the run has finished" {
     try expectShapedLabel(&f, rowRect(&f, f.state.timeline.segments.items.len - 1), "· 总计 200万 tok", spec);
 }
 
+test "turn header displays hours, minutes and seconds through live rollovers and completion" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    f.t.ctx.scheduler.reduce_motion = true;
+    try f.apply(interleaved[0..4], true, &.{});
+    try f.start();
+    const key = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
+    const spec = b.ui.text.FontSpec{ .px = 12, .weight = b.weight(540), .tnum = true };
+    try f.t.advance(339_000);
+    try expectShapedLabel(&f, try f.region(key), "已工作 00:05:39", spec);
+    try f.t.advance(3_260_000);
+    try expectShapedLabel(&f, try f.region(key), "已工作 00:59:59", spec);
+    try f.t.advance(1_000);
+    try expectShapedLabel(&f, try f.region(key), "已工作 01:00:00", spec);
+
+    f.state.language = .en;
+    try f.t.advance(62_000);
+    try expectShapedLabel(&f, try f.region(key), "Working for 01:01:02", spec);
+    var finished = runs;
+    finished[0].State = "completed";
+    finished[0].StartedAt = "2026-12-01T01:00:00Z";
+    finished[0].FinishedAt = "2026-12-02T02:01:02Z";
+    try f.applyData(.{ .Projects = &projects, .Threads = &threads, .Timeline = &interleaved, .CutoffSeq = interleaved.len, .Runs = &finished });
+    try f.t.frame();
+    try expectShapedLabel(&f, try f.region(key), "Worked for 25:01:02", spec);
+}
+
 test "RTX 5070 live reasoning merges full notes and stays expanded between independent tool disclosures" {
     var f = try Fixture.init();
     defer f.deinit();
