@@ -24,6 +24,8 @@ const catalog = @import("catalog.zig");
 const dagstore = @import("../store/dag.zig");
 const workspace = @import("../workspace/workspace.zig");
 const thread_lock = @import("../runtime/thread_lock.zig");
+const launch = @import("../sandbox/launch.zig");
+const discover = @import("../runtime/discover.zig");
 const Daemon = @import("../core/actor.zig").Daemon;
 const Store = @import("../store/db.zig").Store;
 const Allocator = std.mem.Allocator;
@@ -128,6 +130,9 @@ pub const Job = struct {
     pgid: std.atomic.Value(i32) = .init(0),
     /// Windows: process handle of the shell node; 0 when no process is alive.
     win_child: std.atomic.Value(usize) = .init(0),
+    /// Shell node sandbox from Settings > Sandbox and the node sandbox_cfg (job
+    /// arena). Null: the node runs on the host (backend "none").
+    sandbox: ?launch.Policy = null,
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     timed_out: std.atomic.Value(bool) = .init(false),
@@ -318,8 +323,8 @@ pub const Engine = struct {
         /// Nesting depth: 1 for a run started by a person or an agent, +1 for
         /// each run that a DAG node starts (KEPHAL_DAG_DEPTH).
         depth: i64 = 0,
-        /// Refuse the run when a node cannot run isolated. The engine applies
-        /// no node sandbox, so every node that starts a process fails this check.
+        /// Refuse the run when a node declares container or deny isolation that
+        /// the selected sandbox backend does not enforce (Go dagIsolation).
         require_isolation: bool = false,
         /// Stored human gate timeout for waiters (Go dagEngine.StartRun): != 0
         /// wins (-1 = no limit); 0 takes the workflow value, else 300.
@@ -351,11 +356,14 @@ pub const Engine = struct {
                 for (copy) |*n| {
                     try self.resolvePlugin(aa, n);
                     if (run_props) |rp| n.prop_values = try mergeProps(aa, n.prop_values, rp);
-                    if (spec.require_isolation and model.execOf(n.*) != .human) return error.IsolationUnavailable;
                 }
                 wf.nodes = copy;
             }
             _ = sched.Graph.build(aa, wf) catch return error.InvalidParams;
+            if (spec.require_isolation) {
+                const iso_cwd = if (spec.cwd.len > 0) spec.cwd else (try self.projectPathAlloc(aa, spec.project_id)) orelse "";
+                try self.checkIsolation(aa, iso_cwd, wf.nodes orelse &.{});
+            }
             var rnd: [8]u8 = undefined;
             gio().randomSecure(&rnd) catch @memset(&rnd, 0x5a);
             const id = try std.fmt.bufPrint(&id_buf, "dag-{s}", .{&std.fmt.bytesToHex(rnd, .lower)});
@@ -731,6 +739,37 @@ pub const Engine = struct {
 
     // ── jobs ───────────────────────────────────────────────────────────
 
+    /// The sandbox of a shell node (Go dagShellRunner.sandbox -> resolveSandbox,
+    /// purpose dag-shell). Runs under actor_mu, which guards settings_json.
+    fn shellSandbox(self: *Engine, ja: Allocator, r: *Run, n: model.Node) !?launch.Policy {
+        const d = self.daemon orelse return null;
+        const cfg = launch.Config.fromSettings(ja, d.settings_json) catch return null;
+        var env = try discover.Env.initProcess(ja);
+        const exe = std.process.executablePathAlloc(gio(), ja) catch "";
+        const dec = try launch.resolve(ja, cfg, &env, .{
+            .cwd = r.cwd,
+            .executable = if (builtin.os.tag == .windows) windowsShell() else "/bin/sh",
+            .run_dir = r.run_dir,
+            .data_dir = self.dataDir(),
+            .node = launch.nodeSandbox(ja, n.sandbox_cfg),
+            .kephal_exe = exe,
+        });
+        return dec.policy;
+    }
+
+    /// Go dagIsolation for --require-isolation: refuse the run when a node
+    /// declares container or deny isolation that the selected backend does not
+    /// enforce. Runs under actor_mu.
+    fn checkIsolation(self: *Engine, a: Allocator, cwd: []const u8, nodes: []const model.Node) !void {
+        const d = self.daemon orelse return error.IsolationUnavailable;
+        const cfg = launch.Config.fromSettings(a, d.settings_json) catch return error.IsolationUnavailable;
+        var env = try discover.Env.initProcess(a);
+        const sbs = try a.alloc(launch.NodeSandbox, nodes.len);
+        for (nodes, sbs) |n, *sb| sb.* = launch.nodeSandbox(a, n.sandbox_cfg);
+        const iso = try launch.isolation(a, cfg, cwd, env.get("HOME") orelse "", sbs);
+        if (std.mem.eql(u8, iso.state, "degraded")) return error.IsolationUnavailable;
+    }
+
     fn startJob(self: *Engine, r: *Run, i: usize) !void {
         const a = self.allocator;
         const j = try a.create(Job);
@@ -771,6 +810,7 @@ pub const Engine = struct {
                     .{ "KEPHAL_NODE_PROPS_JSON", props },
                     .{ "KEPHAL_DAG_DEPTH", try std.fmt.allocPrint(ja, "{d}", .{r.depth}) },
                 });
+                j.sandbox = try self.shellSandbox(ja, r, n);
             },
             .agent, .judge => {
                 const runtime = if (n.runner.len > 0 and !std.ascii.eqlIgnoreCase(n.runner, "agent")) n.runner else if (r.lead_agent.len > 0) r.lead_agent else "codex";
@@ -906,6 +946,8 @@ pub fn applyPlugin(n: *model.Node, plug: model.Plugin) void {
     if (n.effort.len == 0) n.effort = plug.runner.effort;
     if (n.title.len == 0) n.title = plug.name;
     n.command = plug.runner.command;
+    // Go ResolveWorkflow: the node's sandbox_cfg wins, else the plugin sandbox.
+    if (n.sandbox_cfg == null) n.sandbox_cfg = plug.sandbox;
     if (plug.script_body.len > 0) {
         n.script_body = plug.script_body;
         n.script_name = if (plug.script_name.len > 0) plug.script_name else "script.sh";
@@ -1087,10 +1129,21 @@ fn runShell(j: *Job) Outcome {
     var env = workspace.processEnviron().createMap(ja) catch |e| return fail(ja, "environment", e);
     for (j.env_extra) |kv| env.put(kv[0], kv[1]) catch {};
     @import("../runtime/command_output.zig").prepareEnv(&env) catch |e| return fail(ja, "environment", e);
+    // Go dagShellRunner: a selected sandbox wraps the command; an unusable one
+    // fails the node instead of running it on the host.
+    var argv = j.argv;
+    var cwd = j.cwd;
+    if (j.sandbox) |sb| {
+        if (sb.err.len > 0) return .{ .failed = std.fmt.allocPrint(ja, "sandbox ({s}): {s}", .{ @import("../sandbox/sandbox.zig").backendLabel(sb.backend), sb.err }) catch sb.err };
+        argv = launch.wrap(ja, sb, j.argv, &env) catch |e| return fail(ja, "sandbox", e);
+        std.Io.Dir.cwd().access(io, cwd, .{}) catch {
+            cwd = sb.cwd;
+        };
+    }
     const log = std.Io.Dir.cwd().createFile(io, j.log_path, .{ .truncate = true }) catch |e| return fail(ja, "create log", e);
     var child = std.process.spawn(io, .{
-        .argv = j.argv,
-        .cwd = .{ .path = j.cwd },
+        .argv = argv,
+        .cwd = .{ .path = cwd },
         .environ_map = &env,
         .stdin = .ignore,
         .stdout = .{ .file = log },

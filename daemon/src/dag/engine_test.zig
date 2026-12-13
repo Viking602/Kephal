@@ -189,8 +189,19 @@ test "dag: CLI-facing daemon behavior: human wait, node log, isolation, trust, p
     try std.testing.expect(std.mem.indexOf(u8, log, "\"done\":true") != null);
     try std.testing.expectError(error.NestingTooDeep, e.callf("dag.run.start", "{{\"target\":\"props\",\"depth\":5}}", .{}));
 
-    // --require-isolation fails closed: the engine applies no node sandbox.
-    try std.testing.expectError(error.IsolationUnavailable, e.callf("dag.run.start", "{{\"target\":\"props\",\"require_isolation\":true}}", .{}));
+    // --require-isolation (Go dagIsolation): only a node that declares deny or
+    // container isolation that no backend enforces refuses the run.
+    try e.saveWorkflow(
+        \\{"id":"boxed","nodes":[{"id":"x","kind":"shell","prompt":"echo x","outputs":["next"],"sandbox_cfg":{"mode":"container"}}]}
+    );
+    try std.testing.expectError(error.IsolationUnavailable, e.callf("dag.run.start", "{{\"target\":\"boxed\",\"require_isolation\":true}}", .{}));
+    {
+        const ok = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"props\",\"require_isolation\":true}}", .{}));
+        defer ok.deinit();
+        const done = try e.wait(ok.run().id, 30);
+        defer done.deinit();
+        try std.testing.expectEqualStrings("completed", done.run().state);
+    }
 
     // A run that stores human_timeout_sec=1 at start: a wait without the param
     // honors it and ends at the gate; a wait that runs out reports timed_out.
@@ -457,6 +468,73 @@ fn fakeTurn(_: ?*anyopaque, d: *actor.Daemon, spec: *@import("../runtime/executo
         d.store.updateRunJson(spec.run_id, state, body) catch {};
     }
     d.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+}
+
+/// Replace the daemon settings (the "sandbox" object is what shell nodes read).
+fn setSettings(e: Env, json: []const u8) !void {
+    e.d.actor_mu.lockUncancelable(io());
+    defer e.d.actor_mu.unlock(io());
+    const copy = try e.d.allocator.dupe(u8, json);
+    e.d.allocator.free(e.d.settings_json);
+    e.d.settings_json = copy;
+}
+
+test "dag: shell nodes run inside the selected sandbox backend and fail closed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    // A project of its own: projectRoot stops at its .git.
+    try tmp.dir.createDirPath(io(), "proj/.git");
+    const proj = try std.fs.path.join(a, &.{ root, "proj" });
+    defer a.free(proj);
+
+    // Landlock needs a helper this build does not have: the node fails, it does
+    // not run on the host.
+    try setSettings(e, "{\"sandbox\":{\"backend\":\"landlock\"}}");
+    try e.saveWorkflow(
+        \\{"id":"touch","nodes":[{"id":"w","kind":"shell","prompt":"touch made.txt && echo sb=$KEPHAL_SANDBOX","outputs":["next"]}]}
+    );
+    const l0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"touch\",\"cwd\":\"{s}\"}}", .{proj}));
+    defer l0.deinit();
+    const l1 = try e.wait(l0.run().id, 30);
+    defer l1.deinit();
+    try std.testing.expectEqualStrings("failed", l1.run().state);
+    try std.testing.expect(std.mem.indexOf(u8, l1.run().@"error", "sandbox-landlock") != null);
+    tmp.dir.access(io(), "proj/made.txt", .{}) catch |err| try std.testing.expectEqual(error.FileNotFound, err);
+
+    // Bubblewrap, when this host can run it.
+    const bwrap_ok = blk: {
+        const res = @import("../workspace/workspace.zig").runCommand(a, "", &.{ "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true" }) catch break :blk false;
+        defer {
+            a.free(res.stdout);
+            a.free(res.stderr);
+        }
+        break :blk res.exit_code == 0;
+    };
+    if (!bwrap_ok) return error.SkipZigTest;
+    try setSettings(e, "{\"sandbox\":{\"backend\":\"bwrap\"}}");
+    // No sandbox_cfg: the project is read-only, so the write fails.
+    const r0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"touch\",\"cwd\":\"{s}\"}}", .{proj}));
+    defer r0.deinit();
+    const r1 = try e.wait(r0.run().id, 30);
+    defer r1.deinit();
+    try std.testing.expectEqualStrings("failed", r1.run().state);
+    tmp.dir.access(io(), "proj/made.txt", .{}) catch |err| try std.testing.expectEqual(error.FileNotFound, err);
+    // sandbox_cfg "." rw: the node writes the project and sees KEPHAL_SANDBOX.
+    try e.saveWorkflow(
+        \\{"id":"touch_rw","nodes":[{"id":"w","kind":"shell","prompt":"touch made.txt && echo sb=$KEPHAL_SANDBOX","outputs":["next"],"sandbox_cfg":{"mode":"host","mounts":[{"path":".","access":"rw"}]}}]}
+    );
+    const w0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"touch_rw\",\"cwd\":\"{s}\"}}", .{proj}));
+    defer w0.deinit();
+    const w1 = try e.wait(w0.run().id, 30);
+    defer w1.deinit();
+    try std.testing.expectEqualStrings("completed", w1.run().state);
+    try std.testing.expectEqualStrings("sb=bwrap", w1.node("w").last_summary);
+    try tmp.dir.access(io(), "proj/made.txt", .{});
 }
 
 var report_reply: [512]u8 = undefined;
