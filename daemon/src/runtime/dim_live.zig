@@ -142,6 +142,8 @@ pub const Client = struct {
             }
             if (self.acc.items.len > max_frame_bytes) return error.FrameTooLarge;
             if (self.closed) return error.ConnectionClosed;
+            // Windows has no Unix socket transport for dim (connect fails first).
+            if (comptime builtin.os.tag == .windows) return error.ConnectionClosed;
             var pfd = [1]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
             const ready = std.posix.poll(&pfd, timeout_ms) catch return error.ConnectionClosed;
             if (ready == 0) return null;
