@@ -28,6 +28,12 @@ pub const RequestOptions = struct {
     max_body_bytes: usize = 0,
     /// Skip the application proxy. For a PAC download, which CEF also fetches directly.
     direct: bool = false,
+    /// Abort when no response byte arrives for this long (`0` = only `timeout_ms`).
+    /// libcurl: low-speed limit of 1 byte/s. WinHTTP: the receive timeout.
+    idle_timeout_ms: u32 = 0,
+    /// The request stops within about one second after this flag becomes true
+    /// (libcurl progress callback; WinHTTP checks it between reads).
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 /// How one request reaches its host.
@@ -105,6 +111,11 @@ const curl = if (!is_windows) struct {
     pub const CURLINFO_HTTP_CONNECTCODE: c_int = 0x200016;
     pub const CURLOPT_PROXY: c_int = 10004;
     pub const CURLOPT_NOPROXY: c_int = 10177;
+    pub const CURLOPT_LOW_SPEED_LIMIT: c_int = 19;
+    pub const CURLOPT_LOW_SPEED_TIME: c_int = 20;
+    pub const CURLOPT_NOPROGRESS: c_int = 43;
+    pub const CURLOPT_XFERINFODATA: c_int = 10057;
+    pub const CURLOPT_XFERINFOFUNCTION: c_int = 20219;
 
     pub extern "c" fn curl_easy_init() ?*CURL;
     pub extern "c" fn curl_easy_cleanup(handle: *CURL) void;
@@ -156,6 +167,12 @@ fn curlWriteStream(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyo
     return total;
 }
 
+/// libcurl calls this about once per second. Non-zero aborts the transfer.
+fn curlCancelCheck(userdata: ?*anyopaque, _: i64, _: i64, _: i64, _: i64) callconv(.c) c_int {
+    const flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(userdata.?));
+    return if (flag.load(.acquire)) 1 else 0;
+}
+
 pub fn fetch(a: Allocator, opts: RequestOptions) !Response {
     if (is_windows) return fetchWinHttp(a, opts, null);
     return fetchCurl(a, opts, null);
@@ -201,6 +218,15 @@ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
     }
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_TIMEOUT_MS, @as(c_long, opts.timeout_ms));
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, @min(opts.timeout_ms, 15_000)));
+    if (opts.idle_timeout_ms > 0) {
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_LOW_SPEED_LIMIT, @as(c_long, 1));
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_LOW_SPEED_TIME, @as(c_long, @max(1, opts.idle_timeout_ms / 1000)));
+    }
+    if (opts.cancel) |flag| {
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_XFERINFOFUNCTION, &curlCancelCheck);
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_XFERINFODATA, @constCast(flag));
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_NOPROGRESS, @as(c_long, 0));
+    }
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_FOLLOWLOCATION, @as(c_long, if (opts.follow_redirects) 1 else 0));
 
     const method_z = try a.dupeSentinel(u8, opts.method, 0);
@@ -364,7 +390,8 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
     const sess = winhttp.WinHttpOpen(ua.ptr, access_type, proxy_ptr, null, 0) orelse return error.HttpInitFailed;
     defer _ = winhttp.WinHttpCloseHandle(sess);
     const t: i32 = @intCast(opts.timeout_ms);
-    _ = winhttp.WinHttpSetTimeouts(sess, t, t, t, t);
+    const recv_t: i32 = if (opts.idle_timeout_ms > 0) @intCast(@min(opts.idle_timeout_ms, opts.timeout_ms)) else t;
+    _ = winhttp.WinHttpSetTimeouts(sess, t, t, t, recv_t);
 
     const host_w = try std.unicode.utf8ToUtf16LeAllocZ(a, host_str);
     defer a.free(host_w);
@@ -403,6 +430,7 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
     errdefer out.deinit(a);
     var buf: [16384]u8 = undefined;
     while (true) {
+        if (opts.cancel) |flag| if (flag.load(.acquire)) return error.HttpRequestFailed;
         var read_n: u32 = 0;
         if (winhttp.WinHttpReadData(req, &buf, buf.len, &read_n) == 0) return error.HttpReadFailed;
         if (read_n == 0) break;
@@ -959,6 +987,20 @@ pub const LoopbackServer = struct {
     port: u16,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    opts: Options = .{},
+    /// Concurrent mode: client sockets that a worker thread still serves.
+    conn_mu: std.Io.Mutex = .init,
+    conns: std.ArrayList(std.Io.net.Socket.Handle) = .empty,
+    active: std.atomic.Value(usize) = .init(0),
+
+    pub const Options = struct {
+        /// Serve each connection on its own thread, so one long response does
+        /// not block other clients. The handler must be safe to run in parallel.
+        concurrent: bool = false,
+        /// POSIX: close a connection when no request byte arrives for this long
+        /// (`0` = wait without limit).
+        read_timeout_ms: u32 = 0,
+    };
 
     /// Client socket handle. It is `std.c.fd_t` on every target: an fd on POSIX, a HANDLE on Windows.
     pub const HandlerFn = *const fn (ctx: *anyopaque, req: HttpRequest, client_fd: std.c.fd_t) void;
@@ -968,6 +1010,10 @@ pub const LoopbackServer = struct {
     }
 
     pub fn start(a: Allocator, ctx: *anyopaque, handler: HandlerFn) !*LoopbackServer {
+        return startWith(a, ctx, handler, .{});
+    }
+
+    pub fn startWith(a: Allocator, ctx: *anyopaque, handler: HandlerFn, opts: Options) !*LoopbackServer {
         const io = std.Io.Threaded.global_single_threaded.io();
         const self = try a.create(LoopbackServer);
         errdefer a.destroy(self);
@@ -980,6 +1026,7 @@ pub const LoopbackServer = struct {
             .allocator = a,
             .server = server,
             .port = server.socket.address.getPort(),
+            .opts = opts,
         };
         self.thread = try std.Thread.spawn(.{}, acceptLoop, .{ self, ctx, handler });
         return self;
@@ -996,8 +1043,25 @@ pub const LoopbackServer = struct {
             if (addr.connect(io, .{ .mode = .stream })) |wake| wake.close(io) else |_| {}
         }
         if (self.thread) |t| t.join();
+        // Concurrent mode: end the open client connections, then wait for
+        // their workers. A worker blocked on upstream stops when its handler
+        // sees the closed socket or its own stop flag.
+        {
+            self.conn_mu.lockUncancelable(io);
+            defer self.conn_mu.unlock(io);
+            if (builtin.os.tag != .windows) {
+                for (self.conns.items) |h| _ = std.c.shutdown(h, std.c.SHUT.RDWR);
+            }
+        }
+        while (self.active.load(.acquire) != 0) io.sleep(.fromMilliseconds(5), .awake) catch {};
+        self.conns.deinit(self.allocator);
         self.server.deinit(io);
         self.allocator.destroy(self);
+    }
+
+    /// Number of connections that worker threads serve now (concurrent mode).
+    pub fn activeConnections(self: *LoopbackServer) usize {
+        return self.active.load(.acquire);
     }
 
     fn acceptLoop(self: *LoopbackServer, ctx: *anyopaque, handler: HandlerFn) void {
@@ -1007,26 +1071,75 @@ pub const LoopbackServer = struct {
                 if (self.stopping.load(.acquire)) return;
                 continue;
             };
+            if (self.stopping.load(.acquire)) {
+                stream.close(io);
+                return;
+            }
+            if (self.opts.concurrent and self.track(stream)) {
+                if (std.Thread.spawn(.{}, connMain, .{ self, stream, ctx, handler })) |t| {
+                    t.detach();
+                    continue;
+                } else |_| {
+                    self.untrack(stream);
+                    _ = self.active.fetchSub(1, .acq_rel);
+                }
+            }
             defer stream.close(io);
-            if (self.stopping.load(.acquire)) return;
-            handleOne(self.allocator, stream, ctx, handler);
+            handleOne(self.allocator, stream, ctx, handler, self.opts.read_timeout_ms);
         }
     }
 
-    /// One read call; 0 means the peer closed or the read failed.
-    fn readSome(stream: std.Io.net.Stream, buf: []u8) usize {
+    fn connMain(self: *LoopbackServer, stream: std.Io.net.Stream, ctx: *anyopaque, handler: HandlerFn) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        handleOne(self.allocator, stream, ctx, handler, self.opts.read_timeout_ms);
+        // Leave the list before close, so stop() never shuts down a reused descriptor.
+        self.untrack(stream);
+        stream.close(io);
+        _ = self.active.fetchSub(1, .acq_rel);
+    }
+
+    fn track(self: *LoopbackServer, stream: std.Io.net.Stream) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.conn_mu.lockUncancelable(io);
+        defer self.conn_mu.unlock(io);
+        self.conns.append(self.allocator, stream.socket.handle) catch return false;
+        _ = self.active.fetchAdd(1, .acq_rel);
+        return true;
+    }
+
+    /// Removes the socket from the list that stop() shuts down.
+    fn untrack(self: *LoopbackServer, stream: std.Io.net.Stream) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.conn_mu.lockUncancelable(io);
+        defer self.conn_mu.unlock(io);
+        for (self.conns.items, 0..) |h, i| if (h == stream.socket.handle) {
+            _ = self.conns.swapRemove(i);
+            break;
+        };
+    }
+
+
+    /// One read call; 0 means the peer closed, the read failed, or no byte
+    /// arrived within `timeout_ms` (0 = wait without limit; POSIX only).
+    /// A poll() wait is used because std treats EAGAIN from SO_RCVTIMEO as a bug.
+    fn readSome(stream: std.Io.net.Stream, buf: []u8, timeout_ms: u32) usize {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (builtin.os.tag != .windows and timeout_ms > 0) {
+            var fds = [_]std.c.pollfd{.{ .fd = stream.socket.handle, .events = std.c.POLL.IN, .revents = 0 }};
+            const rc = std.c.poll(&fds, 1, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+            if (rc <= 0) return 0;
+        }
         var data = [_][]u8{buf};
         return stream.read(io, &data) catch 0;
     }
 
-    fn handleOne(a: Allocator, stream: std.Io.net.Stream, ctx: *anyopaque, handler: HandlerFn) void {
+    fn handleOne(a: Allocator, stream: std.Io.net.Stream, ctx: *anyopaque, handler: HandlerFn, read_timeout_ms: u32) void {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         var tmp: [4096]u8 = undefined;
         var header_end: ?usize = null;
         while (header_end == null and buf.items.len < 65536) {
-            const n = readSome(stream, &tmp);
+            const n = readSome(stream, &tmp, read_timeout_ms);
             if (n == 0) return;
             buf.appendSlice(a, tmp[0..n]) catch return;
             header_end = std.mem.indexOf(u8, buf.items, "\r\n\r\n");
@@ -1047,7 +1160,7 @@ pub const LoopbackServer = struct {
         }
         const body_start = hend + 4;
         while (buf.items.len < body_start + content_len and buf.items.len < (32 << 20)) {
-            const n = readSome(stream, &tmp);
+            const n = readSome(stream, &tmp, read_timeout_ms);
             if (n == 0) break;
             buf.appendSlice(a, tmp[0..n]) catch return;
         }
