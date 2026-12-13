@@ -600,6 +600,11 @@ pub fn stopTerminal(d: *D) void {
         q.destroy();
         d.terminal_worker = null;
     }
+    for (d.terminal_pane_streams.items) |ps| ps.worker.destroy();
+    d.terminal_pane_streams.deinit(d.a);
+    d.terminal_pane_streams = .empty;
+    d.terminal_layout_asked = -1;
+    d.pane.terminal.clearLayout();
     d.pane.terminal.close();
     d.a.free(d.terminal_target);
     d.terminal_target = "";
@@ -780,6 +785,7 @@ fn subscribeTerminal(d: *D) !void {
     _ = try d.terminal_worker.?.subscribe(if (d.terminal_is_cli) "tern.pty.stream" else "terminal.stream", json);
 }
 pub fn drainTerminal(d: *D) !void {
+    drainPaneStreams(d);
     if (d.catalog.surface) |s| s.drain(d) catch |err| {
         s.close();
         d.catalog.surface = null;
@@ -808,6 +814,153 @@ pub fn drainTerminal(d: *D) !void {
         if (done) return;
     }
 }
+/// When the shell exits (`exit` / Ctrl+D), immediately close the terminal
+/// tab (switching to the next open tab or new-terminal screen) or close the
+/// session terminal drawer instead of leaving a dead pane open.
+fn endTerminal(d: *D) !void {
+    if (d.terminal_is_cli) {
+        const ended_id = d.terminal_target;
+        const fallback_id = for (d.work.cli_tabs) |tab| {
+            if (!same(tab.block_id, ended_id)) break tab.block_id;
+        } else "";
+        try d.setActiveCliBlock(fallback_id);
+        if (fallback_id.len == 0) d.work.cli_composing = true;
+        stopTerminal(d);
+        if (d.worker != null) refreshCli(d) catch |err| d.notice(@errorName(err));
+        if (fallback_id.len != 0) syncTerminal(d) catch |err| d.notice(@errorName(err));
+    } else {
+        stopTerminal(d);
+        if (d.work.workspace_open and d.pane.tab == .terminal) d.togglePane() catch |err| d.notice(@errorName(err));
+    }
+    d.c.requestFrame();
+}
+
+/// The stream of one extra pane of a split terminal (docs/terminal-panes.md).
+pub const PaneStream = struct {
+    pane: i32,
+    worker: *root.app.worker.AsyncWorker,
+    seq: i64 = 0,
+};
+
+/// Ask the daemon for the layout state. `rev` null always asks; else only
+/// when `rev` is newer than the applied layout and the last request.
+pub fn requestTerminalLayout(d: *D, rev: ?i64) !void {
+    if (!d.terminal_ready or d.terminal_target.len == 0) return;
+    if (rev) |r| {
+        if (r <= d.pane.terminal.layout_rev or r <= d.terminal_layout_asked) return;
+        d.terminal_layout_asked = r;
+    }
+    if (d.terminal_is_cli) {
+        try d.rpc("tern.pty.layout", .{ .block_id = d.terminal_target, .attachment = &d.attachment });
+    } else try d.rpc("terminal.layout", .{ .ThreadID = d.terminal_target, .Attachment = &d.attachment });
+}
+
+/// Open one stream for every pane of the layout that has none, and drop the
+/// streams of panes that left the layout. The root stream carries root_pane.
+pub fn syncPaneStreams(d: *D) !void {
+    const term = &d.pane.terminal;
+    var i = d.terminal_pane_streams.items.len;
+    while (i > 0) {
+        i -= 1;
+        const ps = d.terminal_pane_streams.items[i];
+        if (term.hasPane(ps.pane) and ps.pane != term.root_pane) continue;
+        ps.worker.destroy();
+        _ = d.terminal_pane_streams.orderedRemove(i);
+    }
+    if (!term.hasLayout() or term.root_pane == 0 or !d.terminal_ready) return;
+    const client = (d.worker orelse return).client;
+    for (term.layout.items) |node| {
+        if (node.split != 0 or node.pane == term.root_pane) continue;
+        const known = for (d.terminal_pane_streams.items) |ps| {
+            if (ps.pane == node.pane) break true;
+        } else false;
+        if (known) continue;
+        _ = try term.ensurePaneView(node.pane);
+        const worker = try root.app.worker.AsyncWorker.createRpcOnly(d.a, client, D.wake, d.window);
+        errdefer worker.destroy();
+        const json = if (d.terminal_is_cli)
+            try std.json.Stringify.valueAlloc(d.a, .{ .block_id = d.terminal_target, .attachment = &d.attachment, .after = @as(i64, 0), .pane = node.pane }, .{})
+        else
+            try std.json.Stringify.valueAlloc(d.a, .{ .ThreadID = d.terminal_target, .Attachment = &d.attachment, .after = @as(i64, 0), .pane = node.pane }, .{});
+        defer d.a.free(json);
+        _ = try worker.subscribe(if (d.terminal_is_cli) "tern.pty.stream" else "terminal.stream", json);
+        try d.terminal_pane_streams.append(d.a, .{ .pane = node.pane, .worker = worker });
+    }
+}
+
+fn drainPaneStreams(d: *D) void {
+    var i: usize = 0;
+    while (i < d.terminal_pane_streams.items.len) : (i += 1) {
+        const q = d.terminal_pane_streams.items[i].worker;
+        while (q.take()) |node| {
+            defer node.deinit();
+            // A closed pane fails its stream (PaneNotFound); the layout reply
+            // already removed it, so a pane stream error is not shown.
+            const result = node.outcome.rpc catch break;
+            if (result.response.value.@"error" != null) break;
+            applyPaneUpdate(d, &d.terminal_pane_streams.items[i], result) catch |err| d.notice(@errorName(err));
+            if (i >= d.terminal_pane_streams.items.len or d.terminal_pane_streams.items[i].worker != q) return;
+        }
+    }
+}
+
+/// Apply one update of an extra pane stream to the VT of that pane.
+pub fn applyPaneUpdate(d: *D, ps: *PaneStream, result: root.app.ipc_client.CallResult) !void {
+    const update = try result.decode(struct {
+        raw: ?Str = null,
+        seq: i64 = 0,
+        reset: bool = false,
+        replay: bool = false,
+        cols: u16 = 0,
+        rows: u16 = 0,
+        ended: bool = false,
+        active: i32 = 0,
+        pane: i32 = 0,
+        layout_rev: i64 = 0,
+        cwd: Str = "",
+        title: Str = "",
+        location: Str = "",
+    }, d.a);
+    defer update.deinit();
+    const u = update.value;
+    if (u.seq > 0 and u.seq <= ps.seq) return;
+    if (u.seq > 0) ps.seq = u.seq;
+    const pane = ps.pane;
+    const term = &d.pane.terminal;
+    if (u.active > 0) {
+        d.terminal_pane = u.active;
+        term.active_pane = u.active;
+    }
+    if (u.layout_rev > term.layout_rev) try requestTerminalLayout(d, u.layout_rev);
+    if (term.paneView(pane)) |view| {
+        if ((u.reset or u.replay) and u.cols > 0 and u.rows > 0) view.resizeVtForReplay(u.cols, u.rows) catch {};
+        if (u.reset) try view.feed("\x1b[0m\x1b[3J\x1b[2J\x1b[H");
+        if (u.raw) |b64| if (b64.len > 0) {
+            const dec = std.base64.standard.Decoder;
+            const decoded = try d.a.alloc(u8, try dec.calcSizeForSlice(b64));
+            defer d.a.free(decoded);
+            try dec.decode(decoded, b64);
+            try view.feed(decoded);
+        };
+    }
+    _ = try term.notePaneTitle(pane, u.title, if (u.location.len > 0) u.location else u.cwd);
+    if (u.ended) {
+        try term.markPaneEnded(pane);
+        if (term.allPanesEnded()) return endTerminal(d);
+        try requestTerminalLayout(d, null);
+    }
+    d.c.requestFrame();
+}
+
+/// Methods whose reply is the layout state (docs/terminal-panes.md).
+fn isPaneLayoutMethod(method: Str) bool {
+    for ([_]Str{ "layout", "split", "closePane", "focus", "ratio" }) |name| {
+        if (method.len == "terminal.".len + name.len and std.mem.startsWith(u8, method, "terminal.") and std.mem.endsWith(u8, method, name)) return true;
+        if (method.len == "tern.pty.".len + name.len and std.mem.startsWith(u8, method, "tern.pty.") and std.mem.endsWith(u8, method, name)) return true;
+    }
+    return false;
+}
+
 pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
         const update = try result.decode(struct {
             frame: ?TerminalFrame = null,
@@ -819,6 +972,8 @@ pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool 
             rows: u16 = 0,
             ended: bool = false,
             active: i32 = 0,
+            pane: i32 = 0,
+            layout_rev: i64 = 0,
             cwd: Str = "",
             title: Str = "",
             location: Str = "",
@@ -836,32 +991,32 @@ pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool 
             const pane_changed = d.terminal_pane != update.value.active;
             if (update.value.seq > 0) d.terminal_seq = update.value.seq;
             d.terminal_pane = update.value.active;
+            if (update.value.active > 0 and d.pane.terminal.hasLayout()) d.pane.terminal.active_pane = update.value.active;
+            if (update.value.pane > 0 and d.pane.terminal.root_pane == 0) {
+                d.pane.terminal.root_pane = update.value.pane;
+                try syncPaneStreams(d);
+            }
+            if (update.value.layout_rev > d.pane.terminal.layout_rev) try requestTerminalLayout(d, update.value.layout_rev);
+            // A split terminal ends only when every pane in the layout has ended
+            // (docs/terminal-panes.md, Amendment 1). An ended pane keeps its screen.
+            if (update.value.ended and d.pane.terminal.hasLayout()) {
+                const id = if (update.value.pane > 0) update.value.pane else d.pane.terminal.root_pane;
+                try d.pane.terminal.markPaneEnded(id);
+                if (!d.pane.terminal.allPanesEnded()) {
+                    try requestTerminalLayout(d, null);
+                    d.c.requestFrame();
+                    return true;
+                }
+                try endTerminal(d);
+                return true;
+            }
             const was_ended = d.terminal_ended;
             var meta_changed = d.terminal_ended != update.value.ended or d.pane.terminal.exited != update.value.ended;
             d.terminal_ended = update.value.ended;
             d.pane.terminal.exited = update.value.ended;
-            // When the shell exits (`exit` / Ctrl+D), immediately close the terminal
-            // tab (switching to the next open tab or new-terminal screen) or close the
-            // session terminal drawer instead of leaving a dead pane open.
             if (update.value.ended and !was_ended) {
-                if (d.terminal_is_cli) {
-                    const ended_id = d.terminal_target;
-                    const fallback_id = for (d.work.cli_tabs) |tab| {
-                        if (!same(tab.block_id, ended_id)) break tab.block_id;
-                    } else "";
-                    try d.setActiveCliBlock(fallback_id);
-                    if (fallback_id.len == 0) d.work.cli_composing = true;
-                    stopTerminal(d);
-                    if (d.worker != null) refreshCli(d) catch |err| d.notice(@errorName(err));
-                    if (fallback_id.len != 0) syncTerminal(d) catch |err| d.notice(@errorName(err));
-                    d.c.requestFrame();
-                    return true;
-                } else {
-                    stopTerminal(d);
-                    if (d.work.workspace_open and d.pane.tab == .terminal) d.togglePane() catch |err| d.notice(@errorName(err));
-                    d.c.requestFrame();
-                    return true;
-                }
+                try endTerminal(d);
+                return true;
             }
             var grid_changed = false;
             if ((update.value.reset or update.value.replay) and update.value.cols > 0 and update.value.rows > 0) {
@@ -1488,6 +1643,8 @@ fn consume(d: *D, node: *const Item) !void {
         return err;
     };
     if (result.response.value.@"error") |err| {
+        // An older daemon has no layout method; a gone terminal has no layout.
+        if (same(method, "terminal.layout") or same(method, "tern.pty.layout")) return;
         if (same(method, "updater.check")) {
             showUpdateHint(d);
             return;
@@ -2289,6 +2446,25 @@ fn consume(d: *D, node: *const Item) !void {
             d.pane.browser.downloads = (try parse(?[]const shm.BrowserDownload, a, bytes)) orelse &.{};
             break :out .downloads;
         }
+        if (isPaneLayoutMethod(method)) {
+            if (!d.terminal_ready) return;
+            const req = parse(struct { ThreadID: Str = "", block_id: Str = "" }, a, node.params_json) catch return;
+            const target = if (std.mem.startsWith(u8, method, "tern.pty.")) req.block_id else req.ThreadID;
+            if (!same(target, d.terminal_target)) return;
+            const parsed = std.json.parseFromSlice(std.json.Value, d.a, bytes, .{}) catch return;
+            defer parsed.deinit();
+            switch (try d.pane.terminal.setLayout(parsed.value)) {
+                .stale => {},
+                .applied => {
+                    if (d.pane.terminal.active_pane > 0) d.terminal_pane = d.pane.terminal.active_pane;
+                    try syncPaneStreams(d);
+                    if (d.pane.terminal.hasLayout() and d.pane.terminal.allPanesEnded()) try endTerminal(d);
+                },
+                .empty => try endTerminal(d),
+            }
+            d.c.requestFrame();
+            return;
+        }
         if (attach) {
             m.pending_terminal = false;
             d.c.requestFrame();
@@ -2298,6 +2474,7 @@ fn consume(d: *D, node: *const Item) !void {
                 d.terminal_worker = try root.app.worker.AsyncWorker.createRpcOnly(d.a, d.worker.?.client, D.wake, d.window);
                 d.terminal_ready = true;
                 try subscribeTerminal(d);
+                try requestTerminalLayout(d, null);
                 const size = terminalSize(d);
                 try @import("actions.zig").workspaceAction(d, .{ .terminal_resize = .{ .cols = size.Cols, .rows = size.Rows } });
             }
