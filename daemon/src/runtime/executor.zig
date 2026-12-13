@@ -10,6 +10,7 @@ const shared = @import("shared");
 const build_info = @import("../build_info.zig");
 const reg = @import("registry.zig");
 const discover = @import("discover.zig");
+const warm_pool = @import("warm_pool.zig");
 const thread_lock = @import("thread_lock.zig");
 const providers = @import("../providers/providers.zig");
 const core = reg.core;
@@ -103,7 +104,11 @@ fn formatIsoNowBuf(buf: *[32]u8) []const u8 {
 }
 
 /// Resolve an agent CLI executable path from probe_cache.json, common user/homebrew paths, or PATH.
+/// Uses an in-memory cache keyed by `(runtime_id, hash(probe_json))` to avoid re-parsing `probe_json`
+/// and running filesystem probes on every turn.
 pub fn resolveRuntimeExeAlloc(a: Allocator, probe_json: []const u8, runtime_id: []const u8) ![]u8 {
+    if (warm_pool.getCachedExeAlloc(a, probe_json, runtime_id)) |cached| return cached;
+
     // 1. Check probe_cache / probe_json for exact probed path
     if (probe_json.len > 2) {
         if (std.json.parseFromSlice(std.json.Value, a, probe_json, .{})) |parsed| {
@@ -115,6 +120,7 @@ pub fn resolveRuntimeExeAlloc(a: Allocator, probe_json: []const u8, runtime_id: 
                             if (pv == .string and pv.string.len > 0) {
                                 const io = std.Io.Threaded.global_single_threaded.io();
                                 if (std.Io.Dir.cwd().statFile(io, pv.string, .{})) |_| {
+                                    warm_pool.putCachedExe(probe_json, runtime_id, pv.string);
                                     return a.dupe(u8, pv.string);
                                 } else |_| {}
                             }
@@ -126,7 +132,10 @@ pub fn resolveRuntimeExeAlloc(a: Allocator, probe_json: []const u8, runtime_id: 
     }
 
     if (discover.findSpec(runtime_id)) |spec| {
-        if (try discover.findRuntimeExecutableAlloc(a, spec)) |path| return path;
+        if (try discover.findRuntimeExecutableAlloc(a, spec)) |path| {
+            warm_pool.putCachedExe(probe_json, runtime_id, path);
+            return path;
+        }
     }
     return a.dupe(u8, if (std.mem.eql(u8, runtime_id, "dim")) "dimcode" else runtime_id);
 }
@@ -836,134 +845,148 @@ fn runCodexLive(
     sink: *LiveSink,
     lock_guard: *thread_lock.TurnLockGuard,
 ) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var env = try buildChildEnv(a);
-    defer env.deinit();
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(a);
-    try argv.appendSlice(a, &.{ exe, "app-server", "--listen", "stdio://" });
+    const io = std.Io.Threaded.global_single_threaded.io();
     const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
-    if (full_access) {
-        try argv.appendSlice(a, &.{ "-c", "approval_policy=never", "-c", "sandbox_mode=danger-full-access" });
-    }
-    var eff_arg: ?[]u8 = null;
-    defer if (eff_arg) |e| a.free(e);
-    if (spec.effort.len > 0) {
-        eff_arg = try std.fmt.allocPrint(a, "model_reasoning_effort={s}", .{spec.effort});
-        try argv.appendSlice(a, &.{ "-c", eff_arg.? });
-    }
-    try argv.appendSlice(a, &.{ "-c", "model_reasoning_summary=detailed" });
-    if (std.mem.eql(u8, spec.service_tier, "fast")) {
-        try argv.appendSlice(a, &.{ "-c", "features.fast_mode=true", "-c", "service_tier=fast" });
-    } else if (std.mem.eql(u8, spec.service_tier, "ultrafast")) {
-        try argv.appendSlice(a, &.{ "-c", "features.ultrafast_mode=true", "-c", "service_tier=ultrafast" });
-    }
 
-    var mcp_owned: std.ArrayList([]u8) = .empty;
-    defer {
-        for (mcp_owned.items) |s| a.free(s);
-        mcp_owned.deinit(a);
-    }
-    if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0) {
-        var grant_raw: [32]u8 = undefined;
-        io.randomSecure(&grant_raw) catch {};
-        const grant = std.fmt.bytesToHex(grant_raw, .lower);
-        try env.put("KEPHAL_WORKSPACE_TOKEN", &grant);
-        const defs = [_]struct { name: []const u8, cmd: []const u8 }{
-            .{ .name = "kephal", .cmd = "mcp" },
-            .{ .name = "kephal_browser", .cmd = "browser-mcp" },
-            .{ .name = "kephal_computer", .cmd = "computer-mcp" },
-        };
-        for (defs) |def| {
-            var cmd_b: shared.json_raw.RawBuilder = .{};
-            defer cmd_b.deinit(a);
-            try cmd_b.appendRaw(a, "mcp_servers.");
-            try cmd_b.appendRaw(a, def.name);
-            try cmd_b.appendRaw(a, ".command=");
-            try cmd_b.appendQuoted(a, daemon.self_exe);
-            const cmd_arg = try a.dupe(u8, cmd_b.bytes());
-            try mcp_owned.append(a, cmd_arg);
-            try argv.appendSlice(a, &.{ "-c", cmd_arg });
-
-            var args_b: shared.json_raw.RawBuilder = .{};
-            defer args_b.deinit(a);
-            try args_b.appendRaw(a, "mcp_servers.");
-            try args_b.appendRaw(a, def.name);
-            try args_b.appendRaw(a, ".args=[");
-            try args_b.appendQuoted(a, def.cmd);
-            try args_b.appendRaw(a, ",\"--data-dir\",");
-            try args_b.appendQuoted(a, daemon.data_dir);
-            try args_b.appendRaw(a, ",\"--thread-id\",");
-            try args_b.appendQuoted(a, spec.thread_id);
-            try args_b.appendRaw(a, "]");
-            const args_arg = try a.dupe(u8, args_b.bytes());
-            try mcp_owned.append(a, args_arg);
-            try argv.appendSlice(a, &.{ "-c", args_arg });
-
-            const env_arg = try std.fmt.allocPrint(a, "mcp_servers.{s}.env_vars=[\"KEPHAL_WORKSPACE_TOKEN\"]", .{def.name});
-            try mcp_owned.append(a, env_arg);
-            try argv.appendSlice(a, &.{ "-c", env_arg });
-        }
-    }
-
-    // A custom Chat Completions model goes through the daemon provider proxy.
-    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
-    defer daemon.allocator.free(settings_snap);
-    const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model);
-    defer if (route) |r| r.deinit(a);
-    if (route) |r| try argv.appendSlice(a, r.args);
-    var child = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
-        .environ_map = &env,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = thread_lock.child_pgid,
-        .create_no_window = true,
+    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{
+        exe, spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, spec.model,
     });
-    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+    defer a.free(pool_key);
 
-    var stderr_cap: ?StderrCapture = null;
-    if (child.stderr) |err_f| {
-        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+    var reused_warm = false;
+    var entry: *warm_pool.WarmEntry = blk: {
+        if (!spec.branch) {
+            if (warm_pool.acquire(pool_key)) |warm| {
+                if (warm.session_id.len > 0) {
+                    reused_warm = true;
+                    break :blk warm;
+                }
+                warm.killAndDestroy();
+            }
+        }
+        var env = try buildChildEnv(a);
+        defer env.deinit();
+        warm_pool.applyFastStartupEnv(&env);
+
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(a);
+        try argv.appendSlice(a, &.{ exe, "app-server", "--listen", "stdio://" });
+        if (full_access) {
+            try argv.appendSlice(a, &.{ "-c", "approval_policy=never", "-c", "sandbox_mode=danger-full-access" });
+        }
+        var eff_arg: ?[]u8 = null;
+        defer if (eff_arg) |e| a.free(e);
+        if (spec.effort.len > 0) {
+            eff_arg = try std.fmt.allocPrint(a, "model_reasoning_effort={s}", .{spec.effort});
+            try argv.appendSlice(a, &.{ "-c", eff_arg.? });
+        }
+        try argv.appendSlice(a, &.{ "-c", "model_reasoning_summary=detailed" });
+        if (std.mem.eql(u8, spec.service_tier, "fast")) {
+            try argv.appendSlice(a, &.{ "-c", "features.fast_mode=true", "-c", "service_tier=fast" });
+        } else if (std.mem.eql(u8, spec.service_tier, "ultrafast")) {
+            try argv.appendSlice(a, &.{ "-c", "features.ultrafast_mode=true", "-c", "service_tier=ultrafast" });
+        }
+
+        var mcp_owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (mcp_owned.items) |s| a.free(s);
+            mcp_owned.deinit(a);
+        }
+        if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0) {
+            var grant_raw: [32]u8 = undefined;
+            io.randomSecure(&grant_raw) catch {};
+            const grant = std.fmt.bytesToHex(grant_raw, .lower);
+            try env.put("KEPHAL_WORKSPACE_TOKEN", &grant);
+            const defs = [_]struct { name: []const u8, cmd: []const u8 }{
+                .{ .name = "kephal", .cmd = "mcp" },
+                .{ .name = "kephal_browser", .cmd = "browser-mcp" },
+                .{ .name = "kephal_computer", .cmd = "computer-mcp" },
+            };
+            for (defs) |def| {
+                var cmd_b: shared.json_raw.RawBuilder = .{};
+                defer cmd_b.deinit(a);
+                try cmd_b.appendRaw(a, "mcp_servers.");
+                try cmd_b.appendRaw(a, def.name);
+                try cmd_b.appendRaw(a, ".command=");
+                try cmd_b.appendQuoted(a, daemon.self_exe);
+                const cmd_arg = try a.dupe(u8, cmd_b.bytes());
+                try mcp_owned.append(a, cmd_arg);
+                try argv.appendSlice(a, &.{ "-c", cmd_arg });
+
+                var args_b: shared.json_raw.RawBuilder = .{};
+                defer args_b.deinit(a);
+                try args_b.appendRaw(a, "mcp_servers.");
+                try args_b.appendRaw(a, def.name);
+                try args_b.appendRaw(a, ".args=[");
+                try args_b.appendQuoted(a, def.cmd);
+                try args_b.appendRaw(a, ",\"--data-dir\",");
+                try args_b.appendQuoted(a, daemon.data_dir);
+                try args_b.appendRaw(a, ",\"--thread-id\",");
+                try args_b.appendQuoted(a, spec.thread_id);
+                try args_b.appendRaw(a, "]");
+                const args_arg = try a.dupe(u8, args_b.bytes());
+                try mcp_owned.append(a, args_arg);
+                try argv.appendSlice(a, &.{ "-c", args_arg });
+
+                const env_arg = try std.fmt.allocPrint(a, "mcp_servers.{s}.env_vars=[\"KEPHAL_WORKSPACE_TOKEN\"]", .{def.name});
+                try mcp_owned.append(a, env_arg);
+                try argv.appendSlice(a, &.{ "-c", env_arg });
+            }
+        }
+
+        // A custom Chat Completions model goes through the daemon provider proxy.
+        const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+        defer daemon.allocator.free(settings_snap);
+        const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model);
+        defer if (route) |r| r.deinit(a);
+        if (route) |r| try argv.appendSlice(a, r.args);
+        var child = try std.process.spawn(io, .{
+            .argv = argv.items,
+            .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+            .environ_map = &env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = thread_lock.child_pgid,
+            .create_no_window = true,
+        });
+        const err_f = child.stderr;
         child.stderr = null;
-        stderr_cap.?.start();
-    }
+        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+    };
+    if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
+    var save_thread_id: []u8 = &.{};
+    defer if (save_thread_id.len > 0) a.free(save_thread_id);
     defer {
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        const group_pid = child.id;
-        child.kill(io);
-        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
-        if (stderr_cap) |*cap| {
-            cap.finish();
+        if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and save_thread_id.len > 0) {
+            warm_pool.WarmEntry.setStr(&entry.session_id, save_thread_id);
+            warm_pool.release(entry);
+        } else {
+            const group_pid = entry.child.id;
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                const detail = cap.trimmedSummary();
-                if (detail.len > 0) {
-                    sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+                if (entry.stderr) |se| {
+                    const detail = se.copySummaryAlloc(a);
+                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
                 }
             }
-            cap.deinit();
+            entry.killAndDestroy();
+            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         }
     }
 
     var codex_rt = try reg.codex.CodexAdapter.init(a, exe);
     defer codex_rt.deinit();
 
-    var stdin_f = child.stdin orelse return error.MissingStdin;
-    var stdout_f = child.stdout orelse return error.MissingStdout;
+    const stdin_f = &(entry.child.stdin orelse return error.MissingStdin);
+    const stdout_f = &(entry.child.stdout orelse return error.MissingStdout);
 
-    // 1. initialize (id=1)
-    try writeJsonLine(io, &stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}");
+    // 1. initialize (id=1) on fresh cold spawn only.
+    if (!reused_warm) {
+        try writeJsonLine(io, stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}");
+    }
 
     const State = struct {
         a: Allocator,
@@ -979,6 +1002,7 @@ fn runCodexLive(
         phase: enum { wait_init, wait_thread, wait_turn, done } = .wait_init,
         tried_fresh_thread: bool = false,
         bound_thread_id: []u8 = &.{},
+        turn_rpc_id: i64 = 3,
 
         fn sendThreadOpen(st: *@This(), method: []const u8, rpc_id: i64, include_resume_id: bool) void {
             var rb: shared.json_raw.RawBuilder = .{};
@@ -1011,7 +1035,7 @@ fn runCodexLive(
             var f = true;
             rb.beginObject(st.a) catch return;
             rb.fieldString(st.a, &f, "jsonrpc", "2.0") catch return;
-            rb.fieldInt(st.a, &f, "id", @as(i64, 3)) catch return;
+            rb.fieldInt(st.a, &f, "id", st.turn_rpc_id) catch return;
             rb.fieldString(st.a, &f, "method", "turn/start") catch return;
             rb.fieldKey(st.a, &f, "params") catch return;
             var pf = true;
@@ -1161,7 +1185,7 @@ fn runCodexLive(
                 st.sendTurnStart();
                 return;
             }
-            if (st.phase == .wait_turn and jsonIdEquals(id_val, 3)) {
+            if (st.phase == .wait_turn and jsonIdEquals(id_val, st.turn_rpc_id)) {
                 if (extractJsonErrorAlloc(st.a, obj)) |emsg| {
                     st.sink.outcome.failed = true;
                     st.sink.outcome.error_message = emsg;
@@ -1191,7 +1215,7 @@ fn runCodexLive(
         .io = io,
         .daemon = daemon,
         .lock_guard = lock_guard,
-        .stdin_f = &stdin_f,
+        .stdin_f = stdin_f,
         .codex_rt = &codex_rt,
         .usage = .{ .resumed = spec.provider_id.len > 0, .thread_id = spec.provider_id },
         .spec = spec,
@@ -1199,6 +1223,22 @@ fn runCodexLive(
         .full_access = full_access,
     };
     defer if (st.bound_thread_id.len > 0) a.free(st.bound_thread_id);
+
+    if (reused_warm) {
+        st.bound_thread_id = try a.dupe(u8, entry.session_id);
+        st.turn_rpc_id = entry.next_rpc_id;
+        entry.next_rpc_id += 1;
+        st.usage.resumed = true;
+        st.usage.thread_id = st.bound_thread_id;
+        st.lock_guard.upgradeSessionLock("codex", st.bound_thread_id, spec.writer_id, spec.thread_id, spec.run_id, spec.epoch) catch {
+            sink.outcome.failed = true;
+            sink.outcome.error_message = try a.dupe(u8, "Another writer holds the lock for this Codex session; aborting before turn/start");
+            return;
+        };
+        daemon.registerCodexControlWithSplit(spec.run_id, spec.thread_id, spec.epoch, io, stdin_f, st.bound_thread_id, &sink.pending_steer_split);
+        st.phase = .wait_turn;
+        st.sendTurnStart();
+    }
 
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
@@ -1209,8 +1249,7 @@ fn runCodexLive(
         try scanner.feed(a, buf[0..n], &st, State.onLine);
     }
     daemon.unregisterCodexControl(spec.run_id);
-    stdin_f.close(io);
-    child.stdin = null;
+    if (st.bound_thread_id.len > 0) save_thread_id = a.dupe(u8, st.bound_thread_id) catch &.{};
 }
 
 fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
@@ -1787,80 +1826,94 @@ pub fn buildSessionHandoffPromptAlloc(
 
 /// Drive a live AGY ACP (`agy acp`) turn via standalone fallback ACP JSON-RPC 2.0 handshake.
 fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
 
-    var env = try buildChildEnv(a);
-    defer env.deinit();
-    _ = env.swapRemove("CLAUDECODE");
-    _ = env.swapRemove("CODEX_THREAD_ID");
-    try env.put("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-    try env.put("DISABLE_AUTOUPDATER", "1");
-    try env.put("PYTHONUTF8", "1");
-    try env.put("PYTHONIOENCODING", "utf-8");
+    const pool_key = try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id, spec.permission_mode });
+    defer a.free(pool_key);
 
-    var profile = try prepareAgyProfileDirAlloc(a, io, daemon.data_dir, &env, spec.provider_id);
-    defer if (profile) |*p| p.deinit(a);
-    if (profile) |p| {
-        try env.put("KEPHAL_AGY_BRAIN_DIR", p.brain_dir);
-    }
+    var reused_warm = false;
+    var entry: *warm_pool.WarmEntry = blk: {
+        if (!spec.branch) {
+            if (warm_pool.acquire(pool_key)) |warm| {
+                if (warm.session_id.len > 0) {
+                    reused_warm = true;
+                    break :blk warm;
+                }
+                warm.killAndDestroy();
+            }
+        }
+        var env = try buildChildEnv(a);
+        defer env.deinit();
+        _ = env.swapRemove("CLAUDECODE");
+        _ = env.swapRemove("CODEX_THREAD_ID");
+        warm_pool.applyFastStartupEnv(&env);
+        try env.put("PYTHONUTF8", "1");
+        try env.put("PYTHONIOENCODING", "utf-8");
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(a);
-    try argv.appendSlice(a, &.{ exe, "acp" });
-    if (profile) |p| {
-        try argv.appendSlice(a, &.{ "--gemini-dir", p.gemini_dir });
-    }
-    if (spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access")) {
-        try argv.append(a, "--dangerously-skip-permissions");
-    }
+        var profile = try prepareAgyProfileDirAlloc(a, io, daemon.data_dir, &env, spec.provider_id);
+        defer if (profile) |*p| p.deinit(a);
+        if (profile) |p| {
+            try env.put("KEPHAL_AGY_BRAIN_DIR", p.brain_dir);
+        }
 
-    var child = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
-        .environ_map = &env,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = thread_lock.child_pgid,
-        .create_no_window = true,
-    });
-    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(a);
+        try argv.appendSlice(a, &.{ exe, "acp" });
+        if (profile) |p| {
+            try argv.appendSlice(a, &.{ "--gemini-dir", p.gemini_dir });
+        }
+        if (spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access")) {
+            try argv.append(a, "--dangerously-skip-permissions");
+        }
 
-    var stderr_cap: ?StderrCapture = null;
-    if (child.stderr) |err_f| {
-        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+        var child = try std.process.spawn(io, .{
+            .argv = argv.items,
+            .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+            .environ_map = &env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = thread_lock.child_pgid,
+            .create_no_window = true,
+        });
+        const err_f = child.stderr;
         child.stderr = null;
-        stderr_cap.?.start();
-    }
+        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+    };
+    if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
+    var save_session_id: []u8 = &.{};
+    defer if (save_session_id.len > 0) a.free(save_session_id);
     defer {
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        const group_pid = child.id;
-        child.kill(io);
-        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
-        if (stderr_cap) |*cap| {
-            cap.finish();
+        if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and save_session_id.len > 0) {
+            warm_pool.WarmEntry.setStr(&entry.session_id, save_session_id);
+            warm_pool.WarmEntry.setStr(&entry.active_model, spec.model);
+            warm_pool.WarmEntry.setStr(&entry.active_effort, spec.effort);
+            warm_pool.release(entry);
+        } else {
+            const group_pid = entry.child.id;
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                const detail = cap.trimmedSummary();
-                if (detail.len > 0) sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+                if (entry.stderr) |se| {
+                    const detail = se.copySummaryAlloc(a);
+                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
+                }
             }
-            cap.deinit();
+            entry.killAndDestroy();
+            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         }
     }
 
     var acp_rt = try reg.acp.AcpAdapter.init(a, exe);
     defer acp_rt.deinit();
 
-    var stdin_f = child.stdin orelse return error.MissingStdin;
-    var stdout_f = child.stdout orelse return error.MissingStdout;
+    const stdin_f = &(entry.child.stdin orelse return error.MissingStdin);
+    const stdout_f = &(entry.child.stdout orelse return error.MissingStdout);
 
-    try writeJsonLine(io, &stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"kephal\",\"title\":\"Kephal\"}}}");
+    if (!reused_warm) {
+        try writeJsonLine(io, stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"kephal\",\"title\":\"Kephal\"}}}");
+    }
 
     const State = struct {
         a: Allocator,
@@ -2205,8 +2258,28 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         null;
     defer if (agy_mcp_json) |mj| a.free(mj);
 
-    var st: State = .{ .a = a, .io = io, .daemon = daemon, .stdin_f = &stdin_f, .acp_rt = &acp_rt, .spec = spec, .sink = sink, .mcp_json = agy_mcp_json orelse "[]" };
+    var st: State = .{ .a = a, .io = io, .daemon = daemon, .stdin_f = stdin_f, .acp_rt = &acp_rt, .spec = spec, .sink = sink, .mcp_json = agy_mcp_json orelse "[]" };
     defer st.deinit();
+    if (reused_warm) {
+        st.session_id = try a.dupe(u8, entry.session_id);
+        st.config_rpc_id = entry.next_rpc_id;
+        st.prompt_rpc_id = entry.next_rpc_id + 10;
+        entry.next_rpc_id += 20;
+        // Skip spawn, initialize, AND the ~2.7s `session/new`!
+        const same_model = std.mem.eql(u8, entry.active_model, spec.model);
+        const same_effort = std.mem.eql(u8, entry.active_effort, spec.effort);
+        if (same_model and same_effort) {
+            st.sendPrompt();
+        } else if (!same_model and spec.model.len > 0) {
+            st.sendConfigOption(st.config_rpc_id, "model", spec.model);
+            st.phase = .wait_model;
+        } else if (!same_effort and spec.effort.len > 0) {
+            st.sendConfigOption(st.config_rpc_id + 1, "reasoning_effort", spec.effort);
+            st.phase = .wait_effort;
+        } else {
+            st.sendPrompt();
+        }
+    }
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
     var buf: [8192]u8 = undefined;
@@ -2215,8 +2288,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         if (n == 0) break;
         try scanner.feed(a, buf[0..n], &st, State.onLine);
     }
-    stdin_f.close(io);
-    child.stdin = null;
+    if (st.session_id.len > 0) save_session_id = a.dupe(u8, st.session_id) catch &.{};
 }
 
 /// Drive a live OpenCode turn over `opencode acp` (ACP JSON-RPC 2.0 on stdin and stdout).
@@ -2324,74 +2396,93 @@ fn opencodeHttpReq(
 /// streams real-time SSE events from `GET /event`, handles interactive permissions via
 /// `POST /session/{id}/permissions/{permId}`, and aborts cleanly via `POST /session/{id}/abort`.
 fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
 
-    var env = try buildChildEnv(a);
-    defer env.deinit();
-    _ = env.swapRemove("CLAUDECODE");
-    _ = env.swapRemove("CODEX_THREAD_ID");
-    try opencode.applyProfileEnv(a, io, daemon.data_dir, &env);
+    const pool_key = try std.fmt.allocPrint(a, "opencode\x00{s}\x00{s}", .{ exe, spec.cwd });
+    defer a.free(pool_key);
 
-    var child = try std.process.spawn(io, .{
-        .argv = &[_][]const u8{ exe, "serve", "--hostname", "127.0.0.1", "--port", "0" },
-        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
-        .environ_map = &env,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = thread_lock.child_pgid,
-        .create_no_window = true,
-    });
-    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+    var entry: *warm_pool.WarmEntry = blk: {
+        if (warm_pool.acquire(pool_key)) |warm| {
+            // Verify the parked server is still reachable via a fast loopback check.
+            if (warm.port > 0) {
+                if (opencodeHttpReq(a, io, warm.port, "GET", "/config", spec.cwd, null)) |r| {
+                    a.free(r.body);
+                    break :blk warm;
+                } else |_| {}
+            }
+            warm.killAndDestroy();
+        }
+        var env = try buildChildEnv(a);
+        defer env.deinit();
+        _ = env.swapRemove("CLAUDECODE");
+        _ = env.swapRemove("CODEX_THREAD_ID");
+        warm_pool.applyFastStartupEnv(&env);
+        try opencode.applyProfileEnv(a, io, daemon.data_dir, &env);
 
-    var stderr_cap: ?StderrCapture = null;
-    if (child.stderr) |err_f| {
-        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+        var child = try std.process.spawn(io, .{
+            .argv = &[_][]const u8{ exe, "serve", "--hostname", "127.0.0.1", "--port", "0" },
+            .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+            .environ_map = &env,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = thread_lock.child_pgid,
+            .create_no_window = true,
+        });
+        const err_f = child.stderr;
         child.stderr = null;
-        stderr_cap.?.start();
-    }
-    defer {
-        daemon.unregisterActivePid(spec.run_id);
-        const group_pid = child.id;
-        child.kill(io);
-        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
-        if (stderr_cap) |*cap| {
-            cap.finish();
-            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                const detail = cap.trimmedSummary();
-                if (detail.len > 0) sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
-            }
-            cap.deinit();
-        }
-    }
+        const fresh = try warm_pool.createEntry(pool_key, child, err_f);
+        errdefer fresh.killAndDestroy();
 
-    // 1. Wait for `opencode server listening on http://127.0.0.1:<port>` on stdout.
-    var port: ?u16 = null;
-    if (child.stdout) |*out_f| {
-        var line_acc: std.ArrayList(u8) = .empty;
-        defer line_acc.deinit(a);
-        var b: [512]u8 = undefined;
-        var reads: usize = 0;
-        while (reads < 128 and !daemon.isRunCancelled(spec.run_id)) : (reads += 1) {
-            const n = out_f.readStreaming(io, &.{&b}) catch break;
-            if (n == 0) break;
-            try line_acc.appendSlice(a, b[0..n]);
-            if (opencode.parseServePort(line_acc.items)) |p| {
-                port = p;
-                break;
+        // Wait for `opencode server listening on http://127.0.0.1:<port>` on stdout.
+        var port: ?u16 = null;
+        if (fresh.child.stdout) |*out_f| {
+            var line_acc: std.ArrayList(u8) = .empty;
+            defer line_acc.deinit(a);
+            var b: [512]u8 = undefined;
+            var reads: usize = 0;
+            while (reads < 128 and !daemon.isRunCancelled(spec.run_id)) : (reads += 1) {
+                const n = out_f.readStreaming(io, &.{&b}) catch break;
+                if (n == 0) break;
+                try line_acc.appendSlice(a, b[0..n]);
+                if (opencode.parseServePort(line_acc.items)) |p| {
+                    port = p;
+                    break;
+                }
             }
         }
-    }
-    const srv_port = port orelse {
-        sink.outcome.failed = true;
-        sink.outcome.error_message = try a.dupe(u8, "OpenCode app-server failed to start");
-        return;
+        fresh.port = port orelse {
+            fresh.killAndDestroy();
+            sink.outcome.failed = true;
+            sink.outcome.error_message = try a.dupe(u8, "OpenCode app-server failed to start");
+            return;
+        };
+        break :blk fresh;
     };
 
-    // 2. Register Kephal's 3 built-in MCP bridges on the OpenCode server via POST /mcp.
-    if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0) {
+    if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+    var keep_warm = false;
+    defer {
+        daemon.unregisterActivePid(spec.run_id);
+        if (keep_warm and sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+            warm_pool.release(entry);
+        } else {
+            const group_pid = entry.child.id;
+            if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
+                if (entry.stderr) |se| {
+                    const detail = se.copySummaryAlloc(a);
+                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
+                }
+            }
+            entry.killAndDestroy();
+            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
+        }
+    }
+
+    const srv_port = entry.port;
+
+    // 2. Register Kephal's 3 built-in MCP bridges once per thread on this warm server.
+    if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0 and !std.mem.eql(u8, entry.mcp_thread_id, spec.thread_id)) {
         var grant_raw: [32]u8 = undefined;
         io.randomSecure(&grant_raw) catch {};
         const grant = std.fmt.bytesToHex(grant_raw, .lower);
@@ -2407,6 +2498,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                 a.free(resp.body);
             } else |_| {}
         }
+        warm_pool.WarmEntry.setStr(&entry.mcp_thread_id, spec.thread_id);
     }
 
     // 3. Resume existing session or create a new one via POST /session.
@@ -2675,6 +2767,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                                 const esid = jsonObjStr(props, "sessionID");
                                 if (saw_busy and (esid.len == 0 or std.mem.eql(u8, esid, session_id))) {
                                     LiveSink.onEvent(sink, .{ .kind = .completed });
+                                    keep_warm = true;
                                     done = true;
                                 }
                             } else if (std.mem.eql(u8, ev_type, "session.status")) {
@@ -2684,6 +2777,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                                         const st_type = jsonObjStr(sv.object, "type");
                                         if (std.mem.eql(u8, st_type, "busy")) saw_busy = true else if (saw_busy and std.mem.eql(u8, st_type, "idle")) {
                                             LiveSink.onEvent(sink, .{ .kind = .completed });
+                                            keep_warm = true;
                                             done = true;
                                         }
                                     };
@@ -2755,108 +2849,110 @@ fn publishOpenCodeApproval(
 
 /// Drive a live Claude Code (`claude -p --input-format stream-json --output-format stream-json`) turn.
 fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
 
-    var env = try buildChildEnv(a);
-    defer env.deinit();
+    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id, spec.model, spec.effort, spec.permission_mode });
+    defer a.free(pool_key);
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(a);
-    try argv.appendSlice(a, &.{ exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages" });
-    if (spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access")) {
-        try argv.appendSlice(a, &.{ "--permission-mode", "bypassPermissions", "--dangerously-skip-permissions" });
-    } else if (std.mem.eql(u8, spec.permission_mode, "accept-edits")) {
-        try argv.appendSlice(a, &.{ "--permission-mode", "acceptEdits" });
-    } else if (std.mem.eql(u8, spec.permission_mode, "plan")) {
-        try argv.appendSlice(a, &.{ "--permission-mode", "plan" });
-    }
-    if (spec.provider_id.len > 0) try argv.appendSlice(a, &.{ "--resume", spec.provider_id });
-    if (spec.model.len > 0) try argv.appendSlice(a, &.{ "--model", spec.model });
-    if (spec.effort.len > 0) try argv.appendSlice(a, &.{ "--effort", spec.effort });
-    var claude_mcp_cfg: ?[]u8 = null;
-    defer if (claude_mcp_cfg) |cfg| a.free(cfg);
-    if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0) {
-        var grant_raw: [32]u8 = undefined;
-        io.randomSecure(&grant_raw) catch {};
-        const grant = std.fmt.bytesToHex(grant_raw, .lower);
-        var rb: shared.json_raw.RawBuilder = .{};
-        defer rb.deinit(a);
-        try rb.appendRaw(a, "{\"mcpServers\":{");
-        const defs = [_]struct { name: []const u8, cmd: []const u8 }{
-            .{ .name = "kephal", .cmd = "mcp" },
-            .{ .name = "kephal_browser", .cmd = "browser-mcp" },
-            .{ .name = "kephal_computer", .cmd = "computer-mcp" },
-        };
-        var sf = true;
-        for (defs) |def| {
-            try rb.fieldKey(a, &sf, def.name);
-            var df = true;
-            try rb.beginObject(a);
-            try rb.fieldString(a, &df, "command", daemon.self_exe);
-            try rb.fieldKey(a, &df, "args");
-            try rb.beginArray(a);
-            try rb.appendQuoted(a, def.cmd);
-            try rb.appendRaw(a, ",\"--data-dir\",");
-            try rb.appendQuoted(a, daemon.data_dir);
-            try rb.appendRaw(a, ",\"--thread-id\",");
-            try rb.appendQuoted(a, spec.thread_id);
-            try rb.endArray(a);
-            try rb.fieldKey(a, &df, "env");
-            var ef = true;
-            try rb.beginObject(a);
-            try rb.fieldString(a, &ef, "KEPHAL_WORKSPACE_TOKEN", &grant);
-            try rb.endObject(a);
-            try rb.endObject(a);
+    var entry: *warm_pool.WarmEntry = blk: {
+        if (!spec.branch) {
+            if (warm_pool.acquire(pool_key)) |warm| break :blk warm;
         }
-        try rb.appendRaw(a, "}}");
-        claude_mcp_cfg = try a.dupe(u8, rb.bytes());
-        try argv.appendSlice(a, &.{ "--mcp-config", claude_mcp_cfg.? });
-    }
+        var env = try buildChildEnv(a);
+        defer env.deinit();
+        warm_pool.applyFastStartupEnv(&env);
 
-    var child = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
-        .environ_map = &env,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = thread_lock.child_pgid,
-        .create_no_window = true,
-    });
-    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(a);
+        try argv.appendSlice(a, &.{ exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages" });
+        if (spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access")) {
+            try argv.appendSlice(a, &.{ "--permission-mode", "bypassPermissions", "--dangerously-skip-permissions" });
+        } else if (std.mem.eql(u8, spec.permission_mode, "accept-edits")) {
+            try argv.appendSlice(a, &.{ "--permission-mode", "acceptEdits" });
+        } else if (std.mem.eql(u8, spec.permission_mode, "plan")) {
+            try argv.appendSlice(a, &.{ "--permission-mode", "plan" });
+        }
+        if (spec.provider_id.len > 0) try argv.appendSlice(a, &.{ "--resume", spec.provider_id });
+        if (spec.model.len > 0) try argv.appendSlice(a, &.{ "--model", spec.model });
+        if (spec.effort.len > 0) try argv.appendSlice(a, &.{ "--effort", spec.effort });
+        var claude_mcp_cfg: ?[]u8 = null;
+        defer if (claude_mcp_cfg) |cfg| a.free(cfg);
+        if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0) {
+            var grant_raw: [32]u8 = undefined;
+            io.randomSecure(&grant_raw) catch {};
+            const grant = std.fmt.bytesToHex(grant_raw, .lower);
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(a);
+            try rb.appendRaw(a, "{\"mcpServers\":{");
+            const defs = [_]struct { name: []const u8, cmd: []const u8 }{
+                .{ .name = "kephal", .cmd = "mcp" },
+                .{ .name = "kephal_browser", .cmd = "browser-mcp" },
+                .{ .name = "kephal_computer", .cmd = "computer-mcp" },
+            };
+            var sf = true;
+            for (defs) |def| {
+                try rb.fieldKey(a, &sf, def.name);
+                var df = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &df, "command", daemon.self_exe);
+                try rb.fieldKey(a, &df, "args");
+                try rb.beginArray(a);
+                try rb.appendQuoted(a, def.cmd);
+                try rb.appendRaw(a, ",\"--data-dir\",");
+                try rb.appendQuoted(a, daemon.data_dir);
+                try rb.appendRaw(a, ",\"--thread-id\",");
+                try rb.appendQuoted(a, spec.thread_id);
+                try rb.endArray(a);
+                try rb.fieldKey(a, &df, "env");
+                var ef = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &ef, "KEPHAL_WORKSPACE_TOKEN", &grant);
+                try rb.endObject(a);
+                try rb.endObject(a);
+            }
+            try rb.appendRaw(a, "}}");
+            claude_mcp_cfg = try a.dupe(u8, rb.bytes());
+            try argv.appendSlice(a, &.{ "--mcp-config", claude_mcp_cfg.? });
+        }
 
-    var stderr_cap: ?StderrCapture = null;
-    if (child.stderr) |err_f| {
-        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+        var child = try std.process.spawn(io, .{
+            .argv = argv.items,
+            .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+            .environ_map = &env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = thread_lock.child_pgid,
+            .create_no_window = true,
+        });
+        const err_f = child.stderr;
         child.stderr = null;
-        stderr_cap.?.start();
-    }
+        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+    };
+    if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
     defer {
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        const group_pid = child.id;
-        child.kill(io);
-        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
-        if (stderr_cap) |*cap| {
-            cap.finish();
+        if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+            warm_pool.release(entry);
+        } else {
+            const group_pid = entry.child.id;
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                const detail = cap.trimmedSummary();
-                if (detail.len > 0) sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+                if (entry.stderr) |se| {
+                    const detail = se.copySummaryAlloc(a);
+                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
+                }
             }
-            cap.deinit();
+            entry.killAndDestroy();
+            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         }
     }
 
     var claude_rt = try reg.claude.ClaudeAdapter.init(a, exe);
     defer claude_rt.deinit();
 
-    if (child.stdin) |*in_f| {
+    if (entry.child.stdin) |*in_f| {
         var rb: shared.json_raw.RawBuilder = .{};
         defer rb.deinit(a);
         if (spec.attachments.len == 0) {
@@ -2891,16 +2987,15 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             try rb.appendQuoted(a, full_text);
             try rb.appendRaw(a, "}]}}");
         }
+        // Keep stdin open so the Claude process remains warm for subsequent turns on this thread!
         try writeJsonLine(io, in_f, rb.bytes());
-        in_f.close(io);
-        child.stdin = null;
     }
 
     const Ctx = struct { rt: *reg.claude.ClaudeAdapter, sink: *LiveSink };
     var cctx: Ctx = .{ .rt = &claude_rt, .sink = sink };
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
-    if (child.stdout) |*out_f| {
+    if (entry.child.stdout) |*out_f| {
         var buf: [8192]u8 = undefined;
         while (!sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
             const n = out_f.readStreaming(io, &.{&buf}) catch break;
@@ -2919,74 +3014,84 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
 /// Drive a live Pi (`pi --mode rpc`) turn with clean extension isolation, `get_state` session binding,
 /// native base64 image forwarding, thinking level mapping, UI auto-replies, and stderr diagnostics.
 fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    var threaded = std.Io.Threaded.init(a, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var env = try buildChildEnv(a);
-    defer env.deinit();
-    try env.put("PI_SKIP_VERSION_CHECK", "1");
-    try env.put("PYTHONUTF8", "1");
-    try env.put("PYTHONIOENCODING", "utf-8");
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(a);
-    // Isolate from unmanaged host ~/.pi/agent extensions (which can fail startup when expired/broken),
-    // matching Go `pi_materializer.go` clean startup flags while still using Pi's auth.json OAuth logins.
-    try argv.appendSlice(a, &.{ exe, "--mode", "rpc", "--no-extensions", "--no-themes", "--no-prompt-templates", "--no-approve" });
-    if (spec.model.len > 0) try argv.appendSlice(a, &.{ "--model", spec.model });
+    const io = std.Io.Threaded.global_single_threaded.io();
     const thinking = mapEffortToPiThinking(spec.effort);
-    if (thinking.len > 0) try argv.appendSlice(a, &.{ "--thinking", thinking });
-    if (spec.provider_id.len > 0) {
-        const usable = if (looksLikeFilePath(spec.provider_id))
-            (if (std.Io.Dir.cwd().statFile(io, spec.provider_id, .{})) |_| true else |_| false)
-        else
-            true;
-        if (usable) try argv.appendSlice(a, &.{ "--session", spec.provider_id });
-    }
 
-    var child = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
-        .environ_map = &env,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = thread_lock.child_pgid,
-        .create_no_window = true,
-    });
-    if (child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id, spec.model, thinking });
+    defer a.free(pool_key);
 
-    var stderr_cap: ?StderrCapture = null;
-    if (child.stderr) |err_f| {
-        stderr_cap = .{ .a = a, .io = io, .file = err_f };
+    var reused_warm = false;
+    var entry: *warm_pool.WarmEntry = blk: {
+        if (!spec.branch) {
+            if (warm_pool.acquire(pool_key)) |warm| {
+                reused_warm = true;
+                break :blk warm;
+            }
+        }
+        var env = try buildChildEnv(a);
+        defer env.deinit();
+        warm_pool.applyFastStartupEnv(&env);
+        try env.put("PYTHONUTF8", "1");
+        try env.put("PYTHONIOENCODING", "utf-8");
+
+        const launch = try warm_pool.resolvePiDirectLaunchAlloc(a, io, exe, &env);
+        defer launch.deinit(a);
+
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(a);
+        try argv.append(a, launch.exe);
+        if (launch.prefix_arg) |pa| try argv.append(a, pa);
+        // Isolate from unmanaged host ~/.pi/agent extensions (which can fail startup when expired/broken),
+        // matching Go `pi_materializer.go` clean startup flags while still using Pi's auth.json OAuth logins.
+        try argv.appendSlice(a, &.{ "--mode", "rpc", "--no-extensions", "--no-themes", "--no-prompt-templates", "--no-approve" });
+        if (spec.model.len > 0) try argv.appendSlice(a, &.{ "--model", spec.model });
+        if (thinking.len > 0) try argv.appendSlice(a, &.{ "--thinking", thinking });
+        if (spec.provider_id.len > 0) {
+            const usable = if (looksLikeFilePath(spec.provider_id))
+                (if (std.Io.Dir.cwd().statFile(io, spec.provider_id, .{})) |_| true else |_| false)
+            else
+                true;
+            if (usable) try argv.appendSlice(a, &.{ "--session", spec.provider_id });
+        }
+
+        var child = try std.process.spawn(io, .{
+            .argv = argv.items,
+            .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
+            .environ_map = &env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = thread_lock.child_pgid,
+            .create_no_window = true,
+        });
+        const err_f = child.stderr;
         child.stderr = null;
-        stderr_cap.?.start();
-    }
+        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+    };
+    if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
+
     defer {
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
-        if (child.stdin) |*in_f| {
-            in_f.close(io);
-            child.stdin = null;
-        }
-        const group_pid = child.id;
-        child.kill(io);
-        if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
-        if (stderr_cap) |*cap| {
-            cap.finish();
+        if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+            warm_pool.release(entry);
+        } else {
+            const group_pid = entry.child.id;
             if (!sink.outcome.completed and !sink.outcome.failed and sink.outcome.error_message.len == 0) {
-                const detail = cap.trimmedSummary();
-                if (detail.len > 0) sink.outcome.error_message = a.dupe(u8, detail) catch &.{};
+                if (entry.stderr) |se| {
+                    const detail = se.copySummaryAlloc(a);
+                    if (detail.len > 0) sink.outcome.error_message = detail else a.free(detail);
+                }
             }
-            cap.deinit();
+            entry.killAndDestroy();
+            if (group_pid) |gp| if (daemon.isRunCancelled(spec.run_id)) thread_lock.killCancelledGroup(gp);
         }
     }
 
     var pi_rt = try reg.pi.PiAdapter.init(a, exe);
     defer pi_rt.deinit();
 
-    // Prepare prompt payload & base64 images upfront so we send immediately after `get_state` completes.
+    // Prepare prompt payload & base64 images upfront so we send immediately.
     var img_inputs: std.ArrayList(reg.pi.PiImageInput) = .empty;
     defer {
         for (img_inputs.items) |im| a.free(im.base64_data);
@@ -3010,14 +3115,22 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         spec.prompt;
     const prompt_text = try core.appendAttachmentPathsAlloc(a, base_msg, non_images.items);
     defer a.free(prompt_text);
-    const prompt_cmd = try pi_rt.buildPromptCommandWithImagesAlloc("p1", prompt_text, img_inputs.items);
+    const req_id_s = try std.fmt.allocPrint(a, "p{d}", .{entry.next_rpc_id});
+    defer a.free(req_id_s);
+    entry.next_rpc_id += 1;
+    const prompt_cmd = try pi_rt.buildPromptCommandWithImagesAlloc(req_id_s, prompt_text, img_inputs.items);
     defer a.free(prompt_cmd);
 
-    var stdin_f = child.stdin orelse return error.MissingStdin;
-    var stdout_f = child.stdout orelse return error.MissingStdout;
+    const stdin_f = &(entry.child.stdin orelse return error.MissingStdin);
+    const stdout_f = &(entry.child.stdout orelse return error.MissingStdout);
 
-    // 1. Handshake with `get_state` first so we capture `sessionFile`/`sessionId` and verify Pi initialized cleanly.
-    try writeJsonLine(io, &stdin_f, "{\"id\":\"init-state\",\"type\":\"get_state\"}");
+    // Warm process already completed `get_state` on turn 1 — send prompt immediately!
+    if (reused_warm) {
+        daemon.registerPiControl(spec.run_id, spec.thread_id, spec.epoch, io, stdin_f, &sink.pending_steer_split);
+        try writeJsonLine(io, stdin_f, prompt_cmd);
+    } else {
+        try writeJsonLine(io, stdin_f, "{\"id\":\"init-state\",\"type\":\"get_state\"}");
+    }
 
     const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
     const Ctx = struct {
@@ -3093,10 +3206,11 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         .io = io,
         .daemon = daemon,
         .spec = spec,
-        .stdin_f = &stdin_f,
+        .stdin_f = stdin_f,
         .rt = &pi_rt,
         .sink = sink,
         .prompt_cmd = prompt_cmd,
+        .prompt_sent = reused_warm,
         .full_access = full_access,
     };
     var scanner: core.NdjsonScanner = .{};
@@ -3107,8 +3221,6 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         if (n == 0) break;
         try scanner.feed(a, buf[0..n], &pctx, Ctx.onLine);
     }
-    stdin_f.close(io);
-    child.stdin = null;
 }
 
 /// Spawned on a detached worker thread by `run.send` so the IPC RPC returns immediately.

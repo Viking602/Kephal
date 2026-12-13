@@ -382,6 +382,7 @@ pub const Daemon = struct {
     pub fn deinit(self: *Daemon) void {
         self.stopping.store(true, .release);
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+        @import("../runtime/warm_pool.zig").shutdownAll();
         self.install_mgr.deinit();
         {
             const io = std.Io.Threaded.global_single_threaded.io();
