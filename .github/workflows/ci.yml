@@ -123,8 +123,14 @@ jobs:
 
       - name: Test daemon
         working-directory: daemon
+        timeout-minutes: ${{ runner.os == 'macOS' && 6 || 20 }}
         shell: bash
-        run: zig build test --test-timeout 120s --summary all
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            zig build test -Dlive-tests=true --summary all
+          else
+            zig build test --test-timeout 120s --summary all
+          fi
 
       - name: Build daemon
         working-directory: daemon

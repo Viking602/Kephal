@@ -50,7 +50,8 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("kephal_exe", exe.getEmittedBin());
     test_mod.addOptions("test_options", test_options);
     const tests = b.addTest(.{ .root_module = test_mod });
-    const run_tests = b.addRunArtifact(tests);
+    const live_tests = b.option(bool, "live-tests", "Print each daemon test as the native runner starts it") orelse false;
+    const run_tests = testRun(b, tests, live_tests);
     // No desktop notification for the human gates of test runs.
     run_tests.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
     const test_step = b.step("test", "Run daemon unit & integration tests");
@@ -65,11 +66,19 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     e2e_mod.addImport("shared", shared_mod);
-    const run_e2e = b.addRunArtifact(b.addTest(.{ .root_module = e2e_mod }));
+    const run_e2e = testRun(b, b.addTest(.{ .root_module = e2e_mod }), live_tests);
     run_e2e.setCwd(exe.getEmittedBinDirectory());
     run_e2e.setEnvironmentVariable("KEPHAL_E2E_EXE", if (os_tag == .windows) "kephal.exe" else exe.name);
     run_e2e.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
     test_step.dependOn(&run_e2e.step);
+}
+
+fn testRun(b: *std.Build, tests: *std.Build.Step.Compile, live: bool) *std.Build.Step.Run {
+    if (!live) return b.addRunArtifact(tests);
+    const run = std.Build.Step.Run.create(b, "run daemon tests");
+    run.addArtifactArg(tests);
+    run.stdio = .inherit;
+    return run;
 }
 
 const ModuleDeps = struct {
