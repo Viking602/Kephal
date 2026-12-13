@@ -300,7 +300,6 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
         "runtime.install.status",
         "sandbox.test",
         "extensions.get",
-        "extensions.plugin.badges",
         "computer.status",
         "computer.list_tools",
         "updater.status",
@@ -322,7 +321,9 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
         defer res.deinit(a);
         try std.testing.expect(res.body.len >= 2);
     }
-    try std.testing.expectError(error.PluginsRemoved, d.dispatchRpc("extensions.plugin.invoke", "", "{}", false));
+    for ([_][]const u8{ "extensions.plugin.invoke", "extensions.plugin.create_script", "extensions.plugin.badges", "extensions.plugin.logs" }) |method| {
+        try std.testing.expectError(error.PluginsRemoved, d.dispatchRpc(method, "", "{}", false));
+    }
 }
 
 test {

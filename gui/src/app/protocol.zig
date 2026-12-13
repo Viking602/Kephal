@@ -1124,12 +1124,6 @@ pub const PluginItem = struct {
     claude_native_extra: ?[]const String = null,
     pi_native_extra: ?[]const String = null,
     pi_compat: ?PiCompatReport = null,
-    script: ?PluginScriptConfig = null,
-    script_commands: ?[]const PluginCommandSpec = null,
-    script_tools: ?[]const PluginToolSpec = null,
-    script_hooks: ?[]const PluginHookSpec = null,
-    badge_handler: String = "",
-    script_error: String = "",
 };
 
 pub const PiCompatReport = struct {
@@ -1152,40 +1146,6 @@ pub const PiCompatIssue = struct {
     title_zh: String = "",
     detail: String = "",
     detail_zh: String = "",
-};
-
-pub const PluginScriptConfig = struct {
-    entry: String = "",
-    timeout_ms: i64 = 0,
-    memory_limit_mb: i64 = 0,
-    permissions: ?[]const String = null,
-};
-
-pub const PluginCommandSpec = struct {
-    plugin_id: String = "",
-    plugin_name: String = "",
-    name: String = "",
-    title: String = "",
-    description: String = "",
-    handler: String = "",
-};
-
-pub const PluginToolSpec = struct {
-    plugin_id: String = "",
-    plugin_name: String = "",
-    plugin_dir: String = "",
-    name: String = "",
-    description: String = "",
-    handler: String = "",
-    read_only: bool = false,
-    input_schema: String = "",
-};
-
-pub const PluginHookSpec = struct {
-    event: String = "",
-    matcher: String = "",
-    handler: String = "",
-    timeout_sec: i64 = 0,
 };
 
 pub const HookItem = struct {
@@ -1813,38 +1773,6 @@ pub const InstallJob = struct {
 pub const InstallStatusResponse = struct {
     jobs: ?Map(InstallJob) = null,
     options: ?Map(?[]const InstallOption) = null,
-};
-
-pub const PluginBadge = struct {
-    plugin_id: String = "",
-    id: String = "",
-    label: String = "",
-    value: String = "",
-    tone: String = "",
-    tooltip: String = "",
-    command: String = "",
-};
-
-pub const PluginLogEntry = struct {
-    timestamp: String = "",
-    level: String = "",
-    message: String = "",
-};
-
-pub const PluginInvokeResult = struct {
-    ok: bool = false,
-    plugin_id: String = "",
-    handler: String = "",
-    value_json: String = "",
-    text: String = "",
-    insert_text: String = "",
-    prompt: String = "",
-    toast: String = "",
-    toast_level: String = "",
-    badges: ?[]const PluginBadge = null,
-    logs: ?[]const PluginLogEntry = null,
-    latency_ms: i64 = 0,
-    @"error": String = "",
 };
 
 pub const Finding = struct {

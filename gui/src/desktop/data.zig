@@ -50,8 +50,6 @@ const Slot = enum {
     auth_jobs,
     install_status,
     provider_oauth,
-    plugin_badges,
-    plugin_logs,
     pi_compat,
     skill_content,
     branches,
@@ -109,9 +107,6 @@ pub const Models = struct {
     install_status: ?p.InstallStatusResponse = null,
     install_ticket: u64 = 0,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
-    plugin_badges: []const p.PluginBadge = &.{},
-    plugin_logs_id: Str = "",
-    plugin_logs: []const p.PluginLogEntry = &.{},
     pi_compat_target: Str = "",
     pi_compat: ?p.PiCompatReport = null,
     skill_editor_key: Str = "",
@@ -269,8 +264,6 @@ pub fn project(d: *D) void {
     view.hook_test_key = m.hook_test_key;
     view.hook_test_status = m.hook_test_status;
     view.hook_test_ok = m.hook_test_ok;
-    view.plugin_logs_id = m.plugin_logs_id;
-    view.plugin_logs = m.plugin_logs;
     view.pi_compat_target = m.pi_compat_target;
     view.pi_compat = m.pi_compat;
     view.codex_reset_busy = m.codex_reset_busy;
@@ -379,7 +372,6 @@ pub fn project(d: *D) void {
     d.work.quotas = m.quotas;
     d.work.quotas_loading = m.quota_requests > 0;
     d.work.dag_runs = m.dag_runs;
-    d.work.plugin_badges = m.plugin_badges;
     d.work.update_state = m.updater;
     d.work.branches = m.branches;
     d.work.branch_head = m.branch_head;
@@ -1057,7 +1049,6 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.rpc("computer.check_update", .{ .force = false }) catch {};
             d.rpc("relay.status", null) catch {};
             d.rpc("sandbox.config.get", .{}) catch {};
-            d.rpc("extensions.plugin.badges", .{}) catch {};
             d.rpc("dag.run.list", .{ .limit = 20 }) catch {};
             if (d.modal.open and d.modal.tab != .sandbox and d.modal.tab != .relay and d.modal.tab != .about) {
                 loadTab(d, d.modal.tab) catch {};
@@ -1603,7 +1594,7 @@ fn consume(d: *D, node: *const Item) !void {
     const passive: ?Slot = inline for (.{
         .{ "updater.status", Slot.updater },                .{ "computer.status", Slot.computer },
         .{ "computer.list_tools", Slot.computer_tools },    .{ "runtime.auth.status", Slot.auth_jobs },
-        .{ "runtime.install.status", Slot.install_status }, .{ "extensions.plugin.badges", Slot.plugin_badges },
+        .{ "runtime.install.status", Slot.install_status },
     }) |entry| {
         if (same(method, entry[0])) break entry[1];
     } else null;
@@ -1692,18 +1683,6 @@ fn consume(d: *D, node: *const Item) !void {
             d.noticeKind(if (v.found) .success else .info, m.magpie_status);
             break :out .magpie;
         }
-        if (same(method, "extensions.plugin.badges")) {
-            m.plugin_badges = try parseListOrWrapped(p.PluginBadge, struct { badges: ?[]const p.PluginBadge = null }, "badges", a, bytes);
-            break :out .plugin_badges;
-        }
-        if (same(method, "extensions.plugin.logs")) {
-            const Req = struct { plugin_id: Str = "" };
-            const req: Req = parse(Req, a, node.params_json) catch .{};
-            const logs = try parseListOrWrapped(p.PluginLogEntry, struct { logs: ?[]const p.PluginLogEntry = null }, "logs", a, bytes);
-            m.plugin_logs_id = req.plugin_id;
-            m.plugin_logs = logs;
-            break :out .plugin_logs;
-        }
         if (same(method, "extensions.skill.read")) {
             const Req = struct { key: Str = "" };
             const req: Req = parse(Req, a, node.params_json) catch .{};
@@ -1719,15 +1698,6 @@ fn consume(d: *D, node: *const Item) !void {
             m.pi_compat_target = fallback(req.spec, req.name);
             m.pi_compat = compat;
             break :out .pi_compat;
-        }
-        if (same(method, "extensions.plugin.invoke")) {
-            const v = try parse(p.PluginInvokeResult, a, bytes);
-            if (v.toast.len > 0) d.noticeKind(if (v.ok) .success else .err, v.toast);
-            if (v.badges) |badges| {
-                m.plugin_badges = badges;
-                break :out .plugin_badges;
-            }
-            return;
         }
         if (branch_query) {
             const v = try parse(p.GitBranchesResult, a, bytes);

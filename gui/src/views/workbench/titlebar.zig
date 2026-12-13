@@ -138,15 +138,6 @@ fn dockToggleButton(c: *b.C, key: u64, r: b.R, icon: w.IconId, active: bool, tip
     return v;
 }
 
-fn badgeToneColor(pal: b.ui.theme.Palette, tone: []const u8) w.Color {
-    if (std.ascii.eqlIgnoreCase(tone, "success") or std.ascii.eqlIgnoreCase(tone, "ok")) return pal.ok_text;
-    if (std.ascii.eqlIgnoreCase(tone, "warning") or std.ascii.eqlIgnoreCase(tone, "warn")) return pal.wait_accent;
-    if (std.ascii.eqlIgnoreCase(tone, "danger") or std.ascii.eqlIgnoreCase(tone, "error")) return pal.fail_accent;
-    if (std.ascii.eqlIgnoreCase(tone, "info")) return pal.info;
-    if (std.ascii.eqlIgnoreCase(tone, "accent")) return pal.accent;
-    return pal.text_muted;
-}
-
 fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     const daemon = if (f.store.daemon) |d| d.value else b.p.ConnectInfo{};
     if (!(f.store.connected and f.store.outdated_version and b.same(daemon.Backend, "kephal"))) return;
@@ -237,41 +228,6 @@ fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     }
     if (hit.clicked) try f.emit(.open_updater);
     edge.* = r.x - 6;
-}
-
-fn paintPluginBadges(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
-    const c = f.c;
-    const s = f.s;
-    var i: usize = s.plugin_badges.len;
-    while (i > 0) {
-        i -= 1;
-        const badge = s.plugin_badges[i];
-        const text = if (badge.label.len > 0 and badge.value.len > 0)
-            try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ badge.label, badge.value })
-        else
-            b.fallback(badge.label, badge.value);
-        if (text.len == 0) continue;
-        const width = @min(152, 30 + try b.textWidth(c, text, 11, b.weight(580)));
-        if (edge.* - width - 6 < min_x) break;
-        const r = s.chrome.hit(rect(edge.* - width, bar_y + 7, width, 26));
-        const key = w.childId(b.id("plugin.badge"), i);
-        const clickable = badge.command.len > 0;
-        const hit = try c.control(key, r, clickable);
-        const ink = badgeToneColor(c.palette, badge.tone);
-        const bg = if (hit.hovered and clickable) b.ui.theme.withAlpha(ink, 0.18) else b.ui.theme.withAlpha(ink, 0.10);
-        const rim = if (hit.focused and c.focus_visible) c.palette.focus else b.ui.theme.withAlpha(ink, if (hit.hovered and clickable) 0.42 else 0.24);
-        try c.border(r, 8, bg, rim, 1);
-        try c.icon(.puzzle, rect(r.x + 8, r.y + (r.h - 11.5) / 2, 11.5, 11.5), ink);
-        try b.composer.drawTnumLabel(c, rect(r.x + 23, r.y, @max(0, r.w - 30), r.h), text, 11, b.weight(580), false, ink);
-        if (hit.hovered and badge.tooltip.len > 0) {
-            const elapsed = c.now - c.hover_since;
-            if (elapsed >= 0.4) try w.tooltip(c, r, badge.tooltip) else c.scheduleWake(0.4 - elapsed);
-        }
-        if (hit.clicked and clickable) {
-            try f.emit(.{ .invoke_plugin_command = .{ .plugin_id = badge.plugin_id, .command = badge.command } });
-        }
-        edge.* = r.x - 6;
-    }
 }
 
 fn branchPopoverContent(c: *b.C, r: b.R) !void {
@@ -678,10 +634,9 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         }
     } else s.chrome.branch_open = false;
 
-    // Render compact outdated-backend icon alert, App Updater pill, and Plugin Badges inside the titlebar.
+    // Render compact outdated-backend icon alert and App Updater pill inside the titlebar.
     try paintBackendRestartIcon(f, &edge, x + 8, bar.y);
     try paintUpdaterPill(f, &edge, x + 8, bar.y);
-    if (view.w >= 1060 and s.surface.chrome().plugin_badges) try paintPluginBadges(f, &edge, x + 8, bar.y);
 
     return bar.bottom();
 }

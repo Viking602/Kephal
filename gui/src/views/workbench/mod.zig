@@ -89,7 +89,6 @@ pub const Chrome = struct {
     drawer: bool,
     workspace_pane: bool,
     quota_pill: bool,
-    plugin_badges: bool,
     studio_nav: bool,
     thread_list: bool,
     launchpad: bool,
@@ -98,9 +97,9 @@ pub const Chrome = struct {
     plain_ctrl_to_pty: bool,
 };
 const chrome_table = std.enums.directEnumArray(Surface, Chrome, 0, .{
-    .desktop = .{ .project_chip = true, .branch_chip = true, .drawer = true, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = true, .launchpad = false, .sidebar_slot = .shared, .plain_ctrl_to_pty = false },
-    .cli = .{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false },
-    .terminal = .{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .plugin_badges = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true },
+    .desktop = .{ .project_chip = true, .branch_chip = true, .drawer = true, .workspace_pane = true, .quota_pill = true, .studio_nav = true, .thread_list = true, .launchpad = false, .sidebar_slot = .shared, .plain_ctrl_to_pty = false },
+    .cli = .{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false },
+    .terminal = .{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true },
 });
 pub const WorkbenchAction = union(enum) {
     select_project: []const u8,
@@ -152,7 +151,6 @@ pub const WorkbenchAction = union(enum) {
     checkout_branch: struct { thread_id: []const u8 = "", project_id: []const u8 = "", branch: []const u8, remote: bool = false },
     create_branch: struct { thread_id: []const u8 = "", project_id: []const u8 = "", branch: []const u8 },
     refresh_branches: struct { thread_id: []const u8 = "", project_id: []const u8 = "" },
-    invoke_plugin_command: struct { plugin_id: []const u8, command: []const u8 },
     open_updater,
     open_usage_settings,
     open_dag_run: struct { run_id: []const u8, open_logs: bool = false },
@@ -323,7 +321,6 @@ pub const WorkbenchState = struct {
     /// Runtime catalog supplied by the host's runtime discovery response.
     runtimes: []const p.RuntimeInfo = &.{},
     dag_runs: []const p.DAGRunRecord = &.{},
-    plugin_badges: []const p.PluginBadge = &.{},
     update_state: ?p.AppUpdateState = null,
     settings_open: bool = false,
     palette_open: bool = false,

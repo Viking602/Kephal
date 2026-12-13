@@ -1698,8 +1698,6 @@ pub const Daemon = struct {
             "providers.fetch_models",
             "providers.detect_magpie",
             "extensions.skill.read",
-            "extensions.plugin.badges",
-            "extensions.plugin.logs",
             "extensions.pi_market.search",
             "tool.session_messages",
             "shutdown",
@@ -3579,21 +3577,6 @@ pub const Daemon = struct {
         }
         if (std.mem.eql(u8, method, "extensions.plugin.reload")) {
             return .{ .codec = .json, .body = try ext.getStateJsonAlloc(a, self.data_dir, self.extensions_settings_json, null, "{\"include_host\":true}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.plugin.badges")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"badges\":[]}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.plugin.logs")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"logs\":[]}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.pi_market.search")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"packages\":[]}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.probe_mcp")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":false,\"server_name\":\"\",\"tools_count\":0,\"latency_ms\":0,\"error\":\"MCP live probe not configured\"}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.test_hook")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":false,\"exit_code\":-1,\"stdout\":\"\",\"stderr\":\"\",\"error\":\"Hook dry-run not configured\"}") };
         }
 
         // Computer Automation (cua-driver mutations; read/probe/check_update run unlocked above)

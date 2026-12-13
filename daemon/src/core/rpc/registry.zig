@@ -54,6 +54,7 @@ const domains = .{
     @import("providers.zig"),
     @import("codex.zig"),
     @import("task.zig"),
+    @import("extensions.zig"),
 };
 
 pub const methods: []const Method = &collect();

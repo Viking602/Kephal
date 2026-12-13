@@ -89,15 +89,10 @@ pub const Subsystems = struct {
             return try handle(&.{ .a = a, .daemon = d, .subs = self, .command_id = command_id, .params_json = params_json });
         }
 
-        // Passive GUI polls for removed plugins return empty collections silently;
-        // active plugin mutations/invocations/installs are explicitly rejected!
-        if (std.mem.eql(u8, method, "extensions.plugin.badges")) {
-            return try a.dupe(u8, "{\"badges\":[]}");
-        }
-        if (std.mem.eql(u8, method, "extensions.plugin.logs")) {
-            return try a.dupe(u8, "{\"logs\":[]}");
-        }
-        if (std.mem.startsWith(u8, method, "extensions.plugin.") or std.mem.startsWith(u8, method, "extensions.pi_market.")) {
+        // Script plugins (JS/TS run by Kephal) are removed: invoke, create_script, badges
+        // and logs have no handler. Managed plugin import/delete/reload and Pi installs
+        // are handled before this point.
+        if (std.mem.startsWith(u8, method, "extensions.plugin.")) {
             return error.PluginsRemoved;
         }
 
@@ -150,10 +145,6 @@ pub const Subsystems = struct {
             a.free(res.settings_json);
             return res.state_json;
         }
-        if (std.mem.eql(u8, method, "extensions.plugin.badges")) {
-            return try a.dupe(u8, "{\"badges\":[]}");
-        }
-
         // Storage & Usage (live SQLite stats)
         if (std.mem.eql(u8, method, "storage.stats")) {
             return try self.store.queryStorageStatsJsonAlloc();
