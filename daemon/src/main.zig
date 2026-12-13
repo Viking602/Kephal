@@ -327,6 +327,7 @@ test {
     _ = c_libs;
     _ = http;
     _ = @import("net/proxy.zig");
+    _ = @import("test_tmp.zig");
     _ = store_archive;
     _ = store_db;
     _ = pty;

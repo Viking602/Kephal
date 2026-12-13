@@ -11,7 +11,7 @@ test "mcp seam: flow_cancel registered only in mcp/tools/flow.zig is listed and 
     const shared = @import("shared");
     const Bridge = @import("../bridge.zig").Bridge;
     const a = std.testing.allocator;
-    const dir = "/tmp/kephal-mcp-flow-unit-test";
+    const dir = @import("../../test_tmp.zig").path("mcp-flow-unit-test");
     var ln = try shared.transport.Listener.bind(a, dir);
     defer ln.close();
 
