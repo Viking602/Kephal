@@ -174,9 +174,9 @@ const ManagedSkill = struct {
     runtimes: []const []const u8 = &.{},
 };
 
-const KV = struct { key: []const u8, val: []const u8 };
+pub const KV = struct { key: []const u8, val: []const u8 };
 
-const MCPServerConfig = struct {
+pub const MCPServerConfig = struct {
     id: []const u8 = "",
     name: []const u8 = "",
     description: []const u8 = "",
@@ -196,7 +196,7 @@ const MCPServerConfig = struct {
     runtimes: []const []const u8 = &.{},
 };
 
-const ManagedPlugin = struct {
+pub const ManagedPlugin = struct {
     id: []const u8 = "",
     name: []const u8 = "",
     version: []const u8 = "",
@@ -209,7 +209,7 @@ const ManagedPlugin = struct {
     runtimes: []const []const u8 = &.{},
 };
 
-const HookConfig = struct {
+pub const HookConfig = struct {
     id: []const u8 = "",
     name: []const u8 = "",
     description: []const u8 = "",
@@ -233,7 +233,7 @@ const ProjectExtensionOverride = struct {
     hooks: std.StringArrayHashMapUnmanaged(bool) = .empty,
 };
 
-const ExtensionSettings = struct {
+pub const ExtensionSettings = struct {
     version: i64 = 1,
     clean_startup: bool = true,
     project_native_hooks: bool = true,
@@ -249,7 +249,7 @@ const ExtensionSettings = struct {
     project_overrides: std.StringArrayHashMapUnmanaged(ProjectExtensionOverride) = .empty,
 };
 
-const SkillItem = struct {
+pub const SkillItem = struct {
     key: []const u8 = "",
     name: []const u8 = "",
     description: []const u8 = "",
@@ -263,14 +263,14 @@ const SkillItem = struct {
     editable: bool = true,
 };
 
-const MCPItem = struct {
+pub const MCPItem = struct {
     key: []const u8 = "",
     config: MCPServerConfig = .{},
     plugin_id: []const u8 = "",
     read_only: bool = false,
 };
 
-const PluginItem = struct {
+pub const PluginItem = struct {
     key: []const u8 = "",
     id: []const u8 = "",
     name: []const u8 = "",
@@ -289,14 +289,14 @@ const PluginItem = struct {
     pi_native_extra: []const []const u8 = &.{},
 };
 
-const UnpackedPlugin = struct {
+pub const UnpackedPlugin = struct {
     item: PluginItem = .{},
     skills: []const SkillItem = &.{},
     mcps: []const MCPItem = &.{},
     hooks: []const HookItem = &.{},
 };
 
-const HookItem = struct {
+pub const HookItem = struct {
     key: []const u8 = "",
     config: HookConfig = .{},
     plugin_id: []const u8 = "",
@@ -439,20 +439,20 @@ pub fn defaultHomeDirAlloc(a: Allocator) []u8 {
     return &.{};
 }
 
-fn isDirPath(io: std.Io, path: []const u8) bool {
+pub fn isDirPath(io: std.Io, path: []const u8) bool {
     if (path.len == 0) return false;
     var d = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
     d.close(io);
     return true;
 }
 
-fn isFilePath(io: std.Io, path: []const u8) bool {
+pub fn isFilePath(io: std.Io, path: []const u8) bool {
     if (path.len == 0) return false;
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return st.kind == .file;
 }
 
-fn readFileOpt(a: Allocator, path: []const u8, limit: usize) ?[]u8 {
+pub fn readFileOpt(a: Allocator, path: []const u8, limit: usize) ?[]u8 {
     if (path.len == 0) return null;
     const io = getIo();
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit)) catch null;
@@ -487,7 +487,7 @@ fn toLowerAlloc(a: Allocator, s: []const u8) ![]u8 {
     return out;
 }
 
-fn eqlIgnoreCase(x: []const u8, y: []const u8) bool {
+pub fn eqlIgnoreCase(x: []const u8, y: []const u8) bool {
     return std.ascii.eqlIgnoreCase(x, y);
 }
 
@@ -602,7 +602,7 @@ fn originRank(o: []const u8) u8 {
     return 4;
 }
 
-fn normalizeHookEvent(raw: []const u8) []const u8 {
+pub fn normalizeHookEvent(raw: []const u8) []const u8 {
     const t = std.mem.trim(u8, raw, " \t\r\n");
     if (eqlIgnoreCase(t, "sessionstart") or eqlIgnoreCase(t, "session_start")) return "SessionStart";
     if (eqlIgnoreCase(t, "userpromptsubmit") or eqlIgnoreCase(t, "user_prompt_submit") or eqlIgnoreCase(t, "preinvocation") or eqlIgnoreCase(t, "pre_invocation") or eqlIgnoreCase(t, "preprompt")) return "UserPromptSubmit";
@@ -732,7 +732,7 @@ pub fn parseFrontmatter(a: Allocator, raw: []const u8) !Frontmatter {
 
 // ── ExtensionSettings JSON Load / Parse / Serialize ──────────────────────────
 
-fn jsonString(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+pub fn jsonString(obj: std.json.ObjectMap, key: []const u8) []const u8 {
     const v = obj.get(key) orelse return "";
     return if (v == .string) v.string else "";
 }
@@ -811,7 +811,7 @@ fn parseBoolMap(a: Allocator, v_opt: ?std.json.Value) !std.StringArrayHashMapUnm
     return out;
 }
 
-fn parseMcpConfigFromObj(a: Allocator, o: std.json.ObjectMap, default_origin: []const u8) !MCPServerConfig {
+pub fn parseMcpConfigFromObj(a: Allocator, o: std.json.ObjectMap, default_origin: []const u8) !MCPServerConfig {
     const url = std.mem.trim(u8, jsonString(o, "url"), " \t\r\n");
     const cmd = std.mem.trim(u8, jsonString(o, "command"), " \t\r\n");
     const raw_tr = std.mem.trim(u8, jsonString(o, "transport"), " \t\r\n");
@@ -986,7 +986,7 @@ fn parseSettingsFromJsonValue(a: Allocator, val: std.json.Value) !ExtensionSetti
     return s;
 }
 
-fn loadSettings(a: Allocator, data_dir: []const u8, mem_override: ?[]const u8) !ExtensionSettings {
+pub fn loadSettings(a: Allocator, data_dir: []const u8, mem_override: ?[]const u8) !ExtensionSettings {
     if (mem_override) |raw| {
         const t = std.mem.trim(u8, raw, " \t\r\n");
         if (t.len > 0 and t[0] == '{') {
@@ -1002,7 +1002,7 @@ fn loadSettings(a: Allocator, data_dir: []const u8, mem_override: ?[]const u8) !
     return parseSettingsFromJsonValue(a, parsed.value);
 }
 
-fn saveSettingsDisk(a: Allocator, data_dir: []const u8, settings_json: []const u8) void {
+pub fn saveSettingsDisk(a: Allocator, data_dir: []const u8, settings_json: []const u8) void {
     if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return;
     const io = getIo();
     std.Io.Dir.cwd().createDirPath(io, data_dir) catch return;
@@ -1024,7 +1024,7 @@ fn existingAgentsRoots(a: Allocator, base: []const u8) ![]const []const u8 {
     return roots.items;
 }
 
-fn scanSkillRoot(a: Allocator, skills_dir: []const u8, origin: []const u8) ![]const RawSkillEntry {
+pub fn scanSkillRoot(a: Allocator, skills_dir: []const u8, origin: []const u8) ![]const RawSkillEntry {
     const io = getIo();
     var dir = std.Io.Dir.cwd().openDir(io, skills_dir, .{ .iterate = true }) catch return &.{};
     defer dir.close(io);
@@ -1750,12 +1750,12 @@ fn dirHasEntries(io: std.Io, path: []const u8) bool {
     return first != null;
 }
 
-fn isPiExtensionFile(path: []const u8) bool {
+pub fn isPiExtensionFile(path: []const u8) bool {
     const ext = std.fs.path.extension(path);
     return eqlIgnoreCase(ext, ".ts") or eqlIgnoreCase(ext, ".js") or eqlIgnoreCase(ext, ".mjs");
 }
 
-fn inspectPluginPath(a: Allocator, path: []const u8, origin: []const u8) !?UnpackedPlugin {
+pub fn inspectPluginPath(a: Allocator, path: []const u8, origin: []const u8) !?UnpackedPlugin {
     const clean = std.mem.trim(u8, path, " \t\r\n");
     if (clean.len == 0) return null;
     const io = getIo();
@@ -2966,14 +2966,14 @@ fn writeSettings(rb: *shared.json_raw.RawBuilder, a: Allocator, s: *const Extens
     try rb.endObject(a);
 }
 
-fn serializeSettingsAlloc(out_alloc: Allocator, s: *const ExtensionSettings) ![]u8 {
+pub fn serializeSettingsAlloc(out_alloc: Allocator, s: *const ExtensionSettings) ![]u8 {
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(out_alloc);
     try writeSettings(&rb, out_alloc, s);
     return rb.buf.toOwnedSlice(out_alloc);
 }
 
-fn buildStateJsonFromSettings(
+pub fn buildStateJsonFromSettings(
     out_alloc: Allocator,
     a: Allocator,
     settings: *const ExtensionSettings,
@@ -3812,6 +3812,51 @@ pub fn deletePluginAlloc(
         try kept.append(a, pl);
     }
     settings.managed_plugins = kept;
+
+    const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
+    errdefer out_alloc.free(settings_json);
+    saveSettingsDisk(out_alloc, data_dir, settings_json);
+    const home = if (home_override) |h| h else defaultHomeDirAlloc(a);
+    const state_json = try buildStateJsonFromSettings(out_alloc, a, &settings, data_dir, home, worktree, project_path, true);
+    return .{ .settings_json = settings_json, .state_json = state_json };
+}
+
+// ── Managed Pi plugin records (used by ext/pi.zig) ──────────────────────────
+
+/// Returns the managed plugins of the current settings. Memory comes from `a` (use an arena).
+pub fn loadManagedPlugins(a: Allocator, data_dir: []const u8, mem_settings_json: ?[]const u8) ![]const ManagedPlugin {
+    const settings = try loadSettings(a, data_dir, mem_settings_json);
+    return settings.managed_plugins.items;
+}
+
+/// Adds `pl` to the managed plugins, or replaces the record with the same id or source.
+/// A replaced record keeps its runtime filter.
+pub fn upsertManagedPluginAlloc(
+    out_alloc: Allocator,
+    data_dir: []const u8,
+    mem_settings_json: ?[]const u8,
+    home_override: ?[]const u8,
+    pl: ManagedPlugin,
+    worktree: []const u8,
+    project_path: []const u8,
+) !MutateResult {
+    var arena = std.heap.ArenaAllocator.init(out_alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var settings = try loadSettings(a, data_dir, mem_settings_json);
+    var replaced = false;
+    for (settings.managed_plugins.items) |*cur| {
+        const same_id = eqlIgnoreCase(cur.id, pl.id);
+        const src = std.mem.trim(u8, pl.source, " \t\r\n");
+        const same_src = src.len > 0 and eqlIgnoreCase(std.mem.trim(u8, cur.source, " \t\r\n"), src);
+        if (!same_id and !same_src) continue;
+        var next = pl;
+        if (cur.runtimes.len > 0) next.runtimes = cur.runtimes;
+        cur.* = next;
+        replaced = true;
+        break;
+    }
+    if (!replaced) try settings.managed_plugins.append(a, pl);
 
     const settings_json = try serializeSettingsAlloc(out_alloc, &settings);
     errdefer out_alloc.free(settings_json);
