@@ -3848,7 +3848,6 @@ pub fn executeSubprocessTurn(
         runtimes: *reg.RuntimeRegistry,
         codex_usage: reg.codex.TurnUsage = .{},
         runtime_id: []const u8,
-        dim_state: reg.dim.BlockStreamState = .{},
         acp_local: ?*reg.acp.AcpAdapter = null,
         sink: *LiveSink,
 
@@ -3861,8 +3860,6 @@ pub fn executeSubprocessTurn(
                 c.runtimes.claude_rt.handleStreamLine(line, ts) catch {};
             } else if (std.mem.eql(u8, c.runtime_id, "pi")) {
                 c.runtimes.pi_rt.handleEventLine(line, ts) catch {};
-            } else if (std.mem.eql(u8, c.runtime_id, "dim")) {
-                c.runtimes.dim_rt.handleWireNotification(line, &c.dim_state, ts) catch {};
             } else if (std.mem.eql(u8, c.runtime_id, "agy")) {
                 if (c.acp_local) |ar| ar.handleAcpLine(line, ts) catch {};
             }

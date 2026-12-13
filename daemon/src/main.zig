@@ -353,7 +353,6 @@ test {
     _ = runtime.codex;
     _ = runtime.claude;
     _ = runtime.pi;
-    _ = runtime.dim;
     _ = runtime.acp;
     _ = runtime.opencode;
     _ = @import("runtime/opencode_test.zig");
