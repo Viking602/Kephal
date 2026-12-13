@@ -1103,7 +1103,7 @@ pub const Layout = struct {
     pub fn emitGlyphs(l: Layout, s: *scene.Scene, left: f32, top: f32, ink: scene.Vec4) !void {
         for (l.lines.items, 0..) |line, j| {
             const baseline = @round(top + l.metrics.ascent + num(j) * l.line_height);
-            for (l.cells.items[line.first..line.end]) |c| try emitGlyph(s, c.g, @round(left) + c.x, baseline, ink);
+            for (l.cells.items[line.first..line.end]) |c| try emitGlyph(s, c.g, @round(left) + c.x, baseline, c.color orelse ink);
             if (line.dots) |g| try emitGlyph(s, g, @round(left) + line.width - g.advance, baseline, ink);
         }
     }

@@ -271,6 +271,7 @@ pub const State = struct {
     picker: picker.State,
     dock_rect: b.R = .{},
     editor_rect: b.R = .{},
+    editor_max_lines: usize = 8,
     model_rect: b.R = .{},
     has_resolved: bool = false,
     resolved_runtime_buf: [32]u8 = undefined,
@@ -703,7 +704,6 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     const max_w: f32 = if (new_session) 660 else b.max_column_width + 12;
     const width = @min(max_w, @max(1, pane.w - 44));
     const side_pad: f32 = if (width < 680) 11 else 15;
-    const editor_content_h = w.measureEditorHeight(f.c, &d.editor, .{ .borderless = true }, @max(1, width - side_pad * 2 - 16), 1, 8);
     const target_file_h = attachmentTargetHeight(f, d.files.items, width);
     const file_h: f32 = if (s.att_visual_h > 0.5)
         s.att_visual_h
@@ -715,10 +715,16 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     const structured_h: f32 = if (d.delegations.items.len > 0 or d.skills.items.len > 0) 28 else 0;
     // Reserve 42px below the card: 8px gap + 24px workspace/branch strip + 10px margin.
     const below_reserve: f32 = @min(42, @max(28, pane.h * 0.14));
-    const natural_h = @max(118, @ceil(editor_content_h) + 80) + file_h + ann_h + structured_h;
+    const extra_h = file_h + ann_h + structured_h;
+    const max_h = @max(1, pane.h - below_reserve);
+    // Use the same limit for the measured height and the editor's internal
+    // scroll. A large font may fill the dock with fewer than eight lines.
+    const metrics = w.measureEditor(f.c, &d.editor, .{ .font = .{ .px = f.s.chat_font_size } }, @max(1, width - side_pad * 2 - 16));
+    const limit = @min(max_h, if (new_session) pane.h * 0.42 else pane.h * 0.55);
+    s.editor_max_lines = @intFromFloat(std.math.clamp(@floor((limit - extra_h - 80) / metrics.line_height), 1, 8));
+    const height = @min(max_h, @max(118, @ceil(metrics.height(1, s.editor_max_lines)) + 80) + extra_h);
 
     if (new_session) {
-        const height = @min(@max(115, pane.h * 0.42), natural_h);
         const hero_top = newSessionHeroTopHeight(f);
         // Below card in New Session Canvas: 8px gap + 24px workspace strip + 18px gap + 84px starter cards.
         const below_cards: f32 = if (hasInstallCard(f)) 42 else 134;
@@ -729,7 +735,6 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
         return rect(pane.x + (pane.w - width) / 2, dock_y, width, height);
     }
 
-    const height = @min(@max(1, pane.h - below_reserve), natural_h);
     return rect(pane.x + (pane.w - width) / 2, pane.bottom() - height - below_reserve, width, height);
 }
 
@@ -959,6 +964,18 @@ fn composerPlaceholder(f: *b.Frame) []const u8 {
     return f.s.tr("Type a message to queue…", "输入下一条排队消息，当前回合结束后自动发送…");
 }
 
+/// Resolve only a standalone clipboard ID against the local thread list.
+/// Normal text, including logs containing IDs, passes through unchanged.
+pub fn pasteMessage(c: *b.C, text: []const u8) ![]const u8 {
+    const id = std.mem.trim(u8, text, " \r\n\t");
+    if (!b.app.session_reference.validId(id)) return text;
+    const f = b.Frame.get(c);
+    for (f.snap.Threads orelse &.{}) |thread| {
+        if (b.same(id, thread.ID)) return try b.app.session_reference.format(c.temp(), id, thread.Title, c.is_zh);
+    }
+    return text;
+}
+
 fn textArea(f: *b.Frame, r: b.R) !void {
     const c = f.c;
     const s = &f.s.compose;
@@ -973,7 +990,13 @@ fn textArea(f: *b.Frame, r: b.R) !void {
             if (pt.y < s.dock_rect.bottom() - 42) ev.target = editor_id;
         }
     }
-    const options = w.EditorOptions{ .borderless = true, .placeholder = composerPlaceholder(f), .auto_grow_lines = 8 };
+    const options = w.EditorOptions{
+        .font = .{ .px = f.s.chat_font_size },
+        .borderless = true,
+        .placeholder = composerPlaceholder(f),
+        .auto_grow_lines = s.editor_max_lines,
+        .paste_text = pasteMessage,
+    };
     var start: usize = 0;
     for (routed, 0..) |ev, i| {
         if (ev.target != editor_id or ev.input != .key) continue;

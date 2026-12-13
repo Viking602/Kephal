@@ -281,15 +281,7 @@ fn spans(flow: *Flow, doc: *const md.Document, range: md.Range, size: f32, weigh
     }
 }
 pub fn tokenInk(c: *b.C, kind: syntax.TokenKind) Ink {
-    return switch (kind) {
-        .keyword, .diff_hunk => c.palette.accent2,
-        .type_name, .func => c.palette.info,
-        .string, .diff_add => c.palette.ok_text,
-        .number, .property => c.palette.wait_accent,
-        .comment => c.palette.text_subtle,
-        .diff_del => c.palette.fail_accent,
-        else => c.palette.text,
-    };
+    return c.palette.codeInk(kind);
 }
 fn mermaidLine(flow: *Flow, line: []const u8) !void {
     var i: usize = 0;

@@ -53,6 +53,8 @@ pub const LiveTurnSpec = struct {
     provider_id: []u8,
     cwd: []u8,
     prompt: []u8,
+    /// Never look up references found in a generated workspace prefix.
+    user_offset: usize = 0,
     attachments: []core.OwnedAttachment = &.{},
     created_at: []u8,
     started_at: []u8,
@@ -1627,6 +1629,26 @@ pub fn contextPlan(runtime: []const u8, provider_id: []const u8, branch: bool) C
     if (provider_id.len > 0) return .resume_session;
     if (std.ascii.eqlIgnoreCase(runtime, "agy")) return .runner_handoff;
     return if (branch) .prompt_handoff else .fresh;
+}
+
+/// Expand explicit references on new and resumed sessions alike. A fresh
+/// branch also carries its own copied history into its new provider session.
+pub fn buildTurnPromptAlloc(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec) !?[]u8 {
+    const linked = blk: {
+        if (std.mem.indexOf(u8, spec.prompt[spec.user_offset..], "【") == null) break :blk null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        daemon.actor_mu.lockUncancelable(io);
+        defer daemon.actor_mu.unlock(io);
+        break :blk try @import("session_context.zig").expandLocked(a, &daemon.store, spec.thread_id, spec.prompt, spec.user_offset);
+    };
+    errdefer if (linked) |prompt| a.free(prompt);
+    if (contextPlan(spec.runtime, spec.provider_id, spec.branch) == .prompt_handoff) {
+        if (try buildSessionHandoffPromptAlloc(a, daemon, spec, linked orelse spec.prompt)) |handoff| {
+            if (linked) |prompt| a.free(prompt);
+            return handoff;
+        }
+    }
+    return linked;
 }
 
 /// Build a structured, budget-bounded `<session_handoff>` prompt from Kephal's persisted
@@ -3607,17 +3629,14 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         };
         defer a.free(exe);
 
-        // A branch opens a new runtime session; its first prompt carries the copied history.
-        var user_prompt: ?[]u8 = null;
-        if (contextPlan(rt, spec.provider_id, spec.branch) == .prompt_handoff) {
-            if (buildSessionHandoffPromptAlloc(a, daemon, spec, spec.prompt) catch null) |hp| {
-                user_prompt = spec.prompt;
-                spec.prompt = hp;
-            }
-        }
-        defer if (user_prompt) |up| {
-            a.free(spec.prompt);
-            spec.prompt = up;
+        // The expanded prompt is private to this runtime call. Keep the
+        // original titled reference for the timeline, retries and Run.Input.
+        const original = spec.prompt;
+        const expanded = buildTurnPromptAlloc(a, daemon, spec) catch null;
+        if (expanded) |prompt| spec.prompt = prompt;
+        defer if (expanded) |prompt| {
+            spec.prompt = original;
+            a.free(prompt);
         };
 
         const run_err: ?anyerror = blk: {

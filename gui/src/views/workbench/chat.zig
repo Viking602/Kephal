@@ -835,9 +835,7 @@ fn paintMessageAction(f: *b.Frame, hit: anytype, r: b.R, icon: anytype, tip: []c
 /// Ask for a branch of the open thread at a history entry (thread.fork). With text, the
 /// edited user message is sent on the branch; the open thread does not change.
 fn emitBranch(f: *b.Frame, entry_id: []const u8, text: ?[]const u8, files: ?[]const b.p.Attachment) !void {
-    const suffix = f.s.tr(" (branch)", "（分支）");
-    const base = f.thread.Title;
-    const title = if (base.len > 0 and base.len + suffix.len <= 240) try std.mem.concat(f.c.temp(), u8, &.{ base, suffix }) else "";
+    const title = try f.branchTitle(f.thread);
     try f.emit(.{ .branch_thread = .{ .thread_id = f.thread.ID, .entry_id = entry_id, .title = title, .text = text, .attachments = files } });
 }
 
@@ -3175,7 +3173,14 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     }
 
     // Measure multi-line text area height (2..6 lines) using exact shaped line wrapping.
-    const ed_content_h = w.measureEditorHeight(c, &q.editor, .{ .borderless = true, .font = .{ .px = 13.5 } }, @max(1, inner_w - 16), 2, 6);
+    const options = w.EditorOptions{
+        .placeholder = f.s.tr("Edit queued message…", "编辑排队消息…"),
+        .paste_text = b.composer.pasteMessage,
+        .borderless = true,
+        .font = .{ .px = f.s.chat_font_size },
+        .auto_grow_lines = 6,
+    };
+    const ed_content_h = w.measureEditorHeight(c, &q.editor, options, @max(1, inner_w - 16), 2, options.auto_grow_lines);
     const ed_h = @max(@as(f32, 44), @ceil(ed_content_h) + 18);
     const toolbar_h: f32 = 26;
 
@@ -3265,12 +3270,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     }
 
     const ed_rect = rect(x, y, inner_w, ed_h);
-    const ed_res = try w.textArea(c, editor_id, ed_rect, &q.editor, .{
-        .placeholder = f.s.tr("Edit queued message…", "编辑排队消息…"),
-        .borderless = true,
-        .font = .{ .px = 13.5 },
-        .auto_grow_lines = 6,
-    });
+    const ed_res = try w.textArea(c, editor_id, ed_rect, &q.editor, options);
     if (q.focus_pending) {
         q.focus_pending = false;
         c.layout.focused = editor_id;
@@ -3378,7 +3378,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
     const max_w = @min(580, r.w);
     const available = @max(1, max_w - 2 * padx);
 
-    const font_px: f32 = 13.5;
+    const font_px = f.s.chat_font_size;
     const line_h_dip: f32 = font_px * 1.5;
     var text_layout: ?b.ui.text.Layout = null;
     defer if (text_layout) |*l| l.deinit();
@@ -4602,7 +4602,7 @@ fn measureQueuedItemHeight(f: *b.Frame, run: b.p.Run, width: f32) !f32 {
     const inner_pad: f32 = if (media and !only_media) 6 else 0;
     const max_w = @min(580, width);
     const available = @max(1, max_w - 2 * padx);
-    const font_px: f32 = 13.5;
+    const font_px = f.s.chat_font_size;
     const line_h_dip: f32 = font_px * 1.5;
     var text_h: f32 = 0;
     if (bytes.len > 0) {

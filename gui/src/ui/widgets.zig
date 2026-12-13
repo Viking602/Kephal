@@ -768,6 +768,7 @@ pub const Toast = @import("widget_overlays.zig").Toast;
 pub const textInput = @import("widget_editor.zig").textInput;
 pub const textArea = @import("widget_editor.zig").textArea;
 pub const measureEditorHeight = @import("widget_editor.zig").measureContentHeight;
+pub const measureEditor = @import("widget_editor.zig").measureContent;
 pub const paintEditContextMenu = @import("widget_editor.zig").paintEditContextMenu;
 pub const EditorOptions = @import("widget_editor.zig").Options;
 pub const EditorResult = @import("widget_editor.zig").Result;

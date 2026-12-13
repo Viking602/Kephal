@@ -21,6 +21,9 @@ pub const Options = struct {
     /// When > 0, indicates the surrounding container auto-grows up to this many visual lines
     /// on the next frame, so internal scroll_y stays pinned at 0 while lines <= auto_grow_lines.
     auto_grow_lines: usize = 0,
+    /// Optional display text for a paste. The returned slice only needs to
+    /// survive the current edit, so a caller can use the UI frame allocator.
+    paste_text: ?*const fn (*C, []const u8) anyerror![]const u8 = null,
 };
 pub const Result = struct { changed: bool = false, submitted: bool = false, focused: bool = false, pasted_empty: bool = false, caret_screen_rect: ?draw.Rect = null };
 
@@ -112,19 +115,27 @@ fn textLayout(c: *C, s: []const u8, o: Options, width: f32, multi: bool) !fonts.
     } else |_| {}
     return l;
 }
-pub fn measureContentHeight(c: *C, e: *const Editor, o: Options, inner_width_dip: f32, min_lines: usize, max_lines: usize) f32 {
-    const m = stableMetrics(c, o.font) catch return draw.number(min_lines) * @ceil(o.font.px * 1.4);
-    const line_h_dip = m.line_height / c.scale;
+pub const ContentMetrics = struct {
+    lines: usize,
+    line_height: f32,
+
+    pub fn height(metrics: ContentMetrics, min_lines: usize, max_lines: usize) f32 {
+        return draw.number(std.math.clamp(metrics.lines, min_lines, max_lines)) * metrics.line_height;
+    }
+};
+pub fn measureContent(c: *C, e: *const Editor, o: Options, inner_width_dip: f32) ContentMetrics {
     const composition = e.composition();
     const document = e.text();
     const display = if (composition) |p|
         std.mem.concat(c.temp(), u8, &.{ document[0..p.range.start], p.preedit, document[p.range.end..] }) catch document
     else
         document;
-    var l = textLayout(c, display, o, @max(1, inner_width_dip) * c.scale, true) catch return draw.number(min_lines) * line_h_dip;
+    var l = textLayout(c, display, o, @max(1, inner_width_dip) * c.scale, true) catch return .{ .lines = 1, .line_height = @ceil(o.font.px * 1.4) };
     defer l.deinit();
-    const lines = std.math.clamp(l.lines.items.len, min_lines, max_lines);
-    return draw.number(lines) * line_h_dip;
+    return .{ .lines = l.lines.items.len, .line_height = @max(1, l.line_height / c.scale) };
+}
+pub fn measureContentHeight(c: *C, e: *const Editor, o: Options, inner_width_dip: f32, min_lines: usize, max_lines: usize) f32 {
+    return measureContent(c, e, o, inner_width_dip).height(min_lines, max_lines);
 }
 fn originY(q: draw.Rect, l: fonts.Layout, multi: bool, scroll: f32) f32 {
     return @round(q[1] + if (multi) -scroll else (q[3] - l.line_height) / 2);
@@ -162,6 +173,14 @@ fn readClipboard(c: *C) !?[]u8 {
     if (c.window) |win| return try win.clipboardRead(c.a);
     return null;
 }
+fn pasteClipboard(c: *C, e: *Editor, o: Options) !bool {
+    const text = (readClipboard(c) catch null) orelse return false;
+    defer c.a.free(text);
+    if (text.len == 0) return false;
+    try e.paste(if (o.paste_text) |transform| try transform(c, text) else text);
+    return true;
+}
+
 fn keyEdit(c: *C, e: *Editor, k: ctx.Key, mods: ctx.Mods, o: Options, multi: bool, width: f32, result: *Result) !void {
     if (e.composition() != null) {
         if (k == .escape) e.imeCancel();
@@ -174,18 +193,7 @@ fn keyEdit(c: *C, e: *Editor, k: ctx.Key, mods: ctx.Mods, o: Options, multi: boo
             return;
         },
         .v => {
-            if (!o.read_only) {
-                if (readClipboard(c) catch null) |s| {
-                    defer c.a.free(s);
-                    if (s.len > 0) {
-                        try e.paste(s);
-                    } else {
-                        result.pasted_empty = true;
-                    }
-                } else {
-                    result.pasted_empty = true;
-                }
-            }
+            if (!o.read_only and !try pasteClipboard(c, e, o)) result.pasted_empty = true;
             return;
         },
         .z, .y => {
@@ -258,6 +266,11 @@ pub fn paintEditContextMenu(
     open: *bool,
     opened_this_frame: bool,
 ) !EditMenuOutcome {
+    return editMenu(c, menu_id, anchor, e, .{ .read_only = read_only }, open, opened_this_frame);
+}
+
+fn editMenu(c: *C, menu_id: u64, anchor: ctx.Rect, e: *Editor, o: Options, open: *bool, opened_this_frame: bool) !EditMenuOutcome {
+    const read_only = o.read_only;
     var outcome = EditMenuOutcome{};
     if (!open.* and !overlays.popoverMounted(c, menu_id)) return outcome;
 
@@ -316,16 +329,7 @@ pub fn paintEditContextMenu(
                 _ = writeClipboard(c, e.selectedText()) catch false;
             },
             .paste => {
-                if (readClipboard(c) catch null) |s| {
-                    defer c.a.free(s);
-                    if (s.len > 0) {
-                        try e.paste(s);
-                    } else {
-                        outcome.pasted_empty = true;
-                    }
-                } else {
-                    outcome.pasted_empty = true;
-                }
+                outcome.pasted_empty = !try pasteClipboard(c, e, o);
             },
             .delete => if (e.hasSelection()) try e.deleteForward(),
             .select_all => e.selectAll(),
@@ -502,7 +506,7 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
     const ctx_menu_x = menu_mem.ctx_menu_x;
     const ctx_menu_y = menu_mem.ctx_menu_y;
     const opened_now = menu_mem.ctx_menu_opened_serial == c.serial;
-    const menu_outcome = try paintEditContextMenu(c, menu_id, ctx.rect(ctx_menu_x, ctx_menu_y, 1, 1), e, o.read_only, &ctx_menu_open, opened_now);
+    const menu_outcome = try editMenu(c, menu_id, ctx.rect(ctx_menu_x, ctx_menu_y, 1, 1), e, o, &ctx_menu_open, opened_now);
     if (menu_outcome.changed) result.changed = true;
     if (menu_outcome.pasted_empty) result.pasted_empty = true;
     (try c.memory(id)).ctx_menu_open = ctx_menu_open;

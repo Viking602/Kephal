@@ -2407,6 +2407,32 @@ test "thread.fork selects the new branch session, and edit and resend sends the 
     try t.expectEqualStrings("p1", d.store.active_project);
 }
 
+test "branch session asks for the latest persisted timeline without a local history page" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    try d.store.select("p1", "parent");
+    try actions.workAction(&d, .{ .branch_thread = .{ .thread_id = "parent", .title = "Parent (branch)" } });
+    const fork = try takeRequest(&d, "thread.fork");
+    defer fork.deinit();
+    const params = try std.json.parseFromSlice(struct { ThreadID: []const u8, Latest: bool, Title: []const u8 }, t.allocator, fork.params_json, .{});
+    defer params.deinit();
+    try t.expect(params.value.Latest);
+    try t.expectEqualStrings("parent", params.value.ThreadID);
+    try t.expectEqualStrings("Parent (branch)", params.value.Title);
+    try reply(&d, fork.ticket, fork.method, fork.params_json,
+        \\{"ID":"fresh-branch","ProjectID":"p1","Title":"Parent (branch)","ForkedFrom":"parent"}
+    );
+    try t.expectEqualStrings("fresh-branch", d.store.active_thread);
+    d.worker.?.flushPending();
+    while (d.worker.?.take()) |req| {
+        defer req.deinit();
+        try t.expect(!std.mem.eql(u8, req.method, "run.send"));
+    }
+}
+
 test "branch from here forks through the message and opens the branch without sending" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

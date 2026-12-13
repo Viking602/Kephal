@@ -165,9 +165,9 @@ pub const WorkbenchAction = union(enum) {
     set_workspace_mode: []const u8,
     save_draft: struct { thread_id: []const u8 = "", text: []const u8 },
     edit_queued_run: struct { run_id: []const u8, thread_id: []const u8 = "", text: []const u8 = "", attachments: ?[]const p.Attachment = null },
-    /// thread.fork at a history entry. With text: edit and resend, the branch stops before
-    /// the entry and the text is sent on the branch.
-    branch_thread: struct { thread_id: []const u8 = "", entry_id: []const u8, title: []const u8 = "", text: ?[]const u8 = null, attachments: ?[]const p.Attachment = null },
+    /// An empty entry selects the full session. With text, fork before the
+    /// selected message and send the replacement on the new branch.
+    branch_thread: struct { thread_id: []const u8 = "", entry_id: []const u8 = "", title: []const u8 = "", text: ?[]const u8 = null, attachments: ?[]const p.Attachment = null },
     promote_queued_run: p.PromoteRunParams,
     retry_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
     continue_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
@@ -239,7 +239,7 @@ pub fn displayThreadBranch(thread_branch: []const u8, thread_id: []const u8, pro
         std.mem.startsWith(u8, b, "kephal-") or
         std.mem.startsWith(u8, b, "wt/") or
         (thread_id.len >= 6 and std.mem.indexOf(u8, b, thread_id[0..@min(thread_id.len, 8)]) != null and
-        (std.mem.startsWith(u8, b, "wt-") or std.mem.startsWith(u8, b, "worktree/") or std.mem.startsWith(u8, b, "thread/")));
+            (std.mem.startsWith(u8, b, "wt-") or std.mem.startsWith(u8, b, "worktree/") or std.mem.startsWith(u8, b, "thread/")));
     if (is_auto and project_branch.len > 0) return std.mem.trim(u8, project_branch, " \t\r\n");
     return b;
 }
@@ -293,6 +293,7 @@ pub const WorkbenchState = struct {
     stats_pop_open: bool = false,
     stats_rect: R = .{},
     quota_open: bool = false,
+    session_menu_open: bool = false,
     quota_rect: R = .{},
     quota_list: core.virtual_list.VirtualList,
     surface: Surface = .desktop,
@@ -438,6 +439,26 @@ pub const Frame = struct {
             std.mem.trim(u8, f.project.Branch, " \t\r\n") };
     }
 
+    pub fn branchTitle(f: *Frame, t: p.Thread) ![]const u8 {
+        const suffix = f.s.tr(" (branch)", "（分支）");
+        const base = fallback(t.Title, f.s.tr("New thread", "新会话"));
+        var len = @min(base.len, 240 - suffix.len);
+        while (len < base.len and len > 0 and (base[len] & 0xc0) == 0x80) len -= 1;
+        return std.mem.concat(f.c.temp(), u8, &.{ base[0..len], suffix });
+    }
+
+    pub fn sessionActions(f: *Frame) [2][]const u8 {
+        return .{ f.s.tr("Branch session", "创建分支会话"), f.s.tr("Copy session ID", "复制会话 ID") };
+    }
+
+    pub fn sessionAction(f: *Frame, t: p.Thread, index: usize) !void {
+        switch (index) {
+            0 => try f.emit(.{ .branch_thread = .{ .thread_id = t.ID, .title = try f.branchTitle(t) } }),
+            1 => try f.emit(.{ .copy_text = t.ID }),
+            else => unreachable,
+        }
+    }
+
     pub fn emit(f: *Frame, action: WorkbenchAction) !void {
         try f.actions.append(f.c.temp(), action);
     }
@@ -580,7 +601,20 @@ fn header(f: *Frame, r: R) !void {
         try w.badge(c, rect(edge, r.y + 10, bw, 20), lbl, .info);
         edge -= 6;
     }
-    try c.labelWeight(rect(dot.right() + 8, r.y, @max(0, edge - dot.right() - 18), r.h), fallback(f.thread.Title, s.tr("New thread", "新会话")), 13, weight(620), c.palette.text, false);
+    const name = fallback(f.thread.Title, s.tr("New thread", "新会话"));
+    const title_x = dot.right() + 8;
+    const available = @max(0, edge - title_x - 6);
+    const show_menu = f.thread.ID.len != 0 and available >= 26;
+    const title_w = if (show_menu) @min(available - 26, @ceil(try textWidth(c, name, 13, weight(620))) + 2) else available;
+    try c.labelWeight(rect(title_x, r.y, title_w, r.h), name, 13, weight(620), c.palette.text, false);
+    if (show_menu) {
+        const button = rect(title_x + title_w + 2, r.y + (r.h - 24) / 2, 24, 24);
+        const hit = try w.iconButton(c, id("header.session.actions"), button, .ellipsis, .{ .active = s.session_menu_open });
+        if (hit.clicked) s.session_menu_open = !s.session_menu_open;
+        if (hit.hovered and !s.session_menu_open) try w.tooltip(c, button, s.tr("Session actions", "会话操作"));
+        const choice = try w.contextMenu(c, id("header.session.menu"), button, &f.sessionActions(), std.math.maxInt(usize), &s.session_menu_open);
+        if (choice.changed) try f.sessionAction(f.thread, choice.index);
+    } else s.session_menu_open = false;
 }
 
 /// Rectangles are in client DIPs. Apply them to caption candidates after

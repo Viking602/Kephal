@@ -5,6 +5,13 @@ const Dir = std.Io.Dir;
 
 pub const AppearanceMode = enum { system, light, dark };
 
+/// Logical pixels, before applying the display scale.
+pub const ChatFont = struct {
+    pub const min = 8;
+    pub const max = 48;
+    pub const default = 14;
+};
+
 /// User-selected sizes in logical pixels. Null follows the responsive layout.
 pub const GitLogLayout = struct {
     Branches: ?f32 = null,
@@ -85,7 +92,7 @@ pub const Prefs = struct {
     WorkspacePage: i32 = 0,
 
     pub fn chatFontSize(self: Prefs) i32 {
-        return if (self.ChatFontSize > 0) std.math.clamp(self.ChatFontSize, 12, 24) else 14;
+        return if (self.ChatFontSize > 0) std.math.clamp(self.ChatFontSize, ChatFont.min, ChatFont.max) else ChatFont.default;
     }
 
     pub fn terminalStyle(self: Prefs) TerminalStyle {

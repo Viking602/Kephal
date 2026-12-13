@@ -6,6 +6,8 @@ const l = @import("controls.zig");
 const g = @import("tabs_general.zig");
 const matches = @import("settings_modal.zig").matches;
 const Mode = @import("app").prefs.AppearanceMode;
+const ChatFont = @import("app").prefs.ChatFont;
+const syntax = @import("rich").syntax;
 const rect = w.rect;
 const alpha = ui.theme.withAlpha;
 const hex = ui.theme.hex;
@@ -976,15 +978,122 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
     }
 }
 
+fn parseChatSize(text: m.Str) ?u8 {
+    const digits = std.mem.trim(u8, text, " \t\r\n");
+    if (digits.len == 0 or digits.len > 2) return null;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return null;
+    const value = std.fmt.parseInt(u8, digits, 10) catch return null;
+    return if (value >= ChatFont.min and value <= ChatFont.max) value else null;
+}
+
+pub fn chatFontSizeRow(p: *l.Pane) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const sizes = .{ ChatFont.min, ChatFont.max, ChatFont.default };
+    const area = try p.flatRow(
+        s.local("Message font size", "正文字号"),
+        s.local(
+            std.fmt.comptimePrint("Chat and composer text, {d}–{d} px (default {d} px).", sizes),
+            std.fmt.comptimePrint("对话正文与输入框共用字号，可输入 {d}–{d} px，默认 {d} px。", sizes),
+        ),
+        300,
+        30,
+        true,
+    );
+    if (area.intersect(p.view).isEmpty()) return;
+
+    const current: u8 = @intCast(s.prefs.chatFontSize());
+    var next = current;
+    const row_x = @max(area.x, area.right() - 158);
+    if (row_x - area.x >= 64) {
+        const span: f32 = ChatFont.max - ChatFont.min;
+        const track = rect(area.x, area.y, row_x - area.x - 8, area.h);
+        const slider = try w.slider(c, m.id("chat.size"), track, l.num(current - ChatFont.min) / span, .{ .step = 1 / span, .show_value = false });
+        if (slider.changed) next = ChatFont.min + @as(u8, @intFromFloat(@round(slider.value * span)));
+    }
+
+    const field = rect(row_x + 32, area.y, 60, area.h);
+    const minus = try w.button(c, m.id("chat.size.minus"), rect(row_x, area.y, 30, area.h), .{ .variant = .ghost, .label = "−", .disabled = current == ChatFont.min });
+    if (minus.clicked) next = current - 1;
+    const input_id = m.id("chat.size.input");
+    const ed = try s.editor(input_id, try f.fmt("{d}", .{current}), false);
+    const input = try w.textInput(c, input_id, field, ed, .{
+        .font = .{ .px = 13, .tnum = true },
+        .trailing_inset = 18,
+        .invalid = c.layout.focused == input_id and ed.text().len != 0 and parseChatSize(ed.text()) == null,
+    });
+    try c.label(rect(field.right() - 25, field.y, 19, field.h), "px", 11.5, c.palette.text_muted, true);
+    // Keep incomplete numbers editable. Only valid values change the preview or reach disk.
+    if (input.changed) next = parseChatSize(ed.text()) orelse next;
+    for (c.events.items) |event| {
+        if (event.target != input_id or ed.composition() != null) continue;
+        switch (event.input) {
+            .down => ed.selectAll(),
+            .key => |key| switch (key.code) {
+                .up => next = @min(ChatFont.max, next + 1),
+                .down => next = @max(ChatFont.min, next - 1),
+                else => {},
+            },
+            else => {},
+        }
+    }
+    const plus = try w.button(c, m.id("chat.size.plus"), rect(field.right() + 2, area.y, 30, area.h), .{ .variant = .ghost, .label = "+", .disabled = current == ChatFont.max });
+    if (plus.clicked) next = current + 1;
+    if (area.w >= 158) {
+        const reset = try w.iconButton(c, m.id("chat.size.reset"), rect(area.right() - 26, area.y + 2, 26, 26), .rotate_ccw, .{
+            .disabled = current == ChatFont.default,
+            .tooltip = s.local("Reset message font size", "恢复默认字号"),
+        });
+        if (reset.clicked) next = ChatFont.default;
+    }
+    if (next != current) {
+        s.prefs.ChatFontSize = next;
+        try f.emit(.{ .set_chat_font_size = next });
+    }
+    if (!input.focused or input.submitted or next != current) {
+        const value = try f.fmt("{d}", .{next});
+        if (!m.equal(ed.text(), value)) try ed.setText(value);
+        if (input.focused and (input.submitted or !input.changed)) ed.selectAll();
+        if (input.submitted or next != current) c.requestFrame();
+    }
+}
+
+const zig_sample =
+    \\pub fn status(hour: u8) []const u8 {
+    \\    if (hour < 8) return "Docked";
+    \\    return "Sailing";
+    \\}
+;
+
+// Tokenize the fixed sample once at compile time. Source byte offsets still
+// identify each glyph after wrapping, regardless of font or window width.
+const zig_kinds = blk: {
+    @setEvalBranchQuota(50_000);
+    var kinds: [zig_sample.len]syntax.TokenKind = @splat(.plain);
+    var storage: [zig_sample.len]syntax.Token = undefined;
+    var tokens = std.ArrayList(syntax.Token).initBuffer(&storage);
+    var state: syntax.LineState = .{};
+    var lines = std.mem.splitScalar(u8, zig_sample, '\n');
+    var offset: usize = 0;
+    while (lines.next()) |line| {
+        tokens.clearRetainingCapacity();
+        syntax.tokenizeLineInto(.failing, .zig, line, &state, &tokens) catch unreachable;
+        for (tokens.items) |token| {
+            @memset(kinds[offset + token.start ..][0..token.len], token.kind);
+        }
+        offset += line.len + 1;
+    }
+    break :blk kinds;
+};
+
 /// Inline live typography specimen preview card inside the Typography section.
 pub fn typographyPreview(p: *l.Pane) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
     const pal = c.palette;
-    const chat_px: f32 = @floatFromInt(s.prefs.chatFontSize());
-    const code_px: f32 = @max(11.5, chat_px - 1.5);
-    const has_custom = s.prefs.UIFont.len > 0 or s.prefs.CodeFont.len > 0 or s.prefs.chatFontSize() != 14;
+    const has_custom = s.prefs.UIFont.len > 0 or s.prefs.CodeFont.len > 0 or s.prefs.chatFontSize() != ChatFont.default;
 
     p.y += 8;
     const head = p.spacedRow(22, 6);
@@ -996,27 +1105,47 @@ pub fn typographyPreview(p: *l.Pane) !void {
             if (try l.glassButton(c, m.id("fonts.reset_all"), rect(head.right() - rw, head.y - 2, rw, 24), rst_lbl, .rotate_ccw, true)) {
                 s.prefs.UIFont = "";
                 s.prefs.CodeFont = "";
-                s.prefs.ChatFontSize = 14;
+                s.prefs.ChatFontSize = ChatFont.default;
                 try f.emit(.{ .set_ui_font = "" });
                 try f.emit(.{ .set_code_font = "" });
-                try f.emit(.{ .set_chat_font_size = 14 });
+                try f.emit(.{ .set_chat_font_size = ChatFont.default });
             }
         }
     }
 
-    const line1_h: f32 = @ceil(chat_px * 1.58);
-    const line2_h: f32 = @ceil(code_px * 1.48);
-    const box_h: f32 = 22 + line1_h + 6 + line2_h;
-    const box = p.spacedRow(box_h, 8);
+    const saved_sans = c.text.preferred_sans;
+    const saved_mono = c.text.preferred_mono;
+    defer {
+        c.text.preferred_sans = saved_sans;
+        c.text.preferred_mono = saved_mono;
+    }
+    c.text.preferred_sans = c.text.familyIndex(s.prefs.UIFont);
+    c.text.preferred_mono = c.text.familyIndex(s.prefs.CodeFont);
+    const chat_px: f32 = @floatFromInt(s.prefs.chatFontSize());
+    const code_px: f32 = @max(11.5, chat_px - 1.5);
+    const width = @max(1, p.body.w - 28) * c.scale;
+    const prose = s.local(
+        "At 8 am, the ferry Kephal sails through the mist toward a small island.",
+        "清晨 8 点，Kephal 号渡轮穿过薄雾，驶向远处的小岛。",
+    );
+    var text = try c.text.layoutLines(c.temp(), prose, .{ .px = chat_px * c.scale }, width, .word, false);
+    defer text.deinit();
+    var code = try c.text.layoutLines(c.temp(), zig_sample, .{ .px = code_px * c.scale, .mono = true, .tnum = true }, width, .word, false);
+    defer code.deinit();
+    text.line_height = @max(text.line_height, @ceil(chat_px * 1.58 * c.scale));
+    code.line_height = @max(code.line_height, @ceil(code_px * 1.5 * c.scale));
+    const text_h = text.line_height * l.num(text.lines.items.len) / c.scale;
+    const code_h = code.line_height * l.num(code.lines.items.len) / c.scale;
+    const box = p.spacedRow(24 + text_h + 32 + code_h, 8);
     if (box.intersect(p.view).isEmpty()) return;
 
     try c.border(box, 12, pal.code_bg, pal.border_subtle, 1 / c.scale);
-    const inner = box.inset(.symmetric(13, 11));
-    const prose = s.local(
-        "Kephal built 12 projects and ran 345 tests.",
-        "Kephal 已构建 12 个项目，运行了 345 项测试。",
-    );
-    const snippet = "func resolveFont(name string) string { return \"0O1l != =>\" }";
-    try paintSampleInFont(c, rect(inner.x, inner.y, inner.w, line1_h), s.prefs.UIFont, prose, false, pal.text, chat_px);
-    try paintSampleInFont(c, rect(inner.x, inner.y + line1_h + 6, inner.w, line2_h), s.prefs.CodeFont, snippet, true, pal.text_muted, code_px);
+    const inner = box.inset(.symmetric(14, 12));
+    try text.emitGlyphs(c.scene, inner.x * c.scale, inner.y * c.scale, pal.text);
+    const heading_y = inner.y + text_h + 6;
+    try c.icon(.file_zig, rect(inner.x, heading_y + 2, 16, 16), pal.accent2);
+    try c.labelWeight(rect(inner.x + 21, heading_y, 28, 20), "Zig", 11.5, .semibold, pal.text_muted, false);
+    try c.box(rect(inner.x + 50, heading_y + 10, @max(0, inner.w - 50), 1 / c.scale), 0, pal.border_subtle);
+    for (code.cells.items) |*cell| cell.color = pal.codeInk(zig_kinds[cell.start]);
+    try code.emitGlyphs(c.scene, inner.x * c.scale, (heading_y + 26) * c.scale, pal.text);
 }

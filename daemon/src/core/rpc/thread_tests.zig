@@ -68,6 +68,14 @@ const Env = struct {
         return shared.protocol.parse(shared.protocol.Thread, a, res.body);
     }
 
+    fn latest(env: *Env, a: Allocator, id: []const u8) !std.json.Parsed(shared.protocol.Thread) {
+        const params = try std.json.Stringify.valueAlloc(a, .{ .ThreadID = id, .Latest = true, .Title = "Parent (branch)" }, .{});
+        defer a.free(params);
+        const res = try env.d.dispatchRpc("thread.fork", "", params, false);
+        defer res.deinit(a);
+        return shared.protocol.parse(shared.protocol.Thread, a, res.body);
+    }
+
     fn timeline(env: *Env, a: Allocator, thread_id: []const u8) !std.json.Parsed([]const shared.protocol.Entry) {
         const raw = try env.d.store.queryThreadTimelineRaw(thread_id, 0, 100);
         defer a.free(raw);
@@ -183,10 +191,7 @@ const Recorder = struct {
             _ = daemon.active_runs.fetchSub(1, .acq_rel);
         }
         const plan = executor.contextPlan(spec.runtime, spec.provider_id, spec.branch);
-        const prompt: ?[]u8 = if (plan == .prompt_handoff)
-            (executor.buildSessionHandoffPromptAlloc(a, daemon, spec, spec.prompt) catch null)
-        else
-            null;
+        const prompt = executor.buildTurnPromptAlloc(a, daemon, spec) catch null;
         {
             self.mu.lockUncancelable(io());
             defer self.mu.unlock(io());
@@ -226,6 +231,112 @@ const Recorder = struct {
         for (self.prompts) |p| if (p) |pr| a.free(pr);
     }
 };
+
+test "latest session branch continues the entire conversation without reusing the parent's provider" {
+    const a = std.testing.allocator;
+    var env = try Env.create(a);
+    defer env.destroy(a);
+    var rec: Recorder = .{};
+    defer rec.deinit(a);
+    env.d.turn_runner_hook = Recorder.run;
+    env.d.turn_runner_hook_ctx = &rec;
+
+    const branch = try env.latest(a, env.thread_id);
+    defer branch.deinit();
+    try std.testing.expectEqualStrings("Parent (branch)", branch.value.Title);
+    try std.testing.expectEqualStrings(env.thread_id, branch.value.ForkedFrom);
+    try std.testing.expectEqualStrings("e4", branch.value.ForkEntryID);
+    try std.testing.expectEqual(4, branch.value.ForkSeq);
+    const params = try std.json.Stringify.valueAlloc(a, .{ .ThreadID = branch.value.ID, .Text = "Continue here" }, .{});
+    defer a.free(params);
+    const sent = try env.d.dispatchRpc("run.send", "", params, false);
+    defer sent.deinit(a);
+    try rec.wait(1);
+    try std.testing.expectEqual(0, rec.provider_lens[0]);
+    const prompt = rec.prompts[0] orelse return error.MissingHistory;
+    for ([_][]const u8{ "Explain the OAuth bug", "Found stale auth_url", "Now fix it", "Fixing", "Continue here" }) |text| {
+        try std.testing.expectEqual(1, std.mem.count(u8, prompt, text));
+    }
+    const original = try env.timeline(a, env.thread_id);
+    defer original.deinit();
+    try std.testing.expectEqual(4, original.value.len);
+    try std.testing.expectEqualStrings("running", original.value[3].Status);
+    const copied = try env.timeline(a, branch.value.ID);
+    defer copied.deinit();
+    try std.testing.expectEqual(5, copied.value.len);
+    try std.testing.expectEqualStrings("interrupted", copied.value[3].Status);
+    try std.testing.expectEqualStrings("Continue here", copied.value[4].Text);
+}
+
+test "latest fork handles an empty thread and copies history across page boundaries" {
+    const a = std.testing.allocator;
+    var env = try Env.create(a);
+    defer env.destroy(a);
+    const empty = try env.fork(a, env.thread_id, "e1", true);
+    defer empty.deinit();
+    const blank = try env.latest(a, empty.value.ID);
+    defer blank.deinit();
+    try std.testing.expectEqual(0, blank.value.ForkSeq);
+    try std.testing.expectEqualStrings("", blank.value.ForkEntryID);
+    for (5..1004) |i| {
+        var buf: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "e{d}", .{i});
+        const entry = try std.json.Stringify.valueAlloc(a, .{ .ID = id, .ThreadID = env.thread_id, .Seq = i, .Kind = "assistant", .Text = "more" }, .{});
+        defer a.free(entry);
+        try env.d.store.upsertTimelineEntry(id, env.thread_id, "", @intCast(i), entry);
+    }
+    const branch = try env.latest(a, env.thread_id);
+    defer branch.deinit();
+    try std.testing.expectEqualStrings("e1003", branch.value.ForkEntryID);
+    try std.testing.expectEqual(1003, branch.value.ForkSeq);
+    const page = try env.d.store.queryThreadTimelinePageAlloc(branch.value.ID, 0, 5, 10);
+    defer a.free(page.entries_json);
+    const first = try shared.protocol.parse([]const shared.protocol.Entry, a, page.entries_json);
+    defer first.deinit();
+    try std.testing.expectEqual(4, first.value.len);
+    try std.testing.expectEqualStrings("Explain the OAuth bug", first.value[0].Text);
+}
+
+test "a titled reference gives a resumed runtime the other conversation once and never embeds it in the timeline" {
+    const a = std.testing.allocator;
+    var env = try Env.create(a);
+    defer env.destroy(a);
+    var rec: Recorder = .{};
+    defer rec.deinit(a);
+    env.d.turn_runner_hook = Recorder.run;
+    env.d.turn_runner_hook_ctx = &rec;
+    const source = try env.latest(a, env.thread_id);
+    defer source.deinit();
+    const sid = source.value.ID;
+    for ([_][]const u8{ "reasoning", "tool", "steer", "assistant" }, 5..) |kind, seq| {
+        const body: []const u8 = if (seq == 8) "分支专属回复" else "PRIVATE";
+        const row = try std.json.Stringify.valueAlloc(a, .{ .ID = kind, .ThreadID = sid, .Seq = seq, .Kind = kind, .Text = body, .Status = if (seq == 7) @as([]const u8, "declined") else "completed" }, .{});
+        defer a.free(row);
+        try env.d.store.upsertTimelineEntry(kind, sid, "", @intCast(seq), row);
+    }
+    const tag = try shared.session_reference.format(a, sid, source.value.Title, true);
+    defer a.free(tag);
+    const msg = try std.mem.concat(a, u8, &.{ "根据 ", tag, " 继续 ", tag });
+    defer a.free(msg);
+    const params = try std.json.Stringify.valueAlloc(a, .{ .ThreadID = env.thread_id, .Text = msg }, .{});
+    defer a.free(params);
+    const sent = try env.d.dispatchRpc("run.send", "", params, false);
+    defer sent.deinit(a);
+    try rec.wait(1);
+    try std.testing.expectEqual(executor.ContextPlan.resume_session, rec.plans[0]);
+    const prompt = rec.prompts[0] orelse return error.MissingReference;
+    try std.testing.expectEqual(1, std.mem.count(u8, prompt, "分支专属回复"));
+    try std.testing.expectEqual(1, std.mem.count(u8, prompt, "Explain the OAuth bug"));
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "PRIVATE") == null);
+    try std.testing.expect(std.mem.endsWith(u8, prompt, msg));
+    const visible = try env.timeline(a, env.thread_id);
+    defer visible.deinit();
+    try std.testing.expectEqualStrings(msg, visible.value[4].Text);
+    const context = @import("../../runtime/session_context.zig");
+    try std.testing.expect(try context.expandLocked(a, &env.d.store, sid, tag, 0) == null);
+    try std.testing.expect(try context.expandLocked(a, &env.d.store, env.thread_id, sid, 0) == null);
+    try std.testing.expect(try context.expandLocked(a, &env.d.store, env.thread_id, msg, msg.len) == null);
+}
 
 test "edit and resend runs on a new runtime session with the earlier conversation; the parent keeps its session" {
     const a = std.testing.allocator;
