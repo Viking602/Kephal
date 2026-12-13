@@ -27,10 +27,25 @@ pub const Fd = std.c.fd_t;
 
 const SOCK_STREAM: c_int = 1;
 const AF_UNIX: u8 = 1;
+const LOCK_SH: c_int = 1;
 const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+
+/// Closing the socket and releasing the single-instance lock are separate
+/// steps. Probe the existing lock without creating a socket or a lock file.
+pub fn instanceLockReleased(a: Allocator, data_dir: []const u8) bool {
+    if (!is_supported) return true;
+    const path = socketPath(a, currentUid(), data_dir) catch return false;
+    defer a.free(path);
+    const lock = std.fmt.allocPrintSentinel(a, "{s}.lock", .{path}, 0) catch return false;
+    defer a.free(lock);
+    const fd = std.c.open(lock.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c_uint, 0));
+    if (fd < 0) return std.c._errno().* == @backingInt(std.c.E.NOENT);
+    defer _ = std.c.close(fd);
+    return flock(fd, LOCK_SH | LOCK_NB) == 0;
+}
 
 /// The daemon spawns runtimes, probes and git. Without close-on-exec each child
 /// inherits these fds: a child that outlives the daemon then keeps the instance
@@ -233,6 +248,20 @@ pub fn closeFd(fd: Fd) void {
 
 pub fn shutdownReadWrite(fd: Fd) void {
     if (fd >= 0) _ = std.c.shutdown(fd, 2);
+}
+
+test "restart must wait for the instance lock even after the socket closes" {
+    if (!is_supported) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const dir = "/tmp/kephal-restart-lock-unit-test";
+    {
+        var ln = try Listener.bind(a, dir);
+        defer ln.close();
+        closeFd(ln.fd);
+        ln.fd = -1;
+        try std.testing.expect(!instanceLockReleased(a, dir));
+    }
+    try std.testing.expect(instanceLockReleased(a, dir));
 }
 
 test "listener, lock and connection fds close on exec so a child never keeps the daemon lock" {
