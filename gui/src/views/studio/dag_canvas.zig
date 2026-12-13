@@ -299,6 +299,8 @@ pub const State = struct {
                 .succeeded
             else if (std.ascii.eqlIgnoreCase(nr.state, "failed") or std.ascii.eqlIgnoreCase(nr.state, "error"))
                 .failed
+            else if (std.ascii.eqlIgnoreCase(nr.state, "cancelled") or std.ascii.eqlIgnoreCase(nr.state, "canceled"))
+                .cancelled
             else if (std.ascii.eqlIgnoreCase(nr.state, "waiting") or std.ascii.eqlIgnoreCase(nr.state, "waiting_human") or std.ascii.eqlIgnoreCase(nr.state, "blocked"))
                 .waiting
             else if (std.ascii.eqlIgnoreCase(nr.state, "cancelled") or std.ascii.eqlIgnoreCase(nr.state, "canceled"))

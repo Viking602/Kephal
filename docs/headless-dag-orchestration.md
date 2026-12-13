@@ -520,7 +520,14 @@ Agent 节点与 judge 节点有一个软超时。软超时不结束 turn。软�
   `hint` 是一行说明，告诉调用方怎样确认。
 - **确认**：调用方用 RPC `dag.node.confirm_timeout`（MCP 工具 `flow_confirm_timeout`，CLI `kephal flow confirm-timeout <run_id> <node_id> --action continue|cancel`）回答：
   - `continue`：清除待确认事项，开始一个新的软超时窗口。
-  - `cancel`：取消该节点的 turn，与硬超时的取消方式相同。节点失败，错误文本含 `possible timeout`。
+  - `cancel`：取消该节点的 turn，与硬超时的取消方式相同。节点进入 `cancelled` 状态，不进入 `failed` 状态。错误文本是 `cancelled after possible timeout`。
+    - 该节点不走失败路由（`on_failure` 边），也不重试。
+    - 依赖该节点的节点不运行。这些节点也进入 `cancelled` 状态，没有尝试记录（与 `dag.run.cancel` 的约定相同）。`join: any` 的节点在另一个输入激活时仍运行。不依赖该节点的分支继续运行。
+    - 没有其他节点失败时，运行的终态是 `cancelled`（与 `dag.run.cancel` 的值相同）。`dag.run.resume` 对该运行返回 `conflict`。
+    - 另一个节点失败时，运行的终态是 `failed`。`--retry-failed` 只重试失败的节点。被取消的节点保持 `cancelled`，不产生新的尝试。
+    - `attention_json` 保存标记 `{"kind":"timeout_cancelled"}`。Daemon 重启并续跑后，该节点仍是 `cancelled`。
+    - `dag.run.wait`、`flow_wait` 和 `dag.run.get` 的快照中，该节点的 `state` 是 `cancelled`，运行的 `error` 是 `node <id>: cancelled after possible timeout`。`kephal flow wait` 打印 `cancelled_node: <节点>`，按 9.1 以 exit 1 退出（与取消的运行相同）。
+    - GUI 用计划卡片的取消颜色显示该节点，标签是“已取消”。
   - 其他值返回 `InvalidParams`。没有待确认事项时返回 `InvalidState`。
 - **CLI**：`kephal flow run/wait` 遇到待确认事项时，在 stderr 打印 hint 和确认命令，以 exit 2 交接。
 - **运行列表**：`dag.run.list` 的每一行带该运行的第一个待确认事项（`attention`：`kind`、`node_id`、`attempt`、`elapsed_sec`、`soft_timeout_sec`，没有 `hint`）。只有 `running` 或 `waiting_human` 运行中 `running` 节点的事项进入列表。

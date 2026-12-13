@@ -49,6 +49,9 @@ pub const Outcome = union(enum) {
     /// The node lost something it cannot recover alone; the run parks.
     interrupted: struct { code: []const u8, msg: []const u8 },
     cancelled,
+    /// The caller confirmed "cancel" after a possible timeout: the node ends
+    /// cancelled for good (not failed); the message is its error text.
+    timeout_cancelled: []const u8,
 };
 
 /// Agent node input, copied out of the run so the worker needs no lock to read it.
@@ -93,6 +96,8 @@ pub const AgentResult = struct {
     run_id: []u8 = &.{},
     auth_lost: bool = false,
     cancelled: bool = false,
+    /// The turn stopped because the caller confirmed "cancel" after a possible timeout.
+    soft_cancelled: bool = false,
 };
 
 /// The agent runner. The default runs a real agent turn through the daemon
@@ -495,8 +500,9 @@ pub const Engine = struct {
                 .attempts = @intCast(@max(0, nr.attempts)),
                 .iterations = @intCast(@max(0, nr.iterations)),
                 .port = portFromJson(aa, g.outputs[i], nr.last_ports_json),
+                .final_cancel = std.mem.eql(u8, nr.state, "cancelled") and nr.attention != null and std.mem.eql(u8, nr.attention.?.kind, "timeout_cancelled"),
             };
-            extra[i] = .{ .summary = nr.last_summary, .run_ref = nr.last_run_id, .output_rel = nr.last_output_rel, .blocked_since = nr.blocked_since, .attention = nr.attention };
+            extra[i] = .{ .summary = nr.last_summary, .run_ref = nr.last_run_id, .output_rel = nr.last_output_rel, .blocked_since = nr.blocked_since, .attention = if (nodes[i].state == .running) nr.attention else null };
         }
         const Props = struct { lead_agent: []const u8 = "", depth: i64 = 0 };
         const props = std.json.parseFromSliceLeaky(Props, aa, row.props_json, parse_opts) catch Props{};
@@ -813,7 +819,13 @@ pub const Engine = struct {
                 .last_run_id = r.extra[i].run_ref,
                 .last_output_rel = r.extra[i].output_rel,
                 .blocked_since = if (n.state == .waiting_human) r.extra[i].blocked_since else null,
-                .attention_json = if (n.state == .running) attentionJson(ra, r.extra[i].attention) else "",
+                .attention_json = if (n.state == .running)
+                    attentionJson(ra, r.extra[i].attention)
+                else if (n.state == .cancelled and n.final_cancel)
+                    // A marker, so a resume after a restart keeps the node cancelled.
+                    final_cancel_marker
+                else
+                    "",
             }, now) catch {};
         }
         dagstore.commit(st);
@@ -972,6 +984,10 @@ pub const Engine = struct {
                 end.err = x.msg;
             },
             .cancelled => {},
+            .timeout_cancelled => |msg| {
+                end.state = "cancelled";
+                end.err = msg;
+            },
         }
         dagstore.finishAttempt(st, r.id, id, j.attempt, end, now) catch {};
         const current = r.s.state.isActive() and r.nodes[i].state == .running and r.nodes[i].attempts == j.attempt;
@@ -1000,6 +1016,13 @@ pub const Engine = struct {
             .cancelled => {
                 r.err_text = "daemon stopped";
                 r.s.interrupt(i, "daemon_stopped") catch {};
+            },
+            .timeout_cancelled => |msg| {
+                // Not a failure: no failure route; dependents are cancelled, other
+                // branches go on, and the run ends "cancelled" unless a node fails.
+                r.extra[i].summary = ra.dupe(u8, msg) catch "";
+                r.err_text = std.fmt.allocPrint(ra, "node {s}: {s}", .{ id, msg }) catch "node cancelled";
+                r.s.cancelNode(i) catch {};
             },
         }
         self.pump(r);
@@ -1143,6 +1166,9 @@ fn softTimeoutOf(node_sec: i64, wf_sec: i64) i64 {
     return if (v < 0) 0 else v;
 }
 
+/// attention_json of a node the caller cancelled after a possible timeout.
+const final_cancel_marker = "{\"kind\":\"timeout_cancelled\"}";
+
 /// The persisted form of a pending attention ("" = none).
 fn attentionJson(a: Allocator, att: ?Attention) []const u8 {
     const v = att orelse return "";
@@ -1192,6 +1218,7 @@ fn workerMain(j: *Job) void {
             agent_run = ja.dupe(u8, res.run_id) catch "";
             if (res.cancelled or j.cancel.load(.seq_cst)) break :blk .cancelled;
             const err = ja.dupe(u8, res.err) catch "";
+            if (res.soft_cancelled) break :blk .{ .timeout_cancelled = if (err.len > 0) err else "cancelled after possible timeout" };
             if (res.auth_lost) break :blk .{ .interrupted = .{ .code = "auth_expired", .msg = err } };
             if (!res.ok) break :blk .{ .failed = if (err.len > 0) err else "agent turn failed" };
             const text = ja.dupe(u8, res.text) catch "";
@@ -1533,8 +1560,9 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
             if (cancel_sent and !res.cancelled) {
                 a.free(res.err);
                 const hard = deadline != null and std.Io.Clock.awake.now(io).toMilliseconds() >= deadline.?;
-                res.err = if (job.soft_cancel.load(.acquire) and !hard)
-                    std.fmt.allocPrint(a, "agent turn cancelled after a possible timeout ({d}s; the caller confirmed cancel)", .{@divTrunc(std.Io.Clock.awake.now(io).toMilliseconds() - turn_start_ms, 1000)}) catch &.{}
+                res.soft_cancelled = job.soft_cancel.load(.acquire) and !hard;
+                res.err = if (res.soft_cancelled)
+                    std.fmt.allocPrint(a, "cancelled after possible timeout ({d}s; the caller confirmed cancel)", .{@divTrunc(std.Io.Clock.awake.now(io).toMilliseconds() - turn_start_ms, 1000)}) catch &.{}
                 else
                     std.fmt.allocPrint(a, "agent turn timed out after {d}s", .{req.timeout_sec}) catch &.{};
             }

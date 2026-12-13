@@ -2720,3 +2720,19 @@ test "a DAG soft timeout confirm sends dag.node.confirm_timeout and the run list
     try t.expectEqual(@as(i64, 1900), att.elapsed_sec);
     try t.expect(d.studio.dag.attentionFor("r1") == null);
 }
+
+test "a DAG node cancelled after a possible timeout shows as cancelled" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    d.work.mode = .dag;
+    try reply(&d, 1, "dag.run.get", "{\"run_id\":\"r1\"}",
+        \\{"run":{"id":"r1","state":"cancelled","summary":""},"nodes":[{"node_id":"a","state":"cancelled","last_summary":"","attention":{"kind":"timeout_cancelled"}},{"node_id":"b","state":"cancelled","last_summary":""},{"node_id":"c","state":"done","last_summary":""}],"attempts":[]}
+    );
+    try t.expect(d.studio.dag.runs[0].status == .cancelled);
+    try t.expect(d.studio.dag.runs[1].status == .cancelled);
+    try t.expect(d.studio.dag.runs[2].status == .succeeded);
+    try t.expect(!d.studio.dag.run_active);
+}
