@@ -104,14 +104,32 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
 
-      - name: Test shared, daemon, browser-engine, and installer
+      - name: Test shared
+        working-directory: shared
+        shell: bash
+        run: zig build test --test-timeout 120s --summary all
+
+      - name: Test installer
+        working-directory: installer
+        shell: bash
+        run: zig build test --test-timeout 120s --summary all
+
+      - name: Test and build browser engine
+        working-directory: browser-engine
         shell: bash
         run: |
-          set -euo pipefail
-          (cd shared && zig build test --test-timeout 120s --summary all)
-          (cd installer && zig build test --test-timeout 120s --summary all)
-          (cd browser-engine && zig build test --test-timeout 120s --summary all && zig build -Doptimize=ReleaseFast)
-          (cd daemon && zig build test --test-timeout 120s --summary all && zig build -Doptimize=ReleaseFast)
+          zig build test --test-timeout 120s --summary all
+          zig build -Doptimize=ReleaseFast
+
+      - name: Test daemon
+        working-directory: daemon
+        shell: bash
+        run: zig build test --test-timeout 120s --summary all
+
+      - name: Build daemon
+        working-directory: daemon
+        shell: bash
+        run: zig build -Doptimize=ReleaseFast
 
   gui-check:
     name: Zig GUI Build & Unit Checks (${{ matrix.os }})
