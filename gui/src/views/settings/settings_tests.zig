@@ -180,7 +180,7 @@ test "localized shell keeps the two rail groups and breadcrumb around a centered
         try expectLabel(a, h.s.tr(.settings), .{ .px = 12, .weight = .medium });
         try expectLabel(a, h.s.tr(.general_appearance), .{ .px = 12, .weight = w.numericWeight(580) });
         try expectLabel(a, h.s.tr(.general_appearance), .{ .px = 20, .weight = .bold });
-        try expectLabel(a, "Esc", .{ .px = 11 });
+        try expectLabel(a, if (@import("builtin").os.tag == .macos) "⎋" else "Esc", .{ .px = 11 });
         var previous_y: f32 = 0;
         for ([_]m.SettingsTab{ .appearance, .projects, .archived, .shortcuts, .agents, .model_providers, .cli_terminal, .sandbox, .extensions, .automation, .relay, .usage, .data_storage, .about }) |tab| {
             const row = try bounds(a, modal.tabId(tab));
@@ -427,8 +427,8 @@ fn hit(a: *Tester, label: m.Str) !void {
     try t.expectEqual(ui.scene.Mode.hit, a.mode);
     try t.expectEqual(@as(u32, @backingInt(ui.scene.Mode.hit)), stats.mode);
     try t.expectEqual(@as(u32, 0), stats.blur_passes);
-    try t.expect(stats.gpu_ns > 0);
-    std.debug.print("{s} | 1600x1000 {s} | KEPHAL_VK_BACKDROP_HIT | blur_passes=0 | {d}.{d:0>3} us\n", .{ std.mem.sliceTo(&stats.adapter_name, 0), label, @divTrunc(stats.gpu_ns, 1000), @rem(stats.gpu_ns, 1000) });
+    try t.expect(a.frame_ns > 0);
+    std.debug.print("{s} | 1600x1000 {s} | KEPHAL_VK_BACKDROP_HIT | blur_passes=0 | {s} {d}.{d:0>3} us\n", .{ std.mem.sliceTo(&stats.adapter_name, 0), label, ui.vk_renderer.FrameTimer.source, @divTrunc(a.frame_ns, 1000), @rem(a.frame_ns, 1000) });
 }
 test "RTX 5070 live Vulkan backdrop hit during Settings hover and tab switching" {
     const a = try Tester.init(t.allocator, 1600, 1000, true);
@@ -887,7 +887,7 @@ fn rgb(color: w.Color) [3]u8 {
 fn expectRtx(a: *Tester) !void {
     const stats = a.lastStats();
     try t.expect(std.mem.sliceTo(&stats.adapter_name, 0).len > 0);
-    try t.expect(stats.gpu_ns > 0);
+    try t.expect(a.frame_ns > 0);
 }
 
 fn expectIdle(a: *Tester) !void {
@@ -1610,13 +1610,15 @@ test "Searchable Font Picker popover, live samples, Reset, Wallpaper Paste/Delet
     // Wallpaper Paste Clipboard Image
     try click(a, m.id("wallpaper.paste"));
     try t.expect(h.last.? == .wallpaper_paste_image);
-    // Scroll down to Custom Wallpapers + Typography Font Pickers
+    // The gallery and typography controls do not share a viewport on all hosts.
     const page = try bounds(a, w.childId(m.id("settings.page"), 0));
-    try a.wheel(page.x + 30, page.y + 80, 680);
+    try a.wheel(page.x + 30, page.y + 80, 320);
     try a.frame();
     // Delete custom wallpaper
     try click(a, w.childId(m.id("wallpaper.delete"), 0));
     try t.expectEqualStrings("/tmp/my-bg.png", h.last.?.wallpaper_delete);
+    try a.wheel(page.x + 30, page.y + 80, 360);
+    try a.frame();
     // Live sample previews rendered
     try expectLabel(a, "Kephal built 12 projects and ran 345 tests.", .{ .px = 14 });
     try expectLabel(a, "System default", .{ .px = 12.5, .weight = .medium });

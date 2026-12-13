@@ -11,7 +11,12 @@ const Fixture = struct {
     fn init() !Fixture {
         const r = try root.ui.vk_renderer.Renderer.open(null, 1440, 900, 1);
         errdefer r.close();
-        return .{ .d = try D.init(t.allocator, t.io, .{ .persist = false }, r), .r = r };
+        var desktop = try D.init(t.allocator, t.io, .{ .persist = false }, r);
+        // Animation and theme transitions must start from the same state
+        // regardless of the CI host's accessibility and appearance settings.
+        desktop.system_reduce_motion = false;
+        desktop.system_dark = false;
+        return .{ .d = desktop, .r = r };
     }
     fn deinit(f: *Fixture) void {
         f.d.deinit();
@@ -219,7 +224,8 @@ test "Global keyboard shortcuts & Theme Wave transition" {
     try t.expect(f.d.prefs.value.SidebarHidden);
     try actions.workAction(&f.d, .{ .toggle_theme_dark = .{ .x = 45, .y = 22 } });
     _ = try f.frame();
-    try t.expect(f.d.wave.?.new != 0);
+    const wave = f.d.wave orelse return error.MissingThemeWave;
+    try t.expect(wave.new != 0);
     try f.settle();
     try t.expect(f.d.wave_frames > 2);
     try t.expect(f.d.c.palette.dark);

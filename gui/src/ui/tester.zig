@@ -16,6 +16,8 @@ pub const Tester = struct {
     view: ?w.View = null,
     mode: draw.Mode = .unchanged,
     stats: FrameStats = std.mem.zeroes(FrameStats),
+    // Keep the test clock separate from the renderer's raw GPU statistics.
+    frame_ns: u64 = 0,
     clipboard: std.ArrayList(u8) = .empty,
     pub fn init(a: std.mem.Allocator, width: u32, height: u32, use_vulkan_gpu: bool) !*Tester {
         if (width == 0 or height == 0) return error.InvalidViewport;
@@ -52,13 +54,15 @@ pub const Tester = struct {
     }
     pub fn frame(t: *Tester) !void {
         const view = t.view orelse return error.MissingView;
+        const timer = draw.vk.FrameTimer.start();
         t.mode = try t.ctx.paintFrame(t.width, t.height, t.scale, t.clock.now(), view, false);
+        t.frame_ns = 0;
         t.stats = std.mem.zeroes(FrameStats);
         t.stats.mode = @backingInt(t.mode);
         if (t.ctx.renderer) |r| {
             t.stats.adapter_name = r.stats.adapter_name;
             if (t.mode != .unchanged) {
-                _ = r.gpuTime(true);
+                t.frame_ns = if (@import("builtin").os.tag == .macos) try timer.finish(r) else r.gpuTime(true);
                 t.stats = r.stats;
             }
         }
