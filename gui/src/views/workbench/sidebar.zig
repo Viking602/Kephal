@@ -1537,12 +1537,40 @@ pub fn show(s: *b.WorkbenchState) void {
 
 /// Sidebar of the terminal surface: absent until opened, fixed width, no rail and no resize grip.
 fn paintTerminalSide(f: *b.Frame, r: b.R) !f32 {
-    if (!f.s.side.terminal_open) return 0;
-    const width = @min(terminal_side_w, @max(0, r.w - 220));
+    const c = f.c;
+    const open = f.s.side.terminal_open;
+    const full_w = @min(terminal_side_w, @max(0, r.w - 220));
+    const target_w: f32 = if (open) full_w else 0;
+    const width = @max(0, try c.tween(
+        b.id("sidebar.term.w"),
+        target_w,
+        if (open) 0.260 else 0.175,
+        if (open) .workspaceOpen else .softEase,
+    ));
     if (width < 1) return 0;
     const area = rect(r.x, r.y, width, r.h);
-    try b.ui.glass.paintIslandGlass(f.c, area, 14, .sidebar);
-    try paintShelf(f, area);
+    const t = if (full_w > 1) std.math.clamp(width / full_w, 0.0, 1.0) else 1.0;
+    const first_glass = c.scene.items.items.len;
+    const first_glass_clip = c.scene.clips.items.len;
+    try b.ui.glass.paintIslandGlass(c, area, 14, .sidebar);
+    if (t < 0.995) {
+        c.scene.applyPoseAndOpacity(first_glass, first_glass_clip, 0, 0, 1, 1, 0, 0, std.math.clamp(t * 1.35, 0.0, 1.0));
+    }
+    const clip = c.layer.clip;
+    c.layer.clip = clip.intersect(area);
+    defer c.layer.clip = clip;
+    try c.scene.pushClip(c.pixels(area.inset(.all(1))), 13 * c.scale);
+    defer c.scene.popClip() catch unreachable;
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+    const reg_start = c.layer.regions.items.len;
+    try paintShelf(f, rect(area.x, area.y, @max(width, full_w), area.h));
+    if (t < 0.995) {
+        const content_t = std.math.clamp((t - 0.18) / 0.82, 0.0, 1.0);
+        const dx = -12.0 * (1.0 - content_t) * c.scale;
+        c.scene.applyPoseAndOpacity(first_item, first_clip, dx, 0, 1, 1, 0, 0, content_t);
+        if (!open) c.layer.regions.shrinkRetainingCapacity(reg_start);
+    }
     return width;
 }
 const terminal_side_w: f32 = 264;
@@ -1703,7 +1731,12 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     const target_w: f32 = if (s.mode == .hidden) 0 else if (s.drag_active) live_drag_w else if (rail) rail_w else expanded_w;
     const width_id = b.id("sidebar.w");
     if (s.drag_active or direct_resize or (c.pressed == grip and expanded)) (try c.memory(width_id)).tween = b.core.motion.Tween.init(target_w, target_w, 0, .softEase);
-    const width = @max(0, try c.tween(width_id, target_w, if (expanded) 0.220 else 0.175, .softEase));
+    const width = @max(0, try c.tween(
+        width_id,
+        target_w,
+        if (expanded) 0.260 else 0.175,
+        if (expanded) .workspaceOpen else .softEase,
+    ));
     if (width < 1) return 0;
     const area = rect(r.x, r.y, width, r.h);
     try b.ui.glass.paintIslandGlass(c, area, 14, .sidebar);
@@ -1740,8 +1773,9 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     try c.scene.pushClip(c.pixels(area.inset(.all(1))), 13 * c.scale);
     defer c.scene.popClip() catch unreachable;
 
-    const content_alpha = std.math.clamp((width - 48.0) / 132.0, 0.0, 1.0);
-    const rail_alpha = std.math.clamp((152.0 - width) / 84.0, 0.0, 1.0);
+    const content_t = std.math.clamp((width - 88.0) / @max(1.0, expanded_w - 88.0), 0.0, 1.0);
+    const content_alpha: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, content_t));
+    const rail_alpha = std.math.clamp((108.0 - width) / 56.0, 0.0, 1.0);
     const settled_collapsed = rail and width <= rail_w + 0.5;
     const settled_expanded = expanded and width >= expanded_w - 1.5;
 
@@ -1751,13 +1785,14 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
         s.rail_flyout_project = null;
         try paintShelf(f, area);
     } else {
-        // Smooth morph cross-fade without layout reflow or hard 150px pop.
+        // Smooth glide cross-fade without muddy double-vision or layout reflow.
         if (content_alpha > 0.01) {
             const first_item = c.scene.items.items.len;
             const first_clip = c.scene.clips.items.len;
             const reg_start = c.layer.regions.items.len;
             try paintShelf(f, rect(area.x, area.y, @max(width, expanded_w), area.h));
-            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, content_alpha);
+            const dx = -12.0 * (1.0 - content_alpha) * c.scale;
+            c.scene.applyPoseAndOpacity(first_item, first_clip, dx, 0, 1, 1, 0, 0, content_alpha);
             if (!expanded) c.layer.regions.shrinkRetainingCapacity(reg_start);
         }
         if (rail_alpha > 0.01) {
@@ -1765,7 +1800,8 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
             const first_clip = c.scene.clips.items.len;
             const reg_start = c.layer.regions.items.len;
             try paintRail(f, rect(area.x, area.y, rail_w, area.h));
-            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, rail_alpha);
+            const rdx = -4.0 * (1.0 - rail_alpha) * c.scale;
+            c.scene.applyPoseAndOpacity(first_item, first_clip, rdx, 0, 1, 1, 0, 0, rail_alpha);
             if (expanded) c.layer.regions.shrinkRetainingCapacity(reg_start);
         }
         if (expanded) s.rail_flyout_project = null;
