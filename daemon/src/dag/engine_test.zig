@@ -492,8 +492,18 @@ test "dag: shell nodes run inside the selected sandbox backend and fail closed" 
     const proj = try std.fs.path.join(a, &.{ root, "proj" });
     defer a.free(proj);
 
-    // Landlock needs a helper this build does not have: the node fails, it does
-    // not run on the host.
+    // Landlock runs the "sandbox-landlock" helper of the Kephal binary (the
+    // daemon self_exe). The project is read-only, so the write fails; the node
+    // never runs on the host. A kernel without Landlock fails the node too.
+    {
+        e.d.actor_mu.lockUncancelable(io());
+        defer e.d.actor_mu.unlock(io());
+        const kz = try std.Io.Dir.cwd().realPathFileAlloc(io(), @import("test_options").kephal_exe, a);
+        defer a.free(kz);
+        const kexe = try a.dupe(u8, kz);
+        a.free(e.d.self_exe);
+        e.d.self_exe = kexe;
+    }
     try setSettings(e, "{\"sandbox\":{\"backend\":\"landlock\"}}");
     try e.saveWorkflow(
         \\{"id":"touch","nodes":[{"id":"w","kind":"shell","prompt":"touch made.txt && echo sb=$KEPHAL_SANDBOX","outputs":["next"]}]}
@@ -503,8 +513,21 @@ test "dag: shell nodes run inside the selected sandbox backend and fail closed" 
     const l1 = try e.wait(l0.run().id, 30);
     defer l1.deinit();
     try std.testing.expectEqualStrings("failed", l1.run().state);
-    try std.testing.expect(std.mem.indexOf(u8, l1.run().@"error", "sandbox-landlock") != null);
     tmp.dir.access(io(), "proj/made.txt", .{}) catch |err| try std.testing.expectEqual(error.FileNotFound, err);
+    if (@import("../sandbox/landlock.zig").abiVersion() > 0) {
+        // sandbox_cfg "." rw: the node writes the project inside the Landlock ruleset.
+        try e.saveWorkflow(
+            \\{"id":"ll_rw","nodes":[{"id":"w","kind":"shell","prompt":"touch made.txt && echo sb=$KEPHAL_SANDBOX","outputs":["next"],"sandbox_cfg":{"mode":"host","mounts":[{"path":".","access":"rw"}]}}]}
+        );
+        const m0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"ll_rw\",\"cwd\":\"{s}\"}}", .{proj}));
+        defer m0.deinit();
+        const m1 = try e.wait(m0.run().id, 30);
+        defer m1.deinit();
+        try std.testing.expectEqualStrings("completed", m1.run().state);
+        try std.testing.expectEqualStrings("sb=landlock", m1.node("w").last_summary);
+        try tmp.dir.access(io(), "proj/made.txt", .{});
+        try tmp.dir.deleteFile(io(), "proj/made.txt");
+    }
 
     // Bubblewrap, when this host can run it.
     const bwrap_ok = blk: {

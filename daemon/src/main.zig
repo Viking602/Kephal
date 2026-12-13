@@ -143,6 +143,14 @@ fn launchNativeGui(a: std.mem.Allocator, gui_exe: []const u8, self_exe: []const 
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
+    // Hidden Landlock helper of the Landlock sandbox backend (Go cli.Run checks
+    // LandlockHelperMode first): restrict this process, then exec the command.
+    if (raw_args.len >= 2 and std.mem.eql(u8, raw_args[1], @import("sandbox/landlock.zig").helper_mode)) {
+        const aa = init.arena.allocator();
+        const words = try aa.alloc([]const u8, raw_args.len - 2);
+        for (raw_args[2..], words) |w, *o| o.* = w;
+        std.process.exit(@import("sandbox/landlock.zig").run(aa, init.io, init.environ_map, words));
+    }
 
     // Keep the sentinel type so `free` releases the same length that was allocated.
     const self_exe: [:0]u8 = std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), a) catch
@@ -370,6 +378,8 @@ test {
     _ = subagent;
     _ = sandbox;
     _ = @import("sandbox/launch.zig");
+    _ = @import("sandbox/agent.zig");
+    _ = @import("sandbox/landlock.zig");
     _ = ext;
     _ = relay;
     _ = tern_dag;

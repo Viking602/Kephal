@@ -529,3 +529,7 @@ test "e2e: flow resume continues an interrupted run after a daemon restart" {
     try std.testing.expect(r.has("\"status\": \"completed\""));
     try std.testing.expect(r.has("after"));
 }
+
+test {
+    _ = @import("sandbox_e2e_test.zig");
+}

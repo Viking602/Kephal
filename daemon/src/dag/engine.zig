@@ -645,6 +645,17 @@ pub const Engine = struct {
         return null;
     }
 
+    /// The sandbox of the DAG agent node whose turn runs in `thread_id` (Go
+    /// bindingForAgentRun: node sandbox_cfg and run dir), copied into `a`. Null
+    /// when the thread runs no node. Under actor_mu.
+    pub fn agentNodeSandbox(self: *Engine, a: Allocator, thread_id: []const u8) ?AgentNodeSandbox {
+        const j = self.jobForThread(thread_id) orelse return null;
+        const n = j.run.node(j.node);
+        return .{ .node = launch.nodeSandbox(a, n.sandbox_cfg), .run_dir = a.dupe(u8, j.run.run_dir) catch return null };
+    }
+
+    pub const AgentNodeSandbox = struct { node: launch.NodeSandbox, run_dir: []const u8 };
+
     /// The worker takes the report once its turn ended; later reports are refused.
     fn takeReport(self: *Engine, j: *Job) ?NodeReport {
         const d = self.daemon orelse return null;
@@ -831,7 +842,9 @@ pub const Engine = struct {
         const d = self.daemon orelse return null;
         const cfg = launch.Config.fromSettings(ja, d.settings_json) catch return null;
         var env = try discover.Env.initProcess(ja);
-        const exe = std.process.executablePathAlloc(gio(), ja) catch "";
+        // The Kephal binary (daemon self_exe): kept runnable for "kephal flow" and
+        // the "sandbox-landlock" helper of the Landlock backend.
+        const exe = if (d.self_exe.len > 0) d.self_exe else std.process.executablePathAlloc(gio(), ja) catch "";
         const dec = try launch.resolve(ja, cfg, &env, .{
             .cwd = r.cwd,
             .executable = if (builtin.os.tag == .windows) windowsShell() else "/bin/sh",

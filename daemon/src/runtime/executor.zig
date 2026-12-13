@@ -17,6 +17,7 @@ const providers = @import("../providers/providers.zig");
 const core = reg.core;
 const opencode = reg.opencode;
 const Daemon = @import("../core/actor.zig").Daemon;
+const agent_sandbox = @import("../sandbox/agent.zig");
 const Allocator = std.mem.Allocator;
 
 const max_inline_image_bytes: usize = 15 << 20;
@@ -59,6 +60,8 @@ pub const LiveTurnSpec = struct {
     started_at: []u8,
     /// The thread is a branch made by thread.fork (it has ForkedFrom).
     branch: bool = false,
+    /// OS sandbox of the agent CLI for this turn (set by runLiveTurnThread, not owned).
+    sandbox: ?*agent_sandbox.Sandbox = null,
 
     pub fn deinit(self: *LiveTurnSpec, a: Allocator) void {
         a.free(self.thread_id);
@@ -846,7 +849,7 @@ fn runCodexLive(
     const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
 
     const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{
-        exe, spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, spec.model,
+        agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, spec.model,
     });
     defer a.free(pool_key);
 
@@ -938,7 +941,7 @@ fn runCodexLive(
         defer if (route) |r| r.deinit(a);
         if (route) |r| try argv.appendSlice(a, r.args);
         var child = try std.process.spawn(io, .{
-            .argv = argv.items,
+            .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv.items, &env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
             .environ_map = &env,
             .stdin = .pipe,
@@ -1874,7 +1877,7 @@ pub fn buildSessionHandoffPromptAlloc(
 fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = daemon.runtime_io.io();
 
-    const pool_key = try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id, spec.permission_mode });
+    const pool_key = try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode });
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -1913,7 +1916,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         }
 
         var child = try std.process.spawn(io, .{
-            .argv = argv.items,
+            .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv.items, &env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
             .environ_map = &env,
             .stdin = .pipe,
@@ -2453,7 +2456,7 @@ fn opencodeHttpReq(
 fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = daemon.runtime_io.io();
 
-    const pool_key = try std.fmt.allocPrint(a, "opencode2\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id });
+    const pool_key = try std.fmt.allocPrint(a, "opencode2\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id });
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
@@ -2484,7 +2487,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         defer arena.deinit();
         const argv = try discover.fixedCliArgv(arena.allocator(), exe, &.{ "serve", "--hostname", "127.0.0.1", "--port", "0" }, &env);
         var child = try std.process.spawn(io, .{
-            .argv = argv,
+            .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv, &env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
             .environ_map = &env,
             .stdin = .ignore,
@@ -3028,7 +3031,7 @@ fn promptRuntimeCardAlloc(
 fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = daemon.runtime_io.io();
 
-    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id, spec.model, spec.effort, spec.permission_mode });
+    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.model, spec.effort, spec.permission_mode });
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
@@ -3093,7 +3096,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         }
 
         var child = try std.process.spawn(io, .{
-            .argv = argv.items,
+            .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv.items, &env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
             .environ_map = &env,
             .stdin = .pipe,
@@ -3297,7 +3300,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     const io = daemon.runtime_io.io();
     const thinking = mapEffortToPiThinking(spec.effort);
 
-    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id, spec.model, thinking });
+    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.model, thinking });
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -3335,7 +3338,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         }
 
         var child = try std.process.spawn(io, .{
-            .argv = argv.items,
+            .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv.items, &env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
             .environ_map = &env,
             .stdin = .pipe,
@@ -3640,6 +3643,13 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         };
         defer a.free(exe);
 
+        // OS sandbox of the agent CLI (Go applySandboxToSpec). Backend "none" keeps the host.
+        var sb = agent_sandbox.prepare(a, daemon, spec.thread_id, rt, exe, spec.cwd);
+        defer sb.deinit();
+        if (sb.warning.len > 0) std.log.warn("sandbox: runtime={s} thread={s}: {s}", .{ rt, spec.thread_id, sb.warning });
+        spec.sandbox = &sb;
+        defer spec.sandbox = null;
+
         // A branch opens a new runtime session; its first prompt carries the copied history.
         // A thread whose native session was evicted gets a checkpoint plus history.
         var user_prompt: ?[]u8 = null;
@@ -3657,6 +3667,10 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         };
 
         const run_err: ?anyerror = blk: {
+            if (sb.err.len > 0) {
+                sink.outcome.error_message = a.dupe(u8, sb.err) catch &.{};
+                break :blk error.SandboxUnavailable;
+            }
             if (std.mem.eql(u8, rt, "codex")) {
                 runCodexLive(a, daemon, spec, exe, &sink, &lock_guard.?) catch |err| break :blk err;
             } else if (std.mem.eql(u8, rt, "agy")) {

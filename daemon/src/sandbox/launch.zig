@@ -85,6 +85,7 @@ pub const Policy = struct {
         if (std.mem.eql(u8, b, "firejail")) return p.firejailArgs(a);
         if (std.mem.eql(u8, b, "systemd-run")) return p.systemdRunArgs(a, env_names);
         if (std.mem.eql(u8, b, "nsjail")) return p.nsjailArgs(a);
+        if (std.mem.eql(u8, b, "landlock")) return p.landlockArgs(a);
         if (isContainer(b)) return p.containerArgs(a, env_names);
         if (std.mem.eql(u8, b, "sandbox-exec")) {
             const out = try a.alloc([]const u8, 3);
@@ -173,6 +174,38 @@ pub const Policy = struct {
         for (env_names) |n| try v.appendSlice(a, &.{ "-E", n });
         try v.append(a, "--");
         return v.items;
+    }
+
+    /// Go landlockArgs: the Kephal binary in its "sandbox-landlock" mode. Deny
+    /// mounts are not passed: Landlock cannot hide a path inside an allowed tree.
+    fn landlockArgs(p: Policy, a: Allocator) ![]const []const u8 {
+        var v: std.ArrayList([]const u8) = .empty;
+        try v.appendSlice(a, &.{ p.exe, landlock_helper_mode });
+        for (p.mounts) |m| switch (m.access) {
+            .rw => try v.appendSlice(a, &.{ "--rw", m.path }),
+            .ro => try v.appendSlice(a, &.{ "--ro", m.path }),
+            .deny => {},
+        };
+        if (p.home.len > 0) try v.appendSlice(a, &.{ "--hide", p.home });
+        if (!p.network) try v.append(a, "--no-net");
+        if (p.cwd.len > 0) try v.appendSlice(a, &.{ "--chdir", p.cwd });
+        try v.append(a, "--");
+        return v.items;
+    }
+
+    /// Go Policy.Signature: a digest of the wrapper argv. Warm process pools use it
+    /// so a process started under one sandbox is never reused under another.
+    pub fn signature(p: Policy, a: Allocator) ![]const u8 {
+        const pre = p.prefix(a, &.{}) catch return "";
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        for (pre, 0..) |s, i| {
+            if (i > 0) h.update("\x00");
+            h.update(s);
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        const hex = std.fmt.bytesToHex(out, .lower);
+        return a.dupe(u8, &hex);
     }
 
     fn nsjailArgs(p: Policy, a: Allocator) ![]const []const u8 {
@@ -300,6 +333,9 @@ pub const Input = struct {
     executables: []const []const u8 = &.{},
     /// PATH entries; those under $HOME are exposed read-only.
     path_dirs: []const []const u8 = &.{},
+    /// Runtime profile dirs or files (Go ProfileEnv / ProfileDirs): writable. The
+    /// targets of symlinks inside a profile dir are exposed too (Go linkTargets).
+    profile_dirs: []const []const u8 = &.{},
     /// Node mounts, relative to the project or absolute.
     node_mounts: []const Bind = &.{},
     extra_binds: []const Bind = &.{},
@@ -357,6 +393,22 @@ pub fn buildPolicy(a: Allocator, in: Input) !?Policy {
         for (subs) |s| {
             const full = try std.fs.path.join(a, &.{ dd, s.name });
             if (existsDir(full)) try ms.add(a, full, s.access, true, s.why);
+        }
+    }
+    // Runtime profiles: writable; their symlink targets are credentials (writable)
+    // or other linked files (read-only).
+    for (in.profile_dirs) |raw| {
+        const v = std.mem.trim(u8, raw, " \t\r\n");
+        if (v.len == 0 or !std.fs.path.isAbsolute(v)) continue;
+        const d = try clean(a, v);
+        if (!existsDir(d)) {
+            if (exists(d)) try ms.add(a, d, .rw, false, "runtime profile");
+            continue;
+        }
+        try ms.add(a, d, .rw, true, "runtime profile");
+        for (try linkTargets(a, d, 3)) |t| {
+            const cred = isCredentialName(std.fs.path.basename(t));
+            try ms.add(a, t, if (cred) .rw else .ro, existsDir(t), if (cred) "agent credentials" else "profile link");
         }
     }
     // Project / worktree.
@@ -475,6 +527,45 @@ fn existsDir(path: []const u8) bool {
 fn exists(path: []const u8) bool {
     std.Io.Dir.cwd().access(io(), path, .{}) catch return false;
     return true;
+}
+
+/// The hidden CLI mode of the Landlock helper (Go LandlockHelperMode).
+pub const landlock_helper_mode = "sandbox-landlock";
+
+/// Files an agent CLI rewrites in place when it refreshes tokens (Go credentialNames).
+const credential_names = [_][]const u8{ ".credentials.json", "auth.json", "mcp-auth.json", "oauth_creds.json", "credentials.json" };
+
+fn isCredentialName(name: []const u8) bool {
+    for (credential_names) |c| if (std.mem.eql(u8, c, name)) return true;
+    return false;
+}
+
+/// Go linkTargets: the resolved targets of symlinks inside dir (at most maxDepth
+/// levels deep) that point outside dir.
+fn linkTargets(a: Allocator, dir: []const u8, max_depth: usize) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    try walkLinks(a, dir, dir, 0, max_depth, &out);
+    return out.items;
+}
+
+fn walkLinks(a: Allocator, root: []const u8, dir: []const u8, level: usize, max_depth: usize, out: *std.ArrayList([]const u8)) !void {
+    var d = std.Io.Dir.cwd().openDir(io(), dir, .{ .iterate = true }) catch return;
+    defer d.close(io());
+    var it = d.iterate();
+    while (it.next(io()) catch null) |ent| {
+        const path = try std.fs.path.join(a, &.{ dir, ent.name });
+        switch (ent.kind) {
+            .directory => if (level + 1 < max_depth) try walkLinks(a, root, path, level + 1, max_depth, out),
+            .sym_link => {
+                const t = std.Io.Dir.cwd().realPathFileAlloc(io(), path, a) catch continue;
+                if (within(t, root)) continue;
+                for (out.items) |x| {
+                    if (std.mem.eql(u8, x, t)) break;
+                } else try out.append(a, t);
+            },
+            else => {},
+        }
+    }
 }
 
 /// Directories that must be visible for `exe` to run when it lives under
@@ -725,9 +816,24 @@ pub const Launch = struct {
     run_dir: []const u8 = "",
     data_dir: []const u8 = "",
     node: ?NodeSandbox = null,
-    /// The Kephal binary, kept runnable for "kephal flow" inside nodes.
+    /// The Kephal binary, kept runnable for "kephal flow" inside nodes. The
+    /// Landlock backend runs its "sandbox-landlock" helper.
     kephal_exe: []const u8 = "",
+    /// More programs that must stay runnable (Go ExtraExes).
+    extra_exes: []const []const u8 = &.{},
+    /// Runtime profile dirs (Go ProfileEnv / ProfileDirs), see Input.profile_dirs.
+    profile_dirs: []const []const u8 = &.{},
+    /// Force the project read-only (Go sandboxLaunch.ReadOnly: read-only subagents).
+    read_only: bool = false,
 };
+
+/// The Kephal binary that runs the Landlock helper: kephal_exe when set, else
+/// this process (the daemon is the kephal binary).
+fn landlockHelperAlloc(a: Allocator, kephal_exe: []const u8) ?[]const u8 {
+    const k = std.mem.trim(u8, kephal_exe, " \t\r\n");
+    if (k.len > 0) return k;
+    return std.process.executablePathAlloc(io(), a) catch null;
+}
 
 fn failed(backend: []const u8, msg: []const u8) Policy {
     return .{ .backend = backend, .err = msg };
@@ -757,15 +863,10 @@ pub fn resolve(a: Allocator, cfg: Config, env: *const discover.Env, l: Launch) !
         d.policy = failed(backend, try std.fmt.allocPrint(a, "backend is not supported on {s} yet", .{@tagName(builtin.os.tag)}));
         return d;
     }
-    // Go runs Landlock through the hidden "kephal sandbox-landlock" helper. This
-    // build has no such helper, so a Landlock launch fails instead of running
-    // without its ruleset.
-    if (std.mem.eql(u8, backend, "landlock")) {
-        d.policy = failed(backend, "the Landlock backend needs the kephal sandbox-landlock helper, which this build does not include; pick another backend in Settings > Sandbox");
-        return d;
-    }
     const dirs = discover.searchDirsAlloc(a, env) catch &.{};
-    const path = (sandbox.resolveBackendPathAlloc(a, backend, cfg.raw, env, dirs) catch null) orelse {
+    // Go runs Landlock through the hidden "kephal sandbox-landlock" helper of the
+    // Kephal binary itself.
+    const path = (if (std.mem.eql(u8, backend, "landlock")) landlockHelperAlloc(a, l.kephal_exe) else sandbox.resolveBackendPathAlloc(a, backend, cfg.raw, env, dirs) catch null) orelse {
         d.policy = failed(backend, "backend executable not found; install it or pick another backend in Settings > Sandbox");
         return d;
     };
@@ -795,8 +896,13 @@ pub fn resolve(a: Allocator, cfg: Config, env: *const discover.Env, l: Launch) !
     if (cfg.override(project)) |ov| if (ov.project_read) {
         in.project_access = .ro;
     };
+    if (l.read_only) in.project_access = .ro;
+    in.profile_dirs = l.profile_dirs;
     var exes: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ l.executable, l.kephal_exe }) |exe_raw| {
+    var exe_list: std.ArrayList([]const u8) = .empty;
+    try exe_list.appendSlice(a, &.{ l.executable, l.kephal_exe });
+    try exe_list.appendSlice(a, l.extra_exes);
+    for (exe_list.items) |exe_raw| {
         const exe = std.mem.trim(u8, exe_raw, " \t\r\n");
         if (exe.len == 0) continue;
         if (std.fs.path.isAbsolute(exe)) {
@@ -1005,8 +1111,13 @@ test "launch: an unusable backend fails closed with a clear message" {
     try std.testing.expect(std.mem.indexOf(u8, missing.policy.?.err, "not found") != null);
     try std.testing.expectError(error.SandboxUnavailable, missing.policy.?.prefix(a, &.{}));
     if (builtin.os.tag == .linux) {
-        const ll = try resolve(a, .{ .backend = "landlock" }, &env, .{ .cwd = "/nonexistent/p", .executable = "/bin/sh" });
-        try std.testing.expect(std.mem.indexOf(u8, ll.policy.?.err, "sandbox-landlock") != null);
+        // Landlock runs through the "sandbox-landlock" helper of the Kephal binary.
+        const ll = try resolve(a, .{ .backend = "landlock" }, &env, .{ .cwd = "/nonexistent/p", .executable = "/bin/sh", .kephal_exe = "/opt/kephal" });
+        try std.testing.expectEqualStrings("", ll.policy.?.err);
+        const lp = try ll.policy.?.prefix(a, &.{});
+        try std.testing.expectEqualStrings("/opt/kephal", lp[0]);
+        try std.testing.expectEqualStrings("sandbox-landlock", lp[1]);
+        try std.testing.expectEqualStrings("--", lp[lp.len - 1]);
     }
     // Isolation state for --require-isolation.
     const iso = try isolation(a, .{}, "/nonexistent/p", "/home/u", &.{node});
