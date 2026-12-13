@@ -30,7 +30,19 @@ pub const methods = [_]rpc.Method{
     .{ .method = "tool.subagent_followup", .handle = subagentFollowup },
     .{ .method = "tool.subagent_cancel", .handle = subagentCancel },
     .{ .method = "tool.dag_node_result", .handle = dagNodeResult },
+    .{ .method = "tool.dag_node_context", .handle = dagNodeContext },
 };
+
+/// MCP bridge (Go toolRPC "tool.dag_node_context"): whether the calling thread runs a
+/// DAG node attempt. The bridge uses it to show dag_node_result and to hide ask_user
+/// and the subagent tools unless the node allows them.
+fn dagNodeContext(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { ThreadID: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try requireThread(p.value.ThreadID);
+    return ctx.subs.dag.nodeToolContextJsonAlloc(ctx.a, p.value.ThreadID);
+}
 
 /// MCP tool dag_node_result (Go toolRPC "tool.dag_node_result"): the agent of a
 /// DAG node reports its selected output port(s), a summary and artifact paths.

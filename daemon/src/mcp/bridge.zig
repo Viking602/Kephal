@@ -102,10 +102,56 @@ pub const Bridge = struct {
     thread_id: []const u8,
     v2_client: ?shared.transport.V2Client = null,
     prefer_v2: bool = true,
+    /// DAG node context of this session, loaded on first use (workspace mode only).
+    dag: DagContext = .{},
 
     pub fn deinit(self: *Bridge) void {
         if (self.v2_client) |*c| c.close();
         self.v2_client = null;
+        if (self.dag.ports_note.len > 0) self.allocator.free(self.dag.ports_note);
+        self.dag.ports_note = &.{};
+    }
+
+    /// Go fetchDAGNodeToolContext: ask the daemon once whether this session runs a DAG
+    /// node attempt. A failed call counts as "not bound", as in Go.
+    fn dagContext(self: *Bridge) *const DagContext {
+        if (self.dag.loaded) return &self.dag;
+        self.dag.loaded = true;
+        if (self.mode != .workspace or self.thread_id.len == 0) return &self.dag;
+        const a = self.allocator;
+        var pb: shared.json_raw.RawBuilder = .{};
+        defer pb.deinit(a);
+        var f = true;
+        pb.beginObject(a) catch return &self.dag;
+        pb.fieldString(a, &f, "Token", self.token) catch return &self.dag;
+        pb.fieldString(a, &f, "ThreadID", self.thread_id) catch return &self.dag;
+        pb.endObject(a) catch return &self.dag;
+        const body = self.callDaemon("tool.dag_node_context", pb.bytes(), 3000) catch return &self.dag;
+        defer a.free(body);
+        const P = struct { bound: bool = false, outputs: []const []const u8 = &.{}, allow_subagents: bool = false, allow_ask_user: bool = false };
+        const p = std.json.parseFromSlice(P, a, body, .{ .ignore_unknown_fields = true }) catch return &self.dag;
+        defer p.deinit();
+        self.dag.bound = p.value.bound;
+        self.dag.allow_subagents = p.value.allow_subagents;
+        self.dag.allow_ask_user = p.value.allow_ask_user;
+        if (p.value.bound and p.value.outputs.len > 0) {
+            const joined = std.mem.join(a, ", ", p.value.outputs) catch return &self.dag;
+            defer a.free(joined);
+            self.dag.ports_note = std.fmt.allocPrint(a, " Valid output ports: {s}.", .{joined}) catch &.{};
+        }
+        return &self.dag;
+    }
+
+    /// Go newWorkspaceMCPServer: dag_node_result only inside a DAG node attempt; there,
+    /// ask_user and the subagent tools only when the node allows them.
+    fn toolVisible(self: *Bridge, name: []const u8) bool {
+        if (self.mode != .workspace) return true;
+        const dc = self.dagContext();
+        if (std.mem.eql(u8, name, "dag_node_result")) return dc.bound;
+        if (!dc.bound) return true;
+        if (std.mem.eql(u8, name, "ask_user")) return dc.allow_ask_user;
+        for (subagent_tool_names) |n| if (std.mem.eql(u8, name, n)) return dc.allow_subagents;
+        return true;
     }
 
     fn callDaemon(self: *Bridge, method: []const u8, params_json: []const u8, timeout_ms: u32) ![]u8 {
@@ -182,11 +228,17 @@ pub const Bridge = struct {
             try rb.appendRaw(self.allocator, "{\"tools\":[");
             var tf = true;
             for (toolsForMode(self.mode)) |tool| {
+                if (!self.toolVisible(tool.name)) continue;
                 if (!tf) try rb.appendByte(self.allocator, ',') else tf = false;
                 var of = true;
                 try rb.beginObject(self.allocator);
                 try rb.fieldString(self.allocator, &of, "name", tool.name);
-                try rb.fieldString(self.allocator, &of, "description", tool.description);
+                const desc = if (std.mem.eql(u8, tool.name, "dag_node_result") and self.dag.ports_note.len > 0)
+                    try std.mem.concat(self.allocator, u8, &.{ tool.description, self.dag.ports_note })
+                else
+                    null;
+                defer if (desc) |s| self.allocator.free(s);
+                try rb.fieldString(self.allocator, &of, "description", desc orelse tool.description);
                 try rb.fieldRaw(self.allocator, &of, "inputSchema", tool.input_schema);
                 if (tool.read_only) {
                     try rb.fieldRaw(self.allocator, &of, "annotations", "{\"readOnlyHint\":true}");
@@ -197,7 +249,7 @@ pub const Bridge = struct {
         } else if (std.mem.eql(u8, method, "tools/call")) {
             const params_obj = if (obj.get("params")) |pv| (if (pv == .object) pv.object else null) else null;
             const tool_name = if (params_obj) |po| (if (po.get("name")) |nv| (if (nv == .string) nv.string else "") else "") else "";
-            const spec = findTool(self.mode, tool_name);
+            const spec = if (self.toolVisible(tool_name)) findTool(self.mode, tool_name) else null;
             if (spec == null) {
                 try rb.fieldRaw(self.allocator, &first, "error", "{\"code\":-32602,\"message\":\"unknown tool\"}");
             } else {
@@ -253,6 +305,19 @@ pub const Bridge = struct {
         return try self.allocator.dupe(u8, rb.bytes());
     }
 };
+
+/// DAG node tool context (Go app.DAGNodeToolContext) as the bridge keeps it.
+const DagContext = struct {
+    loaded: bool = false,
+    bound: bool = false,
+    allow_subagents: bool = false,
+    allow_ask_user: bool = false,
+    /// " Valid output ports: a, b." for the dag_node_result description, or "". Owned.
+    ports_note: []u8 = &.{},
+};
+
+/// Go addSubagentTools: the tools a DAG node gets only with allow_subagents.
+const subagent_tool_names = [_][]const u8{ "list_agents", "delegate_task", "subagent_wait", "subagent_status", "subagent_followup", "subagent_cancel" };
 
 fn findTool(mode: Mode, name: []const u8) ?ToolSpec {
     for (toolsForMode(mode)) |t| {
@@ -319,13 +384,20 @@ test "MCP bridge handles initialize, ping, tools/list, and tools/call over persi
             defer conn.close(alloc);
             const sniff = conn.sniffPrefix() catch return;
             if (sniff.version != .v2) return;
-            const f = conn.readV2FrameWithPrefix(alloc, sniff.first4) catch return;
-            const req = shared.frame.V2Request.decode(f.body) catch return;
-            const resp = if (std.mem.eql(u8, req.method, "tool.thread_list"))
-                "{\"threads\":[{\"id\":\"t1\"}]}"
-            else
-                "{}";
-            conn.writeV2Frame(alloc, .{ .kind = .res_ok, .codec = .json, .stream_id = f.header.stream_id, .body_len = 0 }, resp) catch return;
+            var first4: ?[4]u8 = sniff.first4;
+            // Serve requests until the bridge closes the connection.
+            while (true) {
+                const f = conn.readV2FrameWithPrefix(alloc, first4) catch return;
+                first4 = null;
+                const req = shared.frame.V2Request.decode(f.body) catch return;
+                const resp = if (std.mem.eql(u8, req.method, "tool.thread_list"))
+                    "{\"threads\":[{\"id\":\"t1\"}]}"
+                else if (std.mem.eql(u8, req.method, "tool.dag_node_context"))
+                    "{\"bound\":true,\"dag_run_id\":\"r1\",\"node_id\":\"n1\",\"attempt\":1,\"outputs\":[\"pass\",\"fail\"],\"allow_subagents\":false,\"allow_ask_user\":true}"
+                else
+                    "{}";
+                conn.writeV2Frame(alloc, .{ .kind = .res_ok, .codec = .json, .stream_id = f.header.stream_id, .body_len = 0 }, resp) catch return;
+            }
         }
     };
 
@@ -347,7 +419,17 @@ test "MCP bridge handles initialize, ping, tools/list, and tools/call over persi
 
         const list_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
         defer a.free(list_resp);
-        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"delegate_task\"") != null);
+        // A DAG node session: dag_node_result names the ports; subagents stay hidden
+        // because the node does not allow them; ask_user stays because it does.
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"dag_node_result\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "Valid output ports: pass, fail.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"ask_user\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"delegate_task\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"subagent_wait\"") == null);
+
+        const hidden_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"delegate_task\",\"arguments\":{}}}")).?;
+        defer a.free(hidden_resp);
+        try std.testing.expect(std.mem.indexOf(u8, hidden_resp, "unknown tool") != null);
 
         const call_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"thread_list\",\"arguments\":{}}}")).?;
         defer a.free(call_resp);
@@ -357,4 +439,25 @@ test "MCP bridge handles initialize, ping, tools/list, and tools/call over persi
         try std.testing.expectEqual(@as(?[]u8, null), try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"));
     }
     t.join();
+}
+
+test "MCP bridge outside a DAG node hides dag_node_result and keeps ask_user and subagents" {
+    const a = std.testing.allocator;
+    // No ThreadID: the bridge does not ask the daemon and treats the session as unbound.
+    var bridge: Bridge = .{
+        .allocator = a,
+        .mode = .workspace,
+        .data_dir = "/nonexistent-kephal-bridge-test",
+        .token = "012345678901234567890123456789012345678901234",
+        .thread_id = "",
+    };
+    defer bridge.deinit();
+    const list_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).?;
+    defer a.free(list_resp);
+    try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"dag_node_result\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"ask_user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"delegate_task\"") != null);
+    const call_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"dag_node_result\",\"arguments\":{}}}")).?;
+    defer a.free(call_resp);
+    try std.testing.expect(std.mem.indexOf(u8, call_resp, "unknown tool") != null);
 }
