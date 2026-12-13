@@ -1917,3 +1917,14 @@ test "SPAKE2 P-256 agreement, E2EE records, WS frames and QR SVG" {
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, raw);
 }
 
+test {
+    _ = @import("mux.zig");
+    _ = @import("pipe.zig");
+    _ = @import("http1.zig");
+    _ = @import("e2ee.zig");
+    _ = @import("peerstore.zig");
+    _ = @import("pairing.zig");
+    _ = @import("host.zig");
+    _ = @import("client.zig");
+    _ = @import("wire_test.zig");
+}

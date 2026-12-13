@@ -124,7 +124,7 @@ pub const zstd = struct {
 pub const qr = struct {
     const buffer_len_max: usize = 3918;
     const Ecc = enum(c_int) { low = 0, medium = 1, quartile = 2, high = 3 };
-    const Mask = enum(c_int) { auto = -1 };
+    const Mask = enum(c_int) { auto = -1, m0 = 0 };
 
     extern "c" fn qrcodegen_encodeText(
         text: [*:0]const u8,
@@ -138,6 +138,38 @@ pub const qr = struct {
     ) bool;
     extern "c" fn qrcodegen_getSize(qrcode: [*]const u8) c_int;
     extern "c" fn qrcodegen_getModule(qrcode: [*]const u8, x: c_int, y: c_int) bool;
+
+    /// Render the UTF-8 half-block terminal art of Go `relay.RenderQRTerminal`.
+    /// Go (rsc.io/qr) encodes the whole text in one mode at the smallest version,
+    /// level M, mask 0, without ECC boost; the same options here give the same symbol.
+    pub fn renderTerminalAlloc(a: Allocator, text: []const u8) ![]u8 {
+        const z = try a.dupeSentinel(u8, text, 0);
+        defer a.free(z);
+        var tmp: [buffer_len_max]u8 = undefined;
+        var code: [buffer_len_max]u8 = undefined;
+        if (!qrcodegen_encodeText(z.ptr, &tmp, &code, .medium, 1, 40, .m0, false)) return error.QrEncodeFailed;
+        const size: usize = @intCast(qrcodegen_getSize(&code));
+        const quiet: usize = 2;
+        const dim = size + quiet * 2;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        var y: usize = 0;
+        while (y < dim) : (y += 2) {
+            for (0..dim) |x| {
+                const top = qrDark(&code, size, x, y, quiet);
+                const bot = y + 1 < dim and qrDark(&code, size, x, y + 1, quiet);
+                const glyph: []const u8 = if (top and bot) " " else if (top) "\u{2584}" else if (bot) "\u{2580}" else "\u{2588}";
+                try out.appendSlice(a, glyph);
+            }
+            try out.append(a, '\n');
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    fn qrDark(code: []const u8, size: usize, x: usize, y: usize, quiet: usize) bool {
+        if (x < quiet or y < quiet or x - quiet >= size or y - quiet >= size) return false;
+        return qrcodegen_getModule(code.ptr, @intCast(x - quiet), @intCast(y - quiet));
+    }
 
     /// Render a standalone SVG string matching `relay.RenderQRSVG`.
     pub fn renderSvgAlloc(a: Allocator, text: []const u8, border: usize) ![]u8 {
