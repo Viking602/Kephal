@@ -141,6 +141,11 @@ const Fixture = struct {
                 e.id = v.request_id;
                 e.number = @intFromBool(v.allow);
             },
+            .browser_context_menu => |v| {
+                e.id = v.menu_id;
+                e.number = @intCast(v.tab_id);
+                e.copy(v.action);
+            },
             .terminal_resize => |v| {
                 e.x = @floatFromInt(v.cols);
                 e.y = @floatFromInt(v.rows);
@@ -1789,4 +1794,91 @@ test "Runs panel check bar sends run.check for the active session (Go checkBar)"
     f.state.check_task_session = true;
     try f.t.frame();
     try std.testing.expectError(error.MissingRegion, f.region(ws.run_check_input_id));
+}
+
+fn countTag(f: *Fixture, tag: Tag) usize {
+    var n: usize = 0;
+    for (f.events.items) |e| {
+        if (e.tag == tag) n += 1;
+    }
+    return n;
+}
+
+test "browser page menu answers the engine once with the chosen command or dismiss (Go finishBrowserContextMenu)" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    var tab: shm.BrowserTabRecord = .{
+        .snapshot = .{ .tab_id = 7, .url = "https://a.example/", .title = "A", .can_go_back = true },
+        .context_menu = .{ .id = 5, .x = 10, .y = 20, .link = "https://b.example/x" },
+    };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 7;
+    try bf.t.frame();
+    try bf.t.advance(200);
+    // A link menu: open link, copy link, save link, inspect.
+    try bf.click(w.childId(browser.ctx_menu_id, 0));
+    const open = try bf.last(.browser_context_menu);
+    try strings("open_link", open.text());
+    try eq(@as(u64, 5), open.id);
+    try eq(@as(i64, 7), open.number);
+    // The daemon keeps the menu until it handles the reply: no second answer.
+    try bf.t.frame();
+    try bf.t.advance(200);
+    try eq(@as(usize, 1), countTag(bf, .browser_context_menu));
+
+    // An edit field menu closed with Escape is dismissed once.
+    tab.context_menu = .{ .id = 6, .x = 4, .y = 4, .edit = true, .edit_flags = 1 << 4 };
+    try bf.t.frame();
+    try bf.t.advance(200);
+    try std.testing.expect(!(try bf.region(w.childId(browser.ctx_menu_id, 4))).isEmpty());
+    try bf.t.keyDown(.escape, .{});
+    try bf.t.frame();
+    try bf.t.advance(200);
+    const dismissed = try bf.last(.browser_context_menu);
+    try strings("dismiss", dismissed.text());
+    try eq(@as(u64, 6), dismissed.id);
+    try eq(@as(usize, 2), countTag(bf, .browser_context_menu));
+
+    // A page menu without link, image or text shows the page group. Back
+    // dismisses the menu, then goes back.
+    tab.context_menu = .{ .id = 7, .x = 30, .y = 30 };
+    try bf.t.frame();
+    try bf.t.advance(200);
+    bf.events.clearRetainingCapacity();
+    try bf.click(w.childId(browser.ctx_menu_id, 0));
+    try eq(@as(usize, 2), bf.events.items.len);
+    try eq(Tag.browser_context_menu, bf.events.items[0].tag);
+    try strings("dismiss", bf.events.items[0].text());
+    try eq(@as(u64, 7), bf.events.items[0].id);
+    try eq(Tag.browser_back, bf.events.items[1].tag);
+
+    // The engine closed the menu (no state): the GUI closes it without a reply.
+    tab.context_menu = .{ .id = 8, .x = 30, .y = 30 };
+    try bf.t.frame();
+    try bf.t.advance(200);
+    bf.events.clearRetainingCapacity();
+    tab.context_menu = null;
+    try bf.t.frame();
+    try bf.t.advance(200);
+    try eq(@as(usize, 0), countTag(bf, .browser_context_menu));
+}
+
+test "page menu rows follow the Go groups and edit flags" {
+    var buf: [16]browser.MenuRow = undefined;
+    const link = browser.pageMenuRows(&buf, .en, .{ .id = 1, .link = "https://x.example/a", .image = "data:image/png;base64,AA" }, .{}, true);
+    try eq(@as(usize, 4), link.len);
+    try strings("Open link in new tab", link[0].label);
+    try strings("Inspect element", link[3].label);
+    try expect(link[3].separator_before);
+    const edit = browser.pageMenuRows(&buf, .en, .{ .id = 2, .edit = true, .text = "sel", .edit_flags = (1 << 3) | (1 << 2) }, .{}, true);
+    try eq(@as(usize, 7), edit.len);
+    try expect(!edit[0].enabled and edit[2].enabled and edit[3].enabled and !edit[4].enabled);
+    const page = browser.pageMenuRows(&buf, .en, .{ .id = 3 }, .{ .can_go_forward = true }, false);
+    try eq(@as(usize, 6), page.len);
+    try expect(!page[0].enabled and page[1].enabled and !page[3].enabled);
+    try expect(browser.isWebDestination("HTTPS://ok.example"));
+    try expect(!browser.isWebDestination("https://user@host.example/"));
+    try expect(!browser.isWebDestination("javascript:alert(1)"));
 }

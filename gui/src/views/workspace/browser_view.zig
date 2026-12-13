@@ -175,6 +175,9 @@ pub const State = struct {
     ctx_menu_anchor: Rect = .{},
     ctx_menu_link: []const u8 = "",
     handled_ctx_menu_id: u64 = 0,
+    /// The engine page menu that the GUI shows and has not answered, or 0.
+    ctx_menu_engine_id: u64 = 0,
+    ctx_menu_tab: u64 = 0,
     dismissed_downloads_strip: bool = false,
     caches: std.ArrayList(TabCache) = .empty,
     scratch: std.ArrayList(u8) = .empty,
@@ -1149,18 +1152,174 @@ fn drawPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     }
 }
 
+/// One row of the page menu (Go browserPageContextMenu menuAction).
+pub const MenuRow = struct {
+    label: []const u8,
+    shortcut: []const u8 = "",
+    enabled: bool = true,
+    separator_before: bool = false,
+    act: union(enum) {
+        /// browser.context_menu command (Go cmdItem).
+        command: []const u8,
+        /// Copy to the clipboard, then dismiss (Go copyItem).
+        copy: []const u8,
+        back,
+        forward,
+        reload,
+        print,
+        save_pdf,
+    },
+};
+
+/// Bits of cef_context_menu_edit_state_flags_t (Go canUndo .. canSelectAll).
+const edit_can_undo: u32 = 1 << 0;
+const edit_can_redo: u32 = 1 << 1;
+const edit_can_cut: u32 = 1 << 2;
+const edit_can_copy: u32 = 1 << 3;
+const edit_can_paste: u32 = 1 << 4;
+const edit_can_select_all: u32 = 1 << 6;
+
+/// True for a credential-free HTTP(S) URL with a host (Go policy.DestinationOrigin).
+pub fn isWebDestination(raw: []const u8) bool {
+    const u = std.mem.trim(u8, raw, " \t\r\n");
+    const rest = if (std.ascii.startsWithIgnoreCase(u, "https://")) u[8..] else if (std.ascii.startsWithIgnoreCase(u, "http://")) u[7..] else return false;
+    const end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const host = rest[0..end];
+    return host.len > 0 and std.mem.indexOfScalar(u8, host, '@') == null and std.mem.indexOfAny(u8, host, " \t\\") == null;
+}
+
+/// The page menu rows of an engine menu, in the Go order: link, image, edit
+/// or copy, the page group when none of these applies, and Inspect element.
+pub fn pageMenuRows(buf: []MenuRow, lang: ws.Language, cm: shm.BrowserContextMenu, t: shm.BrowserTab, cef: bool) []MenuRow {
+    var n: usize = 0;
+    var group_start = true;
+    const Add = struct {
+        fn row(b: []MenuRow, i: *usize, start: *bool, r: MenuRow) void {
+            if (i.* >= b.len) return;
+            var v = r;
+            v.separator_before = start.* and i.* > 0;
+            start.* = false;
+            b[i.*] = v;
+            i.* += 1;
+        }
+    };
+    if (isWebDestination(cm.link)) {
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Open link in new tab", "在新标签页打开链接"), .act = .{ .command = "open_link" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy link", "复制链接"), .act = .{ .copy = cm.link } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save link as…", "链接另存为…"), .act = .{ .command = "save_link" } });
+        group_start = true;
+    }
+    if (isWebDestination(cm.image)) {
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Open image in new tab", "在新标签页打开图片"), .act = .{ .command = "open_image" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy image address", "复制图片地址"), .act = .{ .copy = cm.image } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save image as…", "图片另存为…"), .act = .{ .command = "save_image" } });
+        group_start = true;
+    }
+    if (cm.edit) {
+        const flags = cm.edit_flags;
+        const can = struct {
+            fn f(fl: ?u32, bit: u32) bool {
+                return if (fl) |v| v & bit != 0 else true;
+            }
+        }.f;
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Undo", "撤销"), .shortcut = "Ctrl+Z", .enabled = can(flags, edit_can_undo), .act = .{ .command = "undo" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Redo", "重做"), .shortcut = "Ctrl+Shift+Z", .enabled = can(flags, edit_can_redo), .act = .{ .command = "redo" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Cut", "剪切"), .shortcut = "Ctrl+X", .enabled = can(flags, edit_can_cut) and cm.text.len > 0, .act = .{ .command = "cut" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy", "复制"), .shortcut = "Ctrl+C", .enabled = can(flags, edit_can_copy) and cm.text.len > 0, .act = .{ .copy = cm.text } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Paste", "粘贴"), .shortcut = "Ctrl+V", .enabled = can(flags, edit_can_paste), .act = .{ .command = "paste" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Select all", "全选"), .shortcut = "Ctrl+A", .enabled = can(flags, edit_can_select_all), .act = .{ .command = "selectAll" } });
+        group_start = true;
+    } else if (cm.text.len > 0) {
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy", "复制"), .shortcut = "Ctrl+C", .act = .{ .copy = cm.text } });
+        group_start = true;
+    }
+    if (n == 0) {
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Back", "后退"), .enabled = t.can_go_back, .act = .back });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Forward", "前进"), .enabled = t.can_go_forward, .act = .forward });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Reload", "重新加载"), .shortcut = "Ctrl+R", .act = .reload });
+        group_start = true;
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Print page", "打印页面"), .shortcut = "Ctrl+P", .enabled = cef, .act = .print });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save page as PDF", "将页面另存为 PDF"), .act = .save_pdf });
+        group_start = true;
+    }
+    Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Inspect element", "检查元素"), .act = .{ .command = "inspect" } });
+    return buf[0..n];
+}
+
+fn copyText(c: *C, text: []const u8) void {
+    if (c.clipboard) |cb| {
+        cb.write(cb.context, text) catch {};
+    } else if (c.window) |win| {
+        win.clipboardWrite(text) catch {};
+    }
+}
+
+/// Tells the engine once that the open page menu closed (Go
+/// finishBrowserContextMenu): with the chosen command, or "dismiss".
+fn finishPageMenu(s: *State, sink: Sink, action: []const u8) void {
+    if (s.ctx_menu_engine_id == 0) return;
+    sink.emit(.{ .browser_context_menu = .{ .tab_id = s.ctx_menu_tab, .menu_id = s.ctx_menu_engine_id, .action = action } });
+    s.ctx_menu_engine_id = 0;
+}
+
+/// Dismisses the page menu, then runs a GUI action (Go navigate and print).
+fn pageMenuThen(s: *State, sink: Sink, action: ws.WorkspaceAction) void {
+    finishPageMenu(s, sink, "dismiss");
+    sink.emit(action);
+}
+
 fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
-    if (tab.context_menu) |cm| {
-        if (cm.id != 0 and cm.id != s.handled_ctx_menu_id) {
+    const t = tab.snapshot;
+    // The menu of another tab, or a menu the engine closed, ends here.
+    if (s.ctx_menu_engine_id != 0 and s.ctx_menu_tab != t.tab_id) {
+        finishPageMenu(s, sink, "dismiss");
+        s.ctx_menu_open = false;
+    }
+    const engine_menu: ?shm.BrowserContextMenu = if (tab.context_menu) |cm| (if (cm.id != 0) cm else null) else null;
+    if (s.ctx_menu_engine_id != 0 and (engine_menu == null or engine_menu.?.id != s.ctx_menu_engine_id)) {
+        s.ctx_menu_engine_id = 0;
+        s.ctx_menu_open = false;
+    }
+    var opened_now = false;
+    if (engine_menu) |cm| {
+        if (cm.id != s.handled_ctx_menu_id) {
+            finishPageMenu(s, sink, "dismiss");
             s.handled_ctx_menu_id = cm.id;
+            s.ctx_menu_engine_id = cm.id;
+            s.ctx_menu_tab = t.tab_id;
             s.ctx_menu_anchor = rect(s.viewport.x + @as(f32, @floatFromInt(cm.x)), s.viewport.y + @as(f32, @floatFromInt(cm.y)), 1, 1);
             s.ctx_menu_link = cm.link;
             s.ctx_menu_open = true;
+            opened_now = true;
         }
     }
-    if (!s.ctx_menu_open and !w.popoverMounted(c, ctx_menu_id)) return;
+    if (!s.ctx_menu_open and !w.popoverMounted(c, ctx_menu_id)) {
+        finishPageMenu(s, sink, "dismiss");
+        return;
+    }
     const lang = s.language;
-    const t = tab.snapshot;
+    if (s.ctx_menu_engine_id != 0) {
+        var buf: [16]MenuRow = undefined;
+        const rows = pageMenuRows(&buf, lang, engine_menu.?, t, s.engine.cef);
+        var items: [16]w.RichMenuItem = undefined;
+        for (rows, 0..) |r, i| items[i] = .{ .label = r.label, .shortcut = r.shortcut, .enabled = r.enabled, .separator_before = r.separator_before };
+        const pick = try w.richContextMenu(c, ctx_menu_id, s.ctx_menu_anchor, items[0..rows.len], &s.ctx_menu_open, .{ .min_width = 236, .opened_this_frame = opened_now });
+        if (pick.changed and pick.index < rows.len) switch (rows[pick.index].act) {
+            .command => |cmd| finishPageMenu(s, sink, cmd),
+            .copy => |text| {
+                copyText(c, text);
+                finishPageMenu(s, sink, "dismiss");
+            },
+            .back => pageMenuThen(s, sink, .{ .browser_back = t.tab_id }),
+            .forward => pageMenuThen(s, sink, .{ .browser_forward = t.tab_id }),
+            .reload => pageMenuThen(s, sink, .{ .browser_reload = t.tab_id }),
+            .print => pageMenuThen(s, sink, .{ .browser_command = .{ .tab_id = t.tab_id, .command = .print } }),
+            .save_pdf => pageMenuThen(s, sink, .{ .browser_command = .{ .tab_id = t.tab_id, .command = .save_pdf } }),
+        };
+        if (!s.ctx_menu_open) finishPageMenu(s, sink, "dismiss");
+        return;
+    }
+    // The menu that the GUI opens before the engine reports one.
     const base_labels = [_][]const u8{
         tr(lang, "Back", "后退"),
         tr(lang, "Forward", "前进"),
@@ -1175,13 +1334,7 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
             0 => sink.emit(.{ .browser_back = t.tab_id }),
             1 => sink.emit(.{ .browser_forward = t.tab_id }),
             2 => sink.emit(.{ .browser_reload = t.tab_id }),
-            3 => {
-                if (c.clipboard) |cb| {
-                    cb.write(cb.context, t.url) catch {};
-                } else if (c.window) |win| {
-                    win.clipboardWrite(t.url) catch {};
-                }
-            },
+            3 => copyText(c, t.url),
             4 => sink.emit(.{ .browser_command = .{ .tab_id = t.tab_id, .command = .open_external, .url = t.url } }),
             5 => sink.emit(.{ .browser_command = .{ .tab_id = t.tab_id, .command = .devtools } }),
             else => {},

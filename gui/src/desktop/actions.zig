@@ -1390,6 +1390,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .browser_dialog_reply => |v| try d.rpc("browser.dialog", .{ .tab_id = v.tab_id, .id = v.dialog_id, .accept = v.accept, .text = v.text }),
         .browser_permission_reply => |v| try d.rpc("browser.permission", .{ .tab_id = v.tab_id, .id = v.request_id, .allow = v.allow, .persist = v.persist }),
+        .browser_context_menu => |v| try d.rpc("browser.context_menu", .{ .tab_id = v.tab_id, .id = v.menu_id, .action = v.action }),
         .browser_pointer, .browser_wheel, .browser_key, .browser_frame_read, .browser_resize => try data.surfaceAction(d, a),
     }
 }

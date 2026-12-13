@@ -346,6 +346,8 @@ test "bound Tern, GitHub issue and media permission controls enqueue the daemon 
     _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 203, .allow = true, .persist = true });
     d.pane.sink.emit(.{ .browser_permission_reply = .{ .tab_id = 7, .request_id = 204, .allow = true } });
     _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 204, .allow = true, .persist = false });
+    d.pane.sink.emit(.{ .browser_context_menu = .{ .tab_id = 7, .menu_id = 31, .action = "dismiss" } });
+    _ = try expectRequest(&d, "browser.context_menu", .{ .tab_id = 7, .id = 31, .action = "dismiss" });
 }
 
 test "GitHub list replies keep the gh AuthError for the panel and clear it when gh works" {

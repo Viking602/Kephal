@@ -153,6 +153,13 @@ pub const BrowserDialogReply = struct {
     accept: bool,
     text: []const u8 = "",
 };
+/// Answer of the open page menu (Go "browser.context_menu"): a menu command
+/// or "dismiss".
+pub const BrowserContextMenuReply = struct {
+    tab_id: u64,
+    menu_id: u64,
+    action: []const u8,
+};
 pub const BrowserPermissionReply = struct {
     tab_id: u64,
     request_id: u64,
@@ -244,6 +251,7 @@ pub const WorkspaceAction = union(enum) {
     browser_command: BrowserCommand,
     browser_dialog_reply: BrowserDialogReply,
     browser_permission_reply: BrowserPermissionReply,
+    browser_context_menu: BrowserContextMenuReply,
 };
 
 /// Called synchronously on the UI thread. Copy borrowed slices before queuing
