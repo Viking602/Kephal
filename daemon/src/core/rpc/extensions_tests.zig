@@ -131,6 +131,57 @@ test "extensions.plugin.install_pi and update_pi store the plugin in extension s
     try std.testing.expectError(error.PiPluginIncompatible, env.d.dispatchRpc("extensions.plugin.install_pi", "", "{\"spec\":\"npm:claude-bridge\"}", false));
 }
 
+test "extensions.plugin.delete runs pi remove and deletes the package folder in pi-store" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const fake = try pi_tests.FakeRegistry.start(a);
+    defer fake.stop(a);
+    var env = try Env.create(a, "/tmp/kephal-ext-delete");
+    defer env.destroy();
+
+    const pi_exe = "/tmp/kephal-ext-delete-pi";
+    {
+        var f = try std.Io.Dir.cwd().createFile(io(), pi_exe, .{});
+        defer f.close(io());
+        try f.writeStreamingAll(io(), pi_tests.fake_pi_script);
+        try f.setPermissions(io(), .executable_file);
+    }
+    defer std.Io.Dir.cwd().deleteFile(io(), pi_exe) catch {};
+    try env.setSettings("{\"settings\":{\"runtimes\":{\"pi\":{\"executable\":\"" ++ pi_exe ++ "\"}}}}");
+
+    const st = try env.call("extensions.plugin.install_pi", "{\"spec\":\"npm:demo-ext\"}");
+    defer st.deinit();
+    const managed = st.value.object.get("settings").?.object.get("managed_plugins").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), managed.len);
+    const pkg_dir = try a.dupe(u8, str(managed[0], "path"));
+    defer a.free(pkg_dir);
+    try std.testing.expect(std.mem.startsWith(u8, pkg_dir, "/tmp/kephal-ext-delete/extensions/pi-store/"));
+    _ = try std.Io.Dir.cwd().statFile(io(), pkg_dir, .{});
+
+    try std.testing.expectError(error.InvalidParams, env.d.dispatchRpc("extensions.plugin.delete", "", "{}", false));
+
+    // The GUI sends the managed key: "managed-plugin:<id>".
+    const del = try env.call("extensions.plugin.delete", "{\"key\":\"managed-plugin:demo-ext\"}");
+    defer del.deinit();
+    try std.testing.expectEqual(@as(usize, 0), managedCount(del.value));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io(), pkg_dir, .{}));
+
+    const log = try std.Io.Dir.cwd().readFileAlloc(io(), "/tmp/kephal-ext-delete/extensions/pi-store/calls.log", a, .limited(4096));
+    defer a.free(log);
+    try std.testing.expectEqualStrings("install npm:demo-ext\nremove npm:demo-ext\n", log);
+
+    // The removal survives a reload from disk.
+    const got = try env.call("extensions.get", "{}");
+    defer got.deinit();
+    try std.testing.expectEqual(@as(usize, 0), managedCount(got.value));
+}
+
+/// The settings omit an empty managed_plugins list.
+fn managedCount(state: std.json.Value) usize {
+    const list = state.object.get("settings").?.object.get("managed_plugins") orelse return 0;
+    return list.array.items.len;
+}
+
 const fake_mcp_server =
     \\#!/bin/sh
     \\while IFS= read -r line; do

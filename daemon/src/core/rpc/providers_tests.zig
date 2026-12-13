@@ -222,3 +222,65 @@ test "providers.detect_magpie syncs the local gateway models into settings" {
     defer again.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, again.body, "\"synced\":false") != null);
 }
+
+test "Magpie auto-sync runs at daemon start and on forced runtime probes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const prov = @import("providers.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    const subs = try Subsystems.init(a, "0.2.0-zig", dir, "", &d.store);
+    defer subs.deinit();
+    subs.attach(d);
+    var fake: Fake = .{};
+    const srv = try http.LoopbackServer.start(std.heap.c_allocator, &fake, Fake.handle);
+    defer srv.stop();
+    const addr = try std.fmt.allocPrintSentinel(a, "127.0.0.1:{d}", .{srv.port}, 0);
+    defer a.free(addr);
+    _ = setenv("MAGPIE_ADDR", addr.ptr, 1);
+    defer _ = unsetenv("MAGPIE_ADDR");
+
+    // Off in tests by default: daemon start does nothing.
+    try std.testing.expect(prov.startStartupSync(d) == null);
+    prov.auto_sync_enabled = true;
+    defer prov.auto_sync_enabled = false;
+
+    const T = struct {
+        fn hasMagpie(dd: *Daemon) bool {
+            const tio = std.Io.Threaded.global_single_threaded.io();
+            dd.actor_mu.lockUncancelable(tio);
+            defer dd.actor_mu.unlock(tio);
+            return std.mem.indexOf(u8, dd.settings_json, "Magpie (Local Gateway)") != null;
+        }
+        fn clear(dd: *Daemon, al: Allocator) !void {
+            const r = try dd.dispatchRpc("settings.save", "", "{\"model_providers\":[]}", false);
+            r.deinit(al);
+        }
+    };
+
+    // 1. Daemon start: one background sync adds the gateway provider.
+    const th = prov.startStartupSync(d) orelse return error.TestUnexpectedResult;
+    th.join();
+    try std.testing.expect(T.hasMagpie(d));
+
+    // 2. A non-forced sync inside the cooldown does nothing.
+    try T.clear(d, a);
+    try std.testing.expect(!T.hasMagpie(d));
+    try std.testing.expect(!prov.syncLocalMagpie(d, false));
+    try std.testing.expect(!T.hasMagpie(d));
+
+    // 3. A forced probe of a runtime that cannot use Magpie does not sync.
+    try std.testing.expect(!prov.syncOnForcedProbe(d, "opencode"));
+    try std.testing.expect(!T.hasMagpie(d));
+
+    // 4. A forced probe through the RPC syncs again, also inside the cooldown.
+    const r = try d.dispatchRpc("probe", "", "{\"Runtime\":\"dim\",\"Force\":true}", false);
+    r.deinit(a);
+    try std.testing.expect(T.hasMagpie(d));
+}
+

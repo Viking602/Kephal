@@ -526,8 +526,9 @@ pub fn runEphemeralTitleTurnAlloc(
     model: []const u8,
     cwd: []const u8,
     prompt: []const u8,
+    data_dir: []const u8,
 ) ![]u8 {
-    return runEphemeralTurnAlloc(a, probe_json, runtime_id, model, cwd, prompt, .{});
+    return runEphemeralTurnAlloc(a, probe_json, runtime_id, model, cwd, prompt, .{ .data_dir = data_dir });
 }
 
 /// Options for a read-only ephemeral CLI turn. The defaults are the title role.
@@ -535,6 +536,9 @@ pub const EphemeralOpts = struct {
     timeout_ms: i64 = title_gen_timeout_ms,
     /// Codex only: developer instructions of the ephemeral thread.
     instructions: []const u8 = title_gen_developer_instructions,
+    /// Daemon data dir. OpenCode reads its runtime profile (OAuth, config) from
+    /// `<data_dir>/runtime-profiles/opencode`.
+    data_dir: []const u8 = "",
 };
 
 /// Run one read-only CLI turn and return its text. Other roles (board
@@ -562,6 +566,8 @@ pub fn runEphemeralTurnAlloc(
         try runPiTitle(a, exe, model, cwd, prompt, &collector);
     } else if (std.mem.eql(u8, runtime_id, "agy")) {
         try runAgyTitle(a, exe, model, cwd, prompt, &collector);
+    } else if (std.mem.eql(u8, runtime_id, "opencode")) {
+        try executor.runOpenCodeEphemeral(a, exe, opts.data_dir, model, cwd, prompt, collector.timeout_ms, .{ .ctx = &collector, .emit_fn = TitleCollector.onEvent });
     } else {
         return error.UnsupportedTitleRuntime;
     }

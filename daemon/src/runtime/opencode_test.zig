@@ -482,3 +482,85 @@ fn waitPidGone(a: std.mem.Allocator, pid: std.posix.pid_t) bool {
     }
     return false;
 }
+
+
+test "OpenCode title generation runs a read-only turn and refuses tool permissions" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const data_dir = try std.fs.path.join(a, &.{ root, "data" });
+    defer a.free(data_dir);
+    const proj_dir = try std.fs.path.join(a, &.{ root, "proj" });
+    defer a.free(proj_dir);
+    const log_dir = try std.fs.path.join(a, &.{ root, "log" });
+    defer a.free(log_dir);
+    for ([_][]const u8{ data_dir, proj_dir, log_dir }) |p| try std.Io.Dir.cwd().createDirPath(io, p);
+    try tmp.dir.writeFile(io, .{ .sub_path = "opencode", .data = fake_opencode });
+    const exe = try std.fs.path.joinZ(a, &.{ root, "opencode" });
+    defer a.free(exe);
+    _ = std.c.chmod(exe.ptr, 0o755);
+    const log_z = try a.dupeSentinel(u8, log_dir, 0);
+    defer a.free(log_z);
+    _ = setenv("KEPHAL_OPENCODE", exe.ptr, 1);
+    _ = setenv("OC_TEST_LOG", log_z.ptr, 1);
+    defer {
+        _ = unsetenv("KEPHAL_OPENCODE");
+        _ = unsetenv("OC_TEST_LOG");
+    }
+
+    const self_exe = "/opt/kephal/kephal";
+    const d = try Daemon.init(a, data_dir, "0.2.0-zig", "release:1:1", self_exe);
+    defer d.deinit();
+    const subs = try router.Subsystems.init(a, "0.2.0-zig", data_dir, self_exe, &d.store);
+    defer subs.deinit();
+    subs.attach(d);
+
+    a.free(try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"Force\":true}"));
+    const proj_p = try std.fmt.allocPrint(a, "{{\"Path\":\"{s}\",\"Name\":\"OC\"}}", .{proj_dir});
+    defer a.free(proj_p);
+    const proj_body = try rpc(a, d, "project.open", proj_p);
+    defer a.free(proj_body);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, proj_body);
+    defer pp.deinit();
+    const tc_p = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Old title\",\"Runtime\":\"opencode\",\"Model\":\"fake/model-b\"}}", .{pp.value.ID});
+    defer a.free(tc_p);
+    const t_body = try rpc(a, d, "thread.create", tc_p);
+    defer a.free(t_body);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t_body);
+    defer pt.deinit();
+
+    // PROMPT_ONE makes the fake ask for a tool permission in the middle of the text.
+    const gt_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Prompt\":\"PROMPT_ONE\",\"Force\":true}}", .{pt.value.ID});
+    defer a.free(gt_p);
+    const g_body = try rpc(a, d, "thread.generate_title", gt_p);
+    defer a.free(g_body);
+    const g = try shared.protocol.parse(shared.protocol.Thread, a, g_body);
+    defer g.deinit();
+    try std.testing.expectEqualStrings("before toolafter tool refused", g.value.Title);
+
+    const log = try readLogAlloc(a, log_dir, "requests.jsonl");
+    defer a.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"POST\",\"/api/session\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "/api/session/ses_fake1/model") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "/permission/perm-1/reply\",{\"decision\":\"reject\"}") != null);
+    // The title turn does not register Kephal MCP bridges.
+    try std.testing.expectEqual(@as(usize, 0), countOf(log, "/api/experimental/mcp/"));
+    // The server profile lives in the daemon data dir.
+    const env_txt = try readLogAlloc(a, log_dir, "env.txt");
+    defer a.free(env_txt);
+    try std.testing.expect(std.mem.indexOf(u8, env_txt, "runtime-profiles/opencode") != null);
+
+    // The fake server process is stopped when the turn ends.
+    const pid_txt = try readLogAlloc(a, log_dir, "pid");
+    defer a.free(pid_txt);
+    const pid = try std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, pid_txt, " \n"), 10);
+    const probe_sig: std.c.SIG = @enumFromInt(0);
+    var i: usize = 0;
+    while (i < 100 and std.c.kill(pid, probe_sig) == 0) : (i += 1) sleepMs(50);
+    try std.testing.expect(std.c.kill(pid, probe_sig) != 0);
+}

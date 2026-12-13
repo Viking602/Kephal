@@ -404,8 +404,11 @@ pub const UpdaterCheck = struct {
     platform: String = "",
     repo: String = "",
     releases_url: String = "",
+    include_prerelease: bool = false,
     update_available: bool = false,
     latest: ?UpdaterRelease = null,
+    checked_at: String = "",
+    @"error": String = "",
 };
 
 pub const UpdaterJob = struct {
@@ -417,7 +420,14 @@ pub const UpdaterJob = struct {
     total_bytes: i64 = 0,
     progress: f64 = 0,
     sha256_verified: bool = false,
+    downloaded_path: String = "",
+    installed_path: String = "",
     can_restart: bool = false,
+    manual_install_required: bool = false,
+    message: String = "",
+    @"error": String = "",
+    started_at: String = "",
+    finished_at: String = "",
 };
 
 pub const UpdaterStatusState = struct {

@@ -1495,7 +1495,7 @@ pub const Daemon = struct {
                 return .{ .codec = .json, .body = orig_thread_json };
             }
         else if (!std.mem.eql(u8, self.data_dir, ":memory:"))
-            title_gen.runEphemeralTitleTurnAlloc(a, probe_copy, target.runtime, target.model, worktree_copy, built_prompt) catch {
+            title_gen.runEphemeralTitleTurnAlloc(a, probe_copy, target.runtime, target.model, worktree_copy, built_prompt, self.data_dir) catch {
                 return .{ .codec = .json, .body = orig_thread_json };
             }
         else
@@ -2057,7 +2057,9 @@ pub const Daemon = struct {
             std.mem.eql(u8, method, "updater.open") or
             std.mem.eql(u8, method, "updater.open_downloaded"))
         {
-            return .{ .codec = .json, .body = try updater_mod.rpcAlloc(a, method, params_json, .{ .version = self.version, .data_dir = self.data_dir, .self_exe = self.self_exe }) };
+            const settings_snap = try self.snapshotSettingsJsonAlloc();
+            defer a.free(settings_snap);
+            return .{ .codec = .json, .body = try updater_mod.rpcAlloc(a, method, params_json, .{ .version = self.version, .data_dir = self.data_dir, .self_exe = self.self_exe, .include_prerelease = updater_mod.includePrereleaseFromSettings(a, settings_snap) }) };
         }
         // `thread.generate_title` invokes an external LLM CLI (up to 30s), so it manages
         // its own short lock phases around SQLite reads/writes instead of blocking actor_mu.
@@ -2070,6 +2072,8 @@ pub const Daemon = struct {
             const params = try shared.protocol.parse(P, a, if (params_json.len == 0 or std.mem.eql(u8, params_json, "null")) "{}" else params_json);
             defer params.deinit();
             const only = std.mem.trim(u8, params.value.Runtime, " \t\r\n");
+            // Go probeRuntimes: a forced probe syncs the local Magpie gateway first.
+            if (params.value.Force) _ = @import("rpc/providers.zig").syncOnForcedProbe(self, only);
             return .{ .codec = .json, .body = try self.probeRuntimes(only, params.value.CachedOnly and !params.value.Force, params.value.Force) };
         }
         if (std.mem.eql(u8, method, "tool.list_agents")) {
@@ -3597,12 +3601,6 @@ pub const Daemon = struct {
         }
         if (std.mem.eql(u8, method, "extensions.plugin.import")) {
             const res = try ext.importPluginAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
-            if (self.extensions_settings_json) |old| a.free(old);
-            self.extensions_settings_json = res.settings_json;
-            return .{ .codec = .json, .body = res.state_json };
-        }
-        if (std.mem.eql(u8, method, "extensions.plugin.delete")) {
-            const res = try ext.deletePluginAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
             if (self.extensions_settings_json) |old| a.free(old);
             self.extensions_settings_json = res.settings_json;
             return .{ .codec = .json, .body = res.state_json };

@@ -46,7 +46,7 @@ fn boolOr(o: std.json.ObjectMap, key: []const u8, default: bool) bool {
     return if (v == .bool) v.bool else default;
 }
 
-fn isMagpieAgent(id: []const u8) bool {
+pub fn isMagpieAgent(id: []const u8) bool {
     for (magpie_agents) |m| if (std.ascii.eqlIgnoreCase(m, id)) return true;
     return false;
 }
