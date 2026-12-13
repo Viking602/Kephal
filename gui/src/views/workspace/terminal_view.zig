@@ -783,14 +783,33 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
         }
     }
     const cur = grid.cursor;
-    if (!cur.visible or !cur.in_view or s.exited or !c.scheduler.window_focused or c.layout.focused != viewport_id or grid.scrollback_offset < grid.total_rows -| grid.rows) {
+    if (s.exited or c.layout.focused != viewport_id) {
         s.blink_origin = null;
         return;
     }
-    const col = cur.x -| @as(u16, @intFromBool(cur.wide_tail));
-    const cell = grid.at(col, cur.y) orelse return;
-    const r = cellRect(s, col, cur.y, if (cell.width == .WIDE) 2 else 1);
+    // Keep the input method enabled while the terminal has focus. Agent TUIs
+    // hide the VT cursor and draw their own, and scrollback moves the cursor
+    // out of view. The shell still reads typed and composed text in both cases.
+    const live = cur.in_view and grid.scrollback_offset >= grid.total_rows -| grid.rows;
+    const col: usize = if (live) cur.x -| @as(u16, @intFromBool(cur.wide_tail)) else 0;
+    const row: usize = if (live) cur.y else grid.rows -| 1;
+    const cell = grid.at(col, row) orelse return;
+    const r = cellRect(s, col, row, if (cell.width == .WIDE) 2 else 1);
     c.setImeCaret(viewport_id, c.pixels(r), .{});
+    if (live and cur.visible and c.scheduler.window_focused) {
+        try drawCursor(c, s, cur, cell, r, font, ascent, colors);
+    } else s.blink_origin = null;
+    if (s.preedit.items.len != 0) {
+        const extent = (try c.text.measure(s.preedit.items, font, 0)).width / c.scale;
+        const pre = w.rect(r.x, r.y, @min(extent, s.viewport.right() - r.x), r.h);
+        try c.box(pre, 0, colors.bg);
+        try c.labelStyled(pre, s.preedit.items, .{ .mono = true, .px = s.font_size, .color = colors.fg });
+        try c.box(w.rect(pre.x, pre.bottom() - 2, pre.w, 1), 0, colors.fg);
+    }
+}
+
+fn drawCursor(c: *w.UiContext, s: *State, cur: vt.Cursor, cell: *const vt.Cell, r: w.Rect, font: ui.text.FontSpec, ascent: f32, colors: GridColors) !void {
+    const term = &s.terminal.?;
     if (!c.scheduler.reduce_motion and s.preedit.items.len == 0) {
         if (s.blink_origin == null) s.blink_origin = c.now;
         const phase = @mod(@max(0, c.now - s.blink_origin.?), 1.060);
@@ -832,13 +851,6 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
                 try foregroundDecorations(c, cell, r, glyph_ink);
             }
         },
-    }
-    if (s.preedit.items.len != 0) {
-        const extent = (try c.text.measure(s.preedit.items, font, 0)).width / c.scale;
-        const pre = w.rect(r.x, r.y, @min(extent, s.viewport.right() - r.x), r.h);
-        try c.box(pre, 0, colors.bg);
-        try c.labelStyled(pre, s.preedit.items, .{ .mono = true, .px = s.font_size, .color = colors.fg });
-        try c.box(w.rect(pre.x, pre.bottom() - 2, pre.w, 1), 0, colors.fg);
     }
 }
 

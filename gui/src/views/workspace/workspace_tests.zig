@@ -1359,6 +1359,45 @@ test "terminal cursor sleeps between blink phases and visually identical daemon 
     try eq(@as(f64, 0), t.ctx.next_wake_at);
 }
 
+test "terminal keeps the input method on while TUIs hide the cursor or history is scrolled" {
+    const f = try Fixture.init(.terminal);
+    defer f.deinit();
+    const t = f.t;
+    const s = &f.state.terminal;
+    s.open(testGhosttyLib()) catch |err| if (builtin.os.tag != .windows and err == error.LibraryNotFound) return error.SkipZigTest else return err;
+    try t.frame();
+    try expect(t.ctx.ime_target == null);
+    try expect(t.ctx.layout.setFocus(term.viewport_id));
+    // Agent TUIs hide the VT cursor (DECTCEM off) and draw their own caret.
+    try s.feed("\x1b[?25l\x1b[2;4Hprompt");
+    try t.frame();
+    try expect(!s.grid.?.cursor.visible);
+    const target = t.ctx.ime_target orelse return error.TestExpectedImeTarget;
+    try eq(term.viewport_id, target.id);
+    const caret = t.ctx.pixels(term.cellRect(s, 9, 1, 1));
+    try eq(@as(i32, @intFromFloat(caret[0])), target.caret.x);
+    try eq(@as(i32, @intFromFloat(caret[1])), target.caret.y);
+    // Composition still shows at the hidden cursor.
+    try s.preedit.appendSlice(s.allocator, "中");
+    try t.frame();
+    const pixels = try t.readbackBGRA(a);
+    defer a.free(pixels);
+    const pre = term.cellRect(s, 9, 1, 1);
+    try expect(coverage(f, pixels, w.rect(pre.x, pre.bottom() - 2, pre.w, 1), t.ctx.palette.terminal_fg, 10) > 1);
+    s.preedit.clearRetainingCapacity();
+    // Scrollback moves the cursor out of view. Text input stays enabled.
+    try s.feed("\x1b[?25h\r\n" ++ repeat("history\r\n", 64));
+    try t.frame();
+    try t.wheel(pre.x + 2, pre.y + 2, -s.cell_height * 3);
+    try t.frame();
+    try expect(s.grid.?.scrollback_offset < s.grid.?.total_rows -| s.grid.?.rows);
+    try eq(term.viewport_id, (t.ctx.ime_target orelse return error.TestExpectedImeTarget).id);
+    // An exited shell and a blurred terminal take no text.
+    s.exited = true;
+    try t.frame();
+    try expect(t.ctx.ime_target == null);
+}
+
 test "Mermaid preview switches source, copies the fenced text and opens a zoomed diagram" {
     const f = try Fixture.init(.files);
     defer f.deinit();
