@@ -218,13 +218,13 @@ fn shortVersion(raw: m.Str) m.Str {
 }
 
 fn agentDisplayName(ridx: usize) m.Str {
-    const names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "Pi" };
+    const names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "Pi", "OpenCode" };
     return names[ridx];
 }
 
-// Visual order on the Agent Providers tab: Codex | Claude Code | AGY | Pi | DimAgent
+// Visual order on the Agent Providers tab: Codex | Claude Code | AGY | Pi | DimAgent | OpenCode
 // while preserving `runtime_ids` indices for widget IDs (`agents[0]=codex`, `agents[1]=agy`, ...).
-const agent_display_order = [_]usize{ 0, 2, 1, 4, 3 };
+const agent_display_order = [_]usize{ 0, 2, 1, 4, 3, 5 };
 
 const perm_mode_values = [_]m.Str{ "approval-required", "auto-accept-edits", "auto", "full-access" };
 

@@ -67,10 +67,12 @@ pub fn pipePathForSid(a: Allocator, sid: []const u8, data_dir: []const u8) ![]u8
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(sid);
     hash.update("/");
-    var it = (try std.unicode.Utf8View.init(data_dir)).iterator();
+    const trimmed = std.mem.trimEnd(u8, data_dir, "/\\");
+    var it = (try std.unicode.Utf8View.init(trimmed)).iterator();
     while (it.nextCodepoint()) |cp| {
+        const norm: u21 = if (cp == '/') '\\' else lower(cp);
         var buf: [4]u8 = undefined;
-        const len = try std.unicode.utf8Encode(lower(cp), &buf);
+        const len = try std.unicode.utf8Encode(norm, &buf);
         hash.update(buf[0..len]);
     }
     const hex = std.fmt.bytesToHex(hash.finalResult(), .lower);

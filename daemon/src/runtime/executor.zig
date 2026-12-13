@@ -863,6 +863,53 @@ fn runCodexLive(
         try argv.appendSlice(a, &.{ "-c", "features.ultrafast_mode=true", "-c", "service_tier=ultrafast" });
     }
 
+    var mcp_owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (mcp_owned.items) |s| a.free(s);
+        mcp_owned.deinit(a);
+    }
+    if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0) {
+        var grant_raw: [32]u8 = undefined;
+        io.randomSecure(&grant_raw) catch {};
+        const grant = std.fmt.bytesToHex(grant_raw, .lower);
+        try env.put("KEPHAL_WORKSPACE_TOKEN", &grant);
+        const defs = [_]struct { name: []const u8, cmd: []const u8 }{
+            .{ .name = "kephal", .cmd = "mcp" },
+            .{ .name = "kephal_browser", .cmd = "browser-mcp" },
+            .{ .name = "kephal_computer", .cmd = "computer-mcp" },
+        };
+        for (defs) |def| {
+            var cmd_b: shared.json_raw.RawBuilder = .{};
+            defer cmd_b.deinit(a);
+            try cmd_b.appendRaw(a, "mcp_servers.");
+            try cmd_b.appendRaw(a, def.name);
+            try cmd_b.appendRaw(a, ".command=");
+            try cmd_b.appendQuoted(a, daemon.self_exe);
+            const cmd_arg = try a.dupe(u8, cmd_b.bytes());
+            try mcp_owned.append(a, cmd_arg);
+            try argv.appendSlice(a, &.{ "-c", cmd_arg });
+
+            var args_b: shared.json_raw.RawBuilder = .{};
+            defer args_b.deinit(a);
+            try args_b.appendRaw(a, "mcp_servers.");
+            try args_b.appendRaw(a, def.name);
+            try args_b.appendRaw(a, ".args=[");
+            try args_b.appendQuoted(a, def.cmd);
+            try args_b.appendRaw(a, ",\"--data-dir\",");
+            try args_b.appendQuoted(a, daemon.data_dir);
+            try args_b.appendRaw(a, ",\"--thread-id\",");
+            try args_b.appendQuoted(a, spec.thread_id);
+            try args_b.appendRaw(a, "]");
+            const args_arg = try a.dupe(u8, args_b.bytes());
+            try mcp_owned.append(a, args_arg);
+            try argv.appendSlice(a, &.{ "-c", args_arg });
+
+            const env_arg = try std.fmt.allocPrint(a, "mcp_servers.{s}.env_vars=[\"KEPHAL_WORKSPACE_TOKEN\"]", .{def.name});
+            try mcp_owned.append(a, env_arg);
+            try argv.appendSlice(a, &.{ "-c", env_arg });
+        }
+    }
+
     // A custom Chat Completions model goes through the daemon provider proxy.
     const settings_snap = try daemon.snapshotSettingsJsonAlloc();
     defer daemon.allocator.free(settings_snap);
@@ -1833,6 +1880,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         session_id: []u8 = &.{},
         held_warning_raw: std.ArrayList(u8) = .empty,
         held_warning_msg: []u8 = &.{},
+        mcp_json: []const u8 = "[]",
 
         fn deinit(st: *@This()) void {
             if (st.session_id.len > 0) st.a.free(st.session_id);
@@ -1867,7 +1915,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
             rb.beginObject(st.a) catch return;
             if (include_sid and st.spec.provider_id.len > 0) rb.fieldString(st.a, &pf, "sessionId", st.spec.provider_id) catch return;
             rb.fieldString(st.a, &pf, "cwd", if (st.spec.cwd.len > 0) st.spec.cwd else "/tmp") catch return;
-            rb.fieldRaw(st.a, &pf, "mcpServers", "[]") catch return;
+            rb.fieldRaw(st.a, &pf, "mcpServers", st.mcp_json) catch return;
             rb.endObject(st.a) catch return;
             rb.endObject(st.a) catch return;
             writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
@@ -2148,7 +2196,16 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         }
     };
 
-    var st: State = .{ .a = a, .io = io, .daemon = daemon, .stdin_f = &stdin_f, .acp_rt = &acp_rt, .spec = spec, .sink = sink };
+    var agy_grant_raw: [32]u8 = undefined;
+    io.randomSecure(&agy_grant_raw) catch {};
+    const agy_grant = std.fmt.bytesToHex(agy_grant_raw, .lower);
+    const agy_mcp_json: ?[]u8 = if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0)
+        try opencode.mcpServersJsonAlloc(a, daemon.self_exe, daemon.data_dir, spec.thread_id, &agy_grant)
+    else
+        null;
+    defer if (agy_mcp_json) |mj| a.free(mj);
+
+    var st: State = .{ .a = a, .io = io, .daemon = daemon, .stdin_f = &stdin_f, .acp_rt = &acp_rt, .spec = spec, .sink = sink, .mcp_json = agy_mcp_json orelse "[]" };
     defer st.deinit();
     var scanner: core.NdjsonScanner = .{};
     defer scanner.deinit(a);
@@ -2685,6 +2742,45 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     if (spec.provider_id.len > 0) try argv.appendSlice(a, &.{ "--resume", spec.provider_id });
     if (spec.model.len > 0) try argv.appendSlice(a, &.{ "--model", spec.model });
     if (spec.effort.len > 0) try argv.appendSlice(a, &.{ "--effort", spec.effort });
+    var claude_mcp_cfg: ?[]u8 = null;
+    defer if (claude_mcp_cfg) |cfg| a.free(cfg);
+    if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0) {
+        var grant_raw: [32]u8 = undefined;
+        io.randomSecure(&grant_raw) catch {};
+        const grant = std.fmt.bytesToHex(grant_raw, .lower);
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(a);
+        try rb.appendRaw(a, "{\"mcpServers\":{");
+        const defs = [_]struct { name: []const u8, cmd: []const u8 }{
+            .{ .name = "kephal", .cmd = "mcp" },
+            .{ .name = "kephal_browser", .cmd = "browser-mcp" },
+            .{ .name = "kephal_computer", .cmd = "computer-mcp" },
+        };
+        var sf = true;
+        for (defs) |def| {
+            try rb.fieldKey(a, &sf, def.name);
+            var df = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &df, "command", daemon.self_exe);
+            try rb.fieldKey(a, &df, "args");
+            try rb.beginArray(a);
+            try rb.appendQuoted(a, def.cmd);
+            try rb.appendRaw(a, ",\"--data-dir\",");
+            try rb.appendQuoted(a, daemon.data_dir);
+            try rb.appendRaw(a, ",\"--thread-id\",");
+            try rb.appendQuoted(a, spec.thread_id);
+            try rb.endArray(a);
+            try rb.fieldKey(a, &df, "env");
+            var ef = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &ef, "KEPHAL_WORKSPACE_TOKEN", &grant);
+            try rb.endObject(a);
+            try rb.endObject(a);
+        }
+        try rb.appendRaw(a, "}}");
+        claude_mcp_cfg = try a.dupe(u8, rb.bytes());
+        try argv.appendSlice(a, &.{ "--mcp-config", claude_mcp_cfg.? });
+    }
 
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
