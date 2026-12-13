@@ -1,2 +1,8 @@
 # Allowlist of rpc-diff.sh. One entry per line: name<TAB>reason. Only the operator adds entries.
 # name: RPC method name, e.g. board.create
+browser.connect_info	Go served it in the same case as browser.status; Zig browser.status returns the same engine state
+dag.catalog.list	replaced by dag.catalog (Zig CLI flow/node and MCP flow_list call it)
+dag.plugin.save	replaced by dag.node.save (Zig GUI and CLI node save call it)
+dag.plugin.delete	replaced by dag.node.delete (Zig GUI and CLI node delete call it)
+tool.ask_user_wait	replaced by tool.ask_user: the Zig MCP bridge waits for the answer in one blocking call
+tool.ask_user_cancel	replaced by tool.ask_user: the blocking call ends with Status cancelled when the calling run stops
