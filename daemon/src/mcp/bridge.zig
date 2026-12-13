@@ -81,8 +81,9 @@ const workspace_tools = [_]ToolSpec{
     .{ .name = "dag_node_result", .ipc_method = "tool.dag_node_result", .description = "Report the final selected output port(s), concise summary (<= 1000 chars), and optional artifact file paths for the current workflow node. Call it once before you finish a DAG node turn; ports must be among the node's declared outputs.", .input_schema = "{\"type\":\"object\",\"properties\":{\"ports\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"summary\":{\"type\":\"string\"},\"artifacts\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"ports\",\"summary\"]}" },
     .{ .name = "flow_list", .ipc_method = "dag.catalog", .description = "List available workflow templates.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
     .{ .name = "flow_run", .ipc_method = "dag.run.start", .description = "Start a workflow DAG run.", .input_schema = "{\"type\":\"object\",\"properties\":{\"workflow_id\":{\"type\":\"string\"},\"goal\":{\"type\":\"string\"}},\"required\":[\"workflow_id\"]}" },
-    .{ .name = "flow_status", .ipc_method = "dag.run.get", .description = "Inspect a workflow DAG run status.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"}},\"required\":[\"run_id\"]}", .read_only = true },
-    .{ .name = "flow_wait", .ipc_method = "dag.run.wait", .description = "Wait for a workflow DAG run to reach completion or human review.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"run_id\"]}", .read_only = true },
+    .{ .name = "flow_status", .ipc_method = "dag.run.get", .description = "Inspect a workflow DAG run status. A top-level \"attention\" field means an agent node ran past its soft timeout and waits for flow_confirm_timeout.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"}},\"required\":[\"run_id\"]}", .read_only = true },
+    .{ .name = "flow_wait", .ipc_method = "dag.run.wait", .description = "Wait for a workflow DAG run to reach completion or human review. It also returns early with a top-level \"attention\" object (kind possible_timeout) when an agent node runs longer than its soft timeout (default 30 min); the turn keeps running until you call flow_confirm_timeout with action continue or cancel.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"run_id\"]}", .read_only = true },
+    .{ .name = "flow_confirm_timeout", .ipc_method = "dag.node.confirm_timeout", .description = "Answer a possible_timeout attention from flow_wait or flow_status: action \"continue\" waits another soft timeout window, \"cancel\" stops the agent node's turn (the node fails).", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"node_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"continue\",\"cancel\"]}},\"required\":[\"run_id\",\"node_id\",\"action\"]}" },
     .{ .name = "flow_resolve", .ipc_method = "dag.run.resolve", .description = "Resolve a human gate on a waiting DAG run.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"node_id\":{\"type\":\"string\"},\"decision\":{\"type\":\"string\"}},\"required\":[\"run_id\",\"node_id\",\"decision\"]}" },
 };
 
@@ -357,4 +358,55 @@ test "MCP bridge handles initialize, ping, tools/list, and tools/call over persi
         try std.testing.expectEqual(@as(?[]u8, null), try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"));
     }
     t.join();
+}
+
+test "MCP flow tools pass the possible_timeout attention through and confirm it" {
+    const a = std.testing.allocator;
+    const dir = @import("../test_tmp.zig").path("mcp-bridge-attention-test");
+    var ln = try shared.transport.Listener.bind(a, dir);
+    defer ln.close();
+
+    const MockDaemon = struct {
+        var confirm_params: [512]u8 = undefined;
+        var confirm_len: usize = 0;
+        fn run(alloc: Allocator, listener: *shared.transport.Listener) void {
+            var conn = listener.accept() catch return;
+            defer conn.close(alloc);
+            var served: usize = 0;
+            while (served < 2) : (served += 1) {
+                const sniff = conn.sniffPrefix() catch return;
+                if (sniff.version != .v2) return;
+                const f = conn.readV2FrameWithPrefix(alloc, sniff.first4) catch return;
+                const req = shared.frame.V2Request.decode(f.body) catch return;
+                const resp = if (std.mem.eql(u8, req.method, "dag.run.wait"))
+                    "{\"attention\":{\"kind\":\"possible_timeout\",\"node_id\":\"a\",\"attempt\":1,\"elapsed_sec\":1801,\"soft_timeout_sec\":1800,\"hint\":\"Confirm with flow_confirm_timeout\"},\"run\":{\"id\":\"r1\",\"state\":\"running\"}}"
+                else if (std.mem.eql(u8, req.method, "dag.node.confirm_timeout")) blk: {
+                    confirm_len = @min(req.params.len, confirm_params.len);
+                    @memcpy(confirm_params[0..confirm_len], req.params[0..confirm_len]);
+                    break :blk "{\"run\":{\"id\":\"r1\",\"state\":\"running\"}}";
+                } else "{}";
+                conn.writeV2Frame(alloc, .{ .kind = .res_ok, .codec = .json, .stream_id = f.header.stream_id, .body_len = 0 }, resp) catch return;
+            }
+        }
+    };
+    const t = try std.Thread.spawn(.{}, MockDaemon.run, .{ a, &ln });
+    {
+        var bridge: Bridge = .{ .allocator = a, .mode = .workspace, .data_dir = dir, .token = "012345678901234567890123456789012345678901234", .thread_id = "t1" };
+        defer bridge.deinit();
+        const list = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).?;
+        defer a.free(list);
+        try std.testing.expect(std.mem.indexOf(u8, list, "\"flow_confirm_timeout\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, list, "possible_timeout") != null);
+        const wait = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"flow_wait\",\"arguments\":{\"run_id\":\"r1\"}}}")).?;
+        defer a.free(wait);
+        try std.testing.expect(std.mem.indexOf(u8, wait, "possible_timeout") != null);
+        try std.testing.expect(std.mem.indexOf(u8, wait, "flow_confirm_timeout") != null);
+        const conf = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"flow_confirm_timeout\",\"arguments\":{\"run_id\":\"r1\",\"node_id\":\"a\",\"action\":\"continue\"}}}")).?;
+        defer a.free(conf);
+        try std.testing.expect(std.mem.indexOf(u8, conf, "isError") == null);
+    }
+    t.join();
+    const sent = MockDaemon.confirm_params[0..MockDaemon.confirm_len];
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"action\":\"continue\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"node_id\":\"a\"") != null);
 }

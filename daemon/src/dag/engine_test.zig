@@ -537,6 +537,169 @@ test "dag: shell nodes run inside the selected sandbox backend and fail closed" 
     try tmp.dir.access(io(), "proj/made.txt", .{});
 }
 
+/// 1: the slow turn answers and completes. The turn also ends when run.cancel
+/// marks its run "cancelling" (then it records "cancelled").
+var slow_release: std.atomic.Value(u8) = .init(0);
+var slow_cancelled: std.atomic.Value(bool) = .init(false);
+
+/// An agent turn that runs until the test releases it or the run is cancelled.
+fn slowTurn(_: ?*anyopaque, d: *actor.Daemon, spec: *@import("../runtime/executor.zig").LiveTurnSpec) void {
+    defer {
+        spec.deinit(d.allocator);
+        d.allocator.destroy(spec);
+        _ = d.active_runs.fetchSub(1, .acq_rel);
+    }
+    var state: []const u8 = "completed";
+    while (true) {
+        if (slow_release.load(.acquire) == 1) break;
+        const cancelling = blk: {
+            d.actor_mu.lockUncancelable(io());
+            defer d.actor_mu.unlock(io());
+            const raw = (d.store.getRunJsonAlloc(spec.run_id) catch null) orelse break :blk false;
+            defer d.store.allocator.free(raw);
+            break :blk std.mem.indexOf(u8, raw, "\"State\":\"cancelling\"") != null;
+        };
+        if (cancelling) {
+            state = "cancelled";
+            slow_cancelled.store(true, .release);
+            break;
+        }
+        io().sleep(.fromMilliseconds(20), .awake) catch {};
+    }
+    {
+        d.actor_mu.lockUncancelable(io());
+        defer d.actor_mu.unlock(io());
+        if (std.mem.eql(u8, state, "completed")) {
+            const entry = std.fmt.allocPrint(a, "{{\"ID\":\"{s}-a\",\"RunID\":\"{s}\",\"Seq\":1,\"Kind\":\"assistant\",\"Text\":\"slow work done\"}}", .{ spec.run_id, spec.run_id }) catch return;
+            defer a.free(entry);
+            const eid = std.fmt.allocPrint(a, "{s}-a", .{spec.run_id}) catch return;
+            defer a.free(eid);
+            d.store.upsertTimelineEntry(eid, spec.thread_id, spec.run_id, 1, entry) catch {};
+        }
+        const body = std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"ThreadID\":\"{s}\",\"Kind\":\"agent\",\"State\":\"{s}\",\"Detail\":\"\",\"Epoch\":{d}}}", .{ spec.run_id, spec.thread_id, state, spec.epoch }) catch return;
+        defer a.free(body);
+        d.store.updateRunJson(spec.run_id, state, body) catch {};
+    }
+    d.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+}
+
+fn waitRaw(e: Env, run_id: []const u8, secs: i64) ![]u8 {
+    return e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":{d}}}", .{ run_id, secs });
+}
+
+fn has(s: []const u8, part: []const u8) bool {
+    return std.mem.indexOf(u8, s, part) != null;
+}
+
+test "dag: an agent node past its soft timeout asks the waiting caller to confirm" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    slow_release.store(0, .release);
+    slow_cancelled.store(false, .release);
+    e.d.turn_runner_hook = slowTurn;
+    // A 1 s soft timeout from the workflow; the node has no hard timeout.
+    try e.saveWorkflow(
+        \\{"id":"slow","agent_soft_timeout_sec":1,"nodes":[{"id":"a","kind":"agent","runner":"codex","prompt":"work","outputs":["next"]}]}
+    );
+    const s0 = try e.start("slow");
+    defer s0.deinit();
+    const id = s0.run().id;
+
+    // 1. The soft timeout fires: the wait returns at once with the attention,
+    // long before its 20 s timeout, and the turn still runs.
+    const t0 = std.Io.Clock.awake.now(io()).toMilliseconds();
+    const w1 = try waitRaw(e, id, 20);
+    defer a.free(w1);
+    try std.testing.expect(std.Io.Clock.awake.now(io()).toMilliseconds() - t0 < 10_000);
+    try std.testing.expect(std.mem.startsWith(u8, w1, "{\"attention\":{\"kind\":\"possible_timeout\",\"node_id\":\"a\",\"attempt\":1,"));
+    try std.testing.expect(has(w1, "\"soft_timeout_sec\":1"));
+    try std.testing.expect(has(w1, "flow_confirm_timeout"));
+    try std.testing.expect(has(w1, "\"state\":\"running\""));
+    try std.testing.expect(!has(w1, "timed_out"));
+    // A second waiter sees the same attention from the store.
+    const g1 = try e.callf("dag.run.get", "{{\"run_id\":\"{s}\"}}", .{id});
+    defer a.free(g1);
+    try std.testing.expect(std.mem.startsWith(u8, g1, "{\"attention\":"));
+
+    // Other actions are refused.
+    try std.testing.expectError(error.InvalidParams, e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"action\":\"later\"}}", .{id}));
+    try std.testing.expectError(error.NotFound, e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"zz\",\"action\":\"continue\"}}", .{id}));
+
+    // 2. continue clears it and starts a new window: the next wait returns only
+    // after the window (about 1 s) with a new attention.
+    const c1 = try e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"action\":\"continue\",\"Token\":\"t\"}}", .{id});
+    defer a.free(c1);
+    try std.testing.expect(!has(c1, "\"attention\":{"));
+    try std.testing.expectError(error.InvalidState, e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"action\":\"continue\"}}", .{id}));
+    const t1 = std.Io.Clock.awake.now(io()).toMilliseconds();
+    const w2 = try waitRaw(e, id, 20);
+    defer a.free(w2);
+    try std.testing.expect(std.Io.Clock.awake.now(io()).toMilliseconds() - t1 >= 600);
+    try std.testing.expect(std.mem.startsWith(u8, w2, "{\"attention\":{\"kind\":\"possible_timeout\""));
+
+    // 3. cancel stops the turn; the node fails with a clear reason.
+    const c2 = try e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"action\":\"cancel\"}}", .{id});
+    a.free(c2);
+    const s3 = try e.wait(id, 30);
+    defer s3.deinit();
+    try std.testing.expectEqualStrings("failed", s3.run().state);
+    try std.testing.expect(has(s3.run().@"error", "possible timeout"));
+    try std.testing.expect(slow_cancelled.load(.acquire));
+    const g3 = try e.callf("dag.run.get", "{{\"run_id\":\"{s}\"}}", .{id});
+    defer a.free(g3);
+    try std.testing.expect(!has(g3, "\"attention\":{"));
+}
+
+test "dag: a hard timeout_sec still stops an agent turn; the soft one can be off" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    slow_release.store(0, .release);
+    slow_cancelled.store(false, .release);
+    e.d.turn_runner_hook = slowTurn;
+    // Soft 1 s, hard 2 s: the attention comes first, nobody answers, the hard limit wins.
+    try e.saveWorkflow(
+        \\{"id":"hard","nodes":[{"id":"a","kind":"agent","runner":"codex","prompt":"work","outputs":["next"],"timeout_sec":2,"agent_soft_timeout_sec":1}]}
+    );
+    const s0 = try e.start("hard");
+    defer s0.deinit();
+    // dag.run.wait returns early at the attention; poll until the run ends.
+    var s1 = try e.get(s0.run().id);
+    var polls: usize = 0;
+    while (std.mem.eql(u8, s1.run().state, "running") and polls < 300) : (polls += 1) {
+        s1.deinit();
+        io().sleep(.fromMilliseconds(100), .awake) catch {};
+        s1 = try e.get(s0.run().id);
+    }
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("failed", s1.run().state);
+    try std.testing.expect(has(s1.run().@"error", "timed out after 2s"));
+    try std.testing.expect(slow_cancelled.load(.acquire));
+
+    // A negative soft timeout turns it off: the wait runs out without attention.
+    slow_cancelled.store(false, .release);
+    try e.saveWorkflow(
+        \\{"id":"off","agent_soft_timeout_sec":-1,"nodes":[{"id":"a","kind":"agent","runner":"codex","prompt":"work","outputs":["next"]}]}
+    );
+    const o0 = try e.start("off");
+    defer o0.deinit();
+    const ow = try waitRaw(e, o0.run().id, 2);
+    defer a.free(ow);
+    try std.testing.expect(!has(ow, "\"attention\":{"));
+    try std.testing.expect(has(ow, "\"timed_out\":true"));
+    slow_release.store(1, .release);
+    const o1 = try e.wait(o0.run().id, 30);
+    defer o1.deinit();
+    try std.testing.expectEqualStrings("completed", o1.run().state);
+}
+
 var report_reply: [512]u8 = undefined;
 var report_reply_len: usize = 0;
 

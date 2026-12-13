@@ -43,9 +43,20 @@ pub const Attempt = struct {
 };
 
 pub const Snapshot = struct {
+    /// A pending question to the caller (possible_timeout of an agent node).
+    attention: ?Attention = null,
     run: Run = .{},
     nodes: []const NodeState = &.{},
     attempts: []const Attempt = &.{},
+};
+
+pub const Attention = struct {
+    kind: []const u8 = "",
+    node_id: []const u8 = "",
+    attempt: i64 = 0,
+    elapsed_sec: i64 = 0,
+    soft_timeout_sec: i64 = 0,
+    hint: []const u8 = "",
 };
 
 pub fn parseSnapshot(a: Allocator, raw: []const u8) !Snapshot {
@@ -296,6 +307,12 @@ pub fn waitAndRender(c: *args.Call, run_id: []const u8, t: args.Timeouts, json: 
         if (progress) try reportProgress(c, &last, snap);
         const st = snap.run.state;
         if (!isActive(st) and !eql(st, "waiting_human")) return render(c, raw, false, json);
+        // An agent node ran past its soft timeout: hand off to the caller (exit 2).
+        if (snap.attention) |att| {
+            try c.err.print("attention: {s}\nconfirm: kephal flow confirm-timeout {s} {s} --action <continue|cancel>\n", .{ att.hint, snap.run.id, att.node_id });
+            try c.err.flush();
+            return render(c, raw, true, json);
+        }
         if (eql(st, "waiting_human")) {
             if (t.human_sec == 0) return render(c, raw, false, json);
             if (t.human_sec > 0) {

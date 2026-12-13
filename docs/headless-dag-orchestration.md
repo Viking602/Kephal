@@ -503,6 +503,28 @@ shell 节点另有 `KEPHAL_NODE_PROPS_JSON`。
 - **macOS / Windows**：分别使用原生通知命令兜底，失败静默降级不阻塞引擎。
 - **幂等防骚扰**：通过 `dag_node_states.notified_at` 保证同一阻塞周期只弹一次系统通知。
 
+### 7.2 Agent 节点软超时（possible_timeout）
+
+Agent 节点与 judge 节点有一个软超时。软超时不结束 turn。软超时只请等待运行的调用方确认。
+
+- **时长**：节点字段 `agent_soft_timeout_sec` 优先。节点值为 0 时，使用工作流字段 `agent_soft_timeout_sec`。两者都为 0 时，默认值是 1800 秒（30 分钟）。负值关闭软超时。
+- **硬超时不变**：节点字段 `timeout_sec` 仍是硬上限。到达硬上限时，引擎取消 turn，节点失败（`agent turn timed out after <n>s`）。硬上限与待确认的软超时无关。
+- **触发**：turn 运行超过一个软超时窗口后，引擎在当前节点尝试上记录一个待确认事项（attention），种类是 `possible_timeout`。turn 继续运行。
+- **持久化**：待确认事项保存在 `dag_node_states.attention_json`。第二个等待方读到同一个事项。Daemon 重启后，记录仍在，但运行按 5.1 停为 `interrupted`，所以等待方不再因它返回。
+- **等待方**：`dag.run.wait` 发现待确认事项时立即返回（与人工门禁相同）。每个运行快照（`dag.run.wait`、`dag.run.get`、MCP `flow_wait`、`flow_status`）在最前面带顶层字段：
+
+  ```json
+  {"attention":{"kind":"possible_timeout","node_id":"a","attempt":1,"elapsed_sec":1805,"soft_timeout_sec":1800,"hint":"..."}, "run":{...}}
+  ```
+
+  `hint` 是一行说明，告诉调用方怎样确认。
+- **确认**：调用方用 RPC `dag.node.confirm_timeout`（MCP 工具 `flow_confirm_timeout`，CLI `kephal flow confirm-timeout <run_id> <node_id> --action continue|cancel`）回答：
+  - `continue`：清除待确认事项，开始一个新的软超时窗口。
+  - `cancel`：取消该节点的 turn，与硬超时的取消方式相同。节点失败，错误文本含 `possible timeout`。
+  - 其他值返回 `InvalidParams`。没有待确认事项时返回 `InvalidState`。
+- **CLI**：`kephal flow run/wait` 遇到待确认事项时，在 stderr 打印 hint 和确认命令，以 exit 2 交接。
+- **GUI 与通知**：引擎发 `DAGRunAttention` 与 `DAGRunUpdated` 事件。Studio 重新读取运行快照，在运行摘要和该节点输出上显示 hint。Linux 与 macOS 另发一条桌面通知（`KEPHAL_DAG_NOTIFY=0` 关闭）。
+
 ---
 
 ## 8. OSC 7501 带外状态通道设计
@@ -718,6 +740,7 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 - `dag.run.get` / `dag.run.list`：查询单次或最近运行快照
 - `dag.run.wait`：服务端长轮询等待运行到达终态或达到 `human_timeout_sec`（单次 chunk `<= 25s` 循环续等，复用 `events` 唤醒通道）
 - `dag.run.resolve`：提交人工门禁端口选择并恢复调度
+- `dag.node.confirm_timeout`：回答 Agent 节点的软超时待确认事项（`action`：`continue` 或 `cancel`），见 7.2
 - `dag.run.resume`：恢复 `interrupted` 运行（`retry_interrupted`）；`retry_failed=true` 时只重跑 `failed` 运行中的失败节点，见 5.1。其他终态运行返回 `conflict`
 - `dag.run.cancel`：取消正在执行的节点 Run 并终止 DAG
 - **中继暴露面**：`isRemoteRPCAllowed`（`internal/app/relay.go`）目前只拦截 `shutdown` 与 `tool.*`，已配对设备已经可以远程启动 Agent 运行。因此 `dag.run.*` 与现有策略保持一致，全部开放：已配对设备可以远程启动工作流和审批人工门禁。新增拦截 `dag.trust.*`：项目级包的信任只能在本机确认。
@@ -739,6 +762,7 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 | 运行目标、属性、工作目录 | UI 缺 | 有（`--goal`、`--prop`、`--cwd`） | 有（`dag.run.start` 的 `goal`、`props`、`cwd`） |
 | 等待运行结束 | 有（`DAGRunUpdated` 事件） | 有（`flow run`、`flow wait`、`flow status -w`） | 有（`dag.run.wait`，阻塞处理器） |
 | 人工门禁超时交接 | 不适用（GUI 本身就是审批者） | 有（`--human-timeout`，exit 2） | 有（`dag.run.wait` 的 `human_timeout_sec`） |
+| Agent 节点软超时确认 | 有（运行摘要显示 hint；确认按钮 UI 缺） | 有（`flow confirm-timeout`，等待时 exit 2） | 有（`dag.node.confirm_timeout`，快照顶层 `attention`） |
 | 人工门禁桌面通知 | 有（Studio 显示门禁） | 不适用 | 有（引擎在门禁开始等待时发系统通知） |
 | 运行列表与详情 | 有（`dag.run.list`、`dag.run.get`） | 有（`flow status`） | 有 |
 | 审批人工门禁 | 有（`dag.run.resolve`） | 有（`flow resolve --port --note`） | 有（含 `note`） |
@@ -758,7 +782,7 @@ Zig 实现说明：
 
 - 项目级包是 JSON 文件：`<cwd>/.kephal/flows/<id>.json` 或 `<cwd>/.kephal/flows/<id>/flow.json`；节点用 `nodes/` 与 `node.json`。Zig 树没有 `FLOW.md` / `NODE.md`。`flow inspect` 从 JSON 生成契约文本。
 - 信任记录在 `<data_dir>/dag/trust.json`，保存包文件的 SHA-256。文件改动后，包回到未信任状态。
-- 引擎没有节点沙箱。所以 `--require-isolation` 在工作流含 shell、agent 或 judge 节点时拒绝启动（exit 1，`IsolationUnavailable`）。只含人工门禁的工作流可以启动。启用 `--require-isolation` 时，节点永远不在主机上无隔离运行。
+- shell 节点在 Settings > Sandbox 选定的后端中运行（见 `docs/sandboxing.md`）。`--require-isolation` 与 Go 版相同：只有节点声明了所选后端无法执行的 container 或 deny 隔离时，才拒绝启动（exit 1，`IsolationUnavailable`）。
 - Ctrl+C、SIGTERM 或 SIGHUP 在 Linux 与 macOS 上结束等待，输出 `status: running` 交接（exit 2）。运行在 Daemon 内继续。Windows 上 Ctrl+C 结束 CLI 进程，运行同样继续。
 - 系统通知：Linux 用 `notify-send`，macOS 用 `osascript`。Windows 不发通知，由 GUI 显示门禁。`KEPHAL_DAG_NOTIFY=0` 关闭通知。
 - Windows 上 shell 节点通过 `pwsh`（没有时用 `powershell`）的 `-EncodedCommand` 运行，与 Go 版相同。取消时用 `taskkill /T /F` 结束进程树。
