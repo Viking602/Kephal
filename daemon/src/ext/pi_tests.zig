@@ -96,6 +96,7 @@ pub const fake_pi_script =
     \\ver=1.2.0
     \\[ "$cmd" = update ] && ver=1.3.0
     \\[ "$PI_CODING_AGENT_DIR" = "$store" ] || { echo "bad agent dir" >&2; exit 9; }
+    \\[ "$cmd" = remove ] && { echo "$cmd $src" >> "$store/calls.log"; exit 0; }
     \\dir="$store/npm/node_modules/$name"
     \\mkdir -p "$dir/extensions"
     \\printf '{"name":"%s","version":"%s","description":"Fake package","keywords":["pi-package"],"pi":{"extensions":["extensions"]}}' "$name" "$ver" > "$dir/package.json"

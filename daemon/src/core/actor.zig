@@ -3621,12 +3621,6 @@ pub const Daemon = struct {
             self.extensions_settings_json = res.settings_json;
             return .{ .codec = .json, .body = res.state_json };
         }
-        if (std.mem.eql(u8, method, "extensions.plugin.delete")) {
-            const res = try ext.deletePluginAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
-            if (self.extensions_settings_json) |old| a.free(old);
-            self.extensions_settings_json = res.settings_json;
-            return .{ .codec = .json, .body = res.state_json };
-        }
         if (std.mem.eql(u8, method, "extensions.plugin.reload")) {
             return .{ .codec = .json, .body = try ext.getStateJsonAlloc(a, self.data_dir, self.extensions_settings_json, null, "{\"include_host\":true}") };
         }
