@@ -143,11 +143,18 @@ pub fn finishAttempt(st: *Store, dag_run_id: []const u8, node_id: []const u8, at
     , .{ e.state, e.selected_ports_json, e.summary, e.err, e.thread_id, e.run_id, now, now, dag_run_id, node_id, attempt });
 }
 
+/// List rows also carry the first pending possible_timeout attention of an
+/// active run (node_id and elapsed_sec added; no hint), so a caller sees every
+/// run that waits for a confirmation, not only the one it reads in full.
 const run_obj_list =
     \\json_object('id',id,'kind',kind,'workflow_id',workflow_id,'workflow_name',workflow_name,'project_id',project_id,
     \\'cwd',cwd,'goal',goal,'props_json',props_json,'state',state,'terminal_ports_json',terminal_ports_json,
     \\'summary',summary,'run_dir',run_dir,'caller_kind',caller_kind,'caller_pane_id',caller_pane_id,
-    \\'human_timeout_sec',human_timeout_sec,'error',error,'created_at',created_at,'updated_at',updated_at,'ended_at',ended_at)
+    \\'human_timeout_sec',human_timeout_sec,'error',error,'created_at',created_at,'updated_at',updated_at,'ended_at',ended_at,
+    \\'attention',json((SELECT json_set(n.attention_json,'$.node_id',n.node_id,'$.elapsed_sec',
+    \\MAX(0,CAST(strftime('%s','now') AS INTEGER)-COALESCE(json_extract(n.attention_json,'$.started_at'),0)))
+    \\FROM dag_node_states n WHERE n.dag_run_id=dag_runs.id AND n.state='running' AND n.attention_json!=''
+    \\AND dag_runs.state IN ('running','waiting_human') ORDER BY n.rowid LIMIT 1)))
 ;
 const run_obj_full =
     \\json_object('id',id,'kind',kind,'workflow_id',workflow_id,'workflow_name',workflow_name,'project_id',project_id,

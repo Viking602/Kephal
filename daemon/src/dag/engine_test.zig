@@ -624,6 +624,12 @@ test "dag: an agent node past its soft timeout asks the waiting caller to confir
     const g1 = try e.callf("dag.run.get", "{{\"run_id\":\"{s}\"}}", .{id});
     defer a.free(g1);
     try std.testing.expect(std.mem.startsWith(u8, g1, "{\"attention\":"));
+    // The run list row carries the attention too, with its node and elapsed time.
+    const l1 = try e.call("dag.run.list", "{\"limit\":5}");
+    defer a.free(l1);
+    try std.testing.expect(has(l1, "\"node_id\":\"a\""));
+    try std.testing.expect(has(l1, "\"kind\":\"possible_timeout\""));
+    try std.testing.expect(has(l1, "\"elapsed_sec\":"));
 
     // Other actions are refused.
     try std.testing.expectError(error.InvalidParams, e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"action\":\"later\"}}", .{id}));
@@ -652,6 +658,9 @@ test "dag: an agent node past its soft timeout asks the waiting caller to confir
     const g3 = try e.callf("dag.run.get", "{{\"run_id\":\"{s}\"}}", .{id});
     defer a.free(g3);
     try std.testing.expect(!has(g3, "\"attention\":{"));
+    const l3 = try e.call("dag.run.list", "{\"limit\":5}");
+    defer a.free(l3);
+    try std.testing.expect(!has(l3, "possible_timeout"));
 }
 
 test "dag: a hard timeout_sec still stops an agent turn; the soft one can be off" {
