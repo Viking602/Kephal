@@ -863,7 +863,15 @@ fn library(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
 fn engineNeedsBanner(s: *const State) bool {
     const st = s.engine.status;
     if (s.engine.hung or s.engine.install.@"error".len > 0) return true;
-    if (st.len == 0 or std.ascii.eqlIgnoreCase(st, "ready") or std.ascii.eqlIgnoreCase(st, "installed")) return false;
+    if (st.len == 0 or
+        std.ascii.eqlIgnoreCase(st, "ready") or
+        std.ascii.eqlIgnoreCase(st, "installed") or
+        std.ascii.eqlIgnoreCase(st, "stopped") or
+        s.engine.install.bundled or
+        std.ascii.eqlIgnoreCase(s.engine.install.status, "installed"))
+    {
+        return false;
+    }
     return true;
 }
 

@@ -363,6 +363,8 @@ pub const SettingsAction = union(enum) {
     pick_project: Str,
     close_palette,
     close_project_picker,
+    workspace_create: struct { name: Str, folders: []const protocol.WorkspaceFolder },
+    workspace_update: struct { project_id: Str, name: Str, folders: []const protocol.WorkspaceFolder },
 };
 pub const MarketItem = struct {
     name: Str,
@@ -518,6 +520,9 @@ pub const SettingsState = struct {
     palette_filtered_at: f64 = -1,
     picker_focus_page: ?u8 = null,
     picker_tab: u8 = 0,
+    ws_edit_id: ?[]u8 = null,
+    ws_folders: std.ArrayList(OwnedWsFolder) = .empty,
+    ws_scroll: Scroll = .{},
     picker_dir_scroll: Scroll = .{},
     picker_dir_index: isize = -1,
     picker_dir_initialized: bool = false,
@@ -667,6 +672,59 @@ pub const SettingsState = struct {
         s.archived_expanded.deinit(s.allocator);
         for (s.picker_dir_entries.items) |entry| s.allocator.free(entry.name);
         s.picker_dir_entries.deinit(s.allocator);
+        s.clearWorkspaceDraft();
+        s.ws_folders.deinit(s.allocator);
+    }
+
+    pub const OwnedWsFolder = struct { alias: []u8, path: []u8 };
+
+    pub fn clearWorkspaceDraft(s: *SettingsState) void {
+        if (s.ws_edit_id) |eid| {
+            s.allocator.free(eid);
+            s.ws_edit_id = null;
+        }
+        for (s.ws_folders.items) |f| {
+            s.allocator.free(f.alias);
+            s.allocator.free(f.path);
+        }
+        s.ws_folders.clearRetainingCapacity();
+        s.ws_scroll = .{};
+    }
+
+    pub fn addWorkspaceFolder(s: *SettingsState, alias: Str, path: Str) !void {
+        const trimmed = std.mem.trim(u8, path, " \t\r\n");
+        if (trimmed.len == 0) return;
+        for (s.ws_folders.items) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing.path, trimmed)) return;
+        }
+        const a_dup = try s.allocator.dupe(u8, std.mem.trim(u8, alias, " \t\r\n"));
+        errdefer s.allocator.free(a_dup);
+        const p_dup = try s.allocator.dupe(u8, trimmed);
+        errdefer s.allocator.free(p_dup);
+        try s.ws_folders.append(s.allocator, .{ .alias = a_dup, .path = p_dup });
+    }
+
+    pub fn removeWorkspaceFolder(s: *SettingsState, idx: usize) void {
+        if (idx >= s.ws_folders.items.len) return;
+        const removed = s.ws_folders.orderedRemove(idx);
+        s.allocator.free(removed.alias);
+        s.allocator.free(removed.path);
+    }
+
+    pub fn showWorkspaceModal(s: *SettingsState, existing: ?protocol.Project) !void {
+        try s.showProjectPicker();
+        s.clearWorkspaceDraft();
+        s.picker_tab = 5;
+        s.picker_focus_page = 5;
+        if (existing) |proj| {
+            s.ws_edit_id = try s.allocator.dupe(u8, proj.ID);
+            try (try s.editor(id("picker.ws.name"), "", false)).setText(proj.Name);
+            if (proj.Folders) |folders| {
+                for (folders) |fl| try s.addWorkspaceFolder(fl.Alias, fl.Path);
+            }
+        } else {
+            try (try s.editor(id("picker.ws.name"), "", false)).setText("");
+        }
     }
     pub fn editor(s: *SettingsState, key: u64, initial: Str, multi: bool) !*Editor {
         const source_hash = id(initial);

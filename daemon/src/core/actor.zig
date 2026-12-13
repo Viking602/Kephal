@@ -7,6 +7,7 @@ const shared = @import("shared");
 const Store = @import("../store/db.zig").Store;
 const PtyManager = @import("../pty/pty.zig").PtyManager;
 const workspace = @import("../workspace/workspace.zig");
+const workspace_dirs = @import("workspace_dirs.zig");
 const executor = @import("../runtime/executor.zig");
 const rt_core = @import("../runtime/core.zig");
 const codex_rt = @import("../runtime/codex.zig");
@@ -1153,8 +1154,28 @@ pub const Daemon = struct {
         self.broadcastDelta(ev_seq, .{ .runs = true, .threads = true, .timeline = true }, thread_id, .run_upsert, run_json);
 
         if (spawn_worker) {
+            // If this thread belongs to a multi-folder Workspace and this is the initial turn,
+            // prepend a concise folder map so every runtime knows all bound subfolders immediately.
+            var prompt_text: []u8 = undefined;
+            if (prov_id.len == 0) {
+                const pid_for_ws = jsonGetStr(t_obj, "ProjectID");
+                if (pid_for_ws.len > 0) {
+                    if (try self.buildWorkspacePromptPrefixAlloc(a, pid_for_ws, text)) |prefixed| {
+                        prompt_text = prefixed;
+                    } else {
+                        prompt_text = try a.dupe(u8, text);
+                    }
+                } else {
+                    prompt_text = try a.dupe(u8, text);
+                }
+            } else {
+                prompt_text = try a.dupe(u8, text);
+            }
             const spec = try a.create(executor.LiveTurnSpec);
-            errdefer a.destroy(spec);
+            errdefer {
+                a.free(prompt_text);
+                a.destroy(spec);
+            }
             spec.* = .{
                 .thread_id = try a.dupe(u8, thread_id),
                 .run_id = try a.dupe(u8, run_id),
@@ -1167,7 +1188,7 @@ pub const Daemon = struct {
                 .service_tier = try a.dupe(u8, tier),
                 .provider_id = try a.dupe(u8, prov_id),
                 .cwd = try a.dupe(u8, cwd_opt orelse ""),
-                .prompt = try a.dupe(u8, text),
+                .prompt = prompt_text,
                 .attachments = try dupeOwnedAttachmentsAlloc(a, attachments),
                 .created_at = try a.dupe(u8, created),
                 .started_at = try a.dupe(u8, iso_now),
@@ -1529,6 +1550,38 @@ pub const Daemon = struct {
             return shrunk;
         }
         return out;
+    }
+
+    fn buildWorkspacePromptPrefixAlloc(self: *Daemon, a: std.mem.Allocator, project_id: []const u8, user_prompt: []const u8) !?[]u8 {
+        const raw = (try self.store.getProjectJsonAlloc(project_id)) orelse return null;
+        defer a.free(raw);
+        var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return null;
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const obj = parsed.value.object;
+        if (!std.mem.eql(u8, jsonGetStr(obj, "Kind"), "workspace")) return null;
+        const folders_val = obj.get("Folders") orelse return null;
+        if (folders_val != .array or folders_val.array.items.len == 0) return null;
+        const ws_name = jsonGetStr(obj, "Name");
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(a);
+        try buf.appendSlice(a, "[Workspace: ");
+        try buf.appendSlice(a, if (ws_name.len > 0) ws_name else project_id);
+        try buf.appendSlice(a, "]\nThis workspace links multiple project folders under your current working directory:\n");
+        for (folders_val.array.items) |item| {
+            if (item != .object) continue;
+            const alias = jsonGetStr(item.object, "Alias");
+            const path = jsonGetStr(item.object, "Path");
+            if (alias.len == 0 or path.len == 0) continue;
+            try buf.appendSlice(a, "- ./");
+            try buf.appendSlice(a, alias);
+            try buf.appendSlice(a, " -> ");
+            try buf.appendSlice(a, path);
+            try buf.append(a, '\n');
+        }
+        try buf.appendSlice(a, "\nUser request:\n");
+        try buf.appendSlice(a, user_prompt);
+        return try buf.toOwnedSlice(a);
     }
 
     fn importProjectLocked(self: *Daemon, path_raw: []const u8, name_in: []const u8, verify_exists: bool) ![]u8 {
@@ -2175,6 +2228,7 @@ pub const Daemon = struct {
             const P = struct {
                 ProjectID: []const u8 = "",
                 ThreadID: []const u8 = "",
+                Dir: []const u8 = "",
                 Path: []const u8 = "",
                 Branch: []const u8 = "",
                 Query: []const u8 = "",
@@ -2185,12 +2239,14 @@ pub const Daemon = struct {
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const resolved = blk: {
+            const explicit_dir = if (p.value.Dir.len > 0) p.value.Dir else p.value.Path;
+            const dir = if (explicit_dir.len > 0)
+                try a.dupe(u8, explicit_dir)
+            else blk: {
                 self.actor_mu.lockUncancelable(io);
                 defer self.actor_mu.unlock(io);
                 break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
             };
-            const dir = resolved orelse (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
             defer if (dir) |d| a.free(d);
             return .{ .codec = .json, .body = try workspace.gitLogJsonAlloc(a, dir orelse "", .{
                 .branch = p.value.Branch,
@@ -2202,10 +2258,13 @@ pub const Daemon = struct {
             }) };
         }
         if (std.mem.eql(u8, method, "git.branches")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "" };
+            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Dir: []const u8 = "", Path: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const resolved = blk: {
+            const explicit_dir = if (p.value.Dir.len > 0) p.value.Dir else p.value.Path;
+            const resolved = if (explicit_dir.len > 0)
+                try a.dupe(u8, explicit_dir)
+            else blk: {
                 self.actor_mu.lockUncancelable(io);
                 defer self.actor_mu.unlock(io);
                 break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
@@ -2275,12 +2334,13 @@ pub const Daemon = struct {
             const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Dir: []const u8 = "", Hash: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const resolved = blk: {
+            const dir = if (p.value.Dir.len > 0)
+                try a.dupe(u8, p.value.Dir)
+            else blk: {
                 self.actor_mu.lockUncancelable(io);
                 defer self.actor_mu.unlock(io);
                 break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
             };
-            const dir = resolved orelse (if (p.value.Dir.len > 0) try a.dupe(u8, p.value.Dir) else null);
             defer if (dir) |d| a.free(d);
             return .{ .codec = .json, .body = try workspace.gitCommitDetailJsonAlloc(a, dir orelse "", p.value.Hash) };
         }
@@ -2295,12 +2355,13 @@ pub const Daemon = struct {
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const resolved = blk: {
+            const dir = if (p.value.Dir.len > 0)
+                try a.dupe(u8, p.value.Dir)
+            else blk: {
                 self.actor_mu.lockUncancelable(io);
                 defer self.actor_mu.unlock(io);
                 break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
             };
-            const dir = resolved orelse (if (p.value.Dir.len > 0) try a.dupe(u8, p.value.Dir) else null);
             defer if (dir) |d| a.free(d);
             return .{ .codec = .json, .body = try workspace.gitCommitDiffJsonAlloc(a, dir orelse "", p.value.Hash, p.value.Path, p.value.OldPath) };
         }
@@ -2535,11 +2596,136 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = updated };
         }
 
+        if (std.mem.eql(u8, method, "workspace.create")) {
+            const P = struct {
+                Name: []const u8 = "",
+                Folders: []const workspace_dirs.WorkspaceFolder = &.{},
+            };
+            const p = try shared.protocol.parse(P, a, params_json);
+            defer p.deinit();
+            const ws_name = std.mem.trim(u8, p.value.Name, " \t\r\n");
+            if (ws_name.len == 0 or p.value.Folders.len == 0) return error.InvalidParams;
+            var norm_folders = try a.alloc(workspace_dirs.WorkspaceFolder, p.value.Folders.len);
+            var n_built: usize = 0;
+            defer {
+                for (norm_folders[0..n_built]) |nf| a.free(nf.Path);
+                a.free(norm_folders);
+            }
+            for (p.value.Folders) |f| {
+                const np = try normalizeOsPathAlloc(a, f.Path);
+                norm_folders[n_built] = .{ .Alias = f.Alias, .Path = np };
+                n_built += 1;
+            }
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const now_ns: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).nanoseconds));
+            var seed_buf: [64]u8 = undefined;
+            const seed = std.fmt.bufPrint(&seed_buf, "ws-{d}-{d}", .{ now_ns, norm_folders.len }) catch "ws-0";
+            const dig = workspace.sha256Hex(seed);
+            var id_buf: [20]u8 = undefined;
+            const ws_id = try std.fmt.bufPrint(&id_buf, "ws-{s}", .{dig[0..12]});
+
+            const synced = try workspace_dirs.syncWorkspaceDir(a, self.data_dir, ws_id, norm_folders);
+            defer synced.deinit(a);
+
+            var rb: shared.json_raw.RawBuilder = .{};
+            errdefer rb.deinit(a);
+            var f0 = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &f0, "ID", ws_id);
+            try rb.fieldString(a, &f0, "Kind", "workspace");
+            try rb.fieldString(a, &f0, "Name", ws_name);
+            try rb.fieldString(a, &f0, "Path", synced.root);
+            try rb.fieldString(a, &f0, "WorkspaceMode", "local");
+            try rb.fieldKey(a, &f0, "Folders");
+            try rb.beginArray(a);
+            var af = true;
+            for (synced.folders) |fl| {
+                if (!af) try rb.appendByte(a, ',') else af = false;
+                var ff = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &ff, "Alias", fl.Alias);
+                try rb.fieldString(a, &ff, "Path", fl.Path);
+                try rb.endObject(a);
+            }
+            try rb.endArray(a);
+            try rb.endObject(a);
+            const body = try a.dupe(u8, rb.bytes());
+            rb.deinit(a);
+            try self.store.upsertProject(ws_id, synced.root, body);
+            _ = try self.store.emitEvent("ProjectImported", "core", "", "", 0, null);
+            self.event_cv.broadcast(io);
+            return .{ .codec = .json, .body = body };
+        }
+
+        if (std.mem.eql(u8, method, "workspace.update")) {
+            const P = struct {
+                ProjectID: []const u8 = "",
+                Name: ?[]const u8 = null,
+                Folders: ?[]const workspace_dirs.WorkspaceFolder = null,
+            };
+            const p = try shared.protocol.parse(P, a, params_json);
+            defer p.deinit();
+            if (p.value.ProjectID.len == 0) return error.InvalidParams;
+            const raw = (try self.store.getProjectJsonAlloc(p.value.ProjectID)) orelse return error.NotFound;
+            defer a.free(raw);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidState;
+            const arena = parsed.arena.allocator();
+            if (p.value.Name) |v| {
+                const trimmed = std.mem.trim(u8, v, " \t\r\n");
+                if (trimmed.len > 0) try parsed.value.object.put(arena, "Name", .{ .string = try arena.dupe(u8, trimmed) });
+            }
+            if (p.value.Folders) |folders| {
+                if (folders.len == 0) return error.InvalidParams;
+                var norm_folders = try a.alloc(workspace_dirs.WorkspaceFolder, folders.len);
+                var n_built: usize = 0;
+                defer {
+                    for (norm_folders[0..n_built]) |nf| a.free(nf.Path);
+                    a.free(norm_folders);
+                }
+                for (folders) |f| {
+                    const np = try normalizeOsPathAlloc(a, f.Path);
+                    norm_folders[n_built] = .{ .Alias = f.Alias, .Path = np };
+                    n_built += 1;
+                }
+                const synced = try workspace_dirs.syncWorkspaceDir(a, self.data_dir, p.value.ProjectID, norm_folders);
+                defer synced.deinit(a);
+                try parsed.value.object.put(arena, "Path", .{ .string = try arena.dupe(u8, synced.root) });
+                var arr = std.json.Array.init(arena);
+                for (synced.folders) |fl| {
+                    var obj: std.json.ObjectMap = .empty;
+                    try obj.put(arena, "Alias", .{ .string = try arena.dupe(u8, fl.Alias) });
+                    try obj.put(arena, "Path", .{ .string = try arena.dupe(u8, fl.Path) });
+                    try arr.append(.{ .object = obj });
+                }
+                try parsed.value.object.put(arena, "Folders", .{ .array = arr });
+            }
+            const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+            try self.store.updateProjectJson(p.value.ProjectID, updated);
+            _ = try self.store.emitEvent("ProjectUpdated", "core", "", "", 0, null);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            return .{ .codec = .json, .body = updated };
+        }
+
         if (std.mem.eql(u8, method, "project.remove")) {
             const P = struct { ProjectID: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);
             defer p.deinit();
+            var ws_cleanup_path: ?[]u8 = null;
+            defer if (ws_cleanup_path) |wp| a.free(wp);
+            if (try self.store.getProjectJsonAlloc(p.value.ProjectID)) |raw| {
+                defer a.free(raw);
+                if (std.json.parseFromSlice(std.json.Value, a, raw, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object and std.mem.eql(u8, jsonGetStr(parsed.value.object, "Kind"), "workspace")) {
+                        const wp = jsonGetStr(parsed.value.object, "Path");
+                        if (wp.len > 0) ws_cleanup_path = try a.dupe(u8, wp);
+                    }
+                } else |_| {}
+            }
             try self.store.deleteProject(p.value.ProjectID);
+            if (ws_cleanup_path) |wp| workspace_dirs.removeWorkspaceDir(a, wp);
             _ = try self.store.emitEvent("ProjectRemoved", "core", "", "", 0, null);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };

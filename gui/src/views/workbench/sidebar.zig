@@ -692,12 +692,15 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
                 }
                 if (hover or s.rail_flyout_project == project_key) try c.box(tile, 8, c.palette.sidebar_row_hover);
                 const folded = s.collapsed.contains(project_key);
-                try c.icon(if (folded) .folder else .folder_open, rect(tile.x + (tile.w - 16) / 2, tile.y + (tile.h - 16) / 2, 16, 16), if (s.rail_flyout_project == project_key) c.palette.accent else c.palette.icon_muted);
+                const rail_ic: w.IconId = if (project.isWorkspace()) .layers else if (folded) .folder else .folder_open;
+                try c.icon(rail_ic, rect(tile.x + (tile.w - 16) / 2, tile.y + (tile.h - 16) / 2, 16, 16), if (s.rail_flyout_project == project_key) c.palette.accent else c.palette.icon_muted);
                 return;
             }
-            // Project header h=32, r=8: .folder_open/.folder (15.5px), 13.5px semibold name,
-            // inline monospace branch (11px), always-visible subtle trailing SquarePen (28×28, 14px).
-            const hdr_r = rect(tile.x, tile.y, @max(0, tile.w - 30), tile.h);
+            const is_ws = project.isWorkspace();
+            const trailing_w: f32 = if (is_ws) 56 else 30;
+            // Project header h=32, r=8: .folder_open/.folder (or .layers for Workspace), 13.5px medium name,
+            // inline monospace branch / folder count, trailing edit (for Workspace) + SquarePen new-session button.
+            const hdr_r = rect(tile.x, tile.y, @max(0, tile.w - trailing_w), tile.h);
             const v = try c.control(key, hdr_r, true);
             if (v.clicked) {
                 if (!s.collapsed.remove(project_key)) try s.collapsed.put(f.s.allocator, project_key, {});
@@ -706,8 +709,8 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             }
             if (v.hovered or v.focused) try c.box(hdr_r, 8, c.palette.sidebar_row_hover);
             const folded = s.collapsed.contains(project_key);
-            const folder_icon: w.IconId = if (folded) .folder else .folder_open;
-            const icon_ink = if (v.hovered) c.palette.text else c.palette.icon_muted;
+            const folder_icon: w.IconId = if (is_ws) .layers else if (folded) .folder else .folder_open;
+            const icon_ink = if (is_ws) (if (v.hovered) c.palette.accent else b.ui.theme.withAlpha(c.palette.accent, 0.85)) else if (v.hovered) c.palette.text else c.palette.icon_muted;
             try c.icon(folder_icon, rect(hdr_r.x + 8, hdr_r.y + (hdr_r.h - 15.5) / 2, 15.5, 15.5), icon_ink);
 
             const name = b.fallback(project.Name, project.Path);
@@ -728,7 +731,13 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             const avail_w = @max(0, hdr_r.right() - text_x - 6 - spin_reserve);
             // A dedicated session worktree can be on a different branch from its project.
             const in_project = b.same(project.ID, f.project.ID) and (f.thread.Worktree.len == 0 or b.app.store.sameWorkspacePath(f.thread.Worktree, project.Path));
-            const branch = if (in_project and f.s.branch_head != null) f.s.branch_head.?.name else std.mem.trim(u8, project.Branch, " \t\r\n");
+            const ws_count: usize = if (project.Folders) |fls| fls.len else 0;
+            const branch = if (is_ws)
+                try std.fmt.allocPrint(c.temp(), "{d}{s}", .{ ws_count, f.s.tr(" dirs", " 目录") })
+            else if (in_project and f.s.branch_head != null)
+                f.s.branch_head.?.name
+            else
+                std.mem.trim(u8, project.Branch, " \t\r\n");
             const show_branch = branch.len > 0 and !b.same(branch, name) and avail_w > 64;
             const name_full_w = try b.textWidth(c, name, 13.5, .medium);
             // Reserve space for a short branch only when the two labels compete.
@@ -747,7 +756,7 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
                 if (bw >= 16) {
                     try c.labelStyled(rect(bx, hdr_r.y, bw, hdr_r.h), branch, .{
                         .px = 11,
-                        .mono = true,
+                        .mono = !is_ws,
                         .color = b.ui.theme.withAlpha(c.palette.text_subtle, 0.68),
                     });
                 }
@@ -759,6 +768,20 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             }
             if (has_live_collapsed) {
                 try paintMiniArcSpinner(f, hdr_r.right() - 10, hdr_r.y + hdr_r.h / 2, 5.0);
+            }
+
+            if (is_ws) {
+                const edit_key = w.childId(key, 2);
+                const edit_r = rect(tile.right() - 56, tile.y + (tile.h - 28) / 2, 26, 28);
+                const ed_btn = try c.control(edit_key, edit_r, true);
+                if (ed_btn.hovered or ed_btn.focused) try c.box(edit_r, 7, c.palette.sidebar_row_hover);
+                const ed_ink = if (ed_btn.hovered or ed_btn.focused) c.palette.text else b.ui.theme.withAlpha(c.palette.text_subtle, 0.7);
+                try c.icon(.settings, rect(edit_r.x + 6, edit_r.y + 7, 13.5, 13.5), ed_ink);
+                if (ed_btn.hovered) {
+                    const elapsed = c.now - c.hover_since;
+                    if (elapsed >= 0.5) try w.tooltip(c, edit_r, f.s.tr("Manage workspace", "管理工作空间")) else c.scheduleWake(0.5 - elapsed);
+                }
+                if (ed_btn.clicked) try f.emit(.{ .open_workspace_modal = project.ID });
             }
 
             // Always-visible subtle trailing SquarePen (28×28, 14px) new-session button.

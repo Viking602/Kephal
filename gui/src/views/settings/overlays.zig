@@ -823,6 +823,15 @@ fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState
             const list_h: f32 = if (dv.rows.len == 0) 40 else @min(260, l.num(dv.rows.len) * 34);
             content_height = 52 + 32 + list_h + 14 + 42;
         },
+        5 => {
+            const bound_h: f32 = if (s.ws_folders.items.len == 0) 40 else @min(170, l.num(s.ws_folders.items.len) * 36);
+            var repo_count: usize = 0;
+            for (s.data.projects) |pr| if (!pr.isWorkspace() and !pr.Archived) {
+                repo_count += 1;
+            };
+            const quick_h: f32 = if (repo_count > 0) 68 else 0;
+            content_height = 52 + 54 + 30 + bound_h + quick_h + 24 + 46;
+        },
         else => {
             const main_key = switch (s.picker_tab) {
                 2 => m.id("picker.create.name"),
@@ -1278,7 +1287,7 @@ fn sources(f: *m.Frame, q: m.Str) ![]const Source {
         });
         return list.items;
     }
-    // Exact Go `origin/main` source order, copy, icons & search keywords
+    // Exact Go `origin/main` source order + multi-folder Workspace entry
     const all = [_]Source{
         .{
             .page = 2,
@@ -1307,6 +1316,13 @@ fn sources(f: *m.Frame, q: m.Str) ![]const Source {
             .detail = s.local("Clone GitHub owner/repo", "克隆 GitHub owner/repo"),
             .keywords = "github repo owner clone 仓库",
             .icon = .git_branch,
+        },
+        .{
+            .page = 5,
+            .title = s.local("New workspace", "新建工作空间"),
+            .detail = s.local("Combine multiple project folders into one unified workspace", "将多个项目文件夹组合为一个统一工作空间"),
+            .keywords = "workspace multi folder group 工作空间 多目录 微服务",
+            .icon = .layers,
         },
     };
     if (q.len == 0) {
@@ -1345,8 +1361,184 @@ fn activateSource(f: *m.Frame, src: Source) !void {
             const path_ed = try s.editor(m.id("picker.import.path"), "", false);
             try path_ed.setText("");
         }
+    } else if (src.page == 5) {
+        s.clearWorkspaceDraft();
+        try (try s.editor(m.id("picker.ws.name"), "", false)).setText("");
     }
     c.requestFrame();
+}
+
+fn pickerWorkspaceView(f: *m.Frame, r: w.Rect) !void {
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    const editing = s.ws_edit_id != null;
+
+    // Header
+    const header = rect(r.x, r.y, r.w, 50);
+    if (!editing) {
+        const back_r = rect(r.x + 12, r.y + 11, 28, 28);
+        if ((try w.iconButton(c, m.id("picker.ws.back"), back_r, .arrow_left, .{ .tooltip = s.local("Back", "返回") })).clicked) {
+            s.picker_tab = 0;
+            c.requestFrame();
+            return;
+        }
+    }
+    const title_x = if (editing) r.x + 18 else r.x + 46;
+    try c.labelWeight(
+        rect(title_x, r.y + 12, r.w - (title_x - r.x) - 44, 26),
+        if (editing) s.local("Manage workspace", "管理工作空间") else s.local("New workspace", "新建工作空间"),
+        14.5,
+        .semibold,
+        pal.text,
+        false,
+    );
+    if ((try w.iconButton(c, m.id("picker.ws.close"), rect(r.right() - 38, r.y + 11, 26, 26), .x, .{})).clicked) {
+        s.picker.open = false;
+        try f.emit(.close_project_picker);
+        return;
+    }
+    try c.box(rect(r.x, header.bottom() - 1, r.w, 1), 0, pal.border_subtle);
+
+    // Footer
+    const footer = rect(r.x, r.bottom() - 46, r.w, 46);
+    try c.box(rect(r.x, footer.y, r.w, 1), 0, pal.border_subtle);
+
+    var y = header.bottom() + 12;
+    const pad_x: f32 = 18;
+    const inner_w = @max(120, r.w - 2 * pad_x);
+
+    // Workspace name input (display name only, editable anytime)
+    const name_ed = try s.editor(m.id("picker.ws.name"), "", false);
+    try c.labelWeight(rect(r.x + pad_x, y, inner_w, 18), s.local("Workspace name", "工作空间名称"), 12, .medium, pal.text_subtle, false);
+    y += 20;
+    const name_res = try w.textInput(c, m.id("picker.ws.name"), rect(r.x + pad_x, y, inner_w, 32), name_ed, .{
+        .placeholder = s.local("e.g. Full-stack App or Microservices", "例如：全栈项目、微服务集合"),
+    });
+    y += 42;
+
+    // Bound folders header + "Add folder..." button
+    const add_lbl = s.local("Add folder…", "添加文件夹…");
+    const add_w = @min(130, (try textWidth(c, add_lbl, 12, .medium)) + 32);
+    try c.labelWeight(
+        rect(r.x + pad_x, y, inner_w - add_w - 8, 26),
+        try f.fmt("{s} ({d})", .{ s.local("Bound folders", "已绑定目录"), s.ws_folders.items.len }),
+        12,
+        .medium,
+        pal.text_subtle,
+        false,
+    );
+    if ((try w.button(c, m.id("picker.ws.add_folder"), rect(r.x + pad_x + inner_w - add_w, y, add_w, 26), .{ .label = add_lbl, .leading = .folder_plus, .variant = .secondary })).clicked) {
+        if (try ui.platform.selectPath(c.temp(), c.window, .directory)) |picked| {
+            try s.addWorkspaceFolder("", picked);
+            c.requestFrame();
+        }
+    }
+    y += 30;
+
+    // Existing single-folder projects quick-toggle strip (if any)
+    var has_quick = false;
+    for (s.data.projects) |pr| if (!pr.isWorkspace() and !pr.Archived) {
+        has_quick = true;
+        break;
+    };
+    const quick_h: f32 = if (has_quick) 64 else 0;
+    const list_h = @max(40, footer.y - y - quick_h - 12);
+    const list_r = rect(r.x + pad_x, y, inner_w, list_h);
+    try c.border(list_r, 10, pal.surface, pal.border_subtle, 1);
+    {
+        var pane = try l.Pane.begin(f, list_r.inset(.all(4)), list_r.w - 8, m.id("picker.ws.list"), &s.ws_scroll);
+        defer pane.restore();
+        if (s.ws_folders.items.len == 0) {
+            try c.label(pane.spacedRow(32, 0).inset(.symmetric(10, 0)), s.local("No folders added yet — click 'Add folder…' or pick from existing projects below", "尚未添加目录，请点击右上角“添加文件夹…”或从下方已有项目快速勾选"), 12, pal.text_muted, false);
+        } else {
+            var remove_idx: ?usize = null;
+            for (s.ws_folders.items, 0..) |fl, i| {
+                const rr = pane.spacedRow(34, 2);
+                if (rr.intersect(pane.view).isEmpty()) continue;
+                try c.icon(.folder, rect(rr.x + 8, rr.y + 9.5, 15, 15), pal.accent);
+                const alias = if (fl.alias.len > 0) fl.alias else std.fs.path.basename(std.mem.trimEnd(u8, fl.path, "/\\"));
+                const aw = @min(130, (try textWidth(c, alias, 12.5, .medium)) + 8);
+                try c.labelWeight(rect(rr.x + 28, rr.y, aw, rr.h), alias, 12.5, .medium, pal.text, false);
+                try c.label(rect(rr.x + 32 + aw, rr.y, @max(40, rr.w - 64 - aw), rr.h), fl.path, 11.5, pal.text_subtle, false);
+                if ((try w.iconButton(c, w.childId(m.id("picker.ws.rm"), i), rect(rr.right() - 26, rr.y + 5, 24, 24), .x, .{})).clicked) {
+                    remove_idx = i;
+                }
+            }
+            if (remove_idx) |idx| {
+                s.removeWorkspaceFolder(idx);
+                c.requestFrame();
+            }
+        }
+        try pane.finish();
+    }
+    y = list_r.bottom() + 8;
+
+    // Quick-add chips from existing single-folder projects
+    if (has_quick) {
+        try c.labelWeight(rect(r.x + pad_x, y, inner_w, 18), s.local("Quick-add from existing projects", "从已有项目快速勾选"), 11.5, .medium, pal.text_subtle, false);
+        y += 22;
+        var cx = r.x + pad_x;
+        for (s.data.projects, 0..) |pr, idx| {
+            if (pr.isWorkspace() or pr.Archived or pr.Path.len == 0) continue;
+            const pname = if (pr.Name.len > 0) pr.Name else std.fs.path.basename(std.mem.trimEnd(u8, pr.Path, "/\\"));
+            const pw = @min(150, (try textWidth(c, pname, 11.5, .medium)) + 26);
+            if (cx + pw > r.x + pad_x + inner_w) break;
+            var bound_idx: ?usize = null;
+            for (s.ws_folders.items, 0..) |fl, fi| {
+                if (std.ascii.eqlIgnoreCase(fl.path, pr.Path)) {
+                    bound_idx = fi;
+                    break;
+                }
+            }
+            const chip_r = rect(cx, y, pw, 26);
+            const hit = try c.control(w.childId(m.id("picker.ws.quick"), idx), chip_r, true);
+            const selected = bound_idx != null;
+            const bg = if (selected) pal.accent_surface else if (hit.hovered) pal.surface_hover else pal.surface_raised;
+            const bd = if (selected) pal.accent else pal.border_subtle;
+            try c.border(chip_r, 8, bg, bd, 1);
+            try c.icon(if (selected) .check else .plus, rect(chip_r.x + 7, chip_r.y + 6.5, 13, 13), if (selected) pal.accent else pal.icon_muted);
+            try c.labelWeight(rect(chip_r.x + 23, chip_r.y, chip_r.w - 28, chip_r.h), pname, 11.5, .medium, if (selected) pal.accent else pal.text, false);
+            if (hit.clicked) {
+                if (bound_idx) |fi| s.removeWorkspaceFolder(fi) else try s.addWorkspaceFolder(pname, pr.Path);
+                c.requestFrame();
+            }
+            cx += pw + 6;
+        }
+    }
+
+    // Footer buttons
+    const can_save = std.mem.trim(u8, name_ed.text(), " \t\r\n").len > 0 and s.ws_folders.items.len > 0;
+    const save_lbl = if (editing) s.local("Save workspace", "保存工作空间") else s.local("Create workspace", "创建工作空间");
+    const save_w = @min(148, (try textWidth(c, save_lbl, 12.5, .medium)) + 28);
+    const cancel_lbl = s.local("Cancel", "取消");
+    const cancel_w = @min(84, (try textWidth(c, cancel_lbl, 12.5, .medium)) + 24);
+    const save_r = rect(footer.right() - pad_x - save_w, footer.y + 8, save_w, 30);
+    const cancel_r = rect(save_r.x - 8 - cancel_w, footer.y + 8, cancel_w, 30);
+    if ((try w.button(c, m.id("picker.ws.cancel"), cancel_r, .{ .label = cancel_lbl, .variant = .ghost })).clicked) {
+        s.picker.open = false;
+        try f.emit(.close_project_picker);
+        return;
+    }
+    const submitted = (name_res.submitted and can_save) or
+        (try w.button(c, m.id("picker.ws.save"), save_r, .{ .label = save_lbl, .variant = .primary, .disabled = !can_save })).clicked;
+    if (submitted and can_save) {
+        const ws_name = try c.temp().dupe(u8, std.mem.trim(u8, name_ed.text(), " \t\r\n"));
+        const out_folders = try c.temp().alloc(m.protocol.WorkspaceFolder, s.ws_folders.items.len);
+        for (s.ws_folders.items, out_folders) |fl, *dst| {
+            dst.* = .{
+                .Alias = try c.temp().dupe(u8, fl.alias),
+                .Path = try c.temp().dupe(u8, fl.path),
+            };
+        }
+        if (s.ws_edit_id) |eid| {
+            try f.emit(.{ .workspace_update = .{ .project_id = try c.temp().dupe(u8, eid), .name = ws_name, .folders = out_folders } });
+        } else {
+            try f.emit(.{ .workspace_create = .{ .name = ws_name, .folders = out_folders } });
+        }
+        s.picker.open = false;
+        s.clearWorkspaceDraft();
+    }
 }
 
 fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
@@ -1364,6 +1556,7 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
             2 => m.id("picker.create.name"),
             3 => m.id("picker.clone.url"),
             4 => m.id("picker.github.repo"),
+            5 => m.id("picker.ws.name"),
             else => search_id,
         };
     }
@@ -1375,6 +1568,7 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
             1 => try pickerLocalView(f, r),
             2 => try pickerCreateOrCloneView(f, r, true, false),
             3 => try pickerCreateOrCloneView(f, r, false, false),
+            5 => try pickerWorkspaceView(f, r),
             else => try pickerCreateOrCloneView(f, r, false, true),
         }
         return;

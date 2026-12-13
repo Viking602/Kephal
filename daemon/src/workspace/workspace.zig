@@ -402,10 +402,16 @@ pub fn listFilesJsonAlloc(a: Allocator, root_dir: []const u8, rel_dir: []const u
             try std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, rel_dir, "/"), ent.name })
         else
             try a.dupe(u8, ent.name);
+        const is_dir = ent.kind == .directory or blk: {
+            if (ent.kind != .sym_link) break :blk false;
+            var sub = dir.openDir(io, ent.name, .{}) catch break :blk false;
+            sub.close(io);
+            break :blk true;
+        };
         try nodes.append(a, .{
             .name = try a.dupe(u8, ent.name),
             .path = rel_path,
-            .is_dir = ent.kind == .directory,
+            .is_dir = is_dir,
         });
     }
 

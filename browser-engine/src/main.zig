@@ -40,6 +40,7 @@ pub fn main(init: std.process.Init) void {
 
     var socket_opt: []const u8 = "";
     var profile_opt: []const u8 = "";
+    var language_opt: []const u8 = "";
     var print_cef_dir = false;
     var proxy_sw: std.ArrayList([]const u8) = .empty;
 
@@ -56,6 +57,11 @@ pub fn main(init: std.process.Init) void {
             profile_opt = args[i];
         } else if (std.mem.startsWith(u8, arg, "--profile=")) {
             profile_opt = arg["--profile=".len..];
+        } else if ((std.mem.eql(u8, arg, "--language") or std.mem.eql(u8, arg, "-language")) and i + 1 < args.len) {
+            i += 1;
+            language_opt = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--language=")) {
+            language_opt = arg["--language=".len..];
         } else if (std.mem.eql(u8, arg, "--print-cef-dir") or std.mem.eql(u8, arg, "-print-cef-dir")) {
             print_cef_dir = true;
         } else if (std.mem.startsWith(u8, arg, "--proxy-switch=")) {
@@ -87,7 +93,7 @@ pub fn main(init: std.process.Init) void {
         std.fs.path.join(a, &.{ tmp_dir, "kephal-browser-profile" }) catch return;
     defer a.free(owned_profile);
 
-    const language = platform.getEnvVar("KEPHAL_BROWSER_LANGUAGE") orelse "";
+    const language = if (language_opt.len > 0) language_opt else (platform.getEnvVar("KEPHAL_BROWSER_LANGUAGE") orelse "");
 
     server.run(a, io, args, .{
         .socket_path = owned_sock,

@@ -81,8 +81,14 @@ pub const Snapshot = struct {
     Tasks: ?[]const Task = null,
 };
 
+pub const WorkspaceFolder = struct {
+    Alias: String = "",
+    Path: String = "",
+};
+
 pub const Project = struct {
     ID: String = "",
+    Kind: String = "",
     Name: String = "",
     Path: String = "",
     GitRoot: String = "",
@@ -97,6 +103,11 @@ pub const Project = struct {
     DefaultEffort: String = "",
     DefaultServiceTier: String = "",
     WorkspaceMode: String = "",
+    Folders: ?[]const WorkspaceFolder = null,
+
+    pub fn isWorkspace(self: Project) bool {
+        return std.mem.eql(u8, self.Kind, "workspace");
+    }
 };
 
 pub const ProjectIcon = struct {
@@ -1425,6 +1436,7 @@ pub const GitBranchInfo = struct {
 pub const GitLogParams = struct {
     ThreadID: String = "",
     ProjectID: String = "",
+    Dir: String = "",
     Branch: String = "",
     Query: String = "",
     FirstParent: bool = false,

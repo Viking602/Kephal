@@ -82,7 +82,9 @@ fn projectChip(f: *b.Frame, r: b.R, label: []const u8, named: bool) !bool {
     const bd: w.Color = if (named) soft.proj_bd else if (v.focused and c.focus_visible) c.palette.focus else if (v.hovered) c.palette.border else @splat(0);
     try c.border(r, 13, fill, bd, 1);
     const side: f32 = if (named) 12 else 12.5;
-    try c.icon(if (named) .folder else .folder_plus, rect(r.x + 10, r.y + (r.h - side) / 2, side, side), c.palette.text_muted);
+    const chip_icon: w.IconId = if (!named) .folder_plus else if (f.project.isWorkspace()) .layers else .folder;
+    const icon_col = if (named and f.project.isWorkspace()) c.palette.accent else c.palette.text_muted;
+    try c.icon(chip_icon, rect(r.x + 10, r.y + (r.h - side) / 2, side, side), icon_col);
     const offset = 10 + side + 5.5;
     try c.labelWeight(rect(r.x + offset, r.y, @max(0, r.w - offset - 10), r.h), label, 12, b.weight(560), c.palette.text, false);
     return v.clicked;

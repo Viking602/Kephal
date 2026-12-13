@@ -1011,7 +1011,7 @@ pub const Desktop = struct {
         d.prefs.value.ShowChecks = d.work.drawer_open;
         if (d.work.drawer_open) {
             d.storeSurface(.desktop);
-            if (d.worker != null) try d.rpc("git.log", app.protocol.GitLogParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .IncludeBranches = true });
+            if (d.worker != null) try d.rpc("git.log", app.protocol.GitLogParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .Dir = d.pane.git.activeRepoDir(), .IncludeBranches = true });
         }
         d.changed();
     }
@@ -1310,10 +1310,26 @@ pub const Desktop = struct {
         d.modal.prefs = d.prefs.value;
         c.palette = d.modal.appearancePalette(d.system_dark);
         if (d.prefs.value.ReduceTransparency) c.palette.glass_level = 0;
-        d.work.language = d.modal.language();
-        d.pane.language = d.modal.language();
-        d.pane.terminal.language = d.modal.language();
-        d.studio.language = d.modal.language();
+        const active_lang = d.modal.language();
+        d.work.language = active_lang;
+        d.pane.language = active_lang;
+        d.pane.git.language = active_lang;
+        d.pane.browser.language = active_lang;
+        d.pane.files.ui_language = active_lang;
+        d.pane.terminal.language = active_lang;
+        d.studio.language = active_lang;
+        // Sync active Workspace bound folders to the Git drawer for multi-repo switching.
+        var ws_folders: []const app.protocol.WorkspaceFolder = &.{};
+        if (d.store.snapshot) |snap| {
+            for (snap.value.Projects orelse &.{}) |pr| {
+                if (wb.same(pr.ID, d.store.active_project) and pr.isWorkspace()) {
+                    ws_folders = pr.Folders orelse &.{};
+                    break;
+                }
+            }
+        }
+        d.pane.git.workspace_folders = ws_folders;
+        if (ws_folders.len == 0 or d.pane.git.active_repo_index >= ws_folders.len) d.pane.git.active_repo_index = 0;
         c.is_zh = d.modal.language() != .en;
         d.work.chat_font_size = num(d.prefs.value.chatFontSize());
         d.work.auto_fold = d.prefs.value.AutoFoldSteps;

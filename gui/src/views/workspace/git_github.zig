@@ -572,6 +572,9 @@ pub const State = struct {
     selected_commit: ?u64 = null,
     commit_index: usize = 0,
     branch_open: bool = false,
+    repo_open: bool = false,
+    workspace_folders: []const protocol.WorkspaceFolder = &.{},
+    active_repo_index: usize = 0,
     branch_sidebar_open: bool = true,
     layout: @import("app").prefs.GitLogLayout = .{},
     branch_sidebar_scroll: f32 = 0,
@@ -653,6 +656,12 @@ pub const State = struct {
         s.commit_list.setEstimatedHeight(32);
         s.hub_list.setEstimatedHeight(74);
         return s;
+    }
+
+    pub fn activeRepoDir(s: *const State) []const u8 {
+        if (s.workspace_folders.len == 0) return "";
+        const idx = @min(s.active_repo_index, s.workspace_folders.len - 1);
+        return s.workspace_folders[idx].Path;
     }
 
     pub fn deinit(s: *State) void {
@@ -1075,6 +1084,27 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
         c.requestFrame();
     }
     left_x = sidebar_btn.right() + 6;
+
+    // 1b. Multi-repo Workspace selector pill (shown when active project is a Workspace with multiple folders)
+    if (s.workspace_folders.len > 1) {
+        const cur_idx = @min(s.active_repo_index, s.workspace_folders.len - 1);
+        const repo_labels = try c.temp().alloc([]const u8, s.workspace_folders.len);
+        for (s.workspace_folders, repo_labels) |fl, *lbl| {
+            lbl.* = if (fl.Alias.len > 0) fl.Alias else std.fs.path.basename(std.mem.trimEnd(u8, fl.Path, "/\\"));
+        }
+        const cur_lbl = repo_labels[cur_idx];
+        const rm = try c.text.measure(cur_lbl, .{ .px = 11.5 * c.scale, .weight = .medium }, 0);
+        const rw = std.math.clamp(@ceil(rm.width / c.scale) + 34, 72, 160);
+        const repo_r = rect(left_x, btn_y, rw, 26);
+        const picked = try w.dropdown(c, id("git.workspace.repo"), repo_r, repo_labels, cur_idx, &s.repo_open);
+        if (picked.changed and picked.index < s.workspace_folders.len and picked.index != cur_idx) {
+            s.active_repo_index = picked.index;
+            s.selected_commit = null;
+            s.commit_detail = null;
+            sink.emit(.{ .git_log_query = .{ .branch = "", .query = std.mem.trim(u8, s.log_search.text(), " \t\r\n"), .skip = 0, .first_parent = s.first_parent } });
+        }
+        left_x = repo_r.right() + 6;
+    }
 
     // 2. Scope pill: [全部分支] + [⑂ current_branch v] (branch switcher dropdown `ids.branch`)
     const all_active = s.log.branch_filter.len == 0 or std.mem.eql(u8, s.log.branch_filter, "--all");

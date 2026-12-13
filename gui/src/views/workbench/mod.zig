@@ -120,6 +120,7 @@ pub const WorkbenchAction = union(enum) {
     open_settings,
     open_command_palette,
     open_project_picker,
+    open_workspace_modal: ?[]const u8,
     toggle_theme_dark: Point,
     switch_theme_preset: ui.theme.Preset,
     toggle_workspace_pane,
@@ -308,6 +309,7 @@ pub const WorkbenchState = struct {
     cli_launch_list: core.virtual_list.VirtualList,
     cli_tab_list: core.virtual_list.VirtualList,
     drawer_open: bool = false,
+    drawer_height: f32 = 260,
     drawer_rect: R = .{},
     stage_rect: R = .{},
     changes: struct { files: usize = 0, added: i64 = 0, removed: i64 = 0 } = .{},
@@ -739,12 +741,31 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
                 .softEase,
             );
             if (drawer_p > 0.005 and pane.h > 130) {
-                const target_h = @min(260, pane.h * 0.38);
+                const max_drawer_h = @max(@as(f32, 120), pane.h - 140);
+                const target_h = std.math.clamp(s.drawer_height, 120, max_drawer_h);
                 const h = target_h * drawer_p;
                 if (h > 2) {
-                    s.drawer_rect = rect(pane.x + 1, pane.bottom() - h, @max(0, pane.w - 2), h - 1);
+                    const pane_bottom = pane.bottom();
+                    s.drawer_rect = rect(pane.x + 1, pane_bottom - h, @max(0, pane.w - 2), h - 1);
                     pane.h = @max(0, pane.h - h);
-                    try c.box(rect(pane.x, pane.bottom(), pane.w, 1), 0, ui.theme.withAlpha(c.palette.border_subtle, drawer_p));
+                    // Interactive vertical splitter handle on the top edge of the bottom Git drawer.
+                    const split_id = id("drawer.split");
+                    const split_hit = rect(pane.x, pane.bottom() - 5, pane.w, 10);
+                    try c.region(split_id, split_hit, false, .resize_vertical);
+                    for (c.events.items) |ev| {
+                        if (ev.target == split_id and ev.input == .move and c.pressed == split_id) {
+                            s.drawer_height = std.math.clamp(pane_bottom - ev.input.move.y, 120, max_drawer_h);
+                            c.requestFrame();
+                        }
+                    }
+                    const dragging = c.pressed == split_id;
+                    const hovering = c.hovered == split_id;
+                    const line_col = if (dragging) c.palette.accent else if (hovering) c.palette.border_strong else ui.theme.withAlpha(c.palette.border_subtle, drawer_p);
+                    try c.box(rect(pane.x, pane.bottom(), pane.w, if (dragging or hovering) @as(f32, 2) else 1), 0, line_col);
+                    if (dragging or hovering) {
+                        const gw: f32 = @min(44, pane.w * 0.2);
+                        try c.box(rect(pane.x + (pane.w - gw) / 2, pane.bottom() - 1, gw, 3), 1.5, if (dragging) c.palette.accent else c.palette.text_subtle);
+                    }
                 }
             }
         }

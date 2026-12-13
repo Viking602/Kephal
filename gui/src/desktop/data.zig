@@ -755,7 +755,7 @@ pub fn loadPane(d: *D) !void {
             try d.rpc("changes", target);
             d.refresh_change_summary = false;
         },
-        .git_log => try d.rpc("git.log", .{ .ProjectID = target.ProjectID, .ThreadID = target.ThreadID, .IncludeBranches = true }),
+        .git_log => try d.rpc("git.log", .{ .ProjectID = target.ProjectID, .ThreadID = target.ThreadID, .Dir = d.pane.git.activeRepoDir(), .IncludeBranches = true }),
         .github => {
             try d.rpc("github.pr.list", target);
             try d.rpc("github.issue.list", target);
@@ -2392,12 +2392,12 @@ fn consume(d: *D, node: *const Item) !void {
             try d.pane.files.diff.setPatch("");
             if (path_opt) |path| try d.rpc("diff", p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Path = path });
         },
-        .git_commit_detail => |hash| try d.rpc("git.commit.detail", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Hash = hash }),
+        .git_commit_detail => |hash| try d.rpc("git.commit.detail", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Dir = d.pane.git.activeRepoDir(), .Hash = hash }),
         .git_commit_diffs => {
             if (d.pane.git.commit_detail) |v| {
                 const files = v.files orelse &.{};
                 for (files[0..@min(files.len, 24)]) |f| {
-                    try d.rpc("git.commit.diff", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Hash = v.hash, .Path = f.path, .OldPath = f.old_path });
+                    try d.rpc("git.commit.diff", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Dir = d.pane.git.activeRepoDir(), .Hash = v.hash, .Path = f.path, .OldPath = f.old_path });
                 }
             }
         },

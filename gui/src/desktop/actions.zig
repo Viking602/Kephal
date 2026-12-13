@@ -228,6 +228,20 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .open_settings => try d.settingsTab(.appearance),
         .open_command_palette => try d.modal.showPalette(),
         .open_project_picker => try d.modal.showProjectPicker(),
+        .open_workspace_modal => |proj_id_opt| {
+            var found: ?p.Project = null;
+            if (proj_id_opt) |pid| {
+                if (d.store.snapshot) |snap| {
+                    for (snap.value.Projects orelse &.{}) |pr| {
+                        if (same(pr.ID, pid)) {
+                            found = pr;
+                            break;
+                        }
+                    }
+                }
+            }
+            try d.modal.showWorkspaceModal(found);
+        },
         .toggle_theme_dark => |pt| appearance(d, null, !d.c.palette.dark, pt),
         .switch_theme_preset => |v| appearance(d, v, null, null),
         .set_surface => |next| try d.setSurface(next),
@@ -733,6 +747,14 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .close_settings => d.modal.open = false,
         .close_palette => d.modal.palette.open = false,
         .close_project_picker => d.modal.picker.open = false,
+        .workspace_create => |v| {
+            d.modal.picker.open = false;
+            try d.rpc("workspace.create", .{ .Name = v.name, .Folders = v.folders });
+        },
+        .workspace_update => |v| {
+            d.modal.picker.open = false;
+            try d.rpc("workspace.update", .{ .ProjectID = v.project_id, .Name = v.name, .Folders = v.folders });
+        },
         .select_tab => |tab| try d.settingsTab(tab),
         .set_theme_preset => |v| appearance(d, v, null, null),
         .set_dark_mode => |v| appearance(d, null, v, null),
@@ -1162,7 +1184,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .git_checkout => |v| {
             try d.rpc("git.checkout", .{ .ThreadID = tid, .ProjectID = pid, .Branch = v.name, .Remote = v.remote });
-            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .IncludeBranches = true });
+            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Dir = d.pane.git.activeRepoDir(), .IncludeBranches = true });
         },
         .git_sync => |v| {
             if (v == .pull) {
@@ -1170,10 +1192,10 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             } else {
                 try d.rpc("git.sync", .{ .ThreadID = tid, .ProjectID = pid, .Action = @tagName(v) });
             }
-            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .IncludeBranches = true });
+            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Dir = d.pane.git.activeRepoDir(), .IncludeBranches = true });
         },
-        .git_action => |v| try d.rpc("git.commit.detail", .{ .ThreadID = tid, .ProjectID = pid, .Hash = v.inspect_commit }),
-        .git_log_query => |v| try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Branch = v.branch, .Query = v.query, .Skip = v.skip, .FirstParent = v.first_parent, .IncludeBranches = true }),
+        .git_action => |v| try d.rpc("git.commit.detail", .{ .ThreadID = tid, .ProjectID = pid, .Dir = d.pane.git.activeRepoDir(), .Hash = v.inspect_commit }),
+        .git_log_query => |v| try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Dir = d.pane.git.activeRepoDir(), .Branch = v.branch, .Query = v.query, .Skip = v.skip, .FirstParent = v.first_parent, .IncludeBranches = true }),
         .git_op => |v| {
             switch (v.op) {
                 .create_branch => try d.rpc("git.checkout", .{ .ThreadID = tid, .ProjectID = pid, .Branch = v.name, .StartPoint = v.target, .Create = true, .Remote = false }),
@@ -1193,7 +1215,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
                 v.name
             else
                 d.pane.git.log.branch_filter;
-            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Branch = keep_branch, .FirstParent = d.pane.git.first_parent, .IncludeBranches = true });
+            try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Dir = d.pane.git.activeRepoDir(), .Branch = keep_branch, .FirstParent = d.pane.git.first_parent, .IncludeBranches = true });
         },
         .github_query => |v| try d.rpc(if (v.kind == .issues) "github.issue.list" else "github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = v.state, .Query = v.query }),
         .github_refresh => |kind| try d.rpc(if (kind == .issues) "github.issue.list" else "github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = @tagName(d.pane.git.hub_state) }),
