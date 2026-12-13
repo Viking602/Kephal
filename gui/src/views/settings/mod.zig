@@ -190,12 +190,6 @@ pub const SkillWriteParams = struct {
     content: Str = "",
 };
 
-pub const PluginCreateScriptParams = struct {
-    id: Str,
-    name: Str,
-    description: Str = "",
-};
-
 pub const HostImportKind = enum { skill, mcp, plugin, hook };
 pub const HostImportCandidate = struct {
     kind: HostImportKind,
@@ -306,10 +300,8 @@ pub const SettingsAction = union(enum) {
     extension_save_mcp: protocol.MCPServerConfig,
     extension_import_mcp_json: Str,
     extension_delete_mcp: Str,
-    extension_create_script_plugin: PluginCreateScriptParams,
     extension_import_local_plugin,
     extension_plugin_reload: Str,
-    extension_plugin_logs: Str,
     extension_delete_plugin: Str,
     extension_search_market: Str,
     extension_pi_check_compat: Str,
@@ -380,17 +372,6 @@ pub const MarketItem = struct {
     update_available: bool = false,
     compat: ?protocol.PiCompatReport = null,
 };
-pub const PluginInvocation = struct {
-    plugin_id: Str,
-    command: Str = "",
-    tool: Str = "",
-    project_path: Str = "",
-    worktree: Str = "",
-};
-pub const PluginInvoker = struct {
-    context: ?*anyopaque,
-    invoke: *const fn (?*anyopaque, PluginInvocation) anyerror!void,
-};
 pub const SettingsData = struct {
     // Projects are in most-recent-first order. Pinned entries retain that order.
     projects: []const protocol.Project = &.{},
@@ -418,7 +399,6 @@ pub const SettingsData = struct {
     market: []const MarketItem = &.{},
     market_loading: bool = false,
     market_error: Str = "",
-    plugin_invoker: ?PluginInvoker = null,
     active_thread: Str = "",
     skill_editor_key: Str = "",
     skill_editor_content: Str = "",
@@ -428,8 +408,6 @@ pub const SettingsData = struct {
     hook_test_key: Str = "",
     hook_test_status: Str = "",
     hook_test_ok: ?bool = null,
-    plugin_logs_id: Str = "",
-    plugin_logs: []const protocol.PluginLogEntry = &.{},
     pi_compat_target: Str = "",
     pi_compat: ?protocol.PiCompatReport = null,
     rules: []const Rule = &.{},
@@ -591,8 +569,6 @@ pub const SettingsState = struct {
     ext_mcp_import_open: bool = false,
     ext_mcp_edit_key: ?u64 = null,
     ext_mcp_transport: usize = 0,
-    ext_create_plugin_open: bool = false,
-    ext_plugin_logs_open: ?u64 = null,
     ext_hook_form_open: bool = false,
     ext_hook_edit_key: ?u64 = null,
     ext_hook_event: usize = 0,
@@ -608,7 +584,6 @@ pub const SettingsState = struct {
     usage_selected_day: ?usize = null,
     usage_group_page: [8]usize = @splat(0),
     archived_expanded: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    plugin_logs_scroll: Scroll = .{},
     computer_logs_scroll: Scroll = .{},
     updater_notes_scroll: Scroll = .{},
     release_document: ?@import("rich").markdown.Document = null,

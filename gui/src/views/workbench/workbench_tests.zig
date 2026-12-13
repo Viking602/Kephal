@@ -1211,15 +1211,12 @@ test "RTX 5070 composer effort popover commits drag, ticks and arrows, then sett
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("composer.effort")));
 }
 
-test "titlebar quota and plugin visibility use the window width and reserve the dock slot" {
+test "titlebar quota visibility uses the window width and reserves the dock slot" {
     var f = try Fixture.init();
     defer f.deinit();
-    f.state.plugin_badges = &.{.{ .plugin_id = "test", .label = "OK", .command = "details" }};
     f.state.quotas = &.{.{ .provider_id = "codex", .quota = .{ .buckets = &.{.{ .window_minutes = 300, .used_percent = 22 }} } }};
     try f.apply(&.{}, false, &.{});
     try f.start();
-    const plugin = b.w.childId(b.id("plugin.badge"), 0);
-    _ = try f.region(plugin);
     const bottom = try f.region(b.id("drawer.toggle"));
     const right = try f.region(b.id("workspace.toggle"));
     try eq(@as(f32, 4), right.x - bottom.right());
@@ -1227,7 +1224,6 @@ test "titlebar quota and plugin visibility use the window width and reserve the 
     f.t.scale = 1.5; // 1440 device pixels = 960 logical pixels.
     try f.t.frame();
     _ = try f.region(b.id("hud.open"));
-    try std.testing.expectError(error.MissingVisibleControl, f.region(plugin));
     f.t.scale = 1.6;
     try f.t.frame();
     try std.testing.expectError(error.MissingVisibleControl, f.region(b.id("hud.open")));
@@ -4098,9 +4094,9 @@ test "surface names round trip and a terminal session never takes a project" {
 }
 
 test "chrome table row for each surface" {
-    try eq(b.Chrome{ .project_chip = true, .branch_chip = true, .drawer = true, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = true, .launchpad = false, .sidebar_slot = .shared, .plain_ctrl_to_pty = false }, b.Surface.desktop.chrome());
-    try eq(b.Chrome{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .plugin_badges = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false }, b.Surface.cli.chrome());
-    try eq(b.Chrome{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .plugin_badges = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true }, b.Surface.terminal.chrome());
+    try eq(b.Chrome{ .project_chip = true, .branch_chip = true, .drawer = true, .workspace_pane = true, .quota_pill = true, .studio_nav = true, .thread_list = true, .launchpad = false, .sidebar_slot = .shared, .plain_ctrl_to_pty = false }, b.Surface.desktop.chrome());
+    try eq(b.Chrome{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false }, b.Surface.cli.chrome());
+    try eq(b.Chrome{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true }, b.Surface.terminal.chrome());
 }
 
 // Pure terminal mode chrome (design decisions b and c). Controls are found by region id, because
@@ -4127,7 +4123,6 @@ test "painted chrome of each surface matches the Chrome table" {
         f.store.connected = true;
         f.state.surface = surface;
         f.state.side.terminal_open = true; // An open terminal sidebar must still hide studio nav and threads.
-        f.state.plugin_badges = &.{.{ .plugin_id = "test", .label = "OK", .command = "details" }};
         f.state.quotas = &.{.{ .provider_id = "codex", .quota = .{ .buckets = &.{.{ .window_minutes = 300, .used_percent = 22 }} } }};
         try f.apply(&.{}, false, &.{});
         try f.start();
@@ -4140,7 +4135,6 @@ test "painted chrome of each surface matches the Chrome table" {
         try expectControl(&f, b.id("drawer.toggle"), chrome.drawer);
         try expectControl(&f, b.id("workspace.toggle"), chrome.workspace_pane);
         try expectControl(&f, b.id("hud.open"), chrome.quota_pill);
-        try expectControl(&f, b.w.childId(b.id("plugin.badge"), 0), chrome.plugin_badges);
         try expectControl(&f, b.id("side.board"), chrome.studio_nav);
         try expectControl(&f, b.id("side.dag"), chrome.studio_nav);
         try expectControl(&f, b.id("side.list"), chrome.thread_list);

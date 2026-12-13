@@ -153,7 +153,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .nav_back, .nav_forward => return,
         .request_mermaid_bitmap, .set_favorite_model, .restart_daemon, .pick_attachments, .pick_queue_edit_attachments, .copy_text => {},
         .rename_thread, .archive_thread, .delete_thread, .unarchive_thread, .generate_thread_title, .cancel_run => {},
-        .decide_approval, .answer_ask_user, .refresh_quotas, .checkout_branch, .create_branch, .invoke_plugin_command => {},
+        .decide_approval, .answer_ask_user, .refresh_quotas, .checkout_branch, .create_branch => {},
         .set_permission_mode, .set_service_tier, .set_orchestrator, .save_draft, .edit_queued_run, .promote_queued_run => {},
         .cancel_dag_run, .close_dag_run, .clear_dag_history, .cli_reopen_tab => {},
         else => d.c.requestFrame(),
@@ -360,7 +360,6 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .checkout_branch => |v| try d.rpc("git.checkout", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project), .Branch = v.branch, .Remote = v.remote }),
         .create_branch => |v| try d.rpc("git.checkout", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project), .Branch = v.branch, .Create = true, .Remote = false }),
         .refresh_branches => |v| try data.requestBranches(d, wb.fallback(v.project_id, d.store.active_project), wb.fallback(v.thread_id, d.store.active_thread)),
-        .invoke_plugin_command => |v| try d.rpc("extensions.plugin.invoke", .{ .plugin_id = v.plugin_id, .command = v.command }),
         .open_updater => {
             if (d.catalog.updater) |upd| {
                 const status = upd.job.status;
@@ -979,7 +978,6 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             ext.mcp_servers = list.items;
             return d.rpc("extensions.save", .{ .settings = ext });
         },
-        .extension_create_script_plugin => |v| return d.rpc("extensions.plugin.create_script", .{ .id = v.id, .name = v.name, .description = v.description }),
         .extension_import_local_plugin => {
             if (try platform.selectPath(d.a, d.window, .directory)) |dir| {
                 defer d.a.free(dir);
@@ -988,7 +986,6 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return;
         },
         .extension_plugin_reload => |id| return d.rpc("extensions.plugin.reload", .{ .plugin_id = id }),
-        .extension_plugin_logs => |id| return d.rpc("extensions.plugin.logs", .{ .plugin_id = id }),
         .extension_delete_plugin => |id| return d.rpc("extensions.plugin.delete", .{ .id = id }),
         .extension_search_market => |v| return d.rpc("extensions.pi_market.search", .{ .query = v }),
         .extension_pi_check_compat => |spec| return d.rpc("extensions.pi_market.check_compat", .{ .spec = spec }),
