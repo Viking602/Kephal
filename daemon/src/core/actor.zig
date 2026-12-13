@@ -15,6 +15,7 @@ const pi_rt = @import("../runtime/pi.zig");
 const thread_lock = @import("../runtime/thread_lock.zig");
 const title_gen = @import("../runtime/title.zig");
 const discover = @import("../runtime/discover.zig");
+const rt_preview = @import("../runtime/preview.zig");
 const version_check = @import("../runtime/version.zig");
 const auth_probe = @import("../runtime/auth.zig");
 const installer = @import("../runtime/install.zig");
@@ -372,11 +373,16 @@ pub const Daemon = struct {
         defer a.free(codex_auth);
         const proxy_status = app_proxy.statusJsonAlloc(a) catch try a.dupe(u8, "null");
         defer a.free(proxy_status);
+        // Go SettingsState.previews: launch previews for every registered runtime.
+        var ids: [discover.runtime_specs.len][]const u8 = undefined;
+        for (discover.runtime_specs, 0..) |s, i| ids[i] = s.id;
+        const previews = rt_preview.previewsMapJsonAlloc(a, &ids, trimmed, self.probe_json) catch try a.dupe(u8, "{}");
+        defer a.free(previews);
         const body = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
         if (body.len == 0) {
-            return std.fmt.allocPrint(a, "{{\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ codex_auth, proxy_status });
+            return std.fmt.allocPrint(a, "{{\"previews\":{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ previews, codex_auth, proxy_status });
         }
-        return std.fmt.allocPrint(a, "{{{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ body, codex_auth, proxy_status });
+        return std.fmt.allocPrint(a, "{{{s},\"previews\":{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ body, previews, codex_auth, proxy_status });
     }
 
     pub fn deinit(self: *Daemon) void {

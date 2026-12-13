@@ -2,8 +2,9 @@
 # Gate: runtime adapter capability matrix, Go origin/main internal/runtime/<id> vs Zig daemon/src/runtime.
 # Go capability = exported Adapter method names per adapter package (Probe, ProbeWith, Preview, Execute,
 # EvictThread, EvictAll, Close, ProbeQuota, ResetQuota). Zig capability = mechanical greps listed below.
-# Evidence limits: Preview, EvictThread, EvictAll, Close and ResetQuota are greps over the whole daemon,
+# Evidence limits: EvictThread, EvictAll, Close and ResetQuota are greps over the whole daemon,
 # not per runtime. One hit marks the capability present for every runtime. Read the evidence column.
+# Preview is per runtime: the runtime branch in runtime/preview.zig (served by settings.get and runtime.probe).
 # Usage: bash runtime-matrix.sh [repo] [go-ref]. Exit 0 only when every Go capability, minus
 # allow/runtime-matrix.tsv, has Zig evidence. The allowlist key is "runtime.Capability", e.g. "dim.Execute".
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -28,7 +29,7 @@ zig_ev() { # $1 runtime $2 capability
   case "$cap" in
     Execute)   grep -nE "eql\(u8, rt, \"$rt\"\)" "$Z/runtime/executor.zig" | head -1 | sed "s|^|runtime/executor.zig:|;s|:\([0-9]*\):.*|:\1|" ;;
     Probe|ProbeWith) grep -nE "\"$rt\"" "$Z/runtime/discover.zig" | head -1 | sed "s|^|runtime/discover.zig:|;s|:\([0-9]*\):.*|:\1|" ;;
-    Preview)   grep -rnE '"runtime\.commands"' "$Z" --include='*.zig' | head -1 | sed "s|^$Z/||;s|:\([0-9]*\):.*|:\1|" ;;
+    Preview)   grep -nE "eql\(u8, runtime_id, \"$rt\"\)" "$Z/runtime/preview.zig" | head -1 | sed "s|^|runtime/preview.zig:|;s|:\([0-9]*\):.*|:\1|" ;;
     EvictThread|EvictAll|Close) grep -rnE 'pool\.(evict|release|acquire)\(|[eE]victThread' "$Z/runtime" "$Z/core" --include='*.zig' | head -1 | sed "s|^$Z/||;s|:\([0-9]*\):.*|:\1|" ;;
     ProbeQuota) grep -nE "eql\(u8, runtime_id, \"$rt\"\)" "$Z/runtime/auth.zig" | head -1 | sed "s|^|runtime/auth.zig:|;s|:\([0-9]*\):.*|:\1|" ;;
     ResetQuota) grep -rnE '"codex\.quota\.reset"|resetQuota|ResetQuota' "$Z" --include='*.zig' | head -1 | sed "s|^$Z/||;s|:\([0-9]*\):.*|:\1|" ;;
