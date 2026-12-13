@@ -52,6 +52,8 @@ pub const Ctx = struct {
     data_dir: []const u8 = "",
     /// The running daemon executable. Sets the dev channel and the Windows install dir.
     self_exe: []const u8 = "",
+    /// settings.updater.include_prerelease.
+    include_prerelease: bool = false,
 };
 
 fn isDev(self_exe: []const u8) bool {
@@ -140,6 +142,9 @@ var g_mu: std.Io.Mutex = .init;
 /// Last "check" object JSON (gpa), or null before the first check.
 var g_check: ?[]u8 = null;
 var g_release: ?Release = null;
+/// The "latest" object of the last good check (gpa); kept when a later check fails.
+var g_latest: ?[]u8 = null;
+var g_update_available: bool = false;
 var g_job: Job = .{};
 var g_seq: u64 = 0;
 var g_cancel: std.atomic.Value(bool) = .init(false);
@@ -235,28 +240,93 @@ fn int(obj: std.json.ObjectMap, key: []const u8) i64 {
 
 // -- version -----------------------------------------------------------------
 
-/// "v0.3.0" or "0.2.0-zig" -> {0,3,0}. Missing parts are 0.
-fn parseVersion(s: []const u8) [3]u64 {
-    var out = [3]u64{ 0, 0, 0 };
-    var v = std.mem.trim(u8, s, " \t");
-    if (v.len > 0 and (v[0] == 'v' or v[0] == 'V')) v = v[1..];
-    const end = std.mem.indexOfAny(u8, v, "-+ ") orelse v.len;
-    var it = std.mem.splitScalar(u8, v[0..end], '.');
-    var i: usize = 0;
-    while (it.next()) |part| : (i += 1) {
-        if (i >= 3) break;
-        out[i] = std.fmt.parseInt(u64, part, 10) catch 0;
-    }
-    return out;
+/// A parsed X.Y.Z[-pre] version (Go semver in internal/updater/version.go).
+const Semver = struct { major: u64 = 0, minor: u64 = 0, patch: u64 = 0, pre: []const u8 = "" };
+
+fn isVerChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '.' or c == '-';
 }
 
-pub fn isNewer(latest: []const u8, current: []const u8) bool {
-    const l = parseVersion(latest);
-    const c = parseVersion(current);
-    for (0..3) |i| {
-        if (l[i] != c[i]) return l[i] > c[i];
+fn digitsEnd(s: []const u8, from: usize) usize {
+    var j = from;
+    while (j < s.len and std.ascii.isDigit(s[j])) j += 1;
+    return j;
+}
+
+/// Go parseSemver: the first "X.Y[.Z][-pre][+build]" match anywhere in the text,
+/// so "v0.2.0", "release-v1.3.4-beta.1" and "v1.2" all parse. Null when none.
+fn parseSemver(raw: []const u8) ?Semver {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (!std.ascii.isDigit(s[i])) continue;
+        const maj_end = digitsEnd(s, i);
+        if (maj_end + 1 >= s.len or s[maj_end] != '.' or !std.ascii.isDigit(s[maj_end + 1])) continue;
+        const min_end = digitsEnd(s, maj_end + 1);
+        var out: Semver = .{
+            .major = std.fmt.parseInt(u64, s[i..maj_end], 10) catch return null,
+            .minor = std.fmt.parseInt(u64, s[maj_end + 1 .. min_end], 10) catch return null,
+        };
+        var j = min_end;
+        if (j + 1 < s.len and s[j] == '.' and std.ascii.isDigit(s[j + 1])) {
+            const pat_end = digitsEnd(s, j + 1);
+            out.patch = std.fmt.parseInt(u64, s[j + 1 .. pat_end], 10) catch return null;
+            j = pat_end;
+        }
+        if (j + 1 < s.len and s[j] == '-' and isVerChar(s[j + 1])) {
+            var k = j + 1;
+            while (k < s.len and isVerChar(s[k])) k += 1;
+            out.pre = s[j + 1 .. k];
+        }
+        return out;
     }
-    return false;
+    return null;
+}
+
+/// Go NormalizeVersion: "X.Y.Z" or "X.Y.Z-pre"; "" when the text has no version.
+fn normalizeVersionAlloc(a: Allocator, raw: []const u8) ![]const u8 {
+    const v = parseSemver(raw) orelse return "";
+    if (v.pre.len == 0) return std.fmt.allocPrint(a, "{d}.{d}.{d}", .{ v.major, v.minor, v.patch });
+    return std.fmt.allocPrint(a, "{d}.{d}.{d}-{s}", .{ v.major, v.minor, v.patch, v.pre });
+}
+
+/// Go CompareVersions: -1, 0 or 1. An invalid version compares equal. A stable
+/// release is newer than a prerelease of the same X.Y.Z.
+fn compareVersions(a_raw: []const u8, b_raw: []const u8) i8 {
+    const a = parseSemver(a_raw) orelse return 0;
+    const b = parseSemver(b_raw) orelse return 0;
+    inline for (.{ "major", "minor", "patch" }) |field| {
+        if (@field(a, field) != @field(b, field)) return if (@field(a, field) < @field(b, field)) -1 else 1;
+    }
+    if (std.mem.eql(u8, a.pre, b.pre)) return 0;
+    if (a.pre.len == 0) return 1;
+    if (b.pre.len == 0) return -1;
+    return comparePrerelease(a.pre, b.pre);
+}
+
+/// SemVer 2.0.0 §11.4: dot-separated identifiers; numbers sort before text.
+fn comparePrerelease(a: []const u8, b: []const u8) i8 {
+    var ia = std.mem.splitScalar(u8, a, '.');
+    var ib = std.mem.splitScalar(u8, b, '.');
+    while (true) {
+        const pa = ia.next();
+        const pb = ib.next();
+        if (pa == null and pb == null) return 0;
+        if (pa == null) return -1;
+        if (pb == null) return 1;
+        if (std.mem.eql(u8, pa.?, pb.?)) continue;
+        const na = std.fmt.parseInt(i64, pa.?, 10) catch null;
+        const nb = std.fmt.parseInt(i64, pb.?, 10) catch null;
+        if (na != null and nb != null) return if (na.? < nb.?) -1 else 1;
+        if (na != null) return -1;
+        if (nb != null) return 1;
+        return if (std.mem.order(u8, pa.?, pb.?) == .lt) -1 else 1;
+    }
+}
+
+/// Go IsNewerVersion(current, latest).
+pub fn isNewer(latest: []const u8, current: []const u8) bool {
+    return compareVersions(current, latest) < 0;
 }
 
 // -- check -------------------------------------------------------------------
@@ -266,37 +336,58 @@ const gh_headers = [_]http.HeaderKV{
     .{ .name = "Accept", .value = "application/vnd.github+json" },
 };
 
-const CheckOutcome = struct {
-    /// The "check" object JSON, owned by gpa.
-    json: []u8,
-    release: ?Release,
+/// Why the last check failed (check.error), as Go fetchGitHubReleases words it.
+const CheckFailure = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *CheckFailure, comptime fmt: []const u8, args: anytype) error{UpdateCheckFailed} {
+        self.len = if (std.fmt.bufPrint(&self.buf, fmt, args)) |s| s.len else |_| self.buf.len;
+        return error.UpdateCheckFailed;
+    }
+
+    fn text(self: *const CheckFailure) []const u8 {
+        return self.buf[0..self.len];
+    }
 };
 
-/// Asks "<base_url>/repos/<repo>/releases/latest", picks the asset for this
-/// platform and resolves its SHA-256 (asset digest, else a SHA256SUMS
-/// asset). 404 means the repo has no published release.
-fn runCheck(a: Allocator, base_url: []const u8, repo: []const u8, ctx: Ctx) !CheckOutcome {
+const CheckOutcome = struct {
+    /// "available", "up_to_date" or "no_releases".
+    status: []const u8,
+    update_available: bool = false,
+    /// The "latest" object JSON, owned by gpa. Null when no release matched.
+    latest: ?[]u8 = null,
+    release: ?Release = null,
+};
+
+/// Asks "<base_url>/repos/<repo>/releases?per_page=20" (as Go does), picks the
+/// highest non-draft release (prereleases only when include_prerelease is set),
+/// then picks the asset for this platform and resolves its SHA-256 (asset digest,
+/// else a SHA256SUMS asset). A failure returns error.UpdateCheckFailed and fills
+/// "fail" with the reason.
+fn runCheck(a: Allocator, base_url: []const u8, repo: []const u8, ctx: Ctx, include_prerelease: bool, fail: *CheckFailure) !CheckOutcome {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
     const target = if (repo.len > 0) repo else default_repo;
-    const url = try std.fmt.allocPrint(a, "{s}/repos/{s}/releases/latest", .{ base_url, target });
-    defer a.free(url);
-    const resp = try http.fetch(a, .{ .url = url, .headers = &gh_headers, .timeout_ms = 15_000, .max_body_bytes = 4 << 20 });
-    defer resp.deinit(a);
-    if (resp.status == 404) return .{ .json = try checkJsonAlloc(a, ctx, target, "no_releases", null, null), .release = null };
-    if (resp.status != 200) return error.UpdateCheckFailed;
-    const parsed = std.json.parseFromSlice(std.json.Value, a, resp.body, .{}) catch return error.UpdateCheckFailed;
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.UpdateCheckFailed;
-    const rel = parsed.value.object;
-    const tag = str(rel, "tag_name");
-    if (tag.len == 0) return error.UpdateCheckFailed;
-    const ver = if (tag[0] == 'v' or tag[0] == 'V') tag[1..] else tag;
+    const url = try std.fmt.allocPrint(ar, "{s}/repos/{s}/releases?per_page=20", .{ base_url, target });
+    const resp = http.fetch(ar, .{ .url = url, .headers = &gh_headers, .timeout_ms = 15_000, .max_body_bytes = 8 << 20 }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fail.set("failed to reach GitHub Releases: {t}", .{err}),
+    };
+    if (resp.status == 404) return fail.set("GitHub repository {s} was not found (HTTP 404)", .{target});
+    if (resp.status == 403 or resp.status == 429) return fail.set("GitHub API rate limit exceeded (HTTP {d})", .{resp.status});
+    if (resp.status < 200 or resp.status >= 300) return fail.set("GitHub Releases returned HTTP {d}", .{resp.status});
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, ar, resp.body, .{}) catch return fail.set("parse GitHub Releases JSON: invalid JSON", .{});
+    if (parsed != .array) return fail.set("parse GitHub Releases JSON: expected an array", .{});
+    const best = (try selectBestRelease(ar, parsed.array.items, include_prerelease)) orelse return .{ .status = "no_releases" };
+    const rel = best.obj;
 
     var list: std.ArrayList(asset.Asset) = .empty;
-    defer list.deinit(a);
     if (rel.get("assets")) |v| {
         if (v == .array) for (v.array.items) |item| {
             if (item != .object) continue;
-            try list.append(a, .{
+            try list.append(ar, .{
                 .name = str(item.object, "name"),
                 .url = str(item.object, "browser_download_url"),
                 .size = int(item.object, "size"),
@@ -314,53 +405,93 @@ fn runCheck(a: Allocator, base_url: []const u8, repo: []const u8, ctx: Ctx) !Che
             sha_buf = sel.sha256;
             sha = &sha_buf;
         } else if (sel.checksum_url.len > 0) {
-            if (fetchChecksum(a, sel.checksum_url, list.items[sel.index].name)) |h| {
+            if (fetchChecksum(ar, sel.checksum_url, list.items[sel.index].name)) |h| {
                 sha_buf = h;
                 sha = &sha_buf;
             }
         }
     }
 
-    const newer = isNewer(ver, ctx.version);
-    const release = try Release.make(ver, if (picked) |p| p.name else "", if (picked) |p| p.url else "", if (picked) |p| p.size else 0, sha);
+    const newer = isNewer(best.version, ctx.version);
+    const release = try Release.make(best.version, if (picked) |p| p.name else "", if (picked) |p| p.url else "", if (picked) |p| p.size else 0, sha);
     errdefer release.deinit();
-    const json = try checkJsonAlloc(a, ctx, target, if (newer) "available" else "up_to_date", RelJson{ .obj = rel, .version = ver, .newer = newer }, if (picked) |p| AssetJson{ .item = p, .sha256 = sha } else null);
-    return .{ .json = json, .release = release };
+    const latest = try latestJsonAlloc(ar, target, rel, best.version, if (picked) |p| AssetJson{ .item = p, .sha256 = sha } else null);
+    return .{ .status = if (newer) "available" else "up_to_date", .update_available = newer, .latest = latest, .release = release };
 }
 
-const RelJson = struct { obj: std.json.ObjectMap, version: []const u8, newer: bool };
+const Best = struct { obj: std.json.ObjectMap, version: []const u8 };
+
+/// Go selectBestRelease: the highest version among non-draft releases. A
+/// prerelease counts only when include_prerelease is set. The version comes from
+/// tag_name, else from name; a release with neither is skipped.
+fn selectBestRelease(ar: Allocator, items: []const std.json.Value, include_prerelease: bool) !?Best {
+    var best: ?Best = null;
+    for (items) |item| {
+        if (item != .object) continue;
+        const o = item.object;
+        if (flag(o, "draft")) continue;
+        if (flag(o, "prerelease") and !include_prerelease) continue;
+        var ver = try normalizeVersionAlloc(ar, str(o, "tag_name"));
+        if (ver.len == 0) ver = try normalizeVersionAlloc(ar, str(o, "name"));
+        if (ver.len == 0) continue;
+        if (best == null or compareVersions(best.?.version, ver) < 0) best = .{ .obj = o, .version = ver };
+    }
+    return best;
+}
+
+fn flag(o: std.json.ObjectMap, key: []const u8) bool {
+    const v = o.get(key) orelse return false;
+    return v == .bool and v.bool;
+}
+
 const AssetJson = struct { item: asset.Asset, sha256: []const u8 };
 
-fn checkJsonAlloc(a: Allocator, ctx: Ctx, repo: []const u8, status: []const u8, rel: ?RelJson, picked: ?AssetJson) ![]u8 {
+/// The "latest" object (Go buildReleaseInfo). Owned by gpa.
+fn latestJsonAlloc(a: Allocator, repo: []const u8, rel: std.json.ObjectMap, version: []const u8, picked: ?AssetJson) ![]u8 {
+    var rb: shared.json_raw.RawBuilder = .{};
+    defer rb.deinit(a);
+    var lf = true;
+    const tag = std.mem.trim(u8, str(rel, "tag_name"), " \t\r\n");
+    const name = std.mem.trim(u8, str(rel, "name"), " \t\r\n");
+    var html_url = std.mem.trim(u8, str(rel, "html_url"), " \t\r\n");
+    if (html_url.len == 0) html_url = try std.fmt.allocPrint(a, "https://github.com/{s}/releases", .{repo});
+    try rb.appendRaw(a, "{");
+    try rb.fieldString(a, &lf, "tag_name", tag);
+    try rb.fieldString(a, &lf, "version", version);
+    try rb.fieldString(a, &lf, "name", if (name.len > 0) name else tag);
+    try rb.fieldString(a, &lf, "body", std.mem.trim(u8, str(rel, "body"), " \t\r\n"));
+    try rb.fieldString(a, &lf, "html_url", html_url);
+    try rb.fieldString(a, &lf, "published_at", std.mem.trim(u8, str(rel, "published_at"), " \t\r\n"));
+    try rb.fieldBool(a, &lf, "prerelease", flag(rel, "prerelease"));
+    if (picked) |p| {
+        try rb.appendRaw(a, ",\"asset\":{");
+        var af = true;
+        try rb.fieldString(a, &af, "name", p.item.name);
+        try rb.fieldString(a, &af, "download_url", p.item.url);
+        try rb.fieldInt(a, &af, "size", p.item.size);
+        if (p.sha256.len > 0) try rb.fieldString(a, &af, "sha256", p.sha256);
+        try rb.appendRaw(a, "}");
+    }
+    try rb.appendRaw(a, "}");
+    return gpa.dupe(u8, rb.bytes());
+}
+
+/// The "check" object. "latest" is raw JSON from latestJsonAlloc. Owned by gpa.
+fn checkJsonAlloc(a: Allocator, ctx: Ctx, repo: []const u8, status: []const u8, update_available: bool, include_prerelease: bool, latest: ?[]const u8, err_text: []const u8) ![]u8 {
     var rb: shared.json_raw.RawBuilder = .{};
     defer rb.deinit(a);
     var f = true;
     try rb.appendRaw(a, "{");
     try checkHeader(a, &rb, &f, status, ctx, repo);
-    try rb.fieldBool(a, &f, "update_available", if (rel) |r| r.newer else false);
+    try rb.fieldBool(a, &f, "include_prerelease", include_prerelease);
+    try rb.fieldBool(a, &f, "update_available", update_available);
     const now = try nowIsoAlloc(a);
     defer a.free(now);
     try rb.fieldString(a, &f, "checked_at", now);
-    if (rel) |r| {
-        try rb.appendRaw(a, ",\"latest\":{");
-        var lf = true;
-        try rb.fieldString(a, &lf, "tag_name", str(r.obj, "tag_name"));
-        try rb.fieldString(a, &lf, "version", r.version);
-        try rb.fieldString(a, &lf, "name", str(r.obj, "name"));
-        try rb.fieldString(a, &lf, "body", str(r.obj, "body"));
-        try rb.fieldString(a, &lf, "html_url", str(r.obj, "html_url"));
-        try rb.fieldString(a, &lf, "published_at", str(r.obj, "published_at"));
-        try rb.fieldBool(a, &lf, "prerelease", if (r.obj.get("prerelease")) |p| p == .bool and p.bool else false);
-        if (picked) |p| {
-            try rb.appendRaw(a, ",\"asset\":{");
-            var af = true;
-            try rb.fieldString(a, &af, "name", p.item.name);
-            try rb.fieldString(a, &af, "download_url", p.item.url);
-            try rb.fieldInt(a, &af, "size", p.item.size);
-            if (p.sha256.len > 0) try rb.fieldString(a, &af, "sha256", p.sha256);
-            try rb.appendRaw(a, "}");
-        }
-        try rb.appendRaw(a, "}");
+    if (err_text.len > 0) try rb.fieldString(a, &f, "error", err_text);
+    if (latest) |l| {
+        try rb.appendRaw(a, ",\"latest\":");
+        try rb.appendRaw(a, l);
     }
     try rb.appendRaw(a, "}");
     return gpa.dupe(u8, rb.bytes());
@@ -383,14 +514,52 @@ fn fetchChecksum(a: Allocator, url: []const u8, asset_name: []const u8) ?[64]u8 
 }
 
 /// Runs a check and stores the result for "updater.status" and "updater.download".
-fn checkAndStore(a: Allocator, ctx: Ctx) !void {
-    const out = try runCheck(a, api_base, default_repo, ctx);
+/// A failed check stores status "error" with the reason and keeps the last known
+/// release, as Go Manager.Check does; it is not an RPC error.
+fn checkAndStore(a: Allocator, ctx: Ctx, include_prerelease: bool) !void {
+    var fail: CheckFailure = .{};
+    const out = runCheck(a, api_base, default_repo, ctx, include_prerelease, &fail) catch |err| switch (err) {
+        error.UpdateCheckFailed => {
+            std.log.warn("updater: check failed: {s}", .{fail.text()});
+            g_mu.lockUncancelable(io());
+            defer g_mu.unlock(io());
+            const json = try checkJsonAlloc(a, ctx, default_repo, "error", g_update_available, include_prerelease, g_latest, fail.text());
+            if (g_check) |old| gpa.free(old);
+            g_check = json;
+            return;
+        },
+        else => return err,
+    };
+    errdefer if (out.latest) |l| gpa.free(l);
+    errdefer if (out.release) |r| r.deinit();
+    const json = try checkJsonAlloc(a, ctx, default_repo, out.status, out.update_available, include_prerelease, out.latest, "");
     g_mu.lockUncancelable(io());
     defer g_mu.unlock(io());
     if (g_check) |old| gpa.free(old);
-    g_check = out.json;
+    g_check = json;
+    if (g_latest) |old| gpa.free(old);
+    g_latest = out.latest;
+    g_update_available = out.update_available;
     if (g_release) |old| old.deinit();
     g_release = out.release;
+}
+
+/// Go: include prereleases when the setting is on or the build is a dev build;
+/// an explicit IncludePrerelease param wins.
+fn includePrerelease(ctx: Ctx, override: ?bool) bool {
+    return override orelse (ctx.include_prerelease or isDev(ctx.self_exe));
+}
+
+/// Reads settings.updater.include_prerelease. The settings JSON may be wrapped in {"settings":…}.
+pub fn includePrereleaseFromSettings(a: Allocator, settings_json: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, a, settings_json, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const s = parsed.value.object.get("settings") orelse parsed.value;
+    if (s != .object) return false;
+    const u = s.object.get("updater") orelse return false;
+    if (u != .object) return false;
+    return flag(u.object, "include_prerelease");
 }
 
 // -- download job ------------------------------------------------------------
@@ -427,7 +596,7 @@ const Failure = struct {
 fn startDownloadAlloc(a: Allocator, ctx: Ctx, version: []const u8) ![]u8 {
     if (try activeStatusAlloc(a, ctx)) |s| return s;
     const want = std.mem.trim(u8, version, " \tvV");
-    if (!try haveRelease(want)) try checkAndStore(a, ctx);
+    if (!try haveRelease(want)) try checkAndStore(a, ctx, includePrerelease(ctx, null));
 
     g_mu.lockUncancelable(io());
     defer g_mu.unlock(io());
@@ -842,6 +1011,7 @@ fn snapshotDownloaded() ?Snapshot {
 
 const Params = struct {
     Force: bool = false,
+    IncludePrerelease: ?bool = null,
     Version: []const u8 = "",
     Reveal: bool = false,
 };
@@ -858,7 +1028,7 @@ pub fn rpcAlloc(a: Allocator, method: []const u8, params_json: []const u8, ctx: 
     const p = try parseParams(a, params_json);
     defer p.deinit();
     if (std.mem.eql(u8, method, "updater.check")) {
-        try checkAndStore(a, ctx);
+        try checkAndStore(a, ctx, includePrerelease(ctx, p.value.IncludePrerelease));
         return statusJsonAlloc(a, ctx);
     }
     if (std.mem.eql(u8, method, "updater.status")) return statusJsonAlloc(a, ctx);
@@ -906,6 +1076,9 @@ pub fn resetForTest() void {
     g_check = null;
     if (g_release) |old| old.deinit();
     g_release = null;
+    if (g_latest) |old| gpa.free(old);
+    g_latest = null;
+    g_update_available = false;
     g_job.clear();
     g_cancel.store(false, .release);
 }
@@ -930,11 +1103,28 @@ test "UpdaterStatusState matches protocol/rpc-fixtures/updater_status.json schem
     try t.expectEqualStrings("idle", parsed.value.job.?.status);
 }
 
-test "isNewer compares versions" {
+test "isNewer compares versions as Go CompareVersions does" {
     try t.expect(isNewer("0.3.0", "0.2.0-zig"));
     try t.expect(isNewer("v1.0.0", "0.9.9"));
-    try t.expect(!isNewer("0.2.0", "0.2.0-zig"));
     try t.expect(!isNewer("0.1.9", "0.2.0"));
+    try t.expect(!isNewer("0.2.0", "0.2.0"));
+    // A stable release is newer than a prerelease of the same X.Y.Z.
+    try t.expect(isNewer("0.2.0", "0.2.0-zig"));
+    try t.expect(!isNewer("0.2.0-rc.1", "0.2.0"));
+    // Prerelease identifiers: numbers compare as numbers and sort before text.
+    try t.expect(isNewer("1.0.0-rc.10", "1.0.0-rc.2"));
+    try t.expect(isNewer("1.0.0-rc.1", "1.0.0-1"));
+    try t.expect(isNewer("1.0.0-alpha.1", "1.0.0-alpha"));
+    // A version that does not parse compares equal.
+    try t.expect(!isNewer("nightly", "0.1.0"));
+    try t.expectEqual(@as(i8, 0), compareVersions("1.2", "v1.2.0+build.5"));
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    try t.expectEqualStrings("1.3.4-beta.1", try normalizeVersionAlloc(ar, "release-v1.3.4-beta.1"));
+    try t.expectEqualStrings("1.2.0", try normalizeVersionAlloc(ar, "v1.2"));
+    try t.expectEqualStrings("", try normalizeVersionAlloc(ar, "Kephal"));
 }
 
 /// The full job, as the GUI reads it (gui/src/app/protocol.zig AppUpdateJob).
@@ -962,10 +1152,13 @@ fn parseState(a: Allocator, body: []const u8) !std.json.Parsed(TestState) {
     return std.json.parseFromSlice(TestState, a, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 }
 
-/// Fake GitHub: a latest release, a SHA256SUMS asset and the package.
+/// Fake GitHub: a release list (a draft, a prerelease and a stable release with a
+/// SHA256SUMS asset and the package), the checksum file and the package.
 const FakeRelease = struct {
     port: u16 = 0,
     found: bool = true,
+    /// A non-zero value makes the release list answer with this HTTP status.
+    fail_status: u16 = 0,
     bad_sum: bool = false,
     dl_delay_ms: u64 = 0,
     dl_hits: usize = 0,
@@ -986,15 +1179,19 @@ const FakeRelease = struct {
     fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
         const self: *FakeRelease = @ptrCast(@alignCast(ctx));
         const pa = std.heap.page_allocator;
-        if (std.mem.eql(u8, req.target, "/repos/" ++ default_repo ++ "/releases/latest")) {
-            if (!self.found) return http.LoopbackServer.writeResponse(pa, cfd, 404, "application/json", "{\"message\":\"Not Found\"}");
+        if (std.mem.eql(u8, req.target, "/repos/" ++ default_repo ++ "/releases?per_page=20")) {
+            if (self.fail_status != 0) return http.LoopbackServer.writeResponse(pa, cfd, self.fail_status, "application/json", "{\"message\":\"boom\"}");
+            if (!self.found) return http.LoopbackServer.writeResponse(pa, cfd, 200, "application/json", "[]");
             const ext = if (builtin.os.tag == .macos) ".dmg" else ".tar.gz";
             const body = std.fmt.allocPrint(pa,
+                \\[{{"tag_name":"v11.0.0","name":"draft","draft":true,"prerelease":false,"assets":[]}},
+                \\{{"tag_name":"v10.0.0-rc.2","name":"Kephal 10 RC","draft":false,"prerelease":true,"assets":[]}},
                 \\{{"tag_name":"v9.9.9","name":"Kephal v9.9.9","body":"notes","html_url":"https://example.test/r","published_at":"2026-12-09T00:00:00Z","prerelease":false,"assets":[
                 \\{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{d}/sums","size":10}},
                 \\{{"name":"Kephal-Dev-{s}{s}","browser_download_url":"http://127.0.0.1:{d}/dev","size":1}},
                 \\{{"name":"kephal-other-os-zz.zip","browser_download_url":"http://127.0.0.1:{d}/other","size":1}},
-                \\{{"name":"{s}","browser_download_url":"http://127.0.0.1:{d}/dl","size":{d}}}]}}
+                \\{{"name":"{s}","browser_download_url":"http://127.0.0.1:{d}/dl","size":{d}}}]}},
+                \\{{"tag_name":"","name":"Kephal v1.0.0","prerelease":false,"assets":[]}}]
             , .{ self.port, platformTag(), ext, self.port, self.port, self.assetName(), self.port, self.payload.len }) catch return;
             defer pa.free(body);
             return http.LoopbackServer.writeResponse(pa, cfd, 200, "application/json", body);
@@ -1225,4 +1422,84 @@ test "updater.download without a published release fails" {
     try t.expect(std.mem.indexOf(u8, body, "\"status\":\"no_releases\"") != null);
     try t.expectError(error.UpdateNoRelease, rpcAlloc(a, "updater.download", "{}", env.ctx()));
     try t.expectError(error.UpdateNotDownloaded, rpcAlloc(a, "updater.apply", "{}", env.ctx()));
+}
+
+test "updater.check reads the release list and honours include_prerelease" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = t.allocator;
+    var env: FakeEnv = .{};
+    try env.start(a, "x");
+    defer env.stop(a);
+
+    // Stable only: the draft (11.0.0) and the prerelease (10.0.0-rc.2) are skipped.
+    {
+        const body = try rpcAlloc(a, "updater.check", "{}", env.ctx());
+        defer a.free(body);
+        const st = try parseState(a, body);
+        defer st.deinit();
+        try t.expectEqualStrings("available", st.value.check.status);
+        try t.expectEqualStrings("9.9.9", st.value.check.latest.?.version);
+        try t.expect(std.mem.indexOf(u8, body, "\"include_prerelease\":false") != null);
+    }
+    // The setting turns prereleases on.
+    {
+        var ctx = env.ctx();
+        ctx.include_prerelease = includePrereleaseFromSettings(a, "{\"settings\":{\"updater\":{\"include_prerelease\":true}}}");
+        try t.expect(ctx.include_prerelease);
+        const body = try rpcAlloc(a, "updater.check", "{}", ctx);
+        defer a.free(body);
+        const st = try parseState(a, body);
+        defer st.deinit();
+        try t.expectEqualStrings("10.0.0-rc.2", st.value.check.latest.?.version);
+        try t.expect(std.mem.indexOf(u8, body, "\"prerelease\":true") != null);
+        try t.expect(std.mem.indexOf(u8, body, "\"include_prerelease\":true") != null);
+    }
+    // The IncludePrerelease param wins over the setting.
+    {
+        var ctx = env.ctx();
+        ctx.include_prerelease = true;
+        const body = try rpcAlloc(a, "updater.check", "{\"IncludePrerelease\":false}", ctx);
+        defer a.free(body);
+        const st = try parseState(a, body);
+        defer st.deinit();
+        try t.expectEqualStrings("9.9.9", st.value.check.latest.?.version);
+    }
+    try t.expect(!includePrereleaseFromSettings(a, "{\"updater\":{}}"));
+    try t.expect(includePrereleaseFromSettings(a, "{\"updater\":{\"include_prerelease\":true}}"));
+}
+
+test "a failed updater.check reports status error and keeps the last known release" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = t.allocator;
+    var env: FakeEnv = .{};
+    try env.start(a, "x");
+    defer env.stop(a);
+
+    const first = try rpcAlloc(a, "updater.check", "{}", env.ctx());
+    a.free(first);
+
+    env.fake.fail_status = 500;
+    const body = try rpcAlloc(a, "updater.check", "{}", env.ctx());
+    defer a.free(body);
+    const st = try parseState(a, body);
+    defer st.deinit();
+    try t.expectEqualStrings("error", st.value.check.status);
+    try t.expect(std.mem.indexOf(u8, body, "\"error\":\"GitHub Releases returned HTTP 500\"") != null);
+    try t.expect(std.mem.indexOf(u8, body, "\"update_available\":true") != null);
+    try t.expectEqualStrings("9.9.9", st.value.check.latest.?.version);
+    // The status type keeps parsing, and the kept release still downloads.
+    const typed = try shared.protocol.parse(shared.protocol.UpdaterStatusState, a, body);
+    defer typed.deinit();
+    try t.expectEqualStrings("GitHub Releases returned HTTP 500", typed.value.check.@"error");
+    try t.expect(try haveRelease("9.9.9"));
+
+    // Not found and rate limits read as Go words them.
+    env.fake.fail_status = 404;
+    const nf = try rpcAlloc(a, "updater.check", "{}", env.ctx());
+    defer a.free(nf);
+    try t.expect(std.mem.indexOf(u8, nf, "was not found (HTTP 404)") != null);
+    env.fake.fail_status = 429;
+    const rl = try rpcAlloc(a, "updater.check", "{}", env.ctx());
+    defer a.free(rl);
+    try t.expect(std.mem.indexOf(u8, rl, "\"error\":\"GitHub API rate limit exceeded (HTTP 429)\"") != null);
 }

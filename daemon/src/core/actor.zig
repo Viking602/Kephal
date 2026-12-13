@@ -2052,7 +2052,9 @@ pub const Daemon = struct {
             std.mem.eql(u8, method, "updater.open") or
             std.mem.eql(u8, method, "updater.open_downloaded"))
         {
-            return .{ .codec = .json, .body = try updater_mod.rpcAlloc(a, method, params_json, .{ .version = self.version, .data_dir = self.data_dir, .self_exe = self.self_exe }) };
+            const settings_snap = try self.snapshotSettingsJsonAlloc();
+            defer a.free(settings_snap);
+            return .{ .codec = .json, .body = try updater_mod.rpcAlloc(a, method, params_json, .{ .version = self.version, .data_dir = self.data_dir, .self_exe = self.self_exe, .include_prerelease = updater_mod.includePrereleaseFromSettings(a, settings_snap) }) };
         }
         // `thread.generate_title` invokes an external LLM CLI (up to 30s), so it manages
         // its own short lock phases around SQLite reads/writes instead of blocking actor_mu.
