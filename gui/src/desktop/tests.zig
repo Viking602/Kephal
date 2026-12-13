@@ -348,6 +348,21 @@ test "bound Tern, GitHub issue and media permission controls enqueue the daemon 
     _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 204, .allow = true, .persist = false });
     d.pane.sink.emit(.{ .browser_context_menu = .{ .tab_id = 7, .menu_id = 31, .action = "dismiss" } });
     _ = try expectRequest(&d, "browser.context_menu", .{ .tab_id = 7, .id = 31, .action = "dismiss" });
+    // Cancel of a page file chooser answers without paths; the page does not wait.
+    d.pane.sink.emit(.{ .browser_file_picker = .{ .tab_id = 7, .picker_id = 12, .choose = false } });
+    _ = try expectRequest(&d, "browser.file_picker", .{ .tab_id = 7, .id = 12, .paths = &[_][]const u8{} });
+    // A chooser that is gone from the state also gets an empty answer.
+    d.pane.sink.emit(.{ .browser_file_picker = .{ .tab_id = 7, .picker_id = 13, .choose = true } });
+    _ = try expectRequest(&d, "browser.file_picker", .{ .tab_id = 7, .id = 13, .paths = &[_][]const u8{} });
+    d.pane.sink.emit(.{ .browser_site_data = .{ .tab_id = 7, .reset_permissions = true } });
+    _ = try expectRequest(&d, "browser.reset_site_permissions", .{ .tab_id = 7, .origin = "" });
+    const site = try expectRequest(&d, "browser.site_data", .{ .tab_id = 7, .origin = "" });
+    try reply(&d, site, "browser.site_data", "{\"tab_id\":7,\"origin\":\"\"}", "{\"cookie_count\":3,\"permissions\":{\"camera\":true}}");
+    try t.expectEqual(@as(u64, 7), d.pane.browser.site_data_tab);
+    try t.expectEqual(@as(u64, 3), d.pane.browser.site_data.?.cookie_count);
+    try t.expect(d.pane.browser.site_data.?.permissions.?.map.get("camera").?);
+    d.pane.sink.emit(.{ .browser_command = .{ .tab_id = 7, .command = .reopen_tab } });
+    _ = try expectRequest(&d, "browser.reopen_tab", .{ .thread_id = "t" });
 }
 
 test "GitHub list replies keep the gh AuthError for the panel and clear it when gh works" {
@@ -2742,4 +2757,48 @@ test "a DAG node cancelled after a possible timeout shows as cancelled" {
     try t.expect(d.studio.dag.runs[1].status == .cancelled);
     try t.expect(d.studio.dag.runs[2].status == .succeeded);
     try t.expect(!d.studio.dag.run_active);
+}
+
+test "slash catalog, visible browser tab and app language reach the daemon (Go commandsFor, syncBrowserVisibility, sync_language)" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p", "t");
+    d.store.connected = true;
+    // runtime.commands: one request per key; the reply feeds the composer.
+    try actions.workAction(&d, .{ .load_runtime_commands = "claude" });
+    try actions.workAction(&d, .{ .load_runtime_commands = "claude" });
+    const params = "{\"Runtime\":\"claude\",\"Worktree\":\"\",\"ProjectPath\":\"\"}";
+    const rc = try expectRequest(&d, "runtime.commands", .{ .Runtime = "claude", .Worktree = "", .ProjectPath = "" });
+    try reply(&d, rc, "runtime.commands", params, "[{\"name\":\"deploy\",\"kind\":\"skill\",\"scope\":\"plugin\",\"path\":\"/p/SKILL.md\"}]");
+    data.project(&d);
+    try t.expectEqualStrings("claude", d.work.runtime_commands_runtime);
+    try t.expectEqual(@as(usize, 1), d.work.runtime_commands.len);
+    try t.expectEqualStrings("deploy", d.work.runtime_commands[0].name);
+    // A loaded key sends nothing more.
+    try actions.workAction(&d, .{ .load_runtime_commands = "claude" });
+    d.worker.?.flushPending();
+    try t.expect(d.worker.?.take() == null);
+
+    // browser.visible: the shown tab, then none when the pane hides.
+    var rec: @import("rich").browser_shm.BrowserTabRecord = .{ .snapshot = .{ .tab_id = 5, .url = "https://a.example/" } };
+    d.pane.browser.tabs = (&rec)[0..1];
+    d.pane.browser.active_tab = 5;
+    d.work.workspace_open = true;
+    d.pane.tab = .browser;
+    data.project(&d);
+    _ = try expectRequest(&d, "browser.visible", .{ .tab_ids = &[_]u64{5} });
+    data.project(&d);
+    d.pane.tab = .files;
+    data.project(&d);
+    _ = try expectRequest(&d, "browser.visible", .{ .tab_ids = &[_]u64{} });
+
+    // A new app language goes to the running engine.
+    d.pane.browser.language = .zh_CN;
+    data.project(&d);
+    _ = try expectRequest(&d, "browser.sync_language", .{ .language = "zh-CN" });
+    data.project(&d);
+    d.worker.?.flushPending();
+    try t.expect(d.worker.?.take() == null);
 }

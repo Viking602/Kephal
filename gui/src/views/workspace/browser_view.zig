@@ -178,6 +178,15 @@ pub const State = struct {
     /// The engine page menu that the GUI shows and has not answered, or 0.
     ctx_menu_engine_id: u64 = 0,
     ctx_menu_tab: u64 = 0,
+    /// The file chooser that the GUI answered; its bar stays hidden.
+    answered_picker_id: u64 = 0,
+    /// The tab sent in the last browser.visible (0: none). Go starts at 0 too:
+    /// the first report goes out when the GUI first shows a tab.
+    sent_visible_tab: u64 = 0,
+    /// browser.site_data reply for the site popover (Go SiteData).
+    site_data: ?shm.BrowserSiteData = null,
+    site_data_tab: u64 = 0,
+    site_data_loading: bool = false,
     dismissed_downloads_strip: bool = false,
     caches: std.ArrayList(TabCache) = .empty,
     scratch: std.ArrayList(u8) = .empty,
@@ -378,7 +387,8 @@ fn shortcut(c: *C, s: *State, tab: Record, key: w.Key, mods: w.Mods, sink: Sink)
             _ = c.layout.setFocus(address_id);
             s.address.selectAll();
         },
-        'T' => sink.emit(.browser_new_tab),
+        // Go browser_menu.go: Ctrl+Shift+T reopens the last closed tab.
+        'T' => if (mods.shift) sink.emit(.{ .browser_command = .{ .tab_id = tab_id, .command = .reopen_tab } }) else sink.emit(.browser_new_tab),
         'W' => if (tab_id != 0) sink.emit(.{ .browser_close_tab = tab_id }),
         else => if (tab_id != 0) {
             const current = scaleOf(tab.snapshot);
@@ -522,6 +532,24 @@ fn siteSecurityKind(url: []const u8) enum { secure, local, insecure, internal } 
     return .insecure;
 }
 
+pub const reset_site_permissions_id = id("reset site permissions");
+
+/// "Site permission: camera · Allowed / ..." (Go permissionNote), or a note
+/// that the site has no saved choice.
+pub fn sitePermissionNote(a: A, lang: ws.Language, data: ?shm.BrowserSiteData) ![]const u8 {
+    const sd = data orelse return "";
+    const m = sd.permissions orelse return tr(lang, "No saved permission choices for this site.", "此站点没有已保存的权限选择。");
+    if (m.map.count() == 0) return tr(lang, "No saved permission choices for this site.", "此站点没有已保存的权限选择。");
+    var out: std.ArrayList(u8) = .empty;
+    var it = m.map.iterator();
+    var i: usize = 0;
+    while (it.next()) |kv| : (i += 1) {
+        if (i > 0) try out.appendSlice(a, "  /  ");
+        try out.print(a, "{s}: {s} · {s}", .{ tr(lang, "Site permission", "站点权限"), kv.key_ptr.*, if (kv.value_ptr.*) tr(lang, "Allowed", "已允许") else tr(lang, "Permission blocked", "已阻止") });
+    }
+    return out.toOwnedSlice(a);
+}
+
 fn paintSiteInfoPopover(c: *C, r: Rect) !void {
     const env: *PopoverEnv = @ptrCast(@alignCast(c.user_data.?));
     const s = env.state;
@@ -553,17 +581,33 @@ fn paintSiteInfoPopover(c: *C, r: Rect) !void {
     try c.labelStyled(rect(inner.x, inner.y + 24, inner.w, 18), if (t.url.len > 0) t.url else "about:blank", .{ .px = 11, .mono = true, .color = p.text_muted });
     try w.divider(c, rect(inner.x, inner.y + 48, inner.w, 1), false);
     try c.labelWeight(rect(inner.x, inner.y + 54, inner.w, 20), tr(lang, "Site Data & Privacy", "站点数据与隐私"), 12, .medium, p.text_muted, false);
-    if ((try w.button(c, clear_cache_id, rect(inner.x, inner.y + 78, inner.w, 28), .{ .variant = .secondary, .leading = .trash_2, .label = tr(lang, "Clear Cache", "清除缓存") })).clicked) {
+    // Go browser_site.go: cookie count and saved permission choices.
+    const loaded: ?shm.BrowserSiteData = if (s.site_data_tab == t.tab_id) s.site_data else null;
+    const data_line = if (s.site_data_loading and loaded == null)
+        tr(lang, "Loading site data…", "正在加载站点数据…")
+    else if (loaded) |sd|
+        try std.fmt.allocPrint(c.temp(), "{s}: {d}", .{ tr(lang, "Cookies", "Cookie"), sd.cookie_count })
+    else
+        tr(lang, "Site data is unavailable.", "站点数据不可用。");
+    try c.labelStyled(rect(inner.x, inner.y + 76, inner.w, 18), data_line, .{ .px = 11.5, .color = p.text_muted, .ellipsis = true });
+    try c.labelStyled(rect(inner.x, inner.y + 94, inner.w, 18), try sitePermissionNote(c.temp(), lang, loaded), .{ .px = 11.5, .color = p.text_muted, .ellipsis = true });
+    const has_perms = if (loaded) |sd| (if (sd.permissions) |m| m.map.count() > 0 else false) else false;
+    if ((try w.button(c, reset_site_permissions_id, rect(inner.x, inner.y + 116, inner.w, 28), .{ .variant = .secondary, .leading = .shield_check, .label = tr(lang, "Reset permissions", "重置权限"), .disabled = !has_perms or !s.engine.cef or s.site_data_loading })).clicked and has_perms and s.engine.cef) {
+        s.site_data_loading = true;
+        env.sink.emit(.{ .browser_site_data = .{ .tab_id = t.tab_id, .reset_permissions = true } });
+        c.requestFrame();
+    }
+    if ((try w.button(c, clear_cache_id, rect(inner.x, inner.y + 154, inner.w, 28), .{ .variant = .secondary, .leading = .trash_2, .label = tr(lang, "Clear Cache", "清除缓存") })).clicked) {
         env.sink.emit(.{ .browser_clear_data = .{ .tab_id = t.tab_id, .cache = true, .cookies = false } });
         s.site_info_open = false;
         c.requestFrame();
     }
-    if ((try w.button(c, clear_cookies_id, rect(inner.x, inner.y + 110, inner.w, 28), .{ .variant = .secondary, .leading = .shield_off, .label = tr(lang, "Clear Cookies", "清除 Cookie") })).clicked) {
+    if ((try w.button(c, clear_cookies_id, rect(inner.x, inner.y + 186, inner.w, 28), .{ .variant = .secondary, .leading = .shield_off, .label = tr(lang, "Clear Cookies", "清除 Cookie") })).clicked) {
         env.sink.emit(.{ .browser_clear_data = .{ .tab_id = t.tab_id, .cache = false, .cookies = true } });
         s.site_info_open = false;
         c.requestFrame();
     }
-    if ((try w.button(c, clear_all_data_id, rect(inner.x, inner.y + 142, inner.w, 28), .{ .variant = .danger, .leading = .trash, .label = tr(lang, "Clear Cache & Cookies", "清除缓存与 Cookie") })).clicked) {
+    if ((try w.button(c, clear_all_data_id, rect(inner.x, inner.y + 218, inner.w, 28), .{ .variant = .danger, .leading = .trash, .label = tr(lang, "Clear Cache & Cookies", "清除缓存与 Cookie") })).clicked) {
         env.sink.emit(.{ .browser_clear_data = .{ .tab_id = t.tab_id, .cache = true, .cookies = true } });
         s.site_info_open = false;
         c.requestFrame();
@@ -593,6 +637,7 @@ fn paintMoreMenuPopover(c: *C, r: Rect) !void {
         .{ .icon = .download, .label = tr(lang, "Save as PDF", "另存为 PDF"), .cmd = .save_pdf },
         .{ .icon = .code, .label = tr(lang, "Inspect / DevTools", "开发者工具"), .cmd = .devtools },
         .{ .icon = .external_link, .label = tr(lang, "Open Externally", "在系统浏览器打开"), .cmd = .open_external },
+        .{ .icon = .history, .label = tr(lang, "Reopen Closed Tab", "重新打开关闭的标签页"), .cmd = .reopen_tab },
     };
     var y = inner.y;
     for (items, 0..) |it, i| {
@@ -651,6 +696,10 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     };
     if (try iconButton(c, site_info_id, site_anchor, sec_icon, tr(s.language, "Site info & clear data", "站点信息与清除数据"), true, s.site_info_open)) {
         s.site_info_open = !s.site_info_open;
+        if (s.site_info_open and t.tab_id != 0) {
+            s.site_data_loading = true;
+            sink.emit(.{ .browser_site_data = .{ .tab_id = t.tab_id } });
+        }
         s.more_menu_open = false;
         c.requestFrame();
     }
@@ -713,10 +762,10 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     c.user_data = &env;
     defer c.user_data = prev_ud;
     if (s.site_info_open or w.popoverMounted(c, site_popover_id)) {
-        _ = try w.popover(c, site_popover_id, site_anchor, .{ .w = 306, .h = 196 }, &s.site_info_open, paintSiteInfoPopover);
+        _ = try w.popover(c, site_popover_id, site_anchor, .{ .w = 306, .h = 272 }, &s.site_info_open, paintSiteInfoPopover);
     }
     if (s.more_menu_open or w.popoverMounted(c, more_popover_id)) {
-        _ = try w.popover(c, more_popover_id, more_anchor, .{ .w = 264, .h = 262, .align_end = true }, &s.more_menu_open, paintMoreMenuPopover);
+        _ = try w.popover(c, more_popover_id, more_anchor, .{ .w = 264, .h = 293, .align_end = true }, &s.more_menu_open, paintMoreMenuPopover);
     }
 }
 
@@ -961,6 +1010,37 @@ fn dialogBar(c: *C, bar: Rect, s: *State, tab: Record, dialog: shm.BrowserDialog
         if ((try w.button(c, dialog_cancel_id, rect(inner.right() - cancel_w, row_y, cancel_w, 26), .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked) {
             sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = false } });
         }
+    }
+}
+
+pub const file_pick_choose_id = id("file pick choose");
+pub const file_pick_cancel_id = id("file pick cancel");
+
+/// The page asks for files (Go browserFilePickerBar). Choose opens the system
+/// dialog; Cancel, or a closed dialog, cancels the page chooser. Each chooser
+/// gets one answer, so the page never waits forever.
+fn filePickerBar(c: *C, bar: Rect, s: *State, tab: Record, fp: shm.BrowserFilePicker, sink: Sink) !void {
+    const p = c.palette;
+    const lang = s.language;
+    try c.border(bar.inset(.symmetric(6, 2)), 8, p.panel_opaque, p.border_subtle, 1);
+    const inner = bar.inset(.symmetric(12, 4));
+    const folder = std.mem.eql(u8, fp.mode, "folder");
+    const save = std.mem.eql(u8, fp.mode, "save");
+    try c.icon(if (folder) .folder_open else if (save) .download else .paperclip, rect(inner.x, inner.y + (inner.h - 16) / 2, 16, 16), p.icon_muted);
+    const what = if (folder) tr(lang, "The page asks for a folder", "页面请求选择文件夹") else if (save) tr(lang, "The page asks where to save a file", "页面请求保存文件") else tr(lang, "The page asks for files", "页面请求选择文件");
+    const msg = if (fp.name.len > 0) try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ what, fp.name }) else what;
+    const cancel_r = rect(inner.right() - 72, inner.y + (inner.h - 26) / 2, 72, 26);
+    const choose_r = rect(cancel_r.x - 96 - 6, cancel_r.y, 96, 26);
+    try c.label(rect(inner.x + 22, inner.y, @max(0, choose_r.x - inner.x - 28), inner.h), msg, 12, p.text, false);
+    const choose_label = if (folder) tr(lang, "Choose folder…", "选择文件夹…") else if (save) tr(lang, "Save as…", "另存为…") else tr(lang, "Choose…", "选择…");
+    if ((try w.button(c, file_pick_choose_id, choose_r, .{ .variant = .primary, .label = choose_label })).clicked) {
+        s.answered_picker_id = fp.id;
+        sink.emit(.{ .browser_file_picker = .{ .tab_id = tab.snapshot.tab_id, .picker_id = fp.id, .choose = true } });
+        c.requestFrame();
+    } else if ((try w.button(c, file_pick_cancel_id, cancel_r, .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked) {
+        s.answered_picker_id = fp.id;
+        sink.emit(.{ .browser_file_picker = .{ .tab_id = tab.snapshot.tab_id, .picker_id = fp.id, .choose = false } });
+        c.requestFrame();
     }
 }
 
@@ -1368,6 +1448,10 @@ pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
         try permissionBar(c, rect(r.x, top, r.w, permission_h), s, tab, perm, sink);
         top += permission_h;
     } else s.permission_guard.key = null;
+    if (tab.file_picker) |fp| if (fp.id != 0 and fp.id != s.answered_picker_id) {
+        try filePickerBar(c, rect(r.x, top, r.w, 38), s, tab, fp, sink);
+        top += 38;
+    };
     if (s.zoom_open) {
         try zoomBar(c, rect(r.x, top, r.w, 32), s, tab, sink);
         top += 32;

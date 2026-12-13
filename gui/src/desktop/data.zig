@@ -63,7 +63,44 @@ const Slot = enum {
     hook_test,
     codex_reset,
 };
+/// The runtime.commands catalog of the GUI slash menu (Go
+/// desktop.runtimeCommands for one key). The key is "runtime|worktree|project".
+pub const RuntimeCommands = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    commands: []const p.AgentCommand = &.{},
+    runtime: []const u8 = "",
+    loaded_key: []u8 = &.{},
+    pending_key: []u8 = &.{},
+    failed_key: []u8 = &.{},
+    failed_at: f64 = 0,
+
+    pub fn setPending(rc: *RuntimeCommands, a: std.mem.Allocator, key: []const u8) !void {
+        const owned = try a.dupe(u8, key);
+        a.free(rc.pending_key);
+        rc.pending_key = owned;
+    }
+
+    fn setKey(a: std.mem.Allocator, slot: *[]u8, key: []const u8) void {
+        const owned = a.dupe(u8, key) catch return;
+        a.free(slot.*);
+        slot.* = owned;
+    }
+
+    pub fn deinit(rc: *RuntimeCommands, a: std.mem.Allocator) void {
+        if (rc.arena) |*ar| ar.deinit();
+        a.free(rc.loaded_key);
+        a.free(rc.pending_key);
+        a.free(rc.failed_key);
+        rc.* = .{};
+    }
+};
+
 pub const Models = struct {
+    runtime_commands: RuntimeCommands = .{},
+    /// The app language last sent to the browser engine.
+    browser_language: ?root.workspace.Language = null,
+    /// Memory of the browser.site_data reply in d.pane.browser.site_data.
+    site_data_arena: ?std.heap.ArenaAllocator = null,
     arenas: [@typeInfo(Slot).@"enum".field_names.len]?std.heap.ArenaAllocator = @splat(null),
     status_bytes: [@typeInfo(Slot).@"enum".field_names.len]?Str = @splat(null),
     runtimes: []const p.RuntimeInfo = &.{},
@@ -147,6 +184,8 @@ pub const Models = struct {
         m.thread_runs.deinit(a);
         m.rules.deinit(a);
         if (m.favorites_arena) |*arena| arena.deinit();
+        m.runtime_commands.deinit(a);
+        if (m.site_data_arena) |*ar| ar.deinit();
         if (m.settings_json) |bytes| a.free(bytes);
         if (m.settings_projection) |v| v.deinit();
         if (m.fetch_id) |id| a.free(id);
@@ -420,6 +459,142 @@ pub fn project(d: *D) void {
     d.studio.board.project_id = d.store.active_project;
     d.studio.tern.capture_context = d;
     d.studio.tern.request_capture = capture;
+    syncBrowserVisibility(d);
+    syncBrowserLanguage(d);
+    projectRuntimeCommands(d);
+}
+
+/// Go writePrefs + "browser.sync_language": a running engine gets the new app
+/// language. The first language seen is the one the engine started with.
+fn syncBrowserLanguage(d: *D) void {
+    if (!d.store.connected) return;
+    const m = &d.catalog;
+    const lang = d.pane.browser.language;
+    const prev = m.browser_language orelse {
+        m.browser_language = lang;
+        return;
+    };
+    if (prev == lang) return;
+    d.rpc("browser.sync_language", .{ .language = if (lang == .zh_CN) "zh-CN" else "en" }) catch return;
+    m.browser_language = lang;
+}
+
+/// Go commandsFor: loads the runtime.commands catalog of a runtime for the
+/// active session worktree and project. One request per key; a failed
+/// request waits 5 s before the next try.
+pub fn loadRuntimeCommands(d: *D, runtime: Str) !void {
+    const rc = &d.catalog.runtime_commands;
+    var scope_buf: [2048]u8 = undefined;
+    const scope = commandScope(d, &scope_buf);
+    var key_buf: [2200]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "{s}|{s}", .{ runtime, scope }) catch return;
+    if (same(key, rc.pending_key) or same(key, rc.loaded_key)) return;
+    if (same(key, rc.failed_key) and d.c.now - rc.failed_at < 5000) return;
+    const sep = std.mem.indexOfScalar(u8, scope, '|') orelse return;
+    try rc.setPending(d.a, key);
+    errdefer rc.setPending(d.a, "") catch {};
+    try d.rpc("runtime.commands", .{ .Runtime = runtime, .Worktree = scope[0..sep], .ProjectPath = scope[sep + 1 ..] });
+}
+
+/// Stores the runtime.commands reply when it answers the pending key. A
+/// failed reply keeps the probed commands and allows a new try after 5 s.
+fn runtimeCommandsReply(d: *D, node: *const Item) void {
+    const rc = &d.catalog.runtime_commands;
+    const P = struct { Runtime: Str = "", Worktree: Str = "", ProjectPath: Str = "" };
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    var keep = false;
+    defer if (!keep) arena.deinit();
+    const a = arena.allocator();
+    const params = std.json.parseFromSliceLeaky(P, a, node.params_json, .{ .ignore_unknown_fields = true }) catch return;
+    const key = std.fmt.allocPrint(a, "{s}|{s}|{s}", .{ params.Runtime, params.Worktree, params.ProjectPath }) catch return;
+    if (!same(key, rc.pending_key)) return;
+    rc.setPending(d.a, "") catch {};
+    const cmds: ?[]const p.AgentCommand = blk: {
+        const result = node.outcome.rpc catch break :blk null;
+        if (result.response.value.@"error" != null) break :blk null;
+        break :blk (parse(?[]const p.AgentCommand, a, result.response.value.result.bytes) catch break :blk null) orelse &.{};
+    };
+    const list = cmds orelse {
+        RuntimeCommands.setKey(d.a, &rc.failed_key, key);
+        rc.failed_at = d.c.now;
+        return;
+    };
+    const runtime = a.dupe(u8, params.Runtime) catch return;
+    if (rc.arena) |*old| old.deinit();
+    rc.arena = arena;
+    keep = true;
+    rc.commands = list;
+    rc.runtime = runtime;
+    RuntimeCommands.setKey(d.a, &rc.loaded_key, key);
+    d.c.requestFrame();
+}
+
+/// Stores the browser.site_data reply for the site popover. A failed reply
+/// leaves no data, so the popover says the data is unavailable.
+fn siteDataReply(d: *D, node: *const Item) void {
+    const b = &d.pane.browser;
+    const m = &d.catalog;
+    b.site_data_loading = false;
+    d.c.requestFrame();
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    var keep = false;
+    defer if (!keep) arena.deinit();
+    const a = arena.allocator();
+    const P = struct { tab_id: u64 = 0 };
+    const params = std.json.parseFromSliceLeaky(P, a, node.params_json, .{ .ignore_unknown_fields = true }) catch return;
+    b.site_data_tab = params.tab_id;
+    b.site_data = null;
+    const result = node.outcome.rpc catch return;
+    if (result.response.value.@"error" != null) return;
+    const data = parse(shm.BrowserSiteData, a, result.response.value.result.bytes) catch return;
+    if (m.site_data_arena) |*old| old.deinit();
+    m.site_data_arena = arena;
+    keep = true;
+    b.site_data = data;
+}
+
+/// "worktree|project" of the active session: the part of a runtime.commands
+/// key that does not name the runtime.
+fn commandScope(d: *D, buf: []u8) []const u8 {
+    var worktree: Str = "";
+    var project_path: Str = "";
+    if (d.store.snapshot) |snap| {
+        for (snap.value.Threads orelse &.{}) |th| if (same(th.ID, d.store.active_thread)) {
+            worktree = th.Worktree;
+            break;
+        };
+        for (snap.value.Projects orelse &.{}) |pr| if (same(pr.ID, d.store.active_project)) {
+            project_path = pr.Path;
+            break;
+        };
+    }
+    return std.fmt.bufPrint(buf, "{s}|{s}", .{ worktree, project_path }) catch "";
+}
+
+/// Shows the loaded catalog only in the session it was loaded for. In
+/// another session the slash menu asks for a new catalog.
+fn projectRuntimeCommands(d: *D) void {
+    const rc = &d.catalog.runtime_commands;
+    var buf: [2048]u8 = undefined;
+    const scope = commandScope(d, &buf);
+    const loaded_scope = if (std.mem.indexOfScalar(u8, rc.loaded_key, '|')) |i| rc.loaded_key[i + 1 ..] else "";
+    const ok = rc.runtime.len > 0 and same(scope, loaded_scope);
+    d.work.runtime_commands = if (ok) rc.commands else &.{};
+    d.work.runtime_commands_runtime = if (ok) rc.runtime else "";
+}
+
+/// Go syncBrowserVisibility: tells the daemon which browser tab the GUI shows
+/// ("browser.visible"), so the other tabs stop sending frames. No tab is
+/// visible when the browser pane is not shown. Sends only on a change.
+pub fn syncBrowserVisibility(d: *D) void {
+    if (!d.store.connected) return;
+    const b = &d.pane.browser;
+    const shown = d.work.workspace_open and d.pane.tab == .browser and !d.pane.launcher_open;
+    const visible: u64 = if (shown and b.record(b.active_tab) != null) b.active_tab else 0;
+    if (b.sent_visible_tab == visible) return;
+    const ids: []const u64 = if (visible != 0) &.{visible} else &.{};
+    d.rpc("browser.visible", .{ .tab_ids = ids }) catch return;
+    b.sent_visible_tab = visible;
 }
 fn terminalColor(rgba: ?[4]u8) ?root.ui.theme.Color {
     const channels = rgba orelse return null;
@@ -1686,6 +1861,8 @@ fn consume(d: *D, node: *const Item) !void {
         m.branches_loading = false;
         d.c.requestFrame();
     }
+    if (same(method, "runtime.commands")) return runtimeCommandsReply(d, node);
+    if (same(method, "browser.site_data")) return siteDataReply(d, node);
     if (same(method, "tern.spawn")) {
         d.cli_spawn_in_flight = false;
         if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;

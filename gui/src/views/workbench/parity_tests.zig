@@ -704,3 +704,34 @@ test "inline queued timeline supports collapse/expand, steer promotion, and inli
     try strings("/tmp/added.png", out_atts[1].path);
     try expect(!f.state.timeline.queue_edit.isActive());
 }
+
+test "slash menu asks the host for the runtime.commands catalog and uses it once loaded (Go commandsFor)" {
+    var f = try ParityFixture.init();
+    defer f.deinit();
+    const projs = [_]b.p.Project{.{ .ID = "p1", .Name = "Kephal" }};
+    const ths = [_]b.p.Thread{.{ .ID = "t1", .ProjectID = "p1", .Title = "Compose", .Runtime = "agy", .Model = "agy-orchestrator" }};
+    f.state.runtimes = &.{.{
+        .ID = "agy",
+        .Name = "AGY",
+        .Available = true,
+        .Models = &.{.{ .id = "agy-orchestrator", .name = "AGY Orchestrator" }},
+        .Commands = &.{.{ .name = "deploy", .description = "Probed deploy", .path = "/skills/deploy/SKILL.md" }},
+    }};
+    try f.applyData(.{ .Projects = &projs, .Threads = &ths }, "t1");
+    try f.start();
+    try f.click(b.id("composer.editor"));
+    try f.t.textInput("/");
+    try f.t.frame();
+    try strings("agy", (f.hasAction(.load_runtime_commands) orelse return error.MissingCatalogLoad).load_runtime_commands);
+    // The host stores the catalog: plugin and project skills replace the probe list.
+    f.state.runtime_commands = &.{.{ .name = "$ship", .description = "Ship it", .kind = "skill", .scope = "plugin", .path = "/plugins/ship/SKILL.md" }};
+    f.state.runtime_commands_runtime = "agy";
+    try f.t.textInput("ship");
+    try f.t.frame();
+    try f.t.keyDown(.enter, .{});
+    try f.t.frame();
+    const skills = f.state.compose.draft().skills.items;
+    try eq(@as(usize, 1), skills.len);
+    try strings("ship", skills[0].name);
+    try strings("/plugins/ship/SKILL.md", skills[0].path);
+}

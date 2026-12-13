@@ -140,6 +140,8 @@ pub const BrowserCommandKind = enum {
     cancel_download,
     delete_bookmark,
     clear_history,
+    /// Open the last closed tab of the session again (Go "browser.reopen_tab").
+    reopen_tab,
 };
 pub const BrowserCommand = struct {
     tab_id: u64,
@@ -152,6 +154,18 @@ pub const BrowserDialogReply = struct {
     dialog_id: u64,
     accept: bool,
     text: []const u8 = "",
+};
+/// Answer of the page file chooser: open the system dialog (choose), or cancel.
+pub const BrowserFilePickerReply = struct {
+    tab_id: u64,
+    picker_id: u64,
+    choose: bool,
+};
+/// Load the site data of a tab (Go "browser.site_data"), after a permission
+/// reset when reset_permissions is set ("browser.reset_site_permissions").
+pub const BrowserSiteDataRequest = struct {
+    tab_id: u64,
+    reset_permissions: bool = false,
 };
 /// Answer of the open page menu (Go "browser.context_menu"): a menu command
 /// or "dismiss".
@@ -252,6 +266,8 @@ pub const WorkspaceAction = union(enum) {
     browser_dialog_reply: BrowserDialogReply,
     browser_permission_reply: BrowserPermissionReply,
     browser_context_menu: BrowserContextMenuReply,
+    browser_file_picker: BrowserFilePickerReply,
+    browser_site_data: BrowserSiteDataRequest,
 };
 
 /// Called synchronously on the UI thread. Copy borrowed slices before queuing

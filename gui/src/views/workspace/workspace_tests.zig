@@ -146,6 +146,18 @@ const Fixture = struct {
                 e.number = @intCast(v.tab_id);
                 e.copy(v.action);
             },
+            .browser_file_picker => |v| {
+                e.id = v.picker_id;
+                e.number = @intFromBool(v.choose);
+            },
+            .browser_site_data => |v| {
+                e.id = v.tab_id;
+                e.number = @intFromBool(v.reset_permissions);
+            },
+            .browser_command => |v| {
+                e.id = v.tab_id;
+                e.copy(@tagName(v.command));
+            },
             .terminal_resize => |v| {
                 e.x = @floatFromInt(v.cols);
                 e.y = @floatFromInt(v.rows);
@@ -1881,4 +1893,89 @@ test "page menu rows follow the Go groups and edit flags" {
     try expect(browser.isWebDestination("HTTPS://ok.example"));
     try expect(!browser.isWebDestination("https://user@host.example/"));
     try expect(!browser.isWebDestination("javascript:alert(1)"));
+}
+
+test "browser file chooser bar answers once: Choose asks the host, Cancel cancels" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    var tab: shm.BrowserTabRecord = .{
+        .snapshot = .{ .tab_id = 4, .url = "https://up.example/", .title = "Upload" },
+        .file_picker = .{ .id = 9, .mode = "multiple", .name = "" },
+    };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 4;
+    try bf.t.frame();
+    try bf.click(browser.file_pick_choose_id);
+    const chosen = try bf.last(.browser_file_picker);
+    try eq(@as(u64, 9), chosen.id);
+    try eq(@as(i64, 1), chosen.number);
+    // The answered chooser hides until the daemon clears it.
+    try bf.t.frame();
+    try std.testing.expectError(error.MissingRegion, bf.region(browser.file_pick_choose_id));
+    // A new chooser shows again; Cancel sends no choice.
+    tab.file_picker = .{ .id = 10, .mode = "folder" };
+    try bf.t.frame();
+    try bf.click(browser.file_pick_cancel_id);
+    const cancelled = try bf.last(.browser_file_picker);
+    try eq(@as(u64, 10), cancelled.id);
+    try eq(@as(i64, 0), cancelled.number);
+}
+
+test "browser site popover loads site data, shows saved permissions and resets them" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    bs.engine.cef = true;
+    var tab: shm.BrowserTabRecord = .{ .snapshot = .{ .tab_id = 3, .url = "https://site.example/", .title = "Site" } };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 3;
+    try bf.t.frame();
+    try bf.click(browser.site_info_id);
+    const load = try bf.last(.browser_site_data);
+    try eq(@as(u64, 3), load.id);
+    try eq(@as(i64, 0), load.number);
+    try expect(bs.site_data_loading);
+    // The reply arrives: one saved permission choice enables Reset.
+    var perms: std.json.ArrayHashMap(bool) = .{};
+    defer perms.map.deinit(a);
+    try perms.map.put(a, "camera", false);
+    bs.site_data = .{ .cookie_count = 2, .permissions = perms };
+    bs.site_data_tab = 3;
+    bs.site_data_loading = false;
+    try bf.t.frame();
+    try bf.t.advance(300);
+    try bf.click(browser.reset_site_permissions_id);
+    const reset = try bf.last(.browser_site_data);
+    try eq(@as(i64, 1), reset.number);
+    const note = try browser.sitePermissionNote(a, .en, bs.site_data);
+    defer a.free(note);
+    try strings("Site permission: camera · Permission blocked", note);
+    try strings("No saved permission choices for this site.", try browser.sitePermissionNote(a, .en, .{ .cookie_count = 0 }));
+}
+
+test "Ctrl+Shift+T and the More menu reopen the last closed tab (Go reopenBrowserTab)" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    var tab: shm.BrowserTabRecord = .{ .snapshot = .{ .tab_id = 5, .url = "https://a.example/", .title = "A" } };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 5;
+    try bf.t.frame();
+    try bf.click(browser.address_id);
+    try bf.t.keyDown(@enumFromInt('T'), .{ .ctrl = true, .shift = true });
+    try bf.t.frame();
+    const key = try bf.last(.browser_command);
+    try strings("reopen_tab", key.text());
+    bf.events.clearRetainingCapacity();
+    try bf.t.keyDown(@enumFromInt('T'), .{ .ctrl = true });
+    try bf.t.frame();
+    _ = try bf.last(.browser_new_tab);
+    try bf.click(browser.more_menu_id);
+    try bf.t.advance(300);
+    try bf.click(w.childId(browser.more_popover_id, 8));
+    try strings("reopen_tab", (try bf.last(.browser_command)).text());
 }
