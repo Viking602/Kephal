@@ -35,6 +35,13 @@ const issues_json =
     \\[{"number":3,"title":"Crash on start","body":"Stack trace","state":"OPEN","url":"https://github.com/acme/kephal/issues/3","labels":[{"name":"bug"}],"updatedAt":"2026-01-02T00:00:00Z"}]
 ;
 
+/// "gh pr list" output: the PR of the current branch (feat/pr-dock) is second.
+const prs_json =
+    \\[{"number":12,"title":"Other","state":"OPEN","headRefName":"other","author":{"login":"a"},"labels":[],"statusCheckRollup":[]},
+    \\ {"number":42,"title":"Add dock","state":"OPEN","headRefName":"feat/pr-dock","author":{"login":"bob"},"comments":[{}],
+    \\  "statusCheckRollup":[{"__typename":"CheckRun","name":"go-test","status":"COMPLETED","conclusion":"FAILURE"}]}]
+;
+
 /// gh stand-in. It logs "$*" and answers by subcommand. A file named "fail-issue-list"
 /// makes "gh issue list" fail; a body with "denied" fails like a missing login.
 const fake_gh =
@@ -48,6 +55,7 @@ const fake_gh =
     \\  "pr create") echo "https://github.com/acme/kephal/pull/77" ;;
     \\  "run view") i=0; while [ $i -lt 1200 ]; do echo "FAIL: TestFoo"; i=$((i+1)); done ;;
     \\  "issue view") cat "$dir/issue.json" ;;
+    \\  "pr list") [ -e "$dir/unauth-pr-list" ] && { echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4; }; cat "$dir/prs.json" ;;
     \\  "issue list") [ -e "$dir/fail-issue-list" ] && { echo "boom" >&2; exit 1; }; cat "$dir/issues.json" ;;
     \\esac
     \\exit 0
@@ -82,7 +90,7 @@ const Env = struct {
         defer a.free(bin);
         try cwd.writeFile(io(), .{ .sub_path = bin, .data = fake_gh });
         try git(a, root, &.{ "chmod", "755", bin });
-        for ([_][2][]const u8{ .{ "pr.json", pr_json }, .{ "issue.json", issue_json }, .{ "issues.json", issues_json } }) |f| {
+        for ([_][2][]const u8{ .{ "pr.json", pr_json }, .{ "issue.json", issue_json }, .{ "issues.json", issues_json }, .{ "prs.json", prs_json } }) |f| {
             const p = try std.fs.path.join(a, &.{ root, f[0] });
             defer a.free(p);
             try cwd.writeFile(io(), .{ .sub_path = p, .data = f[1] });
@@ -249,6 +257,67 @@ test "github issue methods call gh and a project without a GitHub remote fails c
     const other = try env.openProject(plain, "Plain");
     a.free(env.project_id);
     env.project_id = other;
+}
+
+test "github list methods put the current-branch PR first and report gh auth state" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const env = try Env.create(std.testing.allocator);
+    defer env.destroy();
+    const a = std.testing.allocator;
+
+    // PR list: filters go to gh, the current-branch PR is first.
+    {
+        const body = try env.call("github.pr.list", "\"State\":\"Merged\",\"Limit\":5", .{});
+        defer a.free(body);
+        const P = struct { RepoSlug: []const u8, CurrentBranch: []const u8, GHAvailable: bool, GHAuthenticated: bool, AuthError: []const u8, PRs: []const struct { Number: i64, IsCurrentBranch: bool, CheckSummary: []const u8 } };
+        const p = try std.json.parseFromSlice(P, a, body, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        try std.testing.expectEqualStrings("acme/kephal", p.value.RepoSlug);
+        try std.testing.expectEqualStrings("feat/pr-dock", p.value.CurrentBranch);
+        try std.testing.expect(p.value.GHAvailable and p.value.GHAuthenticated);
+        try std.testing.expectEqual(@as(usize, 2), p.value.PRs.len);
+        try std.testing.expectEqual(@as(i64, 42), p.value.PRs[0].Number);
+        try std.testing.expect(p.value.PRs[0].IsCurrentBranch and !p.value.PRs[1].IsCurrentBranch);
+        try std.testing.expectEqualStrings("fail", p.value.PRs[0].CheckSummary);
+        try env.expectLog(&.{"pr list -R acme/kephal --state merged --limit 5 --json number,title"});
+    }
+    // The old method name is the same handler; a limit out of 1..60 becomes 30.
+    {
+        const body = try env.call("github.prs", "\"Limit\":500", .{});
+        a.free(body);
+        try env.expectLog(&.{"pr list -R acme/kephal --state open --limit 30 --json"});
+    }
+    // A gh auth failure is not an error: the reply says it (Go AuthError).
+    {
+        const marker = try std.fs.path.join(a, &.{ env.root, "unauth-pr-list" });
+        defer a.free(marker);
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = marker, .data = "" });
+        defer std.Io.Dir.cwd().deleteFile(io(), marker) catch {};
+        const body = try env.call("github.pr.list", "", .{});
+        defer a.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"GHAuthenticated\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "please run:  gh auth login\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"PRs\":[]") != null);
+        a.free(try env.takeLog());
+    }
+    // Issue list: gh list plus the viewer login.
+    {
+        const body = try env.call("github.issue.list", "\"State\":\"merged\"", .{});
+        defer a.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"ViewerLogin\":\"octocat\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"Number\":3,\"Title\":\"Crash on start\"") != null);
+        try env.expectLog(&.{"issue list -R acme/kephal --state open --limit 30 --json"});
+    }
+    // Other gh failures are errors with the stderr line as the detail.
+    {
+        const marker = try std.fs.path.join(a, &.{ env.root, "fail-issue-list" });
+        defer a.free(marker);
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = marker, .data = "" });
+        defer std.Io.Dir.cwd().deleteFile(io(), marker) catch {};
+        try std.testing.expectError(error.GhCommandFailed, env.call("github.issue.list", "", .{}));
+        try std.testing.expectEqualStrings("boom", err_detail.take());
+        a.free(try env.takeLog());
+    }
 }
 
 test "board.sync_github caches issues from gh, then from the REST API when gh fails" {

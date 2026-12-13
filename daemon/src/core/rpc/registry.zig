@@ -48,6 +48,7 @@ const domains = .{
     @import("computer.zig"),
     @import("browser.zig"),
     @import("github.zig"),
+    @import("github_lists.zig"),
     @import("thread.zig"),
     @import("board.zig"),
     @import("storage.zig"),

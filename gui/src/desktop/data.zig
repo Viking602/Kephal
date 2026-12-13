@@ -595,6 +595,8 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     d.pane.git.clearSnippets();
     d.pane.git.pr_list_load = .{};
     d.pane.git.issue_list_load = .{};
+    d.pane.git.pr_auth_error = "";
+    d.pane.git.issue_auth_error = "";
     d.pane.git.detail_load = .{};
     try d.studio.board.load(d.a, .{});
     try loadPane(d);
@@ -2309,9 +2311,11 @@ fn consume(d: *D, node: *const Item) !void {
                 IsCurrentBranch: bool = false,
                 Labels: ?[]const Str = null,
             };
-            const v = try parse(struct { PRs: ?[]const Row = null, Issues: ?[]const Row = null }, a, bytes);
+            const v = try parse(struct { PRs: ?[]const Row = null, Issues: ?[]const Row = null, AuthError: Str = "" }, a, bytes);
             const prs = same(method, "github.pr.list");
             const rows = (if (prs) v.PRs else v.Issues) orelse return error.InvalidGitHubList;
+            // gh missing or not signed in: the panel shows the reason (same arena as the list).
+            (if (prs) &d.pane.git.pr_auth_error else &d.pane.git.issue_auth_error).* = std.mem.trim(u8, v.AuthError, " \t\r\n");
             const items = try a.alloc(root.workspace.git_github.Item, rows.len);
             for (rows, items) |row, *dst| dst.* = .{
                 .number = row.Number,

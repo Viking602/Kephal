@@ -343,6 +343,43 @@ test "bound Tern, GitHub issue and media permission controls enqueue the daemon 
     _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 204, .allow = true, .persist = false });
 }
 
+test "GitHub list replies keep the gh AuthError for the panel and clear it when gh works" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    try d.store.select("p", "t");
+    d.work.workspace_open = true;
+    d.pane.tab = .github;
+    const git = &d.pane.git;
+    git.hub_tab = .pull_requests;
+    git.hub_state = .open;
+    try data.loadPane(&d);
+    const list = try takeRequest(&d, "github.pr.list");
+    defer list.deinit();
+    // gh is not signed in: the daemon replies an empty list and the gh text.
+    try reply(&d, list.ticket, list.method, list.params_json,
+        \\{"RepoSlug":"a/b","GHAvailable":true,"GHAuthenticated":false,"AuthError":"To get started with GitHub CLI, please run:  gh auth login\n","PRs":[]}
+    );
+    try t.expect(git.pr_list_load.status == .ready);
+    try t.expectEqual(@as(usize, 0), git.pull_requests.len);
+    try t.expectEqualStrings("To get started with GitHub CLI, please run:  gh auth login", git.listAuthError(.pull_requests));
+    try t.expectEqualStrings("", git.listAuthError(.issues));
+
+    // The next reply with a list (current-branch PR first) clears the text.
+    git.pr_list_load = .{};
+    try data.loadPane(&d);
+    const again = try takeRequest(&d, "github.pr.list");
+    defer again.deinit();
+    try reply(&d, again.ticket, again.method, again.params_json,
+        \\{"GHAuthenticated":true,"PRs":[{"Number":4,"Title":"Mine","IsCurrentBranch":true},{"Number":9,"Title":"Other"}]}
+    );
+    try t.expectEqualStrings("", git.listAuthError(.pull_requests));
+    try t.expectEqual(@as(usize, 2), git.pull_requests.len);
+    try t.expect(git.pull_requests[0].is_current_branch and !git.pull_requests[1].is_current_branch);
+}
+
 test "GitHub only requests the active list, keeps its preview on failure and accepts the latest retry" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

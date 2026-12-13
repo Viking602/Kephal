@@ -25,7 +25,6 @@ const cua = @import("../cua/cua.zig");
 const providers_mod = @import("../providers/providers.zig");
 const updater_mod = @import("../updater/updater.zig");
 const relay_mod = @import("../relay/relay.zig");
-const github_mod = @import("../github/github.zig");
 const err_detail = @import("rpc/err_detail.zig");
 const app_proxy = @import("../net/proxy.zig");
 const Allocator = std.mem.Allocator;
@@ -2428,33 +2427,6 @@ pub const Daemon = struct {
             defer if (dir) |d| a.free(d);
             return .{ .codec = .json, .body = try workspace.gitCommitDiffJsonAlloc(a, dir orelse "", p.value.Hash, p.value.Path, p.value.OldPath) };
         }
-        if (std.mem.eql(u8, method, "github.prs") or std.mem.eql(u8, method, "github.pr.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const resolved = blk: {
-                self.actor_mu.lockUncancelable(io);
-                defer self.actor_mu.unlock(io);
-                break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
-            };
-            const dir = resolved orelse (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return .{ .codec = .json, .body = try github_mod.listPullRequestsJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit) };
-        }
-        if (std.mem.eql(u8, method, "github.issues") or std.mem.eql(u8, method, "github.issue.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const resolved = blk: {
-                self.actor_mu.lockUncancelable(io);
-                defer self.actor_mu.unlock(io);
-                break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
-            };
-            const dir = resolved orelse (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return .{ .codec = .json, .body = try github_mod.listIssuesJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit) };
-        }
-
         // Blocking agent tools wait for a person or a child run. They lock actor_mu
         // only for short store accesses, so they run before the lock below.
         if (self.blocking_router) |router| {

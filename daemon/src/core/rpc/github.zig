@@ -47,18 +47,19 @@ fn trim(s: []const u8) []const u8 {
 // ── Repository context ───────────────────────────────────────────────────────
 
 /// Repository of one request: checkout dir, owner/repo slug, current branch and gh path.
-const Repo = struct {
+pub const Repo = struct {
     dir: []const u8 = "",
     slug: []const u8 = "",
     branch: []const u8 = "",
     bin: []const u8 = "",
 };
 
-const Need = struct { slug: bool = true };
+/// slug: fail without a repository slug. bin: fail without gh (false: bin is "").
+pub const Need = struct { slug: bool = true, bin: bool = true };
 
 /// Finds the checkout of the thread or project and its slug: the Repo override first
 /// (saved as the project slug of the board), then the board slug, then the git remotes.
-fn resolve(ctx: *const rpc.Ctx, ar: Allocator, project_id: []const u8, thread_id: []const u8, repo_override: []const u8, need: Need) !Repo {
+pub fn resolve(ctx: *const rpc.Ctx, ar: Allocator, project_id: []const u8, thread_id: []const u8, repo_override: []const u8, need: Need) !Repo {
     var r: Repo = .{};
     const override = gh.parseSlug(repo_override);
     var stored: []const u8 = "";
@@ -80,7 +81,8 @@ fn resolve(ctx: *const rpc.Ctx, ar: Allocator, project_id: []const u8, thread_id
         err_detail.set("No GitHub repository (owner/repo) found for this project.");
         return error.GitHubRepoNotDetected;
     }
-    r.bin = (try gh.resolveBinAlloc(ar)) orelse {
+    r.bin = (try gh.resolveBinAlloc(ar)) orelse blk: {
+        if (!need.bin) break :blk "";
         err_detail.set(not_installed_detail);
         return error.GhNotInstalled;
     };
@@ -358,7 +360,7 @@ var viewer_buf: [64]u8 = undefined;
 var viewer_len: usize = 0;
 var viewer_at_ms: ?i64 = null;
 
-fn viewerLogin(ar: Allocator, r: Repo) []const u8 {
+pub fn viewerLogin(ar: Allocator, r: Repo) []const u8 {
     const now = std.Io.Clock.awake.now(io()).toMilliseconds();
     {
         viewer_mu.lockUncancelable(io());
