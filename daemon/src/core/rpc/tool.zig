@@ -538,7 +538,8 @@ fn coreCallLocked(d: *Daemon, a: Allocator, method: []const u8, params: []const 
 
 /// Text that the child run wrote: its assistant timeline entries in order, tail kept.
 fn runOutputAlloc(a: Allocator, st: *Store, run_id: []const u8) ![]u8 {
-    const rows = try st.queryRawJsonArray("SELECT data FROM timeline WHERE run_id=? ORDER BY seq ASC", &.{run_id});
+    // Storage maintenance can move the rows of a settled run to chunks or an archive.
+    const rows = try @import("../../store/maintenance.zig").runEntriesJsonAlloc(a, st, run_id);
     defer a.free(rows);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, rows, .{});
     defer parsed.deinit();

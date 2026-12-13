@@ -134,22 +134,6 @@ pub const Subsystems = struct {
         if (std.mem.eql(u8, method, "providers.quotas")) {
             return try a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
         }
-        if (std.mem.eql(u8, method, "providers.fetch_models")) {
-            return try a.dupe(u8, "{\"models\":[]}");
-        }
-        if (std.mem.eql(u8, method, "providers.test_connection")) {
-            return try a.dupe(u8, "{\"ok\":true}");
-        }
-        if (std.mem.eql(u8, method, "providers.oauth.status") or
-            std.mem.eql(u8, method, "providers.oauth.start") or
-            std.mem.eql(u8, method, "providers.oauth.cancel") or
-            std.mem.eql(u8, method, "providers.oauth.logout"))
-        {
-            return try a.dupe(u8, "{\"providers\":{}}");
-        }
-        if (std.mem.eql(u8, method, "providers.detect_magpie")) {
-            return try a.dupe(u8, "{\"found\":false,\"base_url\":\"\",\"version\":\"\",\"error\":\"Magpie not detected locally\"}");
-        }
 
         // Sandbox & Extensions (Skills/Hooks/MCP only)
         if (std.mem.eql(u8, method, "sandbox.test")) {
@@ -173,9 +157,6 @@ pub const Subsystems = struct {
         // Storage & Usage (live SQLite stats)
         if (std.mem.eql(u8, method, "storage.stats")) {
             return try self.store.queryStorageStatsJsonAlloc();
-        }
-        if (std.mem.eql(u8, method, "storage.maintain")) {
-            return try a.dupe(u8, "{\"db\":{},\"artifacts_deleted\":0,\"artifacts_freed_bytes\":0,\"auto_archived_threads\":0,\"native_sessions_evicted\":0,\"native_cache_freed_bytes\":0}");
         }
         if (std.mem.eql(u8, method, "usage.stats")) {
             return try self.store.queryUsageStatsJsonAlloc();

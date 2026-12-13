@@ -50,6 +50,8 @@ const domains = .{
     @import("thread.zig"),
     @import("board.zig"),
     @import("github.zig"),
+    @import("storage.zig"),
+    @import("providers.zig"),
 };
 
 pub const methods: []const Method = &collect();
