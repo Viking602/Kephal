@@ -17,6 +17,7 @@ const version_check = @import("version.zig");
 const auth_probe = @import("auth.zig");
 const build_info = @import("../build_info.zig");
 const opencode = @import("opencode.zig");
+const preview = @import("preview.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -421,6 +422,8 @@ pub const ProbeResult = struct {
     models_json: []u8 = &.{},
     diagnostic: []u8 = &.{},
     available: bool = false,
+    /// Go agent.Info.Launch: the launch preview JSON for the configured runtime.
+    launch_json: []u8 = &.{},
 
     pub fn deinit(self: *ProbeResult, a: Allocator) void {
         if (self.path.len > 0) a.free(self.path);
@@ -430,6 +433,7 @@ pub const ProbeResult = struct {
         if (self.quota) |*q| q.deinit(a);
         if (self.models_json.len > 0) a.free(self.models_json);
         if (self.diagnostic.len > 0) a.free(self.diagnostic);
+        if (self.launch_json.len > 0) a.free(self.launch_json);
         self.* = .{};
     }
 };
@@ -2194,6 +2198,7 @@ fn probeRuntimeAlloc(
     const path = (try resolveRuntimeAlloc(a, spec, configured, dirs, child_env.get("PATHEXT"))) orelse {
         const cfg = std.mem.trim(u8, configured, " \t\r\n");
         return .{
+            .launch_json = launchPreviewAlloc(a, spec, settings, ""),
             .diagnostic = if (cfg.len > 0)
                 try std.fmt.allocPrint(a, "{s} CLI executable was not found: {s}", .{ spec.name, cfg })
             else
@@ -2294,6 +2299,7 @@ fn probeRuntimeAlloc(
     const models_th = if (want_models) std.Thread.spawn(.{}, ModelsJob.run, .{&models_job}) catch null else null;
 
     var res = try verifyExecutableAlloc(a, path, timeout_ms, child_env);
+    res.launch_json = launchPreviewAlloc(a, spec, settings, path);
     errdefer res.deinit(a);
 
     if (latest_th) |th| {
@@ -2355,6 +2361,8 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
     try rb.fieldString(a, &f, "Diagnostic", if (r.available) spec.diagnostic else r.diagnostic);
     try rb.fieldBool(a, &f, "Available", r.available);
     try rb.fieldRaw(a, &f, "Capabilities", spec.capabilities);
+    // Go ProbeWith sets Launch for every runtime, also when the CLI is missing.
+    if (r.launch_json.len > 0) try rb.fieldRaw(a, &f, "Launch", r.launch_json);
     if (r.available) {
         const extra_obj: ?std.json.ObjectMap = if (extra) |ev| (if (ev == .object) ev.object else null) else null;
 
@@ -2419,18 +2427,26 @@ pub fn infoJsonAlloc(a: Allocator, spec: *const RuntimeSpec, r: *const ProbeResu
 
         if (extra_obj) |eo| {
             inline for (.{ "Commands", "Launch" }) |k| {
-                if (eo.get(k)) |v| {
-                    if (v != .null) {
+                const fresh = std.mem.eql(u8, k, "Launch") and r.launch_json.len > 0;
+                if (!fresh) {
+                    if (eo.get(k)) |v| if (v != .null) {
                         const raw = try std.json.Stringify.valueAlloc(a, v, .{});
                         defer a.free(raw);
                         try rb.fieldRaw(a, &f, k, raw);
-                    }
+                    };
                 }
             }
         }
     }
     try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
+}
+
+/// Builds the Launch preview for a probe result. A failure gives an empty
+/// slice, so the probe still reports the runtime.
+fn launchPreviewAlloc(a: Allocator, spec: *const RuntimeSpec, settings: ?std.json.Value, path: []const u8) []u8 {
+    const cfg = preview.configFromSettings(settings, spec.id);
+    return preview.previewJsonAlloc(a, spec.id, .{}, cfg, path) catch &.{};
 }
 
 const ProbeJob = struct {
