@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const app_proxy = @import("proxy.zig");
+const socks5 = @import("socks5.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -297,10 +298,12 @@ fn winHttpProxyNameAlloc(a: Allocator, raw: []const u8) ?[:0]u16 {
 
 /// WinHTTP access type and proxy name for one request.
 /// WINHTTP_ACCESS_TYPE_NO_PROXY = 1, NAMED_PROXY = 3, AUTOMATIC_PROXY = 4
-fn winHttpAccess(a: Allocator, choice: ProxyChoice, is_https: bool) struct { access_type: u32, name: ?[:0]u16 } {
+/// WinHTTP has no SOCKS support, and it would treat a SOCKS host as an HTTP proxy.
+fn winHttpAccess(a: Allocator, choice: ProxyChoice, is_https: bool) error{UnsupportedProxy}!struct { access_type: u32, name: ?[:0]u16 } {
     return switch (choice) {
         .direct => .{ .access_type = 1, .name = null },
         .via => |p| blk: {
+            if (std.ascii.startsWithIgnoreCase(std.mem.trim(u8, p, " \t"), "socks")) return error.UnsupportedProxy;
             const name = winHttpProxyNameAlloc(a, p);
             break :blk .{ .access_type = if (name != null) 3 else 1, .name = name };
         },
@@ -334,7 +337,7 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
     defer a.free(ua);
     var choice = try chooseProxyAlloc(a, host_str, is_https, opts.direct);
     defer choice.deinit(a);
-    const access = winHttpAccess(a, choice, is_https);
+    const access = try winHttpAccess(a, choice, is_https);
     defer if (access.name) |p| a.free(p);
     const access_type = access.access_type;
     const proxy_ptr: ?[*:0]const u16 = if (access.name) |p| p.ptr else null;
@@ -488,7 +491,11 @@ const UnixWs = struct {
         // Dial the proxy when one is configured for this scheme, else the server.
         var dial_host: []const u8 = host_str;
         var dial_port: u16 = port;
-        var proxied = false;
+        var tunnel: Tunnel = .none;
+        // Owns the proxy URL with an added scheme and the decoded SOCKS credentials.
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var choice = try chooseProxyAlloc(a, host_str, is_tls, false);
         defer choice.deinit(a);
         const proxy_url: ?[]const u8 = switch (choice) {
@@ -497,19 +504,26 @@ const UnixWs = struct {
             .default => proxyFromEnv(is_tls),
         };
         if (proxy_url) |p| {
-            const with_scheme = std.mem.indexOf(u8, p, "://") != null;
-            const purl = if (with_scheme) p else try std.fmt.allocPrint(a, "http://{s}", .{p});
-            defer if (!with_scheme) a.free(purl);
+            const purl = if (std.mem.indexOf(u8, p, "://") != null) p else try std.fmt.allocPrint(arena, "http://{s}", .{p});
             const pu = std.Uri.parse(purl) catch return error.InvalidUrl;
-            if (!std.ascii.eqlIgnoreCase(pu.scheme, "http")) return error.UnsupportedProxy;
             dial_host = switch (pu.host orelse return error.InvalidUrl) {
                 .raw => |s| s,
                 .percent_encoded => |s| s,
             };
-            dial_port = pu.port orelse 80;
-            proxied = true;
+            if (std.ascii.eqlIgnoreCase(pu.scheme, "http")) {
+                dial_port = pu.port orelse 80;
+                tunnel = .http;
+            } else if (socks5.kindOf(pu.scheme)) |kind| {
+                dial_port = pu.port orelse socks5.default_port;
+                tunnel = .{ .socks = .{
+                    .kind = kind,
+                    .user = if (pu.user) |c| try c.toRawMaybeAlloc(arena) else "",
+                    .pass = if (pu.password) |c| try c.toRawMaybeAlloc(arena) else "",
+                } };
+            } else return error.UnsupportedProxy;
         }
-        // dial_host may point into the environment block, which stays alive.
+        // dial_host may point into the environment block, which stays alive, into
+        // the proxy choice or into the arena, which live until the function returns.
         const hn = std.Io.net.HostName.init(dial_host) catch return error.InvalidUrl;
         const stream = hn.connect(io, dial_port, .{ .mode = .stream }) catch return error.HttpConnectFailed;
         var stream_owned = true;
@@ -532,16 +546,35 @@ const UnixWs = struct {
             dog.done.store(true, .release);
             dog_thread.join();
         }
-        self.handshake(a, is_tls, proxied, host_str, port, path_full, headers) catch |err| {
+        self.handshake(a, is_tls, tunnel, host_str, port, path_full, headers) catch |err| {
             if (dog.fired.load(.acquire)) return error.Timeout;
             return err;
         };
         return self;
     }
 
-    fn handshake(self: *UnixWs, a: Allocator, is_tls: bool, proxied: bool, host_str: []const u8, port: u16, path_full: []const u8, headers: []const HeaderKV) !void {
+    /// How the socket reaches the WebSocket server.
+    const Tunnel = union(enum) {
+        none,
+        /// HTTP CONNECT through an http:// proxy.
+        http,
+        socks: struct { kind: socks5.Kind, user: []const u8, pass: []const u8 },
+    };
+
+    fn handshake(self: *UnixWs, a: Allocator, is_tls: bool, tunnel: Tunnel, host_str: []const u8, port: u16, path_full: []const u8, headers: []const HeaderKV) !void {
         const io = self.io;
-        if (proxied) {
+        if (tunnel == .socks) {
+            const s = tunnel.socks;
+            const target: socks5.Target = switch (s.kind) {
+                .socks5h => .{ .name = host_str },
+                .socks5 => .{ .ip = socks5.resolveFirst(io, host_str) catch |err| switch (err) {
+                    error.UnknownHostName => return error.HttpConnectFailed,
+                    error.InvalidUrl => return error.InvalidUrl,
+                } },
+            };
+            try socks5.handshake(&self.sock_r.interface, &self.sock_w.interface, target, port, .{ .user = s.user, .pass = s.pass });
+        }
+        if (tunnel == .http) {
             const w = &self.sock_w.interface;
             w.print("CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n\r\n", .{ host_str, port, host_str, port }) catch return error.HttpRequestFailed;
             w.flush() catch return error.HttpRequestFailed;
@@ -748,7 +781,7 @@ pub const WsConn = struct {
         defer a.free(ua);
         var choice = try chooseProxyAlloc(a, host_str, is_tls, false);
         defer choice.deinit(a);
-        const access = winHttpAccess(a, choice, is_tls);
+        const access = try winHttpAccess(a, choice, is_tls);
         defer if (access.name) |p| a.free(p);
         const access_type = access.access_type;
         const proxy_ptr: ?[*:0]const u16 = if (access.name) |p| p.ptr else null;
@@ -1186,4 +1219,111 @@ test "WsConn wss to a plain server fails with an error" {
     defer a.free(url);
     // The plain server never answers the TLS hello; the watchdog ends the wait.
     try std.testing.expectError(error.Timeout, WsConn.connect(a, url, &.{}, 500));
+}
+
+// -- SOCKS5 application proxy ----------------------------------------------------
+
+test {
+    _ = socks5;
+}
+
+fn installTestProxy(url: []const u8) !void {
+    const settings = try std.fmt.allocPrint(std.testing.allocator, "{{\"proxy\":{{\"mode\":\"manual\",\"url\":\"{s}\"}}}}", .{url});
+    defer std.testing.allocator.free(settings);
+    try app_proxy.installFromSettings(settings);
+}
+
+test "fetch through a SOCKS5 proxy: socks5h sends the host name, socks5 sends a local IP" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    // Echoes the Host header, so the body proves which target the tunnel served.
+    const handler = struct {
+        fn handle(_: *anyopaque, req: HttpRequest, cfd: std.c.fd_t) void {
+            LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 200, "text/plain", req.header("Host") orelse "");
+        }
+    }.handle;
+    var dummy: u8 = 0;
+    const srv = try LoopbackServer.start(a, &dummy, handler);
+    defer srv.stop();
+
+    const Case = struct { scheme: []const u8, auth: []const u8, host: []const u8, atyp: u8 };
+    for ([_]Case{
+        .{ .scheme = "socks5h", .auth = "alice:s3cret@", .host = "kephal-socks.invalid", .atyp = 3 },
+        // 0.0.0.0 is not a loopback host, so it goes through the proxy as an IPv4 address.
+        .{ .scheme = "socks5", .auth = "", .host = "0.0.0.0", .atyp = 1 },
+    }) |c| {
+        var fake: socks5.FakeServer = .{
+            .target_port = srv.port,
+            .user = if (c.auth.len > 0) "alice" else "",
+            .pass = "s3cret",
+        };
+        try fake.start();
+        defer fake.stop();
+        const purl = try std.fmt.allocPrint(a, "{s}://{s}127.0.0.1:{d}", .{ c.scheme, c.auth, fake.port });
+        defer a.free(purl);
+        try installTestProxy(purl);
+        defer app_proxy.resetForTesting();
+
+        const url = try std.fmt.allocPrint(a, "http://{s}:8080/x", .{c.host});
+        defer a.free(url);
+        const resp = try fetch(a, .{ .url = url, .timeout_ms = 5000 });
+        defer resp.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const want_host = try std.fmt.allocPrint(a, "{s}:8080", .{c.host});
+        defer a.free(want_host);
+        try std.testing.expectEqualStrings(want_host, resp.body);
+
+        fake.stop();
+        try std.testing.expectEqual(@as(u32, 1), fake.tunnels);
+        try std.testing.expectEqual(c.atyp, fake.atyp);
+        try std.testing.expectEqual(@as(u16, 8080), fake.req_port);
+        if (c.atyp == 3) {
+            try std.testing.expectEqualStrings(c.host, fake.name());
+        } else {
+            try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &fake.ip4);
+        }
+    }
+}
+
+test "WsConn on Unix through a socks5h proxy with credentials" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Server = struct {
+        fn handle(_: *anyopaque, req: HttpRequest, cfd: std.c.fd_t) void {
+            const key = req.header("Sec-WebSocket-Key") orelse return;
+            var sha: [20]u8 = undefined;
+            var hasher = std.crypto.hash.Sha1.init(.{});
+            hasher.update(key);
+            hasher.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            hasher.final(&sha);
+            var acc: [28]u8 = undefined;
+            _ = std.base64.standard.Encoder.encode(&acc, &sha);
+            var hb: [256]u8 = undefined;
+            const resp = std.fmt.bufPrint(&hb, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{&acc}) catch return;
+            _ = std.c.write(cfd, resp.ptr, resp.len);
+            // Hold the connection open until the client goes away.
+            var b: [64]u8 = undefined;
+            while (std.c.read(cfd, &b, b.len) > 0) {}
+        }
+    };
+    var dummy: u8 = 0;
+    const srv = try LoopbackServer.start(a, &dummy, Server.handle);
+    defer srv.stop();
+    var fake: socks5.FakeServer = .{ .target_port = srv.port, .user = "bob", .pass = "p@ss" };
+    try fake.start();
+    defer fake.stop();
+    // The password is percent-encoded in the URL and decoded for the proxy.
+    const purl = try std.fmt.allocPrint(a, "socks5h://bob:p%40ss@127.0.0.1:{d}", .{fake.port});
+    defer a.free(purl);
+    try installTestProxy(purl);
+    defer app_proxy.resetForTesting();
+
+    const ws = try WsConn.connect(a, "ws://kephal-socks.invalid:9000/relay/ws", &.{}, 5000);
+    ws.destroy(a);
+
+    fake.stop();
+    try std.testing.expectEqual(@as(u32, 1), fake.tunnels);
+    try std.testing.expectEqual(@as(u8, 3), fake.atyp);
+    try std.testing.expectEqualStrings("kephal-socks.invalid", fake.name());
+    try std.testing.expectEqual(@as(u16, 9000), fake.req_port);
 }
