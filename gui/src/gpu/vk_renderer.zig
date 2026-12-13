@@ -1287,7 +1287,7 @@ pub const Renderer = struct {
         };
         // Only the glass path already uses the retained canvas for sampling.
         // Keep ordinary transitions entirely transfer-free on direct frames.
-        const allow_repair = mode == 3 and suffix.?.backdrop_count != 0;
+        const allow_repair = mode == 3 and suffix != null and suffix.?.backdrop_count != 0;
         const output = if (window == .ready) try r.directView(areas, allow_repair) else null;
         switch (mode) {
             0, 1 => {

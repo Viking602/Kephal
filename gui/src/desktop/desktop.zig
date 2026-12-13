@@ -1396,9 +1396,10 @@ pub const Desktop = struct {
         if (toast_count > 0) try w.toastOverlay(c, c.viewport, toast_buf[0..toast_count]);
         // A busy swapchain can defer presentation after paint has consumed a click.
         // Deliver this frame's intents once and retry only the presentation.
-        // Periodically reclaim stale offscreen clip masks and transient textures.
-        if (r) |renderer| if (c.serial % 300 == 0 and renderer.cb == null) {
-            renderer.resources.sweep(600) catch {};
+        // Periodically reclaim stale offscreen clip masks and transient canvases
+        // without invalidating caller-owned textures (glyph atlases, wallpaper, avatars).
+        if (r) |renderer| if (c.serial % 300 == 0 and renderer.cb == null and d.wave == null) {
+            renderer.resources.sweepCanvases(600) catch {};
         };
         const mode = try c.finishFrame(present);
         if (d.window) |wnd| {

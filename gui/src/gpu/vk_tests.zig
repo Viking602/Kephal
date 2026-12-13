@@ -361,6 +361,9 @@ test "four texture formats, strided subrects, retained canvas, image blur and pa
     try std.testing.expectEqual([4]u8{ 17, 43, 191, 255 }, pixel(&out, w, 7, 3));
 
     try r.begin();
+    try resources.sweepCanvases(0);
+    try std.testing.expect(resources.canvases.get(77) == null);
+    _ = try resources.resolve(handles[1]);
     try resources.sweep(0);
     try std.testing.expectError(error.InvalidHandle, resources.resolve(handles[0]));
     const clear = list(w, h, &.{}, &.{}, &.{});

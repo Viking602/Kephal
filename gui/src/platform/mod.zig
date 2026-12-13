@@ -112,6 +112,9 @@ pub fn updateIme(window: *Window, target: ?ImeTarget) void {
     }
 }
 
+/// Global ceiling on interactive and animation frame pacing across all displays.
+pub const max_frame_hz: u32 = 240;
+
 pub fn framePeriod(frequency: i64, refresh_hz: u32, max_hz: u32) i64 {
     const native = @max(1, refresh_hz);
     const hz = if (max_hz == 0) native else @min(native, max_hz);

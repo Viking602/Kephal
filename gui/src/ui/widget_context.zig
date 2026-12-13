@@ -228,7 +228,7 @@ pub const UiContext = struct {
         c.requested = true;
     }
     pub fn refreshRate(c: *const UiContext) u32 {
-        return if (c.window) |w| @max(w.refreshRate(), 1) else 120;
+        return @min(if (c.window) |w| @max(w.refreshRate(), 1) else 120, platform.max_frame_hz);
     }
     pub fn animationRate(c: *const UiContext) u32 {
         if (!c.scheduler.window_visible) return 0;

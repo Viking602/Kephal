@@ -654,7 +654,9 @@ pub const Scene = struct {
         // Reuse the existing backdrop image. The same change tracking that
         // repairs overlays also handles a moving sidebar, wallpaper or resize.
         const scrolling = scroll_content != null and overlay_underlay == null;
+        const orig_scroll_base = s.scroll_base;
         const columns = if (scrolling and s.moving_column != null) try s.partitionColumns(a, r, stamps) else null;
+        const item_shift = s.items.items.len - stamps.len;
         if (scrolling) {
             if (columns) |prefix| {
                 var signature = base;
@@ -671,10 +673,11 @@ pub const Scene = struct {
         const capture = regions != null and (!retained_base or c.prefix == null or new_overlay);
         const frozen = regions != null and !capture and c.prefix_content == prefix_content and (r.valid_backdrop or samples_match or scrolling);
         const repair = frozen and !r.valid_backdrop;
-        // Allow stationary prefix blurs (e.g. wallpaper + island glass) without
-        // disabling partial-sample blur clipping or direct scrolling under the lens.
+        // Allow stationary prefix blurs (e.g. wallpaper + island glass) and
+        // partitioned moving sidebar columns without disabling partial-sample
+        // blur clipping or direct presentation under the composer lens.
         const dynamic_effects = effects -| scroll_effects;
-        const timeline_lens = scrolling and columns == null and dynamic_effects == 1 and lens_input != null and lens_input.?.index >= s.scroll_base.?;
+        const timeline_lens = scrolling and dynamic_effects == 1 and lens_input != null and lens_input.?.index >= orig_scroll_base.?;
         const same_lens = timeline_lens and frozen and !repair and c.lens_input != null and
             c.lens_input.?.index < c.previous.items.len and c.lens_input.?.key == lens_input.?.key;
         // Keep the snapshot current during an overlay transition or when the
@@ -700,7 +703,7 @@ pub const Scene = struct {
                 // changing number of glyphs must not invalidate its shadow.
                 const old = c.lens_input.?.index;
                 const current = lens_input.?.index;
-                const lens_slot = s.items.items[current].region_slot.?;
+                const lens_slot = s.items.items[current + item_shift].region_slot.?;
                 try changedAreas(a, &damage, c.previous.items[0..old], stamps[0..current]);
                 var lens_damage: ?Box = null;
                 if (sample_inputs.items.len == 1 and scroll_inputs == 0 and r.samples.items[lens_slot].key == c.previous.items[old].key) {
@@ -710,7 +713,7 @@ pub const Scene = struct {
                         if (!hit.empty()) s.sample_change = if (s.sample_change) |change| combine(change, hit) else hit;
                     }
                     if (s.sample_change) |change| {
-                        const glass = &s.items.items[current];
+                        const glass = &s.items.items[current + item_shift];
                         const bk = backdrop(glass.i.rect, s.clipBounds(glass.clip), glass.blur);
                         const changed = vk.SampleRegion.compute(&bk, change);
                         input.* = changed.input;

@@ -433,6 +433,18 @@ pub const Resources = struct {
     }
 
     pub fn sweep(r: *Resources, max_idle: u64) !void {
+        return r.sweepKind(max_idle, true);
+    }
+
+    /// Reclaim only renderer-owned offscreen targets (`.canvas` and `.mask_canvas`),
+    /// which are keyed by `id` in `r.canvases` and transparently recreated on demand.
+    /// Externally owned `.texture` handles (glyph atlases, wallpapers, avatars, images)
+    /// are explicitly managed by their owners and must never be silently invalidated.
+    pub fn sweepCanvases(r: *Resources, max_idle: u64) !void {
+        return r.sweepKind(max_idle, false);
+    }
+
+    fn sweepKind(r: *Resources, max_idle: u64, include_textures: bool) !void {
         // Collect stale handles first so removing from `textures` during iteration is always safe.
         var stale: [64]u64 = undefined;
         while (true) {
@@ -440,6 +452,7 @@ pub const Resources = struct {
             var iter = r.textures.iterator();
             while (iter.next()) |e| {
                 if (e.value_ptr.kind == .blurred) continue;
+                if (!include_textures and e.value_ptr.kind == .texture) continue;
                 if (r.frame -| e.value_ptr.last_frame > max_idle) {
                     stale[n] = e.key_ptr.*;
                     n += 1;
