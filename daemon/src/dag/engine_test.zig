@@ -641,17 +641,169 @@ test "dag: an agent node past its soft timeout asks the waiting caller to confir
     try std.testing.expect(std.Io.Clock.awake.now(io()).toMilliseconds() - t1 >= 600);
     try std.testing.expect(std.mem.startsWith(u8, w2, "{\"attention\":{\"kind\":\"possible_timeout\""));
 
-    // 3. cancel stops the turn; the node fails with a clear reason.
+    // 3. cancel stops the turn; the node ends cancelled, not failed.
     const c2 = try e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"action\":\"cancel\"}}", .{id});
     a.free(c2);
     const s3 = try e.wait(id, 30);
     defer s3.deinit();
-    try std.testing.expectEqualStrings("failed", s3.run().state);
-    try std.testing.expect(has(s3.run().@"error", "possible timeout"));
+    try std.testing.expectEqualStrings("cancelled", s3.run().state);
+    try std.testing.expectEqualStrings("cancelled", s3.node("a").state);
+    try std.testing.expect(has(s3.run().@"error", "cancelled after possible timeout"));
     try std.testing.expect(slow_cancelled.load(.acquire));
     const g3 = try e.callf("dag.run.get", "{{\"run_id\":\"{s}\"}}", .{id});
     defer a.free(g3);
-    try std.testing.expect(!has(g3, "\"attention\":{"));
+    // No question is pending; the node keeps a record of the answer.
+    try std.testing.expect(!std.mem.startsWith(u8, g3, "{\"attention\""));
+    try std.testing.expect(!has(g3, "possible_timeout"));
+    try std.testing.expect(has(g3, "\"attention\":{\"kind\":\"timeout_cancelled\"}"));
+}
+
+test "dag: confirm cancel ends the node cancelled; dependents stop, an independent branch completes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    slow_release.store(0, .release);
+    slow_cancelled.store(false, .release);
+    e.d.turn_runner_hook = slowTurn;
+    // a (agent, 1 s soft timeout) -> b (shell); c (shell) is independent.
+    try e.saveWorkflow(
+        \\{"id":"cut","agent_soft_timeout_sec":1,"nodes":[{"id":"a","kind":"agent","runner":"codex","prompt":"work","outputs":["next"]},
+        \\ {"id":"b","kind":"shell","prompt":"
+    ++ comptime sh("touch ran-b", "New-Item -ItemType File ran-b | Out-Null") ++
+        \\","outputs":["next"]},
+        \\ {"id":"c","kind":"shell","prompt":"
+    ++ sh("touch ran-c", "New-Item -ItemType File ran-c | Out-Null") ++
+        \\","outputs":["next"]}],"edges":[{"from":"a","to":"b"}]}
+    );
+    const s0 = try e.start("cut");
+    defer s0.deinit();
+    const id = s0.run().id;
+    const w1 = try waitRaw(e, id, 20);
+    defer a.free(w1);
+    try std.testing.expect(std.mem.startsWith(u8, w1, "{\"attention\":{\"kind\":\"possible_timeout\",\"node_id\":\"a\""));
+    const c1 = try e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"action\":\"cancel\"}}", .{id});
+    a.free(c1);
+    const s = try e.wait(id, 30);
+    defer s.deinit();
+    try std.testing.expectEqualStrings("cancelled", s.run().state);
+    try std.testing.expect(has(s.run().@"error", "node a: cancelled after possible timeout"));
+    try std.testing.expectEqualStrings("cancelled", s.node("a").state);
+    try std.testing.expectEqualStrings("cancelled", s.node("b").state);
+    try std.testing.expectEqual(@as(i64, 0), s.node("b").attempts);
+    try std.testing.expectEqualStrings("done", s.node("c").state);
+    try std.testing.expect(slow_cancelled.load(.acquire));
+    const ran_b = try std.fs.path.join(a, &.{ s.run().run_dir, "ran-b" });
+    defer a.free(ran_b);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io(), ran_b, .{}));
+    const ran_c = try std.fs.path.join(a, &.{ s.run().run_dir, "ran-c" });
+    defer a.free(ran_c);
+    try std.Io.Dir.cwd().access(io(), ran_c, .{});
+    // A cancelled run is final: resume refuses it.
+    try std.testing.expectError(error.InvalidState, e.callf("dag.run.resume", "{{\"run_id\":\"{s}\"}}", .{id}));
+}
+
+test "dag: confirm cancel with a failed node elsewhere ends the run failed; resume does not retry the cancelled node" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    slow_release.store(0, .release);
+    slow_cancelled.store(false, .release);
+    e.d.turn_runner_hook = slowTurn;
+    // a (agent, 1 s soft timeout); c (shell) fails after a short sleep.
+    try e.saveWorkflow(
+        \\{"id":"mix","agent_soft_timeout_sec":1,"nodes":[{"id":"a","kind":"agent","runner":"codex","prompt":"work","outputs":["next"]},
+        \\ {"id":"c","kind":"shell","prompt":"
+    ++ comptime sh("sleep 3; exit 3", "Start-Sleep 3; exit 3") ++
+        \\","outputs":["next"]}]}
+    );
+    const s0 = try e.start("mix");
+    defer s0.deinit();
+    const id = s0.run().id;
+    const w1 = try waitRaw(e, id, 20);
+    defer a.free(w1);
+    try std.testing.expect(std.mem.startsWith(u8, w1, "{\"attention\":{\"kind\":\"possible_timeout\",\"node_id\":\"a\""));
+    const c1 = try e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"action\":\"cancel\"}}", .{id});
+    a.free(c1);
+    const s = try e.wait(id, 30);
+    defer s.deinit();
+    try std.testing.expectEqualStrings("failed", s.run().state);
+    try std.testing.expectEqualStrings("cancelled", s.node("a").state);
+    try std.testing.expectEqualStrings("failed", s.node("c").state);
+    try std.testing.expectEqual(@as(i64, 1), s.node("a").attempts);
+    // The resume retries the failed node only. The cancelled node takes no
+    // retry and no new attempt.
+    slow_cancelled.store(false, .release);
+    const r1 = try e.callf("dag.run.resume", "{{\"run_id\":\"{s}\"}}", .{id});
+    a.free(r1);
+    const s2 = try e.wait(id, 30);
+    defer s2.deinit();
+    try std.testing.expectEqualStrings("failed", s2.run().state);
+    try std.testing.expectEqualStrings("cancelled", s2.node("a").state);
+    try std.testing.expectEqual(@as(i64, 1), s2.node("a").attempts);
+    try std.testing.expectEqual(@as(i64, 2), s2.node("c").attempts);
+    try std.testing.expect(!slow_cancelled.load(.acquire));
+}
+
+test "dag: a node cancelled after a possible timeout stays cancelled across a restart and resume" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    var run_id_buf: [64]u8 = undefined;
+    var run_id: []const u8 = "";
+    {
+        const e = try Env.open(root);
+        defer e.close();
+        slow_release.store(0, .release);
+        slow_cancelled.store(false, .release);
+        e.d.turn_runner_hook = slowTurn;
+        // c sleeps on the first attempt, so the run is still running at the restart.
+        try e.saveWorkflow(
+            \\{"id":"keep","agent_soft_timeout_sec":1,"nodes":[{"id":"a","kind":"agent","runner":"codex","prompt":"work","outputs":["next"]},
+            \\ {"id":"c","kind":"shell","prompt":"
+        ++ comptime sh("if [ -f second ]; then echo resumed; else touch second; sleep 300; fi", "if (Test-Path second) { echo resumed } else { New-Item -ItemType File second | Out-Null; Start-Sleep 300 }") ++
+            \\","outputs":["next"]}]}
+        );
+        const s0 = try e.start("keep");
+        defer s0.deinit();
+        @memcpy(run_id_buf[0..s0.run().id.len], s0.run().id);
+        run_id = run_id_buf[0..s0.run().id.len];
+        const w1 = try waitRaw(e, run_id, 20);
+        defer a.free(w1);
+        try std.testing.expect(std.mem.startsWith(u8, w1, "{\"attention\":{\"kind\":\"possible_timeout\",\"node_id\":\"a\""));
+        a.free(try e.callf("dag.node.confirm_timeout", "{{\"run_id\":\"{s}\",\"node_id\":\"a\",\"action\":\"cancel\"}}", .{run_id}));
+        var polls: usize = 0;
+        while (polls < 300) : (polls += 1) {
+            const s = try e.get(run_id);
+            defer s.deinit();
+            if (std.mem.eql(u8, s.node("a").state, "cancelled")) break;
+            io().sleep(.fromMilliseconds(100), .awake) catch {};
+        }
+        const s1 = try e.get(run_id);
+        defer s1.deinit();
+        try std.testing.expectEqualStrings("cancelled", s1.node("a").state);
+        try std.testing.expectEqualStrings("running", s1.run().state);
+    }
+    const e = try Env.open(root);
+    defer e.close();
+    const s1 = try e.get(run_id);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("interrupted", s1.run().state);
+    try std.testing.expectEqualStrings("cancelled", s1.node("a").state);
+    a.free(try e.callf("dag.run.resume", "{{\"run_id\":\"{s}\"}}", .{run_id}));
+    const s2 = try e.wait(run_id, 30);
+    defer s2.deinit();
+    try std.testing.expectEqualStrings("cancelled", s2.run().state);
+    try std.testing.expectEqualStrings("cancelled", s2.node("a").state);
+    try std.testing.expectEqual(@as(i64, 1), s2.node("a").attempts);
+    try std.testing.expectEqualStrings("done", s2.node("c").state);
+    try std.testing.expectEqualStrings("resumed", s2.node("c").last_summary);
 }
 
 test "dag: a hard timeout_sec still stops an agent turn; the soft one can be off" {
