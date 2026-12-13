@@ -17,6 +17,7 @@ const num = ui.scene.number;
 pub const Cache = struct {
     allocator: std.mem.Allocator,
     doc: ?md.Document = null,
+    normalized: ?[]u8 = null,
     hash: u64 = 0,
     len: usize = 0,
 
@@ -26,7 +27,9 @@ pub const Cache = struct {
 
     pub fn deinit(self: *Cache) void {
         if (self.doc) |*d| d.deinit();
+        if (self.normalized) |n| self.allocator.free(n);
         self.doc = null;
+        self.normalized = null;
         self.hash = 0;
         self.len = 0;
     }
@@ -36,15 +39,221 @@ pub const Cache = struct {
         if (self.doc != null and self.hash == h and self.len == source.len) {
             return &self.doc.?;
         }
-        var fresh = try md.parse(self.allocator, source);
+        const owned = try preprocessHtmlAlloc(self.allocator, source);
+        errdefer self.allocator.free(owned);
+        var fresh = try md.parse(self.allocator, owned);
         errdefer fresh.deinit();
         if (self.doc) |*old| old.deinit();
+        if (self.normalized) |old_n| self.allocator.free(old_n);
         self.doc = fresh;
+        self.normalized = owned;
         self.hash = h;
         self.len = source.len;
         return &self.doc.?;
     }
 };
+
+fn extractHtmlAttr(tag: []const u8, attr: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i + attr.len + 2 <= tag.len) : (i += 1) {
+        if (i > 0 and !std.ascii.isWhitespace(tag[i - 1])) continue;
+        if (!std.ascii.eqlIgnoreCase(tag[i..][0..attr.len], attr)) continue;
+        var j = i + attr.len;
+        while (j < tag.len and std.ascii.isWhitespace(tag[j])) : (j += 1) {}
+        if (j >= tag.len or tag[j] != '=') continue;
+        j += 1;
+        while (j < tag.len and std.ascii.isWhitespace(tag[j])) : (j += 1) {}
+        if (j >= tag.len) return null;
+        const quote = tag[j];
+        if (quote == '"' or quote == '\'') {
+            j += 1;
+            const end = std.mem.indexOfScalarPos(u8, tag, j, quote) orelse return null;
+            return tag[j..end];
+        }
+    }
+    return null;
+}
+
+/// Convert common GitHub README HTML tags (`<div>`, `<p>`, `<picture>`, `<img>`,
+/// `<a>`, `<strong>`, `<em>`, `<code>`, `<br>`, `<h1..h6>`) into clean Markdown
+/// outside fenced code blocks so workspace previews render cleanly without raw tags.
+pub fn preprocessHtmlAlloc(a: std.mem.Allocator, src: []const u8) ![]u8 {
+    if (std.mem.indexOfScalar(u8, src, '<') == null) return a.dupe(u8, src);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.ensureTotalCapacity(a, src.len);
+
+    var i: usize = 0;
+    var in_fence = false;
+    var at_line_start = true;
+    while (i < src.len) {
+        if (at_line_start) {
+            var lead = i;
+            while (lead < src.len and (src[lead] == ' ' or src[lead] == '\t')) : (lead += 1) {}
+            if (std.mem.startsWith(u8, src[lead..], "```") or std.mem.startsWith(u8, src[lead..], "~~~")) {
+                in_fence = !in_fence;
+                const nl = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
+                const end = if (nl < src.len) nl + 1 else src.len;
+                try out.appendSlice(a, src[i..end]);
+                i = end;
+                at_line_start = true;
+                continue;
+            }
+        }
+        if (in_fence) {
+            const nl = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
+            const end = if (nl < src.len) nl + 1 else src.len;
+            try out.appendSlice(a, src[i..end]);
+            i = end;
+            at_line_start = true;
+            continue;
+        }
+        if (src[i] == '<') {
+            // HTML comment <!-- ... -->
+            if (std.mem.startsWith(u8, src[i..], "<!--")) {
+                if (std.mem.indexOfPos(u8, src, i + 4, "-->")) |ce| {
+                    i = ce + 3;
+                    continue;
+                }
+            }
+            // <picture>...</picture> -> emit alt text as clean badge/heading
+            if (std.ascii.startsWithIgnoreCase(src[i..], "<picture")) {
+                if (std.ascii.findIgnoreCase(src[i..], "</picture>")) |rel_pe| {
+                    const pe = i + rel_pe;
+                    const block = src[i .. pe + 10];
+                    if (extractHtmlAttr(block, "alt")) |alt| {
+                        if (alt.len > 0) {
+                            try out.appendSlice(a, "**");
+                            try out.appendSlice(a, alt);
+                            try out.appendSlice(a, "**");
+                        }
+                    }
+                    i = pe + 10;
+                    at_line_start = false;
+                    continue;
+                }
+            }
+            if (std.mem.indexOfScalarPos(u8, src, i + 1, '>')) |gt| {
+                const raw_tag = src[i + 1 .. gt];
+                const trimmed = std.mem.trim(u8, raw_tag, " \t\r\n");
+                if (trimmed.len > 0 and (std.ascii.isAlphabetic(trimmed[0]) or trimmed[0] == '/')) {
+                    const closing = trimmed[0] == '/';
+                    const name_start: usize = if (closing) 1 else 0;
+                    var name_end = name_start;
+                    while (name_end < trimmed.len and (std.ascii.isAlphanumeric(trimmed[name_end]) or trimmed[name_end] == '-')) : (name_end += 1) {}
+                    const tag_name = trimmed[name_start..name_end];
+
+                    if (std.ascii.eqlIgnoreCase(tag_name, "br")) {
+                        try out.appendSlice(a, "\n");
+                        i = gt + 1;
+                        at_line_start = true;
+                        continue;
+                    } else if (std.ascii.eqlIgnoreCase(tag_name, "hr")) {
+                        try out.appendSlice(a, "\n\n---\n\n");
+                        i = gt + 1;
+                        at_line_start = true;
+                        continue;
+                    } else if (std.ascii.eqlIgnoreCase(tag_name, "div") or
+                        std.ascii.eqlIgnoreCase(tag_name, "p") or
+                        std.ascii.eqlIgnoreCase(tag_name, "center") or
+                        std.ascii.eqlIgnoreCase(tag_name, "details") or
+                        std.ascii.eqlIgnoreCase(tag_name, "section") or
+                        std.ascii.eqlIgnoreCase(tag_name, "header") or
+                        std.ascii.eqlIgnoreCase(tag_name, "table") or
+                        std.ascii.eqlIgnoreCase(tag_name, "tr"))
+                    {
+                        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(a, '\n');
+                        if (closing) try out.append(a, '\n');
+                        i = gt + 1;
+                        at_line_start = true;
+                        continue;
+                    } else if (std.ascii.eqlIgnoreCase(tag_name, "summary")) {
+                        try out.appendSlice(a, if (closing) "**\n\n" else "\n\n**");
+                        i = gt + 1;
+                        at_line_start = closing;
+                        continue;
+                    } else if (std.ascii.eqlIgnoreCase(tag_name, "strong") or std.ascii.eqlIgnoreCase(tag_name, "b")) {
+                        try out.appendSlice(a, "**");
+                        i = gt + 1;
+                        at_line_start = false;
+                        continue;
+                    } else if (std.ascii.eqlIgnoreCase(tag_name, "em") or std.ascii.eqlIgnoreCase(tag_name, "i")) {
+                        try out.append(a, '*');
+                        i = gt + 1;
+                        at_line_start = false;
+                        continue;
+                    } else if (std.ascii.eqlIgnoreCase(tag_name, "code") or std.ascii.eqlIgnoreCase(tag_name, "kbd")) {
+                        try out.append(a, '`');
+                        i = gt + 1;
+                        at_line_start = false;
+                        continue;
+                    } else if (std.ascii.eqlIgnoreCase(tag_name, "img")) {
+                        if (extractHtmlAttr(raw_tag, "alt")) |alt| {
+                            if (alt.len > 0) {
+                                try out.append(a, '`');
+                                try out.appendSlice(a, alt);
+                                try out.appendSlice(a, "` ");
+                            }
+                        }
+                        i = gt + 1;
+                        at_line_start = false;
+                        continue;
+                    } else if (std.ascii.eqlIgnoreCase(tag_name, "a")) {
+                        if (!closing) {
+                            if (std.ascii.findIgnoreCase(src[gt + 1 ..], "</a>")) |rel_ae| {
+                                const ae = gt + 1 + rel_ae;
+                                const inner_raw = src[gt + 1 .. ae];
+                                const href = extractHtmlAttr(raw_tag, "href") orelse "";
+                                const inner_clean = try preprocessHtmlAlloc(a, inner_raw);
+                                defer a.free(inner_clean);
+                                const lbl = std.mem.trim(u8, inner_clean, " \t\r\n");
+                                if (lbl.len > 0 and href.len > 0) {
+                                    try out.append(a, '[');
+                                    try out.appendSlice(a, lbl);
+                                    try out.appendSlice(a, "](");
+                                    try out.appendSlice(a, href);
+                                    try out.append(a, ')');
+                                } else if (lbl.len > 0) {
+                                    try out.appendSlice(a, lbl);
+                                }
+                                i = ae + 4;
+                                at_line_start = false;
+                                continue;
+                            }
+                        }
+                        i = gt + 1;
+                        at_line_start = false;
+                        continue;
+                    } else if (tag_name.len == 2 and (tag_name[0] == 'h' or tag_name[0] == 'H') and tag_name[1] >= '1' and tag_name[1] <= '6') {
+                        if (!closing) {
+                            const lvl: usize = tag_name[1] - '0';
+                            if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(a, '\n');
+                            for (0..lvl) |_| try out.append(a, '#');
+                            try out.append(a, ' ');
+                        } else {
+                            try out.appendSlice(a, "\n\n");
+                        }
+                        i = gt + 1;
+                        at_line_start = closing;
+                        continue;
+                    } else if (std.ascii.eqlIgnoreCase(tag_name, "source") or std.ascii.eqlIgnoreCase(tag_name, "span") or std.ascii.eqlIgnoreCase(tag_name, "td") or std.ascii.eqlIgnoreCase(tag_name, "th") or std.ascii.eqlIgnoreCase(tag_name, "sub") or std.ascii.eqlIgnoreCase(tag_name, "sup")) {
+                        if (std.ascii.eqlIgnoreCase(tag_name, "td") or std.ascii.eqlIgnoreCase(tag_name, "th")) {
+                            if (closing) try out.appendSlice(a, "  ");
+                        }
+                        i = gt + 1;
+                        at_line_start = false;
+                        continue;
+                    }
+                }
+            }
+        }
+        const ch = src[i];
+        try out.append(a, ch);
+        at_line_start = ch == '\n';
+        i += 1;
+    }
+    return out.toOwnedSlice(a);
+}
 
 fn tokenColor(p: ui.theme.Palette, kind: syntax.TokenKind) Color {
     return switch (kind) {
@@ -437,7 +646,29 @@ pub fn paintDocumentWithDiagrams(c: *C, area: Rect, doc: *const md.Document, top
 /// parsed in the frame arena without retaining persistent allocations.
 pub fn paintSnippet(c: *C, area: Rect, top_y: f32, source: []const u8, lang: ws.Language) !f32 {
     if (source.len == 0) return 0;
-    var doc = try md.parse(c.temp(), source);
+    const normalized = try preprocessHtmlAlloc(c.temp(), source);
+    var doc = try md.parse(c.temp(), normalized);
     defer doc.deinit();
     return paintDocument(c, area, &doc, top_y, lang);
+}
+
+test "preprocessHtmlAlloc converts GitHub README HTML tags to Markdown and preserves fenced code" {
+    const a = std.testing.allocator;
+    const input =
+        \\<div align="center">
+        \\<picture><source media="(prefers-color-scheme: dark)" srcset="dark.svg"><img alt="Kephal" src="light.svg"></picture>
+        \\<p><strong>使用纯 Zig 构建的原生本地多 Agent 开发工作台。</strong></p>
+        \\<p><a href="README.md">English</a> · <strong>简体中文</strong></p>
+        \\</div>
+        \\```html
+        \\<div align="center">keep raw</div>
+        \\```
+    ;
+    const out = try preprocessHtmlAlloc(a, input);
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "**Kephal**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "**使用纯 Zig 构建的原生本地多 Agent 开发工作台。**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[English](README.md) · **简体中文**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<picture") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<div align=\"center\">keep raw</div>") != null);
 }
