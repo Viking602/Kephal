@@ -386,6 +386,10 @@ pub fn project(d: *D) void {
             }
         }
         d.pane.runs = m.thread_runs.items;
+        d.pane.check_session = d.store.active_thread.len > 0;
+        d.pane.check_task_session = for (snap.value.Threads orelse &.{}) |th| {
+            if (same(th.ID, d.store.active_thread)) break th.TaskID.len > 0;
+        } else false;
         d.pane.tasks = snap.value.Tasks orelse &.{};
         d.studio.board.tasks = snap.value.Tasks orelse &.{};
         var needs_reconcile = false;

@@ -1132,6 +1132,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             }
         },
         .cancel_run => |run_id| try d.rpc("run.cancel", p.RunParams{ .RunID = run_id }),
+        .run_check => |text| if (d.store.active_thread.len > 0) try d.rpc("run.check", .{ .ThreadID = d.store.active_thread, .Text = text }),
         .inspect_run => |run_id| {
             if (d.store.snapshot) |snap| {
                 for (snap.value.Runs orelse &.{}) |run| {

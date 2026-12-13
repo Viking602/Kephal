@@ -448,3 +448,69 @@ test "startup reconcile cancels a task whose worker turn was interrupted" {
     try std.testing.expectEqualStrings("cancelled", field(t, "State"));
     try std.testing.expectEqualStrings("Interrupted by previous daemon shutdown", field(t, "Detail"));
 }
+
+
+/// Waits until run id reaches state want.
+fn waitRun(env: *Env, id: []const u8, want: []const u8) !void {
+    var n: usize = 0;
+    while (n < 3000) : (n += 1) {
+        const p = try env.query("SELECT data FROM runs WHERE id=?", id);
+        defer p.deinit();
+        if (p.value.array.items.len == 1) {
+            const state = p.value.array.items[0].object.get("State").?.string;
+            if (std.mem.eql(u8, state, want)) return;
+            if (std.mem.eql(u8, state, "failed") or std.mem.eql(u8, state, "completed")) {
+                std.debug.print("run {s}: {s}\n", .{ id, state });
+                return error.WrongState;
+            }
+        }
+        sleepMs(10);
+    }
+    return error.Timeout;
+}
+
+test "run.check verifies a session worktree and queues behind a busy session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const env = try Env.create(a);
+    defer env.destroy();
+
+    // Go rejects an empty command.
+    try std.testing.expectError(error.InvalidParams, env.call("run.check", "", .{ .ThreadID = env.source, .Text = "  " }));
+
+    // The first check runs at once. The second check waits in the queue.
+    const first = try env.call("run.check", "", .{ .ThreadID = env.source, .Text = "sleep 0.3; grep -qx baseline fixture.txt" });
+    defer first.deinit();
+    try std.testing.expectEqualStrings("check", field(first, "Kind"));
+    try std.testing.expectEqualStrings("running", field(first, "State"));
+    const second = try env.call("run.check", "", .{ .ThreadID = env.source, .Text = "exit 4" });
+    defer second.deinit();
+    try std.testing.expectEqualStrings("queued", field(second, "State"));
+
+    try waitRun(env, field(first, "ID"), "completed");
+    try waitRun(env, field(second, "ID"), "failed");
+
+    const done = try env.query("SELECT data FROM runs WHERE id=?", field(first, "ID"));
+    defer done.deinit();
+    try std.testing.expectEqualStrings("Verification passed against this snapshot.", field(done, "Detail"));
+    const art = try env.query("SELECT data FROM artifacts WHERE id=?", field(done, "ArtifactID"));
+    defer art.deinit();
+    try std.testing.expectEqualStrings("verification", field(art, "Kind"));
+    try std.testing.expect(std.mem.indexOf(u8, field(art, "Content"), "\"Passed\":true") != null);
+
+    const failed = try env.query("SELECT data FROM runs WHERE id=?", field(second, "ID"));
+    defer failed.deinit();
+    try std.testing.expectEqualStrings("Verification exited with code 4.", field(failed, "Detail"));
+}
+
+test "run.check refuses the worker session of a task" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const env = try Env.create(a);
+    defer env.destroy();
+    const created = try env.call("task.delegate", "delegate-check", .{ .SourceThreadID = env.source, .TargetThreadID = env.target, .Title = "Check", .Request = "Do it", .Check = "true" });
+    defer created.deinit();
+    const id = field(created, "ID");
+    try env.waitState(id, "ready");
+    try std.testing.expectError(error.Conflict, env.call("run.check", "", .{ .ThreadID = field(created, "WorkerThreadID"), .Text = "true" }));
+}

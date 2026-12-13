@@ -1288,6 +1288,19 @@ pub const Daemon = struct {
         const q_input = jsonGetStr(obj, "Input");
         const q_created = jsonGetStr(obj, "CreatedAt");
         if (q_id.len == 0) return;
+        if (std.mem.eql(u8, jsonGetStr(obj, "Kind"), "check")) {
+            // A queued run.check. When it cannot start, the run is failed and
+            // the next queued run starts.
+            task_life.startQueuedCheckLocked(self, thread_id, q_id, q_input, q_created) catch {
+                // Continue with the next queued run only when the failed check
+                // left the queue. This stops a loop on a run that stays queued.
+                const left = (self.store.getRunJsonAlloc(q_id) catch null) orelse return;
+                defer a.free(left);
+                if (std.mem.indexOf(u8, left, "\"State\":\"queued\"") != null) return;
+                self.drainThreadQueueLocked(thread_id);
+            };
+            return;
+        }
         const q_atts: []rt_core.OwnedAttachment = parseAttachmentsFromJsonValueAlloc(a, obj.get("Attachments")) catch &.{};
         defer freeOwnedAttachments(a, q_atts);
         const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_atts, q_created, 1) catch return;
@@ -1764,7 +1777,7 @@ pub const Daemon = struct {
     fn admitsWork(method: []const u8) bool {
         const work = [_][]const u8{
             "run.send",            "run.steer",              "run.promote",
-            "tool.subagent_start", "tool.subagent_followup", "tool.ask_user",
+            "run.check",           "tool.subagent_start", "tool.subagent_followup", "tool.ask_user",
             "dag.run.start",       "dag.run.resolve",        "dag.run.resume",
             "tern.spawn",          "tern.reopen",            "tern.relaunch",
             "tern.pty.attach",     "terminal.attach",        "runtime.install",

@@ -70,7 +70,7 @@ const Fixture = struct {
         const f: *Fixture = @ptrCast(@alignCast(ptr.?));
         var e = Event{ .tag = std.meta.activeTag(action) };
         switch (action) {
-            .open_file, .open_dir, .reveal_file, .open_external_file, .terminal_input, .task_accept, .task_cancel => |bytes| e.copy(bytes),
+            .open_file, .open_dir, .reveal_file, .open_external_file, .terminal_input, .task_accept, .task_cancel, .run_check => |bytes| e.copy(bytes),
             .open_file_line => |v| {
                 e.copy(v.path);
                 e.number = v.line;
@@ -1767,4 +1767,26 @@ test "workspace dock accepts native horizontal wheel input and counts only open 
     try t.frame();
     try eq(@as(f32, 28), (try f.region(w.childId(ws.tabs_id, @backingInt(ws.WorkspaceTab.files)))).h);
     try f.settle();
+}
+
+test "Runs panel check bar sends run.check for the active session (Go checkBar)" {
+    const f = try Fixture.init(.runs);
+    defer f.deinit();
+    try f.t.frame();
+    // Without a session the button stays disabled.
+    try f.click(ws.run_check_input_id);
+    try f.t.textInput("zig build test");
+    try f.t.frame();
+    try f.click(ws.run_check_button_id);
+    try std.testing.expect(f.events.items.len == 0 or f.events.items[f.events.items.len - 1].tag != .run_check);
+    f.state.check_session = true;
+    try f.t.frame();
+    try f.click(ws.run_check_button_id);
+    try strings("zig build test", (try f.last(.run_check)).text());
+    try f.t.frame();
+    try strings("", f.state.check_input.text());
+    // A task worker session shows a note instead of the command field.
+    f.state.check_task_session = true;
+    try f.t.frame();
+    try std.testing.expectError(error.MissingRegion, f.region(ws.run_check_input_id));
 }

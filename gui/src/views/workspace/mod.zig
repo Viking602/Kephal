@@ -16,6 +16,7 @@ pub const files_diff = @import("files_diff.zig");
 pub const git_github = @import("git_github.zig");
 pub const terminal_view = @import("terminal_view.zig");
 pub const browser_view = @import("browser_view.zig");
+const Editor = @import("core").editor_core.EditorCore;
 
 pub const WorkspaceTab = enum { files, changes, git_log, github, terminal, browser, runs, handoffs };
 
@@ -178,6 +179,9 @@ pub const WorkspaceAction = union(enum) {
     save_file: struct { path: []const u8, text: []const u8, digest: []const u8 = "" },
     toggle_diff_split: bool,
     cancel_run: []const u8,
+    /// Run a verification command in the worktree of the active session
+    /// (Go "run.check").
+    run_check: []const u8,
     inspect_run: []const u8,
     task_accept: []const u8,
     task_request_revision: []const u8,
@@ -266,6 +270,12 @@ pub const WorkspaceState = struct {
     verification_checks: []const VerificationCheck = &.{},
     tasks: []const protocol.Task = &.{},
     run_runtime: []const u8 = "",
+    /// Command of the Runs panel check bar (Go checkBar).
+    check_input: Editor,
+    /// A session is selected, so run.check has a target.
+    check_session: bool = false,
+    /// The active session is a task worker. The task runs its saved check.
+    check_task_session: bool = false,
     reviews: []const protocol.Review = &.{},
     launcher_open: bool = false,
     panels: std.ArrayList(DockKey) = .empty,
@@ -289,13 +299,16 @@ pub const WorkspaceState = struct {
         errdefer git.deinit();
         var terminal = try terminal_view.State.init(a);
         errdefer terminal.deinit();
-        return .{ .files = files, .git = git, .terminal = terminal, .browser = try browser_view.State.init(a) };
+        var check_input = try Editor.init(a, .{ .multiline = false });
+        errdefer check_input.deinit();
+        return .{ .files = files, .git = git, .terminal = terminal, .browser = try browser_view.State.init(a), .check_input = check_input };
     }
 
     /// Release workspace textures while the UI renderer is still alive.
     pub fn deinit(self: *WorkspaceState) void {
         self.panels.deinit(self.files.allocator);
         self.browser.deinit();
+        self.check_input.deinit();
         self.terminal.deinit();
         self.git.deinit();
         self.files.deinit();
@@ -854,7 +867,9 @@ test "run clocks normalize offsets across midnight before applying the local tim
 fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
     const p = c.palette;
     const lang = state.language;
-    const body = r;
+    const bar_h: f32 = 48;
+    try paintCheckBar(c, w.rect(r.x, r.y, r.w, @min(bar_h, r.h)), state);
+    const body = w.rect(r.x, r.y + bar_h, r.w, @max(0, r.h - bar_h));
     if (body.isEmpty()) return;
     if (state.runs.len == 0 and state.verification_checks.len == 0) {
         _ = try w.emptyState(c, body, .activity, tr(lang, "No background runs or checks", "暂无后台运行或校验"), tr(lang, "Active turns and verification results appear here.", "运行中的智能体回合与验证结果将显示在此处。"), "");
@@ -943,6 +958,43 @@ fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
     }
     const max_scroll = @max(0, (y - start_y) - inner.h);
     if (state.runs_scroll > max_scroll) state.runs_scroll = max_scroll;
+}
+
+pub const run_check_input_id = std.hash.Wyhash.hash(0, "workspace.runs.check.input");
+pub const run_check_button_id = std.hash.Wyhash.hash(0, "workspace.runs.check.run");
+/// The largest run.check command (Go MaxInput).
+pub const max_check_input: usize = 32 << 10;
+
+/// Check bar of the Runs panel (Go workspace.go checkBar). Sends the command
+/// as run.check for the active session. A task worker session shows a note:
+/// its task runs the saved verification command.
+fn paintCheckBar(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
+    const p = c.palette;
+    const lang = state.language;
+    const inner = r.inset(.symmetric(12, 8));
+    if (inner.isEmpty()) return;
+    if (state.check_task_session) {
+        try c.labelStyled(inner, tr(lang, "This task runs its saved verification command automatically.", "此任务自动运行已保存的验证命令。"), .{ .px = 12, .color = p.text_muted });
+        return;
+    }
+    const btn_w: f32 = if (lang == .zh_CN) 84 else 104;
+    const field = w.rect(inner.x, inner.y, @max(60, inner.w - btn_w - 8), inner.h);
+    const res = try w.textInput(c, run_check_input_id, field, &state.check_input, .{
+        .placeholder = tr(lang, "Verification command, for example go test ./...", "验证命令，例如 go test ./..."),
+        .font = .{ .px = 12.5 },
+    });
+    const text = std.mem.trim(u8, state.check_input.text(), " \t\r\n");
+    const disabled = !state.check_session or text.len == 0 or text.len > max_check_input;
+    const btn = try w.button(c, run_check_button_id, w.rect(field.right() + 8, inner.y, btn_w, inner.h), .{
+        .variant = .primary,
+        .label = tr(lang, "Run check", "运行检查"),
+        .disabled = disabled,
+    });
+    if ((btn.clicked or res.submitted) and !disabled) {
+        state.sink.emit(.{ .run_check = text });
+        try state.check_input.setText("");
+        c.requestFrame();
+    }
 }
 
 fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {

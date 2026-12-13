@@ -55,6 +55,7 @@ const domains = .{
     @import("providers.zig"),
     @import("codex.zig"),
     @import("task.zig"),
+    @import("run.zig"),
     @import("extensions.zig"),
 };
 
