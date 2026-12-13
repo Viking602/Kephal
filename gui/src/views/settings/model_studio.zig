@@ -2158,7 +2158,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
     if (!detect_r.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("provider.detect_magpie"), detect_r, s.local("Auto-detect", "自动检测"), .radar, true)) {
         try f.emit(.provider_detect_magpie);
     }
-    var auto_sync = s.data.settings.auto_sync_local_magpie orelse false;
+    var auto_sync = s.data.settings.auto_sync_local_magpie orelse true;
     const sync_r = try p.flatRow(s.local("Auto-sync Local Magpie", "自动同步本地 Magpie"), s.local("Keep local gateway models synchronized automatically.", "自动保持本地网关模型列表同步。"), 44, 24, false);
     if (try p.toggleAt(id("provider.auto_sync_magpie"), sync_r, auto_sync)) |v| {
         auto_sync = v;

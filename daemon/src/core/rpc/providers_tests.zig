@@ -193,7 +193,9 @@ test "providers.detect_magpie syncs the local gateway models into settings" {
     _ = setenv("MAGPIE_ADDR", addr.ptr, 1);
     defer _ = unsetenv("MAGPIE_ADDR");
 
-    // Off (unset): detection reports the gateway but adds no provider.
+    // Off (explicit opt-out): detection reports the gateway but adds no provider.
+    const opt_out = try d.dispatchRpc("settings.save", "", "{\"auto_sync_local_magpie\":false}", false);
+    opt_out.deinit(a);
     const off = try d.dispatchRpc("providers.detect_magpie", "", "", false);
     defer off.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, off.body, "\"found\":true") != null);

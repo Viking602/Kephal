@@ -179,7 +179,7 @@ pub const ProviderOAuthStart = struct {
 };
 
 pub const ProviderGlobalFlags = struct {
-    auto_sync_local_magpie: bool = false,
+    auto_sync_local_magpie: bool = true,
     bridge_codex_to_pi: bool = false,
 };
 

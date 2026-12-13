@@ -7,8 +7,7 @@
 //! - An existing Magpie provider for the same root URL is refreshed only when it is
 //!   enabled. Its own fields (name, key, headers, agents) stay. Each model keeps its
 //!   enabled flag and agents; models that the gateway no longer lists are removed.
-//! - A new provider is added only when auto_sync_local_magpie is true. The Zig GUI
-//!   shows the setting as off when it is unset, so unset means off here (Go: on).
+//! - A new provider is added only when auto_sync_local_magpie is on. Unset means on.
 //! - Settings are saved only when the model list changed.
 const std = @import("std");
 const catalog = @import("catalog.zig");
@@ -161,7 +160,7 @@ pub fn apply(ar: Allocator, settings: *std.json.ObjectMap, st: magpie.Status) !b
         return true;
     }
 
-    if (!boolOr(settings.*, "auto_sync_local_magpie", false)) return false;
+    if (!boolOr(settings.*, "auto_sync_local_magpie", true)) return false;
     const models = try mergeModels(ar, null, st.models);
     const prov = try toValue(ar, .{
         .id = try nextUniqueId(ar, providers.items),
@@ -211,8 +210,8 @@ test "magpie sync merges models without overwriting user choices" {
     , .{});
     try std.testing.expect(!try apply(ar, &s2.object, st));
 
-    // No provider: only with auto_sync_local_magpie on; the ID avoids a clash.
-    var s3 = try std.json.parseFromSliceLeaky(std.json.Value, ar, "{\"model_providers\":[{\"id\":\"magpie\",\"api\":\"openai-completions\"}]}", .{});
+    // No provider: only with auto_sync_local_magpie on (unset means on); the ID avoids a clash.
+    var s3 = try std.json.parseFromSliceLeaky(std.json.Value, ar, "{\"auto_sync_local_magpie\":false,\"model_providers\":[{\"id\":\"magpie\",\"api\":\"openai-completions\"}]}", .{});
     try std.testing.expect(!try apply(ar, &s3.object, st));
     try s3.object.put(ar, "auto_sync_local_magpie", .{ .bool = true });
     try std.testing.expect(try apply(ar, &s3.object, st));
