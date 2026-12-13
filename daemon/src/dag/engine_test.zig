@@ -189,8 +189,42 @@ test "dag: CLI-facing daemon behavior: human wait, node log, isolation, trust, p
     try std.testing.expect(std.mem.indexOf(u8, log, "\"done\":true") != null);
     try std.testing.expectError(error.NestingTooDeep, e.callf("dag.run.start", "{{\"target\":\"props\",\"depth\":5}}", .{}));
 
-    // --require-isolation fails closed: the engine applies no node sandbox.
-    try std.testing.expectError(error.IsolationUnavailable, e.callf("dag.run.start", "{{\"target\":\"props\",\"require_isolation\":true}}", .{}));
+    // --require-isolation (Go dagIsolation): only a node that declares deny or
+    // container isolation that no backend enforces refuses the run.
+    try e.saveWorkflow(
+        \\{"id":"boxed","nodes":[{"id":"x","kind":"shell","prompt":"echo x","outputs":["next"],"sandbox_cfg":{"mode":"container"}}]}
+    );
+    try std.testing.expectError(error.IsolationUnavailable, e.callf("dag.run.start", "{{\"target\":\"boxed\",\"require_isolation\":true}}", .{}));
+    {
+        const ok = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"props\",\"require_isolation\":true}}", .{}));
+        defer ok.deinit();
+        const done = try e.wait(ok.run().id, 30);
+        defer done.deinit();
+        try std.testing.expectEqualStrings("completed", done.run().state);
+    }
+
+    // A run that stores human_timeout_sec=1 at start: a wait without the param
+    // honors it and ends at the gate; a wait that runs out reports timed_out.
+    try e.saveWorkflow(
+        \\{"id":"gate1","nodes":[{"id":"g","kind":"human_gate","outputs":["approved","rejected"]}]}
+    );
+    const h0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"gate1\",\"human_timeout_sec\":1}}", .{}));
+    defer h0.deinit();
+    const ht0 = std.Io.Clock.awake.now(io()).toMilliseconds();
+    const h1 = try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":20}}", .{h0.run().id});
+    defer a.free(h1);
+    try std.testing.expect(std.mem.indexOf(u8, h1, "\"state\":\"waiting_human\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h1, "timed_out") == null);
+    try std.testing.expect(std.Io.Clock.awake.now(io()).toMilliseconds() - ht0 < 5000);
+    // Default storage is 300 s: a 1 s wait at the gate runs out and says so.
+    const d0 = try e.start("gate1");
+    defer d0.deinit();
+    const d1 = try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":1}}", .{d0.run().id});
+    defer a.free(d1);
+    try std.testing.expect(std.mem.indexOf(u8, d1, "\"timed_out\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d1, "\"human_timeout_sec\":300") != null);
+    a.free(try e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\"}}", .{h0.run().id}));
+    a.free(try e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\"}}", .{d0.run().id}));
 
     // A human gate: the wait goes on until the gate waited human_timeout_sec.
     try e.saveWorkflow(
@@ -436,6 +470,133 @@ fn fakeTurn(_: ?*anyopaque, d: *actor.Daemon, spec: *@import("../runtime/executo
     d.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
 }
 
+/// Replace the daemon settings (the "sandbox" object is what shell nodes read).
+fn setSettings(e: Env, json: []const u8) !void {
+    e.d.actor_mu.lockUncancelable(io());
+    defer e.d.actor_mu.unlock(io());
+    const copy = try e.d.allocator.dupe(u8, json);
+    e.d.allocator.free(e.d.settings_json);
+    e.d.settings_json = copy;
+}
+
+test "dag: shell nodes run inside the selected sandbox backend and fail closed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    // A project of its own: projectRoot stops at its .git.
+    try tmp.dir.createDirPath(io(), "proj/.git");
+    const proj = try std.fs.path.join(a, &.{ root, "proj" });
+    defer a.free(proj);
+
+    // Landlock needs a helper this build does not have: the node fails, it does
+    // not run on the host.
+    try setSettings(e, "{\"sandbox\":{\"backend\":\"landlock\"}}");
+    try e.saveWorkflow(
+        \\{"id":"touch","nodes":[{"id":"w","kind":"shell","prompt":"touch made.txt && echo sb=$KEPHAL_SANDBOX","outputs":["next"]}]}
+    );
+    const l0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"touch\",\"cwd\":\"{s}\"}}", .{proj}));
+    defer l0.deinit();
+    const l1 = try e.wait(l0.run().id, 30);
+    defer l1.deinit();
+    try std.testing.expectEqualStrings("failed", l1.run().state);
+    try std.testing.expect(std.mem.indexOf(u8, l1.run().@"error", "sandbox-landlock") != null);
+    tmp.dir.access(io(), "proj/made.txt", .{}) catch |err| try std.testing.expectEqual(error.FileNotFound, err);
+
+    // Bubblewrap, when this host can run it.
+    const bwrap_ok = blk: {
+        const res = @import("../workspace/workspace.zig").runCommand(a, "", &.{ "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true" }) catch break :blk false;
+        defer {
+            a.free(res.stdout);
+            a.free(res.stderr);
+        }
+        break :blk res.exit_code == 0;
+    };
+    if (!bwrap_ok) return error.SkipZigTest;
+    try setSettings(e, "{\"sandbox\":{\"backend\":\"bwrap\"}}");
+    // No sandbox_cfg: the project is read-only, so the write fails.
+    const r0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"touch\",\"cwd\":\"{s}\"}}", .{proj}));
+    defer r0.deinit();
+    const r1 = try e.wait(r0.run().id, 30);
+    defer r1.deinit();
+    try std.testing.expectEqualStrings("failed", r1.run().state);
+    tmp.dir.access(io(), "proj/made.txt", .{}) catch |err| try std.testing.expectEqual(error.FileNotFound, err);
+    // sandbox_cfg "." rw: the node writes the project and sees KEPHAL_SANDBOX.
+    try e.saveWorkflow(
+        \\{"id":"touch_rw","nodes":[{"id":"w","kind":"shell","prompt":"touch made.txt && echo sb=$KEPHAL_SANDBOX","outputs":["next"],"sandbox_cfg":{"mode":"host","mounts":[{"path":".","access":"rw"}]}}]}
+    );
+    const w0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"touch_rw\",\"cwd\":\"{s}\"}}", .{proj}));
+    defer w0.deinit();
+    const w1 = try e.wait(w0.run().id, 30);
+    defer w1.deinit();
+    try std.testing.expectEqualStrings("completed", w1.run().state);
+    try std.testing.expectEqualStrings("sb=bwrap", w1.node("w").last_summary);
+    try tmp.dir.access(io(), "proj/made.txt", .{});
+}
+
+var report_reply: [512]u8 = undefined;
+var report_reply_len: usize = 0;
+
+/// An agent turn that reports its port with the MCP tool dag_node_result (the
+/// bridge argument shape) and then answers without a JSON port line.
+fn reportingTurn(_: ?*anyopaque, d: *actor.Daemon, spec: *@import("../runtime/executor.zig").LiveTurnSpec) void {
+    defer {
+        spec.deinit(d.allocator);
+        d.allocator.destroy(spec);
+        _ = d.active_runs.fetchSub(1, .acq_rel);
+    }
+    // An undeclared port is refused; the valid report after it is kept.
+    const bad = std.fmt.allocPrint(a, "{{\"Token\":\"t\",\"ThreadID\":\"{s}\",\"ports\":[\"nope\"],\"summary\":\"x\"}}", .{spec.thread_id}) catch return;
+    defer a.free(bad);
+    if (d.dispatchRpc("tool.dag_node_result", "", bad, false)) |res| {
+        defer res.deinit(d.allocator);
+        report_reply_len = @min(res.body.len, report_reply.len);
+        @memcpy(report_reply[0..report_reply_len], res.body[0..report_reply_len]);
+    } else |_| {}
+    const good = std.fmt.allocPrint(a, "{{\"Token\":\"t\",\"ThreadID\":\"{s}\",\"ports\":[\"fail\"],\"summary\":\"tests are red\"}}", .{spec.thread_id}) catch return;
+    defer a.free(good);
+    if (d.dispatchRpc("tool.dag_node_result", "", good, false)) |res| res.deinit(d.allocator) else |_| {}
+    {
+        d.actor_mu.lockUncancelable(io());
+        defer d.actor_mu.unlock(io());
+        const body = std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"ThreadID\":\"{s}\",\"Kind\":\"agent\",\"State\":\"completed\",\"Detail\":\"\",\"Epoch\":{d}}}", .{ spec.run_id, spec.thread_id, spec.epoch }) catch return;
+        defer a.free(body);
+        d.store.updateRunJson(spec.run_id, "completed", body) catch {};
+    }
+    d.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+}
+
+test "dag: an agent node reports its port with dag_node_result" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    report_reply_len = 0;
+    e.d.turn_runner_hook = reportingTurn;
+    try e.saveWorkflow(
+        \\{"id":"reported","nodes":[{"id":"check","kind":"agent","runner":"codex","prompt":"check it","outputs":["pass","fail"]}],"edges":[]}
+    );
+    const s0 = try e.start("reported");
+    defer s0.deinit();
+    const s1 = try e.wait(s0.run().id, 30);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("completed", s1.run().state);
+    try std.testing.expectEqualStrings("[\"fail\"]", s1.node("check").last_ports_json);
+    try std.testing.expectEqualStrings("tests are red", s1.node("check").last_summary);
+    const reply = report_reply[0..report_reply_len];
+    try std.testing.expect(std.mem.indexOf(u8, reply, "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "invalid output port") != null);
+    // Outside a DAG node attempt the tool is refused.
+    const out = try e.call("tool.dag_node_result", "{\"ThreadID\":\"th\",\"ports\":[\"pass\"]}");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "not bound") != null);
+}
+
 test "dag: an agent node that loses its login parks the run; resume continues" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -526,7 +687,7 @@ test "dag: MCP flow tools reach the engine with the bridge argument shapes" {
     const s0 = try Snap.parse(try e.call("dag.run.start", "{\"workflow_id\":\"review\",\"goal\":\"ship it\",\"Token\":\"t\",\"ThreadID\":\"th\"}"));
     defer s0.deinit();
     // flow_wait -> dag.run.wait returns at the gate
-    const s1 = try Snap.parse(try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":10,\"Token\":\"t\"}}", .{s0.run().id}));
+    const s1 = try Snap.parse(try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":1,\"Token\":\"t\"}}", .{s0.run().id}));
     defer s1.deinit();
     try std.testing.expectEqualStrings("waiting_human", s1.run().state);
     // flow_resolve -> dag.run.resolve {decision}

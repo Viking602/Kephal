@@ -232,6 +232,8 @@ pub fn startRun(c: *Call, kind: []const u8) !u8 {
         .props = std.json.Value{ .object = props },
         .depth = args.nextDepth(),
         .require_isolation = c.p.has("--require-isolation"),
+        // Stored on the run so other waiters (MCP flow_wait, GUI) honor it (Go flow.go).
+        .human_timeout_sec = t.human_sec,
         .lead_agent = args.callerAgent(),
         .caller_kind = "cli",
         .caller_pane_id = args.env("KEPHAL_PANE_ID"),

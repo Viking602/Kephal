@@ -231,6 +231,14 @@ pub const State = struct {
         var next_edges = try std.ArrayList(p.DAGEdge).initCapacity(a, source_edges.len);
         errdefer next_edges.deinit(a);
         next_edges.appendSliceAssumeCapacity(source_edges);
+        // A reload of the shown workflow (after a save or a daemon event) keeps
+        // the selected node and the camera.
+        const reload = workflow.id.len != 0 and std.mem.eql(u8, workflow.id, d.workflow.id);
+        const keep_selected: ?u64 = if (reload) blk: {
+            const sel = d.selected orelse break :blk null;
+            for (source_nodes) |n| if (nodeId(n.id) == sel) break :blk sel;
+            break :blk null;
+        } else null;
         d.nodes.deinit(a);
         d.edges.deinit(a);
         d.nodes = next_nodes;
@@ -238,15 +246,17 @@ pub const State = struct {
         d.workflow = workflow;
         d.workflow.nodes = d.nodes.items;
         d.workflow.edges = d.edges.items;
-        d.selected = if (d.nodes.items.len != 0) nodeId(d.nodes.items[0].id) else null;
+        d.selected = keep_selected orelse if (d.nodes.items.len != 0) nodeId(d.nodes.items[0].id) else null;
         d.selected_edge = null;
         d.synced_node = null;
         d.synced_edge = null;
         d.drag = null;
         d.middle = null;
         d.wiring = null;
-        d.cam_anim = .{};
-        d.fit_pending = true;
+        if (!reload) {
+            d.cam_anim = .{};
+            d.fit_pending = true;
+        }
         d.runs = &.{};
         d.run_id = "";
         d.run_active = false;

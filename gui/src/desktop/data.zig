@@ -525,14 +525,19 @@ pub fn loadStudio(d: *D) !void {
     if (d.worker == null) return;
     switch (d.work.mode) {
         .dag => {
-            try d.rpc("dag.studio.get", .{});
-            try d.rpc("dag.run.list", .{ .project_id = d.store.active_project, .limit = 20 });
+            // Keep the selected workflow: an empty template_id makes the daemon
+            // answer with the first saved workflow.
+            try d.rpc("dag.studio.get", .{ .template_id = d.studio.dag.workflow.id });
+            try loadDagRuns(d);
         },
         .board => try d.rpc("board.list", .{ .project_id = d.store.active_project }),
         .tern => try refreshCli(d),
         .hud => try loadTab(d, .usage),
         else => {},
     }
+}
+fn loadDagRuns(d: *D) !void {
+    try d.rpc("dag.run.list", .{ .project_id = d.store.active_project, .limit = 20 });
 }
 pub fn requestBranches(d: *D, project_id: Str, thread_id: Str) !void {
     const m = &d.catalog;
@@ -1390,6 +1395,8 @@ fn consume(d: *D, node: *const Item) !void {
         .events => |batch| {
             var workspace_dirty = false;
             var studio_dirty = false;
+            // DAGRun* events change runs only: reload the run list, not the canvas.
+            var dag_runs_dirty = false;
             var tern_dirty = false;
             var browser_dirty = false;
             var quota_dirty = false;
@@ -1399,7 +1406,9 @@ fn consume(d: *D, node: *const Item) !void {
             for (batch.value orelse &.{}) |ev| {
                 quota_dirty = quota_dirty or same(ev.kind, "QuotaUpdated");
                 browser_dirty = browser_dirty or same(ev.kind, "browser.updated");
-                studio_dirty = studio_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "dag") or std.ascii.startsWithIgnoreCase(ev.kind, "board");
+                const dag_run_event = std.ascii.startsWithIgnoreCase(ev.kind, "dagrun");
+                dag_runs_dirty = dag_runs_dirty or dag_run_event;
+                studio_dirty = studio_dirty or (!dag_run_event and std.ascii.startsWithIgnoreCase(ev.kind, "dag")) or std.ascii.startsWithIgnoreCase(ev.kind, "board");
                 tern_dirty = tern_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "tern");
                 const finished = same(ev.kind, "RunFinished");
                 if (finished) d.catalog.branches_dirty = true;
@@ -1427,7 +1436,11 @@ fn consume(d: *D, node: *const Item) !void {
             if (workspace_dirty and d.work.workspace_open and d.pane.tab != .terminal and d.pane.tab != .browser) try loadPane(d);
             if (workspace_dirty) d.refresh_change_summary = !(d.work.workspace_open and d.pane.tab == .changes);
             if (tern_dirty) try refreshCli(d);
-            if (studio_dirty and !(tern_dirty and d.work.mode == .tern)) try loadStudio(d);
+            if (studio_dirty and !(tern_dirty and d.work.mode == .tern)) {
+                try loadStudio(d);
+            } else if (dag_runs_dirty and d.worker != null and d.work.mode == .dag) {
+                try loadDagRuns(d);
+            }
             return;
         },
         .connection => |err| {
@@ -1609,6 +1622,7 @@ fn consume(d: *D, node: *const Item) !void {
         git_commit_detail: Str,
         git_commit_diffs,
         dag_run_get: Str,
+        dag_run_list,
         settings_get,
         browser_surface_open,
     };
@@ -2160,11 +2174,15 @@ fn consume(d: *D, node: *const Item) !void {
             try d.studio.board.load(d.a, try parse(p.BoardState, a, bytes));
             break :out .board;
         }
-        if (same(method, "dag.studio.get")) {
+        // dag.workflow.save and dag.workflow.delete answer with the studio state
+        // of the saved workflow (or the first one after a delete).
+        if (same(method, "dag.studio.get") or same(method, "dag.workflow.save") or same(method, "dag.workflow.delete")) {
             const v = try parse(p.DAGStudioState, a, bytes);
             try d.studio.dag.load(d.a, v.workflow);
             d.studio.dag.workflows = v.workflows orelse &.{};
             d.studio.dag.node_plugins = v.nodes orelse &.{};
+            // load() cleared the run panel; a save or delete reply brings no runs.
+            if (!same(method, "dag.studio.get")) post_commit = .dag_run_list;
             break :out .dag;
         }
         if (same(method, "dag.run.list")) {
@@ -2341,6 +2359,11 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "storage.maintain")) return d.rpc("storage.stats", null);
+        // Run and terminal methods change runs, not the workflow on the canvas.
+        if (std.mem.startsWith(u8, method, "dag.run.") or std.mem.startsWith(u8, method, "dag.trust.") or same(method, "dag.node.launch") or same(method, "dag.node.open_terminal")) {
+            if (d.worker != null and d.work.mode == .dag) try loadDagRuns(d);
+            return;
+        }
         if (std.mem.startsWith(u8, method, "board.") or std.mem.startsWith(u8, method, "dag.")) return loadStudio(d);
         if (std.mem.startsWith(u8, method, "git") or same(method, "file.save")) return loadPane(d);
         if (std.mem.startsWith(u8, method, "browser.") and !same(method, "browser.ensure")) return browserStatus(d);
@@ -2372,6 +2395,7 @@ fn consume(d: *D, node: *const Item) !void {
             }
         },
         .dag_run_get => |run_id| try d.rpc("dag.run.get", .{ .run_id = run_id }),
+        .dag_run_list => try loadDagRuns(d),
         .settings_get => try d.rpc("settings.get", null),
         .browser_surface_open => {
             if (d.work.workspace_open and d.pane.tab == .browser and d.pane.browser.engine.socket_path.len != 0 and m.surface == null) {

@@ -2327,3 +2327,36 @@ test "sandbox.config.get survives scope changes, surfaces errors instead of hang
     try t.expectEqualStrings("", d.modal.data.sandbox_status);
     try t.expectEqualStrings("No sandbox: processes run on the host with your full user rights.", d.modal.data.sandbox_policy_preview);
 }
+
+
+test "DAG studio reloads keep the selected workflow" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    d.work.mode = .dag;
+    try reply(&d, 1, "dag.studio.get", "{\"template_id\":\"w2\"}",
+        \\{"workflow":{"id":"w2","name":"Second","nodes":[{"id":"a"},{"id":"b"}],"edges":[]},"workflows":[{"id":"w1","name":"First"},{"id":"w2","name":"Second"}],"nodes":[]}
+    );
+    try t.expectEqualStrings("w2", d.studio.dag.workflow.id);
+    // A reload of the same workflow keeps the selected node.
+    const dag_canvas = root.studio.dag_canvas;
+    d.studio.dag.selected = dag_canvas.nodeId("b");
+    try reply(&d, 4, "dag.studio.get", "{\"template_id\":\"w2\"}",
+        \\{"workflow":{"id":"w2","name":"Second","nodes":[{"id":"a"},{"id":"b"}],"edges":[]},"workflows":[],"nodes":[]}
+    );
+    try t.expectEqual(dag_canvas.nodeId("b"), d.studio.dag.selected.?);
+    // A run method reloads the run list only; the canvas keeps its workflow.
+    try reply(&d, 2, "dag.run.cancel", "{\"run_id\":\"r1\"}", "{}");
+    _ = try expectRequest(&d, "dag.run.list", .{ .project_id = d.store.active_project, .limit = @as(i64, 20) });
+    try expectNoRequest(&d, &.{"dag.studio.get"});
+    // Other dag.* replies reload the studio for the selected workflow, not the first one.
+    try reply(&d, 3, "dag.node.save", "{}", "{}");
+    _ = try expectRequest(&d, "dag.studio.get", .{ .template_id = "w2" });
+    var runs = try takeRequest(&d, "dag.run.list");
+    runs.deinit();
+    // A studio reload from an event also asks for the selected workflow.
+    try data.loadStudio(&d);
+    _ = try expectRequest(&d, "dag.studio.get", .{ .template_id = "w2" });
+}

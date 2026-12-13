@@ -24,6 +24,8 @@ const catalog = @import("catalog.zig");
 const dagstore = @import("../store/dag.zig");
 const workspace = @import("../workspace/workspace.zig");
 const thread_lock = @import("../runtime/thread_lock.zig");
+const launch = @import("../sandbox/launch.zig");
+const discover = @import("../runtime/discover.zig");
 const Daemon = @import("../core/actor.zig").Daemon;
 const Store = @import("../store/db.zig").Store;
 const Allocator = std.mem.Allocator;
@@ -83,6 +85,22 @@ pub const AgentFn = *const fn (eng: *Engine, job: *Job, req: AgentJob) AgentResu
 /// tests replace it.
 pub const NotifyFn = *const fn (eng: *Engine, gate: GateNotice) void;
 
+/// A port report that an agent node sent with the MCP tool dag_node_result
+/// (Go dagAgentRunBinding.setReport). Allocated with the engine allocator.
+pub const NodeReport = struct {
+    ports: [][]u8,
+    summary: []u8,
+
+    pub fn deinit(r: NodeReport, a: Allocator) void {
+        for (r.ports) |p| a.free(p);
+        a.free(r.ports);
+        a.free(r.summary);
+    }
+};
+
+/// Go dagNodeSummaryMaxRunes: the longest summary a node report keeps.
+pub const report_summary_max_runes: usize = 1000;
+
 pub const GateNotice = struct {
     run_id: []const u8,
     node_id: []const u8,
@@ -112,11 +130,21 @@ pub const Job = struct {
     pgid: std.atomic.Value(i32) = .init(0),
     /// Windows: process handle of the shell node; 0 when no process is alive.
     win_child: std.atomic.Value(usize) = .init(0),
+    /// Shell node sandbox from Settings > Sandbox and the node sandbox_cfg (job
+    /// arena). Null: the node runs on the host (backend "none").
+    sandbox: ?launch.Policy = null,
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     timed_out: std.atomic.Value(bool) = .init(false),
     /// Agent turn ids, set under actor_mu, read by stop() under actor_mu.
     agent_run_id: []const u8 = "",
+    /// Thread of the agent turn (job arena), set under actor_mu. The MCP tool
+    /// dag_node_result finds the node attempt of the calling session by it.
+    agent_thread_id: []const u8 = "",
+    /// Explicit port report from dag_node_result (engine allocator), under actor_mu.
+    report: ?NodeReport = null,
+    /// Set under actor_mu when the worker took the report: later reports are refused.
+    report_closed: bool = false,
 
     /// Stop the work: kill the whole process group of a shell node; an agent
     /// worker sees the flag and cancels its turn.
@@ -295,9 +323,12 @@ pub const Engine = struct {
         /// Nesting depth: 1 for a run started by a person or an agent, +1 for
         /// each run that a DAG node starts (KEPHAL_DAG_DEPTH).
         depth: i64 = 0,
-        /// Refuse the run when a node cannot run isolated. The engine applies
-        /// no node sandbox, so every node that starts a process fails this check.
+        /// Refuse the run when a node declares container or deny isolation that
+        /// the selected sandbox backend does not enforce (Go dagIsolation).
         require_isolation: bool = false,
+        /// Stored human gate timeout for waiters (Go dagEngine.StartRun): != 0
+        /// wins (-1 = no limit); 0 takes the workflow value, else 300.
+        human_timeout_sec: i64 = 0,
     };
 
     /// Deepest allowed nesting of runs that start runs.
@@ -325,11 +356,14 @@ pub const Engine = struct {
                 for (copy) |*n| {
                     try self.resolvePlugin(aa, n);
                     if (run_props) |rp| n.prop_values = try mergeProps(aa, n.prop_values, rp);
-                    if (spec.require_isolation and model.execOf(n.*) != .human) return error.IsolationUnavailable;
                 }
                 wf.nodes = copy;
             }
             _ = sched.Graph.build(aa, wf) catch return error.InvalidParams;
+            if (spec.require_isolation) {
+                const iso_cwd = if (spec.cwd.len > 0) spec.cwd else (try self.projectPathAlloc(aa, spec.project_id)) orelse "";
+                try self.checkIsolation(aa, iso_cwd, wf.nodes orelse &.{});
+            }
             var rnd: [8]u8 = undefined;
             gio().randomSecure(&rnd) catch @memset(&rnd, 0x5a);
             const id = try std.fmt.bufPrint(&id_buf, "dag-{s}", .{&std.fmt.bytesToHex(rnd, .lower)});
@@ -357,7 +391,7 @@ pub const Engine = struct {
                 .run_dir = run_dir,
                 .caller_kind = spec.caller_kind,
                 .caller_pane_id = spec.caller_pane_id,
-                .human_timeout_sec = if (wf.human_timeout_sec > 0) wf.human_timeout_sec else 300,
+                .human_timeout_sec = if (spec.human_timeout_sec != 0) spec.human_timeout_sec else if (wf.human_timeout_sec > 0) wf.human_timeout_sec else 300,
                 .now = now,
             });
             for (wf.nodes.?) |n| try dagstore.upsertNode(st, id, .{ .node_id = n.id, .state = "pending", .attempts = 0, .iterations = 0, .last_ports_json = "[]", .last_summary = "", .last_run_id = "", .last_output_rel = "", .blocked_since = null }, now);
@@ -520,6 +554,75 @@ pub const Engine = struct {
         self.pump(r);
     }
 
+    /// MCP tool dag_node_result (Go toolRPC "tool.dag_node_result"): record the
+    /// explicit port report of the agent node attempt that runs in `thread_id`.
+    /// Runs under actor_mu. The reply is JSON; a refused report has ok=false and
+    /// an "error" text the agent can act on (the bridge drops daemon error names).
+    pub fn reportNodeResult(self: *Engine, a: Allocator, thread_id: []const u8, ports: []const []const u8, summary: []const u8, artifacts: []const []const u8) ![]u8 {
+        const Refused = struct { ok: bool = false, @"error": []const u8 };
+        const j = self.jobForThread(thread_id) orelse
+            return std.json.Stringify.valueAlloc(a, Refused{ .@"error" = "invalid: run is not bound to an active DAG node attempt" }, .{});
+        if (j.report_closed)
+            return std.json.Stringify.valueAlloc(a, Refused{ .@"error" = "invalid: the DAG node attempt has already finished" }, .{});
+        var clean: std.ArrayList([]const u8) = .empty;
+        defer clean.deinit(a);
+        for (ports) |raw| {
+            const port = std.mem.trim(u8, raw, " \t\r\n");
+            if (port.len == 0 or sched.contains(clean.items, port)) continue;
+            try clean.append(a, port);
+        }
+        const valid = try std.mem.join(a, ", ", j.outputs);
+        defer a.free(valid);
+        if (clean.items.len == 0) {
+            const msg = try std.fmt.allocPrint(a, "invalid: ports must be a non-empty array; valid outputs: [{s}]", .{valid});
+            defer a.free(msg);
+            return std.json.Stringify.valueAlloc(a, Refused{ .@"error" = msg }, .{});
+        }
+        for (clean.items) |port| if (!sched.contains(j.outputs, port)) {
+            const msg = try std.fmt.allocPrint(a, "invalid: invalid output port \"{s}\"; valid outputs are [{s}]", .{ port, valid });
+            defer a.free(msg);
+            return std.json.Stringify.valueAlloc(a, Refused{ .@"error" = msg }, .{});
+        };
+        const kept = truncateRunes(std.mem.trim(u8, summary, " \t\r\n"), report_summary_max_runes);
+        const ea = self.allocator;
+        const owned = try ea.alloc([]u8, clean.items.len);
+        var n: usize = 0;
+        errdefer {
+            for (owned[0..n]) |p| ea.free(p);
+            ea.free(owned);
+        }
+        for (clean.items) |port| {
+            owned[n] = try ea.dupe(u8, port);
+            n += 1;
+        }
+        const sum = try ea.dupe(u8, kept);
+        if (j.report) |old| old.deinit(ea);
+        j.report = .{ .ports = owned, .summary = sum };
+        return std.json.Stringify.valueAlloc(a, .{ .ok = true, .ports = clean.items, .summary = kept, .artifacts = artifacts }, .{});
+    }
+
+    /// The live agent or judge job whose turn runs in `thread_id`. Under actor_mu.
+    fn jobForThread(self: *Engine, thread_id: []const u8) ?*Job {
+        if (thread_id.len == 0) return null;
+        var it = self.runs.valueIterator();
+        while (it.next()) |r| for (r.*.extra) |e| if (e.job) |j| {
+            if (j.exec != .agent and j.exec != .judge) continue;
+            if (std.mem.eql(u8, j.agent_thread_id, thread_id)) return j;
+        };
+        return null;
+    }
+
+    /// The worker takes the report once its turn ended; later reports are refused.
+    fn takeReport(self: *Engine, j: *Job) ?NodeReport {
+        const d = self.daemon orelse return null;
+        d.actor_mu.lockUncancelable(gio());
+        defer d.actor_mu.unlock(gio());
+        j.report_closed = true;
+        const rep = j.report;
+        j.report = null;
+        return rep;
+    }
+
     /// Remove a run and its files. A live run is stopped first.
     pub fn delete(self: *Engine, id: []const u8) !void {
         const a = self.allocator;
@@ -636,6 +739,37 @@ pub const Engine = struct {
 
     // ── jobs ───────────────────────────────────────────────────────────
 
+    /// The sandbox of a shell node (Go dagShellRunner.sandbox -> resolveSandbox,
+    /// purpose dag-shell). Runs under actor_mu, which guards settings_json.
+    fn shellSandbox(self: *Engine, ja: Allocator, r: *Run, n: model.Node) !?launch.Policy {
+        const d = self.daemon orelse return null;
+        const cfg = launch.Config.fromSettings(ja, d.settings_json) catch return null;
+        var env = try discover.Env.initProcess(ja);
+        const exe = std.process.executablePathAlloc(gio(), ja) catch "";
+        const dec = try launch.resolve(ja, cfg, &env, .{
+            .cwd = r.cwd,
+            .executable = if (builtin.os.tag == .windows) windowsShell() else "/bin/sh",
+            .run_dir = r.run_dir,
+            .data_dir = self.dataDir(),
+            .node = launch.nodeSandbox(ja, n.sandbox_cfg),
+            .kephal_exe = exe,
+        });
+        return dec.policy;
+    }
+
+    /// Go dagIsolation for --require-isolation: refuse the run when a node
+    /// declares container or deny isolation that the selected backend does not
+    /// enforce. Runs under actor_mu.
+    fn checkIsolation(self: *Engine, a: Allocator, cwd: []const u8, nodes: []const model.Node) !void {
+        const d = self.daemon orelse return error.IsolationUnavailable;
+        const cfg = launch.Config.fromSettings(a, d.settings_json) catch return error.IsolationUnavailable;
+        var env = try discover.Env.initProcess(a);
+        const sbs = try a.alloc(launch.NodeSandbox, nodes.len);
+        for (nodes, sbs) |n, *sb| sb.* = launch.nodeSandbox(a, n.sandbox_cfg);
+        const iso = try launch.isolation(a, cfg, cwd, env.get("HOME") orelse "", sbs);
+        if (std.mem.eql(u8, iso.state, "degraded")) return error.IsolationUnavailable;
+    }
+
     fn startJob(self: *Engine, r: *Run, i: usize) !void {
         const a = self.allocator;
         const j = try a.create(Job);
@@ -676,6 +810,7 @@ pub const Engine = struct {
                     .{ "KEPHAL_NODE_PROPS_JSON", props },
                     .{ "KEPHAL_DAG_DEPTH", try std.fmt.allocPrint(ja, "{d}", .{r.depth}) },
                 });
+                j.sandbox = try self.shellSandbox(ja, r, n);
             },
             .agent, .judge => {
                 const runtime = if (n.runner.len > 0 and !std.ascii.eqlIgnoreCase(n.runner, "agent")) n.runner else if (r.lead_agent.len > 0) r.lead_agent else "codex";
@@ -811,6 +946,8 @@ pub fn applyPlugin(n: *model.Node, plug: model.Plugin) void {
     if (n.effort.len == 0) n.effort = plug.runner.effort;
     if (n.title.len == 0) n.title = plug.name;
     n.command = plug.runner.command;
+    // Go ResolveWorkflow: the node's sandbox_cfg wins, else the plugin sandbox.
+    if (n.sandbox_cfg == null) n.sandbox_cfg = plug.sandbox;
     if (plug.script_body.len > 0) {
         n.script_body = plug.script_body;
         n.script_name = if (plug.script_name.len > 0) plug.script_name else "script.sh";
@@ -860,7 +997,7 @@ fn buildPrompt(a: Allocator, r: *Run, i: usize) ![]const u8 {
     };
     const outs = r.g.outputs[i];
     if (outs.len > 1 or r.g.exec[i] == .judge) {
-        try out.appendSlice(a, "\nEnd your reply with one last line of JSON: {\"port\":\"<port>\",\"summary\":\"<one sentence>\"}. Valid ports:");
+        try out.appendSlice(a, "\nReport the result with the dag_node_result MCP tool (ports, summary), or end your reply with one last line of JSON: {\"port\":\"<port>\",\"summary\":\"<one sentence>\"}. Valid ports:");
         for (outs) |o| try out.print(a, " {s}", .{o});
         try out.append(a, '\n');
     }
@@ -881,6 +1018,18 @@ pub fn lastLinePort(a: Allocator, text: []const u8) ?struct { port: []const u8, 
         return .{ .port = port, .summary = p.summary };
     }
     return null;
+}
+
+/// The first `max` code points of `s` (whole UTF-8 sequences only).
+fn truncateRunes(s: []const u8, max: usize) []const u8 {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (count += 1) {
+        if (count == max) return s[0..i];
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        i = @min(s.len, i + n);
+    }
+    return s;
 }
 
 fn tail(text: []const u8, max: usize) []const u8 {
@@ -913,6 +1062,8 @@ fn workerMain(j: *Job) void {
         .shell => runShell(j),
         .agent, .judge => blk: {
             const res = eng.agent_fn(eng, j, j.agent.?);
+            const report = eng.takeReport(j);
+            defer if (report) |rep| rep.deinit(eng.allocator);
             const ja = j.arena.allocator();
             defer {
                 eng.allocator.free(res.text);
@@ -927,6 +1078,14 @@ fn workerMain(j: *Job) void {
             if (res.auth_lost) break :blk .{ .interrupted = .{ .code = "auth_expired", .msg = err } };
             if (!res.ok) break :blk .{ .failed = if (err.len > 0) err else "agent turn failed" };
             const text = ja.dupe(u8, res.text) catch "";
+            // 1. An explicit dag_node_result report wins (Go dagAgentRunner.Run).
+            // The scheduler routes one port, so the first reported port selects.
+            if (report) |rep| {
+                const port = ja.dupe(u8, rep.ports[0]) catch "";
+                const summary = if (rep.summary.len > 0) ja.dupe(u8, rep.summary) catch "" else tail(text, summary_max);
+                break :blk .{ .ok = .{ .port = port, .summary = summary } };
+            }
+            // 2. The last line of the reply as JSON.
             if (lastLinePort(ja, text)) |p| {
                 if (j.outputs.len > 0 and !sched.contains(j.outputs, p.port)) break :blk .{ .failed = std.fmt.allocPrint(ja, "selected undeclared port \"{s}\"", .{p.port}) catch "undeclared port" };
                 break :blk .{ .ok = .{ .port = p.port, .summary = if (p.summary.len > 0) p.summary else tail(text, summary_max) } };
@@ -970,10 +1129,21 @@ fn runShell(j: *Job) Outcome {
     var env = workspace.processEnviron().createMap(ja) catch |e| return fail(ja, "environment", e);
     for (j.env_extra) |kv| env.put(kv[0], kv[1]) catch {};
     @import("../runtime/command_output.zig").prepareEnv(&env) catch |e| return fail(ja, "environment", e);
+    // Go dagShellRunner: a selected sandbox wraps the command; an unusable one
+    // fails the node instead of running it on the host.
+    var argv = j.argv;
+    var cwd = j.cwd;
+    if (j.sandbox) |sb| {
+        if (sb.err.len > 0) return .{ .failed = std.fmt.allocPrint(ja, "sandbox ({s}): {s}", .{ @import("../sandbox/sandbox.zig").backendLabel(sb.backend), sb.err }) catch sb.err };
+        argv = launch.wrap(ja, sb, j.argv, &env) catch |e| return fail(ja, "sandbox", e);
+        std.Io.Dir.cwd().access(io, cwd, .{}) catch {
+            cwd = sb.cwd;
+        };
+    }
     const log = std.Io.Dir.cwd().createFile(io, j.log_path, .{ .truncate = true }) catch |e| return fail(ja, "create log", e);
     var child = std.process.spawn(io, .{
-        .argv = j.argv,
-        .cwd = .{ .path = j.cwd },
+        .argv = argv,
+        .cwd = .{ .path = cwd },
         .environ_map = &env,
         .stdin = .ignore,
         .stdout = .{ .file = log },
@@ -1125,10 +1295,13 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
     const tparams = std.json.Stringify.valueAlloc(a, .{ .ProjectID = project, .Title = req.title, .Runtime = req.runtime, .Model = req.model, .Effort = req.effort }, .{}) catch |e| return errRes(a, "params", e);
     defer a.free(tparams);
     const thread_id = rpcId(a, d, "thread.create", tparams) catch |e| return errRes(a, "thread.create", e);
+    // The job arena copy outlives res.thread_id, which workerMain frees before onJobDone.
+    const bound_thread = job.arena.allocator().dupe(u8, thread_id) catch "";
     {
         d.actor_mu.lockUncancelable(io);
         defer d.actor_mu.unlock(io);
         markThreadRole(eng, thread_id);
+        job.agent_thread_id = bound_thread;
     }
     const sparams = std.json.Stringify.valueAlloc(a, .{ .ThreadID = thread_id, .Text = req.prompt }, .{}) catch |e| {
         a.free(thread_id);
@@ -1173,10 +1346,15 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
         var state_buf: [32]u8 = undefined;
         var state: []const u8 = "";
         var detail: []u8 = &.{};
+        // Go waitForDomainRunTerminal: a run row that cannot be read ends the wait
+        // with an error instead of polling forever.
+        var lost = false;
         {
             d.actor_mu.lockUncancelable(io);
             defer d.actor_mu.unlock(io);
-            if (d.store.getRunJsonAlloc(run_id) catch null) |raw| {
+            const row = d.store.getRunJsonAlloc(run_id) catch null;
+            if (row == null) lost = true;
+            if (row) |raw| {
                 defer d.store.allocator.free(raw);
                 if (std.json.parseFromSlice(RunState, a, raw, parse_opts)) |p| {
                     defer p.deinit();
@@ -1187,8 +1365,14 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
                 } else |_| {}
             }
         }
+        if (lost) {
+            res.err = std.fmt.allocPrint(a, "agent run {s} could not be read from the store", .{run_id}) catch &.{};
+            return res;
+        }
+        // Terminal states match Go waitForDomainRunTerminal, including needs_reconcile.
         const done = std.mem.eql(u8, state, "completed") or std.mem.eql(u8, state, "failed") or
-            std.mem.eql(u8, state, "cancelled") or std.mem.eql(u8, state, "interrupted");
+            std.mem.eql(u8, state, "cancelled") or std.mem.eql(u8, state, "interrupted") or
+            std.mem.eql(u8, state, "needs_reconcile");
         if (!done) {
             a.free(detail);
             io.sleep(.fromMilliseconds(250), .awake) catch {};
@@ -1199,6 +1383,10 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
             res.ok = true;
             res.text = finalAssistantText(eng, thread_id, run_id) catch &.{};
         } else {
+            if (detail.len == 0) {
+                a.free(detail);
+                detail = std.fmt.allocPrint(a, "agent run {s} ended with state {s}", .{ run_id, state }) catch &.{};
+            }
             res.err = detail;
             res.cancelled = cancel_sent and job.cancel.load(.seq_cst);
             if (cancel_sent and !res.cancelled) {

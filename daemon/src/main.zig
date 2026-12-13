@@ -360,6 +360,7 @@ test {
     _ = providers;
     _ = subagent;
     _ = sandbox;
+    _ = @import("sandbox/launch.zig");
     _ = ext;
     _ = relay;
     _ = tern_dag;

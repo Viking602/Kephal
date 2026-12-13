@@ -377,7 +377,7 @@ fn explain(name: []const u8) []const u8 {
     const table = [_][2][]const u8{
         .{ "UntrustedProjectPackage", " (a project package runs only after a person trusts it: kephal flow trust <flow|path>)" },
         .{ "PackageChangedAfterTrust", " (the package file changed after the trust confirmation: run kephal flow trust again)" },
-        .{ "IsolationUnavailable", " (--require-isolation: the workflow has a shell, agent or judge node, and the engine runs nodes on the host without a node sandbox)" },
+        .{ "IsolationUnavailable", " (--require-isolation: a node asks for container or deny isolation that the selected sandbox backend does not enforce; pick a backend in Settings > Sandbox)" },
         .{ "NestingTooDeep", " (a DAG node can start runs only up to KEPHAL_DAG_DEPTH 4)" },
         .{ "NotFound", " (no such run, node, workflow or package)" },
         .{ "InvalidState", " (the run is not in a state that allows this action)" },
