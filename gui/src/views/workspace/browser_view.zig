@@ -175,6 +175,18 @@ pub const State = struct {
     ctx_menu_anchor: Rect = .{},
     ctx_menu_link: []const u8 = "",
     handled_ctx_menu_id: u64 = 0,
+    /// The engine page menu that the GUI shows and has not answered, or 0.
+    ctx_menu_engine_id: u64 = 0,
+    ctx_menu_tab: u64 = 0,
+    /// The file chooser that the GUI answered; its bar stays hidden.
+    answered_picker_id: u64 = 0,
+    /// The tab sent in the last browser.visible (0: none). Go starts at 0 too:
+    /// the first report goes out when the GUI first shows a tab.
+    sent_visible_tab: u64 = 0,
+    /// browser.site_data reply for the site popover (Go SiteData).
+    site_data: ?shm.BrowserSiteData = null,
+    site_data_tab: u64 = 0,
+    site_data_loading: bool = false,
     dismissed_downloads_strip: bool = false,
     caches: std.ArrayList(TabCache) = .empty,
     scratch: std.ArrayList(u8) = .empty,
@@ -375,7 +387,8 @@ fn shortcut(c: *C, s: *State, tab: Record, key: w.Key, mods: w.Mods, sink: Sink)
             _ = c.layout.setFocus(address_id);
             s.address.selectAll();
         },
-        'T' => sink.emit(.browser_new_tab),
+        // Go browser_menu.go: Ctrl+Shift+T reopens the last closed tab.
+        'T' => if (mods.shift) sink.emit(.{ .browser_command = .{ .tab_id = tab_id, .command = .reopen_tab } }) else sink.emit(.browser_new_tab),
         'W' => if (tab_id != 0) sink.emit(.{ .browser_close_tab = tab_id }),
         else => if (tab_id != 0) {
             const current = scaleOf(tab.snapshot);
@@ -519,6 +532,24 @@ fn siteSecurityKind(url: []const u8) enum { secure, local, insecure, internal } 
     return .insecure;
 }
 
+pub const reset_site_permissions_id = id("reset site permissions");
+
+/// "Site permission: camera · Allowed / ..." (Go permissionNote), or a note
+/// that the site has no saved choice.
+pub fn sitePermissionNote(a: A, lang: ws.Language, data: ?shm.BrowserSiteData) ![]const u8 {
+    const sd = data orelse return "";
+    const m = sd.permissions orelse return tr(lang, "No saved permission choices for this site.", "此站点没有已保存的权限选择。");
+    if (m.map.count() == 0) return tr(lang, "No saved permission choices for this site.", "此站点没有已保存的权限选择。");
+    var out: std.ArrayList(u8) = .empty;
+    var it = m.map.iterator();
+    var i: usize = 0;
+    while (it.next()) |kv| : (i += 1) {
+        if (i > 0) try out.appendSlice(a, "  /  ");
+        try out.print(a, "{s}: {s} · {s}", .{ tr(lang, "Site permission", "站点权限"), kv.key_ptr.*, if (kv.value_ptr.*) tr(lang, "Allowed", "已允许") else tr(lang, "Permission blocked", "已阻止") });
+    }
+    return out.toOwnedSlice(a);
+}
+
 fn paintSiteInfoPopover(c: *C, r: Rect) !void {
     const env: *PopoverEnv = @ptrCast(@alignCast(c.user_data.?));
     const s = env.state;
@@ -550,17 +581,33 @@ fn paintSiteInfoPopover(c: *C, r: Rect) !void {
     try c.labelStyled(rect(inner.x, inner.y + 24, inner.w, 18), if (t.url.len > 0) t.url else "about:blank", .{ .px = 11, .mono = true, .color = p.text_muted });
     try w.divider(c, rect(inner.x, inner.y + 48, inner.w, 1), false);
     try c.labelWeight(rect(inner.x, inner.y + 54, inner.w, 20), tr(lang, "Site Data & Privacy", "站点数据与隐私"), 12, .medium, p.text_muted, false);
-    if ((try w.button(c, clear_cache_id, rect(inner.x, inner.y + 78, inner.w, 28), .{ .variant = .secondary, .leading = .trash_2, .label = tr(lang, "Clear Cache", "清除缓存") })).clicked) {
+    // Go browser_site.go: cookie count and saved permission choices.
+    const loaded: ?shm.BrowserSiteData = if (s.site_data_tab == t.tab_id) s.site_data else null;
+    const data_line = if (s.site_data_loading and loaded == null)
+        tr(lang, "Loading site data…", "正在加载站点数据…")
+    else if (loaded) |sd|
+        try std.fmt.allocPrint(c.temp(), "{s}: {d}", .{ tr(lang, "Cookies", "Cookie"), sd.cookie_count })
+    else
+        tr(lang, "Site data is unavailable.", "站点数据不可用。");
+    try c.labelStyled(rect(inner.x, inner.y + 76, inner.w, 18), data_line, .{ .px = 11.5, .color = p.text_muted, .ellipsis = true });
+    try c.labelStyled(rect(inner.x, inner.y + 94, inner.w, 18), try sitePermissionNote(c.temp(), lang, loaded), .{ .px = 11.5, .color = p.text_muted, .ellipsis = true });
+    const has_perms = if (loaded) |sd| (if (sd.permissions) |m| m.map.count() > 0 else false) else false;
+    if ((try w.button(c, reset_site_permissions_id, rect(inner.x, inner.y + 116, inner.w, 28), .{ .variant = .secondary, .leading = .shield_check, .label = tr(lang, "Reset permissions", "重置权限"), .disabled = !has_perms or !s.engine.cef or s.site_data_loading })).clicked and has_perms and s.engine.cef) {
+        s.site_data_loading = true;
+        env.sink.emit(.{ .browser_site_data = .{ .tab_id = t.tab_id, .reset_permissions = true } });
+        c.requestFrame();
+    }
+    if ((try w.button(c, clear_cache_id, rect(inner.x, inner.y + 154, inner.w, 28), .{ .variant = .secondary, .leading = .trash_2, .label = tr(lang, "Clear Cache", "清除缓存") })).clicked) {
         env.sink.emit(.{ .browser_clear_data = .{ .tab_id = t.tab_id, .cache = true, .cookies = false } });
         s.site_info_open = false;
         c.requestFrame();
     }
-    if ((try w.button(c, clear_cookies_id, rect(inner.x, inner.y + 110, inner.w, 28), .{ .variant = .secondary, .leading = .shield_off, .label = tr(lang, "Clear Cookies", "清除 Cookie") })).clicked) {
+    if ((try w.button(c, clear_cookies_id, rect(inner.x, inner.y + 186, inner.w, 28), .{ .variant = .secondary, .leading = .shield_off, .label = tr(lang, "Clear Cookies", "清除 Cookie") })).clicked) {
         env.sink.emit(.{ .browser_clear_data = .{ .tab_id = t.tab_id, .cache = false, .cookies = true } });
         s.site_info_open = false;
         c.requestFrame();
     }
-    if ((try w.button(c, clear_all_data_id, rect(inner.x, inner.y + 142, inner.w, 28), .{ .variant = .danger, .leading = .trash, .label = tr(lang, "Clear Cache & Cookies", "清除缓存与 Cookie") })).clicked) {
+    if ((try w.button(c, clear_all_data_id, rect(inner.x, inner.y + 218, inner.w, 28), .{ .variant = .danger, .leading = .trash, .label = tr(lang, "Clear Cache & Cookies", "清除缓存与 Cookie") })).clicked) {
         env.sink.emit(.{ .browser_clear_data = .{ .tab_id = t.tab_id, .cache = true, .cookies = true } });
         s.site_info_open = false;
         c.requestFrame();
@@ -590,6 +637,7 @@ fn paintMoreMenuPopover(c: *C, r: Rect) !void {
         .{ .icon = .download, .label = tr(lang, "Save as PDF", "另存为 PDF"), .cmd = .save_pdf },
         .{ .icon = .code, .label = tr(lang, "Inspect / DevTools", "开发者工具"), .cmd = .devtools },
         .{ .icon = .external_link, .label = tr(lang, "Open Externally", "在系统浏览器打开"), .cmd = .open_external },
+        .{ .icon = .history, .label = tr(lang, "Reopen Closed Tab", "重新打开关闭的标签页"), .cmd = .reopen_tab },
     };
     var y = inner.y;
     for (items, 0..) |it, i| {
@@ -648,6 +696,10 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     };
     if (try iconButton(c, site_info_id, site_anchor, sec_icon, tr(s.language, "Site info & clear data", "站点信息与清除数据"), true, s.site_info_open)) {
         s.site_info_open = !s.site_info_open;
+        if (s.site_info_open and t.tab_id != 0) {
+            s.site_data_loading = true;
+            sink.emit(.{ .browser_site_data = .{ .tab_id = t.tab_id } });
+        }
         s.more_menu_open = false;
         c.requestFrame();
     }
@@ -710,10 +762,10 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     c.user_data = &env;
     defer c.user_data = prev_ud;
     if (s.site_info_open or w.popoverMounted(c, site_popover_id)) {
-        _ = try w.popover(c, site_popover_id, site_anchor, .{ .w = 306, .h = 196 }, &s.site_info_open, paintSiteInfoPopover);
+        _ = try w.popover(c, site_popover_id, site_anchor, .{ .w = 306, .h = 272 }, &s.site_info_open, paintSiteInfoPopover);
     }
     if (s.more_menu_open or w.popoverMounted(c, more_popover_id)) {
-        _ = try w.popover(c, more_popover_id, more_anchor, .{ .w = 264, .h = 262, .align_end = true }, &s.more_menu_open, paintMoreMenuPopover);
+        _ = try w.popover(c, more_popover_id, more_anchor, .{ .w = 264, .h = 293, .align_end = true }, &s.more_menu_open, paintMoreMenuPopover);
     }
 }
 
@@ -961,6 +1013,37 @@ fn dialogBar(c: *C, bar: Rect, s: *State, tab: Record, dialog: shm.BrowserDialog
     }
 }
 
+pub const file_pick_choose_id = id("file pick choose");
+pub const file_pick_cancel_id = id("file pick cancel");
+
+/// The page asks for files (Go browserFilePickerBar). Choose opens the system
+/// dialog; Cancel, or a closed dialog, cancels the page chooser. Each chooser
+/// gets one answer, so the page never waits forever.
+fn filePickerBar(c: *C, bar: Rect, s: *State, tab: Record, fp: shm.BrowserFilePicker, sink: Sink) !void {
+    const p = c.palette;
+    const lang = s.language;
+    try c.border(bar.inset(.symmetric(6, 2)), 8, p.panel_opaque, p.border_subtle, 1);
+    const inner = bar.inset(.symmetric(12, 4));
+    const folder = std.mem.eql(u8, fp.mode, "folder");
+    const save = std.mem.eql(u8, fp.mode, "save");
+    try c.icon(if (folder) .folder_open else if (save) .download else .paperclip, rect(inner.x, inner.y + (inner.h - 16) / 2, 16, 16), p.icon_muted);
+    const what = if (folder) tr(lang, "The page asks for a folder", "页面请求选择文件夹") else if (save) tr(lang, "The page asks where to save a file", "页面请求保存文件") else tr(lang, "The page asks for files", "页面请求选择文件");
+    const msg = if (fp.name.len > 0) try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ what, fp.name }) else what;
+    const cancel_r = rect(inner.right() - 72, inner.y + (inner.h - 26) / 2, 72, 26);
+    const choose_r = rect(cancel_r.x - 96 - 6, cancel_r.y, 96, 26);
+    try c.label(rect(inner.x + 22, inner.y, @max(0, choose_r.x - inner.x - 28), inner.h), msg, 12, p.text, false);
+    const choose_label = if (folder) tr(lang, "Choose folder…", "选择文件夹…") else if (save) tr(lang, "Save as…", "另存为…") else tr(lang, "Choose…", "选择…");
+    if ((try w.button(c, file_pick_choose_id, choose_r, .{ .variant = .primary, .label = choose_label })).clicked) {
+        s.answered_picker_id = fp.id;
+        sink.emit(.{ .browser_file_picker = .{ .tab_id = tab.snapshot.tab_id, .picker_id = fp.id, .choose = true } });
+        c.requestFrame();
+    } else if ((try w.button(c, file_pick_cancel_id, cancel_r, .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked) {
+        s.answered_picker_id = fp.id;
+        sink.emit(.{ .browser_file_picker = .{ .tab_id = tab.snapshot.tab_id, .picker_id = fp.id, .choose = false } });
+        c.requestFrame();
+    }
+}
+
 fn permissionBar(c: *C, bar: Rect, s: *State, tab: Record, perm: shm.BrowserPermission, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
@@ -1149,18 +1232,174 @@ fn drawPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     }
 }
 
+/// One row of the page menu (Go browserPageContextMenu menuAction).
+pub const MenuRow = struct {
+    label: []const u8,
+    shortcut: []const u8 = "",
+    enabled: bool = true,
+    separator_before: bool = false,
+    act: union(enum) {
+        /// browser.context_menu command (Go cmdItem).
+        command: []const u8,
+        /// Copy to the clipboard, then dismiss (Go copyItem).
+        copy: []const u8,
+        back,
+        forward,
+        reload,
+        print,
+        save_pdf,
+    },
+};
+
+/// Bits of cef_context_menu_edit_state_flags_t (Go canUndo .. canSelectAll).
+const edit_can_undo: u32 = 1 << 0;
+const edit_can_redo: u32 = 1 << 1;
+const edit_can_cut: u32 = 1 << 2;
+const edit_can_copy: u32 = 1 << 3;
+const edit_can_paste: u32 = 1 << 4;
+const edit_can_select_all: u32 = 1 << 6;
+
+/// True for a credential-free HTTP(S) URL with a host (Go policy.DestinationOrigin).
+pub fn isWebDestination(raw: []const u8) bool {
+    const u = std.mem.trim(u8, raw, " \t\r\n");
+    const rest = if (std.ascii.startsWithIgnoreCase(u, "https://")) u[8..] else if (std.ascii.startsWithIgnoreCase(u, "http://")) u[7..] else return false;
+    const end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const host = rest[0..end];
+    return host.len > 0 and std.mem.indexOfScalar(u8, host, '@') == null and std.mem.indexOfAny(u8, host, " \t\\") == null;
+}
+
+/// The page menu rows of an engine menu, in the Go order: link, image, edit
+/// or copy, the page group when none of these applies, and Inspect element.
+pub fn pageMenuRows(buf: []MenuRow, lang: ws.Language, cm: shm.BrowserContextMenu, t: shm.BrowserTab, cef: bool) []MenuRow {
+    var n: usize = 0;
+    var group_start = true;
+    const Add = struct {
+        fn row(b: []MenuRow, i: *usize, start: *bool, r: MenuRow) void {
+            if (i.* >= b.len) return;
+            var v = r;
+            v.separator_before = start.* and i.* > 0;
+            start.* = false;
+            b[i.*] = v;
+            i.* += 1;
+        }
+    };
+    if (isWebDestination(cm.link)) {
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Open link in new tab", "在新标签页打开链接"), .act = .{ .command = "open_link" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy link", "复制链接"), .act = .{ .copy = cm.link } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save link as…", "链接另存为…"), .act = .{ .command = "save_link" } });
+        group_start = true;
+    }
+    if (isWebDestination(cm.image)) {
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Open image in new tab", "在新标签页打开图片"), .act = .{ .command = "open_image" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy image address", "复制图片地址"), .act = .{ .copy = cm.image } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save image as…", "图片另存为…"), .act = .{ .command = "save_image" } });
+        group_start = true;
+    }
+    if (cm.edit) {
+        const flags = cm.edit_flags;
+        const can = struct {
+            fn f(fl: ?u32, bit: u32) bool {
+                return if (fl) |v| v & bit != 0 else true;
+            }
+        }.f;
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Undo", "撤销"), .shortcut = "Ctrl+Z", .enabled = can(flags, edit_can_undo), .act = .{ .command = "undo" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Redo", "重做"), .shortcut = "Ctrl+Shift+Z", .enabled = can(flags, edit_can_redo), .act = .{ .command = "redo" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Cut", "剪切"), .shortcut = "Ctrl+X", .enabled = can(flags, edit_can_cut) and cm.text.len > 0, .act = .{ .command = "cut" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy", "复制"), .shortcut = "Ctrl+C", .enabled = can(flags, edit_can_copy) and cm.text.len > 0, .act = .{ .copy = cm.text } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Paste", "粘贴"), .shortcut = "Ctrl+V", .enabled = can(flags, edit_can_paste), .act = .{ .command = "paste" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Select all", "全选"), .shortcut = "Ctrl+A", .enabled = can(flags, edit_can_select_all), .act = .{ .command = "selectAll" } });
+        group_start = true;
+    } else if (cm.text.len > 0) {
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy", "复制"), .shortcut = "Ctrl+C", .act = .{ .copy = cm.text } });
+        group_start = true;
+    }
+    if (n == 0) {
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Back", "后退"), .enabled = t.can_go_back, .act = .back });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Forward", "前进"), .enabled = t.can_go_forward, .act = .forward });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Reload", "重新加载"), .shortcut = "Ctrl+R", .act = .reload });
+        group_start = true;
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Print page", "打印页面"), .shortcut = "Ctrl+P", .enabled = cef, .act = .print });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save page as PDF", "将页面另存为 PDF"), .act = .save_pdf });
+        group_start = true;
+    }
+    Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Inspect element", "检查元素"), .act = .{ .command = "inspect" } });
+    return buf[0..n];
+}
+
+fn copyText(c: *C, text: []const u8) void {
+    if (c.clipboard) |cb| {
+        cb.write(cb.context, text) catch {};
+    } else if (c.window) |win| {
+        win.clipboardWrite(text) catch {};
+    }
+}
+
+/// Tells the engine once that the open page menu closed (Go
+/// finishBrowserContextMenu): with the chosen command, or "dismiss".
+fn finishPageMenu(s: *State, sink: Sink, action: []const u8) void {
+    if (s.ctx_menu_engine_id == 0) return;
+    sink.emit(.{ .browser_context_menu = .{ .tab_id = s.ctx_menu_tab, .menu_id = s.ctx_menu_engine_id, .action = action } });
+    s.ctx_menu_engine_id = 0;
+}
+
+/// Dismisses the page menu, then runs a GUI action (Go navigate and print).
+fn pageMenuThen(s: *State, sink: Sink, action: ws.WorkspaceAction) void {
+    finishPageMenu(s, sink, "dismiss");
+    sink.emit(action);
+}
+
 fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
-    if (tab.context_menu) |cm| {
-        if (cm.id != 0 and cm.id != s.handled_ctx_menu_id) {
+    const t = tab.snapshot;
+    // The menu of another tab, or a menu the engine closed, ends here.
+    if (s.ctx_menu_engine_id != 0 and s.ctx_menu_tab != t.tab_id) {
+        finishPageMenu(s, sink, "dismiss");
+        s.ctx_menu_open = false;
+    }
+    const engine_menu: ?shm.BrowserContextMenu = if (tab.context_menu) |cm| (if (cm.id != 0) cm else null) else null;
+    if (s.ctx_menu_engine_id != 0 and (engine_menu == null or engine_menu.?.id != s.ctx_menu_engine_id)) {
+        s.ctx_menu_engine_id = 0;
+        s.ctx_menu_open = false;
+    }
+    var opened_now = false;
+    if (engine_menu) |cm| {
+        if (cm.id != s.handled_ctx_menu_id) {
+            finishPageMenu(s, sink, "dismiss");
             s.handled_ctx_menu_id = cm.id;
+            s.ctx_menu_engine_id = cm.id;
+            s.ctx_menu_tab = t.tab_id;
             s.ctx_menu_anchor = rect(s.viewport.x + @as(f32, @floatFromInt(cm.x)), s.viewport.y + @as(f32, @floatFromInt(cm.y)), 1, 1);
             s.ctx_menu_link = cm.link;
             s.ctx_menu_open = true;
+            opened_now = true;
         }
     }
-    if (!s.ctx_menu_open and !w.popoverMounted(c, ctx_menu_id)) return;
+    if (!s.ctx_menu_open and !w.popoverMounted(c, ctx_menu_id)) {
+        finishPageMenu(s, sink, "dismiss");
+        return;
+    }
     const lang = s.language;
-    const t = tab.snapshot;
+    if (s.ctx_menu_engine_id != 0) {
+        var buf: [16]MenuRow = undefined;
+        const rows = pageMenuRows(&buf, lang, engine_menu.?, t, s.engine.cef);
+        var items: [16]w.RichMenuItem = undefined;
+        for (rows, 0..) |r, i| items[i] = .{ .label = r.label, .shortcut = r.shortcut, .enabled = r.enabled, .separator_before = r.separator_before };
+        const pick = try w.richContextMenu(c, ctx_menu_id, s.ctx_menu_anchor, items[0..rows.len], &s.ctx_menu_open, .{ .min_width = 236, .opened_this_frame = opened_now });
+        if (pick.changed and pick.index < rows.len) switch (rows[pick.index].act) {
+            .command => |cmd| finishPageMenu(s, sink, cmd),
+            .copy => |text| {
+                copyText(c, text);
+                finishPageMenu(s, sink, "dismiss");
+            },
+            .back => pageMenuThen(s, sink, .{ .browser_back = t.tab_id }),
+            .forward => pageMenuThen(s, sink, .{ .browser_forward = t.tab_id }),
+            .reload => pageMenuThen(s, sink, .{ .browser_reload = t.tab_id }),
+            .print => pageMenuThen(s, sink, .{ .browser_command = .{ .tab_id = t.tab_id, .command = .print } }),
+            .save_pdf => pageMenuThen(s, sink, .{ .browser_command = .{ .tab_id = t.tab_id, .command = .save_pdf } }),
+        };
+        if (!s.ctx_menu_open) finishPageMenu(s, sink, "dismiss");
+        return;
+    }
+    // The menu that the GUI opens before the engine reports one.
     const base_labels = [_][]const u8{
         tr(lang, "Back", "后退"),
         tr(lang, "Forward", "前进"),
@@ -1175,13 +1414,7 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
             0 => sink.emit(.{ .browser_back = t.tab_id }),
             1 => sink.emit(.{ .browser_forward = t.tab_id }),
             2 => sink.emit(.{ .browser_reload = t.tab_id }),
-            3 => {
-                if (c.clipboard) |cb| {
-                    cb.write(cb.context, t.url) catch {};
-                } else if (c.window) |win| {
-                    win.clipboardWrite(t.url) catch {};
-                }
-            },
+            3 => copyText(c, t.url),
             4 => sink.emit(.{ .browser_command = .{ .tab_id = t.tab_id, .command = .open_external, .url = t.url } }),
             5 => sink.emit(.{ .browser_command = .{ .tab_id = t.tab_id, .command = .devtools } }),
             else => {},
@@ -1215,6 +1448,10 @@ pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
         try permissionBar(c, rect(r.x, top, r.w, permission_h), s, tab, perm, sink);
         top += permission_h;
     } else s.permission_guard.key = null;
+    if (tab.file_picker) |fp| if (fp.id != 0 and fp.id != s.answered_picker_id) {
+        try filePickerBar(c, rect(r.x, top, r.w, 38), s, tab, fp, sink);
+        top += 38;
+    };
     if (s.zoom_open) {
         try zoomBar(c, rect(r.x, top, r.w, 32), s, tab, sink);
         top += 32;

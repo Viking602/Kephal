@@ -70,7 +70,7 @@ const Fixture = struct {
         const f: *Fixture = @ptrCast(@alignCast(ptr.?));
         var e = Event{ .tag = std.meta.activeTag(action) };
         switch (action) {
-            .open_file, .open_dir, .reveal_file, .open_external_file, .terminal_input, .task_accept, .task_cancel => |bytes| e.copy(bytes),
+            .open_file, .open_dir, .reveal_file, .open_external_file, .terminal_input, .task_accept, .task_cancel, .run_check => |bytes| e.copy(bytes),
             .open_file_line => |v| {
                 e.copy(v.path);
                 e.number = v.line;
@@ -140,6 +140,23 @@ const Fixture = struct {
             .browser_permission_reply => |v| {
                 e.id = v.request_id;
                 e.number = @intFromBool(v.allow);
+            },
+            .browser_context_menu => |v| {
+                e.id = v.menu_id;
+                e.number = @intCast(v.tab_id);
+                e.copy(v.action);
+            },
+            .browser_file_picker => |v| {
+                e.id = v.picker_id;
+                e.number = @intFromBool(v.choose);
+            },
+            .browser_site_data => |v| {
+                e.id = v.tab_id;
+                e.number = @intFromBool(v.reset_permissions);
+            },
+            .browser_command => |v| {
+                e.id = v.tab_id;
+                e.copy(@tagName(v.command));
             },
             .terminal_resize => |v| {
                 e.x = @floatFromInt(v.cols);
@@ -1767,4 +1784,198 @@ test "workspace dock accepts native horizontal wheel input and counts only open 
     try t.frame();
     try eq(@as(f32, 28), (try f.region(w.childId(ws.tabs_id, @backingInt(ws.WorkspaceTab.files)))).h);
     try f.settle();
+}
+
+test "Runs panel check bar sends run.check for the active session (Go checkBar)" {
+    const f = try Fixture.init(.runs);
+    defer f.deinit();
+    try f.t.frame();
+    // Without a session the button stays disabled.
+    try f.click(ws.run_check_input_id);
+    try f.t.textInput("zig build test");
+    try f.t.frame();
+    try f.click(ws.run_check_button_id);
+    try std.testing.expect(f.events.items.len == 0 or f.events.items[f.events.items.len - 1].tag != .run_check);
+    f.state.check_session = true;
+    try f.t.frame();
+    try f.click(ws.run_check_button_id);
+    try strings("zig build test", (try f.last(.run_check)).text());
+    try f.t.frame();
+    try strings("", f.state.check_input.text());
+    // A task worker session shows a note instead of the command field.
+    f.state.check_task_session = true;
+    try f.t.frame();
+    try std.testing.expectError(error.MissingRegion, f.region(ws.run_check_input_id));
+}
+
+fn countTag(f: *Fixture, tag: Tag) usize {
+    var n: usize = 0;
+    for (f.events.items) |e| {
+        if (e.tag == tag) n += 1;
+    }
+    return n;
+}
+
+test "browser page menu answers the engine once with the chosen command or dismiss (Go finishBrowserContextMenu)" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    var tab: shm.BrowserTabRecord = .{
+        .snapshot = .{ .tab_id = 7, .url = "https://a.example/", .title = "A", .can_go_back = true },
+        .context_menu = .{ .id = 5, .x = 10, .y = 20, .link = "https://b.example/x" },
+    };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 7;
+    try bf.t.frame();
+    try bf.t.advance(200);
+    // A link menu: open link, copy link, save link, inspect.
+    try bf.click(w.childId(browser.ctx_menu_id, 0));
+    const open = try bf.last(.browser_context_menu);
+    try strings("open_link", open.text());
+    try eq(@as(u64, 5), open.id);
+    try eq(@as(i64, 7), open.number);
+    // The daemon keeps the menu until it handles the reply: no second answer.
+    try bf.t.frame();
+    try bf.t.advance(200);
+    try eq(@as(usize, 1), countTag(bf, .browser_context_menu));
+
+    // An edit field menu closed with Escape is dismissed once.
+    tab.context_menu = .{ .id = 6, .x = 4, .y = 4, .edit = true, .edit_flags = 1 << 4 };
+    try bf.t.frame();
+    try bf.t.advance(200);
+    try std.testing.expect(!(try bf.region(w.childId(browser.ctx_menu_id, 4))).isEmpty());
+    try bf.t.keyDown(.escape, .{});
+    try bf.t.frame();
+    try bf.t.advance(200);
+    const dismissed = try bf.last(.browser_context_menu);
+    try strings("dismiss", dismissed.text());
+    try eq(@as(u64, 6), dismissed.id);
+    try eq(@as(usize, 2), countTag(bf, .browser_context_menu));
+
+    // A page menu without link, image or text shows the page group. Back
+    // dismisses the menu, then goes back.
+    tab.context_menu = .{ .id = 7, .x = 30, .y = 30 };
+    try bf.t.frame();
+    try bf.t.advance(200);
+    bf.events.clearRetainingCapacity();
+    try bf.click(w.childId(browser.ctx_menu_id, 0));
+    try eq(@as(usize, 2), bf.events.items.len);
+    try eq(Tag.browser_context_menu, bf.events.items[0].tag);
+    try strings("dismiss", bf.events.items[0].text());
+    try eq(@as(u64, 7), bf.events.items[0].id);
+    try eq(Tag.browser_back, bf.events.items[1].tag);
+
+    // The engine closed the menu (no state): the GUI closes it without a reply.
+    tab.context_menu = .{ .id = 8, .x = 30, .y = 30 };
+    try bf.t.frame();
+    try bf.t.advance(200);
+    bf.events.clearRetainingCapacity();
+    tab.context_menu = null;
+    try bf.t.frame();
+    try bf.t.advance(200);
+    try eq(@as(usize, 0), countTag(bf, .browser_context_menu));
+}
+
+test "page menu rows follow the Go groups and edit flags" {
+    var buf: [16]browser.MenuRow = undefined;
+    const link = browser.pageMenuRows(&buf, .en, .{ .id = 1, .link = "https://x.example/a", .image = "data:image/png;base64,AA" }, .{}, true);
+    try eq(@as(usize, 4), link.len);
+    try strings("Open link in new tab", link[0].label);
+    try strings("Inspect element", link[3].label);
+    try expect(link[3].separator_before);
+    const edit = browser.pageMenuRows(&buf, .en, .{ .id = 2, .edit = true, .text = "sel", .edit_flags = (1 << 3) | (1 << 2) }, .{}, true);
+    try eq(@as(usize, 7), edit.len);
+    try expect(!edit[0].enabled and edit[2].enabled and edit[3].enabled and !edit[4].enabled);
+    const page = browser.pageMenuRows(&buf, .en, .{ .id = 3 }, .{ .can_go_forward = true }, false);
+    try eq(@as(usize, 6), page.len);
+    try expect(!page[0].enabled and page[1].enabled and !page[3].enabled);
+    try expect(browser.isWebDestination("HTTPS://ok.example"));
+    try expect(!browser.isWebDestination("https://user@host.example/"));
+    try expect(!browser.isWebDestination("javascript:alert(1)"));
+}
+
+test "browser file chooser bar answers once: Choose asks the host, Cancel cancels" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    var tab: shm.BrowserTabRecord = .{
+        .snapshot = .{ .tab_id = 4, .url = "https://up.example/", .title = "Upload" },
+        .file_picker = .{ .id = 9, .mode = "multiple", .name = "" },
+    };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 4;
+    try bf.t.frame();
+    try bf.click(browser.file_pick_choose_id);
+    const chosen = try bf.last(.browser_file_picker);
+    try eq(@as(u64, 9), chosen.id);
+    try eq(@as(i64, 1), chosen.number);
+    // The answered chooser hides until the daemon clears it.
+    try bf.t.frame();
+    try std.testing.expectError(error.MissingRegion, bf.region(browser.file_pick_choose_id));
+    // A new chooser shows again; Cancel sends no choice.
+    tab.file_picker = .{ .id = 10, .mode = "folder" };
+    try bf.t.frame();
+    try bf.click(browser.file_pick_cancel_id);
+    const cancelled = try bf.last(.browser_file_picker);
+    try eq(@as(u64, 10), cancelled.id);
+    try eq(@as(i64, 0), cancelled.number);
+}
+
+test "browser site popover loads site data, shows saved permissions and resets them" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    bs.engine.cef = true;
+    var tab: shm.BrowserTabRecord = .{ .snapshot = .{ .tab_id = 3, .url = "https://site.example/", .title = "Site" } };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 3;
+    try bf.t.frame();
+    try bf.click(browser.site_info_id);
+    const load = try bf.last(.browser_site_data);
+    try eq(@as(u64, 3), load.id);
+    try eq(@as(i64, 0), load.number);
+    try expect(bs.site_data_loading);
+    // The reply arrives: one saved permission choice enables Reset.
+    var perms: std.json.ArrayHashMap(bool) = .{};
+    defer perms.map.deinit(a);
+    try perms.map.put(a, "camera", false);
+    bs.site_data = .{ .cookie_count = 2, .permissions = perms };
+    bs.site_data_tab = 3;
+    bs.site_data_loading = false;
+    try bf.t.frame();
+    try bf.t.advance(300);
+    try bf.click(browser.reset_site_permissions_id);
+    const reset = try bf.last(.browser_site_data);
+    try eq(@as(i64, 1), reset.number);
+    const note = try browser.sitePermissionNote(a, .en, bs.site_data);
+    defer a.free(note);
+    try strings("Site permission: camera · Permission blocked", note);
+    try strings("No saved permission choices for this site.", try browser.sitePermissionNote(a, .en, .{ .cookie_count = 0 }));
+}
+
+test "Ctrl+Shift+T and the More menu reopen the last closed tab (Go reopenBrowserTab)" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    var tab: shm.BrowserTabRecord = .{ .snapshot = .{ .tab_id = 5, .url = "https://a.example/", .title = "A" } };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 5;
+    try bf.t.frame();
+    try bf.click(browser.address_id);
+    try bf.t.keyDown(@enumFromInt('T'), .{ .ctrl = true, .shift = true });
+    try bf.t.frame();
+    const key = try bf.last(.browser_command);
+    try strings("reopen_tab", key.text());
+    bf.events.clearRetainingCapacity();
+    try bf.t.keyDown(@enumFromInt('T'), .{ .ctrl = true });
+    try bf.t.frame();
+    _ = try bf.last(.browser_new_tab);
+    try bf.click(browser.more_menu_id);
+    try bf.t.advance(300);
+    try bf.click(w.childId(browser.more_popover_id, 8));
+    try strings("reopen_tab", (try bf.last(.browser_command)).text());
 }

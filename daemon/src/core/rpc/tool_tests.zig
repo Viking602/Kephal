@@ -475,6 +475,87 @@ test "bridge ask_user expires when nobody answers before the timeout" {
     try std.testing.expect(still == null);
 }
 
+/// A tools/call line on the bridge that records the raw reply line (null
+/// when the bridge sends no reply).
+const RawCall = struct {
+    b: *Bridge,
+    line: []const u8,
+    reply: ?[]u8 = null,
+    failed: bool = false,
+
+    fn run(self: *RawCall) void {
+        self.reply = self.b.handleJsonRpcLine(self.line) catch blk: {
+            self.failed = true;
+            break :blk null;
+        };
+    }
+};
+
+test "bridge ask_user ends without a reply when the MCP client cancels the request (Go tool.ask_user_cancel)" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, test_tmp.path("b1-ask-cancel"));
+    defer env.destroy();
+    const t = try env.createThread(env.project_id, "Asker");
+    defer a.free(t);
+    a.free(try env.startRun(t));
+
+    var b = env.bridge(.workspace, t);
+    defer b.deinit();
+    // An agent cannot set AskID: the bridge replaces it.
+    var call: RawCall = .{ .b = &b, .line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_user\",\"arguments\":{\"AskID\":\"00000000000000000000000000000000\",\"questions\":[{\"id\":\"q1\",\"question\":\"Pick\"}],\"timeout_seconds\":30}}}" };
+    const th = try std.Thread.spawn(.{}, RawCall.run, .{&call});
+    var ask_id: ?[]u8 = null;
+    var n: usize = 0;
+    while (ask_id == null and n < 2000) : (n += 1) {
+        ask_id = try pendingAskIdAlloc(env);
+        if (ask_id == null) io().sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const id = ask_id orelse {
+        b.cancelRequest(null);
+        th.join();
+        return error.QuestionNeverShown;
+    };
+    defer a.free(id);
+    try std.testing.expect(!std.mem.eql(u8, id, "00000000000000000000000000000000"));
+
+    // A cancel for another request and a cancel of a foreign session change nothing.
+    try std.testing.expectEqual(@as(?[]u8, null), try b.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":8}}"));
+    const other = try env.createThread(env.project_id, "Other");
+    defer a.free(other);
+    const foreign = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"ID\":\"{s}\"}}", .{ other, id });
+    defer a.free(foreign);
+    a.free(try env.rpc("tool.ask_user_cancel", foreign));
+    io().sleep(.fromMilliseconds(100), .awake) catch {};
+    const still = try pendingAskIdAlloc(env);
+    try std.testing.expect(still != null);
+    if (still) |s| a.free(s);
+    try std.testing.expectEqual(@as(?[]u8, null), call.reply);
+
+    // The cancel of this request ends the wait; MCP gets no reply.
+    try std.testing.expect(b.handleCancelLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7,\"reason\":\"user interrupt\"}}"));
+    th.join();
+    try std.testing.expect(!call.failed);
+    try std.testing.expectEqual(@as(?[]u8, null), call.reply);
+    const gone = try pendingAskIdAlloc(env);
+    try std.testing.expectEqual(@as(?[]u8, null), gone);
+
+    // The approval row ends as cancelled, so the GUI card closes.
+    env.d.actor_mu.lockUncancelable(io());
+    defer env.d.actor_mu.unlock(io());
+    const rows = try env.d.store.queryRawJsonArray("SELECT json_object('s',state) FROM approvals WHERE id=?", &.{id});
+    defer a.free(rows);
+    try std.testing.expect(std.mem.indexOf(u8, rows, "\"s\":\"cancelled\"") != null);
+}
+
+test "the bridge ignores a notifications/cancelled line when no ask_user call waits" {
+    const a = std.testing.allocator;
+    var b: Bridge = .{ .allocator = a, .mode = .workspace, .data_dir = "/nonexistent", .token = token, .thread_id = "t" };
+    defer b.deinit();
+    try std.testing.expect(b.handleCancelLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}"));
+    try std.testing.expect(!b.handleCancelLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_user\",\"arguments\":{\"text\":\"notifications/cancelled\"}}}"));
+    try std.testing.expectEqual(@as(?[]u8, null), try b.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}"));
+}
+
 // -- tool.subagent_* ---------------------------------------------------------
 
 fn childThreadExists(env: *Env, reply: ToolReply) !bool {

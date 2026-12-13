@@ -121,6 +121,46 @@ fn workspaceRoot(d: *D) !Str {
     return error.NoActiveProject;
 }
 
+/// Go browserAnswerFilePicker: the system dialog for the page file chooser,
+/// then browser.file_picker with the chosen absolute paths. Cancel, a closed
+/// dialog or a dialog error sends no paths, which cancels the page chooser.
+/// The dialog has no save mode here: "save" asks for a folder and keeps the
+/// suggested file name.
+fn answerFilePicker(d: *D, v: root.workspace.BrowserFilePickerReply) !void {
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var paths: std.ArrayList([]const u8) = .empty;
+    if (v.choose) choose: {
+        const rec = d.pane.browser.record(v.tab_id) orelse break :choose;
+        const fp = rec.file_picker orelse break :choose;
+        if (fp.id != v.picker_id) break :choose;
+        if (same(fp.mode, "multiple")) {
+            const files = platform.selectFiles(d.a, d.window) catch break :choose;
+            defer {
+                for (files) |f| d.a.free(f);
+                if (files.len > 0) d.a.free(files);
+            }
+            for (files) |f| try paths.append(a, try a.dupe(u8, f));
+        } else if (same(fp.mode, "folder") or same(fp.mode, "save")) {
+            const dir = (platform.selectPath(d.a, d.window, .directory) catch break :choose) orelse break :choose;
+            defer d.a.free(dir);
+            if (same(fp.mode, "folder")) {
+                try paths.append(a, try a.dupe(u8, dir));
+            } else {
+                const base = std.fs.path.basename(fp.name);
+                const name = if (base.len == 0 or same(base, ".") or same(base, "..")) "download" else base;
+                try paths.append(a, try std.fs.path.join(a, &.{ dir, name }));
+            }
+        } else {
+            const file = (platform.selectPath(d.a, d.window, .file) catch break :choose) orelse break :choose;
+            defer d.a.free(file);
+            try paths.append(a, try a.dupe(u8, file));
+        }
+    }
+    try d.rpc("browser.file_picker", .{ .tab_id = v.tab_id, .id = v.picker_id, .paths = paths.items });
+}
+
 fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
     if (wb.markdown_view.fileTarget(url) == null) {
         if (mode == .reveal) return error.InvalidFilePath;
@@ -498,6 +538,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
             try d.rpc("browser.open", .{ .thread_id = d.store.active_thread, .url = url, .focused = true });
         },
+        .load_runtime_commands => |rt| try data.loadRuntimeCommands(d, rt),
         .invoke_host_command => |v| {
             if (same(v.action, "settings")) try d.settingsTab(.appearance) else if (same(v.action, "refresh_runtimes")) try d.rpc("probe", .{}) else if (same(v.action, "clear") or same(v.action, "new")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(v.action, "changes")) try workAction(d, .{ .open_changes = "" }) else if (same(v.action, "dag")) try d.switchMode(.dag) else if (same(v.action, "board")) try d.switchMode(.board) else if (same(v.action, "hud")) try d.switchMode(.hud) else d.noticeKind(.info, v.action);
         },
@@ -1132,6 +1173,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             }
         },
         .cancel_run => |run_id| try d.rpc("run.cancel", p.RunParams{ .RunID = run_id }),
+        .run_check => |text| if (d.store.active_thread.len > 0) try d.rpc("run.check", .{ .ThreadID = d.store.active_thread, .Text = text }),
         .inspect_run => |run_id| {
             if (d.store.snapshot) |snap| {
                 for (snap.value.Runs orelse &.{}) |run| {
@@ -1383,12 +1425,20 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             .open_download, .reveal_download, .cancel_download => try d.rpc("browser.download_action", .{ .id = v.extra, .action = @tagName(v.command) }),
             .delete_bookmark => try d.rpc("browser.set_bookmark", .{ .url = v.url, .saved = false }),
             .clear_history => try d.rpc("browser.remove_history", .{ .all = true }),
+            .reopen_tab => try d.rpc("browser.reopen_tab", .{ .thread_id = tid }),
             .devtools => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "dev_tools" }),
             .mute, .unmute => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "set_muted", .muted = v.command == .mute }),
             else => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = @tagName(v.command) }),
         },
         .browser_dialog_reply => |v| try d.rpc("browser.dialog", .{ .tab_id = v.tab_id, .id = v.dialog_id, .accept = v.accept, .text = v.text }),
         .browser_permission_reply => |v| try d.rpc("browser.permission", .{ .tab_id = v.tab_id, .id = v.request_id, .allow = v.allow, .persist = v.persist }),
+        .browser_context_menu => |v| try d.rpc("browser.context_menu", .{ .tab_id = v.tab_id, .id = v.menu_id, .action = v.action }),
+        .browser_file_picker => |v| try answerFilePicker(d, v),
+        .browser_site_data => |v| {
+            const origin = if (d.pane.browser.record(v.tab_id)) |rec| rec.snapshot.url else "";
+            if (v.reset_permissions) try d.rpc("browser.reset_site_permissions", .{ .tab_id = v.tab_id, .origin = origin });
+            try d.rpc("browser.site_data", .{ .tab_id = v.tab_id, .origin = origin });
+        },
         .browser_pointer, .browser_wheel, .browser_key, .browser_frame_read, .browser_resize => try data.surfaceAction(d, a),
     }
 }
@@ -1472,12 +1522,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
             try d.setActiveCliBlock(id);
             try data.syncTerminal(d);
         },
-        .tern_send => |v| {
-            const enc = std.base64.standard.Encoder;
-            const buf = try d.a.alloc(u8, enc.calcSize(v.data.len));
-            defer d.a.free(buf);
-            try d.rpc("tern.pty.input", .{ .block_id = v.pane_id, .attachment = &d.attachment, .input = enc.encode(buf, v.data) });
-        },
+        .tern_send => |v| try d.rpc("tern.send", .{ .block_id = v.pane_id, .kind = v.kind, .value = v.value }),
         .tern_split => |v| try d.rpc("tern.pty.split", .{ .block_id = v.pane_id, .attachment = &d.attachment, .vertical = v.vertical, .Vertical = v.vertical, .direction = if (v.vertical) "vertical" else "horizontal" }),
         .tern_open_dag => |run_id| {
             try d.switchMode(.dag);

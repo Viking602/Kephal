@@ -369,6 +369,9 @@ pub const BrowserManager = struct {
     revision: u64 = 0,
     next_tab_id: u64 = 1,
     tabs: std.ArrayList(BrowserTabState) = .empty,
+    /// The tabs that the GUI shows (browser.visible), or null before the
+    /// first report: then every tab is visible.
+    visible_tabs: ?std.AutoArrayHashMapUnmanaged(u64, void) = null,
     /// CDP replies from the engine ("cdp_response"), guarded by "mu". "cdp_cv" wakes
     /// the "cdpCallAlloc" waiters.
     cdp_cv: std.Io.Condition = .init,
@@ -464,6 +467,7 @@ pub const BrowserManager = struct {
         self.remembered.deinit(a);
         for (self.closed_tabs.items) |c| c.deinit(a);
         self.closed_tabs.deinit(a);
+        if (self.visible_tabs) |*v| v.deinit(a);
         a.free(self.downloads_dir);
         if (self.data_dir.len > 0) a.free(self.data_dir);
         if (self.self_exe.len > 0) a.free(self.self_exe);
@@ -1136,20 +1140,54 @@ pub const BrowserManager = struct {
         try self.sendDownloadCommandLocked(tab_id, id, "save", path);
     }
 
+    /// Tells the engine which tabs send frames. Before the GUI reports the
+    /// visible tabs (browser.visible), every tab is visible.
     fn sendVisibleTabsLocked(self: *BrowserManager) void {
         if (!self.isConnected()) return;
         const a = self.allocator;
         var rb: shared.json_raw.RawBuilder = .{};
         defer rb.deinit(a);
         rb.appendRaw(a, "{\"type\":\"set_visible_tabs\",\"tab_ids\":[") catch return;
-        for (self.tabs.items, 0..) |t, i| {
-            if (i > 0) rb.appendByte(a, ',') catch return;
+        var first = true;
+        for (self.tabs.items) |t| {
+            if (!self.isTabVisibleLocked(t.tab_id)) continue;
+            if (!first) rb.appendByte(a, ',') catch return;
+            first = false;
             var tmp: [24]u8 = undefined;
             const s = std.fmt.bufPrint(&tmp, "{d}", .{t.tab_id}) catch continue;
             rb.appendRaw(a, s) catch return;
         }
         rb.appendRaw(a, "]}") catch return;
         self.sendControlLine(rb.bytes());
+    }
+
+    fn isTabVisibleLocked(self: *const BrowserManager, tab_id: u64) bool {
+        const set = self.visible_tabs orelse return true;
+        return set.contains(tab_id);
+    }
+
+    /// Go SetVisibleTabs ("browser.visible"): only these tabs send frames to the
+    /// GUI. A visible tab becomes active again; an active tab that is not
+    /// visible becomes hidden. Hibernated tabs keep their phase.
+    pub fn setVisibleTabs(self: *BrowserManager, tab_ids: []const u64) !void {
+        const a = self.allocator;
+        var next: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+        errdefer next.deinit(a);
+        for (tab_ids) |id| try next.put(a, id, {});
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.visible_tabs) |*old| old.deinit(a);
+        self.visible_tabs = next;
+        for (self.tabs.items) |*t| {
+            if (next.contains(t.tab_id)) {
+                if (t.phase == .hidden or t.phase == .frozen) t.phase = .active;
+            } else if (t.phase == .active) {
+                t.phase = .hidden;
+            }
+        }
+        self.revision += 1;
+        self.sendVisibleTabsLocked();
     }
 
     /// Ensure the bundled pure-Zig CEF 158 sidecar is running and connected over AF_UNIX NDJSON.

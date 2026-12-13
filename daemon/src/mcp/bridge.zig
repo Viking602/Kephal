@@ -105,6 +105,9 @@ pub const Bridge = struct {
     prefer_v2: bool = true,
     /// DAG node context of this session, loaded on first use (workspace mode only).
     dag: DagContext = .{},
+    /// The tools/call that waits in tool.ask_user now. notifications/cancelled
+    /// from the MCP client (another thread, see serveStdio) cancels it.
+    ask: AskFlight = .{},
 
     pub fn deinit(self: *Bridge) void {
         if (self.v2_client) |*c| c.close();
@@ -179,6 +182,52 @@ pub const Bridge = struct {
         return self.allocator.dupe(u8, parsed.value.result.bytes);
     }
 
+    /// MCP notifications/cancelled: cancel the waiting ask_user call when
+    /// `params.requestId` names it. Null params cancel any waiting call (stdin
+    /// closed). Other threads may call it while handleJsonRpcLine waits: it
+    /// uses only `ask` and its own daemon connection.
+    pub fn cancelRequest(self: *Bridge, params: ?std.json.Value) void {
+        var request_id: ?std.json.Value = null;
+        if (params) |pv| {
+            if (pv != .object) return;
+            request_id = pv.object.get("requestId") orelse return;
+        }
+        const ask_id = self.ask.cancel(request_id) orelse return;
+        self.cancelAsk(&ask_id);
+    }
+
+    /// Handles `line` when it is a notifications/cancelled message. Returns
+    /// false for every other line. Thread-safe as cancelRequest.
+    pub fn handleCancelLine(self: *Bridge, line: []const u8) bool {
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (std.mem.indexOf(u8, trimmed, "notifications/cancelled") == null) return false;
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        const m = parsed.value.object.get("method") orelse return false;
+        if (m != .string or !std.mem.eql(u8, m.string, "notifications/cancelled")) return false;
+        self.cancelRequest(parsed.value.object.get("params"));
+        return true;
+    }
+
+    /// Go toolAskUserCancel call. It uses a new connection: the shared one
+    /// waits in tool.ask_user.
+    fn cancelAsk(self: *Bridge, ask_id: []const u8) void {
+        const a = self.allocator;
+        var pb: shared.json_raw.RawBuilder = .{};
+        defer pb.deinit(a);
+        var f = true;
+        pb.beginObject(a) catch return;
+        pb.fieldString(a, &f, "Token", self.token) catch return;
+        pb.fieldString(a, &f, "ThreadID", self.thread_id) catch return;
+        pb.fieldString(a, &f, "ID", ask_id) catch return;
+        pb.endObject(a) catch return;
+        var once: Bridge = .{ .allocator = a, .mode = self.mode, .data_dir = self.data_dir, .token = self.token, .thread_id = self.thread_id };
+        defer once.deinit();
+        const body = once.callDaemon("tool.ask_user_cancel", pb.bytes(), 3000) catch return;
+        a.free(body);
+    }
+
     /// Handle a single JSON-RPC 2.0 MCP line and return optional JSON response line (null for notifications).
     pub fn handleJsonRpcLine(self: *Bridge, line: []const u8) !?[]u8 {
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
@@ -195,6 +244,12 @@ pub const Bridge = struct {
         const method = method_val.string;
 
         // Notifications omit "id" and expect no reply.
+        // Go mcp-go cancels the request context; the ask_user tool then
+        // calls tool.ask_user_cancel. Notifications get no reply.
+        if (std.mem.eql(u8, method, "notifications/cancelled")) {
+            self.cancelRequest(obj.get("params"));
+            return null;
+        }
         const id_val = obj.get("id") orelse return null;
 
         var rb: shared.json_raw.RawBuilder = .{};
@@ -261,11 +316,19 @@ pub const Bridge = struct {
                 try pbuf.beginObject(self.allocator);
                 try pbuf.fieldString(self.allocator, &pf, "Token", self.token);
                 if (self.thread_id.len > 0) try pbuf.fieldString(self.allocator, &pf, "ThreadID", self.thread_id);
+                // ask_user gets an ID from the bridge, so a cancel can name it.
+                const is_ask = std.mem.eql(u8, spec.?.name, "ask_user");
+                // Without a random ID the daemon picks one; the call then
+                // cannot be cancelled.
+                const ask_id: ?[32]u8 = if (is_ask) randomAskId() else null;
+                if (ask_id) |*aid| try pbuf.fieldString(self.allocator, &pf, "AskID", aid);
                 if (params_obj) |po| {
                     if (po.get("arguments")) |args_val| {
                         if (args_val == .object) {
                             var it = args_val.object.iterator();
                             while (it.next()) |kv| {
+                                // The bridge sets AskID itself.
+                                if (is_ask and std.mem.eql(u8, kv.key_ptr.*, "AskID")) continue;
                                 try pbuf.fieldKey(self.allocator, &pf, kv.key_ptr.*);
                                 try writeJsonValue(self.allocator, &pbuf, kv.value_ptr.*);
                             }
@@ -274,7 +337,14 @@ pub const Bridge = struct {
                 }
                 try pbuf.endObject(self.allocator);
 
-                if (self.callDaemon(spec.?.ipc_method, pbuf.bytes(), spec.?.timeout_ms)) |body| {
+                if (ask_id) |aid| self.ask.begin(id_val, aid);
+                const call_res = self.callDaemon(spec.?.ipc_method, pbuf.bytes(), spec.?.timeout_ms);
+                // MCP: a request that the client cancelled gets no reply.
+                if (ask_id != null and self.ask.end()) {
+                    if (call_res) |body| self.allocator.free(body) else |_| {}
+                    return null;
+                }
+                if (call_res) |body| {
                     defer self.allocator.free(body);
                     try rb.fieldKey(self.allocator, &first, "result");
                     var rf = true;
@@ -333,7 +403,12 @@ fn writeJsonValue(a: Allocator, rb: *shared.json_raw.RawBuilder, val: std.json.V
     try rb.appendRaw(a, s);
 }
 
-/// Serve MCP JSON-RPC 2.0 over stdin/stdout until EOF.
+/// Serve MCP JSON-RPC 2.0 over stdin/stdout until EOF. This thread reads
+/// stdin. A worker thread handles the requests in order and writes the
+/// replies. This thread handles notifications/cancelled at once, so it can
+/// cancel the ask_user call that the worker waits on (Go mcp-go cancels the
+/// request context). At EOF the client is gone: a waiting ask_user call is
+/// cancelled, then the worker ends after the queued requests.
 pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const u8, thread_id: []const u8) !void {
     if (token.len < 40 or token.len > 128) return error.MissingSessionGrant;
     var bridge: Bridge = .{
@@ -344,10 +419,17 @@ pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const
         .thread_id = thread_id,
     };
     defer bridge.deinit();
+    var queue: LineQueue = .{ .a = a };
+    defer queue.deinit();
+    const worker = try std.Thread.spawn(.{}, serveQueue, .{ &bridge, &queue });
+    defer {
+        bridge.cancelRequest(null);
+        queue.close();
+        worker.join();
+    }
 
     const io = std.Io.Threaded.global_single_threaded.io();
     const stdin_file = std.Io.File.stdin();
-    const stdout_file = std.Io.File.stdout();
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(a);
     var chunk: [4096]u8 = undefined;
@@ -360,17 +442,147 @@ pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const
         for (data, 0..) |c, i| {
             if (c == '\n') {
                 try line_buf.appendSlice(a, data[start..i]);
-                if (try bridge.handleJsonRpcLine(line_buf.items)) |resp| {
-                    defer a.free(resp);
-                    stdout_file.writeStreamingAll(io, resp) catch {};
-                    stdout_file.writeStreamingAll(io, "\n") catch {};
-                }
+                if (!bridge.handleCancelLine(line_buf.items)) try queue.push(line_buf.items);
                 line_buf.clearRetainingCapacity();
                 start = i + 1;
             }
         }
         if (start < data.len) try line_buf.appendSlice(a, data[start..]);
     }
+}
+
+/// The worker of serveStdio: handles the queued lines in order and writes
+/// each reply as one stdout line.
+fn serveQueue(bridge: *Bridge, queue: *LineQueue) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const stdout_file = std.Io.File.stdout();
+    while (queue.pop()) |line| {
+        defer queue.a.free(line);
+        const resp = (bridge.handleJsonRpcLine(line) catch null) orelse continue;
+        defer bridge.allocator.free(resp);
+        stdout_file.writeStreamingAll(io, resp) catch {};
+        stdout_file.writeStreamingAll(io, "\n") catch {};
+    }
+}
+
+/// Lines from stdin for the serveStdio worker, oldest first.
+const LineQueue = struct {
+    a: Allocator,
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    lines: std.ArrayList([]u8) = .empty,
+    head: usize = 0,
+    closed: bool = false,
+
+    fn push(q: *LineQueue, line: []const u8) !void {
+        const owned = try q.a.dupe(u8, line);
+        errdefer q.a.free(owned);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        q.mu.lockUncancelable(io);
+        defer q.mu.unlock(io);
+        try q.lines.append(q.a, owned);
+        q.cv.signal(io);
+    }
+
+    /// No more lines come. pop returns null when the queue is empty.
+    fn close(q: *LineQueue) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        q.mu.lockUncancelable(io);
+        defer q.mu.unlock(io);
+        q.closed = true;
+        q.cv.broadcast(io);
+    }
+
+    /// The next line (the caller frees it with q.a), or null after close.
+    fn pop(q: *LineQueue) ?[]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        q.mu.lockUncancelable(io);
+        defer q.mu.unlock(io);
+        while (true) {
+            if (q.head < q.lines.items.len) {
+                const line = q.lines.items[q.head];
+                q.head += 1;
+                if (q.head == q.lines.items.len) {
+                    q.lines.clearRetainingCapacity();
+                    q.head = 0;
+                }
+                return line;
+            }
+            if (q.closed) return null;
+            q.cv.waitUncancelable(io, &q.mu);
+        }
+    }
+
+    fn deinit(q: *LineQueue) void {
+        for (q.lines.items[q.head..]) |line| q.a.free(line);
+        q.lines.deinit(q.a);
+    }
+};
+
+/// The ask_user tools/call that waits now. The worker handles one request at
+/// a time, so one slot is enough. `request_id` is the JSON text of the MCP
+/// request id.
+const AskFlight = struct {
+    mu: std.Io.Mutex = .init,
+    active: bool = false,
+    cancelled: bool = false,
+    request_id: [64]u8 = undefined,
+    request_id_len: usize = 0,
+    ask_id: [32]u8 = undefined,
+
+    fn begin(self: *AskFlight, request_id: std.json.Value, ask_id: [32]u8) void {
+        var buf: [64]u8 = undefined;
+        const text = idText(&buf, request_id);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.active = true;
+        self.cancelled = false;
+        self.ask_id = ask_id;
+        @memcpy(self.request_id[0..text.len], text);
+        self.request_id_len = text.len;
+    }
+
+    /// Ends the call. True when the client cancelled it.
+    fn end(self: *AskFlight) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.active = false;
+        return self.cancelled;
+    }
+
+    /// Marks the call cancelled when `request_id` names it (null: any call)
+    /// and returns its ask ID. Null when no call matches or it is already
+    /// cancelled.
+    fn cancel(self: *AskFlight, request_id: ?std.json.Value) ?[32]u8 {
+        var buf: [64]u8 = undefined;
+        const text: ?[]const u8 = if (request_id) |v| idText(&buf, v) else null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (!self.active or self.cancelled) return null;
+        if (text) |t| {
+            if (t.len == 0 or !std.mem.eql(u8, t, self.request_id[0..self.request_id_len])) return null;
+        }
+        self.cancelled = true;
+        return self.ask_id;
+    }
+};
+
+/// The JSON text of an MCP request id (number or string), or "" when it is
+/// longer than `buf`.
+fn idText(buf: *[64]u8, v: std.json.Value) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    std.json.Stringify.value(v, .{}, &w) catch return "";
+    return w.buffered();
+}
+
+/// A random ask ID (32 lowercase hex digits), or null without a random source.
+fn randomAskId() ?[32]u8 {
+    var raw: [16]u8 = undefined;
+    std.Io.Threaded.global_single_threaded.io().randomSecure(&raw) catch return null;
+    return std.fmt.bytesToHex(raw, .lower);
 }
 
 test "MCP bridge handles initialize, ping, tools/list, and tools/call over persistent v2 IPC" {

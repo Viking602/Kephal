@@ -173,6 +173,9 @@ pub const WorkbenchAction = union(enum) {
     paste_clipboard_image,
     preview_local_web: []const u8,
     invoke_host_command: struct { action: []const u8, args: []const u8 = "" },
+    /// The slash menu needs the command catalog of this runtime (Go commandsFor
+    /// calls "runtime.commands"). The host answers through runtime_commands.
+    load_runtime_commands: []const u8,
     request_mermaid_bitmap: struct { hash: u64, source: []const u8, dark: bool },
     nav_back,
     nav_forward,
@@ -320,6 +323,10 @@ pub const WorkbenchState = struct {
     workspace_rect: R = .{},
     /// Runtime catalog supplied by the host's runtime discovery response.
     runtimes: []const p.RuntimeInfo = &.{},
+    /// runtime.commands catalog (plugins, skills, project commands) for
+    /// runtime_commands_runtime in the active session. Empty runtime: none yet.
+    runtime_commands: []const p.AgentCommand = &.{},
+    runtime_commands_runtime: []const u8 = "",
     dag_runs: []const p.DAGRunRecord = &.{},
     update_state: ?p.AppUpdateState = null,
     settings_open: bool = false,

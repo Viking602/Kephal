@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const shared = @import("shared");
 const Store = @import("../store/db.zig").Store;
 const PtyManager = @import("../pty/pty.zig").PtyManager;
+const pty_mod = @import("../pty/pty.zig");
 const workspace = @import("../workspace/workspace.zig");
 const workspace_dirs = @import("workspace_dirs.zig");
 const executor = @import("../runtime/executor.zig");
@@ -1288,6 +1289,19 @@ pub const Daemon = struct {
         const q_input = jsonGetStr(obj, "Input");
         const q_created = jsonGetStr(obj, "CreatedAt");
         if (q_id.len == 0) return;
+        if (std.mem.eql(u8, jsonGetStr(obj, "Kind"), "check")) {
+            // A queued run.check. When it cannot start, the run is failed and
+            // the next queued run starts.
+            task_life.startQueuedCheckLocked(self, thread_id, q_id, q_input, q_created) catch {
+                // Continue with the next queued run only when the failed check
+                // left the queue. This stops a loop on a run that stays queued.
+                const left = (self.store.getRunJsonAlloc(q_id) catch null) orelse return;
+                defer a.free(left);
+                if (std.mem.indexOf(u8, left, "\"State\":\"queued\"") != null) return;
+                self.drainThreadQueueLocked(thread_id);
+            };
+            return;
+        }
         const q_atts: []rt_core.OwnedAttachment = parseAttachmentsFromJsonValueAlloc(a, obj.get("Attachments")) catch &.{};
         defer freeOwnedAttachments(a, q_atts);
         const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_atts, q_created, 1) catch return;
@@ -1764,7 +1778,7 @@ pub const Daemon = struct {
     fn admitsWork(method: []const u8) bool {
         const work = [_][]const u8{
             "run.send",            "run.steer",              "run.promote",
-            "tool.subagent_start", "tool.subagent_followup", "tool.ask_user",
+            "run.check",           "tool.subagent_start", "tool.subagent_followup", "tool.ask_user",
             "dag.run.start",       "dag.run.resolve",        "dag.run.resume",
             "tern.spawn",          "tern.reopen",            "tern.relaunch",
             "tern.pty.attach",     "terminal.attach",        "runtime.install",
@@ -1859,6 +1873,20 @@ pub const Daemon = struct {
                 defer a.free(raw);
                 try dec.decode(raw, p.value.input);
                 try sess.write(raw);
+            }
+            return .{ .codec = .json, .body = try a.dupe(u8, "true") };
+        }
+        // Go "tern.send" (Tern DAG preview): text, paste or named keys to the
+        // active pane of a Tern block. Another kind sends nothing, as in Go.
+        if (std.mem.eql(u8, method, "tern.send")) {
+            const P = struct { block_id: []const u8 = "", kind: []const u8 = "", value: []const u8 = "" };
+            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
+            defer p.deinit();
+            const sess = try self.pty.retainPaneChecked(.cli, std.mem.trim(u8, p.value.block_id, " \t\r\n"), 0);
+            defer sess.release();
+            if (try pty_mod.sendInputAlloc(a, p.value.kind, p.value.value, sess.bracketedPaste())) |raw| {
+                defer a.free(raw);
+                if (raw.len > 0) try sess.write(raw);
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }

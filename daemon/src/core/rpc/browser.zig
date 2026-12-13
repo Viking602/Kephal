@@ -42,6 +42,7 @@ pub const methods = [_]rpc.Method{
     .{ .method = "browser.file_picker", .handle = filePicker },
     .{ .method = "browser.sync_language", .handle = syncLanguage },
     .{ .method = "browser.reopen_tab", .handle = reopenTab },
+    .{ .method = "browser.visible", .handle = visibleTabs },
 };
 
 // ── GUI browser pane ─────────────────────────────────────────────────────────
@@ -230,6 +231,15 @@ fn syncLanguage(ctx: *const rpc.Ctx) ![]u8 {
     defer p.deinit();
     try ctx.subs.browser.syncLanguage(p.value.language);
     return ctx.a.dupe(u8, "{\"ok\":true}");
+}
+
+/// Only these tabs send frames to the GUI (Go "browser.visible").
+fn visibleTabs(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_ids: ?[]const u64 = null };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.setVisibleTabs(p.value.tab_ids orelse &.{});
+    return ctx.a.dupe(u8, "true");
 }
 
 /// Open the most recently closed tab of a session again (Go "browser.reopen_tab").
