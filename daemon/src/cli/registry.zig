@@ -29,6 +29,7 @@ pub const Command = struct { command: []const u8, run: *const fn (ctx: *const Ct
 const files = .{
     @import("ping.zig"),
     @import("hook_shim.zig"),
+    @import("guard_desktop_input.zig"),
     @import("ctl.zig"),
     @import("relay.zig"),
     @import("history.zig"),
