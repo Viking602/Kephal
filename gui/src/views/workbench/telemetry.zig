@@ -6,6 +6,7 @@ const Value = std.json.Value;
 const rect = b.rect;
 const w = b.w;
 const Color = b.ui.theme.Color;
+const rates = b.app.token_rate;
 
 pub const SessionTelemetry = struct {
     total_tokens: i64 = 0,
@@ -34,6 +35,7 @@ pub const SessionTelemetry = struct {
     turn_cache_write: i64 = 0,
     turn_cache_known: bool = false,
     turn_speed: f32 = 0,
+    turn_average: bool = false,
     overall_speed: f32 = 0,
     turn_service_tier: []const u8 = "",
     running: bool = false,
@@ -51,7 +53,7 @@ const Usage = struct {
     window: i64 = 0,
     speed: f32 = 0,
     duration: i64 = 0,
-    legacy_codex: bool = false,
+    scope: rates.Scope = .provider,
     tier: []const u8 = "",
 
     fn accumulate(m: Usage, st: *SessionTelemetry) void {
@@ -96,21 +98,22 @@ fn jsonObject(a: A, raw: []const u8) !Value {
     return if (v == .object) v else .null;
 }
 
-pub fn usageRate(output: u64, duration_ms: u64, reported: f64) f64 {
-    if (output <= 0 or (duration_ms > 0 and duration_ms <= 500)) return 0;
-    if (reported > 0 and std.math.isFinite(reported)) return reported;
-    if (duration_ms <= 500) return 0;
-    return 1000 * @as(f64, @floatFromInt(output)) / @as(f64, @floatFromInt(duration_ms));
-}
-
-fn parseUsage(a: A, raw: []const u8) !?Usage {
+fn parseUsage(a: A, runtime: []const u8, raw: []const u8) !?Usage {
     const s = std.mem.trim(u8, raw, " \t\r\n");
     if (s.len == 0) return null;
     if (s[0] != '{') {
         const total = std.fmt.parseInt(i64, s, 10) catch return null;
         return if (total > 0) Usage{ .total = total } else null;
     }
-    const root = try jsonObject(a, s);
+    return usageFromObject(try jsonObject(a, s), runtime);
+}
+
+pub fn captionRate(root: Value, runtime: []const u8) f32 {
+    const m = usageFromObject(root, runtime) orelse return 0;
+    return m.speed;
+}
+
+fn usageFromObject(root: Value, runtime: []const u8) ?Usage {
     if (root != .object) return null;
     const f = Fields{ .root = root, .usage = root.object.get("usage") orelse .null };
     const read = f.count(&.{ "cache_read_tokens", "cacheReadTokens", "cachedReadTokens", "cache_read_input_tokens", "cached_input_tokens", "cachedInputTokens", "cached_tokens" });
@@ -127,7 +130,8 @@ fn parseUsage(a: A, raw: []const u8) !?Usage {
     const output = f.count(&.{ "output_tokens", "outputTokens", "completion_tokens", "completionTokens" });
     const duration_ms = f.count(&.{ "duration_ms", "durationMs" });
     const stream_ms = f.count(&.{ "stream_duration_ms", "streamDurationMs" });
-    const rate_ms = if (stream_ms > 0) stream_ms else duration_ms;
+    const tag = f.get(&.{ "usage_scope", "usageScope" });
+    const scope = rates.Scope.resolve(runtime, if (tag == .string) tag.string else "", known != .null);
     const m = Usage{
         .total = f.count(&.{ "total_tokens", "totalTokens" }),
         .input = f.count(&.{ "input_tokens", "inputTokens", "prompt_tokens", "promptTokens" }),
@@ -138,8 +142,8 @@ fn parseUsage(a: A, raw: []const u8) !?Usage {
         .context = f.count(&.{ "context_tokens", "contextTokens" }),
         .window = f.count(&.{ "context_window", "contextWindow" }),
         .duration = duration_ms,
-        .speed = @floatCast(usageRate(@intCast(output), @intCast(rate_ms), speed)),
-        .legacy_codex = !root.object.contains("usage_scope") and root.object.contains("cache_write_tokens") and root.object.contains("cache_known"),
+        .speed = @floatCast(scope.rate(output, duration_ms, stream_ms, speed)),
+        .scope = scope,
         .tier = if (tier == .string) tier.string else "",
     };
     if (m.total > 0 or m.input > 0 or m.output > 0 or m.read > 0 or m.write > 0 or m.context > 0 or m.window > 0 or m.speed > 0) return m;
@@ -258,10 +262,8 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
     var latest_run: []const u8 = "";
     var live_tokens: i64 = 0;
     var live_stream_ms: i64 = 0;
-    var stream_out_sum: f64 = 0;
-    var stream_sec_sum: f64 = 0;
-    var speed_sum: f64 = 0;
-    var speed_count: usize = 0;
+    var average: rates.Average = .{};
+    const codex = b.same(thread.Runtime, "codex");
     var has_usage = false;
     for (timeline) |e| {
         if (e.RunID.len > 0) latest_run = e.RunID;
@@ -295,7 +297,7 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
                 st.context_exact = true;
             }
         } else if (b.same(e.Kind, "usage")) {
-            const m = try parseUsage(a, e.Text) orelse continue;
+            const m = try parseUsage(a, thread.Runtime, e.Text) orelse continue;
             if (m.context > 0) {
                 st.context_tokens = m.context;
                 st.context_exact = true;
@@ -303,19 +305,11 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
             if (m.window > 0 and (thread.ContextWindowSeq == 0 or e.Seq > thread.ContextWindowSeq)) st.context_window = m.window;
             // An older daemon may still be streaming thread-wide counters after
             // a GUI restart. Preserve context but estimate live output from text.
-            if (active != null and b.same(e.RunID, active.?.ID) and b.same(thread.Runtime, "codex") and m.legacy_codex) continue;
+            if (m.scope == .legacy_thread and active != null and b.same(e.RunID, active.?.ID)) continue;
             has_usage = true;
             if (e.RunID.len > 0) try usage_by_run.put(e.RunID, m) else {
                 m.accumulate(&st);
-                if (m.speed > 0) {
-                    speed_sum += m.speed;
-                    speed_count += 1;
-                    if (m.output > 0) {
-                        const out_f: f64 = @floatFromInt(m.output);
-                        stream_out_sum += out_f;
-                        stream_sec_sum += out_f / @as(f64, m.speed);
-                    }
-                }
+                average.add(m.output, m.speed);
             }
         } else if (b.same(e.Kind, "assistant") and active != null and b.same(active.?.ID, e.RunID)) {
             live_tokens +|= estimateTokens(e.Text);
@@ -329,20 +323,6 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
         }
     }
     if (st.running) st.turns = @max(1, st.turns);
-    var usages = usage_by_run.valueIterator();
-    while (usages.next()) |m| {
-        m.accumulate(&st);
-        if (m.speed > 0) {
-            speed_sum += m.speed;
-            speed_count += 1;
-            if (m.output > 0) {
-                const out_f: f64 = @floatFromInt(m.output);
-                stream_out_sum += out_f;
-                stream_sec_sum += out_f / @as(f64, m.speed);
-            }
-        }
-    }
-
     const target = if (active) |run| run.ID else latest_run;
     var run_total_ms: i64 = 0;
     for (runs) |run| {
@@ -352,6 +332,19 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
         const dur = if (end > start) end - start else if (active != null and b.same(run.ID, target)) @max(0, now * 1000 - start) else 0;
         run_total_ms +|= dur;
         if (b.same(run.ID, target)) st.turn_duration_ms = dur;
+    }
+    // During tool waits there may be no new usage events for minutes. Use the
+    // same running clock as the duration beside the rate in the header.
+    if (st.running) if (usage_by_run.getPtr(target)) |m| {
+        if (m.scope == .turn) {
+            st.turn_duration_ms = @max(st.turn_duration_ms, m.duration);
+            m.speed = @floatCast(rates.perSecond(m.output, st.turn_duration_ms, 0));
+        }
+    };
+    var usages = usage_by_run.valueIterator();
+    while (usages.next()) |m| {
+        m.accumulate(&st);
+        average.add(m.output, m.speed);
     }
     st.total_duration_ms = @max(st.total_duration_ms, run_total_ms);
     if (st.context_window <= 0) st.context_window = if (supplied.context_window > 0) supplied.context_window else window;
@@ -373,6 +366,7 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
         st.turn_cache_known = m.cache_known;
         st.turn_service_tier = m.tier;
         st.turn_speed = m.speed;
+        st.turn_average = m.scope == .turn;
         if (!st.running and st.turn_duration_ms == 0) st.turn_duration_ms = m.duration;
         if (!st.context_exact and st.turns > 0 and st.context_window > 0) {
             const sum = m.input +| m.read +| m.write +| m.output;
@@ -386,18 +380,12 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
         st.turn_output = live_tokens;
         st.total_tokens +|= live_tokens;
         st.output_tokens +|= live_tokens;
-        const live_ms = if (live_stream_ms > 0) live_stream_ms else st.turn_duration_ms;
-        if (live_ms > 500) st.turn_speed = 1000 * b.num(live_tokens) / b.num(live_ms);
+        const live_ms = if (codex or live_stream_ms == 0) st.turn_duration_ms else live_stream_ms;
+        st.turn_speed = @floatCast(rates.perSecond(live_tokens, live_ms, 0));
+        st.turn_average = codex;
     }
     if (st.context_window > 0) st.context_percent = std.math.clamp(100 * b.num(st.context_tokens) / b.num(st.context_window), 0, 100);
-    // Compute session tok/s strictly from streaming output rates across turns,
-    // never dividing output tokens by global session wall-clock duration.
-    st.overall_speed = if (stream_out_sum > 0 and stream_sec_sum > 0)
-        @floatCast(stream_out_sum / stream_sec_sum)
-    else if (speed_count > 0)
-        @floatCast(speed_sum / @as(f64, @floatFromInt(speed_count)))
-    else
-        st.turn_speed;
+    st.overall_speed = if (average.seconds > 0) @floatCast(average.value()) else st.turn_speed;
     if (!has_usage and st.overall_speed == 0) st.overall_speed = supplied.tok_per_sec;
     st.tok_per_sec = if (st.running) st.turn_speed else st.overall_speed;
     st.has_data = st.turns > 0 or st.steps > 0 or st.total_tokens > 0 or st.running;
@@ -743,7 +731,7 @@ fn detailRows(f: *b.Frame, st: SessionTelemetry) ![]const DetailRow {
     }
     if (st.turn_duration_ms > 0 or st.running) try rows.append(a, .{ .key = s.tr("Duration", "时长"), .value = try duration(f, st.turn_duration_ms) });
     if (st.total_duration_ms > 0) try rows.append(a, .{ .key = s.tr("Total duration", "累计耗时"), .value = try duration(f, st.total_duration_ms) });
-    if (st.turn_speed > 0) try rows.append(a, .{ .key = s.tr("Speed", "速度"), .value = try std.fmt.allocPrint(a, "{d:.1} tok/s", .{st.turn_speed}) });
+    if (st.turn_speed > 0) try rows.append(a, .{ .key = if (st.turn_average) s.tr("Turn average", "本轮平均速率") else s.tr("Speed", "速度"), .value = try std.fmt.allocPrint(a, "{d:.1} tok/s", .{st.turn_speed}) });
     if (st.context_tokens > 0 and !st.context_legacy) try rows.append(a, .{ .key = s.tr("Context", "当前上下文"), .value = try std.fmt.allocPrint(a, "{s} / {s} ({s})", .{
         try formatCompactContext(a, st.context_tokens), try formatCompactContext(a, st.context_window), try percent(a, st, true),
     }) });
@@ -951,6 +939,34 @@ test "streaming tok/s excludes TTFT, tool execution and global session wall time
     const streaming = try buildSessionStats(arena.allocator(), .{ .ID = "t" }, &entries, &runs, runs[1], 240, 1000, .{});
     // 20 ASCII chars -> 5 estimated tokens over 2s streaming span = 2.5 tok/s (not 5 / 60s).
     try std.testing.expectApproxEqAbs(@as(f32, 2.5), streaming.tok_per_sec, 0.01);
+
+    const codex = try buildSessionStats(arena.allocator(), .{ .ID = "t", .Runtime = "codex" }, &entries, &runs, runs[1], 240, 1000, .{});
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0 / 60.0), codex.tok_per_sec, 0.001);
+}
+
+test "Codex uses the whole turn for historical rates and keeps counting during tool waits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const thread = b.p.Thread{ .ID = "t", .Runtime = "codex" };
+    var run = b.p.Run{ .ThreadID = "t", .ID = "r", .StartedAt = "1970-01-01T00:00:00Z" };
+    const raw =
+        \\{"usage_scope":"turn","output_tokens":31806,"duration_ms":753936,"stream_duration_ms":14247,"tok_per_sec":2232.5}
+    ;
+    const entries = [_]b.p.Entry{.{ .Kind = "usage", .RunID = run.ID, .Text = raw }};
+    const live = try buildSessionStats(a, thread, &entries, &.{run}, run, 800, 1000, .{});
+    try std.testing.expect(live.turn_average);
+    try std.testing.expectApproxEqAbs(@as(f32, 31806.0 / 800.0), live.tok_per_sec, 0.001);
+    const waiting = try buildSessionStats(a, thread, &entries, &.{run}, run, 900, 1000, .{});
+    try std.testing.expectApproxEqAbs(@as(f32, 31806.0 / 900.0), waiting.tok_per_sec, 0.001);
+    run.FinishedAt = "1970-01-01T00:12:33.936Z";
+    const idle = try buildSessionStats(a, thread, &entries, &.{run}, null, 900, 1000, .{});
+    try std.testing.expectApproxEqAbs(@as(f32, 42.2), idle.tok_per_sec, 0.02);
+    try std.testing.expectEqual(idle.tok_per_sec, captionRate(try jsonObject(a, raw), "codex"));
+    const no_time = try jsonObject(a,
+        \\{"usage":{"usage_scope":"turn","output_tokens":1000,"stream_duration_ms":700,"tok_per_sec":1428.6}}
+    );
+    try std.testing.expectEqual(0, captionRate(no_time, "codex"));
 }
 
 test "live Codex speed never reuses a previous turn or the thread's cumulative output" {
@@ -970,9 +986,9 @@ test "live Codex speed never reuses a previous turn or the thread's cumulative o
     try std.testing.expectEqual(171299, waiting.context_tokens);
     const sample = try buildSessionStats(arena.allocator(), thread, &entries, &.{run}, run, 57, 272000, .{});
     try std.testing.expectEqual(1406, sample.turn_output);
-    try std.testing.expectApproxEqAbs(@as(f32, 25.2), sample.tok_per_sec, 0.01);
-    try std.testing.expectEqual(0, usageRate(33, 100, 330));
-    try std.testing.expectEqual(0, usageRate(0, 3000, 90));
+    try std.testing.expectApproxEqAbs(@as(f32, 1406.0 / 56.0), sample.tok_per_sec, 0.01);
+    try std.testing.expectEqual(0, rates.perSecond(33, 100, 330));
+    try std.testing.expectEqual(0, rates.perSecond(0, 3000, 90));
 }
 
 test "model window resolution honors capacity, reserved headroom, provider families and compact units" {
@@ -1076,7 +1092,7 @@ test "parseUsage decodes both snake_case and legacy camelCase daemon payloads" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const camel = (try parseUsage(a, "{\"inputTokens\":9823,\"outputTokens\":21,\"cacheReadTokens\":5000,\"cacheWriteTokens\":100,\"cacheKnown\":true,\"totalTokens\":14944,\"contextTokens\":9844,\"contextWindow\":1048576,\"durationMs\":1500,\"tokPerSec\":14.0,\"serviceTier\":\"fast\"}")).?;
+    const camel = (try parseUsage(a, "agy", "{\"inputTokens\":9823,\"outputTokens\":21,\"cacheReadTokens\":5000,\"cacheWriteTokens\":100,\"cacheKnown\":true,\"totalTokens\":14944,\"contextTokens\":9844,\"contextWindow\":1048576,\"durationMs\":1500,\"tokPerSec\":14.0,\"serviceTier\":\"fast\"}")).?;
     try std.testing.expectEqual(@as(i64, 9823), camel.input);
     try std.testing.expectEqual(@as(i64, 21), camel.output);
     try std.testing.expectEqual(@as(i64, 5000), camel.read);

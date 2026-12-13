@@ -1469,9 +1469,7 @@ pub const Store = struct {
             output_tokens: i64 = 0,
             cache_read_tokens: i64 = 0,
             cache_write_tokens: i64 = 0,
-            speed_sum: f64 = 0,
-            speed_count: usize = 0,
-            dur_ms: i64 = 0,
+            speed: shared.token_rate.Average = .{},
         };
         var rt_map: std.StringHashMapUnmanaged(*RtAccum) = .empty;
         const canonical_rts = [_][]const u8{ "codex", "claude", "agy", "pi", "dim" };
@@ -1498,9 +1496,7 @@ pub const Store = struct {
             output_tokens: i64 = 0,
             cache_read_tokens: i64 = 0,
             cache_write_tokens: i64 = 0,
-            speed_sum: f64 = 0,
-            speed_count: usize = 0,
-            dur_ms: i64 = 0,
+            speed: shared.token_rate.Average = .{},
         };
         var model_map: std.StringHashMapUnmanaged(*ModelAccum) = .empty;
 
@@ -1627,11 +1623,9 @@ pub const Store = struct {
                         if (thread_map.get(tid)) |tm| {
                             const ra = try ensureRt(tmp, &rt_map, tm.runtime);
                             ra.turns += 1;
-                            if (dur_ms > 0) ra.dur_ms += dur_ms;
                             if (try ensureProj(tmp, &proj_map, tm.project_id)) |ps| ps.turns += 1;
                             if (try ensureModel(tmp, &model_map, tm.runtime, tm.model)) |ma| {
                                 ma.turns += 1;
-                                if (dur_ms > 0) ma.dur_ms += dur_ms;
                             }
                         }
                     }
@@ -1645,11 +1639,16 @@ pub const Store = struct {
         var cache_read_tokens: i64 = 0;
         var cache_write_tokens: i64 = 0;
         var usage_dur_ms: i64 = 0;
-        var global_speed_sum: f64 = 0;
-        var global_speed_count: usize = 0;
+        var global_speed: shared.token_rate.Average = .{};
 
         {
-            const sql = "SELECT run_id, thread_id, day_key, total_tokens, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, duration_ms, tokens_per_sec FROM run_usage";
+            const sql =
+                \\SELECT run_id, thread_id, day_key, total_tokens, input_tokens, output_tokens,
+                \\       cache_read_tokens, cache_write_tokens, duration_ms, tokens_per_sec, runtime,
+                \\       CASE WHEN json_valid(raw_text) THEN json_extract(raw_text, '$.usage_scope') END,
+                \\       CASE WHEN json_valid(raw_text) THEN json_type(raw_text, '$.cache_known') IS NOT NULL END
+                \\FROM run_usage
+            ;
             var stmt: ?*sqlite.Stmt = null;
             if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK and stmt != null) {
                 defer _ = sqlite.sqlite3_finalize(stmt.?);
@@ -1663,7 +1662,10 @@ pub const Store = struct {
                     const cr = sqlite.sqlite3_column_int64(stmt.?, 6);
                     const cw = sqlite.sqlite3_column_int64(stmt.?, 7);
                     const dms = sqlite.sqlite3_column_int64(stmt.?, 8);
-                    const tps = sqlite.sqlite3_column_double(stmt.?, 9);
+                    const reported = sqlite.sqlite3_column_double(stmt.?, 9);
+                    const runtime = sqlite.columnSlice(stmt.?, 10);
+                    const scope = sqlite.columnSlice(stmt.?, 11);
+                    const has_cache_field = sqlite.sqlite3_column_int64(stmt.?, 12) != 0;
 
                     if (tot == 0 and (inp > 0 or cr > 0 or cw > 0 or out_t > 0)) {
                         tot = inp + cr + cw + out_t;
@@ -1674,18 +1676,20 @@ pub const Store = struct {
                     cache_read_tokens += cr;
                     cache_write_tokens += cw;
                     if (dms > 0) usage_dur_ms += dms;
-                    if (tps > 0 and !std.math.isNan(tps) and !std.math.isInf(tps)) {
-                        global_speed_sum += tps;
-                        global_speed_count += 1;
-                    }
-
                     var day_key: []const u8 = stored_day;
+                    var elapsed_ms = dms;
                     if (rid.len > 0) {
                         if (run_map.get(rid)) |rm| {
                             if (tid.len == 0) tid = rm.thread_id;
                             if (rm.day_key.len > 0) day_key = rm.day_key;
+                            if (elapsed_ms == 0) elapsed_ms = rm.dur_ms;
                         }
                     }
+                    const meta = thread_map.get(tid);
+                    const rt = if (runtime.len == 0 and meta != null) meta.?.runtime else runtime;
+                    const source = shared.token_rate.Scope.resolve(rt, scope, has_cache_field);
+                    const tps = source.rate(out_t, elapsed_ms, 0, reported);
+                    global_speed.add(out_t, tps);
                     if (day_key.len > 0) {
                         if (day_index.get(day_key)) |idx| {
                             daily[idx].total_tokens += tot;
@@ -1695,17 +1699,14 @@ pub const Store = struct {
                             daily[idx].cache_write_tokens += cw;
                         }
                     }
-                    if (thread_map.get(tid)) |tm| {
+                    if (meta) |tm| {
                         const ra = try ensureRt(tmp, &rt_map, tm.runtime);
                         ra.total_tokens += tot;
                         ra.input_tokens += inp;
                         ra.output_tokens += out_t;
                         ra.cache_read_tokens += cr;
                         ra.cache_write_tokens += cw;
-                        if (tps > 0 and !std.math.isNan(tps) and !std.math.isInf(tps)) {
-                            ra.speed_sum += tps;
-                            ra.speed_count += 1;
-                        }
+                        ra.speed.add(out_t, tps);
                         if (try ensureProj(tmp, &proj_map, tm.project_id)) |ps| ps.total_tokens += tot;
                         if (try ensureModel(tmp, &model_map, tm.runtime, tm.model)) |ma| {
                             ma.total_tokens += tot;
@@ -1713,10 +1714,7 @@ pub const Store = struct {
                             ma.output_tokens += out_t;
                             ma.cache_read_tokens += cr;
                             ma.cache_write_tokens += cw;
-                            if (tps > 0 and !std.math.isNan(tps) and !std.math.isInf(tps)) {
-                                ma.speed_sum += tps;
-                                ma.speed_count += 1;
-                            }
+                            ma.speed.add(out_t, tps);
                         }
                     }
                 }
@@ -1724,12 +1722,6 @@ pub const Store = struct {
         }
 
         if (usage_dur_ms > total_duration_ms) total_duration_ms = usage_dur_ms;
-        var avg_tok_per_sec: f64 = 0;
-        if (global_speed_count > 0) {
-            avg_tok_per_sec = @round((global_speed_sum / @as(f64, @floatFromInt(global_speed_count))) * 10.0) / 10.0;
-        } else if (output_tokens > 0 and total_duration_ms >= 500) {
-            avg_tok_per_sec = @round((@as(f64, @floatFromInt(output_tokens)) / (@as(f64, @floatFromInt(total_duration_ms)) / 1000.0)) * 10.0) / 10.0;
-        }
 
         // Collect sorted lists
         var rts_out: std.ArrayList(*RtAccum) = .empty;
@@ -1791,7 +1783,7 @@ pub const Store = struct {
         try rb.fieldInt(a, &f, "cache_read_tokens", cache_read_tokens);
         try rb.fieldInt(a, &f, "cache_write_tokens", cache_write_tokens);
         try rb.fieldInt(a, &f, "total_duration_ms", total_duration_ms);
-        try appendFieldF64OneDec(&rb, a, &f, "avg_tok_per_sec", avg_tok_per_sec);
+        try appendFieldF64OneDec(&rb, a, &f, "avg_tok_per_sec", global_speed.value());
 
         try rb.fieldKey(a, &f, "daily");
         try rb.beginArray(a);
@@ -1832,12 +1824,6 @@ pub const Store = struct {
         try rb.beginArray(a);
         for (rts_out.items, 0..) |ra, i| {
             if (i > 0) try rb.appendByte(a, ',');
-            var rt_tps: f64 = 0;
-            if (ra.speed_count > 0) {
-                rt_tps = @round((ra.speed_sum / @as(f64, @floatFromInt(ra.speed_count))) * 10.0) / 10.0;
-            } else if (ra.output_tokens > 0 and ra.dur_ms >= 500) {
-                rt_tps = @round((@as(f64, @floatFromInt(ra.output_tokens)) / (@as(f64, @floatFromInt(ra.dur_ms)) / 1000.0)) * 10.0) / 10.0;
-            }
             var fr = true;
             try rb.beginObject(a);
             try rb.fieldString(a, &fr, "runtime", ra.runtime);
@@ -1848,7 +1834,7 @@ pub const Store = struct {
             try rb.fieldInt(a, &fr, "output_tokens", ra.output_tokens);
             try rb.fieldInt(a, &fr, "cache_read_tokens", ra.cache_read_tokens);
             try rb.fieldInt(a, &fr, "cache_write_tokens", ra.cache_write_tokens);
-            try appendFieldF64OneDec(&rb, a, &fr, "avg_tok_per_sec", rt_tps);
+            try appendFieldF64OneDec(&rb, a, &fr, "avg_tok_per_sec", ra.speed.value());
             try rb.endObject(a);
         }
         try rb.endArray(a);
@@ -1857,12 +1843,6 @@ pub const Store = struct {
         try rb.beginArray(a);
         for (models_out.items, 0..) |ma, i| {
             if (i > 0) try rb.appendByte(a, ',');
-            var m_tps: f64 = 0;
-            if (ma.speed_count > 0) {
-                m_tps = @round((ma.speed_sum / @as(f64, @floatFromInt(ma.speed_count))) * 10.0) / 10.0;
-            } else if (ma.output_tokens > 0 and ma.dur_ms >= 500) {
-                m_tps = @round((@as(f64, @floatFromInt(ma.output_tokens)) / (@as(f64, @floatFromInt(ma.dur_ms)) / 1000.0)) * 10.0) / 10.0;
-            }
             var fm = true;
             try rb.beginObject(a);
             try rb.fieldString(a, &fm, "runtime", ma.runtime);
@@ -1872,7 +1852,7 @@ pub const Store = struct {
             try rb.fieldInt(a, &fm, "input_tokens", ma.input_tokens);
             try rb.fieldInt(a, &fm, "cache_read_tokens", ma.cache_read_tokens);
             try rb.fieldInt(a, &fm, "cache_write_tokens", ma.cache_write_tokens);
-            try appendFieldF64OneDec(&rb, a, &fm, "avg_tok_per_sec", m_tps);
+            try appendFieldF64OneDec(&rb, a, &fm, "avg_tok_per_sec", ma.speed.value());
             try rb.endObject(a);
         }
         try rb.endArray(a);
@@ -1987,7 +1967,9 @@ test "SQLite 001..011 migrations + 6-domain SegmentCache skip + zero-double-serd
     // 3. UsageStats aggregates runs + run_usage across daily, hourly, runtime, model, project
     try sqlite.exec(st.db, "UPDATE threads SET data='{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"codex\",\"Model\":\"gpt-5.4\"}' WHERE id='t1'");
     try sqlite.exec(st.db, "INSERT INTO runs(id,thread_id,state,ordinal,data) VALUES('r1','t1','completed',1,'{\"ID\":\"r1\",\"ThreadID\":\"t1\",\"State\":\"completed\",\"CreatedAt\":\"2026-12-10T10:00:00Z\",\"StartedAt\":\"2026-12-10T10:00:00Z\",\"FinishedAt\":\"2026-12-10T10:00:10Z\"}')");
-    try sqlite.exec(st.db, "INSERT INTO run_usage(run_id,thread_id,runtime,model,day_key,total_tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,duration_ms,tokens_per_sec) VALUES('r1','t1','codex','gpt-5.4','2026-12-10',10000,1000,500,8500,0,10000,50.0)");
+    try st.upsertRunUsage("r1", "t1", "codex", "gpt-5.4", "2026-12-10", 10000, 1000, 500, 8500, 0, 10000, 2000.0,
+        \\{"usage_scope":"turn","cache_known":true,"stream_duration_ms":250,"tok_per_sec":2000}
+    );
     const stats_json = try st.queryUsageStatsJsonAlloc();
     defer a.free(stats_json);
     try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"total_tokens\":10000") != null);
@@ -1995,6 +1977,20 @@ test "SQLite 001..011 migrations + 6-domain SegmentCache skip + zero-double-serd
     try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"completed_runs\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"model\":\"gpt-5.4\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, stats_json, "\"project_id\":\"p1\"") != null);
+    try std.testing.expectEqual(3, std.mem.count(u8, stats_json, "\"avg_tok_per_sec\":50.0"));
+
+    // The total, runtime and model average use 550 tokens / 12 seconds.
+    // A legacy thread-wide counter has no matching turn duration.
+    try sqlite.exec(st.db,
+        \\INSERT INTO runs(id,thread_id,state,ordinal,data) VALUES
+        \\ ('r2','t1','completed',2,'{"ID":"r2","ThreadID":"t1","State":"completed"}'),
+        \\ ('r3','t1','completed',3,'{"ID":"r3","ThreadID":"t1","State":"completed"}')
+    );
+    try st.upsertRunUsage("r2", "t1", "codex", "gpt-5.4", "2026-12-10", 50, 0, 50, 0, 0, 2000, 25, "{\"usage_scope\":\"turn\"}");
+    try st.upsertRunUsage("r3", "t1", "codex", "gpt-5.4", "2026-12-10", 50000, 0, 50000, 0, 0, 1000, 50000, "{\"cache_known\":true,\"cache_write_tokens\":0}");
+    const weighted = try st.queryUsageStatsJsonAlloc();
+    defer a.free(weighted);
+    try std.testing.expectEqual(3, std.mem.count(u8, weighted, "\"avg_tok_per_sec\":45.8"));
 }
 
 test "Store reads warm timeline_chunks + cold .karc archive and sets has_older on v2 snapshots" {

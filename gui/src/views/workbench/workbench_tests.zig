@@ -2890,7 +2890,7 @@ test "usage is shown below the reply only once the run has finished" {
     f.t.ctx.scheduler.reduce_motion = true;
     const timeline = [_]b.p.Entry{
         .{ .Seq = 1, .RunID = "run", .Kind = "assistant", .Text = "需要检查一下", .Status = "completed", .EndedAt = "2026-12-01T01:00:04Z" },
-        .{ .Seq = 2, .RunID = "run", .Kind = "usage", .Text = "{\"output_tokens\":480,\"total_tokens\":1800000,\"duration_ms\":4000}" },
+        .{ .Seq = 2, .RunID = "run", .Kind = "usage", .Text = "{\"usage_scope\":\"turn\",\"output_tokens\":480,\"total_tokens\":1800000,\"duration_ms\":4000,\"stream_duration_ms\":600,\"tok_per_sec\":800}" },
     };
     try f.apply(&timeline, true, &.{});
     try f.start();
