@@ -454,8 +454,9 @@ test "MCP flow tools pass the possible_timeout attention through and confirm it"
         fn run(alloc: Allocator, listener: *shared.transport.Listener) void {
             var conn = listener.accept() catch return;
             defer conn.close(alloc);
+            // 3 requests: tool.dag_node_context (thread t1), dag.run.wait, dag.node.confirm_timeout.
             var served: usize = 0;
-            while (served < 2) : (served += 1) {
+            while (served < 3) : (served += 1) {
                 const sniff = conn.sniffPrefix() catch return;
                 if (sniff.version != .v2) return;
                 const f = conn.readV2FrameWithPrefix(alloc, sniff.first4) catch return;
