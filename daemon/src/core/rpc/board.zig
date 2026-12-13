@@ -5,12 +5,13 @@
 //! the GUI sends board.list again, so mutations reply with the same state.
 //! board.generate runs one read-only planner turn (blocking, without actor_mu).
 //! board.launch_tern and board.launch_dag open a CLI terminal tab on a task
-//! contract. board.sync_github is not routed here yet.
+//! contract. board.sync_github lives in rpc/github.zig.
 const std = @import("std");
 const rpc = @import("registry.zig");
 const title_gen = @import("../../runtime/title.zig");
 const executor = @import("../../runtime/executor.zig");
 const catalog = @import("../../dag/catalog.zig");
+const gh = @import("../../github/gh.zig");
 const Allocator = std.mem.Allocator;
 
 pub const methods = [_]rpc.Method{
@@ -46,7 +47,7 @@ const Item = struct {
 
 /// board.json. issue_cache and repo_slugs round-trip unchanged.
 /// `items` is optional because Go's `json.Marshal` serializes an empty nil slice as `"items": null`.
-const Persisted = struct {
+pub const Persisted = struct {
     items: ?[]Item = null,
     issue_cache: ?std.json.Value = null,
     repo_slugs: ?std.json.Value = null,
@@ -79,7 +80,7 @@ fn boardPath(ar: Allocator, data_dir: []const u8) ![]u8 {
     return std.fs.path.join(ar, &.{ data_dir, "board.json" });
 }
 
-fn load(ar: Allocator, data_dir: []const u8) !Persisted {
+pub fn load(ar: Allocator, data_dir: []const u8) !Persisted {
     const path = boardPath(ar, data_dir) catch |e| switch (e) {
         error.NotOnDisk => return .{},
         else => return e,
@@ -93,7 +94,7 @@ fn load(ar: Allocator, data_dir: []const u8) !Persisted {
     return std.json.parseFromSliceLeaky(Persisted, ar, trimmed, parse_opts) catch return .{};
 }
 
-fn save(ar: Allocator, data_dir: []const u8, data: Persisted) !void {
+pub fn save(ar: Allocator, data_dir: []const u8, data: Persisted) !void {
     const path = try boardPath(ar, data_dir);
     try std.Io.Dir.cwd().createDirPath(io(), data_dir);
     const json = try std.json.Stringify.valueAlloc(ar, data, .{ .emit_null_optional_fields = false, .whitespace = .indent_2 });
@@ -109,21 +110,21 @@ fn lookup(map: ?std.json.Value, key: []const u8) ?std.json.Value {
 }
 
 /// BoardState of one project, allocated with `a` for the reply.
-fn stateAlloc(a: Allocator, ar: Allocator, data: Persisted, project_id: []const u8) ![]u8 {
+pub fn stateAlloc(a: Allocator, ar: Allocator, data: Persisted, project_id: []const u8) ![]u8 {
     var items: std.ArrayList(Item) = .empty;
     for (data.slice()) |it| if (project_id.len == 0 or std.mem.eql(u8, it.project_id, project_id)) try items.append(ar, it);
     const slug = lookup(data.repo_slugs, project_id);
     const State = struct {
         project_id: []const u8,
         repo_slug: []const u8,
-        // gh_available stays false until board.sync_github has a handler.
-        gh_available: bool = false,
+        gh_available: bool,
         items: []const Item,
         issues: ?std.json.Value,
     };
     return std.json.Stringify.valueAlloc(a, State{
         .project_id = project_id,
         .repo_slug = if (slug) |s| (if (s == .string) s.string else "") else "",
+        .gh_available = gh.available(ar),
         .items = items.items,
         .issues = lookup(data.issue_cache, project_id),
     }, .{ .emit_null_optional_fields = false });
