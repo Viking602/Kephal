@@ -979,6 +979,16 @@ const Turn = struct {
         return texts.items.len > 0;
     }
 
+    fn dropSteers(self: *Turn) void {
+        const box = self.steer orelse return;
+        var texts: std.ArrayList([]u8) = .empty;
+        defer {
+            for (texts.items) |t| box.a.free(t);
+            texts.deinit(box.a);
+        }
+        box.drain(&texts, true);
+    }
+
     fn emitEvent(self: *Turn, id: []const u8, title: []const u8, text: []const u8, status: []const u8) void {
         self.sink.emit(.{ .kind = .event, .id = id, .title = title, .text = text, .status = status });
     }
@@ -1220,7 +1230,8 @@ pub fn runWithClient(a: Allocator, client: *Client, opts: Options, sink: core.Tu
     defer arena.deinit();
     var t: Turn = .{ .a = a, .ar = arena.allocator(), .client = client, .sink = sink, .hooks = hooks, .steer = opts.steer };
     // Every exit closes the inbox, so late steering becomes a follow-up run.
-    defer _ = t.flushSteers(true);
+    // Texts still queued at a failed or cancelled exit are dropped (Go declinePendingSteers).
+    defer t.dropSteers();
     t.open(opts) catch |err| {
         if (hooks.cancelled(hooks.ctx)) return;
         var buf: [512]u8 = undefined;
@@ -1443,6 +1454,8 @@ const ScriptDim = struct {
     answer_len: usize = 0,
     approval: [512]u8 = undefined,
     approval_len: usize = 0,
+    /// Run a steer as a new turn t2 (it arrived after t1 ended) instead of consuming it into t1.
+    steer_turn: bool = false,
 
     const ev = "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"s1\",\"branchId\":\"b1\",\"event\":";
 
@@ -1499,6 +1512,13 @@ const ScriptDim = struct {
         } else if (std.mem.eql(u8, method, "session.submit")) {
             const steer = std.mem.indexOf(u8, params, "\"mode\":\"steer\"") != null;
             self.send(std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"event\":{{\"id\":\"{s}\"}}}}}}", .{ id, if (steer) "in-2" else "in-1" }) catch return);
+            if (steer and self.steer_turn) {
+                self.send(ev ++ "{\"type\":\"input\",\"name\":\"consumed\",\"data\":{\"input_id\":\"in-2\"}}}}");
+                self.send(ev ++ "{\"type\":\"turn\",\"name\":\"start\",\"data\":{\"turn_id\":\"t2\"}}}}");
+                self.send(ev ++ "{\"type\":\"step\",\"name\":\"text\",\"data\":{\"turn_id\":\"t2\",\"request_id\":\"r2\",\"delta\":\" more\"}}}}");
+                self.send(ev ++ "{\"type\":\"turn\",\"name\":\"end\",\"data\":{\"turn_id\":\"t2\",\"status\":\"completed\"}}}}");
+                return;
+            }
             if (steer) {
                 // Dim consumes the steer into the running turn t1.
                 self.send(ev ++ "{\"type\":\"input\",\"name\":\"consumed\",\"data\":{\"input_id\":\"in-2\"}}}}");
@@ -1534,6 +1554,8 @@ const ScriptRecorder = struct {
     cards: std.ArrayList(u8) = .empty,
     asks: std.ArrayList(u8) = .empty,
     inbox: ?*dim_steer.Inbox = null,
+    /// Steer while the question card is open, else right after the text "Done".
+    steer_on_ask: bool = true,
 
     fn deinit(self: *ScriptRecorder) void {
         self.kinds.deinit(self.a);
@@ -1546,7 +1568,12 @@ const ScriptRecorder = struct {
         const self: *ScriptRecorder = @ptrCast(@alignCast(ctx));
         self.kinds.append(self.a, e.kind) catch {};
         switch (e.kind) {
-            .text_delta => self.text.appendSlice(self.a, e.text) catch {},
+            .text_delta => {
+                self.text.appendSlice(self.a, e.text) catch {};
+                if (!self.steer_on_ask and std.mem.eql(u8, e.text, "Done")) if (self.inbox) |box| {
+                    _ = box.push("one more thing");
+                };
+            },
             .plan_update, .event, .failed => {
                 const line = std.fmt.allocPrint(self.a, "{s}|{s}|{s}|{s}\n", .{ @tagName(e.kind), e.id, e.status, e.text }) catch return;
                 defer self.a.free(line);
@@ -1567,7 +1594,9 @@ const ScriptRecorder = struct {
         self.asks.appendSlice(self.a, line) catch {};
         if (std.mem.eql(u8, method, "item/tool/requestUserInput")) {
             // The user steers while the question card is open.
-            if (self.inbox) |box| _ = box.push("also check docs");
+            if (self.steer_on_ask) if (self.inbox) |box| {
+                _ = box.push("also check docs");
+            };
             return a.dupe(u8, "answer:{\"pick\":[\"B\",\"my own\"]}") catch null;
         }
         return a.dupe(u8, "accept") catch null;
@@ -1661,4 +1690,27 @@ test "dim /compact prompt compacts the session instead of starting a turn" {
     // Compaction runs without a submit and without an MCP lease.
     try std.testing.expect(std.mem.indexOf(u8, log, "session.submit") == null);
     try std.testing.expect(std.mem.indexOf(u8, log, "mcp_temporary") == null);
+}
+
+test "dim steer that Dim runs after the turn ended continues in a new turn" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var sv: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketpairFailed;
+    var fake: ScriptDim = .{ .fd = sv[1], .steer_turn = true };
+    const th = try std.Thread.spawn(.{}, ScriptDim.run, .{&fake});
+    var inbox: dim_steer.Inbox = .{ .a = a };
+    defer inbox.deinit();
+    var rec: ScriptRecorder = .{ .a = a, .inbox = &inbox, .steer_on_ask = false };
+    defer rec.deinit();
+    {
+        var client: Client = .{ .a = a, .conn = .{ .fd = sv[0] } };
+        defer client.deinit();
+        runWithClient(a, &client, .{ .prompt = "go", .model = "openai/gpt-5", .cwd = "/repo", .steer = &inbox }, .{ .ctx = &rec, .emit_fn = ScriptRecorder.emit }, .{ .ctx = &rec, .cancelled = ScriptRecorder.cancelled, .ask = ScriptRecorder.ask });
+    }
+    th.join();
+    _ = std.c.close(sv[1]);
+    try std.testing.expectEqualStrings("Done more", rec.text.items);
+    try std.testing.expectEqual(core.TurnEventKind.completed, rec.kinds.items[rec.kinds.items.len - 1]);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, fake.log[0..fake.log_len], "session.submit\n"));
 }

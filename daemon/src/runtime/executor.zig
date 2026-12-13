@@ -3279,7 +3279,8 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         }
         fn ask(p: *anyopaque, al: Allocator, method: []const u8, summary_json: []const u8) ?[]u8 {
             const c: *@This() = @ptrCast(@alignCast(p));
-            return promptRuntimeCardAlloc(al, c.daemon, c.spec, method, summary_json, 300);
+            // Go approvalTTL: question and approval cards expire after 10 minutes.
+            return promptRuntimeCardAlloc(al, c.daemon, c.spec, method, summary_json, 600);
         }
     };
     var ctx: Ctx = .{ .daemon = daemon, .spec = spec };
