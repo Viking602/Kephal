@@ -174,9 +174,6 @@ pub const Subsystems = struct {
         if (std.mem.eql(u8, method, "storage.stats")) {
             return try self.store.queryStorageStatsJsonAlloc();
         }
-        if (std.mem.eql(u8, method, "storage.maintain")) {
-            return try a.dupe(u8, "{\"db\":{},\"artifacts_deleted\":0,\"artifacts_freed_bytes\":0,\"auto_archived_threads\":0,\"native_sessions_evicted\":0,\"native_cache_freed_bytes\":0}");
-        }
         if (std.mem.eql(u8, method, "usage.stats")) {
             return try self.store.queryUsageStatsJsonAlloc();
         }

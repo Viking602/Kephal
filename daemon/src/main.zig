@@ -225,6 +225,8 @@ pub fn main(init: std.process.Init) !void {
         const subs = try router.Subsystems.init(a, version, data_dir, self_exe, &d.store);
         defer subs.deinit();
         subs.attach(d);
+        const storage_bg = try @import("core/rpc/storage.zig").Background.start(a, d);
+        defer storage_bg.stop(a);
         if (exit_with_parent) try cli.args.exitWithParent(data_dir);
         try d.serve(&listener);
         return;
