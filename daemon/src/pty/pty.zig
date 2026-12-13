@@ -1569,6 +1569,21 @@ pub const PtyManager = struct {
         return try a.dupe(u8, block_id);
     }
 
+    /// Replace the display title of a CLI tab. Returns false when the tab is gone.
+    pub fn setCliTabTitle(self: *PtyManager, block_id: []const u8, title: []const u8) !bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        for (self.cli_tabs.items) |tab| {
+            if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
+            const copy = try self.allocator.dupe(u8, title);
+            self.allocator.free(tab.title);
+            tab.title = copy;
+            return true;
+        }
+        return false;
+    }
+
     pub fn focusCliTab(self: *PtyManager, block_id: []const u8) bool {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
