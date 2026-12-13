@@ -136,6 +136,50 @@ fn detectMagpie(ctx: *const rpc.Ctx) ![]u8 {
     return magpie.statusJsonAlloc(ctx.a, st);
 }
 
+// -- Magpie auto-sync triggers (Go App.syncLocalMagpie) ----------------------
+
+/// Go autoMagpieSync: on in the daemon, off in tests so that a test never probes
+/// the Magpie gateway of the host. Tests that cover the trigger turn it on.
+pub var auto_sync_enabled: bool = !@import("builtin").is_test;
+/// A non-forced sync is skipped this soon after the last one (Go
+/// localMagpieAutoSyncCooldown).
+const auto_sync_cooldown_ms: i64 = 15_000;
+var g_last_auto_sync_ms = std.atomic.Value(i64).init(0);
+
+/// Detects the local Magpie gateway and merges its models into settings (Go
+/// App.syncLocalMagpie). Runs without actor_mu. True when settings changed.
+pub fn syncLocalMagpie(d: *Daemon, force: bool) bool {
+    if (!auto_sync_enabled or std.mem.eql(u8, d.data_dir, ":memory:")) return false;
+    const now = nowMs();
+    const last = g_last_auto_sync_ms.load(.acquire);
+    if (!force and last != 0 and now - last < auto_sync_cooldown_ms) return false;
+    g_last_auto_sync_ms.store(now, .release);
+    var arena = std.heap.ArenaAllocator.init(d.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const local = magpie.resolveLocalConfig(ar, "") catch return false;
+    const st = magpie.probe(ar, local.base_url, local.source, local.config_found, "", null, 1_500);
+    return syncMagpieSettings(d, ar, st);
+}
+
+/// Go probeRuntimes: a forced probe of all runtimes, or of one runtime that can
+/// use a Magpie provider, syncs first.
+pub fn syncOnForcedProbe(d: *Daemon, runtime: []const u8) bool {
+    if (runtime.len > 0 and !magpie_sync.isMagpieAgent(runtime)) return false;
+    return syncLocalMagpie(d, true);
+}
+
+/// Go WarmProbes: one sync in the background after the daemon starts. The
+/// caller joins the thread before the daemon is freed.
+pub fn startStartupSync(d: *Daemon) ?std.Thread {
+    if (!auto_sync_enabled) return null;
+    return std.Thread.spawn(.{}, startupSyncMain, .{d}) catch null;
+}
+
+fn startupSyncMain(d: *Daemon) void {
+    _ = syncLocalMagpie(d, false);
+}
+
 /// Merges the detection result into settings and saves them through settings.save.
 fn syncMagpieSettings(d: *Daemon, ar: Allocator, st: magpie.Status) bool {
     if (!st.running or st.models.len == 0) return false;

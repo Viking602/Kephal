@@ -2067,6 +2067,8 @@ pub const Daemon = struct {
             const params = try shared.protocol.parse(P, a, if (params_json.len == 0 or std.mem.eql(u8, params_json, "null")) "{}" else params_json);
             defer params.deinit();
             const only = std.mem.trim(u8, params.value.Runtime, " \t\r\n");
+            // Go probeRuntimes: a forced probe syncs the local Magpie gateway first.
+            if (params.value.Force) _ = @import("rpc/providers.zig").syncOnForcedProbe(self, only);
             return .{ .codec = .json, .body = try self.probeRuntimes(only, params.value.CachedOnly and !params.value.Force, params.value.Force) };
         }
         if (std.mem.eql(u8, method, "tool.list_agents")) {
