@@ -417,3 +417,37 @@ test "downloads: a new download is saved to the downloads folder and cancel chan
     try std.testing.expectError(error.DownloadNotFound, h.call("browser.download_action", "{\"id\":\"8\",\"action\":\"cancel_download\"}"));
     try std.testing.expectError(error.UnknownDownloadAction, h.call("browser.download_action", "{\"id\":\"7\",\"action\":\"explode\"}"));
 }
+
+test "browser.visible sends only the visible tabs to the engine and hides the others (Go SetVisibleTabs)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const dir = try tmpDataDir(a);
+    defer removeDataDir(a, dir);
+    var h = try Harness.init(a, dir);
+    var fe: ?*FakeEngine = null;
+    defer {
+        h.deinit();
+        if (fe) |f| f.stop();
+    }
+    fe = try FakeEngine.start(a, &h.subs.browser);
+    const f = fe.?;
+    try f.expectLine(&.{ "\"type\":\"hello\"", "\"role\":\"control\"" });
+    try h.expectCall("browser.open", "{\"thread_id\":\"t1\",\"url\":\"https://example.com/a\"}", &.{"\"tab_id\":1"});
+    try h.expectCall("browser.open", "{\"thread_id\":\"t1\",\"url\":\"https://example.com/b\"}", &.{"\"tab_id\":2"});
+    // Before the GUI reports, every tab is visible.
+    try f.expectLine(&.{"\"type\":\"set_visible_tabs\",\"tab_ids\":[1,2]"});
+    try h.expectCall("browser.visible", "{\"tab_ids\":[2]}", &.{"true"});
+    try f.expectLine(&.{"\"type\":\"set_visible_tabs\",\"tab_ids\":[2]"});
+    try h.waitReply("browser.status", status_t1, "\"tab_id\":1,\"url\":\"https://example.com/a\"", false);
+    const st = try h.call("browser.status", status_t1);
+    defer a.free(st);
+    try std.testing.expect(std.mem.indexOf(u8, st, "\"phase\":\"hidden\"") != null);
+    // A new tab keeps the reported set; a tab that becomes visible is active.
+    try h.expectCall("browser.visible", "{\"tab_ids\":[1,2]}", &.{"true"});
+    try f.expectLine(&.{"\"type\":\"set_visible_tabs\",\"tab_ids\":[1,2]"});
+    const st2 = try h.call("browser.status", status_t1);
+    defer a.free(st2);
+    try std.testing.expect(std.mem.indexOf(u8, st2, "\"phase\":\"hidden\"") == null);
+    try h.expectCall("browser.visible", "{}", &.{"true"});
+    try f.expectLine(&.{"\"type\":\"set_visible_tabs\",\"tab_ids\":[]"});
+}
