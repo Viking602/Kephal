@@ -327,16 +327,11 @@ const Host = struct {
                 // of sleeping a full vsync period before starting the modal transition.
                 h.immediate_followup = true;
             }
-            // After Frame 1 is on screen, warm up modal/glass pipelines, Settings icons/glyphs,
-            // and async OS font enumeration, then persist caches so future cold starts AND
-            // first-time Settings opens have near-zero latency.
+            // Keep GPU work on demand so event handling can resume after the
+            // first present. The exit path saves all pipelines used this session.
             if (!h.warmed_up and h.frame_start != 0 and d.config.persist) {
                 h.warmed_up = true;
                 d.warmupSettingsUi();
-                if (d.c.renderer) |r| {
-                    r.warmupEffects() catch {};
-                    r.savePipelineCache(std.heap.c_allocator, d.io, d.config.dir);
-                }
                 d.c.text.fonts.saveFallbackCache(d.io, d.config.dir);
             }
             // A deferred present can retry without consuming pending layout or input.

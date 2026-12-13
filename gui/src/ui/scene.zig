@@ -1182,11 +1182,16 @@ pub const Scene = struct {
             // stage slide, chat reveal, sheet enter) so GPU shaders skip the 4-loop 16x
             // supersampled localCoverage path and use fast_ui / fast_grad / transparentCenter,
             // while preserving transform0/transform1 on recorded Scene.items.
+            // Only lower thin fills translated by a UI pose. Explicit local
+            // geometry (class 1), e.g. diagram strokes, needs supersampling
+            // even when a particular segment happens to be horizontal.
+            const simple_fill = it.classes != 1 and i.params[0] == 0 and i.params[1] == 0 and i.border[3] == 0 and
+                (i.params[2] == 0 or i.params[2] == 4);
             if (b.effect_id == 0 and i.transform0[3] != 0 and
                 i.transform0[0] == 1 and i.transform0[1] == 0 and
                 i.transform1[0] == 0 and i.transform1[1] == 1 and
                 i.transform2[0] == 0 and i.transform2[1] == 0 and i.transform2[2] == 0 and
-                i.rect[2] >= 2 and i.rect[3] >= 2)
+                (simple_fill or (i.rect[2] >= 2 and i.rect[3] >= 2)))
             {
                 const tx = i.transform0[2];
                 const ty = i.transform1[2];
@@ -1758,6 +1763,38 @@ test "translated rounded content skips intermediate masks only inside opaque anc
         if (j == 0) try std.testing.expectEqual(0, r.resources.canvases.count());
         try expectWholePixels(&s, r, reference);
     }
+}
+
+test "translated hairlines move their fill and gradient together while strokes keep local coverage" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 128, 64, 1);
+    defer r.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var s = Scene.init(a, 128, 64, @splat(0));
+    defer s.deinit();
+    try s.box(.{ 4, 6, 1, 35 }, 0, @splat(1));
+    try s.gradient(.{ 8, 12, 90, 0.75 }, 0.375, false, .{ 8, 12, 98, 12 }, &.{
+        .{ .at = 0, .color = .{ 1, 0, 0, 1 } },
+        .{ .at = 1, .color = .{ 0, 0, 1, 1 } },
+    });
+    try s.border(.{ 8, 24, 90, 1 }, 0, @splat(0), @splat(1), @splat(0.5), true);
+    s.applyPoseAndOpacity(0, 0, 0.25, 3.5, 1, 1, 0, 0, 0.75);
+    try s.box(.{ -0.7, -0.7, 90, 1.4 }, 0.7, @splat(1));
+    s.transformLast(.{ 1, 0, 8 }, .{ 0, 1, 42 });
+    const list = try s.compile(r, arena.allocator(), s.items.items, true, null);
+    try std.testing.expectEqual(4, list.instance_count);
+    const inst: [*]align(1) const vk.Instance = @ptrCast(list.instances.?);
+    try std.testing.expectEqual(Rect{ 4.25, 9.5, 1, 35 }, inst[0].rect);
+    try std.testing.expectEqual(Rect{ 8.25, 15.5, 90, 0.75 }, inst[1].rect);
+    try std.testing.expectEqual(Vec4{ 8.25, 15.5, 98.25, 15.5 }, inst[1].grad);
+    for (inst[0..2]) |i| {
+        try std.testing.expectEqual(0, i.transform0[3]);
+        try std.testing.expectEqual(0.75, i.params[3]);
+    }
+    try std.testing.expect(inst[2].transform0[3] != 0);
+    try std.testing.expect(inst[3].transform0[3] != 0);
+    try std.testing.expect(s.items.items[1].i.transform0[3] != 0);
 }
 
 test "fractional translation preserves rounded clips, shadows, dashed outlines and opacity" {

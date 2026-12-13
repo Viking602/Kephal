@@ -19,6 +19,32 @@ const List = renderer.VkDrawList;
 const Box = renderer.VkScissor;
 const Backdrop = renderer.VkBackdrop;
 
+test "opening a renderer leaves optional passes and effect variants uncompiled" {
+    const r = try R.open(null, 64, 64, 1);
+    defer r.close();
+    const s = &r.shaders;
+    try std.testing.expect(!s.cache_dirty);
+    try std.testing.expect(s.down_pipe == null and s.blur_pipe == null and s.blit_pipe == null);
+    try std.testing.expect(s.down_comp_pipe == null and s.blur_fused_pipe == null);
+    const blit = try s.getPass(.blit);
+    try std.testing.expect(blit != null and s.cache_dirty);
+    try std.testing.expectEqual(blit, try s.getPass(.blit));
+    try std.testing.expect(s.blur_pipe == null and s.blur_fused_pipe == null);
+
+    // Use a non-default id to ensure shader selection follows the registered kind.
+    try s.register(41, 1, &.{});
+    const fast = try s.getFastEffect(41);
+    try std.testing.expect(fast != null);
+    try std.testing.expectEqual(fast, try s.getFastEffect(41));
+    try std.testing.expect(s.effect_modules.get(41).?.module == null);
+    try std.testing.expectEqual(0, s.effects.count());
+    const masked = try s.getEffect(41, false, false);
+    try std.testing.expect(masked != null);
+    try std.testing.expectEqual(masked, try s.getEffect(41, false, false));
+    try std.testing.expectEqual(1, s.effects.count());
+    try std.testing.expectEqual(fast, try s.getFastEffect(41));
+}
+
 test "two accumulated 1080p swapchain regions share one transfer and incremental present list" {
     const vk = @import("vulkan");
     const w = 1920;

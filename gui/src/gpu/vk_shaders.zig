@@ -65,9 +65,14 @@ pub const Shaders = struct {
     fast_grad_pipe: [3]vk.VkPipeline = @splat(null),
     fast_shadow_pipe: vk.VkPipeline = null,
     standard: std.AutoHashMapUnmanaged(PipeKey, vk.VkPipeline) = .empty,
-    effect_modules: std.AutoHashMapUnmanaged(u64, vk.VkShaderModule) = .empty,
+    effect_modules: std.AutoHashMapUnmanaged(u64, Effect) = .empty,
     effects: std.AutoHashMapUnmanaged(EffectKey, vk.VkPipeline) = .empty,
-    fast_effects: std.AutoHashMapUnmanaged(u64, vk.VkPipeline) = .empty,
+
+    const Effect = struct {
+        kind: u32,
+        module: vk.VkShaderModule = null,
+        fast: vk.VkPipeline = null,
+    };
 
     pub fn init(device: *ext.Device, extra: ext.Extra, initial_cache: ?[]const u8) !Shaders {
         var s: Shaders = .{ .device = device, .extra = extra };
@@ -113,42 +118,30 @@ pub const Shaders = struct {
         s.fast_fs = try s.module(embedded("fast_ui.frag"));
         s.fast_grad_fs = try s.module(embedded("fast_grad"));
         s.fast_shadow_fs = try s.module(embedded("fast_shadow"));
-        const vs = try s.module(embedded("pass_vertex"));
-        defer device.d.vkDestroyShaderModule(device.handle, vs, null);
-        inline for (.{ "down", "blur" }, .{ &s.down_pipe, &s.blur_pipe }) |name, dest| {
-            const fs = try s.module(embedded(name));
-            defer device.d.vkDestroyShaderModule(device.handle, fs, null);
-            dest.* = try s.pipelineWithFormat(vs, fs, s.pass_layout, .none, null, rgba_format, 15);
-        }
-        {
-            const fs = try s.module(embedded("blit"));
-            defer device.d.vkDestroyShaderModule(device.handle, fs, null);
-            s.blit_pipe = try s.pipelineWithFormat(vs, fs, s.pass_layout, .none, null, format, 15);
-        }
-        inline for (.{ "down.comp", "blur_fused.comp" }, .{ &s.down_comp_pipe, &s.blur_fused_pipe }) |name, dest| {
-            const cs = try s.module(embedded(name));
-            defer device.d.vkDestroyShaderModule(device.handle, cs, null);
-            dest.* = try s.computePipeline(cs, s.compute_layout);
-        }
         return s;
     }
 
-    /// Pre-warm built-in Liquid Glass lens, backdrop blur, and the multi-class
-    /// modal/overlay standard pipeline after Frame 1 so Frame 1 never blocks on
-    /// unused shaders while opening Settings for the first time has 0ms shader stall.
-    pub fn warmupEffects(s: *Shaders) !void {
-        try s.register(1, 1, &.{});
-        try s.register(2, 2, &.{});
-        _ = try s.get(.{ .classes = 1, .continuous = false, .mode = .over });
-        for ([_]u32{ 4, 8, 16 }) |base| {
-            _ = try s.get(.{ .classes = translatedClass(base), .continuous = false, .mode = .over });
-        }
-        _ = try s.getMask(false);
-        _ = try s.getFastUi(.over);
-        _ = try s.getFastUi(.none);
-        _ = try s.getFastGrad(.over);
-        _ = try s.getFastGrad(.none);
-        _ = try s.getFastShadow();
+    // A frame uses either compute or graphics for each backdrop pass. Compile
+    // only the paths we actually record, and keep their handles for later frames.
+    pub fn getPass(s: *Shaders, comptime pass: enum { down, blur, blit, down_comp, blur_fused }) !vk.VkPipeline {
+        const slot = &@field(s, @tagName(pass) ++ "_pipe");
+        if (slot.*) |p| return p;
+        const d = s.device;
+        slot.* = switch (pass) {
+            .down_comp, .blur_fused => blk: {
+                const cs = try s.module(embedded(if (pass == .down_comp) "down.comp" else "blur_fused.comp"));
+                defer d.d.vkDestroyShaderModule(d.handle, cs, null);
+                break :blk try s.computePipeline(cs, s.compute_layout);
+            },
+            .down, .blur, .blit => blk: {
+                const vs = try s.module(embedded("pass_vertex"));
+                defer d.d.vkDestroyShaderModule(d.handle, vs, null);
+                const fs = try s.module(embedded(@tagName(pass)));
+                defer d.d.vkDestroyShaderModule(d.handle, fs, null);
+                break :blk try s.pipelineWithFormat(vs, fs, s.pass_layout, .none, null, if (pass == .blit) format else rgba_format, 15);
+            },
+        };
+        return slot.*;
     }
 
     pub fn exportCache(s: *const Shaders, a: std.mem.Allocator) ![]u8 {
@@ -245,43 +238,30 @@ pub const Shaders = struct {
         if (id == 0 or kind > 2) return error.InvalidEffect;
         if (s.effect_modules.contains(id)) return;
         try s.effect_modules.ensureUnusedCapacity(alloc, 1);
-        try s.effects.ensureUnusedCapacity(alloc, 1);
-        const custom = if (kind == 0) try alloc.alignedAlloc(u8, .@"4", bytes.len) else null;
-        defer if (custom) |copy| alloc.free(copy);
-        const code = switch (kind) {
-            0 => blk: {
-                @memcpy(custom.?, bytes);
-                break :blk custom.?;
-            },
-            1 => embedded("glass"),
-            else => embedded("blur_effect"),
-        };
-        const fs = try s.module(code);
-        errdefer s.device.d.vkDestroyShaderModule(s.device.handle, fs, null);
-        // Effects use SpecId 0 (kTransformed) and SpecId 1 (kContinuous); default them
-        // to 0 so Vulkan drivers dead-code-eliminate the 4-loop supersampler & squircle paths.
-        const default_spec: [8]u32 = @splat(0);
-        const p = try s.pipeline(s.vs, fs, s.main_layout, .over, &default_spec);
-        errdefer s.device.d.vkDestroyPipeline(s.device.handle, p, null);
-        // For built-in glass (kind=1) and backdrop blur (kind=2), also compile the
-        // ultra-lean hardware-bilinear 1-tap shader for non-transformed standard lenses.
-        if (kind == 1 or kind == 2) {
-            try s.fast_effects.ensureUnusedCapacity(alloc, 1);
-            const fast_fs = try s.module(if (kind == 1) embedded("glass_fast") else embedded("blur_effect_fast"));
-            defer s.device.d.vkDestroyShaderModule(s.device.handle, fast_fs, null);
-            const fast_p = try s.pipeline(s.vs, fast_fs, s.main_layout, .over, null);
-            s.fast_effects.putAssumeCapacity(id, fast_p);
+        var effect = Effect{ .kind = kind };
+        // Consume caller-owned code now. Built-in code is embedded and can wait
+        // until a draw needs the full variant (masked or transformed lenses).
+        if (kind == 0) {
+            const copy = try alloc.alignedAlloc(u8, .@"4", bytes.len);
+            defer alloc.free(copy);
+            @memcpy(copy, bytes);
+            effect.module = try s.module(copy);
         }
-        s.effect_modules.putAssumeCapacity(id, fs);
-        s.effects.putAssumeCapacity(.{ .id = id, .continuous = false, .transformed = false }, p);
+        s.effect_modules.putAssumeCapacity(id, effect);
     }
 
-    pub fn getFastEffect(s: *Shaders, id: u64) ?vk.VkPipeline {
-        return s.fast_effects.get(id);
+    pub fn getFastEffect(s: *Shaders, id: u64) !vk.VkPipeline {
+        const effect = s.effect_modules.getPtr(id) orelse return error.UnknownEffect;
+        if (effect.kind == 0) return null;
+        if (effect.fast) |p| return p;
+        const fs = try s.module(if (effect.kind == 1) embedded("glass_fast") else embedded("blur_effect_fast"));
+        defer s.device.d.vkDestroyShaderModule(s.device.handle, fs, null);
+        effect.fast = try s.pipeline(s.vs, fs, s.main_layout, .over, null);
+        return effect.fast;
     }
 
     pub fn getFastUi(s: *Shaders, mode: BlendMode) !vk.VkPipeline {
-        const idx: usize = @intFromEnum(mode);
+        const idx: usize = @backingInt(mode);
         if (s.fast_ui_pipe[idx]) |p| return p;
         const p = try s.pipeline(s.fast_vs, s.fast_fs, s.main_layout, mode, null);
         s.fast_ui_pipe[idx] = p;
@@ -289,7 +269,7 @@ pub const Shaders = struct {
     }
 
     pub fn getFastGrad(s: *Shaders, mode: BlendMode) !vk.VkPipeline {
-        const idx: usize = @intFromEnum(mode);
+        const idx: usize = @backingInt(mode);
         if (s.fast_grad_pipe[idx]) |p| return p;
         const p = try s.pipeline(s.vs, s.fast_grad_fs, s.main_layout, mode, null);
         s.fast_grad_pipe[idx] = p;
@@ -306,7 +286,11 @@ pub const Shaders = struct {
     pub fn getEffect(s: *Shaders, id: u64, continuous: bool, transformed: bool) !vk.VkPipeline {
         const key = EffectKey{ .id = id, .continuous = continuous, .transformed = transformed };
         if (s.effects.get(key)) |p| return p;
-        const fs = s.effect_modules.get(id) orelse return error.UnknownEffect;
+        const effect = s.effect_modules.getPtr(id) orelse return error.UnknownEffect;
+        if (effect.module == null) {
+            effect.module = try s.module(if (effect.kind == 1) embedded("glass") else embedded("blur_effect"));
+        }
+        const fs = effect.module;
         try s.effects.ensureUnusedCapacity(alloc, 1);
         const spec = [8]u32{ @intFromBool(transformed), @intFromBool(continuous), 0, 0, 0, 0, 0, 0 };
         const p = try s.pipeline(s.vs, fs, s.main_layout, .over, &spec);
@@ -420,17 +404,20 @@ pub const Shaders = struct {
 
     pub fn deinit(s: *Shaders) void {
         const d = s.device;
-        inline for (.{ &s.effects, &s.standard, &s.fast_effects }) |map| {
+        inline for (.{ &s.effects, &s.standard }) |map| {
             var iter = map.valueIterator();
             while (iter.next()) |p| d.d.vkDestroyPipeline(d.handle, p.*, null);
             map.deinit(alloc);
         }
         var mods = s.effect_modules.valueIterator();
-        while (mods.next()) |m| d.d.vkDestroyShaderModule(d.handle, m.*, null);
+        while (mods.next()) |effect| {
+            if (effect.fast != null) d.d.vkDestroyPipeline(d.handle, effect.fast, null);
+            if (effect.module != null) d.d.vkDestroyShaderModule(d.handle, effect.module, null);
+        }
         s.effect_modules.deinit(alloc);
         for ([_]vk.VkPipeline{
-            s.down_pipe,         s.blur_pipe,         s.blit_pipe,        s.down_comp_pipe,   s.blur_fused_pipe,
-            s.mask_pipe[0],      s.mask_pipe[1],      s.fast_ui_pipe[0],  s.fast_ui_pipe[1],  s.fast_ui_pipe[2],
+            s.down_pipe,         s.blur_pipe,         s.blit_pipe,         s.down_comp_pipe,   s.blur_fused_pipe,
+            s.mask_pipe[0],      s.mask_pipe[1],      s.fast_ui_pipe[0],   s.fast_ui_pipe[1],  s.fast_ui_pipe[2],
             s.fast_grad_pipe[0], s.fast_grad_pipe[1], s.fast_grad_pipe[2], s.fast_shadow_pipe,
         }) |p| {
             if (p != null) d.d.vkDestroyPipeline(d.handle, p, null);
