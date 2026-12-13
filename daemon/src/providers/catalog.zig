@@ -1,0 +1,924 @@
+//! Provider model catalogs for providers.fetch_models and providers.test_connection.
+//! Port of Go FetchProviderModels, TestProviderConnection and parseFetchedModels
+//! (internal/app/model_providers.go, adcd38f). The functions only read remote
+//! catalogs; they never change settings.
+const std = @import("std");
+const http = @import("../net/http.zig");
+const Allocator = std.mem.Allocator;
+
+pub const user_agent = "Kephal/1.0";
+pub const request_timeout_ms: u32 = 12_000;
+const max_body_bytes: usize = 4 << 20;
+const max_pages: usize = 50;
+
+pub const Api = enum { openai_responses, openai_completions, google, anthropic, magpie, multi };
+
+fn anyEql(s: []const u8, opts: []const []const u8) bool {
+    for (opts) |o| if (std.mem.eql(u8, s, o)) return true;
+    return false;
+}
+
+pub fn normalizeApi(raw: []const u8) Api {
+    var buf: [64]u8 = undefined;
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (t.len > buf.len) return .openai_completions;
+    const low = std.ascii.lowerString(&buf, t);
+    if (anyEql(low, &.{ "openai-responses", "responses" })) return .openai_responses;
+    if (anyEql(low, &.{ "google", "gemini", "google-generative-ai" })) return .google;
+    if (anyEql(low, &.{ "anthropic", "anthropic-messages", "claude" })) return .anthropic;
+    if (anyEql(low, &.{ "magpie", "magpie-gateway" })) return .magpie;
+    if (anyEql(low, &.{ "multi", "multi-protocol", "opencode-go", "opencode_go", "opencode" })) return .multi;
+    return .openai_completions;
+}
+
+// ── URL helpers ─────────────────────────────────────────────────────────────
+
+/// A split http(s) URL. All slices point into the input.
+pub const Url = struct {
+    scheme: []const u8,
+    /// "scheme://host[:port]"
+    origin: []const u8,
+    /// Host without the port.
+    host: []const u8,
+    /// Path without query and fragment; "" or starts with "/".
+    path: []const u8,
+
+    pub fn parse(raw: []const u8) ?Url {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        const sep = std.mem.indexOf(u8, s, "://") orelse return null;
+        const scheme = s[0..sep];
+        if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return null;
+        const rest = s[sep + 3 ..];
+        const auth_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+        var authority = rest[0..auth_end];
+        if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority = authority[at + 1 ..];
+        if (authority.len == 0) return null;
+        var host = authority;
+        if (host[0] == '[') {
+            const close = std.mem.indexOfScalar(u8, host, ']') orelse return null;
+            host = host[1..close];
+        } else if (std.mem.lastIndexOfScalar(u8, host, ':')) |colon| host = host[0..colon];
+        if (host.len == 0) return null;
+        const after = rest[auth_end..];
+        const path_end = std.mem.indexOfAny(u8, after, "?#") orelse after.len;
+        return .{
+            .scheme = scheme,
+            .origin = s[0 .. sep + 3 + auth_end],
+            .host = host,
+            .path = after[0..path_end],
+        };
+    }
+};
+
+fn trimSlashes(s: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, s, "/");
+}
+
+fn endsWithFold(s: []const u8, suffix: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(s, suffix);
+}
+
+fn hostIs(host: []const u8, name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(host, name);
+}
+
+fn hostUnder(host: []const u8, domain: []const u8) bool {
+    if (hostIs(host, domain)) return true;
+    return host.len > domain.len + 1 and host[host.len - domain.len - 1] == '.' and endsWithFold(host, domain);
+}
+
+/// Go domain.NormalizeAnthropicSDKBaseURL: strip "/v1/messages", "/messages" or "/v1".
+pub fn anthropicSdkRoot(path: []const u8) []const u8 {
+    const p = trimSlashes(path);
+    for ([_][]const u8{ "/v1/messages", "/messages", "/v1" }) |suf| {
+        if (endsWithFold(p, suf)) return trimSlashes(p[0 .. p.len - suf.len]);
+    }
+    return p;
+}
+
+/// Go domain.MagpieBaseRootURL: strip a trailing "/v1beta" or "/v1".
+pub fn magpieRoot(raw: []const u8) []const u8 {
+    const p = trimSlashes(std.mem.trim(u8, raw, " \t\r\n"));
+    for ([_][]const u8{ "/v1beta", "/v1" }) |suf| {
+        if (endsWithFold(p, suf)) return trimSlashes(p[0 .. p.len - suf.len]);
+    }
+    return p;
+}
+
+pub fn isOpenCodeGoPath(path: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(path, "/inference/go") or std.ascii.startsWithIgnoreCase(path, "/zen/go");
+}
+
+pub fn isOpenCodeHost(host: []const u8) bool {
+    return hostUnder(host, "opencode.ai");
+}
+
+/// Go domain.OpenCodeGoRootURL for a path: strip protocol suffixes, map "/zen/go" to "/inference/go".
+pub fn openCodeGoRootAlloc(a: Allocator, raw: []const u8) ![]u8 {
+    var u = trimSlashes(std.mem.trim(u8, raw, " \t\r\n"));
+    for ([_][]const u8{
+        "/openai/v1/chat/completions", "/openai/v1/responses", "/openai/v1/models", "/openai/v1", "/openai",
+        "/anthropic/v1/messages",      "/anthropic/v1/models", "/anthropic/v1",     "/anthropic",
+        "/google/v1beta/models",       "/google/v1beta",       "/google",           "/v1/chat/completions",
+        "/v1/responses",               "/v1/messages",         "/v1/models",        "/v1beta",
+        "/v1",
+    }) |suf| {
+        if (endsWithFold(u, suf)) {
+            u = trimSlashes(u[0 .. u.len - suf.len]);
+            break;
+        }
+    }
+    if (endsWithFold(u, "/zen/go")) return std.fmt.allocPrint(a, "{s}/inference/go", .{u[0 .. u.len - "/zen/go".len]});
+    return a.dupe(u8, u);
+}
+
+/// The OpenAI-compatible base URL of a multi-protocol provider (Go DeriveMultiProtocolURLs).
+fn multiOpenAiBaseAlloc(a: Allocator, u: Url) ![]u8 {
+    const h = u.host;
+    const o = u.origin;
+    if (hostIs(h, "api.deepseek.com") or hostIs(h, "api.minimaxi.com") or hostIs(h, "api.minimax.io") or
+        hostIs(h, "api.siliconflow.cn") or hostIs(h, "api.siliconflow.com"))
+        return std.fmt.allocPrint(a, "{s}/v1", .{o});
+    if (hostIs(h, "openrouter.ai") or hostIs(h, "www.openrouter.ai")) return std.fmt.allocPrint(a, "{s}/api/v1", .{o});
+    if (hostIs(h, "open.bigmodel.cn") or hostIs(h, "api.z.ai")) {
+        const coding = std.ascii.findIgnoreCase(u.path, "/coding") != null;
+        return std.fmt.allocPrint(a, "{s}{s}", .{ o, if (coding) "/api/coding/paas/v4" else "/api/paas/v4" });
+    }
+    if ((hostIs(h, "api.kimi.com") or hostIs(h, "api.kimi.ai")) and std.ascii.findIgnoreCase(u.path, "/coding") != null)
+        return std.fmt.allocPrint(a, "{s}/coding/v1", .{o});
+    if (hostIs(h, "dashscope.aliyuncs.com") or hostUnder(h, "dashscope.aliyuncs.com") or hostUnder(h, "maas.aliyuncs.com"))
+        return std.fmt.allocPrint(a, "{s}/compatible-mode/v1", .{o});
+    // Generic relay (New API / One API): OpenAI at <root>/v1.
+    var root = magpieRoot(u.path);
+    if (endsWithFold(root, "/anthropic")) root = trimSlashes(root[0 .. root.len - "/anthropic".len]);
+    return std.fmt.allocPrint(a, "{s}{s}/v1", .{ o, root });
+}
+
+/// Resolves an environment reference ($NAME, braced $NAME, or env:NAME) to its
+/// value. Any other text is the literal key.
+pub fn resolveKeyRefAlloc(a: Allocator, raw: []const u8) ![]u8 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    var name: ?[]const u8 = null;
+    if (std.mem.startsWith(u8, s, "$")) name = std.mem.trim(u8, s[1..], "{}");
+    if (std.ascii.startsWithIgnoreCase(s, "env:")) name = std.mem.trim(u8, s[4..], " \t");
+    const n = name orelse return a.dupe(u8, s);
+    if (n.len == 0 or n.len > 255) return a.dupe(u8, "");
+    var buf: [256]u8 = undefined;
+    @memcpy(buf[0..n.len], n);
+    buf[n.len] = 0;
+    const v = std.c.getenv(@ptrCast(&buf)) orelse return a.dupe(u8, "");
+    return a.dupe(u8, std.mem.trim(u8, std.mem.span(v), " \t\r\n"));
+}
+
+/// Go domain.ResolveMagpieAuthToken for the Kephal client itself.
+pub fn magpieToken(key: []const u8) []const u8 {
+    const k = std.mem.trim(u8, key, " \t\r\n");
+    if (k.len > 0 and !std.ascii.eqlIgnoreCase(k, "magpie")) return k;
+    return "magpie-kephal";
+}
+
+fn appendQueryParam(a: Allocator, url: []const u8, key: []const u8, value: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, url);
+    try out.append(a, if (std.mem.indexOfScalar(u8, url, '?') == null) '?' else '&');
+    try out.appendSlice(a, key);
+    try out.append(a, '=');
+    for (value) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == '~') {
+            try out.append(a, ch);
+        } else {
+            try out.print(a, "%{X:0>2}", .{ch});
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+// ── Model inference (Go domain) ─────────────────────────────────────────────
+
+fn containsAny(low: []const u8, kws: []const []const u8) bool {
+    for (kws) |k| if (std.mem.indexOf(u8, low, k) != null) return true;
+    return false;
+}
+
+pub fn inferReasoning(low: []const u8) bool {
+    if (low.len == 0) return false;
+    return containsAny(low, &.{
+        "gpt-5",          "gpt-6",         "o1",              "o3",             "o4",              "codex",         "reasoner",
+        "deepseek-r1",    "deepseek-v4",   "r1-",             "thinking",       "qwq",             "qwen3",         "qwen-3",
+        "qwen4",          "qwen-4",        "claude-3-7",      "claude-3.7",     "claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
+        "claude-opus-5",  "claude-sonnet-5", "claude-haiku-5", "gemini-2.5",    "gemini-3",        "gemini-4",      "grok-3-mini",
+        "grok-4",         "glm-4.7",       "glm-5",           "kimi-k2",        "kimi-k3",         "kimi-for-coding", "minimax-m2",
+        "minimax-m1",     "minimax-m3",    "minimax-m4",      "mimo-v2",
+    });
+}
+
+pub fn inferVision(low: []const u8) bool {
+    if (low.len == 0) return false;
+    return containsAny(low, &.{
+        "gpt-4o",  "gpt-4.1", "gpt-5",  "gpt-6",         "o3",     "o4",  "codex", "claude-", "sonnet",  "opus",
+        "haiku",   "gemini-", "grok-4", "grok-2-vision", "vision", "-vl", "vl-",   "pixtral", "llama-4", "llama4",
+        "glm-4v",  "glm-4.5v", "kimi-vl", "qvq",         "doubao-1-5-vision",
+    });
+}
+
+pub fn inferMaxOutput(low: []const u8) i64 {
+    if (containsAny(low, &.{ "gemini-2.5", "gemini-3", "gemini-4" })) return 65_536;
+    if (containsAny(low, &.{ "gpt-5", "gpt-6", "codex", "o3", "o4" })) return 32_768;
+    if (containsAny(low, &.{ "claude-opus-4", "claude-sonnet-4", "claude-opus-5", "claude-sonnet-5" })) return 32_768;
+    if (containsAny(low, &.{ "claude-3-7", "claude-3.7", "claude-haiku-4" })) return 16_384;
+    if (containsAny(low, &.{"kimi"})) return 32_768;
+    if (containsAny(low, &.{ "deepseek-reasoner", "deepseek-r1", "glm-4.7", "glm-5", "minimax", "grok-4" })) return 16_384;
+    if (containsAny(low, &.{ "deepseek-chat", "gpt-4o", "gpt-4.1", "qwen", "mistral", "llama" })) return 8_192;
+    return 0;
+}
+
+/// Go domain.InferModelContextWindow("pi", id).
+pub fn inferContextWindow(low: []const u8) i64 {
+    if (std.mem.indexOf(u8, low, "[1m]") != null or std.mem.endsWith(u8, low, "-1m") or std.mem.indexOf(u8, low, "1m-context") != null) return 1_000_000;
+    if (containsAny(low, &.{ "gemini", "orchestrator" })) return 1_000_000;
+    if (containsAny(low, &.{"claude"}) or anyEql(low, &.{ "opus", "sonnet", "haiku", "fable" })) return 200_000;
+    if (containsAny(low, &.{ "gpt-6", "gpt-5.4", "gpt-5.3" })) return 400_000;
+    if (containsAny(low, &.{ "gpt-5", "codex" })) return 272_000;
+    if (std.mem.startsWith(u8, low, "o1") or std.mem.startsWith(u8, low, "o3") or std.mem.startsWith(u8, low, "o4")) return 200_000;
+    if (containsAny(low, &.{ "deepseek", "qwen", "kimi", "glm", "minimax" })) return 128_000;
+    return 200_000;
+}
+
+fn isNonChatUtility(low: []const u8) bool {
+    return containsAny(low, &.{
+        "embedding", "embed-", "whisper", "tts-", "dall-e", "gpt-image", "moderation", "rerank", "babbage", "davinci",
+        "transcribe", "realtime", "audio-preview",
+    });
+}
+
+fn isNonChatType(raw: []const u8) bool {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    for ([_][]const u8{ "embedding", "embeddings", "decision", "audio", "image", "moderation", "rerank" }) |k| {
+        if (std.ascii.eqlIgnoreCase(t, k)) return true;
+    }
+    return false;
+}
+
+const effort_order = [_][]const u8{ "low", "medium", "high", "xhigh", "max" };
+
+/// Valid effort levels, deduplicated, in canonical order.
+fn normalizeEfforts(a: Allocator, raw: []const []const u8) ![]const []const u8 {
+    var have: [effort_order.len]bool = @splat(false);
+    var any = false;
+    for (raw) |item| {
+        const t = std.mem.trim(u8, item, " \t\r\n");
+        for (effort_order, 0..) |e, i| if (std.ascii.eqlIgnoreCase(t, e)) {
+            have[i] = true;
+            any = true;
+        };
+    }
+    if (!any) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (effort_order, 0..) |e, i| if (have[i]) try out.append(a, e);
+    return out.toOwnedSlice(a);
+}
+
+/// "" (inherit), "default" (standard), "fast" or "ultrafast".
+fn normalizeTier(raw: []const u8) []const u8 {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "fast") or std.ascii.eqlIgnoreCase(t, "priority")) return "fast";
+    if (std.ascii.eqlIgnoreCase(t, "ultrafast")) return "ultrafast";
+    if (std.ascii.eqlIgnoreCase(t, "default") or std.ascii.eqlIgnoreCase(t, "standard")) return "default";
+    return "";
+}
+
+// ── Catalog entries ─────────────────────────────────────────────────────────
+
+pub const ServiceTierOption = struct {
+    tier: []const u8,
+    name: []const u8,
+    description: []const u8 = "",
+};
+
+/// The CustomModelEntry JSON shape (gui/src/app/protocol.zig).
+pub const Entry = struct {
+    id: []const u8,
+    name: []const u8,
+    enabled: bool = true,
+    reasoning: bool = false,
+    efforts: ?[]const []const u8 = null,
+    service_tiers: ?[]const ServiceTierOption = null,
+    default_service_tier: []const u8 = "",
+    context_window: i64 = 0,
+    max_tokens: i64 = 0,
+    input_images: bool = false,
+    tool_calling: ?bool = null,
+    owned_by: []const u8 = "",
+    is_group: bool = false,
+    native_endpoints: ?[]const []const u8 = null,
+
+    pub fn isRoutingGroup(e: Entry) bool {
+        if (e.is_group) return true;
+        if (std.ascii.startsWithIgnoreCase(e.id, "group/") or std.ascii.startsWithIgnoreCase(e.id, "auto/")) return true;
+        return std.ascii.eqlIgnoreCase(std.mem.trim(u8, e.owned_by, " \t"), "group");
+    }
+};
+
+const Draft = struct {
+    id: []const u8,
+    name: []const u8 = "",
+    efforts: []const []const u8 = &.{},
+    service_tiers: []const ServiceTierOption = &.{},
+    default_service_tier: []const u8 = "",
+    context_window: i64 = 0,
+    max_tokens: i64 = 0,
+    owned_by: []const u8 = "",
+    is_group: bool = false,
+    native_endpoints: []const []const u8 = &.{},
+    reasoning: ?bool = null,
+    vision: ?bool = null,
+    tools: ?bool = null,
+};
+
+pub const Collector = struct {
+    ar: Allocator,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+    all: std.ArrayList(Entry) = .empty,
+    filtered: std.ArrayList(Entry) = .empty,
+
+    fn add(self: *Collector, d: Draft) !void {
+        const id = std.mem.trim(u8, d.id, " \t\r\n");
+        if (id.len == 0) return;
+        const low = try std.ascii.allocLowerString(self.ar, id);
+        if (self.seen.contains(low)) return;
+        try self.seen.put(self.ar, low, {});
+        const efforts = try normalizeEfforts(self.ar, d.efforts);
+        const name = std.mem.trim(u8, d.name, " \t\r\n");
+        var e: Entry = .{
+            .id = id,
+            .name = if (name.len > 0) name else id,
+            .context_window = if (d.context_window > 0) d.context_window else inferContextWindow(low),
+            .max_tokens = if (d.max_tokens > 0) d.max_tokens else inferMaxOutput(low),
+            .efforts = if (efforts.len > 0) efforts else null,
+            .service_tiers = if (d.service_tiers.len > 0) d.service_tiers else null,
+            .default_service_tier = d.default_service_tier,
+            .reasoning = (d.reasoning orelse inferReasoning(low)) or efforts.len > 0,
+            .input_images = d.vision orelse inferVision(low),
+            .tool_calling = d.tools,
+            .owned_by = std.mem.trim(u8, d.owned_by, " \t\r\n"),
+            .is_group = d.is_group,
+            .native_endpoints = if (d.native_endpoints.len > 0) d.native_endpoints else null,
+        };
+        e.is_group = e.isRoutingGroup();
+        try self.all.append(self.ar, e);
+        if (!isNonChatUtility(low)) try self.filtered.append(self.ar, e);
+    }
+};
+
+// JSON value helpers. A missing or wrong-typed field reads as empty.
+fn obj(v: ?std.json.Value) ?std.json.ObjectMap {
+    const x = v orelse return null;
+    return if (x == .object) x.object else null;
+}
+fn str(o: std.json.ObjectMap, key: []const u8) []const u8 {
+    const v = o.get(key) orelse return "";
+    return if (v == .string) std.mem.trim(u8, v.string, " \t\r\n") else "";
+}
+fn int(o: ?std.json.ObjectMap, key: []const u8) i64 {
+    const m = o orelse return 0;
+    const v = m.get(key) orelse return 0;
+    return switch (v) {
+        .integer => |i| i,
+        .float => |f| if (f > 0 and f < 1e15) @intFromFloat(f) else 0,
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch 0,
+        else => 0,
+    };
+}
+fn boolOpt(o: ?std.json.ObjectMap, key: []const u8) ?bool {
+    const m = o orelse return null;
+    const v = m.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+fn strList(ar: Allocator, o: ?std.json.ObjectMap, key: []const u8) ![]const []const u8 {
+    const m = o orelse return &.{};
+    const v = m.get(key) orelse return &.{};
+    if (v != .array) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (v.array.items) |it| if (it == .string) {
+        const t = std.mem.trim(u8, it.string, " \t\r\n");
+        if (t.len > 0) try out.append(ar, t);
+    };
+    return out.toOwnedSlice(ar);
+}
+fn containsFold(list: []const []const u8, target: []const u8) bool {
+    for (list) |s| if (std.ascii.eqlIgnoreCase(s, target)) return true;
+    return false;
+}
+fn hasImage(list: []const []const u8) bool {
+    for (list) |s| if (std.ascii.eqlIgnoreCase(s, "image") or std.ascii.startsWithIgnoreCase(s, "image/")) return true;
+    return false;
+}
+
+/// Go flexibleCapability: a bool, or an object with supported/enabled and effort(s).
+const Capability = struct { supported: ?bool = null, efforts: []const []const u8 = &.{} };
+fn capability(ar: Allocator, caps: ?std.json.ObjectMap, key: []const u8) !?Capability {
+    const m = caps orelse return null;
+    const v = m.get(key) orelse return null;
+    switch (v) {
+        .bool => |b| return .{ .supported = b },
+        .object => |o| {
+            var c: Capability = .{ .supported = boolOpt(o, "supported") orelse boolOpt(o, "enabled") };
+            c.efforts = try strList(ar, o, "effort");
+            if (c.efforts.len == 0) c.efforts = try strList(ar, o, "efforts");
+            return c;
+        },
+        else => return null,
+    }
+}
+
+fn capSupported(ar: Allocator, caps: ?std.json.ObjectMap, key: []const u8) !?bool {
+    const c = (try capability(ar, caps, key)) orelse return null;
+    return c.supported;
+}
+
+fn wireEndpoint(raw: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (containsFold(&.{ "messages", "anthropic-messages", "anthropic_messages", "/v1/messages" }, t)) return "/v1/messages";
+    if (containsFold(&.{ "responses", "openai-responses", "/v1/responses" }, t)) return "/v1/responses";
+    if (containsFold(&.{ "chat-completions", "openai-completions", "/v1/chat/completions" }, t)) return "/v1/chat/completions";
+    if (containsFold(&.{ "generate-content", "interactions", "google-generative-ai", "/v1beta/generatecontent" }, t)) return "/v1beta/generatecontent";
+    return null;
+}
+
+fn strLess(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.order(u8, x, y) == .lt;
+}
+
+fn addTier(ar: Allocator, list: *std.ArrayList(ServiceTierOption), raw_id: []const u8, tier_name: []const u8, desc: []const u8) !void {
+    const t = normalizeTier(raw_id);
+    if (t.len == 0 or std.mem.eql(u8, t, "default")) return;
+    for (list.items) |x| if (std.mem.eql(u8, x.tier, t)) return;
+    var nm = std.mem.trim(u8, tier_name, " \t\r\n");
+    if (nm.len == 0) nm = if (std.mem.eql(u8, t, "fast")) "Fast" else "Ultrafast";
+    try list.append(ar, .{ .tier = t, .name = nm, .description = std.mem.trim(u8, desc, " \t\r\n") });
+}
+
+fn parseDataModel(ar: Allocator, c: *Collector, m: std.json.ObjectMap) !void {
+    const kind = str(m, "kind");
+    if (kind.len > 0 and !std.ascii.eqlIgnoreCase(kind, "chat")) return;
+    if (isNonChatType(str(m, "type"))) return;
+    var name = str(m, "magpie_label");
+    if (name.len == 0) name = str(m, "display_name");
+    if (name.len == 0) name = str(m, "name");
+    const limit = obj(m.get("limit"));
+    const top = obj(m.get("top_provider"));
+    const caps = obj(m.get("capabilities"));
+    var ctx_win = int(m, "context_window");
+    if (ctx_win <= 0) ctx_win = int(m, "context_length");
+    if (ctx_win <= 0) ctx_win = int(m, "max_input_tokens");
+    if (ctx_win <= 0) ctx_win = int(limit, "context");
+    if (ctx_win <= 0) ctx_win = int(top, "context_length");
+    var max_tok = int(m, "max_output_tokens");
+    if (max_tok <= 0) max_tok = int(m, "max_tokens");
+    if (max_tok <= 0) max_tok = int(limit, "output");
+    if (max_tok <= 0) max_tok = int(top, "max_completion_tokens");
+
+    var raw_efforts = try strList(ar, m, "reasoning_levels");
+    if (raw_efforts.len == 0) if (m.get("supported_reasoning_levels")) |lv| if (lv == .array) {
+        var tmp: std.ArrayList([]const u8) = .empty;
+        for (lv.array.items) |it| if (it == .object) {
+            const e = str(it.object, "effort");
+            if (e.len > 0) try tmp.append(ar, e);
+        };
+        raw_efforts = try tmp.toOwnedSlice(ar);
+    };
+    const reason_cap = try capability(ar, caps, "reasoning");
+    if (raw_efforts.len == 0) if (reason_cap) |rc| {
+        raw_efforts = rc.efforts;
+    };
+    const efforts = try normalizeEfforts(ar, raw_efforts);
+    const params = try strList(ar, m, "supported_parameters");
+
+    var reasoning: ?bool = null;
+    if (boolOpt(m, "reasoning")) |r| {
+        reasoning = r or efforts.len > 0;
+    } else if (boolOpt(m, "supports_reasoning")) |r| {
+        reasoning = r or efforts.len > 0;
+    } else if (reason_cap != null and reason_cap.?.supported != null) {
+        reasoning = reason_cap.?.supported.? or efforts.len > 0;
+    } else if (containsFold(params, "reasoning") or containsFold(params, "include_reasoning") or efforts.len > 0) {
+        reasoning = true;
+    }
+
+    var vision: ?bool = null;
+    const modal_in = try strList(ar, obj(m.get("modalities")), "input");
+    const arch_in = try strList(ar, obj(m.get("architecture")), "input_modalities");
+    if (modal_in.len > 0) {
+        vision = hasImage(modal_in);
+    } else if (arch_in.len > 0) {
+        vision = hasImage(arch_in);
+    } else if (boolOpt(m, "supports_vision")) |v| {
+        vision = v;
+    } else if (try capSupported(ar, caps, "vision")) |v| {
+        vision = v;
+    }
+
+    var tools: ?bool = null;
+    if (boolOpt(m, "supports_function_calling")) |t| {
+        tools = t;
+    } else if (try capSupported(ar, caps, "tools")) |t| {
+        tools = t;
+    } else if (try capSupported(ar, caps, "function_calling")) |t| {
+        tools = t;
+    } else if (params.len > 0) {
+        tools = containsFold(params, "tools") or containsFold(params, "tool_choice");
+    }
+
+    var tiers: std.ArrayList(ServiceTierOption) = .empty;
+    const st_v = m.get("service_tiers");
+    if (st_v != null and st_v.? == .array and st_v.?.array.items.len > 0) {
+        for (st_v.?.array.items) |it| if (it == .object) try addTier(ar, &tiers, str(it.object, "id"), str(it.object, "name"), str(it.object, "description"));
+    } else {
+        for (try strList(ar, m, "additional_speed_tiers")) |t| try addTier(ar, &tiers, t, "", "");
+    }
+    var def_tier: []const u8 = "";
+    if (tiers.items.len > 0) {
+        try tiers.insert(ar, 0, .{ .tier = "default", .name = "Standard" });
+        const nd = normalizeTier(str(m, "default_service_tier"));
+        if (nd.len > 0) for (tiers.items) |x| if (std.mem.eql(u8, x.tier, nd)) {
+            def_tier = nd;
+            break;
+        };
+    }
+
+    const id = str(m, "id");
+    const label = str(m, "magpie_label");
+    const is_group = std.ascii.startsWithIgnoreCase(id, "group/") or std.ascii.startsWithIgnoreCase(id, "auto/") or
+        std.ascii.eqlIgnoreCase(str(m, "owned_by"), "group") or endsWithFold(label, "routing group");
+
+    var eps = try strList(ar, m, "native_endpoints");
+    const rec = str(m, "recommended_api");
+    const api_obj = obj(m.get("api"));
+    if (eps.len == 0 and (rec.len > 0 or (api_obj != null and api_obj.?.count() > 0))) {
+        var list: std.ArrayList([]const u8) = .empty;
+        var keys: std.ArrayList([]const u8) = .empty;
+        if (rec.len > 0) try keys.append(ar, rec);
+        if (api_obj) |ao| {
+            const start = keys.items.len;
+            var it = ao.iterator();
+            while (it.next()) |kv| try keys.append(ar, kv.key_ptr.*);
+            std.mem.sort([]const u8, keys.items[start..], {}, strLess);
+        }
+        for (keys.items) |k| if (wireEndpoint(k)) |ep| {
+            if (!containsFold(list.items, ep)) try list.append(ar, ep);
+        };
+        eps = try list.toOwnedSlice(ar);
+    }
+
+    try c.add(.{
+        .id = id,
+        .name = name,
+        .efforts = efforts,
+        .service_tiers = try tiers.toOwnedSlice(ar),
+        .default_service_tier = def_tier,
+        .context_window = ctx_win,
+        .max_tokens = max_tok,
+        .owned_by = str(m, "owned_by"),
+        .is_group = is_group,
+        .native_endpoints = eps,
+        .reasoning = reasoning,
+        .vision = vision,
+        .tools = tools,
+    });
+}
+
+/// One /models page into the collector.
+pub fn parsePage(ar: Allocator, c: *Collector, api: Api, body: []const u8) !void {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, ar, body, .{}) catch
+        return if (api == .google) error.InvalidGeminiModels else error.InvalidModels;
+    if (root != .object) return if (api == .google) error.InvalidGeminiModels else error.InvalidModels;
+    if (api == .google) {
+        const models = root.object.get("models") orelse return;
+        if (models != .array) return;
+        for (models.array.items) |it| {
+            if (it != .object) continue;
+            const methods = try strList(ar, it.object, "supportedGenerationMethods");
+            if (methods.len > 0 and !containsFold(methods, "generateContent")) continue;
+            var id = str(it.object, "name");
+            if (std.mem.startsWith(u8, id, "models/")) id = id["models/".len..];
+            try c.add(.{
+                .id = id,
+                .name = str(it.object, "displayName"),
+                .context_window = int(it.object, "inputTokenLimit"),
+                .max_tokens = int(it.object, "outputTokenLimit"),
+                .owned_by = "google",
+            });
+        }
+        return;
+    }
+    const data = root.object.get("data");
+    if (data != null and data.? == .array and data.?.array.items.len > 0) {
+        for (data.?.array.items) |it| if (it == .object) try parseDataModel(ar, c, it.object);
+        return;
+    }
+    const models = root.object.get("models") orelse return;
+    if (models != .array) return;
+    for (models.array.items) |it| {
+        if (it != .object) continue;
+        var id = str(it.object, "id");
+        if (id.len == 0) id = str(it.object, "name");
+        try c.add(.{ .id = id, .name = str(it.object, "name") });
+    }
+}
+
+const Cursor = struct { key: []const u8, value: []const u8 };
+
+/// The pagination cursor of a page: Anthropic has_more/last_id, Gemini nextPageToken.
+fn pageCursor(ar: Allocator, api: Api, body: []const u8) ?Cursor {
+    if (api != .anthropic and api != .google) return null;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, ar, body, .{}) catch return null;
+    if (root != .object) return null;
+    if (api == .anthropic) {
+        const more = boolOpt(root.object, "has_more") orelse false;
+        const last = str(root.object, "last_id");
+        if (more and last.len > 0) return .{ .key = "after_id", .value = last };
+        return null;
+    }
+    const tok = str(root.object, "nextPageToken");
+    if (tok.len > 0) return .{ .key = "pageToken", .value = tok };
+    return null;
+}
+
+/// Sorted, filtered models of a collector. Magpie lists routing groups first.
+pub fn finish(c: *Collector, api: Api) []Entry {
+    const list = if (c.filtered.items.len > 0) c.filtered.items else c.all.items;
+    const Sort = struct {
+        magpie: bool,
+        fn less(ctx: @This(), x: Entry, y: Entry) bool {
+            if (ctx.magpie) {
+                const gx = x.isRoutingGroup();
+                const gy = y.isRoutingGroup();
+                if (gx != gy) return gx;
+            }
+            return std.ascii.lessThanIgnoreCase(x.id, y.id);
+        }
+    };
+    std.mem.sort(Entry, list, Sort{ .magpie = api == .magpie }, Sort.less);
+    return list;
+}
+
+pub fn groupCount(list: []const Entry) i64 {
+    var n: i64 = 0;
+    for (list) |e| {
+        if (e.isRoutingGroup()) n += 1;
+    }
+    return n;
+}
+
+// ── fetch_models ────────────────────────────────────────────────────────────
+
+pub const FetchParams = struct {
+    provider_id: []const u8 = "",
+    api: []const u8 = "",
+    base_url: []const u8 = "",
+    auth_mode: []const u8 = "",
+    api_key: []const u8 = "",
+    headers: ?std.json.ArrayHashMap([]const u8) = null,
+};
+
+pub const FetchResult = struct {
+    models: []const Entry = &.{},
+    magpie_version: []const u8 = "",
+    group_count: i64 = 0,
+    err: []const u8 = "",
+    /// HTTP status of the failed request, 0 when there was none.
+    status: u16 = 0,
+};
+
+pub fn isOAuthMode(mode: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, mode, " \t\r\n"), "oauth");
+}
+
+fn hasHeaderFold(p: FetchParams, name: []const u8) bool {
+    const h = p.headers orelse return false;
+    var it = h.map.iterator();
+    while (it.next()) |kv| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, kv.key_ptr.*, " \t"), name)) return true;
+    return false;
+}
+
+fn fail(ar: Allocator, comptime fmt: []const u8, args: anytype) FetchResult {
+    return .{ .err = std.fmt.allocPrint(ar, fmt, args) catch "Out of memory." };
+}
+
+/// Lists the models of a provider. ar is an arena: the result lives in it.
+/// With auth_mode "oauth", api_key is the bearer access token.
+pub fn fetchModels(ar: Allocator, p: FetchParams) FetchResult {
+    return fetchModelsInner(ar, p) catch |e| switch (e) {
+        error.InvalidGeminiModels => .{ .err = "failed to parse Gemini models response" },
+        error.InvalidModels => .{ .err = "failed to parse models response" },
+        else => fail(ar, "request failed: {s}", .{@errorName(e)}),
+    };
+}
+
+fn fetchModelsInner(ar: Allocator, p: FetchParams) !FetchResult {
+    const base_url = trimSlashes(std.mem.trim(u8, p.base_url, " \t\r\n"));
+    if (base_url.len == 0) return .{ .err = "Base URL is required." };
+    const u = Url.parse(base_url) orelse return .{ .err = "Base URL must be a valid http:// or https:// URL." };
+    const api = normalizeApi(p.api);
+    const oauth = isOAuthMode(p.auth_mode);
+    var api_key: []const u8 = if (oauth) std.mem.trim(u8, p.api_key, " \t\r\n") else try resolveKeyRefAlloc(ar, p.api_key);
+
+    const base_path = trimSlashes(u.path);
+    var endpoint: []const u8 = try std.fmt.allocPrint(ar, "{s}{s}/models", .{ u.origin, base_path });
+    switch (api) {
+        .google => if (api_key.len > 0 and !oauth) {
+            endpoint = try appendQueryParam(ar, endpoint, "key", api_key);
+        },
+        .anthropic => endpoint = try std.fmt.allocPrint(ar, "{s}{s}/v1/models", .{ u.origin, anthropicSdkRoot(u.path) }),
+        .magpie => {
+            endpoint = try std.fmt.allocPrint(ar, "{s}{s}/v1/models", .{ u.origin, magpieRoot(u.path) });
+            api_key = magpieToken(api_key);
+        },
+        .multi => {
+            if (isOpenCodeGoPath(u.path)) {
+                endpoint = try std.fmt.allocPrint(ar, "{s}{s}/v1/models", .{ u.origin, try openCodeGoRootAlloc(ar, u.path) });
+            } else {
+                endpoint = try std.fmt.allocPrint(ar, "{s}/models", .{try multiOpenAiBaseAlloc(ar, u)});
+            }
+        },
+        .openai_responses, .openai_completions => {},
+    }
+
+    var c: Collector = .{ .ar = ar };
+    var seen_cursors: std.StringHashMapUnmanaged(void) = .empty;
+    var use_bearer = false;
+    var page_url = endpoint;
+    var pages: usize = 0;
+    while (pages < max_pages) : (pages += 1) {
+        var resp = try doRequest(ar, p, api, oauth, api_key, page_url, u, use_bearer);
+        // Anthropic-compatible gateways often want a Bearer key: retry once and keep the scheme.
+        if (api == .anthropic and api_key.len > 0 and !use_bearer and !oauth and (resp.status == 401 or resp.status == 403) and !hasHeaderFold(p, "Authorization")) {
+            if (doRequest(ar, p, api, oauth, api_key, page_url, u, true)) |next| {
+                if (next.status >= 200 and next.status < 300) {
+                    resp = next;
+                    use_bearer = true;
+                }
+            } else |_| {}
+        }
+        if (resp.status < 200 or resp.status >= 300) {
+            var msg = std.mem.trim(u8, resp.body, " \t\r\n");
+            if (msg.len > 220) msg = try std.fmt.allocPrint(ar, "{s}…", .{msg[0..220]});
+            var out = if (msg.len == 0) fail(ar, "HTTP {d}", .{resp.status}) else fail(ar, "HTTP {d}: {s}", .{ resp.status, msg });
+            out.status = resp.status;
+            return out;
+        }
+        try parsePage(ar, &c, api, resp.body);
+        const cur = pageCursor(ar, api, resp.body) orelse break;
+        if (seen_cursors.contains(cur.value)) return .{ .err = "The provider returned an invalid model pagination cursor." };
+        try seen_cursors.put(ar, cur.value, {});
+        page_url = try appendQueryParam(ar, endpoint, cur.key, cur.value);
+    }
+
+    const list = finish(&c, api);
+    if (list.len == 0) {
+        if (api == .magpie) return .{ .err = "Magpie is reachable, but no models are currently enabled in Magpie." };
+        return .{ .err = "Endpoint returned no models." };
+    }
+    return .{ .models = list, .group_count = groupCount(list) };
+}
+
+const Resp = struct { status: u16, body: []const u8 };
+
+fn doRequest(ar: Allocator, p: FetchParams, api: Api, oauth: bool, api_key: []const u8, url: []const u8, base: Url, bearer: bool) !Resp {
+    var headers: std.ArrayList(http.HeaderKV) = .empty;
+    try headers.append(ar, .{ .name = "Accept", .value = "application/json" });
+    if (isOpenCodeHost(base.host) or api == .magpie) try headers.append(ar, .{ .name = "User-Agent", .value = user_agent });
+    const auth = try std.fmt.allocPrint(ar, "Bearer {s}", .{api_key});
+    switch (api) {
+        .google => if (oauth and api_key.len > 0) try headers.append(ar, .{ .name = "Authorization", .value = auth }),
+        .anthropic => {
+            try headers.append(ar, .{ .name = "anthropic-version", .value = "2023-06-01" });
+            if (api_key.len > 0) {
+                if (oauth or bearer)
+                    try headers.append(ar, .{ .name = "Authorization", .value = auth })
+                else
+                    try headers.append(ar, .{ .name = "x-api-key", .value = api_key });
+            }
+        },
+        else => if (api_key.len > 0) try headers.append(ar, .{ .name = "Authorization", .value = auth }),
+    }
+    try appendCustomHeaders(ar, &headers, p.headers);
+    const r = try http.fetch(ar, .{
+        .url = url,
+        .headers = headers.items,
+        .timeout_ms = request_timeout_ms,
+        .max_body_bytes = max_body_bytes,
+    });
+    return .{ .status = r.status, .body = r.body };
+}
+
+/// Adds the user headers. A user header replaces a default header with the same name.
+pub fn appendCustomHeaders(ar: Allocator, headers: *std.ArrayList(http.HeaderKV), extra: ?std.json.ArrayHashMap([]const u8)) !void {
+    const h = extra orelse return;
+    var it = h.map.iterator();
+    while (it.next()) |kv| {
+        const k = std.mem.trim(u8, kv.key_ptr.*, " \t\r\n");
+        const v = std.mem.trim(u8, kv.value_ptr.*, " \t\r\n");
+        if (k.len == 0 or v.len == 0) continue;
+        var i: usize = 0;
+        while (i < headers.items.len) {
+            if (std.ascii.eqlIgnoreCase(headers.items[i].name, k)) _ = headers.orderedRemove(i) else i += 1;
+        }
+        try headers.append(ar, .{ .name = k, .value = v });
+    }
+}
+
+/// The providers.fetch_models reply.
+pub fn fetchResultJsonAlloc(a: Allocator, r: FetchResult) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{
+        .models = r.models,
+        .magpie_version = r.magpie_version,
+        .group_count = r.group_count,
+        .@"error" = r.err,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+// ── test_connection ─────────────────────────────────────────────────────────
+
+pub const TestResult = struct {
+    ok: bool = false,
+    latency_ms: i64 = 0,
+    model_count: i64 = 0,
+    group_count: i64 = 0,
+    version: []const u8 = "",
+    sample_model: []const u8 = "",
+    @"error": []const u8 = "",
+};
+
+pub fn testResultFromFetch(r: FetchResult, latency_ms: i64) TestResult {
+    if (r.err.len > 0) return .{ .latency_ms = latency_ms, .@"error" = r.err };
+    return .{
+        .ok = true,
+        .latency_ms = latency_ms,
+        .model_count = @intCast(r.models.len),
+        .group_count = r.group_count,
+        .version = r.magpie_version,
+        .sample_model = if (r.models.len > 0) r.models[0].id else "",
+    };
+}
+
+test "provider URL helpers follow the Go rules" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("/api", anthropicSdkRoot("/api/v1/messages/"));
+    try std.testing.expectEqualStrings("", anthropicSdkRoot("/v1"));
+    try std.testing.expectEqualStrings("/gw", magpieRoot("/gw/v1"));
+    const r1 = try openCodeGoRootAlloc(a, "/zen/go/v1/chat/completions");
+    defer a.free(r1);
+    try std.testing.expectEqualStrings("/inference/go", r1);
+    const u = Url.parse("https://user@api.deepseek.com:443/v1?x=1").?;
+    try std.testing.expectEqualStrings("api.deepseek.com", u.host);
+    try std.testing.expectEqualStrings("/v1", u.path);
+    const m = try multiOpenAiBaseAlloc(a, u);
+    defer a.free(m);
+    try std.testing.expectEqualStrings("https://user@api.deepseek.com:443/v1", m);
+    try std.testing.expect(Url.parse("ftp://x") == null);
+    try std.testing.expect(normalizeApi(" Claude ") == .anthropic);
+    try std.testing.expect(normalizeApi("opencode-go") == .multi);
+    try std.testing.expect(normalizeApi("whatever") == .openai_completions);
+}
+
+test "model parsing infers capabilities and filters utility models" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var c: Collector = .{ .ar = ar };
+    try parsePage(ar, &c, .openai_completions,
+        \\{"data":[
+        \\ {"id":"gpt-5.4","owned_by":"openai","supported_parameters":["tools","reasoning"],"reasoning_levels":["HIGH","low","bogus"],
+        \\  "service_tiers":[{"id":"priority","name":""}],"default_service_tier":"fast"},
+        \\ {"id":"text-embedding-3","owned_by":"openai"},
+        \\ {"id":"group/fast","owned_by":"group","kind":"chat","limit":{"context":1000,"output":10}},
+        \\ {"id":"img","type":"image"},
+        \\ {"id":"GPT-5.4"}
+        \\]}
+    );
+    try std.testing.expectEqual(@as(usize, 2), c.filtered.items.len);
+    const g = c.filtered.items[0];
+    try std.testing.expectEqualStrings("gpt-5.4", g.id);
+    try std.testing.expect(g.reasoning and g.input_images and g.tool_calling.?);
+    try std.testing.expectEqual(@as(usize, 2), g.efforts.?.len);
+    try std.testing.expectEqualStrings("low", g.efforts.?[0]);
+    try std.testing.expectEqual(@as(i64, 400_000), g.context_window);
+    try std.testing.expectEqualStrings("default", g.service_tiers.?[0].tier);
+    try std.testing.expectEqualStrings("Fast", g.service_tiers.?[1].name);
+    try std.testing.expectEqualStrings("fast", g.default_service_tier);
+    const grp = c.filtered.items[1];
+    try std.testing.expect(grp.is_group);
+    try std.testing.expectEqual(@as(i64, 1000), grp.context_window);
+    try std.testing.expectEqual(@as(i64, 10), grp.max_tokens);
+
+    var gc: Collector = .{ .ar = ar };
+    try parsePage(ar, &gc, .google,
+        \\{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini","supportedGenerationMethods":["generateContent"]},
+        \\ {"name":"models/embedding-001","supportedGenerationMethods":["embedContent"]}]}
+    );
+    try std.testing.expectEqual(@as(usize, 1), gc.all.items.len);
+    try std.testing.expectEqualStrings("gemini-2.5-pro", gc.all.items[0].id);
+    try std.testing.expectEqual(@as(i64, 65_536), gc.all.items[0].max_tokens);
+}
