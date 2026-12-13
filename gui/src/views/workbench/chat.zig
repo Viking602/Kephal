@@ -649,6 +649,31 @@ fn paintLaunch(f: *b.Frame, key: u64, e: b.p.Entry, bubble: b.R, first: usize, c
     if (!c.paused()) c.animate();
 }
 
+fn paintQueuedLaunch(f: *b.Frame, key: u64, run: b.p.Run, bubble: b.R, first: usize, clip: usize) void {
+    const c = f.c;
+    const launch = if (f.s.timeline.launch) |*l| l else return;
+    if (c.paused() or c.instant_transition or c.scheduler.reduce_motion or (launch.started == null and c.now - launch.submitted > 1.5)) {
+        f.s.timeline.launch = null;
+        return;
+    }
+    if (launch.entry) |id| {
+        if (key != id) return;
+    } else {
+        if (launch.project != b.keyId(0, f.project.ID) or (launch.thread != null and launch.thread.? != b.keyId(0, f.thread.ID)) or
+            launch.fingerprint != b.keyId(0, tools.trim(run.Input))) return;
+        launch.entry = key;
+        launch.started = c.now;
+    }
+    const age = c.now - launch.started.?;
+    const media = if (run.Attachments) |files| files.len != 0 else false;
+    const pose = bubbleLaunchPose(age, media, launch.origin, bubble.bottom()) orelse {
+        f.s.timeline.launch = null;
+        return;
+    };
+    c.scene.applyPoseAndOpacity(first, clip, 0, pose.offset * c.scale, pose.scale, pose.scale, (bubble.x + bubble.w * 0.92) * c.scale, bubble.bottom() * c.scale, pose.opacity);
+    if (!c.paused()) c.animate();
+}
+
 fn bubbleLaunchPose(age: f64, media: bool, origin: b.R, target_bottom: f32) ?struct { offset: f32, scale: f32, opacity: f32 } {
     const duration: f64 = 0.36;
     if (age >= duration) {
@@ -3408,6 +3433,9 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
     else
         18;
 
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+
     try c.scene.border(c.pixels(bubble), radius * c.scale, colors.fill, colors.border, @splat(1.15 * c.scale), true);
 
     var cy = bubble.y + top_pad;
@@ -3483,6 +3511,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
         if (hover_age >= 0.4) try w.tooltip(c, send_r, tip) else c.scheduleWake(0.4 - hover_age);
     }
     if (send_hit.clicked) {
+        recordLaunch(f, bubble, run.Input);
         try f.emit(.{ .promote_queued_run = promotion });
     }
     rx = send_r.x - 10;
@@ -3497,6 +3526,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
         });
     }
 
+    paintQueuedLaunch(f, rk, run, bubble, first_item, first_clip);
     return bubble_h + 4 + bar_h;
 }
 
