@@ -1,11 +1,14 @@
 //! `kephal history`: print the conversation of a thread from the daemon.
 //!
 //! Output is plain text, a key-marker table (--markers), JSON (--json) or a thread list (--list).
-//! The Go CLI opens a keyboard viewer on a TTY; this binary prints the plain transcript there too.
-//! The marker and line rules follow the Go viewer (internal/cli/history_viewer.go) at width 80.
+//! When stdin and stdout are terminals and no output flag is set, history_viewer.zig opens
+//! the keyboard viewer of the Go CLI.
+//! The marker and line rules follow the Go viewer (internal/cli/history_viewer.go)
+//! at the terminal width, or at width 80 when stdout is not a terminal.
 const std = @import("std");
 const cli = @import("registry.zig");
 const args = @import("args.zig");
+const tty_viewer = @import("history_viewer.zig");
 
 const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
@@ -36,7 +39,14 @@ const usage_text =
     \\  --markers   print the key-marker table
     \\  --plain     print the transcript as plain text
     \\  --json      print thread, entries, markers and approvals as JSON
-    \\  --top       accepted for compatibility; the transcript always prints from the start
+    \\  --top       open the terminal viewer at the first line (default: the latest message)
+    \\
+    \\Interactive keyboard navigation (TTY):
+    \\  j/k, Up/Down    Scroll line      Space/b, PgDn/PgUp  Scroll page
+    \\  g/G, Home/End   Top / Latest     ]/n, [/p            Next / Prev key message
+    \\  u/U             User message     e/E                 Error / Interrupted
+    \\  w/W             Waiting input    m / Tab             Key message picker
+    \\  ? / h           Help             q / Ctrl+C          Quit
 ;
 
 /// Go history_tty_*.go: 80 columns when the output is not a terminal.
@@ -81,6 +91,7 @@ fn cmdHistory(c: *args.Call) anyerror!u8 {
     }
     const approvals = try filterApprovals(arena, arrayField(hist.snapshot, "Approvals"), thread_id);
     var v = Viewer{ .a = arena, .thread = thread_value, .entries = hist.entries.items, .runs = arrayField(hist.snapshot, "Runs"), .approvals = approvals, .has_older = hist.has_older };
+    v.cw = tty_viewer.contentWidth(tty_viewer.outputSize().width);
     try v.build();
 
     if (p.has("--json")) {
@@ -96,7 +107,15 @@ fn cmdHistory(c: *args.Call) anyerror!u8 {
         try ctx.out.writeAll("\n");
         return args.exit_ok;
     }
-    if (p.has("--markers")) try v.renderMarkersTable(ctx.out) else try v.renderPlain(ctx.out);
+    if (p.has("--markers")) {
+        try v.renderMarkersTable(ctx.out);
+        return args.exit_ok;
+    }
+    if (!p.has("--plain") and tty_viewer.interactive()) {
+        try tty_viewer.run(ctx.out, &v, p.has("--top"));
+        return args.exit_ok;
+    }
+    try v.renderPlain(ctx.out);
     return args.exit_ok;
 }
 
@@ -115,7 +134,7 @@ fn callJson(ctx: *const cli.Ctx, arena: Allocator, method: []const u8, params: [
 
 // ── JSON helpers ──────────────────────────────────────────────────────
 
-fn str(v: Value, key: []const u8) []const u8 {
+pub fn str(v: Value, key: []const u8) []const u8 {
     if (v != .object) return "";
     const f = v.object.get(key) orelse return "";
     return if (f == .string) f.string else "";
@@ -143,7 +162,7 @@ fn arrayField(v: Value, key: []const u8) []Value {
     return if (f == .array) f.array.items else &.{};
 }
 
-fn firstNonEmpty(vals: []const []const u8) []const u8 {
+pub fn firstNonEmpty(vals: []const []const u8) []const u8 {
     for (vals) |s| {
         const t = std.mem.trim(u8, s, " \t\r\n");
         if (t.len > 0) return t;
@@ -283,7 +302,7 @@ fn approvalsArray(arena: Allocator, approvals: []Value) std.json.Array {
 
 // ── viewer layout (Go historyViewer.rebuildLayout) ────────────────────
 
-const MarkerKind = enum {
+pub const MarkerKind = enum {
     user,
     @"error",
     interrupted,
@@ -292,7 +311,7 @@ const MarkerKind = enum {
     fn name(k: MarkerKind) []const u8 {
         return @tagName(k);
     }
-    fn tag(k: MarkerKind) []const u8 {
+    pub fn tag(k: MarkerKind) []const u8 {
         return switch (k) {
             .user => "USER",
             .@"error" => "ERROR",
@@ -300,7 +319,7 @@ const MarkerKind = enum {
             .waiting => "WAIT",
         };
     }
-    fn label(k: MarkerKind) []const u8 {
+    pub fn label(k: MarkerKind) []const u8 {
         return switch (k) {
             .user => "User",
             .@"error" => "Error",
@@ -310,7 +329,7 @@ const MarkerKind = enum {
     }
 };
 
-const Marker = struct {
+pub const Marker = struct {
     index: usize,
     kind: MarkerKind,
     entry_id: []const u8,
@@ -333,7 +352,7 @@ const Marker = struct {
     }
 };
 
-const Viewer = struct {
+pub const Viewer = struct {
     a: Allocator,
     thread: Value,
     entries: []Value,
@@ -341,15 +360,20 @@ const Viewer = struct {
     approvals: []Value,
     has_older: bool,
     lines: std.ArrayList([]const u8) = .empty,
+    /// The same lines with ANSI colors (Go historyRenderedLine.ansi). history_viewer.zig draws them.
+    ansi: std.ArrayList([]const u8) = .empty,
     markers: std.ArrayList(Marker) = .empty,
-
     /// Go contentWidth: the width minus the scrollbar rail (3 columns) when width >= 54.
-    const cw = view_width - 3;
+    cw: usize = view_width - 3,
 
-    fn build(v: *Viewer) !void {
+    /// Go rebuildLayout. A second call replaces the lines and markers (history_viewer.zig calls it on resize).
+    pub fn build(v: *Viewer) !void {
         const a = v.a;
+        v.lines.clearRetainingCapacity();
+        v.ansi.clearRetainingCapacity();
+        v.markers.clearRetainingCapacity();
         if (v.has_older) {
-            try v.line("(earlier messages exist; rerun with larger --limit to load more)");
+            try v.line("(earlier messages exist; rerun with larger --limit to load more)", "2");
             try v.blank();
         }
         const pending = try pendingAsyncAsks(a, v.entries);
@@ -371,17 +395,17 @@ const Viewer = struct {
                 }
                 const hp = try splitHeadline(a, body, lbl);
                 const idx = try v.addMarker(.user, str(e, "ID"), hp.title, hp.prev, false);
-                try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] {s}", .{ MarkerKind.user.tag(), idx + 1, lbl }));
-                if (body.len > 0) try v.wrapped(body, "  ");
+                try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] {s}", .{ MarkerKind.user.tag(), idx + 1, lbl }), "1;36");
+                if (body.len > 0) try v.wrapped(body, "  ", "");
                 try v.blank();
             } else if (std.mem.eql(u8, kind, "assistant")) {
                 if (text.len == 0) continue;
-                try v.line(try std.fmt.allocPrint(a, "[{s}]", .{firstNonEmpty(&.{ str(e, "Title"), str(v.thread, "Runtime"), "Assistant" })}));
-                try v.wrapped(text, "  ");
+                try v.line(try std.fmt.allocPrint(a, "[{s}]", .{firstNonEmpty(&.{ str(e, "Title"), str(v.thread, "Runtime"), "Assistant" })}), "1;32");
+                try v.wrapped(text, "  ", "");
                 try v.blank();
             } else if (std.mem.eql(u8, kind, "reasoning")) {
                 if (text.len == 0) continue;
-                try v.line(try std.fmt.allocPrint(a, "[thinking] {s}", .{try truncateRunes(a, oneLine(text), @max(24, cw - 14))}));
+                try v.line(try std.fmt.allocPrint(a, "[thinking] {s}", .{try truncateRunes(a, oneLine(text), @max(24, v.cw -| 14))}), "2;35");
                 try v.blank();
             } else if (eqAny(kind, &.{ "tool", "command", "mcp", "file_change" })) {
                 const title = firstNonEmpty(&.{ str(e, "Title"), kind });
@@ -393,11 +417,11 @@ const Viewer = struct {
                     const detail = firstNonEmpty(&.{ str(e, "OutputTail"), str(e, "OutputHead"), str(e, "Text") });
                     const hp = try splitHeadline(a, firstNonEmpty(&.{try std.fmt.allocPrint(a, "{s}: {s}", .{ title, oneLine(detail) })}), title);
                     const idx = try v.addMarker(.@"error", str(e, "ID"), hp.title, hp.prev, false);
-                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Tool {s} ({s})", .{ MarkerKind.@"error".tag(), idx + 1, title, status }));
-                    if (detail.len > 0) try v.wrapped(try truncateRunes(a, detail, 240), "  ");
+                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Tool {s} ({s})", .{ MarkerKind.@"error".tag(), idx + 1, title, status }), "1;31");
+                    if (detail.len > 0) try v.wrapped(try truncateRunes(a, detail, 240), "  ", "2");
                     try v.blank();
                 } else {
-                    try v.line(try std.fmt.allocPrint(a, "· {s} ({s})", .{ title, status }));
+                    try v.line(try std.fmt.allocPrint(a, "· {s} ({s})", .{ title, status }), "2");
                 }
             } else if (std.mem.eql(u8, kind, "result")) {
                 const st = std.mem.trim(u8, str(e, "Status"), " ");
@@ -405,24 +429,24 @@ const Viewer = struct {
                 if (std.mem.eql(u8, st, "failed")) {
                     const hp = try splitHeadline(a, text, "Runtime error");
                     const idx = try v.addMarker(.@"error", str(e, "ID"), hp.title, hp.prev, false);
-                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Failed", .{ MarkerKind.@"error".tag(), idx + 1 }));
-                    if (text.len > 0) try v.wrapped(text, "  ");
+                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Failed", .{ MarkerKind.@"error".tag(), idx + 1 }), "1;31");
+                    if (text.len > 0) try v.wrapped(text, "  ", "31");
                     try v.blank();
                 } else if (eqAny(st, &.{ "interrupted", "cancelled", "needs_reconcile" })) {
                     const hp = try splitHeadline(a, text, st);
                     const idx = try v.addMarker(.interrupted, str(e, "ID"), hp.title, hp.prev, false);
-                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] {s}", .{ MarkerKind.interrupted.tag(), idx + 1, try std.ascii.allocUpperString(a, st) }));
-                    if (text.len > 0) try v.wrapped(text, "  ");
+                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] {s}", .{ MarkerKind.interrupted.tag(), idx + 1, try std.ascii.allocUpperString(a, st) }), "1;33");
+                    if (text.len > 0) try v.wrapped(text, "  ", "33");
                     try v.blank();
                 } else if (text.len > 0) {
-                    try v.line(try std.fmt.allocPrint(a, "[result] {s}", .{oneLine(text)}));
+                    try v.line(try std.fmt.allocPrint(a, "[result] {s}", .{oneLine(text)}), "2");
                     try v.blank();
                 }
             } else if (std.mem.eql(u8, kind, "error")) {
                 const hp = try splitHeadline(a, text, firstNonEmpty(&.{ str(e, "Title"), "Error" }));
                 const idx = try v.addMarker(.@"error", str(e, "ID"), hp.title, hp.prev, false);
-                try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Error", .{ MarkerKind.@"error".tag(), idx + 1 }));
-                if (text.len > 0) try v.wrapped(text, "  ");
+                try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Error", .{ MarkerKind.@"error".tag(), idx + 1 }), "1;31");
+                if (text.len > 0) try v.wrapped(text, "  ", "31");
                 try v.blank();
             } else if (eqAny(kind, &.{ "event", "diagnostic" })) {
                 const title_key = try std.ascii.allocLowerString(a, std.mem.trim(u8, str(e, "Title"), " \t"));
@@ -430,23 +454,23 @@ const Viewer = struct {
                     const ask = try asyncAskText(a, str(e, "Text"));
                     const is_pending = pending.contains(str(e, "ID"));
                     const idx = try v.addMarker(.waiting, str(e, "ID"), ask.title, ask.prev, is_pending);
-                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Waiting for input{s}", .{ MarkerKind.waiting.tag(), idx + 1, if (is_pending) " (pending)" else "" }));
-                    try v.wrapped(ask.title, "  ");
-                    if (ask.prev.len > 0) try v.wrapped(ask.prev, "  ");
+                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Waiting for input{s}", .{ MarkerKind.waiting.tag(), idx + 1, if (is_pending) " (pending)" else "" }), "1;35");
+                    try v.wrapped(ask.title, "  ", "");
+                    if (ask.prev.len > 0) try v.wrapped(ask.prev, "  ", "2");
                     try v.blank();
                 } else if (std.mem.eql(u8, title_key, "interrupt")) {
                     const msg = try eventMessage(a, str(e, "Text"));
                     const hp = try splitHeadline(a, msg, "Interrupted");
                     const idx = try v.addMarker(.interrupted, str(e, "ID"), hp.title, hp.prev, false);
-                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Interrupt", .{ MarkerKind.interrupted.tag(), idx + 1 }));
-                    if (msg.len > 0) try v.wrapped(msg, "  ");
+                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Interrupt", .{ MarkerKind.interrupted.tag(), idx + 1 }), "1;33");
+                    if (msg.len > 0) try v.wrapped(msg, "  ", "33");
                     try v.blank();
                 } else if (std.mem.eql(u8, title_key, "error") or std.ascii.eqlIgnoreCase(str(e, "Status"), "failed") or hardRateLimit(a, title_key, str(e, "Status"), str(e, "Text"))) {
                     const msg = try eventMessage(a, str(e, "Text"));
                     const hp = try splitHeadline(a, msg, firstNonEmpty(&.{ str(e, "Title"), "Runtime error" }));
                     const idx = try v.addMarker(.@"error", str(e, "ID"), hp.title, hp.prev, false);
-                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] {s}", .{ MarkerKind.@"error".tag(), idx + 1, firstNonEmpty(&.{ str(e, "Title"), "Error" }) }));
-                    if (msg.len > 0) try v.wrapped(msg, "  ");
+                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] {s}", .{ MarkerKind.@"error".tag(), idx + 1, firstNonEmpty(&.{ str(e, "Title"), "Error" }) }), "1;31");
+                    if (msg.len > 0) try v.wrapped(msg, "  ", "31");
                     try v.blank();
                 }
             }
@@ -459,9 +483,9 @@ const Viewer = struct {
             const hp = try splitHeadline(a, title, "Waiting for approval");
             const prev = firstNonEmpty(&.{ hp.prev, str(ap, "Detail") });
             const idx = try v.addMarker(.waiting, str(ap, "ID"), hp.title, prev, true);
-            try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Waiting for approval (pending)", .{ MarkerKind.waiting.tag(), idx + 1 }));
-            try v.wrapped(hp.title, "  ");
-            if (prev.len > 0) try v.wrapped(prev, "  ");
+            try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Waiting for approval (pending)", .{ MarkerKind.waiting.tag(), idx + 1 }), "1;35");
+            try v.wrapped(hp.title, "  ", "");
+            if (prev.len > 0) try v.wrapped(prev, "  ", "2");
             try v.blank();
         }
         // An interrupted or unreconciled last run without its own marker.
@@ -477,12 +501,15 @@ const Viewer = struct {
                 };
                 if (!has_int) {
                     const idx = try v.addMarker(.interrupted, last_run, "Run needs reconcile", "", true);
-                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Needs reconcile", .{ MarkerKind.interrupted.tag(), idx + 1 }));
+                    try v.line(try std.fmt.allocPrint(a, "[{s} #{d}] Needs reconcile", .{ MarkerKind.interrupted.tag(), idx + 1 }), "1;33");
                 }
             }
         }
-        while (v.lines.items.len > 1 and v.lines.items[v.lines.items.len - 1].len == 0) _ = v.lines.pop();
-        if (v.lines.items.len == 0) try v.line("(no messages in this conversation)");
+        while (v.lines.items.len > 1 and v.lines.items[v.lines.items.len - 1].len == 0) {
+            _ = v.lines.pop();
+            _ = v.ansi.pop();
+        }
+        if (v.lines.items.len == 0) try v.line("(no messages in this conversation)", "2");
     }
 
     fn addMarker(v: *Viewer, kind: MarkerKind, entry_id: []const u8, title: []const u8, prev: []const u8, pending: bool) !usize {
@@ -491,26 +518,36 @@ const Viewer = struct {
         return idx;
     }
 
-    fn line(v: *Viewer, text: []const u8) !void {
-        for (try wrapDisplay(v.a, text, cw)) |l| try v.lines.append(v.a, l);
+    /// Go appendStyledLine: wrap text at cw; ansi_code colors each non-empty row.
+    fn line(v: *Viewer, text: []const u8, ansi_code: []const u8) !void {
+        for (try wrapDisplay(v.a, text, v.cw)) |l| try v.push("", l, ansi_code);
     }
 
     fn blank(v: *Viewer) !void {
-        if (v.lines.items.len > 0 and v.lines.items[v.lines.items.len - 1].len != 0) try v.lines.append(v.a, "");
+        if (v.lines.items.len > 0 and v.lines.items[v.lines.items.len - 1].len != 0) try v.push("", "", "");
     }
 
-    fn wrapped(v: *Viewer, text: []const u8, indent: []const u8) !void {
-        const body_w = @max(8, cw - displayWidth(indent));
+    /// Go appendWrappedBlock: the indent stays uncolored.
+    fn wrapped(v: *Viewer, text: []const u8, indent: []const u8, ansi_code: []const u8) !void {
+        const body_w = @max(8, v.cw -| displayWidth(indent));
         const norm = try std.mem.replaceOwned(u8, v.a, text, "\r\n", "\n");
         var it = std.mem.splitScalar(u8, norm, '\n');
         while (it.next()) |raw| {
-            for (try wrapDisplay(v.a, raw, body_w)) |l| {
-                try v.lines.append(v.a, try std.mem.concat(v.a, u8, &.{ indent, l }));
-            }
+            for (try wrapDisplay(v.a, raw, body_w)) |l| try v.push(indent, l, ansi_code);
         }
     }
 
-    fn renderPlain(v: *Viewer, out: *std.Io.Writer) !void {
+    fn push(v: *Viewer, indent: []const u8, l: []const u8, ansi_code: []const u8) !void {
+        const plain = if (indent.len == 0) l else try std.mem.concat(v.a, u8, &.{ indent, l });
+        try v.lines.append(v.a, plain);
+        const styled = if (ansi_code.len > 0 and l.len > 0)
+            try std.fmt.allocPrint(v.a, "{s}\x1b[{s}m{s}\x1b[0m", .{ indent, ansi_code, l })
+        else
+            plain;
+        try v.ansi.append(v.a, styled);
+    }
+
+    pub fn renderPlain(v: *Viewer, out: *std.Io.Writer) !void {
         const title = firstNonEmpty(&.{ str(v.thread, "Title"), str(v.thread, "ID"), "Conversation" });
         try out.print("=== Kephal History: {s} ({d} lines, {d} key markers) ===\n\n", .{ title, v.lines.items.len, v.markers.items.len });
         for (v.lines.items) |l| {
@@ -645,7 +682,7 @@ fn truncateRunes(a: Allocator, s: []const u8, max_runes: usize) ![]const u8 {
 }
 
 /// Go runeDisplayWidth: 2 columns for East Asian wide and emoji ranges, 0 for controls.
-fn runeWidth(r: u21) usize {
+pub fn runeWidth(r: u21) usize {
     if (r == 0 or r < 0x20 or (r >= 0x7f and r < 0xa0)) return 0;
     if (r >= 0x0300 and r <= 0x036f) return 0;
     if (r >= 0x1100 and (r <= 0x115f or r == 0x2329 or r == 0x232a or
@@ -657,7 +694,7 @@ fn runeWidth(r: u21) usize {
     return 1;
 }
 
-fn displayWidth(s: []const u8) usize {
+pub fn displayWidth(s: []const u8) usize {
     const view = std.unicode.Utf8View.init(s) catch return s.len;
     var it = view.iterator();
     var w: usize = 0;
@@ -693,6 +730,10 @@ fn wrapDisplay(a: Allocator, text: []const u8, max_cols: usize) ![]const []const
     }
     try out.append(a, try cur.toOwnedSlice(a));
     return out.items;
+}
+
+test {
+    _ = tty_viewer;
 }
 
 test "history cli: wrap counts wide runes as two columns" {

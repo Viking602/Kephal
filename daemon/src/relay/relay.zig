@@ -1,19 +1,25 @@
-//! Complete E2EE Remote Relay Subsystem (bit-for-bit wire-compatible with `kephal-relay`):
-//! - RFC 9382 SPAKE2 over NIST P-256 using Zig `std.crypto.ecc.P256` (constant-time!)
-//! - Directional AES-256-GCM E2EE record cipher + HKDF-SHA256 key derivation (`E2EERecordVersion = 1`)
+//! E2EE Remote Relay primitives, wire-compatible with Go `internal/relay` (and `kephal-relay`):
+//! - RFC 9382 SPAKE2 over NIST P-256 (Go spake2.go: transcript, confirmation MACs, SAS)
+//! - Directional AES-256-GCM E2EE records + HKDF-SHA256 session keys (Go e2ee.go, `E2EERecordVersion = 1`)
 //! - RFC 6455 WebSocket frame encoder/decoder (text/binary/ping/pong/close + client mask)
-//! - VirtualStream & E2EE message multiplexer + QR Pairing URI & SVG via vendored `qrcodegen.c`
+//! - QR pairing URI & SVG via vendored `qrcodegen.c`
+//! The wire host, client, mux, pairing and peer store live in host.zig, client.zig, mux.zig,
+//! pairing.zig, e2ee.zig and peerstore.zig next to this file.
 const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const c_libs = @import("../c_libs.zig");
 const http = @import("../net/http.zig");
+const remote = @import("remote_client.zig");
+const client_mod = @import("client.zig");
+const pairing_mod = @import("pairing.zig");
 const Allocator = std.mem.Allocator;
 
 const P256 = std.crypto.ecc.P256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 
 // RFC 9382 official SPAKE2 P-256 generator points M and N (compressed SEC1)
 const spake2_m_sec1 = [33]u8{
@@ -27,122 +33,232 @@ const spake2_n_sec1 = [33]u8{
 
 pub const Spake2Side = enum { client, host };
 
-/// RFC 9382 SPAKE2 P-256 key agreement (constant-time, 0 external big-int deps).
+/// Context and identity strings of Go `relay.NewSpake2Session`.
+pub const spake2_context = "kephal-relay-pair-v1";
+pub const spake2_id_host = "kephal-host";
+pub const spake2_id_client = "kephal-client";
+
+/// Order n of the P-256 group.
+const p256_order: u384 = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551;
+
+/// Maps 48 uniform bytes to a scalar in [1, n-1], like Go `(x mod (n-1)) + 1`.
+fn scalarFrom48(raw: [48]u8) [32]u8 {
+    const x = std.mem.readInt(u384, &raw, .big);
+    const s: u256 = @intCast(x % (p256_order - 1) + 1);
+    var out: [32]u8 = undefined;
+    std.mem.writeInt(u256, &out, s, .big);
+    return out;
+}
+
+/// HKDF-SHA256 with the argument order of Go `hkdfSHA256(ikm, salt, info, len(out))`.
+pub fn hkdfSha256(out: []u8, ikm: []const u8, salt: []const u8, info: []const u8) void {
+    const prk = HkdfSha256.extract(salt, ikm);
+    HkdfSha256.expand(out, info, prk);
+}
+
+/// HMAC-SHA256 over the concatenation of parts.
+pub fn hmacSha256(key: []const u8, parts: []const []const u8) [32]u8 {
+    var mac = HmacSha256.init(key);
+    for (parts) |p| mac.update(p);
+    var out: [32]u8 = undefined;
+    mac.final(&out);
+    return out;
+}
+
+/// Constant-time comparison of two byte strings (false when the lengths differ).
+pub fn constantTimeEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var acc: u8 = 0;
+    for (a, b) |x, y| acc |= x ^ y;
+    return acc == 0;
+}
+
+/// 6-digit Short Authentication String of a transcript hash (Go `DeriveSASCode`).
+pub fn deriveSasCode(hash: []const u8) [6]u8 {
+    var out: [6]u8 = "000000".*;
+    if (hash.len < 4) return out;
+    const num = std.mem.readInt(u32, hash[0..4], .big) % 1_000_000;
+    _ = std.fmt.bufPrint(&out, "{d:0>6}", .{num}) catch unreachable;
+    return out;
+}
+
+pub const Spake2Result = struct {
+    session_key: [32]u8,
+    host_confirm: [32]u8,
+    client_confirm: [32]u8,
+    sas: [6]u8,
+};
+
+/// RFC 9382 SPAKE2 over P-256, wire-compatible with Go `relay.Spake2Session`.
+/// The host is side A (mask M), the client is side B (mask N).
 pub const Spake2 = struct {
     side: Spake2Side,
     scalar: [32]u8,
-    w_scalar: [32]u8,
-    pub_sec1: [33]u8,
+    w: [32]u8,
+    pub_share: [33]u8,
 
-    pub fn init(side: Spake2Side, password: []const u8, salt: []const u8) !Spake2 {
-        const prk = HkdfSha256.extract(salt, password);
-        var w_wide: [48]u8 = undefined;
-        HkdfSha256.expand(&w_wide, "kephal-relay/spake2-w/v1", prk);
-        const w_scalar = P256.scalar.reduce48(w_wide, .big);
-
-        var priv_raw: [48]u8 = undefined;
-        std.Io.Threaded.global_single_threaded.io().randomSecure(&priv_raw) catch @memset(&priv_raw, 0x55);
-        const priv = P256.scalar.reduce48(priv_raw, .big);
-
-        const g_x = try P256.basePoint.mul(priv, .big);
-        const mn = try P256.fromSec1(if (side == .client) &spake2_m_sec1 else &spake2_n_sec1);
-        const w_mn = try mn.mul(w_scalar, .big);
-        const pub_pt = g_x.add(w_mn);
-
-        return .{
-            .side = side,
-            .scalar = priv,
-            .w_scalar = w_scalar,
-            .pub_sec1 = pub_pt.toCompressedSec1(),
-        };
+    pub fn init(side: Spake2Side, password: []const u8) !Spake2 {
+        var okm: [48]u8 = undefined;
+        hkdfSha256(&okm, password, "kephal-relay/spake2-w/v1", spake2_context);
+        const w = scalarFrom48(okm);
+        var raw: [48]u8 = undefined;
+        randomFill(&raw);
+        const scalar = scalarFrom48(raw);
+        const mask = try P256.fromSec1(if (side == .host) &spake2_m_sec1 else &spake2_n_sec1);
+        const share = (try P256.basePoint.mul(scalar, .big)).add(try mask.mul(w, .big));
+        share.rejectIdentity() catch return error.DegenerateShare;
+        return .{ .side = side, .scalar = scalar, .w = w, .pub_share = share.toCompressedSec1() };
     }
 
-    /// Derive shared 32-byte master secret from peer's 33-byte compressed SEC1 point.
-    pub fn finish(self: Spake2, peer_sec1: []const u8) ![32]u8 {
-        const peer_pt = try P256.fromSec1(peer_sec1);
-        try peer_pt.rejectIdentity();
-        const peer_mn = try P256.fromSec1(if (self.side == .client) &spake2_n_sec1 else &spake2_m_sec1);
-        const w_peer_mn = try peer_mn.mul(self.w_scalar, .big);
-        const unmasked = peer_pt.sub(w_peer_mn);
-        const k_pt = try unmasked.mul(self.scalar, .big);
-        try k_pt.rejectIdentity();
-        const k_sec1 = k_pt.toCompressedSec1();
-
+    /// Completes the exchange with the peer's 33-byte compressed share.
+    pub fn finish(self: Spake2, peer_share: []const u8) !Spake2Result {
+        if (peer_share.len != 33 or (peer_share[0] != 0x02 and peer_share[0] != 0x03)) return error.InvalidPeerShare;
+        const peer_pt = P256.fromSec1(peer_share) catch return error.InvalidPeerShare;
+        const peer_mask = try P256.fromSec1(if (self.side == .host) &spake2_n_sec1 else &spake2_m_sec1);
+        const unmasked = peer_pt.sub(try peer_mask.mul(self.w, .big));
+        unmasked.rejectIdentity() catch return error.InvalidPeerShare;
+        const shared_pt = unmasked.mul(self.scalar, .big) catch return error.InvalidSharedPoint;
+        const k = shared_pt.toCompressedSec1();
+        const own = self.pub_share;
+        const p_a: []const u8 = if (self.side == .host) &own else peer_share;
+        const p_b: []const u8 = if (self.side == .host) peer_share else &own;
         var h = Sha256.init(.{});
-        const p_client = if (self.side == .client) &self.pub_sec1 else peer_sec1[0..33];
-        const p_host = if (self.side == .host) &self.pub_sec1 else peer_sec1[0..33];
-        h.update(p_client);
-        h.update(p_host);
-        h.update(&k_sec1);
-        h.update(&self.w_scalar);
-        return h.finalResult();
+        for ([_][]const u8{ spake2_id_host, spake2_id_client, p_a, p_b, &k, &self.w }) |part| {
+            var len_le: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len_le, part.len, .little);
+            h.update(&len_le);
+            h.update(part);
+        }
+        const tt = h.finalResult();
+        var km: [96]u8 = undefined;
+        hkdfSha256(&km, &tt, "kephal-relay/spake2-keys/v1", "session-and-confirmation");
+        var r: Spake2Result = undefined;
+        @memcpy(&r.session_key, km[0..32]);
+        r.host_confirm = hmacSha256(km[32..64], &.{ "host-confirm:", &tt });
+        r.client_confirm = hmacSha256(km[64..96], &.{ "client-confirm:", &tt });
+        r.sas = deriveSasCode(&tt);
+        return r;
     }
 };
 
-// ── Directional AES-256-GCM E2EE Record Session ──────────────────────────────
-
+// -- Directional AES-256-GCM E2EE Record Session -----------------------------
 pub const e2ee_record_version: u8 = 1;
 pub const dir_c2h: u8 = 1;
 pub const dir_h2c: u8 = 2;
 
-pub const E2eeSession = struct {
-    tx_key: [32]u8,
-    rx_key: [32]u8,
-    tx_dir: u8,
-    rx_dir: u8,
-    tx_seq: u64 = 0,
-    rx_seq: u64 = 0,
+/// Keys of one authenticated E2EE session (Go `deriveSessionKeys`).
+pub const E2eeKeys = struct {
+    c2h_key: [32]u8,
+    c2h_iv: [12]u8,
+    h2c_key: [32]u8,
+    h2c_iv: [12]u8,
+    host_confirm_key: [32]u8,
+    client_confirm_key: [32]u8,
+    sas: [6]u8,
 
-    pub fn fromMaster(master_secret: [32]u8, is_host: bool) E2eeSession {
-        const prk = HkdfSha256.extract("kephal-relay/e2ee-salt/v1", &master_secret);
-        var keys: [64]u8 = undefined;
-        HkdfSha256.expand(&keys, "kephal-relay/session-keys/v1", prk);
-        const c2h_key = keys[0..32].*;
-        const h2c_key = keys[32..64].*;
+    pub fn derive(ecdh_secret: [32]u8, psk: [32]u8, th: [32]u8) E2eeKeys {
+        var ikm: [64]u8 = undefined;
+        @memcpy(ikm[0..32], &ecdh_secret);
+        @memcpy(ikm[32..64], &psk);
+        var master: [32]u8 = undefined;
+        hkdfSha256(&master, &ikm, &th, "kephal-relay/session-master/v1");
+        var ex: [152]u8 = undefined;
+        hkdfSha256(&ex, &master, &th, "kephal-relay/session-keys/v1");
+        return .{
+            .c2h_key = ex[0..32].*,
+            .c2h_iv = ex[32..44].*,
+            .h2c_key = ex[44..76].*,
+            .h2c_iv = ex[76..88].*,
+            .host_confirm_key = ex[88..120].*,
+            .client_confirm_key = ex[120..152].*,
+            .sas = deriveSasCode(&th),
+        };
+    }
+};
+
+/// Bidirectional AES-256-GCM record cipher with strict sequence numbers (Go `E2EESession`).
+/// Record: `[ver:1][seq:8 BE][ciphertext][tag:16]`, AAD `[ver][dir][seq:8 BE]`,
+/// nonce = IV base XOR seq in its last 8 bytes. Callers serialize seal and open.
+pub const E2eeSession = struct {
+    send_key: [32]u8,
+    send_iv: [12]u8,
+    send_dir: u8,
+    send_seq: u64 = 0,
+    recv_key: [32]u8,
+    recv_iv: [12]u8,
+    recv_dir: u8,
+    recv_seq: u64 = 0,
+    sas: [6]u8,
+
+    pub fn init(keys: E2eeKeys, is_host: bool) E2eeSession {
         return if (is_host)
-            .{ .tx_key = h2c_key, .rx_key = c2h_key, .tx_dir = dir_h2c, .rx_dir = dir_c2h }
+            .{ .send_key = keys.h2c_key, .send_iv = keys.h2c_iv, .send_dir = dir_h2c, .recv_key = keys.c2h_key, .recv_iv = keys.c2h_iv, .recv_dir = dir_c2h, .sas = keys.sas }
         else
-            .{ .tx_key = c2h_key, .rx_key = h2c_key, .tx_dir = dir_c2h, .rx_dir = dir_h2c };
+            .{ .send_key = keys.c2h_key, .send_iv = keys.c2h_iv, .send_dir = dir_c2h, .recv_key = keys.h2c_key, .recv_iv = keys.h2c_iv, .recv_dir = dir_h2c, .sas = keys.sas };
     }
 
-    fn makeNonce(dir: u8, seq: u64) [12]u8 {
-        var n: [12]u8 = .{ e2ee_record_version, dir, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-        std.mem.writeInt(u64, n[4..12], seq, .big);
+    fn makeNonce(iv: [12]u8, seq: u64) [12]u8 {
+        var n = iv;
+        var sb: [8]u8 = undefined;
+        std.mem.writeInt(u64, &sb, seq, .big);
+        for (0..8) |i| n[4 + i] ^= sb[i];
         return n;
     }
 
-    /// Seal plaintext into `[ver:1][dir:1][seq:8][ciphertext...][tag:16]`.
+    fn makeAad(dir: u8, seq: u64) [10]u8 {
+        var ad: [10]u8 = undefined;
+        ad[0] = e2ee_record_version;
+        ad[1] = dir;
+        std.mem.writeInt(u64, ad[2..10], seq, .big);
+        return ad;
+    }
+
     pub fn sealAlloc(self: *E2eeSession, a: Allocator, plaintext: []const u8) ![]u8 {
-        const seq = self.tx_seq;
-        self.tx_seq += 1;
-        const nonce = makeNonce(self.tx_dir, seq);
-        const out = try a.alloc(u8, 10 + plaintext.len + Aes256Gcm.tag_length);
+        const seq = self.send_seq;
+        const out = try a.alloc(u8, 9 + plaintext.len + Aes256Gcm.tag_length);
         out[0] = e2ee_record_version;
-        out[1] = self.tx_dir;
-        std.mem.writeInt(u64, out[2..10], seq, .big);
+        std.mem.writeInt(u64, out[1..9], seq, .big);
+        const ad = makeAad(self.send_dir, seq);
         var tag: [Aes256Gcm.tag_length]u8 = undefined;
-        Aes256Gcm.encrypt(out[10..][0..plaintext.len], &tag, plaintext, out[0..10], nonce, self.tx_key);
-        @memcpy(out[10 + plaintext.len ..][0..Aes256Gcm.tag_length], &tag);
+        Aes256Gcm.encrypt(out[9..][0..plaintext.len], &tag, plaintext, &ad, makeNonce(self.send_iv, seq), self.send_key);
+        @memcpy(out[9 + plaintext.len ..], &tag);
+        self.send_seq += 1;
         return out;
     }
 
-    /// Open record verifying version, direction, replay monotonicity, and GCM tag.
     pub fn openAlloc(self: *E2eeSession, a: Allocator, record: []const u8) ![]u8 {
-        if (record.len < 10 + Aes256Gcm.tag_length) return error.TruncatedRecord;
-        if (record[0] != e2ee_record_version or record[1] != self.rx_dir) return error.InvalidRecordHeader;
-        const seq = std.mem.readInt(u64, record[2..10], .big);
-        if (seq < self.rx_seq) return error.ReplayDetected;
-        const ct_len = record.len - 10 - Aes256Gcm.tag_length;
-        const ct = record[10..][0..ct_len];
-        const tag = record[10 + ct_len ..][0..Aes256Gcm.tag_length].*;
-        const nonce = makeNonce(self.rx_dir, seq);
+        if (record.len < 9 + Aes256Gcm.tag_length) return error.TruncatedRecord;
+        if (record[0] != e2ee_record_version) return error.InvalidRecordHeader;
+        const seq = std.mem.readInt(u64, record[1..9], .big);
+        if (seq != self.recv_seq) return error.ReplayDetected;
+        const ct_len = record.len - 9 - Aes256Gcm.tag_length;
         const pt = try a.alloc(u8, ct_len);
         errdefer a.free(pt);
-        try Aes256Gcm.decrypt(pt, ct, tag, record[0..10], nonce, self.rx_key);
-        self.rx_seq = seq + 1;
+        const ad = makeAad(self.recv_dir, seq);
+        try Aes256Gcm.decrypt(pt, record[9..][0..ct_len], record[9 + ct_len ..][0..Aes256Gcm.tag_length].*, &ad, makeNonce(self.recv_iv, seq), self.recv_key);
+        self.recv_seq += 1;
         return pt;
     }
 };
+
+/// AES-256-GCM seal returning ciphertext||tag (Go `aesGCMEncrypt`).
+pub fn aesGcmSealAlloc(a: Allocator, key: [32]u8, nonce: [12]u8, plaintext: []const u8, ad: []const u8) ![]u8 {
+    const out = try a.alloc(u8, plaintext.len + Aes256Gcm.tag_length);
+    var tag: [Aes256Gcm.tag_length]u8 = undefined;
+    Aes256Gcm.encrypt(out[0..plaintext.len], &tag, plaintext, ad, nonce, key);
+    @memcpy(out[plaintext.len..], &tag);
+    return out;
+}
+
+/// AES-256-GCM open of ciphertext||tag (Go `aesGCMDecrypt`).
+pub fn aesGcmOpenAlloc(a: Allocator, key: [32]u8, nonce: [12]u8, sealed: []const u8, ad: []const u8) ![]u8 {
+    if (sealed.len < Aes256Gcm.tag_length) return error.TruncatedRecord;
+    const ct_len = sealed.len - Aes256Gcm.tag_length;
+    const out = try a.alloc(u8, ct_len);
+    errdefer a.free(out);
+    try Aes256Gcm.decrypt(out, sealed[0..ct_len], sealed[ct_len..][0..Aes256Gcm.tag_length].*, ad, nonce, key);
+    return out;
+}
 
 // ── RFC 6455 WebSocket Frame Encoder / Decoder ───────────────────────────────
 
@@ -413,7 +529,7 @@ fn nowEpochSeconds() i64 {
     return std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
 }
 
-fn randomFill(buf: []u8) void {
+pub fn randomFill(buf: []u8) void {
     std.Io.Threaded.global_single_threaded.io().randomSecure(buf) catch {
         const ns: u64 = @truncate(@as(u96, @bitCast(std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toNanoseconds())));
         var prng = std.Random.DefaultPrng.init(ns);
@@ -421,14 +537,24 @@ fn randomFill(buf: []u8) void {
     };
 }
 
-fn b64UrlEncodeAlloc(a: Allocator, data: []const u8) ![]u8 {
+pub fn b64UrlEncodeAlloc(a: Allocator, data: []const u8) ![]u8 {
     const enc = std.base64.url_safe_no_pad.Encoder;
     const out = try a.alloc(u8, enc.calcSize(data.len));
     _ = enc.encode(out, data);
     return out;
 }
 
-fn sha256HexAlloc(a: Allocator, data: []const u8) ![]u8 {
+/// Decodes unpadded (or padded) URL-safe Base64 like Go `B64URLDecode`.
+pub fn b64UrlDecodeAlloc(a: Allocator, text: []const u8) ![]u8 {
+    const s = std.mem.trimEnd(u8, std.mem.trim(u8, text, " \t\r\n"), "=");
+    const dec = std.base64.url_safe_no_pad.Decoder;
+    const out = try a.alloc(u8, try dec.calcSizeForSlice(s));
+    errdefer a.free(out);
+    try dec.decode(out, s);
+    return out;
+}
+
+pub fn sha256HexAlloc(a: Allocator, data: []const u8) ![]u8 {
     var digest: [32]u8 = undefined;
     Sha256.hash(data, &digest, .{});
     const hex_chars = "0123456789abcdef";
@@ -595,7 +721,7 @@ pub fn buildDirectCredQrUriAlloc(a: Allocator, cred: PeerCredential) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-fn effectiveHostNameAlloc(a: Allocator, configured: []const u8) ![]u8 {
+pub fn effectiveHostNameAlloc(a: Allocator, configured: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, configured, " \t\r\n");
     if (trimmed.len > 0) return a.dupe(u8, trimmed);
     var env = (std.process.Environ{
@@ -621,6 +747,13 @@ fn jsonObjStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
 fn jsonObjBool(obj: std.json.ObjectMap, key: []const u8, fallback: bool) bool {
     const v = obj.get(key) orelse return fallback;
     return if (v == .bool) v.bool else fallback;
+}
+
+/// Replaces an owned string field with a copy of value (keeps the old value when out of memory).
+fn replaceStr(a: Allocator, field: *[]u8, value: []const u8) void {
+    const copy = dupeOrEmpty(a, value) catch return;
+    if (field.len > 0) a.free(field.*);
+    field.* = copy;
 }
 
 fn dupeOrEmpty(a: Allocator, s: []const u8) ![]u8 {
@@ -688,6 +821,8 @@ pub const RelayManager = struct {
     client_error: []u8 = &.{},
     stopping: std.atomic.Value(bool) = .init(false),
     worker_thread: ?std.Thread = null,
+    /// The E2EE tunnel to the connected remote host (relay.client.connect / relay.client.rpc).
+    link: remote.RemoteLink = undefined,
 
     pub fn init(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8) !*RelayManager {
         const self = try a.create(RelayManager);
@@ -699,6 +834,7 @@ pub const RelayManager = struct {
             .allocator = a,
             .data_dir = dir_copy,
             .cfg = cfg,
+            .link = remote.RemoteLink.init(a),
         };
         if (!self.isInMemory()) {
             self.loadHostFileLocked();
@@ -727,6 +863,7 @@ pub const RelayManager = struct {
         self.mu.unlock(io);
 
         if (th) |t| t.join();
+        self.link.deinit();
 
         self.cfg.deinit(a);
         self.host_state.deinit(a);
@@ -1579,24 +1716,79 @@ pub const RelayManager = struct {
         if (host_id.len == 0) return error.InvalidParams;
 
         self.mu.lockUncancelable(io);
-        var found = false;
+        var cred: ?PeerCredential = null;
         for (self.client_state.hosts.items) |rec| {
             if (std.mem.eql(u8, rec.id, host_id)) {
-                found = true;
+                cred = client_mod.cloneCredential(self.allocator, rec.credential) catch {
+                    self.mu.unlock(io);
+                    return error.OutOfMemory;
+                };
                 break;
             }
         }
-        if (!found) {
+        if (cred == null) {
             self.setClientErrorLocked("saved remote host not found");
-        } else {
-            self.setClientErrorLocked("remote host is not reachable over relay");
+            self.mu.unlock(io);
+            return self.statusJsonAlloc(a);
         }
+        self.client_connected = false;
+        self.client_rtt_ms = 0;
+        self.setClientErrorLocked("");
+        self.mu.unlock(io);
+        defer cred.?.deinit(self.allocator);
+
+        // Connect outside the manager mutex: the E2EE handshake can take up to 20 s.
+        var diag: pairing_mod.Diag = .{};
+        var info = self.link.connect(cred.?, &diag) catch {
+            self.mu.lockUncancelable(io);
+            self.setClientErrorLocked(if (diag.len > 0) diag.text() else "remote host is not reachable over relay");
+            self.mu.unlock(io);
+            return self.statusJsonAlloc(a);
+        };
+        defer info.deinit(self.allocator);
+        const now = pairing_mod.nowRfc3339NanoAlloc(self.allocator) catch "";
+        defer if (now.len > 0) self.allocator.free(now);
+
+        self.mu.lockUncancelable(io);
+        replaceStr(self.allocator, &self.client_host_id, host_id);
+        replaceStr(self.allocator, &self.client_host_name, info.host_name);
+        replaceStr(self.allocator, &self.client_relay_url, cred.?.relay_url);
+        replaceStr(self.allocator, &self.client_peer_id, info.peer_id);
+        replaceStr(self.allocator, &self.client_sas, &info.sas);
+        self.client_rtt_ms = info.rtt_ms;
+        self.client_connected = true;
+        self.setClientErrorLocked("");
+        for (self.client_state.hosts.items) |*rec| {
+            if (!std.mem.eql(u8, rec.id, host_id)) continue;
+            replaceStr(self.allocator, &rec.last_connected_at, now);
+            if (info.host_name.len > 0) replaceStr(self.allocator, &rec.credential.host_name, info.host_name);
+        }
+        self.saveClientFileLocked();
         self.mu.unlock(io);
         return self.statusJsonAlloc(a);
     }
 
+    /// Forwards a Kephal RPC to the connected remote host (Go clientCallRPC).
+    /// Params: {"method", "command_id", "params"}; returns the remote result JSON.
+    pub fn clientRpcAlloc(self: *RelayManager, a: Allocator, params_json: []const u8) ![]u8 {
+        const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, if (trimmed.len > 0 and trimmed[0] == '{') trimmed else "{}", .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidParams;
+        const method = std.mem.trim(u8, jsonObjStr(parsed.value.object, "method"), " \t\r\n");
+        if (method.len == 0) return error.InvalidParams;
+        const params: []u8 = if (parsed.value.object.get("params")) |pv| try std.json.Stringify.valueAlloc(a, pv, .{}) else &.{};
+        defer if (params.len > 0) a.free(params);
+        var diag: pairing_mod.Diag = .{};
+        return self.link.rpcAlloc(a, method, jsonObjStr(parsed.value.object, "command_id"), params, remote.rpc_timeout_ms, &diag) catch |err| {
+            std.log.debug("relay.client.rpc {s}: {s}", .{ method, diag.text() });
+            return err;
+        };
+    }
+
     pub fn clientDisconnectAlloc(self: *RelayManager, a: Allocator) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
+        self.link.disconnect();
         self.mu.lockUncancelable(io);
         self.client_connected = false;
         self.client_rtt_ms = 0;
@@ -1625,11 +1817,13 @@ pub const RelayManager = struct {
             }
             i += 1;
         }
-        if (self.client_connected and std.mem.eql(u8, self.client_host_id, host_id)) {
+        const drop = self.client_connected and std.mem.eql(u8, self.client_host_id, host_id);
+        if (drop) {
             self.client_connected = false;
             self.client_rtt_ms = 0;
         }
         self.mu.unlock(io);
+        if (drop) self.link.disconnect();
         return self.statusJsonAlloc(a);
     }
 
@@ -1704,7 +1898,7 @@ pub const RelayManager = struct {
         try rb.fieldKey(a, &f, "client");
         var fcl = true;
         try rb.beginObject(a);
-        try rb.fieldBool(a, &fcl, "connected", self.client_connected);
+        try rb.fieldBool(a, &fcl, "connected", self.client_connected and self.link.isConnected());
         try rb.fieldString(a, &fcl, "host_id", self.client_host_id);
         try rb.fieldString(a, &fcl, "host_name", self.client_host_name);
         try rb.fieldString(a, &fcl, "relay_url", self.client_relay_url);
@@ -1736,30 +1930,43 @@ pub const RelayManager = struct {
     }
 };
 
-test "RFC 9382 SPAKE2 P-256 key agreement + AES-256-GCM E2EE + RFC 6455 WS + QR SVG" {
+test "SPAKE2 P-256 agreement, E2EE records, WS frames and QR SVG" {
     const a = std.testing.allocator;
 
-    // 1. SPAKE2 client & host converge on identical 32-byte master secret!
-    const client = try Spake2.init(.client, "PAIR-123456", "kephal-relay/salt");
-    const host = try Spake2.init(.host, "PAIR-123456", "kephal-relay/salt");
-    const k_client = try client.finish(&host.pub_sec1);
-    const k_host = try host.finish(&client.pub_sec1);
-    try std.testing.expectEqualSlices(u8, &k_client, &k_host);
+    // 1. SPAKE2: both sides derive the same key, confirmations and SAS.
+    const client = try Spake2.init(.client, "7K4M9P2X");
+    const host = try Spake2.init(.host, "7K4M9P2X");
+    const rc = try client.finish(&host.pub_share);
+    const rh = try host.finish(&client.pub_share);
+    try std.testing.expectEqualSlices(u8, &rc.session_key, &rh.session_key);
+    try std.testing.expectEqualSlices(u8, &rc.host_confirm, &rh.host_confirm);
+    try std.testing.expectEqualSlices(u8, &rc.client_confirm, &rh.client_confirm);
+    try std.testing.expectEqualSlices(u8, &rc.sas, &rh.sas);
 
-    // Wrong password produces divergent secrets!
-    const attacker = try Spake2.init(.client, "WRONG-CODE", "kephal-relay/salt");
-    const k_bad = try attacker.finish(&host.pub_sec1);
-    try std.testing.expect(!std.mem.eql(u8, &k_bad, &k_host));
+    // A wrong code gives a different key.
+    const attacker = try Spake2.init(.client, "WRONGCOD");
+    const rb = try attacker.finish(&host.pub_share);
+    try std.testing.expect(!std.mem.eql(u8, &rb.session_key, &rh.session_key));
+    try std.testing.expectError(error.InvalidPeerShare, host.finish("short"));
 
-    // 2. Directional AES-256-GCM E2EE + replay protection
-    var c_sess = E2eeSession.fromMaster(k_client, false);
-    var h_sess = E2eeSession.fromMaster(k_host, true);
+    // 2. Directional AES-256-GCM records with strict sequence numbers.
+    var th: [32]u8 = undefined;
+    Sha256.hash("transcript", &th, .{});
+    const keys = E2eeKeys.derive(rc.session_key, rh.session_key, th);
+    var c_sess = E2eeSession.init(keys, false);
+    var h_sess = E2eeSession.init(keys, true);
     const rec = try c_sess.sealAlloc(a, "{\"method\":\"snapshot\"}");
     defer a.free(rec);
+    try std.testing.expectEqual(@as(usize, 9 + 21 + 16), rec.len);
     const pt = try h_sess.openAlloc(a, rec);
     defer a.free(pt);
     try std.testing.expectEqualStrings("{\"method\":\"snapshot\"}", pt);
     try std.testing.expectError(error.ReplayDetected, h_sess.openAlloc(a, rec));
+    // A record sent by the host is not accepted back by the host.
+    const back = try h_sess.sealAlloc(a, "x");
+    defer a.free(back);
+    var h2 = E2eeSession.init(keys, true);
+    try std.testing.expectError(error.AuthenticationFailed, h2.openAlloc(a, back));
 
     // 3. RFC 6455 masked WebSocket frame roundtrip
     const wsf = try encodeWsFrameAlloc(a, .binary, rec, .{ 0x12, 0x34, 0x56, 0x78 });
@@ -1773,4 +1980,23 @@ test "RFC 9382 SPAKE2 P-256 key agreement + AES-256-GCM E2EE + RFC 6455 WS + QR 
     const svg = try buildPairQrSvgAlloc(a, "https://relay.kephal.dev", "ABCD1234", "MacBook");
     defer a.free(svg);
     try std.testing.expect(std.mem.startsWith(u8, svg, "<svg "));
+
+    // 5. SAS and Base64 helpers
+    try std.testing.expectEqualStrings("000000", &deriveSasCode("ab"));
+    const raw = try b64UrlDecodeAlloc(a, "AQID");
+    defer a.free(raw);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, raw);
+}
+
+test {
+    _ = @import("mux.zig");
+    _ = @import("pipe.zig");
+    _ = @import("http1.zig");
+    _ = @import("e2ee.zig");
+    _ = @import("peerstore.zig");
+    _ = @import("pairing.zig");
+    _ = @import("host.zig");
+    _ = @import("client.zig");
+    _ = @import("wire_test.zig");
+    _ = @import("remote_client.zig");
 }

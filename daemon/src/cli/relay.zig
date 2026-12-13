@@ -1,13 +1,14 @@
-//! `kephal relay`: relay state, peer revoke and client pairing on the running daemon.
+//! `kephal relay`: relay state, peer revoke and client pairing on the running daemon, plus the
+//! standalone wire commands `relay host`, `relay connect` and `relay ctl` (cli/relay_wire.zig).
 //!
-//! The Zig daemon hosts the relay through Settings (relay.config). Peer pairing over the relay wire and
-//! the remote-host client tunnel are not in the Zig relay module, so `relay host`, `relay connect`
-//! and `relay ctl` are not commands here.
+//! The Zig daemon hosts the relay through Settings (relay.config). `relay host` and `relay connect`
+//! run the relay wire in the CLI process; `relay ctl` calls the daemon RPC relay.client.rpc.
 const std = @import("std");
 const builtin = @import("builtin");
 const cli = @import("registry.zig");
 const args = @import("args.zig");
 const relay_mod = @import("../relay/relay.zig");
+const wire = @import("relay_wire.zig");
 
 const Flag = args.Flag;
 
@@ -19,6 +20,9 @@ pub const subs = [_]args.Sub{
     .{ .path = "relay status", .flags = &relay_status_flags, .run = cmdStatus, .max_args = 0, .errors = .go_flag, .usage = "usage: kephal relay status", .help = "Print the relay state of the daemon (relay.status)." },
     .{ .path = "relay pair", .flags = &relay_pair_flags, .run = cmdPair, .max_args = 0, .errors = .go_flag, .usage = pair_usage, .help = "Pair this machine as a peer client of a remote host." },
     .{ .path = "relay revoke", .flags = &relay_revoke_flags, .run = cmdRevoke, .args = "[peerId]", .max_args = 1, .errors = .go_flag, .usage = revoke_usage, .help = "Revoke a paired peer." },
+    .{ .path = "relay host", .flags = &wire.relay_host_flags, .run = wire.cmdHost, .max_args = 64, .errors = .go_flag, .usage = wire.host_usage, .help = "Run a standalone E2EE relay host and print a pairing code." },
+    .{ .path = "relay connect", .flags = &wire.relay_connect_flags, .run = wire.cmdConnect, .max_args = 64, .errors = .go_flag, .usage = wire.connect_usage, .help = "Connect to a paired host over E2EE: ping it, or serve a local HTTP proxy." },
+    .{ .path = "relay ctl", .flags = &wire.relay_ctl_flags, .run = wire.cmdCtl, .args = "METHOD [JSON]", .min_args = 1, .max_args = 2, .errors = .go_flag, .usage = wire.ctl_usage, .help = "Call a Kephal RPC on the connected remote host (relay.client.rpc)." },
 };
 
 const pair_usage = "usage: kephal relay pair (--qr <kephal-relay://...> | --relay <url> --code <code>) [--name <device>] [--connect] [--out <file>]";
@@ -106,8 +110,7 @@ fn cmdPair(c: *args.Call) anyerror!u8 {
 
     if (qr.len == 0) {
         if (relay_url.len == 0 or code.len == 0) return c.failPlain("provide --qr or both --relay and --code", .{});
-        // The daemon answers code pairing the same way (relay.zig clientPairAlloc).
-        return c.failPlain("interactive peer client pairing requires an active remote host session", .{});
+        return wire.pairWithCodeToFile(c, relay_url, code, p.get("--name"), out_path);
     }
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
@@ -297,8 +300,12 @@ test "e2e: relay status, relay pair --out, relay pair through the daemon, and re
     defer revoked.deinit(a);
     try std.testing.expectEqual(@as(?u8, 0), revoked.code);
 
-    var host = try env.run(&.{ "relay", "host" }, null);
-    defer host.deinit(a);
-    try std.testing.expectEqual(@as(?u8, 1), host.code);
-    try std.testing.expect(e2e.contains(host.stderr, "unknown relay subcommand \"host\""));
+    var bogus = try env.run(&.{ "relay", "bogus" }, null);
+    defer bogus.deinit(a);
+    try std.testing.expectEqual(@as(?u8, 1), bogus.code);
+    try std.testing.expect(e2e.contains(bogus.stderr, "unknown relay subcommand \"bogus\""));
+}
+
+test {
+    _ = wire;
 }
