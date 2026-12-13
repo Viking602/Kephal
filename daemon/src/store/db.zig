@@ -589,6 +589,12 @@ pub const Store = struct {
         self.cache.projects.invalidate(self.allocator);
     }
 
+    /// Replace a task row. summary_json drops the long text fields, as migration 011 does.
+    pub fn updateTaskJson(self: *Store, id: []const u8, json_data: []const u8) !void {
+        try self.execWrite("UPDATE tasks SET data=?2, summary_json=json_remove(CAST(?2 AS TEXT),'$.Contract','$.Request','$.Check') WHERE id=?1", &.{id}, json_data);
+        self.cache.tasks.invalidate(self.allocator);
+    }
+
     pub fn updateThreadJson(self: *Store, id: []const u8, json_data: []const u8) !void {
         const sql = "UPDATE threads SET data=?, summary_json=? WHERE id=?";
         var stmt: ?*sqlite.Stmt = null;
