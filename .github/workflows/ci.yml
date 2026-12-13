@@ -42,7 +42,7 @@ jobs:
           fi
 
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            CHANGED="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" || true)"
+            CHANGED="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")"
           else
             BEFORE="${{ github.event.before }}"
             if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
@@ -53,7 +53,7 @@ jobs:
               } >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            CHANGED="$(git diff --name-only "$BEFORE" "$GITHUB_SHA" || true)"
+            CHANGED="$(git diff --name-only "$BEFORE" "$GITHUB_SHA")"
           fi
 
           echo "Changed files:"
@@ -62,13 +62,15 @@ jobs:
           CORE="false"
           GUI="false"
           PROTOCOL="false"
-          if echo "$CHANGED" | grep -Eq '^(daemon/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)'; then
+          # A short-circuiting grep -q can SIGPIPE the writer on large PRs.
+          # With pipefail that turns a successful match into a skipped job.
+          if grep -Eq '^(daemon/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             CORE="true"
           fi
-          if echo "$CHANGED" | grep -Eq '^(gui/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)'; then
+          if grep -Eq '^(gui/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             GUI="true"
           fi
-          if echo "$CHANGED" | grep -Eq '^(protocol/|shared/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)'; then
+          if grep -Eq '^(protocol/|shared/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             PROTOCOL="true"
           fi
 
@@ -106,10 +108,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd shared && zig build test --test-timeout 120s)
-          (cd installer && zig build test --test-timeout 120s)
-          (cd browser-engine && zig build test --test-timeout 120s && zig build -Doptimize=ReleaseFast)
-          (cd daemon && zig build test --test-timeout 120s && zig build -Doptimize=ReleaseFast)
+          (cd shared && zig build test --test-timeout 120s --summary all)
+          (cd installer && zig build test --test-timeout 120s --summary all)
+          (cd browser-engine && zig build test --test-timeout 120s --summary all && zig build -Doptimize=ReleaseFast)
+          (cd daemon && zig build test --test-timeout 120s --summary all && zig build -Doptimize=ReleaseFast)
 
   gui-check:
     name: Zig GUI Build & Unit Checks (${{ matrix.os }})
