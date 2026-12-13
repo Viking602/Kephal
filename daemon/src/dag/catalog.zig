@@ -51,10 +51,24 @@ pub fn loadAlloc(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) !?
         else => return e,
     };
     defer a.free(path);
-    return std.Io.Dir.cwd().readFileAlloc(io(), path, a, .limited(8 << 20)) catch |e| switch (e) {
-        error.FileNotFound => null,
-        else => e,
-    };
+    if (std.Io.Dir.cwd().readFileAlloc(io(), path, a, .limited(8 << 20))) |raw| {
+        return raw;
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+    // Fallback to legacy Go daemon layout: <data_dir>/<workflows|nodes>/<id>.json
+    if (std.mem.indexOfAny(u8, id, "/\\") == null) {
+        const legacy_name = try std.fmt.allocPrint(a, "{s}.json", .{id});
+        defer a.free(legacy_name);
+        const legacy_path = try std.fs.path.join(a, &.{ data_dir, k.dirName(), legacy_name });
+        defer a.free(legacy_path);
+        return std.Io.Dir.cwd().readFileAlloc(io(), legacy_path, a, .limited(8 << 20)) catch |e| switch (e) {
+            error.FileNotFound => null,
+            else => e,
+        };
+    }
+    return null;
 }
 
 pub fn save(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8, json: []const u8) !void {
@@ -78,20 +92,9 @@ pub fn delete(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) !void
     };
 }
 
-/// Raw JSON texts of every saved entry, sorted by file name for a stable order.
-pub fn listAlloc(a: Allocator, data_dir: []const u8, k: Kind) ![][]u8 {
-    var out: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (out.items) |x| a.free(x);
-        out.deinit(a);
-    }
-    const dir_path = dirPathAlloc(a, data_dir, k) catch |e| switch (e) {
-        error.NotOnDisk => return out.toOwnedSlice(a),
-        else => return e,
-    };
-    defer a.free(dir_path);
+fn appendJsonDir(a: Allocator, dir_path: []const u8, out: *std.ArrayList([]u8)) !void {
     var dir = std.Io.Dir.cwd().openDir(io(), dir_path, .{ .iterate = true }) catch |e| switch (e) {
-        error.FileNotFound => return out.toOwnedSlice(a),
+        error.FileNotFound, error.NotDir => return,
         else => return e,
     };
     defer dir.close(io());
@@ -112,7 +115,32 @@ pub fn listAlloc(a: Allocator, data_dir: []const u8, k: Kind) ![][]u8 {
     }.lt);
     for (names.items) |n| {
         const raw = dir.readFileAlloc(io(), n, a, .limited(8 << 20)) catch continue;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0 or trimmed[0] != '{') {
+            a.free(raw);
+            continue;
+        }
         try out.append(a, raw);
+    }
+}
+
+/// Raw JSON texts of every saved entry, sorted by file name for a stable order.
+pub fn listAlloc(a: Allocator, data_dir: []const u8, k: Kind) ![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |x| a.free(x);
+        out.deinit(a);
+    }
+    const dir_path = dirPathAlloc(a, data_dir, k) catch |e| switch (e) {
+        error.NotOnDisk => return out.toOwnedSlice(a),
+        else => return e,
+    };
+    defer a.free(dir_path);
+    try appendJsonDir(a, dir_path, &out);
+    if (out.items.len == 0) {
+        const legacy_dir = try std.fs.path.join(a, &.{ data_dir, k.dirName() });
+        defer a.free(legacy_dir);
+        try appendJsonDir(a, legacy_dir, &out);
     }
     return out.toOwnedSlice(a);
 }

@@ -1062,6 +1062,31 @@ fn kindColor(c: *g.C, k: Kind) g.Color {
     };
 }
 
+fn drawPolylineFlowDot(c: *g.C, pts: []const Point, zoom: f32, ink: g.Color, phase: f32) !void {
+    if (pts.len < 2) return;
+    var total_len: f32 = 0;
+    for (pts[0 .. pts.len - 1], pts[1..]) |a, b| {
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        total_len += @sqrt(dx * dx + dy * dy);
+    }
+    if (total_len < 4) return;
+    var target = total_len * std.math.clamp(phase, 0, 1);
+    for (pts[0 .. pts.len - 1], pts[1..]) |a, b| {
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const seg = @sqrt(dx * dx + dy * dy);
+        if (target <= seg or seg < 0.001) {
+            const frac = if (seg > 0.001) std.math.clamp(target / seg, 0, 1) else 0;
+            const pt = Point{ .x = a.x + dx * frac, .y = a.y + dy * frac };
+            try g.dot(c, pt, 5.5 * zoom, g.theme.withAlpha(ink, 0.28));
+            try g.dot(c, pt, 3.0 * zoom, ink);
+            return;
+        }
+        target -= seg;
+    }
+}
+
 fn drawNode(c: *g.C, s: *studio.StudioState, n: p.DAGNode) !void {
     const d = &s.dag;
     const z = d.zoom;
@@ -1076,11 +1101,18 @@ fn drawNode(c: *g.C, s: *studio.StudioState, n: p.DAGNode) !void {
     const accent = kindColor(c, k);
     const tint = statusColor(c, run.status);
     try c.region(key, r, true, .grab);
+    const is_hovered = c.hovered == key;
+    const hover_t = try c.tween(g.itemId(g.id("dag.node.hover"), n.id), if (is_hovered) 1.0 else 0.0, 0.14, .softEase);
     const card_rad = 12 * z;
     const breath_pulse: f32 = if (c.scheduler.reduce_motion)
         0.55
     else
         @floatCast(0.5 - 0.5 * @cos(2.0 * std.math.pi * (@mod(c.workbench_time, 2.4) / 2.4)));
+    if (hover_t > 0.01 and glow <= 0.005) {
+        var sq = c.pixels(r);
+        sq[1] += (3.0 + 2.0 * hover_t) * z * c.scale;
+        try c.scene.shadow(sq, card_rad * c.scale, g.theme.withAlpha(accent, 0.14 * hover_t), (9.0 + 4.0 * hover_t) * z * c.scale, c.pixels(r), false);
+    }
     if (glow > 0.005) {
         const glow_col = if (c.palette.run_accent[3] > 0.01) c.palette.run_accent else c.palette.accent;
         const halo_a = (0.30 + 0.22 * breath_pulse + (if (!c.palette.dark) @as(f32, 0.06) else 0)) * glow;
@@ -1093,7 +1125,8 @@ fn drawNode(c: *g.C, s: *studio.StudioState, n: p.DAGNode) !void {
         if (!c.paused()) c.animate();
     }
     const fill = if (!c.palette.dark) g.theme.hex(0xFFFFFF) else if (c.palette.preset == .graphite) g.theme.mix(c.palette.panel_opaque, g.theme.hex(0x2A2A30), 0.35) else g.theme.mix(c.palette.panel_opaque, g.theme.hex(0x26224A), 0.22);
-    try c.border(r, card_rad, fill, if (key == d.selected) accent else c.palette.border_strong, if (key == d.selected) 2 else 1);
+    const node_bd = if (key == d.selected) accent else g.theme.mix(c.palette.border_strong, accent, hover_t * 0.65);
+    try c.border(r, card_rad, fill, node_bd, if (key == d.selected) 2 else 1 + 0.5 * hover_t);
     {
         try c.scene.pushClip(c.pixels(r), card_rad * c.scale);
         defer c.scene.popClip() catch unreachable;
@@ -1812,13 +1845,23 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
             const from = d.nodes.items[from_i];
             const to = d.nodes.items[to_i];
             const is_sel = d.selected_edge == ei;
-            const ink = if (is_sel) c.palette.accent else statusColor(c, d.execution(from).status);
+            const from_st = d.execution(from).status;
+            const to_st = d.execution(to).status;
+            const connected_hov = c.hovered == nodeId(from.id) or c.hovered == nodeId(to.id);
+            const animate_flow = s.tern.host_connected and !c.paused() and !c.scheduler.reduce_motion and
+                (is_sel or connected_hov or d.run_active or from_st == .active or to_st == .active);
+            const ink = if (is_sel) c.palette.accent else statusColor(c, from_st);
             const use_ortho = d.orthogonal_edges or edgeObstructed(d.nodes.items, from_i, to_i, from, to, e.fromPort, e.backEdge);
             if (use_ortho) {
                 const world_pts = try routeEdgeManhattan(c.temp(), d.nodes.items, from_i, to_i, e.fromPort, e.backEdge);
                 const screen_pts = try c.temp().alloc(Point, world_pts.len);
                 for (world_pts, screen_pts) |wp, *sp| sp.* = d.worldToScreen(wp);
                 try g.orthoEdge(c, screen_pts, d.zoom, ink, is_sel);
+                if (animate_flow and screen_pts.len >= 2) {
+                    const phase: f32 = @floatCast(@mod(c.workbench_time * 0.55 + @as(f64, @floatFromInt(ei % 5)) * 0.2, 1.0));
+                    try drawPolylineFlowDot(c, screen_pts, d.zoom, ink, phase);
+                    c.animateAmbient();
+                }
                 const lbl = if (e.label.len > 0) e.label else if (!eq(u8, e.fromPort, "next")) e.fromPort else "";
                 if (lbl.len > 0 and screen_pts.len >= 2) {
                     const mid = screen_pts[screen_pts.len / 2];
@@ -1829,6 +1872,14 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
                 const a = d.worldToScreen(.{ .x = @as(f32, @floatCast(from.x)) + width, .y = @as(f32, @floatCast(from.y)) + portY(from, e.fromPort) });
                 const b = d.worldToScreen(.{ .x = @floatCast(to.x), .y = @as(f32, @floatCast(to.y)) + 56 });
                 try g.edge(c, a, b, d.zoom, ink);
+                if (animate_flow) {
+                    const phase: f32 = @floatCast(@mod(c.workbench_time * 0.55 + @as(f64, @floatFromInt(ei % 5)) * 0.2, 1.0));
+                    const dx = (b.x - a.x) * 0.48;
+                    const pt = g.bezier(a, .{ .x = a.x + dx, .y = a.y }, .{ .x = b.x - dx, .y = b.y }, b, phase);
+                    try g.dot(c, pt, 5.5 * d.zoom, g.theme.withAlpha(ink, 0.28));
+                    try g.dot(c, pt, 3.0 * d.zoom, ink);
+                    c.animateAmbient();
+                }
                 const lbl = if (e.label.len > 0) e.label else if (!eq(u8, e.fromPort, "next")) e.fromPort else "";
                 if (lbl.len > 0) {
                     const mid = Point{ .x = (a.x + b.x) * 0.5, .y = (a.y + b.y) * 0.5 };

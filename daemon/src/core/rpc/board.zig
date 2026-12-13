@@ -37,10 +37,15 @@ const Item = struct {
 };
 
 /// board.json. issue_cache and repo_slugs round-trip unchanged.
+/// `items` is optional because Go's `json.Marshal` serializes an empty nil slice as `"items": null`.
 const Persisted = struct {
-    items: []Item = &.{},
+    items: ?[]Item = null,
     issue_cache: ?std.json.Value = null,
     repo_slugs: ?std.json.Value = null,
+
+    fn slice(self: Persisted) []Item {
+        return self.items orelse &.{};
+    }
 };
 
 const UpdateParams = struct {
@@ -75,7 +80,9 @@ fn load(ar: Allocator, data_dir: []const u8) !Persisted {
         error.FileNotFound => return .{},
         else => return e,
     };
-    return std.json.parseFromSliceLeaky(Persisted, ar, raw, parse_opts);
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return .{};
+    return std.json.parseFromSliceLeaky(Persisted, ar, trimmed, parse_opts) catch return .{};
 }
 
 fn save(ar: Allocator, data_dir: []const u8, data: Persisted) !void {
@@ -96,7 +103,7 @@ fn lookup(map: ?std.json.Value, key: []const u8) ?std.json.Value {
 /// BoardState of one project, allocated with `a` for the reply.
 fn stateAlloc(a: Allocator, ar: Allocator, data: Persisted, project_id: []const u8) ![]u8 {
     var items: std.ArrayList(Item) = .empty;
-    for (data.items) |it| if (project_id.len == 0 or std.mem.eql(u8, it.project_id, project_id)) try items.append(ar, it);
+    for (data.slice()) |it| if (project_id.len == 0 or std.mem.eql(u8, it.project_id, project_id)) try items.append(ar, it);
     const slug = lookup(data.repo_slugs, project_id);
     const State = struct {
         project_id: []const u8,
@@ -171,7 +178,8 @@ fn createAlloc(a: Allocator, data_dir: []const u8, params_json: []const u8) ![]u
     const title = trim(p.title);
     if (title.len == 0) return error.InvalidParams;
     var data = try load(ar, data_dir);
-    if (p.issue_number > 0) for (data.items) |it| {
+    const existing = data.slice();
+    if (p.issue_number > 0) for (existing) |it| {
         if (std.mem.eql(u8, it.project_id, p.project_id) and it.issue_number == p.issue_number)
             return stateAlloc(a, ar, data, p.project_id);
     };
@@ -194,9 +202,9 @@ fn createAlloc(a: Allocator, data_dir: []const u8, params_json: []const u8) ![]u
         .updated_at = now,
     };
     // Newest card first, as the Go board stored it.
-    const items = try ar.alloc(Item, data.items.len + 1);
+    const items = try ar.alloc(Item, existing.len + 1);
     items[0] = item;
-    @memcpy(items[1..], data.items);
+    @memcpy(items[1..], existing);
     data.items = items;
     try save(ar, data_dir, data);
     return stateAlloc(a, ar, data, p.project_id);
@@ -209,7 +217,7 @@ fn updateAlloc(a: Allocator, data_dir: []const u8, params_json: []const u8) ![]u
     const p = try std.json.parseFromSliceLeaky(UpdateParams, ar, paramsJson(params_json), parse_opts);
     if (trim(p.id).len == 0) return error.InvalidParams;
     const data = try load(ar, data_dir);
-    const it = for (data.items) |*it| {
+    const it = for (data.slice()) |*it| {
         if (std.mem.eql(u8, it.id, p.id)) break it;
     } else return stateAlloc(a, ar, data, "");
     if (p.column.len > 0) it.column = normalizeColumn(p.column);
@@ -232,12 +240,13 @@ fn deleteAlloc(a: Allocator, data_dir: []const u8, params_json: []const u8) ![]u
     const p = try std.json.parseFromSliceLeaky(P, ar, paramsJson(params_json), parse_opts);
     if (trim(p.id).len == 0) return error.InvalidParams;
     var data = try load(ar, data_dir);
+    const existing = data.slice();
     var kept: std.ArrayList(Item) = .empty;
     var project_id: []const u8 = "";
-    for (data.items) |it| {
+    for (existing) |it| {
         if (std.mem.eql(u8, it.id, p.id)) project_id = it.project_id else try kept.append(ar, it);
     }
-    if (kept.items.len == data.items.len) return stateAlloc(a, ar, data, "");
+    if (kept.items.len == existing.len) return stateAlloc(a, ar, data, "");
     data.items = kept.items;
     try save(ar, data_dir, data);
     return stateAlloc(a, ar, data, project_id);

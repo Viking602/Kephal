@@ -457,12 +457,19 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     const hover_key = g.itemId(g.id("board.card.hover"), it.id);
     const hover_t = if (exit_start != null) 0 else try c.tween(hover_key, if (card_hovered) 1.0 else 0.0, 0.15, .softEase);
 
-    if ((selected or card_hovered) and !dragging) {
+    if ((selected or hover_t > 0.01) and !dragging) {
         var q = c.pixels(r);
-        q[1] += 4 * c.scale;
-        try c.scene.shadow(q, 11 * c.scale, if (selected) g.theme.withAlpha(c.palette.accent, 0.14) else g.theme.withAlpha(c.palette.shadow, 0.10), 7 * c.scale, c.pixels(r), false);
+        q[1] += (3.0 + 2.0 * hover_t) * c.scale;
+        const sh_col = if (selected) g.theme.withAlpha(c.palette.accent, 0.14 + 0.04 * hover_t) else g.theme.withAlpha(c.palette.shadow, 0.12 * hover_t);
+        try c.scene.shadow(q, 11 * c.scale, sh_col, (6.0 + 3.0 * hover_t) * c.scale, c.pixels(r), false);
     }
-    try c.border(r, 11, c.palette.surface_raised, if (dragging) c.palette.accent else if (selected) g.theme.withAlpha(c.palette.accent, 0.75) else if (card_hovered) c.palette.border_strong else c.palette.border_subtle, if (selected or dragging) 1.5 else 1);
+    const card_bd = if (dragging)
+        c.palette.accent
+    else if (selected)
+        g.theme.withAlpha(c.palette.accent, 0.75)
+    else
+        g.theme.mix(c.palette.border_subtle, c.palette.border_strong, hover_t);
+    try c.border(r, 11, c.palette.surface_raised, card_bd, if (selected or dragging) 1.5 else 1);
     const pad: f32 = if (r.w + 14 < 236) 10 else 12;
     const x = r.x + pad;
     const inner = r.w - pad * 2;
@@ -531,8 +538,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     const k: f32 = @floatCast(core.motion.Easing.sample(if (leaving) .easeOut else .softEase, t));
     const alpha = if (leaving) 1 - k else k;
     const scale: f32 = if (leaving) 1 - 0.04 * k else 0.98 + 0.02 * k;
-    const dy = if (leaving) @as(f32, 0) else -6 * (1 - k);
-    _ = hover_t;
+    const dy = (if (leaving) @as(f32, 0) else -6 * (1 - k)) - (if (dragging or leaving) @as(f32, 0) else 2.0 * hover_t);
     c.scene.applyPoseAndOpacity(first_item, first_clip, flight.dx * c.scale, (flight.dy + dy) * c.scale, scale, scale, (r.x + r.w / 2) * c.scale, (r.y + r.h / 2) * c.scale, alpha * @as(f32, if (dragging) 0.55 else 1));
     if (t < 1 and !r.intersect(c.layer.clip).isEmpty()) {
         c.animate();

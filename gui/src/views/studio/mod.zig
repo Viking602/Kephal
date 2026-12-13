@@ -70,6 +70,7 @@ pub const StudioState = struct {
     on_action: ?*const fn (?*anyopaque, StudioAction) void = null,
     motion_context: ?*g.C = null,
     painted_mode: ?StudioMode = null,
+    mode_enter_at: ?f64 = null,
     pulsing: bool = false,
 
     pub fn init(a: std.mem.Allocator) !StudioState {
@@ -87,6 +88,7 @@ pub const StudioState = struct {
     pub fn deactivate(s: *StudioState) void {
         s.motion_context = null;
         s.painted_mode = null;
+        s.mode_enter_at = null;
         s.hud.reveal_start = null;
         s.dag.drag = null;
         s.dag.middle = null;
@@ -127,18 +129,36 @@ pub const StudioState = struct {
 };
 
 pub fn paint(c: *g.C, bounds: g.Rect, s: *StudioState) !void {
-    if (s.motion_context != c or s.painted_mode != s.mode) s.deactivate();
+    const prev_mode = s.painted_mode;
+    const mode_changed = s.motion_context != c or prev_mode != s.mode;
+    if (mode_changed) s.deactivate();
     s.motion_context = c;
     s.painted_mode = s.mode;
+    if (prev_mode != null and prev_mode.? != s.mode) s.mode_enter_at = c.now;
     s.pulsing = false;
     const clip = try g.Clip.begin(c, bounds, null);
     defer clip.end(c);
     try c.box(bounds, 0, c.palette.canvas);
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
     switch (s.mode) {
         .dag_canvas => try dag_canvas.paint(c, bounds, s),
         .kanban_board => try kanban_board.paint(c, bounds, s),
         .tern_dag => try tern_dag.paint(c, bounds, s),
         .hud_dashboard => try hud_dashboard.paint(c, bounds, s),
+    }
+    if (s.mode_enter_at) |start| {
+        const instant = c.paused() or c.instant_transition or c.scheduler.reduce_motion;
+        const raw = if (instant) 1.0 else std.math.clamp((c.now - start) / 0.180, 0.0, 1.0);
+        if (raw < 1.0) {
+            const k: f32 = @floatCast(@import("core").motion.Easing.sample(.easeOutCubic, raw));
+            const dy = (1.0 - k) * 8.0 * c.scale;
+            const sc = 0.992 + 0.008 * k;
+            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, sc, sc, (bounds.x + bounds.w * 0.5) * c.scale, (bounds.y + bounds.h * 0.5) * c.scale, k);
+            c.animate();
+        } else {
+            s.mode_enter_at = null;
+        }
     }
 }
 

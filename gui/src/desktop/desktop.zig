@@ -930,6 +930,7 @@ pub const Desktop = struct {
     }
     pub fn switchMode(d: *Desktop, mode: wb.StudioMode) !void {
         if (mode == .models) return d.settingsTab(.model_providers);
+        const mode_changed = d.work.mode != mode;
         d.work.mode = mode;
         d.studio.deactivate();
         d.c.requestFrame();
@@ -941,6 +942,11 @@ pub const Desktop = struct {
             .tern => .tern_dag,
             else => return,
         };
+        if (mode_changed) {
+            d.studio.painted_mode = d.studio.mode;
+            d.studio.motion_context = d.c;
+            d.studio.mode_enter_at = d.c.now;
+        }
         try data.loadStudio(d);
     }
     pub fn stageTerminal(d: *const Desktop) bool {
