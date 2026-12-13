@@ -208,13 +208,20 @@ pub const ProviderProxy = struct {
             defer a.free(translated);
             const auth_hdr = std.fmt.allocPrint(a, "Bearer {s}", .{up_key.?}) catch return;
             defer a.free(auth_hdr);
+            const headers = [_]http.HeaderKV{
+                .{ .name = "Content-Type", .value = "application/json" },
+                .{ .name = "Authorization", .value = auth_hdr },
+            };
+            // Codex asks for a stream; answer with Responses API events as
+            // upstream chunks arrive.
+            if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
+                relayStream(a, cfd, up_url.?, &headers, translated);
+                return;
+            }
             const resp = http.fetch(a, .{
                 .method = "POST",
                 .url = up_url.?,
-                .headers = &.{
-                    .{ .name = "Content-Type", .value = "application/json" },
-                    .{ .name = "Authorization", .value = auth_hdr },
-                },
+                .headers = &headers,
                 .body = translated,
                 .timeout_ms = 60_000,
             }) catch {
@@ -222,16 +229,6 @@ pub const ProviderProxy = struct {
                 return;
             };
             defer resp.deinit(a);
-            // Codex asks for a stream; answer with Responses API events.
-            if (resp.status == 200 and std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                const sse = translateChatSseBodyAlloc(a, resp.body) catch {
-                    http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"invalid upstream stream\"}");
-                    return;
-                };
-                defer a.free(sse);
-                http.LoopbackServer.writeResponse(a, cfd, 200, "text/event-stream", sse);
-                return;
-            }
             http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", resp.body);
             return;
         }
@@ -240,31 +237,120 @@ pub const ProviderProxy = struct {
 };
 
 
-/// Translate a whole Chat Completions SSE body into Responses API SSE events.
-/// The output always ends with `response.completed`.
-fn translateChatSseBodyAlloc(a: Allocator, body: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
-    var done = false;
-    var it = std.mem.splitScalar(u8, body, '\n');
-    while (it.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (!std.mem.startsWith(u8, line, "data:")) continue;
-        const data = std.mem.trim(u8, line["data:".len..], " \t");
-        if (std.mem.eql(u8, data, "[DONE]")) done = true;
-        if (try translateChatSseLineToResponsesAlloc(a, data)) |ev| {
-            defer a.free(ev);
-            try out.appendSlice(a, ev);
-        }
+/// Upper bound for one streamed turn. A stream has no idle timeout of its own.
+const stream_timeout_ms: u32 = 30 * 60_000;
+/// Upper bound for a buffered upstream error body.
+const max_error_body: usize = 1 << 20;
+
+/// Relays one streamed Chat Completions request to the loopback client.
+/// Each upstream `data:` line becomes a Responses API SSE event, which goes
+/// to the client before the next upstream chunk is read. The stream always
+/// ends with `response.completed` when upstream ends normally.
+fn relayStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8) void {
+    var relay: SseRelay = .{ .a = a, .cfd = cfd };
+    defer relay.deinit();
+    const sink: http.StreamSink = .{ .ctx = &relay, .on_chunk = SseRelay.onChunk, .on_status = SseRelay.onStatus };
+    const status = http.fetchStream(a, .{
+        .method = "POST",
+        .url = url,
+        .headers = headers,
+        .body = body,
+        .timeout_ms = stream_timeout_ms,
+    }, sink) catch {
+        // After the SSE head is out, the client sees a stream without
+        // response.completed, which it reports as an interrupted turn.
+        if (!relay.started) http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
+        return;
+    };
+    if (status != 200) {
+        http.LoopbackServer.writeResponse(a, cfd, status, "application/json", relay.err_body.items);
+        return;
     }
-    if (!done) {
-        if (try translateChatSseLineToResponsesAlloc(a, "[DONE]")) |ev| {
-            defer a.free(ev);
-            try out.appendSlice(a, ev);
-        }
-    }
-    return out.toOwnedSlice(a);
+    // libcurl skips the status callback when the body is empty.
+    if (!relay.started) relay.start();
+    if (relay.pending.items.len > 0) relay.line(relay.pending.items);
+    if (!relay.done) relay.line("data: [DONE]");
 }
+
+const SseRelay = struct {
+    a: Allocator,
+    cfd: std.c.fd_t,
+    status: u16 = 0,
+    /// The SSE response head went to the client.
+    started: bool = false,
+    /// The client went away or memory ran out; stop reading upstream.
+    failed: bool = false,
+    /// Upstream sent `[DONE]`, so `response.completed` went out.
+    done: bool = false,
+    /// Bytes after the last newline of the upstream stream.
+    pending: std.ArrayList(u8) = .empty,
+    /// Upstream body of a non-200 answer, sent as is.
+    err_body: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *SseRelay) void {
+        self.pending.deinit(self.a);
+        self.err_body.deinit(self.a);
+    }
+
+    fn onStatus(ctx: *anyopaque, status: u16) void {
+        const self: *SseRelay = @ptrCast(@alignCast(ctx));
+        self.status = status;
+        if (status == 200 and !self.started) self.start();
+    }
+
+    fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
+        const self: *SseRelay = @ptrCast(@alignCast(ctx));
+        if (self.status != 200) {
+            const room = max_error_body -| self.err_body.items.len;
+            self.err_body.appendSlice(self.a, chunk[0..@min(room, chunk.len)]) catch return false;
+            return true;
+        }
+        self.pending.appendSlice(self.a, chunk) catch return false;
+        var used: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, self.pending.items, used, '\n')) |nl| {
+            self.line(self.pending.items[used..nl]);
+            used = nl + 1;
+        }
+        if (used > 0) self.pending.replaceRangeAssumeCapacity(0, used, &.{});
+        return !self.failed;
+    }
+
+    fn start(self: *SseRelay) void {
+        self.started = true;
+        self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    }
+
+    /// Translates one upstream SSE line and sends the event, if any.
+    fn line(self: *SseRelay, raw: []const u8) void {
+        if (self.failed or self.done) return;
+        const l = std.mem.trim(u8, raw, " \r");
+        if (!std.mem.startsWith(u8, l, "data:")) return;
+        const data = std.mem.trim(u8, l["data:".len..], " \t");
+        if (std.mem.eql(u8, data, "[DONE]")) self.done = true;
+        const ev = (translateChatSseLineToResponsesAlloc(self.a, data) catch {
+            self.failed = true;
+            return;
+        }) orelse return;
+        defer self.a.free(ev);
+        self.write(ev);
+    }
+
+    /// Writes and flushes at once, so the client gets each event without delay.
+    fn write(self: *SseRelay, bytes: []const u8) void {
+        if (self.failed) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const stream: std.Io.net.Stream = .{ .socket = .{ .handle = self.cfd, .address = .{ .ip4 = .loopback(0) } } };
+        var wbuf: [1024]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        w.interface.writeAll(bytes) catch {
+            self.failed = true;
+            return;
+        };
+        w.interface.flush() catch {
+            self.failed = true;
+        };
+    }
+};
 
 // -- Shared proxy for custom providers ---------------------------------------
 // One proxy serves the whole daemon. It starts on the first Codex turn that
@@ -836,4 +922,91 @@ test "providers catalog @embedFile, Responses<->Chat translation, and authentica
     const auth = try http.fetch(a, .{ .url = url, .headers = &.{.{ .name = proxy_token_header, .value = &proxy.token }}, .timeout_ms = 5000 });
     defer auth.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), auth.status);
+}
+
+test "provider proxy streams Responses events before upstream finishes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    // Fake Chat Completions upstream: sends the first chunk, then holds the
+    // rest of the stream until the client got the first translated event.
+    const Upstream = struct {
+        released: std.atomic.Value(bool) = .init(false),
+        timed_out: std.atomic.Value(bool) = .init(false),
+        fn handle(ctx: *anyopaque, _: http.HttpRequest, cfd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            send(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+            send(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n");
+            var waited: u32 = 0;
+            while (!self.released.load(.acquire)) : (waited += 1) {
+                if (waited >= 500) {
+                    self.timed_out.store(true, .release);
+                    break;
+                }
+                std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+            // One SSE line split over two writes.
+            send(cfd, "data: {\"choices\":[{\"delta\":{\"con");
+            std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(20), .awake) catch {};
+            send(cfd, "tent\":\"second\"}}]}\n\ndata: [DONE]\n\n");
+        }
+        fn send(fd: std.c.fd_t, bytes: []const u8) void {
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+                if (n <= 0) return;
+                off += @intCast(n);
+            }
+        }
+    };
+    const Client = struct {
+        a: Allocator,
+        up: *Upstream,
+        got: std.ArrayList(u8) = .empty,
+        first_before_release: bool = false,
+        fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.got.appendSlice(self.a, chunk) catch return false;
+            if (!self.up.released.load(.acquire) and std.mem.indexOf(u8, self.got.items, "\"first\"") != null) {
+                self.first_before_release = true;
+                self.up.released.store(true, .release);
+            }
+            return true;
+        }
+    };
+
+    var up: Upstream = .{};
+    const up_srv = try http.LoopbackServer.start(a, &up, Upstream.handle);
+    defer up_srv.stop();
+    const up_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{up_srv.port});
+    defer a.free(up_base);
+
+    const proxy = try ProviderProxy.start(a, "/tmp");
+    defer proxy.stop();
+    try proxy.registerProvider("deep", up_base, "sk-test");
+    const base = try proxy.baseUrlAlloc(a);
+    defer a.free(base);
+    const url = try std.fmt.allocPrint(a, "{s}/_kephal/codex-chat/deep/responses", .{base});
+    defer a.free(url);
+
+    var client: Client = .{ .a = a, .up = &up };
+    defer client.got.deinit(a);
+    const status = try http.fetchStream(a, .{
+        .method = "POST",
+        .url = url,
+        .headers = &.{
+            .{ .name = proxy_token_header, .value = &proxy.token },
+            .{ .name = "Content-Type", .value = "application/json" },
+        },
+        .body = "{\"model\":\"m\",\"input\":\"hi\",\"stream\":true}",
+        .timeout_ms = 10_000,
+    }, .{ .ctx = &client, .on_chunk = Client.onChunk });
+    try std.testing.expectEqual(@as(u16, 200), status);
+    // The first event reached the client while upstream still held the rest.
+    try std.testing.expect(client.first_before_release);
+    try std.testing.expect(!up.timed_out.load(.acquire));
+    const got = client.got.items;
+    const i_first = std.mem.indexOf(u8, got, "response.output_text.delta\",\"delta\":\"first\"") orelse return error.TestExpectedEqual;
+    const i_second = std.mem.indexOf(u8, got, "response.output_text.delta\",\"delta\":\"second\"") orelse return error.TestExpectedEqual;
+    const i_done = std.mem.indexOf(u8, got, "response.completed") orelse return error.TestExpectedEqual;
+    try std.testing.expect(i_first < i_second and i_second < i_done);
 }

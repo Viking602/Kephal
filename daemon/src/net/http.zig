@@ -75,6 +75,10 @@ pub const Response = struct {
 pub const StreamSink = struct {
     ctx: *anyopaque,
     on_chunk: *const fn (ctx: *anyopaque, chunk: []const u8) bool,
+    /// Optional. Receives the final HTTP status once, before the first body chunk.
+    /// With an empty body, the call can be skipped (libcurl), so the caller must
+    /// also handle the status that fetchStream returns.
+    on_status: ?*const fn (ctx: *anyopaque, status: u16) void = null,
 };
 
 // ── Outbound Client: libcurl (macOS/Linux) / WinHTTP (Windows) ───────────────
@@ -130,10 +134,25 @@ fn curlWriteBuf(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyopaq
     return total;
 }
 
+/// WRITEDATA of a streamed libcurl request.
+const CurlStream = struct {
+    sink: StreamSink,
+    h: *anyopaque,
+    status_sent: bool = false,
+};
+
 fn curlWriteStream(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyopaque) callconv(.c) usize {
     const total = size * nmemb;
-    const sink: *const StreamSink = @ptrCast(@alignCast(userdata.?));
-    if (!sink.on_chunk(sink.ctx, ptr[0..total])) return 0;
+    const cs: *CurlStream = @ptrCast(@alignCast(userdata.?));
+    if (!cs.status_sent) {
+        cs.status_sent = true;
+        if (cs.sink.on_status) |f| {
+            var code: c_long = 0;
+            _ = curl.curl_easy_getinfo(@ptrCast(cs.h), curl.CURLINFO_RESPONSE_CODE, &code);
+            f(cs.sink.ctx, @intCast(@max(0, @min(code, 999))));
+        }
+    }
+    if (!cs.sink.on_chunk(cs.sink.ctx, ptr[0..total])) return 0;
     return total;
 }
 
@@ -212,10 +231,11 @@ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
     var hdr_col: BufCollect = .{ .a = a, .max_bytes = 64 << 10 };
     errdefer hdr_col.list.deinit(a);
 
-    var sink_copy = sink;
-    if (sink_copy != null) {
+    var stream_ctx: CurlStream = undefined;
+    if (sink) |s| {
+        stream_ctx = .{ .sink = s, .h = h };
         _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEFUNCTION, &curlWriteStream);
-        _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEDATA, &sink_copy.?);
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEDATA, &stream_ctx);
     } else {
         _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEFUNCTION, &curlWriteBuf);
         _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEDATA, &body_col);
@@ -377,6 +397,7 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
     var status_sz: u32 = @sizeOf(u32);
     _ = winhttp.WinHttpQueryHeaders(req, 19 | 0x20000000, null, &status_code, &status_sz, null);
     if (choice == .via and status_code == 407) return error.ProxyAuthFailed;
+    if (sink) |s| if (s.on_status) |f| f(s.ctx, @intCast(@min(status_code, 999)));
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
