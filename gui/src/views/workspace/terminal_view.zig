@@ -12,6 +12,8 @@ const w = ui.widgets;
 const Editor = core.editor_core.EditorCore;
 const number = ui.scene.number;
 const Allocator = std.mem.Allocator;
+/// "Maximize pane" view state of split panes.
+pub const zoom = @import("terminal_zoom.zig");
 
 pub const viewport_id: u64 = std.hash.Wyhash.hash(0, "workspace.terminal.viewport");
 pub const restart_id: u64 = std.hash.Wyhash.hash(0, "workspace.terminal.restart");
@@ -30,6 +32,8 @@ pub const find_input_id = w.childId(viewport_id, 11);
 pub const find_prev_id = w.childId(viewport_id, 12);
 pub const find_next_id = w.childId(viewport_id, 13);
 pub const find_close_id = w.childId(viewport_id, 14);
+/// Header toggle "Maximize pane" / "Restore panes" of the active pane.
+pub const pane_zoom_id = w.childId(viewport_id, 15);
 pub const pane_tab_base_id = w.childId(viewport_id, 100);
 
 pub const PaneInfo = struct {
@@ -396,6 +400,9 @@ pub const State = struct {
     /// Pane that received the last pointer press, so a drag stays in its pane.
     pointer_pane: i32 = 0,
     drag: ?DividerDrag = null,
+    /// Pane that fills the terminal area ("Maximize pane"), 0 = every pane shows.
+    /// GUI-only view state (Go nativeTerminalView.zoom). Read it with zoom.zoomed.
+    zoom_pane: i32 = 0,
 
     pub fn init(a: Allocator) !State {
         return .{ .allocator = a, .find_editor = try Editor.init(a, .{ .multiline = false }) };
@@ -645,6 +652,7 @@ pub const State = struct {
         if (jsonInt(i32, obj.get("active"))) |active| {
             if (active > 0) s.active_pane = active;
         }
+        zoom.prune(s);
         if (s.layout.items.len == 0) return .empty;
         if (s.root_pane != 0 and !s.hasPane(s.root_pane)) s.root_done = true;
         // One pane that this state streams: draw it without a split tree.
@@ -680,6 +688,7 @@ pub const State = struct {
     /// Drop the split tree and every pane view. A new start has one pane.
     pub fn clearLayout(s: *State) void {
         const a = s.allocator;
+        s.zoom_pane = 0;
         for (s.pane_views.items) |pv| {
             pv.view.deinit();
             a.destroy(pv.view);
@@ -1475,7 +1484,7 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
     const show_zoom = bar.w >= 520;
     const bw: f32 = @min(26, bar.w / 10);
     const btn_y = bar.y + (bar.h - 26) / 2;
-    const btn_count: usize = 3 + (if (show_extras) @as(usize, 3) else 0) + (if (show_extras and has_multi) @as(usize, 1) else 0) + (if (show_zoom) @as(usize, 2) else 0);
+    const btn_count: usize = 3 + (if (show_extras) @as(usize, 3) else 0) + (if (show_extras and has_multi) @as(usize, 1) else 0) + (if (show_extras and s.paneCount() > 1) @as(usize, 1) else 0) + (if (show_zoom) @as(usize, 2) else 0);
     const controls = bar.right() - 6 - bw * number(btn_count);
 
     // Program status pill on the left
@@ -1500,8 +1509,16 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
             const tone: w.Tone = if (s.exit_code) |code| (if (code == 0) .neutral else .danger) else .neutral;
             try w.badge(c, w.rect(pill_r.right() - exit_w - 4, pill_r.y + 4, exit_w, pill_r.h - 8), elbl, tone);
         }
+        // Pane count badge of a split terminal: "N panes" or "Zoomed · N" (Go cli-hdr-pane-badge).
+        var panes_w: f32 = 0;
+        if (s.paneCount() > 1) {
+            const plbl = try zoom.badgeLabel(c.temp(), s);
+            panes_w = @min(120, 14 + (try c.text.measure(plbl, .{ .px = 11 * c.scale }, 0)).width / c.scale);
+            try w.badge(c, w.rect(pill_r.right() - exit_w - panes_w - 8, pill_r.y + 4, panes_w, pill_r.h - 8), plbl, .neutral);
+            panes_w += 4;
+        }
         const tx = pill_r.x + 37;
-        const avail = @max(0, pill_r.right() - tx - exit_w - 8);
+        const avail = @max(0, pill_r.right() - tx - exit_w - panes_w - 8);
         const title_w = if (location.len == 0) avail else @min(avail * 0.45, 4 + (try c.text.measure(title, .{ .px = 12.5 * c.scale, .weight = .medium }, 0)).width / c.scale);
         try c.labelStyled(w.rect(tx, pill_r.y, title_w, pill_r.h), title, .{ .px = 12.5, .weight = .medium, .ellipsis = true });
         if (location.len > 0 and avail > title_w + 16) {
@@ -1511,12 +1528,25 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
 
     var cx = controls;
     if (show_extras) {
-        if ((try w.iconButton(c, split_h_id, w.rect(cx, btn_y, bw, 26), .panel_right, .{ .tooltip = tr(s.language, "Split right", "向右分屏") })).clicked) sink.emit(.terminal_split_h);
+        if ((try w.iconButton(c, split_h_id, w.rect(cx, btn_y, bw, 26), .panel_right, .{ .tooltip = tr(s.language, "Split right", "向右分屏") })).clicked) {
+            zoom.set(s, 0);
+            sink.emit(.terminal_split_h);
+        }
         cx += bw;
-        if ((try w.iconButton(c, split_v_id, w.rect(cx, btn_y, bw, 26), .panel_bottom, .{ .tooltip = tr(s.language, "Split below", "向下分屏") })).clicked) sink.emit(.terminal_split_v);
+        if ((try w.iconButton(c, split_v_id, w.rect(cx, btn_y, bw, 26), .panel_bottom, .{ .tooltip = tr(s.language, "Split below", "向下分屏") })).clicked) {
+            zoom.set(s, 0);
+            sink.emit(.terminal_split_v);
+        }
         cx += bw;
         if (has_multi) {
             if ((try w.iconButton(c, close_pane_id, w.rect(cx, btn_y, bw, 26), .x, .{ .tooltip = tr(s.language, "Close pane", "关闭分屏") })).clicked) sink.emit(.{ .terminal_close_pane = if (s.hasLayout()) try std.fmt.allocPrint(c.temp(), "{d}", .{s.active_pane}) else s.pane_id });
+            cx += bw;
+        }
+        if (s.paneCount() > 1) {
+            if ((try w.iconButton(c, pane_zoom_id, w.rect(cx, btn_y, bw, 26), zoom.icon(s, s.active_pane), .{ .active = zoom.zoomed(s) != 0, .tooltip = zoom.tooltip(s, s.active_pane) })).clicked) {
+                _ = zoom.toggleActive(s);
+                c.requestFrame();
+            }
             cx += bw;
         }
         if (show_zoom) {
@@ -1793,9 +1823,13 @@ fn paintSplit(c: *w.UiContext, canvas: w.Rect, s: *State, sink: Sink, font: ui.t
     const a = c.temp();
     var tiles: std.ArrayList(Tile) = .empty;
     var dividers: std.ArrayList(Divider) = .empty;
-    try tileLayout(a, s.layout.items, 0, canvas.inset(.all(4)), &tiles, &dividers);
+    const zoomed_pane = zoom.zoomed(s);
+    if (zoomed_pane != 0)
+        try tiles.append(a, .{ .pane = zoomed_pane, .rect = canvas.inset(.all(4)) })
+    else
+        try tileLayout(a, s.layout.items, 0, canvas.inset(.all(4)), &tiles, &dividers);
     if (tiles.items.len == 0) return;
-    const multi = tiles.items.len > 1;
+    const multi = tiles.items.len > 1 or zoomed_pane != 0;
     if (!s.hasPane(s.active_pane)) s.active_pane = tiles.items[0].pane;
     for (tiles.items) |tile| {
         const v = s.paneView(tile.pane) orelse continue;
@@ -1820,7 +1854,7 @@ fn paintSplit(c: *w.UiContext, canvas: w.Rect, s: *State, sink: Sink, font: ui.t
     const p = c.palette;
     for (tiles.items) |tile| {
         const active = tile.pane == s.active_pane;
-        if (multi) try paneStrip(c, tile, s, active);
+        if (multi) try paneStrip(c, tile, s, active, sink);
         const v = s.paneView(tile.pane) orelse continue;
         if (v.terminal == null) continue;
         try refreshGrid(v);
@@ -1869,14 +1903,28 @@ pub fn paneLabel(a: Allocator, s: *State, id: i32) ![]const u8 {
     return std.fmt.allocPrint(a, "{s} · {s} ({d})", .{ base, tr(s.language, "exited", "已退出"), code });
 }
 
-fn paneStrip(c: *w.UiContext, tile: Tile, s: *State, active: bool) !void {
+fn paneStrip(c: *w.UiContext, tile: Tile, s: *State, active: bool, sink: Sink) !void {
     const p = c.palette;
     const strip = w.rect(tile.rect.x, tile.rect.y, tile.rect.w, @min(pane_strip_h, tile.rect.h));
     if (strip.isEmpty()) return;
     try c.box(strip, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.36, p.glass_level)));
     try c.box(w.rect(strip.x, strip.bottom() - 1, strip.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    // Per-pane "Maximize pane" / "Restore panes" toggle (Go "pane-zoom").
+    var text_r = strip.inset(.symmetric(8, 0));
+    if (strip.w >= 80 and strip.h >= 18) {
+        const btn = w.rect(strip.right() - 21, strip.y + (strip.h - 18) / 2, 18, 18);
+        text_r.w = @max(0, btn.x - 4 - text_r.x);
+        const is_zoomed = zoom.zoomed(s) == tile.pane;
+        if ((try w.iconButton(c, zoom.paneButtonId(tile.pane), btn, zoom.icon(s, tile.pane), .{ .active = is_zoomed, .icon_size = 12, .tooltip = zoom.tooltip(s, tile.pane) })).clicked) {
+            if (is_zoomed) zoom.set(s, 0) else {
+                if (tile.pane != s.active_pane) try focusPane(c, s, tile.pane, sink);
+                zoom.set(s, tile.pane);
+            }
+            c.requestFrame();
+        }
+    }
     const label = try paneLabel(c.temp(), s, tile.pane);
-    try c.label(strip.inset(.symmetric(8, 0)), label, 11, if (active) p.accent else p.text_muted, true);
+    try c.label(text_r, label, 11, if (active) p.accent else p.text_muted, true);
 }
 
 /// Right-click menu of the terminal. It acts on the active pane.

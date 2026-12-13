@@ -44,7 +44,29 @@ pub const Request = struct {
     timeout_ms: u32,
 };
 
-pub const RpcError = struct { code: []const u8, message: []const u8 };
+pub const RpcError = struct {
+    code: []const u8,
+    /// Error name, for example "GhCommandFailed". Code compares it.
+    message: []const u8,
+    /// Optional short text for the user (for example the gh stderr line). An older
+    /// daemon does not send it.
+    detail: []const u8 = "",
+
+    /// Text of the user notice: "message: detail", or the message alone when the
+    /// daemon sent no detail. The text is cut to `buf` at a UTF-8 boundary.
+    pub fn noticeText(e: RpcError, buf: []u8) []const u8 {
+        const detail = std.mem.trim(u8, e.detail, " \t\r\n");
+        if (detail.len == 0) return e.message;
+        var n: usize = 0;
+        for ([_][]const u8{ e.message, if (e.message.len > 0) ": " else "", detail }) |part| {
+            const k = @min(part.len, buf.len - n);
+            @memcpy(buf[n..][0..k], part[0..k]);
+            n += k;
+        }
+        while (n > 0 and !std.unicode.utf8ValidateSlice(buf[0..n])) n -= 1;
+        return buf[0..n];
+    }
+};
 pub const Response = struct {
     version: u32,
     request_id: []const u8,

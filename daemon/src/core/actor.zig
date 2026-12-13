@@ -25,7 +25,7 @@ const cua = @import("../cua/cua.zig");
 const providers_mod = @import("../providers/providers.zig");
 const updater_mod = @import("../updater/updater.zig");
 const relay_mod = @import("../relay/relay.zig");
-const github_mod = @import("../github/github.zig");
+const err_detail = @import("rpc/err_detail.zig");
 const app_proxy = @import("../net/proxy.zig");
 const Allocator = std.mem.Allocator;
 
@@ -1812,6 +1812,8 @@ pub const Daemon = struct {
     pub fn dispatchRpc(self: *Daemon, method: []const u8, command_id: []const u8, params_json: []const u8, is_v2: bool) !RpcResult {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
+        // A detail of an earlier request on this thread must not reach this reply.
+        err_detail.clear();
         if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         // ── 1. Zero-contention PTY & health hot path (no actor_mu, no SQLite F_FULLFSYNC) ──
@@ -2425,33 +2427,6 @@ pub const Daemon = struct {
             defer if (dir) |d| a.free(d);
             return .{ .codec = .json, .body = try workspace.gitCommitDiffJsonAlloc(a, dir orelse "", p.value.Hash, p.value.Path, p.value.OldPath) };
         }
-        if (std.mem.eql(u8, method, "github.prs") or std.mem.eql(u8, method, "github.pr.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const resolved = blk: {
-                self.actor_mu.lockUncancelable(io);
-                defer self.actor_mu.unlock(io);
-                break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
-            };
-            const dir = resolved orelse (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return .{ .codec = .json, .body = try github_mod.listPullRequestsJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit) };
-        }
-        if (std.mem.eql(u8, method, "github.issues") or std.mem.eql(u8, method, "github.issue.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const resolved = blk: {
-                self.actor_mu.lockUncancelable(io);
-                defer self.actor_mu.unlock(io);
-                break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
-            };
-            const dir = resolved orelse (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return .{ .codec = .json, .body = try github_mod.listIssuesJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit) };
-        }
-
         // Blocking agent tools wait for a person or a child run. They lock actor_mu
         // only for short store accesses, so they run before the lock below.
         if (self.blocking_router) |router| {
@@ -3994,7 +3969,7 @@ fn rpcErrorCode(err: anyerror) []const u8 {
                     break :blk std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                         .version = 1,
                         .request_id = req.value.request_id,
-                        .@"error" = .{ .code = rpcErrorCode(err), .message = @errorName(err) },
+                        .@"error" = .{ .code = rpcErrorCode(err), .message = @errorName(err), .detail = err_detail.take() },
                     }, .{}) catch return;
                 };
                 defer a.free(reply_json);
@@ -4027,7 +4002,7 @@ fn rpcErrorCode(err: anyerror) []const u8 {
                                 ctx.write_mu.unlock(io);
                                 if (d.stopping.load(.acquire)) wakeAcceptLoop(a, d.data_dir);
                             } else |err| {
-                                const err_body = (shared.frame.V2Error{ .code = rpcErrorCode(err), .message = @errorName(err) }).encodeAlloc(a) catch continue;
+                                const err_body = (shared.frame.V2Error{ .code = rpcErrorCode(err), .message = @errorName(err), .detail = err_detail.take() }).encodeAlloc(a) catch continue;
                                 defer a.free(err_body);
                                 ctx.write_mu.lockUncancelable(io);
                                 ctx.conn.writeV2Frame(a, .{

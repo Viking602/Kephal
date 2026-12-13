@@ -90,6 +90,11 @@ with `NotFound`.
 - "Split right" / "Split below" split the active pane. "Close pane" closes the active pane and
   is shown only when there are 2 or more panes.
 - Each pane sends `resize` with its own cell size when its rectangle changes.
+- "Maximize pane" (zoom) is GUI-only view state, as in Go (`nativeTerminalView.zoom`). The
+  header toggle zooms the active pane. The toggle in the label strip of a pane makes that pane
+  active (`focus`) and zooms it. The zoomed pane fills the terminal area. The other panes keep
+  running but get no `resize`. The header badge shows "N panes" or "Zoomed · N". A split, or a
+  layout without the zoomed pane or with 1 pane, restores every pane. No RPC carries zoom.
 
 ## Amendment 1 (after review against Go)
 

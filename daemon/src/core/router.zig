@@ -14,7 +14,6 @@ const CollabHub = @import("../subagent/subagent.zig").CollabHub;
 const sandbox = @import("../sandbox/sandbox.zig");
 const ext_mod = @import("../ext/ext.zig");
 const ExtensionsStore = ext_mod.ExtensionsStore;
-const github = @import("../github/github.zig");
 const judge = @import("../judge/judge.zig");
 const BrowserManager = @import("../browser/browser.zig").BrowserManager;
 const relay = @import("../relay/relay.zig");
@@ -253,24 +252,6 @@ pub const Subsystems = struct {
         }
 
         // GitHub & Judge
-        if (std.mem.eql(u8, method, "github.prs") or std.mem.eql(u8, method, "github.pr.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const dir = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID)) orelse
-                (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return try github.listPullRequestsJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit);
-        }
-        if (std.mem.eql(u8, method, "github.issues") or std.mem.eql(u8, method, "github.issue.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const dir = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID)) orelse
-                (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return try github.listIssuesJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit);
-        }
         if (std.mem.eql(u8, method, "judge.eval")) {
             const P = struct { BaseURL: []const u8 = "", Payload: []const u8 = "{}" };
             const p = try shared.protocol.parse(P, a, params_json);

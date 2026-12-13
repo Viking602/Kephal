@@ -343,6 +343,43 @@ test "bound Tern, GitHub issue and media permission controls enqueue the daemon 
     _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 204, .allow = true, .persist = false });
 }
 
+test "GitHub list replies keep the gh AuthError for the panel and clear it when gh works" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    try d.store.select("p", "t");
+    d.work.workspace_open = true;
+    d.pane.tab = .github;
+    const git = &d.pane.git;
+    git.hub_tab = .pull_requests;
+    git.hub_state = .open;
+    try data.loadPane(&d);
+    const list = try takeRequest(&d, "github.pr.list");
+    defer list.deinit();
+    // gh is not signed in: the daemon replies an empty list and the gh text.
+    try reply(&d, list.ticket, list.method, list.params_json,
+        \\{"RepoSlug":"a/b","GHAvailable":true,"GHAuthenticated":false,"AuthError":"To get started with GitHub CLI, please run:  gh auth login\n","PRs":[]}
+    );
+    try t.expect(git.pr_list_load.status == .ready);
+    try t.expectEqual(@as(usize, 0), git.pull_requests.len);
+    try t.expectEqualStrings("To get started with GitHub CLI, please run:  gh auth login", git.listAuthError(.pull_requests));
+    try t.expectEqualStrings("", git.listAuthError(.issues));
+
+    // The next reply with a list (current-branch PR first) clears the text.
+    git.pr_list_load = .{};
+    try data.loadPane(&d);
+    const again = try takeRequest(&d, "github.pr.list");
+    defer again.deinit();
+    try reply(&d, again.ticket, again.method, again.params_json,
+        \\{"GHAuthenticated":true,"PRs":[{"Number":4,"Title":"Mine","IsCurrentBranch":true},{"Number":9,"Title":"Other"}]}
+    );
+    try t.expectEqualStrings("", git.listAuthError(.pull_requests));
+    try t.expectEqual(@as(usize, 2), git.pull_requests.len);
+    try t.expect(git.pull_requests[0].is_current_branch and !git.pull_requests[1].is_current_branch);
+}
+
 test "GitHub only requests the active list, keeps its preview on failure and accepts the latest retry" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -2535,6 +2572,37 @@ test "branch from here forks through the message and opens the branch without se
         defer req.deinit();
         try t.expect(!std.mem.eql(u8, req.method, "run.send"));
     }
+}
+
+test "a failed github RPC shows the daemon error detail next to the error name" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+
+    // A daemon with error details: the notice shows the name and the first gh stderr line.
+    const with_detail = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"operation_failed","message":"GhCommandFailed","detail":"HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls)"}}
+    , "mock");
+    defer with_detail.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = 1, .method = "github.pr.comment", .params_json = "{}", .outcome = .{ .rpc = with_detail } });
+    try t.expectEqualStrings("GhCommandFailed: HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls)", d.toast[0..d.toast_len]);
+
+    // An older daemon sends no detail: the notice stays the error name.
+    const without = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"operation_failed","message":"GhNotAuthenticated"}}
+    , "mock");
+    defer without.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = 2, .method = "github.pr.comment", .params_json = "{}", .outcome = .{ .rpc = without } });
+    try t.expectEqualStrings("GhNotAuthenticated", d.toast[0..d.toast_len]);
+
+    // A long detail is cut at a UTF-8 boundary inside the notice buffer.
+    var small: [12]u8 = undefined;
+    const e: root.app.ipc_client.framing.RpcError = .{ .code = "x", .message = "Gh", .detail = "  \u{4e2d}\u{6587}\u{6587}\u{6587}\n" };
+    const cut = e.noticeText(&small);
+    try t.expect(std.unicode.utf8ValidateSlice(cut));
+    try t.expectEqualStrings("Gh: \u{4e2d}\u{6587}", cut);
 }
 
 test "sandbox.config.get survives scope changes, surfaces errors instead of hanging, and parses Windows backends" {
