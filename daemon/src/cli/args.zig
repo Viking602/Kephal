@@ -69,7 +69,7 @@ pub const Errors = enum {
 /// Global flags that main.zig reads from any position. The parser skips them and their values.
 pub const global_value_flags = [_][]const u8{ "--data-dir", "--token", "--thread-id", "--command-id" };
 /// Global flags without a value that main.zig reads from any position. The parser skips them.
-pub const global_bool_flags = [_][]const u8{"--exit-with-parent"};
+pub const global_bool_flags = [_][]const u8{ "--exit-with-parent", "--external" };
 
 const GlobalKind = enum { none, value, boolean };
 
@@ -414,7 +414,7 @@ pub const Call = struct {
 };
 
 /// A readable reason for the error names that the dag.* handlers return.
-fn explain(name: []const u8) []const u8 {
+pub fn explain(name: []const u8) []const u8 {
     const table = [_][2][]const u8{
         .{ "UntrustedProjectPackage", " (a project package runs only after a person trusts it: kephal flow trust <flow|path>)" },
         .{ "PackageChangedAfterTrust", " (the package file changed after the trust confirmation: run kephal flow trust again)" },

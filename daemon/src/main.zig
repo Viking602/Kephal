@@ -21,6 +21,7 @@ pub const actor = @import("core/actor.zig");
 pub const router = @import("core/router.zig");
 pub const cli = @import("cli/registry.zig");
 pub const mcp_bridge = @import("mcp/bridge.zig");
+pub const mcp_external = @import("mcp/external.zig");
 pub const runtime = @import("runtime/registry.zig");
 pub const runtime_executor = @import("runtime/executor.zig");
 pub const runtime_thread_lock = @import("runtime/thread_lock.zig");
@@ -174,6 +175,7 @@ pub fn main(init: std.process.Init) !void {
     var thread_opt: []const u8 = "";
     var command_id_opt: []const u8 = "";
     var exit_with_parent = false;
+    var external = false;
     var mode_opt: ?[]const u8 = null;
     var i: usize = arg_start;
     while (i < raw_args.len) : (i += 1) {
@@ -191,6 +193,8 @@ pub fn main(init: std.process.Init) !void {
             command_id_opt = raw_args[i];
         } else if (std.mem.eql(u8, raw_args[i], "--exit-with-parent")) {
             exit_with_parent = true;
+        } else if (std.mem.eql(u8, raw_args[i], "--external")) {
+            external = true;
         } else if (std.mem.eql(u8, raw_args[i], "--mode")) {
             i += 1;
             mode_opt = if (i < raw_args.len) raw_args[i] else "";
@@ -235,6 +239,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (external and std.mem.eql(u8, cmd, "mcp")) return mcp_external.run(a, self_exe, data_dir);
     if (std.mem.eql(u8, cmd, "mcp") or std.mem.eql(u8, cmd, "browser-mcp") or std.mem.eql(u8, cmd, "computer-mcp")) {
         const mode: mcp_bridge.Mode = if (std.mem.eql(u8, cmd, "browser-mcp"))
             .browser
@@ -345,6 +350,7 @@ test {
     _ = workspace;
     _ = actor;
     _ = mcp_bridge;
+    _ = mcp_external;
     _ = cli;
     _ = @import("core/rpc/registry.zig");
     _ = @import("core/rpc/terminal_panes_e2e_tests.zig");
