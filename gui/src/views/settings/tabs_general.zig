@@ -10,7 +10,7 @@ const id = m.id;
 pub const presets = [_]m.Theme{ .spring_missive, .nebula, .graphite };
 pub const theme_names = [_]m.Str{ "spring-missive", "nebula-glass", "graphite" };
 pub const runtime_ids = [_]m.Str{ "codex", "agy", "claude", "dim", "pi", "opencode" };
-pub const runtime_names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "pi", "OpenCode" };
+pub const runtime_names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "pi", "OpenCode 2" };
 pub fn runtime(data: *const m.SettingsData, name: m.Str) ?m.protocol.RuntimeInfo {
     for (data.runtimes) |rt| {
         if (m.equal(m.protocol.canonicalRuntimeId(m.fallback(rt.ID, rt.Name)), name)) return rt;
@@ -218,7 +218,7 @@ fn shortVersion(raw: m.Str) m.Str {
 }
 
 fn agentDisplayName(ridx: usize) m.Str {
-    const names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "Pi", "OpenCode" };
+    const names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "Pi", "OpenCode 2" };
     return names[ridx];
 }
 
@@ -413,7 +413,11 @@ fn findInstallJob(data: *const m.SettingsData, key: m.Str) ?m.protocol.InstallJo
     return map.map.get(key);
 }
 
-fn piOAuthDisplayName(provider_id: m.Str) m.Str {
+fn oauthDisplayName(key: m.Str, provider_id: m.Str) m.Str {
+    if (m.equal(key, "opencode")) {
+        for (m.protocol.opencode_oauth) |op| if (m.equal(op.id, provider_id)) return op.name;
+        return provider_id;
+    }
     const names = [_]struct { id: m.Str, label: m.Str }{
         .{ .id = "google-ai-ultra", .label = "Google AI Ultra" },
         .{ .id = "openai-codex", .label = "OpenAI Codex" },
@@ -443,12 +447,20 @@ const default_pi_oauth_providers = [_]m.protocol.OAuthProviderEntry{
     .{ .id = "openai", .name = "OpenAI (ChatGPT)" },
 };
 
-fn piOAuthAccountsCard(p: *Pane, account: m.protocol.AccountInfo, auth_job: ?m.protocol.AuthJob) !void {
+const default_opencode_oauth_providers = blk: {
+    var list: [m.protocol.opencode_oauth.len]m.protocol.OAuthProviderEntry = undefined;
+    for (m.protocol.opencode_oauth, 0..) |op, i| list[i] = .{ .id = op.id, .name = op.name };
+    break :blk list;
+};
+
+fn oauthAccountsCard(p: *Pane, key: m.Str, available: bool, account: m.protocol.AccountInfo, auth_job: ?m.protocol.AuthJob) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
     const pal = c.palette;
-    const providers = if (account.oauth_providers) |list| (if (list.len > 0) list else &default_pi_oauth_providers) else &default_pi_oauth_providers;
+    const is_pi = m.equal(key, "pi");
+    const defaults: []const m.protocol.OAuthProviderEntry = if (is_pi) &default_pi_oauth_providers else &default_opencode_oauth_providers;
+    const providers = if (account.oauth_providers) |list| (if (list.len > 0) list else defaults) else defaults;
 
     try p.section(s.local("OAuth accounts", "OAuth 供应商账号"));
     p.y += 12;
@@ -491,9 +503,13 @@ fn piOAuthAccountsCard(p: *Pane, account: m.protocol.AccountInfo, auth_job: ?m.p
 
         const tx = ci.x + 14;
         const tw = @max(40, btn_r.x - tx - 8);
-        const title = m.fallback(op.name, piOAuthDisplayName(op.id));
-        const sub = if (is_busy)
+        const title = m.fallback(op.name, oauthDisplayName(key, op.id));
+        const sub = if (!available)
+            s.local("Install OpenCode 2 to sign in", "安装 OpenCode 2 后可登录")
+        else if (is_busy)
             (if (active_is_logout) s.local("Signing out…", "正在退出…") else s.local("Complete sign-in below…", "请在下方完成授权…"))
+        else if (m.equal(op.auth_type, "needs_auth"))
+            s.local("Sign in again", "需要重新登录")
         else if (op.connected)
             (if (op.email.len > 0)
                 op.email
@@ -518,12 +534,12 @@ fn piOAuthAccountsCard(p: *Pane, account: m.protocol.AccountInfo, auth_job: ?m.p
         } else if (is_busy) {
             try w.badge(c, rect(btn_r.x, btn_r.y + 3, btn_r.w, 20), action_lbl, .accent);
         } else if (op.connected) {
-            if (try l.glassButton(c, m.keyed(id("pi.oauth.logout"), op.id), btn_r, action_lbl, null, !active_running)) {
-                try f.emit(.{ .pi_oauth_logout = op.id });
+            if (try l.glassButton(c, m.keyed(if (is_pi) id("pi.oauth.logout") else id("opencode.oauth.logout"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
+                try f.emit(.{ .runtime_oauth_logout = .{ .runtime = key, .provider = op.id, .credential_id = op.credential_id } });
             }
         } else {
-            if (try l.glassButton(c, m.keyed(id("pi.oauth.login"), op.id), btn_r, action_lbl, null, !active_running)) {
-                try f.emit(.{ .pi_oauth_login = op.id });
+            if (try l.glassButton(c, m.keyed(if (is_pi) id("pi.oauth.login") else id("opencode.oauth.login"), if (op.credential_id.len > 0) op.credential_id else op.id), btn_r, action_lbl, null, available and !active_running)) {
+                try f.emit(.{ .runtime_oauth_login = .{ .runtime = key, .provider = op.id } });
             }
         }
     }
@@ -548,7 +564,7 @@ fn authFlowCard(p: *Pane, key: m.Str, job: m.protocol.AuthJob) !void {
     else
         m.fallback(job.state, s.local("Pending", "等待中"));
     const title_lbl = if (job.provider.len > 0)
-        try f.fmt("{s} · {s}", .{ s.local("Interactive OAuth", "交互式 OAuth 登录"), piOAuthDisplayName(job.provider) })
+        try f.fmt("{s} · {s}", .{ s.local("Interactive OAuth", "交互式 OAuth 登录"), oauthDisplayName(key, job.provider) })
     else
         s.local("Interactive OAuth", "交互式 OAuth 登录");
 
@@ -908,7 +924,8 @@ fn agents(p: *Pane) !void {
     const inst_running = if (inst_job) |j| m.equal(j.state, "running") else false;
     const account = rt.Account orelse m.protocol.AccountInfo{};
     const logged = account.logged_in;
-    const supports_oauth_card = rt.Available and !m.equal(key, "pi") and (rt.Account != null or rt.Quota != null or m.equal(key, "codex") or m.equal(key, "claude") or m.equal(key, "agy") or m.equal(key, "dim"));
+    const multi_oauth = m.equal(key, "pi") or m.equal(key, "opencode");
+    const supports_oauth_card = rt.Available and !multi_oauth and (rt.Account != null or rt.Quota != null or m.equal(key, "codex") or m.equal(key, "claude") or m.equal(key, "agy") or m.equal(key, "dim"));
     const is_default_rt = m.equal(s.data.selected_model.provider, key);
 
     // ── 2. Hero Summary Card ──
@@ -965,8 +982,8 @@ fn agents(p: *Pane) !void {
             right_edge = upd_r.x - 8;
         }
 
-        // Only place auth button on the hero card when the dedicated Account & quota / Pi multi-OAuth card is absent.
-        const show_hero_auth = !supports_oauth_card and rt.Available and !m.equal(key, "pi");
+        // Only place auth button on the hero card when the dedicated Account & quota / multi-OAuth card is absent.
+        const show_hero_auth = !supports_oauth_card and rt.Available and !multi_oauth;
         if (show_hero_auth) {
             const auth_lbl = if (logged) s.local("Log out", "退出登录") else s.local("Log in", "登录");
             const auth_w = @min(108, try l.buttonWidth(c, auth_lbl, null));
@@ -1145,9 +1162,8 @@ fn agents(p: *Pane) !void {
         try p.endSection();
     }
 
-    // Pi independent multi-OAuth provider grid (Google AI Ultra, OpenAI Codex, etc.)
-    if (m.equal(key, "pi") and rt.Available) {
-        try piOAuthAccountsCard(p, account, auth_job);
+    if (multi_oauth and (rt.Available or m.equal(key, "opencode"))) {
+        try oauthAccountsCard(p, key, rt.Available, account, auth_job);
     }
 
     // Interactive OAuth Flow Card (when running/present)

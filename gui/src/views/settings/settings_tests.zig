@@ -1143,7 +1143,7 @@ test "RTX 5070 Agents have a compact runtime strip and segmented thinking levels
     try click(a, m.id("runtime.refresh"));
     try t.expect(h.last.? == .refresh_runtimes);
     const first = try bounds(a, w.childId(m.id("agents"), 0));
-    for (0..5) |i| {
+    for (0..@import("tabs_general.zig").runtime_ids.len) |i| {
         const card = try bounds(a, w.childId(m.id("agents"), i));
         try t.expectEqual(@as(f32, 56), card.h);
         try t.expectEqual(first.y, card.y);
@@ -1157,6 +1157,10 @@ test "RTX 5070 Agents have a compact runtime strip and segmented thinking levels
     try t.expect(path.w < 100);
     // Codex has no probe in this fixture and still offers the fallback levels.
     _ = try bounds(a, w.childId(m.keyed(m.id("runtime.effort"), "codex"), 4));
+    try click(a, w.childId(m.id("agents"), 5));
+    try a.advance(250);
+    try t.expectEqual(5, h.s.runtime_index);
+    _ = try bounds(a, m.id("runtime.install"));
     try click(a, w.childId(m.id("agents"), 1));
     try a.advance(250);
     try expectLabel(a, "思考等级", .{ .px = 13.5, .weight = .medium });
@@ -1898,6 +1902,36 @@ test "switch track and thumb keep their dimensions inside a larger hit target an
     try t.expect(f.checked);
     for (0..50) |_| try a.advance(16);
     try t.expect(Fixture.painted(a, rect(41, 24, 12, 12)));
+}
+
+test "OpenCode and Pi OAuth actions target their own provider and runtime" {
+    const a = try Tester.init(t.allocator, 1400, 1000, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.agents);
+    h.s.runtime_index = 5;
+    h.s.data.runtimes = &.{
+        .{ .ID = "opencode", .Available = true, .Account = .{ .oauth_providers = &.{
+            .{ .id = "openai", .connected = true, .credential_id = "cred_test" },
+            .{ .id = "github-copilot" },
+            .{ .id = "xai" },
+        } } },
+        .{ .ID = "pi", .Available = true },
+    };
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    try click(a, m.keyed(m.id("opencode.oauth.login"), "github-copilot"));
+    try t.expectEqualStrings("opencode", h.last.?.runtime_oauth_login.runtime);
+    try t.expectEqualStrings("github-copilot", h.last.?.runtime_oauth_login.provider);
+    try click(a, m.keyed(m.id("opencode.oauth.logout"), "cred_test"));
+    try t.expectEqualStrings("opencode", h.last.?.runtime_oauth_logout.runtime);
+    try t.expectEqualStrings("openai", h.last.?.runtime_oauth_logout.provider);
+    try t.expectEqualStrings("cred_test", h.last.?.runtime_oauth_logout.credential_id);
+    try click(a, w.childId(m.id("agents"), 4));
+    try a.advance(260);
+    try click(a, m.keyed(m.id("pi.oauth.login"), "github-copilot"));
+    try t.expectEqualStrings("pi", h.last.?.runtime_oauth_login.runtime);
 }
 
 test "Pi update sends a single upgrade, offers cancellation while running and retry after failure" {

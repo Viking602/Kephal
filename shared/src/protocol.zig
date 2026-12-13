@@ -8,6 +8,19 @@ pub const String = []const u8;
 pub const Map = std.json.ArrayHashMap;
 pub const Value = std.json.Value;
 
+/// OpenCode 2 integration.list IDs and OAuth method IDs, never plugin labels.
+pub const opencode_oauth = [_]struct { id: String, name: String, method: String, answer: String = "" }{
+    .{ .id = "opencode", .name = "OpenCode", .method = "device" },
+    .{ .id = "openai", .name = "OpenAI (ChatGPT)", .method = "chatgpt-token-sharing" },
+    .{ .id = "github-copilot", .name = "GitHub Copilot", .method = "device", .answer = "deploymentType=github.com" },
+    .{ .id = "google-ai-plan", .name = "Google AI Ultra", .method = "google" },
+    .{ .id = "xai", .name = "xAI (SuperGrok)", .method = "device" },
+    .{ .id = "gitlab", .name = "GitLab Duo", .method = "pkce", .answer = "instanceUrl=https://gitlab.com" },
+    .{ .id = "poe", .name = "Poe", .method = "browser" },
+    .{ .id = "digitalocean", .name = "DigitalOcean", .method = "browser" },
+    .{ .id = "snowflake-cortex", .name = "Snowflake Cortex", .method = "browser", .answer = "role=" },
+};
+
 pub const parse_options: std.json.ParseOptions = .{
     .ignore_unknown_fields = true,
     .allocate = .alloc_always,

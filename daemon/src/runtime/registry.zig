@@ -1,5 +1,5 @@
 //! Runtime Registry managing all 5 independent protocol adapters (`codex`, `claude`, `pi`, `dim`,
-//! plus standalone fallback `acp` serving `agy`), and `opencode`, which reuses the ACP parser.
+//! plus standalone fallback `acp` serving `agy`), and `opencode`, which uses native HTTP and SSE.
 const std = @import("std");
 pub const core = @import("core.zig");
 pub const codex = @import("codex.zig");

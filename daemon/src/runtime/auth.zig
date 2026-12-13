@@ -1,4 +1,4 @@
-//! Per-runtime account/login & quota probing for all 5 runtimes (`codex`, `claude`, `agy`, `pi`, `dim`),
+//! Per-runtime account/login and quota probing,
 //! ported from Go `backend/internal/runtime/{codex/auth_local.go,codex_auth.go,claude/status.go,agy/status.go,pi/probe.go,dim/probe.go}`.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const is_windows = builtin.os.tag == .windows;
 
 pub const OAuthProviderStatus = struct {
+    credential_id: []u8 = &.{},
     id: []u8 = &.{},
     name: []u8 = &.{},
     connected: bool = false,
@@ -18,6 +19,7 @@ pub const OAuthProviderStatus = struct {
     auth_type: []u8 = &.{},
 
     pub fn deinit(self: *OAuthProviderStatus, a: Allocator) void {
+        if (self.credential_id.len > 0) a.free(self.credential_id);
         if (self.id.len > 0) a.free(self.id);
         if (self.name.len > 0) a.free(self.name);
         if (self.email.len > 0) a.free(self.email);
@@ -66,6 +68,7 @@ pub const AccountInfo = struct {
                 var of = true;
                 try rb.beginObject(a);
                 try rb.fieldString(a, &of, "id", op.id);
+                if (op.credential_id.len > 0) try rb.fieldString(a, &of, "credential_id", op.credential_id);
                 if (op.name.len > 0) try rb.fieldString(a, &of, "name", op.name);
                 try rb.fieldBool(a, &of, "connected", op.connected);
                 if (op.email.len > 0) try rb.fieldString(a, &of, "email", op.email);
@@ -2015,6 +2018,74 @@ fn probeDimStatusAlloc(
 
 // ── Public dispatcher ────────────────────────────────────────────────────────
 
+// OpenCode 2 stores accounts in its own database. Only consume the public
+// auth list projection; an integration may have multiple saved credentials.
+fn parseOpenCodeAccounts(a: Allocator, raw: []const u8) !AccountInfo {
+    const Connection = struct {
+        type: []const u8 = "",
+        id: []const u8 = "",
+        method: []const u8 = "",
+        label: []const u8 = "",
+        status: ?struct { status: []const u8 = "" } = null,
+    };
+    const Integration = struct { id: []const u8, connections: []const Connection = &.{} };
+    const parsed = try std.json.parseFromSlice([]const Integration, a, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    var list: std.ArrayList(OAuthProviderStatus) = .empty;
+    defer {
+        for (list.items) |*op| op.deinit(a);
+        list.deinit(a);
+    }
+    var acc: AccountInfo = .{};
+    errdefer acc.deinit(a);
+    for (shared.protocol.opencode_oauth) |spec| {
+        const start = list.items.len;
+        for (parsed.value) |integration| {
+            if (!std.mem.eql(u8, integration.id, spec.id)) continue;
+            for (integration.connections) |conn| {
+                if (!std.mem.eql(u8, conn.type, "credential") or !std.mem.eql(u8, conn.method, "oauth")) continue;
+                if (!std.mem.startsWith(u8, conn.id, "cred_") or !isValidProviderToken(conn.id)) continue;
+                const op = try list.addOne(a);
+                const expired = if (conn.status) |status| std.mem.eql(u8, status.status, "needs_auth") else false;
+                op.* = .{ .connected = !expired };
+                op.credential_id = try a.dupe(u8, conn.id);
+                op.email = try a.dupe(u8, conn.label);
+                op.auth_type = try a.dupe(u8, if (expired) "needs_auth" else "oauth");
+                if (!expired) acc.logged_in = true;
+            }
+        }
+        if (list.items.len == start) try list.append(a, .{});
+        for (list.items[start..]) |*op| {
+            op.id = try a.dupe(u8, spec.id);
+            op.name = try a.dupe(u8, spec.name);
+        }
+    }
+    if (acc.logged_in) acc.auth_method = try a.dupe(u8, "oauth");
+    acc.oauth_providers = try list.toOwnedSlice(a);
+    return acc;
+}
+
+fn openCodeAccountAlloc(a: Allocator, exe: []const u8, env: *const std.process.Environ.Map, timeout_ms: i64) !AccountInfo {
+    var res = try runCliAlloc(a, exe, &.{ "auth", "list", "--format", "json", "--standalone" }, timeout_ms, env, homeDirFromEnv(env));
+    defer res.deinit(a);
+    if (res.exit_code != 0) return error.OpenCodeAccountProbeFailed;
+    return parseOpenCodeAccounts(a, res.stdout);
+}
+
+fn openCodeArgs(a: Allocator, provider: []const u8, credential: []const u8, logout: bool, no_browser: bool) ![]const []const u8 {
+    for (shared.protocol.opencode_oauth) |spec| {
+        if (!std.mem.eql(u8, provider, spec.id)) continue;
+        if (logout) {
+            if (!std.mem.startsWith(u8, credential, "cred_") or !isValidProviderToken(credential)) return error.InvalidParams;
+            return a.dupe([]const u8, &.{ "auth", "logout", spec.id, credential, "--standalone" });
+        }
+        const method = if (no_browser and std.mem.eql(u8, provider, "openai")) "chatgpt-headless" else spec.method;
+        if (spec.answer.len > 0) return a.dupe([]const u8, &.{ "auth", "login", spec.id, "--method", method, "--answer", spec.answer, "--standalone" });
+        return a.dupe([]const u8, &.{ "auth", "login", spec.id, "--method", method, "--standalone" });
+    }
+    return error.InvalidParams;
+}
+
 pub fn probeRuntimeStatusAlloc(
     a: Allocator,
     runtime_id: []const u8,
@@ -2025,6 +2096,13 @@ pub fn probeRuntimeStatusAlloc(
     timeout_ms: i64,
     allow_cli: bool,
 ) !StatusProbeResult {
+    if (std.mem.eql(u8, runtime_id, "opencode")) {
+        var env = try buildRuntimeEnvAlloc(a, base_env, settings, runtime_id, &.{});
+        defer env.deinit();
+        try @import("opencode.zig").applyProfileEnv(a, std.Io.Threaded.global_single_threaded.io(), data_dir, &env);
+        if (!allow_cli or cli_path.len == 0) return .{};
+        return .{ .account = try openCodeAccountAlloc(a, cli_path, &env, @max(timeout_ms, 5000)) };
+    }
     if (std.mem.eql(u8, runtime_id, "codex")) {
         var env = try buildRuntimeEnvAlloc(a, base_env, settings, "codex", &.{});
         defer env.deinit();
@@ -2353,6 +2431,7 @@ pub const RuntimeAuthManager = struct {
         self: *RuntimeAuthManager,
         runtime_id: []const u8,
         provider_in: []const u8,
+        credential: []const u8,
         cli_exe: []const u8,
         is_logout: bool,
         no_browser: bool,
@@ -2368,8 +2447,35 @@ pub const RuntimeAuthManager = struct {
         }
 
         // Build CLI argument string safely (validated tokens only).
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        var exe = cli_exe;
+        var args: []const []const u8 = &.{};
+        var overrides: std.ArrayList(pty_mod.SpawnOptions.EnvOverride) = .empty;
         var args_buf: [160]u8 = undefined;
-        const custom_args: []const u8 = if (std.mem.eql(u8, runtime_id, "pi")) blk: {
+        const custom_args: []const u8 = if (std.mem.eql(u8, runtime_id, "opencode")) blk: {
+            const auth_args = try openCodeArgs(temp, provider, credential, is_logout, no_browser);
+            var env = try (std.process.Environ{
+                .block = if (is_windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+            }).createMap(temp);
+            try @import("opencode.zig").applyProfileEnv(temp, io, self.data_dir, &env);
+            try @import("discover.zig").requireOpenCode2(temp, cli_exe, &env);
+            if (is_logout) {
+                const acc = try openCodeAccountAlloc(temp, cli_exe, &env, 5000);
+                // Never remove an API key from the OAuth account card.
+                for (acc.oauth_providers) |op| {
+                    if (op.connected and std.mem.eql(u8, op.id, provider) and std.mem.eql(u8, op.credential_id, credential)) break;
+                } else return error.NotFound;
+            }
+            const argv = try @import("discover.zig").fixedCliArgv(temp, cli_exe, auth_args, &env);
+            exe = argv[0];
+            args = argv[1..];
+            for ([_][:0]const u8{ "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "KEPHAL_PROBE_CLI" }) |key| {
+                if (env.get(key)) |value| try overrides.append(temp, .{ .key = key, .value = try temp.dupeSentinel(u8, value, 0) });
+            }
+            break :blk "";
+        } else if (std.mem.eql(u8, runtime_id, "pi")) blk: {
             const target_prov = if (provider.len > 0) provider else "openai-codex";
             if (is_logout) {
                 break :blk try std.fmt.bufPrint(&args_buf, "auth logout {s}", .{target_prov});
@@ -2412,7 +2518,9 @@ pub const RuntimeAuthManager = struct {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             const sess = try pty_mod.PtySession.spawnEx(a, job.runtime, .{
-                .shell_path = cli_exe,
+                .shell_path = exe,
+                .args = args,
+                .env_overrides = overrides.items,
                 .cwd = "",
                 .agent_kind = "shell",
                 .custom_args = custom_args,
@@ -2630,6 +2738,57 @@ test "parseRfc3339Unix handles UTC and timezone offsets" {
     try testing.expectEqual(@as(i64, 0), parseRfc3339Unix("1970-01-01T00:00:00Z"));
     try testing.expectEqual(@as(i64, 1700000000), parseRfc3339Unix("2023-11-14T22:13:20Z"));
     try testing.expectEqual(@as(i64, 1700000000), parseRfc3339Unix("2023-11-15T06:13:20+08:00"));
+}
+
+test "OpenCode 2 lists only OAuth credentials, targets the chosen account and uses method IDs" {
+    const a = testing.allocator;
+    var acc = try parseOpenCodeAccounts(a,
+        \\[{"id":"openai","connections":[{"type":"credential","id":"cred_a","label":"First","method":"oauth"},{"type":"credential","id":"cred_b","label":"Second","method":"oauth"},{"type":"credential","method":"key","id":"cred_secret"}]},{"id":"xai","connections":[{"type":"env","name":"XAI_API_KEY"},{"type":"credential","id":"cred_stale","method":"oauth","status":{"status":"needs_auth"}}]}]
+    );
+    defer acc.deinit(a);
+    try testing.expect(acc.logged_in);
+    try testing.expectEqual(shared.protocol.opencode_oauth.len + 1, acc.oauth_providers.len);
+    const json = try acc.toJsonAlloc(a);
+    defer a.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "needs_auth") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "cred_secret") == null);
+    try testing.expect(std.mem.indexOf(u8, json, "cred_b") != null);
+    try testing.expectError(error.InvalidParams, openCodeArgs(a, "openai --help", "", false, false));
+    try testing.expectError(error.InvalidParams, openCodeArgs(a, "openai", "", true, false));
+    const logout = try openCodeArgs(a, "openai", "cred_b", true, false);
+    defer a.free(logout);
+    try testing.expectEqualStrings("cred_b", logout[3]);
+    const login = try openCodeArgs(a, "github-copilot", "", false, false);
+    defer a.free(login);
+    try testing.expectEqualStrings("github-copilot", login[2]);
+    try testing.expectEqualStrings("device", login[4]);
+    try testing.expectEqualStrings("deploymentType=github.com", login[6]);
+}
+
+test "OpenCode 2 OAuth PTY preserves method ID and targets the same XDG profile" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(root);
+    const dir = "runtime-profiles/opencode/data";
+    try tmp.dir.createDirPath(testing.io, dir ++ "/opencode");
+    const name = if (is_windows) "mock-opencode.cmd" else "mock-opencode";
+    const script = if (is_windows)
+        "@echo off\r\nif \"%~1\"==\"--version\" (echo opencode v2.5.1 & exit /b 0)\r\nif not \"%~3\"==\"openai\" exit /b 1\r\nif not \"%~5\"==\"chatgpt-token-sharing\" exit /b 2\r\necho ok>\"%XDG_DATA_HOME%\\called\"\r\n"
+    else
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'opencode v2.5.1'; exit; fi\n[ \"$3\" = openai ] && [ \"$5\" = chatgpt-token-sharing ] && echo ok > \"$XDG_DATA_HOME/called\"\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = script, .flags = .{ .permissions = .executable_file } });
+    const exe = try std.fs.path.join(a, &.{ root, name });
+    defer a.free(exe);
+    var mgr = RuntimeAuthManager{ .allocator = a, .data_dir = root };
+    defer mgr.deinit();
+    try mgr.startAction("opencode", "openai", "", exe, false, false);
+    for (0..500) |_| {
+        if (mgr.runningJobCount() == 0) break;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    _ = try tmp.dir.statFile(testing.io, dir ++ "/called", .{});
 }
 
 test "Pi multi-OAuth reads google-ai-ultra, openai-codex, and xai-auth independently without bridging Codex" {

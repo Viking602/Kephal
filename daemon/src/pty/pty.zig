@@ -166,11 +166,16 @@ pub const ExitCallback = *const fn (ctx: *anyopaque, session_id: []const u8, exi
 pub const SessionExitCallback = *const fn (ctx: *anyopaque, sess: *PtySession, exit_code: i32) void;
 
 pub const SpawnOptions = struct {
+    pub const EnvOverride = struct { key: [:0]const u8, value: [:0]const u8 };
+
     shell_path: []const u8 = "",
     cwd: []const u8 = "",
     agent_kind: []const u8 = "shell",
     initial_prompt: []const u8 = "",
     custom_args: []const u8 = "",
+    /// Already separated arguments, including labels that contain spaces.
+    args: []const []const u8 = &.{},
+    env_overrides: []const EnvOverride = &.{},
     title: []const u8 = "",
     cols: u16 = 80,
     rows: u16 = 24,
@@ -330,7 +335,13 @@ pub const PtySession = struct {
         var custom_arg_buf: [16][:0]u8 = undefined;
         var custom_arg_count: usize = 0;
         defer for (custom_arg_buf[0..custom_arg_count]) |arg| a.free(arg);
-        if (is_shell and opts.custom_args.len > 0) {
+        if (is_shell and opts.args.len > 0) {
+            if (opts.args.len > custom_arg_buf.len) return error.TooManyArguments;
+            for (opts.args) |arg| {
+                custom_arg_buf[custom_arg_count] = try a.dupeSentinel(u8, arg, 0);
+                custom_arg_count += 1;
+            }
+        } else if (is_shell and opts.custom_args.len > 0) {
             var it = std.mem.tokenizeAny(u8, opts.custom_args, " \t");
             while (it.next()) |tok| {
                 if (custom_arg_count >= custom_arg_buf.len) break;
@@ -361,6 +372,9 @@ pub const PtySession = struct {
             _ = unix_pty.setenv("TERM_PROGRAM", "Kephal", 1);
             if (std.c.getenv("LANG") == null) _ = unix_pty.setenv("LANG", "en_US.UTF-8", 0);
             if (augmented_path) |p| _ = unix_pty.setenv("PATH", p.ptr, 1);
+            for (opts.env_overrides) |pair| {
+                if (unix_pty.setenv(pair.key.ptr, pair.value.ptr, 1) != 0) std.c._exit(127);
+            }
 
             if (agent_cmd_z) |cmd| {
                 const dash_lc = "-lc";
@@ -443,7 +457,13 @@ pub const PtySession = struct {
         const resolved_cwd = if (opts.cwd.len > 0) opts.cwd else homeDir();
         const is_shell = opts.agent_kind.len == 0 or std.ascii.eqlIgnoreCase(opts.agent_kind, "shell");
 
-        const cmdline_utf8 = try buildWindowsCommandLineAlloc(a, shell_str, opts.agent_kind, opts.initial_prompt, opts.custom_args);
+        var args: std.ArrayList(u8) = .empty;
+        defer args.deinit(a);
+        for (opts.args, 0..) |arg, i| {
+            if (i != 0) try args.append(a, ' ');
+            try appendWinDoubleQuoted(a, &args, arg);
+        }
+        const cmdline_utf8 = try buildWindowsCommandLineAlloc(a, shell_str, opts.agent_kind, opts.initial_prompt, if (opts.args.len > 0) args.items else opts.custom_args);
         defer a.free(cmdline_utf8);
         const cmdline_w = try std.unicode.wtf8ToWtf16LeAllocZ(a, cmdline_utf8);
         defer a.free(cmdline_w);
@@ -515,14 +535,22 @@ pub const PtySession = struct {
             .lpAttributeList = attr_buf.ptr,
         };
         var pi: win_pty.PROCESS_INFORMATION = .{};
+        const env_block = if (opts.env_overrides.len > 0) blk: {
+            var env = try (std.process.Environ{ .block = .global }).createMap(a);
+            defer env.deinit();
+            for (opts.env_overrides) |pair| try env.put(pair.key, pair.value);
+            break :blk try env.createWindowsBlock(a, .{});
+        } else null;
+        defer if (env_block) |block| block.deinit(a);
+        const create_unicode_environment = 0x00000400;
         if (win_pty.CreateProcessW(
             null,
             cmdline_w.ptr,
             null,
             null,
             0,
-            win_pty.EXTENDED_STARTUPINFO_PRESENT,
-            null,
+            win_pty.EXTENDED_STARTUPINFO_PRESENT | @as(u32, if (env_block != null) create_unicode_environment else 0),
+            if (env_block) |block| @ptrCast(@constCast(block.slice.ptr)) else null,
             if (cwd_w) |c| c.ptr else null,
             &si_ex.StartupInfo,
             &pi,

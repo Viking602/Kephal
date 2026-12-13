@@ -105,7 +105,7 @@ pub const Manager = struct {
         defer daemon.allocator.free(settings);
         const job = &self.jobs[@backingInt(rt)];
         var result: Result = .{ .state = .succeeded };
-        execute(daemon.allocator, rt, settings, job, &result) catch |err| {
+        execute(daemon.allocator, daemon.data_dir, rt, settings, job, &result) catch |err| {
             result.state = if (err == error.Canceled) .cancelled else .failed;
             result.message = @errorName(err);
         };
@@ -149,7 +149,7 @@ fn npmPackage(rt: Runtime) ?Str {
         .claude => "@anthropic-ai/claude-code@latest",
         .pi => "@earendil-works/pi-coding-agent@latest",
         .dim => "dimcode-alpha@alpha",
-        .opencode => "opencode-ai@latest",
+        .opencode => "@opencode/cli@2",
         .agy => null,
     };
 }
@@ -164,7 +164,48 @@ fn resolve(a: Allocator, env: *const discover.Env, settings: std.json.Value, rt:
     return discover.resolveRuntimeAlloc(a, spec, configured, paths, env.get("PATHEXT"));
 }
 
-fn execute(gpa: Allocator, rt: Runtime, settings_json: Str, job: *Job, result: *Result) !void {
+fn stopDimDaemons(a: Allocator, gpa: Allocator, data_dir: Str, exe: Str, env: *std.process.Environ.Map, job: *Job, result: *Result) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const legacy = if (std.mem.eql(u8, std.fs.path.basename(data_dir), ".kephal"))
+        try std.fs.path.join(a, &.{ std.fs.path.dirname(data_dir) orelse ".", ".vortex", "runtime-profiles", "dim", "home" })
+    else
+        "";
+    const current = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "dim", "home" });
+    const configured = try a.dupe(u8, std.mem.trim(u8, env.get("DIMCODE_HOME") orelse "", " \t\r\n"));
+    // Each product home has a separate server, but they share the updater lock.
+    for ([_]?Str{ null, current, legacy, configured }) |home| {
+        var args = [_]Str{ "--home", "", "daemon", "stop" };
+        if (home) |path| {
+            if (path.len == 0) continue;
+            const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (stat.kind != .directory) continue;
+            args[1] = path;
+            // Expand the quoted path once in cmd.exe, including spaces and ampersands.
+            if (windows and (std.ascii.endsWithIgnoreCase(exe, ".cmd") or std.ascii.endsWithIgnoreCase(exe, ".bat"))) {
+                if (std.mem.indexOfAny(u8, path, "\"\r\n") != null) return error.InvalidPath;
+                try env.put("KEPHAL_DIM_STOP_HOME", try std.fmt.allocPrint(a, "\"{s}\"", .{path}));
+                args[1] = "%KEPHAL_DIM_STOP_HOME%";
+            }
+        }
+        const argv = try discover.fixedCliArgv(a, exe, if (home == null) args[2..] else &args, env);
+        try runCommand(gpa, argv, env, &job.cancel, result);
+    }
+    io.sleep(.fromMilliseconds(300), .awake) catch {};
+}
+
+fn dimNpmPrefix(a: Allocator, exe: Str, output: Str) !?Str {
+    if (!windows or !std.ascii.eqlIgnoreCase(std.fs.path.basename(exe), "dima.cmd") or
+        std.mem.indexOf(u8, output, "npm: program not found") == null) return null;
+    const prefix = std.fs.path.dirname(exe) orelse return null;
+    const launcher = try std.fs.path.join(a, &.{ prefix, "node_modules", "dimcode-alpha", "bin", "dimcode.mjs" });
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), launcher, .{}) catch return null;
+    return prefix;
+}
+
+fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, job: *Job, result: *Result) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -176,6 +217,7 @@ fn execute(gpa: Allocator, rt: Runtime, settings_json: Str, job: *Job, result: *
     if (job.upgrade) {
         const prev = try discover.verifyExecutableAlloc(a, exe orelse return error.RuntimeNotFound, 8000, &probe_env);
         if (!prev.available) return error.VerificationFailed;
+        if (rt == .opencode and !discover.isOpenCode2(prev.version)) return error.OpenCode2Required;
         before = prev.version;
     }
 
@@ -198,24 +240,26 @@ fn execute(gpa: Allocator, rt: Runtime, settings_json: Str, job: *Job, result: *
         .opencode => &.{"upgrade"},
         else => &.{"update"},
     };
-    // DimCode refuses to self-update while its own background daemon is running.
-    // Stop the DimCode daemon gracefully before invoking `dima update` / `npm install`.
     if (rt == .dim and job.upgrade) {
-        if (exe) |dim_exe| {
-            if (discover.fixedCliArgv(a, dim_exe, &.{ "daemon", "stop" }, &child_env)) |stop_argv| {
-                var stop_res: Result = .{};
-                runCommand(gpa, stop_argv, &child_env, &job.cancel, &stop_res) catch {};
-                std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(300), .awake) catch {};
-            } else |_| {}
-        }
+        try stopDimDaemons(a, gpa, data_dir, exe.?, &child_env, job, result);
+        result.output_len = 0;
     }
 
     const argv = try discover.fixedCliArgv(a, cmd, args, &child_env);
-    try runCommand(gpa, argv, &child_env, &job.cancel, result);
+    runCommand(gpa, argv, &child_env, &job.cancel, result) catch |err| {
+        if (err != error.CommandFailed or rt != .dim or npm or !job.upgrade) return err;
+        const prefix = try dimNpmPrefix(a, cmd, result.output[0..result.output_len]) orelse return err;
+        const npm_path = try resolve(a, &env, settings, rt, true) orelse return error.NpmNotFound;
+        try child_env.put("npm_config_prefix", prefix);
+        const retry = try discover.fixedCliArgv(a, npm_path, &.{ "install", "-g", npmPackage(.dim).? }, &child_env);
+        result.output_len = 0;
+        try runCommand(gpa, retry, &child_env, &job.cancel, result);
+    };
 
     const installed = try resolve(a, &env, settings, rt, false) orelse return error.RuntimeNotFound;
     const after = try discover.verifyExecutableAlloc(a, installed, 8000, &probe_env);
     if (!after.available or version.extractSemver(after.version).len == 0) return error.VerificationFailed;
+    if (rt == .opencode and !discover.isOpenCode2(after.version)) return error.OpenCode2Required;
     result.setVersion(after.version);
     if (job.upgrade and !version.isNewerVersion(before, after.version)) return error.VersionUnchanged;
 }
@@ -335,8 +379,46 @@ test "Windows Pi update rejects a successful exit with an unchanged version and 
     defer a.free(settings);
     var job: Job = .{ .upgrade = true };
     var result: Result = .{};
-    try t.expectError(error.VersionUnchanged, execute(a, .pi, settings, &job, &result));
+    try t.expectError(error.VersionUnchanged, execute(a, "", .pi, settings, &job, &result));
     try tmp.dir.writeFile(t.io, .{ .sub_path = shim, .data = version_only ++ "echo test_failure 1>&2\r\nexit /b 3\r\n" });
-    try t.expectError(error.CommandFailed, execute(a, .pi, settings, &job, &result));
+    try t.expectError(error.CommandFailed, execute(a, "", .pi, settings, &job, &result));
     try t.expect(std.mem.indexOf(u8, result.output[0..result.output_len], "test_failure") != null);
+}
+
+test "Windows Dim stops current and legacy homes and only retries a missing npm launcher" {
+    if (!windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Str{ "a & b/.kephal/runtime-profiles/dim/home", "a & b/.vortex/runtime-profiles/dim/home", "node_modules/dimcode-alpha/bin" }) |path|
+        try tmp.dir.createDirPath(t.io, path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "dima.cmd", .data =
+        \\@echo off
+        \\if "%~1"=="--version" (echo 0.1.0-alpha.32 & exit /b 0)
+        \\if "%~1"=="daemon" exit /b 0
+        \\if "%~1"=="--home" (
+        \\  if not "%~3 %~4"=="daemon stop" exit /b 1
+        \\  echo stopped > "%~2\marker"
+        \\  exit /b 0
+        \\)
+        \\echo DimCode is currently running 1>&2
+        \\exit /b 1
+        \\
+    });
+    const exe = try tmp.dir.realPathFileAlloc(t.io, "dima.cmd", a);
+    const dir = try std.fs.path.join(a, &.{ std.fs.path.dirname(exe).?, "a & b", ".kephal" });
+    const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{ .dim = .{ .executable = exe } } }, .{});
+    var job: Job = .{ .upgrade = true };
+    var result: Result = .{};
+    try t.expectError(error.CommandFailed, execute(t.allocator, dir, .dim, settings, &job, &result));
+    try tmp.dir.access(t.io, "a & b/.kephal/runtime-profiles/dim/home/marker", .{});
+    try tmp.dir.access(t.io, "a & b/.vortex/runtime-profiles/dim/home/marker", .{});
+    const missing = "Error: npm: program not found";
+    try t.expect(try dimNpmPrefix(a, exe, missing) == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "node_modules/dimcode-alpha/bin/dimcode.mjs", .data = "" });
+    try t.expect(try dimNpmPrefix(a, exe, result.output[0..result.output_len]) == null);
+    try t.expectEqualStrings(std.fs.path.dirname(exe).?, (try dimNpmPrefix(a, exe, missing)).?);
 }

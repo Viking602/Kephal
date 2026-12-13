@@ -86,6 +86,9 @@ pub const Subscriber = struct {
 
 pub const Daemon = struct {
     allocator: Allocator,
+    /// Live child processes share one spawn mutex and an allocator for argv, cwd and env.
+    /// The global single-threaded Io uses Allocator.failing and cannot spawn processes.
+    runtime_io: std.Io.Threaded,
     data_dir: []u8,
     version: []const u8,
     build_id: []u8,
@@ -165,6 +168,7 @@ pub const Daemon = struct {
 
         self.* = .{
             .allocator = a,
+            .runtime_io = std.Io.Threaded.init(a, .{}),
             .data_dir = dir_copy,
             .version = version,
             .build_id = bid_copy,
@@ -434,6 +438,7 @@ pub const Daemon = struct {
         self.relay_mgr.deinit();
         self.auth_mgr.deinit();
         self.pty.deinit();
+        self.runtime_io.deinit();
         self.store.close();
         self.allocator.free(self.probe_json);
         if (self.extensions_settings_json) |ej| self.allocator.free(ej);
@@ -1943,6 +1948,7 @@ pub const Daemon = struct {
                 runtime: []const u8 = "",
                 Provider: []const u8 = "",
                 provider: []const u8 = "",
+                CredentialID: []const u8 = "",
                 NoBrowser: bool = false,
                 no_browser: bool = false,
             };
@@ -1954,7 +1960,7 @@ pub const Daemon = struct {
             const is_logout = std.mem.eql(u8, method, "runtime.auth.logout");
             const exe = try self.resolveRuntimeExeForAuthAlloc(rt);
             defer a.free(exe);
-            try self.auth_mgr.startAction(rt, prov, exe, is_logout, p.value.NoBrowser or p.value.no_browser);
+            try self.auth_mgr.startAction(rt, prov, p.value.CredentialID, exe, is_logout, p.value.NoBrowser or p.value.no_browser);
             return .{ .codec = .json, .body = try self.auth_mgr.statusJsonAlloc(a) };
         }
         if (std.mem.eql(u8, method, "runtime.auth.input")) {
