@@ -1802,10 +1802,10 @@ pub const Daemon = struct {
 
         // ── 1. Zero-contention PTY & health hot path (no actor_mu, no SQLite F_FULLFSYNC) ──
         if (std.mem.eql(u8, method, "tern.pty.input")) {
-            const P = struct { block_id: []const u8 = "", input: []const u8 = "" };
+            const P = struct { block_id: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const sess = self.pty.retainCliSession(p.value.block_id) orelse return error.NotFound;
+            const sess = try self.pty.retainPaneChecked(.cli, p.value.block_id, p.value.pane);
             defer sess.release();
             if (p.value.input.len > 0) {
                 const dec = std.base64.standard.Decoder;
@@ -1818,11 +1818,11 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
         if (std.mem.eql(u8, method, "terminal.input")) {
-            const P = struct { ThreadID: []const u8 = "", input: []const u8 = "" };
+            const P = struct { ThreadID: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
             const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
-            const sess = self.pty.retainThreadSession(term_id) orelse return error.NotFound;
+            const sess = try self.pty.retainPaneChecked(.thread, term_id, p.value.pane);
             defer sess.release();
             if (p.value.input.len > 0) {
                 const dec = std.base64.standard.Decoder;
@@ -1838,12 +1838,19 @@ pub const Daemon = struct {
             const P = struct {
                 block_id: []const u8 = "",
                 size: struct { Cols: u16 = 80, Rows: u16 = 24 } = .{},
+                pane: u32 = 0,
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            if (self.pty.retainCliSession(p.value.block_id)) |sess| {
+            // Go bounds: columns 1..500, rows 1..200 (contract amendment 1).
+            if (!resizeInBounds(p.value.size.Cols, p.value.size.Rows)) return error.InvalidParams;
+            // An unknown terminal keeps the old reply (true). An unknown pane fails.
+            if (self.pty.retainPaneChecked(.cli, p.value.block_id, p.value.pane)) |sess| {
                 defer sess.release();
                 try sess.resize(p.value.size.Cols, p.value.size.Rows);
+            } else |err| switch (err) {
+                error.NotFound => {},
+                error.PaneNotFound => return error.PaneNotFound,
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
@@ -1851,20 +1858,48 @@ pub const Daemon = struct {
             const P = struct {
                 ThreadID: []const u8 = "",
                 size: struct { Cols: u16 = 80, Rows: u16 = 24 } = .{},
+                pane: u32 = 0,
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
             const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
-            if (self.pty.retainThreadSession(term_id)) |sess| {
+            // Go bounds: columns 1..500, rows 1..200 (contract amendment 1).
+            if (!resizeInBounds(p.value.size.Cols, p.value.size.Rows)) return error.InvalidParams;
+            // An unknown terminal keeps the old reply (true). An unknown pane fails.
+            if (self.pty.retainPaneChecked(.thread, term_id, p.value.pane)) |sess| {
                 defer sess.release();
                 try sess.resize(p.value.size.Cols, p.value.size.Rows);
+            } else |err| switch (err) {
+                error.NotFound => {},
+                error.PaneNotFound => return error.PaneNotFound,
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
-        if (std.mem.eql(u8, method, "tern.pty.split") or std.mem.eql(u8, method, "tern.pty.closePane") or std.mem.eql(u8, method, "tern.pty.focus") or
-            std.mem.eql(u8, method, "terminal.split") or std.mem.eql(u8, method, "terminal.closePane") or std.mem.eql(u8, method, "terminal.focus"))
-        {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":true}") };
+        if (paneMethod(method)) |pm| {
+            // Split panes (docs/terminal-panes.md). Every reply is the layout state.
+            const P = struct {
+                ThreadID: []const u8 = "",
+                block_id: []const u8 = "",
+                pane: u32 = 0,
+                split: u32 = 0,
+                vertical: bool = false,
+                Vertical: bool = false,
+                ratio: ?f64 = null,
+            };
+            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
+            defer p.deinit();
+            const key = switch (pm.kind) {
+                .cli => p.value.block_id,
+                .thread => if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__",
+            };
+            const body = switch (pm.op) {
+                .layout => try self.pty.paneLayoutJsonAlloc(a, pm.kind, key),
+                .split => try self.pty.splitPane(a, pm.kind, key, p.value.pane, p.value.vertical or p.value.Vertical),
+                .close_pane => try self.pty.closePane(a, pm.kind, key, p.value.pane),
+                .focus => try self.pty.focusPane(a, pm.kind, key, p.value.pane),
+                .ratio => try self.pty.setPaneRatio(a, pm.kind, key, p.value.split, p.value.ratio orelse return error.InvalidParams),
+            };
+            return .{ .codec = .json, .body = body };
         }
         if (std.mem.eql(u8, method, "tern.status")) {
             return .{ .codec = .json, .body = try self.pty.statusJsonAlloc(a) };
@@ -3860,11 +3895,35 @@ pub const Daemon = struct {
         std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
     }
 
-    fn rpcErrorCode(err: anyerror) []const u8 {
+/// Go terminal size bounds for resize: columns 1..500, rows 1..200.
+fn resizeInBounds(cols: u16, rows: u16) bool {
+    return cols >= 1 and cols <= 500 and rows >= 1 and rows <= 200;
+}
+
+const PaneOp = enum { layout, split, close_pane, focus, ratio };
+const PaneMethod = struct { kind: PtyManager.TerminalKind, op: PaneOp };
+
+/// Pane RPC methods: `terminal.<name>` (ThreadID) and `tern.pty.<name>` (block_id).
+/// Each name is a literal so the parity scripts list it.
+fn paneMethod(method: []const u8) ?PaneMethod {
+    if (std.mem.eql(u8, method, "terminal.layout")) return .{ .kind = .thread, .op = .layout };
+    if (std.mem.eql(u8, method, "terminal.split")) return .{ .kind = .thread, .op = .split };
+    if (std.mem.eql(u8, method, "terminal.closePane")) return .{ .kind = .thread, .op = .close_pane };
+    if (std.mem.eql(u8, method, "terminal.focus")) return .{ .kind = .thread, .op = .focus };
+    if (std.mem.eql(u8, method, "terminal.ratio")) return .{ .kind = .thread, .op = .ratio };
+    if (std.mem.eql(u8, method, "tern.pty.layout")) return .{ .kind = .cli, .op = .layout };
+    if (std.mem.eql(u8, method, "tern.pty.split")) return .{ .kind = .cli, .op = .split };
+    if (std.mem.eql(u8, method, "tern.pty.closePane")) return .{ .kind = .cli, .op = .close_pane };
+    if (std.mem.eql(u8, method, "tern.pty.focus")) return .{ .kind = .cli, .op = .focus };
+    if (std.mem.eql(u8, method, "tern.pty.ratio")) return .{ .kind = .cli, .op = .ratio };
+    return null;
+}
+
+fn rpcErrorCode(err: anyerror) []const u8 {
         return switch (err) {
             error.Conflict, error.ThreadRunning => "conflict",
             error.InvalidParams => "invalid_params",
-            error.NotFound => "not_found",
+            error.NotFound, error.PaneNotFound => "not_found",
             else => "operation_failed",
         };
     }
@@ -3958,7 +4017,7 @@ pub const Daemon = struct {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         const is_cli = std.mem.eql(u8, method, "tern.pty.stream");
-        const P = struct { block_id: []const u8 = "", ThreadID: []const u8 = "", after: i64 = 0 };
+        const P = struct { block_id: []const u8 = "", ThreadID: []const u8 = "", after: i64 = 0, pane: u32 = 0 };
         const parsed = shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}") catch {
             const err_json = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                 .version = 1,
@@ -3972,10 +4031,11 @@ pub const Daemon = struct {
         defer parsed.deinit();
 
         const term_id = if (parsed.value.ThreadID.len > 0) parsed.value.ThreadID else "__global__";
+        // One stream per pane. pane 0 means the first pane that exists (docs/terminal-panes.md).
         const sess = (if (is_cli)
-            self.pty.retainCliSession(parsed.value.block_id)
+            self.pty.retainPane(.cli, parsed.value.block_id, parsed.value.pane, .stream)
         else
-            self.pty.retainThreadSession(term_id)) orelse {
+            self.pty.retainPane(.thread, term_id, parsed.value.pane, .stream)) orelse {
             const err_json = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                 .version = 1,
                 .request_id = request_id,
@@ -3993,15 +4053,25 @@ pub const Daemon = struct {
         var in_replay = false;
         var last_exited = false;
         var last_meta_rev: u64 = 0;
+        var last_ended = false;
+        var last_layout_rev: u64 = 0;
 
         while (!self.stopping.load(.acquire) and !ctx.conn.isPeerClosed()) {
             const wait_ms: u64 = if (in_replay) 0 else if (last_exited) 100 else 150;
-            const delta = sess.readDeltaAlloc(a, cursor, wait_ms) catch break;
+            // The wait also ends on a layout change, so the heartbeat update is prompt.
+            const delta = sess.readDeltaPaneAlloc(a, cursor, wait_ms, last_layout_rev) catch break;
             defer a.free(delta.bytes);
             const meta = sess.probeAndSnapshotMetaAlloc(a, !sent_initial) catch break;
             defer meta.deinit(a);
 
-            if (!sent_initial or delta.bytes.len > 0 or delta.exited != last_exited or meta.meta_rev != last_meta_rev) {
+            const layout_rev = sess.pane_layout_rev.load(.acquire);
+            const active = sess.pane_active.load(.acquire);
+            // A pane that left the layout ends its stream with ended=true.
+            const ended = delta.exited or sess.pane_removed.load(.acquire);
+
+            if (!sent_initial or delta.bytes.len > 0 or delta.exited != last_exited or meta.meta_rev != last_meta_rev or
+                ended != last_ended or layout_rev != last_layout_rev)
+            {
                 seq += 1;
                 const is_replay = delta.reset or in_replay;
                 in_replay = delta.has_more;
@@ -4020,8 +4090,10 @@ pub const Daemon = struct {
                 if (is_replay) rb.fieldBool(a, &f, "replay", true) catch break;
                 if (delta.cols > 0) rb.fieldInt(a, &f, "cols", delta.cols) catch break;
                 if (delta.rows > 0) rb.fieldInt(a, &f, "rows", delta.rows) catch break;
-                rb.fieldBool(a, &f, "ended", delta.exited) catch break;
-                rb.fieldInt(a, &f, "active", 0) catch break;
+                rb.fieldBool(a, &f, "ended", ended) catch break;
+                rb.fieldInt(a, &f, "pane", sess.pane_id) catch break;
+                rb.fieldInt(a, &f, "active", active) catch break;
+                rb.fieldInt(a, &f, "layout_rev", layout_rev) catch break;
                 rb.fieldString(a, &f, "cwd", meta.cwd) catch break;
                 rb.fieldString(a, &f, "title", meta.title) catch break;
                 rb.fieldString(a, &f, "location", meta.location) catch break;
@@ -4039,11 +4111,17 @@ pub const Daemon = struct {
                 cursor = delta.next_cursor;
                 last_exited = delta.exited;
                 last_meta_rev = meta.meta_rev;
+                last_ended = ended;
+                last_layout_rev = layout_rev;
                 sent_initial = true;
             } else if (last_exited) {
                 io.sleep(.fromMilliseconds(100), .awake) catch break;
             }
-            if (sess.closed.load(.acquire)) break;
+            // A pane stream ends after its ended=true update and the full replay
+            // (the pane exited or left the layout, contract amendment 1).
+            if (last_ended and !in_replay) break;
+            // A closed pane that left the layout sends its ended=true update first.
+            if (sess.closed.load(.acquire) and !sess.pane_removed.load(.acquire)) break;
         }
     }
 
@@ -4648,6 +4726,300 @@ test "PTY input/resize and health RPCs bypass actor_mu and skip SQLite command r
     try std.testing.expect((try d.store.lookupCommandReceipt("cmd-ping-no-receipt", &fp_null)) == null);
     try std.testing.expect((try d.store.lookupCommandReceipt("cmd-snap-no-receipt", &fp_empty)) == null);
     try std.testing.expect((try d.store.lookupCommandReceipt("cmd-set-no-receipt", &fp_null)) == null);
+}
+
+/// Helpers for the split-pane tests: dispatchRpc calls and one pane stream over a socket pair.
+const PaneRpcTest = struct {
+    extern "c" fn socketpair(domain: c_int, sock_type: c_int, protocol: c_int, sv: *[2]std.c.fd_t) c_int;
+
+    fn body(d: *Daemon, method: []const u8, params: []const u8) ![]u8 {
+        const res = try d.dispatchRpc(method, "", params, false);
+        defer res.deinit(d.allocator);
+        return d.allocator.dupe(u8, res.body);
+    }
+
+    fn state(d: *Daemon, method: []const u8, params: []const u8) !std.json.Parsed(std.json.Value) {
+        const b = try body(d, method, params);
+        defer d.allocator.free(b);
+        return std.json.parseFromSlice(std.json.Value, d.allocator, b, .{ .allocate = .alloc_always });
+    }
+
+    fn int(v: std.json.Value, key: []const u8) i64 {
+        const x = v.object.get(key) orelse return -1;
+        return if (x == .integer) x.integer else -1;
+    }
+
+    /// The "panes" entry with the ID, or null.
+    fn paneEntry(v: std.json.Value, id: i64) ?std.json.Value {
+        for (v.object.get("panes").?.array.items) |p| if (int(p, "id") == id) return p;
+        return null;
+    }
+
+    fn paneIds(v: std.json.Value, out: []i64) []i64 {
+        var n: usize = 0;
+        for (v.object.get("panes").?.array.items) |p| {
+            out[n] = int(p, "id");
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// Sends text to a pane through terminal.input.
+    fn input(d: *Daemon, tid: []const u8, pane: u32, text: []const u8) !void {
+        const a = d.allocator;
+        const enc = std.base64.standard.Encoder;
+        const b64 = try a.alloc(u8, enc.calcSize(text.len));
+        defer a.free(b64);
+        _ = enc.encode(b64, text);
+        const params = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"pane\":{d},\"input\":\"{s}\"}}", .{ tid, pane, b64 });
+        defer a.free(params);
+        a.free(try body(d, "terminal.input", params));
+    }
+
+    const Want = struct {
+        text: ?[]const u8 = null,
+        active: ?i64 = null,
+        min_rev: ?i64 = null,
+        ended: bool = false,
+        done: bool = false,
+    };
+
+    /// One terminal.stream connection served by Daemon.serveTerminalStream.
+    const Stream = struct {
+        d: *Daemon,
+        ctx: Daemon.ConnCtx,
+        client: shared.transport.Conn,
+        thread: std.Thread = undefined,
+        done: std.atomic.Value(bool) = .init(false),
+        params: []u8,
+        text: std.ArrayList(u8) = .empty,
+        frames: usize = 0,
+        pane: i64 = -1,
+        active: i64 = -1,
+        rev: i64 = -1,
+        ended: bool = false,
+
+        fn serve(s: *Stream) void {
+            s.d.serveTerminalStream(&s.ctx, "req-stream", "terminal.stream", s.params);
+            s.done.store(true, .release);
+        }
+
+        fn open(d: *Daemon, params: []const u8) !*Stream {
+            const a = d.allocator;
+            var fds: [2]std.c.fd_t = undefined;
+            if (socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+            const s = try a.create(Stream);
+            s.* = .{
+                .d = d,
+                .ctx = .{ .daemon = d, .conn = .{ .inner = fds[0], .is_server = true } },
+                .client = .{ .inner = fds[1] },
+                .params = try a.dupe(u8, params),
+            };
+            s.thread = try std.Thread.spawn(.{}, serve, .{s});
+            return s;
+        }
+
+        /// Closes the client side. The server loop sees the closed peer and returns.
+        fn close(s: *Stream) void {
+            const a = s.d.allocator;
+            s.client.close(a);
+            s.thread.join();
+            s.ctx.conn.close(a);
+            a.free(s.params);
+            s.text.deinit(a);
+            a.destroy(s);
+        }
+
+        /// Reads one update if one arrives within timeout_ms.
+        fn pump(s: *Stream, timeout_ms: i32) !void {
+            const a = s.d.allocator;
+            var pfd = [1]std.c.pollfd{.{ .fd = s.client.inner, .events = std.c.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&pfd, 1, timeout_ms) <= 0) return;
+            if (pfd[0].revents & std.c.POLL.IN == 0) return;
+            const raw = s.client.readV1Frame(a) catch return;
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{ .allocate = .alloc_always });
+            defer parsed.deinit();
+            const res = parsed.value.object.get("result") orelse return error.StreamError;
+            s.frames += 1;
+            s.pane = int(res, "pane");
+            s.active = int(res, "active");
+            s.rev = int(res, "layout_rev");
+            if (res.object.get("ended")) |e| s.ended = e == .bool and e.bool;
+            if (res.object.get("raw")) |r| if (r == .string and r.string.len > 0) {
+                const dec = std.base64.standard.Decoder;
+                const n = try dec.calcSizeForSlice(r.string);
+                const buf = try a.alloc(u8, n);
+                defer a.free(buf);
+                try dec.decode(buf, r.string);
+                try s.text.appendSlice(a, buf);
+            };
+        }
+
+        fn matches(s: *Stream, w: Want) bool {
+            if (w.text) |t| if (std.mem.indexOf(u8, s.text.items, t) == null) return false;
+            if (w.active) |v| if (s.active != v) return false;
+            if (w.min_rev) |v| if (s.rev < v) return false;
+            if (w.ended and !s.ended) return false;
+            if (w.done and !s.done.load(.acquire)) return false;
+            return s.frames > 0;
+        }
+
+        fn waitUntil(s: *Stream, w: Want) !void {
+            var i: usize = 0;
+            while (i < 200) : (i += 1) {
+                if (s.matches(w)) return;
+                try s.pump(50);
+            }
+            std.debug.print("pane stream timeout: pane={d} active={d} rev={d} ended={} done={} text={s}\n", .{ s.pane, s.active, s.rev, s.ended, s.done.load(.acquire), s.text.items });
+            return error.Timeout;
+        }
+    };
+};
+
+test "terminal split panes through dispatchRpc and the pane stream" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const H = PaneRpcTest;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    // A plain /bin/sh keeps the shell output predictable.
+    a.free(try d.pty.saveConfigJsonAlloc(a, "{\"shell\":\"custom\",\"custom_shell_path\":\"/bin/sh\"}"));
+
+    const key = "{\"ThreadID\":\"pane-rpc\"";
+    a.free(try H.body(d, "terminal.attach", key ++ ",\"size\":{\"Cols\":80,\"Rows\":24}}"));
+
+    // Attach starts one pane, ID 1, active.
+    const l0 = try H.state(d, "terminal.layout", key ++ "}");
+    defer l0.deinit();
+    try std.testing.expectEqual(@as(i64, 1), H.int(l0.value.object.get("layout").?, "pane"));
+    try std.testing.expectEqual(@as(i64, 1), H.int(l0.value, "active"));
+    const rev0 = H.int(l0.value, "layout_rev");
+
+    // Split right: {split 1, ratio 0.5, a: old, b: new}; the new pane is active.
+    {
+        const b = try H.body(d, "terminal.split", key ++ ",\"pane\":0,\"vertical\":false}");
+        defer a.free(b);
+        try std.testing.expect(std.mem.indexOf(u8, b, "\"layout\":{\"split\":1,\"ratio\":0.5,\"a\":{\"pane\":1},\"b\":{\"pane\":2}}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, b, "\"active\":2") != null);
+    }
+
+    const s1 = try H.Stream.open(d, key ++ ",\"pane\":0}");
+    defer s1.close();
+    const s2 = try H.Stream.open(d, key ++ ",\"pane\":2}");
+    defer s2.close();
+    try s1.waitUntil(.{});
+    try s2.waitUntil(.{});
+    // Pane 0 selects the first pane in tree order.
+    try std.testing.expectEqual(@as(i64, 1), s1.pane);
+    try std.testing.expectEqual(@as(i64, 2), s2.pane);
+    try std.testing.expectEqual(@as(i64, 2), s2.active);
+    try std.testing.expect(s2.rev > rev0);
+
+    // Input with a pane goes to that pane only. Pane 0 goes to the active pane.
+    try H.input(d, "pane-rpc", 2, "echo \"P2=[$KEPHAL_PANE_ID]\"\n");
+    try s2.waitUntil(.{ .text = "P2=[thread:pane-rpc:2]" });
+    try H.input(d, "pane-rpc", 0, "echo \"P0=[$KEPHAL_PANE_ID]\"\n");
+    try s2.waitUntil(.{ .text = "P0=[thread:pane-rpc:2]" });
+    try H.input(d, "pane-rpc", 1, "echo \"P1=[$KEPHAL_PANE_ID]\"\n");
+    try s1.waitUntil(.{ .text = "P1=[thread:pane-rpc:1]" });
+    try std.testing.expect(std.mem.indexOf(u8, s1.text.items, "P2=[thread") == null);
+
+    // Focus raises layout_rev and sends a heartbeat to every pane stream.
+    const f = try H.state(d, "terminal.focus", key ++ ",\"pane\":1}");
+    defer f.deinit();
+    try std.testing.expectEqual(@as(i64, 1), H.int(f.value, "active"));
+    const frev = H.int(f.value, "layout_rev");
+    try s2.waitUntil(.{ .active = 1, .min_rev = frev });
+    try s1.waitUntil(.{ .active = 1, .min_rev = frev });
+
+    // Unknown panes or splits fail with PaneNotFound. Bad values fail with InvalidParams.
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.focus", "", key ++ ",\"pane\":99}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.split", "", key ++ ",\"pane\":99}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.closePane", "", key ++ ",\"pane\":99}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.input", "", key ++ ",\"pane\":99,\"input\":\"YQ==\"}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.resize", "", key ++ ",\"pane\":99,\"size\":{\"Cols\":80,\"Rows\":24}}", false));
+    try std.testing.expectError(error.InvalidParams, d.dispatchRpc("terminal.resize", "", key ++ ",\"pane\":1,\"size\":{\"Cols\":501,\"Rows\":24}}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.ratio", "", key ++ ",\"split\":9,\"ratio\":0.5}", false));
+    try std.testing.expectError(error.InvalidParams, d.dispatchRpc("terminal.ratio", "", key ++ ",\"split\":1,\"ratio\":1e999}", false));
+    try std.testing.expectError(error.NotFound, d.dispatchRpc("terminal.layout", "", "{\"ThreadID\":\"no-such-terminal\"}", false));
+
+    // Ratio clamps to 0.15..0.85.
+    {
+        const b = try H.body(d, "terminal.ratio", key ++ ",\"split\":1,\"ratio\":2}");
+        defer a.free(b);
+        try std.testing.expect(std.mem.indexOf(u8, b, "\"ratio\":0.85") != null);
+        const b2 = try H.body(d, "terminal.ratio", key ++ ",\"split\":1,\"ratio\":0.01}");
+        defer a.free(b2);
+        try std.testing.expect(std.mem.indexOf(u8, b2, "\"ratio\":0.15") != null);
+    }
+
+    // A terminal has at most 8 panes.
+    var i: usize = 0;
+    while (i < 6) : (i += 1) a.free(try H.body(d, "terminal.split", key ++ ",\"pane\":1,\"vertical\":true}"));
+    try std.testing.expectError(error.PaneLimit, d.dispatchRpc("terminal.split", "", key ++ ",\"pane\":1}", false));
+
+    // closePane removes the leaf. The closed pane's stream sends ended=true and ends.
+    {
+        const c = try H.state(d, "terminal.closePane", key ++ ",\"pane\":2}");
+        defer c.deinit();
+        try std.testing.expect(H.paneEntry(c.value, 2) == null);
+    }
+    try s2.waitUntil(.{ .ended = true, .done = true });
+    var pane_id: u32 = 3;
+    while (pane_id <= 8) : (pane_id += 1) {
+        const p = try std.fmt.allocPrint(a, "{s},\"pane\":{d}}}", .{ key, pane_id });
+        defer a.free(p);
+        a.free(try H.body(d, "terminal.closePane", p));
+    }
+    try std.testing.expectError(error.LastPane, d.dispatchRpc("terminal.closePane", "", key ++ ",\"pane\":1}", false));
+
+    // An exited pane stays in the layout with ended=true and its exit_code
+    // (contract amendment 1). IDs are not reused: the next split is pane 9.
+    {
+        const sp = try H.state(d, "terminal.split", key ++ ",\"pane\":1}");
+        defer sp.deinit();
+        try std.testing.expectEqual(@as(i64, 9), H.int(sp.value, "active"));
+    }
+    const s9 = try H.Stream.open(d, key ++ ",\"pane\":9}");
+    defer s9.close();
+    try H.input(d, "pane-rpc", 9, "exit 3\n");
+    try s9.waitUntil(.{ .ended = true, .done = true });
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        const l = try H.state(d, "terminal.layout", key ++ "}");
+        defer l.deinit();
+        const e = H.paneEntry(l.value, 9) orelse return error.PaneMissing;
+        const ended = if (e.object.get("ended")) |v| v == .bool and v.bool else false;
+        if (ended) {
+            try std.testing.expectEqual(@as(i64, 3), H.int(e, "exit_code"));
+            // The active pane exited and pane 1 still runs, so pane 1 becomes active.
+            try std.testing.expectEqual(@as(i64, 1), H.int(l.value, "active"));
+            var ids_buf: [8]i64 = undefined;
+            try std.testing.expectEqualSlices(i64, &.{ 1, 9 }, H.paneIds(l.value, &ids_buf));
+            break;
+        }
+        if (tries > 200) return error.Timeout;
+        io.sleep(.fromMilliseconds(25), .awake) catch {};
+    }
+    // Pane 1 still runs.
+    try H.input(d, "pane-rpc", 0, "echo \"ALIVE=[$((40+2))]\"\n");
+    try s1.waitUntil(.{ .text = "ALIVE=[42]" });
+
+    // The last running pane exits: the terminal ends and its stream ends.
+    try H.input(d, "pane-rpc", 1, "exit\n");
+    try s1.waitUntil(.{ .ended = true, .done = true });
+    tries = 0;
+    while (true) : (tries += 1) {
+        if (d.dispatchRpc("terminal.layout", "", key ++ "}", false)) |res| {
+            res.deinit(a);
+        } else |err| {
+            try std.testing.expectEqual(error.NotFound, err);
+            break;
+        }
+        if (tries > 200) return error.Timeout;
+        io.sleep(.fromMilliseconds(25), .awake) catch {};
+    }
 }
 
 test "Image-only run.send persists attachments on run/timeline and global run ordinals stay visible in snapshot" {

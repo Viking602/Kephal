@@ -6,6 +6,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
 pub const location = @import("location.zig");
+pub const panes = @import("panes.zig");
+pub const PaneGroup = panes.PaneGroup;
 const discover = @import("../runtime/discover.zig");
 const Allocator = std.mem.Allocator;
 
@@ -142,6 +144,9 @@ const win_pty = if (is_windows) struct {
     pub const STARTF_USESHOWWINDOW: DWORD = 0x00000001;
     pub const SW_HIDE: u16 = 0;
     pub const STARTF_USESTDHANDLES: DWORD = 0x00000100;
+    pub const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x00000400;
+    pub extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*]u16;
+    pub extern "kernel32" fn FreeEnvironmentStringsW(penv: [*]u16) callconv(.winapi) BOOL;
     pub const INFINITE: DWORD = 0xFFFFFFFF;
 
     pub extern "kernel32" fn CreatePipe(hReadPipe: *?HANDLE, hWritePipe: *?HANDLE, lpPipeAttributes: ?*const SECURITY_ATTRIBUTES, nSize: DWORD) callconv(.winapi) BOOL;
@@ -179,6 +184,12 @@ pub const SpawnOptions = struct {
     on_output_ctx: ?*anyopaque = null,
     on_exit: ?SessionExitCallback = null,
     on_exit_ctx: ?*anyopaque = null,
+    /// Split-pane ID inside the terminal (docs/terminal-panes.md). Pane 1 is the first pane.
+    pane_id: u32 = 1,
+    /// Terminal key for KEPHAL_PANE_ID=<pane_scope>:<pane_key>:<pane_id>. Empty sets no variable.
+    pane_key: []const u8 = "",
+    /// "thread" for session terminals, "cli" for CLI tabs (Go prefix, contract amendment 1).
+    pane_scope: []const u8 = "thread",
 };
 
 pub const StreamDelta = struct {
@@ -229,6 +240,14 @@ pub const PtySession = struct {
     on_output_ctx: ?*anyopaque = null,
     on_exit: ?SessionExitCallback = null,
     on_exit_ctx: ?*anyopaque = null,
+    /// Split-pane state. The PtyManager writes it under its mutex through noteLayout;
+    /// the stream reads it lock-free and sends a heartbeat when layout_rev changes.
+    pane_id: u32 = 1,
+    pane_active: std.atomic.Value(u32) = .init(1),
+    pane_layout_rev: std.atomic.Value(u64) = .init(1),
+    /// True after the pane left the layout (closePane or exit removal).
+    /// The pane stream sends a last update with ended=true and ends.
+    pane_removed: std.atomic.Value(bool) = .init(false),
 
     pub fn retain(self: *PtySession) void {
         _ = self.ref_count.fetchAdd(1, .acq_rel);
@@ -312,6 +331,11 @@ pub const PtySession = struct {
         // Build PATH augmentation before fork so child does zero allocations.
         const augmented_path = try buildAugmentedPathZ(a);
         defer if (augmented_path) |p| a.free(p);
+        const pane_env_z: ?[:0]u8 = if (opts.pane_key.len > 0)
+            try std.fmt.allocPrintSentinel(a, "{s}:{s}:{d}", .{ opts.pane_scope, opts.pane_key, opts.pane_id }, 0)
+        else
+            null;
+        defer if (pane_env_z) |p| a.free(p);
 
         const is_shell = opts.agent_kind.len == 0 or std.ascii.eqlIgnoreCase(opts.agent_kind, "shell");
         const login_argv0: ?[:0]u8 = if (is_shell and opts.login_shell)
@@ -361,6 +385,7 @@ pub const PtySession = struct {
             _ = unix_pty.setenv("TERM_PROGRAM", "Kephal", 1);
             if (std.c.getenv("LANG") == null) _ = unix_pty.setenv("LANG", "en_US.UTF-8", 0);
             if (augmented_path) |p| _ = unix_pty.setenv("PATH", p.ptr, 1);
+            if (pane_env_z) |p| _ = unix_pty.setenv("KEPHAL_PANE_ID", p.ptr, 1);
 
             if (agent_cmd_z) |cmd| {
                 const dash_lc = "-lc";
@@ -409,6 +434,7 @@ pub const PtySession = struct {
             .on_output_ctx = opts.on_output_ctx,
             .on_exit = opts.on_exit,
             .on_exit_ctx = opts.on_exit_ctx,
+            .pane_id = opts.pane_id,
         };
         self.recordResizeMarkLocked(0, ws.ws_col, ws.ws_row);
 
@@ -450,6 +476,8 @@ pub const PtySession = struct {
 
         const cwd_w: ?[:0]u16 = if (resolved_cwd.len > 0) try std.unicode.wtf8ToWtf16LeAllocZ(a, resolved_cwd) else null;
         defer if (cwd_w) |c| a.free(c);
+        const env_block: ?[]u16 = if (opts.pane_key.len > 0) try buildWindowsPaneEnvBlockAlloc(a, opts.pane_scope, opts.pane_key, opts.pane_id) else null;
+        defer if (env_block) |e| a.free(e);
 
         var pty_in_read: ?win_pty.HANDLE = null;
         var pty_in_write: ?win_pty.HANDLE = null;
@@ -521,8 +549,8 @@ pub const PtySession = struct {
             null,
             null,
             0,
-            win_pty.EXTENDED_STARTUPINFO_PRESENT,
-            null,
+            win_pty.EXTENDED_STARTUPINFO_PRESENT | (if (env_block != null) win_pty.CREATE_UNICODE_ENVIRONMENT else 0),
+            if (env_block) |e| @ptrCast(e.ptr) else null,
             if (cwd_w) |c| c.ptr else null,
             &si_ex.StartupInfo,
             &pi,
@@ -574,6 +602,7 @@ pub const PtySession = struct {
             .on_output_ctx = opts.on_output_ctx,
             .on_exit = opts.on_exit,
             .on_exit_ctx = opts.on_exit_ctx,
+            .pane_id = opts.pane_id,
         };
         self.recordResizeMarkLocked(0, cols, rows);
 
@@ -767,11 +796,29 @@ pub const PtySession = struct {
     /// Wait up to `wait_ms` for new PTY output beyond `cursor_bytes`, returning either
     /// a width-segmented ring replay (`reset=true` / `replay=true`) or the exact incremental tail delta.
     pub fn readDeltaAlloc(self: *PtySession, a: Allocator, cursor_bytes: u64, wait_ms: u64) !StreamDelta {
+        return self.readDeltaPaneAlloc(a, cursor_bytes, wait_ms, null);
+    }
+
+    /// Records a layout change of the terminal and wakes the waiting stream of this pane.
+    /// The PtyManager calls it with its mutex held.
+    pub fn noteLayout(self: *PtySession, layout_rev: u64, active: u32) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.pane_layout_rev.store(layout_rev, .release);
+        self.pane_active.store(active, .release);
+        self.cv.broadcast(io);
+    }
+
+    /// readDeltaAlloc for a pane stream: the wait also ends when layout_rev differs
+    /// from `seen_layout_rev`, so the stream can send a heartbeat update.
+    pub fn readDeltaPaneAlloc(self: *PtySession, a: Allocator, cursor_bytes: u64, wait_ms: u64, seen_layout_rev: ?u64) !StreamDelta {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
-        if (self.total_bytes == cursor_bytes and !self.exited.load(.acquire) and !self.closed.load(.acquire) and wait_ms > 0) {
+        const layout_same = if (seen_layout_rev) |r| self.pane_layout_rev.load(.acquire) == r else true;
+        if (self.total_bytes == cursor_bytes and !self.exited.load(.acquire) and !self.closed.load(.acquire) and wait_ms > 0 and layout_same) {
             self.cv.waitTimeout(io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(wait_ms)), .clock = .awake } }) catch {};
         }
 
@@ -1040,6 +1087,46 @@ fn appendPowerShellSingleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []cons
     try out.append(a, '\'');
 }
 
+/// Copies the daemon environment block and sets KEPHAL_PANE_ID=<scope>:<key>:<pane>.
+/// The result is a double-NUL terminated UTF-16 block for CREATE_UNICODE_ENVIRONMENT.
+fn buildWindowsPaneEnvBlockAlloc(a: Allocator, scope: []const u8, key: []const u8, pane: u32) ![]u16 {
+    if (!is_windows) return error.UnsupportedPlatform;
+    const name = "KEPHAL_PANE_ID=";
+    var out: std.ArrayList(u16) = .empty;
+    errdefer out.deinit(a);
+    if (win_pty.GetEnvironmentStringsW()) |base| {
+        defer _ = win_pty.FreeEnvironmentStringsW(base);
+        var i: usize = 0;
+        while (base[i] != 0) {
+            const start = i;
+            while (base[i] != 0) i += 1;
+            const entry = base[start..i];
+            i += 1;
+            var same = entry.len >= name.len;
+            if (same) {
+                for (name, 0..) |c, k| {
+                    const w = entry[k];
+                    if (w > 0x7f or std.ascii.toUpper(@intCast(w)) != c) {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if (same) continue;
+            try out.appendSlice(a, entry);
+            try out.append(a, 0);
+        }
+    }
+    const kv = try std.fmt.allocPrint(a, "{s}{s}:{s}:{d}", .{ name, scope, key, pane });
+    defer a.free(kv);
+    const kv_w = try std.unicode.wtf8ToWtf16LeAlloc(a, kv);
+    defer a.free(kv_w);
+    try out.appendSlice(a, kv_w);
+    try out.append(a, 0);
+    try out.append(a, 0);
+    return out.toOwnedSlice(a);
+}
+
 fn buildWindowsCommandLineAlloc(
     a: Allocator,
     shell_str: []const u8,
@@ -1148,8 +1235,11 @@ pub const CliTab = struct {
     initial_prompt: []u8,
     focused: bool = false,
     session: ?*PtySession = null,
+    /// Split panes of this tab. Null until the first pane RPC.
+    panes: ?*PaneGroup = null,
 
     pub fn deinit(self: *CliTab, a: Allocator, force_kill: bool) void {
+        if (self.panes) |g| g.destroy(a, force_kill);
         if (self.session) |s| {
             s.stop(force_kill);
             s.release();
@@ -1231,6 +1321,9 @@ pub const PtyManager = struct {
     allocator: Allocator,
     mu: std.Io.Mutex = .init,
     sessions: std.StringHashMapUnmanaged(*PtySession) = .empty,
+    /// Split panes of session terminals, by ThreadID. The entry exists after
+    /// the first pane RPC. The primary pane is also in `sessions`.
+    thread_groups: std.StringHashMapUnmanaged(*PaneGroup) = .empty,
     cli_tabs: std.ArrayListUnmanaged(*CliTab) = .empty,
     last_spawned_block_id: []u8 = &.{},
     next_block_seq: u64 = 1,
@@ -1259,7 +1352,13 @@ pub const PtyManager = struct {
             defer self.mu.unlock(io);
             if (self.shutting_down.load(.acquire)) return;
             for (self.cli_tabs.items, 0..) |tab, i| {
-                if (tab.session == sess) {
+                // An exited pane stays in the layout with ended=true. The tab
+                // ends only when every pane has ended (contract amendment 1).
+                const in_group = if (tab.panes) |g| g.indexOfSession(sess) != null else false;
+                if (in_group) {
+                    if (tab.panes.?.paneExited(sess)) break;
+                }
+                if (in_group or tab.session == sess) {
                     const was_focused = tab.focused;
                     removed_tab = self.cli_tabs.orderedRemove(i);
                     if (was_focused and self.cli_tabs.items.len > 0) {
@@ -1287,17 +1386,25 @@ pub const PtyManager = struct {
         if (self.shutting_down.load(.acquire)) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         var removed: ?*PtySession = null;
+        var group: ?*PaneGroup = null;
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             if (self.shutting_down.load(.acquire)) return;
+            // An exited pane stays in the layout with ended=true. The terminal
+            // ends only when every pane has ended (contract amendment 1).
+            const g_opt = self.thread_groups.get(sess.id);
+            const in_group = if (g_opt) |g| g.indexOfSession(sess) != null else false;
+            if (in_group and g_opt.?.paneExited(sess)) return;
             if (self.sessions.get(sess.id)) |cur| {
-                if (cur == sess) {
+                if (cur == sess or in_group) {
                     _ = self.sessions.remove(sess.id);
                     removed = cur;
+                    if (self.thread_groups.fetchRemove(sess.id)) |kv| group = kv.value;
                 }
             }
         }
+        if (group) |g| g.destroy(self.allocator, false);
         if (removed) |s| {
             s.stop(false);
             s.release();
@@ -1314,26 +1421,44 @@ pub const PtyManager = struct {
         while (it.next()) |s| s.*.stop(true);
         for (self.cli_tabs.items) |tab| {
             if (tab.session) |s| s.stop(true);
+            if (tab.panes) |g| stopGroupPanes(g);
         }
+        var git = self.thread_groups.valueIterator();
+        while (git.next()) |g| stopGroupPanes(g.*);
 
         // Wait up to 1s for all reader/watcher threads to observe exit & drop their refs.
+        // A primary pane has one more reference while its terminal has a PaneGroup.
         var wait_iters: usize = 0;
         while (wait_iters < 100) : (wait_iters += 1) {
             var any_alive = false;
-            var it2 = self.sessions.valueIterator();
-            while (it2.next()) |s| {
-                if (!s.*.exited.load(.acquire) or s.*.ref_count.load(.acquire) > 1) any_alive = true;
+            var it2 = self.sessions.iterator();
+            while (it2.next()) |kv| {
+                const s = kv.value_ptr.*;
+                const owners: usize = if (self.thread_groups.contains(kv.key_ptr.*)) 2 else 1;
+                if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > owners) any_alive = true;
             }
             for (self.cli_tabs.items) |tab| {
-                if (tab.session) |s| if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > 1) {
+                const owners: usize = if (tab.panes != null) 2 else 1;
+                if (tab.session) |s| if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > owners) {
+                    any_alive = true;
+                };
+                if (tab.panes) |g| if (groupBusy(g)) {
                     any_alive = true;
                 };
             }
+            var git2 = self.thread_groups.valueIterator();
+            while (git2.next()) |g| if (groupBusy(g.*)) {
+                any_alive = true;
+            };
             if (!any_alive) break;
             self.mu.unlock(io);
             io.sleep(.fromMilliseconds(10), .awake) catch {};
             self.mu.lockUncancelable(io);
         }
+
+        var git3 = self.thread_groups.valueIterator();
+        while (git3.next()) |g| g.*.destroy(self.allocator, true);
+        self.thread_groups.deinit(self.allocator);
 
         var it3 = self.sessions.valueIterator();
         while (it3.next()) |s| s.*.release();
@@ -1345,6 +1470,21 @@ pub const PtyManager = struct {
         if (self.last_spawned_block_id.len > 0) self.allocator.free(self.last_spawned_block_id);
         if (self.config) |*cfg| cfg.deinit(self.allocator);
         self.mu.unlock(io);
+    }
+
+    fn stopGroupPanes(g: *PaneGroup) void {
+        for (g.panes[0..g.len]) |p| p.sess.stop(true);
+    }
+
+    /// True while a pane of the group still runs or a reader thread or stream
+    /// still holds a reference. The primary pane also has the terminal reference.
+    fn groupBusy(g: *PaneGroup) bool {
+        const primary = g.primary();
+        for (g.panes[0..g.len]) |p| {
+            const owners: usize = if (p.sess == primary) 2 else 1;
+            if (!p.sess.exited.load(.acquire) or p.sess.ref_count.load(.acquire) > owners) return true;
+        }
+        return false;
     }
 
     fn ensureConfigLocked(self: *PtyManager) !*CliConfig {
@@ -1412,7 +1552,10 @@ pub const PtyManager = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         const removed = self.sessions.fetchRemove(id);
+        const group = self.thread_groups.fetchRemove(id);
         self.mu.unlock(io);
+        // terminal.stop stops all panes (docs/terminal-panes.md rule 10).
+        if (group) |kv| kv.value.destroy(self.allocator, false);
         if (removed) |kv| {
             kv.value.stop(false);
             kv.value.release();
@@ -1451,6 +1594,8 @@ pub const PtyManager = struct {
                 return;
             }
             if (!reopen) return;
+            // A terminal restart stops all panes (docs/terminal-panes.md rule 10).
+            if (self.thread_groups.fetchRemove(thread_id)) |kv| kv.value.destroy(self.allocator, false);
             _ = self.sessions.remove(thread_id);
             existing.stop(false);
             existing.release();
@@ -1469,6 +1614,7 @@ pub const PtyManager = struct {
             .login_shell = true,
             .on_exit = onThreadSessionExit,
             .on_exit_ctx = self,
+            .pane_key = thread_id,
         });
         errdefer {
             sess.stop(true);
@@ -1535,6 +1681,8 @@ pub const PtyManager = struct {
             .login_shell = true,
             .on_exit = onCliSessionExit,
             .on_exit_ctx = self,
+            .pane_key = block_id,
+            .pane_scope = "cli",
         });
         errdefer {
             sess.stop(true);
@@ -1624,6 +1772,11 @@ pub const PtyManager = struct {
             if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
             var init_cols = cols;
             var init_rows = rows;
+            // tern.reopen stops all panes; the new start has one pane (docs/terminal-panes.md rule 10).
+            if (tab.panes) |g| {
+                tab.panes = null;
+                g.destroy(self.allocator, false);
+            }
             if (tab.session) |old| {
                 if (init_cols == 0) init_cols = old.cols;
                 if (init_rows == 0) init_rows = old.rows;
@@ -1644,6 +1797,8 @@ pub const PtyManager = struct {
                 .login_shell = true,
                 .on_exit = onCliSessionExit,
                 .on_exit_ctx = self,
+                .pane_key = tab.block_id,
+                .pane_scope = "cli",
             });
             return true;
         }
@@ -1673,6 +1828,8 @@ pub const PtyManager = struct {
                 .login_shell = true,
                 .on_exit = onCliSessionExit,
                 .on_exit_ctx = self,
+                .pane_key = tab.block_id,
+                .pane_scope = "cli",
             });
             return true;
         }
@@ -1691,6 +1848,220 @@ pub const PtyManager = struct {
             }
         }
         return null;
+    }
+
+    // -- Split panes (docs/terminal-panes.md) ----------------------------------
+
+    /// The two kinds of terminal. A session terminal (`terminal.*`) has the
+    /// key ThreadID. A CLI tab (`tern.pty.*`) has the key block_id.
+    pub const TerminalKind = enum { thread, cli };
+
+    /// How a pane param of 0 resolves.
+    pub const PaneTarget = enum {
+        /// 0 means the active pane (input, resize).
+        active,
+        /// 0 means the first pane that exists in tree order (stream).
+        stream,
+    };
+
+    fn findCliTabLocked(self: *PtyManager, block_id: []const u8) ?*CliTab {
+        for (self.cli_tabs.items) |tab| {
+            if (std.mem.eql(u8, tab.block_id, block_id)) return tab;
+        }
+        return null;
+    }
+
+    fn groupLocked(self: *PtyManager, kind: TerminalKind, key: []const u8) ?*PaneGroup {
+        return switch (kind) {
+            .thread => self.thread_groups.get(key),
+            .cli => if (self.findCliTabLocked(key)) |tab| tab.panes else null,
+        };
+    }
+
+    /// The terminal session: the first pane in tree order.
+    fn primaryLocked(self: *PtyManager, kind: TerminalKind, key: []const u8) ?*PtySession {
+        return switch (kind) {
+            .thread => self.sessions.get(key),
+            .cli => if (self.findCliTabLocked(key)) |tab| tab.session else null,
+        };
+    }
+
+    /// Returns the PaneGroup of the terminal. The first pane RPC creates it
+    /// with the terminal session as pane 1. Unknown terminal: NotFound.
+    fn ensureGroupLocked(self: *PtyManager, kind: TerminalKind, key: []const u8) !*PaneGroup {
+        if (self.groupLocked(kind, key)) |g| return g;
+        const first = self.primaryLocked(kind, key) orelse return error.NotFound;
+        if (kind == .thread) try self.thread_groups.ensureUnusedCapacity(self.allocator, 1);
+        first.retain();
+        const g = PaneGroup.create(self.allocator, key, first.cwd, first) catch |err| {
+            first.release();
+            return err;
+        };
+        switch (kind) {
+            .thread => self.thread_groups.putAssumeCapacity(g.key, g),
+            .cli => self.findCliTabLocked(key).?.panes = g,
+        }
+        return g;
+    }
+
+    /// Keeps the terminal session equal to the first pane in tree order.
+    /// Status, capture, stop and the exit callbacks use the terminal session.
+    fn syncPrimaryLocked(self: *PtyManager, kind: TerminalKind, key: []const u8, g: *PaneGroup) void {
+        const want = g.primary();
+        switch (kind) {
+            .thread => {
+                const entry = self.sessions.getEntry(key) orelse return;
+                const old = entry.value_ptr.*;
+                if (old == want) return;
+                want.retain();
+                entry.key_ptr.* = want.id;
+                entry.value_ptr.* = want;
+                old.release();
+            },
+            .cli => {
+                const tab = self.findCliTabLocked(key) orelse return;
+                const old = tab.session orelse return;
+                if (old == want) return;
+                want.retain();
+                tab.session = want;
+                old.release();
+            },
+        }
+    }
+
+    /// Removes a pane from the layout. The caller gets the group's reference
+    /// and must release it. The pane stream ends after its last update.
+    fn removePaneLocked(self: *PtyManager, kind: TerminalKind, key: []const u8, g: *PaneGroup, id: u32) !*PtySession {
+        const sess = try g.removePane(self.allocator, id);
+        sess.pane_removed.store(true, .release);
+        self.syncPrimaryLocked(kind, key, g);
+        return sess;
+    }
+
+    /// Layout state JSON of a terminal.
+    pub fn paneLayoutJsonAlloc(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Splits a pane (0 = active). The new pane runs the user's shell in the
+    /// terminal cwd, starts with the size of the split pane and becomes active.
+    pub fn splitPane(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, pane: u32, vertical: bool) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        const target_id = try g.checkSplit(pane);
+        const target = g.get(target_id) orelse return error.PaneNotFound;
+        target.mu.lockUncancelable(io);
+        const cols = target.cols;
+        const rows = target.rows;
+        target.mu.unlock(io);
+
+        const sh = try self.resolvedShellLocked(self.allocator);
+        defer sh.deinit(self.allocator);
+        const new_id = g.next_pane;
+        const sess = try PtySession.spawnEx(self.allocator, g.key, .{
+            .shell_path = sh.path,
+            .cwd = g.cwd,
+            .agent_kind = "shell",
+            .custom_args = sh.custom_args,
+            .title = sh.label,
+            .cols = if (cols > 0) cols else 80,
+            .rows = if (rows > 0) rows else 24,
+            .login_shell = true,
+            .on_exit = switch (kind) {
+                .thread => onThreadSessionExit,
+                .cli => onCliSessionExit,
+            },
+            .on_exit_ctx = self,
+            .pane_key = g.key,
+            .pane_scope = switch (kind) {
+                .thread => "thread",
+                .cli => "cli",
+            },
+            .pane_id = new_id,
+        });
+        g.addSplit(self.allocator, target_id, vertical, new_id, sess) catch |err| {
+            sess.stop(true);
+            sess.release();
+            return err;
+        };
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Kills a pane (0 = active) and removes it from the layout.
+    pub fn closePane(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, pane: u32) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var removed: ?*PtySession = null;
+        // Runs after the unlock below: stop can wait on ConPTY.
+        defer if (removed) |s| {
+            s.stop(true);
+            s.release();
+        };
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        const id = if (pane == 0) g.active else pane;
+        removed = try self.removePaneLocked(kind, key, g, id);
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Makes a pane (0 = active) the active pane.
+    pub fn focusPane(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, pane: u32) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        try g.focus(pane);
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Sets the ratio of a split node. The value is clamped to 0.15..0.85.
+    pub fn setPaneRatio(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, split_id: u32, ratio: f64) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        try g.setRatio(split_id, ratio);
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Retains one pane of a terminal. Null when the terminal or the pane
+    /// does not exist. Without a PaneGroup the terminal session is pane 1.
+    pub fn retainPane(self: *PtyManager, kind: TerminalKind, key: []const u8, pane: u32, target: PaneTarget) ?*PtySession {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const sess = if (self.groupLocked(kind, key)) |g| switch (target) {
+            .active => g.resolve(pane),
+            .stream => g.resolveStream(pane),
+        } else blk: {
+            const p = self.primaryLocked(kind, key) orelse return null;
+            break :blk if (pane == 0 or pane == p.pane_id) p else null;
+        };
+        const s = sess orelse return null;
+        s.retain();
+        return s;
+    }
+
+
+    /// retainPane for input and resize: an unknown terminal is NotFound, an
+    /// unknown pane of a known terminal is PaneNotFound.
+    pub fn retainPaneChecked(self: *PtyManager, kind: TerminalKind, key: []const u8, pane: u32) error{ NotFound, PaneNotFound }!*PtySession {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const sess = if (self.groupLocked(kind, key)) |g| g.resolve(pane) else blk: {
+            const p = self.primaryLocked(kind, key) orelse return error.NotFound;
+            break :blk if (pane == 0 or pane == p.pane_id) p else null;
+        };
+        const s = sess orelse return error.PaneNotFound;
+        s.retain();
+        return s;
     }
 
     pub fn captureCliTabAlloc(self: *PtyManager, a: Allocator, block_id: []const u8) ![]u8 {
@@ -1946,6 +2317,10 @@ fn expectSoleOwner(io: std.Io, sess: *PtySession, need_exit: bool) !void {
         io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
     return error.SessionStillReferenced;
+}
+
+test {
+    _ = panes;
 }
 
 test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-project CLI tab lifecycle" {
