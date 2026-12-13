@@ -845,7 +845,7 @@ fn runCodexLive(
     sink: *LiveSink,
     lock_guard: *thread_lock.TurnLockGuard,
 ) !void {
-    const io = daemon.runtime_io.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
     const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
 
     const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{
@@ -1875,7 +1875,7 @@ pub fn buildSessionHandoffPromptAlloc(
 
 /// Drive a live AGY ACP (`agy acp`) turn via standalone fallback ACP JSON-RPC 2.0 handshake.
 fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
 
     const pool_key = try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id, spec.permission_mode });
     defer a.free(pool_key);
@@ -2324,7 +2324,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     io.randomSecure(&agy_grant_raw) catch {};
     const agy_grant = std.fmt.bytesToHex(agy_grant_raw, .lower);
     const agy_mcp_json: ?[]u8 = if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0)
-        try reg.acp.mcpServersJsonAlloc(a, daemon.self_exe, daemon.data_dir, spec.thread_id, &agy_grant)
+        try opencode.mcpServersJsonAlloc(a, daemon.self_exe, daemon.data_dir, spec.thread_id, &agy_grant)
     else
         null;
     defer if (agy_mcp_json) |mj| a.free(mj);
@@ -2454,18 +2454,18 @@ fn opencodeHttpReq(
 
 /// Drive a live OpenCode turn natively over `opencode serve` (HTTP/1.1 + SSE app-server).
 fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
 
-    const pool_key = try std.fmt.allocPrint(a, "opencode2\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id });
+    const pool_key = try std.fmt.allocPrint(a, "opencode\x00{s}\x00{s}", .{ exe, spec.cwd });
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
         if (warm_pool.acquire(pool_key)) |warm| {
             // Verify the parked server is still reachable via a fast loopback check.
             if (warm.port > 0) {
-                if (opencodeHttpReq(a, io, warm.port, "GET", "/api/location", &warm.opencode_basic, null)) |r| {
+                if (opencodeHttpReq(a, io, warm.port, "GET", "/config", spec.cwd, null)) |r| {
                     a.free(r.body);
-                    if (r.status == 200) break :blk warm;
+                    break :blk warm;
                 } else |_| {}
             }
             warm.killAndDestroy();
@@ -2477,17 +2477,8 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         warm_pool.applyFastStartupEnv(&env);
         try opencode.applyProfileEnv(a, io, daemon.data_dir, &env);
 
-        try discover.requireOpenCode2(a, exe, &env);
-        var secret: [16]u8 = undefined;
-        try io.randomSecure(&secret);
-        const password = std.fmt.bytesToHex(secret, .lower);
-        try env.put("OPENCODE_PASSWORD", &password);
-        try env.put("OPENCODE_USERNAME", "opencode");
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        const argv = try discover.fixedCliArgv(arena.allocator(), exe, &.{ "serve", "--hostname", "127.0.0.1", "--port", "0" }, &env);
         var child = try std.process.spawn(io, .{
-            .argv = argv,
+            .argv = &[_][]const u8{ exe, "serve", "--hostname", "127.0.0.1", "--port", "0" },
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
             .environ_map = &env,
             .stdin = .ignore,
@@ -2500,7 +2491,6 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         child.stderr = null;
         const fresh = try warm_pool.createEntry(pool_key, child, err_f);
         errdefer fresh.killAndDestroy();
-        _ = std.base64.standard.Encoder.encode(&fresh.opencode_basic, "opencode:" ++ password);
 
         // Wait for `opencode server listening on http://127.0.0.1:<port>` on stdout.
         var port: ?u16 = null;
@@ -2520,9 +2510,9 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
             }
         }
         fresh.port = port orelse {
-            sink.outcome.error_message = try a.dupe(u8, "OpenCode 2 server failed to start");
             fresh.killAndDestroy();
             sink.outcome.failed = true;
+            sink.outcome.error_message = try a.dupe(u8, "OpenCode app-server failed to start");
             return;
         };
         break :blk fresh;
@@ -2548,12 +2538,11 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     }
 
     const srv_port = entry.port;
-    const basic = &entry.opencode_basic;
 
     // 2. Register Kephal's 3 built-in MCP bridges once per thread on this warm server.
     if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0 and !std.mem.eql(u8, entry.mcp_thread_id, spec.thread_id)) {
         var grant_raw: [32]u8 = undefined;
-        try io.randomSecure(&grant_raw);
+        io.randomSecure(&grant_raw) catch {};
         const grant = std.fmt.bytesToHex(grant_raw, .lower);
         const defs = [_]struct { name: []const u8, cmd: []const u8 }{
             .{ .name = "kephal", .cmd = "mcp" },
@@ -2561,25 +2550,23 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
             .{ .name = "kephal_computer", .cmd = "computer-mcp" },
         };
         for (defs) |def| {
-            const body = try opencode.localMcpPostBodyAlloc(a, daemon.self_exe, def.cmd, daemon.data_dir, spec.thread_id, &grant);
+            const body = try opencode.localMcpPostBodyAlloc(a, def.name, daemon.self_exe, def.cmd, daemon.data_dir, spec.thread_id, &grant);
             defer a.free(body);
-            const path = try std.fmt.allocPrint(a, "/api/experimental/mcp/{s}", .{def.name});
-            defer a.free(path);
-            const resp = try opencodeHttpReq(a, io, srv_port, "PUT", path, basic, body);
-            defer a.free(resp.body);
-            if (resp.status < 200 or resp.status >= 300) return error.OpenCodeMcpRegistrationFailed;
+            if (opencodeHttpReq(a, io, srv_port, "POST", "/mcp", spec.cwd, body)) |resp| {
+                a.free(resp.body);
+            } else |_| {}
         }
         warm_pool.WarmEntry.setStr(&entry.mcp_thread_id, spec.thread_id);
     }
 
-    // 3. Resume existing session or create a new one via POST /api/session.
+    // 3. Resume existing session or create a new one via POST /session.
     var session_id: []u8 = &.{};
     defer if (session_id.len > 0) a.free(session_id);
     var resumed = false;
-    if (spec.provider_id.len > 0 and !spec.branch and validOpenCodeId(spec.provider_id)) {
-        const get_path = try std.fmt.allocPrint(a, "/api/session/{s}", .{spec.provider_id});
+    if (spec.provider_id.len > 0) {
+        const get_path = try std.fmt.allocPrint(a, "/session/{s}", .{spec.provider_id});
         defer a.free(get_path);
-        if (opencodeHttpReq(a, io, srv_port, "GET", get_path, basic, null)) |resp| {
+        if (opencodeHttpReq(a, io, srv_port, "GET", get_path, spec.cwd, null)) |resp| {
             defer a.free(resp.body);
             if (resp.status == 200) {
                 session_id = try a.dupe(u8, spec.provider_id);
@@ -2588,7 +2575,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         } else |_| {}
     }
     if (!resumed) {
-        const resp = try opencodeHttpReq(a, io, srv_port, "POST", "/api/session", basic, "{}");
+        const resp = try opencodeHttpReq(a, io, srv_port, "POST", "/session", spec.cwd, "{}");
         defer a.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) {
             sink.outcome.failed = true;
@@ -2597,8 +2584,8 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         }
         var parsed = try std.json.parseFromSlice(std.json.Value, a, resp.body, .{});
         defer parsed.deinit();
-        const sid = if (parsed.value == .object) jsonObjStr(ocObject(parsed.value.object, "data"), "id") else "";
-        if (!validOpenCodeId(sid)) {
+        const sid = if (parsed.value == .object) jsonObjStr(parsed.value.object, "id") else "";
+        if (sid.len == 0) {
             sink.outcome.failed = true;
             sink.outcome.error_message = try a.dupe(u8, "OpenCode returned an empty session id");
             return;
@@ -2607,61 +2594,32 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         LiveSink.onEvent(sink, .{ .kind = .session_bound, .id = session_id });
     }
 
-    if (spec.model.len > 0) {
-        const body = try opencode.modelBodyAlloc(a, spec.model);
-        defer a.free(body);
-        const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{session_id});
-        defer a.free(path);
-        const resp = try opencodeHttpReq(a, io, srv_port, "POST", path, basic, body);
-        defer a.free(resp.body);
-        if (resp.status < 200 or resp.status >= 300) return error.OpenCodeModelSelectionFailed;
-    }
-    // Subscribe before submitting the prompt so that fast replies are not lost.
+    // 4. Open SSE event stream (`GET /event`) before sending the prompt so no delta is missed.
     const sse_addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = srv_port } };
     const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
     defer sse_stream.close(io);
     {
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(a);
-        try req.appendSlice(a, "GET /api/event HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\n");
-        try req.appendSlice(a, "Authorization: Basic ");
-        try req.appendSlice(a, basic);
-        try req.appendSlice(a, "\r\n\r\n");
+        try req.appendSlice(a, "GET /event HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\n");
+        if (spec.cwd.len > 0) {
+            try req.appendSlice(a, "x-opencode-directory: ");
+            try req.appendSlice(a, spec.cwd);
+            try req.appendSlice(a, "\r\n");
+        }
+        try req.appendSlice(a, "\r\n");
         var wbuf: [1024]u8 = undefined;
         var w = sse_stream.writer(io, &wbuf);
         try w.interface.writeAll(req.items);
         try w.interface.flush();
     }
 
-    var rbuf: [8192]u8 = undefined;
-    var r = sse_stream.reader(io, &rbuf);
-    var http: std.http.Reader = .{ .in = &r.interface, .interface = undefined, .state = .ready, .side = .response, .max_head_len = rbuf.len };
-    const head = try http.receiveHead();
-    if (!std.mem.startsWith(u8, head, "HTTP/1.1 200 ") or std.ascii.findIgnoreCase(head, "text/event-stream") == null) return error.OpenCodeStreamFailed;
-    var decoded: [8192]u8 = undefined;
-    const events = http.bodyReader(&decoded, if (std.ascii.findIgnoreCase(head, "transfer-encoding: chunked") != null) .chunked else .none, null);
+    // 5. Submit prompt asynchronously via POST /session/{id}/prompt_async.
     const base_text = if (std.mem.trim(u8, spec.prompt, " \t\r\n").len == 0 and spec.attachments.len > 0)
         "Please inspect the attachments."
     else
         spec.prompt;
-    var files_arena = std.heap.ArenaAllocator.init(a);
-    defer files_arena.deinit();
-    const temp = files_arena.allocator();
-    var images: std.ArrayList(struct { uri: []const u8, name: []const u8 }) = .empty;
-    var others: std.ArrayList(core.OwnedAttachment) = .empty;
-    for (spec.attachments) |att| {
-        const mime = core.imageMimeFor(att.mime_type, att.path, att.name);
-        if (mime.len > 0 and att.path.len > 0) {
-            if (try readBase64ImageAlloc(a, io, att.path)) |data| {
-                defer a.free(data);
-                const uri = try std.fmt.allocPrint(temp, "data:{s};base64,{s}", .{ mime, data });
-                try images.append(temp, .{ .uri = uri, .name = att.name });
-                continue;
-            }
-        }
-        try others.append(temp, att);
-    }
-    const with_att = try core.appendAttachmentPathsAlloc(a, base_text, others.items);
+    const with_att = try core.appendAttachmentPathsAlloc(a, base_text, spec.attachments);
     defer a.free(with_att);
     var handoff_owned: ?[]u8 = null;
     defer if (handoff_owned) |h| a.free(h);
@@ -2670,192 +2628,234 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         break :blk handoff_owned orelse with_att;
     } else with_att;
 
-    const prompt_body = try std.json.Stringify.valueAlloc(a, .{ .text = full_prompt, .files = images.items }, .{});
+    const prompt_body = try opencode.buildPromptAsyncBodyAlloc(a, spec.model, full_prompt);
     defer a.free(prompt_body);
-    const prompt_path = try std.fmt.allocPrint(a, "/api/session/{s}/prompt", .{session_id});
+    const prompt_path = try std.fmt.allocPrint(a, "/session/{s}/prompt_async", .{session_id});
     defer a.free(prompt_path);
     {
-        const resp = try opencodeHttpReq(a, io, srv_port, "POST", prompt_path, basic, prompt_body);
+        const resp = try opencodeHttpReq(a, io, srv_port, "POST", prompt_path, spec.cwd, prompt_body);
         defer a.free(resp.body);
         if (resp.status < 200 or resp.status >= 300) {
             sink.outcome.failed = true;
-            sink.outcome.error_message = try std.fmt.allocPrint(a, "OpenCode 2 prompt failed (HTTP {d}): {s}", .{ resp.status, resp.body[0..@min(resp.body.len, 200)] });
+            sink.outcome.error_message = try std.fmt.allocPrint(a, "OpenCode prompt_async failed (HTTP {d}): {s}", .{ resp.status, resp.body[0..@min(resp.body.len, 200)] });
             return;
         }
     }
 
+    // 6. Stream SSE events until `session.idle` / `session.error` / cancel.
     var part_lens: std.StringHashMapUnmanaged(usize) = .empty;
     defer {
         var it = part_lens.keyIterator();
         while (it.next()) |k| a.free(k.*);
         part_lens.deinit(a);
     }
-    while (true) {
-        if (daemon.isRunCancelled(spec.run_id)) {
-            const path = try std.fmt.allocPrint(a, "/api/session/{s}/interrupt", .{session_id});
-            defer a.free(path);
-            if (opencodeHttpReq(a, io, srv_port, "POST", path, basic, "{}")) |resp| a.free(resp.body) else |_| {}
-            return;
-        }
-        var line: std.Io.Writer.Allocating = .init(a);
-        defer line.deinit();
-        _ = try events.streamDelimiterLimit(&line.writer, '\n', .limited(16 * 1024 * 1024));
-        if (events.bufferedLen() == 0) return error.OpenCodeStreamClosed;
-        events.toss(1);
-        const raw = line.written();
-        if (!std.mem.startsWith(u8, raw, "data:")) continue;
-        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw[5..], .{ .duplicate_field_behavior = .use_last });
-        defer parsed.deinit();
-        if (parsed.value != .object) continue;
-        const ev_type = jsonObjStr(parsed.value.object, "type");
-        const props = ocObject(parsed.value.object, "data") orelse continue;
-        if (!std.mem.eql(u8, jsonObjStr(props, "sessionID"), session_id)) continue;
-        const eq = std.mem.eql;
-        if (eq(u8, ev_type, "session.execution.succeeded")) {
-            LiveSink.onEvent(sink, .{ .kind = .completed });
-            keep_warm = true;
-            return;
-        }
-        if (eq(u8, ev_type, "session.execution.failed") or eq(u8, ev_type, "session.execution.interrupted")) {
-            sink.outcome.failed = true;
-            const msg = jsonObjStr(ocObject(props, "error"), "message");
-            sink.outcome.error_message = try a.dupe(u8, if (msg.len > 0) msg else "OpenCode 2 execution interrupted");
-            return;
-        }
-        const reasoning = std.mem.startsWith(u8, ev_type, "session.reasoning.");
-        if (reasoning or std.mem.startsWith(u8, ev_type, "session.text.")) {
-            const ending = std.mem.endsWith(u8, ev_type, ".ended");
-            const val = jsonObjStr(props, if (ending) "text" else "delta");
-            if (val.len == 0) continue;
-            const key = try std.fmt.allocPrint(a, "{s}-{s}-{d}", .{ jsonObjStr(props, "assistantMessageID"), if (reasoning) "r" else "t", opencodeJsonInt(props.get("ordinal")) });
-            const slot = part_lens.getOrPut(a, key) catch |err| {
-                a.free(key);
-                return err;
-            };
-            if (slot.found_existing) a.free(key) else slot.value_ptr.* = 0;
-            const offset = if (ending) @min(val.len, slot.value_ptr.*) else 0;
-            if (offset < val.len) LiveSink.onEvent(sink, .{ .kind = if (reasoning) .reasoning_delta else .text_delta, .id = slot.key_ptr.*, .text = val[offset..] });
-            slot.value_ptr.* += val.len - offset;
-        } else if (eq(u8, ev_type, "session.tool.input.started")) {
-            LiveSink.onEvent(sink, .{ .kind = .tool_start, .id = jsonObjStr(props, "id"), .title = jsonObjStr(props, "name"), .status = "inProgress" });
-        } else if (eq(u8, ev_type, "session.tool.success") or eq(u8, ev_type, "session.tool.failed")) {
-            const failed = eq(u8, ev_type, "session.tool.failed");
-            var output = jsonObjStr(ocObject(props, "error"), "message");
-            if (props.get("content")) |arr| if (arr == .array and !failed) {
-                for (arr.array.items) |item| {
-                    if (item != .object) continue;
-                    output = jsonObjStr(item.object, "text");
-                    if (output.len > 0) break;
-                }
-            };
-            LiveSink.onEvent(sink, .{ .kind = .tool_end, .id = jsonObjStr(props, "id"), .text = output, .status = if (failed) "failed" else "completed", .replace = true });
-        } else if (eq(u8, ev_type, "session.step.ended")) {
-            if (props.get("tokens")) |tv| if (tv == .object) {
-                const in_t = opencodeJsonInt(tv.object.get("input"));
-                const out_t = opencodeJsonInt(tv.object.get("output")) +| opencodeJsonInt(tv.object.get("reasoning"));
-                var cr: i64 = 0;
-                var cw: i64 = 0;
-                if (tv.object.get("cache")) |cv| if (cv == .object) {
-                    cr = opencodeJsonInt(cv.object.get("read"));
-                    cw = opencodeJsonInt(cv.object.get("write"));
-                };
-                LiveSink.onEvent(sink, .{ .kind = .usage, .input_tokens = in_t, .output_tokens = out_t, .cache_read_tokens = cr, .cache_write_tokens = cw, .cache_known = true });
-            };
-        } else if (eq(u8, ev_type, "permission.asked")) {
-            const perm_id = jsonObjStr(props, "id");
-            if (!validOpenCodeId(perm_id)) return error.InvalidPermissionId;
-            const pkind = jsonObjStr(props, "action");
-            const message = jsonObjStr(props, "message");
-            const resources = try std.json.Stringify.valueAlloc(a, props.get("resources") orelse .null, .{});
-            defer a.free(resources);
-            const ptitle = try std.fmt.allocPrint(a, "{s} {s} {s}", .{ pkind, message, resources });
-            defer a.free(ptitle);
-            const decision: core.ApprovalDecision = opencode.autoDecision(spec.permission_mode, pkind) orelse blk: {
-                const gate_a = opencode.approvals_allocator;
-                const approval_id = std.fmt.allocPrint(a, "oc-{s}-{s}", .{ spec.run_id, perm_id }) catch break :blk .deny;
-                defer a.free(approval_id);
-                opencode.approvals.register(gate_a, approval_id) catch break :blk .deny;
-                var h: [32]u8 = undefined;
-                std.crypto.hash.sha2.Sha256.hash(perm_id, &h, .{});
-                const digest = std.fmt.bytesToHex(h, .lower);
-                var ts_buf: [32]u8 = undefined;
-                const ts = formatIsoNowBuf(&ts_buf);
-                publishOpenCodeApproval(a, daemon, spec, approval_id, "pending", ptitle, pkind, &digest, "", ts);
-                var dec: ?core.ApprovalDecision = null;
-                while (dec == null) {
-                    dec = opencode.approvals.waitSlice(gate_a, approval_id, 250);
-                    if (daemon.isRunCancelled(spec.run_id)) {
-                        opencode.approvals.forget(gate_a, approval_id);
-                        dec = .deny;
-                        break;
-                    }
-                }
-                const final_dec = dec orelse .deny;
-                var end_buf: [32]u8 = undefined;
-                publishOpenCodeApproval(a, daemon, spec, approval_id, if (final_dec == .deny) "denied" else "approved", ptitle, pkind, &digest, @tagName(final_dec), formatIsoNowBuf(&end_buf));
-                break :blk final_dec;
-            };
 
-            const body = try std.json.Stringify.valueAlloc(a, .{ .decision = opencode.permissionResponseStr(decision) }, .{});
-            defer a.free(body);
-            const path = try std.fmt.allocPrint(a, "/api/session/{s}/permission/{s}/reply", .{ session_id, perm_id });
-            defer a.free(path);
-            const resp = try opencodeHttpReq(a, io, srv_port, "POST", path, basic, body);
-            defer a.free(resp.body);
-            if (resp.status < 200 or resp.status >= 300) return error.OpenCodePermissionReplyFailed;
-        } else if (eq(u8, ev_type, "todo.updated")) {
-            if (props.get("todos")) |tv| if (tv == .array) {
-                var pb: shared.json_raw.RawBuilder = .{};
-                defer pb.deinit(a);
-                if (pb.appendRaw(a, "{\"plan\":[")) |_| {
-                    var first_step = true;
-                    for (tv.array.items) |item| {
-                        if (item != .object) continue;
-                        const step_txt = jsonObjStr(item.object, "content");
-                        if (step_txt.len == 0) continue;
-                        const raw_st = jsonObjStr(item.object, "status");
-                        const st_norm = if (eq(u8, raw_st, "in_progress"))
-                            "inProgress"
-                        else if (eq(u8, raw_st, "completed") or eq(u8, raw_st, "done"))
-                            "completed"
-                        else
-                            "pending";
-                        if (!first_step) pb.appendByte(a, ',') catch break else first_step = false;
-                        var sf = true;
-                        pb.beginObject(a) catch break;
-                        pb.fieldString(a, &sf, "step", step_txt) catch break;
-                        pb.fieldString(a, &sf, "status", st_norm) catch break;
-                        pb.endObject(a) catch break;
-                    }
-                    pb.appendRaw(a, "]}") catch {};
-                    LiveSink.onEvent(sink, .{ .kind = .plan_update, .text = pb.bytes(), .replace = true });
-                } else |_| {}
-            };
-        } else if (eq(u8, ev_type, "question.asked")) {
-            const qid = jsonObjStr(props, "id");
-            if (qid.len > 0) {
-                const sum_json = std.json.Stringify.valueAlloc(a, std.json.Value{ .object = props }, .{}) catch null;
-                if (sum_json) |sj| {
-                    defer a.free(sj);
-                    const dec_opt = promptRuntimeCardAlloc(a, daemon, spec, "item/tool/requestUserInput", sj, 600);
-                    defer if (dec_opt) |d| a.free(d);
-                    if (dec_opt != null and std.mem.startsWith(u8, dec_opt.?, "answer:")) {
-                        const rp = std.fmt.allocPrint(a, "/question/{s}/reply", .{qid}) catch null;
-                        const rb = std.fmt.allocPrint(a, "{{\"answers\":{s}}}", .{dec_opt.?["answer:".len..]}) catch null;
-                        if (rp != null and rb != null) {
-                            if (opencodeHttpReq(a, io, srv_port, "POST", rp.?, basic, rb.?)) |r2| a.free(r2.body) else |_| {}
-                        }
-                        if (rp) |x| a.free(x);
-                        if (rb) |x| a.free(x);
-                    } else {
-                        const rp = std.fmt.allocPrint(a, "/question/{s}/reject", .{qid}) catch null;
-                        if (rp) |x| {
-                            defer a.free(x);
-                            if (opencodeHttpReq(a, io, srv_port, "POST", x, basic, "{}")) |r2| a.free(r2.body) else |_| {}
-                        }
-                    }
-                }
+    var sse_buf: std.ArrayList(u8) = .empty;
+    defer sse_buf.deinit(a);
+    var rbuf: [4096]u8 = undefined;
+    var r = sse_stream.reader(io, &rbuf);
+    var chunk: [4096]u8 = undefined;
+    var headers_done = false;
+    var done = false;
+    var saw_busy = false;
+
+    while (!done) {
+        if (daemon.isRunCancelled(spec.run_id)) {
+            const abort_path = std.fmt.allocPrint(a, "/session/{s}/abort", .{session_id}) catch null;
+            if (abort_path) |ap| {
+                defer a.free(ap);
+                if (opencodeHttpReq(a, io, srv_port, "POST", ap, spec.cwd, "{}")) |resp| a.free(resp.body) else |_| {}
             }
+            break;
+        }
+        const n = r.interface.readSliceShort(&chunk) catch break;
+        if (n == 0) break;
+        try sse_buf.appendSlice(a, chunk[0..n]);
+
+        if (!headers_done) {
+            if (std.mem.indexOf(u8, sse_buf.items, "\r\n\r\n")) |sep| {
+                const rem = sse_buf.items.len - (sep + 4);
+                if (rem > 0) std.mem.copyForwards(u8, sse_buf.items[0..rem], sse_buf.items[sep + 4 ..]);
+                sse_buf.shrinkRetainingCapacity(rem);
+                headers_done = true;
+            } else continue;
+        }
+
+        while (std.mem.indexOfScalar(u8, sse_buf.items, '\n')) |nl| {
+            const raw_line = std.mem.trim(u8, sse_buf.items[0..nl], "\r");
+            const payload = if (std.mem.startsWith(u8, raw_line, "data:"))
+                std.mem.trim(u8, raw_line["data:".len..], " \t")
+            else
+                "";
+            if (payload.len > 0 and payload[0] == '{') {
+                if (std.json.parseFromSlice(std.json.Value, a, payload, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        const ev_type = jsonObjStr(parsed.value.object, "type");
+                        const props_v = parsed.value.object.get("properties");
+                        if (props_v != null and props_v.? == .object) {
+                            const props = props_v.?.object;
+                            if (std.mem.eql(u8, ev_type, "message.part.updated")) {
+                                if (props.get("part")) |pv| if (pv == .object) {
+                                    const part = pv.object;
+                                    const psid = jsonObjStr(part, "sessionID");
+                                    if (psid.len == 0 or std.mem.eql(u8, psid, session_id)) {
+                                        saw_busy = true;
+                                        const ptype = jsonObjStr(part, "type");
+                                        const pid = jsonObjStr(part, "id");
+                                        if (std.mem.eql(u8, ptype, "text") or std.mem.eql(u8, ptype, "reasoning")) {
+                                            const delta_s = jsonObjStr(props, "delta");
+                                            const full_s = jsonObjStr(part, "text");
+                                            const kind: core.TurnEventKind = if (std.mem.eql(u8, ptype, "reasoning")) .reasoning_delta else .text_delta;
+                                            if (delta_s.len > 0) {
+                                                LiveSink.onEvent(sink, .{ .kind = kind, .id = pid, .text = delta_s });
+                                                if (pid.len > 0) {
+                                                    const gop = part_lens.getOrPut(a, pid) catch null;
+                                                    if (gop) |g| {
+                                                        if (!g.found_existing) g.key_ptr.* = a.dupe(u8, pid) catch pid;
+                                                        g.value_ptr.* = full_s.len;
+                                                    }
+                                                }
+                                            } else if (full_s.len > 0) {
+                                                const prev_len = if (pid.len > 0) (part_lens.get(pid) orelse 0) else 0;
+                                                if (full_s.len > prev_len) {
+                                                    LiveSink.onEvent(sink, .{ .kind = kind, .id = pid, .text = full_s[prev_len..] });
+                                                    if (pid.len > 0) {
+                                                        const gop = part_lens.getOrPut(a, pid) catch null;
+                                                        if (gop) |g| {
+                                                            if (!g.found_existing) g.key_ptr.* = a.dupe(u8, pid) catch pid;
+                                                            g.value_ptr.* = full_s.len;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if (std.mem.eql(u8, ptype, "tool")) {
+                                            const cid_raw = jsonObjStr(part, "callID");
+                                            const call_id = if (cid_raw.len > 0) cid_raw else pid;
+                                            const tname_raw = jsonObjStr(part, "tool");
+                                            const tname = if (tname_raw.len > 0) tname_raw else "tool";
+                                            if (part.get("state")) |sv| if (sv == .object) {
+                                                const st_str = jsonObjStr(sv.object, "status");
+                                                const out_s = jsonObjStr(sv.object, "output");
+                                                const err_s = jsonObjStr(sv.object, "error");
+                                                if (std.mem.eql(u8, st_str, "completed") or std.mem.eql(u8, st_str, "error")) {
+                                                    LiveSink.onEvent(sink, .{
+                                                        .kind = .tool_end,
+                                                        .id = call_id,
+                                                        .title = tname,
+                                                        .text = if (err_s.len > 0) err_s else out_s,
+                                                        .status = if (std.mem.eql(u8, st_str, "error")) "failed" else "completed",
+                                                        .replace = true,
+                                                    });
+                                                } else {
+                                                    LiveSink.onEvent(sink, .{
+                                                        .kind = .tool_start,
+                                                        .id = call_id,
+                                                        .title = tname,
+                                                        .status = "inProgress",
+                                                    });
+                                                }
+                                            };
+                                        } else if (std.mem.eql(u8, ptype, "step-finish")) {
+                                            if (part.get("tokens")) |tv| if (tv == .object) {
+                                                const in_t = opencodeJsonInt(tv.object.get("input"));
+                                                const out_t = opencodeJsonInt(tv.object.get("output")) +| opencodeJsonInt(tv.object.get("reasoning"));
+                                                var cr: i64 = 0;
+                                                var cw: i64 = 0;
+                                                if (tv.object.get("cache")) |cv| if (cv == .object) {
+                                                    cr = opencodeJsonInt(cv.object.get("read"));
+                                                    cw = opencodeJsonInt(cv.object.get("write"));
+                                                };
+                                                if (in_t > 0 or out_t > 0 or cr > 0 or cw > 0) {
+                                                    LiveSink.onEvent(sink, .{
+                                                        .kind = .usage,
+                                                        .input_tokens = in_t,
+                                                        .output_tokens = out_t,
+                                                        .cache_read_tokens = cr,
+                                                        .cache_write_tokens = cw,
+                                                        .cache_known = true,
+                                                    });
+                                                }
+                                            };
+                                        }
+                                    }
+                                };
+                            } else if (std.mem.eql(u8, ev_type, "permission.updated")) {
+                                const psid = jsonObjStr(props, "sessionID");
+                                const perm_id = jsonObjStr(props, "id");
+                                if (perm_id.len > 0 and (psid.len == 0 or std.mem.eql(u8, psid, session_id))) {
+                                    const pkind_raw = jsonObjStr(props, "type");
+                                    const pkind = if (pkind_raw.len > 0) pkind_raw else "execute";
+                                    const ptitle_raw = jsonObjStr(props, "title");
+                                    const ptitle = if (ptitle_raw.len > 0) ptitle_raw else "OpenCode asks for permission";
+                                    const decision: core.ApprovalDecision = opencode.autoDecision(spec.permission_mode, pkind) orelse blk: {
+                                        const gate_a = opencode.approvals_allocator;
+                                        const approval_id = std.fmt.allocPrint(a, "oc-{s}-{s}", .{ spec.run_id, perm_id }) catch break :blk .deny;
+                                        defer a.free(approval_id);
+                                        opencode.approvals.register(gate_a, approval_id) catch break :blk .deny;
+                                        var h: [32]u8 = undefined;
+                                        std.crypto.hash.sha2.Sha256.hash(perm_id, &h, .{});
+                                        const digest = std.fmt.bytesToHex(h, .lower);
+                                        var ts_buf: [32]u8 = undefined;
+                                        const ts = formatIsoNowBuf(&ts_buf);
+                                        publishOpenCodeApproval(a, daemon, spec, approval_id, "pending", ptitle, pkind, &digest, "", ts);
+                                        var dec: ?core.ApprovalDecision = null;
+                                        while (dec == null) {
+                                            dec = opencode.approvals.waitSlice(gate_a, approval_id, 250);
+                                            if (daemon.isRunCancelled(spec.run_id)) {
+                                                opencode.approvals.forget(gate_a, approval_id);
+                                                dec = .deny;
+                                                break;
+                                            }
+                                        }
+                                        const final_dec = dec orelse .deny;
+                                        var end_buf: [32]u8 = undefined;
+                                        publishOpenCodeApproval(a, daemon, spec, approval_id, if (final_dec == .deny) "denied" else "approved", ptitle, pkind, &digest, @tagName(final_dec), formatIsoNowBuf(&end_buf));
+                                        break :blk final_dec;
+                                    };
+                                    const resp_body = std.fmt.allocPrint(a, "{{\"response\":\"{s}\"}}", .{opencode.permissionResponseStr(decision)}) catch null;
+                                    const resp_path = std.fmt.allocPrint(a, "/session/{s}/permissions/{s}", .{ session_id, perm_id }) catch null;
+                                    if (resp_body != null and resp_path != null) {
+                                        if (opencodeHttpReq(a, io, srv_port, "POST", resp_path.?, spec.cwd, resp_body.?)) |r2| a.free(r2.body) else |_| {}
+                                    }
+                                    if (resp_body) |rb| a.free(rb);
+                                    if (resp_path) |rp| a.free(rp);
+                                }
+                            } else if (std.mem.eql(u8, ev_type, "session.idle")) {
+                                const esid = jsonObjStr(props, "sessionID");
+                                if (saw_busy and (esid.len == 0 or std.mem.eql(u8, esid, session_id))) {
+                                    LiveSink.onEvent(sink, .{ .kind = .completed });
+                                    keep_warm = true;
+                                    done = true;
+                                }
+                            } else if (std.mem.eql(u8, ev_type, "session.status")) {
+                                const esid = jsonObjStr(props, "sessionID");
+                                if (esid.len == 0 or std.mem.eql(u8, esid, session_id)) {
+                                    if (props.get("status")) |sv| if (sv == .object) {
+                                        const st_type = jsonObjStr(sv.object, "type");
+                                        if (std.mem.eql(u8, st_type, "busy")) saw_busy = true else if (saw_busy and std.mem.eql(u8, st_type, "idle")) {
+                                            LiveSink.onEvent(sink, .{ .kind = .completed });
+                                            keep_warm = true;
+                                            done = true;
+                                        }
+                                    };
+                                }
+                            } else if (std.mem.eql(u8, ev_type, "session.error")) {
+                                const esid = jsonObjStr(props, "sessionID");
+                                if (esid.len == 0 or std.mem.eql(u8, esid, session_id)) {
+                                    sink.outcome.failed = true;
+                                    sink.outcome.error_message = try a.dupe(u8, "OpenCode session error");
+                                    done = true;
+                                }
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+            const rem = sse_buf.items.len - (nl + 1);
+            if (rem > 0) std.mem.copyForwards(u8, sse_buf.items[0..rem], sse_buf.items[nl + 1 ..]);
+            sse_buf.shrinkRetainingCapacity(rem);
+            if (done) break;
         }
     }
 }
@@ -3017,7 +3017,7 @@ fn promptRuntimeCardAlloc(
 
 /// Drive a live Claude Code (`claude -p --input-format stream-json --output-format stream-json`) turn.
 fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
 
     const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id, spec.model, spec.effort, spec.permission_mode });
     defer a.free(pool_key);
@@ -3250,7 +3250,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
 /// Drive a live Pi (`pi --mode rpc`) turn with clean extension isolation, `get_state` session binding,
 /// native base64 image forwarding, thinking level mapping, UI auto-replies, and stderr diagnostics.
 fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
-    const io = daemon.runtime_io.io();
+    const io = std.Io.Threaded.global_single_threaded.io();
     const thinking = mapEffortToPiThinking(spec.effort);
 
     const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{ exe, spec.cwd, spec.thread_id, spec.model, thinking });
