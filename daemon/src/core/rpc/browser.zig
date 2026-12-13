@@ -36,6 +36,12 @@ pub const methods = [_]rpc.Method{
     .{ .method = "browser.install", .handle = install },
     .{ .method = "browser.save_pdf", .handle = savePdf, .blocking = true },
     .{ .method = "browser.clear_site_data", .handle = clearSiteData, .blocking = true },
+    .{ .method = "browser.site_data", .handle = siteData, .blocking = true },
+    .{ .method = "browser.reset_site_permissions", .handle = resetSitePermissions, .blocking = true },
+    .{ .method = "browser.context_menu", .handle = contextMenu },
+    .{ .method = "browser.file_picker", .handle = filePicker },
+    .{ .method = "browser.sync_language", .handle = syncLanguage },
+    .{ .method = "browser.reopen_tab", .handle = reopenTab },
 };
 
 // ── GUI browser pane ─────────────────────────────────────────────────────────
@@ -177,6 +183,62 @@ fn clearSiteData(ctx: *const rpc.Ctx) ![]u8 {
     const all = std.mem.eql(u8, p.value.kind, "all");
     try ctx.subs.browser.clearSiteData(p.value.tab_id, p.value.origin, all or p.value.cookies, all or p.value.cache);
     return ctx.a.dupe(u8, "{\"ok\":true}");
+}
+
+/// Cookie count and saved permission choices of the site in the tab
+/// (Go "browser.site_data"). Waits for CDP replies.
+fn siteData(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, origin: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    return ctx.subs.browser.siteDataJsonAlloc(ctx.a, p.value.tab_id, p.value.origin);
+}
+
+/// Reset the permission settings of the site in the tab
+/// (Go "browser.reset_site_permissions"). Waits for a CDP reply.
+fn resetSitePermissions(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, origin: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.resetSitePermissions(p.value.tab_id, p.value.origin);
+    return ctx.a.dupe(u8, "{\"ok\":true}");
+}
+
+/// Run a command of the open page context menu (Go "browser.context_menu").
+fn contextMenu(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, id: u64 = 0, action: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.contextMenuAction(p.value.tab_id, p.value.id, p.value.action);
+    return stateReply(ctx);
+}
+
+/// Answer the open page file chooser (Go "browser.file_picker"). No paths cancel it.
+fn filePicker(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { tab_id: u64 = 0, id: u64 = 0, paths: ?[]const []const u8 = null };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.answerFilePicker(p.value.tab_id, p.value.id, p.value.paths orelse &.{});
+    return stateReply(ctx);
+}
+
+/// Send the app language to the running engine (Go "browser.sync_language").
+/// The GUI passes the new language because it saves its prefs later.
+fn syncLanguage(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { language: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try ctx.subs.browser.syncLanguage(p.value.language);
+    return ctx.a.dupe(u8, "{\"ok\":true}");
+}
+
+/// Open the most recently closed tab of a session again (Go "browser.reopen_tab").
+fn reopenTab(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { thread_id: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    _ = try ctx.subs.browser.reopenClosedTab(p.value.thread_id);
+    return stateReply(ctx);
 }
 
 const cdp_timeout_ms: i64 = 20_000;
