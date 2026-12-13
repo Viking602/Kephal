@@ -640,6 +640,24 @@ pub const Engine = struct {
         return std.json.Stringify.valueAlloc(a, .{ .ok = true, .ports = clean.items, .summary = kept, .artifacts = artifacts }, .{});
     }
 
+    /// MCP tool context (Go toolRPC "tool.dag_node_context"): tells the MCP bridge of
+    /// `thread_id` whether its turn belongs to a DAG node attempt, which output ports
+    /// it declares, and whether the node allows subagents and ask_user (node props
+    /// "allow_subagents" / "allow_ask_user", as Go dagRunnerAgent). Under actor_mu.
+    pub fn nodeToolContextJsonAlloc(self: *Engine, a: Allocator, thread_id: []const u8) ![]u8 {
+        const j = self.jobForThread(thread_id) orelse return a.dupe(u8, "{\"bound\":false}");
+        const n = j.run.node(j.node);
+        return std.json.Stringify.valueAlloc(a, .{
+            .bound = true,
+            .dag_run_id = j.run.id,
+            .node_id = n.id,
+            .attempt = j.attempt,
+            .outputs = j.outputs,
+            .allow_subagents = propIsTrue(n.prop_values, "allow_subagents"),
+            .allow_ask_user = propIsTrue(n.prop_values, "allow_ask_user"),
+        }, .{});
+    }
+
     /// The live agent or judge job whose turn runs in `thread_id`. Under actor_mu.
     fn jobForThread(self: *Engine, thread_id: []const u8) ?*Job {
         if (thread_id.len == 0) return null;
@@ -1082,6 +1100,18 @@ pub fn applyPlugin(n: *model.Node, plug: model.Plugin) void {
 }
 
 const parse_opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+
+/// Go: strings.EqualFold(strings.TrimSpace(props[key]), "true"). A JSON bool true counts too.
+fn propIsTrue(props: ?std.json.Value, key: []const u8) bool {
+    const pv = props orelse return false;
+    if (pv != .object) return false;
+    const v = pv.object.get(key) orelse return false;
+    return switch (v) {
+        .bool => |b| b,
+        .string => |s| std.ascii.eqlIgnoreCase(std.mem.trim(u8, s, " \t\r\n"), "true"),
+        else => false,
+    };
+}
 
 fn portFromJson(a: Allocator, outputs: []const []const u8, raw: []const u8) ?[]const u8 {
     const ports = std.json.parseFromSliceLeaky([]const []const u8, a, raw, parse_opts) catch return null;

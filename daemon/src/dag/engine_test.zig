@@ -886,6 +886,8 @@ test "dag: a hard timeout_sec still stops an agent turn; the soft one can be off
 
 var report_reply: [512]u8 = undefined;
 var report_reply_len: usize = 0;
+var context_reply: [512]u8 = undefined;
+var context_reply_len: usize = 0;
 
 /// An agent turn that reports its port with the MCP tool dag_node_result (the
 /// bridge argument shape) and then answers without a JSON port line.
@@ -895,6 +897,14 @@ fn reportingTurn(_: ?*anyopaque, d: *actor.Daemon, spec: *@import("../runtime/ex
         d.allocator.destroy(spec);
         _ = d.active_runs.fetchSub(1, .acq_rel);
     }
+    // The MCP bridge asks for the node context before it lists its tools.
+    const cp = std.fmt.allocPrint(a, "{{\"Token\":\"t\",\"ThreadID\":\"{s}\"}}", .{spec.thread_id}) catch return;
+    defer a.free(cp);
+    if (d.dispatchRpc("tool.dag_node_context", "", cp, false)) |res| {
+        defer res.deinit(d.allocator);
+        context_reply_len = @min(res.body.len, context_reply.len);
+        @memcpy(context_reply[0..context_reply_len], res.body[0..context_reply_len]);
+    } else |_| {}
     // An undeclared port is refused; the valid report after it is kept.
     const bad = std.fmt.allocPrint(a, "{{\"Token\":\"t\",\"ThreadID\":\"{s}\",\"ports\":[\"nope\"],\"summary\":\"x\"}}", .{spec.thread_id}) catch return;
     defer a.free(bad);
@@ -924,9 +934,10 @@ test "dag: an agent node reports its port with dag_node_result" {
     const e = try Env.open(root);
     defer e.close();
     report_reply_len = 0;
+    context_reply_len = 0;
     e.d.turn_runner_hook = reportingTurn;
     try e.saveWorkflow(
-        \\{"id":"reported","nodes":[{"id":"check","kind":"agent","runner":"codex","prompt":"check it","outputs":["pass","fail"]}],"edges":[]}
+        \\{"id":"reported","nodes":[{"id":"check","kind":"agent","runner":"codex","prompt":"check it","outputs":["pass","fail"],"prop_values":{"allow_ask_user":" TRUE "}}],"edges":[]}
     );
     const s0 = try e.start("reported");
     defer s0.deinit();
@@ -938,10 +949,20 @@ test "dag: an agent node reports its port with dag_node_result" {
     const reply = report_reply[0..report_reply_len];
     try std.testing.expect(std.mem.indexOf(u8, reply, "\"ok\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, reply, "invalid output port") != null);
+    // The node context names the attempt, its ports and the node permissions.
+    const ctx_reply = context_reply[0..context_reply_len];
+    try std.testing.expect(std.mem.indexOf(u8, ctx_reply, "\"bound\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_reply, "\"node_id\":\"check\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_reply, "\"outputs\":[\"pass\",\"fail\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_reply, "\"allow_subagents\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_reply, "\"allow_ask_user\":true") != null);
     // Outside a DAG node attempt the tool is refused.
     const out = try e.call("tool.dag_node_result", "{\"ThreadID\":\"th\",\"ports\":[\"pass\"]}");
     defer a.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "not bound") != null);
+    const unbound = try e.call("tool.dag_node_context", "{\"ThreadID\":\"th\"}");
+    defer a.free(unbound);
+    try std.testing.expectEqualStrings("{\"bound\":false}", unbound);
 }
 
 test "dag: an agent node that loses its login parks the run; resume continues" {

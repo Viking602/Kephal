@@ -21,10 +21,16 @@ test "mcp seam: flow_cancel registered only in mcp/tools/flow.zig is listed and 
             defer conn.close(alloc);
             const sniff = conn.sniffPrefix() catch return;
             if (sniff.version != .v2) return;
-            const f = conn.readV2FrameWithPrefix(alloc, sniff.first4) catch return;
-            const req = shared.frame.V2Request.decode(f.body) catch return;
-            const resp = if (std.mem.eql(u8, req.method, "dag.run.cancel")) "{\"cancelled\":\"via-dag.run.cancel\"}" else "{}";
-            conn.writeV2Frame(alloc, .{ .kind = .res_ok, .codec = .json, .stream_id = f.header.stream_id, .body_len = 0 }, resp) catch return;
+            var first4: ?[4]u8 = sniff.first4;
+            // Serve requests until the bridge closes the connection: tools/list
+            // first asks for the DAG node context of the session.
+            while (true) {
+                const f = conn.readV2FrameWithPrefix(alloc, first4) catch return;
+                first4 = null;
+                const req = shared.frame.V2Request.decode(f.body) catch return;
+                const resp = if (std.mem.eql(u8, req.method, "dag.run.cancel")) "{\"cancelled\":\"via-dag.run.cancel\"}" else "{}";
+                conn.writeV2Frame(alloc, .{ .kind = .res_ok, .codec = .json, .stream_id = f.header.stream_id, .body_len = 0 }, resp) catch return;
+            }
         }
     };
     const t = try std.Thread.spawn(.{}, MockDaemon.serve, .{ a, &ln });
