@@ -1,28 +1,47 @@
-//! Live DimAgent turns. Port of Go internal/runtime/dim (daemon.go, rpc.go, turn.go).
+//! Live DimAgent turns. Port of Go internal/runtime/dim (daemon.go,
+//! rpc.go, turn.go, mcp.go, wire.go).
 //!
 //! Kephal talks NDJSON JSON-RPC 2.0 to one shared `dim-app-server` daemon
-//! over a Unix socket. The daemon serves a private product home under the Kephal
-//! data dir, so it does not touch the user's global ~/.dimcode.
+//! over a Unix socket (POSIX) or a named pipe (Windows), see
+//! dim_transport.zig. The daemon serves a private product home under the
+//! Kephal data dir, so it does not touch the user's global ~/.dimcode.
 //!
-//! Not ported yet: the Windows transport, ask_user questions, plan cards, mid-turn
-//! steering, compaction cards and temporary MCP leases.
+//! A turn shows ask_user questions as Ask Cards, plan tools as plan cards,
+//! compaction as event cards, accepts mid-turn steering through
+//! dim_steer.Inbox, leases Kephal's MCP servers to the session, and binds
+//! custom provider models through startup.connection (dim_wire.zig).
+
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("core.zig");
 const preview = @import("preview.zig");
+const transport = @import("dim_transport.zig");
+const wire = @import("dim_wire.zig");
+const dim_steer = @import("dim_steer.zig");
 const Allocator = std.mem.Allocator;
 
 pub const protocol_version_max: u32 = 4;
 pub const protocol_version_min: u32 = 3;
 const daemon_start_timeout_ms: i64 = 15_000;
 const max_frame_bytes: usize = 16 << 20;
+/// Go steerTimer: wait this long after turn/end for unconsumed steers.
+const steer_grace_ms: i64 = 5_000;
+/// Go runCompact timeout.
+const compact_timeout_ms: i64 = 5 * 60_000;
+/// Go tempMCPRenewInterval.
+const mcp_renew_ms: i64 = 10_000;
+
+/// Go approval card method: "dim/approval/<tool>".
+fn approvalMethodAlloc(ar: Allocator, tool: []const u8) ![]u8 {
+    return std.fmt.allocPrint(ar, "dim/approval/{s}", .{firstNonEmpty(tool, "tool")});
+}
 
 /// Go strippedDimEnvKeys. DIM_* model overrides in the inherited shell must not
 /// hijack structured RPC sessions.
 pub const stripped_env_keys = [_][]const u8{
-    "DIM_MODEL",              "DIM_EFFORT_LEVEL",      "DIM_BASE_URL",
-    "DIM_API_FORMAT",         "DIM_API_KEY",           "DIM_AUTH_TOKEN",
-    "DIM_CUSTOM_HEADERS",     "DIM_MAX_CONTEXT_TOKENS", "DIM_MAX_OUTPUT_TOKENS",
+    "DIM_MODEL",               "DIM_EFFORT_LEVEL",       "DIM_BASE_URL",
+    "DIM_API_FORMAT",          "DIM_API_KEY",            "DIM_AUTH_TOKEN",
+    "DIM_CUSTOM_HEADERS",      "DIM_MAX_CONTEXT_TOKENS", "DIM_MAX_OUTPUT_TOKENS",
     "DIM_AUTO_COMPACT_WINDOW", "DIMCODE_STARTUP_RETRY",
 };
 
@@ -45,6 +64,15 @@ pub const Options = struct {
     role: []const u8 = "",
     /// Bound Dim session from an earlier turn. Empty opens a new session.
     session_id: []const u8 = "",
+    /// Kephal executable and thread for the temporary MCP lease. Empty
+    /// self_exe skips the lease.
+    self_exe: []const u8 = "",
+    thread_id: []const u8 = "",
+    run_id: []const u8 = "",
+    /// Daemon settings JSON for custom-provider model binding.
+    settings_json: []const u8 = "",
+    /// Mid-turn steering inbox registered with the actor.
+    steer: ?*dim_steer.Inbox = null,
 };
 
 pub const Hooks = struct {
@@ -102,7 +130,12 @@ fn firstNonEmpty(a: []const u8, b: []const u8) []const u8 {
 
 pub const Client = struct {
     a: Allocator,
-    fd: std.c.fd_t,
+    conn: transport.Conn,
+    /// Guards next_id and writes; the lease thread also sends.
+    write_mu: std.Io.Mutex = .init,
+    /// Optional cancellation check while call waits.
+    cancel_ctx: ?*anyopaque = null,
+    cancel_fn: ?*const fn (ctx: *anyopaque) bool = null,
     acc: std.ArrayList(u8) = .empty,
     /// Notifications that arrived while a call waited for its response. Owned lines.
     queue: std.ArrayList([]u8) = .empty,
@@ -112,20 +145,11 @@ pub const Client = struct {
     err_msg: []u8 = &.{},
 
     pub fn deinit(self: *Client) void {
-        _ = std.c.close(self.fd);
+        self.conn.close();
         self.acc.deinit(self.a);
         for (self.queue.items) |l| self.a.free(l);
         self.queue.deinit(self.a);
         if (self.err_msg.len > 0) self.a.free(self.err_msg);
-    }
-
-    fn writeAll(self: *Client, bytes: []const u8) !void {
-        var off: usize = 0;
-        while (off < bytes.len) {
-            const n = std.c.write(self.fd, bytes[off..].ptr, bytes.len - off);
-            if (n <= 0) return error.ConnectionClosed;
-            off += @intCast(n);
-        }
     }
 
     /// Returns the next non-empty line (owned), or null after timeout_ms.
@@ -142,18 +166,13 @@ pub const Client = struct {
             }
             if (self.acc.items.len > max_frame_bytes) return error.FrameTooLarge;
             if (self.closed) return error.ConnectionClosed;
-            // Windows has no Unix socket transport for dim (connect fails first).
-            if (comptime builtin.os.tag == .windows) return error.ConnectionClosed;
-            var pfd = [1]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            const ready = std.posix.poll(&pfd, timeout_ms) catch return error.ConnectionClosed;
-            if (ready == 0) return null;
             var buf: [16384]u8 = undefined;
-            const n = std.c.read(self.fd, &buf, buf.len);
-            if (n <= 0) {
+            const n = self.conn.read(&buf, timeout_ms) catch {
                 self.closed = true;
                 continue;
-            }
-            try self.acc.appendSlice(self.a, buf[0..@intCast(n)]);
+            };
+            if (n == 0) return null;
+            try self.acc.appendSlice(self.a, buf[0..n]);
         }
     }
 
@@ -163,16 +182,28 @@ pub const Client = struct {
         return self.readLine(timeout_ms);
     }
 
-    /// Sends one request and waits for its response. Returns the owned result JSON.
-    /// A JSON-RPC error returns error.DimRpcError and sets err_msg.
-    pub fn call(self: *Client, method: []const u8, params_json: []const u8, timeout_ms: i64) ![]u8 {
+    /// Writes one request without waiting for its response. Returns its id.
+    /// Safe to call from another thread (the MCP lease renewal).
+    pub fn send(self: *Client, method: []const u8, params_json: []const u8) !i64 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.write_mu.lockUncancelable(io);
+        defer self.write_mu.unlock(io);
         const id = self.next_id;
         self.next_id += 1;
         const req = try std.fmt.allocPrint(self.a, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n", .{ id, method, params_json });
         defer self.a.free(req);
-        try self.writeAll(req);
+        try self.conn.writeAll(req);
+        return id;
+    }
+
+    /// Sends one request and waits for its response. Returns the owned result JSON.
+    /// A JSON-RPC error returns error.DimRpcError and sets err_msg. With
+    /// cancel_fn set, a cancelled run returns error.Cancelled.
+    pub fn call(self: *Client, method: []const u8, params_json: []const u8, timeout_ms: i64) ![]u8 {
+        const id = try self.send(method, params_json);
         const deadline = nowMs() + timeout_ms;
         while (true) {
+            if (self.cancel_fn) |f| if (f(self.cancel_ctx.?)) return error.Cancelled;
             const left = deadline - nowMs();
             if (left <= 0) return error.Timeout;
             const line = (try self.readLine(@intCast(@min(left, 250)))) orelse continue;
@@ -211,34 +242,11 @@ pub const Client = struct {
     }
 };
 
-fn dialUnix(path: []const u8) !std.c.fd_t {
-    if (comptime builtin.os.tag == .windows) return error.UnsupportedPlatform;
-    const fd = std.c.socket(1, 1, 0);
-    if (fd < 0) return error.SocketCreateFailed;
-    errdefer _ = std.c.close(fd);
-    const SockAddrUn = if (builtin.os.tag == .macos) extern struct {
-        len: u8,
-        family: u8,
-        path: [104]u8,
-    } else extern struct {
-        family: u16,
-        path: [108]u8,
-    };
-    var sa: SockAddrUn = std.mem.zeroes(SockAddrUn);
-    if (path.len >= sa.path.len) return error.PathTooLong;
-    @memcpy(sa.path[0..path.len], path);
-    sa.family = 1;
-    const salen: std.c.socklen_t = @intCast(@offsetOf(SockAddrUn, "path") + path.len + 1);
-    if (builtin.os.tag == .macos) sa.len = @intCast(salen);
-    if (std.c.connect(fd, @ptrCast(&sa), salen) != 0) return error.EndpointMissing;
-    return fd;
-}
-
 /// Go negotiateHello: protocol v4, then a fresh connection with v3.
 fn dialHello(a: Allocator, endpoint: []const u8) !Client {
     var version = protocol_version_max;
     while (true) : (version -= 1) {
-        var c: Client = .{ .a = a, .fd = try dialUnix(endpoint) };
+        var c: Client = .{ .a = a, .conn = try transport.dial(a, endpoint) };
         errdefer c.deinit();
         const params = try std.fmt.allocPrint(a, "{{\"protocolVersion\":{d},\"clientKind\":\"other\",\"clientName\":\"kephal\"}}", .{version});
         defer a.free(params);
@@ -263,7 +271,7 @@ fn ensurePrivateDir(io: std.Io, a: Allocator, path: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, path);
     const z = try a.dupeSentinel(u8, path, 0);
     defer a.free(z);
-    _ = std.c.chmod(z, 0o700);
+    if (comptime !transport.is_windows) _ = std.c.chmod(z, 0o700);
 }
 
 fn isAppServerBinary(path: []const u8) bool {
@@ -277,7 +285,6 @@ fn isAppServerBinary(path: []const u8) bool {
 /// On failure, detail gets an owned message for the user.
 fn connect(a: Allocator, opts: Options, detail: *[]u8) !Client {
     if (opts.endpoint_override.len > 0) return dialHello(a, opts.endpoint_override);
-    if (comptime builtin.os.tag == .windows) return error.UnsupportedPlatform;
 
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -292,7 +299,7 @@ fn connect(a: Allocator, opts: Options, detail: *[]u8) !Client {
     defer a.free(native);
     try ensurePrivateDir(tio, a, base);
     try ensurePrivateDir(tio, a, native);
-    const endpoint = try std.fs.path.join(a, &.{ native, "daemon.sock" });
+    const endpoint = try transport.endpointForNativeHome(a, native);
     defer a.free(endpoint);
 
     if (dialHello(a, endpoint)) |c| return c else |err| if (err != error.EndpointMissing) return err;
@@ -309,14 +316,20 @@ fn connect(a: Allocator, opts: Options, detail: *[]u8) !Client {
     defer log.close(tio);
     if (a.dupeSentinel(u8, log_path, 0)) |lz| {
         defer a.free(lz);
-        _ = std.c.chmod(lz, 0o600);
+        if (comptime !transport.is_windows) _ = std.c.chmod(lz, 0o600);
     } else |_| {}
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(a);
     try argv.append(a, opts.exe);
     if (!isAppServerBinary(opts.exe)) try argv.append(a, "app-server");
-    try argv.appendSlice(a, &.{ "--unix", endpoint, "--no-ws", "--home", native, "--product-home", base });
+    try argv.appendSlice(a, &.{ transport.endpoint_flag, endpoint, "--no-ws", "--home", native, "--product-home", base });
+    // Go spawnAndAwaitDaemon: pass the npm package companions when present.
+    var comp_arena = std.heap.ArenaAllocator.init(a);
+    defer comp_arena.deinit();
+    const comp = wire.discoverCompanions(tio, comp_arena.allocator(), opts.exe);
+    if (comp.web_assets.len > 0) try argv.appendSlice(a, &.{ "--web-assets", comp.web_assets });
+    if (comp.defaults.len > 0) try argv.appendSlice(a, &.{ "--defaults", comp.defaults });
     _ = std.process.spawn(tio, .{
         .argv = argv.items,
         .cwd = .{ .path = base },
@@ -325,7 +338,8 @@ fn connect(a: Allocator, opts: Options, detail: *[]u8) !Client {
         .stdout = .ignore,
         .stderr = .{ .file = log },
         // Go detachDaemonCmd: the daemon outlives the turn and its process group.
-        .pgid = 0,
+        .pgid = if (comptime transport.is_windows) null else 0,
+        .create_no_window = true,
     }) catch |err| {
         detail.* = std.fmt.allocPrint(a, "start dim-app-server ({s}): {s}", .{ opts.exe, @errorName(err) }) catch &.{};
         return err;
@@ -436,6 +450,18 @@ const Turn = struct {
     text_streams: std.StringHashMapUnmanaged(StreamState) = .empty,
     thinking_streams: std.StringHashMapUnmanaged(StreamState) = .empty,
     tools: std.StringHashMapUnmanaged(ToolInfo) = .empty,
+    /// Tool call ids that update the plan card.
+    plan_ids: std.StringHashMapUnmanaged(void) = .empty,
+    /// Question card ids already shown (event or request id + ":" + call id).
+    questions_done: std.StringHashMapUnmanaged(void) = .empty,
+    approvals_seen: std.StringHashMapUnmanaged(void) = .empty,
+    /// Steering input ids that Dim has not consumed yet.
+    pending_steers: std.StringHashMapUnmanaged(void) = .empty,
+    steer: ?*dim_steer.Inbox = null,
+    seq: u32 = 0,
+    mcp_binding: []const u8 = "",
+    lease: McpLease = .{},
+    lease_thread: ?std.Thread = null,
 
     fn dup(self: *Turn, s: []const u8) []const u8 {
         return self.ar.dupe(u8, s) catch "";
@@ -456,6 +482,18 @@ const Turn = struct {
         self.ended = true;
         self.end_status = self.dup(status);
         self.end_reason = self.dup(reason);
+        // Go endTurn: a turn that did not complete drops the pending steers.
+        if (!std.ascii.eqlIgnoreCase(status, "completed")) {
+            self.pending_steers.clearRetainingCapacity();
+            self.consumed = false;
+        }
+    }
+
+    /// Go tryEmitPlanFromRaw: one "dim-plan" card per turn.
+    fn emitPlan(self: *Turn, plan: ?wire.Plan) void {
+        const p = plan orelse return;
+        defer self.a.free(p.json);
+        self.sink.emit(.{ .kind = .plan_update, .id = "dim-plan", .title = "Plan", .text = p.json, .status = p.status, .replace = true });
     }
 
     fn stream(self: *Turn, m: *std.StringHashMapUnmanaged(StreamState), req: []const u8) ?*StreamState {
@@ -475,6 +513,12 @@ const Turn = struct {
 
     fn startTool(self: *Turn, id: []const u8, name: []const u8, input: ?std.json.Value) void {
         if (id.len == 0) return;
+        // Go emitToolCall: plan tools update the plan card instead of a tool row.
+        if (self.plan_ids.contains(id) or wire.isPlanToolName(name)) {
+            if (!self.plan_ids.contains(id)) self.plan_ids.put(self.ar, self.dup(id), {}) catch {};
+            if (input) |v| self.emitPlan(wire.decodeStepsPlan(self.a, v));
+            return;
+        }
         var in_json: []const u8 = "";
         if (input) |v| if (v != .null) {
             in_json = if (v == .string) self.dup(v.string) else (std.json.Stringify.valueAlloc(self.ar, v, .{}) catch "");
@@ -495,6 +539,11 @@ const Turn = struct {
     /// Go finishToolCall + extractDimToolOutput.
     fn finishTool(self: *Turn, id: []const u8, result: ?std.json.ObjectMap) void {
         if (id.len == 0) return;
+        // Go finishToolCall: a plan tool result can carry the updated plan.
+        if (self.plan_ids.contains(id)) {
+            if (result) |r| self.emitPlan(wire.planFromToolResult(self.a, .{ .object = r }));
+            return;
+        }
         if (!self.tools.contains(id)) self.startTool(id, "", null);
         const info = self.tools.get(id) orelse ToolInfo{ .name = "", .input = "" };
         var out: std.ArrayList(u8) = .empty;
@@ -563,6 +612,7 @@ const Turn = struct {
     }
 
     /// Go handleTurnBoundary. Returns true when the event is a turn boundary.
+    /// A consumed steering input can start a continuation turn.
     fn handleBoundary(self: *Turn, event_type: []const u8, data: ?std.json.ObjectMap) bool {
         if (std.mem.eql(u8, event_type, "turn/start")) {
             const tid = getStr(data, "turn_id");
@@ -578,17 +628,20 @@ const Turn = struct {
         const consumed = std.mem.eql(u8, event_type, "input/consumed");
         if (consumed or std.mem.eql(u8, event_type, "input/deleted")) {
             const iid = getStr(data, "input_id");
-            if (iid.len == 0 or self.pending_input.len == 0 or !std.mem.eql(u8, iid, self.pending_input)) return true;
-            self.pending_input = "";
-            if (consumed) {
+            if (iid.len == 0) return true;
+            const initial = self.pending_input.len > 0 and std.mem.eql(u8, iid, self.pending_input);
+            const steered = self.pending_steers.remove(iid);
+            if (initial) self.pending_input = "";
+            if (consumed and (initial or (steered and self.pending_input.len == 0))) {
                 if (self.observed.len > 0 and !std.mem.eql(u8, self.observed, self.active)) {
                     self.consumed = false;
                     self.startObserved();
                 } else if (self.active.len == 0 or self.ended) {
                     self.consumed = true;
                 }
-            } else {
+            } else if (!consumed and initial) {
                 self.consumed = false;
+                self.pending_steers.clearRetainingCapacity();
                 self.endTurn("cancelled", "Dim withdrew the input before the turn started.");
             }
             return true;
@@ -615,10 +668,17 @@ const Turn = struct {
         const data = getObj(ev, "data");
         if (primary and self.handleBoundary(event_type, data)) return;
         const active = primary and self.isActive();
-        if (!active) return;
         if (std.mem.eql(u8, event_type, "step/tool-call")) {
-            for (getArr(data, "calls")) |c| if (c == .object) self.startTool(getStr(c.object, "id"), getStr(c.object, "name"), c.object.get("input"));
-        } else if (std.mem.eql(u8, event_type, "step/tool-completed")) {
+            // Child calls can ask questions too; only this turn's own calls get tool rows.
+            for (getArr(data, "calls")) |c| if (c == .object) {
+                if (active) self.startTool(getStr(c.object, "id"), getStr(c.object, "name"), c.object.get("input"));
+                if (std.mem.eql(u8, getStr(c.object, "name"), "ask_user"))
+                    self.askUser(branch, getStr(ev, "id"), getStr(data, "request_id"), c.object);
+            };
+            return;
+        }
+        if (!active) return;
+        if (std.mem.eql(u8, event_type, "step/tool-completed")) {
             self.finishTool(getStr(data, "call_id"), getObj(data, "result"));
         } else if (std.mem.eql(u8, event_type, "step/tool-result")) {
             for (getArr(data, "results")) |r| if (r == .object) self.finishTool(getStr(r.object, "call_id"), getObj(r.object, "result"));
@@ -640,7 +700,22 @@ const Turn = struct {
             }
         } else if (std.mem.eql(u8, event_type, "model/usage")) {
             self.onUsage(getObj(data, "usage"));
+        } else if (std.mem.eql(u8, event_type, "context/compaction-start")) {
+            const Start = struct { strategy: []const u8, trigger: []const u8 };
+            const text = std.json.Stringify.valueAlloc(self.ar, Start{ .strategy = getStr(data, "strategy"), .trigger = getStr(data, "trigger") }, .{}) catch "";
+            self.emitEvent(self.compactId(), "compaction", text, "inProgress");
+        } else if (std.mem.eql(u8, event_type, "context/compaction")) {
+            const raw = getStr(data, "status");
+            const status: []const u8 = if (std.mem.eql(u8, raw, "failed")) "failed" else if (std.mem.eql(u8, raw, "cancelled")) "interrupted" else "completed";
+            const Done = struct { @"error": []const u8, reason: []const u8, status: []const u8 };
+            const text = std.json.Stringify.valueAlloc(self.ar, Done{ .@"error" = getStr(data, "error"), .reason = getStr(data, "reason"), .status = raw }, .{}) catch "";
+            self.emitEvent(self.compactId(), "compaction", text, status);
         }
+    }
+
+    /// Go: "dim-compact-" + the active turn id.
+    fn compactId(self: *Turn) []const u8 {
+        return std.fmt.allocPrint(self.ar, "dim-compact-{s}", .{firstNonEmpty(self.active, "turn")}) catch "dim-compact-turn";
     }
 
     /// Go onModelProgress: live text and thinking before the committed step events.
@@ -662,26 +737,30 @@ const Turn = struct {
         for (getArr(p, "tools")) |t| if (t == .object) self.startTool(getStr(t.object, "callId"), getStr(t.object, "name"), null);
     }
 
-    /// Go onApprovalRequest + handleApprovalDecision.
+    /// Go onApprovalRequest + handleApprovalDecision. The card method is
+    /// "dim/approval/<tool>"; the summary is the reason, else the compact
+    /// tool input, else the tool name.
     fn onApproval(self: *Turn, p: std.json.ObjectMap) void {
         const req_id = getStr(p, "requestId");
-        if (req_id.len == 0) return;
+        if (req_id.len == 0 or self.approvals_seen.contains(req_id)) return;
+        self.approvals_seen.put(self.ar, self.dup(req_id), {}) catch {};
         const call_obj = getObj(p, "call");
+        const name = getStr(call_obj, "name");
         var decision: []const u8 = "deny";
         var raw_dec: ?[]u8 = null;
         defer if (raw_dec) |d| self.a.free(d);
         if (self.hooks.ask) |ask| {
-            const input = if (call_obj) |c| (c.get("input") orelse .null) else .null;
-            const summary = std.json.Stringify.valueAlloc(self.a, .{
-                .tool = getStr(call_obj, "name"),
-                .input = input,
-                .reason = getStr(p, "reason"),
-            }, .{}) catch null;
-            if (summary) |s| {
-                defer self.a.free(s);
-                raw_dec = ask(self.hooks.ctx, self.a, "item/tool/requestApproval", s);
-                if (raw_dec) |d| decision = mapApprovalDecision(d);
-            }
+            var summary: []const u8 = getStr(p, "reason");
+            var owned: ?[]u8 = null;
+            defer if (owned) |s| self.a.free(s);
+            if (summary.len == 0) if (call_obj) |c| if (c.get("input")) |in| if (in == .object and in.object.count() > 0) {
+                owned = std.json.Stringify.valueAlloc(self.a, in, .{}) catch null;
+                if (owned) |s| summary = s;
+            };
+            if (summary.len == 0) summary = name;
+            const method = approvalMethodAlloc(self.ar, name) catch "dim/approval/tool";
+            raw_dec = ask(self.hooks.ctx, self.a, method, summary);
+            if (raw_dec) |d| decision = mapApprovalDecision(d);
         }
         const params = std.json.Stringify.valueAlloc(self.a, .{
             .sessionId = self.session_id,
@@ -747,23 +826,32 @@ const Turn = struct {
     }
 
     /// Go openSession: attach to the bound session, else create a new one.
+    /// A custom provider model binds through startup.connection (Go
+    /// resolveDimCustomModelWithTier).
     fn open(self: *Turn, opts: Options) !void {
         const mode = preview.effectiveMode(opts.permission_mode, "");
         const preset = preview.dimPermissionPreset(opts.role, mode);
-        const sel = parseModelSelection(opts.model);
+        var sel = parseModelSelection(opts.model);
+        var startup: ?std.json.Value = null;
+        if (opts.settings_json.len > 0) {
+            if (wire.resolveCustomModel(self.ar, opts.settings_json, opts.model, firstNonEmpty(opts.thread_id, opts.run_id))) |b| {
+                sel = .{ .modelId = b.model_id };
+                startup = std.json.parseFromSliceLeaky(std.json.Value, self.ar, b.startup_json, .{}) catch null;
+            }
+        }
         const effort = mapEffort(opts.effort);
-        const tier = wireTier(opts.service_tier);
-
+        // A custom model runs at the standard tier: the Go tier proxy routes are not ported.
+        const tier = if (startup != null) "" else wireTier(opts.service_tier);
         if (opts.session_id.len > 0) {
             if (self.attach(opts.session_id)) {
-                self.syncResumed(preset, sel, effort, tier);
+                self.syncResumed(preset, sel, effort, tier, startup);
+                self.restoreQuestions();
                 return;
             } else |err| {
                 if (err != error.DimRpcError) return err;
                 // Go isSessionNotFound: fall through and create a new session.
             }
         }
-
         const role = std.mem.trim(u8, opts.role, " \t");
         const no_tools = std.ascii.eqlIgnoreCase(role, "title") or std.ascii.eqlIgnoreCase(role, "reviewer");
         const empty_tools: []const []const u8 = &.{};
@@ -775,6 +863,7 @@ const Turn = struct {
                 .permissionPolicy = .{ .preset = preset },
                 .modelPreferences = buildPrefs(effort, cur_tier),
                 .tools = if (no_tools) empty_tools else null,
+                .startup = startup,
             }, json_opts);
             defer self.a.free(params);
             if (self.client.call("session.create", params, 45_000)) |res| break :blk res else |err| {
@@ -795,7 +884,7 @@ const Turn = struct {
     }
 
     /// Go syncResumedConfig: best effort, errors keep the stored session config.
-    fn syncResumed(self: *Turn, preset: []const u8, sel: ?ModelSel, effort: []const u8, tier: []const u8) void {
+    fn syncResumed(self: *Turn, preset: []const u8, sel: ?ModelSel, effort: []const u8, tier: []const u8, startup: ?std.json.Value) void {
         const gp = std.json.Stringify.valueAlloc(self.a, .{ .sessionId = self.session_id, .branchId = self.branch_id }, .{}) catch return;
         defer self.a.free(gp);
         if (self.client.call("session.permission.get", gp, 10_000)) |res| {
@@ -828,6 +917,7 @@ const Turn = struct {
             .providerId = s.provider,
             .modelId = s.modelId,
             .modelPreferences = buildPrefs(effort, tier),
+            .startup = startup,
         }, json_opts) catch return;
         defer self.a.free(mp);
         self.client.callIgnore("session.model.update", mp, 10_000);
@@ -851,13 +941,237 @@ const Turn = struct {
         if (parsed.value == .object) self.pending_input = self.dup(getStr(getObj(parsed.value.object, "event"), "id"));
     }
 
-    /// Go loop + finalizeOutcome.
+    /// Go handleSteer: send a steering message as session.submit mode "steer".
+    /// Dim confirms it later with input/consumed for the returned event id.
+    fn submitSteer(self: *Turn, text: []const u8) void {
+        const t = std.mem.trim(u8, text, " \t\r\n");
+        if (t.len == 0 or self.session_id.len == 0) return;
+        const sub_id = core.newUuidV4();
+        const Block = struct { type: []const u8, text: []const u8 };
+        const p = std.json.Stringify.valueAlloc(self.a, .{
+            .sessionId = self.session_id,
+            .submissionId = @as([]const u8, &sub_id),
+            .branchId = self.branch_id,
+            .user = .{ .content = &[_]Block{.{ .type = "text", .text = t }} },
+            .mode = "steer",
+        }, .{}) catch return;
+        defer self.a.free(p);
+        const res = self.client.call("session.submit", p, 5000) catch return;
+        defer self.a.free(res);
+        const parsed = std.json.parseFromSlice(std.json.Value, self.a, res, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const id = getStr(getObj(parsed.value.object, "event"), "id");
+        if (id.len > 0) self.pending_steers.put(self.ar, self.dup(id), {}) catch {};
+    }
+
+    /// Submits the queued steering texts. With close set, the inbox stops
+    /// accepting texts. Returns true when it submitted at least one text.
+    fn flushSteers(self: *Turn, close: bool) bool {
+        const box = self.steer orelse return false;
+        var texts: std.ArrayList([]u8) = .empty;
+        defer {
+            for (texts.items) |t| box.a.free(t);
+            texts.deinit(box.a);
+        }
+        box.drain(&texts, close);
+        for (texts.items) |t| self.submitSteer(t);
+        return texts.items.len > 0;
+    }
+
+    fn emitEvent(self: *Turn, id: []const u8, title: []const u8, text: []const u8, status: []const u8) void {
+        self.sink.emit(.{ .kind = .event, .id = id, .title = title, .text = text, .status = status });
+    }
+
+    /// Go runCompact: a "/compact" prompt asks Dim to compact the
+    /// conversation context instead of starting a model turn.
+    fn runCompact(self: *Turn) void {
+        self.seq += 1;
+        var id_buf: [48]u8 = undefined;
+        const id = std.fmt.bufPrint(&id_buf, "dim-compact-{d}", .{self.seq}) catch "dim-compact";
+        const Msg = struct { message: []const u8, status: []const u8 };
+        const running = std.json.Stringify.valueAlloc(self.ar, Msg{ .message = "Compacting conversation context...", .status = "running" }, .{}) catch "";
+        self.emitEvent(id, "compaction", running, "inProgress");
+        const p = std.json.Stringify.valueAlloc(self.a, .{ .sessionId = self.session_id, .branchId = self.branch_id }, .{}) catch return self.fail("dim compaction failed");
+        defer self.a.free(p);
+        self.client.cancel_ctx = self.hooks.ctx;
+        self.client.cancel_fn = self.hooks.cancelled;
+        const res_or = self.client.call("session.context.compact", p, compact_timeout_ms);
+        self.client.cancel_fn = null;
+        const res = res_or catch |err| {
+            if (err == error.Cancelled) {
+                self.stop();
+                const text = std.json.Stringify.valueAlloc(self.ar, Msg{ .message = "Compaction interrupted.", .status = "cancelled" }, .{}) catch "";
+                self.emitEvent(id, "compaction", text, "failed");
+                return;
+            }
+            const msg = if (err == error.DimRpcError and self.client.err_msg.len > 0) self.dup(self.client.err_msg) else @errorName(err);
+            const text = std.json.Stringify.valueAlloc(self.ar, Msg{ .message = msg, .status = "failed" }, .{}) catch "";
+            self.emitEvent(id, "compaction", text, "failed");
+            return self.fail(msg);
+        };
+        defer self.a.free(res);
+        const parsed = std.json.parseFromSlice(std.json.Value, self.a, res, .{}) catch return self.fail("dim compaction returned invalid JSON");
+        defer parsed.deinit();
+        const obj = if (parsed.value == .object) parsed.value.object else null;
+        const status = getStr(obj, "status");
+        const reason = getStr(obj, "reason");
+        var msg: []const u8 = "Context compaction completed.";
+        if (std.ascii.eqlIgnoreCase(status, "skipped") and reason.len > 0)
+            msg = std.fmt.allocPrint(self.ar, "Compaction skipped: {s}", .{reason}) catch msg;
+        const text = std.json.Stringify.valueAlloc(self.ar, Msg{ .message = msg, .status = status }, .{}) catch "";
+        self.emitEvent(id, "compaction", text, "completed");
+        self.sink.emit(.{ .kind = .completed, .status = "completed" });
+    }
+
+    /// Go attachTemporaryMCP: lease Kephal's built-in MCP servers to this
+    /// session with session.mcp_temporary.attach. A background thread renews
+    /// the lease every 10 s; detachMcp ends it. Title and reviewer turns run
+    /// without tools and get no lease.
+    fn attachMcp(self: *Turn, opts: Options) void {
+        if (opts.self_exe.len == 0 or opts.data_dir.len == 0 or opts.thread_id.len == 0) return;
+        const role = std.mem.trim(u8, opts.role, " \t");
+        if (std.ascii.eqlIgnoreCase(role, "title") or std.ascii.eqlIgnoreCase(role, "reviewer")) return;
+        var grant_raw: [32]u8 = undefined;
+        std.Io.Threaded.global_single_threaded.io().randomSecure(&grant_raw) catch @memset(&grant_raw, 0x5A);
+        const grant = std.fmt.bytesToHex(grant_raw, .lower);
+        const binding = core.newUuidV4();
+        const Env = struct { KEPHAL_WORKSPACE_TOKEN: []const u8 };
+        const Server = struct { command: []const u8, args: []const []const u8, env: Env };
+        const env: Env = .{ .KEPHAL_WORKSPACE_TOKEN = &grant };
+        const args_main = [_][]const u8{ "mcp", "--data-dir", opts.data_dir, "--thread-id", opts.thread_id };
+        const args_browser = [_][]const u8{ "browser-mcp", "--data-dir", opts.data_dir, "--thread-id", opts.thread_id };
+        const args_computer = [_][]const u8{ "computer-mcp", "--data-dir", opts.data_dir, "--thread-id", opts.thread_id };
+        const params = std.json.Stringify.valueAlloc(self.a, .{
+            .sessionId = self.session_id,
+            .bindingId = @as([]const u8, &binding),
+            .servers = .{
+                .kephal = Server{ .command = opts.self_exe, .args = &args_main, .env = env },
+                .kephal_browser = Server{ .command = opts.self_exe, .args = &args_browser, .env = env },
+                .kephal_computer = Server{ .command = opts.self_exe, .args = &args_computer, .env = env },
+            },
+        }, .{}) catch return;
+        defer self.a.free(params);
+        if (self.client.call("session.mcp_temporary.attach", params, 15_000)) |res| {
+            self.a.free(res);
+        } else |err| {
+            const detail = if (err == error.DimRpcError and self.client.err_msg.len > 0) self.client.err_msg else @errorName(err);
+            const Warn = struct { level: []const u8, message: []const u8 };
+            const message = std.fmt.allocPrint(self.ar, "Temporary MCP attach failed: {s}", .{detail}) catch "Temporary MCP attach failed";
+            const text = std.json.Stringify.valueAlloc(self.ar, Warn{ .level = "warning", .message = message }, .{}) catch "";
+            self.seq += 1;
+            var id_buf: [48]u8 = undefined;
+            const id = std.fmt.bufPrint(&id_buf, "dim-mcp-warn-{d}", .{self.seq}) catch "dim-mcp-warn";
+            self.emitEvent(id, "mcp", text, "failed");
+            return;
+        }
+        self.mcp_binding = self.dup(&binding);
+        self.lease = .{ .client = self.client, .session_id = self.session_id, .binding = self.mcp_binding };
+        self.lease_thread = std.Thread.spawn(.{}, McpLease.run, .{&self.lease}) catch null;
+    }
+
+    fn detachMcp(self: *Turn) void {
+        if (self.mcp_binding.len == 0) return;
+        self.lease.stop.store(true, .release);
+        if (self.lease_thread) |th| th.join();
+        self.lease_thread = null;
+        const p = std.json.Stringify.valueAlloc(self.a, .{ .sessionId = self.session_id, .bindingId = self.mcp_binding }, .{}) catch return;
+        defer self.a.free(p);
+        self.client.callIgnore("session.mcp_temporary.detach", p, 3000);
+        self.mcp_binding = "";
+    }
+
+    /// Go onAskUserToolCall + handleApprovalDecision for questions: show the
+    /// native Ask Card (item/tool/requestUserInput) and answer Dim with
+    /// session.question.respond. The card blocks until the user decides.
+    fn askUser(self: *Turn, branch: []const u8, event_id: []const u8, request_id: []const u8, call: std.json.ObjectMap) void {
+        const call_id = getStr(call, "id");
+        var qid_buf: [512]u8 = undefined;
+        const qid = std.fmt.bufPrint(&qid_buf, "{s}:{s}", .{ firstNonEmpty(event_id, request_id), call_id }) catch return;
+        if (self.questions_done.contains(qid)) return;
+        self.questions_done.put(self.ar, self.dup(qid), {}) catch return;
+        const qs = wire.parseQuestions(self.ar, call.get("input")) orelse return;
+        const ask = self.hooks.ask orelse return;
+        const summary = wire.askUserSummaryAlloc(self.a, qs) catch return;
+        defer self.a.free(summary);
+        const raw = ask(self.hooks.ctx, self.a, "item/tool/requestUserInput", summary);
+        defer if (raw) |d| self.a.free(d);
+        const params = wire.questionRespondParamsAlloc(self.a, self.session_id, firstNonEmpty(branch, self.branch_id), request_id, call_id, qs, raw orelse "decline") catch return;
+        defer self.a.free(params);
+        self.client.callIgnore("session.question.respond", params, 5000);
+    }
+
+    /// Go restoreQuestions: after a resume, ask the questions that Dim still
+    /// holds on the bound branch and on other open branches.
+    fn restoreQuestions(self: *Turn) void {
+        var branches: std.ArrayList([]const u8) = .empty;
+        branches.append(self.ar, self.branch_id) catch return;
+        const p = std.json.Stringify.valueAlloc(self.a, .{ .sessionId = self.session_id }, .{}) catch return;
+        defer self.a.free(p);
+        if (self.client.call("session.branches", p, 3000)) |res| {
+            defer self.a.free(res);
+            if (std.json.parseFromSlice(std.json.Value, self.a, res, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) for (getArr(parsed.value.object, "branches")) |b| if (b == .object) {
+                    const id = getStr(b.object, "branchId");
+                    if (id.len > 0 and std.mem.eql(u8, getStr(b.object, "state"), "open") and !std.mem.eql(u8, id, self.branch_id))
+                        branches.append(self.ar, self.dup(id)) catch {};
+                };
+            } else |_| {}
+        } else |_| {}
+        for (branches.items) |b| self.restoreBranchQuestions(b);
+    }
+
+    fn restoreBranchQuestions(self: *Turn, branch: []const u8) void {
+        var after: ?std.json.Value = null;
+        var through: ?i64 = null;
+        var pages: usize = 0;
+        while (pages < 64) : (pages += 1) {
+            const p = std.json.Stringify.valueAlloc(self.a, .{
+                .sessionId = self.session_id,
+                .branchId = branch,
+                .through = through,
+                .after = after,
+            }, json_opts) catch return;
+            defer self.a.free(p);
+            const res = self.client.call("session.question.pending", p, 3000) catch return;
+            defer self.a.free(res);
+            const parsed = std.json.parseFromSlice(std.json.Value, self.a, res, .{}) catch return;
+            defer parsed.deinit();
+            if (parsed.value != .object) return;
+            const page = parsed.value.object;
+            through = getNum(page, "through");
+            for (getArr(page, "batches")) |bv| if (bv == .object) {
+                for (getArr(bv.object, "calls")) |c| if (c == .object)
+                    self.askUser(branch, getStr(bv.object, "eventId"), getStr(bv.object, "requestId"), c.object);
+            };
+            const next = page.get("next") orelse return;
+            if (next == .null) return;
+            const raw = std.json.Stringify.valueAlloc(self.ar, next, .{}) catch return;
+            after = std.json.parseFromSliceLeaky(std.json.Value, self.ar, raw, .{}) catch return;
+        }
+    }
+
+    /// Go loop + finalizeOutcome. After turn/end the loop waits up to 5 s
+    /// for steering inputs that Dim has not consumed yet (Go steerTimer).
     fn loop(self: *Turn) void {
-        while (!self.ended) {
+        var grace_until: i64 = 0;
+        while (true) {
+            if (self.ended and self.pending_steers.count() == 0 and !self.consumed) {
+                // Close the inbox. A steer that raced the turn end starts a continuation.
+                if (!self.flushSteers(true)) break;
+                continue;
+            }
+            if (self.ended) {
+                const now = nowMs();
+                if (grace_until == 0) grace_until = now + steer_grace_ms;
+                if (now >= grace_until) break;
+            } else grace_until = 0;
             if (self.hooks.cancelled(self.hooks.ctx)) {
                 self.stop();
                 return;
             }
+            _ = self.flushSteers(false);
             const line = self.client.nextNotification(250) catch {
                 self.fail(firstNonEmpty(self.last_error, "dim daemon connection closed"));
                 return;
@@ -877,13 +1191,38 @@ const Turn = struct {
     }
 };
 
+/// Renews a temporary MCP lease every 10 s on a background thread (Go
+/// tempMCPRenewInterval). It only writes; the turn thread drops the replies.
+const McpLease = struct {
+    client: ?*Client = null,
+    session_id: []const u8 = "",
+    binding: []const u8 = "",
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *McpLease) void {
+        const client = self.client orelse return;
+        var last = nowMs();
+        while (!self.stop.load(.acquire)) {
+            sleepMs(100);
+            if (nowMs() - last < mcp_renew_ms) continue;
+            last = nowMs();
+            const p = std.json.Stringify.valueAlloc(client.a, .{ .sessionId = self.session_id, .bindingId = self.binding }, .{}) catch continue;
+            defer client.a.free(p);
+            _ = client.send("session.mcp_temporary.renew", p) catch {};
+        }
+    }
+};
+
 /// Runs one turn on an open RPC connection. Emits session_bound, deltas, tools,
 /// usage and then completed or failed. A cancelled run returns without a result.
 pub fn runWithClient(a: Allocator, client: *Client, opts: Options, sink: core.TurnSink, hooks: Hooks) void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var t: Turn = .{ .a = a, .ar = arena.allocator(), .client = client, .sink = sink, .hooks = hooks };
+    var t: Turn = .{ .a = a, .ar = arena.allocator(), .client = client, .sink = sink, .hooks = hooks, .steer = opts.steer };
+    // Every exit closes the inbox, so late steering becomes a follow-up run.
+    defer _ = t.flushSteers(true);
     t.open(opts) catch |err| {
+        if (hooks.cancelled(hooks.ctx)) return;
         var buf: [512]u8 = undefined;
         return t.fail(std.fmt.bufPrint(&buf, "attach new dim session: {s}", .{if (err == error.DimRpcError) client.err_msg else @errorName(err)}) catch "attach new dim session failed");
     };
@@ -891,6 +1230,9 @@ pub fn runWithClient(a: Allocator, client: *Client, opts: Options, sink: core.Tu
     if (hooks.cancelled(hooks.ctx)) return;
     const prompt = std.mem.trim(u8, opts.prompt, " \t\r\n");
     if (prompt.len == 0) return t.fail("empty user input");
+    if (std.mem.eql(u8, prompt, "/compact") or std.mem.startsWith(u8, prompt, "/compact ")) return t.runCompact();
+    t.attachMcp(opts);
+    defer t.detachMcp();
     t.submit(prompt) catch |err| {
         var buf: [512]u8 = undefined;
         return t.fail(std.fmt.bufPrint(&buf, "dim session.submit failed: {s}", .{if (err == error.DimRpcError) client.err_msg else @errorName(err)}) catch "dim session.submit failed");
@@ -1020,7 +1362,7 @@ test "dim live turn follows the Go session protocol" {
     var rec: Recorder = .{ .a = a };
     defer rec.deinit();
     {
-        var client: Client = .{ .a = a, .fd = sv[0] };
+        var client: Client = .{ .a = a, .conn = .{ .fd = sv[0] } };
         defer client.deinit();
         var dummy: u8 = 0;
         runWithClient(a, &client, .{ .prompt = "list files", .model = "openai/gpt-5", .cwd = "/repo" }, .{ .ctx = &rec, .emit_fn = Recorder.emit }, .{ .ctx = &dummy, .cancelled = neverCancelled });
@@ -1060,7 +1402,7 @@ test "dim live turn reports a session.create error" {
     var rec: Recorder = .{ .a = a };
     defer rec.deinit();
     {
-        var client: Client = .{ .a = a, .fd = sv[0] };
+        var client: Client = .{ .a = a, .conn = .{ .fd = sv[0] } };
         defer client.deinit();
         var dummy: u8 = 0;
         runWithClient(a, &client, .{ .prompt = "hi" }, .{ .ctx = &rec, .emit_fn = Recorder.emit }, .{ .ctx = &dummy, .cancelled = neverCancelled });
@@ -1078,4 +1420,245 @@ test "dim stream state merges progress and committed deltas" {
     try std.testing.expectEqualStrings("", st.applyProgress(0, "Hello"));
     try std.testing.expectEqualStrings("deny", mapApprovalDecision("decline"));
     try std.testing.expectEqualStrings("allow", mapApprovalDecision("acceptForSession"));
+}
+
+test {
+    _ = transport;
+    _ = wire;
+    _ = dim_steer;
+}
+
+/// A scripted dim-app-server for the extras: ask_user, plans, compaction,
+/// steering, approvals, temporary MCP leases and custom-provider binding.
+const ScriptDim = struct {
+    fd: std.c.fd_t,
+    /// Method names in arrival order, one per line.
+    log: [4096]u8 = undefined,
+    log_len: usize = 0,
+    create: [2048]u8 = undefined,
+    create_len: usize = 0,
+    mcp: [2048]u8 = undefined,
+    mcp_len: usize = 0,
+    answer: [1024]u8 = undefined,
+    answer_len: usize = 0,
+    approval: [512]u8 = undefined,
+    approval_len: usize = 0,
+
+    const ev = "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"s1\",\"branchId\":\"b1\",\"event\":";
+
+    fn send(self: *ScriptDim, line: []const u8) void {
+        _ = std.c.write(self.fd, line.ptr, line.len);
+        _ = std.c.write(self.fd, "\n", 1);
+    }
+
+    fn keep(buf: []u8, len: *usize, s: []const u8) void {
+        const n = @min(s.len, buf.len);
+        @memcpy(buf[0..n], s[0..n]);
+        len.* = n;
+    }
+
+    fn run(self: *ScriptDim) void {
+        var acc: [65536]u8 = undefined;
+        var len: usize = 0;
+        while (true) {
+            const n = std.c.read(self.fd, acc[len..].ptr, acc.len - len);
+            if (n <= 0) return;
+            len += @intCast(n);
+            while (std.mem.indexOfScalar(u8, acc[0..len], '\n')) |nl| {
+                self.handle(acc[0..nl]);
+                const rem = len - (nl + 1);
+                std.mem.copyForwards(u8, acc[0..rem], acc[nl + 1 .. len]);
+                len = rem;
+            }
+        }
+    }
+
+    fn handle(self: *ScriptDim, line: []const u8) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const ar = arena.allocator();
+        const v = std.json.parseFromSliceLeaky(std.json.Value, ar, line, .{}) catch return;
+        if (v != .object) return;
+        const id = getNum(v.object, "id") orelse return;
+        const method = getStr(v.object, "method");
+        const params = std.json.Stringify.valueAlloc(ar, v.object.get("params") orelse .null, .{}) catch return;
+        const l = std.fmt.bufPrint(self.log[self.log_len..], "{s}\n", .{method}) catch "";
+        self.log_len += l.len;
+        var buf: [512]u8 = undefined;
+        const ok = std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}", .{id}) catch return;
+        if (std.mem.eql(u8, method, "session.create")) {
+            keep(&self.create, &self.create_len, params);
+            self.send(std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessionId\":\"s1\",\"sequence\":0}}}}", .{id}) catch return);
+        } else if (std.mem.eql(u8, method, "session.attach")) {
+            self.send(std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessionId\":\"s1\",\"running\":false,\"sequence\":0,\"defaultBranch\":{{\"branchId\":\"b1\",\"sequence\":0}}}}}}", .{id}) catch return);
+        } else if (std.mem.eql(u8, method, "session.mcp_temporary.attach")) {
+            keep(&self.mcp, &self.mcp_len, params);
+            self.send(ok);
+        } else if (std.mem.eql(u8, method, "session.context.compact")) {
+            self.send(std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"status\":\"skipped\",\"reason\":\"too small\"}}}}", .{id}) catch return);
+        } else if (std.mem.eql(u8, method, "session.submit")) {
+            const steer = std.mem.indexOf(u8, params, "\"mode\":\"steer\"") != null;
+            self.send(std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"event\":{{\"id\":\"{s}\"}}}}}}", .{ id, if (steer) "in-2" else "in-1" }) catch return);
+            if (steer) {
+                // Dim consumes the steer into the running turn t1.
+                self.send(ev ++ "{\"type\":\"input\",\"name\":\"consumed\",\"data\":{\"input_id\":\"in-2\"}}}}");
+                self.send(ev ++ "{\"type\":\"step\",\"name\":\"text\",\"data\":{\"turn_id\":\"t1\",\"request_id\":\"r2\",\"delta\":\"Steered. \"}}}}");
+                return;
+            }
+            self.send(ev ++ "{\"type\":\"input\",\"name\":\"consumed\",\"data\":{\"input_id\":\"in-1\"}}}}");
+            self.send(ev ++ "{\"type\":\"turn\",\"name\":\"start\",\"data\":{\"turn_id\":\"t1\"}}}}");
+            self.send(ev ++ "{\"type\":\"context\",\"name\":\"compaction-start\",\"data\":{\"trigger\":\"auto\",\"strategy\":\"summary\"}}}}");
+            self.send(ev ++ "{\"type\":\"context\",\"name\":\"compaction\",\"data\":{\"status\":\"completed\"}}}}");
+            self.send(ev ++ "{\"id\":\"e1\",\"type\":\"step\",\"name\":\"tool-call\",\"data\":{\"turn_id\":\"t1\",\"request_id\":\"r1\",\"calls\":[" ++
+                "{\"id\":\"plan1\",\"name\":\"TodoWrite\",\"input\":{\"todos\":[{\"content\":\"Read\",\"status\":\"completed\"},{\"content\":\"Fix\",\"status\":\"in_progress\"}]}}," ++
+                "{\"id\":\"q1\",\"name\":\"ask_user\",\"input\":{\"questions\":[{\"id\":\"pick\",\"question\":\"Which?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}}]}}}}");
+        } else if (std.mem.eql(u8, method, "session.question.respond")) {
+            keep(&self.answer, &self.answer_len, params);
+            self.send(ok);
+            self.send("{\"jsonrpc\":\"2.0\",\"method\":\"approval.request\",\"params\":{\"sessionId\":\"s1\",\"branchId\":\"b1\",\"requestId\":\"ap1\",\"call\":{\"name\":\"bash\",\"input\":{\"cmd\":\"ls\"}},\"reason\":\"run ls\"}}");
+        } else if (std.mem.eql(u8, method, "approval.respond")) {
+            keep(&self.approval, &self.approval_len, params);
+            self.send(ok);
+            self.send(ev ++ "{\"type\":\"step\",\"name\":\"text\",\"data\":{\"turn_id\":\"t1\",\"request_id\":\"r1\",\"delta\":\"Done\"}}}}");
+            self.send(ev ++ "{\"type\":\"turn\",\"name\":\"end\",\"data\":{\"turn_id\":\"t1\",\"status\":\"completed\"}}}}");
+        } else {
+            self.send(ok);
+        }
+    }
+};
+
+const ScriptRecorder = struct {
+    a: Allocator,
+    kinds: std.ArrayList(core.TurnEventKind) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    cards: std.ArrayList(u8) = .empty,
+    asks: std.ArrayList(u8) = .empty,
+    inbox: ?*dim_steer.Inbox = null,
+
+    fn deinit(self: *ScriptRecorder) void {
+        self.kinds.deinit(self.a);
+        self.text.deinit(self.a);
+        self.cards.deinit(self.a);
+        self.asks.deinit(self.a);
+    }
+
+    fn emit(ctx: *anyopaque, e: core.TurnEvent) void {
+        const self: *ScriptRecorder = @ptrCast(@alignCast(ctx));
+        self.kinds.append(self.a, e.kind) catch {};
+        switch (e.kind) {
+            .text_delta => self.text.appendSlice(self.a, e.text) catch {},
+            .plan_update, .event, .failed => {
+                const line = std.fmt.allocPrint(self.a, "{s}|{s}|{s}|{s}\n", .{ @tagName(e.kind), e.id, e.status, e.text }) catch return;
+                defer self.a.free(line);
+                self.cards.appendSlice(self.a, line) catch {};
+            },
+            else => {},
+        }
+    }
+
+    fn cancelled(_: *anyopaque) bool {
+        return false;
+    }
+
+    fn ask(ctx: *anyopaque, a: Allocator, method: []const u8, summary: []const u8) ?[]u8 {
+        const self: *ScriptRecorder = @ptrCast(@alignCast(ctx));
+        const line = std.fmt.allocPrint(self.a, "{s}|{s}\n", .{ method, summary }) catch return null;
+        defer self.a.free(line);
+        self.asks.appendSlice(self.a, line) catch {};
+        if (std.mem.eql(u8, method, "item/tool/requestUserInput")) {
+            // The user steers while the question card is open.
+            if (self.inbox) |box| _ = box.push("also check docs");
+            return a.dupe(u8, "answer:{\"pick\":[\"B\",\"my own\"]}") catch null;
+        }
+        return a.dupe(u8, "accept") catch null;
+    }
+};
+
+test "dim live turn handles questions, plans, compaction, approvals, steering, MCP leases and custom models" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var sv: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketpairFailed;
+    var fake: ScriptDim = .{ .fd = sv[1] };
+    const th = try std.Thread.spawn(.{}, ScriptDim.run, .{&fake});
+    var inbox: dim_steer.Inbox = .{ .a = a };
+    defer inbox.deinit();
+    var rec: ScriptRecorder = .{ .a = a, .inbox = &inbox };
+    defer rec.deinit();
+    const settings =
+        \\{"model_providers":[{"id":"gw","api":"openai-completions","base_url":"https://gw.example/v1","api_key":"k1","enabled":true,
+        \\ "models":[{"id":"m1","enabled":true,"context_window":64000}]}]}
+    ;
+    {
+        var client: Client = .{ .a = a, .conn = .{ .fd = sv[0] } };
+        defer client.deinit();
+        runWithClient(a, &client, .{
+            .prompt = "fix it",
+            .model = "gw/m1",
+            .cwd = "/repo",
+            .self_exe = "/opt/kephal",
+            .data_dir = "/data",
+            .thread_id = "th1",
+            .settings_json = settings,
+            .steer = &inbox,
+        }, .{ .ctx = &rec, .emit_fn = ScriptRecorder.emit }, .{ .ctx = &rec, .cancelled = ScriptRecorder.cancelled, .ask = ScriptRecorder.ask });
+    }
+    th.join();
+    _ = std.c.close(sv[1]);
+
+    try std.testing.expectEqual(core.TurnEventKind.completed, rec.kinds.items[rec.kinds.items.len - 1]);
+    try std.testing.expectEqualStrings("Steered. Done", rec.text.items);
+    const cards = rec.cards.items;
+    // Plan card from the TodoWrite tool input.
+    try std.testing.expect(std.mem.indexOf(u8, cards, "plan_update|dim-plan|inProgress|{\"steps\":[{\"step\":\"Read\",\"status\":\"completed\"},{\"step\":\"Fix\",\"status\":\"inProgress\"}]}") != null);
+    // Compaction cards for the active turn.
+    try std.testing.expect(std.mem.indexOf(u8, cards, "event|dim-compact-t1|inProgress|{\"strategy\":\"summary\",\"trigger\":\"auto\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cards, "event|dim-compact-t1|completed|") != null);
+    // Ask Card and approval card methods.
+    try std.testing.expect(std.mem.indexOf(u8, rec.asks.items, "item/tool/requestUserInput|{\"questions\":[{\"id\":\"pick\",\"question\":\"Which?\",\"isOther\":true,\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.asks.items, "dim/approval/bash|run ls") != null);
+    try std.testing.expectEqualStrings(
+        \\{"sessionId":"s1","branchId":"b1","requestId":"r1","callId":"q1","answers":[{"questionId":"pick","selected":["B"],"custom":"my own"}]}
+    , fake.answer[0..fake.answer_len]);
+    try std.testing.expect(std.mem.indexOf(u8, fake.approval[0..fake.approval_len], "\"decision\":\"allow\"") != null);
+    // Custom provider binding: qualified model id and startup.connection.
+    const create = fake.create[0..fake.create_len];
+    try std.testing.expect(std.mem.indexOf(u8, create, "\"model\":{\"modelId\":\"gw/m1\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, create, "\"startup\":{\"connection\":{\"apiFormat\":\"openai-compatible\",\"baseUrl\":\"https://gw.example/v1\",\"apiKey\":\"k1\"},\"contextWindow\":64000}") != null);
+    // Temporary MCP lease with the three Kephal servers, detached at the end.
+    const mcp = fake.mcp[0..fake.mcp_len];
+    try std.testing.expect(std.mem.indexOf(u8, mcp, "\"sessionId\":\"s1\",\"bindingId\":\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mcp, "\"kephal\":{\"command\":\"/opt/kephal\",\"args\":[\"mcp\",\"--data-dir\",\"/data\",\"--thread-id\",\"th1\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mcp, "\"kephal_computer\"") != null);
+    const log = fake.log[0..fake.log_len];
+    try std.testing.expect(std.mem.endsWith(u8, log, "session.mcp_temporary.detach\n"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "session.submit\n"));
+    // The inbox is closed after the turn: late steering becomes a follow-up run.
+    try std.testing.expect(!inbox.push("late"));
+}
+
+test "dim /compact prompt compacts the session instead of starting a turn" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var sv: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketpairFailed;
+    var fake: ScriptDim = .{ .fd = sv[1] };
+    const th = try std.Thread.spawn(.{}, ScriptDim.run, .{&fake});
+    var rec: ScriptRecorder = .{ .a = a };
+    defer rec.deinit();
+    {
+        var client: Client = .{ .a = a, .conn = .{ .fd = sv[0] } };
+        defer client.deinit();
+        runWithClient(a, &client, .{ .prompt = "/compact", .model = "openai/gpt-5", .cwd = "/repo", .self_exe = "/opt/kephal", .data_dir = "/d", .thread_id = "th1" }, .{ .ctx = &rec, .emit_fn = ScriptRecorder.emit }, .{ .ctx = &rec, .cancelled = ScriptRecorder.cancelled });
+    }
+    th.join();
+    _ = std.c.close(sv[1]);
+    try std.testing.expectEqual(core.TurnEventKind.completed, rec.kinds.items[rec.kinds.items.len - 1]);
+    try std.testing.expect(std.mem.indexOf(u8, rec.cards.items, "event|dim-compact-1|inProgress|{\"message\":\"Compacting conversation context...\",\"status\":\"running\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.cards.items, "event|dim-compact-1|completed|{\"message\":\"Compaction skipped: too small\",\"status\":\"skipped\"}") != null);
+    const log = fake.log[0..fake.log_len];
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.context.compact\n") != null);
+    // Compaction runs without a submit and without an MCP lease.
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.submit") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "mcp_temporary") == null);
 }
