@@ -165,6 +165,9 @@ pub const AppStore = struct {
     dirty_workspace: u64 = 0,
     dirty_any: u64 = 0,
     refresh_snapshot: bool = true,
+    /// True after switching to an existing thread until its first matching snapshot arrives,
+    /// preventing the empty Welcome canvas ("开始处理这个项目") from flashing between sessions.
+    timeline_pending: bool = false,
     retry_on_poll: bool = false,
     retry_settings_on_poll: bool = false,
     refresh_settings: bool = false,
@@ -315,6 +318,7 @@ pub const AppStore = struct {
             snap.value.HasOlder = false;
         }
         self.refresh_snapshot = true;
+        self.timeline_pending = thread.len > 0;
         self.mark(.{ .sidebar = true, .chat = true, .workspace = true });
     }
 
@@ -345,6 +349,7 @@ pub const AppStore = struct {
             return;
         }
         const a = next.arena.allocator();
+        self.timeline_pending = false;
         const fresh_timeline: []const p.Entry = next.value.Timeline orelse &.{};
         const empty_delta = next.value.TimelineDelta and fresh_timeline.len == 0;
         var next_has_older = if (empty_delta or next.value.TimelineDelta) self.has_older else next.value.HasOlder;
@@ -544,6 +549,28 @@ pub const AppStore = struct {
         self.mark(.{ .sidebar = true, .chat = true, .settings = true });
     }
 
+    // The send acknowledgement can arrive before the event poll. Publish its
+    // run immediately, then reconcile the timeline and queue with a snapshot.
+    fn acceptSentRun(self: *AppStore, json: []const u8) !void {
+        self.refresh_snapshot = true;
+        const snap = if (self.snapshot) |*s| s else return;
+        if (self.explicitly_offline) return;
+        const a = snap.arena.allocator();
+        const run = try std.json.parseFromSliceLeaky(p.Run, a, json, p.parse_options);
+        if (!active(run.State) or run.ID.len == 0 or run.ThreadID.len == 0) return;
+        for (snap.value.Runs orelse &.{}) |known| {
+            if (same(known.ID, run.ID)) return;
+        }
+        for (self.active_runs) |known| {
+            if (same(known.ThreadID, run.ThreadID)) return;
+        }
+        const runs = try a.alloc(p.Run, self.active_runs.len + 1);
+        @memcpy(runs[0..self.active_runs.len], self.active_runs);
+        runs[self.active_runs.len] = run;
+        self.active_runs = runs;
+        self.mark(.{ .sidebar = true, .chat = true });
+    }
+
     pub fn consumeCompletion(self: *AppStore, item: *const worker.Completion) !void {
         if (self.pending_snapshot == item.ticket) self.pending_snapshot = null;
         if (same(item.method, "history")) {
@@ -572,6 +599,7 @@ pub const AppStore = struct {
                 const was_online = self.connected;
                 if (!self.explicitly_offline) self.setOnline(true);
                 if (result.response.value.@"error" != null) return error.RemoteError;
+                if (same(item.method, "run.send")) return self.acceptSentRun(result.response.value.result.bytes);
                 if (same(item.method, "snapshot") or same(item.method, "history")) {
                     const scope = try p.parse(p.HistoryParams, self.allocator, item.params_json);
                     defer scope.deinit();
@@ -716,6 +744,27 @@ test "disconnect and reconciliation park runs and identical snapshots retain bor
     store.setOnline(true);
     try store.applySnapshot(try p.parse(p.Snapshot, a, live), "");
     try std.testing.expectEqual(1, store.active_runs.len);
+}
+
+test "send acknowledgement shows active work before polling and queued sends preserve it" {
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    store.setOnline(true);
+    try store.applySnapshot(try p.parse(p.Snapshot, a, "{}"), "");
+    store.refresh_snapshot = false;
+    const rev = store.dirty_chat;
+    const sent = "{\"ID\":\"r\",\"ThreadID\":\"t\",\"State\":\"running\"}";
+    try store.acceptSentRun(sent);
+    try std.testing.expect(store.refresh_snapshot and store.dirty_chat != rev);
+    try store.acceptSentRun("{\"ID\":\"q\",\"ThreadID\":\"t\",\"State\":\"queued\"}");
+    try std.testing.expectEqual(1, store.active_runs.len);
+    try std.testing.expectEqualStrings("r", store.active_runs[0].ID);
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":2,"Runs":[{"ID":"r","ThreadID":"t","State":"completed"}]}
+    ), "");
+    try store.acceptSentRun(sent);
+    try std.testing.expectEqual(0, store.active_runs.len);
 }
 
 test "a healthy ping during an event outage requests fresh state without dropping active work" {

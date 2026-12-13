@@ -19,6 +19,11 @@ const Allocator = std.mem.Allocator;
 pub const max_idle_ms: i64 = 5 * 60 * 1000; // 5 minutes
 pub const max_pooled_entries: usize = 8;
 
+/// Shared interactive Ask / Approval hub for all live runtime drivers
+/// (Codex `item/tool/requestUserInput`, Claude `AskUserQuestion`, OpenCode `question.asked`,
+/// Pi `extension_ui_request`, AGY `session/request_permission`, and non-full-access approvals).
+pub var runtime_asks: @import("../subagent/subagent.zig").AskHub = .{};
+
 /// Background bounded stderr drainer owned by a warm process across turns.
 /// Keeps the stderr pipe drained even while the process is parked idle in the
 /// pool so a chatty CLI never stalls on a full OS pipe buffer.
@@ -114,6 +119,7 @@ pub const WarmEntry = struct {
     stderr: ?*PooledStderr = null,
     /// OpenCode HTTP port (0 for stdio-based runtimes).
     port: u16 = 0,
+    opencode_basic: [56]u8 = undefined,
     /// Active native session/thread id already loaded in this process.
     session_id: []u8 = &.{},
     /// For OpenCode: which thread_id's Kephal MCP bridges were already POSTed.

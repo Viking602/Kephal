@@ -5126,7 +5126,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     if (count == 0 and !f.store.has_older) {
         try s.list.setItemCount(0);
         s.row_keys.clearRetainingCapacity();
-        try welcome(f, r);
+        if (!f.store.timeline_pending) {
+            try welcome(f, r);
+        }
     } else {
         const total = s.segments.items.len;
         const approval_end = total + s.approvals.items.len;

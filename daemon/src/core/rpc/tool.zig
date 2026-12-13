@@ -512,7 +512,9 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
 /// Called by approval.decide (router.zig, actor_mu held). Returns the reply when
 /// `id` is a waiting ask_user question, or null for runtime approvals.
 pub fn decideAsk(subs: *Subsystems, a: Allocator, id: []const u8, decision: []const u8) !?[]u8 {
-    if (!try subs.collab.asks.resolve(subs.allocator, id, decision)) return null;
+    const hit_collab = try subs.collab.asks.resolve(subs.allocator, id, decision);
+    const hit_rt = if (!hit_collab) try @import("../../runtime/warm_pool.zig").runtime_asks.resolve(std.heap.page_allocator, id, decision) else false;
+    if (!hit_collab and !hit_rt) return null;
     var rb: RawBuilder = .{};
     errdefer rb.deinit(a);
     var f = true;
