@@ -106,6 +106,8 @@ pub const Daemon = struct {
     active_dag_runs: std.atomic.Value(i64) = .init(0),
     connected_clients: std.atomic.Value(i64) = .init(0),
     clients_mu: std.Io.Mutex = .init,
+    connections: std.DoublyLinkedList = .{},
+    connections_empty: std.Io.Condition = .init,
     client_pids: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     anon_clients: usize = 0,
     settings_json: []u8,
@@ -449,12 +451,13 @@ pub const Daemon = struct {
         self.allocator.destroy(self);
     }
 
-    fn registerClient(self: *Daemon, peer_pid: ?u32) void {
+    fn registerClient(self: *Daemon, ctx: *ConnCtx) void {
         _ = self.connected_clients.fetchAdd(1, .acq_rel);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.clients_mu.lockUncancelable(io);
         defer self.clients_mu.unlock(io);
-        if (peer_pid) |pid| {
+        self.connections.prepend(&ctx.node);
+        if (ctx.peer_pid) |pid| {
             const gop = self.client_pids.getOrPut(self.allocator, pid) catch {
                 self.anon_clients += 1;
                 return;
@@ -465,12 +468,18 @@ pub const Daemon = struct {
         }
     }
 
-    fn unregisterClient(self: *Daemon, peer_pid: ?u32) void {
+    fn closeClient(self: *Daemon, ctx: *ConnCtx) void {
         _ = self.connected_clients.fetchSub(1, .acq_rel);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.clients_mu.lockUncancelable(io);
         defer self.clients_mu.unlock(io);
-        if (peer_pid) |pid| {
+        defer {
+            self.connections.remove(&ctx.node);
+            ctx.conn.close(self.allocator);
+            self.allocator.destroy(ctx);
+            if (self.connections.first == null) self.connections_empty.signal(io);
+        }
+        if (ctx.peer_pid) |pid| {
             if (self.client_pids.getPtr(pid)) |cnt| {
                 if (cnt.* <= 1) {
                     _ = self.client_pids.remove(pid);
@@ -3848,19 +3857,40 @@ pub const Daemon = struct {
                 conn.close(self.allocator);
                 continue;
             };
-            ctx.* = .{ .daemon = self, .conn = conn };
+            // Register before spawning so shutdown also accounts for a thread
+            // that has not started running yet.
+            ctx.* = .{ .daemon = self, .conn = conn, .peer_pid = conn.peerPid() };
+            self.registerClient(ctx);
             const t = std.Thread.spawn(.{}, handleConnection, .{ctx}) catch {
-                ctx.conn.close(self.allocator);
-                self.allocator.destroy(ctx);
+                self.closeClient(ctx);
                 continue;
             };
             t.detach();
+        }
+
+        // Workers share the router and client table. Let the shutdown reply
+        // drain, then interrupt idle reads before either can be deinitialized.
+        // Repeat for Windows, where CancelIoEx only affects pending requests.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.clients_mu.lockUncancelable(io);
+        defer self.clients_mu.unlock(io);
+        while (self.connections.first != null) {
+            self.connections_empty.waitTimeout(io, &self.clients_mu, .{
+                .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake },
+            }) catch {};
+            var it = self.connections.first;
+            while (it) |node| : (it = node.next) {
+                const client: *ConnCtx = @fieldParentPtr("node", node);
+                client.conn.shutdown();
+            }
         }
     }
 
     const ConnCtx = struct {
         daemon: *Daemon,
         conn: shared.transport.Conn,
+        peer_pid: ?u32,
+        node: std.DoublyLinkedList.Node = .{},
         write_mu: std.Io.Mutex = .init,
     };
 
@@ -3886,13 +3916,7 @@ pub const Daemon = struct {
     fn handleConnection(ctx: *ConnCtx) void {
         const d = ctx.daemon;
         const a = d.allocator;
-        const peer_pid = ctx.conn.peerPid();
-        d.registerClient(peer_pid);
-        defer {
-            d.unregisterClient(peer_pid);
-            ctx.conn.close(a);
-            a.destroy(ctx);
-        }
+        defer d.closeClient(ctx);
 
         const sniff = ctx.conn.sniffPrefix() catch return;
         switch (sniff.version) {

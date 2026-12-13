@@ -300,19 +300,27 @@ test "1920x1080 retained backdrop cache hit is identical to whole and skips the 
     defer std.testing.allocator.free(expected);
     var misses: [7]u64 = undefined;
     var hits: [7]u64 = undefined;
+    // A host wakeup on every fence dominates short cache hits on a virtual
+    // Mac. Submit equal batches on both paths, then wait for the last frame.
+    // An odd count leaves the same normal/hovered pair for pixel comparison.
+    const frames = if (@import("builtin").os.tag == .macos) 9 else 1;
     for (0..8) |i| {
-        ops[3].color = normal;
-        try r.begin();
         const miss_timer = renderer.FrameTimer.start();
-        try r.submitFrame(2, &prefix, &suffix, &.{}, false);
-        const miss = try miss_timer.finish(r);
-        try std.testing.expectEqual(@as(u32, 3), r.stats.blur_passes);
-        ops[3].color = hovered;
-        try r.begin();
+        for (0..frames) |j| {
+            ops[3].color = if (j % 2 == 0) normal else hovered;
+            try r.begin();
+            try r.submitFrame(2, &prefix, &suffix, &.{}, false);
+            try std.testing.expectEqual(@as(u32, 3), r.stats.blur_passes);
+        }
+        const miss = (try miss_timer.finish(r)) / frames;
         const hit_timer = renderer.FrameTimer.start();
-        try r.submitFrame(3, null, &suffix, &dirty, false);
-        const hit = try hit_timer.finish(r);
-        try std.testing.expectEqual(@as(u32, 0), r.stats.blur_passes);
+        for (0..frames) |j| {
+            ops[3].color = if (j % 2 == 0) hovered else normal;
+            try r.begin();
+            try r.submitFrame(3, null, &suffix, &dirty, false);
+            try std.testing.expectEqual(@as(u32, 0), r.stats.blur_passes);
+        }
+        const hit = (try hit_timer.finish(r)) / frames;
         if (i != 0) {
             misses[i - 1] = miss;
             hits[i - 1] = hit;
@@ -325,7 +333,7 @@ test "1920x1080 retained backdrop cache hit is identical to whole and skips the 
     try std.testing.expect(pixel(cached, w, 900, 542)[1] > 150);
     std.mem.sort(u64, &misses, {}, std.sort.asc(u64));
     std.mem.sort(u64, &hits, {}, std.sort.asc(u64));
-    std.debug.print("{s} | 1920x1080 | median of 7 {s} timestamp pairs\nbackdrop_miss {d} ns | backdrop_hit {d} ns | hit blur_passes 0\nbit-for-bit BGRA match | {d}/{d} bytes\n", .{ std.mem.sliceTo(&r.stats.adapter_name, 0), renderer.FrameTimer.source, misses[3], hits[3], size, size });
+    std.debug.print("{s} | 1920x1080 | median of 7 {s} pairs, {d} frame(s) per sample\nbackdrop_miss {d} ns | backdrop_hit {d} ns | hit blur_passes 0\nbit-for-bit BGRA match | {d}/{d} bytes\n", .{ std.mem.sliceTo(&r.stats.adapter_name, 0), renderer.FrameTimer.source, frames, misses[3], hits[3], size, size });
     try std.testing.expect(hits[3] * 3 < misses[3]);
 }
 

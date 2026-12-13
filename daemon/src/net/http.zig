@@ -934,10 +934,10 @@ pub const LoopbackServer = struct {
     pub fn stop(self: *LoopbackServer) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.stopping.store(true, .release);
-        // Wake the blocked accept. POSIX can shut the listener down; Windows needs a connection.
-        if (!is_windows) {
-            _ = std.c.shutdown(self.server.socket.handle, 2);
-        } else {
+        // Darwin can leave accept blocked after shutdown on a listening
+        // socket. A local connection wakes it without closing the descriptor
+        // under the worker. The stopping flag keeps it out of the handler.
+        if (builtin.os.tag != .linux or std.c.shutdown(self.server.socket.handle, std.c.SHUT.RDWR) != 0) {
             const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(self.port) };
             if (addr.connect(io, .{ .mode = .stream })) |wake| wake.close(io) else |_| {}
         }
@@ -1018,6 +1018,19 @@ pub const LoopbackServer = struct {
         w.interface.flush() catch return;
     }
 };
+
+test "LoopbackServer can stop while idle without dispatching its wake connection" {
+    var called = false;
+    const handler = struct {
+        fn handle(ctx: *anyopaque, _: HttpRequest, _: std.c.fd_t) void {
+            const invoked: *bool = @ptrCast(@alignCast(ctx));
+            invoked.* = true;
+        }
+    }.handle;
+    const srv = try LoopbackServer.start(std.testing.allocator, &called, handler);
+    srv.stop();
+    try std.testing.expect(!called);
+}
 
 test "LoopbackServer + libcurl outbound fetch roundtrip" {
     if (is_windows) return;

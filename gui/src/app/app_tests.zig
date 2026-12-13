@@ -355,7 +355,14 @@ fn liveFixture(tmp: *t.TmpDir) !void {
             _ = try state.drainAsyncResults(w);
             if (state.storage != null and state.settings != null and state.daemon != null and
                 state.snapshot != null and state.snapshot.?.value.CutoffSeq >= last_seq and state.event_cursor >= last_seq) break;
-            if (std.Io.Clock.awake.now(io).toMilliseconds() >= until) return error.StoreRefreshTimeout;
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= until) {
+                std.debug.print("\nstore refresh timed out: storage={} settings={} daemon={} snapshot={d} cursor={d} target={d} error={any}\n", .{
+                    state.storage != null,                             state.settings != null, state.daemon != null,
+                    if (state.snapshot) |s| s.value.CutoffSeq else -1, state.event_cursor,     last_seq,
+                    state.last_error,
+                });
+                return error.StoreRefreshTimeout;
+            }
             try io.sleep(.fromMilliseconds(10), .awake);
         }
         try t.expect(state.connected and !state.outdated_version);
@@ -394,6 +401,11 @@ fn liveFixture(tmp: *t.TmpDir) !void {
         }
         try t.expect(state.snapshot.?.value.TimelineDelta);
     }
+    // A detached reader blocked on an incomplete frame must not keep shutdown
+    // alive or outlive the daemon's client table.
+    var partial = try @import("shared").transport.Conn.dial(a, dir);
+    defer partial.close(a);
+    try partial.writeAll("x");
     const shutdown = try client.shutdown(a);
     defer shutdown.deinit();
     try t.expect(shutdown.value);

@@ -231,7 +231,9 @@ pub fn readExact(fd: Fd, buf: []u8) !void {
 pub fn writeAll(fd: Fd, buf: []const u8) !void {
     var pos: usize = 0;
     while (pos < buf.len) {
-        const rc = std.c.write(fd, buf[pos..].ptr, buf.len - pos);
+        // A timed-out client may have closed its socket during a long poll.
+        // Report a failed write to the worker without sending SIGPIPE.
+        const rc = std.c.send(fd, buf[pos..].ptr, buf.len - pos, std.c.MSG.NOSIGNAL);
         if (rc < 0) {
             const e = std.c._errno().*;
             if (e == @backingInt(std.c.E.INTR)) continue;
