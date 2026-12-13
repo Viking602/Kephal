@@ -90,3 +90,14 @@ with `NotFound`.
 - "Split right" / "Split below" split the active pane. "Close pane" closes the active pane and
   is shown only when there are 2 or more panes.
 - Each pane sends `resize` with its own cell size when its rectangle changes.
+
+## Amendment 1 (after review against Go)
+
+These rules replace the matching parts above. They restore Go behavior.
+
+- **Rule 3 (env):** the value has the Go prefix. Session terminals: `KEPHAL_PANE_ID=thread:<ThreadID>:<pane id>`. CLI tabs: `KEPHAL_PANE_ID=cli:<block_id>:<pane id>`. The DAG code (daemon) and `callerKey` in `gui/src/views/workbench/sidebar_dag_tree.zig` read this prefix.
+- **Rule 7 (exit):** an exited pane stays in the layout with `ended: true` and its `exit_code`, as in Go. The daemon does not remove it. The user closes it with `closePane`. The terminal ends only when all panes have ended. An exit changes `layout_rev`.
+- **Rules 5 and 6 (counting):** ended panes count toward the limit of 8 and toward the `LastPane` check, as in Go.
+- **Rule 6 (active after close)** also applies when the active pane exits only if a running pane exists; otherwise `active` stays.
+- **Resize bounds:** `resize` rejects columns outside 1..500 and rows outside 1..200 with `InvalidParams`, as in Go.
+- **GUI:** an ended pane stays visible with its last screen and a short "exited (<code>)" mark, as in Go.
