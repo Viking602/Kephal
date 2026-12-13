@@ -1434,3 +1434,8 @@ pub fn run(a: Allocator, self_exe: []const u8, data_dir: []const u8) !void {
     args.ensureDaemon(&ctx);
     try serveStdio(a, .{ .data_dir = data_dir, .caller_pane_id = args.env("KEPHAL_PANE_ID") });
 }
+
+test {
+    _ = @import("external_test.zig");
+    _ = @import("external_e2e_test.zig");
+}
