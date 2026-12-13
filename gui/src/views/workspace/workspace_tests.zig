@@ -1324,6 +1324,95 @@ test "split terminal draws every pane, routes focus and resize per pane and drag
     try tf.t.frame();
 }
 
+test "split terminal maximizes one pane and restores every pane (GUI-only zoom)" {
+    const tf = try Fixture.init(.terminal);
+    defer tf.deinit();
+    const ts = &tf.state.terminal;
+    ts.open(testGhosttyLib()) catch |err| {
+        if (builtin.os.tag == .windows or err != error.LibraryNotFound) return err;
+        return error.SkipZigTest;
+    };
+    try ts.feed("one");
+    ts.root_pane = 1;
+    const layout_json =
+        \\{"layout":{"split":1,"ratio":0.5,"a":{"pane":1},"b":{"pane":2}},"active":2,"layout_rev":4,
+        \\"panes":[{"id":1,"title":"zsh","cwd":"/repo","location":"","ended":false,"exit_code":0},
+        \\{"id":2,"title":"","cwd":"/repo","location":"","ended":false,"exit_code":0}]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, layout_json, .{});
+    defer parsed.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(parsed.value));
+    const second = try ts.ensurePaneView(2);
+    try second.feed("two");
+    try tf.t.frame();
+    try tf.t.frame();
+    const split_w = second.viewport.w;
+    try expect(split_w > 0 and !ts.viewport.isEmpty());
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+    {
+        const badge = try term.zoom.badgeLabel(a, ts);
+        defer a.free(badge);
+        try strings("2 panes", badge);
+    }
+    _ = try tf.region(term.dividerId(1));
+
+    // The header toggle zooms the active pane. The pane fills the terminal area,
+    // the divider is gone, and the daemon layout does not change (no pane RPC).
+    tf.events.clearRetainingCapacity();
+    try tf.click(term.pane_zoom_id);
+    try eq(@as(i32, 2), term.zoom.zoomed(ts));
+    try tf.t.frame();
+    try tf.t.frame();
+    try expect(second.viewport.w > split_w * 1.5);
+    try std.testing.expectError(error.MissingRegion, tf.region(term.dividerId(1)));
+    for (tf.events.items) |e| try expect(e.tag != .terminal_close_pane and e.tag != .terminal_focus_pane and
+        e.tag != .terminal_split_h and e.tag != .terminal_split_v and e.tag != .terminal_split_ratio);
+    {
+        const badge = try term.zoom.badgeLabel(a, ts);
+        defer a.free(badge);
+        try strings("Zoomed · 2", badge);
+    }
+    try strings("Restore panes", term.zoom.tooltip(ts, 2));
+
+    // The header toggle restores every pane.
+    try tf.click(term.pane_zoom_id);
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+    try tf.t.frame();
+    try tf.t.frame();
+    _ = try tf.region(term.dividerId(1));
+
+    // The strip toggle of the other pane makes that pane active and zooms it.
+    tf.events.clearRetainingCapacity();
+    try tf.click(term.zoom.paneButtonId(1));
+    try strings("1", (try tf.last(.terminal_focus_pane)).text());
+    try eq(@as(i32, 1), ts.active_pane);
+    try eq(@as(i32, 1), term.zoom.zoomed(ts));
+    try tf.t.frame();
+    try tf.t.frame();
+    try expect(ts.viewport.w > split_w * 1.5);
+    // The strip toggle of the zoomed pane restores every pane.
+    try tf.click(term.zoom.paneButtonId(1));
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+
+    // A split restores every pane before the daemon adds the new pane (Go setZoom(0)).
+    try tf.t.frame();
+    try tf.click(term.pane_zoom_id);
+    try eq(@as(i32, 1), term.zoom.zoomed(ts));
+    try tf.t.frame();
+    tf.events.clearRetainingCapacity();
+    try tf.click(term.split_h_id);
+    _ = try tf.last(.terminal_split_h);
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+
+    // The zoom clears when one pane remains in the layout.
+    term.zoom.set(ts, 1);
+    const single = try std.json.parseFromSlice(std.json.Value, a, "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":5,\"panes\":[{\"id\":1}]}", .{});
+    defer single.deinit();
+    _ = try ts.setLayout(single.value);
+    try eq(@as(i32, 0), ts.zoom_pane);
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+}
+
 test "Terminal split/zoom/bracketed-paste & Browser engine banner, New Tab, dialog & permissions" {
     // 1. Terminal enhancements
     const tf = try Fixture.init(.terminal);
