@@ -36,6 +36,8 @@ pub const Message = struct {
 
 pub const ConnectOptions = struct {
     timeout_ms: u32 = 20_000,
+    /// When set, connect stops with "context canceled" once the flag is true (Ctrl+C).
+    interrupt: ?*const std.atomic.Value(bool) = null,
     ctx: ?*anyopaque = null,
     /// Custom E2EE messages from the host. Runs in the reader thread.
     on_message: ?*const fn (ctx: ?*anyopaque, msg: Message) void = null,
@@ -152,7 +154,7 @@ pub const Client = struct {
         var keep = false;
         defer if (!keep) ws.destroy(a);
 
-        var dog: Watchdog = .{ .ws = ws, .deadline_ms = deadline };
+        var dog: Watchdog = .{ .ws = ws, .deadline_ms = deadline, .interrupt = opts.interrupt };
         const dog_thread = try std.Thread.spawn(.{}, Watchdog.run, .{&dog});
         var dog_joined = false;
         defer if (!dog_joined) {
@@ -169,6 +171,7 @@ pub const Client = struct {
         const m = while (true) {
             break ws.recvAlloc(a, 1 << 20) catch |e| {
                 if (e == error.Timeout and !dog.fired.load(.acquire)) continue;
+                if (dog.interrupted.load(.acquire)) return fail(diag, error.Canceled, "context canceled", .{});
                 if (dog.fired.load(.acquire)) return fail(diag, error.HandshakeTimeout, "E2EE handshake timed out", .{});
                 return fail(diag, error.TunnelClosed, "tunnel closed before E2EE established ({d}): {s}", .{ ws.closeCode(), "" });
             };
@@ -206,6 +209,7 @@ pub const Client = struct {
         dog.done.store(true, .release);
         dog_thread.join();
         dog_joined = true;
+        if (dog.interrupted.load(.acquire)) return fail(diag, error.Canceled, "context canceled", .{});
         if (dog.fired.load(.acquire)) return fail(diag, error.HandshakeTimeout, "E2EE handshake timed out", .{});
 
         const self = try a.create(Client);
@@ -275,6 +279,11 @@ pub const Client = struct {
 
     /// Measures the E2EE round trip in milliseconds (Go Ping).
     pub fn ping(self: *Client, timeout_ms: u64, diag: ?*Diag) !i64 {
+        return self.pingCancelable(timeout_ms, null, diag);
+    }
+
+    /// Go Ping(ctx): stops with "context canceled" once interrupt is true.
+    pub fn pingCancelable(self: *Client, timeout_ms: u64, interrupt: ?*const std.atomic.Value(bool), diag: ?*Diag) !i64 {
         if (self.closed.load(.acquire)) return fail(diag, error.TunnelClosed, "E2EE tunnel is closed", .{});
         var ts = std.Io.Clock.real.now(io()).toMilliseconds();
         self.mu.lockUncancelable(io());
@@ -306,6 +315,10 @@ pub const Client = struct {
                 _ = self.pending_pings.remove(ts);
                 return fail(diag, error.Timeout, "context deadline exceeded", .{});
             }
+            if (interrupt) |f| if (f.load(.acquire)) {
+                _ = self.pending_pings.remove(ts);
+                return fail(diag, error.Canceled, "context canceled", .{});
+            };
             self.cv.waitTimeout(io(), &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
         }
     }
@@ -529,12 +542,16 @@ pub fn cloneCredential(a: Allocator, c: relay.PeerCredential) !relay.PeerCredent
 const Watchdog = struct {
     ws: *http.WsConn,
     deadline_ms: i64,
+    interrupt: ?*const std.atomic.Value(bool) = null,
     done: std.atomic.Value(bool) = .init(false),
     fired: std.atomic.Value(bool) = .init(false),
+    interrupted: std.atomic.Value(bool) = .init(false),
 
     fn run(w: *Watchdog) void {
         while (!w.done.load(.acquire)) {
-            if (nowMs() >= w.deadline_ms) {
+            const cancel = if (w.interrupt) |f| f.load(.acquire) else false;
+            if (cancel or nowMs() >= w.deadline_ms) {
+                if (cancel) w.interrupted.store(true, .release);
                 w.fired.store(true, .release);
                 w.ws.sendClose(1000, "Handshake timeout");
                 w.ws.signalClose();

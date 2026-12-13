@@ -192,11 +192,11 @@ pub fn cmdConnect(c: *args.Call) anyerror!u8 {
 
     args.catchSignals();
     var diag: pairing.Diag = .{};
-    const cl = client_mod.Client.connect(a, cred, .{ .timeout_ms = 20_000 }, &diag) catch return c.failPlain("{s}", .{diag.text()});
+    const cl = client_mod.Client.connect(a, cred, .{ .timeout_ms = 20_000, .interrupt = &args.interrupted }, &diag) catch return c.failPlain("{s}", .{diag.text()});
     defer cl.deinit();
 
     if (do_ping or std.mem.trim(u8, listen, " \t\r\n").len == 0) {
-        const rtt = cl.ping(0, &diag) catch return c.failPlain("{s}", .{diag.text()});
+        const rtt = cl.pingCancelable(0, &args.interrupted, &diag) catch return c.failPlain("{s}", .{diag.text()});
         // Go printJSON of a map: keys in sorted order.
         const body = try std.json.Stringify.valueAlloc(a, .{
             .hostName = cl.host_name,
