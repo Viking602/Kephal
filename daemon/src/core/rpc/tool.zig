@@ -29,7 +29,34 @@ pub const methods = [_]rpc.Method{
     .{ .method = "tool.subagent_status", .handle = subagentStatus },
     .{ .method = "tool.subagent_followup", .handle = subagentFollowup },
     .{ .method = "tool.subagent_cancel", .handle = subagentCancel },
+    .{ .method = "tool.dag_node_result", .handle = dagNodeResult },
 };
+
+/// MCP tool dag_node_result (Go toolRPC "tool.dag_node_result"): the agent of a
+/// DAG node reports its selected output port(s), a summary and artifact paths.
+/// The engine binds the report to the node attempt that runs in the calling thread.
+fn dagNodeResult(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct {
+        ThreadID: []const u8 = "",
+        Ports: ?[]const []const u8 = null,
+        ports: ?[]const []const u8 = null,
+        Text: []const u8 = "",
+        summary: []const u8 = "",
+        Artifacts: ?[]const []const u8 = null,
+        artifacts: ?[]const []const u8 = null,
+    };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try requireThread(p.value.ThreadID);
+    const v = p.value;
+    return ctx.subs.dag.reportNodeResult(
+        ctx.a,
+        v.ThreadID,
+        v.Ports orelse v.ports orelse &.{},
+        if (v.Text.len > 0) v.Text else v.summary,
+        v.Artifacts orelse v.artifacts orelse &.{},
+    );
+}
 
 /// Upper limit of a blocking wait. The bridge gives these tools a longer IPC
 /// timeout than this (mcp/bridge.zig), so the daemon answers first.

@@ -83,6 +83,22 @@ pub const AgentFn = *const fn (eng: *Engine, job: *Job, req: AgentJob) AgentResu
 /// tests replace it.
 pub const NotifyFn = *const fn (eng: *Engine, gate: GateNotice) void;
 
+/// A port report that an agent node sent with the MCP tool dag_node_result
+/// (Go dagAgentRunBinding.setReport). Allocated with the engine allocator.
+pub const NodeReport = struct {
+    ports: [][]u8,
+    summary: []u8,
+
+    pub fn deinit(r: NodeReport, a: Allocator) void {
+        for (r.ports) |p| a.free(p);
+        a.free(r.ports);
+        a.free(r.summary);
+    }
+};
+
+/// Go dagNodeSummaryMaxRunes: the longest summary a node report keeps.
+pub const report_summary_max_runes: usize = 1000;
+
 pub const GateNotice = struct {
     run_id: []const u8,
     node_id: []const u8,
@@ -117,6 +133,13 @@ pub const Job = struct {
     timed_out: std.atomic.Value(bool) = .init(false),
     /// Agent turn ids, set under actor_mu, read by stop() under actor_mu.
     agent_run_id: []const u8 = "",
+    /// Thread of the agent turn (job arena), set under actor_mu. The MCP tool
+    /// dag_node_result finds the node attempt of the calling session by it.
+    agent_thread_id: []const u8 = "",
+    /// Explicit port report from dag_node_result (engine allocator), under actor_mu.
+    report: ?NodeReport = null,
+    /// Set under actor_mu when the worker took the report: later reports are refused.
+    report_closed: bool = false,
 
     /// Stop the work: kill the whole process group of a shell node; an agent
     /// worker sees the flag and cancels its turn.
@@ -520,6 +543,75 @@ pub const Engine = struct {
         self.pump(r);
     }
 
+    /// MCP tool dag_node_result (Go toolRPC "tool.dag_node_result"): record the
+    /// explicit port report of the agent node attempt that runs in `thread_id`.
+    /// Runs under actor_mu. The reply is JSON; a refused report has ok=false and
+    /// an "error" text the agent can act on (the bridge drops daemon error names).
+    pub fn reportNodeResult(self: *Engine, a: Allocator, thread_id: []const u8, ports: []const []const u8, summary: []const u8, artifacts: []const []const u8) ![]u8 {
+        const Refused = struct { ok: bool = false, @"error": []const u8 };
+        const j = self.jobForThread(thread_id) orelse
+            return std.json.Stringify.valueAlloc(a, Refused{ .@"error" = "invalid: run is not bound to an active DAG node attempt" }, .{});
+        if (j.report_closed)
+            return std.json.Stringify.valueAlloc(a, Refused{ .@"error" = "invalid: the DAG node attempt has already finished" }, .{});
+        var clean: std.ArrayList([]const u8) = .empty;
+        defer clean.deinit(a);
+        for (ports) |raw| {
+            const port = std.mem.trim(u8, raw, " \t\r\n");
+            if (port.len == 0 or sched.contains(clean.items, port)) continue;
+            try clean.append(a, port);
+        }
+        const valid = try std.mem.join(a, ", ", j.outputs);
+        defer a.free(valid);
+        if (clean.items.len == 0) {
+            const msg = try std.fmt.allocPrint(a, "invalid: ports must be a non-empty array; valid outputs: [{s}]", .{valid});
+            defer a.free(msg);
+            return std.json.Stringify.valueAlloc(a, Refused{ .@"error" = msg }, .{});
+        }
+        for (clean.items) |port| if (!sched.contains(j.outputs, port)) {
+            const msg = try std.fmt.allocPrint(a, "invalid: invalid output port \"{s}\"; valid outputs are [{s}]", .{ port, valid });
+            defer a.free(msg);
+            return std.json.Stringify.valueAlloc(a, Refused{ .@"error" = msg }, .{});
+        };
+        const kept = truncateRunes(std.mem.trim(u8, summary, " \t\r\n"), report_summary_max_runes);
+        const ea = self.allocator;
+        const owned = try ea.alloc([]u8, clean.items.len);
+        var n: usize = 0;
+        errdefer {
+            for (owned[0..n]) |p| ea.free(p);
+            ea.free(owned);
+        }
+        for (clean.items) |port| {
+            owned[n] = try ea.dupe(u8, port);
+            n += 1;
+        }
+        const sum = try ea.dupe(u8, kept);
+        if (j.report) |old| old.deinit(ea);
+        j.report = .{ .ports = owned, .summary = sum };
+        return std.json.Stringify.valueAlloc(a, .{ .ok = true, .ports = clean.items, .summary = kept, .artifacts = artifacts }, .{});
+    }
+
+    /// The live agent or judge job whose turn runs in `thread_id`. Under actor_mu.
+    fn jobForThread(self: *Engine, thread_id: []const u8) ?*Job {
+        if (thread_id.len == 0) return null;
+        var it = self.runs.valueIterator();
+        while (it.next()) |r| for (r.*.extra) |e| if (e.job) |j| {
+            if (j.exec != .agent and j.exec != .judge) continue;
+            if (std.mem.eql(u8, j.agent_thread_id, thread_id)) return j;
+        };
+        return null;
+    }
+
+    /// The worker takes the report once its turn ended; later reports are refused.
+    fn takeReport(self: *Engine, j: *Job) ?NodeReport {
+        const d = self.daemon orelse return null;
+        d.actor_mu.lockUncancelable(gio());
+        defer d.actor_mu.unlock(gio());
+        j.report_closed = true;
+        const rep = j.report;
+        j.report = null;
+        return rep;
+    }
+
     /// Remove a run and its files. A live run is stopped first.
     pub fn delete(self: *Engine, id: []const u8) !void {
         const a = self.allocator;
@@ -860,7 +952,7 @@ fn buildPrompt(a: Allocator, r: *Run, i: usize) ![]const u8 {
     };
     const outs = r.g.outputs[i];
     if (outs.len > 1 or r.g.exec[i] == .judge) {
-        try out.appendSlice(a, "\nEnd your reply with one last line of JSON: {\"port\":\"<port>\",\"summary\":\"<one sentence>\"}. Valid ports:");
+        try out.appendSlice(a, "\nReport the result with the dag_node_result MCP tool (ports, summary), or end your reply with one last line of JSON: {\"port\":\"<port>\",\"summary\":\"<one sentence>\"}. Valid ports:");
         for (outs) |o| try out.print(a, " {s}", .{o});
         try out.append(a, '\n');
     }
@@ -881,6 +973,18 @@ pub fn lastLinePort(a: Allocator, text: []const u8) ?struct { port: []const u8, 
         return .{ .port = port, .summary = p.summary };
     }
     return null;
+}
+
+/// The first `max` code points of `s` (whole UTF-8 sequences only).
+fn truncateRunes(s: []const u8, max: usize) []const u8 {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (count += 1) {
+        if (count == max) return s[0..i];
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        i = @min(s.len, i + n);
+    }
+    return s;
 }
 
 fn tail(text: []const u8, max: usize) []const u8 {
@@ -913,6 +1017,8 @@ fn workerMain(j: *Job) void {
         .shell => runShell(j),
         .agent, .judge => blk: {
             const res = eng.agent_fn(eng, j, j.agent.?);
+            const report = eng.takeReport(j);
+            defer if (report) |rep| rep.deinit(eng.allocator);
             const ja = j.arena.allocator();
             defer {
                 eng.allocator.free(res.text);
@@ -927,6 +1033,14 @@ fn workerMain(j: *Job) void {
             if (res.auth_lost) break :blk .{ .interrupted = .{ .code = "auth_expired", .msg = err } };
             if (!res.ok) break :blk .{ .failed = if (err.len > 0) err else "agent turn failed" };
             const text = ja.dupe(u8, res.text) catch "";
+            // 1. An explicit dag_node_result report wins (Go dagAgentRunner.Run).
+            // The scheduler routes one port, so the first reported port selects.
+            if (report) |rep| {
+                const port = ja.dupe(u8, rep.ports[0]) catch "";
+                const summary = if (rep.summary.len > 0) ja.dupe(u8, rep.summary) catch "" else tail(text, summary_max);
+                break :blk .{ .ok = .{ .port = port, .summary = summary } };
+            }
+            // 2. The last line of the reply as JSON.
             if (lastLinePort(ja, text)) |p| {
                 if (j.outputs.len > 0 and !sched.contains(j.outputs, p.port)) break :blk .{ .failed = std.fmt.allocPrint(ja, "selected undeclared port \"{s}\"", .{p.port}) catch "undeclared port" };
                 break :blk .{ .ok = .{ .port = p.port, .summary = if (p.summary.len > 0) p.summary else tail(text, summary_max) } };
@@ -1125,10 +1239,13 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
     const tparams = std.json.Stringify.valueAlloc(a, .{ .ProjectID = project, .Title = req.title, .Runtime = req.runtime, .Model = req.model, .Effort = req.effort }, .{}) catch |e| return errRes(a, "params", e);
     defer a.free(tparams);
     const thread_id = rpcId(a, d, "thread.create", tparams) catch |e| return errRes(a, "thread.create", e);
+    // The job arena copy outlives res.thread_id, which workerMain frees before onJobDone.
+    const bound_thread = job.arena.allocator().dupe(u8, thread_id) catch "";
     {
         d.actor_mu.lockUncancelable(io);
         defer d.actor_mu.unlock(io);
         markThreadRole(eng, thread_id);
+        job.agent_thread_id = bound_thread;
     }
     const sparams = std.json.Stringify.valueAlloc(a, .{ .ThreadID = thread_id, .Text = req.prompt }, .{}) catch |e| {
         a.free(thread_id);
@@ -1173,10 +1290,15 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
         var state_buf: [32]u8 = undefined;
         var state: []const u8 = "";
         var detail: []u8 = &.{};
+        // Go waitForDomainRunTerminal: a run row that cannot be read ends the wait
+        // with an error instead of polling forever.
+        var lost = false;
         {
             d.actor_mu.lockUncancelable(io);
             defer d.actor_mu.unlock(io);
-            if (d.store.getRunJsonAlloc(run_id) catch null) |raw| {
+            const row = d.store.getRunJsonAlloc(run_id) catch null;
+            if (row == null) lost = true;
+            if (row) |raw| {
                 defer d.store.allocator.free(raw);
                 if (std.json.parseFromSlice(RunState, a, raw, parse_opts)) |p| {
                     defer p.deinit();
@@ -1187,8 +1309,14 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
                 } else |_| {}
             }
         }
+        if (lost) {
+            res.err = std.fmt.allocPrint(a, "agent run {s} could not be read from the store", .{run_id}) catch &.{};
+            return res;
+        }
+        // Terminal states match Go waitForDomainRunTerminal, including needs_reconcile.
         const done = std.mem.eql(u8, state, "completed") or std.mem.eql(u8, state, "failed") or
-            std.mem.eql(u8, state, "cancelled") or std.mem.eql(u8, state, "interrupted");
+            std.mem.eql(u8, state, "cancelled") or std.mem.eql(u8, state, "interrupted") or
+            std.mem.eql(u8, state, "needs_reconcile");
         if (!done) {
             a.free(detail);
             io.sleep(.fromMilliseconds(250), .awake) catch {};
@@ -1199,6 +1327,10 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
             res.ok = true;
             res.text = finalAssistantText(eng, thread_id, run_id) catch &.{};
         } else {
+            if (detail.len == 0) {
+                a.free(detail);
+                detail = std.fmt.allocPrint(a, "agent run {s} ended with state {s}", .{ run_id, state }) catch &.{};
+            }
             res.err = detail;
             res.cancelled = cancel_sent and job.cancel.load(.seq_cst);
             if (cancel_sent and !res.cancelled) {

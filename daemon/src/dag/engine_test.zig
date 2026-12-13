@@ -436,6 +436,66 @@ fn fakeTurn(_: ?*anyopaque, d: *actor.Daemon, spec: *@import("../runtime/executo
     d.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
 }
 
+var report_reply: [512]u8 = undefined;
+var report_reply_len: usize = 0;
+
+/// An agent turn that reports its port with the MCP tool dag_node_result (the
+/// bridge argument shape) and then answers without a JSON port line.
+fn reportingTurn(_: ?*anyopaque, d: *actor.Daemon, spec: *@import("../runtime/executor.zig").LiveTurnSpec) void {
+    defer {
+        spec.deinit(d.allocator);
+        d.allocator.destroy(spec);
+        _ = d.active_runs.fetchSub(1, .acq_rel);
+    }
+    // An undeclared port is refused; the valid report after it is kept.
+    const bad = std.fmt.allocPrint(a, "{{\"Token\":\"t\",\"ThreadID\":\"{s}\",\"ports\":[\"nope\"],\"summary\":\"x\"}}", .{spec.thread_id}) catch return;
+    defer a.free(bad);
+    if (d.dispatchRpc("tool.dag_node_result", "", bad, false)) |res| {
+        defer res.deinit(d.allocator);
+        report_reply_len = @min(res.body.len, report_reply.len);
+        @memcpy(report_reply[0..report_reply_len], res.body[0..report_reply_len]);
+    } else |_| {}
+    const good = std.fmt.allocPrint(a, "{{\"Token\":\"t\",\"ThreadID\":\"{s}\",\"ports\":[\"fail\"],\"summary\":\"tests are red\"}}", .{spec.thread_id}) catch return;
+    defer a.free(good);
+    if (d.dispatchRpc("tool.dag_node_result", "", good, false)) |res| res.deinit(d.allocator) else |_| {}
+    {
+        d.actor_mu.lockUncancelable(io());
+        defer d.actor_mu.unlock(io());
+        const body = std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"ThreadID\":\"{s}\",\"Kind\":\"agent\",\"State\":\"completed\",\"Detail\":\"\",\"Epoch\":{d}}}", .{ spec.run_id, spec.thread_id, spec.epoch }) catch return;
+        defer a.free(body);
+        d.store.updateRunJson(spec.run_id, "completed", body) catch {};
+    }
+    d.finishThreadLeaseAndDrain(spec.thread_id, spec.run_id, spec.epoch);
+}
+
+test "dag: an agent node reports its port with dag_node_result" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    report_reply_len = 0;
+    e.d.turn_runner_hook = reportingTurn;
+    try e.saveWorkflow(
+        \\{"id":"reported","nodes":[{"id":"check","kind":"agent","runner":"codex","prompt":"check it","outputs":["pass","fail"]}],"edges":[]}
+    );
+    const s0 = try e.start("reported");
+    defer s0.deinit();
+    const s1 = try e.wait(s0.run().id, 30);
+    defer s1.deinit();
+    try std.testing.expectEqualStrings("completed", s1.run().state);
+    try std.testing.expectEqualStrings("[\"fail\"]", s1.node("check").last_ports_json);
+    try std.testing.expectEqualStrings("tests are red", s1.node("check").last_summary);
+    const reply = report_reply[0..report_reply_len];
+    try std.testing.expect(std.mem.indexOf(u8, reply, "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "invalid output port") != null);
+    // Outside a DAG node attempt the tool is refused.
+    const out = try e.call("tool.dag_node_result", "{\"ThreadID\":\"th\",\"ports\":[\"pass\"]}");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "not bound") != null);
+}
+
 test "dag: an agent node that loses its login parks the run; resume continues" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
