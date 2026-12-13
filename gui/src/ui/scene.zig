@@ -1664,10 +1664,10 @@ test "rectangular clip chains use scissors and uniform opaque backgrounds need n
 }
 
 fn expectWholePixels(s: *Scene, r: *R, reference: *R) !void {
-    return compareWholePixels(s, r, reference, false);
+    return compareWholePixels(s, r, reference, null);
 }
 
-fn compareWholePixels(s: *Scene, r: *R, reference: *R, comptime moving_menu: bool) !void {
+fn compareWholePixels(s: *Scene, r: *R, reference: *R, comptime lens: ?[4]usize) !void {
     const stride = @as(usize, s.width) * 4;
     const pixels = try std.testing.allocator.alloc(u8, stride * s.height);
     defer std.testing.allocator.free(pixels);
@@ -1677,21 +1677,29 @@ fn compareWholePixels(s: *Scene, r: *R, reference: *R, comptime moving_menu: boo
     try reference.begin();
     try s.renderWhole(reference, false);
     try reference.readback(expected, stride);
-    if (moving_menu and @import("builtin").os.tag == .macos) {
-        // MoltenVK rounds a fractional glass edge differently when it is
-        // composited over a cached texture. Keep alpha exact and allow a
-        // single quantization step on at most 0.1% of the frame's channels.
-        var rounded: usize = 0;
-        for (expected, pixels, 0..) |want, got, i| {
-            if (want == got) continue;
-            if (i % 4 == 3 or @abs(@as(i16, want) - got) > 1)
-                return std.testing.expectEqualSlices(u8, expected, pixels);
-            rounded += 1;
-        }
-        try std.testing.expect(rounded <= pixels.len / 1000);
-        return;
-    }
+    if (lens != null and @import("builtin").os.tag == .macos)
+        return expectGlassPixels(expected, pixels, stride, lens.?);
     try std.testing.expectEqualSlices(u8, expected, pixels);
+}
+
+/// MoltenVK and D3D11 can round a filtered glass sample one level apart
+/// between cached and whole draws. Require exact alpha and exact pixels
+/// outside the lens, and limit rounding to 0.1% of all frame channels.
+pub fn expectGlassPixels(expected: []const u8, pixels: []const u8, stride: usize, lens: [4]usize) !void {
+    try std.testing.expectEqual(expected.len, pixels.len);
+    var rounded: usize = 0;
+    for (expected, pixels, 0..) |want, got, i| {
+        if (want == got) continue;
+        const x = i % stride / 4;
+        const y = i / stride;
+        const inside = x >= lens[0] and x < lens[0] + lens[2] and y >= lens[1] and y < lens[1] + lens[3];
+        if (!inside or i % 4 == 3 or @abs(@as(i16, want) - got) > 1) {
+            std.debug.print("Unexpected pixel at ({d}, {d}), channel {d}\n", .{ x, y, i % 4 });
+            return std.testing.expectEqual(want, got);
+        }
+        rounded += 1;
+    }
+    try std.testing.expect(rounded <= pixels.len / 1000);
 }
 
 test "foreground restores translucent pixels in place across disjoint changes and empty lists" {
@@ -1939,7 +1947,8 @@ test "a moving menu blurs its underlay once, refreshing only when pixels behind 
         } else {
             try std.testing.expectEqual(@as(u32, 0), r.stats.blur_passes);
         }
-        try compareWholePixels(&s, r, reference, true);
+        // Include the menu's six-pixel travel envelope.
+        try compareWholePixels(&s, r, reference, .{ 128, 36, 170, 239 });
     }
 }
 

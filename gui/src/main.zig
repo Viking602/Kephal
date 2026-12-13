@@ -996,7 +996,7 @@ test "Windows wheel frames with changing glass present directly and restore the 
             try r.begin();
             try s.renderWhole(r, false);
             try r.readback(reference, stride);
-            try std.testing.expectEqualSlices(u8, reference, pixels);
+            try kit.scene.expectGlassPixels(reference, pixels, stride, .{ 136, 393, 662, 132 });
         }
         if (j == 19) r.backend.target.stale = true;
     }
@@ -1169,7 +1169,7 @@ test "Windows session animation with live composer glass presents directly and m
             try r.begin();
             try s.renderWhole(r, false);
             try r.readback(reference, stride);
-            try std.testing.expectEqualSlices(u8, reference, pixels);
+            try kit.scene.expectGlassPixels(reference, pixels, stride, .{ 220, 340, 362, 92 });
         }
     }
     try std.testing.expect(direct > 0);
