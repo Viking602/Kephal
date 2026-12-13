@@ -262,7 +262,7 @@ pub const Daemon = struct {
         return rb.buf.toOwnedSlice(a);
     }
 
-    fn saveProbeMapJson(a: Allocator, dir: []const u8, probe_map_json: []const u8) void {
+    pub fn saveProbeMapJson(a: Allocator, dir: []const u8, probe_map_json: []const u8) void {
         if (dir.len == 0 or std.mem.eql(u8, dir, ":memory:")) return;
         const parsed = std.json.parseFromSlice(std.json.Value, a, probe_map_json, .{}) catch return;
         defer parsed.deinit();
@@ -1741,7 +1741,7 @@ pub const Daemon = struct {
         return self.allocator.dupe(u8, self.settings_json);
     }
 
-    fn resolveRuntimeExeForAuthAlloc(self: *Daemon, runtime_id: []const u8) ![]u8 {
+    pub fn resolveRuntimeExeForAuthAlloc(self: *Daemon, runtime_id: []const u8) ![]u8 {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         var settings_snap: []u8 = &.{};
