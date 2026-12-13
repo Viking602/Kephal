@@ -10,6 +10,9 @@ const builtin = @import("builtin");
 const shared = @import("shared");
 const c_libs = @import("../c_libs.zig");
 const http = @import("../net/http.zig");
+const remote = @import("remote_client.zig");
+const client_mod = @import("client.zig");
+const pairing_mod = @import("pairing.zig");
 const Allocator = std.mem.Allocator;
 
 const P256 = std.crypto.ecc.P256;
@@ -746,6 +749,13 @@ fn jsonObjBool(obj: std.json.ObjectMap, key: []const u8, fallback: bool) bool {
     return if (v == .bool) v.bool else fallback;
 }
 
+/// Replaces an owned string field with a copy of value (keeps the old value when out of memory).
+fn replaceStr(a: Allocator, field: *[]u8, value: []const u8) void {
+    const copy = dupeOrEmpty(a, value) catch return;
+    if (field.len > 0) a.free(field.*);
+    field.* = copy;
+}
+
 fn dupeOrEmpty(a: Allocator, s: []const u8) ![]u8 {
     return if (s.len > 0) try a.dupe(u8, s) else &.{};
 }
@@ -811,6 +821,8 @@ pub const RelayManager = struct {
     client_error: []u8 = &.{},
     stopping: std.atomic.Value(bool) = .init(false),
     worker_thread: ?std.Thread = null,
+    /// The E2EE tunnel to the connected remote host (relay.client.connect / relay.client.rpc).
+    link: remote.RemoteLink = undefined,
 
     pub fn init(a: Allocator, data_dir: []const u8, settings_wrapper_json: []const u8) !*RelayManager {
         const self = try a.create(RelayManager);
@@ -822,6 +834,7 @@ pub const RelayManager = struct {
             .allocator = a,
             .data_dir = dir_copy,
             .cfg = cfg,
+            .link = remote.RemoteLink.init(a),
         };
         if (!self.isInMemory()) {
             self.loadHostFileLocked();
@@ -850,6 +863,7 @@ pub const RelayManager = struct {
         self.mu.unlock(io);
 
         if (th) |t| t.join();
+        self.link.deinit();
 
         self.cfg.deinit(a);
         self.host_state.deinit(a);
@@ -1702,24 +1716,79 @@ pub const RelayManager = struct {
         if (host_id.len == 0) return error.InvalidParams;
 
         self.mu.lockUncancelable(io);
-        var found = false;
+        var cred: ?PeerCredential = null;
         for (self.client_state.hosts.items) |rec| {
             if (std.mem.eql(u8, rec.id, host_id)) {
-                found = true;
+                cred = client_mod.cloneCredential(self.allocator, rec.credential) catch {
+                    self.mu.unlock(io);
+                    return error.OutOfMemory;
+                };
                 break;
             }
         }
-        if (!found) {
+        if (cred == null) {
             self.setClientErrorLocked("saved remote host not found");
-        } else {
-            self.setClientErrorLocked("remote host is not reachable over relay");
+            self.mu.unlock(io);
+            return self.statusJsonAlloc(a);
         }
+        self.client_connected = false;
+        self.client_rtt_ms = 0;
+        self.setClientErrorLocked("");
+        self.mu.unlock(io);
+        defer cred.?.deinit(self.allocator);
+
+        // Connect outside the manager mutex: the E2EE handshake can take up to 20 s.
+        var diag: pairing_mod.Diag = .{};
+        var info = self.link.connect(cred.?, &diag) catch {
+            self.mu.lockUncancelable(io);
+            self.setClientErrorLocked(if (diag.len > 0) diag.text() else "remote host is not reachable over relay");
+            self.mu.unlock(io);
+            return self.statusJsonAlloc(a);
+        };
+        defer info.deinit(self.allocator);
+        const now = pairing_mod.nowRfc3339NanoAlloc(self.allocator) catch "";
+        defer if (now.len > 0) self.allocator.free(now);
+
+        self.mu.lockUncancelable(io);
+        replaceStr(self.allocator, &self.client_host_id, host_id);
+        replaceStr(self.allocator, &self.client_host_name, info.host_name);
+        replaceStr(self.allocator, &self.client_relay_url, cred.?.relay_url);
+        replaceStr(self.allocator, &self.client_peer_id, info.peer_id);
+        replaceStr(self.allocator, &self.client_sas, &info.sas);
+        self.client_rtt_ms = info.rtt_ms;
+        self.client_connected = true;
+        self.setClientErrorLocked("");
+        for (self.client_state.hosts.items) |*rec| {
+            if (!std.mem.eql(u8, rec.id, host_id)) continue;
+            replaceStr(self.allocator, &rec.last_connected_at, now);
+            if (info.host_name.len > 0) replaceStr(self.allocator, &rec.credential.host_name, info.host_name);
+        }
+        self.saveClientFileLocked();
         self.mu.unlock(io);
         return self.statusJsonAlloc(a);
     }
 
+    /// Forwards a Kephal RPC to the connected remote host (Go clientCallRPC).
+    /// Params: {"method", "command_id", "params"}; returns the remote result JSON.
+    pub fn clientRpcAlloc(self: *RelayManager, a: Allocator, params_json: []const u8) ![]u8 {
+        const trimmed = std.mem.trim(u8, params_json, " \t\r\n");
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, if (trimmed.len > 0 and trimmed[0] == '{') trimmed else "{}", .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidParams;
+        const method = std.mem.trim(u8, jsonObjStr(parsed.value.object, "method"), " \t\r\n");
+        if (method.len == 0) return error.InvalidParams;
+        const params: []u8 = if (parsed.value.object.get("params")) |pv| try std.json.Stringify.valueAlloc(a, pv, .{}) else &.{};
+        defer if (params.len > 0) a.free(params);
+        var diag: pairing_mod.Diag = .{};
+        return self.link.rpcAlloc(a, method, jsonObjStr(parsed.value.object, "command_id"), params, remote.rpc_timeout_ms, &diag) catch |err| {
+            std.log.debug("relay.client.rpc {s}: {s}", .{ method, diag.text() });
+            return err;
+        };
+    }
+
     pub fn clientDisconnectAlloc(self: *RelayManager, a: Allocator) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
+        self.link.disconnect();
         self.mu.lockUncancelable(io);
         self.client_connected = false;
         self.client_rtt_ms = 0;
@@ -1748,11 +1817,13 @@ pub const RelayManager = struct {
             }
             i += 1;
         }
-        if (self.client_connected and std.mem.eql(u8, self.client_host_id, host_id)) {
+        const drop = self.client_connected and std.mem.eql(u8, self.client_host_id, host_id);
+        if (drop) {
             self.client_connected = false;
             self.client_rtt_ms = 0;
         }
         self.mu.unlock(io);
+        if (drop) self.link.disconnect();
         return self.statusJsonAlloc(a);
     }
 
@@ -1827,7 +1898,7 @@ pub const RelayManager = struct {
         try rb.fieldKey(a, &f, "client");
         var fcl = true;
         try rb.beginObject(a);
-        try rb.fieldBool(a, &fcl, "connected", self.client_connected);
+        try rb.fieldBool(a, &fcl, "connected", self.client_connected and self.link.isConnected());
         try rb.fieldString(a, &fcl, "host_id", self.client_host_id);
         try rb.fieldString(a, &fcl, "host_name", self.client_host_name);
         try rb.fieldString(a, &fcl, "relay_url", self.client_relay_url);
@@ -1927,4 +1998,5 @@ test {
     _ = @import("host.zig");
     _ = @import("client.zig");
     _ = @import("wire_test.zig");
+    _ = @import("remote_client.zig");
 }

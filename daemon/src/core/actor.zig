@@ -1979,6 +1979,9 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "relay.status") or std.mem.eql(u8, method, "relay.client.ping")) {
             return .{ .codec = .json, .body = try self.relay_mgr.statusJsonAlloc(a) };
         }
+        // The remote-host tunnel has its own locks; connect (20 s) and rpc (35 s) must not hold the actor.
+        if (std.mem.eql(u8, method, "relay.client.connect")) return .{ .codec = .json, .body = try self.relay_mgr.clientConnectAlloc(a, params_json) };
+        if (std.mem.eql(u8, method, "relay.client.rpc")) return .{ .codec = .json, .body = try self.relay_mgr.clientRpcAlloc(a, params_json) };
         if (std.mem.eql(u8, method, "runtime.install.status")) {
             return .{ .codec = .json, .body = try self.install_mgr.statusJsonAlloc(a) };
         }
@@ -3698,9 +3701,6 @@ pub const Daemon = struct {
         }
         if (std.mem.eql(u8, method, "relay.client.pair")) {
             return .{ .codec = .json, .body = try self.relay_mgr.clientPairAlloc(a, params_json) };
-        }
-        if (std.mem.eql(u8, method, "relay.client.connect")) {
-            return .{ .codec = .json, .body = try self.relay_mgr.clientConnectAlloc(a, params_json) };
         }
         if (std.mem.eql(u8, method, "relay.client.disconnect")) {
             return .{ .codec = .json, .body = try self.relay_mgr.clientDisconnectAlloc(a) };

@@ -147,7 +147,7 @@ test "e2e: relay host, connect and ctl usage errors and exit codes" {
     var ctl = try env.run(&.{ "relay", "ctl", "--command-id", "c-1", "ping" }, null);
     defer ctl.deinit(a);
     try std.testing.expectEqual(@as(?u8, 1), ctl.code);
-    try std.testing.expect(std.mem.startsWith(u8, ctl.stderr, "relay.client.rpc: "));
+    try std.testing.expectEqualStrings("relay.client.rpc: RelayClientNotConnected\n", ctl.stderr);
 }
 
 test "e2e: relay host pairs a device, relay connect pings it, SIGTERM exits 0" {
