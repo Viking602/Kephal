@@ -5,8 +5,8 @@
 //! Differences from Go:
 //! - Compaction and archives keep entries verbatim (lossless). The Zig readers do not
 //!   hydrate stripped tool output.
-//! - Native cache GC is not run. Zig resumes a conversation only through the bound
-//!   native session (except AGY), so evicting it would drop the agent context.
+//! - Native cache GC lives in runtime/native_cache.zig; core/rpc/storage.zig runs it
+//!   after this pass and fills native_sessions_evicted and native_cache_freed_bytes.
 const std = @import("std");
 const c_libs = @import("../c_libs.zig");
 const sqlite = c_libs.sqlite;
@@ -74,7 +74,8 @@ pub const Result = struct {
 
     pub fn changedAnything(self: Result) bool {
         return self.db.pruned_events > 0 or self.db.pruned_commands > 0 or self.db.pruned_snapshot_artifacts > 0 or
-            self.db.compacted_runs > 0 or self.artifacts_deleted > 0 or self.auto_archived_threads > 0;
+            self.db.compacted_runs > 0 or self.artifacts_deleted > 0 or self.auto_archived_threads > 0 or
+            self.native_sessions_evicted > 0;
     }
 };
 

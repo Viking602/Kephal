@@ -3597,12 +3597,15 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         defer a.free(exe);
 
         // A branch opens a new runtime session; its first prompt carries the copied history.
+        // A thread whose native session was evicted gets a checkpoint plus history.
         var user_prompt: ?[]u8 = null;
-        if (contextPlan(rt, spec.provider_id, spec.branch) == .prompt_handoff) {
-            if (buildSessionHandoffPromptAlloc(a, daemon, spec, spec.prompt) catch null) |hp| {
-                user_prompt = spec.prompt;
-                spec.prompt = hp;
-            }
+        const handoff_prompt = if (contextPlan(rt, spec.provider_id, spec.branch) == .prompt_handoff)
+            buildSessionHandoffPromptAlloc(a, daemon, spec, spec.prompt) catch null
+        else
+            @import("native_cache.zig").resumePromptAlloc(a, daemon, spec) catch null;
+        if (handoff_prompt) |hp| {
+            user_prompt = spec.prompt;
+            spec.prompt = hp;
         }
         defer if (user_prompt) |up| {
             a.free(spec.prompt);
