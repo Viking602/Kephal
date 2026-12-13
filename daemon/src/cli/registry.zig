@@ -28,6 +28,7 @@ pub const Command = struct { command: []const u8, run: *const fn (ctx: *const Ct
 /// Add one line per new command file.
 const files = .{
     @import("ping.zig"),
+    @import("hook_shim.zig"),
     @import("ctl.zig"),
     @import("relay.zig"),
     @import("history.zig"),
