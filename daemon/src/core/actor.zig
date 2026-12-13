@@ -1492,7 +1492,7 @@ pub const Daemon = struct {
                 return .{ .codec = .json, .body = orig_thread_json };
             }
         else if (!std.mem.eql(u8, self.data_dir, ":memory:"))
-            title_gen.runEphemeralTitleTurnAlloc(a, probe_copy, target.runtime, target.model, worktree_copy, built_prompt) catch {
+            title_gen.runEphemeralTitleTurnAlloc(a, probe_copy, target.runtime, target.model, worktree_copy, built_prompt, self.data_dir) catch {
                 return .{ .codec = .json, .body = orig_thread_json };
             }
         else

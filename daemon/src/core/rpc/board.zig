@@ -423,6 +423,7 @@ fn generate(ctx: *const rpc.Ctx) anyerror![]u8 {
     const output = title_gen.runEphemeralTurnAlloc(ar, probe_json, runtime, model, cwd, prompt, .{
         .timeout_ms = generate_timeout_ms,
         .instructions = planner_instructions,
+        .data_dir = d.data_dir,
     }) catch |err| {
         std.log.warn("board.generate: planner turn on {s} failed: {s}", .{ runtime, @errorName(err) });
         return err;
