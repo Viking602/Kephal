@@ -339,6 +339,7 @@ test {
     _ = mcp_bridge;
     _ = cli;
     _ = @import("core/rpc/registry.zig");
+    _ = @import("core/rpc/terminal_panes_e2e_tests.zig");
     _ = @import("mcp/tools/registry.zig");
     _ = runtime.core;
     _ = runtime.codex;
