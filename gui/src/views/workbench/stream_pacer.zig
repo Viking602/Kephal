@@ -327,7 +327,11 @@ pub const StreamPacer = struct {
         p.reveal.prune(now);
         p.live_seen = p.live_seen or arriving or streaming;
         const split_rune = p.shown < limit and src[p.shown] & 0xc0 == 0x80;
-        if (snap or !p.live_seen or (p.pacing and dt >= 1.5) or p.shown > limit or split_rune) {
+        // Snap immediately after a background/minimized pause (`dt >= 1.5s`) even if the
+        // previous chunk had already caught up (`!p.pacing`), so returning to foreground
+        // never replays stale backlog across multiple messages or shifts layout.
+        const stalled = dt >= 1.5 and (p.pacing or !streaming or (p.last_at != null and limit > p.shown + 160));
+        if (snap or !p.live_seen or stalled or p.shown > limit or split_rune) {
             p.* = .{ .live_seen = p.live_seen, .shown = limit, .last_at = now, .revision = p.revision, .safe_end = p.safe_end };
             return;
         }
@@ -425,6 +429,15 @@ test "liquid pacing seeds history, coalesces high refresh ink, and snaps after a
     try std.testing.expect(!reduced.active(0));
     reduced.step(0.1, partial, 2, false, false, true);
     try std.testing.expectEqual(partial.len, reduced.shown);
+    // Returning from background after a pause snaps finished/accumulated text even if !pacing.
+    var bg: StreamPacer = .{};
+    bg.step(0, part, 1, true, true, false);
+    bg.step(0.5, part, 1, true, false, false);
+    bg.shown = part.len;
+    bg.pacing = false;
+    bg.step(3.0, text, 2, false, false, false);
+    try std.testing.expectEqual(text.len, bg.shown);
+    try std.testing.expect(!bg.active(3.0));
 }
 
 test "ink ages from birth of the first contiguous chunk at 500 Hz" {

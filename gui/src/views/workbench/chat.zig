@@ -2690,8 +2690,9 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
             p.carry = 0;
         }
     }
+    const is_superseded = !g.live and s.segments.items.len > 0 and g.key != s.segments.items[s.segments.items.len - 1].key;
     const arrived = if (s.arrival_times.get(g.key)) |at| f.c.now - at < 1.5 else false;
-    p.step(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f));
+    p.step(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded);
     p.stepped_serial = f.c.serial;
     return p;
 }
