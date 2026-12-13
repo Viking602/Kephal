@@ -336,6 +336,36 @@ test "bound Tern, GitHub issue and media permission controls enqueue the daemon 
     _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 204, .allow = true, .persist = false });
 }
 
+test "GitHub issue detail survives a list refresh and an earlier issue reply" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p", "t");
+    d.bind(null);
+    d.pane.git.hub_tab = .issues;
+    const list =
+        \\{"Issues":[{"Number":17,"Title":"Issue"},{"Number":16,"Title":"Previous"}]}
+    ;
+    try reply(&d, 1, "github.issue.list", "{}", list);
+    d.pane.git.selected_item = .{ .kind = .issues, .number = 17 };
+    try data.gitHubDetail(&d, d.pane.git.selected_item.?);
+    const ticket = try expectRequest(&d, "github.issue.detail", .{ .ProjectID = "p", .ThreadID = "t", .Number = 17 });
+    try reply(&d, ticket, "github.issue.detail", "{}",
+        \\{"Number":17,"Body":"Description","Comments":[{"Author":"user","Body":"Reply"}]}
+    );
+    try reply(&d, 3, "github.issue.list", "{}", list);
+    try reply(&d, 2, "github.issue.detail", "{}",
+        \\{"Number":16,"Body":"Stale"}
+    );
+    const issue = d.pane.git.issues[0];
+    try t.expectEqualStrings("Description", issue.body);
+    try t.expectEqual(@as(usize, 1), issue.comments.len);
+    try t.expectEqualStrings("user", issue.comments[0].author);
+    try t.expectEqualStrings("Reply", issue.comments[0].body);
+    try t.expectEqualStrings("", d.pane.git.issues[1].body);
+}
+
 // Feed a daemon response through the same two consumers used by the UI thread.
 fn reply(d: *D, ticket: u64, method: []const u8, params: []const u8, result: []const u8) !void {
     const framing = root.app.ipc_client.framing;
@@ -1870,8 +1900,16 @@ test "slot arenas commit before follow-up RPCs or browser surface open so failur
     );
     d.pane.git.selected_item = .{ .kind = .pull_requests, .number = 2 };
     try reply(d, 16, "github.pr.detail", "{}",
-        \\{"Number":2,"Body":"Body two","Comments":[{"Author":"y","Body":"c2"}],"Checks":[{"Name":"ci","Status":"COMPLETED","Conclusion":"SUCCESS"}]}
+        \\{"Number":2,"Body":"Body two","Comments":[{"Author":"y","Body":"c2"}],"Checks":[{"Name":"ci","Status":"COMPLETED","Conclusion":"NEUTRAL"}]}
     );
+    // A late reply must not invalidate the check and comment slices of PR #2.
+    try reply(d, 15, "github.pr.detail", "{}",
+        \\{"Number":1,"Body":"Stale"}
+    );
+    try t.expectEqual(@as(i64, 2), d.catalog.pr_detail.?.Number);
+    try t.expectEqualStrings("ci", d.pane.git.checks[0].title);
+    try t.expect(d.pane.git.checks[0].status == .passed);
+    try t.expectEqualStrings("c2", d.pane.git.pull_requests[1].comments[0].body);
     try t.expectEqualStrings("", d.pane.git.pull_requests[0].body);
     try t.expectEqual(@as(usize, 0), d.pane.git.pull_requests[0].comments.len);
     try t.expectEqualStrings("Body two", d.pane.git.pull_requests[1].body);

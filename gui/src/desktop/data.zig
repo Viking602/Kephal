@@ -778,6 +778,17 @@ pub fn gitHubDetail(d: *D, item: root.workspace.git_github.ItemKey) !void {
     if (d.worker == null or item.kind == .checks) return;
     try d.rpc(if (item.kind == .issues) "github.issue.detail" else "github.pr.detail", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Number = item.number });
 }
+
+fn setGitHubConversation(a: std.mem.Allocator, items: []const root.workspace.git_github.Item, number: i64, body: Str, source: []const p.GitHubComment) !void {
+    const comments = try a.alloc(root.workspace.git_github.Comment, source.len);
+    for (comments, source) |*dst, row| dst.* = .{ .author = row.Author, .body = row.Body };
+    // Drop every reference to the previous detail arena before replacing it.
+    for (@constCast(items)) |*item| {
+        item.body = if (item.number == number) body else "";
+        item.comments = if (item.number == number) comments else &.{};
+    }
+}
+
 pub const surfaceAction = browser.action;
 fn subscribeTerminal(d: *D) !void {
     const json = if (d.terminal_is_cli)
@@ -2130,60 +2141,47 @@ fn consume(d: *D, node: *const Item) !void {
                 .is_current_branch = row.IsCurrentBranch,
                 .labels = row.Labels orelse &.{},
             };
-            if (prs) d.pane.git.pull_requests = items else d.pane.git.issues = items;
+            // A background list refresh can finish after the detail request. The
+            // open item's body and comments belong to a separate detail arena.
+            const list = if (prs) &d.pane.git.pull_requests else &d.pane.git.issues;
+            if (d.pane.git.selected_item) |selected| {
+                const kind: root.workspace.git_github.HubTab = if (prs) .pull_requests else .issues;
+                if (selected.kind == kind) for (list.*) |old| {
+                    if (old.number != selected.number) continue;
+                    for (items) |*item| if (item.number == selected.number) {
+                        item.body = old.body;
+                        item.comments = old.comments;
+                        break;
+                    };
+                    break;
+                };
+            }
+            list.* = items;
             break :out if (prs) .prs else .issues;
         }
         if (same(method, "github.pr.detail") or same(method, "github.issue.detail")) {
-            const prs = same(method, "github.pr.detail");
-            if (prs) {
+            const selected = d.pane.git.selected_item orelse return;
+            if (same(method, "github.pr.detail")) {
+                if (selected.kind != .pull_requests) return;
                 const full = try parse(p.GitHubPRDetail, a, bytes);
-                const selected = d.pane.git.selected_item;
-                const matched = selected != null and selected.?.number == full.Number and selected.?.kind == .pull_requests;
-                var comments: []const root.workspace.git_github.Comment = &.{};
-                var projected: []const root.workspace.git_github.Item = &.{};
-                if (matched) {
-                    const source = full.Comments orelse &.{};
-                    const cm = try a.alloc(root.workspace.git_github.Comment, source.len);
-                    for (cm, source) |*dst, row| dst.* = .{ .author = row.Author, .body = row.Body };
-                    comments = cm;
-                    const checks = full.Checks orelse &.{};
-                    const prj = try a.alloc(root.workspace.git_github.Item, checks.len);
-                    for (prj, checks, 0..) |*dst, row, i| dst.* = .{ .number = @intCast(i + 1), .title = row.Name, .body = row.Summary, .status = if (same(row.Conclusion, "SUCCESS")) .passed else if (same(row.Status, "COMPLETED")) .failed else .running };
-                    projected = prj;
-                }
-                // Clear detail slices on all PRs before replacing Slot.pr_detail so
-                // previously selected items never retain pointers to the freed arena.
-                for (@constCast(d.pane.git.pull_requests)) |*item| {
-                    item.body = "";
-                    item.comments = &.{};
-                }
+                if (selected.number != full.Number) return;
+                const checks = full.Checks orelse &.{};
+                const projected = try a.alloc(root.workspace.git_github.Item, checks.len);
+                for (projected, checks, 0..) |*dst, row, i| dst.* = .{
+                    .number = @intCast(i + 1),
+                    .title = row.Name,
+                    .body = row.Summary,
+                    .status = root.workspace.git_github.checkStatus(row),
+                };
+                try setGitHubConversation(a, d.pane.git.pull_requests, full.Number, full.Body, full.Comments orelse &.{});
                 m.pr_detail = full;
-                if (matched) {
-                    d.pane.git.checks = projected;
-                    for (@constCast(d.pane.git.pull_requests)) |*item| if (item.number == full.Number) {
-                        item.body = full.Body;
-                        item.comments = comments;
-                        break;
-                    };
-                }
+                d.pane.git.checks = projected;
                 break :out .pr_detail;
             }
-            const v = try parse(struct { Number: i64, Body: Str = "", Comments: ?[]const struct { Author: Str = "", Body: Str = "" } = null, Checks: ?[]const struct { Name: Str = "", Status: Str = "", Conclusion: Str = "", Summary: Str = "" } = null }, a, bytes);
-            const items = d.pane.git.issues;
-            const selected = d.pane.git.selected_item orelse return;
-            if (selected.number != v.Number or selected.kind != .issues) return;
-            const source = v.Comments orelse &.{};
-            const comments = try a.alloc(root.workspace.git_github.Comment, source.len);
-            for (comments, source) |*dst, row| dst.* = .{ .author = row.Author, .body = row.Body };
-            for (@constCast(items)) |*item| {
-                item.body = "";
-                item.comments = &.{};
-            }
-            for (@constCast(items)) |*item| if (item.number == v.Number) {
-                item.body = v.Body;
-                item.comments = comments;
-                break;
-            };
+            if (selected.kind != .issues) return;
+            const v = try parse(struct { Number: i64, Body: Str = "", Comments: ?[]const p.GitHubComment = null }, a, bytes);
+            if (selected.number != v.Number) return;
+            try setGitHubConversation(a, d.pane.git.issues, v.Number, v.Body, v.Comments orelse &.{});
             break :out .git_detail;
         }
         if (same(method, "board.list")) {

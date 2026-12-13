@@ -323,6 +323,11 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
         defer res.deinit(a);
         try std.testing.expect(res.body.len >= 2);
     }
+    // Exercise the actual dispatch path without depending on a gh login or network.
+    for ([_][]const u8{ "github.issue.detail", "github.pr.detail" }) |method| {
+        try std.testing.expectError(error.InvalidNumber, d.dispatchRpc(method, "", "{}", false));
+        try std.testing.expectError(error.WorkspaceNotFound, d.dispatchRpc(method, "", "{\"Number\":17}", true));
+    }
     try std.testing.expectError(error.PluginsRemoved, d.dispatchRpc("extensions.plugin.invoke", "", "{}", false));
 }
 

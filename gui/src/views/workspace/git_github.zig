@@ -2134,22 +2134,20 @@ fn hubRow(c: *C, index: usize, r: Rect) !void {
     try c.box(rect(r.x + 10, r.bottom() - 1, @max(0, r.w - 20), 1), 0, ui.theme.withAlpha(p.border_subtle, 0.55));
 }
 
-fn checkIsFail(ch: protocol.GitHubCheck) bool {
-    return std.ascii.eqlIgnoreCase(ch.Conclusion, "FAILURE") or
+pub fn checkStatus(ch: protocol.GitHubCheck) Status {
+    if (std.ascii.eqlIgnoreCase(ch.Conclusion, "FAILURE") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "TIMED_OUT") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "ACTION_REQUIRED") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "CANCELLED") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "STARTUP_FAILURE") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "STALE") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "ERROR") or
-        std.ascii.eqlIgnoreCase(ch.Status, "failed");
-}
-
-fn checkIsPass(ch: protocol.GitHubCheck) bool {
-    return std.ascii.eqlIgnoreCase(ch.Conclusion, "SUCCESS") or
+        std.ascii.eqlIgnoreCase(ch.Status, "failed")) return .failed;
+    if (std.ascii.eqlIgnoreCase(ch.Conclusion, "SUCCESS") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "NEUTRAL") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "SKIPPED") or
-        std.ascii.eqlIgnoreCase(ch.Status, "passed");
+        std.ascii.eqlIgnoreCase(ch.Status, "passed")) return .passed;
+    return .running;
 }
 
 fn paintCreatePRForm(c: *C, r: Rect, s: *State, sink: Sink) !void {
@@ -2305,9 +2303,11 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
     }
     var fail_count: usize = 0;
     var pass_count: usize = 0;
-    for (checks) |ch| {
-        if (checkIsFail(ch)) fail_count += 1 else if (checkIsPass(ch)) pass_count += 1;
-    }
+    for (checks) |ch| switch (checkStatus(ch)) {
+        .failed => fail_count += 1,
+        .passed => pass_count += 1,
+        else => {},
+    };
     if (y + 30 >= area.y and y <= area.bottom()) {
         const sum_txt = try std.fmt.allocPrint(c.temp(), "{d} {s} · {d} {s}", .{
             pass_count,
@@ -2327,8 +2327,9 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
     for (checks, 0..) |ch, ci| {
         const key = std.hash.Wyhash.hash(id("pr.check"), ch.Name);
         const expanded = s.expanded_check == key;
-        const failed = checkIsFail(ch);
-        const passed = checkIsPass(ch);
+        const status = checkStatus(ch);
+        const failed = status == .failed;
+        const passed = status == .passed;
         const log_res = s.findCheckLog(ch);
         const log_h: f32 = if (expanded) 96 else 0;
         const card_h: f32 = 52 + log_h;
@@ -2528,7 +2529,10 @@ fn prDetailDrawer(c: *C, r: Rect, s: *State, key: ItemKey, pr: protocol.GitHubPR
     const tab_labels = [_]str{
         tr(lang, "Conversation", "讨论"),
         try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(lang, "Checks", "检查"), check_cnt }),
-        try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(lang, "Files", "文件"), file_cnt }),
+        if (pr.ChangedFiles > file_cnt)
+            try std.fmt.allocPrint(c.temp(), "{s} ({d}/{d})", .{ tr(lang, "Files", "文件"), file_cnt, pr.ChangedFiles })
+        else
+            try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(lang, "Files", "文件"), file_cnt }),
     };
     var tx = inner.x;
     var tab_spans: [tab_labels.len]struct { x: f32, w: f32 } = undefined;
