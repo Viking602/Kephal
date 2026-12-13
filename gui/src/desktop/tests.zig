@@ -336,6 +336,49 @@ test "bound Tern, GitHub issue and media permission controls enqueue the daemon 
     _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 204, .allow = true, .persist = false });
 }
 
+test "GitHub only requests the active list, keeps its preview on failure and accepts the latest retry" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    try d.store.select("p", "t");
+    d.work.workspace_open = true;
+    d.pane.tab = .github;
+    const git = &d.pane.git;
+    git.hub_tab = .pull_requests;
+    git.hub_state = .open;
+    try data.loadPane(&d);
+    try data.loadPane(&d);
+    const list = try takeRequest(&d, "github.pr.list");
+    defer list.deinit();
+    try t.expect(git.pr_list_load.status == .loading and d.worker.?.take() == null);
+    try reply(&d, list.ticket, list.method, list.params_json,
+        \\{"PRs":[{"Number":18,"Title":"PR","Body":"Preview"}]}
+    );
+    try t.expect(git.pr_list_load.status == .ready);
+    const key = root.workspace.git_github.ItemKey{ .kind = .pull_requests, .number = 18 };
+    git.selected_item = key;
+    d.pane.sink.emit(.{ .github_detail = key });
+    try data.loadPane(&d);
+    const request = try takeRequest(&d, "github.pr.detail");
+    defer request.deinit();
+    try t.expect(git.detail_load.status == .loading and d.worker.?.take() == null);
+    try t.expectEqualStrings("Preview", git.pull_requests[0].list_body);
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = request.ticket, .method = request.method, .outcome = .{ .rpc = error.Timeout } });
+    try t.expect(git.detail_load.status == .failed);
+    try t.expectEqualStrings("Preview", git.pull_requests[0].list_body);
+    d.pane.sink.emit(.{ .github_detail = key });
+    const retry = try takeRequest(&d, "github.pr.detail");
+    defer retry.deinit();
+    try reply(&d, request.ticket, request.method, request.params_json, "{\"Number\":18,\"Body\":\"Late\"}");
+    try t.expect(git.detail_load.status == .loading and d.catalog.pr_detail == null);
+    try reply(&d, retry.ticket, retry.method, retry.params_json, "{\"Number\":18,\"Body\":\"Fresh\"}");
+    try t.expect(git.detail_load.status == .ready);
+    try t.expectEqualStrings("Fresh", git.pull_requests[0].body);
+    try t.expectEqualStrings("Fresh", d.catalog.pr_detail.?.Body);
+}
+
 test "GitHub issue detail survives a list refresh and an earlier issue reply" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -349,21 +392,33 @@ test "GitHub issue detail survives a list refresh and an earlier issue reply" {
     ;
     try reply(&d, 1, "github.issue.list", "{}", list);
     d.pane.git.selected_item = .{ .kind = .issues, .number = 17 };
-    try data.gitHubDetail(&d, d.pane.git.selected_item.?);
+    d.pane.sink.emit(.{ .github_detail = d.pane.git.selected_item.? });
+    try t.expect(d.pane.git.detail_load.status == .loading);
     const ticket = try expectRequest(&d, "github.issue.detail", .{ .ProjectID = "p", .ThreadID = "t", .Number = 17 });
     try reply(&d, ticket, "github.issue.detail", "{}",
-        \\{"Number":17,"Body":"Description","Comments":[{"Author":"user","Body":"Reply"}]}
+        \\{"Number":17,"Body":"Description","Comments":[{"Author":"user","Body":"Reply"}],"RelatedPRs":[{"Number":10,"Title":"Linked","State":"MERGED","Local":true,"URL":"https://github.com/a/b/pull/10","Body":"Linked body"}]}
     );
     try reply(&d, 3, "github.issue.list", "{}", list);
     try reply(&d, 2, "github.issue.detail", "{}",
         \\{"Number":16,"Body":"Stale"}
     );
     const issue = d.pane.git.issues[0];
+    try t.expect(d.pane.git.detail_load.status == .ready);
     try t.expectEqualStrings("Description", issue.body);
     try t.expectEqual(@as(usize, 1), issue.comments.len);
     try t.expectEqualStrings("user", issue.comments[0].author);
     try t.expectEqualStrings("Reply", issue.comments[0].body);
+    try t.expectEqual(@as(i64, 10), issue.related.?[0].Number);
+    try t.expectEqualStrings("Linked body", issue.related.?[0].Body);
     try t.expectEqualStrings("", d.pane.git.issues[1].body);
+    const changed =
+        \\{"Issues":[{"Number":17,"Title":"Updated issue","UpdatedAt":"2026-12-12T12:10:00Z"}]}
+    ;
+    try reply(&d, 4, "github.issue.list", "{}", changed);
+    try reply(&d, 5, "github.issue.list", "{}", changed);
+    const refreshed = d.pane.git.issues[0];
+    try t.expect(refreshed.detail_stale);
+    try t.expectEqualStrings("Linked body", refreshed.related.?[0].Body);
 }
 
 // Feed a daemon response through the same two consumers used by the UI thread.
@@ -886,6 +941,46 @@ test "scrolling up at the chat boundary requests older rows and system appearanc
     try t.expectEqual(0, d.store.timeline.len);
     try t.expectEqual(0, d.store.oldest_seq);
     try t.expect(!d.store.loading_older and !d.store.has_older);
+}
+
+test "history starts one page before the top on upward scroll and stays idle without input" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    try d.store.select("p", "t");
+    var entries: [36]protocol.Entry = undefined;
+    var names: [entries.len][16]u8 = undefined;
+    for (&entries, &names, 0..) |*e, *name, i| {
+        const id = try std.fmt.bufPrint(name, "row{d}", .{i});
+        e.* = .{ .Seq = @intCast(81 + i), .ID = id, .RunID = id, .Kind = "input", .Text = "A message" };
+    }
+    const snap = try std.json.Stringify.valueAlloc(t.allocator, .{ .Threads = .{.{ .ID = "t", .ProjectID = "p" }}, .Timeline = &entries, .HasOlder = true }, .{});
+    defer t.allocator.free(snap);
+    try reply(&d, 0, "snapshot", "{\"ThreadID\":\"t\"}", snap);
+    d.catalog.branches_dirty = false;
+    d.refresh_change_summary = false;
+    _ = try d.frame(960, 640, 1, 1, false);
+    const list = &d.work.timeline.list;
+    list.scrollTo(230);
+    _ = try d.frame(960, 640, 1, 1.016, false);
+    try t.expect(!d.store.loading_older);
+    const bounds = for (d.c.layout.regions.items) |region| {
+        if (region.id == root.wb.id("chat.list")) break region.rect;
+    } else return error.MissingTimeline;
+    try d.c.feed(.{ .scroll = .{ .at = .{ .x = bounds.x + 20, .y = bounds.y + 12 }, .dy = -30, .source = .trackpad } });
+    _ = try d.frame(960, 640, 1, 1.032, false);
+    try t.expect(list.scroll_y > 1 and d.store.loading_older);
+    const page = try takeRequest(&d, "history");
+    defer page.deinit();
+    try reply(&d, page.ticket, page.method, page.params_json,
+        \\{"Entries":[{"ID":"early","Seq":80,"Kind":"input","Text":"earlier"}],"HasOlder":true}
+    );
+    _ = try d.frame(960, 640, 1, 1.048, false);
+    try t.expect(!d.store.loading_older);
+    try t.expectEqual(80, d.store.oldest_seq);
+    try t.expectEqualStrings("earlier", d.store.timeline[0].Text);
 }
 
 test "older history requests deduplicate, retry, prepend and stop at exhaustion" {

@@ -97,7 +97,8 @@ const Fixture = struct {
                 e.id = @backingInt(v.item.kind);
                 e.copy(v.text);
             },
-            .github_merge_pr, .github_approve_pr, .github_select_pr => |v| e.number = v,
+            .github_merge_pr, .github_approve_pr => |v| e.number = v,
+            .github_detail => |v| e.number = v.number,
             .github_close => |v| e.number = v.number,
             .github_create_pr => |v| e.copy(v.title),
             .github_review_pr => |v| {
@@ -1049,6 +1050,123 @@ test "Git multi-lane topology graph, search, pagination & 14 git.action ops" {
     const br_ev = try f.last(.git_op);
     try eq(@as(u64, @backingInt(ws.GitOpKind.create_branch)), br_ev.id);
     try strings("release/v1", br_ev.text());
+}
+
+test "PR and Issue clicks, loading feedback, retry and back use the same selected item" {
+    const f = try Fixture.init(.github);
+    defer f.deinit();
+    const s = &f.state.git;
+    s.pull_requests = &.{.{ .number = 18, .title = "PR", .list_body = "Preview", .status = .open }};
+    s.issues = &.{.{ .number = 17, .title = "Issue", .list_body = "First line", .status = .open }};
+    for ([_]git.ItemKey{ .{ .kind = .pull_requests, .number = 18 }, .{ .kind = .issues, .number = 17 } }) |key| {
+        s.hub_tab = key.kind;
+        try f.t.frame();
+        try f.click(git.itemId(key));
+        try eq(key.number, (try f.last(.github_detail)).number);
+        s.detail_load.status = .loading;
+        try f.t.frame();
+        _ = try f.region(git.ids.hub_loading);
+        s.detail_load.status = .failed;
+        try f.t.frame();
+        try f.click(git.ids.hub_retry);
+        try eq(key.number, (try f.last(.github_detail)).number);
+        try f.click(git.ids.detail_back);
+        try expect(s.selected_item == null and s.detail_load.status == .idle);
+    }
+}
+
+fn expectDetailPixels(f: *Fixture, first: []const u8, next: []const u8) !void {
+    const region = try f.region(git.ids.detail_scroll);
+    const left: usize = @intFromFloat(region.x);
+    const right: usize = @intFromFloat(region.right());
+    const y0: usize = @intFromFloat(region.y);
+    const y1: usize = @intFromFloat(region.bottom());
+    try expect(right > left and y1 > y0);
+    for (y0..y1) |y| {
+        const start = (y * f.t.width + left) * 4;
+        const end = (y * f.t.width + right) * 4;
+        try std.testing.expectEqualSlices(u8, first[start..end], next[start..end]);
+    }
+}
+
+test "GitHub Markdown stays in place through detail completion and both scroll limits" {
+    const f = try Fixture.init(.github);
+    defer f.deinit();
+    const s = &f.state.git;
+    const t = f.t;
+    const text = try std.mem.concat(a, u8, &@as([30][]const u8, @splat("## Heading\n\n- **Example** 测试滚动时的文字和行内代码 `test`\n- Second line\n\n")));
+    defer a.free(text);
+    s.pull_requests = &.{.{ .number = 10, .title = "A stable preview", .status = .open, .list_body = text }};
+    s.selected_item = .{ .kind = .pull_requests, .number = 10 };
+    s.detail_load.status = .loading;
+    try t.frame();
+    try t.advance(320);
+    const area = try f.region(git.ids.detail_scroll);
+    for (0..6) |_| {
+        try t.trackpad(area.x + 52, area.y + 30, 19.25);
+        try t.advance(16);
+    }
+    const before = try t.readbackBGRA(a);
+    defer a.free(before);
+    const offset = s.detail_offset;
+    try expect(offset > 100);
+    s.pr_detail = .{ .Number = 10, .Title = "A stable preview", .State = "OPEN", .Body = text, .Labels = &.{"bug"}, .Comments = &.{.{ .Author = "test", .Body = "Extra comment" }} };
+    s.detail_load.status = .ready;
+    try t.advance(16);
+    try eq(area, try f.region(git.ids.detail_scroll));
+    try eq(offset, s.detail_offset);
+    const after = try t.readbackBGRA(a);
+    defer a.free(after);
+    try expectDetailPixels(f, before, after);
+    for ([_]f32{ 90000, -90000 }) |delta| {
+        try t.wheel(area.x + 52, area.y + 30, delta);
+        try t.advance(16);
+        const edge = try t.readbackBGRA(a);
+        defer a.free(edge);
+        try eq(if (delta > 0) s.detail_height - area.h else @as(f32, 0), s.detail_offset);
+        try t.wheel(area.x + 52, area.y + 30, delta);
+        try t.advance(16);
+        const again = try t.readbackBGRA(a);
+        defer a.free(again);
+        try expectDetailPixels(f, edge, again);
+    }
+}
+
+test "linked merged PR opens without a PR list and back restores the issue and its scroll" {
+    const f = try Fixture.init(.github);
+    defer f.deinit();
+    const s = &f.state.git;
+    const t = f.t;
+    s.hub_tab = .issues;
+    const body = try std.mem.concat(a, u8, &@as([28][]const u8, @splat("Paragraph\n\n")));
+    defer a.free(body);
+    s.issues = &.{.{ .number = 6, .title = "Issue", .status = .closed, .body = body, .loaded_at = 0, .related = &.{.{
+        .Number = 10,
+        .Title = "Merged work",
+        .State = "MERGED",
+        .URL = "https://github.com/a/b/pull/10",
+        .Local = true,
+        .Body = "First paint",
+    }} }};
+    try t.frame();
+    try f.click(git.itemId(.{ .kind = .issues, .number = 6 }));
+    try t.frame();
+    try eq(@as(usize, 0), f.events.items.len);
+    try f.click(git.ids.jump_related);
+    try t.frame();
+    const offset = s.detail_offset;
+    try expect(offset > 0);
+    try f.click(w.childId(git.ids.related, 0));
+    try eq(@as(i64, 10), (try f.last(.github_detail)).number);
+    try t.frame();
+    try eq(git.HubTab.pull_requests, s.selected_item.?.kind);
+    try f.click(git.ids.detail_back);
+    try t.frame();
+    try eq(@as(i64, 6), s.selected_item.?.number);
+    try eq(offset, s.detail_offset);
+    try expect(s.detail_load.status == .ready);
+    try f.click(git.ids.hub_refresh);
+    try eq(@as(i64, 6), (try f.last(.github_detail)).number);
 }
 
 test "GitHub full PR detail tabs, ReviewThreads, CI Fix with Agent, Watch & Create PR" {

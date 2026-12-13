@@ -68,6 +68,7 @@ fn isTerminalInputMethod(method: []const u8) bool {
 
 fn isFastQueryMethod(method: []const u8) bool {
     const fast = [_][]const u8{
+        "history",
         "sandbox.config.get",
         "tern.config.get",
         "relay.status",
@@ -97,21 +98,20 @@ fn isBackgroundMethod(method: []const u8) bool {
         "extensions.market",
         "extensions.pi_market.search",
         "sandbox.test",
-        "github.prs",
-        "github.issues",
-        "github.pr.get",
-        "github.issue.get",
-        "github.pr.list",
-        "github.issue.list",
-        "github.pr.detail",
-        "github.issue.detail",
         "thread.generate_title",
     };
     for (bg) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
 }
 
-const Lane = enum { fg, query, bg, input };
+fn isGitHubRead(method: []const u8) bool {
+    for ([_][]const u8{ "github.pr.list", "github.issue.list", "github.pr.detail", "github.issue.detail", "github.prs", "github.issues", "github.pr.get", "github.issue.get" }) |name| {
+        if (std.mem.eql(u8, method, name)) return true;
+    }
+    return false;
+}
+
+const Lane = enum { fg, query, bg, github, input };
 
 const PollRetry = struct {
     next_ms: ?i64 = null,
@@ -149,6 +149,7 @@ pub const AsyncWorker = struct {
     pending: Queue = .{},
     query_pending: Queue = .{},
     bg_pending: Queue = .{},
+    github_pending: Queue = .{},
     input_pending: Queue = .{},
     ready: Queue = .{},
     stopping: rpc.Stop,
@@ -157,10 +158,12 @@ pub const AsyncWorker = struct {
     rpc_busy: bool = false,
     query_busy: bool = false,
     bg_busy: bool = false,
+    github_busy: bool = false,
     input_busy: bool = false,
     rpc_thread: std.Thread,
     query_thread: ?std.Thread,
     bg_thread: ?std.Thread,
+    github_thread: ?std.Thread = null,
     input_thread: ?std.Thread,
     event_thread: ?std.Thread,
     wake_fn: ?WakeFn,
@@ -234,12 +237,14 @@ pub const AsyncWorker = struct {
         self.rpc_thread.join();
         if (self.query_thread) |thread| thread.join();
         if (self.bg_thread) |thread| thread.join();
+        if (self.github_thread) |thread| thread.join();
         if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
         self.stopping.deinit();
         while (self.pending.pop()) |node| node.deinit();
         while (self.query_pending.pop()) |node| node.deinit();
         while (self.bg_pending.pop()) |node| node.deinit();
+        while (self.github_pending.pop()) |node| node.deinit();
         while (self.input_pending.pop()) |node| node.deinit();
         while (self.ready.pop()) |node| node.deinit();
         self.allocator.free(self.client.data_dir);
@@ -270,6 +275,11 @@ pub const AsyncWorker = struct {
             self.input_pending.push(node);
         } else if (self.query_thread != null and !streaming and isFastQueryMethod(method)) {
             self.query_pending.push(node);
+        } else if (self.bg_thread != null and !streaming and isGitHubRead(method)) {
+            // Start only when a GitHub pane is used. Remote reads must not wait
+            // for quota checks, title generation or computer updates.
+            if (self.github_thread == null) self.github_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.github });
+            self.github_pending.push(node);
         } else if (self.bg_thread != null and !streaming and isBackgroundMethod(method)) {
             self.bg_pending.push(node);
         } else {
@@ -315,12 +325,14 @@ pub const AsyncWorker = struct {
             .fg => &self.pending,
             .query => &self.query_pending,
             .bg => &self.bg_pending,
+            .github => &self.github_pending,
             .input => &self.input_pending,
         };
         const busy = switch (lane) {
             .fg => &self.rpc_busy,
             .query => &self.query_busy,
             .bg => &self.bg_busy,
+            .github => &self.github_busy,
             .input => &self.input_busy,
         };
         while (true) {

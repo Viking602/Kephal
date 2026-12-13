@@ -196,7 +196,7 @@ pub const WorkspaceAction = union(enum) {
     github_reopen_issue: i64,
     github_query: GitHubQuery,
     github_refresh: git_github.HubTab,
-    github_select_pr: i64,
+    github_detail: git_github.ItemKey,
     github_create_pr: GitHubCreatePR,
     github_review_pr: GitHubReviewPR,
     github_merge_pr_opts: GitHubMergePROpts,
@@ -391,9 +391,13 @@ fn selectPanel(c: *w.UiContext, s: *WorkspaceState, key: DockKey) void {
         const target: git_github.HubTab = if (key.issues) .issues else .pull_requests;
         if (target != s.git.hub_tab) {
             s.git.selected_item = null;
+            s.git.parent_issue = null;
+            s.git.clearSnippets();
+            s.git.detail_load = .{};
+            if (target == .issues and s.git.hub_state == .merged) s.git.hub_state = .open;
             s.git.hub_tab = target;
             s.git.hub_list.scrollTo(0);
-            s.sink.emit(.{ .github_refresh = target });
+            if (!s.git.listLoad(target).fresh(c.now, s.git.hub_state)) s.sink.emit(.{ .github_refresh = target });
         }
     }
     c.requestFrame();
