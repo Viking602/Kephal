@@ -1244,16 +1244,22 @@ pub const Renderer = struct {
         state.* = .{ .full = false };
     }
 
+    /// Encode another offscreen draw into the current command buffer. The
+    /// final submitFrame flushes the batch and reports its combined stats.
+    pub fn recordOffscreen(r: *Renderer, mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor) !void {
+        return r.encodeFrame(mode, mode, prefix, suffix, boxes, .record, false);
+    }
+
     pub fn submitFrame(r: *Renderer, mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, present: bool) !void {
-        return r.submit(mode, mode, prefix, suffix, boxes, present, false);
+        return r.encodeFrame(mode, mode, prefix, suffix, boxes, if (present) .present else .submit, false);
     }
 
     pub fn submitPartial(r: *Renderer, reported_mode: u32, scene: *const VkDrawList, boxes: []const VkScissor, present: bool) !void {
-        return r.submit(1, reported_mode, scene, null, boxes, present, false);
+        return r.encodeFrame(1, reported_mode, scene, null, boxes, if (present) .present else .submit, false);
     }
 
     pub fn submitPartialDirect(r: *Renderer, reported_mode: u32, scene: *const VkDrawList, boxes: []const VkScissor, present: bool, direct: bool) !void {
-        return r.submit(1, reported_mode, scene, null, boxes, present, direct);
+        return r.encodeFrame(1, reported_mode, scene, null, boxes, if (present) .present else .submit, direct);
     }
 
     // The scene compares the captured prefix with the newly frozen prefix.
@@ -1268,7 +1274,7 @@ pub const Renderer = struct {
     pub fn submitFrozen(r: *Renderer, reported_mode: u32, suffix: *const VkDrawList, areas: []const VkScissor, entirely_valid: bool, present: bool, direct: bool) !void {
         if (r.cb == null) return error.NoFrame;
         r.valid_backdrop = true;
-        try r.submit(3, reported_mode, null, suffix, areas, present, direct);
+        try r.encodeFrame(3, reported_mode, null, suffix, areas, if (present) .present else .submit, direct);
         r.valid_backdrop = entirely_valid;
     }
 
@@ -1338,7 +1344,8 @@ pub const Renderer = struct {
         r.pending_count = areas.len;
     }
 
-    fn submit(r: *Renderer, mode: u32, reported_mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, present: bool, direct: bool) !void {
+    fn encodeFrame(r: *Renderer, mode: u32, reported_mode: u32, prefix: ?*const VkDrawList, suffix: ?*const VkDrawList, boxes: []const VkScissor, finish: enum { record, submit, present }, direct: bool) !void {
+        const present = finish == .present;
         r.present_deferred = false;
         if (r.cb == null) return error.NoFrame;
         errdefer if (r.cb != null) r.abandon();
@@ -1392,6 +1399,7 @@ pub const Renderer = struct {
                 image.full = true;
             } else for (areas) |box| image.add(box);
         };
+        if (finish == .record) return;
         const acquired = window orelse if (present) try r.backend.acquire() else ext.VkBackend.Acquired.busy;
         r.pending_count = 0;
         if (output) |im| {
