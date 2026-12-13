@@ -397,6 +397,39 @@ pub const Store = struct {
         if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
     }
 
+    /// Insert a handoff task row with the next ordinal, then store its JSON
+    /// (and summary) through updateTaskJson.
+    pub fn insertTask(self: *Store, id: []const u8, source: []const u8, target: []const u8, worker: []const u8, json_data: []const u8) !void {
+        try self.execWrite(
+            "INSERT INTO tasks(id,source_thread_id,target_thread_id,worker_thread_id,ordinal,data) VALUES(?,?,?,?,(SELECT COALESCE(MAX(ordinal),0)+1 FROM tasks),?)",
+            &.{ id, source, target, worker },
+            json_data,
+        );
+        try self.updateTaskJson(id, json_data);
+    }
+
+    /// Record a task mailbox message. The table keeps one message per task and
+    /// kind (UNIQUE(task_id, kind)), so a repeated kind is ignored.
+    pub fn insertTaskMessage(self: *Store, id: []const u8, task_id: []const u8, sender: []const u8, target: []const u8, kind: []const u8) !void {
+        const sql = "INSERT OR IGNORE INTO messages(id,task_id,sender_thread_id,target_thread_id,kind) VALUES(?,?,?,?,?)";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        for ([_][]const u8{ id, task_id, sender, target, kind }, 0..) |t, i| try sqlite.bindText(stmt.?, @intCast(i + 1), t);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+    }
+
+    /// Store the review of one task attempt.
+    pub fn insertReview(self: *Store, id: []const u8, task_id: []const u8, run_id: []const u8, attempt: i64, json_data: []const u8) !void {
+        var buf: [24]u8 = undefined;
+        const attempt_text = std.fmt.bufPrint(&buf, "{d}", .{attempt}) catch unreachable;
+        try self.execWrite(
+            "INSERT INTO reviews(id,task_id,run_id,attempt,data) VALUES(?,?,?,CAST(? AS INTEGER),?)",
+            &.{ id, task_id, run_id, attempt_text },
+            json_data,
+        );
+    }
+
     /// Run one write statement: `texts` bind to the first parameters, `blob` to the last.
     fn execWrite(self: *Store, sql: []const u8, texts: []const []const u8, blob: []const u8) !void {
         var stmt: ?*sqlite.Stmt = null;

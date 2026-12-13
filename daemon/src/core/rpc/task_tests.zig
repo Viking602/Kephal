@@ -216,7 +216,7 @@ test "task.accept refuses a task without an accepted review of the current snaps
     try std.testing.expectError(error.NotFound, env.d.dispatchRpc("task.accept", "", "{\"ID\":\"missing\"}", false));
 }
 
-test "task.delegate request_revision queues a revision turn in the worker session" {
+test "task.delegate request_revision starts a revision turn in the worker session" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const env = try Env.create(a);
@@ -226,7 +226,8 @@ test "task.delegate request_revision queues a revision turn in the worker sessio
 
     const got = try env.call(a, "task.delegate", "{\"ID\":\"task-1\",\"Action\":\"request_revision\"}");
     defer got.deinit();
-    try std.testing.expectEqualStrings("queued", str(got.value, "State"));
+    // The worker session is idle, so the turn starts at once and the task claims it.
+    try std.testing.expectEqualStrings("implementing", str(got.value, "State"));
     try std.testing.expectEqual(@as(i64, 2), got.value.object.get("Attempt").?.integer);
     try std.testing.expectEqualStrings("", str(got.value, "EvidenceID"));
     const run_id = str(got.value, "WorkerRunID");
@@ -237,7 +238,7 @@ test "task.delegate request_revision queues a revision turn in the worker sessio
     defer env.d.store.allocator.free(raw);
     try std.testing.expect(std.mem.indexOf(u8, raw, env.worker) != null);
 
-    // A queued task is not revisable again.
+    // A task in implementation is not revisable again.
     try std.testing.expectError(error.Conflict, env.d.dispatchRpc("task.delegate", "", "{\"ID\":\"task-1\",\"Action\":\"request_revision\"}", false));
 }
 

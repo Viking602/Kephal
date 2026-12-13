@@ -14,6 +14,7 @@ const actor = @import("../actor.zig");
 const Daemon = actor.Daemon;
 const Store = @import("../../store/db.zig").Store;
 const workspace = @import("../../workspace/workspace.zig");
+const task_life = @import("../task_life.zig");
 const c_libs = @import("../../c_libs.zig");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -82,7 +83,7 @@ fn threadBusyLocked(d: *Daemon, thread_id: []const u8) bool {
 
 /// Writes the task, records a TaskStateChanged event and tells the GUI.
 /// Caller holds actor_mu.
-fn saveTaskLocked(d: *Daemon, a: Allocator, task: std.json.Value, run_id: []const u8) ![]u8 {
+pub fn saveTaskLocked(d: *Daemon, a: Allocator, task: std.json.Value, run_id: []const u8) ![]u8 {
     const json = try std.json.Stringify.valueAlloc(a, task, .{});
     errdefer a.free(json);
     const id = getStr(task.object, "ID");
@@ -268,7 +269,7 @@ pub fn visible(name: []const u8) bool {
     return true;
 }
 
-fn isLocal(rel: []const u8) bool {
+pub fn isLocal(rel: []const u8) bool {
     if (rel.len == 0 or rel[0] == '/' or rel[0] == '\\') return false;
     if (rel.len > 1 and rel[1] == ':') return false;
     var it = std.mem.tokenizeAny(u8, rel, "/\\");
@@ -437,16 +438,44 @@ pub fn snapshotJsonAlloc(a: Allocator, snap: Snapshot, base_commit: []const u8) 
 
 // -- task.delegate ----------------------------------------------------------------
 
-/// Params: ID (task), Action. The GUI sends Action "request_revision": the
-/// worker session gets a new revision turn, as after a Go review with
-/// revision_requested. The Go form that creates a new delegation is not
-/// ported; no Zig caller sends it. Result: the task.
+/// Two forms. Result: the task.
+///   - Params: ID (task), Action "request_revision". The GUI sends it: the
+///     worker session gets a new revision turn, as after a Go review with
+///     revision_requested.
+///   - Params: SourceThreadID, TargetThreadID, Title, Request, Contract, Check,
+///     WakeSource, Review, ReviewerModel (Go DelegateParams). Creates a new
+///     handoff task (task_life.createLocked).
 fn taskDelegate(ctx: *const rpc.Ctx) ![]u8 {
     const a = ctx.a;
     const d = ctx.daemon;
-    const P = struct { ID: []const u8 = "", Action: []const u8 = "" };
+    const P = struct {
+        ID: []const u8 = "",
+        Action: []const u8 = "",
+        SourceThreadID: []const u8 = "",
+        TargetThreadID: []const u8 = "",
+        Title: []const u8 = "",
+        Request: []const u8 = "",
+        Contract: []const u8 = "",
+        Check: []const u8 = "",
+        WakeSource: bool = false,
+        Review: bool = false,
+        ReviewerModel: []const u8 = "",
+    };
     const p = try ctx.parse(P);
     defer p.deinit();
+    if (p.value.Action.len == 0 and p.value.ID.len == 0 and (p.value.SourceThreadID.len > 0 or p.value.TargetThreadID.len > 0)) {
+        return task_life.createLocked(d, a, ctx.command_id, .{
+            .SourceThreadID = p.value.SourceThreadID,
+            .TargetThreadID = p.value.TargetThreadID,
+            .Title = p.value.Title,
+            .Request = p.value.Request,
+            .Contract = p.value.Contract,
+            .Check = p.value.Check,
+            .WakeSource = p.value.WakeSource,
+            .Review = p.value.Review,
+            .ReviewerModel = p.value.ReviewerModel,
+        });
+    }
     const id = std.mem.trim(u8, p.value.ID, " \t\r\n");
     if (id.len == 0 or !std.mem.eql(u8, p.value.Action, "request_revision")) return error.InvalidParams;
 
@@ -501,7 +530,13 @@ fn taskDelegate(ctx: *const rpc.Ctx) ![]u8 {
     inline for (.{ "CheckRunID", "ReviewRunID", "SnapshotID", "EvidenceID" }) |k| try task.put(t, k, .{ .string = "" });
     try task.put(t, "State", .{ .string = "queued" });
     try task.put(t, "Detail", .{ .string = "Changes requested by the user. A revision is queued." });
-    return saveTaskLocked(d, a, row.value.array.items[0], run_id);
+    const queued = try saveTaskLocked(d, a, row.value.array.items[0], run_id);
+    if (!std.mem.eql(u8, getStr(run.value.object, "State"), "running")) return queued;
+    // The revision turn started at once: the task claims it (Go claimTask).
+    a.free(queued);
+    try task_life.claimLocked(d, a, run_id);
+    try task.put(t, "State", .{ .string = "implementing" });
+    return std.json.Stringify.valueAlloc(a, row.value.array.items[0], .{});
 }
 
 // -- review.get -------------------------------------------------------------------
@@ -533,4 +568,5 @@ fn reviewGet(ctx: *const rpc.Ctx) ![]u8 {
 
 test {
     _ = @import("task_tests.zig");
+    _ = @import("../task_life_tests.zig");
 }

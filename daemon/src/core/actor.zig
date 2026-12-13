@@ -27,6 +27,7 @@ const updater_mod = @import("../updater/updater.zig");
 const relay_mod = @import("../relay/relay.zig");
 const err_detail = @import("rpc/err_detail.zig");
 const app_proxy = @import("../net/proxy.zig");
+const task_life = @import("task_life.zig");
 const Allocator = std.mem.Allocator;
 
 pub const TitleGenHookFn = *const fn (ctx: ?*anyopaque, a: Allocator, runtime: []const u8, model: []const u8, prompt: []const u8) anyerror![]u8;
@@ -879,6 +880,7 @@ pub const Daemon = struct {
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
         if (!self.releaseThreadLeaseLocked(thread_id, run_id, epoch)) return;
+        task_life.onRunEndedLocked(self, run_id);
         self.drainThreadQueueLocked(thread_id);
     }
 
@@ -1264,6 +1266,7 @@ pub const Daemon = struct {
         defer freeOwnedAttachments(a, q_atts);
         const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_atts, q_created, 1) catch return;
         a.free(started_json);
+        task_life.onRunStartedLocked(self, q_id);
     }
 
     /// Update a thread's bound `ProviderID` & `LastActiveAt` while `actor_mu` is held.
@@ -3277,6 +3280,7 @@ pub const Daemon = struct {
                         const ev_seq = try self.store.emitEvent("RunFinished", "core", tid, p.value.RunID, 0, null);
                         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
                         self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, updated);
+                        task_life.onRunEndedLocked(self, p.value.RunID);
                         return .{ .codec = .json, .body = updated };
                     }
 
@@ -3309,6 +3313,7 @@ pub const Daemon = struct {
                     const ev_seq = try self.store.emitEvent("RunFinished", "core", tid, p.value.RunID, 1, null);
                     self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
                     self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, updated);
+                    task_life.onRunEndedLocked(self, p.value.RunID);
                     self.drainThreadQueueLocked(tid);
                     return .{ .codec = .json, .body = updated };
                 }
@@ -3692,6 +3697,7 @@ pub const Daemon = struct {
             defer a.free(root_dir);
             const new_dig = try workspace.saveFileChecked(a, root_dir, p.value.Path, p.value.Digest, p.value.Text);
             _ = self.store.emitEvent("FileSaved", "core", p.value.ThreadID, "", 0, null) catch {};
+            task_life.staleForThreadLocked(self, p.value.ThreadID);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
@@ -3846,6 +3852,7 @@ pub const Daemon = struct {
 
     /// Start accepting both legacy v1 AND persistent multiplexed v2 connections.
     pub fn serve(self: *Daemon, listener: *shared.transport.Listener) !void {
+        task_life.reconcileOnStartup(self);
         while (!self.stopping.load(.acquire)) {
             var conn = listener.accept() catch {
                 if (self.stopping.load(.acquire)) break;

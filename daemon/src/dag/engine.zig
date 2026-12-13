@@ -205,7 +205,7 @@ fn killGroup(pgid: i32) void {
 /// runner choice (internal/workspace/verify.go checkCommand): pwsh, else
 /// powershell, with a UTF-8 prelude, the exit code of the last native
 /// command, and the script as -EncodedCommand (base64 of UTF-16LE).
-fn shellArgv(a: Allocator, text: []const u8) ![]const []const u8 {
+pub fn shellArgv(a: Allocator, text: []const u8) ![]const []const u8 {
     if (builtin.os.tag != .windows) return a.dupe([]const u8, &.{ "/bin/sh", "-c", text });
     const script = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ ps_prelude, text, ps_epilogue });
     const utf16 = try std.unicode.utf8ToUtf16LeAlloc(a, script);
