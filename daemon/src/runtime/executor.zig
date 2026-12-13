@@ -12,6 +12,7 @@ const reg = @import("registry.zig");
 const discover = @import("discover.zig");
 const warm_pool = @import("warm_pool.zig");
 const thread_lock = @import("thread_lock.zig");
+const dim_live = @import("dim_live.zig");
 const providers = @import("../providers/providers.zig");
 const core = reg.core;
 const opencode = reg.opencode;
@@ -3249,6 +3250,38 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
 
 /// Drive a live Pi (`pi --mode rpc`) turn with clean extension isolation, `get_state` session binding,
 /// native base64 image forwarding, thinking level mapping, UI auto-replies, and stderr diagnostics.
+/// Go dim Adapter.Execute. The turn logic lives in dim_live.zig.
+fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
+    var env = try buildChildEnv(a);
+    defer env.deinit();
+    dim_live.stripEnv(&env);
+    const Ctx = struct {
+        daemon: *Daemon,
+        spec: *const LiveTurnSpec,
+        fn cancelled(p: *anyopaque) bool {
+            const c: *@This() = @ptrCast(@alignCast(p));
+            return c.daemon.isRunCancelled(c.spec.run_id) or c.daemon.stopping.load(.acquire);
+        }
+        fn ask(p: *anyopaque, al: Allocator, method: []const u8, summary_json: []const u8) ?[]u8 {
+            const c: *@This() = @ptrCast(@alignCast(p));
+            return promptRuntimeCardAlloc(al, c.daemon, c.spec, method, summary_json, 300);
+        }
+    };
+    var ctx: Ctx = .{ .daemon = daemon, .spec = spec };
+    dim_live.runTurn(a, .{
+        .exe = exe,
+        .data_dir = daemon.data_dir,
+        .env = &env,
+        .cwd = spec.cwd,
+        .prompt = spec.prompt,
+        .model = spec.model,
+        .effort = spec.effort,
+        .permission_mode = spec.permission_mode,
+        .service_tier = spec.service_tier,
+        .session_id = spec.provider_id,
+    }, .{ .ctx = sink, .emit_fn = LiveSink.onEvent }, .{ .ctx = &ctx, .cancelled = Ctx.cancelled, .ask = Ctx.ask });
+}
+
 fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const thinking = mapEffortToPiThinking(spec.effort);
@@ -3620,6 +3653,8 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 runPiLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
             } else if (std.mem.eql(u8, rt, opencode.runtime_id)) {
                 runOpenCodeLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
+            } else if (std.mem.eql(u8, rt, "dim")) {
+                runDimLive(a, daemon, spec, exe, &sink) catch |err| break :blk err;
             } else {
                 sink.outcome.failed = true;
                 sink.outcome.error_message = std.fmt.allocPrint(a, "Runtime '{s}' live runner is not active on this host yet.", .{rt}) catch &.{};

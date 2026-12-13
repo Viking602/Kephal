@@ -345,6 +345,7 @@ test {
     _ = runtime.opencode;
     _ = @import("runtime/opencode_test.zig");
     _ = @import("runtime/preview.zig");
+    _ = @import("runtime/dim_live.zig");
     _ = runtime;
     _ = runtime_executor;
     _ = runtime_thread_lock;
