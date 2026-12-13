@@ -143,6 +143,12 @@ const Fixture = struct {
             .terminal_resize => |v| {
                 e.x = @floatFromInt(v.cols);
                 e.y = @floatFromInt(v.rows);
+                e.number = v.pane;
+            },
+            .terminal_focus_pane, .terminal_close_pane => |pane| e.copy(pane),
+            .terminal_split_ratio => |v| {
+                e.number = v.split;
+                e.x = v.ratio;
             },
             .browser_select_tab, .browser_close_tab => |v| e.id = v,
             .browser_navigate => |v| {
@@ -1116,6 +1122,88 @@ test "GitHub full PR detail tabs, ReviewThreads, CI Fix with Agent, Watch & Crea
     try f.t.frame();
     try f.click(git.ids.pr_create_submit);
     try strings("Ship parity", (try f.last(.github_create_pr)).text());
+}
+
+test "split terminal draws every pane, routes focus and resize per pane and drags a divider to a ratio" {
+    const tf = try Fixture.init(.terminal);
+    defer tf.deinit();
+    const ts = &tf.state.terminal;
+    ts.open(testGhosttyLib()) catch |err| {
+        if (builtin.os.tag == .windows or err != error.LibraryNotFound) return err;
+        return error.SkipZigTest;
+    };
+    try ts.feed("one");
+    ts.root_pane = 1;
+    const layout_json =
+        \\{"layout":{"split":1,"ratio":0.5,"a":{"pane":1},"b":{"pane":2}},"active":2,"layout_rev":4,
+        \\"panes":[{"id":1,"title":"zsh","cwd":"/repo","location":"","ended":false,"exit_code":0},
+        \\{"id":2,"title":"","cwd":"/repo","location":"","ended":true,"exit_code":3}]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, layout_json, .{});
+    defer parsed.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(parsed.value));
+    try eq(@as(usize, 2), ts.paneCount());
+    try eq(@as(i32, 2), ts.active_pane);
+    const second = try ts.ensurePaneView(2);
+    try second.feed("two");
+    // An older layout state is ignored.
+    try eq(term.LayoutResult.stale, try ts.setLayout(parsed.value.object.get("panes").?));
+
+    try tf.t.frame();
+    try tf.t.frame();
+    try expect(!ts.viewport.isEmpty() and !second.viewport.isEmpty());
+    try expect(ts.viewport.right() <= second.viewport.x);
+    try expect(second.grid != null and second.grid.?.at(0, 0).?.codepoint == 't');
+    try expect(ts.grid != null and ts.grid.?.at(0, 0).?.codepoint == 'o');
+    // Each pane reports its own cell size.
+    var resized = [_]bool{ false, false };
+    for (tf.events.items) |e| if (e.tag == .terminal_resize and e.number >= 1 and e.number <= 2) {
+        resized[@intCast(e.number - 1)] = true;
+    };
+    try expect(resized[0] and resized[1]);
+    // The ended pane stays with an exit mark; "Close pane" is available with 2 panes.
+    const label = try term.paneLabel(a, ts, 2);
+    defer a.free(label);
+    try expect(std.mem.indexOf(u8, label, "(3)") != null);
+    tf.events.clearRetainingCapacity();
+    try tf.click(term.close_pane_id);
+    try strings("2", (try tf.last(.terminal_close_pane)).text());
+
+    // A click in the left pane makes it active.
+    tf.events.clearRetainingCapacity();
+    try tf.t.click(ts.viewport.x + 12, ts.viewport.y + 12);
+    try tf.t.frame();
+    try strings("1", (try tf.last(.terminal_focus_pane)).text());
+    try eq(@as(i32, 1), ts.active_pane);
+    try expect(ts.activeView() == ts);
+
+    // Dragging the divider moves the split and sends the ratio, clamped to 0.15..0.85.
+    tf.events.clearRetainingCapacity();
+    const div = try tf.region(term.dividerId(1));
+    const cx = div.x + div.w / 2;
+    const cy = div.y + div.h / 2;
+    try tf.t.mouseDown(cx, cy);
+    try tf.t.moveMouse(cx + 60, cy);
+    try tf.t.frame();
+    const moved = try tf.last(.terminal_split_ratio);
+    try eq(@as(i64, 1), moved.number);
+    try expect(moved.x > 0.5);
+    try tf.t.advance(100);
+    try tf.t.moveMouse(cx + 5000, cy);
+    try tf.t.mouseUp(cx + 5000, cy);
+    try tf.t.frame();
+    const released = try tf.last(.terminal_split_ratio);
+    try expect(@abs(released.x - 0.85) < 0.0001);
+    try expect(@abs(ts.layout.items[0].ratio - 0.85) < 0.0001);
+    try tf.t.frame();
+    try expect(ts.viewport.w > second.viewport.w);
+
+    // A layout with one pane drops the split tree and the other pane view.
+    const single = try std.json.parseFromSlice(std.json.Value, a, "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":5,\"panes\":[{\"id\":1}]}", .{});
+    defer single.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(single.value));
+    try expect(!ts.hasLayout() and ts.paneView(2) == null);
+    try tf.t.frame();
 }
 
 test "Terminal split/zoom/bracketed-paste & Browser engine banner, New Tab, dialog & permissions" {

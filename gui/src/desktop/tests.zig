@@ -1045,6 +1045,7 @@ test "desktop routes CLI and GUI terminal attach, stream, input, resize and rest
     try reply(&d, first, "tern.pty.attach", "{}", "{\"Protocol\":1}");
     try t.expect(d.terminal_ready and !d.catalog.pending_terminal);
     try expectStream(&d, "tern.pty.stream", .{ .block_id = "vpty-2", .attachment = owner, .after = @as(i64, 0) });
+    _ = try expectRequest(&d, "tern.pty.layout", .{ .block_id = "vpty-2", .attachment = owner });
     _ = try expectRequest(&d, "tern.pty.resize", .{ .block_id = "vpty-2", .attachment = owner, .pane = @as(i32, 0), .size = initial });
     d.terminal_pane = 7;
     try actions.workspaceAction(&d, .{ .terminal_input = "\x00\xff" });
@@ -1077,6 +1078,7 @@ test "desktop routes CLI and GUI terminal attach, stream, input, resize and rest
     try t.expect(!d.terminal_ready and d.catalog.pending_terminal and !d.terminal_is_cli);
     try reply(&d, gui, "terminal.attach", "{}", "{\"Protocol\":1}");
     try expectStream(&d, "terminal.stream", .{ .ThreadID = "gui", .Attachment = owner, .after = @as(i64, 0) });
+    _ = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "gui", .Attachment = owner });
     _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "gui", .Attachment = owner, .pane = @as(i32, 0), .size = initial });
     try actions.workspaceAction(&d, .{ .terminal_input = "hi" });
     _ = try expectRequest(&d, "terminal.input", .{ .ThreadID = "gui", .Attachment = owner, .pane = @as(i32, 0), .input = "aGk=" });
@@ -1811,6 +1813,7 @@ test "terminal can open in CLI mode and Workspace panel even with zero projects"
     try t.expect(d.pane.terminal.host_label.len > 0);
     try reply(&d, attach, "terminal.attach", "{}", "{\"Protocol\":1}");
     try expectStream(&d, "terminal.stream", .{ .ThreadID = "__global__", .Attachment = owner, .after = @as(i64, 0) });
+    _ = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "__global__", .Attachment = owner });
     _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 0), .size = initial });
     try actions.workspaceAction(&d, .{ .terminal_input = "ls\r" });
     _ = try expectRequest(&d, "terminal.input", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 0), .input = "bHMN" });
@@ -1818,6 +1821,110 @@ test "terminal can open in CLI mode and Workspace panel even with zero projects"
     const stop = try expectRequest(&d, "terminal.stop", .{ .ThreadID = "__global__", .Attachment = owner });
     try reply(&d, stop, "terminal.stop", "{\"ThreadID\":\"__global__\"}", "true");
     _ = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "__global__", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
+}
+
+fn paneUpdate(d: *D, ps: ?*data.PaneStream, result_json: []const u8) !void {
+    const json = try std.fmt.allocPrint(t.allocator, "{{\"version\":1,\"request_id\":\"mock\",\"result\":{s}}}", .{result_json});
+    defer t.allocator.free(json);
+    const result = try root.app.ipc_client.framing.decodeResponse(t.allocator, json, "mock");
+    defer result.deinit();
+    if (ps) |stream| try data.applyPaneUpdate(d, stream, result) else _ = try data.applyTerminalUpdate(d, result);
+}
+
+fn expectPaneStream(d: *D, pane: i32, params: anytype) !void {
+    const ps = for (d.terminal_pane_streams.items) |*ps| {
+        if (ps.pane == pane) break ps;
+    } else return error.MissingStream;
+    ps.worker.flushPending();
+    const req = ps.worker.take() orelse return error.MissingStream;
+    defer req.deinit();
+    try t.expectEqualStrings("terminal.stream", req.method);
+    try t.expect(req.streaming);
+    const expected = try std.json.Stringify.valueAlloc(t.allocator, params, .{});
+    defer t.allocator.free(expected);
+    try t.expectEqualStrings(expected, req.params_json);
+}
+
+test "split terminal panes follow the layout state with one stream and one VT per pane" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    data.openTerminalLibrary(&d) catch |err| return if (err == error.LibraryNotFound) error.SkipZigTest else err;
+    const owner = d.attachment[0..];
+    const initial = .{ .Cols = @as(u16, 80), .Rows = @as(u16, 24) };
+    const key = "{\"ThreadID\":\"__global__\"}";
+    d.work.surface = .desktop;
+    d.work.workspace_open = true;
+    d.pane.tab = .terminal;
+    try data.loadPane(&d);
+    const attach = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "__global__", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
+    try reply(&d, attach, "terminal.attach", "{}", "{\"Protocol\":1}");
+    try expectStream(&d, "terminal.stream", .{ .ThreadID = "__global__", .Attachment = owner, .after = @as(i64, 0) });
+    const first_layout = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "__global__", .Attachment = owner });
+    _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 0), .size = initial });
+
+    // The root stream names its pane. A newer layout_rev asks for the layout once.
+    try paneUpdate(&d, null, "{\"raw\":\"cm9vdA==\",\"seq\":1,\"pane\":1,\"active\":1,\"layout_rev\":1}");
+    try t.expectEqual(@as(i32, 1), d.pane.terminal.root_pane);
+    _ = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "__global__", .Attachment = owner });
+    try paneUpdate(&d, null, "{\"seq\":2,\"pane\":1,\"active\":1,\"layout_rev\":1}");
+    try t.expect(d.worker.?.take() == null);
+
+    // A split layout opens one stream for the new pane and makes it active.
+    const split =
+        \\{"layout":{"split":1,"ratio":0.5,"a":{"pane":1},"b":{"pane":2}},"active":2,"layout_rev":1,
+        \\"panes":[{"id":1,"title":"zsh","cwd":"/repo","location":"","ended":false,"exit_code":0},
+        \\{"id":2,"title":"","cwd":"/repo","location":"","ended":false,"exit_code":0}]}
+    ;
+    try reply(&d, first_layout, "terminal.layout", key, split);
+    try t.expectEqual(@as(usize, 2), d.pane.terminal.paneCount());
+    try t.expectEqual(@as(i32, 2), d.terminal_pane);
+    try t.expectEqual(@as(usize, 1), d.terminal_pane_streams.items.len);
+    try expectPaneStream(&d, 2, .{ .ThreadID = "__global__", .Attachment = owner, .after = @as(i64, 0), .pane = @as(i32, 2) });
+    const second = d.pane.terminal.paneView(2).?;
+    try t.expect(second != &d.pane.terminal and second.terminal != null);
+
+    // Keyboard input and resize follow the pane; each pane stream feeds its own VT.
+    try actions.workspaceAction(&d, .{ .terminal_input = "ls\r" });
+    _ = try expectRequest(&d, "terminal.input", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 2), .input = "bHMN" });
+    try actions.workspaceAction(&d, .{ .terminal_resize = .{ .cols = 40, .rows = 24, .pane = 1 } });
+    _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 1), .size = .{ .Cols = @as(u16, 40), .Rows = @as(u16, 24) } });
+    try paneUpdate(&d, &d.terminal_pane_streams.items[0], "{\"raw\":\"cGFuZTI=\",\"seq\":1,\"pane\":2,\"active\":2,\"layout_rev\":1}");
+    var grid = try second.terminal.?.snapshotGrid(t.allocator);
+    defer grid.deinit();
+    try t.expectEqual(@as(u32, 'p'), grid.at(0, 0).?.codepoint);
+    var root_grid = try d.pane.terminal.terminal.?.snapshotGrid(t.allocator);
+    defer root_grid.deinit();
+    try t.expectEqual(@as(u32, 'r'), root_grid.at(0, 0).?.codepoint);
+
+    // Focus and divider ratio requests carry the contract fields.
+    try actions.workspaceAction(&d, .{ .terminal_focus_pane = "1" });
+    try t.expectEqual(@as(i32, 1), d.terminal_pane);
+    _ = try expectRequest(&d, "terminal.focus", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 1) });
+    try actions.workspaceAction(&d, .{ .terminal_split_ratio = .{ .split = 1, .ratio = 0.3 } });
+    _ = try expectRequest(&d, "terminal.ratio", .{ .ThreadID = "__global__", .Attachment = owner, .split = @as(i32, 1), .ratio = @as(f32, 0.3) });
+
+    // An exited pane stays with its screen and an exit mark (Amendment 1).
+    try paneUpdate(&d, &d.terminal_pane_streams.items[0], "{\"seq\":2,\"pane\":2,\"ended\":true,\"layout_rev\":1}");
+    try t.expect(d.terminal_ready and d.pane.terminal.paneView(2) != null);
+    try t.expect(d.pane.terminal.paneMeta(2).?.ended);
+    const after_exit = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "__global__", .Attachment = owner });
+
+    // A reply for another terminal is ignored; closePane drops the pane, its stream and the split tree.
+    try reply(&d, after_exit, "terminal.layout", "{\"ThreadID\":\"other\"}", "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":9,\"panes\":[{\"id\":1}]}");
+    try t.expectEqual(@as(usize, 2), d.pane.terminal.paneCount());
+    try actions.workspaceAction(&d, .{ .terminal_close_pane = "2" });
+    const close = try expectRequest(&d, "terminal.closePane", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 2) });
+    try reply(&d, close, "terminal.closePane", key, "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":3,\"panes\":[{\"id\":1}]}");
+    try t.expect(!d.pane.terminal.hasLayout());
+    try t.expectEqual(@as(usize, 0), d.terminal_pane_streams.items.len);
+    try t.expectEqual(@as(i32, 1), d.terminal_pane);
+
+    // The last pane ending ends the terminal as before.
+    try paneUpdate(&d, null, "{\"seq\":3,\"pane\":1,\"ended\":true,\"layout_rev\":3}");
+    try t.expect(!d.terminal_ready and d.pane.terminal.terminal == null);
 }
 
 test "slot arenas commit before follow-up RPCs or browser surface open so failures never cause UAF" {

@@ -207,7 +207,8 @@ pub const WorkspaceAction = union(enum) {
     github_agent_fix: GitHubAgentFix,
     github_watch_pr: GitHubWatchPR,
     terminal_input: []const u8,
-    terminal_resize: struct { cols: u16, rows: u16 },
+    /// `pane` 0 = the active pane (docs/terminal-panes.md).
+    terminal_resize: struct { cols: u16, rows: u16, pane: i32 = 0 },
     terminal_restart,
     terminal_close,
     terminal_open_settings,
@@ -216,6 +217,8 @@ pub const WorkspaceAction = union(enum) {
     terminal_split_v,
     terminal_close_pane: []const u8,
     terminal_focus_pane: []const u8,
+    /// Divider drag on a split terminal: new share of the left or top child.
+    terminal_split_ratio: struct { split: i32, ratio: f32 },
     browser_navigate: browser_view.Navigate,
     browser_back: u64,
     browser_forward: u64,

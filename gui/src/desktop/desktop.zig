@@ -120,6 +120,11 @@ pub const Desktop = struct {
     terminal_is_cli: bool = false,
     terminal_attach_ticket: ?u64 = null,
     terminal_ended: bool = false,
+    /// One stream per extra pane of a split terminal (docs/terminal-panes.md).
+    /// The root stream (`terminal_worker`) carries the first pane.
+    terminal_pane_streams: std.ArrayList(data.PaneStream) = .empty,
+    /// Highest `layout_rev` that a layout request was sent for.
+    terminal_layout_asked: i64 = -1,
     request_id: u64 = 0,
     // Incremented when changing workspace context, used to reject old replies.
     scope_start: u64 = 0,

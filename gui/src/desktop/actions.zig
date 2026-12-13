@@ -1279,9 +1279,11 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .terminal_resize => |v| {
             if (!d.terminal_ready or !d.terminalVisible()) return;
             const size = .{ .Cols = v.cols, .Rows = v.rows };
+            // A split pane reports its own cell size; 0 means the active pane.
+            const pane = if (v.pane != 0) v.pane else d.terminal_pane;
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.pty.resize", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .size = size });
-            } else try d.rpc("terminal.resize", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .size = size });
+                try d.rpc("tern.pty.resize", .{ .block_id = id, .attachment = &d.attachment, .pane = pane, .size = size });
+            } else try d.rpc("terminal.resize", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = pane, .size = size });
         },
         .terminal_split_h, .terminal_split_v => {
             const vertical = a == .terminal_split_v;
@@ -1298,9 +1300,20 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .terminal_focus_pane => |pane_str| {
             const pane_num = std.fmt.parseInt(i32, pane_str, 10) catch d.terminal_pane;
+            // Keyboard input goes to the clicked pane before the daemon replies.
+            if (pane_num > 0 and d.pane.terminal.hasPane(pane_num)) {
+                d.terminal_pane = pane_num;
+                d.pane.terminal.active_pane = pane_num;
+            }
             if (d.activeCliPtyBlock()) |id| {
                 try d.rpc("tern.pty.focus", .{ .block_id = id, .attachment = &d.attachment, .pane = pane_num });
             } else try d.rpc("terminal.focus", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = pane_num });
+        },
+        .terminal_split_ratio => |v| {
+            if (!d.terminal_ready or !d.terminalVisible()) return;
+            if (d.activeCliPtyBlock()) |id| {
+                try d.rpc("tern.pty.ratio", .{ .block_id = id, .attachment = &d.attachment, .split = v.split, .ratio = v.ratio });
+            } else try d.rpc("terminal.ratio", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .split = v.split, .ratio = v.ratio });
         },
         .terminal_restart => {
             if (d.activeCliPtyBlock()) |id| {
