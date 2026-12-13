@@ -7,6 +7,7 @@ const rpc = @import("registry.zig");
 const catalog = @import("../../providers/catalog.zig");
 const magpie = @import("../../providers/magpie.zig");
 const oauth = @import("../../providers/opencode_oauth.zig");
+const magpie_sync = @import("../../providers/magpie_sync.zig");
 const Daemon = @import("../actor.zig").Daemon;
 const http = @import("../../net/http.zig");
 const Allocator = std.mem.Allocator;
@@ -126,13 +127,29 @@ fn detectMagpie(ctx: *const rpc.Ctx) ![]u8 {
     const ar = arena.allocator();
     const P = struct { base_url: []const u8 = "", api_key: []const u8 = "", headers: ?std.json.ArrayHashMap([]const u8) = null };
     const p = try parseLeaky(ctx, ar, P);
-    const st = if (std.mem.trim(u8, p.base_url, " \t").len > 0)
-        magpie.probe(ar, p.base_url, "custom", false, p.api_key, p.headers, 6_000)
-    else blk: {
-        const local = try magpie.resolveLocalConfig(ar, "");
-        break :blk magpie.probe(ar, local.base_url, local.source, local.config_found, "", null, 1_500);
-    };
+    if (std.mem.trim(u8, p.base_url, " \t").len > 0)
+        return magpie.statusJsonAlloc(ctx.a, magpie.probe(ar, p.base_url, "custom", false, p.api_key, p.headers, 6_000));
+    // Local detection also syncs the found models into settings (Go detectLocalMagpie).
+    const local = try magpie.resolveLocalConfig(ar, "");
+    var st = magpie.probe(ar, local.base_url, local.source, local.config_found, "", null, 1_500);
+    st.synced = syncMagpieSettings(ctx.daemon, ar, st);
     return magpie.statusJsonAlloc(ctx.a, st);
+}
+
+/// Merges the detection result into settings and saves them through settings.save.
+fn syncMagpieSettings(d: *Daemon, ar: Allocator, st: magpie.Status) bool {
+    if (!st.running or st.models.len == 0) return false;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    d.actor_mu.lockUncancelable(io);
+    defer d.actor_mu.unlock(io);
+    var root = std.json.parseFromSliceLeaky(std.json.Value, ar, d.settings_json, .{}) catch return false;
+    if (root != .object) return false;
+    const inner: *std.json.ObjectMap = if (root.object.getPtr("settings")) |v| (if (v.* == .object) &v.object else &root.object) else &root.object;
+    if (!(magpie_sync.apply(ar, inner, st) catch false)) return false;
+    const next = std.json.Stringify.valueAlloc(ar, std.json.Value{ .object = inner.* }, .{}) catch return false;
+    const res = d.handleCoreLocked("settings.save", "", next, false) catch return false;
+    res.deinit(d.allocator);
+    return true;
 }
 
 fn parseLeaky(ctx: *const rpc.Ctx, ar: Allocator, comptime P: type) !P {
@@ -212,5 +229,6 @@ test {
     _ = catalog;
     _ = magpie;
     _ = oauth;
+    _ = magpie_sync;
     _ = http;
 }

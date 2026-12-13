@@ -6,6 +6,9 @@ const Subsystems = @import("../router.zig").Subsystems;
 const http = @import("../../net/http.zig");
 const Allocator = std.mem.Allocator;
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
 const Fake = struct {
     last_auth: [128]u8 = undefined,
     last_auth_len: usize = 0,
@@ -166,4 +169,54 @@ test "providers.oauth status and cancel answer from the OAuth manager" {
     const after = try e.call(a, "providers.oauth.status", "{{}}", .{});
     defer a.free(after);
     try std.testing.expect(std.mem.indexOf(u8, after, "sign-in request failed (HTTP 404)") != null);
+}
+
+test "providers.detect_magpie syncs the local gateway models into settings" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    const subs = try Subsystems.init(a, "0.2.0-zig", dir, "", &d.store);
+    defer subs.deinit();
+    subs.attach(d);
+    var fake: Fake = .{};
+    const srv = try http.LoopbackServer.start(std.heap.c_allocator, &fake, Fake.handle);
+    defer srv.stop();
+
+    const addr = try std.fmt.allocPrintSentinel(a, "127.0.0.1:{d}", .{srv.port}, 0);
+    defer a.free(addr);
+    _ = setenv("MAGPIE_ADDR", addr.ptr, 1);
+    defer _ = unsetenv("MAGPIE_ADDR");
+
+    // Off (unset): detection reports the gateway but adds no provider.
+    const off = try d.dispatchRpc("providers.detect_magpie", "", "", false);
+    defer off.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, off.body, "\"found\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, off.body, "\"synced\":false") != null);
+
+    const save = try d.dispatchRpc("settings.save", "", "{\"auto_sync_local_magpie\":true}", false);
+    save.deinit(a);
+    const on = try d.dispatchRpc("providers.detect_magpie", "", "{}", false);
+    defer on.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, on.body, "\"synced\":true") != null);
+    {
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        try std.testing.expect(std.mem.indexOf(u8, d.settings_json, "Magpie (Local Gateway)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.settings_json, "group/coding") != null);
+    }
+    const disk = try tmp.dir.readFileAlloc(io, "settings.json", a, .limited(1 << 20));
+    defer a.free(disk);
+    try std.testing.expect(std.mem.indexOf(u8, disk, "\"api\":\"magpie\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk, "zz-model") != null);
+
+    // Same models again: nothing to write.
+    const again = try d.dispatchRpc("providers.detect_magpie", "", "", false);
+    defer again.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, again.body, "\"synced\":false") != null);
 }
