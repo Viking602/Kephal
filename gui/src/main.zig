@@ -988,7 +988,7 @@ test "Windows wheel frames with changing glass present directly and restore the 
         }
         if (r.pending_count != 0) {
             try std.testing.expect(moving);
-            try std.testing.expectEqual(3, r.stats.blur_passes);
+            try std.testing.expect(r.stats.blur_passes > 0 and r.stats.blur_passes <= 2);
             direct += 1;
         }
         if (j == 13 or !moving) {

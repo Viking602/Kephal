@@ -30,10 +30,49 @@ const Atlas = struct {
     y: u32 = 1,
     shelf: u32 = 0,
     strip_x: u32 = 1,
-    dirty: ?scene.vk.UploadRect = null,
+    dirty_rects: [4]scene.vk.UploadRect = undefined,
+    dirty_count: u8 = 0,
     handle: u64 = 0,
     identity: ?u64 = null,
     replace: bool = false,
+    fn addDirty(at: *Atlas, box: scene.vk.UploadRect) void {
+        if (at.replace) {
+            at.dirty_rects[0] = .{ .x = 0, .y = 0, .w = at.width, .h = at.height };
+            at.dirty_count = 1;
+            return;
+        }
+        // Coalesce with an existing dirty rect only if bounding-box waste is small,
+        // avoiding full-width uploads when glyph packing wraps to a new shelf.
+        var best: ?usize = null;
+        var best_waste: u64 = std.math.maxInt(u64);
+        const box_area = @as(u64, box.w) * box.h;
+        for (at.dirty_rects[0..at.dirty_count], 0..) |b, i| {
+            const x0 = @min(b.x, box.x);
+            const y0 = @min(b.y, box.y);
+            const x1 = @max(b.x + b.w, box.x + box.w);
+            const y1 = @max(b.y + b.h, box.y + box.h);
+            const merged_area = @as(u64, x1 - x0) * (y1 - y0);
+            const b_area = @as(u64, b.w) * b.h;
+            const waste = merged_area -| (b_area + box_area);
+            if (waste < best_waste) {
+                best_waste = waste;
+                best = i;
+            }
+        }
+        if (best) |i| {
+            if (best_waste <= 4096 or at.dirty_count == at.dirty_rects.len) {
+                const b = &at.dirty_rects[i];
+                const x0 = @min(b.x, box.x);
+                const y0 = @min(b.y, box.y);
+                const x1 = @max(b.x + b.w, box.x + box.w);
+                const y1 = @max(b.y + b.h, box.y + box.h);
+                b.* = .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+                return;
+            }
+        }
+        at.dirty_rects[at.dirty_count] = box;
+        at.dirty_count += 1;
+    }
     fn reserve(at: *Atlas, a: A, w: u32, h: u32) ![2]u32 {
         if (w + 2 > 16384 or h + 2 > 16384) return error.GlyphTooLarge;
         var x = at.x;
@@ -66,11 +105,11 @@ const Atlas = struct {
                 for (0..at.height) |j| @memcpy(bytes[j * nw * at.bpp ..][0..row], at.pixels[j * row ..][0..row]);
                 a.free(at.pixels);
                 at.replace = true;
-                at.dirty = .{ .x = 0, .y = 0, .w = nw, .h = nh };
             }
             at.pixels = bytes;
             at.width = nw;
             at.height = nh;
+            if (at.replace) at.addDirty(.{ .x = 0, .y = 0, .w = nw, .h = nh });
         }
         at.x = x;
         at.y = y;
@@ -79,28 +118,22 @@ const Atlas = struct {
         const pos = [2]u32{ at.x, at.y };
         at.x += w + 2;
         at.shelf = @max(at.shelf, h + 2);
-        var box = scene.vk.UploadRect{ .x = pos[0], .y = pos[1], .w = w, .h = h };
-        if (at.dirty) |b| {
-            const right = @max(b.x + b.w, box.x + box.w);
-            const bottom = @max(b.y + b.h, box.y + box.h);
-            box.x = @min(b.x, box.x);
-            box.y = @min(b.y, box.y);
-            box.w = right - box.x;
-            box.h = bottom - box.y;
-        }
-        at.dirty = box;
+        at.addDirty(.{ .x = pos[0], .y = pos[1], .w = w, .h = h });
         return pos;
     }
     fn flush(at: *Atlas, r: *R) !void {
-        const b = at.dirty orelse return;
+        if (at.dirty_count == 0) return;
         const stride = at.width * at.bpp;
         const old = at.handle;
-        const fresh = try r.uploadImage(if (at.replace) 0 else old, at.width, at.height, if (at.bpp == 1) 0 else 2, b, at.pixels[@as(usize, b.y) * stride + b.x * at.bpp ..], stride);
+        var current = if (at.replace) 0 else old;
+        for (at.dirty_rects[0..at.dirty_count]) |b| {
+            current = try r.uploadImage(current, at.width, at.height, if (at.bpp == 1) 0 else 2, b, at.pixels[@as(usize, b.y) * stride + b.x * at.bpp ..], stride);
+        }
         if (at.replace and old != 0) try r.resources.drop(old);
-        at.handle = fresh;
-        if (at.identity == null) at.identity = fresh;
+        at.handle = current;
+        if (at.identity == null) at.identity = current;
         at.replace = false;
-        at.dirty = null;
+        at.dirty_count = 0;
     }
 };
 pub const Engine = struct {
@@ -285,7 +318,7 @@ pub const Engine = struct {
         return g;
     }
     pub fn prepare(e: *Engine, r: *R, s: *scene.Scene) !void {
-        if (e.mask.dirty != null or e.color.dirty != null) {
+        if (e.mask.dirty_count != 0 or e.color.dirty_count != 0) {
             if (r.cb == null) try r.begin();
             errdefer r.abandon();
             try e.mask.flush(r);

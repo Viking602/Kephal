@@ -1,0 +1,57 @@
+#version 450
+
+// Pure-Compute hardware-bilinear downsampler: keeps d >= 4 blur chains
+// (down.comp -> blur_fused.comp) 100% on the compute pipeline with zero
+// Graphics RenderPass / ROP flush between downsample and LDS blur.
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst_img;
+
+layout(push_constant) uniform DownPush {
+    ivec2 origin;
+    ivec2 src_limit;
+    ivec2 dst_limit;
+    ivec2 out_origin;
+    ivec2 out_end;
+    int down;
+    int radius;
+    float sigma;
+    int pad0;
+} p;
+
+void main() {
+    ivec2 dpos = p.out_origin + ivec2(gl_GlobalInvocationID.xy);
+    if (dpos.x >= p.out_end.x || dpos.y >= p.out_end.y) return;
+
+    int d = p.down;
+    ivec2 base = p.origin + dpos * d;
+    if (d == 1) {
+        imageStore(dst_img, dpos, texelFetch(src_tex, clamp(base, ivec2(0), p.src_limit), 0));
+        return;
+    }
+
+    if ((d & 1) == 0 && base.x >= 0 && base.y >= 0 && base.x + d - 1 <= p.src_limit.x && base.y + d - 1 <= p.src_limit.y) {
+        vec2 inv_size = 1.0 / vec2(textureSize(src_tex, 0));
+        vec2 origin_f = vec2(base);
+        vec4 sum = vec4(0.0);
+        int half_d = d >> 1;
+        for (int y = 0; y < half_d; y++) {
+            float v = (origin_f.y + float(y * 2) + 1.0) * inv_size.y;
+            for (int x = 0; x < half_d; x++) {
+                float u = (origin_f.x + float(x * 2) + 1.0) * inv_size.x;
+                sum += textureLod(src_tex, vec2(u, v), 0.0);
+            }
+        }
+        imageStore(dst_img, dpos, sum * (1.0 / float(half_d * half_d)));
+        return;
+    }
+
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < d; y++) {
+        for (int x = 0; x < d; x++) {
+            sum += texelFetch(src_tex, clamp(base + ivec2(x, y), ivec2(0), p.src_limit), 0);
+        }
+    }
+    imageStore(dst_img, dpos, sum * (1.0 / float(d * d)));
+}

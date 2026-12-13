@@ -105,7 +105,12 @@ pub fn glassModal(c: *C, viewport: Rect, r: Rect, o: ModalOptions) !DismissResul
     if (want_open) try c.region(trap, viewport, false, .default);
     const scrim_a = (o.scrim_alpha orelse (if (c.palette.dark) @as(f32, 0.38) else 0.16)) * sp;
     const scrim_col = if (o.scrim_color) |sc| theme.withAlpha(sc, sc[3] * sp) else w.Color{ 0, 0, 0, scrim_a };
-    if (o.dialog_material and c.palette.glass_level > 0.005 and sp > 0.001) try c.scene.backdropBlur(c.pixels(viewport), 0, theme.glassBlur(7, c.palette.glass_level) * c.scale * sp);
+    if (o.dialog_material and c.palette.glass_level > 0.005 and sp > 0.001) {
+        // Blur once at target sigma and fade opacity smoothly instead of re-blurring
+        // the entire viewport at a changing sigma on every animation frame.
+        try c.scene.backdropBlur(c.pixels(viewport), 0, theme.glassBlur(7, c.palette.glass_level) * c.scale);
+        c.scene.items.items[c.scene.items.items.len - 1].i.params[3] = sp;
+    }
     if (scrim_a > 0.001 or scrim_col[3] > 0.001) try c.box(viewport, 0, scrim_col);
 
     // Panel content layer (independent pose + opacity so scrim stays unscaled)

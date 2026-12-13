@@ -770,6 +770,7 @@ const WlApi = struct {
     iface_registry: *const WlInterface,
     iface_compositor: *const WlInterface,
     iface_surface: *const WlInterface,
+    iface_region: ?*const WlInterface = null,
     iface_seat: *const WlInterface,
     iface_pointer: *const WlInterface,
     iface_keyboard: *const WlInterface,
@@ -801,6 +802,7 @@ const WlApi = struct {
             .iface_registry = lib.lookup(*const WlInterface, "wl_registry_interface") orelse return error.WaylandUnavailable,
             .iface_compositor = lib.lookup(*const WlInterface, "wl_compositor_interface") orelse return error.WaylandUnavailable,
             .iface_surface = lib.lookup(*const WlInterface, "wl_surface_interface") orelse return error.WaylandUnavailable,
+            .iface_region = lib.lookup(*const WlInterface, "wl_region_interface"),
             .iface_seat = lib.lookup(*const WlInterface, "wl_seat_interface") orelse return error.WaylandUnavailable,
             .iface_pointer = lib.lookup(*const WlInterface, "wl_pointer_interface") orelse return error.WaylandUnavailable,
             .iface_keyboard = lib.lookup(*const WlInterface, "wl_keyboard_interface") orelse return error.WaylandUnavailable,
@@ -1332,6 +1334,7 @@ pub const Window = struct {
         }
 
         // Initial empty commit triggers compositor's first xdg_surface.configure.
+        self.updateOpaqueRegion();
         api.marshal(wl_surface, 6, null); // wl_surface.commit
         _ = api.display_flush(display);
 
@@ -1785,6 +1788,27 @@ pub const Window = struct {
         }
     }
 
+    /// Mark the entire opaque surface so Wayland compositors skip behind-window
+    /// alpha blending and can promote the window to Direct Scanout / hardware overlay.
+    fn updateOpaqueRegion(self: *Window) void {
+        const api = self.wl orelse return;
+        const compositor = self.compositor orelse return;
+        const surf = self.wl_surface orelse return;
+        const region_iface = api.iface_region orelse return;
+        var create_args = [_]WlArgument{.{ .o = null }};
+        const region = api.marshalConstructor(compositor, 1, region_iface, &create_args) orelse return; // wl_compositor.create_region
+        var add_args = [_]WlArgument{
+            .{ .i = 0 },
+            .{ .i = 0 },
+            .{ .i = @intCast(self.logical_width) },
+            .{ .i = @intCast(self.logical_height) },
+        };
+        api.marshal(region, 1, &add_args); // wl_region.add
+        var set_args = [_]WlArgument{.{ .o = region }};
+        api.marshal(surf, 4, &set_args); // wl_surface.set_opaque_region
+        api.marshalDestroy(region, 0); // wl_region.destroy
+    }
+
     fn applyScaleFactor(self: *Window, factor: i32, notify_events: bool) void {
         const clamped = std.math.clamp(factor, 1, 8);
         const new_dpi: u32 = @intCast(clamped * 96);
@@ -2113,6 +2137,7 @@ pub const Window = struct {
             .{ .i = @intCast(next_lh) },
         };
         api.marshal(xdg_surface, 3, &geom); // xdg_surface.set_window_geometry
+        self.updateOpaqueRegion();
         if (self.display) |d| _ = api.display_flush(d);
 
         if (changed and self.initialized) {

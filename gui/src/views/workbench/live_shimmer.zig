@@ -85,29 +85,49 @@ pub fn paintShimmerLabelKeyed(f: *b.Frame, key: u64, r: b.R, text: []const u8, p
         return;
     }
     const width = @max(1, layout.metrics.width);
-    // The atlas shader accepts one ink per quad. Sample the 17-stop mask at
-    // device pixel centers, keeping flat parts of each glyph in a single quad.
+    const max_strip = @max(@as(f32, 6), width / 16);
+    // Keep normal glyphs as a single quad sampled at their center (avoiding 1px
+    // vertical slicing and 2x2 pixel-quad helper-lane waste); split only wide
+    // glyphs that span beyond one shimmer stop interval.
+    var needs_split = false;
+    for (c.scene.items.items[first..last]) |item| {
+        if (item.i.rect[2] > max_strip) {
+            needs_split = true;
+            break;
+        }
+    }
+    if (!needs_split) {
+        for (c.scene.items.items[first..last]) |*item| {
+            const bounds = item.i.rect;
+            const alpha = maskSample(&stops, (bounds[0] + bounds[2] * 0.5 - q[0]) / width);
+            item.i.color[3] *= alpha;
+        }
+        return;
+    }
     const source = try c.temp().dupe(@TypeOf(c.scene.items.items[0]), c.scene.items.items[first..last]);
     c.scene.items.shrinkRetainingCapacity(first);
     for (source) |original| {
         const bounds = original.i.rect;
         const x0 = bounds[0];
-        const right = x0 + bounds[2];
-        var x = x0;
-        while (x < right) {
-            const alpha = maskSample(&stops, (x + 0.5 - q[0]) / width);
-            var end = @min(right, @floor(x) + 1);
-            while (end < right and maskSample(&stops, (end + 0.5 - q[0]) / width) == alpha)
-                end = @min(right, end + 1);
+        if (bounds[2] <= max_strip) {
+            var item = original;
+            item.i.color[3] *= maskSample(&stops, (x0 + bounds[2] * 0.5 - q[0]) / width);
+            try c.scene.items.append(c.scene.a, item);
+            continue;
+        }
+        const pieces: usize = @max(2, @as(usize, @intFromFloat(@ceil(bounds[2] / max_strip))));
+        const step = bounds[2] / b.num(pieces);
+        const uv = original.i.uv;
+        for (0..pieces) |p_idx| {
+            const sx = x0 + step * b.num(p_idx);
+            const ex = if (p_idx + 1 == pieces) x0 + bounds[2] else x0 + step * b.num(p_idx + 1);
             var slice = original;
-            slice.i.color[3] *= alpha;
-            slice.i.rect[0] = x;
-            slice.i.rect[2] = end - x;
-            const uv = original.i.uv;
-            slice.i.uv[0] = uv[0] + (uv[2] - uv[0]) * ((x - x0) / bounds[2]);
-            slice.i.uv[2] = uv[0] + (uv[2] - uv[0]) * ((end - x0) / bounds[2]);
+            slice.i.color[3] *= maskSample(&stops, ((sx + ex) * 0.5 - q[0]) / width);
+            slice.i.rect[0] = sx;
+            slice.i.rect[2] = ex - sx;
+            slice.i.uv[0] = uv[0] + (uv[2] - uv[0]) * ((sx - x0) / bounds[2]);
+            slice.i.uv[2] = uv[0] + (uv[2] - uv[0]) * ((ex - x0) / bounds[2]);
             try c.scene.items.append(c.scene.a, slice);
-            x = end;
         }
     }
 }

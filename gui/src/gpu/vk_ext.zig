@@ -38,6 +38,8 @@ pub const Extra = struct {
     vkCreatePipelineCache: Pfn("vkCreatePipelineCache"),
     vkDestroyPipelineCache: Pfn("vkDestroyPipelineCache"),
     vkGetPipelineCacheData: Pfn("vkGetPipelineCacheData"),
+    vkCreateComputePipelines: Pfn("vkCreateComputePipelines"),
+    vkCmdDispatch: Pfn("vkCmdDispatch"),
 };
 
 pub const VkBackend = struct {

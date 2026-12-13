@@ -680,7 +680,7 @@ pub fn cellRect(s: *const State, col: usize, row: usize, span: usize) w.Rect {
     return w.rect(s.viewport.x + number(col) * s.cell_width, s.viewport.y + number(row) * s.cell_height, number(span) * s.cell_width, s.cell_height);
 }
 
-fn foreground(c: *w.UiContext, cell: *const vt.Cell, r: w.Rect, font: ui.text.FontSpec, ascent: f32, ink: w.Color) !void {
+fn foregroundGlyphs(c: *w.UiContext, cell: *const vt.Cell, r: w.Rect, font: ui.text.FontSpec, ascent: f32, ink: w.Color) !void {
     if (cell.attrs.invisible or cell.width == .SPACER_HEAD or cell.width == .SPACER_TAIL) return;
     var spec = font;
     if (cell.attrs.bold) spec.weight = .bold;
@@ -711,6 +711,11 @@ fn foreground(c: *w.UiContext, cell: *const vt.Cell, r: w.Rect, font: ui.text.Fo
         }
         advance += g.advance;
     }
+}
+
+fn foregroundDecorations(c: *w.UiContext, cell: *const vt.Cell, r: w.Rect, ink: w.Color) !void {
+    if (cell.attrs.invisible or cell.width == .SPACER_HEAD or cell.width == .SPACER_TAIL) return;
+    const box = c.pixels(r);
     const thickness = @max(1, @round(c.scale));
     if (cell.attrs.underline) try c.scene.box(.{ box[0], box[1] + box[3] - thickness * 2, box[2], thickness }, 0, ink);
     if (cell.attrs.strikethrough) try c.scene.box(.{ box[0], box[1] + @floor(box[3] * 0.5), box[2], thickness }, 0, ink);
@@ -729,6 +734,8 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
     const selection = CellRange.selected(s);
     try c.scene.pushClip(c.pixels(s.viewport), 0);
     defer c.scene.popClip() catch unreachable;
+    // Pass 1: emit all cell backgrounds, selection spans, and find highlights together
+    // so they batch into a single solid-rect GPU draw call instead of switching per row.
     for (0..grid.rows) |y| {
         const row = grid.cells[y * grid.cols ..][0..grid.cols];
         var x: usize = 0;
@@ -750,11 +757,29 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
                 try c.box(cellRect(s, m.col_start, y, m.col_end - m.col_start), 2, tint);
             }
         }
+    }
+    // Pass 2: emit all glyphs across the grid in one contiguous glyph batch.
+    var has_decorations = false;
+    for (0..grid.rows) |y| {
+        const row = grid.cells[y * grid.cols ..][0..grid.cols];
         for (row, 0..) |*cell, col| {
-            if (cell.grapheme().len == 0 and !cell.attrs.underline and !cell.attrs.strikethrough and !cell.attrs.overline) continue;
+            if (cell.attrs.underline or cell.attrs.strikethrough or cell.attrs.overline) has_decorations = true;
+            if (cell.grapheme().len == 0) continue;
             var ink = colors.foregroundInk(cell.*);
             if (cell.attrs.dim) ink = ui.theme.mix(colors.background(cell.*) orelse colors.bg, ink, 0.58);
-            try foreground(c, cell, cellRect(s, col, y, if (cell.width == .WIDE) 2 else 1), font, ascent, ink);
+            try foregroundGlyphs(c, cell, cellRect(s, col, y, if (cell.width == .WIDE) 2 else 1), font, ascent, ink);
+        }
+    }
+    // Pass 3: emit underline / strikethrough / overline rules only if present.
+    if (has_decorations) {
+        for (0..grid.rows) |y| {
+            const row = grid.cells[y * grid.cols ..][0..grid.cols];
+            for (row, 0..) |*cell, col| {
+                if (!cell.attrs.underline and !cell.attrs.strikethrough and !cell.attrs.overline) continue;
+                var ink = colors.foregroundInk(cell.*);
+                if (cell.attrs.dim) ink = ui.theme.mix(colors.background(cell.*) orelse colors.bg, ink, 0.58);
+                try foregroundDecorations(c, cell, cellRect(s, col, y, if (cell.width == .WIDE) 2 else 1), ink);
+            }
         }
     }
     const cur = grid.cursor;
@@ -802,8 +827,9 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
         .BLOCK => {
             try c.box(r, 0, ink);
             if (opacity > 0) {
-                const glyph_ink = if (ui.theme.relativeLuminance(color) < 0.179) ui.theme.rgb(255, 255, 255) else ui.theme.rgb(0, 0, 0);
-                try foreground(c, cell, r, font, ascent, ui.theme.withAlpha(glyph_ink, opacity));
+                const glyph_ink = ui.theme.withAlpha(if (ui.theme.relativeLuminance(color) < 0.179) ui.theme.rgb(255, 255, 255) else ui.theme.rgb(0, 0, 0), opacity);
+                try foregroundGlyphs(c, cell, r, font, ascent, glyph_ink);
+                try foregroundDecorations(c, cell, r, glyph_ink);
             }
         },
     }

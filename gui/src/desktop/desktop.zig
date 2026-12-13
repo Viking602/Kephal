@@ -1236,6 +1236,16 @@ pub const Desktop = struct {
         }
     }
 
+    fn clearWave(d: *Desktop) void {
+        if (d.wave) |w_state| {
+            if (d.c.renderer) |r| {
+                if (w_state.old != 0) r.resources.drop(w_state.old) catch {};
+                if (w_state.new != 0) r.resources.drop(w_state.new) catch {};
+            }
+            d.wave = null;
+        }
+    }
+
     fn effect(c: *w.UiContext) !void {
         const d: *Desktop = @ptrCast(@alignCast(c.user_data.?));
         const tr = &d.wave.?;
@@ -1243,7 +1253,7 @@ pub const Desktop = struct {
         if (tr.new == 0) tr.new = try c.scene.captureCanvas(r, tr.new_canvas);
         const t: f32 = @floatCast(std.math.clamp((c.now - tr.start) / 0.38, 0, 1));
         if (t >= 1) {
-            d.wave = null;
+            d.clearWave();
             return;
         }
         var scene = draw.Scene.init(c.temp(), d.size.w, d.size.h, c.palette.canvas);
@@ -1269,14 +1279,14 @@ pub const Desktop = struct {
         const resized = d.size.w != 0 and (width != d.size.w or height != d.size.h or scale != d.dpi_scale);
         if (width != d.size.w or height != d.size.h or scale != d.dpi_scale) {
             if (r) |renderer| try renderer.resize(width, height, scale);
-            d.wave = null;
+            d.clearWave();
             d.wave_origin = null;
             d.size = .{ .w = width, .h = height };
             d.dpi_scale = scale;
         }
         const reduce_motion = d.prefs.value.ReduceMotion or d.system_reduce_motion;
         if (reduce_motion) {
-            d.wave = null;
+            d.clearWave();
             d.wave_origin = null;
         }
         if (d.wave_origin) |p| {
@@ -1386,6 +1396,10 @@ pub const Desktop = struct {
         if (toast_count > 0) try w.toastOverlay(c, c.viewport, toast_buf[0..toast_count]);
         // A busy swapchain can defer presentation after paint has consumed a click.
         // Deliver this frame's intents once and retry only the presentation.
+        // Periodically reclaim stale offscreen clip masks and transient textures.
+        if (r) |renderer| if (c.serial % 300 == 0 and renderer.cb == null) {
+            renderer.resources.sweep(600) catch {};
+        };
         const mode = try c.finishFrame(present);
         if (d.window) |wnd| {
             wnd.setBackgroundDark(c.palette.dark);

@@ -158,6 +158,20 @@ comptime {
 
 const ClearMode = enum { clear_whole, clear_areas, load_keep, sample_input, direct };
 const Buf = struct { binding: u32, info: vk.VkDescriptorBufferInfo };
+const FusedBlurPush = extern struct {
+    origin: [2]i32,
+    src_limit: [2]i32,
+    dst_limit: [2]i32,
+    out_origin: [2]i32,
+    out_end: [2]i32,
+    down: i32,
+    radius: i32,
+    sigma: f32,
+    pad0: i32 = 0,
+};
+comptime {
+    if (@sizeOf(FusedBlurPush) != 56) @compileError("unexpected FusedBlurPush size");
+}
 pub fn slice(comptime T: type, ptr: ?[*]const T, n: usize) ![]const T {
     if (n == 0) return &.{};
     return (ptr orelse return error.NullData)[0..n];
@@ -166,6 +180,9 @@ pub fn slice(comptime T: type, ptr: ?[*]const T, n: usize) ![]const T {
 pub const retained_sample: u32 = 16;
 pub const uniform_sample: u32 = 32;
 pub const partial_sample: u32 = 64;
+pub const fast_ui_batch: u32 = 128;
+pub const fast_grad_batch: u32 = 256;
+pub const fast_shadow_batch: u32 = 512;
 
 fn sampleRegion(bk: *const VkBackdrop, b: *const VkBatch) SampleRegion {
     if (b.flags & partial_sample == 0) return SampleRegion.compute(bk, null);
@@ -476,11 +493,54 @@ pub const Renderer = struct {
         return desc;
     }
 
-    fn rendering(r: *Renderer, im: *Image, area: VkScissor, load_op: vk.VkAttachmentLoadOp, clear: [4]f32) void {
+    fn passSet(r: *Renderer, im_view: vk.VkImageView) !vk.VkDescriptorSet {
+        const key: u64 = @intFromPtr(im_view);
+        const sets = &r.resources.slot().pass_sets;
+        if (sets.get(key)) |desc| return desc;
+        const desc = try r.set(r.shaders.pass_set_layout);
+        r.writeSet(desc, 0, &.{im_view}, &.{}, 0);
+        try sets.put(alloc, key, desc);
+        return desc;
+    }
+
+    fn computeSet(r: *Renderer, src_view: vk.VkImageView, dst_view: vk.VkImageView) !vk.VkDescriptorSet {
+        const key = [2]u64{ @intFromPtr(src_view), @intFromPtr(dst_view) };
+        const sets = &r.resources.slot().compute_sets;
+        if (sets.get(key)) |desc| return desc;
+        const desc = try r.set(r.shaders.compute_set_layout);
+        var images = [2]vk.VkDescriptorImageInfo{
+            .{ .imageView = src_view, .imageLayout = res.read },
+            .{ .imageView = dst_view, .imageLayout = res.general },
+        };
+        var writes = [2]vk.VkWriteDescriptorSet{
+            .{
+                .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = desc,
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &images[0],
+            },
+            .{
+                .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = desc,
+                .dstBinding = 1,
+                .descriptorCount = 1,
+                .descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                .pImageInfo = &images[1],
+            },
+        };
+        const d = r.backend.device;
+        d.d.vkUpdateDescriptorSets(d.handle, 2, &writes, 0, null);
+        try sets.put(alloc, key, desc);
+        return desc;
+    }
+
+    fn renderingView(r: *Renderer, im_view: vk.VkImageView, width: u32, height: u32, area: VkScissor, load_op: vk.VkAttachmentLoadOp, clear: [4]f32) void {
         const d = &r.backend.device.d;
         const att = vk.VkRenderingAttachmentInfo{
             .sType = vk.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = im.view,
+            .imageView = im_view,
             .imageLayout = res.color,
             .loadOp = load_op,
             .storeOp = vk.VK_ATTACHMENT_STORE_OP_STORE,
@@ -493,31 +553,53 @@ pub const Renderer = struct {
             .colorAttachmentCount = 1,
             .pColorAttachments = &att,
         });
-        d.vkCmdSetViewport(r.cb, 0, 1, &.{ .width = @floatFromInt(im.width), .height = @floatFromInt(im.height), .maxDepth = 1 });
+        d.vkCmdSetViewport(r.cb, 0, 1, &.{ .width = @floatFromInt(width), .height = @floatFromInt(height), .maxDepth = 1 });
     }
-    fn mainRendering(r: *Renderer, im: *Image, list: *const VkDrawList, desc: vk.VkDescriptorSet, area: VkScissor, clear: bool, restore: []const VkScissor) !void {
+    fn rendering(r: *Renderer, im: *Image, area: VkScissor, load_op: vk.VkAttachmentLoadOp, clear: [4]f32) void {
+        r.renderingView(im.view, im.width, im.height, area, load_op, clear);
+    }
+    fn mainRendering(r: *Renderer, im: *Image, list: *const VkDrawList, desc: vk.VkDescriptorSet, area: VkScissor, clear: bool, restore: []const VkScissor, skip_restore_inside: ?VkScissor) !void {
         const d = &r.backend.device.d;
         var source: vk.VkDescriptorSet = null;
         if (restore.len != 0) {
             const saved = &r.resources.backdrop_image;
             try res.move(r.backend.target, saved, res.read);
-            source = try r.set(r.shaders.pass_set_layout);
-            r.writeSet(source, 0, &.{saved.view}, &.{}, 0);
+            source = try r.passSet(saved.view);
         }
         try res.move(r.backend.target, im, res.color);
-        r.rendering(im, area, if (clear) vk.VK_ATTACHMENT_LOAD_OP_CLEAR else vk.VK_ATTACHMENT_LOAD_OP_LOAD, list.clear_rgba);
-        // Restore the dirty pixels as the first layer of this render pass.
-        // At 1:1 the downsample shader fetches one texel with blending off.
-        // No transfer round trip, and no restore when resuming after glass.
+        // When a single non-blended 1:1 restore covers the entire render area
+        // (e.g. scrolling the chat column), skip loading previous VRAM contents.
+        const full_restore = restore.len == 1 and skip_restore_inside == null and std.meta.eql(restore[0], area);
+        const load_op: vk.VkAttachmentLoadOp = if (clear)
+            vk.VK_ATTACHMENT_LOAD_OP_CLEAR
+        else if (full_restore)
+            vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE
+        else
+            vk.VK_ATTACHMENT_LOAD_OP_LOAD;
+        r.rendering(im, area, load_op, list.clear_rgba);
+        // Restore the dirty pixels as the first layer of this render pass
+        // using the loop-free 1:1 blit shader with blending off.
         if (restore.len != 0) {
-            var p = std.mem.zeroes(VkPass);
-            p.down = 1;
-            p.limit = .{ @intCast(list.width - 1), @intCast(list.height - 1) };
-            d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, r.shaders.down_pipe);
+            d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, r.shaders.blit_pipe);
             r.bind(r.shaders.pass_layout, 0, source);
-            d.vkCmdPushConstants(r.cb, r.shaders.pass_layout, vk.VK_SHADER_STAGE_FRAGMENT_BIT, 0, @sizeOf(VkPass), &p);
             for (restore) |box| {
-                d.vkCmdSetScissor(r.cb, 0, 1, &box.rect());
+                const clipped = box.intersect(area);
+                if (clipped.empty()) continue;
+                if (skip_restore_inside) |occluder| {
+                    const hit = clipped.intersect(occluder);
+                    if (std.meta.eql(hit, clipped)) continue;
+                    if (hit.large()) {
+                        for (clipped.outside(hit)) |strip| {
+                            if (!strip.empty()) {
+                                d.vkCmdSetScissor(r.cb, 0, 1, &strip.rect());
+                                d.vkCmdDraw(r.cb, 4, 1, 0, 0);
+                                r.current.draw_calls += 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                d.vkCmdSetScissor(r.cb, 0, 1, &clipped.rect());
                 d.vkCmdDraw(r.cb, 4, 1, 0, 0);
                 r.current.draw_calls += 1;
             }
@@ -527,14 +609,52 @@ pub const Renderer = struct {
         r.bind(r.shaders.main_layout, 0, desc);
     }
 
+    fn canUseFusedBlur(bk: *const VkBackdrop) bool {
+        return bk.has_blur != 0 and
+            bk.blur_h.radius > 0 and bk.blur_h.radius <= 12 and
+            bk.blur_h.sigma > 0 and
+            bk.blur_h.radius == bk.blur_v.radius and
+            bk.blur_h.sigma == bk.blur_v.sigma and
+            bk.down.mode == 0 and bk.blur_h.mode == 0 and bk.blur_v.mode == 0 and
+            bk.down.shift[0] == 0 and bk.down.shift[1] == 0 and
+            bk.down.down >= 1;
+    }
+
+    /// Single-pass Compute Shader fusing downsample + separable H/V Gaussian blur in LDS.
+    /// Zero intermediate VRAM textures, zero exp()/fdiv in loops, 1 dispatch instead of 3 passes.
+    fn fusedBlur(r: *Renderer, from: *Image, to: *Image, bk: *const VkBackdrop, out_area: VkScissor) !void {
+        if (out_area.empty()) return;
+        const d = &r.backend.device.d;
+        try res.move(r.backend.target, from, res.read);
+        try res.move(r.backend.target, to, res.general);
+        const desc = try r.computeSet(from.view, to.view);
+        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.blur_fused_pipe);
+        d.vkCmdBindDescriptorSets(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.compute_layout, 0, 1, &desc, 0, null);
+        const push = FusedBlurPush{
+            .origin = bk.down.origin,
+            .src_limit = bk.down.limit,
+            .dst_limit = bk.blur_h.limit,
+            .out_origin = .{ out_area.left, out_area.top },
+            .out_end = .{ out_area.right, out_area.bottom },
+            .down = bk.down.down,
+            .radius = bk.blur_h.radius,
+            .sigma = bk.blur_h.sigma,
+        };
+        d.vkCmdPushConstants(r.cb, r.shaders.compute_layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(FusedBlurPush), &push);
+        const out_w: u32 = @intCast(out_area.right - out_area.left);
+        const out_h: u32 = @intCast(out_area.bottom - out_area.top);
+        r.backend.extra.vkCmdDispatch(r.cb, (out_w + 15) / 16, (out_h + 7) / 8, 1);
+        r.current.blur_passes += 1;
+        try res.move(r.backend.target, to, res.read);
+    }
+
     fn pass(r: *Renderer, from: *Image, to: *Image, w: u32, h: u32, p: *const VkPass, pipeline: vk.VkPipeline) !void {
         try r.passRegion(from, to, VkScissor.full(w, h), p, pipeline);
     }
     fn passRegion(r: *Renderer, from: *Image, to: *Image, area: VkScissor, p: *const VkPass, pipeline: vk.VkPipeline) !void {
         const d = &r.backend.device.d;
         try res.move(r.backend.target, from, res.read);
-        const desc = try r.set(r.shaders.pass_set_layout);
-        r.writeSet(desc, 0, &.{from.view}, &.{}, 0);
+        const desc = try r.passSet(from.view);
         try res.move(r.backend.target, to, res.color);
         r.rendering(to, area, vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, @splat(0));
         d.vkCmdSetScissor(r.cb, 0, 1, &area.rect());
@@ -546,9 +666,76 @@ pub const Renderer = struct {
         r.current.blur_passes += 1;
         try res.move(r.backend.target, to, res.read);
     }
+    fn canUseFusedDirect(bk: *const VkBackdrop) bool {
+        return bk.down.down <= 2 and bk.blur_h.radius <= 8 and canUseFusedBlur(bk);
+    }
+
+    fn fusedBlurHV(r: *Renderer, from: *Image, to: *Image, bk: *const VkBackdrop, out_area: VkScissor) !void {
+        if (out_area.empty()) return;
+        const d = &r.backend.device.d;
+        try res.move(r.backend.target, from, res.read);
+        try res.move(r.backend.target, to, res.general);
+        const desc = try r.computeSet(from.view, to.view);
+        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.blur_fused_pipe);
+        d.vkCmdBindDescriptorSets(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.compute_layout, 0, 1, &desc, 0, null);
+        const push = FusedBlurPush{
+            .origin = .{ 0, 0 },
+            .src_limit = bk.blur_h.limit,
+            .dst_limit = bk.blur_h.limit,
+            .out_origin = .{ out_area.left, out_area.top },
+            .out_end = .{ out_area.right, out_area.bottom },
+            .down = 1,
+            .radius = bk.blur_h.radius,
+            .sigma = bk.blur_h.sigma,
+        };
+        d.vkCmdPushConstants(r.cb, r.shaders.compute_layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(FusedBlurPush), &push);
+        const out_w: u32 = @intCast(out_area.right - out_area.left);
+        const out_h: u32 = @intCast(out_area.bottom - out_area.top);
+        r.backend.extra.vkCmdDispatch(r.cb, (out_w + 15) / 16, (out_h + 7) / 8, 1);
+        r.current.blur_passes += 1;
+        try res.move(r.backend.target, to, res.read);
+    }
+
+    fn downCompute(r: *Renderer, from: *Image, to: *Image, bk: *const VkBackdrop, out_area: VkScissor) !void {
+        if (out_area.empty()) return;
+        const d = &r.backend.device.d;
+        try res.move(r.backend.target, from, res.read);
+        try res.move(r.backend.target, to, res.general);
+        const desc = try r.computeSet(from.view, to.view);
+        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.down_comp_pipe);
+        d.vkCmdBindDescriptorSets(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.compute_layout, 0, 1, &desc, 0, null);
+        const push = FusedBlurPush{
+            .origin = bk.down.origin,
+            .src_limit = bk.down.limit,
+            .dst_limit = bk.blur_h.limit,
+            .out_origin = .{ out_area.left, out_area.top },
+            .out_end = .{ out_area.right, out_area.bottom },
+            .down = bk.down.down,
+            .radius = 0,
+            .sigma = 0,
+        };
+        d.vkCmdPushConstants(r.cb, r.shaders.compute_layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, @sizeOf(FusedBlurPush), &push);
+        const out_w: u32 = @intCast(out_area.right - out_area.left);
+        const out_h: u32 = @intCast(out_area.bottom - out_area.top);
+        r.backend.extra.vkCmdDispatch(r.cb, (out_w + 15) / 16, (out_h + 7) / 8, 1);
+        r.current.blur_passes += 1;
+        try res.move(r.backend.target, to, res.read);
+    }
+
     fn readBackdrop(r: *Renderer, target: *Image, bk: *const VkBackdrop) !void {
         const pair = &r.resources.backdrop;
-        try r.resources.fitPair(pair, bk.width, bk.height, true);
+        if (canUseFusedDirect(bk)) {
+            try r.resources.fitFormat(&pair[0], bk.width, bk.height, res.rgba, res.storage_attachment);
+            try r.fusedBlur(target, &pair[0], bk, VkScissor.full(bk.width, bk.height));
+            return;
+        }
+        try r.resources.fitPair(pair, bk.width, bk.height, false);
+        if (canUseFusedBlur(bk)) {
+            const full_bk = VkScissor.full(bk.width, bk.height);
+            try r.downCompute(target, &pair[1], bk, full_bk);
+            try r.fusedBlurHV(&pair[1], &pair[0], bk, full_bk);
+            return;
+        }
         try r.pass(target, &pair[0], bk.width, bk.height, &bk.down, r.shaders.down_pipe);
         if (bk.has_blur != 0) {
             try r.pass(&pair[0], &pair[1], bk.width, bk.height, &bk.blur_h, r.shaders.blur_pipe);
@@ -572,6 +759,14 @@ pub const Renderer = struct {
         const im = try r.resources.resolve(input);
         if (bk.has_blur == 0) {
             try r.pass(im, out, bk.width, bk.height, &bk.down, r.shaders.down_pipe);
+        } else if (canUseFusedDirect(bk)) {
+            try r.fusedBlur(im, out, bk, VkScissor.full(bk.width, bk.height));
+        } else if (canUseFusedBlur(bk)) {
+            const tmp = &r.resources.blur_tmp;
+            try r.resources.fitSingleStorage(&tmp[0], bk.width, bk.height, false);
+            const full_bk = VkScissor.full(bk.width, bk.height);
+            try r.downCompute(im, &tmp[0], bk, full_bk);
+            try r.fusedBlurHV(&tmp[0], out, bk, full_bk);
         } else {
             const tmp = &r.resources.blur_tmp;
             try r.resources.fitPair(tmp, bk.width, bk.height, false);
@@ -583,16 +778,16 @@ pub const Renderer = struct {
         return handle;
     }
 
-    // The cutout of an outer shadow, and the unfilled center of an outline,
-    // contribute exactly zero under source-over. Keep corners and the AA fringe.
-    fn transparentCenter(list: *const VkDrawList, b: *const VkBatch) ?VkScissor {
-        if (b.count != 1 or b.effect_id != 0 or b.flags != 0 or (b.classes != 8 and b.classes != 4)) return null;
-        const i = &@as([*]align(1) const Instance, @ptrCast(list.instances.?))[b.start];
-        if (i.transform0[3] != 0 or i.params[1] != 0) return null;
-        const shadow = b.classes == 8;
+    fn instanceTransparentCenter(i: *align(1) const Instance, shadow: bool) ?VkScissor {
+        if (i.transform0[3] != 0) return null;
         if (shadow) {
-            if (i.params[0] != 1) return null;
-        } else if (i.params[0] != 0 or i.params[2] != 0 or i.color[3] != 0) return null;
+            if (i.params[0] != 1 or i.params[1] != 0) return null;
+        } else {
+            // Unfilled solid, dashed (params[1]=1), or Oklab conic (params[1]=2, params[2]=6) borders.
+            const conic = i.params[1] == 2 and i.params[2] == 6;
+            const plain_or_dashed = (i.params[1] == 0 or i.params[1] == 1) and i.params[2] == 0;
+            if (i.params[0] != 0 or i.color[3] != 0 or (!plain_or_dashed and !conic)) return null;
+        }
         const q = if (shadow) i.uv else i.rect;
         var radius: f32 = 0;
         var width: f32 = 0;
@@ -608,6 +803,46 @@ pub const Renderer = struct {
             .right = @intFromFloat(@floor(q[0] + q[2] - pad)),
             .bottom = @intFromFloat(@floor(q[1] + q[3] - pad)),
         };
+    }
+
+    // The cutout of an outer shadow, and the unfilled center of an outline (including
+    // stacked concentric conic marquee rings), contribute zero under source-over.
+    fn transparentCenter(list: *const VkDrawList, b: *const VkBatch) ?VkScissor {
+        if (b.count == 0 or b.effect_id != 0 or (b.flags & ~@as(u32, 1 | fast_ui_batch | fast_grad_batch | fast_shadow_batch)) != 0 or (b.classes != 8 and b.classes != 4)) return null;
+        const shadow = b.classes == 8;
+        const instances = @as([*]align(1) const Instance, @ptrCast(list.instances.?));
+        var common = instanceTransparentCenter(&instances[b.start], shadow) orelse return null;
+        for (1..b.count) |offset| {
+            const next = instanceTransparentCenter(&instances[b.start + offset], shadow) orelse return null;
+            common = common.intersect(next);
+            if (common.empty()) return null;
+        }
+        return common;
+    }
+
+    /// Opaque interior core of a non-transformed glass lens (opacity == 1, no rounded clip).
+    /// Used in direct-scroll mode to skip drawing pre-glass rows underneath the Composer twice.
+    fn directGlassOccluder(list: *const VkDrawList, batches: []const VkBatch) ?struct { batch_index: usize, core: VkScissor } {
+        const instances = @as([*]align(1) const Instance, @ptrCast(list.instances orelse return null));
+        for (batches, 0..) |*b, idx| {
+            if (b.backdrop_index == 0 or b.effect_id != 1 or b.count != 1 or b.clip_mask != 0) continue;
+            const i = &instances[b.start];
+            if (i.transform0[3] != 0 or i.params[3] < 0.9999 or i.transform1[3] != 3) continue;
+            var radius: f32 = 0;
+            for (0..4) |j| radius = @max(radius, @abs(i.radii[j]));
+            const pad = radius + 2;
+            const q = i.rect;
+            if (q[2] <= 2 * pad or q[3] <= 2 * pad) continue;
+            const core = VkScissor{
+                .left = @intFromFloat(@ceil(q[0] + pad)),
+                .top = @intFromFloat(@ceil(q[1] + pad)),
+                .right = @intFromFloat(@floor(q[0] + q[2] - pad)),
+                .bottom = @intFromFloat(@floor(q[1] + q[3] - pad)),
+            };
+            const clipped = core.intersect(b.scissor);
+            if (clipped.large()) return .{ .batch_index = idx, .core = clipped };
+        }
+        return null;
     }
     fn drawBatch(r: *Renderer, b: *const VkBatch, hit: VkScissor, previous: *VkScissor) void {
         const d = &r.backend.device.d;
@@ -638,6 +873,27 @@ pub const Renderer = struct {
                 if (slot.key != batch.shader_textures[1]) return error.InvalidBackdrop;
             }
         }
+        // On TBDR / integrated GPUs (Apple Silicon, Intel Xe/Iris, mobile, APUs),
+        // split widely separated damage boxes into tight per-area render passes so
+        // the tile engine never loads/stores millions of untouched tiles across the
+        // full screen bounding box. Discrete IMR GPUs keep 1 pass to avoid extra
+        // render-pass setup overhead.
+        const prefer_tight_passes = builtin.os.tag == .macos or
+            r.backend.props.deviceType != vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        if (prefer_tight_passes and mode != .clear_whole and areas.len > 1 and list.backdrop_count == 0) {
+            const full = VkScissor.full(list.width, list.height);
+            const enclosing = VkScissor.enclosing(areas, full);
+            var sum_px: i64 = 0;
+            for (areas) |a| sum_px += a.intersect(full).pixels();
+            const enc_px = enclosing.pixels();
+            if (enc_px > 2 * sum_px and enc_px - sum_px >= 32_768) {
+                for (areas) |a| {
+                    const clipped = a.intersect(full);
+                    if (!clipped.empty()) try r.drawPrepared(im, list, &.{clipped}, mode, foreground, buffers);
+                }
+                return;
+            }
+        }
         try r.drawPrepared(im, list, areas, mode, foreground, buffers);
     }
 
@@ -651,6 +907,7 @@ pub const Renderer = struct {
         const backdrops = try slice(VkBackdrop, list.backdrops, list.backdrop_count);
         const batches = try slice(VkBatch, list.batches, list.batch_count);
         const uniforms = try slice(u8, list.uniform_data, list.uniform_data_len);
+        const direct_occluder = if (mode == .direct) directGlassOccluder(list, batches) else null;
         var scene = try r.sceneSet(list, &buffers, r.backdropView());
         const d = &r.backend.device.d;
         const clear = mode == .clear_whole or (mode == .clear_areas and areas.len == 1);
@@ -664,7 +921,7 @@ pub const Renderer = struct {
                 }
             } else try r.copy(&r.resources.backdrop_image, im, areas);
         }
-        try r.mainRendering(im, list, scene, render_area, clear, restore);
+        try r.mainRendering(im, list, scene, render_area, clear, restore, if (direct_occluder) |o| o.core else null);
         var rendering_active = true;
         defer if (rendering_active) d.vkCmdEndRendering(r.cb);
         if (mode == .clear_areas and !clear) {
@@ -678,7 +935,7 @@ pub const Renderer = struct {
         var pipeline: vk.VkPipeline = null;
         var prev_set: vk.VkDescriptorSet = null;
         var prev_scissor = std.mem.zeroes(VkScissor);
-        for (batches) |*b| {
+        for (batches, 0..) |*b, batch_idx| {
             var sc = b.scissor.intersect(render_area);
             if (partial and !b.bounds.empty()) sc = sc.intersect(b.bounds);
             if (b.count == 0 or sc.empty()) continue;
@@ -699,13 +956,22 @@ pub const Renderer = struct {
                     d.vkCmdEndRendering(r.cb);
                     rendering_active = false;
                     if (sample) |slot| {
-                        try r.resources.fit(&slot.image, bk.width, bk.height, res.retained);
+                        try r.resources.fitFormat(&slot.image, bk.width, bk.height, res.rgba, res.storage_retained);
                         if (b.flags & uniform_sample != 0) {
                             try res.move(r.backend.target, &slot.image, res.dst);
                             d.vkCmdClearColorImage(r.cb, slot.image.handle, res.dst, &.{ .float32 = @bitCast(b.shader_textures[2..4].*) }, 1, &res.range);
                             try res.move(r.backend.target, &slot.image, res.read);
                         } else if (bk.has_blur == 0) {
                             try r.pass(im, &slot.image, bk.width, bk.height, &bk.down, r.shaders.down_pipe);
+                        } else if (canUseFusedDirect(bk)) {
+                            const region = sampleRegion(bk, b);
+                            try r.fusedBlur(im, &slot.image, bk, region.output);
+                        } else if (canUseFusedBlur(bk)) {
+                            const pair = &r.resources.backdrop;
+                            try r.resources.fitSingleStorage(&pair[0], bk.width, bk.height, true);
+                            const region = sampleRegion(bk, b);
+                            try r.downCompute(im, &pair[0], bk, region.down);
+                            try r.fusedBlurHV(&pair[0], &slot.image, bk, region.output);
                         } else {
                             const pair = &r.resources.backdrop;
                             try r.resources.fitPair(pair, bk.width, bk.height, true);
@@ -720,7 +986,7 @@ pub const Renderer = struct {
                         scene = try r.sceneSet(list, &buffers, r.backdropView());
                     }
                     if (mode == .sample_input) return;
-                    try r.mainRendering(im, list, scene, render_area, false, &.{});
+                    try r.mainRendering(im, list, scene, render_area, false, &.{}, null);
                     rendering_active = true;
                     pipeline = null;
                     prev_set = null;
@@ -728,11 +994,27 @@ pub const Renderer = struct {
                 }
                 r.bind(r.shaders.main_layout, 0, if (sample) |slot| try r.sceneSet(list, &buffers, slot.image.view) else scene);
             }
-            const p = if (b.effect_id != 0) r.shaders.effects.get(b.effect_id) orelse return error.UnknownEffect else try r.shaders.get(.{
-                .classes = b.classes,
-                .continuous = b.flags & 1 != 0,
-                .mode = if (b.flags & 2 != 0) .hole else if (b.flags & 4 != 0) .none else .over,
-            });
+            const p = if (b.effect_id != 0) blk: {
+                const insts = @as([*]align(1) const Instance, @ptrCast(list.instances.?));
+                const continuous = b.flags & 1 != 0;
+                const transformed = b.count > 0 and insts[b.start].transform0[3] != 0;
+                const mask_mode = b.count > 0 and insts[b.start].params[1] != 0;
+                if (!continuous and !transformed and !mask_mode) {
+                    if (r.shaders.getFastEffect(b.effect_id)) |fast_p| break :blk fast_p;
+                }
+                break :blk try r.shaders.getEffect(b.effect_id, continuous, transformed);
+            } else if (b.flags & fast_ui_batch != 0)
+                try r.shaders.getFastUi(if (b.flags & 2 != 0) .hole else if (b.flags & 4 != 0) .none else .over)
+            else if (b.flags & fast_grad_batch != 0)
+                try r.shaders.getFastGrad(if (b.flags & 2 != 0) .hole else if (b.flags & 4 != 0) .none else .over)
+            else if (b.flags & fast_shadow_batch != 0)
+                try r.shaders.getFastShadow()
+            else
+                try r.shaders.get(.{
+                    .classes = b.classes,
+                    .continuous = b.flags & 1 != 0,
+                    .mode = if (b.flags & 2 != 0) .hole else if (b.flags & 4 != 0) .none else .over,
+                });
             if (pipeline != p) {
                 d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, p);
                 pipeline = p;
@@ -743,11 +1025,16 @@ pub const Renderer = struct {
                 prev_set = batch;
             }
             if (b.flags & 8 != 0) r.bind(r.shaders.main_layout, 1, try r.shaderSet(b, uniforms));
-            const center = if (foreground) transparentCenter(list, b) else null;
+            const center = transparentCenter(list, b);
+            const pre_glass_skip: ?VkScissor = if (direct_occluder) |occ| (if (batch_idx < occ.batch_index) occ.core else null) else null;
             for (areas) |a| {
                 const hit = sc.intersect(a);
                 if (hit.empty()) continue;
-                if (center) |inside| {
+                const hole: ?VkScissor = if (pre_glass_skip) |occ|
+                    (if (center) |c| (if (occ.pixels() >= c.pixels()) occ else c) else occ)
+                else
+                    center;
+                if (hole) |inside| {
                     const skip = hit.intersect(inside);
                     if (std.meta.eql(skip, hit)) continue;
                     // Only split when the avoided fragment work pays for the extra draws.
@@ -770,6 +1057,38 @@ pub const Renderer = struct {
         try res.move(r.backend.target, im, res.read);
         r.resources.textures.getPtr(handle).?.revision +%= 1;
         r.resources.textures.getPtr(handle).?.clip_key = null;
+        return handle;
+    }
+
+    /// Single-channel R8_UNORM clip mask canvas (4x less VRAM & memory bandwidth than BGRA8).
+    pub fn drawMaskCanvas(r: *Renderer, id: u64, list: *const VkDrawList) !u64 {
+        if (r.cb == null or !validExtent(&r.backend, list.width, list.height)) return error.InvalidCanvas;
+        const batches = try slice(VkBatch, list.batches, list.batch_count);
+        if (batches.len != 1 or batches[0].effect_id != 0 or batches[0].classes != 2) return r.drawCanvas(id, list);
+        const handle = try r.resources.maskCanvas(id, list.width, list.height);
+        const entry = r.resources.textures.getPtr(handle).?;
+        const im = &entry.image;
+        const buffers = try r.sceneBuffers(list);
+        const scene = try r.sceneSet(list, &buffers, r.backdropView());
+        const b = &batches[0];
+        const batch_set = try r.batchSet(b);
+        const d = &r.backend.device.d;
+        const full = VkScissor.full(im.width, im.height);
+        try res.move(r.backend.target, im, res.color);
+        r.renderingView(entry.att_view, im.width, im.height, full, vk.VK_ATTACHMENT_LOAD_OP_CLEAR, .{ 0, 0, 0, 0 });
+        const globals = [4]f32{ @floatFromInt(list.width), @floatFromInt(list.height), 0, 0 };
+        d.vkCmdPushConstants(r.cb, r.shaders.main_layout, pipes.stages, 0, 16, &globals);
+        r.bind(r.shaders.main_layout, 0, scene);
+        r.bind(r.shaders.main_layout, 2, batch_set);
+        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, try r.shaders.getMask(b.flags & 1 != 0));
+        d.vkCmdSetScissor(r.cb, 0, 1, &full.rect());
+        d.vkCmdDraw(r.cb, 4, b.count, 0, b.start);
+        r.current.draw_calls += 1;
+        r.current.instances += b.count;
+        d.vkCmdEndRendering(r.cb);
+        try res.move(r.backend.target, im, res.read);
+        entry.revision +%= 1;
+        entry.clip_key = null;
         return handle;
     }
 
@@ -858,6 +1177,10 @@ pub const Renderer = struct {
 
     pub fn submitPartial(r: *Renderer, reported_mode: u32, scene: *const VkDrawList, boxes: []const VkScissor, present: bool) !void {
         return r.submit(1, reported_mode, scene, null, boxes, present, false);
+    }
+
+    pub fn submitPartialDirect(r: *Renderer, reported_mode: u32, scene: *const VkDrawList, boxes: []const VkScissor, present: bool, direct: bool) !void {
+        return r.submit(1, reported_mode, scene, null, boxes, present, direct);
     }
 
     // The scene compares the captured prefix with the newly frozen prefix.
@@ -952,7 +1275,9 @@ pub const Renderer = struct {
         const areas: []const VkScissor = if (mode == 1 or mode == 3) try r.dirty(boxes, full[0]) else &full;
         const surface_image = r.resources.surfaceImage();
         const backdrop_image = &r.resources.backdrop_image;
-        const early = direct and present and mode == 3 and !t.stale and t.swapchain != null and !t.tapping and t.exports.len == 0 and suffix.?.batch_count != 0;
+        const early = direct and present and !t.stale and t.swapchain != null and !t.tapping and t.exports.len == 0 and
+            ((mode == 3 and suffix != null and suffix.?.batch_count != 0) or
+                (mode == 1 and prefix != null and prefix.?.batch_count != 0 and prefix.?.backdrop_count == 0));
         const window = if (early) try r.backend.acquire() else null;
         // A failed draw can now leave an image acquired before submit.
         // Consume its semaphore on abandon and recreate the chain on retry.
@@ -962,11 +1287,12 @@ pub const Renderer = struct {
         };
         // Only the glass path already uses the retained canvas for sampling.
         // Keep ordinary transitions entirely transfer-free on direct frames.
-        const output = if (window == .ready) try r.directView(areas, suffix.?.backdrop_count != 0) else null;
+        const allow_repair = mode == 3 and suffix.?.backdrop_count != 0;
+        const output = if (window == .ready) try r.directView(areas, allow_repair) else null;
         switch (mode) {
             0, 1 => {
                 if (mode == 1 and !r.valid_surface) return error.MissingSurface;
-                try r.drawBuilt(surface_image, prefix orelse return error.MissingList, areas, if (mode == 0) .clear_whole else .clear_areas, false);
+                try r.drawBuilt(output orelse surface_image, prefix orelse return error.MissingList, areas, if (mode == 0) .clear_whole else .clear_areas, false);
                 r.valid_backdrop = false;
             },
             2, 3 => {

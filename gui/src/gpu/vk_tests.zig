@@ -207,7 +207,7 @@ test "repeated glass batches share the frame slot scene descriptor" {
     const batches = [_]Batch{ b, b, b };
     const l = list(64, 64, &ops, &batches, &.{bk});
     try draw(r, &l);
-    try std.testing.expectEqual(3, r.stats.blur_passes);
+    try std.testing.expectEqual(1, r.stats.blur_passes);
     try draw(r, &l);
     try std.testing.expectEqual(0, r.stats.blur_passes);
     try std.testing.expectEqual(2, r.resources.slot().scene_sets.count());
@@ -227,7 +227,7 @@ test "glass samples a blurred backdrop, bends an edge and lights its rim" {
     var flat: [w * h * 4]u8 = undefined;
     try draw(r, &l);
     try r.readback(&lit, w * 4);
-    try std.testing.expectEqual(@as(u32, 3), r.stats.blur_passes);
+    try std.testing.expectEqual(@as(u32, 1), r.stats.blur_passes);
     try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixel(&lit, w, 4, 48));
     const tinted = pixel(&lit, w, 45, 48);
     try std.testing.expect(tinted[0] > 20 and tinted[1] > 15 and tinted[2] > 100);
@@ -428,7 +428,7 @@ test "image Gaussian blur and full-strength ScrollEdge sample the same pixels" {
     try r.submitFrame(0, &sampled, null, &.{}, false);
     var reference: [w * h * 4]u8 = undefined;
     try r.readback(&reference, w * 4);
-    try std.testing.expectEqual(@as(u32, 3), r.stats.blur_passes);
+    try std.testing.expectEqual(@as(u32, 1), r.stats.blur_passes);
     const edge = pixel(&reference, w, 15, 8);
     try std.testing.expect(edge[0] > 45 and edge[2] > edge[0]);
     var effect = glass(.{ 0, 0, w, h }, bk);

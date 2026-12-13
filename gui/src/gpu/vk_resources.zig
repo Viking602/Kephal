@@ -10,31 +10,98 @@ pub const read = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 pub const color = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 pub const src = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 pub const dst = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+pub const general = vk.VK_IMAGE_LAYOUT_GENERAL;
 pub const layers = vk.VkImageSubresourceLayers{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 };
 pub const range = vk.VkImageSubresourceRange{ .aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 };
 pub const attachment = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_SAMPLED_BIT;
+pub const storage_attachment = attachment | vk.VK_IMAGE_USAGE_STORAGE_BIT;
 pub const retained = attachment | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+pub const storage_retained = retained | vk.VK_IMAGE_USAGE_STORAGE_BIT;
 pub const bgra = vk.VK_FORMAT_B8G8R8A8_UNORM;
-const formats = [_]vk.VkFormat{ vk.VK_FORMAT_R8_UNORM, vk.VK_FORMAT_R8G8_UNORM, vk.VK_FORMAT_R8G8B8A8_UNORM, bgra };
+pub const rgba = vk.VK_FORMAT_R8G8B8A8_UNORM;
+pub const r8 = vk.VK_FORMAT_R8_UNORM;
+const formats = [_]vk.VkFormat{ r8, vk.VK_FORMAT_R8G8_UNORM, rgba, bgra };
 const host_usage = vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 
 pub const UploadRect = extern struct { x: u32, y: u32, w: u32, h: u32 };
 pub const TexEntry = struct {
     image: Image,
+    att_view: vk.VkImageView = null,
     format: vk.VkFormat,
-    kind: enum { texture, canvas, blurred },
+    kind: enum { texture, canvas, mask_canvas, blurred },
     id: u64,
     last_frame: u64,
     revision: u64 = 0,
     clip_key: ?u64 = null,
 };
 
+fn layoutUse(layout: vk.VkImageLayout) struct { stage: vk.VkPipelineStageFlags, access: vk.VkAccessFlags } {
+    return switch (layout) {
+        vk.VK_IMAGE_LAYOUT_UNDEFINED => .{ .stage = vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, .access = 0 },
+        dst => .{ .stage = vk.VK_PIPELINE_STAGE_TRANSFER_BIT, .access = vk.VK_ACCESS_TRANSFER_WRITE_BIT },
+        src => .{ .stage = vk.VK_PIPELINE_STAGE_TRANSFER_BIT, .access = vk.VK_ACCESS_TRANSFER_READ_BIT },
+        read => .{
+            .stage = vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            .access = vk.VK_ACCESS_SHADER_READ_BIT,
+        },
+        color => .{
+            .stage = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .access = vk.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        },
+        general => .{
+            .stage = vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            .access = vk.VK_ACCESS_SHADER_WRITE_BIT,
+        },
+        else => .{ .stage = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, .access = 0 },
+    };
+}
+
 pub fn move(t: *ext.Target, im: *Image, layout: vk.VkImageLayout) !void {
     // Consecutive writes in the same layout still require a memory dependency.
-    if (im.layout != layout or layout == color or layout == dst) {
-        try t.barrier(im.handle, range, im.layout, layout);
+    if (im.layout != layout or layout == color or layout == dst or layout == general) {
+        const from = layoutUse(im.layout);
+        const to = layoutUse(layout);
+        const barrier = vk.VkImageMemoryBarrier{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = if (im.layout == read) 0 else from.access,
+            .dstAccessMask = to.access,
+            .oldLayout = im.layout,
+            .newLayout = layout,
+            .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+            .image = im.handle,
+            .subresourceRange = range,
+        };
+        const cb = try t.commands();
+        t.device.d.vkCmdPipelineBarrier(cb, from.stage, to.stage, 0, 0, null, 0, null, 1, &barrier);
         im.layout = layout;
     }
+}
+
+/// Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (ReBAR / unified VRAM) for CPU-write,
+/// GPU-read SSBO/UBO/staging buffers so vertex & fragment shaders read VRAM instead of PCIe RAM.
+fn createUploadBuffer(d: *Device, size: usize, usage: vk.VkBufferUsageFlags) !Buffer {
+    const info = vk.VkBufferCreateInfo{
+        .sType = vk.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = usage,
+        .sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
+    };
+    var buffer = Buffer{ .size = size };
+    try check(d.d.vkCreateBuffer(d.handle, &info, null, &buffer.handle));
+    errdefer d.d.vkDestroyBuffer(d.handle, buffer.handle, null);
+    var needs: vk.VkMemoryRequirements = undefined;
+    d.d.vkGetBufferMemoryRequirements(d.handle, buffer.handle, &needs);
+    buffer.footprint = needs.size;
+    const hv_hc = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    buffer.memory = d.allocate(needs, &.{vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv_hc}, null) catch
+        try d.allocate(needs, &.{ hv_hc, hv_hc | vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT }, null);
+    errdefer d.d.vkFreeMemory(d.handle, buffer.memory, null);
+    try check(d.d.vkBindBufferMemory(d.handle, buffer.handle, buffer.memory, 0));
+    var mapped: ?*anyopaque = null;
+    try check(d.d.vkMapMemory(d.handle, buffer.memory, 0, vk.VK_WHOLE_SIZE, 0, &mapped));
+    buffer.bytes = @ptrCast(mapped.?);
+    return buffer;
 }
 
 pub const Span = struct { info: vk.VkDescriptorBufferInfo, bytes: []u8 };
@@ -48,6 +115,8 @@ pub const FrameSlot = struct {
     sets_in_pool: u32 = 0,
     batch_sets: std.AutoHashMapUnmanaged([3]u64, vk.VkDescriptorSet) = .empty,
     scene_sets: std.AutoHashMapUnmanaged([9]u64, vk.VkDescriptorSet) = .empty,
+    pass_sets: std.AutoHashMapUnmanaged(u64, vk.VkDescriptorSet) = .empty,
+    compute_sets: std.AutoHashMapUnmanaged([2]u64, vk.VkDescriptorSet) = .empty,
     retired_images: std.ArrayList(Image) = .empty,
     retired_buffers: std.ArrayList(Buffer) = .empty,
 
@@ -65,6 +134,8 @@ pub const FrameSlot = struct {
         s.sets_in_pool = 0;
         s.batch_sets.clearRetainingCapacity();
         s.scene_sets.clearRetainingCapacity();
+        s.pass_sets.clearRetainingCapacity();
+        s.compute_sets.clearRetainingCapacity();
         for (s.pools.items) |p| try check(backend.extra.vkResetDescriptorPool(d.handle, p, 0));
         if (s.hosts.items.len > 1) {
             var total: usize = 0;
@@ -73,7 +144,7 @@ pub const FrameSlot = struct {
                 buf.destroy(d);
             }
             s.hosts.clearRetainingCapacity();
-            s.hosts.appendAssumeCapacity(try Buffer.create(d, total, host_usage, false));
+            s.hosts.appendAssumeCapacity(try createUploadBuffer(d, total, host_usage));
         }
         for (s.hosts.items) |*buf| buf.used = 0;
     }
@@ -84,6 +155,8 @@ pub const FrameSlot = struct {
         for (s.pools.items) |p| d.d.vkDestroyDescriptorPool(d.handle, p, null);
         s.batch_sets.deinit(alloc);
         s.scene_sets.deinit(alloc);
+        s.pass_sets.deinit(alloc);
+        s.compute_sets.deinit(alloc);
         inline for (.{ &s.hosts, &s.pools, &s.retired_images, &s.retired_buffers }) |list| list.deinit(alloc);
     }
 
@@ -93,7 +166,7 @@ pub const FrameSlot = struct {
             if (off <= buf.size and size <= buf.size - off) return take(buf, off, size);
         }
         try s.hosts.ensureUnusedCapacity(alloc, 1);
-        s.hosts.appendAssumeCapacity(try Buffer.create(d, @max(65536, size), host_usage, false));
+        s.hosts.appendAssumeCapacity(try createUploadBuffer(d, @max(65536, size), host_usage));
         return take(&s.hosts.items[s.hosts.items.len - 1], 0, size);
     }
 
@@ -123,6 +196,7 @@ pub const FrameSlot = struct {
                     .{ .type = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 512 },
                     .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 256 },
                     .{ .type = vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 128 },
+                    .{ .type = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 128 },
                 };
                 var p: vk.VkDescriptorPool = null;
                 try check(d.d.vkCreateDescriptorPool(d.handle, &.{
@@ -195,20 +269,31 @@ pub const Resources = struct {
     }
 
     pub fn fit(r: *Resources, im: *Image, width: u32, height: u32, usage: u32) !void {
+        return r.fitFormat(im, width, height, bgra, usage);
+    }
+
+    pub fn fitFormat(r: *Resources, im: *Image, width: u32, height: u32, format: vk.VkFormat, usage: u32) !void {
         if (im.width == width and im.height == height) return;
         if (width == 0 or height == 0) return error.InvalidExtent;
         const retired = &r.slot().retired_images;
         try retired.ensureUnusedCapacity(alloc, 1);
-        const fresh = try Image.create(r.t.device, .{ .width = width, .height = height }, bgra, usage);
+        const fresh = try Image.create(r.t.device, .{ .width = width, .height = height }, format, usage);
         if (im.handle != null) retired.appendAssumeCapacity(im.*);
         im.* = fresh;
     }
 
     pub fn fitPair(r: *Resources, pair: *[2]Image, width: u32, height: u32, headroom: bool) !void {
         if (width == 0 or height == 0) return error.InvalidExtent;
-        const w = @max(pair[0].width, if (headroom and pair[0].width != 0 and width > pair[0].width) width +| width / 4 else width);
-        const h = @max(pair[0].height, if (headroom and pair[0].height != 0 and height > pair[0].height) height +| height / 4 else height);
-        for (pair) |*im| try r.fit(im, @min(w, r.max_dim), @min(h, r.max_dim), attachment);
+        const w = if (headroom) @max(pair[0].width, if (pair[0].width != 0 and width > pair[0].width) width +| width / 4 else width) else width;
+        const h = if (headroom) @max(pair[0].height, if (pair[0].height != 0 and height > pair[0].height) height +| height / 4 else height) else height;
+        for (pair) |*im| try r.fitFormat(im, @min(w, r.max_dim), @min(h, r.max_dim), rgba, storage_attachment);
+    }
+
+    pub fn fitSingleStorage(r: *Resources, im: *Image, width: u32, height: u32, headroom: bool) !void {
+        if (width == 0 or height == 0) return error.InvalidExtent;
+        const w = @max(im.width, if (headroom and im.width != 0 and width > im.width) width +| width / 4 else width);
+        const h = @max(im.height, if (headroom and im.height != 0 and height > im.height) height +| height / 4 else height);
+        try r.fitFormat(im, @min(w, r.max_dim), @min(h, r.max_dim), rgba, storage_attachment);
     }
 
     fn insert(r: *Resources, entry: TexEntry) !u64 {
@@ -270,14 +355,68 @@ pub const Resources = struct {
         return handle;
     }
 
+    fn createMaskImage(r: *Resources, w: u32, h: u32) !struct { image: Image, att_view: vk.VkImageView } {
+        const d = r.t.device;
+        var im = try Image.create(d, .{ .width = w, .height = h }, r8, attachment);
+        errdefer im.destroy(d);
+        // Identity-swizzled view for color attachment writes; swizzle .a = .r for sampling
+        // so fragment.spv's clipCoverage (.a) reads single-channel R8 masks identically to BGRA8.
+        const att_view = im.view;
+        var sample_view: vk.VkImageView = null;
+        try check(d.d.vkCreateImageView(d.handle, &.{
+            .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = im.handle,
+            .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
+            .format = r8,
+            .components = .{
+                .r = vk.VK_COMPONENT_SWIZZLE_R,
+                .g = vk.VK_COMPONENT_SWIZZLE_R,
+                .b = vk.VK_COMPONENT_SWIZZLE_R,
+                .a = vk.VK_COMPONENT_SWIZZLE_R,
+            },
+            .subresourceRange = range,
+        }, null, &sample_view));
+        im.view = sample_view;
+        return .{ .image = im, .att_view = att_view };
+    }
+
+    pub fn maskCanvas(r: *Resources, id: u64, w: u32, h: u32) !u64 {
+        if (w == 0 or h == 0) return error.InvalidExtent;
+        if (r.canvases.get(id)) |handle| {
+            const entry = r.textures.getPtr(handle).?;
+            entry.last_frame = r.frame;
+            if (entry.image.width == w and entry.image.height == h and entry.kind == .mask_canvas) return handle;
+            const retired = &r.slot().retired_images;
+            try retired.ensureUnusedCapacity(alloc, 2);
+            const made = try r.createMaskImage(w, h);
+            if (entry.att_view != null) retired.appendAssumeCapacity(.{ .view = entry.att_view });
+            if (entry.image.handle != null) retired.appendAssumeCapacity(entry.image);
+            entry.image = made.image;
+            entry.att_view = made.att_view;
+            entry.format = r8;
+            entry.kind = .mask_canvas;
+            return handle;
+        }
+        try r.canvases.ensureUnusedCapacity(alloc, 1);
+        const made = try r.createMaskImage(w, h);
+        errdefer {
+            r.t.device.d.vkDestroyImageView(r.t.device.handle, made.att_view, null);
+            var owned = made.image;
+            owned.destroy(r.t.device);
+        }
+        const handle = try r.insert(.{ .image = made.image, .att_view = made.att_view, .format = r8, .kind = .mask_canvas, .last_frame = r.frame, .id = id });
+        r.canvases.putAssumeCapacity(id, handle);
+        return handle;
+    }
+
     pub fn blurOutput(r: *Resources, w: u32, h: u32) !u64 {
         if (r.used == r.blurred.items.len) {
             try r.blurred.ensureUnusedCapacity(alloc, 1);
-            const handle = try r.insert(.{ .image = .{}, .kind = .blurred, .id = r.next, .format = bgra, .last_frame = r.frame });
+            const handle = try r.insert(.{ .image = .{}, .kind = .blurred, .id = r.next, .format = rgba, .last_frame = r.frame });
             r.blurred.appendAssumeCapacity(handle);
         }
         const handle = r.blurred.items[r.used];
-        try r.fit(try r.resolve(handle), w, h, attachment);
+        try r.fitFormat(try r.resolve(handle), w, h, rgba, storage_attachment);
         r.used += 1;
         return handle;
     }
@@ -285,15 +424,30 @@ pub const Resources = struct {
     pub fn drop(r: *Resources, handle: u64) !void {
         const e = r.textures.get(handle) orelse return;
         if (e.kind == .blurred) return;
-        try r.slot().retired_images.append(alloc, e.image);
-        if (e.kind == .canvas) _ = r.canvases.remove(e.id);
+        const retired = &r.slot().retired_images;
+        try retired.ensureUnusedCapacity(alloc, 2);
+        if (e.att_view != null) retired.appendAssumeCapacity(.{ .view = e.att_view });
+        retired.appendAssumeCapacity(e.image);
+        if (e.kind == .canvas or e.kind == .mask_canvas) _ = r.canvases.remove(e.id);
         _ = r.textures.remove(handle);
     }
 
     pub fn sweep(r: *Resources, max_idle: u64) !void {
-        var iter = r.textures.iterator();
-        while (iter.next()) |e| {
-            if (r.frame - e.value_ptr.last_frame > max_idle) try r.drop(e.key_ptr.*);
+        // Collect stale handles first so removing from `textures` during iteration is always safe.
+        var stale: [64]u64 = undefined;
+        while (true) {
+            var n: usize = 0;
+            var iter = r.textures.iterator();
+            while (iter.next()) |e| {
+                if (e.value_ptr.kind == .blurred) continue;
+                if (r.frame -| e.value_ptr.last_frame > max_idle) {
+                    stale[n] = e.key_ptr.*;
+                    n += 1;
+                    if (n == stale.len) break;
+                }
+            }
+            if (n == 0) break;
+            for (stale[0..n]) |handle| try r.drop(handle);
         }
     }
 
@@ -301,7 +455,10 @@ pub const Resources = struct {
         const d = r.t.device;
         for (&r.slots) |*s| s.deinit(d);
         var iter = r.textures.valueIterator();
-        while (iter.next()) |entry| entry.image.destroy(d);
+        while (iter.next()) |entry| {
+            if (entry.att_view != null) d.d.vkDestroyImageView(d.handle, entry.att_view, null);
+            entry.image.destroy(d);
+        }
         r.textures.deinit(alloc);
         r.canvases.deinit(alloc);
         r.blurred.deinit(alloc);
