@@ -26,7 +26,7 @@ fn run(ctx: *const cli.Ctx) anyerror!u8 {
 
 test "cli seam: ping registered only in cli/ping.zig runs through cli.dispatch" {
     const a = std.testing.allocator;
-    const dir = "/tmp/kephal-cli-ping-unit-test";
+    const dir = @import("../test_tmp.zig").path("cli-ping-unit-test");
     var ln = try shared.transport.Listener.bind(a, dir);
     defer ln.close();
 

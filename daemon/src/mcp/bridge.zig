@@ -308,7 +308,7 @@ pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const
 
 test "MCP bridge handles initialize, ping, tools/list, and tools/call over persistent v2 IPC" {
     const a = std.testing.allocator;
-    const dir = "/tmp/kephal-mcp-bridge-unit-test";
+    const dir = @import("../test_tmp.zig").path("mcp-bridge-unit-test");
     var ln = try shared.transport.Listener.bind(a, dir);
     defer ln.close();
 

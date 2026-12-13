@@ -4104,7 +4104,7 @@ test "Daemon Core Actor handles v1 ping + project.open + thread.create + v2 Segm
         defer app_proxy.freeSwitches(a, sw);
         try std.testing.expectEqualStrings("--proxy-server=http://127.0.0.1:7890", sw[0]);
 
-        const px_bad = try d.dispatchRpc("settings.save", "", "{\"proxy\":{\"mode\":\"manual\",\"url\":\"socks5://127.0.0.1:1080\"}}", false);
+        const px_bad = try d.dispatchRpc("settings.save", "", "{\"proxy\":{\"mode\":\"manual\",\"url\":\"socks4://127.0.0.1:1080\"}}", false);
         defer px_bad.deinit(a);
         try std.testing.expect(std.mem.indexOf(u8, px_bad.body, "SOCKS") != null);
         try std.testing.expect(std.mem.indexOf(u8, px_bad.body, "\"browser_restart_required\":true") != null);
