@@ -14,7 +14,7 @@ const width: f32 = 264;
 pub const canvas_id = g.id("dag.viewport");
 pub const minimap_id = g.id("dag.minimap");
 
-pub const Status = enum { idle, active, succeeded, failed, waiting };
+pub const Status = enum { idle, active, succeeded, failed, waiting, cancelled };
 pub const NodeRun = struct {
     node_id: []const u8,
     status: Status = .idle,
@@ -279,6 +279,8 @@ pub const State = struct {
                 .succeeded
             else if (std.ascii.eqlIgnoreCase(nr.state, "failed") or std.ascii.eqlIgnoreCase(nr.state, "error"))
                 .failed
+            else if (std.ascii.eqlIgnoreCase(nr.state, "cancelled") or std.ascii.eqlIgnoreCase(nr.state, "canceled"))
+                .cancelled
             else if (std.ascii.eqlIgnoreCase(nr.state, "waiting") or std.ascii.eqlIgnoreCase(nr.state, "waiting_human") or std.ascii.eqlIgnoreCase(nr.state, "blocked"))
                 .waiting
             else
@@ -1055,6 +1057,7 @@ fn statusLabel(lang: studio.Language, st: Status) []const u8 {
         .succeeded => tr(lang, "succeeded", "成功"),
         .failed => tr(lang, "failed", "失败"),
         .waiting => tr(lang, "waiting", "等待审批"),
+        .cancelled => tr(lang, "cancelled", "已取消"),
     };
 }
 fn statusColor(c: *g.C, status: Status) g.Color {
@@ -1064,6 +1067,8 @@ fn statusColor(c: *g.C, status: Status) g.Color {
         .succeeded => c.palette.success,
         .failed => c.palette.danger,
         .waiting => c.palette.warning,
+        // The plan card uses the same color for cancelled items.
+        .cancelled => c.palette.fail_accent,
     };
 }
 fn kindColor(c: *g.C, k: Kind) g.Color {
