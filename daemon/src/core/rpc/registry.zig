@@ -49,6 +49,7 @@ const domains = .{
     @import("browser.zig"),
     @import("thread.zig"),
     @import("board.zig"),
+    @import("extensions.zig"),
 };
 
 pub const methods: []const Method = &collect();

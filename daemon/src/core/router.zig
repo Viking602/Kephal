@@ -97,7 +97,7 @@ pub const Subsystems = struct {
         if (std.mem.eql(u8, method, "extensions.plugin.logs")) {
             return try a.dupe(u8, "{\"logs\":[]}");
         }
-        if (std.mem.startsWith(u8, method, "extensions.plugin.") or std.mem.startsWith(u8, method, "extensions.pi_market.")) {
+        if (std.mem.startsWith(u8, method, "extensions.plugin.")) {
             return error.PluginsRemoved;
         }
 

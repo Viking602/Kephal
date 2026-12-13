@@ -1730,7 +1730,7 @@ pub const Daemon = struct {
         return self.allocator.dupe(u8, self.settings_json);
     }
 
-    fn resolveRuntimeExeForAuthAlloc(self: *Daemon, runtime_id: []const u8) ![]u8 {
+    pub fn resolveRuntimeExeForAuthAlloc(self: *Daemon, runtime_id: []const u8) ![]u8 {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         var settings_snap: []u8 = &.{};
@@ -3574,15 +3574,6 @@ pub const Daemon = struct {
         }
         if (std.mem.eql(u8, method, "extensions.plugin.logs")) {
             return .{ .codec = .json, .body = try a.dupe(u8, "{\"logs\":[]}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.pi_market.search")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"packages\":[]}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.probe_mcp")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":false,\"server_name\":\"\",\"tools_count\":0,\"latency_ms\":0,\"error\":\"MCP live probe not configured\"}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.test_hook")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":false,\"exit_code\":-1,\"stdout\":\"\",\"stderr\":\"\",\"error\":\"Hook dry-run not configured\"}") };
         }
 
         // Computer Automation (cua-driver mutations; read/probe/check_update run unlocked above)
