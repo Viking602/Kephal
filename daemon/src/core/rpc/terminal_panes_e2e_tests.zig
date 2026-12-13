@@ -240,9 +240,14 @@ const Term = struct {
         }
     }
 
-    /// The KEPHAL_PANE_ID value of a pane (contract rule 3: "<terminal key>:<pane id>").
+    /// The KEPHAL_PANE_ID value of a pane (contract rule 3, Amendment 1): the Go prefix
+    /// "thread:<ThreadID>:<pane id>" for session terminals, "cli:<block_id>:<pane id>" for CLI tabs.
     fn paneEnv(t: Term, pane: i64) ![]u8 {
-        return t.fmt("{s}:{d}", .{ t.key, pane });
+        const kind = switch (t.prefix) {
+            .terminal => "thread",
+            .tern => "cli",
+        };
+        return t.fmt("{s}:{s}:{d}", .{ kind, t.key, pane });
     }
 
     /// Opens the raw-byte stream of one pane (0 = the first pane that exists).
@@ -476,13 +481,41 @@ fn waitPanes(t: Term, want: []const i64, timeout_ms: i64) !State {
     }
 }
 
-/// True when the terminal is gone: "layout" fails with NotFound or lists no pane.
+/// The "panes" entry with the ID, or null.
+fn paneEntry(st: State, id: i64) !?Value {
+    for (st.panes) |p| if (try intField(p, "id") == id) return p;
+    return null;
+}
+
+/// Polls "layout" until the pane entry reports ended:true (Amendment 1, rule 7).
+fn waitEnded(t: Term, id: i64, timeout_ms: i64) !State {
+    const deadline = nowMs() + timeout_ms;
+    while (true) {
+        const st = try t.layout();
+        if (try paneEntry(st, id)) |p| {
+            if (boolField(p, "ended")) return st;
+        } else {
+            std.debug.print("{s}: pane {d} left the layout before it ended; ids {any}\n", .{ t.method("layout"), id, st.ids });
+            return error.PaneRemoved;
+        }
+        if (nowMs() >= deadline) {
+            std.debug.print("{s}: pane {d} did not end; ids {any}\n", .{ t.method("layout"), id, st.ids });
+            return error.Timeout;
+        }
+        args.sleepMs(50);
+    }
+}
+
+/// True when the terminal has ended: "layout" fails with NotFound, lists no pane, or lists
+/// only ended panes (Amendment 1: the terminal ends only when all panes have ended).
 fn terminalGone(t: Term) !bool {
     return switch (try t.call("layout", "")) {
         .err => |e| std.mem.eql(u8, e.message, "NotFound") or std.mem.eql(u8, e.code, "not_found"),
         .ok => |v| blk: {
             const panes = try field(v, "panes");
-            break :blk panes == .array and panes.array.items.len == 0;
+            if (panes != .array) break :blk false;
+            for (panes.array.items) |p| if (!boolField(p, "ended")) break :blk false;
+            break :blk true;
         },
     };
 }
@@ -558,7 +591,8 @@ fn splitBuildsTree(t: Term) !void {
     try std.testing.expectEqual(s3.rev, now.rev);
 }
 
-// Rule 3 and the input row: each pane has KEPHAL_PANE_ID=<key>:<id>; input with "pane" goes to
+// Rule 3 (Amendment 1) and the input row: each pane has KEPHAL_PANE_ID=thread:<ThreadID>:<id>
+// or cli:<block_id>:<id>; input with "pane" goes to
 // that pane only; input with pane 0 goes to the active pane; each stream carries only its pane.
 fn paneEnvAndInput(t: Term) !void {
     _ = try t.split(0, false);
@@ -602,6 +636,17 @@ fn resizePerPane(t: Term) !void {
     try t.resize(0, 60, 15);
     try t.input(2, "echo \"SZ0=[$(stty size)]\"\n");
     try p2.waitUntil(.{ .text = "SZ0=[15 60]" }, shell_ms);
+
+    // Resize bounds (Amendment 1, as in Go): columns 1..500 and rows 1..200; a size outside
+    // fails with InvalidParams and leaves the pane size as it was.
+    try t.resize(1, 500, 200);
+    try t.resize(1, 1, 1);
+    for ([_][2]u16{ .{ 0, 24 }, .{ 501, 24 }, .{ 80, 0 }, .{ 80, 201 } }) |bad| {
+        try t.expectError("resize", try t.fmt(",\"pane\":1,\"size\":{{\"Cols\":{d},\"Rows\":{d}}}", .{ bad[0], bad[1] }), "InvalidParams");
+    }
+    try t.resize(1, 100, 30);
+    try t.input(1, "echo \"SZB=[$(stty size)]\"\n");
+    try p1.waitUntil(.{ .text = "SZB=[30 100]" }, shell_ms);
 }
 
 // Rules 5 and 9, focus row: focus sets the active pane and raises layout_rev; keyboard input
@@ -653,7 +698,8 @@ fn ratioClamps(t: Term) !void {
     try std.testing.expectEqual(mid.rev, now.rev);
 }
 
-// Rule 5: a terminal has at most 8 panes; the ninth split fails with PaneLimit.
+// Rule 5 and Amendment 1 (counting): a terminal has at most 8 panes; the ninth split fails with
+// PaneLimit. An ended pane still counts toward the limit.
 fn paneLimit(t: Term) !void {
     var st = try t.layout();
     var want: i64 = 2;
@@ -668,11 +714,19 @@ fn paneLimit(t: Term) !void {
     try expectIds(now, &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
     try std.testing.expectEqual(@as(i64, 8), now.active);
     try std.testing.expectEqual(st.rev, now.rev);
+
+    // Pane 8 exits. It stays in the layout and still counts, so the limit holds.
+    try t.input(8, "exit\n");
+    const ended = try waitEnded(t, 8, shell_ms);
+    try expectIds(ended, &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    try t.expectError("split", ",\"pane\":1", "PaneLimit");
 }
 
 // Rules 1, 6 and 9 and the stream end: closePane removes the leaf and the sibling takes the
 // parent's place; a closed active pane passes focus to the first pane in tree order; the closed
 // pane's stream sends ended:true and ends; IDs are not reused; the last pane fails with LastPane.
+// Amendment 1 (counting): an ended pane counts for the LastPane check, so the running pane next
+// to an ended pane can be closed.
 fn closePaneRules(t: Term) !void {
     const a = t.h.arena();
     _ = try t.split(0, false); // (1|2)
@@ -707,35 +761,73 @@ fn closePaneRules(t: Term) !void {
     const now = try t.layout();
     try expectIds(now, &.{2});
     try std.testing.expectEqual(@as(i64, 2), now.active);
+
+    // Pane 5 exits and stays. Closing the running pane 2 is allowed, because pane 5 counts.
+    // Pane 2 was active, so the first remaining pane (5) becomes active.
+    const s4 = try t.split(0, false);
+    try expectShape(a, s4, "(2|5)");
+    try t.input(5, "exit\n");
+    _ = try waitEnded(t, 5, shell_ms);
+    const c4 = try t.closePane(2);
+    try expectShape(a, c4, "5");
+    try expectIds(c4, &.{5});
+    try std.testing.expectEqual(@as(i64, 5), c4.active);
 }
 
-// Rules 7 and 9 and the stream end: a pane whose process exits leaves the layout, its stream
-// sends ended:true and ends, and layout_rev grows; the last pane exit ends the terminal.
-fn exitRemovesPane(t: Term) !void {
-    const s1 = try t.split(0, false);
+// Rules 7, 6 and 9 (Amendment 1) and the stream end: a pane whose process exits stays in the
+// layout with ended:true and its exit_code; its stream sends ended:true and ends; layout_rev
+// grows. When the active pane exits and a running pane exists, the first running pane in tree
+// order becomes active; otherwise active stays. The terminal ends only when all panes ended.
+fn exitedPaneStays(t: Term) !void {
+    const a = t.h.arena();
+    const s1 = try t.split(0, false); // (1|2), active 2
     const p1 = try t.stream(1);
     const p2 = try t.stream(2);
-    try t.input(2, "exit\n");
+    try t.input(2, "exit 3\n");
     try p2.waitUntil(.ended, shell_ms);
     try p2.waitUntil(.eof, shell_ms);
-    const st = try waitPanes(t, &.{1}, shell_ms);
-    try expectShape(t.h.arena(), st, "1");
+    const st = try waitEnded(t, 2, shell_ms);
+    try expectShape(a, st, "(1|2)");
+    try expectIds(st, &.{ 1, 2 });
+    const e2 = (try paneEntry(st, 2)).?;
+    try std.testing.expectEqual(@as(i64, 3), try intField(e2, "exit_code"));
+    try std.testing.expect(!boolField((try paneEntry(st, 1)).?, "ended"));
     try std.testing.expectEqual(@as(i64, 1), st.active);
     try std.testing.expect(st.rev > s1.rev);
     try p1.waitUntil(.{ .rev = st.rev }, heartbeat_ms);
     try std.testing.expect(!p1.ended);
+    try std.testing.expect(!try terminalGone(t));
 
     // Pane 1 still runs.
     try t.input(1, "echo \"ALIVE=[$((40+2))]\"\n");
     try p1.waitUntil(.{ .text = "ALIVE=[42]" }, shell_ms);
 
-    // The last pane exits: its stream reports ended:true and the terminal is gone.
+    // Split pane 1: ((1/3)|2), active 3. Pane 1 exits; it is not active, so active stays 3.
+    const s2 = try t.split(1, true);
+    try expectShape(a, s2, "((1/3)|2)");
+    try std.testing.expectEqual(@as(i64, 3), s2.active);
     try t.input(1, "exit\n");
     try p1.waitUntil(.ended, shell_ms);
+    const st2 = try waitEnded(t, 1, shell_ms);
+    try expectIds(st2, &.{ 1, 2, 3 });
+    try std.testing.expectEqual(@as(i64, 3), st2.active);
+    try std.testing.expect(st2.rev > s2.rev);
+    try std.testing.expect(!try terminalGone(t));
+
+    // The last running pane exits: no running pane remains, so the terminal ends. If the
+    // terminal still answers "layout", active stays 3.
+    try t.input(3, "exit\n");
     const deadline = nowMs() + shell_ms;
     while (!try terminalGone(t)) {
         if (nowMs() >= deadline) return error.Timeout;
         args.sleepMs(50);
+    }
+    switch (try t.call("layout", "")) {
+        .ok => |v| {
+            const last = try parseState(a, v);
+            if (last.ids.len > 0) try std.testing.expectEqual(@as(i64, 3), last.active);
+        },
+        .err => {},
     }
 }
 
@@ -847,11 +939,11 @@ test "terminal panes e2e (terminal.*): closePane removes the leaf and refuses th
 test "terminal panes e2e (tern.pty.*): closePane removes the leaf and refuses the last pane" {
     try run(.tern, closePaneRules);
 }
-test "terminal panes e2e (terminal.*): an exited pane leaves the layout" {
-    try run(.terminal, exitRemovesPane);
+test "terminal panes e2e (terminal.*): an exited pane stays until all panes end" {
+    try run(.terminal, exitedPaneStays);
 }
-test "terminal panes e2e (tern.pty.*): an exited pane leaves the layout" {
-    try run(.tern, exitRemovesPane);
+test "terminal panes e2e (tern.pty.*): an exited pane stays until all panes end" {
+    try run(.tern, exitedPaneStays);
 }
 test "terminal panes e2e (terminal.*): layout changes send a heartbeat to other pane streams" {
     try run(.terminal, heartbeatOnLayoutChange);
