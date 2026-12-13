@@ -4,6 +4,7 @@
 const std = @import("std");
 const rpc = @import("registry.zig");
 const maintenance = @import("../../store/maintenance.zig");
+const native_cache = @import("../../runtime/native_cache.zig");
 const Daemon = @import("../actor.zig").Daemon;
 const Allocator = std.mem.Allocator;
 
@@ -19,13 +20,22 @@ fn nowSecs() i64 {
     return std.Io.Clock.real.now(io()).toSeconds();
 }
 
-/// Runs one pass. The caller holds actor_mu. Emits ThreadUpdated for each archived thread.
+/// Runs one pass. The caller holds actor_mu. Emits ThreadUpdated for each archived
+/// thread and for each thread whose native session was evicted.
 pub fn runLocked(d: *Daemon, a: Allocator, p: maintenance.Params) !maintenance.Result {
     const cfg = maintenance.Config.fromSettingsJson(a, d.settings_json);
     var res = try maintenance.run(a, &d.store, cfg, p, nowSecs());
     errdefer res.deinit(a);
-    if (res.archived_ids.len > 0) {
+    var gc: native_cache.GcResult = .{};
+    defer gc.deinit(a);
+    if (p.RunNativeCacheGC) {
+        gc = try native_cache.gcPass(a, &d.store, d.data_dir, native_cache.Config.fromSettingsJson(a, d.settings_json));
+        res.native_sessions_evicted = gc.evicted;
+        res.native_cache_freed_bytes = gc.freed_bytes;
+    }
+    if (res.archived_ids.len > 0 or gc.thread_ids.len > 0) {
         for (res.archived_ids) |tid| _ = try d.store.emitEvent("ThreadUpdated", "core", tid, "", 0, null);
+        for (gc.thread_ids) |tid| _ = try d.store.emitEvent("ThreadUpdated", "core", tid, "", 0, null);
         d.event_cv.broadcast(io());
     }
     return res;
@@ -101,8 +111,9 @@ pub const Background = struct {
         };
         defer res.deinit(a);
         if (!res.changedAnything()) return;
-        std.log.info("background storage maintenance completed compacted_runs={d} pruned_events={d} artifacts_deleted={d} artifacts_freed_bytes={d} auto_archived={d}", .{
-            res.db.compacted_runs, res.db.pruned_events, res.artifacts_deleted, res.artifacts_freed_bytes, res.auto_archived_threads,
+        std.log.info("background storage maintenance completed compacted_runs={d} pruned_events={d} artifacts_deleted={d} artifacts_freed_bytes={d} auto_archived={d} native_evicted={d} native_freed_bytes={d}", .{
+            res.db.compacted_runs,         res.db.pruned_events,        res.artifacts_deleted,          res.artifacts_freed_bytes,
+            res.auto_archived_threads,     res.native_sessions_evicted, res.native_cache_freed_bytes,
         });
     }
 };
@@ -110,4 +121,5 @@ pub const Background = struct {
 test {
     _ = @import("storage_tests.zig");
     _ = maintenance;
+    _ = native_cache;
 }

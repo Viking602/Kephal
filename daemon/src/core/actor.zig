@@ -1263,6 +1263,11 @@ pub const Daemon = struct {
         const arena = parsed.arena.allocator();
         const pid_dup = arena.dupe(u8, provider_id) catch return;
         parsed.value.object.put(arena, "ProviderID", .{ .string = pid_dup }) catch return;
+        // A new native session replaces an evicted one (Go clears these after the run).
+        if (provider_id.len > 0) {
+            _ = parsed.value.object.orderedRemove("NativeEvicted");
+            _ = parsed.value.object.orderedRemove("HandoffSummary");
+        }
         const rt = jsonGetStr(parsed.value.object, "Runtime");
         if (rt.len > 0) {
             var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;

@@ -21,6 +21,8 @@ pub const Status = struct {
     quota_count: i64 = 0,
     models: []const catalog.Entry = &.{},
     @"error": []const u8 = "",
+    /// True when this detection wrote the found models into settings (auto-sync).
+    synced: bool = false,
 };
 
 pub fn statusJsonAlloc(a: Allocator, st: Status) ![]u8 {
