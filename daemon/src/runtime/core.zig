@@ -130,6 +130,8 @@ pub const TurnEventKind = enum {
     usage,
     completed,
     failed,
+    /// A titled status card (Go agent.Update Kind "event"), e.g. compaction.
+    event,
 };
 
 pub const TurnEvent = struct {

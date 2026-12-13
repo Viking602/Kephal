@@ -13,6 +13,7 @@ const discover = @import("discover.zig");
 const warm_pool = @import("warm_pool.zig");
 const thread_lock = @import("thread_lock.zig");
 const dim_live = @import("dim_live.zig");
+const dim_steer = @import("dim_steer.zig");
 const providers = @import("../providers/providers.zig");
 const core = reg.core;
 const opencode = reg.opencode;
@@ -486,7 +487,9 @@ const LiveSink = struct {
                     gop.value_ptr.exit_code,
                 );
             },
-            .plan_update => {
+            // A plan card, or a titled status card (Kind "event", e.g. compaction).
+            .plan_update, .event => {
+                const is_event = ev.kind == .event;
                 const pid = if (ev.id.len > 0) ev.id else "turn-plan";
                 const gop = self.plan_seqs.getOrPut(self.a, pid) catch return;
                 if (!gop.found_existing) {
@@ -505,15 +508,16 @@ const LiveSink = struct {
                     gop.value_ptr.text.appendSlice(self.a, ev.text) catch {};
                 }
                 var eid_buf: [96]u8 = undefined;
-                const eid = std.fmt.bufPrint(&eid_buf, "{s}-plan-{d}", .{ self.run_id, gop.value_ptr.seq }) catch "plan";
+                const eid = std.fmt.bufPrint(&eid_buf, "{s}-{s}-{d}", .{ self.run_id, if (is_event) "event" else "plan", gop.value_ptr.seq }) catch "plan";
                 const st = if (ev.status.len > 0) ev.status else "inProgress";
                 var end_buf: [32]u8 = undefined;
-                const ended = if (std.mem.eql(u8, st, "completed")) formatIsoNowBuf(&end_buf) else "";
+                const done = if (is_event) !std.mem.eql(u8, st, "inProgress") else std.mem.eql(u8, st, "completed");
+                const ended = if (done) formatIsoNowBuf(&end_buf) else "";
                 self.upsertEntry(
                     eid,
                     gop.value_ptr.seq,
-                    "plan",
-                    if (ev.title.len > 0) ev.title else "Plan",
+                    if (is_event) "event" else "plan",
+                    if (ev.title.len > 0) ev.title else if (is_event) "event" else "Plan",
                     gop.value_ptr.text.items,
                     st,
                     gop.value_ptr.started_at[0..gop.value_ptr.started_len],
@@ -3506,10 +3510,17 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         }
         fn ask(p: *anyopaque, al: Allocator, method: []const u8, summary_json: []const u8) ?[]u8 {
             const c: *@This() = @ptrCast(@alignCast(p));
-            return promptRuntimeCardAlloc(al, c.daemon, c.spec, method, summary_json, 300);
+            // Go approvalTTL: question and approval cards expire after 10 minutes.
+            return promptRuntimeCardAlloc(al, c.daemon, c.spec, method, summary_json, 600);
         }
     };
     var ctx: Ctx = .{ .daemon = daemon, .spec = spec };
+    const settings = daemon.snapshotSettingsJsonAlloc() catch null;
+    defer if (settings) |s| daemon.allocator.free(s);
+    var inbox: dim_steer.Inbox = .{ .a = a };
+    defer inbox.deinit();
+    daemon.registerDimControl(spec.run_id, spec.thread_id, spec.epoch, &inbox, &sink.pending_steer_split);
+    defer daemon.unregisterCodexControl(spec.run_id);
     dim_live.runTurn(a, .{
         .exe = exe,
         .data_dir = daemon.data_dir,
@@ -3521,6 +3532,11 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         .permission_mode = spec.permission_mode,
         .service_tier = spec.service_tier,
         .session_id = spec.provider_id,
+        .self_exe = daemon.self_exe,
+        .thread_id = spec.thread_id,
+        .run_id = spec.run_id,
+        .settings_json = settings orelse "",
+        .steer = &inbox,
     }, .{ .ctx = sink, .emit_fn = LiveSink.onEvent }, .{ .ctx = &ctx, .cancelled = Ctx.cancelled, .ask = Ctx.ask });
 }
 
@@ -4075,7 +4091,6 @@ pub fn executeSubprocessTurn(
         runtimes: *reg.RuntimeRegistry,
         codex_usage: reg.codex.TurnUsage = .{},
         runtime_id: []const u8,
-        dim_state: reg.dim.BlockStreamState = .{},
         acp_local: ?*reg.acp.AcpAdapter = null,
         sink: *LiveSink,
 
@@ -4088,8 +4103,6 @@ pub fn executeSubprocessTurn(
                 c.runtimes.claude_rt.handleStreamLine(line, ts) catch {};
             } else if (std.mem.eql(u8, c.runtime_id, "pi")) {
                 c.runtimes.pi_rt.handleEventLine(line, ts) catch {};
-            } else if (std.mem.eql(u8, c.runtime_id, "dim")) {
-                c.runtimes.dim_rt.handleWireNotification(line, &c.dim_state, ts) catch {};
             } else if (std.mem.eql(u8, c.runtime_id, "agy")) {
                 if (c.acp_local) |ar| ar.handleAcpLine(line, ts) catch {};
             }

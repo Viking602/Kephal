@@ -12,6 +12,7 @@ const executor = @import("../runtime/executor.zig");
 const rt_core = @import("../runtime/core.zig");
 const codex_rt = @import("../runtime/codex.zig");
 const pi_rt = @import("../runtime/pi.zig");
+const dim_steer = @import("../runtime/dim_steer.zig");
 const thread_lock = @import("../runtime/thread_lock.zig");
 const title_gen = @import("../runtime/title.zig");
 const discover = @import("../runtime/discover.zig");
@@ -48,7 +49,10 @@ pub const ThreadLease = struct {
     }
 };
 
-pub const SteerKind = enum { codex, agy, pi };
+pub const SteerKind = enum { codex, agy, pi, dim };
+
+/// Placeholder stdin for DimAgent controls; the .dim paths never use it.
+var dim_no_stdin: std.Io.File = undefined;
 
 pub const LiveControl = struct {
     kind: SteerKind = .codex,
@@ -61,6 +65,8 @@ pub const LiveControl = struct {
     next_rpc_id: i64 = 100,
     agy_in_flight: ?*std.atomic.Value(i32) = null,
     steer_split: ?*std.atomic.Value(bool) = null,
+    /// DimAgent: the turn's steering inbox (the turn owns the RPC connection).
+    dim_inbox: ?*dim_steer.Inbox = null,
 
     pub fn deinit(self: *LiveControl, a: Allocator) void {
         a.free(self.thread_id);
@@ -609,6 +615,15 @@ pub const Daemon = struct {
         self.registerLiveControl(.pi, run_id, thread_id, epoch, io, stdin_f, "", null, steer_split);
     }
 
+    /// DimAgent: steering goes to the turn's inbox, not to a child stdin.
+    pub fn registerDimControl(self: *Daemon, run_id: []const u8, thread_id: []const u8, epoch: u64, inbox: *dim_steer.Inbox, steer_split: ?*std.atomic.Value(bool)) void {
+        const g_io = std.Io.Threaded.global_single_threaded.io();
+        self.registerLiveControl(.dim, run_id, thread_id, epoch, g_io, &dim_no_stdin, "", null, steer_split);
+        self.pid_mu.lockUncancelable(g_io);
+        defer self.pid_mu.unlock(g_io);
+        if (self.active_controls.getPtr(run_id)) |ctrl| ctrl.dim_inbox = inbox;
+    }
+
     fn registerLiveControl(
         self: *Daemon,
         kind: SteerKind,
@@ -686,7 +701,7 @@ pub const Daemon = struct {
         return switch (ctrl.kind) {
             .codex => ctrl.codex_thread_id.len > 0 and ctrl.codex_turn_id.len > 0,
             .agy => ctrl.codex_thread_id.len > 0,
-            .pi => true,
+            .pi, .dim => true,
         };
     }
 
@@ -728,6 +743,15 @@ pub const Daemon = struct {
                 rb.endObject(self.allocator) catch return false;
                 if (ctrl.steer_split) |flag| flag.store(true, .release);
                 executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch return false;
+                return true;
+            },
+            .dim => {
+                const box = ctrl.dim_inbox orelse return false;
+                const base_text = if (std.mem.trim(u8, text, " \t\r\n").len == 0 and attachments.len > 0) "Please inspect the attachments." else text;
+                const full = rt_core.appendAttachmentPathsAlloc(self.allocator, base_text, attachments) catch return false;
+                defer self.allocator.free(full);
+                if (!box.push(full)) return false;
+                if (ctrl.steer_split) |flag| flag.store(true, .release);
                 return true;
             },
             .agy => {
@@ -856,6 +880,8 @@ pub const Daemon = struct {
                     executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"clear_queue\"}") catch {};
                     executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"abort\"}") catch {};
                 },
+                // The Dim turn loop polls the cancel flag and stops the session itself.
+                .dim => {},
             }
         }
         if (self.active_pids.get(run_id)) |pid| {
