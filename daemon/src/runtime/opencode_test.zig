@@ -206,6 +206,11 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     };
     defer a.free(approval_id);
     {
+        // A cancellation polling interval must not resolve a human approval.
+        sleepMs(320);
+        const still_pending = try pendingApprovalIdAlloc(a, d, r1.value.ID) orelse return error.ApprovalResolvedEarly;
+        defer a.free(still_pending);
+        try std.testing.expectEqualStrings(approval_id, still_pending);
         const dec_p = try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"accept\"}}", .{approval_id});
         defer a.free(dec_p);
         const body = try rpc(a, d, "approval.decide", dec_p);

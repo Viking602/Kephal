@@ -33,6 +33,12 @@ try {
     $importLib = Join-Path $prefix 'lib/libfreetype.dll.a'
     if (-not $staticFreeType -and (Test-Path -LiteralPath $importLib -PathType Leaf)) {
         $argsForZig += "-Dfreetype-import-lib=$importLib"
+        # MSYS2's static archive also needs Graphite2 and Uniscribe. When both
+        # libraries share a prefix, the PE dependency walk below ships their DLLs.
+        $hbImport = Join-Path $prefix 'lib/libharfbuzz.dll.a'
+        if ((-not $hbPrefix -or $hbPrefix -eq $prefix) -and (Test-Path -LiteralPath $hbImport -PathType Leaf)) {
+            $argsForZig += "-Dharfbuzz-import-lib=$hbImport"
+        }
     }
     & $zig @argsForZig
     if ($LASTEXITCODE -ne 0) { throw 'Zig GUI build failed.' }
@@ -85,7 +91,7 @@ if (Test-Path -LiteralPath $prefixBin -PathType Container) {
             $source = Join-Path $prefixBin $name
             if ($seen[$name]) { continue }
             if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-                if ($name -match 'freetype') { throw "Required GUI dependency missing: $source" }
+                if ($name -match 'freetype|harfbuzz') { throw "Required GUI dependency missing: $source" }
                 continue
             }
             $seen[$name] = $true

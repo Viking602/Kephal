@@ -303,15 +303,16 @@ test "1920x1080 retained backdrop cache hit is identical to whole and skips the 
     for (0..8) |i| {
         ops[3].color = normal;
         try r.begin();
+        const miss_timer = renderer.FrameTimer.start();
         try r.submitFrame(2, &prefix, &suffix, &.{}, false);
-        const miss = r.gpuTime(true);
+        const miss = try miss_timer.finish(r);
         try std.testing.expectEqual(@as(u32, 3), r.stats.blur_passes);
         ops[3].color = hovered;
         try r.begin();
+        const hit_timer = renderer.FrameTimer.start();
         try r.submitFrame(3, null, &suffix, &dirty, false);
-        const hit = r.gpuTime(true);
+        const hit = try hit_timer.finish(r);
         try std.testing.expectEqual(@as(u32, 0), r.stats.blur_passes);
-        try std.testing.expect(hit > 0 and miss > 0);
         if (i != 0) {
             misses[i - 1] = miss;
             hits[i - 1] = hit;
@@ -324,7 +325,7 @@ test "1920x1080 retained backdrop cache hit is identical to whole and skips the 
     try std.testing.expect(pixel(cached, w, 900, 542)[1] > 150);
     std.mem.sort(u64, &misses, {}, std.sort.asc(u64));
     std.mem.sort(u64, &hits, {}, std.sort.asc(u64));
-    std.debug.print("{s} | 1920x1080 | median of 7 GPU timestamp pairs\nbackdrop_miss {d} ns | backdrop_hit {d} ns | hit blur_passes 0\nbit-for-bit BGRA match | {d}/{d} bytes\n", .{ std.mem.sliceTo(&r.stats.adapter_name, 0), misses[3], hits[3], size, size });
+    std.debug.print("{s} | 1920x1080 | median of 7 {s} timestamp pairs\nbackdrop_miss {d} ns | backdrop_hit {d} ns | hit blur_passes 0\nbit-for-bit BGRA match | {d}/{d} bytes\n", .{ std.mem.sliceTo(&r.stats.adapter_name, 0), renderer.FrameTimer.source, misses[3], hits[3], size, size });
     try std.testing.expect(hits[3] * 3 < misses[3]);
 }
 

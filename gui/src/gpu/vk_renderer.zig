@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const FrameTimer = @import("frame_timer.zig");
 const builtin = @import("builtin");
 const vk = @import("vulkan");
 const zui = @import("zui");

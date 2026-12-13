@@ -2776,19 +2776,31 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                 const digest = std.fmt.bytesToHex(h, .lower);
                 var ts_buf: [32]u8 = undefined;
                 const ts = formatIsoNowBuf(&ts_buf);
+                // Reserve one timeline slot before the caller can decide. Resolving
+                // the card updates that same row, even if more text follows.
+                sink.finishReasoningIfOpen();
+                sink.finishAssistantIfOpen();
+                const seq = sink.allocSeq();
+                sink.upsertEntry(approval_id, seq, "approval", ptitle, pkind, "pending", ts, "", null);
                 publishOpenCodeApproval(a, daemon, spec, approval_id, "pending", ptitle, pkind, &digest, "", ts);
-                var dec: ?core.ApprovalDecision = null;
-                while (dec == null) {
-                    dec = opencode.approvals.waitSlice(gate_a, approval_id, 250);
-                    if (daemon.isRunCancelled(spec.run_id)) {
-                        opencode.approvals.forget(gate_a, approval_id);
-                        dec = .deny;
-                        break;
-                    }
-                }
-                const final_dec = dec orelse .deny;
+                const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5 * 60 * 1000;
+                const final_dec: core.ApprovalDecision = while (true) {
+                    const result = opencode.approvals.waitSlice(gate_a, approval_id, 250);
+                    if (result != .pending) break result;
+                    const cancelled = daemon.isRunCancelled(spec.run_id);
+                    if (!cancelled and std.Io.Clock.awake.now(io).toMilliseconds() < deadline) continue;
+                    opencode.approvals.forget(gate_a, approval_id);
+                    break if (cancelled) .deny else .timeout;
+                };
+                const state = switch (final_dec) {
+                    .allow_once, .allow_always => "approved",
+                    .timeout => "expired",
+                    else => "denied",
+                };
                 var end_buf: [32]u8 = undefined;
-                publishOpenCodeApproval(a, daemon, spec, approval_id, if (final_dec == .deny) "denied" else "approved", ptitle, pkind, &digest, @tagName(final_dec), formatIsoNowBuf(&end_buf));
+                const ended = formatIsoNowBuf(&end_buf);
+                sink.upsertEntry(approval_id, seq, "approval", ptitle, pkind, state, ts, ended, null);
+                publishOpenCodeApproval(a, daemon, spec, approval_id, state, ptitle, pkind, &digest, @tagName(final_dec), ended);
                 break :blk final_dec;
             };
 

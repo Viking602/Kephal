@@ -19,8 +19,9 @@ const Fixture = struct {
     }
     fn frame(f: *Fixture) !root.ui.scene.Mode {
         f.now += 1.0 / 60.0;
+        const timer = root.ui.vk_renderer.FrameTimer.start();
         const mode = try f.d.frame(1440, 900, 1, f.now, false);
-        if (mode != .unchanged) try t.expect(f.r.gpuTime(true) > 0);
+        if (mode != .unchanged) _ = try timer.finish(f.r);
         return mode;
     }
     fn settle(f: *Fixture) !void {

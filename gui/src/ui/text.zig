@@ -287,7 +287,22 @@ pub const Engine = struct {
         if (ft.FT_Load_Glyph(face, key.glyph, flags) != 0) return error.LoadGlyph;
         const slot = face.*.glyph;
         if (key.synth) ft.FT_GlyphSlot_Embolden(slot);
-        if (ft.FT_Render_Glyph(slot, if (scalable_gray and !small_gray) ft.FT_RENDER_MODE_LIGHT else ft.FT_RENDER_MODE_NORMAL) != 0) return error.Rasterize;
+        const render_error = ft.FT_Render_Glyph(slot, if (scalable_gray and !small_gray) ft.FT_RENDER_MODE_LIGHT else ft.FT_RENDER_MODE_NORMAL);
+        if (render_error != 0) {
+            // Some system fonts expose glyphs whose preferred presentation
+            // FreeType cannot render. Reload the outline without hinting or
+            // embedded images before failing the entire text run.
+            const no_svg = if (@hasDecl(ft, "FT_LOAD_NO_SVG")) ft.FT_LOAD_NO_SVG else 0;
+            if (ft.FT_Load_Glyph(face, key.glyph, ft.FT_LOAD_NO_HINTING | ft.FT_LOAD_NO_BITMAP | no_svg) != 0)
+                return error.LoadGlyph;
+            if (key.synth) ft.FT_GlyphSlot_Embolden(slot);
+            if (ft.FT_Render_Glyph(slot, ft.FT_RENDER_MODE_NORMAL) != 0) {
+                if (builtin.is_test) std.debug.print("FreeType render failed ({d}) for {s} face {d} glyph {d}, format {x}\n", .{
+                    render_error, e.faces.items[key.face].path, face.*.face_index, key.glyph, slot.*.format,
+                });
+                return error.Rasterize;
+            }
+        }
         const bmp = slot.*.bitmap;
         const color = bmp.pixel_mode == ft.FT_PIXEL_MODE_BGRA;
         const at = if (color) &e.color else &e.mask;

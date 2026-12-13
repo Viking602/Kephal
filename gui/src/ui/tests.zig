@@ -113,9 +113,9 @@ test "automatic 1080p miss and hover hit GPU timestamps" {
         try s.box(.{ 720, 0, 440, h }, 0, .{ 0.95, 0.27, 0.11, 1 });
         try s.backdropGlass(.{ 48, 40, 1824, 1000 }, 36, theme.palette(.spring_missive, true), 1);
         try s.box(.{ 820, 520, 180, 44 }, 22, if (hover == 0) .{ 1, 0.9, 0.5, 0.8 } else .{ 0.25, 0.92, 0.8, 0.72 });
+        const timer = draw.vk.FrameTimer.start();
         const mode = try s.render(r, &cache, false);
-        const ns = r.gpuTime(true);
-        try expect(ns > 0);
+        const ns = try timer.finish(r);
         if (hover == 0) {
             try eq(draw.Mode.miss, mode);
             if (pair != 0) misses[pair - 1] = ns;
@@ -127,7 +127,7 @@ test "automatic 1080p miss and hover hit GPU timestamps" {
     };
     std.mem.sort(u64, &misses, {}, std.sort.asc(u64));
     std.mem.sort(u64, &hits, {}, std.sort.asc(u64));
-    std.debug.print("Scene 1920x1080 | median of 7 | miss {d} ns | hit {d} ns | 0 hit blur passes\n", .{ misses[3], hits[3] });
+    std.debug.print("Scene 1920x1080 | {s} median of 7 | miss {d} ns | hit {d} ns | 0 hit blur passes\n", .{ draw.vk.FrameTimer.source, misses[3], hits[3] });
 }
 test "atlas growth preserves existing layouts and color emoji channels on Vulkan" {
     var e = try text.Engine.init(a);

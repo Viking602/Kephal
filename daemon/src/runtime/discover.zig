@@ -1317,10 +1317,7 @@ pub fn parseCodexModelListResultAlloc(
         }
     }
     try rb.endArray(a);
-    if (count == 0) {
-        rb.deinit(a);
-        return error.NoModelsListed;
-    }
+    if (count == 0) return error.NoModelsListed;
     return rb.buf.toOwnedSlice(a);
 }
 
@@ -1852,10 +1849,7 @@ pub fn parseDimModelsQueryAlloc(a: Allocator, line: []const u8) ![]u8 {
         count += 1;
     }
     try rb.endArray(a);
-    if (count == 0) {
-        rb.deinit(a);
-        return error.NoModelsListed;
-    }
+    if (count == 0) return error.NoModelsListed;
     return rb.buf.toOwnedSlice(a);
 }
 
@@ -2858,6 +2852,14 @@ test "parseAgyModelsOutputAlloc collapses effort variants and consolidates Orche
     try testing.expectEqual(@as(usize, 1), orch.get("aliases").?.array.items.len);
     try testing.expectEqualStrings("gemini-pro-orchestrator", orch.get("aliases").?.array.items[0].string);
     try testing.expect(orch.get("orchestrator") != null);
+}
+
+test "empty discovery results release each partial model list once" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.NoModelsListed, parseCodexModelListResultAlloc(a, &.{}, &.empty));
+    try std.testing.expectError(error.NoModelsListed, parseDimModelsQueryAlloc(a,
+        \\{"result":{"models":[{"disabled":true}]}}
+    ));
 }
 
 test "parseCodexModelListResultAlloc merges debug context windows and skips hidden models" {

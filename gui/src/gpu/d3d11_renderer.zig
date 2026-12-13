@@ -2,6 +2,7 @@
 //! Implements the exact public ABI of `vk_renderer.zig` so `scene.zig`, `ui`, `workbench`,
 //! `workspace`, `settings`, `studio`, and `desktop` run natively on D3D11 with zero Vulkan overhead.
 const std = @import("std");
+pub const FrameTimer = @import("frame_timer.zig");
 const builtin = @import("builtin");
 const zui = @import("zui");
 const d3d = @import("d3d11_com.zig");
