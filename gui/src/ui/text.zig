@@ -267,12 +267,10 @@ pub const Engine = struct {
         const face = e.faces.items[key.face].ptr;
         const scale = try setSize(face, key.size_64);
         const scalable_gray = (face.*.face_flags & ft.FT_FACE_FLAG_SCALABLE != 0) and (face.*.face_flags & ft.FT_FACE_FLAG_COLOR == 0);
-        // On low-DPI (<= 18 device px, e.g. 96 DPI Windows), vertical-only light
-        // hinting leaves <1 px vertical stems unhinted in X, causing faded/broken
-        // strokes on grayscale R8 masks. Normal auto-hinting snaps both X and Y
-        // stems cleanly without TrueType v35 faux-bold bloat, while >18 px (HiDPI
-        // and display headings) keeps light-hinted natural proportions.
-        const small_gray = scalable_gray and key.size_64 <= 18 * 64;
+        // Only fixed cells use integer advances. Horizontal grid fitting on
+        // proportional outlines would disagree with HarfBuzz's fractional pen.
+        const small_gray = scalable_gray and key.size_64 <= 18 * 64 and
+            face.*.face_flags & ft.FT_FACE_FLAG_FIXED_WIDTH != 0;
         const flags: c_int = if (!scalable_gray)
             ft.FT_LOAD_COLOR
         else if (small_gray)
@@ -282,7 +280,10 @@ pub const Engine = struct {
         // Apply the shear to outlines before native antialiasing. Real italic
         // siblings and subsequent upright glyphs use the identity transform.
         var shear: ft.FT_Matrix = .{ .xx = 65536, .xy = 13930, .yx = 0, .yy = 65536 };
-        ft.FT_Set_Transform(face, if (key.oblique) &shear else null, null);
+        // FreeType offsets are in 26.6 units. The atlas key uses eighths of
+        // a pixel, just like DirectWrite. Remove the baked offset at emission.
+        var shift: ft.FT_Vector = .{ .x = @as(c_long, key.phase) * 8, .y = 0 };
+        ft.FT_Set_Transform(face, if (key.oblique) &shear else null, if (key.phase != 0) &shift else null);
         if (ft.FT_Load_Glyph(face, key.glyph, flags) != 0) return error.LoadGlyph;
         const slot = face.*.glyph;
         if (key.synth) ft.FT_GlyphSlot_Embolden(slot);
@@ -291,6 +292,7 @@ pub const Engine = struct {
         const color = bmp.pixel_mode == ft.FT_PIXEL_MODE_BGRA;
         const at = if (color) &e.color else &e.mask;
         var g = Glyph{ .face_idx = key.face, .glyph_id = key.glyph, .scale = scale, .rect = .{ 0, 0, bmp.width, bmp.rows }, .bearing = .{ num(slot.*.bitmap_left) * scale, num(slot.*.bitmap_top) * scale }, .advance = num(slot.*.advance.x) * scale / 64, .is_color = color };
+        g.bearing[0] -= num(key.phase) / 8;
         if (bmp.width > 0 and bmp.rows > 0) {
             const pos = try at.reserve(e.a, bmp.width, bmp.rows);
             g.rect[0] = pos[0];
@@ -519,6 +521,9 @@ pub const Engine = struct {
         const native = builtin.os.tag == .windows and e.fonts.system != null and e.faces.items[r.key.face].native != null;
         const positions: u8 = if (native and !r.key.synth and !r.key.oblique)
             e.faces.items[r.key.face].native.?.positions(&e.fonts.system.?, num(r.key.size_64) / 64)
+        else if (e.faces.items[r.key.face].ptr.*.face_flags &
+            (ft.FT_FACE_FLAG_SCALABLE | ft.FT_FACE_FLAG_FIXED_WIDTH | ft.FT_FACE_FLAG_COLOR) == ft.FT_FACE_FLAG_SCALABLE)
+            (if (r.key.size_64 <= 18 * 64) @as(u8, 8) else 4)
         else
             1;
         const scale: c_int = if (native) @intCast(hb.hb_face_get_upem(hb.hb_font_get_face(font)) * 64) else @intCast(r.key.size_64);
@@ -906,7 +911,8 @@ pub const ShapedLine = struct {
         l.* = undefined;
     }
     pub fn emit(l: ShapedLine, s: *scene.Scene, x: f32, baseline: f32, color: scene.Vec4) !void {
-        for (l.data.cells.items) |c| try emitGlyph(s, c.g, x + c.x, @round(baseline), c.color orelse color);
+        // Masks already encode the fractional positions relative to the run.
+        for (l.data.cells.items) |c| try emitGlyph(s, c.g, @round(x) + c.x, @round(baseline), c.color orelse color);
     }
     pub fn byteOffsetAtX(l: ShapedLine, x: f32) usize {
         return offsetAt(l.data.stops.items, l.data.cells.items, x, 0);
@@ -1082,8 +1088,8 @@ pub const Layout = struct {
     pub fn emitGlyphs(l: Layout, s: *scene.Scene, left: f32, top: f32, ink: scene.Vec4) !void {
         for (l.lines.items, 0..) |line, j| {
             const baseline = @round(top + l.metrics.ascent + num(j) * l.line_height);
-            for (l.cells.items[line.first..line.end]) |c| try emitGlyph(s, c.g, left + c.x, baseline, ink);
-            if (line.dots) |g| try emitGlyph(s, g, left + line.width - g.advance, baseline, ink);
+            for (l.cells.items[line.first..line.end]) |c| try emitGlyph(s, c.g, @round(left) + c.x, baseline, ink);
+            if (line.dots) |g| try emitGlyph(s, g, @round(left) + line.width - g.advance, baseline, ink);
         }
     }
 };
@@ -1423,6 +1429,51 @@ test "invalid and truncated UTF-8 bytes sanitize gracefully without failing shap
     try std.testing.expect(wrapped.lines.items.len >= 1);
     const metrics = try e.measure(bad, .{ .px = 14 }, 60);
     try std.testing.expect(metrics.width > 0 and metrics.line_count >= 1);
+}
+
+fn maskCenterX(e: *Engine, g: Glyph) f32 {
+    var mass: f32 = 0;
+    var moment: f32 = 0;
+    for (0..g.rect[3]) |y| {
+        const pos = (g.rect[1] + y) * e.mask.width + g.rect[0];
+        for (e.mask.pixels[pos..][0..g.rect[2]], 0..) |alpha, x| {
+            mass += num(alpha);
+            moment += num(x) * num(alpha);
+        }
+    }
+    return moment / mass;
+}
+
+test "small proportional labels preserve shaped letter and digit spacing at fractional origins" {
+    const a = std.testing.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    // Exercise the FreeType path even on systems with native static fonts.
+    const idx = e.choose('O', .{ .weight = .medium }).face;
+    const saved = e.faces.items[idx].native;
+    e.faces.items[idx].native = null;
+    defer e.faces.items[idx].native = saved;
+    for ([_][]const u8{ "OpenCode", "DigitalOcean", "GitLab Duo", "Kephal-Setup-windows-amd64.exe", "0123456789" }) |sample| {
+        for ([_]f32{ 12.5, 15.625, 18.75 }) |px| {
+            const spec = FontSpec{ .px = px, .weight = .medium };
+            var line = try e.shapeSingleLine(sample, spec);
+            defer line.deinit();
+            var out = scene.Scene.init(a, 600, 50, .{ 0, 0, 0, 0 });
+            defer out.deinit();
+            try line.emit(&out, 10.49, 30, .{ 1, 1, 1, 1 });
+            var i: usize = 0;
+            for (line.data.cells.items) |cell| {
+                if (cell.g.rect[2] == 0) continue;
+                const base = try e.glyph(cell.cp, spec);
+                const actual = out.items.items[i].i.rect[0] + maskCenterX(&e, cell.g);
+                const expected = 10 + cell.x + base.bearing[0] + maskCenterX(&e, base);
+                // Include quantization of the grayscale mask as well as the pen.
+                try std.testing.expectApproxEqAbs(expected, actual, 0.2);
+                i += 1;
+            }
+            try std.testing.expect(i > 0);
+        }
+    }
 }
 
 test "bundled small monospace keeps solid stems and integer non-overlapping advances" {
