@@ -192,6 +192,29 @@ test "dag: CLI-facing daemon behavior: human wait, node log, isolation, trust, p
     // --require-isolation fails closed: the engine applies no node sandbox.
     try std.testing.expectError(error.IsolationUnavailable, e.callf("dag.run.start", "{{\"target\":\"props\",\"require_isolation\":true}}", .{}));
 
+    // A run that stores human_timeout_sec=1 at start: a wait without the param
+    // honors it and ends at the gate; a wait that runs out reports timed_out.
+    try e.saveWorkflow(
+        \\{"id":"gate1","nodes":[{"id":"g","kind":"human_gate","outputs":["approved","rejected"]}]}
+    );
+    const h0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"gate1\",\"human_timeout_sec\":1}}", .{}));
+    defer h0.deinit();
+    const ht0 = std.Io.Clock.awake.now(io()).toMilliseconds();
+    const h1 = try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":20}}", .{h0.run().id});
+    defer a.free(h1);
+    try std.testing.expect(std.mem.indexOf(u8, h1, "\"state\":\"waiting_human\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h1, "timed_out") == null);
+    try std.testing.expect(std.Io.Clock.awake.now(io()).toMilliseconds() - ht0 < 5000);
+    // Default storage is 300 s: a 1 s wait at the gate runs out and says so.
+    const d0 = try e.start("gate1");
+    defer d0.deinit();
+    const d1 = try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":1}}", .{d0.run().id});
+    defer a.free(d1);
+    try std.testing.expect(std.mem.indexOf(u8, d1, "\"timed_out\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d1, "\"human_timeout_sec\":300") != null);
+    a.free(try e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\"}}", .{h0.run().id}));
+    a.free(try e.callf("dag.run.cancel", "{{\"run_id\":\"{s}\"}}", .{d0.run().id}));
+
     // A human gate: the wait goes on until the gate waited human_timeout_sec.
     try e.saveWorkflow(
         \\{"id":"gate","nodes":[{"id":"g","kind":"human_gate","outputs":["approved","rejected"]}]}
@@ -586,7 +609,7 @@ test "dag: MCP flow tools reach the engine with the bridge argument shapes" {
     const s0 = try Snap.parse(try e.call("dag.run.start", "{\"workflow_id\":\"review\",\"goal\":\"ship it\",\"Token\":\"t\",\"ThreadID\":\"th\"}"));
     defer s0.deinit();
     // flow_wait -> dag.run.wait returns at the gate
-    const s1 = try Snap.parse(try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":10,\"Token\":\"t\"}}", .{s0.run().id}));
+    const s1 = try Snap.parse(try e.callf("dag.run.wait", "{{\"run_id\":\"{s}\",\"timeout_seconds\":1,\"Token\":\"t\"}}", .{s0.run().id}));
     defer s1.deinit();
     try std.testing.expectEqualStrings("waiting_human", s1.run().state);
     // flow_resolve -> dag.run.resolve {decision}

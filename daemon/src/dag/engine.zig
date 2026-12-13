@@ -321,6 +321,9 @@ pub const Engine = struct {
         /// Refuse the run when a node cannot run isolated. The engine applies
         /// no node sandbox, so every node that starts a process fails this check.
         require_isolation: bool = false,
+        /// Stored human gate timeout for waiters (Go dagEngine.StartRun): != 0
+        /// wins (-1 = no limit); 0 takes the workflow value, else 300.
+        human_timeout_sec: i64 = 0,
     };
 
     /// Deepest allowed nesting of runs that start runs.
@@ -380,7 +383,7 @@ pub const Engine = struct {
                 .run_dir = run_dir,
                 .caller_kind = spec.caller_kind,
                 .caller_pane_id = spec.caller_pane_id,
-                .human_timeout_sec = if (wf.human_timeout_sec > 0) wf.human_timeout_sec else 300,
+                .human_timeout_sec = if (spec.human_timeout_sec != 0) spec.human_timeout_sec else if (wf.human_timeout_sec > 0) wf.human_timeout_sec else 300,
                 .now = now,
             });
             for (wf.nodes.?) |n| try dagstore.upsertNode(st, id, .{ .node_id = n.id, .state = "pending", .attempts = 0, .iterations = 0, .last_ports_json = "[]", .last_summary = "", .last_run_id = "", .last_output_rel = "", .blocked_since = null }, now);

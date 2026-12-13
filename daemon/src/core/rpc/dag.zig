@@ -279,6 +279,9 @@ fn runStart(ctx: *const rpc.Ctx) anyerror![]u8 {
         depth: i64 = 0,
         /// Refuse the run when a node cannot run isolated.
         require_isolation: bool = false,
+        /// Seconds a human gate may wait before a waiter hands off: -1 no limit,
+        /// 0 the workflow value or 300 (Go dagRunStartSpec.HumanTimeoutSec).
+        human_timeout_sec: i64 = 0,
         /// Injected by the MCP bridge for agent callers.
         ThreadID: []const u8 = "",
     };
@@ -317,6 +320,7 @@ fn runStart(ctx: *const rpc.Ctx) anyerror![]u8 {
         .props_json = props_json,
         .depth = v.depth,
         .require_isolation = v.require_isolation,
+        .human_timeout_sec = v.human_timeout_sec,
     });
     defer a.free(id);
     return snapshot(ctx, id);
@@ -348,12 +352,14 @@ fn runList(ctx: *const rpc.Ctx) anyerror![]u8 {
     return dagstore.listRunsJsonAlloc(&ctx.daemon.store, ctx.a, p.value.project_id, p.value.limit);
 }
 
-/// Block until the run is no longer pending or running, or until the timeout.
-/// A run that waits for a person ends the wait at once by default. With
-/// `human_timeout_sec` > 0 the wait goes on until the earliest open gate has
-/// waited that long; with -1 it goes on until the timeout. This is a blocking
-/// handler: it holds actor_mu only while it reads the store, and event_cv
-/// releases actor_mu while it waits.
+/// Block until the run is no longer pending or running, or until the timeout
+/// (Go waitDAGRun). At a human gate the wait goes on until the earliest open
+/// gate has waited human_timeout_sec: 0 ends the wait at once, -1 waits until
+/// the timeout. Without the param the run's stored human_timeout_sec applies
+/// (set at dag.run.start; default 300). When the timeout passes while the run is
+/// still active, the reply has "timed_out":true. This is a blocking handler: it
+/// holds actor_mu only while it reads the store, and event_cv releases actor_mu
+/// while it waits.
 fn runWait(ctx: *const rpc.Ctx) anyerror![]u8 {
     const p = try ctx.parse(struct {
         run_id: []const u8 = "",
@@ -361,7 +367,7 @@ fn runWait(ctx: *const rpc.Ctx) anyerror![]u8 {
         timeout_seconds: i64 = 30,
         /// Overrides timeout_seconds when >= 0.
         wait_ms: i64 = -1,
-        human_timeout_sec: i64 = 0,
+        human_timeout_sec: ?i64 = null,
     });
     defer p.deinit();
     const id = try ctx.a.dupe(u8, try runIdOf(.{ .run_id = p.value.run_id, .RunID = p.value.RunID }));
@@ -375,13 +381,41 @@ fn runWait(ctx: *const rpc.Ctx) anyerror![]u8 {
     while (true) {
         const snap = try snapshot(ctx, id);
         const now = std.Io.Clock.awake.now(io).toMilliseconds();
-        const until = waitUntil(ctx.a, snap, p.value.human_timeout_sec, now, deadline);
-        if (until <= now or d.stopping.load(.acquire)) return snap;
+        const human = p.value.human_timeout_sec orelse storedHumanTimeout(ctx.a, snap);
+        const until = waitUntil(ctx.a, snap, human, now, deadline);
+        if (until <= now or d.stopping.load(.acquire)) {
+            if (now < deadline or !isActiveSnap(ctx.a, snap)) return snap;
+            return withTimedOut(ctx.a, snap);
+        }
         ctx.a.free(snap);
         d.event_cv.waitTimeout(io, &d.actor_mu, .{
             .duration = .{ .raw = .fromMilliseconds(@min(until - now, 250)), .clock = .awake },
         }) catch {};
     }
+}
+
+/// The human_timeout_sec stored on the run row (300 when it is missing).
+fn storedHumanTimeout(a: Allocator, snap: []const u8) i64 {
+    const S = struct { run: struct { human_timeout_sec: i64 = 300 } = .{} };
+    const s = std.json.parseFromSlice(S, a, snap, .{ .ignore_unknown_fields = true }) catch return 300;
+    defer s.deinit();
+    return s.value.run.human_timeout_sec;
+}
+
+/// True while the run is pending, running or waits for a person.
+fn isActiveSnap(a: Allocator, snap: []const u8) bool {
+    const S = struct { run: struct { state: []const u8 = "" } = .{} };
+    const s = std.json.parseFromSlice(S, a, snap, .{ .ignore_unknown_fields = true }) catch return false;
+    defer s.deinit();
+    const st = s.value.run.state;
+    return std.mem.eql(u8, st, "pending") or std.mem.eql(u8, st, "running") or std.mem.eql(u8, st, "waiting_human");
+}
+
+/// Add "timed_out":true to a snapshot object. Takes ownership of `snap`.
+fn withTimedOut(a: Allocator, snap: []u8) ![]u8 {
+    defer a.free(snap);
+    const end = std.mem.lastIndexOfScalar(u8, snap, '}') orelse return a.dupe(u8, snap);
+    return std.fmt.allocPrint(a, "{s},\"timed_out\":true}}", .{snap[0..end]});
 }
 
 /// When (awake-clock ms) a wait on this snapshot must end. <= now ends it now.
