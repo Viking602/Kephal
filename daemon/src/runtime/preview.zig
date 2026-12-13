@@ -83,12 +83,6 @@ fn piThinking(effort: []const u8) []const u8 {
     return "";
 }
 
-/// Default command name per runtime (Go adapter commandName without config).
-pub fn defaultCommand(runtime_id: []const u8) []const u8 {
-    if (std.mem.eql(u8, runtime_id, "dim")) return "dimcode";
-    return runtime_id;
-}
-
 /// Reads settings.runtimes.<id>. Accepts the settings object or the
 /// {"settings":{...}} wrapper that the daemon stores.
 pub fn configFromSettings(settings: ?std.json.Value, runtime_id: []const u8) Config {
@@ -308,6 +302,12 @@ pub fn previewJsonAlloc(a: Allocator, runtime_id: []const u8, t: Thread, cfg: Co
     try rb.fieldString(a, &f, "mode", mode);
     try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
+}
+
+/// Default command name per runtime (Go adapter commandName without config).
+pub fn defaultCommand(runtime_id: []const u8) []const u8 {
+    if (std.mem.eql(u8, runtime_id, "dim")) return "dimcode";
+    return runtime_id;
 }
 
 /// Port of Go dim mapPermissionPreset.
