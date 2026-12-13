@@ -215,6 +215,127 @@ const ResizeMark = struct {
     rows: u16,
 };
 
+/// Bracketed paste mode from the program output (Go terminal
+/// screen.bracketedPaste). It finds the plain "ESC [ ? 2004 h" and "l" forms,
+/// also when a read boundary splits them.
+pub const PasteMode = struct {
+    on: bool = false,
+    tail: [7]u8 = undefined,
+    tail_len: usize = 0,
+
+    const seq = "\x1b[?2004";
+
+    pub fn feed(self: *PasteMode, chunk: []const u8) void {
+        // A sequence that starts in the tail ends in the first 8 bytes of chunk.
+        var join: [7 + 8]u8 = undefined;
+        const head = chunk[0..@min(chunk.len, 8)];
+        @memcpy(join[0..self.tail_len], self.tail[0..self.tail_len]);
+        @memcpy(join[self.tail_len..][0..head.len], head);
+        self.scan(join[0 .. self.tail_len + head.len]);
+        self.scan(chunk);
+        // Keep the last 7 bytes of tail ++ chunk.
+        var all: [7 + 7]u8 = undefined;
+        const last = chunk[chunk.len - @min(chunk.len, 7) ..];
+        @memcpy(all[0..self.tail_len], self.tail[0..self.tail_len]);
+        @memcpy(all[self.tail_len..][0..last.len], last);
+        const n = self.tail_len + last.len;
+        const keep = @min(n, 7);
+        @memcpy(self.tail[0..keep], all[n - keep .. n]);
+        self.tail_len = keep;
+    }
+
+    fn scan(self: *PasteMode, buf: []const u8) void {
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, buf, pos, seq)) |i| {
+            const end = i + seq.len;
+            if (end >= buf.len) return;
+            switch (buf[end]) {
+                'h' => self.on = true,
+                'l' => self.on = false,
+                else => {},
+            }
+            pos = end;
+        }
+    }
+};
+
+/// The bytes that tern.send writes to a terminal (Go cliTerminals.sendInput).
+/// kind "text": the value with LF as CR. "paste": CRLF and LF as CR, ESC
+/// removed, in 200~/201~ markers when `bracketed`. "keys": space-separated
+/// key names (ctrl+c, ctrl+d, ctrl+z, enter, escape or esc); other names are
+/// skipped. Another kind gives null (Go sends nothing). Caller frees.
+pub fn sendInputAlloc(a: Allocator, kind: []const u8, value: []const u8, bracketed: bool) !?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    const k = std.mem.trim(u8, kind, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(k, "text")) {
+        for (value) |c| try out.append(a, if (c == '\n') '\r' else c);
+    } else if (std.ascii.eqlIgnoreCase(k, "paste")) {
+        if (bracketed) try out.appendSlice(a, "\x1b[200~");
+        var i: usize = 0;
+        while (i < value.len) : (i += 1) {
+            const c = value[i];
+            if (c == 0x1b) continue;
+            if (c == '\r' and i + 1 < value.len and value[i + 1] == '\n') {
+                try out.append(a, '\r');
+                i += 1;
+            } else try out.append(a, if (c == '\n') '\r' else c);
+        }
+        if (bracketed) try out.appendSlice(a, "\x1b[201~");
+    } else if (std.ascii.eqlIgnoreCase(k, "keys")) {
+        var it = std.mem.tokenizeAny(u8, value, " \t\r\n");
+        while (it.next()) |name| {
+            const byte: ?u8 = if (std.ascii.eqlIgnoreCase(name, "ctrl+c"))
+                0x03
+            else if (std.ascii.eqlIgnoreCase(name, "ctrl+d"))
+                0x04
+            else if (std.ascii.eqlIgnoreCase(name, "ctrl+z"))
+                0x1a
+            else if (std.ascii.eqlIgnoreCase(name, "enter"))
+                '\r'
+            else if (std.ascii.eqlIgnoreCase(name, "escape") or std.ascii.eqlIgnoreCase(name, "esc"))
+                0x1b
+            else
+                null;
+            if (byte) |b| try out.append(a, b);
+        }
+    } else return null;
+    return try out.toOwnedSlice(a);
+}
+
+test "PasteMode follows DECSET 2004 also across read boundaries" {
+    var m: PasteMode = .{};
+    m.feed("hello \x1b[?2004h prompt");
+    try std.testing.expect(m.on);
+    m.feed("out\x1b[?20");
+    try std.testing.expect(m.on);
+    m.feed("04l more");
+    try std.testing.expect(!m.on);
+    m.feed("\x1b");
+    m.feed("[?2004");
+    m.feed("h");
+    try std.testing.expect(m.on);
+    m.feed("\x1b[?2004l\x1b[?2004h");
+    try std.testing.expect(m.on);
+}
+
+test "sendInputAlloc encodes text, paste and named keys like Go" {
+    const a = std.testing.allocator;
+    const t = (try sendInputAlloc(a, "text", "y\n", false)).?;
+    defer a.free(t);
+    try std.testing.expectEqualStrings("y\r", t);
+    const p = (try sendInputAlloc(a, "paste", "a\r\nb\x1bc\n", true)).?;
+    defer a.free(p);
+    try std.testing.expectEqualStrings("\x1b[200~a\rbc\r\x1b[201~", p);
+    const raw = (try sendInputAlloc(a, "paste", "a\nb", false)).?;
+    defer a.free(raw);
+    try std.testing.expectEqualStrings("a\rb", raw);
+    const k = (try sendInputAlloc(a, "keys", "Ctrl+C enter ctrl+d ctrl+z esc escape f13", false)).?;
+    defer a.free(k);
+    try std.testing.expectEqualStrings("\x03\r\x04\x1a\x1b\x1b", k);
+    try std.testing.expectEqual(@as(?[]u8, null), try sendInputAlloc(a, "mouse", "x", false));
+}
+
 pub const PtySession = struct {
     allocator: Allocator,
     id: []u8,
@@ -253,6 +374,8 @@ pub const PtySession = struct {
     /// True after the pane left the layout (closePane or exit removal).
     /// The pane stream sends a last update with ended=true and ends.
     pane_removed: std.atomic.Value(bool) = .init(false),
+    /// Bracketed paste mode of the program (DECSET 2004). Guarded by mu.
+    paste_mode: PasteMode = .{},
 
     pub fn retain(self: *PtySession) void {
         _ = self.ref_count.fetchAdd(1, .acq_rel);
@@ -684,6 +807,7 @@ pub const PtySession = struct {
             self.mu.lockUncancelable(io);
             self.ring.append(chunk);
             self.loc.feedOutput(chunk);
+            self.paste_mode.feed(chunk);
             self.total_bytes += chunk.len;
             self.seq += 1;
             self.cv.broadcast(io);
@@ -711,6 +835,14 @@ pub const PtySession = struct {
                 if (self.on_exit_ctx) |ctx| cb(ctx, self, self.exit_code.load(.acquire));
             }
         }
+    }
+
+    /// True when the program turned on bracketed paste (DECSET 2004).
+    pub fn bracketedPaste(self: *PtySession) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.paste_mode.on;
     }
 
     pub fn write(self: *PtySession, data: []const u8) !void {

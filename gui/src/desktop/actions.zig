@@ -1473,12 +1473,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
             try d.setActiveCliBlock(id);
             try data.syncTerminal(d);
         },
-        .tern_send => |v| {
-            const enc = std.base64.standard.Encoder;
-            const buf = try d.a.alloc(u8, enc.calcSize(v.data.len));
-            defer d.a.free(buf);
-            try d.rpc("tern.pty.input", .{ .block_id = v.pane_id, .attachment = &d.attachment, .input = enc.encode(buf, v.data) });
-        },
+        .tern_send => |v| try d.rpc("tern.send", .{ .block_id = v.pane_id, .kind = v.kind, .value = v.value }),
         .tern_split => |v| try d.rpc("tern.pty.split", .{ .block_id = v.pane_id, .attachment = &d.attachment, .vertical = v.vertical, .Vertical = v.vertical, .direction = if (v.vertical) "vertical" else "horizontal" }),
         .tern_open_dag => |run_id| {
             try d.switchMode(.dag);

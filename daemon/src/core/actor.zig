@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const shared = @import("shared");
 const Store = @import("../store/db.zig").Store;
 const PtyManager = @import("../pty/pty.zig").PtyManager;
+const pty_mod = @import("../pty/pty.zig");
 const workspace = @import("../workspace/workspace.zig");
 const workspace_dirs = @import("workspace_dirs.zig");
 const executor = @import("../runtime/executor.zig");
@@ -1872,6 +1873,20 @@ pub const Daemon = struct {
                 defer a.free(raw);
                 try dec.decode(raw, p.value.input);
                 try sess.write(raw);
+            }
+            return .{ .codec = .json, .body = try a.dupe(u8, "true") };
+        }
+        // Go "tern.send" (Tern DAG preview): text, paste or named keys to the
+        // active pane of a Tern block. Another kind sends nothing, as in Go.
+        if (std.mem.eql(u8, method, "tern.send")) {
+            const P = struct { block_id: []const u8 = "", kind: []const u8 = "", value: []const u8 = "" };
+            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
+            defer p.deinit();
+            const sess = try self.pty.retainPaneChecked(.cli, std.mem.trim(u8, p.value.block_id, " \t\r\n"), 0);
+            defer sess.release();
+            if (try pty_mod.sendInputAlloc(a, p.value.kind, p.value.value, sess.bracketedPaste())) |raw| {
+                defer a.free(raw);
+                if (raw.len > 0) try sess.write(raw);
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }

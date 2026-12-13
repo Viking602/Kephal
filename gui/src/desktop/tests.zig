@@ -329,6 +329,11 @@ test "bound Tern, GitHub issue and media permission controls enqueue the daemon 
     d.prefs.value.LastRuntime = "claude";
     d.studio.tern.on_launch.?(d.studio.action_context, .{ .agent_kind = "pi", .initial_prompt = "Review the change", .parent_id = "pane", .extra_args = "" });
     _ = try expectRequest(&d, "tern.spawn", .{ .project_id = "p", .agent_kind = "pi", .initial_prompt = "Review the change" });
+    // The Tern DAG preview buttons send Go tern.send: text, or a named key.
+    try actions.studioAction(&d, .{ .tern_send = .{ .pane_id = "vpty-3", .kind = "keys", .value = "ctrl+c" } });
+    _ = try expectRequest(&d, "tern.send", .{ .block_id = "vpty-3", .kind = "keys", .value = "ctrl+c" });
+    try actions.studioAction(&d, .{ .tern_send = .{ .pane_id = "vpty-3", .value = "y\n" } });
+    _ = try expectRequest(&d, "tern.send", .{ .block_id = "vpty-3", .kind = "text", .value = "y\n" });
     d.pane.git.hub_state = .closed;
     d.pane.git.selected_item = .{ .kind = .issues, .number = 73 };
     try d.pane.git.hub_search.setText("regression");

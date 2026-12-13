@@ -891,6 +891,34 @@ fn stopEndsAllPanes(t: Term) !void {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
+// Go "tern.send" (Tern DAG preview): text and paste turn LF into CR, so the
+// shell runs the line; named keys send control bytes. ctrl+c stops a running
+// command: without it, "read" waits forever. A bracketed paste does not run
+// the line: the "enter" key does.
+fn ternSend(t: Term) !void {
+    const s = try t.stream(1);
+    try s.waitUntil(.{ .frames = 1 }, shell_ms);
+    _ = try t.h.ok("tern.send", try t.fmt("{{\"block_id\":\"{s}\",\"kind\":\"text\",\"value\":\"echo SENT-$((40+2))\\n\"}}", .{t.key}));
+    try s.waitUntil(.{ .text = "SENT-42" }, shell_ms);
+    _ = try t.h.ok("tern.send", try t.fmt("{{\"block_id\":\"{s}\",\"kind\":\"text\",\"value\":\"read WAIT\"}}", .{t.key}));
+    _ = try t.h.ok("tern.send", try t.fmt("{{\"block_id\":\"{s}\",\"kind\":\"keys\",\"value\":\"enter\"}}", .{t.key}));
+    try s.drain(300);
+    _ = try t.h.ok("tern.send", try t.fmt("{{\"block_id\":\"{s}\",\"kind\":\"keys\",\"value\":\"ctrl+c\"}}", .{t.key}));
+    _ = try t.h.ok("tern.send", try t.fmt("{{\"block_id\":\"{s}\",\"kind\":\"paste\",\"value\":\"echo PASTED-$((3+4))\\r\\n\"}}", .{t.key}));
+    _ = try t.h.ok("tern.send", try t.fmt("{{\"block_id\":\"{s}\",\"kind\":\"keys\",\"value\":\"enter\"}}", .{t.key}));
+    try s.waitUntil(.{ .text = "PASTED-7" }, shell_ms);
+    // An unknown kind sends nothing; an unknown block fails.
+    _ = try t.h.ok("tern.send", try t.fmt("{{\"block_id\":\"{s}\",\"kind\":\"mouse\",\"value\":\"x\"}}", .{t.key}));
+    switch (try t.h.call("tern.send", "{\"block_id\":\"missing\",\"kind\":\"text\",\"value\":\"x\"}")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |e| try std.testing.expectEqualStrings("NotFound", e.message),
+    }
+}
+
+test "terminal panes e2e (tern.pty.*): tern.send sends text, paste and named keys to the block" {
+    try run(.tern, ternSend);
+}
+
 test "terminal panes e2e (terminal.*): attach starts one pane with ID 1" {
     try run(.terminal, attachHasOnePane);
 }

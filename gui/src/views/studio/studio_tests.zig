@@ -601,9 +601,11 @@ test "Tern quick send, custom launch args, DAG badge & HUD Remaining% + ZH i18n"
     try click(t, g.id("tern.bar.launch"));
     try std.testing.expectEqualStrings("--model test", h.last.?.tern_launch.extra_args);
     try click(t, g.id("tern.send.approve"));
-    try std.testing.expectEqualStrings("y\n", h.last.?.tern_send.data);
+    try std.testing.expectEqualStrings("text", h.last.?.tern_send.kind);
+    try std.testing.expectEqualStrings("y\n", h.last.?.tern_send.value);
     try click(t, g.id("tern.send.ctrlc"));
-    try std.testing.expectEqualStrings("\x03", h.last.?.tern_send.data);
+    try std.testing.expectEqualStrings("keys", h.last.?.tern_send.kind);
+    try std.testing.expectEqualStrings("ctrl+c", h.last.?.tern_send.value);
     try click(t, g.id("tern.split.h"));
     try eq(false, h.last.?.tern_split.vertical);
     try click(t, g.id("tern.dag.badge"));

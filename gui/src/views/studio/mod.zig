@@ -52,7 +52,9 @@ pub const StudioAction = union(enum) {
     tern_focus: []const u8,
     tern_relaunch: []const u8,
     tern_close: []const u8,
-    tern_send: struct { pane_id: []const u8, data: []const u8 },
+    /// Go "tern.send": kind "text", "paste" or "keys" (named keys such as
+    /// ctrl+c and enter) with its value, for the focused pane of a block.
+    tern_send: struct { pane_id: []const u8, kind: []const u8 = "text", value: []const u8 },
     tern_split: struct { pane_id: []const u8, vertical: bool },
     tern_open_dag: []const u8,
     hud_refresh_quotas: void,
