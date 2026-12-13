@@ -5,4 +5,3 @@ dag.catalog.list	replaced by dag.catalog (Zig CLI flow/node and MCP flow_list ca
 dag.plugin.save	replaced by dag.node.save (Zig GUI and CLI node save call it)
 dag.plugin.delete	replaced by dag.node.delete (Zig GUI and CLI node delete call it)
 tool.ask_user_wait	replaced by tool.ask_user: the Zig MCP bridge waits for the answer in one blocking call
-tool.ask_user_cancel	replaced by tool.ask_user: the blocking call ends with Status cancelled when the calling run stops
