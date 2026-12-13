@@ -31,7 +31,12 @@ pub const Node = struct {
     outputs: ?[]const []const u8 = null,
     join: []const u8 = "",
     max_loops: i64 = 0,
+    /// Hard limit of one attempt: the turn or process is stopped.
     timeout_sec: i64 = 0,
+    /// Agent and judge nodes: after this many seconds the run asks the waiting
+    /// caller to confirm (possible_timeout); the turn keeps running.
+    /// 0 = the workflow value, else 1800; negative = off.
+    agent_soft_timeout_sec: i64 = 0,
     desc: []const u8 = "",
     prompt: []const u8 = "",
     prop_values: ?Value = null,
@@ -51,6 +56,8 @@ pub const Workflow = struct {
     description: []const u8 = "",
     properties: ?Value = null,
     human_timeout_sec: i64 = 0,
+    /// Default agent_soft_timeout_sec of the agent nodes (0 = 1800, negative = off).
+    agent_soft_timeout_sec: i64 = 0,
     success_ports: ?[]const []const u8 = null,
     nodes: ?[]const Node = null,
     edges: ?[]const Edge = null,

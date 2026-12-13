@@ -1559,6 +1559,8 @@ pub const DagWorkflow = struct {
     description: String = "",
     properties: ?[]const NodeProperty = null,
     human_timeout_sec: i64 = 0,
+    /// Soft timeout of agent nodes (0 = daemon default 1800 s, negative = off).
+    agent_soft_timeout_sec: i64 = 0,
     success_ports: ?[]const String = null,
     nodes: ?[]const DAGNode = null,
     edges: ?[]const DAGEdge = null,
@@ -1585,6 +1587,7 @@ pub const DAGNode = struct {
     join: String = "",
     max_loops: i64 = 0,
     timeout_sec: i64 = 0,
+    agent_soft_timeout_sec: i64 = 0,
     desc: String = "",
     prompt: String = "",
     prop_values: ?Map(String) = null,
@@ -1989,7 +1992,18 @@ pub const DAGNodeAttemptRecord = struct {
     duration_ms: i64 = 0,
 };
 
+/// A pending question from the daemon: an agent node ran past its soft timeout.
+pub const DAGRunAttention = struct {
+    kind: String = "",
+    node_id: String = "",
+    attempt: i64 = 0,
+    elapsed_sec: i64 = 0,
+    soft_timeout_sec: i64 = 0,
+    hint: String = "",
+};
+
 pub const DAGRunSnapshot = struct {
+    attention: ?DAGRunAttention = null,
     run: DAGRunRecord = .{},
     nodes: ?[]const DAGNodeStateRecord = null,
     attempts: ?[]const DAGNodeAttemptRecord = null,

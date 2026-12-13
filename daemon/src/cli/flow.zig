@@ -28,6 +28,7 @@ pub const subs = [_]args.Sub{
     .{ .path = "flow logs", .flags = &logs_flags, .run = cmdLogs, .args = "<run_id> [node_id]", .min_args = 1, .max_args = 2, .help = "Print the output of a node attempt (-f follows it)." },
     .{ .path = "flow tail", .flags = &logs_flags, .run = cmdLogs, .args = "<run_id> [node_id]", .min_args = 1, .max_args = 2, .help = "Same as flow logs." },
     .{ .path = "flow resolve", .flags = &resolve_flags, .run = cmdResolve, .args = "<run_id> [node_id]", .min_args = 1, .max_args = 2, .help = "Choose the port of a human gate." },
+    .{ .path = "flow confirm-timeout", .flags = &confirm_flags, .run = cmdConfirmTimeout, .args = "<run_id> <node_id>", .min_args = 2, .max_args = 2, .help = "Answer a possible timeout of an agent node: --action continue|cancel." },
     .{ .path = "flow resume", .flags = &resume_flags, .run = cmdResume, .args = "<run_id>", .min_args = 1, .help = "Run the interrupted or failed nodes of a run again." },
     .{ .path = "flow cancel", .flags = &cancel_flags, .run = cmdCancel, .args = "<run_id>", .min_args = 1, .help = "Cancel a run and stop its node processes." },
     .{ .path = "flow shim", .flags = &shim_flags, .run = cmdShim, .args = "<flow>", .min_args = 1, .help = "Write an executable script that runs the workflow." },
@@ -88,6 +89,10 @@ pub const resume_flags = [_]Flag{
     .{ .flag = "--json" },
     .{ .flag = "--human-timeout", .value = true },
     .{ .flag = "--wait-timeout", .value = true },
+};
+pub const confirm_flags = [_]Flag{
+    .{ .flag = "--action", .value = true },
+    .{ .flag = "--json" },
 };
 pub const cancel_flags = [_]Flag{
     .{ .flag = "--reason", .value = true },
@@ -305,6 +310,16 @@ fn cmdResume(c: *Call) !u8 {
     _ = try c.rpc("dag.run.resume", .{ .run_id = id });
     if (c.p.has("--wait")) return res.waitAndRender(c, id, t, c.p.has("--json"));
     return receipt(c, "resumed", id);
+}
+
+/// Answer a possible_timeout attention (dag.node.confirm_timeout).
+fn cmdConfirmTimeout(c: *Call) !u8 {
+    const action = std.mem.trim(u8, c.p.get("--action"), " \t");
+    if (!std.mem.eql(u8, action, "continue") and !std.mem.eql(u8, action, "cancel"))
+        return c.usage(c.sub, "--action must be continue or cancel", .{});
+    const id = c.p.arg(0);
+    _ = try c.rpc("dag.node.confirm_timeout", .{ .run_id = id, .node_id = c.p.arg(1), .action = action });
+    return receipt(c, if (std.mem.eql(u8, action, "continue")) "continued" else "cancelling", id);
 }
 
 fn cmdCancel(c: *Call) !u8 {

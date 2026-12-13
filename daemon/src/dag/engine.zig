@@ -63,6 +63,25 @@ pub const AgentJob = struct {
     outputs: []const []const u8,
     judge: bool,
     timeout_sec: i64,
+    /// Soft timeout window in seconds (0 = off): past it the run asks the
+    /// waiting caller to confirm, and the turn keeps running.
+    soft_timeout_sec: i64 = 0,
+};
+
+/// Default agent_soft_timeout_sec (30 minutes).
+pub const default_agent_soft_timeout_sec: i64 = 1800;
+
+/// A pending question to the caller that waits on the run. Kind
+/// "possible_timeout": an agent turn ran past its soft timeout. Persisted in
+/// dag_node_states.attention_json, so it survives a restart and every waiter sees it.
+pub const Attention = struct {
+    kind: []const u8 = "possible_timeout",
+    attempt: i64 = 0,
+    /// Unix seconds when the attempt's turn started.
+    started_at: i64 = 0,
+    /// Unix seconds when the attention was raised.
+    since: i64 = 0,
+    soft_timeout_sec: i64 = 0,
 };
 
 /// Agent result. Strings are allocated with the engine allocator; the engine frees them.
@@ -107,6 +126,9 @@ pub const GateNotice = struct {
     workflow: []const u8,
     title: []const u8,
     ports: []const []const u8,
+    /// .possible_timeout: an agent node ran past its soft timeout (ports are the
+    /// confirm actions, not gate ports).
+    kind: enum { gate, possible_timeout } = .gate,
 };
 
 pub const Job = struct {
@@ -145,6 +167,14 @@ pub const Job = struct {
     report: ?NodeReport = null,
     /// Set under actor_mu when the worker took the report: later reports are refused.
     report_closed: bool = false,
+    /// Soft timeout: awake-clock ms when the current window started (0 = not yet).
+    soft_window_ms: std.atomic.Value(i64) = .init(0),
+    /// A possible_timeout attention is pending for this attempt.
+    attention_pending: std.atomic.Value(bool) = .init(false),
+    /// The caller confirmed "cancel" for a possible timeout: stop the turn.
+    soft_cancel: std.atomic.Value(bool) = .init(false),
+    /// Unix seconds when the agent turn started.
+    started_at: std.atomic.Value(i64) = .init(0),
 
     /// Stop the work: kill the whole process group of a shell node; an agent
     /// worker sees the flag and cancels its turn.
@@ -224,6 +254,8 @@ const NodeExtra = struct {
     run_ref: []const u8 = "",
     output_rel: []const u8 = "",
     blocked_since: ?i64 = null,
+    /// Pending question to the waiting caller (run arena), only while the node runs.
+    attention: ?Attention = null,
     job: ?*Job = null,
 };
 
@@ -433,6 +465,7 @@ pub const Engine = struct {
         last_run_id: []const u8 = "",
         last_output_rel: []const u8 = "",
         blocked_since: ?i64 = null,
+        attention: ?Attention = null,
     };
 
     fn load(self: *Engine, id: []const u8) !*Run {
@@ -463,7 +496,7 @@ pub const Engine = struct {
                 .iterations = @intCast(@max(0, nr.iterations)),
                 .port = portFromJson(aa, g.outputs[i], nr.last_ports_json),
             };
-            extra[i] = .{ .summary = nr.last_summary, .run_ref = nr.last_run_id, .output_rel = nr.last_output_rel, .blocked_since = nr.blocked_since };
+            extra[i] = .{ .summary = nr.last_summary, .run_ref = nr.last_run_id, .output_rel = nr.last_output_rel, .blocked_since = nr.blocked_since, .attention = nr.attention };
         }
         const Props = struct { lead_agent: []const u8 = "", depth: i64 = 0 };
         const props = std.json.parseFromSliceLeaky(Props, aa, row.props_json, parse_opts) catch Props{};
@@ -623,6 +656,58 @@ pub const Engine = struct {
         return rep;
     }
 
+    /// The agent turn of `j` ran past its soft timeout window: record a pending
+    /// possible_timeout attention, persist it, and tell waiters and the desktop.
+    /// The turn keeps running. Takes actor_mu.
+    fn raiseAttention(self: *Engine, j: *Job, soft_timeout_sec: i64) void {
+        const d = self.daemon orelse return;
+        d.actor_mu.lockUncancelable(gio());
+        defer d.actor_mu.unlock(gio());
+        const r = j.run;
+        const i = j.node;
+        if (r.deleted or r.extra[i].job != j or r.nodes[i].state != .running) return;
+        if (j.attention_pending.load(.acquire)) return;
+        j.attention_pending.store(true, .release);
+        r.extra[i].attention = .{
+            .attempt = j.attempt,
+            .started_at = j.started_at.load(.acquire),
+            .since = nowSec(),
+            .soft_timeout_sec = soft_timeout_sec,
+        };
+        self.persist(r);
+        _ = self.store().emitEvent("DAGRunAttention", "dag", "", r.id, 0, null) catch {};
+        d.event_cv.broadcast(gio());
+        self.notify_fn(self, .{
+            .run_id = r.id,
+            .node_id = r.g.ids[i],
+            .workflow = if (r.wf.name.len > 0) r.wf.name else r.wf.id,
+            .title = r.g.ids[i],
+            .ports = &.{ "continue", "cancel" },
+            .kind = .possible_timeout,
+        });
+    }
+
+    /// The caller's answer to a possible_timeout attention (dag.node.confirm_timeout):
+    /// "continue" clears it and starts a new soft timeout window; "cancel" stops
+    /// the turn the way a hard timeout_sec does, so the node fails. Under actor_mu.
+    pub fn confirmTimeout(self: *Engine, id: []const u8, node_id: []const u8, action: []const u8) !void {
+        const cont = std.mem.eql(u8, action, "continue");
+        if (!cont and !std.mem.eql(u8, action, "cancel")) return error.InvalidParams;
+        const r = try self.get(id);
+        defer self.gc(r);
+        const i = r.g.indexOf(node_id) orelse return error.NotFound;
+        if (r.extra[i].attention == null) return error.InvalidState;
+        const j = r.extra[i].job orelse return error.InvalidState;
+        r.extra[i].attention = null;
+        if (cont) {
+            j.soft_window_ms.store(std.Io.Clock.awake.now(gio()).toMilliseconds(), .release);
+            j.attention_pending.store(false, .release);
+        } else {
+            j.soft_cancel.store(true, .release);
+        }
+        self.persist(r);
+    }
+
     /// Remove a run and its files. A live run is stopped first.
     pub fn delete(self: *Engine, id: []const u8) !void {
         const a = self.allocator;
@@ -717,6 +802,7 @@ pub const Engine = struct {
                 .last_run_id = r.extra[i].run_ref,
                 .last_output_rel = r.extra[i].output_rel,
                 .blocked_since = if (n.state == .waiting_human) r.extra[i].blocked_since else null,
+                .attention_json = if (n.state == .running) attentionJson(ra, r.extra[i].attention) else "",
             }, now) catch {};
         }
         dagstore.commit(st);
@@ -825,6 +911,7 @@ pub const Engine = struct {
                     .outputs = j.outputs,
                     .judge = j.exec == .judge,
                     .timeout_sec = n.timeout_sec,
+                    .soft_timeout_sec = softTimeoutOf(n.agent_soft_timeout_sec, r.wf.agent_soft_timeout_sec),
                 };
             },
             .human => unreachable,
@@ -844,7 +931,11 @@ pub const Engine = struct {
         defer d.actor_mu.unlock(gio());
         const r = j.run;
         const i = j.node;
-        if (r.extra[i].job == j) r.extra[i].job = null;
+        if (r.extra[i].job == j) {
+            r.extra[i].job = null;
+            // The attempt ended: its possible_timeout question is moot.
+            r.extra[i].attention = null;
+        }
         defer self.gc(r);
         if (r.deleted) return;
         const ra = r.arena.allocator();
@@ -1032,6 +1123,19 @@ fn truncateRunes(s: []const u8, max: usize) []const u8 {
     return s;
 }
 
+/// Effective soft timeout of an agent node: the node value, else the workflow
+/// value, else 1800 s. A negative value turns it off (0).
+fn softTimeoutOf(node_sec: i64, wf_sec: i64) i64 {
+    const v = if (node_sec != 0) node_sec else if (wf_sec != 0) wf_sec else default_agent_soft_timeout_sec;
+    return if (v < 0) 0 else v;
+}
+
+/// The persisted form of a pending attention ("" = none).
+fn attentionJson(a: Allocator, att: ?Attention) []const u8 {
+    const v = att orelse return "";
+    return std.json.Stringify.valueAlloc(a, v, .{}) catch "";
+}
+
 fn tail(text: []const u8, max: usize) []const u8 {
     const t = std.mem.trim(u8, text, " \t\r\n");
     if (t.len <= max) return t;
@@ -1196,6 +1300,20 @@ fn desktopNotify(eng: *Engine, gate: GateNotice) void {
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return;
     if (std.c.getenv("KEPHAL_DAG_NOTIFY")) |v| if (std.mem.eql(u8, std.mem.span(v), "0")) return;
     const a = eng.allocator;
+    if (gate.kind == .possible_timeout) {
+        const t_title = std.fmt.allocPrint(a, "[Kephal] Agent node may have timed out: {s}", .{gate.workflow}) catch return;
+        const t_body = std.fmt.allocPrint(a, "Node {s} runs past its soft timeout and still runs.\nkephal flow confirm-timeout {s} {s} --action <continue|cancel>", .{ gate.node_id, gate.run_id, gate.node_id }) catch {
+            a.free(t_title);
+            return;
+        };
+        const tt = std.Thread.spawn(.{}, notifyMain, .{ a, t_title, t_body }) catch {
+            a.free(t_title);
+            a.free(t_body);
+            return;
+        };
+        tt.detach();
+        return;
+    }
     const title = std.fmt.allocPrint(a, "[Kephal] Approval needed: {s}", .{gate.workflow}) catch return;
     const ports = std.mem.join(a, "|", gate.ports) catch {
         a.free(title);
@@ -1320,6 +1438,9 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
     }
     var res: AgentResult = .{ .ok = false, .thread_id = thread_id, .run_id = run_id };
     const deadline: ?i64 = if (req.timeout_sec > 0) std.Io.Clock.awake.now(io).toMilliseconds() + req.timeout_sec * 1000 else null;
+    const turn_start_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    job.started_at.store(nowSec(), .release);
+    job.soft_window_ms.store(turn_start_ms, .release);
     var cancel_sent = false;
     var give_up_ms: ?i64 = null;
     const RunState = struct { State: []const u8 = "", Detail: []const u8 = "" };
@@ -1334,7 +1455,14 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
                 return res;
             }
         }
-        const want_cancel = job.cancel.load(.seq_cst) or (deadline != null and std.Io.Clock.awake.now(io).toMilliseconds() >= deadline.?);
+        // Soft timeout: ask the waiting caller once per window; the turn goes on.
+        if (req.soft_timeout_sec > 0 and !cancel_sent and !job.attention_pending.load(.acquire)) {
+            const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+            if (now_ms - job.soft_window_ms.load(.acquire) >= req.soft_timeout_sec * 1000) eng.raiseAttention(job, req.soft_timeout_sec);
+        }
+        // A hard timeout_sec stops the turn whether or not a question is pending.
+        const want_cancel = job.cancel.load(.seq_cst) or job.soft_cancel.load(.acquire) or
+            (deadline != null and std.Io.Clock.awake.now(io).toMilliseconds() >= deadline.?);
         if (want_cancel and !cancel_sent) {
             cancel_sent = true;
             const cp = std.json.Stringify.valueAlloc(a, .{ .RunID = run_id }, .{}) catch null;
@@ -1391,7 +1519,11 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
             res.cancelled = cancel_sent and job.cancel.load(.seq_cst);
             if (cancel_sent and !res.cancelled) {
                 a.free(res.err);
-                res.err = std.fmt.allocPrint(a, "agent turn timed out after {d}s", .{req.timeout_sec}) catch &.{};
+                const hard = deadline != null and std.Io.Clock.awake.now(io).toMilliseconds() >= deadline.?;
+                res.err = if (job.soft_cancel.load(.acquire) and !hard)
+                    std.fmt.allocPrint(a, "agent turn cancelled after a possible timeout ({d}s; the caller confirmed cancel)", .{@divTrunc(std.Io.Clock.awake.now(io).toMilliseconds() - turn_start_ms, 1000)}) catch &.{}
+                else
+                    std.fmt.allocPrint(a, "agent turn timed out after {d}s", .{req.timeout_sec}) catch &.{};
             }
             res.auth_lost = !res.cancelled and isAuthError(detail);
         }

@@ -362,5 +362,7 @@ pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
     try addColumnIfMissing(db, a, "threads", "summary_json", "BLOB");
     try addColumnIfMissing(db, a, "runs", "summary_json", "BLOB");
     try addColumnIfMissing(db, a, "tasks", "summary_json", "BLOB");
+    // Pending DAG node attention (agent soft timeout), additive like summary_json.
+    try addColumnIfMissing(db, a, "dag_node_states", "attention_json", "TEXT NOT NULL DEFAULT ''");
     try sqlite.exec(db, sql_011);
 }

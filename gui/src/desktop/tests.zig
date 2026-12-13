@@ -2607,3 +2607,18 @@ test "DAG studio reloads keep the selected workflow" {
     try data.loadStudio(&d);
     _ = try expectRequest(&d, "dag.studio.get", .{ .template_id = "w2" });
 }
+
+
+test "a DAG run snapshot with a possible timeout shows the hint" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    d.work.mode = .dag;
+    try reply(&d, 1, "dag.run.get", "{\"run_id\":\"r1\"}",
+        \\{"attention":{"kind":"possible_timeout","node_id":"a","attempt":1,"elapsed_sec":1805,"soft_timeout_sec":1800,"hint":"Agent node a has run 30 min"},"run":{"id":"r1","state":"running","summary":""},"nodes":[{"node_id":"a","state":"running","last_summary":"","attention":{"kind":"possible_timeout"}}],"attempts":[]}
+    );
+    try t.expectEqualStrings("Agent node a has run 30 min", d.studio.dag.run_summary);
+    try t.expectEqualStrings("Agent node a has run 30 min", d.studio.dag.runs[0].output);
+}

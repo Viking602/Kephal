@@ -283,13 +283,16 @@ pub const State = struct {
                 .waiting
             else
                 .idle;
+            // A possible timeout shows its hint on the node until someone confirms.
+            const asks = if (snap.attention) |att| std.mem.eql(u8, att.node_id, nr.node_id) else false;
             try d.snapshot_runs.append(a, .{
                 .node_id = nr.node_id,
                 .status = st,
-                .output = nr.last_summary,
+                .output = if (asks) snap.attention.?.hint else nr.last_summary,
             });
         }
         d.runs = d.snapshot_runs.items;
+        if (snap.attention) |att| d.run_summary = att.hint;
     }
 
     pub fn worldToScreen(d: *const State, pt: Point) Point {
