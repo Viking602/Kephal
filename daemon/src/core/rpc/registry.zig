@@ -57,6 +57,7 @@ const domains = .{
     @import("task.zig"),
     @import("run.zig"),
     @import("extensions.zig"),
+    @import("runtime_commands.zig"),
 };
 
 pub const methods: []const Method = &collect();

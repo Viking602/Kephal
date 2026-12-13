@@ -567,7 +567,7 @@ fn normalizeRuntimeFilter(a: Allocator, runtimes: []const []const u8) ![]const [
     return out;
 }
 
-fn runtimeFilterAllows(runtimes: []const []const u8, rt: []const u8) bool {
+pub fn runtimeFilterAllows(runtimes: []const []const u8, rt: []const u8) bool {
     if (rt.len == 0) return false;
     if (runtimes.len == 0) return true;
     for (runtimes) |id| if (eqlIgnoreCase(std.mem.trim(u8, id, " \t"), rt)) return true;
@@ -737,7 +737,7 @@ pub fn jsonString(obj: std.json.ObjectMap, key: []const u8) []const u8 {
     return if (v == .string) v.string else "";
 }
 
-fn jsonBool(obj: std.json.ObjectMap, key: []const u8, default_val: bool) bool {
+pub fn jsonBool(obj: std.json.ObjectMap, key: []const u8, default_val: bool) bool {
     const v = obj.get(key) orelse return default_val;
     return if (v == .bool) v.bool else default_val;
 }
@@ -1051,7 +1051,7 @@ pub fn scanSkillRoot(a: Allocator, skills_dir: []const u8, origin: []const u8) !
     return out.items;
 }
 
-fn discoverVisibleSkills(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8) ![]SkillItem {
+pub fn discoverVisibleSkills(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8) ![]SkillItem {
     var out: std.ArrayList(SkillItem) = .empty;
     var seen_key: std.StringHashMapUnmanaged(void) = .empty;
     var seen_canon: std.StringHashMapUnmanaged(void) = .empty;
@@ -1435,7 +1435,7 @@ fn parseCodexTomlMcps(a: Allocator, path: []const u8, origin: []const u8) ![]MCP
     return out.items;
 }
 
-fn discoverVisibleMcps(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8) ![]MCPItem {
+pub fn discoverVisibleMcps(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8) ![]MCPItem {
     var out: std.ArrayList(MCPItem) = .empty;
     var seen_id: std.StringHashMapUnmanaged(void) = .empty;
 
@@ -1660,7 +1660,7 @@ fn hookScopeAllows(a: Allocator, hk: HookConfig, project_path: []const u8, workt
     return false;
 }
 
-fn discoverVisibleHooks(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8) ![]HookItem {
+pub fn discoverVisibleHooks(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8) ![]HookItem {
     var out: std.ArrayList(HookItem) = .empty;
     var seen_key: std.StringHashMapUnmanaged(void) = .empty;
 
@@ -1992,7 +1992,7 @@ pub fn inspectPluginPath(a: Allocator, path: []const u8, origin: []const u8) !?U
     };
 }
 
-fn discoverVisiblePlugins(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8) ![]UnpackedPlugin {
+pub fn discoverVisiblePlugins(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8) ![]UnpackedPlugin {
     var out: std.ArrayList(UnpackedPlugin) = .empty;
     var seen_key: std.StringHashMapUnmanaged(void) = .empty;
     var seen_canon: std.StringHashMapUnmanaged(void) = .empty;
@@ -2427,7 +2427,7 @@ fn mcpEndpoint(a: Allocator, cfg: MCPServerConfig) ![]const u8 {
     return "";
 }
 
-fn resolveHostLive(
+pub fn resolveHostLive(
     a: Allocator,
     settings: *const ExtensionSettings,
     home: []const u8,
@@ -2600,7 +2600,7 @@ fn itemSourceOf(key: []const u8, plugin_id: []const u8, builtin_prefix: []const 
     return "kephal";
 }
 
-fn effectiveProjectOverride(a: Allocator, settings: *const ExtensionSettings, project_path: []const u8, worktree: []const u8) ?ProjectExtensionOverride {
+pub fn effectiveProjectOverride(a: Allocator, settings: *const ExtensionSettings, project_path: []const u8, worktree: []const u8) ?ProjectExtensionOverride {
     if (settings.project_overrides.count() == 0) return null;
     for ([_][]const u8{ project_path, worktree }) |cand| {
         const k = canonicalDirKey(a, cand);
@@ -2611,7 +2611,7 @@ fn effectiveProjectOverride(a: Allocator, settings: *const ExtensionSettings, pr
     return null;
 }
 
-fn applyBoolOverride(global_enabled: bool, map_opt: ?std.StringArrayHashMapUnmanaged(bool), key: []const u8) bool {
+pub fn applyBoolOverride(global_enabled: bool, map_opt: ?std.StringArrayHashMapUnmanaged(bool), key: []const u8) bool {
     const m = map_opt orelse return global_enabled;
     if (m.get(key)) |forced| return forced;
     return global_enabled;
