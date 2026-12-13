@@ -117,6 +117,8 @@ pub const Output = struct {
     available_ports: ?[]const []const u8 = null,
     active_nodes: ?[]const []const u8 = null,
     failed_node: ?[]const u8 = null,
+    /// A node the caller cancelled after a possible timeout (section 7.2).
+    cancelled_node: ?[]const u8 = null,
     @"error": ?[]const u8 = null,
     output: ?[]const u8 = null,
     resume_cmd: ?[]const u8 = null,
@@ -210,8 +212,22 @@ pub fn build(a: Allocator, snap: Snapshot) !Output {
         out.resume_cmd = try std.fmt.allocPrint(a, "kephal flow wait {s}", .{r.id});
     } else {
         out.@"error" = nonEmpty(r.@"error");
-        for (snap.nodes) |n| if (eql(n.state, "failed") or eql(n.state, "interrupted")) {
-            out.failed_node = try label(a, wf, n.node_id);
+        // Report a failed node first. Else report a cancelled node.
+        var pick: ?usize = null;
+        for (snap.nodes, 0..) |n, i| if (eql(n.state, "failed") or eql(n.state, "interrupted")) {
+            pick = i;
+            break;
+        };
+        if (pick == null) for (snap.nodes, 0..) |n, i| if (eql(n.state, "cancelled")) {
+            pick = i;
+            break;
+        };
+        if (pick) |pi| {
+            const n = snap.nodes[pi];
+            if (eql(n.state, "cancelled"))
+                out.cancelled_node = try label(a, wf, n.node_id)
+            else
+                out.failed_node = try label(a, wf, n.node_id);
             out.summary = nonEmpty(n.last_summary);
             if (nonEmpty(n.last_output_rel)) |rel| if (run_dir.len > 0) {
                 out.output = try displayPath(a, cwd, try std.fs.path.join(a, &.{ run_dir, rel }));
@@ -223,8 +239,7 @@ pub fn build(a: Allocator, snap: Snapshot) !Output {
                     break;
                 };
             }
-            break;
-        };
+        }
         if (eql(r.state, "interrupted")) {
             out.resume_cmd = try std.fmt.allocPrint(a, "kephal flow resume {s} --retry-interrupted --wait", .{r.id});
         } else if (eql(r.state, "failed")) {
@@ -254,6 +269,7 @@ pub fn writeText(w: *std.Io.Writer, o: Output) !void {
     if (o.available_ports) |p| try w.print("available_ports: [{s}]\n", .{try joinAlloc(p)});
     if (o.active_nodes) |p| try w.print("active_nodes: {s}\n", .{try joinAlloc(p)});
     if (o.failed_node) |f| try w.print("failed_node: {s}\n", .{f});
+    if (o.cancelled_node) |f| try w.print("cancelled_node: {s}\n", .{f});
     if (o.@"error") |e| try w.print("error: {s}\n", .{e});
     if (o.summary) |s| {
         try w.writeAll("summary: |\n");
@@ -362,4 +378,27 @@ test "exit codes follow section 9.1" {
     try std.testing.expectEqual(args.exit_error, exitCode(a, .{ .run = .{ .state = "cancelled" } }, false));
     try std.testing.expectEqualStrings("2m14s", try formatDuration(a, 134));
     try std.testing.expectEqualStrings("0s", try formatDuration(a, 0));
+}
+
+test "a run with a node cancelled after a possible timeout names that node" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw =
+        \\{"run":{"id":"r1","state":"cancelled","error":"node a: cancelled after possible timeout","snapshot_json":"{}"},
+        \\ "nodes":[{"node_id":"a","state":"cancelled"},{"node_id":"b","state":"cancelled"},{"node_id":"c","state":"done"}],"attempts":[]}
+    ;
+    const out = try build(a, try parseSnapshot(a, raw));
+    try std.testing.expectEqualStrings("a", out.cancelled_node.?);
+    try std.testing.expect(out.failed_node == null);
+    try std.testing.expect(out.resume_cmd == null);
+    try std.testing.expectEqualStrings("node a: cancelled after possible timeout", out.@"error".?);
+    // A failed node elsewhere wins: the run failed.
+    const raw2 =
+        \\{"run":{"id":"r2","state":"failed","error":"","snapshot_json":"{}"},
+        \\ "nodes":[{"node_id":"a","state":"cancelled"},{"node_id":"c","state":"failed"}],"attempts":[]}
+    ;
+    const out2 = try build(a, try parseSnapshot(a, raw2));
+    try std.testing.expectEqualStrings("c", out2.failed_node.?);
+    try std.testing.expect(out2.cancelled_node == null);
 }
