@@ -198,6 +198,18 @@ fn execute(gpa: Allocator, rt: Runtime, settings_json: Str, job: *Job, result: *
         .opencode => &.{"upgrade"},
         else => &.{"update"},
     };
+    // DimCode refuses to self-update while its own background daemon is running.
+    // Stop the DimCode daemon gracefully before invoking `dima update` / `npm install`.
+    if (rt == .dim and job.upgrade) {
+        if (exe) |dim_exe| {
+            if (discover.fixedCliArgv(a, dim_exe, &.{ "daemon", "stop" }, &child_env)) |stop_argv| {
+                var stop_res: Result = .{};
+                runCommand(gpa, stop_argv, &child_env, &job.cancel, &stop_res) catch {};
+                std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(300), .awake) catch {};
+            } else |_| {}
+        }
+    }
+
     const argv = try discover.fixedCliArgv(a, cmd, args, &child_env);
     try runCommand(gpa, argv, &child_env, &job.cancel, result);
 
