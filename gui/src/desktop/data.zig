@@ -2398,11 +2398,16 @@ fn consume(d: *D, node: *const Item) !void {
             const rows = v.runs orelse &.{};
             m.dag_runs = rows;
             d.studio.dag.run_history = rows;
+            // Keep the selected run when it is still listed; else select the newest.
+            var pick: usize = 0;
+            for (rows, 0..) |row, i| {
+                if (same(row.id, d.studio.dag.run_id)) pick = i;
+            }
             d.studio.dag.run_active = false;
             d.studio.dag.run_id = "";
             d.studio.dag.run_summary = "";
             if (rows.len != 0) {
-                const row = rows[0];
+                const row = rows[pick];
                 d.studio.dag.run_id = row.id;
                 d.studio.dag.run_active = same(row.state, "running") or same(row.state, "waiting") or same(row.state, "waiting_human");
                 d.studio.dag.run_summary = row.summary;
@@ -2588,7 +2593,7 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "storage.maintain")) return d.rpc("storage.stats", null);
         // Run and terminal methods change runs, not the workflow on the canvas.
-        if (std.mem.startsWith(u8, method, "dag.run.") or std.mem.startsWith(u8, method, "dag.trust.") or same(method, "dag.node.launch") or same(method, "dag.node.open_terminal")) {
+        if (std.mem.startsWith(u8, method, "dag.run.") or std.mem.startsWith(u8, method, "dag.trust.") or same(method, "dag.node.launch") or same(method, "dag.node.open_terminal") or same(method, "dag.node.confirm_timeout")) {
             if (d.worker != null and d.work.mode == .dag) try loadDagRuns(d);
             return;
         }

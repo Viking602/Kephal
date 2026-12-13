@@ -2622,3 +2622,33 @@ test "a DAG run snapshot with a possible timeout shows the hint" {
     try t.expectEqualStrings("Agent node a has run 30 min", d.studio.dag.run_summary);
     try t.expectEqualStrings("Agent node a has run 30 min", d.studio.dag.runs[0].output);
 }
+
+test "a DAG soft timeout confirm sends dag.node.confirm_timeout and the run list keeps every notice" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    d.work.mode = .dag;
+    // The user confirms on the older run r1, not the newest one.
+    try actions.studioAction(&d, .{ .dag_confirm_timeout = .{ .target = .{ .run_id = "r1", .node_id = "a" }, .cancel = false } });
+    const ticket = try expectRequest(&d, "dag.node.confirm_timeout", .{ .run_id = "r1", .node_id = "a", .action = "continue" });
+    try actions.studioAction(&d, .{ .dag_confirm_timeout = .{ .target = .{ .run_id = "r1", .node_id = "a" }, .cancel = true } });
+    _ = try expectRequest(&d, "dag.node.confirm_timeout", .{ .run_id = "r1", .node_id = "a", .action = "cancel" });
+    d.studio.dag.run_id = try d.own("r1");
+    try reply(&d, ticket, "dag.node.confirm_timeout", "{\"run_id\":\"r1\",\"node_id\":\"a\",\"action\":\"continue\"}",
+        \\{"run":{"id":"r1","state":"running"},"nodes":[],"attempts":[]}
+    );
+    const list = try expectRequest(&d, "dag.run.list", .{ .project_id = d.store.active_project, .limit = @as(i64, 20) });
+    // The list keeps the selected run r1 and reads the attention of every row.
+    try reply(&d, list, "dag.run.list", "{}",
+        \\{"runs":[{"id":"r2","state":"running","summary":"newest","attention":{"kind":"possible_timeout","node_id":"b","attempt":1,"elapsed_sec":1900,"soft_timeout_sec":1800}},{"id":"r1","state":"running","summary":"older"}]}
+    );
+    try t.expectEqualStrings("r1", d.studio.dag.run_id);
+    try t.expectEqualStrings("older", d.studio.dag.run_summary);
+    _ = try expectRequest(&d, "dag.run.get", .{ .run_id = "r1" });
+    const att = d.studio.dag.attentionFor("r2") orelse return error.MissingAttention;
+    try t.expectEqualStrings("b", att.node_id);
+    try t.expectEqual(@as(i64, 1900), att.elapsed_sec);
+    try t.expect(d.studio.dag.attentionFor("r1") == null);
+}

@@ -523,7 +523,9 @@ Agent 节点与 judge 节点有一个软超时。软超时不结束 turn。软�
   - `cancel`：取消该节点的 turn，与硬超时的取消方式相同。节点失败，错误文本含 `possible timeout`。
   - 其他值返回 `InvalidParams`。没有待确认事项时返回 `InvalidState`。
 - **CLI**：`kephal flow run/wait` 遇到待确认事项时，在 stderr 打印 hint 和确认命令，以 exit 2 交接。
-- **GUI 与通知**：引擎发 `DAGRunAttention` 与 `DAGRunUpdated` 事件。Studio 重新读取运行快照，在运行摘要和该节点输出上显示 hint。Linux 与 macOS 另发一条桌面通知（`KEPHAL_DAG_NOTIFY=0` 关闭）。
+- **运行列表**：`dag.run.list` 的每一行带该运行的第一个待确认事项（`attention`：`kind`、`node_id`、`attempt`、`elapsed_sec`、`soft_timeout_sec`，没有 `hint`）。只有 `running` 或 `waiting_human` 运行中 `running` 节点的事项进入列表。
+- **GUI 与通知**：引擎发 `DAGRunAttention` 与 `DAGRunUpdated` 事件。Studio 重新读取运行快照，在运行摘要和该节点输出上显示 hint。画布左下角为每个有待确认事项的运行显示一条提示（最多 3 条），不只显示当前选中的运行。每条提示和该节点的运行页都有"继续等待"与"取消轮次"按钮。按钮发送 `dag.node.confirm_timeout`，然后 GUI 重新读取运行列表和选中的运行。重新读取运行列表时，选中的运行仍在列表中则保持选中。Linux 与 macOS 另发一条桌面通知（`KEPHAL_DAG_NOTIFY=0` 关闭）。
+- **Studio 字段**：节点编辑页（agent 与 judge 节点）和未选中节点时的工作流设置都有"软超时（分钟）"输入框。空值表示默认 30 分钟（存为 0），`off` 或负数表示关闭（存为 -1），其他数字是分钟（存为秒）。
 
 ---
 
@@ -762,7 +764,7 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 | 运行目标、属性、工作目录 | UI 缺 | 有（`--goal`、`--prop`、`--cwd`） | 有（`dag.run.start` 的 `goal`、`props`、`cwd`） |
 | 等待运行结束 | 有（`DAGRunUpdated` 事件） | 有（`flow run`、`flow wait`、`flow status -w`） | 有（`dag.run.wait`，阻塞处理器） |
 | 人工门禁超时交接 | 不适用（GUI 本身就是审批者） | 有（`--human-timeout`，exit 2） | 有（`dag.run.wait` 的 `human_timeout_sec`） |
-| Agent 节点软超时确认 | 有（运行摘要显示 hint；确认按钮 UI 缺） | 有（`flow confirm-timeout`，等待时 exit 2） | 有（`dag.node.confirm_timeout`，快照顶层 `attention`） |
+| Agent 节点软超时确认 | 有（运行摘要、节点输出和画布提示显示 hint；"继续等待"/"取消轮次"按钮；节点与工作流软超时字段） | 有（`flow confirm-timeout`，等待时 exit 2） | 有（`dag.node.confirm_timeout`，快照顶层 `attention`） |
 | 人工门禁桌面通知 | 有（Studio 显示门禁） | 不适用 | 有（引擎在门禁开始等待时发系统通知） |
 | 运行列表与详情 | 有（`dag.run.list`、`dag.run.get`） | 有（`flow status`） | 有 |
 | 审批人工门禁 | 有（`dag.run.resolve`） | 有（`flow resolve --port --note`） | 有（含 `note`） |

@@ -1957,6 +1957,8 @@ pub const DAGRunRecord = struct {
     created_at: i64 = 0,
     updated_at: i64 = 0,
     ended_at: ?i64 = null,
+    /// A pending possible_timeout of the run (dag.run.list only; no hint).
+    attention: ?DAGRunAttention = null,
 };
 
 pub const DAGNodeStateRecord = struct {

@@ -1408,6 +1408,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
         .dag_delete_run => |id| try d.rpc("dag.run.delete", .{ .run_id = id }),
         .dag_cancel_run => |id| try d.rpc("dag.run.cancel", .{ .run_id = id }),
         .dag_resolve_gate => |v| try d.rpc("dag.run.resolve", .{ .run_id = v.target.run_id, .node_id = v.target.node_id, .port = v.port }),
+        .dag_confirm_timeout => |v| try d.rpc("dag.node.confirm_timeout", .{ .run_id = v.target.run_id, .node_id = v.target.node_id, .action = if (v.cancel) "cancel" else "continue" }),
         .dag_launch_node => |v| try d.rpc("dag.node.launch", .{ .project_id = pid, .title = v.title, .kind = v.kind, .runner = v.runner, .sandbox = v.sandbox, .desc = v.desc }),
         .dag_open_node_terminal => |v| try d.rpc("dag.node.open_terminal", .{ .run_id = v.run_id, .node_id = v.node_id, .mode = "attach" }),
         .board_create_card => |v| {
