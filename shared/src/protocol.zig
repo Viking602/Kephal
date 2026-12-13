@@ -61,7 +61,11 @@ pub const V1Request = struct {
 
 pub const RpcError = struct {
     code: String = "",
+    /// The error name (for example "GhCommandFailed"). Clients compare it.
     message: String = "",
+    /// Optional short human-readable text (for example the first gh stderr line).
+    /// Old clients ignore the unknown field; old daemons do not send it.
+    detail: String = "",
 };
 
 pub const V1Response = struct {

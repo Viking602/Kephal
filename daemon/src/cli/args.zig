@@ -350,8 +350,10 @@ pub const Call = struct {
             return c.fail("daemon call {s} failed: {s}", .{ method, @errorName(e) });
         defer reply.deinit(cl.allocator);
         if (reply.is_error) {
-            const msg = try c.a.dupe(u8, if (shared.frame.V2Error.decode(reply.body)) |e| e.message else |_| reply.body);
-            return c.fail("{s}: {s}{s}", .{ method, msg, explain(msg) });
+            const ve = shared.frame.V2Error.decode(reply.body) catch shared.frame.V2Error{ .code = "error", .message = reply.body };
+            const msg = try c.a.dupe(u8, ve.message);
+            const detail = try c.a.dupe(u8, ve.detail);
+            return c.fail("{s}: {s}{s}{s}{s}", .{ method, msg, if (detail.len > 0) ": " else "", detail, explain(msg) });
         }
         return c.a.dupe(u8, reply.body);
     }
@@ -534,6 +536,8 @@ pub fn printJson(a: std.mem.Allocator, out: *std.Io.Writer, body: []const u8) !v
 pub const CallError = struct {
     code: []const u8,
     message: []const u8,
+    /// Optional short text from the daemon (V2Error tail), for example a gh stderr line.
+    detail: []const u8 = "",
 };
 
 pub const Reply = union(enum) {
@@ -550,7 +554,7 @@ pub fn call(a: std.mem.Allocator, data_dir: []const u8, method: []const u8, comm
     buf_out.* = r.body;
     if (!r.is_error) return .{ .ok = r.body };
     const e = shared.frame.V2Error.decode(r.body) catch return .{ .err = .{ .code = "error", .message = r.body } };
-    return .{ .err = .{ .code = e.code, .message = e.message } };
+    return .{ .err = .{ .code = e.code, .message = e.message, .detail = e.detail } };
 }
 
 /// One RPC that must succeed: on any error it writes "method: message" to stderr and exits 1.
@@ -561,7 +565,7 @@ pub fn callOrExit(ctx: *const cli.Ctx, method: []const u8, params: []const u8) [
         fail("{s}: daemon at {s} is not reachable: {s}", .{ method, ctx.data_dir, @errorName(err) });
     switch (r) {
         .ok => |b| return b,
-        .err => |e| fail("{s}: {s}", .{ method, if (e.message.len > 0) e.message else e.code }),
+        .err => |e| fail("{s}: {s}{s}{s}", .{ method, if (e.message.len > 0) e.message else e.code, if (e.detail.len > 0) ": " else "", e.detail }),
     }
 }
 

@@ -11,6 +11,7 @@ const http = @import("../../net/http.zig");
 const workspace = @import("../../workspace/workspace.zig");
 const gh = @import("../../github/gh.zig");
 const github_rpc = @import("github.zig");
+const err_detail = @import("err_detail.zig");
 const Allocator = std.mem.Allocator;
 
 fn io() std.Io {
@@ -214,6 +215,11 @@ test "github PR methods call gh with the repo of the project" {
     try std.testing.expectError(error.InvalidParams, env.call("github.pr.action", "\"Number\":42,\"Action\":\"explode\"", .{}));
     try std.testing.expectError(error.InvalidParams, env.call("github.pr.create", "\"Title\":\" \"", .{}));
     try std.testing.expectError(error.GhNotAuthenticated, env.call("github.pr.comment", "\"Number\":42,\"Body\":\"denied\"", .{}));
+    // The first gh stderr line is the error detail of the reply (Go showed it).
+    try std.testing.expectEqualStrings("HTTP 401: Bad credentials", err_detail.take());
+    // The next request starts without the old detail.
+    try env.expectReply("github.pr.comment", "\"Number\":42,\"Body\":\"ok\"", .{}, &.{"\"OK\":true"});
+    try std.testing.expectEqualStrings("", err_detail.take());
     const log = try env.takeLog();
     a.free(log);
 }

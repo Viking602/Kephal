@@ -13,6 +13,7 @@ const rpc = @import("registry.zig");
 const board = @import("board.zig");
 const gh = @import("../../github/gh.zig");
 const panel = @import("../../github/panel.zig");
+const err_detail = @import("err_detail.zig");
 const http = @import("../../net/http.zig");
 const github = @import("../../github/github.zig");
 const Allocator = std.mem.Allocator;
@@ -75,8 +76,14 @@ fn resolve(ctx: *const rpc.Ctx, ar: Allocator, project_id: []const u8, thread_id
     const found = try gh.detectAlloc(ar, r.dir);
     r.branch = found.branch;
     r.slug = if (override.len > 0) override else if (stored.len > 0) stored else found.slug;
-    if (need.slug and r.slug.len == 0) return error.GitHubRepoNotDetected;
-    r.bin = (try gh.resolveBinAlloc(ar)) orelse return error.GhNotInstalled;
+    if (need.slug and r.slug.len == 0) {
+        err_detail.set("No GitHub repository (owner/repo) found for this project.");
+        return error.GitHubRepoNotDetected;
+    }
+    r.bin = (try gh.resolveBinAlloc(ar)) orelse {
+        err_detail.set(not_installed_detail);
+        return error.GhNotInstalled;
+    };
     return r;
 }
 
@@ -107,12 +114,28 @@ fn putProjectValue(ar: Allocator, map: *?std.json.Value, project_id: []const u8,
     map.* = .{ .object = obj };
 }
 
-/// Runs gh and returns its stdout. Maps a failure to a named error and logs stderr.
+/// Detail of error.GhNotInstalled (Go: "GitHub CLI (gh) not found").
+pub const not_installed_detail = "GitHub CLI (gh) not found. Install gh and run gh auth login.";
+
+/// Runs gh and returns its stdout. Maps a failure to a named error, logs stderr and
+/// keeps the first stderr line as the error detail for the user (Go showed stderr).
 fn ghRun(ar: Allocator, r: Repo, args: []const []const u8, timeout_ms: i64) ![]const u8 {
-    const out = try gh.run(ar, r.bin, r.dir, args, timeout_ms);
+    const sub = if (args.len > 1) args[1] else "";
+    const out = gh.run(ar, r.bin, r.dir, args, timeout_ms) catch |err| {
+        if (err == error.GhTimeout) err_detail.setFmt("gh {s} {s} timed out after {d} s", .{ args[0], sub, @divTrunc(timeout_ms, 1000) });
+        return err;
+    };
     if (out.ok) return out.stdout;
-    std.log.warn("github: gh {s} {s} failed: {s}", .{ args[0], if (args.len > 1) args[1] else "", out.errText() });
+    std.log.warn("github: gh {s} {s} failed: {s}", .{ args[0], sub, out.errText() });
+    setGhDetail(args, out.stderr);
     return if (gh.isAuthError(out.stderr)) error.GhNotAuthenticated else error.GhCommandFailed;
+}
+
+/// The first stderr line of a failed gh command, or "gh <cmd> <sub> failed" when gh
+/// wrote nothing to stderr (Go used the exit error then).
+pub fn setGhDetail(args: []const []const u8, stderr: []const u8) void {
+    if (err_detail.firstLine(stderr).len > 0) return err_detail.set(stderr);
+    err_detail.setFmt("gh {s} {s} failed", .{ if (args.len > 0) args[0] else "", if (args.len > 1) args[1] else "" });
 }
 
 fn num(ar: Allocator, n: i64) ![]const u8 {
@@ -425,15 +448,25 @@ fn fetchIssues(ar: Allocator, slug: []const u8, dir: []const u8) ![]const panel.
             .{ .name = "User-Agent", .value = "Kephal-Workbench" },
         },
         .timeout_ms = 8_000,
-    }) catch return error.GitHubIssuesFetchFailed;
+    }) catch |err| {
+        err_detail.setFmt("GitHub REST API request failed: {s}", .{@errorName(err)});
+        return error.GitHubIssuesFetchFailed;
+    };
     // 404 also covers a private repo without a gh login.
-    if (resp.status != 200) return error.GitHubIssuesFetchFailed;
-    return panel.boardIssuesAlloc(ar, resp.body, true) catch error.GitHubIssuesFetchFailed;
+    if (resp.status != 200) {
+        err_detail.setFmt("GitHub REST API returned HTTP {d} for {s}", .{ resp.status, slug });
+        return error.GitHubIssuesFetchFailed;
+    }
+    return panel.boardIssuesAlloc(ar, resp.body, true) catch {
+        err_detail.set("GitHub REST API returned an issue list that is not valid.");
+        return error.GitHubIssuesFetchFailed;
+    };
 }
 
 test {
     _ = gh;
     _ = panel;
+    _ = err_detail;
     _ = @import("github_tests.zig");
 }
 

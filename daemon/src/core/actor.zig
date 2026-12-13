@@ -26,6 +26,7 @@ const providers_mod = @import("../providers/providers.zig");
 const updater_mod = @import("../updater/updater.zig");
 const relay_mod = @import("../relay/relay.zig");
 const github_mod = @import("../github/github.zig");
+const err_detail = @import("rpc/err_detail.zig");
 const app_proxy = @import("../net/proxy.zig");
 const Allocator = std.mem.Allocator;
 
@@ -1812,6 +1813,8 @@ pub const Daemon = struct {
     pub fn dispatchRpc(self: *Daemon, method: []const u8, command_id: []const u8, params_json: []const u8, is_v2: bool) !RpcResult {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
+        // A detail of an earlier request on this thread must not reach this reply.
+        err_detail.clear();
         if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         // ── 1. Zero-contention PTY & health hot path (no actor_mu, no SQLite F_FULLFSYNC) ──
@@ -3994,7 +3997,7 @@ fn rpcErrorCode(err: anyerror) []const u8 {
                     break :blk std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                         .version = 1,
                         .request_id = req.value.request_id,
-                        .@"error" = .{ .code = rpcErrorCode(err), .message = @errorName(err) },
+                        .@"error" = .{ .code = rpcErrorCode(err), .message = @errorName(err), .detail = err_detail.take() },
                     }, .{}) catch return;
                 };
                 defer a.free(reply_json);
@@ -4027,7 +4030,7 @@ fn rpcErrorCode(err: anyerror) []const u8 {
                                 ctx.write_mu.unlock(io);
                                 if (d.stopping.load(.acquire)) wakeAcceptLoop(a, d.data_dir);
                             } else |err| {
-                                const err_body = (shared.frame.V2Error{ .code = rpcErrorCode(err), .message = @errorName(err) }).encodeAlloc(a) catch continue;
+                                const err_body = (shared.frame.V2Error{ .code = rpcErrorCode(err), .message = @errorName(err), .detail = err_detail.take() }).encodeAlloc(a) catch continue;
                                 defer a.free(err_body);
                                 ctx.write_mu.lockUncancelable(io);
                                 ctx.conn.writeV2Frame(a, .{

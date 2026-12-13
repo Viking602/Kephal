@@ -203,19 +203,31 @@ pub const V2Request = struct {
 
 /// Binary v2 error body:
 ///   [code_len:u16][msg_len:u32][code][msg]
+/// followed, only when `detail` is not empty, by
+///   [detail_len:u32][detail]
+/// A decoder that only knows the first part ignores the tail, so the tail is backward
+/// compatible. `detail` is a short human-readable text (for example the gh stderr line).
 pub const V2Error = struct {
     code: []const u8,
     message: []const u8,
+    detail: []const u8 = "",
 
     pub fn encodeAlloc(self: V2Error, a: Allocator) ![]u8 {
         if (self.code.len > std.math.maxInt(u16) or self.message.len > std.math.maxInt(u32)) {
             return error.InvalidFrameSize;
         }
-        const buf = try a.alloc(u8, 6 + self.code.len + self.message.len);
+        if (self.detail.len > std.math.maxInt(u32)) return error.InvalidFrameSize;
+        const head = 6 + self.code.len + self.message.len;
+        const tail: usize = if (self.detail.len > 0) 4 + self.detail.len else 0;
+        const buf = try a.alloc(u8, head + tail);
         std.mem.writeInt(u16, buf[0..2], @intCast(self.code.len), .little);
         std.mem.writeInt(u32, buf[2..6], @intCast(self.message.len), .little);
         @memcpy(buf[6..][0..self.code.len], self.code);
         @memcpy(buf[6 + self.code.len ..][0..self.message.len], self.message);
+        if (tail > 0) {
+            std.mem.writeInt(u32, buf[head..][0..4], @intCast(self.detail.len), .little);
+            @memcpy(buf[head + 4 ..][0..self.detail.len], self.detail);
+        }
         return buf;
     }
 
@@ -223,10 +235,18 @@ pub const V2Error = struct {
         if (body.len < 6) return error.TruncatedFrame;
         const c_len = std.mem.readInt(u16, body[0..2], .little);
         const m_len = std.mem.readInt(u32, body[2..6], .little);
-        if (6 + @as(usize, c_len) + @as(usize, m_len) > body.len) return error.TruncatedFrame;
+        const head = 6 + @as(usize, c_len) + @as(usize, m_len);
+        if (head > body.len) return error.TruncatedFrame;
+        var detail: []const u8 = "";
+        if (body.len >= head + 4) {
+            const d_len = std.mem.readInt(u32, body[head..][0..4], .little);
+            if (head + 4 + @as(usize, d_len) > body.len) return error.TruncatedFrame;
+            detail = body[head + 4 ..][0..d_len];
+        }
         return .{
             .code = body[6..][0..c_len],
             .message = body[6 + c_len ..][0..m_len],
+            .detail = detail,
         };
     }
 };
@@ -575,4 +595,24 @@ test "v2 request, error, shm_ref, raw_segments, and push_delta roundtrips" {
     try std.testing.expectEqual(PatchKind.entry_upsert, p1.kind);
     try std.testing.expectEqualStrings("{\"ID\":\"e2\",\"Seq\":106}", p1.bytes);
     try std.testing.expectEqual(@as(?Patch, null), try pit.next());
+}
+
+test "v2 error detail is an optional tail that old decoders ignore" {
+    const a = std.testing.allocator;
+    // Without a detail the body is the old layout, byte for byte.
+    const plain = try (V2Error{ .code = "operation_failed", .message = "GhCommandFailed" }).encodeAlloc(a);
+    defer a.free(plain);
+    try std.testing.expectEqual(@as(usize, 6 + 16 + 15), plain.len);
+    try std.testing.expectEqualStrings("", (try V2Error.decode(plain)).detail);
+
+    const with = try (V2Error{ .code = "operation_failed", .message = "GhCommandFailed", .detail = "HTTP 404: Not Found" }).encodeAlloc(a);
+    defer a.free(with);
+    const got = try V2Error.decode(with);
+    try std.testing.expectEqualStrings("operation_failed", got.code);
+    try std.testing.expectEqualStrings("GhCommandFailed", got.message);
+    try std.testing.expectEqualStrings("HTTP 404: Not Found", got.detail);
+    // An old decoder reads only [code_len][msg_len][code][msg]: the head is unchanged.
+    try std.testing.expectEqualSlices(u8, plain, with[0..plain.len]);
+    // A cut tail is a truncated frame.
+    try std.testing.expectError(error.TruncatedFrame, V2Error.decode(with[0 .. with.len - 1]));
 }

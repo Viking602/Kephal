@@ -851,7 +851,8 @@ pub fn drainTerminal(d: *D) !void {
             return;
         };
         if (result.response.value.@"error") |err| {
-            d.notice(err.message);
+            var nbuf: [384]u8 = undefined;
+            d.notice(err.noticeText(&nbuf));
             stopTerminal(d);
             return;
         }
@@ -1742,7 +1743,9 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(err.message, "MethodNotFound") and d.store.outdated_version) {
             d.notice(d.modal.local("Backend is outdated — click Restart in the top bar.", "后端版本较旧，请点击顶部重启图标更新后端。"));
         } else {
-            d.notice(err.message);
+            // "GhCommandFailed: <first gh stderr line>" when the daemon sent a detail.
+            var nbuf: [384]u8 = undefined;
+            d.notice(err.noticeText(&nbuf));
         }
         return;
     }
