@@ -283,6 +283,8 @@ const winhttp = if (is_windows) struct {
     pub extern "winhttp" fn WinHttpWebSocketCompleteUpgrade(HINTERNET, usize) callconv(.winapi) ?HINTERNET;
     pub extern "winhttp" fn WinHttpWebSocketSend(HINTERNET, u32, ?*const anyopaque, u32) callconv(.winapi) u32;
     pub extern "winhttp" fn WinHttpWebSocketReceive(HINTERNET, *anyopaque, u32, *u32, *u32) callconv(.winapi) u32;
+    pub extern "winhttp" fn WinHttpWebSocketShutdown(HINTERNET, u16, ?*const anyopaque, u32) callconv(.winapi) u32;
+    pub extern "winhttp" fn WinHttpWebSocketQueryCloseStatus(HINTERNET, *u16, ?*anyopaque, u32, *u32) callconv(.winapi) u32;
     pub extern "winhttp" fn WinHttpWebSocketClose(HINTERNET, u16, ?*const anyopaque, u32) callconv(.winapi) u32;
 
     pub const OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114;
@@ -452,6 +454,8 @@ const UnixWs = struct {
     sock_wbuf: [tls_buf_len]u8 = undefined,
     tls_rbuf: [tls_buf_len + 8192]u8 = undefined,
     tls_wbuf: [1024]u8 = undefined,
+    /// Status code of the close frame the server sent (1006 when none arrived).
+    peer_close_code: std.atomic.Value(u16) = .init(1006),
 
     const tls_buf_len = std.crypto.tls.Client.min_buffer_len;
     const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -724,7 +728,10 @@ const UnixWs = struct {
                 r.readSliceAll(body) catch return error.ConnectionClosed;
                 for (body, 0..) |*b, i| b.* ^= mask[i % 4];
                 switch (opcode) {
-                    0x8 => return error.ConnectionClosed,
+                    0x8 => {
+                        if (body.len >= 2) self.peer_close_code.store(std.mem.readInt(u16, body[0..2], .big), .release);
+                        return error.ConnectionClosed;
+                    },
                     0x9 => {
                         send_mu.lockUncancelable(self.io);
                         defer send_mu.unlock(self.io);
@@ -868,6 +875,56 @@ pub const WsConn = struct {
         if (winhttp.WinHttpWebSocketSend(ws, winhttp.WS_UTF8_MESSAGE, ptr, @intCast(text.len)) != 0) {
             return error.WsSendFailed;
         }
+    }
+
+    /// Sends one binary message.
+    pub fn sendBinary(self: *WsConn, data: []const u8) !void {
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.send_mu.lockUncancelable(io);
+        defer self.send_mu.unlock(io);
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        if (!is_windows) {
+            const u = self.unix orelse return error.ConnectionClosed;
+            return u.writeFrame(0x2, data);
+        }
+        const ws = self.ws orelse return error.ConnectionClosed;
+        const ptr: ?*const anyopaque = if (data.len > 0) data.ptr else null;
+        if (winhttp.WinHttpWebSocketSend(ws, winhttp.WS_BINARY_MESSAGE, ptr, @intCast(data.len)) != 0) return error.WsSendFailed;
+    }
+
+    /// Sends a close frame with a status code and reason (at most 123 bytes).
+    /// It does not wait for the reply; call signalClose or destroy after it.
+    pub fn sendClose(self: *WsConn, code: u16, reason: []const u8) void {
+        if (self.closed.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.send_mu.lockUncancelable(io);
+        defer self.send_mu.unlock(io);
+        const r = reason[0..@min(reason.len, 123)];
+        if (!is_windows) {
+            const u = self.unix orelse return;
+            var body: [125]u8 = undefined;
+            std.mem.writeInt(u16, body[0..2], code, .big);
+            @memcpy(body[2..][0..r.len], r);
+            u.writeFrame(0x8, body[0 .. 2 + r.len]) catch {};
+            return;
+        }
+        const ws = self.ws orelse return;
+        const ptr: ?*const anyopaque = if (r.len > 0) r.ptr else null;
+        _ = winhttp.WinHttpWebSocketShutdown(ws, code, ptr, @intCast(r.len));
+    }
+
+    /// Status code of the close frame the server sent, or 1006 when none arrived.
+    pub fn closeCode(self: *WsConn) u16 {
+        if (!is_windows) {
+            const u = self.unix orelse return 1006;
+            return u.peer_close_code.load(.acquire);
+        }
+        const ws = self.ws orelse return 1006;
+        var code: u16 = 0;
+        var n: u32 = 0;
+        if (winhttp.WinHttpWebSocketQueryCloseStatus(ws, &code, null, 0, &n) != 0) return 1006;
+        return code;
     }
 
     pub fn recvAlloc(self: *WsConn, a: Allocator, max_bytes: usize) !WsMessage {
