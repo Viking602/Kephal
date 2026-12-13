@@ -257,7 +257,7 @@ pub fn main(init: std.process.Init) !void {
         defer a.free(sb);
         const cs = try cua.statusJsonAlloc(a, true, "");
         defer a.free(cs);
-        const up = try updater.statusJsonAlloc(a, version, "stable");
+        const up = try updater.statusJsonAlloc(a, .{ .version = version });
         defer a.free(up);
         const settings = actor.Daemon.loadSettingsStateJsonAlloc(a, data_dir) catch try a.dupe(u8, "{}");
         defer a.free(settings);
