@@ -13,8 +13,6 @@ pub const State = struct {
     branch_rect: b.R = .{},
     branch_search: Editor,
     branch_scroll: f32 = 0,
-    /// Menu of the mode control in the title bar.
-    mode_open: bool = false,
 
     pub fn init(a: std.mem.Allocator) !State {
         return .{ .branch_search = try Editor.init(a, .{ .multiline = false }) };
@@ -467,68 +465,67 @@ fn workspaceTarget(f: *b.Frame) bool {
     return f.s.mode == .chat;
 }
 
-const ModeRow = struct { icon: w.IconId, en: []const u8, zh: []const u8 };
-/// One row of the mode control for each `b.Surface`, in enum order.
-const mode_rows = std.enums.directEnumArray(b.Surface, ModeRow, 0, .{
-    .desktop = .{ .icon = .message_square, .en = "Desktop", .zh = "桌面" },
-    .cli = .{ .icon = .sparkles, .en = "TUI", .zh = "TUI" },
-    .terminal = .{ .icon = .terminal, .en = "Pure Terminal", .zh = "纯终端" },
-});
-
-/// Opens the mode menu. `Desktop.shortcut` calls it for Ctrl+Shift+M (Cmd+Shift+M on macOS) and
-/// consumes the key, so the chord does not reach the terminal or the composer.
-pub fn openModeMenu(s: *b.WorkbenchState) void {
-    s.chrome.mode_open = true;
-}
-
-/// Mode control: a chip that shows the current surface and opens a menu with one row for each surface.
-/// A row emits `.set_surface`.
-fn paintModeChip(f: *b.Frame, edge: *f32, bar: b.R) !void {
+/// Classic two-segment sliding glass pill toggling between Desktop and Terminal (CLI/TUI).
+fn paintModeSwitch(f: *b.Frame, edge: *f32, bar: b.R) !void {
     const c = f.c;
     const s = f.s;
-    const current = mode_rows[@backingInt(s.surface)];
-    const label = s.tr(current.en, current.zh);
-    var live = false;
-    var live_ink = c.palette.success;
-    for (s.cli_tabs) |tab| if (tab.live and !tab.exited) {
-        live = true;
-        if (tab.program_status_color) |color| live_ink = color;
+    const pad_x: f32 = 2.5;
+    const gap: f32 = 2.0;
+    const seg_h: f32 = 23.0;
+    const segment: f32 = if (s.language == .en) 66 else 48;
+    const track_w = 2 * segment + 2 * pad_x + gap;
+    const track = s.chrome.hit(rect(edge.* - track_w, bar.y + (bar.h - 28) / 2, track_w, 28));
+    edge.* = track.x - 8;
+    const trk = glassChoiceTrackColors(c.palette);
+    try c.border(track, 14, trk.bg, trk.rim, 1);
+
+    const tile_y = track.y + (track.h - seg_h) / 2;
+    const tiles = [2]b.R{
+        rect(track.x + pad_x, tile_y, segment, seg_h),
+        rect(track.x + pad_x + segment + gap, tile_y, segment, seg_h),
     };
-    const dot_p = try c.tween(b.id("cli.live_dot"), if (s.surface.usesSessions() and live) 1.0 else 0.0, 0.20, .softEase);
-    const label_w = try b.textWidth(c, label, 11.5, b.weight(600));
-    const dot_w: f32 = if (dot_p > 0.01) 9.5 * dot_p else 0;
-    const width = 31 + label_w + dot_w + 31;
-    if (edge.* - width < bar.x + 14) return;
-    const r = s.chrome.hit(rect(edge.* - width, bar.y + (bar.h - 26) / 2, width, 26));
-    edge.* = r.x - 8;
-
-    const v = try c.control(b.id("mode.chip"), r, true);
-    var opened = false;
-    if (v.clicked) {
-        s.chrome.mode_open = !s.chrome.mode_open;
-        opened = s.chrome.mode_open;
-        c.requestFrame();
-    }
-    const soft = topbarSoftPillColors(c.palette);
-    const active = s.chrome.mode_open or v.hovered;
-    const bd: w.Color = if (v.focused and c.focus_visible) c.palette.focus else if (active) c.palette.border else @splat(0);
-    try c.border(r, 13, if (active) soft.hov else soft.bg, bd, 1);
-    try c.icon(current.icon, rect(r.x + 10, r.y + (r.h - 14) / 2, 14, 14), c.palette.text);
-    try c.labelWeight(rect(r.x + 31, r.y, label_w + 2, r.h), label, 11.5, b.weight(600), c.palette.text, false);
-    if (dot_w > 0) try c.box(rect(r.x + 31 + label_w + 4, r.y + (r.h - 5.5) / 2, 5.5, 5.5), 2.75, b.ui.theme.withAlpha(live_ink, live_ink[3] * dot_p));
-    try c.icon(.chevron_down, rect(r.right() - 19, r.y + (r.h - 10.5) / 2, 10.5, 10.5), c.palette.text_subtle);
-    if (v.hovered and !s.chrome.mode_open) {
-        const elapsed = c.now - c.hover_since;
-        const tip = if (@import("builtin").os.tag == .macos) s.tr("Switch mode (⇧⌘M)", "切换模式 (⇧⌘M)") else s.tr("Switch mode (Ctrl+Shift+M)", "切换模式 (Ctrl+Shift+M)");
-        if (elapsed >= 0.5) try w.tooltip(c, r, tip) else c.scheduleWake(0.5 - elapsed);
+    const target_tile = tiles[@intFromBool(s.surface.usesSessions())];
+    var pill_r = try c.elasticPillFor(b.id("cli.slide"), @intFromBool(s.surface.usesSessions()), rect(target_tile.x - track.x, target_tile.y - track.y, target_tile.w, target_tile.h), true, 0.08, c.focus_visible);
+    pill_r.x += track.x;
+    pill_r.y += track.y;
+    const in_base = s.mode == .chat;
+    const thumb_alpha = try c.tween(b.id("cli.slide.alpha"), if (in_base) 1.0 else 0.42, 0.16, .softEase);
+    if (thumb_alpha > 0.01) {
+        try b.ui.glass.paintLiquidActivePill(c, pill_r, pill_r.h * 0.5, thumb_alpha);
     }
 
-    var items: [mode_rows.len]w.RichMenuItem = undefined;
-    for (mode_rows, &items) |row, *item| item.* = .{ .label = s.tr(row.en, row.zh), .icon = row.icon };
-    const picked = try w.richContextMenu(c, b.id("mode.menu"), r, &items, &s.chrome.mode_open, .{ .min_width = 188, .opened_this_frame = opened });
-    if (picked.changed and picked.index < items.len) {
-        const next = std.enums.values(b.Surface)[picked.index];
-        if (next != s.surface) try f.emit(.{ .set_surface = next });
+    var cli_live = false;
+    var cli_ink = c.palette.success;
+    for (s.cli_tabs) |tab| if (tab.live and !tab.exited) {
+        cli_live = true;
+        if (tab.program_status_color) |color| cli_ink = color;
+    };
+    const dot_p = try c.tween(b.id("cli.live_dot"), if (!s.surface.usesSessions() and cli_live) 1.0 else 0.0, 0.20, .softEase);
+
+    const labels = [_][]const u8{ s.tr("Desktop", "桌面"), s.tr("Terminal", "终端") };
+    for (labels, tiles, 0..) |label, tile, i| {
+        const v = try c.control(w.childId(b.id("cli.switch"), i), tile, true);
+        const active = in_base and (s.surface.usesSessions() == (i == 1));
+        const weight: w.FontWeight = if (active) b.weight(640) else b.weight(520);
+        const ink = if (active or v.hovered or v.focused) c.palette.text else c.palette.text_muted;
+        if (i == 1 and dot_p > 0.01) {
+            const lw = try b.textWidth(c, label, 11.5, weight);
+            const dot_sz: f32 = 5.5;
+            const dot_gap: f32 = 4.0;
+            const lead = (dot_sz + dot_gap) * dot_p;
+            const total = @min(tile.w - 4, lead + lw);
+            const start_x = tile.x + (tile.w - total) / 2;
+            const dot_r = rect(start_x, tile.y + (tile.h - dot_sz) / 2, dot_sz, dot_sz);
+            const dot_first = c.scene.items.items.len;
+            const dot_clip = c.scene.clips.items.len;
+            try c.box(dot_r, dot_sz / 2, cli_ink);
+            const sc = 0.6 + 0.4 * dot_p;
+            c.scene.applyPoseAndOpacity(dot_first, dot_clip, 0, 0, sc, sc, (dot_r.x + dot_sz / 2) * c.scale, (dot_r.y + dot_sz / 2) * c.scale, dot_p);
+            try c.labelWeight(rect(start_x + lead, tile.y, @max(0, tile.right() - (start_x + lead) - 2), tile.h), label, 11.5, weight, ink, false);
+        } else {
+            try c.labelWeight(tile, label, 11.5, weight, ink, true);
+        }
+        if (v.clicked) try f.emit(.{ .set_surface = if (i == 1) .cli else .desktop });
     }
 }
 
@@ -631,7 +628,7 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         s.quota_open = false;
     }
 
-    if (bar.w >= 280) try paintModeChip(f, &edge, bar);
+    if (bar.w >= 280) try paintModeSwitch(f, &edge, bar);
 
     var x = if (insets.left > 0) @max(bar.x + 14, view.x + insets.left + 12) else bar.x + 14;
     if (b.sidebar.isHidden(s) and edge - x >= 28) {

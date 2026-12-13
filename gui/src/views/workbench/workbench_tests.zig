@@ -341,7 +341,7 @@ test "1440x900 ambient backdrop, sculpted islands, active pills, floating compos
         const md = rowRect(&f, 2);
         const trace = rowRect(&f, 3);
         const orb = rowRect(&f, 3);
-        const areas = [_]b.R{ rect(10, 10, 1420, 40), rect(10, 60, 264, 830), rect(md.x, md.y, md.w, 90), rect(md.x, md.bottom() - 89, md.w, 70), rect(trace.x, trace.y, trace.w, 38), rect(orb.x + 9, orb.y + 5, 24, 24), f.state.compose.dock_rect, rect(0, 0, 1420, 5), try f.region(b.id("mode.chip")), try f.region(b.keyId(b.id("sidebar.row"), "t")) };
+        const areas = [_]b.R{ rect(10, 10, 1420, 40), rect(10, 60, 264, 830), rect(md.x, md.y, md.w, 90), rect(md.x, md.bottom() - 89, md.w, 70), rect(trace.x, trace.y, trace.w, 38), rect(orb.x + 9, orb.y + 5, 24, 24), f.state.compose.dock_rect, rect(0, 0, 1420, 5), try f.region(b.w.childId(b.id("cli.switch"), 0)), try f.region(b.keyId(b.id("sidebar.row"), "t")) };
         for (areas, 0..) |area, j| {
             const hash = try signature(f.t, px, area);
             for (previous[0..i]) |older| try expect(older[j] != hash);
@@ -1249,12 +1249,10 @@ test "titlebar actions, DIP exclusions, theme origin and idle-only backend updat
     try f.start();
     f.t.scale = 1.5;
     try f.t.frame();
-    const chip = try f.region(b.id("mode.chip"));
-    try expectLabel(&f, chip, "桌面", 11.5, b.weight(600));
-    try expect(chip.h == 26);
-    try f.click(b.id("mode.chip"));
-    try f.t.advance(300);
-    try f.click(b.w.childId(b.id("mode.menu"), 1));
+    const desk = try f.region(b.w.childId(b.id("cli.switch"), 0));
+    try expectLabel(&f, desk, "桌面", 11.5, b.weight(640));
+    try expect(desk.h == 23);
+    try f.click(b.w.childId(b.id("cli.switch"), 1));
     try eq(b.Surface.cli, (try f.one()).set_surface);
     try f.click(b.id("hud.open"));
     try expect((try f.one()) == .refresh_quotas);
@@ -4136,7 +4134,7 @@ test "painted chrome of each surface matches the Chrome table" {
         try applyUnnamedProject(&f);
         try f.t.advance(300);
         const chrome = surface.chrome();
-        _ = try f.region(b.id("mode.chip"));
+        _ = try f.region(b.w.childId(b.id("cli.switch"), 0));
         try expectControl(&f, b.id("project.picker"), chrome.project_chip);
         try expectControl(&f, b.id("branch.picker"), chrome.branch_chip);
         try expectControl(&f, b.id("drawer.toggle"), chrome.drawer);
@@ -4151,29 +4149,21 @@ test "painted chrome of each surface matches the Chrome table" {
     }
 }
 
-test "mode menu has one row for each surface and row 3 selects the terminal surface" {
+test "mode switch toggles between Desktop and Terminal with no third pure terminal option" {
     var f = try Fixture.init();
     defer f.deinit();
     try f.apply(&.{}, false, &.{});
     try f.start();
-    try f.click(b.id("mode.chip"));
-    try f.t.advance(300);
-    try expect(f.state.chrome.mode_open);
-    const menu = b.id("mode.menu");
-    for (0..3) |i| _ = try f.region(b.w.childId(menu, i));
-    try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(menu, 3)));
-    try f.click(b.w.childId(menu, 2));
-    try eq(b.Surface.terminal, (try f.one()).set_surface);
-    try expect(!f.state.chrome.mode_open);
-    try f.t.advance(300);
-    // The view does not read the chord: Desktop.shortcut consumes it and calls openModeMenu (one path).
-    try f.t.keyDown(@fromBackingInt(@intCast('M')), .{ .ctrl = true, .shift = true });
+    const sw = b.id("cli.switch");
+    _ = try f.region(b.w.childId(sw, 0));
+    _ = try f.region(b.w.childId(sw, 1));
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.w.childId(sw, 2)));
+    try f.click(b.w.childId(sw, 1));
+    try eq(b.Surface.cli, (try f.one()).set_surface);
+    f.state.surface = .cli;
     try f.t.frame();
-    try expect(!f.state.chrome.mode_open);
-    b.titlebar.openModeMenu(&f.state);
-    try f.t.advance(300);
-    try expect(f.state.chrome.mode_open);
-    _ = try f.region(b.w.childId(menu, 0));
+    try f.click(b.w.childId(sw, 0));
+    try eq(b.Surface.desktop, (try f.one()).set_surface);
 }
 
 test "terminal surface has no project chip or launchpad and the + menu starts codex without a project" {

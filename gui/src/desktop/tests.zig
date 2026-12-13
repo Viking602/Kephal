@@ -1971,7 +1971,7 @@ test "start surface comes from Config.surface, then Prefs.Surface, then CLIMode,
     const cases = [_]Case{
         // A file from before Surface existed.
         .{ .json = "{\"CLIMode\":true}", .want = .cli, .saved_surface = "tui", .saved_cli = true },
-        .{ .json = "{\"Surface\":\"terminal\"}", .want = .terminal, .saved_surface = "terminal", .saved_cli = true },
+        .{ .json = "{\"Surface\":\"terminal\"}", .want = .cli, .saved_surface = "tui", .saved_cli = true },
         .{ .json = "{\"Surface\":\"desktop\",\"CLIMode\":true}", .want = .desktop, .saved_surface = "desktop", .saved_cli = false },
         .{ .json = "{\"Surface\":\"tmux\",\"CLIMode\":true}", .want = .cli, .saved_surface = "tui", .saved_cli = true },
         .{ .json = "{\"Surface\":\"desktop\"}", .override = .terminal, .want = .terminal, .saved_surface = "desktop", .saved_cli = false },
@@ -2178,23 +2178,22 @@ test "the first terminal output fires the start mark once, only in terminal mode
     }
 }
 
-test "Ctrl+Shift+M opens the mode menu in every surface and plain Ctrl+M stays with the view" {
+test "Ctrl+Shift+M toggles between desktop and cli surfaces and plain Ctrl+M stays with the view" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var d = try queuedDesktop(tmp.dir);
     defer d.deinit();
     const macos = builtin.os.tag == .macos;
-    for ([_]root.wb.Surface{ .desktop, .cli, .terminal }) |surface| {
+    for ([_]root.wb.Surface{ .desktop, .cli }) |surface| {
         d.work.surface = surface;
-        d.work.chrome.mode_open = false;
         const plain: root.ui.platform.Key = .{ .code = 'M', .scan = 0, .extended = false, .repeated = false, .shift = false, .ctrl = !macos, .alt = false, .super = macos };
         try t.expect(!try d.shortcut(plain));
-        try t.expect(!d.work.chrome.mode_open);
+        try t.expectEqual(surface, d.work.surface);
         var chord = plain;
         chord.shift = true;
-        // The shortcut consumes the chord, so the terminal and the composer do not get it.
+        // The shortcut consumes the chord and toggles between Desktop and Terminal.
         try t.expect(try d.shortcut(chord));
-        try t.expect(d.work.chrome.mode_open);
+        try t.expectEqual(if (surface == .desktop) root.wb.Surface.cli else root.wb.Surface.desktop, d.work.surface);
     }
 }
 

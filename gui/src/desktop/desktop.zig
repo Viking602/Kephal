@@ -149,6 +149,7 @@ pub const Desktop = struct {
         work.side.mode = if (prefs.value.SidebarHidden or prefs.value.SidebarRail) .rail else .expanded;
         work.surface = startSurface(config.surface, prefs.value);
         if (config.surface == null) {
+            if (work.surface == .terminal) work.surface = .cli;
             prefs.value.Surface = work.surface.name();
             prefs.value.CLIMode = work.surface.usesSessions();
         }
@@ -1049,8 +1050,8 @@ pub const Desktop = struct {
                 'J' => if (!pty_keys) try d.toggleDrawer(),
                 0xdc => if (!pty_keys) try d.togglePane(),
                 'N' => if (pty_keys) try d.spawnShell() else if (d.work.surface.usesSessions()) return false else try actions.workAction(d, .{ .new_thread = d.store.active_project }),
-                // Ctrl+Shift+M (Cmd+Shift+M) opens the mode menu in every surface. Plain Ctrl+M stays with the view.
-                'M' => if (key.shift) wb.titlebar.openModeMenu(&d.work) else return false,
+                // Ctrl+Shift+M (Cmd+Shift+M) toggles between Desktop and Terminal. Plain Ctrl+M stays with the view.
+                'M' => if (key.shift) try d.setSurface(if (d.work.surface.usesSessions()) .desktop else .cli) else return false,
                 else => return false,
             }
         } else return false;
