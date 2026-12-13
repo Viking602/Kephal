@@ -114,6 +114,10 @@ pub fn updateIme(window: *Window, target: ?ImeTarget) void {
 
 /// Global ceiling on interactive and animation frame pacing across all displays.
 pub const max_frame_hz: u32 = 240;
+/// Ceiling for wheel / trackpad scroll inertia (120 Hz keeps motion silky while halving DWM overhead).
+pub const scroll_frame_hz: u32 = 120;
+/// Ceiling for continuous ambient / streaming animations (stream pacer, shimmer, spinners).
+pub const ambient_frame_hz: u32 = 45;
 
 pub fn framePeriod(frequency: i64, refresh_hz: u32, max_hz: u32) i64 {
     const native = @max(1, refresh_hz);

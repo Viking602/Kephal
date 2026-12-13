@@ -172,6 +172,8 @@ pub const UiContext = struct {
     serial: u64 = 0,
     requested: bool = true,
     active: [2]bool = .{ false, false },
+    scroll: [2]bool = .{ false, false },
+    ambient: [2]bool = .{ false, false },
     next_wake_at: f64 = 0,
     pointer_tracks: std.ArrayList(bool) = .empty,
     keep_selections: std.ArrayList(bool) = .empty,
@@ -233,6 +235,8 @@ pub const UiContext = struct {
     pub fn animationRate(c: *const UiContext) u32 {
         if (!c.scheduler.window_visible) return 0;
         if ((c.active[0] and !c.scheduler.modal_occludes_workbench) or c.active[1] or c.scheduler.frameRequested()) return c.refreshRate();
+        if ((c.scroll[0] and !c.scheduler.modal_occludes_workbench) or c.scroll[1]) return @min(c.refreshRate(), platform.scroll_frame_hz);
+        if ((c.ambient[0] and !c.scheduler.modal_occludes_workbench) or c.ambient[1]) return @min(c.refreshRate(), platform.ambient_frame_hz);
         return 0;
     }
     pub fn needsFrame(c: *const UiContext) bool {
@@ -240,6 +244,15 @@ pub const UiContext = struct {
     }
     pub fn animate(c: *UiContext) void {
         c.active[@backingInt(c.layer.motion_layer)] = true;
+    }
+    /// Request continuous frames at the scroll inertia cadence (`scroll_frame_hz`, 120 Hz).
+    pub fn animateScroll(c: *UiContext) void {
+        c.scroll[@backingInt(c.layer.motion_layer)] = true;
+    }
+    /// Request continuous frames at the lower ambient/streaming cadence (`ambient_frame_hz`)
+    /// so text streaming, shimmers, and spinners stay smooth with ~1% GPU usage.
+    pub fn animateAmbient(c: *UiContext) void {
+        c.ambient[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Schedule a single future wake without spinning at monitor refresh rate.
     pub fn scheduleWake(c: *UiContext, delay_sec: f64) void {
@@ -316,6 +329,13 @@ pub const UiContext = struct {
         return @floatCast(s.value);
     }
     pub fn springWith(c: *UiContext, id: u64, duration_s: f64, bounce: f64, precision: f64, target: f64) !f32 {
+        return c.springCore(id, duration_s, bounce, precision, target, false);
+    }
+    /// Spring paced at `ambient_frame_hz` (demand-driven for glides & secondary transitions).
+    pub fn springAmbient(c: *UiContext, id: u64, duration_s: f64, bounce: f64, precision: f64, target: f64) !f32 {
+        return c.springCore(id, duration_s, bounce, precision, target, true);
+    }
+    fn springCore(c: *UiContext, id: u64, duration_s: f64, bounce: f64, precision: f64, target: f64, ambient_only: bool) !f32 {
         const m = try c.memory(id);
         if (m.spring == null) m.spring = core.motion.Spring.fromDurationBounce(target, duration_s, bounce, precision);
         const s = &m.spring.?;
@@ -325,7 +345,13 @@ pub const UiContext = struct {
         s.epsilon = cfg.epsilon;
         s.setTarget(target);
         if (c.scheduler.reduce_motion or c.instant_transition) s.snap() else if (!c.paused()) _ = s.step(c.dt);
-        if (s.active) c.animate();
+        if (s.active) {
+            if (ambient_only or (@abs(s.velocity) < 240 and @abs(s.target - s.value) < 24)) {
+                c.animateAmbient();
+            } else {
+                c.animate();
+            }
+        }
         return @floatCast(s.value);
     }
     /// Animated scalar tween (snaps under reduce_motion or instant_transition).
@@ -360,7 +386,7 @@ pub const UiContext = struct {
         } else if (can_step) {
             _ = tw.step(c.dt);
         }
-        if (tw.active) c.animate();
+        if (tw.active) c.animateAmbient();
         return @floatCast(tw.value);
     }
     /// Asymmetric elastic active pill (MyGo `attachElasticPillReactive`: 180ms lead, 16ms+274ms trail, cross-squeeze).
@@ -754,6 +780,8 @@ pub const UiContext = struct {
         c.scene = &c.root.scene;
         c.requested = false;
         c.active = .{ false, false };
+        c.scroll = .{ false, false };
+        c.ambient = .{ false, false };
         c.next_wake_at = 0;
         c.completion_editor = null;
         c.has_modal = false;

@@ -152,7 +152,7 @@ fn spinner(c: *UiContext, r: Rect, ink: Color) !void {
         const dot = r.w * 0.16;
         try c.box(rect(r.x + r.w / 2 + @cos(angle) * radius - dot / 2, r.y + r.h / 2 + @sin(angle) * radius - dot / 2, dot, dot), dot, theme.withAlpha(ink, 1 - num((phase + 8 - i) % 8) * 0.1));
     }
-    if (!c.scheduler.reduce_motion) c.animate();
+    if (!c.scheduler.reduce_motion) c.animateAmbient();
 }
 pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
     const v = try c.control(id, r, !p.disabled and !p.loading);
@@ -783,6 +783,9 @@ pub const VirtualListOptions = struct {
     render_bg: ?ListBgView = null,
     /// Extra rows visible through a floating surface, outside the scroll and input viewport.
     paint_below: f32 = 0,
+    /// Optional out-params for GPU scroll-blit: scene item index right after rows (before scrollbar) and painted rect.
+    out_rows_end: ?*usize = null,
+    out_paint_rect: ?*Rect = null,
 };
 pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list.VirtualList, item_count: usize, render_row: RowView, options: VirtualListOptions) !void {
     if (list.itemCount() != item_count) try list.setItemCount(item_count);
@@ -826,6 +829,9 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
             else => {},
         };
     }
+    const list_mem = try c.memory(id);
+    const prev_now = list_mem.stamp;
+    list_mem.stamp = c.now;
     if (c.pressed != thumb_id) list.endThumbDrag();
     if (c.scheduler.reduce_motion) {
         // Place a wheel destination immediately and finish the scrollbar fade.
@@ -834,14 +840,30 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
         _ = list.tick(1);
     } else if (!c.paused()) {
         // Waking from 0-FPS idle re-anchors c.now so c.dt is ~0 on the first frame.
-        // Step by half a display frame so wheel scrolling begins moving on Frame 1.
+        // Step by half a display frame so wheel scrolling begins moving on Frame 1,
+        // and advance idle scrollbar hold timers using wall-clock delta on wake.
+        const wall_dt: f64 = if (prev_now > 0 and c.now > prev_now) c.now - prev_now else c.dt;
         const step_dt: f64 = if (had_wheel and list.isWheelAnimating() and c.dt < 0.001)
             0.5 / @as(f64, @floatFromInt(c.refreshRate()))
+        else if (!list.isScrolling() and c.dt < 0.001 and wall_dt > c.dt)
+            wall_dt
         else
             c.dt;
         _ = list.tick(step_dt);
     }
-    if (list.needsFrame()) c.animate();
+    // Demand-driven pacing (nsh/Ghostty style): full interactive rate during active
+    // motion, ambient rate during slow inertia landing & scrollbar fade, 0 FPS during hold.
+    if (list.isScrolling()) {
+        if (@abs(list.velocity) >= 180 or @abs(list.target_y - list.scroll_y) >= 18) {
+            c.animateScroll();
+        } else {
+            c.animateAmbient();
+        }
+    } else if (list.holdRemaining() > 0) {
+        c.scheduleWake(list.holdRemaining());
+    } else if (list.isFadingScrollbar()) {
+        c.animateAmbient();
+    }
     var window = list.visibleRange(r.h, 0);
     var paint = r;
     const old_hit_clip = layer.hit_clip;
@@ -867,6 +889,8 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
         if (h > 0) try render_row(c, i, rect(r.x, r.y + @as(f32, @floatCast(y)), r.w, @floatCast(h)));
         y += h;
     }
+    if (options.out_rows_end) |end_ptr| end_ptr.* = c.scene.items.items.len;
+    if (options.out_paint_rect) |rect_ptr| rect_ptr.* = paint;
     if (c.scroll_edge_fade and list.maxScroll() > 0) {
         const fade = @min(12, r.h / 4);
         for ([_]bool{ false, true }) |bottom| {

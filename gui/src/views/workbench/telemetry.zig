@@ -126,6 +126,8 @@ fn parseUsage(a: A, raw: []const u8) !?Usage {
     const tier = f.get(&.{ "service_tier", "serviceTier" });
     const output = f.count(&.{ "output_tokens", "outputTokens", "completion_tokens", "completionTokens" });
     const duration_ms = f.count(&.{ "duration_ms", "durationMs" });
+    const stream_ms = f.count(&.{ "stream_duration_ms", "streamDurationMs" });
+    const rate_ms = if (stream_ms > 0) stream_ms else duration_ms;
     const m = Usage{
         .total = f.count(&.{ "total_tokens", "totalTokens" }),
         .input = f.count(&.{ "input_tokens", "inputTokens", "prompt_tokens", "promptTokens" }),
@@ -136,7 +138,7 @@ fn parseUsage(a: A, raw: []const u8) !?Usage {
         .context = f.count(&.{ "context_tokens", "contextTokens" }),
         .window = f.count(&.{ "context_window", "contextWindow" }),
         .duration = duration_ms,
-        .speed = @floatCast(usageRate(@intCast(output), @intCast(duration_ms), speed)),
+        .speed = @floatCast(usageRate(@intCast(output), @intCast(rate_ms), speed)),
         .legacy_codex = !root.object.contains("usage_scope") and root.object.contains("cache_write_tokens") and root.object.contains("cache_known"),
         .tier = if (tier == .string) tier.string else "",
     };
@@ -255,6 +257,11 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
     defer tools_by_run.deinit();
     var latest_run: []const u8 = "";
     var live_tokens: i64 = 0;
+    var live_stream_ms: i64 = 0;
+    var stream_out_sum: f64 = 0;
+    var stream_sec_sum: f64 = 0;
+    var speed_sum: f64 = 0;
+    var speed_count: usize = 0;
     var has_usage = false;
     for (timeline) |e| {
         if (e.RunID.len > 0) latest_run = e.RunID;
@@ -269,6 +276,16 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
             }
         } else if (b.same(e.Kind, "reasoning")) {
             st.steps += 1;
+            if (active != null and b.same(active.?.ID, e.RunID)) {
+                live_tokens +|= estimateTokens(e.Text);
+                if (timestampMs(e.StartedAt)) |s_ms| {
+                    const e_ms = if (b.same(e.Status, "inProgress") or e.EndedAt.len == 0)
+                        now * 1000
+                    else
+                        timestampMs(e.EndedAt) orelse s_ms;
+                    if (e_ms > s_ms) live_stream_ms +|= e_ms - s_ms;
+                }
+            }
         } else if (b.same(e.Kind, "event") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, e.Title, " \t\r\n"), "compact")) {
             st.compact_count += 1;
             const data = Fields{ .root = try jsonObject(a, e.Text) };
@@ -288,14 +305,43 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
             // a GUI restart. Preserve context but estimate live output from text.
             if (active != null and b.same(e.RunID, active.?.ID) and b.same(thread.Runtime, "codex") and m.legacy_codex) continue;
             has_usage = true;
-            if (e.RunID.len > 0) try usage_by_run.put(e.RunID, m) else m.accumulate(&st);
+            if (e.RunID.len > 0) try usage_by_run.put(e.RunID, m) else {
+                m.accumulate(&st);
+                if (m.speed > 0) {
+                    speed_sum += m.speed;
+                    speed_count += 1;
+                    if (m.output > 0) {
+                        const out_f: f64 = @floatFromInt(m.output);
+                        stream_out_sum += out_f;
+                        stream_sec_sum += out_f / @as(f64, m.speed);
+                    }
+                }
+            }
         } else if (b.same(e.Kind, "assistant") and active != null and b.same(active.?.ID, e.RunID)) {
             live_tokens +|= estimateTokens(e.Text);
+            if (timestampMs(e.StartedAt)) |s_ms| {
+                const e_ms = if (b.same(e.Status, "inProgress") or e.EndedAt.len == 0)
+                    now * 1000
+                else
+                    timestampMs(e.EndedAt) orelse s_ms;
+                if (e_ms > s_ms) live_stream_ms +|= e_ms - s_ms;
+            }
         }
     }
     if (st.running) st.turns = @max(1, st.turns);
     var usages = usage_by_run.valueIterator();
-    while (usages.next()) |m| m.accumulate(&st);
+    while (usages.next()) |m| {
+        m.accumulate(&st);
+        if (m.speed > 0) {
+            speed_sum += m.speed;
+            speed_count += 1;
+            if (m.output > 0) {
+                const out_f: f64 = @floatFromInt(m.output);
+                stream_out_sum += out_f;
+                stream_sec_sum += out_f / @as(f64, m.speed);
+            }
+        }
+    }
 
     const target = if (active) |run| run.ID else latest_run;
     var run_total_ms: i64 = 0;
@@ -340,10 +386,18 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
         st.turn_output = live_tokens;
         st.total_tokens +|= live_tokens;
         st.output_tokens +|= live_tokens;
-        if (st.turn_duration_ms > 500) st.turn_speed = 1000 * b.num(live_tokens) / b.num(st.turn_duration_ms);
+        const live_ms = if (live_stream_ms > 0) live_stream_ms else st.turn_duration_ms;
+        if (live_ms > 500) st.turn_speed = 1000 * b.num(live_tokens) / b.num(live_ms);
     }
     if (st.context_window > 0) st.context_percent = std.math.clamp(100 * b.num(st.context_tokens) / b.num(st.context_window), 0, 100);
-    st.overall_speed = if (st.output_tokens > 0 and st.total_duration_ms > 500) 1000 * b.num(st.output_tokens) / b.num(st.total_duration_ms) else st.turn_speed;
+    // Compute session tok/s strictly from streaming output rates across turns,
+    // never dividing output tokens by global session wall-clock duration.
+    st.overall_speed = if (stream_out_sum > 0 and stream_sec_sum > 0)
+        @floatCast(stream_out_sum / stream_sec_sum)
+    else if (speed_count > 0)
+        @floatCast(speed_sum / @as(f64, @floatFromInt(speed_count)))
+    else
+        st.turn_speed;
     if (!has_usage and st.overall_speed == 0) st.overall_speed = supplied.tok_per_sec;
     st.tok_per_sec = if (st.running) st.turn_speed else st.overall_speed;
     st.has_data = st.turns > 0 or st.steps > 0 or st.total_tokens > 0 or st.running;
@@ -809,7 +863,7 @@ test "latest usage per run, exact context and compaction order are independent o
     try std.testing.expectEqual(97000, st.turn_cache_read);
     try std.testing.expectEqual(1000, st.turn_cache_write);
     try std.testing.expectEqual(97, cacheHitRate(st.input_tokens, st.cache_read_tokens, st.cache_write_tokens, st.cache_known).?);
-    try std.testing.expectEqual(24, st.tok_per_sec);
+    try std.testing.expectEqual(@as(f32, 30.5), st.tok_per_sec);
     try std.testing.expectEqual(10000, st.turn_duration_ms);
     try std.testing.expectEqual(@as(f32, 30.5), st.turn_speed);
     try std.testing.expectEqualStrings("fast", st.turn_service_tier);
@@ -872,7 +926,31 @@ test "active speed uses live output until usage arrives and elapsed time exclude
     const exact = try buildSessionStats(arena.allocator(), .{ .ID = "t" }, &entries, &runs, runs[1], 17, 1000, .{});
     try std.testing.expectEqual(150, exact.total_tokens);
     try std.testing.expectEqual(@as(f32, 30.5), exact.tok_per_sec);
-    try std.testing.expectApproxEqAbs(@as(f32, 50.0 / 6.0), exact.overall_speed, 0.001);
+    // Weighted streaming speed across turns (40 tok @ 40/0.7s + 10 tok @ 30.5/s), ignoring global run wall time.
+    const expected_overall: f32 = @floatCast(50.0 / (0.7 + 10.0 / 30.5));
+    try std.testing.expectApproxEqAbs(expected_overall, exact.overall_speed, 0.01);
+}
+
+test "streaming tok/s excludes TTFT, tool execution and global session wall time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const runs = [_]b.p.Run{
+        // 120s wall-clock run (e.g., long tool build), but streaming took only 2s (200 tok -> 100 tok/s).
+        .{ .ThreadID = "t", .ID = "r1", .StartedAt = "1970-01-01T00:00:00Z", .FinishedAt = "1970-01-01T00:02:00Z" },
+        // Active run started 60s ago, but assistant only began streaming 2s ago.
+        .{ .ThreadID = "t", .ID = "r2", .StartedAt = "1970-01-01T00:03:00Z" },
+    };
+    const entries = [_]b.p.Entry{
+        .{ .Kind = "usage", .RunID = "r1", .Text = "{\"output_tokens\":200,\"duration_ms\":120000,\"stream_duration_ms\":2000}" },
+        .{ .Kind = "assistant", .RunID = "r2", .Status = "inProgress", .StartedAt = "1970-01-01T00:03:58Z", .Text = "12345678901234567890" },
+    };
+    const idle = try buildSessionStats(arena.allocator(), .{ .ID = "t" }, entries[0..1], runs[0..1], null, 240, 1000, .{});
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), idle.tok_per_sec, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), idle.overall_speed, 0.01);
+
+    const streaming = try buildSessionStats(arena.allocator(), .{ .ID = "t" }, &entries, &runs, runs[1], 240, 1000, .{});
+    // 20 ASCII chars -> 5 estimated tokens over 2s streaming span = 2.5 tok/s (not 5 / 60s).
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), streaming.tok_per_sec, 0.01);
 }
 
 test "live Codex speed never reuses a previous turn or the thread's cumulative output" {

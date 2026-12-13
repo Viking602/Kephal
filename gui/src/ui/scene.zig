@@ -4,7 +4,7 @@ const theme = @import("theme.zig");
 const A = std.mem.Allocator;
 pub const Vec4 = [4]f32;
 pub const Rect = Vec4;
-const Box = vk.VkScissor;
+pub const Box = vk.VkScissor;
 const R = vk.Renderer;
 pub const Mode = enum(u32) { whole, partial, miss, hit, unchanged };
 pub fn number(n: anytype) f32 {
@@ -75,6 +75,14 @@ const Item = struct {
 const Stamp = struct { key: u64, area: Box, hollow: Box = std.mem.zeroes(Box) };
 const LensInput = struct { index: usize, key: u64 };
 
+pub const ScrollBlit = struct {
+    first: usize,
+    end: usize,
+    rect: Box,
+    scroll_y_px: i32,
+    content_key: u64,
+};
+
 pub const Cache = struct {
     allocator: A,
     previous: std.ArrayList(Stamp) = .empty,
@@ -87,6 +95,10 @@ pub const Cache = struct {
     overlay_underlay: ?u64 = null,
     glass_count: usize = 0,
     lens_input: ?LensInput = null,
+    scroll_blit_key: ?u64 = null,
+    scroll_blit_rect: Box = std.mem.zeroes(Box),
+    scroll_blit_y: i32 = 0,
+    scroll_blit_valid: bool = false,
     scratch: std.heap.ArenaAllocator.State = .{},
     base: ?u64 = null,
     submissions: u64 = 0,
@@ -125,6 +137,7 @@ pub const Scene = struct {
     // Boundary before a moving list. Retain the window chrome here while
     // scrolling, even when a later glass layer needs a new sample every frame.
     scroll_base: ?usize = null,
+    scroll_blit: ?ScrollBlit = null,
     sample_change: ?Box = null,
     moving_column: ?struct { first: usize, right: i32 } = null,
     pub fn init(a: A, w: u32, h: u32, clear: Vec4) Scene {
@@ -792,9 +805,11 @@ pub const Scene = struct {
                 }
                 if (update_prefix) c.stale_prefix.clearRetainingCapacity();
             }
-            const post = try s.compile(r, a, s.items.items[split..], true, damage.items);
+            const post_items = (try s.prepareScrollBlit(a, r, c, split, item_shift)) orelse s.items.items[split..];
+            const post = try s.compile(r, a, post_items, true, damage.items);
             try r.submitFrozen(@backingInt(mode), &post, damage.items, c.stale_prefix.items.len == 0, present, direct);
         } else {
+            c.scroll_blit_valid = false;
             const list = try s.compile(r, a, s.items.items, true, if (mode == .whole) null else damage.items);
             if (mode == .whole) try r.submitFrame(0, &list, null, &.{}, present) else try r.submitPartialDirect(@backingInt(mode), &list, damage.items, present, direct);
         }
@@ -817,6 +832,114 @@ pub const Scene = struct {
         c.submissions += 1;
         return mode;
     }
+    /// Maintain a ping-pong offscreen scroll layer (`scroll_buf[2]`) and replace the
+    /// scrollable item range with a single opaque textured quad. On incremental scroll,
+    /// GPU `vkCmdCopyImage` shifts the preserved pixels and only the newly exposed `|dy|`
+    /// strip is rasterized, avoiding re-rendering thousands of glyphs & code blocks.
+    fn prepareScrollBlit(s: *const Scene, a: A, r: *R, c: *Cache, split: usize, item_shift: usize) !?[]const Item {
+        const sb = s.scroll_blit orelse {
+            c.scroll_blit_valid = false;
+            return null;
+        };
+        const blit_first = sb.first + item_shift;
+        const blit_end = sb.end + item_shift;
+        if (blit_first < split or blit_end <= blit_first or blit_end > s.items.items.len) {
+            c.scroll_blit_valid = false;
+            return null;
+        }
+        const view = sb.rect.intersect(Box.full(s.width, s.height));
+        if (view.empty()) {
+            c.scroll_blit_valid = false;
+            return null;
+        }
+        // Only enable GPU scroll-blit when the background behind `view` is a uniform
+        // opaque color (no wallpaper or gradient that stays fixed while rows translate).
+        var uniform_color = s.clear;
+        var uniform = s.clear[3] >= 0.9999;
+        for (s.items.items[0..blit_first]) |source| {
+            const area = source.area.intersect(s.clipBounds(source.clip));
+            if (area.intersect(view).empty()) continue;
+            const inside = bounds(source.i.rect, -(@abs(source.i.radii[0]) + 1));
+            const covers = source.classes == 2 and source.effect == 0 and source.flags == 0 and
+                source.i.params[0] == 0 and source.i.color[3] >= 0.9999 and source.i.params[3] >= 0.9999 and
+                source.i.transform0[3] == 0 and (source.clip == none or std.meta.eql(s.clipBounds(source.clip).intersect(view), view)) and
+                std.meta.eql(inside.intersect(view), view);
+            if (covers) {
+                uniform = true;
+                uniform_color = source.i.color;
+            } else {
+                uniform = false;
+            }
+        }
+        if (!uniform) {
+            c.scroll_blit_valid = false;
+            return null;
+        }
+        for (s.items.items[blit_first..blit_end]) |it| {
+            if (it.effect != 0 or it.overlay_start != null) {
+                c.scroll_blit_valid = false;
+                return null;
+            }
+        }
+        const bw: u32 = @intCast(view.right - view.left);
+        const bh: u32 = @intCast(view.bottom - view.top);
+        const same_cache = c.scroll_blit_valid and c.last_renderer == r and c.scroll_blit_key == sb.content_key and std.meta.eql(c.scroll_blit_rect, view);
+        const dy_px: i32 = if (same_cache) c.scroll_blit_y - sb.scroll_y_px else 0;
+        const full_seed = !same_cache or @abs(dy_px) >= bh;
+
+        var ref: R.ScrollLayerRef = undefined;
+        if (full_seed or dy_px != 0) {
+            var local = Scene.init(a, bw, bh, uniform_color);
+            local.atlases = s.atlases;
+            local.stops = s.stops;
+            try local.clips.appendSlice(a, s.clips.items);
+            try local.items.appendSlice(a, s.items.items[blit_first..blit_end]);
+            local.applyPoseAndOpacity(0, 0, -number(view.left), -number(view.top), 1, 1, 0, 0, 1);
+            if (full_seed) {
+                const full_list = try local.compile(r, a, local.items.items, false, null);
+                ref = try r.updateScrollLayer(bw, bh, 0, &full_list, &.{}, true);
+            } else {
+                const shift: i32 = @intCast(@abs(dy_px));
+                const strip_box = if (dy_px > 0)
+                    Box{ .left = 0, .top = 0, .right = @intCast(bw), .bottom = shift }
+                else
+                    Box{ .left = 0, .top = @as(i32, @intCast(bh)) - shift, .right = @intCast(bw), .bottom = @intCast(bh) };
+                const strip_areas = [_]Box{strip_box};
+                const strip_list = try local.compile(r, a, local.items.items, false, &strip_areas);
+                ref = try r.updateScrollLayer(bw, bh, dy_px, &strip_list, &strip_areas, false);
+            }
+        } else {
+            ref = try r.updateScrollLayer(bw, bh, 0, null, &.{}, false);
+        }
+        c.scroll_blit_valid = true;
+        c.scroll_blit_key = sb.content_key;
+        c.scroll_blit_rect = view;
+        c.scroll_blit_y = sb.scroll_y_px;
+
+        var quad = Item{
+            .i = std.mem.zeroes(vk.Instance),
+            .classes = 64,
+            .flags = 4, // BlendMode.none: scroll_buf has opaque clear, skip destination blend readback
+            .image = ref.handle,
+            .revision = ref.revision,
+            .area = view,
+        };
+        quad.i.rect = .{ number(view.left), number(view.top), number(bw), number(bh) };
+        quad.i.color = @splat(1);
+        quad.i.params = .{ 4, 0, 0, 1 };
+        quad.i.uv = .{ 0, 0, 1, 1 };
+        quad.i.transform0[0] = 1;
+        quad.i.transform1 = .{ 0, 1, 0, 3 };
+
+        const before_len = blit_first - split;
+        const after_len = s.items.items.len - blit_end;
+        const out = try a.alloc(Item, before_len + 1 + after_len);
+        @memcpy(out[0..before_len], s.items.items[split..blit_first]);
+        out[before_len] = quad;
+        @memcpy(out[before_len + 1 ..], s.items.items[blit_end..]);
+        return out;
+    }
+
     /// Record an uncached reference frame into an already open renderer frame.
     pub fn renderWhole(s: *Scene, r: *R, present: bool) !void {
         var arena = std.heap.ArenaAllocator.init(s.a);
@@ -2154,6 +2277,51 @@ test "stacked hollow conic borders damage only perimeter strips and skip interio
             // Perimeter strips cover well under 45% of the full 840x150 = 126,000 px card area.
             try std.testing.expect(damaged_px < 55_000);
         }
+        try expectWholePixels(&s, r, reference);
+    }
+}
+
+test "GPU scroll-blit translates preserved rows under live glass and matches whole render bit-for-bit" {
+    const a = std.testing.allocator;
+    const w = 480;
+    const h = 360;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const reference = try R.open(null, w, h, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    const view_box = Box{ .left = 40, .top = 20, .right = 440, .bottom = 340 };
+    const offsets = [_]i32{ 0, 18, 42, 66, 30, 12 };
+    for (offsets, 0..) |scroll_y, frame| {
+        var s = Scene.init(a, w, h, .{ 0.96, 0.96, 0.97, 1 });
+        defer s.deinit();
+        // Stationary uniform opaque backdrop behind the scroll viewport.
+        try s.box(.{ 20, 10, 440, 340 }, 0, .{ 0.94, 0.95, 0.96, 1 });
+        const list_first = s.items.items.len;
+        if (frame > 0) s.scroll_base = list_first;
+        try s.pushClip(.{ 40, 20, 400, 320 }, 0);
+        for (0..18) |row| {
+            const y = 24 + number(row) * 30 - number(scroll_y);
+            if (y + 22 < 20 or y > 340) continue;
+            const tint: f32 = 0.2 + 0.04 * number(row % 10);
+            try s.box(.{ 56, y, 360, 22 }, 6, .{ tint, 0.4, 0.7 - tint * 0.5, 1 });
+        }
+        const rows_end = s.items.items.len;
+        try s.popClip();
+        if (frame > 0) {
+            s.scroll_blit = .{
+                .first = list_first,
+                .end = rows_end,
+                .rect = view_box,
+                .scroll_y_px = scroll_y,
+                .content_key = 0x12345678,
+            };
+        }
+        // Stationary liquid glass composer lens overlapping the bottom of the scroll viewport.
+        try s.backdropGlass(.{ 70, 250, 340, 72 }, 14, theme.palette(.spring_missive, false), 1);
+        _ = try s.render(r, &c, false);
+        if (frame > 0) try std.testing.expect(c.scroll_blit_valid);
         try expectWholePixels(&s, r, reference);
     }
 }

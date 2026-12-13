@@ -232,7 +232,7 @@ pub fn paintBubbleHighlight(f: *b.Frame, key: u64, bubble: b.R, radius: f32, tai
     const strength = f.s.timeline.navigator.flashStrength(key, f.c.workbench_time);
     if (strength <= 0.01 or bubble.w <= 2 or bubble.h <= 2) return;
     const c = f.c;
-    if (!c.scheduler.reduce_motion and !c.paused()) c.animate();
+    if (!c.scheduler.reduce_motion and !c.paused()) c.animateAmbient();
     const p = c.palette;
     const hl = if (p.preset == .graphite) p.text else p.accent;
     const fill_alpha: f32 = if (p.dark) 0.16 else 0.11;
@@ -258,7 +258,7 @@ pub fn paintArrivalHighlight(f: *b.Frame, key: u64, row_rect: b.R) !void {
     const strength = f.s.timeline.navigator.flashStrength(key, f.c.workbench_time);
     if (strength <= 0.01 or row_rect.w <= 4 or row_rect.h <= 4) return;
     const c = f.c;
-    if (!c.scheduler.reduce_motion and !c.paused()) c.animate();
+    if (!c.scheduler.reduce_motion and !c.paused()) c.animateAmbient();
     const hl = c.palette.accent;
     try c.border(row_rect, 10, b.ui.theme.withAlpha(c.palette.accent_surface, 0.55 * strength), b.ui.theme.withAlpha(hl, 0.65 * strength), 1.25);
     if (row_rect.h >= 12) {

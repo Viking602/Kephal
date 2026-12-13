@@ -144,7 +144,7 @@ fn paintTaskBlinkDot(f: *b.Frame, center_x: f32, center_y: f32, radius: f32, col
     if (bounds.intersect(c.layer.clip).isEmpty()) return;
     const animate = active and !c.instant_transition and !c.paused() and !c.scheduler.reduce_motion;
     if (animate) {
-        c.animate();
+        c.animateAmbient();
         const phase = taskBlinkPhase(c.workbench_time);
         const wave = 0.5 + 0.5 * @cos(2 * std.math.pi * phase);
         const fade = (1.0 - phase) * (1.0 - phase);

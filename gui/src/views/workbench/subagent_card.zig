@@ -367,7 +367,7 @@ pub fn paintSubagentAvatar(f: *b.Frame, slot: b.R, runtime: []const u8, moving: 
     const ink = c.palette.run_accent;
     try c.border(center(slot, 15.8), 7.9, @splat(0), b.ui.theme.withAlpha(ink, 0.20), 1.4);
     const turn: f32 = if (moving and !c.paused() and !c.instant_transition) blk: {
-        if (!c.paused()) c.animate();
+        if (!c.paused()) c.animateAmbient();
         break :blk @floatCast(@mod(c.workbench_time, 0.9) / 0.9);
     } else 0;
     const cx = slot.x + slot.w / 2;

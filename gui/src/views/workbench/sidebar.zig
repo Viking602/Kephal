@@ -343,7 +343,13 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
     const d = radius * 2;
     try c.border(rect(cx - radius, cy - radius, d, d), radius, .{ 0, 0, 0, 0 }, b.ui.theme.withAlpha(arc_col, track_alpha), stroke * 0.92);
     const paused = c.scheduler.isPaused(.workbench);
-    if (!paused) c.animate();
+    if (!paused) {
+        c.animateAmbient();
+        if (c.scene.moving_column == null) c.scene.moving_column = .{
+            .first = c.scene.items.items.len,
+            .right = @intFromFloat(@ceil(c.layer.clip.right() * c.scale)),
+        };
+    }
     const base_angle: f32 = if (paused) 0 else @floatCast(@mod(c.workbench_time, 1.05) / 1.05 * (2.0 * std.math.pi));
     const sweep: f32 = 0.75 * std.math.pi;
     const steps: usize = 12;
@@ -410,7 +416,7 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
             (try c.memory(y_id)).spring = b.core.motion.Spring.fromDurationBounce(target_y, 0.26, 0.08, 0.25);
             s.sel_tracked = true;
         }
-        pill_y = try c.springWith(y_id, 0.26, 0.08, 0.25, target_y);
+        pill_y = try c.springAmbient(y_id, 0.26, 0.08, 0.25, target_y);
         pill_h = target_h;
         s.sel_last_y = pill_y;
         s.sel_last_h = pill_h;

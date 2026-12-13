@@ -2119,7 +2119,7 @@ test "history reveal waits for the first real page after a slow session switch" 
     try t.frame();
     try eq(t.ctx.now, chat.reveal_start.?);
     for (0..41) |_| {
-        try eq(t.ctx.refreshRate(), t.ctx.animationRate());
+        try eq(@min(t.ctx.refreshRate(), b.ui.platform.ambient_frame_hz), t.ctx.animationRate());
         try t.advance(1000.0 / 160.0);
         try expect(t.ctx.scene.scroll_base != null);
     }
@@ -2156,7 +2156,7 @@ test "history reveal clocks only visible older rows, preserves the anchor and st
     try expect(!chat.history_arrivals.contains(anchor));
     try expect(!chat.arrival_times.contains(near));
     for (0..33) |_| {
-        try eq(t.ctx.refreshRate(), t.ctx.animationRate());
+        try eq(@min(t.ctx.refreshRate(), b.ui.platform.ambient_frame_hz), t.ctx.animationRate());
         try t.advance(1000.0 / 160.0);
         try eq(before.y, (try f.region(anchor)).y);
         try expect(chat.history_moving);
@@ -2931,15 +2931,15 @@ test "turn header displays hours, minutes and seconds through live rollovers and
     const key = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
     const spec = b.ui.text.FontSpec{ .px = 12, .weight = b.weight(540), .tnum = true };
     try f.t.advance(339_000);
-    try expectShapedLabel(&f, try f.region(key), "已工作 00:05:39", spec);
+    try expectShapedLabel(&f, try f.region(key), "已工作 5:39", spec);
     try f.t.advance(3_260_000);
-    try expectShapedLabel(&f, try f.region(key), "已工作 00:59:59", spec);
+    try expectShapedLabel(&f, try f.region(key), "已工作 59:59", spec);
     try f.t.advance(1_000);
-    try expectShapedLabel(&f, try f.region(key), "已工作 01:00:00", spec);
+    try expectShapedLabel(&f, try f.region(key), "已工作 1:00:00", spec);
 
     f.state.language = .en;
     try f.t.advance(62_000);
-    try expectShapedLabel(&f, try f.region(key), "Working for 01:01:02", spec);
+    try expectShapedLabel(&f, try f.region(key), "Working for 1:01:02", spec);
     var finished = runs;
     finished[0].State = "completed";
     finished[0].StartedAt = "2026-12-01T01:00:00Z";
@@ -2964,7 +2964,7 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     const receipt = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
     const now = b.keyId(b.id("trace.now"), "run");
     const turn = try expectTurnDivider(&f, receipt);
-    try expectShapedLabel(&f, turn, "已工作 00:00:00", .{ .px = 12, .weight = b.weight(540), .tnum = true });
+    try expectShapedLabel(&f, turn, "已工作 0 秒", .{ .px = 12, .weight = b.weight(540), .tnum = true });
     const notes = b.chat.entryKey("t", interleaved[0]);
     const first_tool = b.chat.entryKey("t", interleaved[2]);
     const live_notes = b.chat.entryKey("t", interleaved[3]);
@@ -3028,7 +3028,7 @@ test "RTX 5070 settled receipt reveals default-open reasoning and separate tool 
     try expect(std.mem.sliceTo(&f.t.stats.adapter_name, 0).len > 0);
     const key = b.keyId(b.keyId(b.id("chat.turn"), "t"), "run");
     const header = try expectTurnDivider(&f, key);
-    try expectShapedLabel(&f, header, "已工作 00:00:04", .{ .px = 12, .weight = .medium, .tnum = true });
+    try expectShapedLabel(&f, header, "已工作 4 秒", .{ .px = 12, .weight = .medium, .tnum = true });
     const meta_spec = b.ui.text.FontSpec{ .px = 11.5, .weight = .medium, .tnum = true };
     try expectShapedLabel(&f, header, "调用了 2 个工具", meta_spec);
     try expectShapedLabel(&f, header, "编辑了 1 次", meta_spec);

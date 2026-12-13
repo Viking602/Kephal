@@ -304,8 +304,21 @@ pub const VirtualList = struct {
         return self.motion == .wheel;
     }
 
+    pub fn isScrolling(self: *const VirtualList) bool {
+        return self.motion == .wheel or self.motion == .momentum;
+    }
+
+    pub fn holdRemaining(self: *const VirtualList) f64 {
+        if (self.isScrolling() or self.grab_fraction != null) return 0;
+        return @max(0, self.fade_remaining - fade_duration);
+    }
+
+    pub fn isFadingScrollbar(self: *const VirtualList) bool {
+        return !self.isScrolling() and self.grab_fraction == null and self.fade_remaining > 0 and self.fade_remaining <= fade_duration;
+    }
+
     pub fn needsFrame(self: *const VirtualList) bool {
-        return self.motion == .wheel or self.motion == .momentum or (self.grab_fraction == null and self.fade_remaining > 0);
+        return self.isScrolling() or (self.grab_fraction == null and self.fade_remaining > 0);
     }
 
     /// Advance by elapsed seconds. Analytical spring and exponential steps integrate

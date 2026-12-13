@@ -304,23 +304,31 @@ fn openDevice() !*Device {
             .pQueuePriorities = &priority,
         };
         modern = .{ .sType = vk.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = 1 };
-        const subset: [1][*c]const u8 = .{"VK_KHR_portability_subset"};
+        var enabled_exts: [4][*c]const u8 = undefined;
+        var enabled_count: u32 = 0;
         var ext_count: u32 = 0;
         try check(i.vkEnumerateDeviceExtensionProperties(physical, null, &ext_count, null));
         const extensions = try alloc.alloc(vk.VkExtensionProperties, ext_count);
         defer alloc.free(extensions);
         try check(i.vkEnumerateDeviceExtensionProperties(physical, null, &ext_count, extensions.ptr));
-        const portable = for (extensions[0..ext_count]) |e| {
-            if (std.mem.eql(u8, std.mem.sliceTo(&e.extensionName, 0), "VK_KHR_portability_subset")) break true;
-        } else false;
+        for (extensions[0..ext_count]) |e| {
+            const name = std.mem.sliceTo(&e.extensionName, 0);
+            if (std.mem.eql(u8, name, "VK_KHR_portability_subset")) {
+                enabled_exts[enabled_count] = "VK_KHR_portability_subset";
+                enabled_count += 1;
+            } else if (builtin.os.tag == .windows and std.mem.eql(u8, name, "VK_KHR_external_memory_win32")) {
+                enabled_exts[enabled_count] = "VK_KHR_external_memory_win32";
+                enabled_count += 1;
+            }
+        }
         var handle: vk.VkDevice = null;
         try check(i.vkCreateDevice(physical, &.{
             .sType = vk.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .pNext = &modern,
             .queueCreateInfoCount = 1,
             .pQueueCreateInfos = &queue_info,
-            .enabledExtensionCount = @intFromBool(portable),
-            .ppEnabledExtensionNames = &subset,
+            .enabledExtensionCount = enabled_count,
+            .ppEnabledExtensionNames = &enabled_exts,
         }, null, &handle));
         const destroy_device = try proc(i.vkGetDeviceProcAddr, handle, "vkDestroyDevice");
         errdefer destroy_device(handle, null);

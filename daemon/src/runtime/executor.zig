@@ -230,6 +230,9 @@ const LiveSink = struct {
     usage_context_window: i64 = 0,
     usage_duration_ms: i64 = 0,
     usage_tok_per_sec: f64 = 0,
+    stream_active_ms: i64 = 0,
+    stream_span_start_ms: i64 = 0,
+    stream_span_last_ms: i64 = 0,
     usage_service_tier: [32]u8 = undefined,
     usage_service_tier_len: usize = 0,
     usage_json: []u8 = &.{},
@@ -308,6 +311,7 @@ const LiveSink = struct {
                 if (self.assistant_seq != 0 and ev.id.len > 0 and self.assistant_item_id.len > 0 and !std.mem.eql(u8, ev.id, self.assistant_item_id)) {
                     self.finishAssistantIfOpen();
                 }
+                self.noteStreamDelta();
                 self.outcome.text_bytes += ev.text.len;
                 if (self.assistant_seq == 0) {
                     self.assistant_buf.clearRetainingCapacity();
@@ -357,6 +361,7 @@ const LiveSink = struct {
                 if (self.reasoning_seq != 0 and ev.id.len > 0 and self.reasoning_item_id.len > 0 and !std.mem.eql(u8, ev.id, self.reasoning_item_id)) {
                     self.finishReasoningIfOpen();
                 }
+                self.noteStreamDelta();
                 self.outcome.reasoning_bytes += ev.text.len;
                 if (self.reasoning_seq == 0) {
                     self.reasoning_buf.clearRetainingCapacity();
@@ -533,14 +538,21 @@ const LiveSink = struct {
                     self.usage_service_tier_len = n;
                 }
 
+                const stream_ms = self.streamingDurationMs();
                 if (self.turn_start_ms > 0) {
                     const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
                     if (now_ms > self.turn_start_ms) {
                         self.usage_duration_ms = now_ms - self.turn_start_ms;
-                        if (self.usage_output > 0 and self.usage_duration_ms > 500) {
-                            self.usage_tok_per_sec = (@as(f64, @floatFromInt(self.usage_output)) * 1000.0) / @as(f64, @floatFromInt(self.usage_duration_ms));
-                        }
                     }
+                }
+                // Measure token throughput strictly over streaming output spans
+                // (excluding TTFT, tool execution, and approval waits). Fall back
+                // to turn duration only when no streaming deltas were observed.
+                const rate_ms = if (stream_ms > 0) stream_ms else self.usage_duration_ms;
+                if (self.usage_output > 0 and rate_ms >= 200) {
+                    self.usage_tok_per_sec = (@as(f64, @floatFromInt(self.usage_output)) * 1000.0) / @as(f64, @floatFromInt(rate_ms));
+                } else {
+                    self.usage_tok_per_sec = 0;
                 }
 
                 if (self.usage_total > 0 or self.usage_output > 0 or self.usage_context_tokens > 0 or self.usage_context_window > 0) {
@@ -564,6 +576,7 @@ const LiveSink = struct {
                     if (self.usage_context_tokens > 0) ub.fieldInt(self.a, &uf, "context_tokens", self.usage_context_tokens) catch return;
                     if (self.usage_context_window > 0) ub.fieldInt(self.a, &uf, "context_window", self.usage_context_window) catch return;
                     if (self.usage_duration_ms > 0) ub.fieldInt(self.a, &uf, "duration_ms", self.usage_duration_ms) catch return;
+                    if (stream_ms > 0) ub.fieldInt(self.a, &uf, "stream_duration_ms", stream_ms) catch return;
                     if (self.usage_tok_per_sec > 0.0) {
                         var tps_buf: [32]u8 = undefined;
                         if (std.fmt.bufPrint(&tps_buf, "{d:.1}", .{self.usage_tok_per_sec})) |tps_s| {
@@ -611,8 +624,33 @@ const LiveSink = struct {
         }
     }
 
+    fn noteStreamDelta(self: *LiveSink) void {
+        const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+        if (self.stream_span_start_ms == 0) self.stream_span_start_ms = now_ms;
+        if (now_ms > self.stream_span_last_ms) self.stream_span_last_ms = now_ms;
+    }
+
+    fn closeStreamSpan(self: *LiveSink) void {
+        if (self.stream_span_start_ms > 0) {
+            if (self.stream_span_last_ms > self.stream_span_start_ms) {
+                self.stream_active_ms +|= self.stream_span_last_ms - self.stream_span_start_ms;
+            }
+            self.stream_span_start_ms = 0;
+            self.stream_span_last_ms = 0;
+        }
+    }
+
+    fn streamingDurationMs(self: *const LiveSink) i64 {
+        const open = if (self.stream_span_start_ms > 0 and self.stream_span_last_ms > self.stream_span_start_ms)
+            self.stream_span_last_ms - self.stream_span_start_ms
+        else
+            0;
+        return self.stream_active_ms +| open;
+    }
+
     fn finishAssistantIfOpen(self: *LiveSink) void {
         if (self.assistant_seq != 0) {
+            self.closeStreamSpan();
             var end_buf: [32]u8 = undefined;
             const ended = formatIsoNowBuf(&end_buf);
             self.upsertEntry(
@@ -634,6 +672,7 @@ const LiveSink = struct {
 
     fn finishReasoningIfOpen(self: *LiveSink) void {
         if (self.reasoning_seq != 0) {
+            self.closeStreamSpan();
             var end_buf: [32]u8 = undefined;
             const ended = formatIsoNowBuf(&end_buf);
             self.upsertEntry(

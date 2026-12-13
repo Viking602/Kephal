@@ -97,7 +97,7 @@ const spokes = [_]Part{ .loader_spokes0, .loader_spokes1, .loader_spokes2, .load
 pub fn paintIcon(c: *C, kind: Kind, dst: Rect, t: f64, cols: Colors, opacity: f32, animate: bool) !void {
     if (opacity <= 0.01 or dst.w < 2 or dst.h < 2 or dst.intersect(c.layer.clip).isEmpty()) return;
     const moving = animate and !c.paused();
-    if (moving) c.animate();
+    if (moving) c.animateAmbient();
     const time = if (moving) t else 0;
     const p = Painter{ .c = c, .dst = dst };
     const primary = fade(cols.primary, opacity);

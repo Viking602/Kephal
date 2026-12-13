@@ -54,7 +54,7 @@ const ReplyWrap = struct {
         if (wrap.height.step(c.dt)) {
             if ((wrap.height.target - wrap.height.value) * c.scale < 0.5) {
                 wrap.height.snap();
-            } else c.animate();
+            } else c.animateAmbient();
         }
         return wrap.extra + wrap.visible(c.scale);
     }
@@ -108,7 +108,7 @@ const ReplyIntro = struct {
             if (g.activity_footer) opacity = u;
         }
         if (hidden <= 0) return null;
-        c.animate();
+        c.animateAmbient();
         var edge = total;
         while (edge > start) {
             edge -= 1;
@@ -1549,7 +1549,7 @@ fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight:
         if (moving and motionAllowed(f) and c.now - m.changed < 0.16) {
             progress = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp((c.now - m.changed) / 0.16, 0, 1)));
             try c.labelWeight(r, old, size, weight, b.ui.theme.withAlpha(ink, ink[3] * (1 - progress)), false);
-            if (!c.paused()) c.animate();
+            if (!c.paused()) c.animateAmbient();
         } else {
             a.free(old);
             m.previous = null;
@@ -1656,7 +1656,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
     const clip = c.layer.clip;
     c.layer.clip = clip.intersect(rect(r.x, r.y, r.w, height));
     defer c.layer.clip = clip;
-    if (!c.paused()) c.animate();
+    if (!c.paused()) c.animateAmbient();
     if (c.layer.clip.isEmpty()) return height;
     try c.scene.pushClip(c.pixels(c.layer.clip), 0);
     defer c.scene.popClip() catch unreachable;
@@ -1698,12 +1698,16 @@ fn countLabel(f: *b.Frame, kind: enum { tools, edits, thoughts }, n: usize) ![]c
 
 fn workTimeLabel(f: *b.Frame, seconds: i64, live: bool) ![]const u8 {
     const total: u64 = @intCast(@max(0, seconds));
-    return std.fmt.allocPrint(f.c.temp(), "{s} {d:0>2}:{d:0>2}:{d:0>2}", .{
-        f.s.tr(if (live) "Working for" else "Worked for", "已工作"),
-        total / 3600,
-        total / 60 % 60,
-        total % 60,
-    });
+    const prefix = f.s.tr(if (live) "Working for" else "Worked for", "已工作");
+    const h = total / 3600;
+    const m = total / 60 % 60;
+    const s = total % 60;
+    if (h > 0) return std.fmt.allocPrint(f.c.temp(), "{s} {d}:{d:0>2}:{d:0>2}", .{ prefix, h, m, s });
+    if (m > 0) return std.fmt.allocPrint(f.c.temp(), "{s} {d}:{d:0>2}", .{ prefix, m, s });
+    return if (f.s.language == .en)
+        std.fmt.allocPrint(f.c.temp(), "{s} {d}s", .{ prefix, s })
+    else
+        std.fmt.allocPrint(f.c.temp(), "{s} {d} 秒", .{ prefix, s });
 }
 
 fn timeLabel(f: *b.Frame, seconds: i64, en: []const u8, zh: []const u8) ![]const u8 {
@@ -2695,7 +2699,7 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
 fn revealFor(f: *b.Frame, p: *stream.StreamPacer, visible: bool) ?*const stream.StreamReveal {
     const c = f.c;
     if (p.active(c.now) and visible) {
-        if (!c.paused()) c.animate();
+        if (!c.paused()) c.animateAmbient();
     }
     return if (p.reveal.len == 0) null else &p.reveal;
 }
@@ -2815,7 +2819,7 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
         if (motionAllowed(f) and age < 0.24) {
             const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp(age / 0.24, 0, 1)));
             c.scene.applyPoseAndOpacity(first_body_item, first_body_clip, 0, 4 * (1 - u) * c.scale, 1, 1, 0, 0, u);
-            if (!c.paused()) c.animate();
+            if (!c.paused()) c.animateAmbient();
         }
     }
     return head.h + body_gap + height;
@@ -2867,11 +2871,12 @@ fn usageCaption(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const known = tools.field(usage, &.{"cache_known"});
     const cache_known = (known == .bool and known.bool) or inclusive_cache or cached_tok > 0 or write_tok > 0;
     const dur_ms = @max(tools.number(doc.args, &.{"duration_ms"}), tools.number(usage, &.{"duration_ms"}));
+    const stream_ms = @max(tools.number(doc.args, &.{"stream_duration_ms"}), tools.number(usage, &.{"stream_duration_ms"}));
     const seconds = @as(f64, @floatFromInt(dur_ms)) / 1000;
     const speed_fields = &.{ "tok_per_sec", "tokens_per_sec" };
     const usage_speed = tools.field(usage, speed_fields);
     const speed = if (usage_speed == .null) tools.field(doc.args, speed_fields) else usage_speed;
-    const rate = b.telemetry.usageRate(out_tok, dur_ms, switch (speed) {
+    const rate = b.telemetry.usageRate(out_tok, if (stream_ms > 0) stream_ms else dur_ms, switch (speed) {
         .float => speed.float,
         .integer => @floatFromInt(speed.integer),
         else => 0,
@@ -3985,7 +3990,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                     const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(age / 0.21, 0, 1)));
                     c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, (u - 1) * 6 * c.scale, 1, 1, 0, 0, 0.32 + 0.68 * u);
                     s.history_moving = true;
-                    c.animate();
+                    c.animateAmbient();
                 } else _ = s.history_arrivals.remove(key);
             }
         }
@@ -3998,7 +4003,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             if (dt_arr < 0.18 and motionAllowed(f)) {
                 const op: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, std.math.clamp(dt_arr / 0.18, 0, 1)));
                 c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, (1 - op) * 4 * c.scale, 1, 1, 0, 0, op);
-                if (!c.paused()) c.animate();
+                if (!c.paused()) c.animateAmbient();
             } else if (!(s.reply_intro != null and i < total and betweenSteps(s, s.segments.items[i])) and
                 (i >= total or s.segments.items[i].kind != .reasoning or dt_arr >= 0.24 or !motionAllowed(f)))
             {
@@ -5112,12 +5117,71 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const paint_below = if (dock.isEmpty()) 0 else @max(0, @min(pane.bottom(), dock.bottom()) - r.bottom());
         s.history_moving = false;
         if (s.history_arrivals.count() != 0 and !motionAllowed(f)) s.history_arrivals.clearRetainingCapacity();
-        try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{ .paint_below = paint_below });
+        var rows_end: usize = list_first_item;
+        var paint_rect: b.R = r;
+        try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{
+            .paint_below = paint_below,
+            .out_rows_end = &rows_end,
+            .out_paint_rect = &paint_rect,
+        });
         // The scroll offset includes wheel inertia, navigation and follow-tail
         // corrections. Keep all rows and the lens that reads them in paint order.
         // Without glass there is no later lens boundary to return to at rest.
-        if (s.history_moving or p.glass_level <= 0.005 or (s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y))
+        const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
+        if (s.history_moving or p.glass_level <= 0.005 or scroll_changed)
             c.scene.scroll_base = list_first_item;
+        if ((scroll_changed or s.list.isScrolling()) and
+            c.scene.scroll_base == list_first_item and
+            rows_end > list_first_item and
+            !c.scroll_edge_fade and
+            s.reveal_start == null and
+            !s.history_moving and
+            s.arrival_times.count() == 0 and
+            s.history_arrivals.count() == 0 and
+            s.turn_folds.count() == 0 and
+            s.reply_wrap == null and
+            s.reply_intro == null and
+            s.launch == null and
+            s.navigator.scroll == null and
+            s.measurements.items.len == 0 and
+            f.run == null)
+        {
+            const q = c.pixels(paint_rect);
+            const sb_box = b.ui.scene.Box{
+                .left = @intFromFloat(@ceil(q[0])),
+                .top = @intFromFloat(@ceil(q[1])),
+                .right = @intFromFloat(@floor(q[0] + q[2])),
+                .bottom = @intFromFloat(@floor(q[1] + q[3])),
+            };
+            if (!sb_box.empty()) {
+                var h = std.hash.Wyhash.init(0x5c2011b1);
+                h.update(std.mem.asBytes(&s.thread));
+                h.update(std.mem.asBytes(&s.revision));
+                h.update(std.mem.asBytes(&s.layout_sig));
+                const item_count = s.list.itemCount();
+                const total_h = s.list.totalHeight();
+                h.update(std.mem.asBytes(&item_count));
+                h.update(std.mem.asBytes(&total_h));
+                h.update(std.mem.asBytes(&c.scale));
+                h.update(std.mem.asBytes(&p.dark));
+                h.update(std.mem.asBytes(&p.preset));
+                h.update(std.mem.asBytes(&c.hovered));
+                h.update(std.mem.asBytes(&c.pressed));
+                h.update(std.mem.asBytes(&c.layout.focused));
+                const sel_active = c.selection.state.dragging or c.selection.state.hasSelection();
+                h.update(std.mem.asBytes(&sel_active));
+                const exp_n = s.expanded.count() +% s.inspected.count() *% 31 +% s.plan_expanded.count() *% 131 +% s.changes_expanded.count() *% 257;
+                h.update(std.mem.asBytes(&exp_n));
+                const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+                c.scene.scroll_blit = .{
+                    .first = list_first_item,
+                    .end = rows_end,
+                    .rect = sb_box,
+                    .scroll_y_px = @intFromFloat(@round(s.list.scroll_y * scale_f64)),
+                    .content_key = h.final(),
+                };
+            }
+        }
         s.painted_scroll_y = s.list.scroll_y;
         // Thread switch reveal: 260ms easeOutCubic, opacity 0->1 + Y:+14->0.
         if (s.reveal_start) |start| {
@@ -5128,7 +5192,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 // Restore the chrome first, then repaint the rows and glass.
                 c.scene.scroll_base = list_first_item;
                 c.scene.applyPoseAndOpacity(list_first_item, list_first_clip, 0, (1 - u) * 14 * c.scale, 1, 1, 0, 0, u);
-                if (!c.paused()) c.animate();
+                if (!c.paused()) c.animateAmbient();
             } else {
                 s.reveal_start = null;
             }

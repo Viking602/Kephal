@@ -212,7 +212,7 @@ pub fn paint(f: *b.Frame, r: b.R, radius: f32, state: *MarqueeState, focused: bo
     if (c.scheduler.isPaused(.workbench)) return steady(c, r, radius, focus_t);
 
     if (running) {
-        c.animate();
+        c.animateAmbient();
         const phase: f32 = start_phase + @as(f32, @floatCast(@mod(now, sweep_duration) / sweep_duration));
         try paintMarqueeLayers(c, r, radius, phase, focus_t);
         return;

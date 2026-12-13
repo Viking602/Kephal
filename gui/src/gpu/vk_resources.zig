@@ -238,6 +238,8 @@ pub const Resources = struct {
     backdrop: [2]Image = @splat(.{}),
     blur_tmp: [2]Image = @splat(.{}),
     blurred: std.ArrayList(u64) = .empty,
+    scroll_handles: [2]u64 = .{ 0, 0 },
+    scroll_idx: u1 = 0,
     used: usize = 0,
     next: u64 = 1,
     frame: u64 = 0,
@@ -418,6 +420,18 @@ pub const Resources = struct {
         const handle = r.blurred.items[r.used];
         try r.fitFormat(try r.resolve(handle), w, h, rgba, storage_attachment);
         r.used += 1;
+        return handle;
+    }
+
+    /// Ping-pong BGRA8 offscreen scroll layer cache for GPU scroll-blit.
+    /// Uses `.blurred` kind so `sweep`/`sweepCanvases` never evict it and `deinit` frees it.
+    pub fn scrollSlot(r: *Resources, slot_idx: u1, w: u32, h: u32) !u64 {
+        if (w == 0 or h == 0) return error.InvalidExtent;
+        if (r.scroll_handles[slot_idx] == 0) {
+            r.scroll_handles[slot_idx] = try r.insert(.{ .image = .{}, .kind = .blurred, .id = r.next, .format = bgra, .last_frame = r.frame });
+        }
+        const handle = r.scroll_handles[slot_idx];
+        try r.fitFormat(try r.resolve(handle), @min(w, r.max_dim), @min(h, r.max_dim), bgra, retained);
         return handle;
     }
 

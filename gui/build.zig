@@ -189,6 +189,18 @@ pub fn build(b: *std.Build) void {
     verify.dependOn(&vk_run.step);
     _ = moduleTestStep(b, "test-vk", vk, lib_path, daemon_exe_opt);
 
+    // Native Direct3D 11 + DXGI Present1(DirtyRects) backend on Windows; Vulkan 1.3 on Linux/macOS.
+    const gpu_mod = if (os_tag == .windows) blk: {
+        const d3d11 = b.createModule(.{
+            .root_source_file = b.path("src/gpu/d3d11_renderer.zig"),
+            .target = target,
+            .optimize = hot_opt,
+            .link_libc = true,
+        });
+        d3d11.addImport("zui", zui);
+        break :blk d3d11;
+    } else vk;
+
     // ── Core, Rich, App foundation modules ──────────────────────────────────
     const app_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -270,7 +282,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     ui.addImport("platform", platform);
-    ui.addImport("vk", vk);
+    ui.addImport("vk", gpu_mod);
     ui.addImport("zui", zui);
     ui.addImport("core", core_mod);
     ui.addImport("rich", rich_mod);
@@ -369,7 +381,7 @@ pub fn build(b: *std.Build) void {
             });
             var imports = app_mod.import_table.iterator();
             while (imports.next()) |entry| view.addImport(entry.key_ptr.*, entry.value_ptr.*);
-            view.addImport("vk", vk);
+            view.addImport("vk", gpu_mod);
             view_test.dependOn(&liveTests(b, view, "run live view test", lib_path, daemon_exe_opt).step);
         }
     } else {

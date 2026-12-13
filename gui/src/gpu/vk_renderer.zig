@@ -1092,6 +1092,79 @@ pub const Renderer = struct {
         return handle;
     }
 
+    pub const ScrollLayerRef = struct { handle: u64, revision: u64 };
+
+    /// Maintain a ping-pong BGRA8 offscreen scroll layer cache.
+    /// On incremental scroll (`dy_px != 0`), translates the preserved overlap with
+    /// a single `vkCmdCopyImage` and rasterizes only the newly exposed `|dy_px|` strip.
+    pub fn updateScrollLayer(
+        r: *Renderer,
+        width: u32,
+        height: u32,
+        dy_px: i32,
+        list: ?*const VkDrawList,
+        strip_areas: []const VkScissor,
+        full_seed: bool,
+    ) !ScrollLayerRef {
+        if (r.cb == null or !validExtent(&r.backend, width, height)) return error.InvalidCanvas;
+        const t = r.backend.target;
+        if (!full_seed and dy_px == 0 and strip_areas.len == 0) {
+            const handle = r.resources.scroll_handles[r.resources.scroll_idx];
+            if (handle != 0) {
+                const entry = r.resources.textures.getPtr(handle).?;
+                if (entry.image.width == width and entry.image.height == height) {
+                    try res.move(t, &entry.image, res.read);
+                    return .{ .handle = handle, .revision = entry.revision };
+                }
+            }
+        }
+        const shift: u32 = @intCast(@abs(dy_px));
+        if (full_seed or dy_px == 0 or shift >= height or r.resources.scroll_handles[r.resources.scroll_idx] == 0) {
+            const handle = try r.resources.scrollSlot(r.resources.scroll_idx, width, height);
+            const im = try r.resources.resolve(handle);
+            try r.drawBuilt(im, list orelse return error.MissingList, &.{VkScissor.full(im.width, im.height)}, .clear_whole, false);
+            try res.move(t, im, res.read);
+            const entry = r.resources.textures.getPtr(handle).?;
+            entry.revision +%= 1;
+            return .{ .handle = handle, .revision = entry.revision };
+        }
+        const prev_handle = r.resources.scroll_handles[r.resources.scroll_idx];
+        r.resources.scroll_idx ^= 1;
+        const cur_handle = try r.resources.scrollSlot(r.resources.scroll_idx, width, height);
+        const prev_im = try r.resources.resolve(prev_handle);
+        const cur_im = try r.resources.resolve(cur_handle);
+        if (prev_im.width != width or prev_im.height != height) {
+            try r.drawBuilt(cur_im, list orelse return error.MissingList, &.{VkScissor.full(cur_im.width, cur_im.height)}, .clear_whole, false);
+            try res.move(t, cur_im, res.read);
+            const entry = r.resources.textures.getPtr(cur_handle).?;
+            entry.revision +%= 1;
+            return .{ .handle = cur_handle, .revision = entry.revision };
+        }
+        const copy_h: u32 = height - shift;
+        const src_y: i32 = if (dy_px > 0) 0 else @intCast(shift);
+        const dst_y: i32 = if (dy_px > 0) @intCast(shift) else 0;
+        try res.move(t, prev_im, res.src);
+        try res.move(t, cur_im, res.dst);
+        const region = vk.VkImageCopy{
+            .srcSubresource = res.layers,
+            .srcOffset = .{ .x = 0, .y = src_y, .z = 0 },
+            .dstSubresource = res.layers,
+            .dstOffset = .{ .x = 0, .y = dst_y, .z = 0 },
+            .extent = .{ .width = width, .height = copy_h, .depth = 1 },
+        };
+        r.backend.device.d.vkCmdCopyImage(r.cb, prev_im.handle, res.src, cur_im.handle, res.dst, 1, &region);
+        try res.move(t, prev_im, res.read);
+        if (list) |l| {
+            if (strip_areas.len > 0) {
+                try r.drawBuilt(cur_im, l, strip_areas, .clear_areas, false);
+            }
+        }
+        try res.move(t, cur_im, res.read);
+        const entry = r.resources.textures.getPtr(cur_handle).?;
+        entry.revision +%= 1;
+        return .{ .handle = cur_handle, .revision = entry.revision };
+    }
+
     // Subtract previously covered rectangles before drawing translucent batches.
     fn dirty(r: *Renderer, boxes: []const VkScissor, full: VkScissor) ![]const VkScissor {
         return r.disjoint(&r.damage, boxes, full, &.{});
