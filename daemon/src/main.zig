@@ -226,6 +226,9 @@ pub fn main(init: std.process.Init) !void {
         defer subs.deinit();
         subs.attach(d);
         if (exit_with_parent) try cli.args.exitWithParent(data_dir);
+        var reaper: @import("runtime/warm_pool.zig").IdleReaper = .{};
+        try reaper.start();
+        defer reaper.stop();
         try d.serve(&listener);
         return;
     }

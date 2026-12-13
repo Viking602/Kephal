@@ -2479,8 +2479,10 @@ pub const Daemon = struct {
                 const now = std.Io.Clock.awake.now(io).toMilliseconds();
                 if (now >= deadline) return .{ .codec = .json, .body = evs };
                 a.free(evs);
+                // Event writers and shutdown broadcast under actor_mu. An
+                // idle client needs no intermediate SQLite reads or wakeups.
                 self.event_cv.waitTimeout(io, &self.actor_mu, .{
-                    .duration = .{ .raw = .fromMilliseconds(@min(deadline - now, 250)), .clock = .awake },
+                    .duration = .{ .raw = .fromMilliseconds(deadline - now), .clock = .awake },
                 }) catch {};
             }
         }

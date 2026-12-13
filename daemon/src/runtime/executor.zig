@@ -3103,6 +3103,9 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
         if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+            if (sink.outcome.bound_session_id.len != 0 or spec.provider_id.len != 0) {
+                entry.idle_ms = warm_pool.claude_resume_idle_ms;
+            }
             warm_pool.release(entry);
         } else {
             const group_pid = entry.child.id;

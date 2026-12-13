@@ -220,19 +220,14 @@ pub const Listener = struct {
         if (ConnectNamedPipe(h, &ov) == 0) {
             const err = GetLastError();
             if (err == 997) { // ERROR_IO_PENDING
-                while (!self.stopping.load(.acquire)) {
-                    const w = WaitForSingleObject(ev, 50);
-                    if (w == 0) break;
-                    if (w != 258) return error.AcceptFailed;
-                }
-                if (self.stopping.load(.acquire)) {
-                    _ = CancelIoEx(h, &ov);
-                    var dummy_cancel: u32 = 0;
-                    _ = GetOverlappedResult(h, &ov, &dummy_cancel, 1);
-                    return error.Closed;
-                }
+                // close() cancels an outstanding accept. Also cover close
+                // racing ahead of ConnectNamedPipe, before the I/O existed.
+                // Drain completion before the stack OVERLAPPED goes away.
+                if (self.stopping.load(.acquire)) _ = CancelIoEx(h, &ov);
                 var dummy: u32 = 0;
-                if (GetOverlappedResult(h, &ov, &dummy, 0) == 0) return error.AcceptFailed;
+                const completed = GetOverlappedResult(h, &ov, &dummy, 1);
+                if (self.stopping.load(.acquire)) return error.Closed;
+                if (completed == 0) return error.AcceptFailed;
             } else if (err != 535) { // ERROR_PIPE_CONNECTED
                 return error.AcceptFailed;
             }

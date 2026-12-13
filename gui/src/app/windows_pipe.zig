@@ -18,6 +18,8 @@ extern "kernel32" fn WaitNamedPipeW([*:0]const u16, u32) callconv(.winapi) i32;
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?Handle) callconv(.winapi) Handle;
 extern "kernel32" fn CreateEventW(?*anyopaque, i32, i32, ?[*:0]const u16) callconv(.winapi) ?Handle;
 extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
+extern "kernel32" fn WaitForMultipleObjects(u32, [*]const Handle, i32, u32) callconv(.winapi) u32;
+extern "kernel32" fn SetEvent(Handle) callconv(.winapi) i32;
 extern "kernel32" fn ReadFile(Handle, [*]u8, u32, ?*u32, *Overlapped) callconv(.winapi) i32;
 extern "kernel32" fn WriteFile(Handle, [*]const u8, u32, ?*u32, *Overlapped) callconv(.winapi) i32;
 extern "kernel32" fn GetOverlappedResult(Handle, *Overlapped, *u32, i32) callconv(.winapi) i32;
@@ -53,25 +55,71 @@ fn remaining(deadline: u64) !u32 {
     return @intCast(@min(deadline - now, std.math.maxInt(u32)));
 }
 
-const Stop = std.atomic.Value(bool);
+/// One manual-reset event per worker, shared by all its pending pipe reads.
+/// The worker joins each lane before releasing the handle.
+pub const Stop = struct {
+    handle: Handle,
+    stopped: std.atomic.Value(bool) = .init(false),
+
+    pub fn init() !Stop {
+        return .{ .handle = CreateEventW(null, 1, 0, null) orelse return error.EventCreationFailed };
+    }
+    pub fn set(self: *Stop, _: std.Io) void {
+        if (!self.stopped.swap(true, .acq_rel)) _ = SetEvent(self.handle);
+    }
+    pub fn isSet(self: *const Stop) bool {
+        return self.stopped.load(.acquire);
+    }
+    pub fn deinit(self: *Stop) void {
+        _ = CloseHandle(self.handle);
+    }
+};
 
 fn waitFor(event: Handle, deadline: u64, stop: ?*const Stop) !void {
     while (true) {
-        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
+        if (stop) |flag| if (flag.isSet()) return error.Canceled;
         const ms = try remaining(deadline);
-        switch (WaitForSingleObject(event, if (stop == null) ms else @min(ms, 50))) {
+        const result = if (stop) |flag|
+            WaitForMultipleObjects(2, &.{ event, flag.handle }, 0, ms)
+        else
+            WaitForSingleObject(event, ms);
+        switch (result) {
             0 => return,
+            1 => return error.Canceled,
             258 => continue,
             else => return error.WaitFailed,
         }
     }
 }
 
+test "a worker stop interrupts a pending pipe wait and later waits without a reply" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const reply = CreateEventW(null, 1, 0, null) orelse return error.EventCreationFailed;
+    defer _ = CloseHandle(reply);
+    var stop = try Stop.init();
+    defer stop.deinit();
+    try std.testing.expectError(error.Timeout, waitFor(reply, GetTickCount64() + 10, &stop));
+    const Waiter = struct {
+        fn run(ev: Handle, flag: *Stop, canceled: *bool) void {
+            waitFor(ev, GetTickCount64() + 2000, flag) catch |err| {
+                canceled.* = err == error.Canceled;
+            };
+        }
+    };
+    var canceled = false;
+    const th = try std.Thread.spawn(.{}, Waiter.run, .{ reply, &stop, &canceled });
+    std.testing.io.sleep(.fromMilliseconds(15), .awake) catch {};
+    stop.set(std.testing.io);
+    th.join();
+    try std.testing.expect(canceled);
+    try std.testing.expectError(error.Canceled, waitFor(reply, GetTickCount64() + 1000, &stop));
+}
+
 fn transfer(comptime writing: bool, handle: Handle, event: Handle, data: if (writing) []const u8 else []u8, deadline: u64, stop: ?*const Stop) !void {
     var offset: usize = 0;
     while (offset < data.len) {
         _ = try remaining(deadline);
-        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
+        if (stop) |flag| if (flag.isSet()) return error.Canceled;
         var op: Overlapped = .{ .event = event };
         const n: u32 = @intCast(data.len - offset);
         var done: u32 = 0;
@@ -104,7 +152,7 @@ pub fn exchangeFrames(a: Allocator, dir: []const u8, bytes: []const u8, timeout:
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, path);
     defer a.free(wide);
     const handle = while (true) {
-        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
+        if (stop) |flag| if (flag.isSet()) return error.Canceled;
         const ms = try remaining(deadline);
         const file = CreateFileW(wide.ptr, 0xc0000000, 0, null, 3, 0x40000000, null);
         if (file != invalid) break file;

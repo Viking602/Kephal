@@ -151,7 +151,7 @@ pub const AsyncWorker = struct {
     bg_pending: Queue = .{},
     input_pending: Queue = .{},
     ready: Queue = .{},
-    stopping: std.atomic.Value(bool) = .init(false),
+    stopping: rpc.Stop,
     notify_on_poll: std.atomic.Value(bool) = .init(false),
     next_ticket: u64 = 1,
     rpc_busy: bool = false,
@@ -181,6 +181,7 @@ pub const AsyncWorker = struct {
         errdefer a.free(dir);
         self.* = .{
             .allocator = a,
+            .stopping = try rpc.Stop.init(),
             .client = .{ .io = client.io, .data_dir = dir, .stop = &self.stopping },
             .rpc_thread = undefined,
             .query_thread = null,
@@ -190,6 +191,7 @@ pub const AsyncWorker = struct {
             .wake_fn = wake_fn,
             .wake_context = wake_context,
         };
+        errdefer self.stopping.deinit();
         self.rpc_thread = try std.Thread.spawn(.{}, rpcLoop, .{ self, Lane.fg });
         errdefer {
             self.stop();
@@ -223,7 +225,7 @@ pub const AsyncWorker = struct {
         const io = self.client.io;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.stopping.store(true, .release);
+        self.stopping.set(io);
         self.cv.broadcast(io);
     }
 
@@ -234,6 +236,7 @@ pub const AsyncWorker = struct {
         if (self.bg_thread) |thread| thread.join();
         if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
+        self.stopping.deinit();
         while (self.pending.pop()) |node| node.deinit();
         while (self.query_pending.pop()) |node| node.deinit();
         while (self.bg_pending.pop()) |node| node.deinit();
@@ -260,7 +263,7 @@ pub const AsyncWorker = struct {
         const io = self.client.io;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.stopping.load(.acquire)) return error.Stopped;
+        if (self.stopping.isSet()) return error.Stopped;
         node.ticket = self.next_ticket;
         self.next_ticket += 1;
         if (self.input_thread != null and !streaming and isTerminalInputMethod(method)) {
@@ -322,9 +325,9 @@ pub const AsyncWorker = struct {
         };
         while (true) {
             self.mutex.lockUncancelable(io);
-            while (queue.head == null and !self.stopping.load(.acquire))
+            while (queue.head == null and !self.stopping.isSet())
                 self.cv.waitUncancelable(io, &self.mutex);
-            const node = if (self.stopping.load(.acquire)) null else queue.pop();
+            const node = if (self.stopping.isSet()) null else queue.pop();
             busy.* = node != null;
             self.mutex.unlock(io);
             const job = node orelse return;
@@ -347,9 +350,9 @@ pub const AsyncWorker = struct {
     fn deliverStream(self: *AsyncWorker, result: rpc.CallResult) !void {
         const io = self.client.io;
         self.mutex.lockUncancelable(io);
-        while (self.ready.len >= 32 and !self.stopping.load(.acquire)) self.cv.waitUncancelable(io, &self.mutex);
+        while (self.ready.len >= 32 and !self.stopping.isSet()) self.cv.waitUncancelable(io, &self.mutex);
         self.mutex.unlock(io);
-        if (self.stopping.load(.acquire)) return error.Canceled;
+        if (self.stopping.isSet()) return error.Canceled;
         const item = try self.allocator.create(Completion);
         item.* = .{ .allocator = self.allocator, .outcome = .{ .rpc = result } };
         self.publish(item);
@@ -367,14 +370,15 @@ pub const AsyncWorker = struct {
         const io = self.client.io;
         var after = initial;
         var online: ?bool = null;
+        var quiet = false;
         var retry: PollRetry = .{};
         var spare: ?*Completion = null;
         defer if (spare) |node| node.deinit();
-        while (!self.stopping.load(.acquire)) {
+        while (!self.stopping.isSet()) {
             self.mutex.lockUncancelable(io);
-            while (self.ready.len >= 32 and !self.stopping.load(.acquire)) self.cv.waitUncancelable(io, &self.mutex);
+            while (self.ready.len >= 32 and !self.stopping.isSet()) self.cv.waitUncancelable(io, &self.mutex);
             self.mutex.unlock(io);
-            if (self.stopping.load(.acquire)) return;
+            if (self.stopping.isSet()) return;
             const node = spare orelse self.allocator.create(Completion) catch {
                 io.sleep(.fromMilliseconds(100), .awake) catch return;
                 continue;
@@ -384,15 +388,18 @@ pub const AsyncWorker = struct {
             // Use a 1ms non-blocking probe on initial connect/reconnect so cold-start
             // does not stall for 1000ms waiting on an empty long-poll before setting
             // store.connected = true and dispatching snapshot/settings/probe RPCs.
-            const wait_ms: i64 = if (online == true) 1000 else 1;
+            // Events wake the long poll immediately. Only extend the deadline
+            // after an empty poll, never during connection or recovery.
+            const wait_ms: i64 = if (online != true) 1 else if (quiet and !self.notify_on_poll.load(.acquire)) 4000 else 1000;
             const batch = self.client.events(self.allocator, .{ .After = after, .WaitMillis = wait_ms, .ClientKind = "gui" }) catch |err| {
-                if (self.stopping.load(.acquire)) return;
+                quiet = false;
+                if (self.stopping.isSet()) return;
                 const step = retry.failed(@intCast(std.Io.Clock.awake.now(io).toMilliseconds()));
                 if (step != .wait) {
                     // A slow or invalid events reply need not imply process loss.
                     // Keep the cursor and use snapshots until polling works again.
                     const alive = self.backendReachable(err);
-                    if (self.stopping.load(.acquire)) return;
+                    if (self.stopping.isSet()) return;
                     node.outcome = .{ .connection = if (alive) null else err };
                     node.recovery_poll = alive or step == .retry;
                     online = alive;
@@ -408,6 +415,7 @@ pub const AsyncWorker = struct {
             retry = .{};
             const events = batch.value orelse &.{};
             const requested = self.notify_on_poll.swap(false, .acq_rel);
+            quiet = online == true and events.len == 0 and !requested;
             if (events.len != 0) {
                 for (events) |ev| after = @max(after, ev.seq);
                 node.outcome = .{ .events = batch };

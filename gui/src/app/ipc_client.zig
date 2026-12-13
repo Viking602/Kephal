@@ -13,6 +13,7 @@ pub const resolveDefaultDataDir = @import("daemon.zig").resolveDefaultDataDir;
 pub const ensureDaemon = @import("daemon.zig").ensureDaemon;
 const Allocator = std.mem.Allocator;
 pub const default_timeout_ms = 45_000;
+pub const Stop = if (builtin.os.tag == .windows) pipe.Stop else unix.Stop;
 
 /// Synchronous convenience for the current user's configured data directory.
 /// Explicit targets and background workers use Client.
@@ -28,7 +29,7 @@ pub fn call(a: Allocator, method: []const u8, command_id: []const u8, params_jso
 pub const Client = struct {
     io: std.Io,
     data_dir: []const u8,
-    stop: ?*const std.atomic.Value(bool) = null,
+    stop: ?*Stop = null,
 
     /// One connection per request. Remote error details are owned by CallResult.
     pub fn call(self: Client, a: Allocator, method: []const u8, command_id: []const u8, params_json: []const u8, timeout_ms: u32) !CallResult {

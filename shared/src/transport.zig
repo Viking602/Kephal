@@ -260,6 +260,34 @@ pub fn callV1(a: Allocator, data_dir: []const u8, method: []const u8, command_id
     return proto.parse(proto.V1Response, a, reply_bytes);
 }
 
+test "Windows closing a listener wakes a pending accept with no client" {
+    if (!is_windows) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var name: [80]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&name, "kephal-close-test-{d}", .{std.Io.Clock.awake.now(io).nanoseconds});
+    var listener = try Listener.bind(std.testing.allocator, dir);
+    defer listener.close();
+    const Waiter = struct {
+        fn run(ln: *Listener, closed: *bool) void {
+            var conn = ln.accept() catch |err| {
+                closed.* = err == error.Closed;
+                return;
+            };
+            conn.close(std.testing.allocator);
+        }
+    };
+    var closed = false;
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{ &listener, &closed });
+    for (0..200) |_| {
+        if (listener.inner.active_pipe.load(.acquire) != std.math.maxInt(usize)) break;
+        io.sleep(.fromMilliseconds(1), .awake) catch break;
+    }
+    const waiting = listener.inner.active_pipe.load(.acquire) != std.math.maxInt(usize);
+    listener.close();
+    thread.join();
+    try std.testing.expect(waiting and closed);
+}
+
 test "v1 and v2 dual-mode auto-sniff over single Listener" {
     if (is_windows) return;
     const a = std.testing.allocator;
