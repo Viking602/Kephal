@@ -10,6 +10,7 @@ const p = root.app.protocol;
 const same = root.wb.same;
 const fallback = root.wb.fallback;
 const Item = root.app.worker.Completion;
+const hub = root.workspace.git_github;
 const SettingsProjection = struct {
     settings: struct {
         title_generator: ?p.TitleGeneratorConfig = null,
@@ -590,6 +591,11 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     d.pane.git.issues = &.{};
     d.pane.git.checks = &.{};
     d.pane.git.selected_item = null;
+    d.pane.git.parent_issue = null;
+    d.pane.git.clearSnippets();
+    d.pane.git.pr_list_load = .{};
+    d.pane.git.issue_list_load = .{};
+    d.pane.git.detail_load = .{};
     try d.studio.board.load(d.a, .{});
     try loadPane(d);
     try loadStudio(d);
@@ -759,8 +765,11 @@ pub fn loadPane(d: *D) !void {
         },
         .git_log => try d.rpc("git.log", .{ .ProjectID = target.ProjectID, .ThreadID = target.ThreadID, .Dir = d.pane.git.activeRepoDir(), .IncludeBranches = true }),
         .github => {
-            try d.rpc("github.pr.list", target);
-            try d.rpc("github.issue.list", target);
+            // Don't enqueue both lists on every workspace event, especially
+            // while reading a detail. The tab switch also asks for its list.
+            const git = &d.pane.git;
+            if (git.selected_item == null and git.hub_tab != .checks and !git.listLoad(git.hub_tab).fresh(d.c.now, git.hub_state))
+                try gitHubList(d, git.hub_tab);
         },
         .terminal => {},
         .runs, .handoffs => {},
@@ -776,10 +785,44 @@ pub fn loadPane(d: *D) !void {
 fn browserStatus(d: *D) !void {
     try d.rpc("browser.status", .{ .thread_id = d.store.active_thread });
 }
-pub fn gitHubDetail(d: *D, item: root.workspace.git_github.ItemKey) !void {
-    if (d.worker == null or item.kind == .checks) return;
+pub fn gitHubLoad(d: *D, method: Str) ?*hub.HubLoad {
+    if (!std.mem.startsWith(u8, method, "github.")) return null;
+    const git = &d.pane.git;
+    if (same(method, "github.pr.list")) return &git.pr_list_load;
+    if (same(method, "github.issue.list")) return &git.issue_list_load;
+    if (same(method, "github.pr.detail") or same(method, "github.issue.detail")) return &git.detail_load;
+    return null;
+}
+
+pub fn gitHubList(d: *D, kind: hub.HubTab) !void {
+    const git = &d.pane.git;
+    if (kind == .checks or git.listLoad(kind).status == .loading) return;
+    try d.rpc(if (kind == .issues) "github.issue.list" else "github.pr.list", .{
+        .ProjectID = d.store.active_project,
+        .ThreadID = d.store.active_thread,
+        .State = @tagName(git.hub_state),
+        .Query = std.mem.trim(u8, git.hub_search.text(), " \t\r\n"),
+    });
+}
+
+pub fn gitHubDetail(d: *D, item: hub.ItemKey) !void {
+    if (item.kind == .checks or d.pane.git.detail_load.status == .loading) return;
     try d.rpc(if (item.kind == .issues) "github.issue.detail" else "github.pr.detail", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Number = item.number });
 }
+
+fn setGitHubConversation(a: std.mem.Allocator, items: []const hub.Item, number: i64, body: Str, source: []const p.GitHubComment, related: ?[]const hub.RelatedPR, now: f64) !void {
+    const comments = try a.alloc(root.workspace.git_github.Comment, source.len);
+    for (comments, source) |*dst, row| dst.* = .{ .author = row.Author, .body = row.Body, .created_at = row.CreatedAt };
+    // Drop every reference to the previous detail arena before replacing it.
+    for (@constCast(items)) |*item| {
+        item.body = if (item.number == number) body else "";
+        item.comments = if (item.number == number) comments else &.{};
+        item.related = if (item.number == number) related else null;
+        item.loaded_at = if (item.number == number) now else null;
+        item.detail_stale = false;
+    }
+}
+
 pub const surfaceAction = browser.action;
 fn subscribeTerminal(d: *D) !void {
     const json = if (d.terminal_is_cli)
@@ -1607,6 +1650,17 @@ fn consume(d: *D, node: *const Item) !void {
     }
     const method = node.method;
     const m = &d.catalog;
+    const github_load = gitHubLoad(d, method);
+    if (github_load) |load| {
+        if (node.ticket < d.scope_start or (load.ticket != 0 and load.ticket != node.ticket)) return;
+        if (load == &d.pane.git.detail_load) {
+            const selected = d.pane.git.selected_item orelse return;
+            if ((selected.kind == .issues) != same(method, "github.issue.detail")) return;
+        }
+        // Decode failures and remote errors must leave a retryable state.
+        if (load.ticket != 0) load.status = .failed;
+        d.c.requestFrame();
+    }
     const attach = same(method, "terminal.attach") or same(method, "tern.pty.attach");
     const cli_mutation = same(method, "tern.spawn") or same(method, "tern.reopen") or same(method, "tern.close") or same(method, "tern.focus");
     // A tab can be closed and reselected while its first attach is still in flight.
@@ -2235,6 +2289,7 @@ fn consume(d: *D, node: *const Item) !void {
             const Row = struct {
                 Number: i64,
                 Title: Str = "",
+                Body: Str = "",
                 State: Str = "",
                 Author: Str = "",
                 URL: Str = "",
@@ -2244,6 +2299,7 @@ fn consume(d: *D, node: *const Item) !void {
                 BaseRef: Str = "",
                 Additions: i64 = 0,
                 Deletions: i64 = 0,
+                ChangedFiles: i64 = 0,
                 CommentsCount: i64 = 0,
                 ReviewDecision: Str = "",
                 CheckSummary: Str = "",
@@ -2252,17 +2308,19 @@ fn consume(d: *D, node: *const Item) !void {
             };
             const v = try parse(struct { PRs: ?[]const Row = null, Issues: ?[]const Row = null }, a, bytes);
             const prs = same(method, "github.pr.list");
-            const rows = (if (prs) v.PRs else v.Issues) orelse &.{};
+            const rows = (if (prs) v.PRs else v.Issues) orelse return error.InvalidGitHubList;
             const items = try a.alloc(root.workspace.git_github.Item, rows.len);
             for (rows, items) |row, *dst| dst.* = .{
                 .number = row.Number,
                 .title = row.Title,
+                .list_body = row.Body,
                 .author = row.Author,
                 .url = row.URL,
                 .updated_at = row.UpdatedAt,
                 .status = if (row.IsDraft) .draft else if (std.ascii.eqlIgnoreCase(row.State, "closed")) .closed else if (std.ascii.eqlIgnoreCase(row.State, "merged")) .merged else .open,
                 .head_ref = row.HeadRef,
                 .base_ref = row.BaseRef,
+                .changed_files = row.ChangedFiles,
                 .additions = row.Additions,
                 .deletions = row.Deletions,
                 .comments_count = row.CommentsCount,
@@ -2271,60 +2329,53 @@ fn consume(d: *D, node: *const Item) !void {
                 .is_current_branch = row.IsCurrentBranch,
                 .labels = row.Labels orelse &.{},
             };
-            if (prs) d.pane.git.pull_requests = items else d.pane.git.issues = items;
+            // A background list refresh can finish after the detail request. The
+            // open item's body and comments belong to a separate detail arena.
+            const list = if (prs) &d.pane.git.pull_requests else &d.pane.git.issues;
+            for (list.*) |old| {
+                if (old.loaded_at == null) continue;
+                for (items) |*item| if (item.number == old.number) {
+                    const unchanged = same(item.updated_at, old.updated_at) and item.status == old.status;
+                    const selected = if (d.pane.git.selected_item) |key| (key.kind == .pull_requests) == prs and key.number == item.number else false;
+                    const parent = if (d.pane.git.parent_issue) |issue| !prs and issue.number == item.number else false;
+                    if (unchanged or selected or parent) {
+                        item.body = old.body;
+                        item.comments = old.comments;
+                        item.related = old.related;
+                        // A changed list row invalidates freshness, not the page being read.
+                        item.loaded_at = old.loaded_at;
+                        item.detail_stale = old.detail_stale or !unchanged;
+                    }
+                    break;
+                };
+                break;
+            }
+            list.* = items;
             break :out if (prs) .prs else .issues;
         }
         if (same(method, "github.pr.detail") or same(method, "github.issue.detail")) {
-            const prs = same(method, "github.pr.detail");
-            if (prs) {
+            const selected = d.pane.git.selected_item orelse return;
+            if (same(method, "github.pr.detail")) {
+                if (selected.kind != .pull_requests) return;
                 const full = try parse(p.GitHubPRDetail, a, bytes);
-                const selected = d.pane.git.selected_item;
-                const matched = selected != null and selected.?.number == full.Number and selected.?.kind == .pull_requests;
-                var comments: []const root.workspace.git_github.Comment = &.{};
-                var projected: []const root.workspace.git_github.Item = &.{};
-                if (matched) {
-                    const source = full.Comments orelse &.{};
-                    const cm = try a.alloc(root.workspace.git_github.Comment, source.len);
-                    for (cm, source) |*dst, row| dst.* = .{ .author = row.Author, .body = row.Body };
-                    comments = cm;
-                    const checks = full.Checks orelse &.{};
-                    const prj = try a.alloc(root.workspace.git_github.Item, checks.len);
-                    for (prj, checks, 0..) |*dst, row, i| dst.* = .{ .number = @intCast(i + 1), .title = row.Name, .body = row.Summary, .status = if (same(row.Conclusion, "SUCCESS")) .passed else if (same(row.Status, "COMPLETED")) .failed else .running };
-                    projected = prj;
-                }
-                // Clear detail slices on all PRs before replacing Slot.pr_detail so
-                // previously selected items never retain pointers to the freed arena.
-                for (@constCast(d.pane.git.pull_requests)) |*item| {
-                    item.body = "";
-                    item.comments = &.{};
-                }
+                if (selected.number != full.Number) return;
+                const checks = full.Checks orelse &.{};
+                const projected = try a.alloc(root.workspace.git_github.Item, checks.len);
+                for (projected, checks, 0..) |*dst, row, i| dst.* = .{
+                    .number = @intCast(i + 1),
+                    .title = row.Name,
+                    .body = row.Summary,
+                    .status = root.workspace.git_github.checkStatus(row),
+                };
+                try setGitHubConversation(a, d.pane.git.pull_requests, full.Number, full.Body, full.Comments orelse &.{}, null, d.c.now);
                 m.pr_detail = full;
-                if (matched) {
-                    d.pane.git.checks = projected;
-                    for (@constCast(d.pane.git.pull_requests)) |*item| if (item.number == full.Number) {
-                        item.body = full.Body;
-                        item.comments = comments;
-                        break;
-                    };
-                }
+                d.pane.git.checks = projected;
                 break :out .pr_detail;
             }
-            const v = try parse(struct { Number: i64, Body: Str = "", Comments: ?[]const struct { Author: Str = "", Body: Str = "" } = null, Checks: ?[]const struct { Name: Str = "", Status: Str = "", Conclusion: Str = "", Summary: Str = "" } = null }, a, bytes);
-            const items = d.pane.git.issues;
-            const selected = d.pane.git.selected_item orelse return;
-            if (selected.number != v.Number or selected.kind != .issues) return;
-            const source = v.Comments orelse &.{};
-            const comments = try a.alloc(root.workspace.git_github.Comment, source.len);
-            for (comments, source) |*dst, row| dst.* = .{ .author = row.Author, .body = row.Body };
-            for (@constCast(items)) |*item| {
-                item.body = "";
-                item.comments = &.{};
-            }
-            for (@constCast(items)) |*item| if (item.number == v.Number) {
-                item.body = v.Body;
-                item.comments = comments;
-                break;
-            };
+            if (selected.kind != .issues) return;
+            const v = try parse(struct { Number: i64, Body: Str = "", Comments: ?[]const p.GitHubComment = null, RelatedPRs: ?[]const hub.RelatedPR = null }, a, bytes);
+            if (selected.number != v.Number) return;
+            try setGitHubConversation(a, d.pane.git.issues, v.Number, v.Body, v.Comments orelse &.{}, v.RelatedPRs, d.c.now);
             break :out .git_detail;
         }
         if (same(method, "board.list")) {
@@ -2552,6 +2603,10 @@ fn consume(d: *D, node: *const Item) !void {
     if (dest.*) |*old| old.deinit();
     dest.* = arena;
     arena = .init(d.a);
+    if (github_load) |load| {
+        load.status = .ready;
+        load.completed = d.c.now;
+    }
     // Run any fallible follow-up RPCs or native handles ONLY AFTER the slot arena
     // has been committed so persistent slices in d.*/m.* can never dangle on error.
     switch (post_commit) {

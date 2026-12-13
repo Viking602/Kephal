@@ -263,8 +263,8 @@ pub const SettingsAction = union(enum) {
     updater_open_downloaded: UpdaterOpenParams,
     runtime_login: Str,
     runtime_logout: Str,
-    pi_oauth_login: Str,
-    pi_oauth_logout: Str,
+    runtime_oauth_login: struct { runtime: Str, provider: Str },
+    runtime_oauth_logout: struct { runtime: Str, provider: Str, credential_id: Str },
     runtime_install: Str,
     runtime_install_method: RuntimeInstallMethod,
     runtime_install_cancel: Str,
@@ -481,6 +481,8 @@ pub const PickerDirEntry = struct {
     name: []u8,
     hidden: bool = false,
 };
+const runtime_count = @import("tabs_general.zig").runtime_ids.len;
+
 pub const SettingsState = struct {
     allocator: std.mem.Allocator,
     open: bool = false,
@@ -599,10 +601,10 @@ pub const SettingsState = struct {
     wp_thumb_engine: usize = 0,
     runtime_index: usize = 0,
     runtime_subtab: usize = 0,
-    runtime_env_expanded: [5]bool = @splat(false),
-    runtime_install_method: [5]usize = @splat(0),
-    runtime_env_rows: [5]usize = @splat(0),
-    runtime_env_synced: [5]u64 = @splat(0),
+    runtime_env_expanded: [runtime_count]bool = @splat(false),
+    runtime_install_method: [runtime_count]usize = @splat(0),
+    runtime_env_rows: [runtime_count]usize = @splat(0),
+    runtime_env_synced: [runtime_count]u64 = @splat(0),
     cua_details_open: bool = false,
     selected_project: ?u64 = null,
     project_scope_open: bool = false,

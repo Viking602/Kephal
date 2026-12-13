@@ -2,6 +2,7 @@
 //! Implements the exact public ABI of `vk_renderer.zig` so `scene.zig`, `ui`, `workbench`,
 //! `workspace`, `settings`, `studio`, and `desktop` run natively on D3D11 with zero Vulkan overhead.
 const std = @import("std");
+pub const FrameTimer = @import("frame_timer.zig");
 const builtin = @import("builtin");
 const zui = @import("zui");
 const d3d = @import("d3d11_com.zig");
@@ -543,28 +544,56 @@ pub const Shaders = struct {
     vs: *ComObj,
     fast_vs: *ComObj,
     pass_vs: *ComObj,
-    fs: *ComObj,
-    mask_plain_fs: *ComObj,
-    mask_cont_fs: *ComObj,
-    fast_ui_fs: *ComObj,
-    fast_grad_fs: *ComObj,
-    fast_shadow_fs: *ComObj,
-    blit_fs: *ComObj,
-    clear_fs: *ComObj,
-    down_fs: *ComObj,
-    blur_fs: *ComObj,
+    pixels: std.enums.EnumArray(Pixel, ?*ComObj) = .initFill(null),
     down_cs: *ComObj,
     blur_fused_cs: *ComObj,
-    glass_fs: *ComObj,
-    glass_full_fs: *ComObj,
-    blur_effect_fs: *ComObj,
-    blur_effect_full_fs: *ComObj,
-    theme_wave_fs: *ComObj,
     blend_over: *ComObj,
     blend_hole: *ComObj,
     blend_none: *ComObj,
     rasterizer: *ComObj,
     sampler: *ComObj,
+
+    const Pixel = enum {
+        fragment,
+        flat_ui,
+        flat_shadow,
+        flat_image,
+        mask_plain,
+        mask_cont,
+        fast_ui_frag,
+        fast_grad,
+        fast_shadow,
+        blit,
+        clear_ps,
+        down,
+        blur,
+        glass_fast,
+        glass,
+        blur_effect_fast,
+        blur_effect,
+        theme_wave,
+    };
+
+    // Keep the general shader and uncommon effects off the startup path.
+    fn pixel(s: *Shaders, comptime name: Pixel) !*ComObj {
+        const slot = s.pixels.getPtr(name);
+        if (slot.*) |p| return p;
+        const p = try d3d.createPS(s.dev, @embedFile("shaders/dxbc/" ++ @tagName(name) ++ ".dxbc"));
+        slot.* = p;
+        return p;
+    }
+
+    fn fragment(s: *Shaders, b: *const VkBatch) !*ComObj {
+        // Only specialize known untransformed classes with standard corners.
+        // Mixed UI batches may contain any combination of fills, borders and glyphs.
+        if (b.flags & 1 == 0) {
+            const ui_classes: u32 = 2 | 4 | 16;
+            if (b.classes != 0 and b.classes & ~ui_classes == 0) return s.pixel(.flat_ui);
+            if (b.classes == 8) return s.pixel(.flat_shadow);
+            if (b.classes == 64) return s.pixel(.flat_image);
+        }
+        return s.pixel(.fragment);
+    }
 
     pub fn init(dev: *ComObj) !Shaders {
         var blend_over_desc = d3d.D3D11_BLEND_DESC{};
@@ -578,23 +607,8 @@ pub const Shaders = struct {
             .vs = try d3d.createVS(dev, @embedFile("shaders/dxbc/vertex.dxbc")),
             .fast_vs = try d3d.createVS(dev, @embedFile("shaders/dxbc/fast_ui_vert.dxbc")),
             .pass_vs = try d3d.createVS(dev, @embedFile("shaders/dxbc/pass_vertex.dxbc")),
-            .fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/fragment.dxbc")),
-            .mask_plain_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/mask_plain.dxbc")),
-            .mask_cont_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/mask_cont.dxbc")),
-            .fast_ui_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/fast_ui_frag.dxbc")),
-            .fast_grad_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/fast_grad.dxbc")),
-            .fast_shadow_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/fast_shadow.dxbc")),
-            .blit_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/blit.dxbc")),
-            .clear_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/clear_ps.dxbc")),
-            .down_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/down.dxbc")),
-            .blur_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/blur.dxbc")),
             .down_cs = try d3d.createCS(dev, @embedFile("shaders/dxbc/down_comp.dxbc")),
             .blur_fused_cs = try d3d.createCS(dev, @embedFile("shaders/dxbc/blur_fused_comp.dxbc")),
-            .glass_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/glass_fast.dxbc")),
-            .glass_full_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/glass.dxbc")),
-            .blur_effect_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/blur_effect_fast.dxbc")),
-            .blur_effect_full_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/blur_effect.dxbc")),
-            .theme_wave_fs = try d3d.createPS(dev, @embedFile("shaders/dxbc/theme_wave.dxbc")),
             .blend_over = try d3d.createBlendState(dev, &blend_over_desc),
             .blend_hole = try d3d.createBlendState(dev, &blend_hole_desc),
             .blend_none = try d3d.createBlendState(dev, &blend_none_desc),
@@ -613,23 +627,9 @@ pub const Shaders = struct {
         d3d.release(s.blend_none);
         d3d.release(s.blend_hole);
         d3d.release(s.blend_over);
-        d3d.release(s.theme_wave_fs);
-        d3d.release(s.blur_effect_full_fs);
-        d3d.release(s.blur_effect_fs);
-        d3d.release(s.glass_full_fs);
-        d3d.release(s.glass_fs);
+        for (&s.pixels.values) |*slot| d3d.releaseOpt(slot);
         d3d.release(s.blur_fused_cs);
         d3d.release(s.down_cs);
-        d3d.release(s.blur_fs);
-        d3d.release(s.down_fs);
-        d3d.release(s.clear_fs);
-        d3d.release(s.blit_fs);
-        d3d.release(s.fast_shadow_fs);
-        d3d.release(s.fast_grad_fs);
-        d3d.release(s.fast_ui_fs);
-        d3d.release(s.mask_cont_fs);
-        d3d.release(s.mask_plain_fs);
-        d3d.release(s.fs);
         d3d.release(s.pass_vs);
         d3d.release(s.fast_vs);
         d3d.release(s.vs);
@@ -778,7 +778,6 @@ pub const Renderer = struct {
         return r;
     }
 
-    pub fn warmupEffects(_: *Renderer) !void {}
     pub fn savePipelineCache(_: *Renderer, _: std.mem.Allocator, _: std.Io, _: []const u8) void {}
 
     pub fn close(r: *Renderer) void {
@@ -1013,12 +1012,12 @@ pub const Renderer = struct {
             return;
         }
         if (bk.has_blur == 0) {
-            try r.runPass(from, to, reg.down, &bk.down, r.shaders.down_fs);
+            try r.runPass(from, to, reg.down, &bk.down, try r.shaders.pixel(.down));
         } else {
             try r.resources.fitPair(&r.resources.blur_tmp, bk.width, bk.height);
-            try r.runPass(from, tmp, reg.down, &bk.down, r.shaders.down_fs);
-            try r.runPass(tmp, &r.resources.blur_tmp[1], reg.horiz, &bk.blur_h, r.shaders.blur_fs);
-            try r.runPass(&r.resources.blur_tmp[1], to, reg.output, &bk.blur_v, r.shaders.blur_fs);
+            try r.runPass(from, tmp, reg.down, &bk.down, try r.shaders.pixel(.down));
+            try r.runPass(tmp, &r.resources.blur_tmp[1], reg.horiz, &bk.blur_h, try r.shaders.pixel(.blur));
+            try r.runPass(&r.resources.blur_tmp[1], to, reg.output, &bk.blur_v, try r.shaders.pixel(.blur));
         }
     }
 
@@ -1112,7 +1111,7 @@ pub const Renderer = struct {
                 d3d.omSetBlendState(r.ctx, r.shaders.blend_none);
                 d3d.iaSetTopology(r.ctx, d3d.D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                 d3d.vsSetShader(r.ctx, r.shaders.pass_vs);
-                d3d.psSetShader(r.ctx, r.shaders.blit_fs);
+                d3d.psSetShader(r.ctx, try r.shaders.pixel(.blit));
                 d3d.psSetSRVs(r.ctx, 0, &.{r.resources.backdrop_image.srv});
                 d3d.psSetSamplers(r.ctx, 0, &.{r.shaders.sampler});
                 for (areas) |a| {
@@ -1140,7 +1139,7 @@ pub const Renderer = struct {
                 d3d.omSetBlendState(r.ctx, r.shaders.blend_none);
                 d3d.iaSetTopology(r.ctx, d3d.D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                 d3d.vsSetShader(r.ctx, r.shaders.pass_vs);
-                d3d.psSetShader(r.ctx, r.shaders.clear_fs);
+                d3d.psSetShader(r.ctx, try r.shaders.pixel(.clear_ps));
                 const ccb = try r.cb_globals.upload(r.dev, r.ctx, std.mem.asBytes(&list.clear_rgba));
                 d3d.psSetCB(r.ctx, 0, &.{ccb});
                 for (areas) |a| {
@@ -1217,25 +1216,29 @@ pub const Renderer = struct {
                     for (0..4) |ti| eff_srvs[ti] = (try r.resources.resolve(b.shader_textures[ti])).srv;
                     d3d.psSetSRVs(r.ctx, 8, &eff_srvs);
                 }
-                const use_fast = (b.flags & 1) == 0 and (b.classes & 1) == 0;
+                // Effects have the generic class even without a transform. As in
+                // Vulkan, the instance carries the actual transform and mask mode.
+                if (b.start >= list.instance_count) return error.InvalidBatch;
+                const inst = &std.mem.bytesAsSlice(Instance, instances)[b.start];
+                const use_fast = b.count == 1 and b.flags & 1 == 0 and inst.transform0[3] == 0 and inst.params[1] == 0;
                 d3d.vsSetShader(r.ctx, r.shaders.vs);
                 d3d.psSetShader(r.ctx, switch (b.effect_id) {
-                    1 => if (use_fast) r.shaders.glass_fs else r.shaders.glass_full_fs,
-                    2 => if (use_fast) r.shaders.blur_effect_fs else r.shaders.blur_effect_full_fs,
-                    else => r.shaders.theme_wave_fs,
+                    1 => if (use_fast) try r.shaders.pixel(.glass_fast) else try r.shaders.pixel(.glass),
+                    2 => if (use_fast) try r.shaders.pixel(.blur_effect_fast) else try r.shaders.pixel(.blur_effect),
+                    else => try r.shaders.pixel(.theme_wave),
                 });
             } else if ((b.flags & fast_ui_batch) != 0) {
                 d3d.vsSetShader(r.ctx, r.shaders.fast_vs);
-                d3d.psSetShader(r.ctx, r.shaders.fast_ui_fs);
+                d3d.psSetShader(r.ctx, try r.shaders.pixel(.fast_ui_frag));
             } else if ((b.flags & fast_grad_batch) != 0) {
                 d3d.vsSetShader(r.ctx, r.shaders.vs);
-                d3d.psSetShader(r.ctx, r.shaders.fast_grad_fs);
+                d3d.psSetShader(r.ctx, try r.shaders.pixel(.fast_grad));
             } else if ((b.flags & fast_shadow_batch) != 0) {
                 d3d.vsSetShader(r.ctx, r.shaders.vs);
-                d3d.psSetShader(r.ctx, r.shaders.fast_shadow_fs);
+                d3d.psSetShader(r.ctx, try r.shaders.pixel(.fast_shadow));
             } else {
                 d3d.vsSetShader(r.ctx, r.shaders.vs);
-                d3d.psSetShader(r.ctx, r.shaders.fs);
+                d3d.psSetShader(r.ctx, try r.shaders.fragment(b));
             }
 
             d3d.omSetBlendState(r.ctx, r.blendFor(b.flags));
@@ -1293,7 +1296,7 @@ pub const Renderer = struct {
         d3d.omSetBlendState(r.ctx, r.shaders.blend_over);
         d3d.iaSetTopology(r.ctx, d3d.D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         d3d.vsSetShader(r.ctx, r.shaders.vs);
-        d3d.psSetShader(r.ctx, if ((b.flags & 1) != 0) r.shaders.mask_cont_fs else r.shaders.mask_plain_fs);
+        d3d.psSetShader(r.ctx, if ((b.flags & 1) != 0) try r.shaders.pixel(.mask_cont) else try r.shaders.pixel(.mask_plain));
         try r.setGlobals(list.width, list.height);
         try r.setBaseInstance(b.start);
         r.bindAllSamplers();

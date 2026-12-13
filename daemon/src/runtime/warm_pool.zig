@@ -17,6 +17,9 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 pub const max_idle_ms: i64 = 5 * 60 * 1000; // 5 minutes
+// Claude's process and MCP bridges belong to a single thread. Keep them for
+// quick follow-ups, then resume the saved session on demand.
+pub const claude_resume_idle_ms: i64 = 30 * 1000;
 pub const max_pooled_entries: usize = 8;
 
 /// Shared interactive Ask / Approval hub for all live runtime drivers
@@ -131,6 +134,11 @@ pub const WarmEntry = struct {
     /// Monotonic JSON-RPC id counter so reused processes never collide on ids.
     next_rpc_id: i64 = 100,
     last_used_ms: i64 = 0,
+    idle_ms: i64 = max_idle_ms,
+
+    fn expiresAt(self: *const WarmEntry) i64 {
+        return self.last_used_ms + self.idle_ms;
+    }
 
     pub fn setStr(field: *[]u8, val: []const u8) void {
         const a = std.heap.page_allocator;
@@ -162,6 +170,60 @@ pub const WarmEntry = struct {
 
 var pool_mu: std.Io.Mutex = .init;
 var pool_entries: std.ArrayList(*WarmEntry) = .empty;
+var pool_changed: std.Io.Condition = .init;
+
+fn nextToExpire(entries: []const *WarmEntry) ?usize {
+    if (entries.len == 0) return null;
+    var first: usize = 0;
+    for (entries, 0..) |entry, i| {
+        if (entry.expiresAt() < entries[first].expiresAt()) first = i;
+    }
+    return first;
+}
+
+/// One sleeper for the daemon, with no periodic wakeups when the pool is empty.
+/// Only parked entries are visible here. Acquire and expiry transfer ownership
+/// under the same mutex, and closing pipes never holds up a new turn.
+pub const IdleReaper = struct {
+    stopping: bool = false,
+    thread: std.Thread = undefined,
+
+    pub fn start(self: *IdleReaper) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    pub fn stop(self: *IdleReaper) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        pool_mu.lockUncancelable(io);
+        self.stopping = true;
+        pool_changed.signal(io);
+        pool_mu.unlock(io);
+        self.thread.join();
+    }
+
+    fn run(self: *IdleReaper) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        pool_mu.lockUncancelable(io);
+        defer pool_mu.unlock(io);
+        while (!self.stopping) {
+            const index = nextToExpire(pool_entries.items) orelse {
+                pool_changed.waitUncancelable(io, &pool_mu);
+                continue;
+            };
+            const remaining = pool_entries.items[index].expiresAt() - nowMs();
+            if (remaining > 0) {
+                pool_changed.waitTimeout(io, &pool_mu, .{
+                    .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake },
+                }) catch {};
+                continue;
+            }
+            const entry = pool_entries.swapRemove(index);
+            pool_mu.unlock(io);
+            entry.killAndDestroy();
+            pool_mu.lockUncancelable(io);
+        }
+    }
+};
 
 fn nowMs() i64 {
     return std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
@@ -197,7 +259,7 @@ pub fn acquire(key: []const u8) ?*WarmEntry {
     var i: usize = 0;
     while (i < pool_entries.items.len) {
         const e = pool_entries.items[i];
-        if (now - e.last_used_ms > max_idle_ms) {
+        if (now >= e.expiresAt()) {
             _ = pool_entries.swapRemove(i);
             if (stale_n < stale.len) {
                 stale[stale_n] = e;
@@ -235,7 +297,7 @@ pub fn release(entry: *WarmEntry) void {
     var i: usize = 0;
     while (i < pool_entries.items.len) {
         const cur = pool_entries.items[i];
-        if (std.mem.eql(u8, cur.key, entry.key) or (entry.last_used_ms - cur.last_used_ms > max_idle_ms)) {
+        if (std.mem.eql(u8, cur.key, entry.key) or entry.last_used_ms >= cur.expiresAt()) {
             _ = pool_entries.swapRemove(i);
             if (evicted_n < evicted.len) {
                 evicted[evicted_n] = cur;
@@ -263,6 +325,7 @@ pub fn release(entry: *WarmEntry) void {
         for (evicted[0..evicted_n]) |e| e.killAndDestroy();
         return;
     };
+    pool_changed.signal(io);
     pool_mu.unlock(io);
 
     for (evicted[0..evicted_n]) |e| e.killAndDestroy();
@@ -307,6 +370,53 @@ pub fn shutdownAll() void {
     pool_mu.unlock(io);
     for (items) |e| e.killAndDestroy();
     if (items.len > 0) a.free(items);
+}
+
+test "warm pool uses the earliest deadline, even for a newer resumable thread" {
+    var older: WarmEntry = .{ .key = &.{}, .child = undefined, .last_used_ms = 1_000 };
+    var recent: WarmEntry = .{ .key = &.{}, .child = undefined, .last_used_ms = 2_000, .idle_ms = claude_resume_idle_ms };
+    try std.testing.expectEqual(@as(?usize, null), nextToExpire(&.{}));
+    try std.testing.expectEqual(@as(?usize, 1), nextToExpire(&.{ &older, &recent }));
+    try std.testing.expectEqual(@as(i64, 32_000), recent.expiresAt());
+    try std.testing.expectEqual(@as(i64, 301_000), older.expiresAt());
+    recent.last_used_ms = 300_000;
+    try std.testing.expectEqual(@as(?usize, 0), nextToExpire(&.{ &older, &recent }));
+}
+
+test "idle reaper expires a parked process without more requests and leaves a checked out one alone" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const exited: std.process.Child = .{
+        .id = null,
+        .thread_handle = undefined,
+        .stdin = null,
+        .stdout = null,
+        .stderr = null,
+        .request_resource_usage_statistics = false,
+    };
+    defer shutdownAll();
+    var reaper: IdleReaper = .{};
+    try reaper.start();
+    defer reaper.stop();
+    const kept = try createEntry("keep", exited, null);
+    release(kept);
+    const active = acquire("keep") orelse return error.ExpectedWarmEntry;
+    defer active.killAndDestroy();
+    active.idle_ms = 1;
+
+    const short = try createEntry("short", exited, null);
+    short.idle_ms = 20;
+    release(short);
+    // Do not use acquire() to check expiry: it also removes stale entries.
+    const deadline = nowMs() + 2_000;
+    while (true) {
+        pool_mu.lockUncancelable(io);
+        const empty = pool_entries.items.len == 0;
+        pool_mu.unlock(io);
+        if (empty) break;
+        if (nowMs() >= deadline) return error.IdleReaperTimeout;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqualStrings("keep", active.key);
 }
 
 /// Apply universal fast-startup environment flags to suppress non-essential

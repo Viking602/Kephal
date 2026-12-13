@@ -1350,9 +1350,9 @@ fn toolImageCompatRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) !m.Str {
     var mode = current;
     if (!row.intersect(p.view).isEmpty()) {
         const labels = [_]m.Str{ s.local("Auto", "自动"), s.local("User image", "转为消息图片"), s.local("Native", "原生") };
-        const res = try w.segmentedControl(c, w.childId(key, 44), rect(row.x, row.y, @min(row.w, 360), 30), &labels, @intFromEnum(current));
+        const res = try w.segmentedControl(c, w.childId(key, 44), rect(row.x, row.y, @min(row.w, 360), 30), &labels, @backingInt(current));
         if (res.changed) {
-            mode = @enumFromInt(res.index);
+            mode = @fromBackingInt(@intCast(res.index));
             s.provider_draft_image_compat = mode;
             c.requestFrame();
         }
@@ -1661,8 +1661,8 @@ fn protocolRuntimes(api: m.Str) []const m.Str {
 }
 
 const RuntimeChoices = struct {
-    ids: [5]m.Str = undefined,
-    labels: [5]m.Str = undefined,
+    ids: [g.runtime_ids.len]m.Str = undefined,
+    labels: [g.runtime_ids.len]m.Str = undefined,
     count: usize = 0,
 };
 
@@ -1704,7 +1704,7 @@ fn saveDefault(f: *m.Frame, pick: m.ModelChoice) !void {
     return f.emit(.{ .select_model_default = pick });
 }
 
-fn resolveCardAgents(_: *const m.SettingsState, prov: Provider, model: Model, buf: *[5]m.Str) []const m.Str {
+fn resolveCardAgents(_: *const m.SettingsState, prov: Provider, model: Model, buf: *[g.runtime_ids.len]m.Str) []const m.Str {
     var n: usize = 0;
     if (prov.builtin) {
         buf[n] = prov.config.id;
@@ -1892,7 +1892,7 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
     }
 
     // Left-side bound Agent mini-chips
-    var agent_buf: [5]m.Str = undefined;
+    var agent_buf: [g.runtime_ids.len]m.Str = undefined;
     const card_agents = resolveCardAgents(s, prov, model, &agent_buf);
     var ax = inner_x;
     const agent_limit = inner_right - specs_w - (if (specs_w > 0) @as(f32, 8) else 0);

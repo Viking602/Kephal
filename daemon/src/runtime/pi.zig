@@ -21,6 +21,7 @@ pub const PiAdapter = struct {
     approvals: core.ApprovalGate = .{},
     msg_has_text_delta: bool = false,
     msg_has_thinking_delta: bool = false,
+    wait_for_settled: bool = false,
     last_stop_reason: []u8 = &.{},
     last_error_msg: []u8 = &.{},
     context_window: i64 = 0,
@@ -95,6 +96,7 @@ pub const PiAdapter = struct {
         try rb.beginObject(self.allocator);
         try rb.fieldString(self.allocator, &f, "id", id);
         try rb.fieldString(self.allocator, &f, "type", "prompt");
+        try rb.fieldString(self.allocator, &f, "streamingBehavior", "followUp");
         try rb.fieldString(self.allocator, &f, "message", message);
         if (images.len > 0) {
             try rb.fieldKey(self.allocator, &f, "images");
@@ -197,6 +199,9 @@ pub const PiAdapter = struct {
             } else if (std.mem.eql(u8, cmd, "prompt")) {
                 if (getObj(obj, "data")) |data| {
                     const disp = getStr(data, "disposition");
+                    // Pi versions reporting prompt dispositions also emit agent_settled
+                    // after retries, compaction and queued follow-ups have drained.
+                    self.wait_for_settled = std.mem.eql(u8, disp, "started") or std.mem.eql(u8, disp, "queued");
                     if (std.ascii.eqlIgnoreCase(disp, "handled")) {
                         sink.emit(.{ .kind = .completed });
                     }
@@ -363,7 +368,8 @@ pub const PiAdapter = struct {
             if (!ok) self.setErrorMsg(getStr(obj, "finalError"));
         } else if (std.mem.eql(u8, kind, "agent_end") or std.mem.eql(u8, kind, "agent_settled")) {
             const will_retry = if (obj.get("willRetry")) |v| (v == .bool and v.bool) else false;
-            if (std.mem.eql(u8, kind, "agent_end") and will_retry) return;
+            // Older RPC versions only send agent_end.
+            if (std.mem.eql(u8, kind, "agent_end") and (self.wait_for_settled or will_retry)) return;
             const is_err = std.mem.eql(u8, self.last_stop_reason, "error") or
                 (self.last_error_msg.len > 0 and !std.mem.eql(u8, self.last_stop_reason, "stop") and !std.mem.eql(u8, self.last_stop_reason, "toolUse"));
             if (is_err) {
@@ -478,6 +484,7 @@ test "Pi native JSONL RPC protocol handles get_state, message_update, tools, UI 
     });
     defer a.free(cmd);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "\"type\":\"prompt\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"streamingBehavior\":\"followUp\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cmd, "\"images\":[{\"type\":\"image\",\"data\":\"AAAA\",\"mimeType\":\"image/png\"}]") != null);
 
     const Rec = struct { sid_ok: bool = false, text_n: usize = 0, tool_ok: bool = false, ui_req: bool = false, done: bool = false };
@@ -509,4 +516,36 @@ test "Pi native JSONL RPC protocol handles get_state, message_update, tools, UI 
     try adapter.handleEventLine("{\"type\":\"agent_end\",\"willRetry\":false}", sink);
     try std.testing.expect(rec.sid_ok and rec.tool_ok and rec.ui_req and rec.done);
     try std.testing.expectEqual(@as(usize, 1), rec.text_n);
+}
+
+test "Pi prompts wait for settled across intermediate agent ends unless handled" {
+    const a = std.testing.allocator;
+    var adapter = try PiAdapter.init(a, "pi");
+    defer adapter.deinit();
+    const cmd = try adapter.buildPromptCommandAlloc("p2", "?");
+    defer a.free(cmd);
+    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"streamingBehavior\":\"followUp\"") != null);
+
+    var completed: usize = 0;
+    const sink: core.TurnSink = .{
+        .ctx = &completed,
+        .emit_fn = struct {
+            fn emit(ctx: *anyopaque, ev: core.TurnEvent) void {
+                const count: *usize = @ptrCast(@alignCast(ctx));
+                if (ev.kind == .completed) count.* += 1;
+            }
+        }.emit,
+    };
+    const response = "{\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"";
+    inline for (.{ "started", "queued" }) |disposition| {
+        completed = 0;
+        try adapter.handleEventLine(response ++ disposition ++ "\"}}", sink);
+        try adapter.handleEventLine("{\"type\":\"agent_end\",\"willRetry\":false}", sink);
+        try std.testing.expectEqual(0, completed);
+        try adapter.handleEventLine("{\"type\":\"agent_settled\"}", sink);
+        try std.testing.expectEqual(1, completed);
+    }
+    completed = 0;
+    try adapter.handleEventLine(response ++ "handled\"}}", sink);
+    try std.testing.expectEqual(1, completed);
 }

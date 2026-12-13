@@ -417,10 +417,55 @@ pub fn paintDocument(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lan
     return paintDocumentWithDiagrams(c, area, doc, top_y, lang, .{});
 }
 pub fn paintDocumentWithDiagrams(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter) !f32 {
+    return paintBlocks(c, area, doc, top_y, lang, diagrams, null);
+}
+
+/// A detail stays on screen through many scroll frames and background refreshes.
+/// Own the parsed bytes so a replacement RPC arena never invalidates this view.
+pub const Snippet = struct {
+    cache: Cache,
+    heights: std.ArrayList(f32) = .empty,
+    width: f32 = 0,
+    scale: f32 = 0,
+
+    pub fn deinit(self: *Snippet) void {
+        self.heights.deinit(self.cache.allocator);
+        self.cache.deinit();
+    }
+
+    pub fn paint(self: *Snippet, c: *C, area: Rect, top: f32, source: []const u8, lang: ws.Language) !f32 {
+        if (source.len == 0) return 0;
+        const hash = self.cache.hash;
+        const length = self.cache.len;
+        const doc = try self.cache.ensure(source);
+        if (hash != self.cache.hash or length != source.len or self.width != area.w or self.scale != c.scale or self.heights.items.len != doc.blocks.len) {
+            try self.heights.resize(self.cache.allocator, doc.blocks.len);
+            @memset(self.heights.items, 0);
+            self.width = area.w;
+            self.scale = c.scale;
+        }
+        return paintBlocks(c, area, doc, top, lang, .{}, self.heights.items);
+    }
+};
+
+fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter, block_heights: ?[]f32) !f32 {
     if (area.w <= 4) return 0;
     const p = c.palette;
     var y = top_y;
-    for (doc.blocks) |block| {
+    for (doc.blocks, 0..) |block, block_index| {
+        const start = y;
+        if (block_heights) |sizes| {
+            if (sizes[block_index] > 0 and (y + sizes[block_index] < area.y - 2 or y > area.bottom() + 2)) {
+                y += sizes[block_index];
+                continue;
+            }
+        }
+        // Keep line baselines on the same physical pixel grid regardless of
+        // scroll position. Interactive diagrams can change height on a click.
+        defer if (block_heights) |sizes| {
+            y = start + @round((y - start) * c.scale) / c.scale;
+            if (!block.is_mermaid) sizes[block_index] = y - start;
+        };
         switch (block.kind) {
             .frontmatter => {
                 const raw = block.source.slice(doc.source);

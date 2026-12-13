@@ -609,21 +609,17 @@ pub const AppStore = struct {
                         if (!was_online) self.refresh_snapshot = false;
                     } else if (self.snapshot) |*snap| {
                         if (scope.value.Before != self.oldest_seq or !self.has_older) return;
-                        var scratch = std.heap.ArenaAllocator.init(self.allocator);
-                        defer scratch.deinit();
-                        const history = try std.json.parseFromSliceLeaky(p.History, scratch.allocator(), result.response.value.result.bytes, p.parse_options);
+                        // parse_options owns all strings. Decode directly into the
+                        // timeline's arena instead of deep-copying every page twice.
+                        const history = try std.json.parseFromSliceLeaky(p.History, self.timeline_arena.allocator(), result.response.value.result.bytes, p.parse_options);
                         const entries = history.Entries orelse &.{};
                         const count = for (entries, 0..) |row, i| {
                             if (row.Seq >= scope.value.Before) break i;
                         } else entries.len;
                         if (count > 0) {
                             try self.promoteTail();
-                            const owned_prefix = try scratch.allocator().alloc(p.Entry, count);
-                            for (entries[0..count], owned_prefix) |row, *dst| {
-                                dst.* = try copyRow(self.timeline_arena.allocator(), row);
-                            }
-                            try self.timeline_rows.insertSlice(self.allocator, 0, owned_prefix);
-                            for (owned_prefix) |entry| self.timeline_agent_count += entry.agentCount();
+                            try self.timeline_rows.insertSlice(self.allocator, 0, entries[0..count]);
+                            for (entries[0..count]) |entry| self.timeline_agent_count += entry.agentCount();
                             try self.rebuildTimelineIndex();
                         }
                         self.timeline = self.timeline_rows.items;

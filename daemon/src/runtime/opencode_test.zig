@@ -1,6 +1,5 @@
 //! End-to-end test of the OpenCode runtime through the real daemon RPC entry.
-//! A fake `opencode` shell script speaks ACP on stdin and stdout. KEPHAL_OPENCODE points
-//! the probe at it.
+//! The fixture exposes the OpenCode 2 serve API on an ephemeral loopback port.
 const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
@@ -15,49 +14,7 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 // Turn PROMPT_TWO: one text segment. Turn PROMPT_HANG: starts a grandchild that holds no
 // pipe of the fake and writes its pid to grandchild.pid, then gives no answer, so only
 // cancel ends it.
-const fake_opencode =
-    \\#!/bin/sh
-    \\if [ "$1" = "--version" ]; then echo "9.8.7"; exit 0; fi
-    \\if [ "$1" = "models" ]; then echo "fake/model-a"; echo "fake/model-b"; exit 0; fi
-    \\LOG="$OC_TEST_LOG"
-    \\echo $$ > "$LOG/pid"
-    \\env | grep '^XDG_' > "$LOG/env.txt"
-    \\SID=ses_fake1
-    \\while IFS= read -r line; do
-    \\  printf '%s\n' "$line" >> "$LOG/stdin.jsonl"
-    \\  case "$line" in
-    \\  *'"method":"initialize"'*)
-    \\    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"9.8.7"}}}' ;;
-    \\  *'"method":"session/new"'*)
-    \\    printf '%s\n' '{"jsonrpc":"2.0","id":20,"result":{"sessionId":"ses_fake1","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"fake/model-a"},{"id":"effort","category":"thought_level","type":"select","currentValue":"medium"}]}}' ;;
-    \\  *'"method":"session/set_config_option"'*'"configId":"model"'*)
-    \\    printf '%s\n' '{"jsonrpc":"2.0","id":30,"result":{}}' ;;
-    \\  *'"method":"session/set_config_option"'*'"configId":"effort"'*)
-    \\    printf '%s\n' '{"jsonrpc":"2.0","id":31,"result":{}}' ;;
-    \\  *'"method":"session/resume"'*)
-    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAYED_HISTORY"}}}}'
-    \\    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}' ;;
-    \\  *'"method":"session/prompt"'*PROMPT_ONE*)
-    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking hard"}}}}'
-    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before tool"}}}}'
-    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":"bash ls","kind":"execute","status":"pending"}}}'
-    \\    printf '%s\n' '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"ses_fake1","toolCall":{"toolCallId":"call_1","title":"bash ls","kind":"execute","rawInput":{"command":"ls"}},"options":[{"optionId":"opt-once","kind":"allow_once","name":"Allow"},{"optionId":"opt-always","kind":"allow_always","name":"Always"},{"optionId":"opt-reject","kind":"reject_once","name":"Reject"}]}}'
-    \\    IFS= read -r ans
-    \\    printf '%s\n' "$ans" >> "$LOG/stdin.jsonl"
-    \\    case "$ans" in *'"optionId":"opt-once"'*) OUT=allowed ;; *) OUT=refused ;; esac
-    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed"}}}'
-    \\    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"after tool %s"}}}}\n' "$OUT"
-    \\    printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}' ;;
-    \\  *'"method":"session/prompt"'*PROMPT_HANG*)
-    \\    sleep 300 </dev/null >/dev/null 2>&1 &
-    \\    echo $! > "$LOG/grandchild.pid" ;;
-    \\  *'"method":"session/prompt"'*PROMPT_TWO*)
-    \\    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fake1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second answer"}}}}'
-    \\    printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}' ;;
-    \\  esac
-    \\done
-    \\
-;
+const fake_opencode = @embedFile("mock_opencode2.py");
 
 fn rpc(a: std.mem.Allocator, d: *Daemon, method: []const u8, params: []const u8) ![]u8 {
     const res = try d.dispatchRpc(method, "", params, false);
@@ -197,8 +154,8 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
         defer parsed.deinit();
         const info = parsed.value.object.get("opencode") orelse return error.OpenCodeMissingFromProbe;
         try std.testing.expect(info.object.get("Available").?.bool);
-        try std.testing.expectEqualStrings("OpenCode", info.object.get("Name").?.string);
-        try std.testing.expect(std.mem.indexOf(u8, info.object.get("Version").?.string, "9.8.7") != null);
+        try std.testing.expectEqualStrings("OpenCode 2", info.object.get("Name").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, info.object.get("Version").?.string, "2.5.1") != null);
         try std.testing.expectEqualStrings(exe, info.object.get("Path").?.string);
         // The model list comes from `opencode models`.
         const models = info.object.get("Models").?.array.items;
@@ -236,7 +193,7 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
         }
         const j = try runJsonAlloc(a, d, r1.value.ID);
         defer a.free(j);
-        const sl = try readLogAlloc(a, log_dir, "stdin.jsonl");
+        const sl = try readLogAlloc(a, log_dir, "requests.jsonl");
         defer a.free(sl);
         const tl = blk2: {
             d.actor_mu.lockUncancelable(io);
@@ -249,6 +206,11 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     };
     defer a.free(approval_id);
     {
+        // A cancellation polling interval must not resolve a human approval.
+        sleepMs(320);
+        const still_pending = try pendingApprovalIdAlloc(a, d, r1.value.ID) orelse return error.ApprovalResolvedEarly;
+        defer a.free(still_pending);
+        try std.testing.expectEqualStrings(approval_id, still_pending);
         const dec_p = try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"accept\"}}", .{approval_id});
         defer a.free(dec_p);
         const body = try rpc(a, d, "approval.decide", dec_p);
@@ -322,48 +284,22 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
                 return error.ProfileEnvMissing;
             }
         }
-        // The user's sign-in is linked into the profile.
+        // V2 must not link the old auth file.
         const link = try std.fs.path.join(a, &.{ profile, "data", "opencode", "auth.json" });
         defer a.free(link);
-        _ = try std.Io.Dir.cwd().statFile(io, link, .{});
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, link, .{}));
     }
 
-    // 4. session/new carries the three Kephal MCP servers, and the permission answer selected allow_once.
-    const stdin_log = try readLogAlloc(a, log_dir, "stdin.jsonl");
-    defer a.free(stdin_log);
-    {
-        var it = std.mem.splitScalar(u8, stdin_log, '\n');
-        var seen_new = false;
-        while (it.next()) |line| {
-            if (std.mem.indexOf(u8, line, "\"method\":\"session/new\"") == null) continue;
-            seen_new = true;
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
-            defer parsed.deinit();
-            const params = parsed.value.object.get("params").?.object;
-            try std.testing.expectEqualStrings(proj_dir, params.get("cwd").?.string);
-            const servers = params.get("mcpServers").?.array.items;
-            try std.testing.expectEqual(@as(usize, 3), servers.len);
-            const names = [_][]const u8{ "kephal", "kephal_browser", "kephal_computer" };
-            const cmds = [_][]const u8{ "mcp", "browser-mcp", "computer-mcp" };
-            for (servers, names, cmds) |s, n, c| {
-                try std.testing.expectEqualStrings(n, s.object.get("name").?.string);
-                try std.testing.expectEqualStrings(self_exe, s.object.get("command").?.string);
-                const args = s.object.get("args").?.array.items;
-                try std.testing.expectEqualStrings(c, args[0].string);
-                try std.testing.expect(std.mem.indexOf(u8, line, tid) != null);
-                const env = s.object.get("env").?.array.items;
-                try std.testing.expectEqualStrings("KEPHAL_WORKSPACE_TOKEN", env[0].object.get("name").?.string);
-                try std.testing.expect(env[0].object.get("value").?.string.len >= 40);
-            }
-        }
-        try std.testing.expect(seen_new);
-        try std.testing.expect(std.mem.indexOf(u8, stdin_log, "\"optionId\":\"opt-once\"") != null);
-        // Per-session model and reasoning level, sent before the prompt.
-        const model_at = std.mem.indexOf(u8, stdin_log, "\"configId\":\"model\",\"value\":\"fake/model-b\"") orelse return error.ModelNotSent;
-        const effort_at = std.mem.indexOf(u8, stdin_log, "\"configId\":\"effort\",\"value\":\"high\"") orelse return error.EffortNotSent;
-        const prompt_at = std.mem.indexOf(u8, stdin_log, "PROMPT_ONE") orelse return error.PromptNotSent;
-        try std.testing.expect(model_at < effort_at and effort_at < prompt_at);
+    // 4. Validate the native routes, bridge environment and permission response.
+    const log = try readLogAlloc(a, log_dir, "requests.jsonl");
+    defer a.free(log);
+    try std.testing.expectEqual(@as(usize, 3), countOf(log, "/api/experimental/mcp/"));
+    for ([_][]const u8{ "kephal", "kephal_browser", "kephal_computer", self_exe, tid, "KEPHAL_WORKSPACE_TOKEN", "\"decision\":\"once\"" }) |value| {
+        try std.testing.expect(std.mem.indexOf(u8, log, value) != null);
     }
+    const model_at = std.mem.indexOf(u8, log, "/api/session/ses_fake1/model") orelse return error.ModelMissing;
+    const prompt_at = std.mem.indexOf(u8, log, "/api/session/ses_fake1/prompt") orelse return error.PromptMissing;
+    try std.testing.expect(model_at < prompt_at);
 
     // 5. Turn two resumes the bound session and does not open a new one.
     try tmp.dir.writeFile(io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\nfake" });
@@ -377,13 +313,12 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     defer r2.deinit();
     try waitRunState(a, d, r2.value.ID, "completed");
     {
-        const log2 = try readLogAlloc(a, log_dir, "stdin.jsonl");
+        const log2 = try readLogAlloc(a, log_dir, "requests.jsonl");
         defer a.free(log2);
-        try std.testing.expectEqual(@as(usize, 1), countOf(log2, "\"method\":\"session/new\""));
-        try std.testing.expectEqual(@as(usize, 1), countOf(log2, "\"method\":\"session/resume\",\"params\":{\"sessionId\":\"ses_fake1\""));
-        try std.testing.expectEqual(@as(usize, 2), countOf(log2, "\"sessionId\":\"ses_fake1\",\"prompt\""));
-        // The image attachment travels as an ACP image content block.
-        try std.testing.expect(std.mem.indexOf(u8, log2, "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgpmYWtl\"}") != null);
+        try std.testing.expectEqual(@as(usize, 1), countOf(log2, "\"POST\",\"/api/session\""));
+        try std.testing.expectEqual(@as(usize, 1), countOf(log2, "\"GET\",\"/api/session/ses_fake1\""));
+        try std.testing.expectEqual(@as(usize, 2), countOf(log2, "/api/session/ses_fake1/prompt"));
+        try std.testing.expect(std.mem.indexOf(u8, log2, "shot.png") != null);
         const tl = blk: {
             d.actor_mu.lockUncancelable(io);
             defer d.actor_mu.unlock(io);
@@ -402,7 +337,7 @@ test "OpenCode runtime: probe, streamed turn with approval, profile env, MCP ser
     defer a.free(r3_body);
     const r3 = try shared.protocol.parse(shared.protocol.Run, a, r3_body);
     defer r3.deinit();
-    try waitLogContains(a, log_dir, "stdin.jsonl", "PROMPT_HANG");
+    try waitLogContains(a, log_dir, "requests.jsonl", "PROMPT_HANG");
     const pid_txt = try readLogAlloc(a, log_dir, "pid");
     defer a.free(pid_txt);
     const proc_path = try std.fmt.allocPrint(a, "/proc/{s}", .{std.mem.trim(u8, pid_txt, " \n")});

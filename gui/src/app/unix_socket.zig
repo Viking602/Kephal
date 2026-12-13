@@ -46,29 +46,62 @@ fn perform(io: std.Io, a: Allocator, path: []const u8, bytes: []const u8, peer_p
     return reply;
 }
 
-pub const Stop = std.atomic.Value(bool);
-fn timer(io: std.Io, timeout: u32, stop: ?*const Stop) anyerror!void {
-    const end = std.Io.Clock.awake.now(io).toMilliseconds() + timeout;
-    while (true) {
-        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
-        const left = end - std.Io.Clock.awake.now(io).toMilliseconds();
-        if (left <= 0) return error.Timeout;
-        try io.sleep(.fromMilliseconds(if (stop == null) left else @min(left, 50)), .awake);
+pub const Stop = struct {
+    event: std.Io.Event = .unset,
+
+    pub fn init() !Stop {
+        return .{};
     }
+    pub fn set(self: *Stop, io: std.Io) void {
+        self.event.set(io);
+    }
+    pub fn isSet(self: *const Stop) bool {
+        return self.event.isSet();
+    }
+    pub fn deinit(_: *Stop) void {}
+};
+
+fn timer(io: std.Io, timeout: u32, stop: ?*Stop) anyerror!void {
+    if (stop) |flag| {
+        try flag.event.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(timeout), .clock = .awake } });
+        return error.Canceled;
+    }
+    try io.sleep(.fromMilliseconds(timeout), .awake);
+    return error.Timeout;
 }
 
-fn watchStop(io: std.Io, stop: ?*const Stop) anyerror!void {
-    while (true) {
-        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
-        try io.sleep(.fromMilliseconds(50), .awake);
-    }
+fn watchStop(io: std.Io, stop: *Stop) anyerror!void {
+    try stop.event.wait(io);
+    return error.Canceled;
 }
 
-pub fn exchange(io: std.Io, a: Allocator, dir: []const u8, bytes: []const u8, timeout: u32, stop: ?*const Stop) ![]u8 {
+test "socket deadlines, parked timers and stream watches distinguish timeout from stop" {
+    const io = std.testing.io;
+    var stop = try Stop.init();
+    defer stop.deinit();
+    try std.testing.expectError(error.Timeout, timer(io, 10, &stop));
+    try std.testing.expect(!stop.isSet());
+    const Waiter = struct {
+        fn run(flag: *Stop, canceled: *bool) void {
+            timer(std.testing.io, 2000, flag) catch |err| {
+                canceled.* = err == error.Canceled;
+            };
+        }
+    };
+    var canceled = false;
+    const th = try std.Thread.spawn(.{}, Waiter.run, .{ &stop, &canceled });
+    io.sleep(.fromMilliseconds(15), .awake) catch {};
+    stop.set(io);
+    th.join();
+    try std.testing.expect(canceled);
+    try std.testing.expectError(error.Canceled, watchStop(io, &stop));
+}
+
+pub fn exchange(io: std.Io, a: Allocator, dir: []const u8, bytes: []const u8, timeout: u32, stop: ?*Stop) ![]u8 {
     return exchangeFrames(io, a, dir, bytes, timeout, stop, null, {}, null);
 }
 
-pub fn exchangeFrames(io: std.Io, a: Allocator, dir: []const u8, bytes: []const u8, timeout: u32, stop: ?*const Stop, peer_pid: ?*?u32, context: anytype, comptime receive: anytype) ![]u8 {
+pub fn exchangeFrames(io: std.Io, a: Allocator, dir: []const u8, bytes: []const u8, timeout: u32, stop: ?*Stop, peer_pid: ?*?u32, context: anytype, comptime receive: anytype) ![]u8 {
     const uid = if (builtin.os.tag == .linux) std.os.linux.getuid() else std.c.getuid();
     const path = try socketPath(a, uid, dir);
     defer a.free(path);
@@ -98,7 +131,7 @@ pub fn exchangeFrames(io: std.Io, a: Allocator, dir: []const u8, bytes: []const 
         var select = std.Io.Select(Outcome).init(io, &buffer);
         defer while (select.cancel()) |_| {};
         try select.concurrent(.stream, Runner.run, .{ io, a, path, bytes, peer_pid, context });
-        if (stop != null) try select.concurrent(.watcher, watchStop, .{ io, stop });
+        if (stop) |flag| try select.concurrent(.watcher, watchStop, .{ io, flag });
         switch (try select.await()) {
             .stream => |res| {
                 try res;

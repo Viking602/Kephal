@@ -631,14 +631,14 @@ pub fn waitReady(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i64, no
     }
 }
 
-/// Waits until no daemon answers ping on data_dir. Returns false at the deadline.
+/// Wait until the old daemon stops responding and relinquishes ownership.
 pub fn waitGone(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i64) bool {
     const deadline = nowMs() + timeout_ms;
     while (true) {
         var raw: ?[]u8 = null;
         const alive = ping(a, data_dir, &raw) != null;
         if (raw) |r| a.free(r);
-        if (!alive) return true;
+        if (!alive and shared.transport_unix.instanceLockReleased(a, data_dir)) return true;
         if (nowMs() >= deadline) return false;
         sleepMs(50);
     }
@@ -772,4 +772,3 @@ test "args.parse: value, bool, inline, global and positional arguments" {
     try std.testing.expectError(error.Usage, parse(&c, go, &.{"--limit"}));
     try std.testing.expectEqualStrings("--limit requires a positive integer\n", err.written());
 }
-

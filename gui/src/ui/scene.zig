@@ -1182,11 +1182,16 @@ pub const Scene = struct {
             // stage slide, chat reveal, sheet enter) so GPU shaders skip the 4-loop 16x
             // supersampled localCoverage path and use fast_ui / fast_grad / transparentCenter,
             // while preserving transform0/transform1 on recorded Scene.items.
+            // Only lower thin fills translated by a UI pose. Explicit local
+            // geometry (class 1), e.g. diagram strokes, needs supersampling
+            // even when a particular segment happens to be horizontal.
+            const simple_fill = it.classes != 1 and i.params[0] == 0 and i.params[1] == 0 and i.border[3] == 0 and
+                (i.params[2] == 0 or i.params[2] == 4);
             if (b.effect_id == 0 and i.transform0[3] != 0 and
                 i.transform0[0] == 1 and i.transform0[1] == 0 and
                 i.transform1[0] == 0 and i.transform1[1] == 1 and
                 i.transform2[0] == 0 and i.transform2[1] == 0 and i.transform2[2] == 0 and
-                i.rect[2] >= 2 and i.rect[3] >= 2)
+                (simple_fill or (i.rect[2] >= 2 and i.rect[3] >= 2)))
             {
                 const tx = i.transform0[2];
                 const ty = i.transform1[2];
@@ -1659,6 +1664,10 @@ test "rectangular clip chains use scissors and uniform opaque backgrounds need n
 }
 
 fn expectWholePixels(s: *Scene, r: *R, reference: *R) !void {
+    return compareWholePixels(s, r, reference, null);
+}
+
+fn compareWholePixels(s: *Scene, r: *R, reference: *R, comptime lens: ?[4]usize) !void {
     const stride = @as(usize, s.width) * 4;
     const pixels = try std.testing.allocator.alloc(u8, stride * s.height);
     defer std.testing.allocator.free(pixels);
@@ -1668,7 +1677,29 @@ fn expectWholePixels(s: *Scene, r: *R, reference: *R) !void {
     try reference.begin();
     try s.renderWhole(reference, false);
     try reference.readback(expected, stride);
+    if (lens != null and @import("builtin").os.tag == .macos)
+        return expectGlassPixels(expected, pixels, stride, lens.?);
     try std.testing.expectEqualSlices(u8, expected, pixels);
+}
+
+/// MoltenVK and D3D11 can round a filtered glass sample one level apart
+/// between cached and whole draws. Require exact alpha and exact pixels
+/// outside the lens, and limit rounding to 0.1% of all frame channels.
+pub fn expectGlassPixels(expected: []const u8, pixels: []const u8, stride: usize, lens: [4]usize) !void {
+    try std.testing.expectEqual(expected.len, pixels.len);
+    var rounded: usize = 0;
+    for (expected, pixels, 0..) |want, got, i| {
+        if (want == got) continue;
+        const x = i % stride / 4;
+        const y = i / stride;
+        const inside = x >= lens[0] and x < lens[0] + lens[2] and y >= lens[1] and y < lens[1] + lens[3];
+        if (!inside or i % 4 == 3 or @abs(@as(i16, want) - got) > 1) {
+            std.debug.print("Unexpected pixel at ({d}, {d}), channel {d}\n", .{ x, y, i % 4 });
+            return std.testing.expectEqual(want, got);
+        }
+        rounded += 1;
+    }
+    try std.testing.expect(rounded <= pixels.len / 1000);
 }
 
 test "foreground restores translucent pixels in place across disjoint changes and empty lists" {
@@ -1758,6 +1789,38 @@ test "translated rounded content skips intermediate masks only inside opaque anc
         if (j == 0) try std.testing.expectEqual(0, r.resources.canvases.count());
         try expectWholePixels(&s, r, reference);
     }
+}
+
+test "translated hairlines move their fill and gradient together while strokes keep local coverage" {
+    const a = std.testing.allocator;
+    const r = try R.open(null, 128, 64, 1);
+    defer r.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var s = Scene.init(a, 128, 64, @splat(0));
+    defer s.deinit();
+    try s.box(.{ 4, 6, 1, 35 }, 0, @splat(1));
+    try s.gradient(.{ 8, 12, 90, 0.75 }, 0.375, false, .{ 8, 12, 98, 12 }, &.{
+        .{ .at = 0, .color = .{ 1, 0, 0, 1 } },
+        .{ .at = 1, .color = .{ 0, 0, 1, 1 } },
+    });
+    try s.border(.{ 8, 24, 90, 1 }, 0, @splat(0), @splat(1), @splat(0.5), true);
+    s.applyPoseAndOpacity(0, 0, 0.25, 3.5, 1, 1, 0, 0, 0.75);
+    try s.box(.{ -0.7, -0.7, 90, 1.4 }, 0.7, @splat(1));
+    s.transformLast(.{ 1, 0, 8 }, .{ 0, 1, 42 });
+    const list = try s.compile(r, arena.allocator(), s.items.items, true, null);
+    try std.testing.expectEqual(4, list.instance_count);
+    const inst: [*]align(1) const vk.Instance = @ptrCast(list.instances.?);
+    try std.testing.expectEqual(Rect{ 4.25, 9.5, 1, 35 }, inst[0].rect);
+    try std.testing.expectEqual(Rect{ 8.25, 15.5, 90, 0.75 }, inst[1].rect);
+    try std.testing.expectEqual(Vec4{ 8.25, 15.5, 98.25, 15.5 }, inst[1].grad);
+    for (inst[0..2]) |i| {
+        try std.testing.expectEqual(0, i.transform0[3]);
+        try std.testing.expectEqual(0.75, i.params[3]);
+    }
+    try std.testing.expect(inst[2].transform0[3] != 0);
+    try std.testing.expect(inst[3].transform0[3] != 0);
+    try std.testing.expect(s.items.items[1].i.transform0[3] != 0);
 }
 
 test "fractional translation preserves rounded clips, shadows, dashed outlines and opacity" {
@@ -1884,7 +1947,8 @@ test "a moving menu blurs its underlay once, refreshing only when pixels behind 
         } else {
             try std.testing.expectEqual(@as(u32, 0), r.stats.blur_passes);
         }
-        try expectWholePixels(&s, r, reference);
+        // Include the menu's six-pixel travel envelope.
+        try compareWholePixels(&s, r, reference, .{ 128, 36, 170, 239 });
     }
 }
 
@@ -2006,16 +2070,16 @@ fn checkComposerFrame(w: u32, h: u32) !void {
         const value = number((i + 1) % 2);
         s.items.items[0].i.color[1] = value;
         s.items.items[4].i.color[0] = value;
+        const timer = vk.FrameTimer.start();
         try std.testing.expectEqual(Mode.hit, try s.render(r, &c, false));
         try std.testing.expectEqual(0, r.stats.blur_passes);
-        const elapsed = r.gpuTime(true);
-        try std.testing.expect(elapsed > 0);
+        const elapsed = try timer.finish(r);
         if (i >= 8) times[i - 8] = elapsed;
     }
     std.mem.sort(u64, &times, {}, std.sort.asc(u64));
     try expectWholePixels(&s, r, reference);
-    std.debug.print("{s} | {d}x{d} cached Composer, two disjoint animations | median of {d}: {d} ns | {d}/{d} BGRA bytes\n", .{
-        std.mem.sliceTo(&r.stats.adapter_name, 0), w, h, times.len, times[times.len / 2], w * h * 4, w * h * 4,
+    std.debug.print("{s} | {d}x{d} cached Composer, two disjoint animations | {s} median of {d}: {d} ns | {d}/{d} BGRA bytes\n", .{
+        std.mem.sliceTo(&r.stats.adapter_name, 0), w, h, vk.FrameTimer.source, times.len, times[times.len / 2], w * h * 4, w * h * 4,
     });
     try std.testing.expectEqual(0, r.copy_regions.items.len);
     try std.testing.expectEqual(2, r.damage.items.len);

@@ -319,6 +319,7 @@ fn artifactPublish(ctx: *const rpc.Ctx) ![]u8 {
     try reply.endObject(a);
     try st.insertPublishedArtifact(p.value.ThreadID, name, revision, &artifact_id, reply.bytes());
     _ = st.emitEvent("ArtifactPublished", "tool", p.value.ThreadID, run_id, 0, null) catch {};
+    ctx.daemon.event_cv.broadcast(io());
     return reply.buf.toOwnedSlice(a);
 }
 

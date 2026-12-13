@@ -330,7 +330,6 @@ pub const Desktop = struct {
         d.store.result_context = d;
         d.pane.sink = .{ .context = d, .dispatch = workspaceSink };
         d.pane.files.refresh_changes = refreshChanges;
-        d.pane.git.refresh_issue = refreshIssue;
         d.pane.git.reopen_issue = reopenIssue;
         d.pane.browser.remember_media = rememberMedia;
         d.studio.action_context = d;
@@ -357,10 +356,6 @@ pub const Desktop = struct {
             d.pane.files.refreshing = false;
             d.notice(@errorName(err));
         };
-    }
-    fn refreshIssue(ptr: ?*anyopaque, number: i64) void {
-        const d: *Desktop = @ptrCast(@alignCast(ptr.?));
-        d.rpc("github.issue.detail", .{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread, .Number = number }) catch |err| d.notice(@errorName(err));
     }
     fn reopenIssue(ptr: ?*anyopaque, number: i64) void {
         workspaceSink(ptr, .{ .github_reopen_issue = number });
@@ -576,7 +571,17 @@ pub const Desktop = struct {
         try data.drainTerminal(d);
     }
     pub fn rpc(d: *Desktop, method: Str, value: anytype) !void {
-        _ = try d.submit(method, value);
+        const ticket = d.submit(method, value) catch |err| {
+            if (data.gitHubLoad(d, method)) |load| {
+                load.* = .{ .status = .failed };
+                d.c.requestFrame();
+            }
+            return err;
+        };
+        if (data.gitHubLoad(d, method)) |load| {
+            load.* = .{ .ticket = ticket, .status = .loading, .started = d.c.now, .filter = d.pane.git.hub_state };
+            d.c.requestFrame();
+        }
         if (wb.same(method, "providers.quotas")) data.quotaSubmitted(d);
     }
     pub fn submit(d: *Desktop, method: Str, value: anytype) !u64 {
@@ -587,7 +592,7 @@ pub const Desktop = struct {
         var id: [64]u8 = undefined;
         d.request_id += 1;
         const cmd = try std.fmt.bufPrint(&id, "{s}-{d}", .{ d.attachment, d.request_id });
-        return q.submit(method, cmd, json, 45000);
+        return q.submit(method, cmd, json, if (data.gitHubLoad(d, method) != null) 15000 else 45000);
     }
     pub fn projectName(d: *const Desktop, project_id: Str) Str {
         if (d.store.snapshot) |snap| {
@@ -1374,12 +1379,16 @@ pub const Desktop = struct {
         if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
         if (d.work.mode == .chat and !d.stageTerminal() and !d.overlay()) {
             const list = &d.work.timeline.list;
-            const at_top = d.store.has_older and !list.following_bottom and list.scroll_y < 1;
-            if (at_top and d.worker != null) {
+            const reading_history = d.store.has_older and !list.following_bottom;
+            const at_top = reading_history and list.scroll_y < 1;
+            // Fetch during the last viewport of upward input. A stationary
+            // reader must not trigger a cascade of pages after a prepend.
+            const near_top = reading_history and @min(list.scroll_y, list.target_y) <= list.viewport_h;
+            if (near_top and d.worker != null and !d.store.loading_older) {
                 const scroll_up = for (c.events.items) |ev| {
                     if (ev.target == wb.id("chat.list") and ev.input == .scroll and ev.input.scroll.dy < 0) break true;
                 } else false;
-                if (!d.history_at_top or scroll_up) d.loadOlderHistory() catch |err| d.notice(@errorName(err));
+                if ((at_top and !d.history_at_top) or scroll_up) d.loadOlderHistory() catch |err| d.notice(@errorName(err));
             }
             d.history_at_top = at_top;
         }
@@ -1391,7 +1400,6 @@ pub const Desktop = struct {
         if (d.pane.tab == .terminal) d.pane.terminal.hide_header = false;
         if (!d.work.drawer_rect.isEmpty()) try d.paintSurface(d.work.drawer_rect, d.work.stage_rect, .git_log);
         const old_tab = d.pane.tab;
-        const old_item = d.pane.git.selected_item;
         if (!d.work.workspace_rect.isEmpty()) {
             try d.paintSurface(d.work.workspace_rect.inset(.all(1)), d.work.workspace_rect, .workspace);
             try d.splitter();
@@ -1453,10 +1461,6 @@ pub const Desktop = struct {
             d.store.refresh_snapshot = true;
             d.ensure(.recover) catch |err| d.notice(@errorName(err));
         }
-        if (!std.meta.eql(old_item, d.pane.git.selected_item)) if (d.pane.git.selected_item) |item| {
-            // PR clicks already emit .github_select_pr; only trigger detail fetch for Issues here.
-            if (item.kind == .issues) data.gitHubDetail(d, item) catch |err| d.notice(@errorName(err));
-        };
         if (workspace_navigation) {
             if (d.pane.tab == .terminal) {
                 d.storeSurface(.desktop);

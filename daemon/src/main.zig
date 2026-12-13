@@ -228,6 +228,9 @@ pub fn main(init: std.process.Init) !void {
         const storage_bg = try @import("core/rpc/storage.zig").Background.start(a, d);
         defer storage_bg.stop(a);
         if (exit_with_parent) try cli.args.exitWithParent(data_dir);
+        var reaper: @import("runtime/warm_pool.zig").IdleReaper = .{};
+        try reaper.start();
+        defer reaper.stop();
         try d.serve(&listener);
         return;
     }
@@ -320,6 +323,11 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
         const res = try d.dispatchRpc(method, "", "{}", false);
         defer res.deinit(a);
         try std.testing.expect(res.body.len >= 2);
+    }
+    // Exercise the actual dispatch path without depending on a gh login or network.
+    for ([_][]const u8{ "github.issue.detail", "github.pr.detail" }) |method| {
+        try std.testing.expectError(error.InvalidNumber, d.dispatchRpc(method, "", "{}", false));
+        try std.testing.expectError(error.WorkspaceNotFound, d.dispatchRpc(method, "", "{\"Number\":17}", true));
     }
     for ([_][]const u8{ "extensions.plugin.invoke", "extensions.plugin.create_script", "extensions.plugin.badges", "extensions.plugin.logs" }) |method| {
         try std.testing.expectError(error.PluginsRemoved, d.dispatchRpc(method, "", "{}", false));

@@ -25,6 +25,18 @@ pub const HubTab = enum { pull_requests, issues, checks };
 pub const HubStateFilter = enum { open, closed, merged, all };
 pub const PRDetailTab = enum { conversation, checks, files };
 pub const ItemKey = struct { kind: HubTab, number: i64 };
+pub const HubLoad = struct {
+    ticket: u64 = 0,
+    status: enum { idle, loading, ready, failed } = .idle,
+    started: f64 = 0,
+    completed: ?f64 = null,
+    filter: HubStateFilter = .all,
+
+    pub fn fresh(self: HubLoad, now: f64, filter: HubStateFilter) bool {
+        const end = self.completed orelse return false;
+        return self.status == .ready and self.filter == filter and now >= end and now - end < 20;
+    }
+};
 
 pub const Status = enum {
     open,
@@ -56,7 +68,29 @@ pub const Status = enum {
     }
 };
 
-pub const Comment = struct { author: str, body: str };
+pub const Comment = struct { author: str, body: str, created_at: str = "" };
+pub const RelatedPR = struct {
+    Number: i64,
+    Title: str,
+    Author: str = "",
+    Body: str = "",
+    HeadRef: str = "",
+    BaseRef: str = "",
+    Additions: i64 = 0,
+    Deletions: i64 = 0,
+    ChangedFiles: i64 = 0,
+    URL: str,
+    State: str,
+    IsDraft: bool = false,
+    Repository: str = "",
+    Local: bool = false,
+
+    fn status(pr: RelatedPR) Status {
+        if (std.ascii.eqlIgnoreCase(pr.State, "merged")) return .merged;
+        if (std.ascii.eqlIgnoreCase(pr.State, "closed")) return .closed;
+        return if (pr.IsDraft) .draft else .open;
+    }
+};
 pub const Item = struct {
     number: i64,
     title: str,
@@ -64,12 +98,18 @@ pub const Item = struct {
     author: str = "",
     url: str = "",
     updated_at: str = "",
+    // Owned by the list, independent of detail refreshes and their arena.
+    list_body: str = "",
     body: str = "",
     comments: []const Comment = &.{},
+    related: ?[]const RelatedPR = null,
+    loaded_at: ?f64 = null,
+    detail_stale: bool = false,
     head_ref: str = "",
     base_ref: str = "",
     additions: i64 = 0,
     deletions: i64 = 0,
+    changed_files: i64 = 0,
     comments_count: i64 = 0,
     review_decision: str = "",
     check_summary: str = "",
@@ -482,8 +522,13 @@ pub const ids = struct {
     pub const restore_file = id("log.restore_file");
     // New GitHub Workflow IDs
     pub const hub_state = id("hub.state");
+    pub const hub_loading = id("hub.loading");
+    pub const hub_retry = id("hub.retry");
     pub const hub_search = id("hub.search");
     pub const hub_refresh = id("hub.refresh");
+    pub const related = id("issue.related");
+    pub const jump_related = id("issue.jump-related");
+    pub const detail_scroll = id("hub.pr_detail.scroll");
     pub const new_pr = id("hub.new_pr");
     pub const pr_title = id("hub.create.title");
     pub const pr_base = id("hub.create.base");
@@ -553,7 +598,6 @@ fn opLabel(lang: ws.Language, op: ws.GitOpKind) str {
 pub const Avatar = struct { login: str, texture: u64, width: u32, height: u32, revision: u64 = 0 };
 pub const State = struct {
     /// Receives the action sink context and the selected issue number.
-    refresh_issue: ?*const fn (?*anyopaque, i64) void = null,
     reopen_issue: ?*const fn (?*anyopaque, i64) void = null,
     language: ws.Language = .en,
     allocator: std.mem.Allocator,
@@ -569,6 +613,13 @@ pub const State = struct {
     hub_state: HubStateFilter = .all,
     pr_detail_tab: PRDetailTab = .conversation,
     selected_item: ?ItemKey = null,
+    pr_list_load: HubLoad = .{},
+    issue_list_load: HubLoad = .{},
+    detail_load: HubLoad = .{},
+    parent_issue: ?struct { number: i64, offset: f32, height: f32, load: HubLoad } = null,
+    detail_height: f32 = 0,
+    related_offset: f32 = 0,
+    snippets: std.ArrayList(md_preview.Snippet) = .empty,
     selected_commit: ?u64 = null,
     commit_index: usize = 0,
     branch_open: bool = false,
@@ -665,6 +716,8 @@ pub const State = struct {
     }
 
     pub fn deinit(s: *State) void {
+        s.clearSnippets();
+        s.snippets.deinit(s.allocator);
         if (s.avatar_cache) |cache| cache.destroy(s.allocator);
         s.clearPendingOp();
         if (s.ctx_commit_hash) |h| s.allocator.free(h);
@@ -729,6 +782,25 @@ pub const State = struct {
         s.preview_ready = true;
         s.preview_file = 0;
         return true;
+    }
+
+    fn paintOffset(s: *const State, c: *C) f32 {
+        return @round(s.detail_offset * c.scale) / c.scale;
+    }
+
+    pub fn clearSnippets(s: *State) void {
+        for (s.snippets.items) |*entry| entry.deinit();
+        s.snippets.clearRetainingCapacity();
+    }
+
+    fn snippet(s: *State, c: *C, index: usize, area: Rect, top: f32, source: str) !f32 {
+        if (source.len == 0) return 0;
+        while (index >= s.snippets.items.len) try s.snippets.append(s.allocator, .{ .cache = .init(s.allocator) });
+        return s.snippets.items[index].paint(c, area, top, source, s.language);
+    }
+
+    pub fn listLoad(s: *State, kind: HubTab) *HubLoad {
+        return if (kind == .issues) &s.issue_list_load else &s.pr_list_load;
     }
 
     fn items(s: *const State) []const Item {
@@ -2044,9 +2116,13 @@ fn hubRow(c: *C, index: usize, r: Rect) !void {
     const hit = try c.control(itemId(key), r, true);
     if (hit.clicked) {
         s.selected_item = key;
+        s.parent_issue = null;
+        s.detail_height = 0;
         s.detail_offset = 0;
         s.pr_detail_tab = .conversation;
-        if (key.kind == .pull_requests) data.sink.emit(.{ .github_select_pr = item.number });
+        s.detail_load = .{};
+        const fresh = if (item.loaded_at) |time| !item.detail_stale and c.now >= time and c.now - time < 20 else false;
+        if (fresh) s.detail_load.status = .ready else if (key.kind != .checks) data.sink.emit(.{ .github_detail = key });
         c.requestFrame();
     }
     const selected = if (s.selected_item) |k| std.meta.eql(k, key) else false;
@@ -2134,22 +2210,20 @@ fn hubRow(c: *C, index: usize, r: Rect) !void {
     try c.box(rect(r.x + 10, r.bottom() - 1, @max(0, r.w - 20), 1), 0, ui.theme.withAlpha(p.border_subtle, 0.55));
 }
 
-fn checkIsFail(ch: protocol.GitHubCheck) bool {
-    return std.ascii.eqlIgnoreCase(ch.Conclusion, "FAILURE") or
+pub fn checkStatus(ch: protocol.GitHubCheck) Status {
+    if (std.ascii.eqlIgnoreCase(ch.Conclusion, "FAILURE") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "TIMED_OUT") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "ACTION_REQUIRED") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "CANCELLED") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "STARTUP_FAILURE") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "STALE") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "ERROR") or
-        std.ascii.eqlIgnoreCase(ch.Status, "failed");
-}
-
-fn checkIsPass(ch: protocol.GitHubCheck) bool {
-    return std.ascii.eqlIgnoreCase(ch.Conclusion, "SUCCESS") or
+        std.ascii.eqlIgnoreCase(ch.Status, "failed")) return .failed;
+    if (std.ascii.eqlIgnoreCase(ch.Conclusion, "SUCCESS") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "NEUTRAL") or
         std.ascii.eqlIgnoreCase(ch.Conclusion, "SKIPPED") or
-        std.ascii.eqlIgnoreCase(ch.Status, "passed");
+        std.ascii.eqlIgnoreCase(ch.Status, "passed")) return .passed;
+    return .running;
 }
 
 fn paintCreatePRForm(c: *C, r: Rect, s: *State, sink: Sink) !void {
@@ -2200,43 +2274,54 @@ fn paintCreatePRForm(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
 }
 
+fn discussionLabel(c: *C, area: Rect, y: f32, name: str, count: ?usize) !f32 {
+    if (y + 45 >= area.y and y <= area.bottom()) {
+        try c.box(rect(area.x, y + 5, area.w, 1), 0, c.palette.border);
+        const label = if (count) |n| try std.fmt.allocPrint(c.temp(), "{s}  ·  {d}", .{ name, n }) else name;
+        try c.labelWeight(rect(area.x, y + 13, area.w, 24), label, 13, .semibold, c.palette.text, false);
+    }
+    return y + 44;
+}
+
+fn commentEntry(c: *C, s: *State, area: Rect, y: f32, index: usize, author: str, body: str, date: str, review: str) !f32 {
+    const x = area.x + 34;
+    const width = @max(0, area.w - 34);
+    if (y + 27 >= area.y and y <= area.bottom()) {
+        try paintAvatarPill(c, s, area.x, y, 24, author);
+        const name = if (author.len > 0) author else tr(s.language, "Deleted user", "已注销用户");
+        const show_date = date.len >= 10 and area.w > 300 and review.len == 0;
+        const tail: f32 = if (review.len > 0) @min(116, width * 0.49) else if (show_date) 80 else 0;
+        try c.labelWeight(rect(x, y, @max(0, width - tail), 24), name, 13, .semibold, c.palette.text, false);
+        if (review.len > 0) {
+            const approved = std.ascii.eqlIgnoreCase(review, "APPROVED");
+            const changes = std.ascii.eqlIgnoreCase(review, "CHANGES_REQUESTED");
+            const label = if (approved) tr(s.language, "Approved", "已批准") else if (changes) tr(s.language, "Changes requested", "要求修改") else tr(s.language, "Reviewed", "已审查");
+            try w.badge(c, rect(area.right() - tail, y + 2, tail, 20), label, if (approved) .success else if (changes) .danger else .neutral);
+        } else if (show_date) {
+            try c.label(rect(area.right() - tail, y, tail, 24), date[0..10], 11.5, c.palette.text_muted, true);
+        }
+    }
+    const text_h = try s.snippet(c, index, rect(x, area.y, width, area.h), y + 28, body);
+    return y + 38 + text_h;
+}
+
 fn paintPRConversation(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, sink: Sink) !f32 {
     const p = c.palette;
     const lang = s.language;
-    const start = area.y - s.detail_offset;
+    const start = area.y - s.paintOffset(c);
     var y = start;
-
     if (pr.Body.len > 0) {
-        y += try md_preview.paintSnippet(c, area, y, pr.Body, lang) + 6;
+        y += try s.snippet(c, 0, area, y, pr.Body) + 6;
+    } else if (s.detail_load.status != .loading) {
+        try c.label(rect(area.x, y, area.w, 28), tr(lang, "No description", "暂无描述"), 12.5, p.text_muted, false);
+        y += 34;
     }
-
-    // Reviews summary
     const reviews = pr.Reviews orelse &.{};
-    for (reviews) |rev| {
-        const rev_h: f32 = if (rev.Body.len > 0) 54 else 28;
-        if (y + rev_h >= area.y and y <= area.bottom()) {
-            try c.border(rect(area.x, y, area.w, rev_h), 8, p.surface, p.border_subtle, 1);
-            try paintAvatarPill(c, s, area.x + 8, y + 5, 18, rev.Author);
-            try c.labelWeight(rect(area.x + 32, y + 4, 120, 20), rev.Author, 12, .medium, p.text, false);
-            const tone: w.Tone = if (std.ascii.eqlIgnoreCase(rev.State, "APPROVED")) .success else if (std.ascii.eqlIgnoreCase(rev.State, "CHANGES_REQUESTED")) .danger else .neutral;
-            try w.badge(c, rect(area.right() - 124, y + 5, 116, 18), rev.State, tone);
-            if (rev.Body.len > 0) {
-                try c.label(rect(area.x + 10, y + 28, area.w - 20, 20), rev.Body, 12, p.text_muted, false);
-            }
-        }
-        y += rev_h + 6;
-    }
-
-    // Comments
     const comments = pr.Comments orelse &.{};
-    for (comments) |cm| {
-        if (y + 24 >= area.y and y <= area.bottom()) {
-            try paintAvatarPill(c, s, area.x, y + 2, 18, cm.Author);
-            try c.labelWeight(rect(area.x + 24, y, area.w - 24, 22), cm.Author, 12.5, .medium, p.text, false);
-        }
-        y += 24;
-        y += try md_preview.paintSnippet(c, rect(area.x + 6, area.y, area.w - 6, area.h), y, cm.Body, lang) + 8;
-    }
+    if (reviews.len + comments.len > 0)
+        y = try discussionLabel(c, area, y, if (reviews.len > 0) tr(lang, "Reviews and comments", "审查与评论") else tr(lang, "Comments", "评论"), reviews.len + comments.len);
+    for (reviews, 0..) |rev, i| y = try commentEntry(c, s, area, y, i + 1, rev.Author, rev.Body, "", rev.State);
+    for (comments, 0..) |cm, i| y = try commentEntry(c, s, area, y, reviews.len + i + 1, cm.Author, cm.Body, cm.CreatedAt, "");
 
     // Inline Review Threads with Diff Hunk, Reply & Resolve/Unresolve
     const threads = pr.ReviewThreads orelse &.{};
@@ -2297,7 +2382,7 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
     const p = c.palette;
     const lang = s.language;
     const checks = pr.Checks orelse &.{};
-    const start = area.y - s.detail_offset;
+    const start = area.y - s.paintOffset(c);
     var y = start;
     if (checks.len == 0) {
         try c.label(rect(area.x, area.y + 12, area.w, 26), tr(lang, "No CI checks reported", "暂无 CI 检查"), 13, p.text_muted, true);
@@ -2305,9 +2390,11 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
     }
     var fail_count: usize = 0;
     var pass_count: usize = 0;
-    for (checks) |ch| {
-        if (checkIsFail(ch)) fail_count += 1 else if (checkIsPass(ch)) pass_count += 1;
-    }
+    for (checks) |ch| switch (checkStatus(ch)) {
+        .failed => fail_count += 1,
+        .passed => pass_count += 1,
+        else => {},
+    };
     if (y + 30 >= area.y and y <= area.bottom()) {
         const sum_txt = try std.fmt.allocPrint(c.temp(), "{d} {s} · {d} {s}", .{
             pass_count,
@@ -2327,8 +2414,9 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
     for (checks, 0..) |ch, ci| {
         const key = std.hash.Wyhash.hash(id("pr.check"), ch.Name);
         const expanded = s.expanded_check == key;
-        const failed = checkIsFail(ch);
-        const passed = checkIsPass(ch);
+        const status = checkStatus(ch);
+        const failed = status == .failed;
+        const passed = status == .passed;
         const log_res = s.findCheckLog(ch);
         const log_h: f32 = if (expanded) 96 else 0;
         const card_h: f32 = 52 + log_h;
@@ -2384,7 +2472,7 @@ fn paintPRFilesTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, si
     const p = c.palette;
     const lang = s.language;
     const files = pr.Files orelse &.{};
-    const start = area.y - s.detail_offset;
+    const start = area.y - s.paintOffset(c);
     var y = start;
     if (files.len == 0) {
         try c.label(rect(area.x, area.y + 12, area.w, 26), tr(lang, "No files changed", "暂无文件变更"), 13, p.text_muted, true);
@@ -2418,267 +2506,140 @@ fn paintPRFilesTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, si
     return y - start;
 }
 
-fn legacyConversation(c: *C, region: Rect, s: *State, item: Item) !void {
-    if (region.isEmpty()) return;
-    const area = region.inset(.symmetric(10, 0));
-    const wheel_id = id("hub.conversation");
-    const prev = c.layer.wheel;
-    c.layer.wheel = wheel_id;
-    defer c.layer.wheel = prev;
-    try c.region(wheel_id, region, false, .default);
-    for (c.events.items) |ev| {
-        if (ev.target == wheel_id and ev.input == .scroll) s.detail_offset = @max(0, s.detail_offset + ev.input.scroll.dy);
+fn relatedRow(c: *C, s: *State, row: Rect, pr: RelatedPR, index: usize, issue: i64, sink: Sink) !void {
+    const p = c.palette;
+    const hit = try c.control(w.childId(ids.related, index), row, true);
+    const compact = row.w < 370;
+    const status = pr.status();
+    const ink = switch (status) {
+        .closed => p.danger,
+        .merged => p.accent2,
+        .draft => p.text_muted,
+        else => p.success,
+    };
+    try c.border(row, 8, if (hit.hovered) p.surface_hover else ui.theme.withAlpha(p.text, if (p.dark) 0.055 else 0.025), if (hit.focused and c.focus_visible) p.accent else p.border_subtle, 1);
+    try c.icon(.git_pr, rect(row.x + 10, row.y + (row.h - 16) / 2, 16, 16), ink);
+    const ref = try std.fmt.allocPrint(c.temp(), "{s}#{d}", .{ if (pr.Local) "" else pr.Repository, pr.Number });
+    const ref_w = @min(row.w * 0.42, (try c.text.measure(ref, .{ .px = 12 * c.scale, .weight = .medium }, 0)).width / c.scale + 6);
+    const badge_w: f32 = if (s.language == .zh_CN) 56 else 68;
+    const x = row.x + 34;
+    const end = row.right() - badge_w - 34;
+    try c.labelWeight(rect(x, row.y + 4, if (compact) @max(0, end - x) else ref_w, if (compact) 21 else row.h - 8), ref, 12, .medium, ink, false);
+    const tx = if (compact) x else x + ref_w + 3;
+    const title = rect(tx, if (compact) row.y + 26 else row.y, @max(0, (if (compact) row.right() - 8 else end) - tx), if (compact) 22 else row.h);
+    try c.labelWeight(title, pr.Title, 13, .medium, p.text, false);
+    try w.badge(c, rect(end + 4, if (compact) row.y + 5 else row.y + (row.h - 20) / 2, badge_w, 20), status.label(s.language), status.tone());
+    try c.icon(if (pr.Local) .chevron_right else .external_link, rect(row.right() - 23, if (compact) row.y + 8 else row.y + (row.h - 14) / 2, 14, 14), p.icon_muted);
+    if (hit.hovered) try w.tooltip(c, row, pr.Title);
+    if (!hit.clicked) return;
+    if (!pr.Local) {
+        if (std.mem.startsWith(u8, pr.URL, "https://")) try ui.platform.openUrl(s.allocator, pr.URL);
+        return;
     }
+    s.parent_issue = .{ .number = issue, .offset = s.detail_offset, .height = s.detail_height, .load = s.detail_load };
+    s.selected_item = .{ .kind = .pull_requests, .number = pr.Number };
+    s.pr_detail_tab = .conversation;
+    s.detail_load = .{};
+    s.issue_more = false;
+    sink.emit(.{ .github_detail = s.selected_item.? });
+    c.requestFrame();
+}
+
+fn paintIssueConversation(c: *C, area: Rect, s: *State, item: Item, sink: Sink) !f32 {
+    const start = area.y - s.paintOffset(c);
+    var y = start;
+    const body = if (item.loaded_at == null and item.body.len == 0) item.list_body else item.body;
+    if (body.len > 0) {
+        y += try s.snippet(c, 0, area, y, body) + 6;
+    } else if (s.detail_load.status == .ready) {
+        try c.label(rect(area.x, y, area.w, 28), tr(s.language, "No description", "暂无描述"), 12.5, c.palette.text_muted, false);
+        y += 34;
+    }
+    if (s.hub_tab == .issues and (item.loaded_at != null or s.detail_load.status == .ready)) {
+        const prs = item.related orelse &.{};
+        s.related_offset = y - start;
+        y = try discussionLabel(c, area, y, tr(s.language, "Linked pull requests", "关联 PR"), if (item.related != null) prs.len else null);
+        if (prs.len == 0) {
+            const txt = if (item.related != null) tr(s.language, "No linked pull requests", "暂无关联 PR") else tr(s.language, "Could not load linked PRs. Refresh to retry.", "关联 PR 加载失败，请刷新重试");
+            try c.label(rect(area.x, y, area.w, 22), txt, 12.5, c.palette.text_muted, false);
+            y += 34;
+        }
+        for (prs, 0..) |pr, i| {
+            const row = rect(area.x, y, area.w, if (area.w < 370) 54 else 40);
+            if (!row.intersect(area).isEmpty()) try relatedRow(c, s, row, pr, i, item.number, sink);
+            y += row.h + 6;
+        }
+    }
+    if (item.comments.len > 0) y = try discussionLabel(c, area, y, tr(s.language, "Comments", "评论"), item.comments.len);
+    for (item.comments, 0..) |comment, i| y = try commentEntry(c, s, area, y, i + 1, comment.author, comment.body, comment.created_at, "");
+    return y - start;
+}
+
+// The preview and final response share the same wheel target, clip and offset.
+// Clamp against the last measurement before painting, even for a wheel burst.
+fn detailViewport(c: *C, area: Rect, s: *State, item: Item, pr: ?protocol.GitHubPRDetail, sink: Sink) !void {
+    if (area.isEmpty()) return;
+    const prev = c.layer.wheel;
+    const prev_clip = c.layer.clip;
+    c.layer.wheel = ids.detail_scroll;
+    c.layer.clip = prev_clip.intersect(area);
+    defer {
+        c.layer.wheel = prev;
+        c.layer.clip = prev_clip;
+    }
+    try c.region(ids.detail_scroll, area, false, .default);
+    var delta: f32 = 0;
+    for (c.events.items) |ev| {
+        if (ev.target == ids.detail_scroll and ev.input == .scroll) delta += ev.input.scroll.dy;
+    }
+    if (s.detail_height > 0) s.detail_offset = std.math.clamp(s.detail_offset + delta, 0, @max(0, s.detail_height - area.h));
     try c.scene.pushClip(c.pixels(area), 0);
     defer c.scene.popClip() catch unreachable;
-    const start = area.y - s.detail_offset;
-    var y = start;
-    if (item.body.len > 0) y += try md_preview.paintSnippet(c, area, y, item.body, s.language) + 6;
-    for (item.comments) |comment| {
-        if (y + 22 >= area.y and y <= area.bottom()) {
-            try paintAvatarPill(c, s, area.x, y + 2, 16, comment.author);
-            try c.labelWeight(rect(area.x + 22, y, area.w - 22, 20), comment.author, 12, .medium, c.palette.text_muted, false);
-        }
-        y += 22;
-        y += try md_preview.paintSnippet(c, area, y, comment.body, s.language) + 6;
+    const parent = s.parent_issue != null;
+    const height = if (pr) |detail| switch (s.pr_detail_tab) {
+        .conversation => try paintPRConversation(c, area, s, detail, sink),
+        .checks => try paintPRChecksTab(c, area, s, detail, sink),
+        .files => try paintPRFilesTab(c, area, s, detail, sink),
+    } else try paintIssueConversation(c, area, s, item, sink);
+    if (!parent and s.parent_issue != null) {
+        s.detail_offset = 0;
+        s.detail_height = 0;
+        return;
     }
-    const clamped = @min(s.detail_offset, @max(0, y - start - area.h));
-    if (clamped != s.detail_offset) {
-        s.detail_offset = clamped;
+    s.detail_height = height + 6;
+    const max_offset = @max(0, s.detail_height - area.h);
+    if (s.detail_offset > max_offset) {
+        s.detail_offset = max_offset;
         c.requestFrame();
     }
 }
 
-fn detailNav(c: *C, r: Rect, s: *State, key: ItemKey) !?Rect {
-    const nav = r.inset(.{ .top = 10, .left = 16, .right = 16 });
-    const label = switch (key.kind) {
-        .issues => tr(s.language, "Back to Issues", "返回议题"),
-        .pull_requests => tr(s.language, "Back to PRs", "返回 PR"),
-        .checks => tr(s.language, "Back", "返回"),
-    };
-    const back_w = if (nav.w < 340) @as(f32, 26) else 16 + (try c.text.measure(label, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale + 8;
-    const back = rect(nav.x, nav.y + 2, back_w, 24);
-    const hit = try c.control(ids.detail_back, back, true);
-    if (hit.hovered) try c.box(back, 7, ui.theme.withAlpha(c.palette.surface_hover, 0.6));
-    try c.icon(.chevron_left, rect(back.x + 2, back.y + 5.25, 13.5, 13.5), c.palette.text_muted);
-    if (back_w > 26) try c.labelWeight(back.inset(.{ .left = 18.5 }), label, 11.5, w.numericWeight(540), c.palette.text_muted, false);
-    try c.labelStyled(rect(back.right() + 6, nav.y, 48, 28), try std.fmt.allocPrint(c.temp(), "#{d}", .{key.number}), .{ .px = 11.5, .mono = true, .weight = .medium, .color = c.palette.text_muted });
-    if (hit.clicked) {
-        s.selected_item = null;
-        s.issue_more = false;
-        c.requestFrame();
-        return null;
-    }
-    return nav.inset(.{ .top = 35 });
-}
-fn prDetailDrawer(c: *C, r: Rect, s: *State, key: ItemKey, pr: protocol.GitHubPRDetail, sink: Sink) !void {
-    const p = c.palette;
+fn detailNav(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !Rect {
+    const pad: f32 = if (r.w >= 600) 22 else 14;
+    const nav = r.inset(.{ .top = 9, .left = pad, .right = pad, .bottom = 10 });
     const lang = s.language;
-    const inner = try detailNav(c, r, s, key) orelse return;
-
-    // Title + Watch PR + Close
-    const watched = s.watched_prs.contains(pr.Number);
-    try c.labelWeight(rect(inner.x, inner.y, @max(0, inner.w - 116), 26), pr.Title, 15, w.numericWeight(660), p.text, false);
-    if ((try w.button(c, ids.watch_pr, rect(inner.right() - 110, inner.y, 78, 26), .{
-        .variant = if (watched) .accent_pill else .subtle,
-        .leading = .eye,
-        .label = if (watched) tr(lang, "Watching", "监控中") else tr(lang, "Watch", "监控"),
-    })).clicked) {
-        if (watched) _ = s.watched_prs.remove(pr.Number) else try s.watched_prs.put(s.allocator, pr.Number, {});
-        sink.emit(.{ .github_watch_pr = .{ .number = pr.Number, .watch = !watched } });
-        c.requestFrame();
-    }
-    // Metadata line: author avatar, #num, branch refs, mergeable/draft badges
-    const meta_y = inner.y + 30;
-    try paintAvatarPill(c, s, inner.x, meta_y + 1, 18, pr.Author);
-    const meta_str = try std.fmt.allocPrint(c.temp(), "#{d} {s} · {s} → {s}  +{d}/−{d}", .{ pr.Number, pr.Author, pr.HeadRef, pr.BaseRef, pr.Additions, pr.Deletions });
-    try c.label(rect(inner.x + 24, meta_y, @max(0, inner.w - 160), 20), meta_str, 11.5, p.text_muted, false);
-    if (pr.IsDraft) {
-        try w.badge(c, rect(inner.right() - 56, meta_y + 1, 56, 18), tr(lang, "Draft", "草稿"), .neutral);
-    } else if (pr.Mergeable.len > 0) {
-        const mtone: w.Tone = if (std.ascii.eqlIgnoreCase(pr.Mergeable, "MERGEABLE")) .success else if (std.ascii.eqlIgnoreCase(pr.Mergeable, "CONFLICTING")) .danger else .warning;
-        try w.badge(c, rect(inner.right() - 92, meta_y + 1, 92, 18), pr.Mergeable, mtone);
-    }
-
-    // Labels & Reviewers strip
-    var y = meta_y + 24;
-    const labels = pr.Labels orelse &.{};
-    const reviewers = pr.Reviewers orelse &.{};
-    if (labels.len > 0 or reviewers.len > 0) {
-        var lx = inner.x;
-        for (labels) |lbl| {
-            const lw = @min(96, num(lbl.len) * 6.5 + 14);
-            if (lx + lw > inner.right()) break;
-            try w.badge(c, rect(lx, y, lw, 18), lbl, .accent);
-            lx += lw + 4;
-        }
-        for (reviewers) |rev| {
-            const rw = @min(96, num(rev.len) * 6.5 + 22);
-            if (lx + rw > inner.right()) break;
-            try paintAvatarPill(c, s, lx, y + 1, 16, rev);
-            try c.label(rect(lx + 19, y, rw - 19, 18), rev, 11, p.text_muted, false);
-            lx += rw + 4;
-        }
-        y += 22;
-    }
-
-    // Detail Sub-tabs: Conversation / Checks / Files Changed
-    const check_cnt = if (pr.Checks) |ch| ch.len else 0;
-    const file_cnt = if (pr.Files) |fl| fl.len else 0;
-    const tab_labels = [_]str{
-        tr(lang, "Conversation", "讨论"),
-        try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(lang, "Checks", "检查"), check_cnt }),
-        try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{ tr(lang, "Files", "文件"), file_cnt }),
+    const label = if (s.parent_issue) |parent| try std.fmt.allocPrint(c.temp(), "{s} #{d}", .{ tr(lang, "Issue", "议题"), parent.number }) else switch (key.kind) {
+        .issues => tr(lang, "Back to Issues", "返回议题"),
+        .pull_requests => tr(lang, "Back to PRs", "返回 PR"),
+        .checks => tr(lang, "Back", "返回"),
     };
-    var tx = inner.x;
-    var tab_spans: [tab_labels.len]struct { x: f32, w: f32 } = undefined;
-    for (tab_labels, 0..) |caption, i| {
-        const tw = (try c.text.measure(caption, .{ .px = 12 * c.scale, .weight = w.numericWeight(490) }, 0)).width / c.scale + 2;
-        const tab = rect(tx, y, tw, 30);
-        tab_spans[i] = .{ .x = tx, .w = tw };
-        if ((try c.control(w.childId(ids.pr_detail_tabs, i), tab, true)).clicked) {
-            s.pr_detail_tab = @fromBackingInt(@intCast(i));
-            s.detail_offset = 0;
-            c.requestFrame();
-        }
-        tx += tw + 14;
-    }
-    const active_idx: usize = @min(tab_labels.len - 1, @as(usize, @backingInt(s.pr_detail_tab)));
-    const active_span = tab_spans[active_idx];
-    var underline = try c.elasticPillFor(w.childId(ids.pr_detail_tabs, 99), active_idx, rect(active_span.x - inner.x, 0, active_span.w, 2), true, 0.0, c.focus_visible);
-    underline.x += inner.x;
-    underline.y = y + 28;
-    try c.box(underline, 1, p.accent);
-    for (tab_labels, tab_spans, 0..) |caption, span, i| {
-        const active = active_idx == i;
-        try c.labelWeight(rect(span.x, y, span.w, 30), caption, 12, w.numericWeight(490), if (active) p.text else p.text_muted, true);
-    }
-    y += 37;
-
-    const show_composer = s.pr_detail_tab == .conversation;
-    const composer_h: f32 = if (show_composer) 152 else 0;
-    const body_r = rect(inner.x, y, inner.w, @max(0, inner.bottom() - y - composer_h));
-    if (!body_r.isEmpty()) {
-        const wheel_id = id("hub.pr_detail.scroll");
-        const prev = c.layer.wheel;
-        const prev_clip = c.layer.clip;
-        c.layer.wheel = wheel_id;
-        c.layer.clip = prev_clip.intersect(body_r);
-        defer {
-            c.layer.wheel = prev;
-            c.layer.clip = prev_clip;
-        }
-        try c.region(wheel_id, body_r, false, .default);
-        for (c.events.items) |ev| {
-            if (ev.target == wheel_id and ev.input == .scroll) s.detail_offset = @max(0, s.detail_offset + ev.input.scroll.dy);
-        }
-        try c.scene.pushClip(c.pixels(body_r), 0);
-        defer c.scene.popClip() catch unreachable;
-        const content_h = switch (s.pr_detail_tab) {
-            .conversation => try paintPRConversation(c, body_r, s, pr, sink),
-            .checks => try paintPRChecksTab(c, body_r, s, pr, sink),
-            .files => try paintPRFilesTab(c, body_r, s, pr, sink),
-        };
-        const clamped = @min(s.detail_offset, @max(0, content_h - body_r.h));
-        if (clamped != s.detail_offset) s.detail_offset = clamped;
-    }
-
-    if (!show_composer) return;
-
-    // Review & Merge Action Composer at bottom
-    const cy = inner.bottom() - composer_h + 4;
-    const edit = try s.draft(key);
-    const box = rect(inner.x, cy, inner.w, 48);
-    _ = try w.textArea(c, ids.comment, box, edit, .{ .placeholder = tr(lang, "Write a comment or review summary…", "撰写评论或审查意见…"), .font = .{ .px = 12.5 } });
-    const bytes = std.mem.trim(u8, edit.text(), " \r\n\t");
-
-    // Row 1: Comment / Approve / Request Changes
-    const r1y = box.bottom() + 5;
-    const b1w = (inner.w - 8) / 3;
-    if ((try w.button(c, ids.submit, rect(inner.x, r1y, b1w, 26), .{ .label = tr(lang, "Comment", "评论"), .variant = .secondary, .disabled = bytes.len == 0 })).clicked and bytes.len > 0) {
-        sink.emit(.{ .github_comment = .{ .item = key, .text = bytes } });
-        try edit.setText("");
-        c.requestFrame();
-    }
-    if ((try w.button(c, ids.approve, rect(inner.x + b1w + 4, r1y, b1w, 26), .{ .label = tr(lang, "Approve", "批准"), .variant = .primary })).clicked) {
-        sink.emit(.{ .github_review_pr = .{ .number = pr.Number, .event = .approve, .body = bytes } });
-        if (bytes.len > 0) try edit.setText("");
-        c.requestFrame();
-    }
-    if ((try w.button(c, ids.request_changes, rect(inner.x + 2 * (b1w + 4), r1y, b1w, 26), .{ .label = tr(lang, "Changes", "要求修改"), .variant = .danger, .disabled = bytes.len == 0 })).clicked and bytes.len > 0) {
-        sink.emit(.{ .github_review_pr = .{ .number = pr.Number, .event = .request_changes, .body = bytes } });
-        if (bytes.len > 0) try edit.setText("");
-        c.requestFrame();
-    }
-
-    // Row 2: Merge method selector + Delete branch checkbox
-    const r2y = r1y + 31;
-    const m_sel = try w.segmentedControl(c, ids.merge_method, rect(inner.x, r2y, @min(196, inner.w * 0.56), 26), &.{ "Squash", "Merge", "Rebase" }, @backingInt(s.merge_method));
-    if (m_sel.changed) s.merge_method = @fromBackingInt(@intCast(m_sel.index));
-    const del_res = try w.checkbox(c, ids.delete_branch, rect(inner.x + @min(196, inner.w * 0.56) + 8, r2y, @max(0, inner.w - @min(196, inner.w * 0.56) - 8), 26), s.delete_branch, tr(lang, "Delete branch", "删除分支"));
-    if (del_res.changed) s.delete_branch = del_res.checked;
-
-    // Row 3: Merge + Ready/Draft + Close/Reopen
-    const r3y = r2y + 31;
-    const is_open = std.ascii.eqlIgnoreCase(pr.State, "OPEN");
-    const is_merged = std.ascii.eqlIgnoreCase(pr.State, "MERGED");
-    const conflicting = std.ascii.eqlIgnoreCase(pr.Mergeable, "CONFLICTING");
-    if (is_open) {
-        if ((try w.button(c, ids.merge, rect(inner.x, r3y, b1w, 26), .{ .label = tr(lang, "Merge", "合并"), .variant = .accent_pill, .disabled = pr.IsDraft or conflicting })).clicked) {
-            sink.emit(.{ .github_merge_pr_opts = .{ .number = pr.Number, .method = s.merge_method, .delete_branch = s.delete_branch } });
-        }
-        const rd_label = if (pr.IsDraft) tr(lang, "Ready", "转为就绪") else tr(lang, "To draft", "转为草稿");
-        if ((try w.button(c, ids.pr_ready_draft, rect(inner.x + b1w + 4, r3y, b1w, 26), .{ .label = rd_label, .variant = .subtle })).clicked) {
-            sink.emit(.{ .github_pr_action = .{ .number = pr.Number, .action = if (pr.IsDraft) .ready else .draft } });
-        }
-        if ((try w.button(c, ids.pr_reopen_close, rect(inner.x + 2 * (b1w + 4), r3y, b1w, 26), .{ .label = tr(lang, "Close", "关闭"), .variant = .ghost })).clicked) {
-            sink.emit(.{ .github_pr_action = .{ .number = pr.Number, .action = .close } });
-        }
-    } else if (!is_merged) {
-        if ((try w.button(c, ids.pr_reopen_close, rect(inner.x, r3y, b1w, 26), .{ .label = tr(lang, "Reopen", "重新打开"), .variant = .secondary })).clicked) {
-            sink.emit(.{ .github_pr_action = .{ .number = pr.Number, .action = .reopen } });
-        }
-    }
-}
-
-fn drawer(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !void {
-    if (key.kind == .pull_requests) {
-        if (s.pr_detail) |pr| {
-            if (pr.Number == item.number) {
-                return prDetailDrawer(c, r, s, key, pr, sink);
-            }
-        }
-    }
-    const inner = try detailNav(c, r, s, key) orelse return;
-    try c.labelWeight(rect(inner.x, inner.y, inner.w, 26), item.title, if (key.kind == .issues) 16.5 else 15, w.numericWeight(660), c.palette.text, false);
-    try w.badge(c, rect(inner.x, inner.y + 32, 58, 20), item.status.label(s.language), item.status.tone());
-    if (item.author.len > 0) try paintAvatarPill(c, s, inner.x + 65, inner.y + 33, 18, item.author);
-    const byline = try std.fmt.allocPrint(c.temp(), "#{d}  {s}", .{ item.number, item.author });
-    try c.label(rect(inner.x + 88, inner.y + 31, @max(0, inner.w - 88), 22), byline, 12, c.palette.text_muted, false);
-    const actionable = key.kind != .checks;
-    const bottom = inner.bottom();
-    const content_top = inner.y + 65;
+    const compact = nav.w < 398;
+    const back_w = if (compact) @as(f32, 26) else 28 + (try c.text.measure(label, .{ .px = 12 * c.scale, .weight = .medium }, 0)).width / c.scale;
+    const back = rect(nav.x - 4, nav.y + 1, back_w, 26);
+    const hit = try c.control(ids.detail_back, back, true);
+    if (hit.hovered) try c.box(back, 7, c.palette.surface_hover);
+    try c.icon(.chevron_left, rect(back.x + 4, back.y + 6, 14, 14), c.palette.text_muted);
+    if (!compact) try c.labelWeight(back.inset(.{ .left = 21 }), label, 12, .medium, c.palette.text_muted, false);
+    try c.labelStyled(rect(back.right() + 5, nav.y, @min(72, @max(0, nav.right() - back.right() - 137)), 28), try std.fmt.allocPrint(c.temp(), "#{d}", .{key.number}), .{ .px = 12, .mono = true, .weight = .medium, .color = c.palette.text_muted });
+    if (key.kind == .checks) return nav.inset(.{ .top = 34 });
+    var x = nav.right();
     if (key.kind == .issues) {
-        const bar = rect(inner.x, r.y + 12, inner.w, 24);
-        const compact = inner.w < 340;
-        const work_w: f32 = if (compact) 24 else 110;
-        var at = bar.right() - work_w - 60 - (if (item.url.len != 0) @as(f32, 30) else 0);
-        const work = rect(at, bar.y, work_w, 24);
-        const work_label = tr(s.language, "Work on Issue", "处理议题");
-        const activate = if (compact) (try w.iconButton(c, id("issue.work"), work, .sparkles, .{ .tooltip = work_label })).clicked else (try w.button(c, id("issue.work"), work, .{ .leading = .sparkles, .label = work_label, .variant = .primary })).clicked;
-        if (activate) sink.emit(.{ .github_agent_fix = .{ .pr_number = key.number, .kind = .issue } });
-        at += work_w + 6;
-        if (item.url.len > 0) {
-            if ((try w.iconButton(c, id("issue.open"), rect(at, bar.y, 24, 24), .external_link, .{ .tooltip = tr(s.language, "Open on GitHub", "在 GitHub 打开") })).clicked) try ui.platform.openUrl(s.allocator, item.url);
-            at += 30;
-        }
-        if ((try w.iconButton(c, ids.hub_refresh, rect(at, bar.y, 24, 24), .refresh, .{ .tooltip = tr(s.language, "Refresh", "刷新") })).clicked) {
-            if (s.refresh_issue) |refresh| refresh(sink.context, key.number) else sink.emit(.{ .github_refresh = .issues });
-        }
-        if ((try w.iconButton(c, id("issue.more"), rect(at + 31, bar.y, 24, 24), .ellipsis, .{ .tooltip = tr(s.language, "More", "更多") })).clicked) s.issue_more = !s.issue_more;
+        x -= 28;
+        const more = rect(x, nav.y, 28, 28);
+        if ((try w.iconButton(c, ids.issue_more, more, .ellipsis, .{ .tooltip = tr(lang, "More", "更多") })).clicked) s.issue_more = !s.issue_more;
         if (s.issue_more) {
-            const labels = [_]str{if (item.status == .closed) tr(s.language, "Reopen Issue", "重新打开") else tr(s.language, "Close issue", "关闭议题")};
-            const pick = try w.contextMenu(c, id("issue.menu"), rect(at + 31, bar.bottom(), 24, 1), &labels, 1, &s.issue_more);
+            const labels = [_]str{if (item.status == .closed) tr(lang, "Reopen Issue", "重新打开") else tr(lang, "Close issue", "关闭议题")};
+            const pick = try w.contextMenu(c, ids.issue_menu, rect(x, more.bottom(), 24, 1), &labels, 1, &s.issue_more);
             if (pick.changed) {
                 if (item.status == .closed) {
                     if (s.reopen_issue) |dispatch| dispatch(sink.context, key.number);
@@ -2686,10 +2647,212 @@ fn drawer(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !void
             }
         }
     }
-    try legacyConversation(c, rect(r.x, content_top, r.w, @max(0, bottom - content_top - if (actionable) @as(f32, 122) else 0)), s, item);
-    if (!actionable) return;
+    x -= 30;
+    const refresh = rect(x, nav.y, 28, 28);
+    const load = s.detail_load;
+    if (load.status == .loading) {
+        const delay = load.started + 0.12 - c.now;
+        if (delay > 0 and load.started > 0) {
+            try c.region(ids.hub_loading, refresh, false, .default);
+            c.scheduleWake(delay);
+        } else {
+            _ = try w.button(c, ids.hub_loading, refresh, .{ .variant = .ghost, .loading = true });
+        }
+    } else if (load.status == .failed) {
+        const width: f32 = if (compact) 54 else 120;
+        x -= width - 28;
+        if ((try w.button(c, ids.hub_retry, rect(x, nav.y, width, 28), .{ .label = if (compact) tr(lang, "Retry", "重试") else tr(lang, "Failed · Retry", "加载失败 · 重试"), .variant = .secondary })).clicked) sink.emit(.{ .github_detail = key });
+    } else if ((try w.iconButton(c, ids.hub_refresh, refresh, .refresh, .{ .tooltip = tr(lang, "Refresh", "刷新") })).clicked) sink.emit(.{ .github_detail = key });
+    if (item.url.len != 0 and x - back.right() > 110) {
+        x -= 30;
+        if ((try w.iconButton(c, id("hub.open"), rect(x, nav.y, 28, 28), .external_link, .{ .tooltip = tr(lang, "Open on GitHub", "在 GitHub 打开") })).clicked) try ui.platform.openUrl(s.allocator, item.url);
+    }
+    const narrow = compact or x - back.right() < 182;
+    if (key.kind == .pull_requests) {
+        const watched = s.watched_prs.contains(key.number);
+        const text = if (watched) tr(lang, "Watching", "监控中") else tr(lang, "Watch", "监控");
+        const toggle = if (narrow) try w.iconButton(c, ids.watch_pr, rect(x - 30, nav.y, 28, 28), .eye, .{ .active = watched, .tooltip = text }) else try w.button(c, ids.watch_pr, rect(x - 98, nav.y, 92, 28), .{ .variant = if (watched) .accent_pill else .subtle, .leading = .eye, .label = text });
+        if (toggle.clicked) {
+            if (watched) _ = s.watched_prs.remove(key.number) else try s.watched_prs.put(s.allocator, key.number, {});
+            sink.emit(.{ .github_watch_pr = .{ .number = key.number, .watch = !watched } });
+            c.requestFrame();
+        }
+    } else {
+        const text = tr(lang, "Work on Issue", "处理议题");
+        const work = if (narrow) try w.iconButton(c, id("issue.work"), rect(x - 30, nav.y, 28, 28), .sparkles, .{ .tooltip = text }) else try w.button(c, id("issue.work"), rect(x - 128, nav.y, 122, 28), .{ .leading = .sparkles, .label = text, .variant = .accent_pill });
+        if (work.clicked) sink.emit(.{ .github_agent_fix = .{ .pr_number = key.number, .kind = .issue } });
+    }
+    return nav.inset(.{ .top = 35 });
+}
+
+fn detailTitle(c: *C, inner: Rect, title: str) !f32 {
+    const px: f32 = if (inner.w < 420) 16 else 17;
+    const spec = ui.text.FontSpec{ .px = px * c.scale, .weight = .semibold };
+    var layout = try c.text.layoutLines(c.temp(), title, spec, @max(1, inner.w * c.scale), .word, false);
+    defer layout.deinit();
+    const lines = layout.lines.items;
+    const line_h: f32 = @max(24, @ceil(layout.line_height / c.scale));
+    const two = lines.len > 1;
+    const cut = if (two) lines[1].from else title.len;
+    try c.labelWeight(rect(inner.x, inner.y, inner.w, line_h), std.mem.trimEnd(u8, title[0..cut], " "), px, .semibold, c.palette.text, false);
+    if (two) try c.labelWeight(rect(inner.x, inner.y + line_h, inner.w, line_h), title[cut..], px, .semibold, c.palette.text, false);
+    if (lines.len > 2) {
+        const box = rect(inner.x, inner.y, inner.w, line_h * 2);
+        try c.region(id("hub.long-title"), box, false, .default);
+        if (c.hovered == id("hub.long-title")) try w.tooltip(c, box, title);
+    }
+    return inner.y + (if (two) line_h * 2 else line_h) + 7;
+}
+
+fn detailMeta(c: *C, inner: Rect, s: *State, item: Item, pr: ?protocol.GitHubPRDetail) !f32 {
+    const p = c.palette;
+    const lang = s.language;
+    const y = try detailTitle(c, inner, item.title);
+    const by = if (item.author.len == 0) tr(lang, "Deleted user", "已注销用户") else item.author;
+    const width: f32 = if (lang == .en) 82 else 64;
+    const label = if (pr) |v| blk: {
+        if (item.status == .open and std.ascii.eqlIgnoreCase(v.Mergeable, "MERGEABLE")) break :blk tr(lang, "Mergeable", "可合并");
+        if (item.status == .open and std.ascii.eqlIgnoreCase(v.Mergeable, "CONFLICTING")) break :blk tr(lang, "Conflicts", "有冲突");
+        break :blk item.status.label(lang);
+    } else item.status.label(lang);
+    const conflict = pr != null and item.status == .open and std.ascii.eqlIgnoreCase(pr.?.Mergeable, "CONFLICTING");
+    try w.badge(c, rect(inner.x, y + 1, width, 21), label, if (conflict) .danger else item.status.tone());
+    const x = inner.x + width + 10;
+    try paintAvatarPill(c, s, x, y + 1, 20, item.author);
+    const by_w = @min((try c.text.measure(by, .{ .px = 12.5 * c.scale, .weight = .medium }, 0)).width / c.scale + 4, @min(144, inner.w * 0.32));
+    try c.labelWeight(rect(x + 26, y, by_w, 22), by, 12.5, .medium, p.text, false);
+    const start = x + 26 + by_w + 8;
+    var end = inner.right();
+    if (pr) |v| {
+        if (inner.w >= 400) {
+            const adds = try std.fmt.allocPrint(c.temp(), "+{d}", .{v.Additions});
+            const dels = try std.fmt.allocPrint(c.temp(), "−{d}", .{v.Deletions});
+            for ([_]str{ dels, adds }, [_]Color{ p.danger, p.success }) |text, color| {
+                const tw = (try c.text.measure(text, .{ .px = 12 * c.scale, .mono = true, .weight = .medium }, 0)).width / c.scale + 3;
+                end -= tw;
+                try c.labelStyled(rect(end, y, tw, 22), text, .{ .px = 12, .weight = .medium, .mono = true, .color = color });
+                end -= 8;
+            }
+        }
+        if (v.HeadRef.len > 0 and end - start > 60) {
+            const refs = try std.fmt.allocPrint(c.temp(), "{s} → {s}", .{ v.HeadRef, v.BaseRef });
+            try c.icon(.git_branch, rect(start, y + 4, 14, 14), p.icon_muted);
+            const bar = rect(start + 18, y, end - start - 18, 22);
+            try c.labelStyled(bar, refs, .{ .mono = true, .px = 11.5, .color = p.text_muted });
+            if (c.pointer.x >= bar.x and c.pointer.x <= bar.right() and c.pointer.y >= bar.y and c.pointer.y <= bar.bottom()) try w.tooltip(c, bar, refs);
+        }
+    } else {
+        const linked = item.related orelse &.{};
+        if (linked.len > 0 and end - start >= 42) {
+            const narrow = end - start < 106;
+            const tw: f32 = if (narrow) @min(end - start, 68) else 106;
+            const text = if (narrow) try std.fmt.allocPrint(c.temp(), "{d}", .{linked.len}) else try std.fmt.allocPrint(c.temp(), "{s}  {d}", .{ tr(lang, "Linked PRs", "关联 PR"), linked.len });
+            end -= tw;
+            if ((try w.button(c, ids.jump_related, rect(end, y - 2, tw, 26), .{ .leading = .git_pr, .label = text, .variant = .accent_pill })).clicked) {
+                s.detail_offset = s.related_offset;
+                c.requestFrame();
+            }
+        }
+        if (item.updated_at.len >= 10 and end - start > 96)
+            try c.label(rect(start, y, end - start, 22), item.updated_at[0..10], 12, p.text_muted, false);
+    }
+    return y + 28;
+}
+
+fn detailTabs(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, available: bool) !void {
+    const p = c.palette;
+    const lang = s.language;
+    const count = if (pr.Files) |files| files.len else 0;
+    const checks = if (pr.Checks) |list| list.len else 0;
+    const compact = area.w < 320;
+    const files = if (available and pr.ChangedFiles > count and !compact)
+        try std.fmt.allocPrint(c.temp(), "{d}/{d}", .{ count, pr.ChangedFiles })
+    else if (available or pr.ChangedFiles > 0)
+        try std.fmt.allocPrint(c.temp(), "{d}", .{@max(pr.ChangedFiles, @as(i64, @intCast(count)))})
+    else
+        "–";
+    const labels = [_]str{
+        tr(lang, "Conversation", "讨论"),
+        if (available) try std.fmt.allocPrint(c.temp(), "{s}  {d}", .{ tr(lang, "Checks", "检查"), checks }) else tr(lang, "Checks", "检查"),
+        try std.fmt.allocPrint(c.temp(), "{s}  {s}", .{ tr(lang, "Files", "文件"), files }),
+    };
+    var x = area.x;
+    try c.box(rect(x, area.bottom() - 1, area.w, 1), 0, p.border);
+    for (labels, 0..) |text, i| {
+        const preferred: f32 = if (lang == .en) switch (i) {
+            0 => 104,
+            1 => 88,
+            else => 120,
+        } else switch (i) {
+            0 => 64,
+            1 => 78,
+            else => 118,
+        };
+        const tw = @min(area.right() - x, if (i == 2) preferred else @min(preferred, area.w / 3));
+        const tab = rect(x, area.y, tw, area.h);
+        const hit = try c.control(w.childId(ids.pr_detail_tabs, i), tab, i == 0 or available);
+        if (hit.clicked and @backingInt(s.pr_detail_tab) != i) {
+            s.pr_detail_tab = @fromBackingInt(@intCast(i));
+            s.detail_offset = 0;
+            s.detail_height = 0;
+            c.requestFrame();
+        }
+        const active = @backingInt(s.pr_detail_tab) == i;
+        const color = if (active) p.accent else if (hit.hovered) p.text else p.text_muted;
+        try c.labelWeight(tab, text, 12.5, if (active) .semibold else .medium, color, true);
+        if (active) try c.box(rect(tab.x + 5, area.bottom() - 2, tw - 10, 2), 1, p.accent);
+        x += tw;
+    }
+    var end = area.right();
+    for (pr.Reviewers orelse &.{}) |user| {
+        if (end - x < 34) break;
+        end -= 24;
+        try paintAvatarPill(c, s, end, area.y + 8, 19, user);
+    }
+    for (pr.Labels orelse &.{}) |text| {
+        const width = @min(108, (try c.text.measure(text, .{ .px = 11 * c.scale }, 0)).width / c.scale + 18);
+        if (end - x < width + 10) break;
+        end -= width + 5;
+        try w.badge(c, rect(end, area.y + 8, width, 19), text, .accent);
+    }
+}
+
+fn listFeedback(c: *C, area: Rect, s: *State, sink: Sink, state: HubLoad) !void {
+    if (area.isEmpty()) return;
+    const lang = s.language;
+    const width = @min(210, area.w);
+    const line = rect(area.x + (area.w - width) / 2, area.y + @min(36, @max(0, (area.h - 64) / 2)), width, 30);
+    if (state.status == .loading) {
+        const label = if (s.hub_tab == .issues) tr(lang, "Loading issues…", "正在加载议题…") else tr(lang, "Loading pull requests…", "正在加载 PR…");
+        _ = try w.button(c, ids.hub_loading, line, .{ .label = label, .variant = .ghost, .loading = true });
+    } else if (state.status == .failed) {
+        try c.label(line, tr(lang, "GitHub request failed", "GitHub 加载失败"), 13, c.palette.text_muted, true);
+        const retry = rect(line.x + @max(0, (width - 90) / 2), line.bottom() + 4, @min(90, width), 28);
+        if ((try w.button(c, ids.hub_retry, retry, .{ .label = tr(lang, "Retry", "重试"), .leading = .refresh })).clicked) {
+            sink.emit(.{ .github_refresh = s.hub_tab });
+            c.requestFrame();
+        }
+    }
+}
+
+fn composerHeight(width: f32, is_pr: bool, item: Item) f32 {
+    if (!is_pr or item.status == .merged) return 64;
+    if (item.status == .closed) return 104;
+    // Wrap the two toolbars independently so a narrow pane keeps full hit areas.
+    return 104 + @as(f32, if (width < 560) 36 else 0) + @as(f32, if (width < 590) 36 else 0);
+}
+
+fn detailComposer(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, pr: ?protocol.GitHubPRDetail, ready: bool, sink: Sink) !void {
+    const lang = s.language;
+    const open = item.status == .open or item.status == .draft;
+    const can_review = pr != null and open;
     const edit = try s.draft(key);
-    const box = rect(inner.x, @max(content_top, bottom - 120), inner.w, 52);
+    try c.box(rect(r.x, r.y, r.w, 1), 0, c.palette.border);
+    const stacked = can_review and r.w < 560;
+    const bw: f32 = if (can_review) @min(92, (r.w - 12) / 3) else @min(88, r.w * 0.29);
+    const controls_w = if (can_review) bw * 3 + 12 else bw;
+    const box = rect(r.x, r.y + 11, if (stacked) r.w else @max(0, r.w - controls_w - 10), 46);
+    const action_y = if (stacked) box.bottom() + 6 else box.y + 8;
     var shortcut = false;
     for (c.events.items) |*e| {
         if (e.target == ids.comment and e.input == .key and e.input.key.code == .enter and e.input.key.mods.primary()) {
@@ -2697,33 +2860,151 @@ fn drawer(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !void
             e.target = null;
         }
     }
-    _ = try w.textArea(c, ids.comment, box, edit, .{ .placeholder = tr(s.language, "Write a comment…", "撰写评论…") });
+    const hint = if (can_review) tr(lang, "Write a comment or review…", "撰写评论或审查意见…") else tr(lang, "Write a comment…", "撰写评论…");
+    _ = try w.textArea(c, ids.comment, box, edit, .{ .placeholder = hint, .font = .{ .px = 13 } });
     const bytes = std.mem.trim(u8, edit.text(), " \r\n\t");
-    const open = item.status == .open or item.status == .draft;
-    const comment_btn = rect(inner.right() - @min(inner.w, 92), box.bottom() + 4, @min(inner.w, 92), 27);
-    const send = try w.button(c, ids.submit, comment_btn, .{ .label = tr(s.language, "Comment", "评论"), .variant = .primary, .disabled = bytes.len == 0 });
-    if ((send.clicked or shortcut) and bytes.len != 0) {
+    const empty = bytes.len == 0;
+    const blocked = !ready or s.detail_load.status == .loading or s.detail_load.status == .failed;
+    if (can_review) {
+        const approve = rect(r.right() - controls_w, action_y, bw, 30);
+        const changes = rect(approve.right() + 6, action_y, bw, 30);
+        if ((try w.button(c, ids.approve, approve, .{ .label = tr(lang, "Approve", "批准"), .variant = .secondary, .disabled = blocked or !open })).clicked) {
+            if (s.pr_detail != null) {
+                sink.emit(.{ .github_review_pr = .{ .number = key.number, .event = .approve, .body = bytes } });
+                if (!empty) try edit.setText("");
+            } else sink.emit(.{ .github_approve_pr = key.number });
+            c.requestFrame();
+        }
+        if ((try w.button(c, ids.request_changes, changes, .{ .label = tr(lang, "Changes", "要求修改"), .variant = .ghost, .disabled = blocked or empty or !open })).clicked) {
+            sink.emit(.{ .github_review_pr = .{ .number = key.number, .event = .request_changes, .body = bytes } });
+            try edit.setText("");
+            c.requestFrame();
+        }
+    }
+    const send = try w.button(c, ids.submit, rect(r.right() - bw, action_y, bw, 30), .{ .label = tr(lang, "Comment", "评论"), .variant = if (empty) .subtle else .primary, .disabled = empty or blocked });
+    if ((send.clicked or shortcut) and !empty and !blocked) {
         sink.emit(.{ .github_comment = .{ .item = key, .text = bytes } });
         try edit.setText("");
         c.requestFrame();
     }
-    const y = comment_btn.bottom() + 7;
-    if (key.kind == .issues) return;
-    if (!open) return;
-    const bw = @min(82, (inner.w - 8) / 3);
-    if (key.kind == .pull_requests) {
-        if ((try w.button(c, ids.merge, rect(inner.x, y, bw, 28), .{ .label = tr(s.language, "Merge", "合并"), .variant = .accent_pill, .disabled = item.status == .draft })).clicked)
-            sink.emit(.{ .github_merge_pr = item.number });
-        if ((try w.button(c, ids.approve, rect(inner.x + bw + 4, y, bw, 28), .{ .label = tr(s.language, "Approve", "批准") })).clicked)
-            sink.emit(.{ .github_approve_pr = item.number });
+    const detail = pr orelse return;
+    const lower = r.bottom() - 32;
+    if (!open) {
+        if (item.status == .closed and (try w.button(c, ids.pr_reopen_close, rect(r.right() - 96, lower, 96, 30), .{ .label = tr(lang, "Reopen", "重新打开"), .variant = .secondary, .disabled = blocked })).clicked) {
+            sink.emit(.{ .github_pr_action = .{ .number = key.number, .action = .reopen } });
+        }
+        return;
     }
-    if ((try w.button(c, ids.close, rect(inner.right() - bw, y, bw, 28), .{ .label = tr(s.language, "Close", "关闭"), .variant = .ghost })).clicked)
-        sink.emit(.{ .github_close = key });
+    const options_y = if (r.w < 590) lower - 36 else lower;
+    const sw = @min(196, r.w * 0.60);
+    const method = try w.segmentedControl(c, ids.merge_method, rect(r.x, options_y + 1, sw, 28), &.{ "Squash", "Merge", "Rebase" }, @backingInt(s.merge_method));
+    if (method.changed) s.merge_method = @fromBackingInt(@intCast(method.index));
+    const check = try w.checkbox(c, ids.delete_branch, rect(r.x + sw + 9, options_y, @min(110, r.w - sw - 9), 30), s.delete_branch, tr(lang, "Delete branch", "删除分支"));
+    if (check.changed) s.delete_branch = check.checked;
+    const mw = @min(86, (r.w - 12) / 3);
+    const merge = rect(r.right() - mw, lower, mw, 30);
+    const draft = rect(merge.x - mw - 6, lower, mw, 30);
+    const close = rect(draft.x - mw - 6, lower, mw, 30);
+    if ((try w.button(c, ids.pr_reopen_close, close, .{ .label = tr(lang, "Close", "关闭"), .variant = .ghost, .disabled = blocked })).clicked) {
+        sink.emit(.{ .github_pr_action = .{ .number = key.number, .action = .close } });
+    }
+    if ((try w.button(c, ids.pr_ready_draft, draft, .{ .label = if (detail.IsDraft) tr(lang, "Ready", "转为就绪") else tr(lang, "To draft", "转为草稿"), .variant = .subtle, .disabled = blocked })).clicked) {
+        sink.emit(.{ .github_pr_action = .{ .number = key.number, .action = if (detail.IsDraft) .ready else .draft } });
+    }
+    const conflict = std.ascii.eqlIgnoreCase(detail.Mergeable, "CONFLICTING");
+    if ((try w.button(c, ids.merge, merge, .{ .label = tr(lang, "Merge", "合并"), .variant = .accent_pill, .disabled = blocked or detail.IsDraft or conflict })).clicked) {
+        if (s.pr_detail != null) sink.emit(.{ .github_merge_pr_opts = .{ .number = key.number, .method = s.merge_method, .delete_branch = s.delete_branch } }) else sink.emit(.{ .github_merge_pr = key.number });
+    }
+}
+
+fn drawer(c: *C, r: Rect, s: *State, key: ItemKey, row: Item, sink: Sink) !void {
+    const inner = try detailNav(c, r, s, key, row, sink);
+    var item = row;
+    const full = if (s.pr_detail) |pr| key.kind == .pull_requests and pr.Number == key.number else false;
+    const pr: ?protocol.GitHubPRDetail = if (full) s.pr_detail else if (key.kind == .pull_requests) .{
+        .Number = key.number,
+        .Title = row.title,
+        .Author = row.author,
+        .IsDraft = row.status == .draft,
+        .HeadRef = row.head_ref,
+        .BaseRef = row.base_ref,
+        .Additions = row.additions,
+        .Deletions = row.deletions,
+        .ChangedFiles = row.changed_files,
+        .Body = if (row.body.len > 0) row.body else row.list_body,
+    } else null;
+    if (full) {
+        const v = pr.?;
+        if (v.Title.len != 0) item.title = v.Title;
+        if (v.Author.len != 0) item.author = v.Author;
+        item.status = if (std.ascii.eqlIgnoreCase(v.State, "MERGED")) .merged else if (std.ascii.eqlIgnoreCase(v.State, "CLOSED")) .closed else if (v.IsDraft) .draft else .open;
+    }
+    var y = try detailMeta(c, inner, s, item, pr);
+    if (pr) |detail| {
+        try detailTabs(c, rect(inner.x, y, inner.w, 36), s, detail, full);
+        y += 36;
+    } else {
+        try c.box(rect(inner.x, y + 4, inner.w, 1), 0, c.palette.border);
+        y += 5;
+    }
+    const compose = key.kind != .checks and (pr == null or s.pr_detail_tab == .conversation);
+    const h = if (compose) composerHeight(inner.w, pr != null, item) else 0;
+    const footer = rect(inner.x, inner.bottom() - h, inner.w, h);
+    const top = y + 14;
+    try detailViewport(c, rect(inner.x, top, inner.w, @max(0, footer.y - top - 10)), s, item, pr, sink);
+    if (compose and footer.y >= top) try detailComposer(c, footer, s, key, item, pr, full or pr == null or s.detail_load.status == .idle, sink);
 }
 
 pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const lang = s.language;
+    // Resolve back before drawing, so there is no frame with only a header.
+    if (s.selected_item != null) for (c.events.items) |ev| {
+        if (ev.target != ids.detail_back) continue;
+        const clicked = switch (ev.input) {
+            .up => ev.clicked,
+            .key => |k| k.code == .enter or k.code == .space,
+            else => false,
+        };
+        if (!clicked) continue;
+        if (s.parent_issue) |parent| {
+            s.selected_item = .{ .kind = .issues, .number = parent.number };
+            s.detail_offset = parent.offset;
+            s.detail_height = parent.height;
+            s.detail_load = parent.load;
+            s.parent_issue = null;
+        } else {
+            s.selected_item = null;
+            s.detail_load = .{};
+        }
+        s.clearSnippets();
+        s.issue_more = false;
+        c.requestFrame();
+        break;
+    };
     if (s.selected_item) |key| {
+        // A linked PR is addressable even when the PR list was never opened
+        // or the current filter excludes merged and closed requests.
+        if (s.parent_issue) |parent| {
+            for (s.issues) |issue| {
+                if (issue.number != parent.number) continue;
+                for (issue.related orelse &.{}) |pr| {
+                    if (pr.Number == key.number and pr.Local) return drawer(c, r, s, key, .{
+                        .number = pr.Number,
+                        .title = pr.Title,
+                        .status = pr.status(),
+                        .url = pr.URL,
+                        .author = pr.Author,
+                        .list_body = pr.Body,
+                        .head_ref = pr.HeadRef,
+                        .base_ref = pr.BaseRef,
+                        .additions = pr.Additions,
+                        .deletions = pr.Deletions,
+                        .changed_files = pr.ChangedFiles,
+                    }, sink);
+                }
+            }
+            s.parent_issue = null;
+        }
         if (key.kind == s.hub_tab) for (s.items()) |item| {
             if (key.number == item.number) return drawer(c, r, s, key, item, sink);
         };
@@ -2740,7 +3021,14 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
             c.requestFrame();
         }
     }
-    if ((try w.iconButton(c, ids.hub_refresh, rect(r.right() - 8 - refresh_w - (if (new_pr_w > 0) new_pr_w + 4 else 0), r.y + 6, refresh_w, 30), .refresh, .{ .tooltip = tr(lang, "Refresh", "刷新") })).clicked) {
+    const refresh = rect(r.right() - 8 - refresh_w - (if (new_pr_w > 0) new_pr_w + 4 else 0), r.y + 6, refresh_w, 30);
+    const list_load: HubLoad = if (show_checks) .{} else s.listLoad(s.hub_tab).*;
+    if (s.items().len != 0 and list_load.status == .loading) {
+        _ = try w.button(c, ids.hub_loading, refresh, .{ .variant = .ghost, .loading = true });
+    } else if ((try w.iconButton(c, ids.hub_refresh, refresh, .refresh, .{
+        .tooltip = if (list_load.status == .failed) tr(lang, "Refresh failed · Retry", "刷新失败，点击重试") else tr(lang, "Refresh", "刷新"),
+        .icon_color = if (list_load.status == .failed) c.palette.danger else null,
+    })).clicked) {
         sink.emit(.{ .github_refresh = s.hub_tab });
     }
     if (new_pr_w > 0) {
@@ -2825,6 +3113,11 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
 
     const all_items = s.items();
+    if (!show_checks) {
+        const load = s.listLoad(s.hub_tab).*;
+        if ((load.status == .failed or load.status == .loading) and all_items.len == 0)
+            return listFeedback(c, body, s, sink, load);
+    }
     s.filtered_indices.clearRetainingCapacity();
     for (all_items, 0..) |item, idx| {
         if (s.matchesHubFilter(item)) try s.filtered_indices.append(s.allocator, idx);

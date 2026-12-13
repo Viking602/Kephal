@@ -42,7 +42,7 @@ jobs:
           fi
 
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            CHANGED="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" || true)"
+            CHANGED="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")"
           else
             BEFORE="${{ github.event.before }}"
             if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
@@ -53,7 +53,7 @@ jobs:
               } >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            CHANGED="$(git diff --name-only "$BEFORE" "$GITHUB_SHA" || true)"
+            CHANGED="$(git diff --name-only "$BEFORE" "$GITHUB_SHA")"
           fi
 
           echo "Changed files:"
@@ -62,13 +62,15 @@ jobs:
           CORE="false"
           GUI="false"
           PROTOCOL="false"
-          if echo "$CHANGED" | grep -Eq '^(daemon/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)'; then
+          # A short-circuiting grep -q can SIGPIPE the writer on large PRs.
+          # With pipefail that turns a successful match into a skipped job.
+          if grep -Eq '^(daemon/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             CORE="true"
           fi
-          if echo "$CHANGED" | grep -Eq '^(gui/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)'; then
+          if grep -Eq '^(gui/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             GUI="true"
           fi
-          if echo "$CHANGED" | grep -Eq '^(protocol/|shared/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)'; then
+          if grep -Eq '^(protocol/|shared/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             PROTOCOL="true"
           fi
 
@@ -102,14 +104,38 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
 
-      - name: Test shared, daemon, browser-engine, and installer
+      - name: Test shared
+        working-directory: shared
+        shell: bash
+        run: zig build test --test-timeout 120s --summary all
+
+      - name: Test installer
+        working-directory: installer
+        shell: bash
+        run: zig build test --test-timeout 120s --summary all
+
+      - name: Test and build browser engine
+        working-directory: browser-engine
         shell: bash
         run: |
-          set -euo pipefail
-          (cd shared && zig build test)
-          (cd installer && zig build test)
-          (cd browser-engine && zig build test && zig build -Doptimize=ReleaseFast)
-          (cd daemon && zig build test && zig build -Doptimize=ReleaseFast)
+          zig build test --test-timeout 120s --summary all
+          zig build -Doptimize=ReleaseFast
+
+      - name: Test daemon
+        working-directory: daemon
+        timeout-minutes: ${{ runner.os == 'macOS' && 6 || 20 }}
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            zig build test -Dlive-tests=true --summary all
+          else
+            zig build test --test-timeout 120s --summary all
+          fi
+
+      - name: Build daemon
+        working-directory: daemon
+        shell: bash
+        run: zig build -Doptimize=ReleaseFast
 
   gui-check:
     name: Zig GUI Build & Unit Checks (${{ matrix.os }})
@@ -134,6 +160,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            libcurl4-openssl-dev \
+            fonts-noto-cjk \
             libfreetype-dev \
             libharfbuzz-dev \
             libvulkan-dev \

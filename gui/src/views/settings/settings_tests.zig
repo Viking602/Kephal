@@ -180,7 +180,7 @@ test "localized shell keeps the two rail groups and breadcrumb around a centered
         try expectLabel(a, h.s.tr(.settings), .{ .px = 12, .weight = .medium });
         try expectLabel(a, h.s.tr(.general_appearance), .{ .px = 12, .weight = w.numericWeight(580) });
         try expectLabel(a, h.s.tr(.general_appearance), .{ .px = 20, .weight = .bold });
-        try expectLabel(a, "Esc", .{ .px = 11 });
+        try expectLabel(a, if (@import("builtin").os.tag == .macos) "⎋" else "Esc", .{ .px = 11 });
         var previous_y: f32 = 0;
         for ([_]m.SettingsTab{ .appearance, .projects, .archived, .shortcuts, .agents, .model_providers, .cli_terminal, .sandbox, .extensions, .automation, .relay, .usage, .data_storage, .about }) |tab| {
             const row = try bounds(a, modal.tabId(tab));
@@ -427,8 +427,8 @@ fn hit(a: *Tester, label: m.Str) !void {
     try t.expectEqual(ui.scene.Mode.hit, a.mode);
     try t.expectEqual(@as(u32, @backingInt(ui.scene.Mode.hit)), stats.mode);
     try t.expectEqual(@as(u32, 0), stats.blur_passes);
-    try t.expect(stats.gpu_ns > 0);
-    std.debug.print("{s} | 1600x1000 {s} | KEPHAL_VK_BACKDROP_HIT | blur_passes=0 | {d}.{d:0>3} us\n", .{ std.mem.sliceTo(&stats.adapter_name, 0), label, @divTrunc(stats.gpu_ns, 1000), @rem(stats.gpu_ns, 1000) });
+    try t.expect(a.frame_ns > 0);
+    std.debug.print("{s} | 1600x1000 {s} | KEPHAL_VK_BACKDROP_HIT | blur_passes=0 | {s} {d}.{d:0>3} us\n", .{ std.mem.sliceTo(&stats.adapter_name, 0), label, ui.vk_renderer.FrameTimer.source, @divTrunc(a.frame_ns, 1000), @rem(a.frame_ns, 1000) });
 }
 test "RTX 5070 live Vulkan backdrop hit during Settings hover and tab switching" {
     const a = try Tester.init(t.allocator, 1600, 1000, true);
@@ -887,7 +887,7 @@ fn rgb(color: w.Color) [3]u8 {
 fn expectRtx(a: *Tester) !void {
     const stats = a.lastStats();
     try t.expect(std.mem.sliceTo(&stats.adapter_name, 0).len > 0);
-    try t.expect(stats.gpu_ns > 0);
+    try t.expect(a.frame_ns > 0);
 }
 
 fn expectIdle(a: *Tester) !void {
@@ -1143,7 +1143,7 @@ test "RTX 5070 Agents have a compact runtime strip and segmented thinking levels
     try click(a, m.id("runtime.refresh"));
     try t.expect(h.last.? == .refresh_runtimes);
     const first = try bounds(a, w.childId(m.id("agents"), 0));
-    for (0..5) |i| {
+    for (0..@import("tabs_general.zig").runtime_ids.len) |i| {
         const card = try bounds(a, w.childId(m.id("agents"), i));
         try t.expectEqual(@as(f32, 56), card.h);
         try t.expectEqual(first.y, card.y);
@@ -1157,6 +1157,10 @@ test "RTX 5070 Agents have a compact runtime strip and segmented thinking levels
     try t.expect(path.w < 100);
     // Codex has no probe in this fixture and still offers the fallback levels.
     _ = try bounds(a, w.childId(m.keyed(m.id("runtime.effort"), "codex"), 4));
+    try click(a, w.childId(m.id("agents"), 5));
+    try a.advance(250);
+    try t.expectEqual(5, h.s.runtime_index);
+    _ = try bounds(a, m.id("runtime.install"));
     try click(a, w.childId(m.id("agents"), 1));
     try a.advance(250);
     try expectLabel(a, "思考等级", .{ .px = 13.5, .weight = .medium });
@@ -1606,13 +1610,15 @@ test "Searchable Font Picker popover, live samples, Reset, Wallpaper Paste/Delet
     // Wallpaper Paste Clipboard Image
     try click(a, m.id("wallpaper.paste"));
     try t.expect(h.last.? == .wallpaper_paste_image);
-    // Scroll down to Custom Wallpapers + Typography Font Pickers
+    // The gallery and typography controls do not share a viewport on all hosts.
     const page = try bounds(a, w.childId(m.id("settings.page"), 0));
-    try a.wheel(page.x + 30, page.y + 80, 680);
+    try a.wheel(page.x + 30, page.y + 80, 320);
     try a.frame();
     // Delete custom wallpaper
     try click(a, w.childId(m.id("wallpaper.delete"), 0));
     try t.expectEqualStrings("/tmp/my-bg.png", h.last.?.wallpaper_delete);
+    try a.wheel(page.x + 30, page.y + 80, 360);
+    try a.frame();
     // Live sample previews rendered
     try expectLabel(a, "Kephal built 12 projects and ran 345 tests.", .{ .px = 14 });
     try expectLabel(a, "System default", .{ .px = 12.5, .weight = .medium });
@@ -1879,6 +1885,36 @@ test "switch track and thumb keep their dimensions inside a larger hit target an
     try t.expect(f.checked);
     for (0..50) |_| try a.advance(16);
     try t.expect(Fixture.painted(a, rect(41, 24, 12, 12)));
+}
+
+test "OpenCode and Pi OAuth actions target their own provider and runtime" {
+    const a = try Tester.init(t.allocator, 1400, 1000, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.agents);
+    h.s.runtime_index = 5;
+    h.s.data.runtimes = &.{
+        .{ .ID = "opencode", .Available = true, .Account = .{ .oauth_providers = &.{
+            .{ .id = "openai", .connected = true, .credential_id = "cred_test" },
+            .{ .id = "github-copilot" },
+            .{ .id = "xai" },
+        } } },
+        .{ .ID = "pi", .Available = true },
+    };
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    try click(a, m.keyed(m.id("opencode.oauth.login"), "github-copilot"));
+    try t.expectEqualStrings("opencode", h.last.?.runtime_oauth_login.runtime);
+    try t.expectEqualStrings("github-copilot", h.last.?.runtime_oauth_login.provider);
+    try click(a, m.keyed(m.id("opencode.oauth.logout"), "cred_test"));
+    try t.expectEqualStrings("opencode", h.last.?.runtime_oauth_logout.runtime);
+    try t.expectEqualStrings("openai", h.last.?.runtime_oauth_logout.provider);
+    try t.expectEqualStrings("cred_test", h.last.?.runtime_oauth_logout.credential_id);
+    try click(a, w.childId(m.id("agents"), 4));
+    try a.advance(260);
+    try click(a, m.keyed(m.id("pi.oauth.login"), "github-copilot"));
+    try t.expectEqualStrings("pi", h.last.?.runtime_oauth_login.runtime);
 }
 
 test "Pi update sends a single upgrade, offers cancellation while running and retry after failure" {

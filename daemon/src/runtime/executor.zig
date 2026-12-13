@@ -548,22 +548,18 @@ const LiveSink = struct {
                     self.usage_service_tier_len = n;
                 }
 
-                const stream_ms = self.streamingDurationMs();
+                // Codex reports all output generated this turn, including tool arguments
+                // and reasoning that never arrived as visible text deltas.
+                const turn_usage = std.mem.eql(u8, self.runtime_id, "codex");
+                const stream_ms = if (turn_usage) 0 else self.streamingDurationMs();
                 if (self.turn_start_ms > 0) {
                     const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
                     if (now_ms > self.turn_start_ms) {
                         self.usage_duration_ms = now_ms - self.turn_start_ms;
                     }
                 }
-                // Measure token throughput strictly over streaming output spans
-                // (excluding TTFT, tool execution, and approval waits). Fall back
-                // to turn duration only when no streaming deltas were observed.
-                const rate_ms = if (stream_ms > 0) stream_ms else self.usage_duration_ms;
-                if (self.usage_output > 0 and rate_ms >= 200) {
-                    self.usage_tok_per_sec = (@as(f64, @floatFromInt(self.usage_output)) * 1000.0) / @as(f64, @floatFromInt(rate_ms));
-                } else {
-                    self.usage_tok_per_sec = 0;
-                }
+                const scope: shared.token_rate.Scope = if (turn_usage) .turn else .provider;
+                self.usage_tok_per_sec = scope.rate(self.usage_output, self.usage_duration_ms, stream_ms, 0);
 
                 if (self.usage_total > 0 or self.usage_output > 0 or self.usage_context_tokens > 0 or self.usage_context_window > 0) {
                     self.usage_has_data = true;
@@ -576,7 +572,7 @@ const LiveSink = struct {
                     defer ub.deinit(self.a);
                     var uf = true;
                     ub.beginObject(self.a) catch return;
-                    if (std.mem.eql(u8, self.runtime_id, "codex")) ub.fieldString(self.a, &uf, "usage_scope", "turn") catch return;
+                    if (turn_usage) ub.fieldString(self.a, &uf, "usage_scope", "turn") catch return;
                     ub.fieldInt(self.a, &uf, "total_tokens", self.usage_total) catch return;
                     ub.fieldInt(self.a, &uf, "input_tokens", self.usage_input) catch return;
                     ub.fieldInt(self.a, &uf, "output_tokens", self.usage_output) catch return;
@@ -2781,19 +2777,31 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                 const digest = std.fmt.bytesToHex(h, .lower);
                 var ts_buf: [32]u8 = undefined;
                 const ts = formatIsoNowBuf(&ts_buf);
+                // Reserve one timeline slot before the caller can decide. Resolving
+                // the card updates that same row, even if more text follows.
+                sink.finishReasoningIfOpen();
+                sink.finishAssistantIfOpen();
+                const seq = sink.allocSeq();
+                sink.upsertEntry(approval_id, seq, "approval", ptitle, pkind, "pending", ts, "", null);
                 publishOpenCodeApproval(a, daemon, spec, approval_id, "pending", ptitle, pkind, &digest, "", ts);
-                var dec: ?core.ApprovalDecision = null;
-                while (dec == null) {
-                    dec = opencode.approvals.waitSlice(gate_a, approval_id, 250);
-                    if (daemon.isRunCancelled(spec.run_id)) {
-                        opencode.approvals.forget(gate_a, approval_id);
-                        dec = .deny;
-                        break;
-                    }
-                }
-                const final_dec = dec orelse .deny;
+                const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5 * 60 * 1000;
+                const final_dec: core.ApprovalDecision = while (true) {
+                    const result = opencode.approvals.waitSlice(gate_a, approval_id, 250);
+                    if (result != .pending) break result;
+                    const cancelled = daemon.isRunCancelled(spec.run_id);
+                    if (!cancelled and std.Io.Clock.awake.now(io).toMilliseconds() < deadline) continue;
+                    opencode.approvals.forget(gate_a, approval_id);
+                    break if (cancelled) .deny else .timeout;
+                };
+                const state = switch (final_dec) {
+                    .allow_once, .allow_always => "approved",
+                    .timeout => "expired",
+                    else => "denied",
+                };
                 var end_buf: [32]u8 = undefined;
-                publishOpenCodeApproval(a, daemon, spec, approval_id, if (final_dec == .deny) "denied" else "approved", ptitle, pkind, &digest, @tagName(final_dec), formatIsoNowBuf(&end_buf));
+                const ended = formatIsoNowBuf(&end_buf);
+                sink.upsertEntry(approval_id, seq, "approval", ptitle, pkind, state, ts, ended, null);
+                publishOpenCodeApproval(a, daemon, spec, approval_id, state, ptitle, pkind, &digest, @tagName(final_dec), ended);
                 break :blk final_dec;
             };
 
@@ -3104,6 +3112,9 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         daemon.unregisterCodexControl(spec.run_id);
         daemon.unregisterActivePid(spec.run_id);
         if (sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id)) {
+            if (sink.outcome.bound_session_id.len != 0 or spec.provider_id.len != 0) {
+                entry.idle_ms = warm_pool.claude_resume_idle_ms;
+            }
             warm_pool.release(entry);
         } else {
             const group_pid = entry.child.id;
@@ -4476,6 +4487,32 @@ test "codex turn with a custom chat provider reaches the upstream through the da
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "response.completed") != null);
     try std.testing.expectEqualStrings("Bearer sk-upstream", upstream.auth_buf[0..upstream.auth_len]);
     try std.testing.expect(!upstream.saw_proxy_token);
+}
+
+test "LiveSink reports Codex turn output over turn time, not the shorter visible spans" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-rate-test");
+    defer d.deinit();
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = "t",
+        .run_id = "r",
+        .runtime_id = "codex",
+        .model = "test",
+        .epoch = 0,
+        .usage_duration_ms = 753936,
+        .stream_active_ms = 14247,
+    };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+    LiveSink.onEvent(&sink, .{ .kind = .usage, .output_tokens = 31806 });
+    try std.testing.expectApproxEqAbs(@as(f64, 42.2), sink.usage_tok_per_sec, 0.02);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"usage_scope\":\"turn\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "\"tok_per_sec\":42.2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sink.usage_json, "stream_duration_ms") == null);
 }
 
 test "LiveSink merges partial usage_update and prompt result usage into snake_case JSON and persists run_usage" {

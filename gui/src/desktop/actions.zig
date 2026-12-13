@@ -831,8 +831,8 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .updater_open_downloaded => |v| return d.rpc("updater.open_downloaded", .{ .Reveal = v.reveal }),
         .runtime_login => |s| return d.rpc("runtime.auth.login", .{ .Runtime = s }),
         .runtime_logout => |s| return d.rpc("runtime.auth.logout", .{ .Runtime = s }),
-        .pi_oauth_login => |prov| return d.rpc("runtime.auth.login", .{ .Runtime = "pi", .Provider = prov }),
-        .pi_oauth_logout => |prov| return d.rpc("runtime.auth.logout", .{ .Runtime = "pi", .Provider = prov }),
+        .runtime_oauth_login => |v| return d.rpc("runtime.auth.login", .{ .Runtime = v.runtime, .Provider = v.provider }),
+        .runtime_oauth_logout => |v| return d.rpc("runtime.auth.logout", .{ .Runtime = v.runtime, .Provider = v.provider, .CredentialID = v.credential_id }),
         .runtime_install => |s| return d.rpc("runtime.install", .{ .Runtime = s }),
         .runtime_install_method => |v| return d.rpc("runtime.install", .{ .Runtime = v.runtime, .Method = v.method, .Upgrade = v.upgrade }),
         .runtime_install_cancel => |s| return d.rpc("runtime.install.cancel", .{ .Runtime = s }),
@@ -1215,8 +1215,8 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             try d.rpc("git.log", p.GitLogParams{ .ThreadID = tid, .ProjectID = pid, .Dir = d.pane.git.activeRepoDir(), .Branch = keep_branch, .FirstParent = d.pane.git.first_parent, .IncludeBranches = true });
         },
         .github_query => |v| try d.rpc(if (v.kind == .issues) "github.issue.list" else "github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = v.state, .Query = v.query }),
-        .github_refresh => |kind| try d.rpc(if (kind == .issues) "github.issue.list" else "github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = @tagName(d.pane.git.hub_state) }),
-        .github_select_pr => |num| try d.rpc("github.pr.detail", .{ .ProjectID = pid, .ThreadID = tid, .Number = num }),
+        .github_refresh => |kind| try data.gitHubList(d, kind),
+        .github_detail => |item| try data.gitHubDetail(d, item),
         .github_create_pr => |v| {
             try d.rpc("github.pr.create", .{ .ProjectID = pid, .ThreadID = tid, .Title = v.title, .Body = v.body, .Base = v.base, .Head = v.head, .Draft = v.draft });
             try d.rpc("github.pr.list", .{ .ProjectID = pid, .ThreadID = tid, .State = @tagName(d.pane.git.hub_state) });

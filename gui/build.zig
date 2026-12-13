@@ -103,6 +103,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const ft_lib = b.option([]const u8, "freetype-import-lib", "Windows FreeType import library");
+    const hb_lib = b.option([]const u8, "harfbuzz-import-lib", "Windows HarfBuzz import library");
     const daemon_exe_opt = b.option([]const u8, "daemon-exe", "Path to kephal Go daemon binary for live IPC/desktop tests");
     const ghostty_vt_dir = b.option([]const u8, "ghostty-vt-dir", "Directory containing libghostty-vt shared library");
 
@@ -332,7 +333,7 @@ pub fn build(b: *std.Build) void {
         app_mod.addImport("kit_com", kit_com);
         platform.linkSystemLibrary("dwrite", .{ .use_pkg_config = .no });
         if (dynamic_ft) ui.addObjectFile(.{ .cwd_relative = import_lib });
-        if (hb_prefix) |dir| ui.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dir, "lib", "libharfbuzz.a" }) });
+        if (hb_prefix) |dir| ui.addObjectFile(.{ .cwd_relative = hb_lib orelse b.pathJoin(&.{ dir, "lib", "libharfbuzz.a" }) });
     } else {
         ui.linkSystemLibrary("freetype", .{});
         ui.linkSystemLibrary("harfbuzz", .{});

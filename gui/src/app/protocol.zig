@@ -343,7 +343,10 @@ pub const RuntimeInfo = struct {
     Launch: ?LaunchPreview = null,
 };
 
+pub const opencode_oauth = @import("shared").protocol.opencode_oauth;
+
 pub const OAuthProviderEntry = struct {
+    credential_id: []const u8 = "",
     id: String = "",
     name: String = "",
     connected: bool = false,

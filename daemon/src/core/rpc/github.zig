@@ -14,6 +14,7 @@ const board = @import("board.zig");
 const gh = @import("../../github/gh.zig");
 const panel = @import("../../github/panel.zig");
 const http = @import("../../net/http.zig");
+const github = @import("../../github/github.zig");
 const Allocator = std.mem.Allocator;
 
 pub const methods = [_]rpc.Method{
@@ -128,25 +129,6 @@ fn ok(ctx: *const rpc.Ctx, message: []const u8) ![]u8 {
 
 // ── Pull requests ────────────────────────────────────────────────────────────
 
-fn prDetail(ctx: *const rpc.Ctx) anyerror![]u8 {
-    const P = struct { ThreadID: []const u8 = "", ProjectID: []const u8 = "", Repo: []const u8 = "", Number: i64 = 0 };
-    const p = try ctx.parse(P);
-    defer p.deinit();
-    if (p.value.Number <= 0) return error.InvalidParams;
-    var arena = std.heap.ArenaAllocator.init(ctx.a);
-    defer arena.deinit();
-    const ar = arena.allocator();
-    const r = try resolve(ctx, ar, p.value.ProjectID, p.value.ThreadID, p.value.Repo, .{});
-    const slash = std.mem.indexOfScalar(u8, r.slug, '/').?;
-    const out = try ghRun(ar, r, &.{
-        "api", "graphql",
-        "-f",  try opt(ar, "query", panel.pr_detail_query),
-        "-f",  try opt(ar, "owner", r.slug[0..slash]),
-        "-f",  try opt(ar, "name", r.slug[slash + 1 ..]),
-        "-F",  try std.fmt.allocPrint(ar, "number={d}", .{p.value.Number}),
-    }, 20_000);
-    return panel.prDetailAlloc(ctx.a, out, r.slug, r.branch);
-}
 
 const reply_mutation =
     \\mutation($threadId: ID!, $body: String!) {
@@ -317,18 +299,6 @@ fn prCheckLog(ctx: *const rpc.Ctx) anyerror![]u8 {
 
 // ── Issues ───────────────────────────────────────────────────────────────────
 
-fn issueDetail(ctx: *const rpc.Ctx) anyerror![]u8 {
-    const P = struct { ThreadID: []const u8 = "", ProjectID: []const u8 = "", Repo: []const u8 = "", Number: i64 = 0 };
-    const p = try ctx.parse(P);
-    defer p.deinit();
-    if (p.value.Number <= 0) return error.InvalidParams;
-    var arena = std.heap.ArenaAllocator.init(ctx.a);
-    defer arena.deinit();
-    const ar = arena.allocator();
-    const r = try resolve(ctx, ar, p.value.ProjectID, p.value.ThreadID, p.value.Repo, .{});
-    const out = try ghRun(ar, r, &.{ "issue", "view", try num(ar, p.value.Number), "-R", r.slug, "--json", panel.issue_view_fields }, 15_000);
-    return panel.issueDetailAlloc(ctx.a, out, r.slug, viewerLogin(ar, r));
-}
 
 fn issueComment(ctx: *const rpc.Ctx) anyerror![]u8 {
     const P = struct { ThreadID: []const u8 = "", ProjectID: []const u8 = "", Repo: []const u8 = "", Number: i64 = 0, Body: []const u8 = "" };
@@ -465,4 +435,39 @@ test {
     _ = gh;
     _ = panel;
     _ = @import("github_tests.zig");
+}
+
+// ── Detail views (upstream 8d15d90) ─────────────────────────────────────────
+
+fn issueDetail(ctx: *const rpc.Ctx) ![]u8 {
+    return detail(ctx, .issue);
+}
+
+fn prDetail(ctx: *const rpc.Ctx) ![]u8 {
+    return detail(ctx, .pr);
+}
+
+/// gh view data mapped to the desktop protocol by github/github.zig. Runs gh
+/// outside actor_mu; holds the lock only to resolve the workspace directory.
+fn detail(ctx: *const rpc.Ctx, kind: github.Kind) ![]u8 {
+    const p = try ctx.parse(struct {
+        ProjectID: []const u8 = "",
+        ThreadID: []const u8 = "",
+        Path: []const u8 = "",
+        Number: u32 = 0,
+    });
+    defer p.deinit();
+    if (p.value.Number == 0) return error.InvalidNumber;
+
+    const d = ctx.daemon;
+    const resolved = blk: {
+        const lio = std.Io.Threaded.global_single_threaded.io();
+        d.actor_mu.lockUncancelable(lio);
+        defer d.actor_mu.unlock(lio);
+        break :blk try d.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
+    };
+    defer if (resolved) |dir| ctx.a.free(dir);
+    const cwd = resolved orelse p.value.Path;
+    if (cwd.len == 0) return error.WorkspaceNotFound;
+    return github.detailJsonAlloc(ctx.a, cwd, kind, p.value.Number);
 }

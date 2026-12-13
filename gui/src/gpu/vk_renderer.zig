@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const FrameTimer = @import("frame_timer.zig");
 const builtin = @import("builtin");
 const vk = @import("vulkan");
 const zui = @import("zui");
@@ -314,9 +315,6 @@ pub const Renderer = struct {
         };
         return r;
     }
-    pub fn warmupEffects(r: *Renderer) !void {
-        try r.shaders.warmupEffects();
-    }
     pub fn savePipelineCache(r: *Renderer, a: std.mem.Allocator, io: std.Io, dir: []const u8) void {
         if (!r.shaders.cache_dirty or dir.len == 0) return;
         const bytes = r.shaders.exportCache(a) catch return;
@@ -561,7 +559,9 @@ pub const Renderer = struct {
     fn mainRendering(r: *Renderer, im: *Image, list: *const VkDrawList, desc: vk.VkDescriptorSet, area: VkScissor, clear: bool, restore: []const VkScissor, skip_restore_inside: ?VkScissor) !void {
         const d = &r.backend.device.d;
         var source: vk.VkDescriptorSet = null;
+        var blit: vk.VkPipeline = null;
         if (restore.len != 0) {
+            blit = try r.shaders.getPass(.blit);
             const saved = &r.resources.backdrop_image;
             try res.move(r.backend.target, saved, res.read);
             source = try r.passSet(saved.view);
@@ -580,7 +580,7 @@ pub const Renderer = struct {
         // Restore the dirty pixels as the first layer of this render pass
         // using the loop-free 1:1 blit shader with blending off.
         if (restore.len != 0) {
-            d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, r.shaders.blit_pipe);
+            d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, blit);
             r.bind(r.shaders.pass_layout, 0, source);
             for (restore) |box| {
                 const clipped = box.intersect(area);
@@ -628,7 +628,7 @@ pub const Renderer = struct {
         try res.move(r.backend.target, from, res.read);
         try res.move(r.backend.target, to, res.general);
         const desc = try r.computeSet(from.view, to.view);
-        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.blur_fused_pipe);
+        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, try r.shaders.getPass(.blur_fused));
         d.vkCmdBindDescriptorSets(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.compute_layout, 0, 1, &desc, 0, null);
         const push = FusedBlurPush{
             .origin = bk.down.origin,
@@ -676,7 +676,7 @@ pub const Renderer = struct {
         try res.move(r.backend.target, from, res.read);
         try res.move(r.backend.target, to, res.general);
         const desc = try r.computeSet(from.view, to.view);
-        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.blur_fused_pipe);
+        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, try r.shaders.getPass(.blur_fused));
         d.vkCmdBindDescriptorSets(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.compute_layout, 0, 1, &desc, 0, null);
         const push = FusedBlurPush{
             .origin = .{ 0, 0 },
@@ -702,7 +702,7 @@ pub const Renderer = struct {
         try res.move(r.backend.target, from, res.read);
         try res.move(r.backend.target, to, res.general);
         const desc = try r.computeSet(from.view, to.view);
-        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.down_comp_pipe);
+        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, try r.shaders.getPass(.down_comp));
         d.vkCmdBindDescriptorSets(r.cb, vk.VK_PIPELINE_BIND_POINT_COMPUTE, r.shaders.compute_layout, 0, 1, &desc, 0, null);
         const push = FusedBlurPush{
             .origin = bk.down.origin,
@@ -736,10 +736,10 @@ pub const Renderer = struct {
             try r.fusedBlurHV(&pair[1], &pair[0], bk, full_bk);
             return;
         }
-        try r.pass(target, &pair[0], bk.width, bk.height, &bk.down, r.shaders.down_pipe);
+        try r.pass(target, &pair[0], bk.width, bk.height, &bk.down, try r.shaders.getPass(.down));
         if (bk.has_blur != 0) {
-            try r.pass(&pair[0], &pair[1], bk.width, bk.height, &bk.blur_h, r.shaders.blur_pipe);
-            try r.pass(&pair[1], &pair[0], bk.width, bk.height, &bk.blur_v, r.shaders.blur_pipe);
+            try r.pass(&pair[0], &pair[1], bk.width, bk.height, &bk.blur_h, try r.shaders.getPass(.blur));
+            try r.pass(&pair[1], &pair[0], bk.width, bk.height, &bk.blur_v, try r.shaders.getPass(.blur));
         }
     }
     fn retainedSample(r: *Renderer, b: *const VkBatch) ?*Sample {
@@ -758,7 +758,7 @@ pub const Renderer = struct {
         const out = try r.resources.resolve(handle);
         const im = try r.resources.resolve(input);
         if (bk.has_blur == 0) {
-            try r.pass(im, out, bk.width, bk.height, &bk.down, r.shaders.down_pipe);
+            try r.pass(im, out, bk.width, bk.height, &bk.down, try r.shaders.getPass(.down));
         } else if (canUseFusedDirect(bk)) {
             try r.fusedBlur(im, out, bk, VkScissor.full(bk.width, bk.height));
         } else if (canUseFusedBlur(bk)) {
@@ -770,9 +770,9 @@ pub const Renderer = struct {
         } else {
             const tmp = &r.resources.blur_tmp;
             try r.resources.fitPair(tmp, bk.width, bk.height, false);
-            try r.pass(im, &tmp[0], bk.width, bk.height, &bk.down, r.shaders.down_pipe);
-            try r.pass(&tmp[0], &tmp[1], bk.width, bk.height, &bk.blur_h, r.shaders.blur_pipe);
-            try r.pass(&tmp[1], out, bk.width, bk.height, &bk.blur_v, r.shaders.blur_pipe);
+            try r.pass(im, &tmp[0], bk.width, bk.height, &bk.down, try r.shaders.getPass(.down));
+            try r.pass(&tmp[0], &tmp[1], bk.width, bk.height, &bk.blur_h, try r.shaders.getPass(.blur));
+            try r.pass(&tmp[1], out, bk.width, bk.height, &bk.blur_v, try r.shaders.getPass(.blur));
         }
         r.resources.textures.getPtr(handle).?.revision +%= 1;
         return handle;
@@ -962,7 +962,7 @@ pub const Renderer = struct {
                             d.vkCmdClearColorImage(r.cb, slot.image.handle, res.dst, &.{ .float32 = @bitCast(b.shader_textures[2..4].*) }, 1, &res.range);
                             try res.move(r.backend.target, &slot.image, res.read);
                         } else if (bk.has_blur == 0) {
-                            try r.pass(im, &slot.image, bk.width, bk.height, &bk.down, r.shaders.down_pipe);
+                            try r.pass(im, &slot.image, bk.width, bk.height, &bk.down, try r.shaders.getPass(.down));
                         } else if (canUseFusedDirect(bk)) {
                             const region = sampleRegion(bk, b);
                             try r.fusedBlur(im, &slot.image, bk, region.output);
@@ -976,9 +976,9 @@ pub const Renderer = struct {
                             const pair = &r.resources.backdrop;
                             try r.resources.fitPair(pair, bk.width, bk.height, true);
                             const region = sampleRegion(bk, b);
-                            try r.passRegion(im, &pair[0], region.down, &bk.down, r.shaders.down_pipe);
-                            try r.passRegion(&pair[0], &pair[1], region.horizontal, &bk.blur_h, r.shaders.blur_pipe);
-                            try r.passRegion(&pair[1], &slot.image, region.output, &bk.blur_v, r.shaders.blur_pipe);
+                            try r.passRegion(im, &pair[0], region.down, &bk.down, try r.shaders.getPass(.down));
+                            try r.passRegion(&pair[0], &pair[1], region.horizontal, &bk.blur_h, try r.shaders.getPass(.blur));
+                            try r.passRegion(&pair[1], &slot.image, region.output, &bk.blur_v, try r.shaders.getPass(.blur));
                         }
                         slot.key = b.shader_textures[1];
                     } else {
@@ -1000,7 +1000,7 @@ pub const Renderer = struct {
                 const transformed = b.count > 0 and insts[b.start].transform0[3] != 0;
                 const mask_mode = b.count > 0 and insts[b.start].params[1] != 0;
                 if (!continuous and !transformed and !mask_mode) {
-                    if (r.shaders.getFastEffect(b.effect_id)) |fast_p| break :blk fast_p;
+                    if (try r.shaders.getFastEffect(b.effect_id)) |fast_p| break :blk fast_p;
                 }
                 break :blk try r.shaders.getEffect(b.effect_id, continuous, transformed);
             } else if (b.flags & fast_ui_batch != 0)

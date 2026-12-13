@@ -180,8 +180,6 @@ test "github PR methods call gh with the repo of the project" {
     const env = try Env.create(std.testing.allocator);
     defer env.destroy();
 
-    try env.expectReply("github.pr.detail", "\"Number\":42", .{}, &.{ "\"Number\":42", "\"RepoSlug\":\"acme/kephal\"", "\"CurrentBranch\":\"feat/pr-dock\"", "\"IsCurrentBranch\":true", "\"RunID\":\"99902\"", "\"CheckSummary\":\"fail\"" });
-    try env.expectLog(&.{ "api graphql", "owner=acme", "name=kephal", "number=42" });
 
     try env.expectReply("github.pr.comment", "\"Number\":42,\"Body\":\" Fixed! \"", .{}, &.{"\"OK\":true"});
     try env.expectLog(&.{"pr comment 42 -R acme/kephal --body=Fixed!"});
@@ -212,7 +210,6 @@ test "github PR methods call gh with the repo of the project" {
     try env.expectLog(&.{});
 
     const a = std.testing.allocator;
-    try std.testing.expectError(error.InvalidParams, env.call("github.pr.detail", "", .{}));
     try std.testing.expectError(error.InvalidParams, env.call("github.pr.review", "\"Number\":42,\"Event\":\"COMMENT\"", .{}));
     try std.testing.expectError(error.InvalidParams, env.call("github.pr.action", "\"Number\":42,\"Action\":\"explode\"", .{}));
     try std.testing.expectError(error.InvalidParams, env.call("github.pr.create", "\"Title\":\" \"", .{}));
@@ -227,8 +224,6 @@ test "github issue methods call gh and a project without a GitHub remote fails c
     defer env.destroy();
     const a = std.testing.allocator;
 
-    try env.expectReply("github.issue.detail", "\"Number\":7", .{}, &.{ "\"Number\":7", "\"Body\":\"Need preview\"", "\"State\":\"open\"", "\"ViewerLogin\":\"octocat\"", "\"Body\":\"On it\"" });
-    try env.expectLog(&.{"issue view 7 -R acme/kephal --json number,title,body"});
     try env.expectReply("github.issue.comment", "\"Number\":7,\"Body\":\"Shipped!\"", .{}, &.{"\"OK\":true"});
     try env.expectLog(&.{"issue comment 7 -R acme/kephal --body=Shipped!"});
     try env.expectReply("github.issue.state", "\"Number\":7,\"Action\":\"close\"", .{}, &.{"\"OK\":true"});
@@ -248,7 +243,6 @@ test "github issue methods call gh and a project without a GitHub remote fails c
     const other = try env.openProject(plain, "Plain");
     a.free(env.project_id);
     env.project_id = other;
-    try std.testing.expectError(error.GitHubRepoNotDetected, env.call("github.issue.detail", "\"Number\":7", .{}));
 }
 
 test "board.sync_github caches issues from gh, then from the REST API when gh fails" {

@@ -76,12 +76,12 @@ pub const runtime_specs = [_]RuntimeSpec{
     },
     .{
         .id = "opencode",
-        .name = "OpenCode",
-        .candidates = &.{"opencode"},
+        .name = "OpenCode 2",
+        .candidates = &.{ "opencode2", "opencode" },
         .env_override = "KEPHAL_OPENCODE",
-        .models_argv = &.{"models"},
+        .models_argv = &.{ "models", "--standalone" },
         .profile_env = opencode.applyProfileEnv,
-        .capabilities = "{\"approval\":{\"State\":\"supported\",\"Reason\":\"ACP session/request_permission\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"full-access answers permission requests automatically\"},\"interrupt\":{\"State\":\"supported\",\"Reason\":\"Sends ACP session/cancel and stops the process.\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"ACP session/resume\"},\"steer\":{\"State\":\"supported\",\"Reason\":\"Concurrent ACP session/prompt\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"opencode acp\"}}",
+        .capabilities = "{\"approval\":{\"State\":\"supported\",\"Reason\":\"permission.asked\"},\"bypass\":{\"State\":\"supported\",\"Reason\":\"full-access answers permission requests automatically\"},\"interrupt\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 session interrupt\"},\"queue\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"resume\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 session ID\"},\"steer\":{\"State\":\"host_managed\",\"Reason\":\"\"},\"stream\":{\"State\":\"supported\",\"Reason\":\"OpenCode 2 serve SSE\"}}",
     },
 };
 
@@ -1321,10 +1321,7 @@ pub fn parseCodexModelListResultAlloc(
         }
     }
     try rb.endArray(a);
-    if (count == 0) {
-        rb.deinit(a);
-        return error.NoModelsListed;
-    }
+    if (count == 0) return error.NoModelsListed;
     return rb.buf.toOwnedSlice(a);
 }
 
@@ -1856,10 +1853,7 @@ pub fn parseDimModelsQueryAlloc(a: Allocator, line: []const u8) ![]u8 {
         count += 1;
     }
     try rb.endArray(a);
-    if (count == 0) {
-        rb.deinit(a);
-        return error.NoModelsListed;
-    }
+    if (count == 0) return error.NoModelsListed;
     return rb.buf.toOwnedSlice(a);
 }
 
@@ -2099,6 +2093,16 @@ fn probePiModelsJsonAlloc(
 
 /// Run `<cli> <spec.models_argv...>` in the runtime profile environment and turn its
 /// stdout (one `provider/model` id per line) into the `Models` JSON array.
+pub fn isOpenCode2(version: []const u8) bool {
+    return std.mem.startsWith(u8, version_check.extractSemver(version), "2.");
+}
+
+pub fn requireOpenCode2(a: Allocator, path: []const u8, env: *const std.process.Environ.Map) !void {
+    var result = try verifyExecutableAlloc(a, path, 5000, env);
+    defer result.deinit(a);
+    if (!result.available or !isOpenCode2(result.version)) return error.OpenCode2Required;
+}
+
 fn probeListModelsJsonAlloc(
     a: Allocator,
     spec: *const RuntimeSpec,
@@ -2117,13 +2121,12 @@ fn probeListModelsJsonAlloc(
     defer env.deinit();
     if (spec.profile_env) |apply| try apply(a, io, data_dir, &env);
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(a);
-    try argv.append(a, path);
-    try argv.appendSlice(a, spec.models_argv);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const argv = try fixedCliArgv(arena.allocator(), path, spec.models_argv, &env);
 
     var child = try std.process.spawn(io, .{
-        .argv = argv.items,
+        .argv = argv,
         .environ_map = &env,
         .stdin = .pipe,
         .stdout = .pipe,
@@ -2206,6 +2209,21 @@ fn probeRuntimeAlloc(
         };
     };
     defer a.free(path);
+
+    // Do not send v2 commands to a legacy executable sharing the opencode name.
+    const is_oc = std.mem.eql(u8, spec.id, "opencode");
+    var verified: ?ProbeResult = null;
+    if (is_oc) {
+        var check = try verifyExecutableAlloc(a, path, timeout_ms, child_env);
+        if (!check.available) return check;
+        if (!isOpenCode2(check.version)) {
+            errdefer check.deinit(a);
+            check.available = false;
+            check.diagnostic = try a.dupe(u8, "OpenCode 2 required. Install @opencode/cli@2 or select the opencode2 executable.");
+            return check;
+        }
+        verified = check;
+    }
 
     // Run `<cli> --version`, upstream latest-version check, and per-runtime login/quota probe
     // concurrently so total wall-clock latency stays bounded by the slowest single check.
@@ -2298,7 +2316,7 @@ fn probeRuntimeAlloc(
     const auth_th = std.Thread.spawn(.{}, AuthJob.run, .{&auth_job}) catch null;
     const models_th = if (want_models) std.Thread.spawn(.{}, ModelsJob.run, .{&models_job}) catch null else null;
 
-    var res = try verifyExecutableAlloc(a, path, timeout_ms, child_env);
+    var res = verified orelse try verifyExecutableAlloc(a, path, timeout_ms, child_env);
     res.launch_json = launchPreviewAlloc(a, spec, settings, path);
     errdefer res.deinit(a);
 
@@ -2852,6 +2870,14 @@ test "parseAgyModelsOutputAlloc collapses effort variants and consolidates Orche
     try testing.expect(orch.get("orchestrator") != null);
 }
 
+test "empty discovery results release each partial model list once" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.NoModelsListed, parseCodexModelListResultAlloc(a, &.{}, &.empty));
+    try std.testing.expectError(error.NoModelsListed, parseDimModelsQueryAlloc(a,
+        \\{"result":{"models":[{"disabled":true}]}}
+    ));
+}
+
 test "parseCodexModelListResultAlloc merges debug context windows and skips hidden models" {
     const a = std.testing.allocator;
     const dbg_raw =
@@ -2923,4 +2949,10 @@ test "parseDimModelsQueryAlloc parses selectable Dim models and filters disabled
     const m = parsed.value.array.items[0].object;
     try testing.expectEqualStrings("dim/dim-pro", m.get("id").?.string);
     try testing.expectEqual(@as(i64, 262_144), m.get("context_window").?.object.get("max").?.integer);
+}
+
+test "OpenCode 2 rejects legacy aliases" {
+    try std.testing.expect(!isOpenCode2("1.19.6"));
+    try std.testing.expect(isOpenCode2("opencode v2.5.1"));
+    try std.testing.expectEqualStrings("opencode2", findSpec("opencode").?.candidates[0]);
 }

@@ -2886,7 +2886,7 @@ test "usage is shown below the reply only once the run has finished" {
     f.t.ctx.scheduler.reduce_motion = true;
     const timeline = [_]b.p.Entry{
         .{ .Seq = 1, .RunID = "run", .Kind = "assistant", .Text = "需要检查一下", .Status = "completed", .EndedAt = "2026-12-01T01:00:04Z" },
-        .{ .Seq = 2, .RunID = "run", .Kind = "usage", .Text = "{\"output_tokens\":480,\"total_tokens\":1800000,\"duration_ms\":4000}" },
+        .{ .Seq = 2, .RunID = "run", .Kind = "usage", .Text = "{\"usage_scope\":\"turn\",\"output_tokens\":480,\"total_tokens\":1800000,\"duration_ms\":4000,\"stream_duration_ms\":600,\"tok_per_sec\":800}" },
     };
     try f.apply(&timeline, true, &.{});
     try f.start();
@@ -4229,6 +4229,33 @@ test "terminal sidebar is absent until opened and keeps the Desktop sidebar stat
     f.state.surface = .desktop;
     try f.t.frame();
     try expect(f.state.side.mode == .rail and !f.state.side.terminal_open);
+}
+
+test "composer speed label follows the selected tier when ultrafast is unavailable" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    var saved = threads;
+    saved[0].ServiceTier = "ultrafast";
+    f.state.runtimes = &.{.{
+        .ID = "codex",
+        .Available = true,
+        .Models = &.{.{
+            .id = "core-model",
+            .name = "Core",
+            .service_tiers = &.{ .{ .tier = "standard" }, .{ .tier = "fast" } },
+        }},
+    }};
+    try f.applyData(.{ .Projects = &projects, .Threads = &saved, .Runs = &runs });
+    try f.start();
+    const pill = b.id("composer.tier");
+    try expectLabel(&f, try f.region(pill), "标准", 12, .medium);
+    for ([_]usize{ 1, 0 }, [_][]const u8{ "快速", "标准" }) |index, label| {
+        try f.click(pill);
+        try f.click(b.w.childId(b.id("composer.tier.menu"), index));
+        try f.t.advance(260);
+        try expectLabel(&f, try f.region(pill), label, 12, .medium);
+    }
 }
 
 test "model picker shows OpenCode only when the runtime probe reports it" {

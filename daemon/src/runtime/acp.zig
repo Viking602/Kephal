@@ -1,9 +1,4 @@
-//! Standalone Fallback ACP Protocol Module (`agy acp`, `opencode acp`).
-//! Architectural Policy: ACP is ALWAYS a standalone fallback protocol in Kephal and MUST NOT
-//! constrain or flatten native protocols (`codex`, `claude`, `pi`, `dim`).
-//! Currently serves `agy` (and `opencode`) solely because ACP provides the highest data fidelity
-//! (including reasoning/thought chunks, structured tool inputs/outputs/diffs, plan updates,
-//! usage telemetry, permissions, and catalog checks).
+//! Standalone ACP adapter for AGY.
 const std = @import("std");
 const shared = @import("shared");
 const core = @import("core.zig");
@@ -101,7 +96,7 @@ pub const AcpAdapter = struct {
         return rb.buf.toOwnedSlice(self.allocator);
     }
 
-    /// Parse ACP `session/update` and `session/request_permission` messages with full AGY/OpenCode fidelity.
+    /// Parse ACP `session/update` and `session/request_permission` messages with full AGY fidelity.
     pub fn handleAcpLine(self: *AcpAdapter, line: []const u8, sink: core.TurnSink) !void {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, line, .{});
         defer parsed.deinit();
@@ -851,4 +846,18 @@ test "ACP tool rows keep a name from name or kind and carry rawInput as the entr
     // The title wins when present; a late rawInput still reaches the entry.
     try std.testing.expectEqualStrings("Read main.zig", seen[3].title);
     try std.testing.expectEqualStrings("{\"path\":\"main.zig\"}", seen[3].text);
+}
+
+/// The ACP `mcpServers` array for session/new: the three Kephal MCP bridges as stdio servers.
+/// The grant goes in the server environment, not in argv, so it does not show in a process list.
+pub fn mcpServersJsonAlloc(a: Allocator, self_exe: []const u8, data_dir: []const u8, thread_id: []const u8, grant: []const u8) ![]u8 {
+    const EnvVar = struct { name: []const u8, value: []const u8 };
+    const Server = struct { name: []const u8, command: []const u8, args: []const []const u8, env: []const EnvVar };
+    const env = [_]EnvVar{.{ .name = "KEPHAL_WORKSPACE_TOKEN", .value = grant }};
+    const servers = [_]Server{
+        .{ .name = "kephal", .command = self_exe, .args = &.{ "mcp", "--data-dir", data_dir, "--thread-id", thread_id }, .env = &env },
+        .{ .name = "kephal_browser", .command = self_exe, .args = &.{ "browser-mcp", "--data-dir", data_dir, "--thread-id", thread_id }, .env = &env },
+        .{ .name = "kephal_computer", .command = self_exe, .args = &.{ "computer-mcp", "--data-dir", data_dir, "--thread-id", thread_id }, .env = &env },
+    };
+    return std.json.Stringify.valueAlloc(a, servers, .{});
 }

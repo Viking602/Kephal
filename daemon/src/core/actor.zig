@@ -87,6 +87,9 @@ pub const Subscriber = struct {
 
 pub const Daemon = struct {
     allocator: Allocator,
+    /// Live child processes share one spawn mutex and an allocator for argv, cwd and env.
+    /// The global single-threaded Io uses Allocator.failing and cannot spawn processes.
+    runtime_io: std.Io.Threaded,
     data_dir: []u8,
     version: []const u8,
     build_id: []u8,
@@ -104,6 +107,8 @@ pub const Daemon = struct {
     active_dag_runs: std.atomic.Value(i64) = .init(0),
     connected_clients: std.atomic.Value(i64) = .init(0),
     clients_mu: std.Io.Mutex = .init,
+    connections: std.DoublyLinkedList = .{},
+    connections_empty: std.Io.Condition = .init,
     client_pids: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     anon_clients: usize = 0,
     settings_json: []u8,
@@ -166,6 +171,7 @@ pub const Daemon = struct {
 
         self.* = .{
             .allocator = a,
+            .runtime_io = std.Io.Threaded.init(a, .{}),
             .data_dir = dir_copy,
             .version = version,
             .build_id = bid_copy,
@@ -440,6 +446,7 @@ pub const Daemon = struct {
         self.relay_mgr.deinit();
         self.auth_mgr.deinit();
         self.pty.deinit();
+        self.runtime_io.deinit();
         self.store.close();
         self.allocator.free(self.probe_json);
         if (self.extensions_settings_json) |ej| self.allocator.free(ej);
@@ -450,12 +457,13 @@ pub const Daemon = struct {
         self.allocator.destroy(self);
     }
 
-    fn registerClient(self: *Daemon, peer_pid: ?u32) void {
+    fn registerClient(self: *Daemon, ctx: *ConnCtx) void {
         _ = self.connected_clients.fetchAdd(1, .acq_rel);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.clients_mu.lockUncancelable(io);
         defer self.clients_mu.unlock(io);
-        if (peer_pid) |pid| {
+        self.connections.prepend(&ctx.node);
+        if (ctx.peer_pid) |pid| {
             const gop = self.client_pids.getOrPut(self.allocator, pid) catch {
                 self.anon_clients += 1;
                 return;
@@ -466,12 +474,18 @@ pub const Daemon = struct {
         }
     }
 
-    fn unregisterClient(self: *Daemon, peer_pid: ?u32) void {
+    fn closeClient(self: *Daemon, ctx: *ConnCtx) void {
         _ = self.connected_clients.fetchSub(1, .acq_rel);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.clients_mu.lockUncancelable(io);
         defer self.clients_mu.unlock(io);
-        if (peer_pid) |pid| {
+        defer {
+            self.connections.remove(&ctx.node);
+            ctx.conn.close(self.allocator);
+            self.allocator.destroy(ctx);
+            if (self.connections.first == null) self.connections_empty.signal(io);
+        }
+        if (ctx.peer_pid) |pid| {
             if (self.client_pids.getPtr(pid)) |cnt| {
                 if (cnt.* <= 1) {
                     _ = self.client_pids.remove(pid);
@@ -1987,6 +2001,7 @@ pub const Daemon = struct {
                 runtime: []const u8 = "",
                 Provider: []const u8 = "",
                 provider: []const u8 = "",
+                CredentialID: []const u8 = "",
                 NoBrowser: bool = false,
                 no_browser: bool = false,
             };
@@ -1998,7 +2013,7 @@ pub const Daemon = struct {
             const is_logout = std.mem.eql(u8, method, "runtime.auth.logout");
             const exe = try self.resolveRuntimeExeForAuthAlloc(rt);
             defer a.free(exe);
-            try self.auth_mgr.startAction(rt, prov, exe, is_logout, p.value.NoBrowser or p.value.no_browser);
+            try self.auth_mgr.startAction(rt, prov, p.value.CredentialID, exe, is_logout, p.value.NoBrowser or p.value.no_browser);
             return .{ .codec = .json, .body = try self.auth_mgr.statusJsonAlloc(a) };
         }
         if (std.mem.eql(u8, method, "runtime.auth.input")) {
@@ -2517,8 +2532,10 @@ pub const Daemon = struct {
                 const now = std.Io.Clock.awake.now(io).toMilliseconds();
                 if (now >= deadline) return .{ .codec = .json, .body = evs };
                 a.free(evs);
+                // Event writers and shutdown broadcast under actor_mu. An
+                // idle client needs no intermediate SQLite reads or wakeups.
                 self.event_cv.waitTimeout(io, &self.actor_mu, .{
-                    .duration = .{ .raw = .fromMilliseconds(@min(deadline - now, 250)), .clock = .awake },
+                    .duration = .{ .raw = .fromMilliseconds(deadline - now), .clock = .awake },
                 }) catch {};
             }
         }
@@ -3869,19 +3886,40 @@ pub const Daemon = struct {
                 conn.close(self.allocator);
                 continue;
             };
-            ctx.* = .{ .daemon = self, .conn = conn };
+            // Register before spawning so shutdown also accounts for a thread
+            // that has not started running yet.
+            ctx.* = .{ .daemon = self, .conn = conn, .peer_pid = conn.peerPid() };
+            self.registerClient(ctx);
             const t = std.Thread.spawn(.{}, handleConnection, .{ctx}) catch {
-                ctx.conn.close(self.allocator);
-                self.allocator.destroy(ctx);
+                self.closeClient(ctx);
                 continue;
             };
             t.detach();
+        }
+
+        // Workers share the router and client table. Let the shutdown reply
+        // drain, then interrupt idle reads before either can be deinitialized.
+        // Repeat for Windows, where CancelIoEx only affects pending requests.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.clients_mu.lockUncancelable(io);
+        defer self.clients_mu.unlock(io);
+        while (self.connections.first != null) {
+            self.connections_empty.waitTimeout(io, &self.clients_mu, .{
+                .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake },
+            }) catch {};
+            var it = self.connections.first;
+            while (it) |node| : (it = node.next) {
+                const client: *ConnCtx = @fieldParentPtr("node", node);
+                client.conn.shutdown();
+            }
         }
     }
 
     const ConnCtx = struct {
         daemon: *Daemon,
         conn: shared.transport.Conn,
+        peer_pid: ?u32,
+        node: std.DoublyLinkedList.Node = .{},
         write_mu: std.Io.Mutex = .init,
     };
 
@@ -3931,13 +3969,7 @@ fn rpcErrorCode(err: anyerror) []const u8 {
     fn handleConnection(ctx: *ConnCtx) void {
         const d = ctx.daemon;
         const a = d.allocator;
-        const peer_pid = ctx.conn.peerPid();
-        d.registerClient(peer_pid);
-        defer {
-            d.unregisterClient(peer_pid);
-            ctx.conn.close(a);
-            a.destroy(ctx);
-        }
+        defer d.closeClient(ctx);
 
         const sniff = ctx.conn.sniffPrefix() catch return;
         switch (sniff.version) {
@@ -4811,7 +4843,7 @@ const PaneRpcTest = struct {
             const s = try a.create(Stream);
             s.* = .{
                 .d = d,
-                .ctx = .{ .daemon = d, .conn = .{ .inner = fds[0], .is_server = true } },
+                .ctx = .{ .daemon = d, .conn = .{ .inner = fds[0], .is_server = true }, .peer_pid = null },
                 .client = .{ .inner = fds[1] },
                 .params = try a.dupe(u8, params),
             };

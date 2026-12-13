@@ -571,12 +571,18 @@ fn localizedSpeedSubtitle(s: *const b.WorkbenchState, kind: SpeedKind, raw_desc:
     };
 }
 
-fn speedOption(row: ?models.Row, tier: []const u8) b.p.ServiceTierOption {
-    if (row) |r| {
-        for (r.service_tiers) |opt| if (std.ascii.eqlIgnoreCase(opt.tier, tier)) return opt;
-        if (tier.len == 0 and r.service_tiers.len > 0) return r.service_tiers[0];
+// A saved tier can outlive the model that offered it. Both the pill and
+// the checkmark must resolve to the same advertised option.
+fn speedIndex(tiers: []const b.p.ServiceTierOption, tier: []const u8) usize {
+    for (tiers, 0..) |opt, i| if (std.ascii.eqlIgnoreCase(opt.tier, tier)) return i;
+    const wanted = classifySpeedTier(tier, "");
+    var standard: ?usize = null;
+    for (tiers, 0..) |opt, i| {
+        const kind = classifySpeedTier(opt.tier, opt.name);
+        if (kind == wanted) return i;
+        if (kind == .standard and standard == null) standard = i;
     }
-    return .{ .tier = tier };
+    return standard orelse 0;
 }
 
 const SpeedKind = enum { standard, fast, ultra };
@@ -2029,9 +2035,10 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     // Speed tier pill (left side, right after Attach).
     const has_tiers = current != null and current.?.service_tiers.len > 0;
     const show_speed = has_tiers or supportsSpeedRuntime(selected.runtime);
+    const cur_tier = activeServiceTier(f, current);
+    const tier_index = if (has_tiers) speedIndex(current.?.service_tiers, cur_tier) else 0;
     if (show_speed) {
-        const cur_tier = activeServiceTier(f, current);
-        const opt = speedOption(current, cur_tier);
+        const opt = if (has_tiers) current.?.service_tiers[tier_index] else b.p.ServiceTierOption{ .tier = cur_tier };
         const tier_lbl = localizedSpeedTitle(f.s, opt.tier, opt.name);
         const kind = classifySpeedTier(opt.tier, opt.name);
         const t_weight: b.ui.text.FontWeight = .medium;
@@ -2143,8 +2150,6 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     if ((s.tier_open or w.popoverMounted(c, b.id("composer.tier.menu"))) and has_tiers) {
         const tiers = current.?.service_tiers;
         const items = try c.temp().alloc(RichMenuItem, tiers.len);
-        const cur_tier = activeServiceTier(f, current);
-        var sel_idx: usize = 0;
         const purple = b.ui.theme.hex(if (p.dark) 0xb5a7e8 else 0x6d28d9);
         for (tiers, 0..) |opt, i| {
             const title = localizedSpeedTitle(f.s, opt.tier, opt.name);
@@ -2163,9 +2168,8 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
                     .standard => null,
                 },
             };
-            if (std.ascii.eqlIgnoreCase(opt.tier, cur_tier)) sel_idx = i;
         }
-        if (try paintRichMenu(c, b.id("composer.tier.menu"), s.tier_rect, 252, items, sel_idx, &s.tier_open)) |chosen_idx| {
+        if (try paintRichMenu(c, b.id("composer.tier.menu"), s.tier_rect, 252, items, tier_index, &s.tier_open)) |chosen_idx| {
             const chosen = tiers[chosen_idx].tier;
             try setOwnedBytes(f.s.allocator, &d.tier_bytes, chosen);
             try f.emit(.{ .set_service_tier = .{ .thread_id = f.thread.ID, .tier = chosen } });
@@ -2230,6 +2234,15 @@ test "composer permission precedence normalizes runtime defaults, saved threads 
     for ([_][]const u8{ "", "unrecognized", "full-access", "bypassPermissions", "bypass" }) |raw| try std.testing.expectEqualStrings("full-access", normalizePermissionMode(raw));
     for ([_][]const u8{ "approval-required", "default", "supervised" }) |raw| try std.testing.expectEqualStrings("approval-required", normalizePermissionMode(raw));
     for ([_][]const u8{ "auto-accept-edits", "accept-edits", "acceptEdits" }) |raw| try std.testing.expectEqualStrings("auto-accept-edits", normalizePermissionMode(raw));
+}
+
+test "speed menu and pill resolve stale tiers and aliases against the current model" {
+    const tiers = [_]b.p.ServiceTierOption{ .{ .tier = "fast" }, .{ .tier = "standard" }, .{ .tier = "ultrafast" } };
+    try std.testing.expectEqual(1, speedIndex(tiers[0..2], "ultrafast"));
+    try std.testing.expectEqual(1, speedIndex(&tiers, "default"));
+    try std.testing.expectEqual(1, speedIndex(&tiers, "standard"));
+    try std.testing.expectEqual(0, speedIndex(&tiers, "priority"));
+    try std.testing.expectEqual(2, speedIndex(&tiers, "ultrafast"));
 }
 
 test "speed titles and descriptions localize provider names and both fast multipliers" {

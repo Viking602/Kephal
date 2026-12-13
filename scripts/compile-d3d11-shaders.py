@@ -181,6 +181,14 @@ def compile_shader(spv_name, out_name, target, is_vert=False, is_pass=False, def
     print(f"OK {out_name}.dxbc ({len(dxbc)} bytes)")
 
 ALL_ON = {f"SPIRV_CROSS_CONSTANT_ID_{i}": "true" for i in range(8)}
+
+
+# Same class bits as vk_shaders.constants. Leave transformed and continuous
+# disabled for these variants and retain the all-on shader as the fallback.
+def flat_classes(classes):
+    return {f"SPIRV_CROSS_CONSTANT_ID_{i}": ("true" if i >= 2 and classes & (1 << (i - 1)) else "false") for i in range(8)}
+
+
 MASK_PLAIN = {f"SPIRV_CROSS_CONSTANT_ID_{i}": ("true" if i == 2 else "false") for i in range(8)}
 MASK_CONT = {f"SPIRV_CROSS_CONSTANT_ID_{i}": ("true" if i in (1, 2) else "false") for i in range(8)}
 
@@ -189,6 +197,9 @@ JOBS = [
     ("fast_ui.vert.spv", "fast_ui_vert", "vs_5_0", True, False, None),
     ("pass_vertex.spv", "pass_vertex", "vs_5_0", True, True, None),
     ("fragment.spv", "fragment", "ps_5_0", False, False, ALL_ON),
+    ("fragment.spv", "flat_ui", "ps_5_0", False, False, flat_classes(2 | 4 | 16)),
+    ("fragment.spv", "flat_shadow", "ps_5_0", False, False, flat_classes(8)),
+    ("fragment.spv", "flat_image", "ps_5_0", False, False, flat_classes(64)),
     ("fragment.spv", "mask_plain", "ps_5_0", False, False, MASK_PLAIN),
     ("fragment.spv", "mask_cont", "ps_5_0", False, False, MASK_CONT),
     ("fast_ui.frag.spv", "fast_ui_frag", "ps_5_0", False, False, None),
