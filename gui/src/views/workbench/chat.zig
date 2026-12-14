@@ -7,6 +7,7 @@ const ask_card = @import("ask_card.zig");
 const plans = @import("plan_card.zig");
 const tools = @import("tool_classify.zig");
 const diffs = @import("inline_diff.zig");
+const read_card = @import("read_card.zig");
 const agents = @import("subagent_card.zig");
 const rect = b.rect;
 const w = b.w;
@@ -297,6 +298,9 @@ const CachedToolMeta = struct {
     verb_zh: []const u8,
     target: []const u8,
     site_host: []const u8 = "",
+    read_path: []const u8 = "",
+    read_start_line: usize = 0,
+    read_end_line: usize = 0,
     diff_add: usize,
     diff_del: usize,
     is_plan_update: bool,
@@ -315,6 +319,8 @@ const CachedToolMeta = struct {
             .verb_zh = self.verb_zh,
             .target = self.target,
             .site_host = self.site_host,
+            .read_start_line = self.read_start_line,
+            .read_end_line = self.read_end_line,
             .diff_add = self.diff_add,
             .diff_del = self.diff_del,
             .is_plan_update = self.is_plan_update,
@@ -363,6 +369,10 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
     const is_ctrl = is_sub and agents.isAgentControl(e);
     const agent = if (is_sub and !is_ctrl) try agents.identity(scratch, try agents.conversation(f, scratch, e, live, false)) else null;
     const target = if (agent) |ag| ag.title else info.target;
+    const raw_read_path = if (info.category == .read)
+        (if (info.read_paths.len > 0) info.read_paths[0] else read_card.stripRangeSuffix(target))
+    else
+        "";
     const aa = s.tool_cache_arena.allocator();
     const tm = CachedToolMeta{
         .sig = sig,
@@ -372,6 +382,9 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         .verb_zh = if (info.verb_zh.len > 0) try aa.dupe(u8, info.verb_zh) else "",
         .target = if (target.len > 0) try aa.dupe(u8, target) else "",
         .site_host = if (info.site_host.len > 0) try aa.dupe(u8, info.site_host) else "",
+        .read_path = if (raw_read_path.len > 0) try aa.dupe(u8, raw_read_path) else "",
+        .read_start_line = info.read_start_line,
+        .read_end_line = info.read_end_line,
         .diff_add = info.diff_add,
         .diff_del = info.diff_del,
         .is_plan_update = info.is_plan_update,
@@ -1474,10 +1487,50 @@ fn chooseStep(f: *b.Frame, g: Segment) !void {
     f.c.requestFrame();
 }
 
-fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, path: []const u8) !f32 {
+fn toolOutputBg(p: b.ui.theme.Palette) w.Color {
+    if (!p.dark and p.preset == .spring_missive) {
+        return b.ui.theme.withAlpha(b.ui.theme.mix(p.surface, p.bg2, 0.35), 0.80);
+    }
+    return p.code_bg;
+}
+
+fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, read_path: []const u8) !f32 {
     const c = f.c;
-    const files = try diffs.stepFiles(c.temp(), e, path);
-    var height: f32 = 0;
+    const files = try diffs.stepFiles(c.temp(), e, info.target);
+    const top_pad: f32 = 5;
+    const bottom_pad: f32 = 6;
+    var height: f32 = top_pad;
+    if (files.len == 0 and info.category == .read) {
+        const read_res = try tools.readOutput(c.temp(), e);
+        const raw_output = read_res.text;
+        const tool_live = f.run != null and e.EndedAt.len == 0 and Status.from(e, true) == .running;
+        const out_key = b.keyId(key, "tool.out");
+        var display = raw_output;
+        var reveal: ?*const stream.StreamReveal = null;
+        if (raw_output.len > 0 and (tool_live or f.s.timeline.streams.contains(out_key))) {
+            const slot = try f.s.timeline.streams.getOrPut(f.s.allocator, out_key);
+            const p = slot.value_ptr;
+            if (!slot.found_existing) p.* = .{};
+            if (!(slot.found_existing and c.serial != 0 and p.stepped_serial == c.serial)) {
+                const step_key = toolStepKey(f, e);
+                const tool_arrived = if (f.s.timeline.tool_arrivals.get(step_key)) |ta| c.now - ta.at < 1.5 else false;
+                const seed_existing = !slot.found_existing and f.s.timeline.known_entries.contains(step_key) and !tool_arrived and raw_output.len > 0;
+                p.stepWithConfig(c.now, raw_output, f.store.dirty_chat, tool_live, tool_live, !motionAllowed(f) or seed_existing, f.s.stream_config, .code, false);
+                p.stepped_serial = c.serial;
+            }
+            display = raw_output[0..p.shown];
+            reveal = revealFor(f, p, !rect(r.x, r.y + height, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty());
+        }
+        const display_path = b.fallback(read_card.stripRangeSuffix(info.target), read_path);
+        const card_h = try read_card.paintReadCode(f, key, rect(r.x, r.y + height, r.w, 0), .{
+            .path = display_path,
+            .start_line = info.read_start_line,
+            .end_line = info.read_end_line,
+            .exit_code = e.ExitCode,
+            .live = tool_live,
+        }, display, read_res.truncated, reveal);
+        return height + card_h + bottom_pad;
+    }
     if (files.len == 0) {
         const raw_output = try tools.outputPreview(c.temp(), e);
         const tool_live = f.run != null and e.EndedAt.len == 0 and Status.from(e, true) == .running;
@@ -1496,34 +1549,40 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, path: []const u8) !f32 {
                 p.stepped_serial = c.serial;
             }
             display = raw_output[0..p.shown];
-            reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty());
+            reveal = revealFor(f, p, !rect(r.x, r.y + height, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty());
         }
         const spec = b.ui.text.FontSpec{ .px = 12.5 * c.scale, .mono = true };
+        const box_y = r.y + height;
+        const out_bg = toolOutputBg(c.palette);
+        const out_border = b.ui.theme.withAlpha(c.palette.code_border, c.palette.code_border[3] * 0.85);
         if (display.len == 0 and tool_live and f.s.stream_config.wait_figure) {
-            height = 28;
-            try c.box(rect(r.x, r.y, r.w, height), 6, c.palette.code_bg);
-            try stream.paintWaitFigure(c, rect(r.x + 8, r.y + 5, 18, 18), f.s.stream_config.resolveEffect(.code), motionAllowed(f), 1.0);
+            const box_h: f32 = 30;
+            try c.border(rect(r.x, box_y, r.w, box_h), 10, out_bg, out_border, 1);
+            try stream.paintWaitFigure(c, rect(r.x + 10, box_y + 6, 18, 18), f.s.stream_config.resolveEffect(.code), motionAllowed(f), 1.0);
+            height += box_h;
         } else {
-            var layout = try c.text.layoutLines(c.temp(), display, spec, @max(1, (r.w - 16) * c.scale), .word, false);
+            var layout = try c.text.layoutLines(c.temp(), display, spec, @max(1, (r.w - 22) * c.scale), .word, false);
             defer layout.deinit();
-            height = 8 + layout.metrics.height / c.scale;
-            try c.box(rect(r.x, r.y, r.w, height), 6, c.palette.code_bg);
+            const box_h = 16 + layout.metrics.height / c.scale;
+            try c.border(rect(r.x, box_y, r.w, box_h), 10, out_bg, out_border, 1);
             const first_glyph = c.scene.items.items.len;
-            try layout.emitGlyphs(c.scene, (r.x + 8) * c.scale, (r.y + 4) * c.scale, c.palette.text);
+            try layout.emitGlyphs(c.scene, (r.x + 11) * c.scale, (box_y + 8) * c.scale, c.palette.text);
             if (reveal) |track| {
                 try stream.applyLayoutReveal(c, &layout, first_glyph, track, f.s.stream_config.resolveEffect(.code), spec, 12.5);
             }
+            height += box_h;
         }
     } else for (files, 0..) |file, i| {
         if (i > 0) height += 8;
         height += try diffs.paintFile(f, w.childId(key, i), rect(r.x, r.y + height, r.w, 0), file, 32);
     }
-    if (e.ExitCode) |code| {
+    if (e.ExitCode) |code| if (code != 0 or info.category == .shell) {
         const label = try std.fmt.allocPrint(c.temp(), "{s} {d}", .{ f.s.tr("Exit", "退出码"), code });
-        try c.label(rect(r.x, r.y + height, r.w, 22), label, 12, c.palette.text_muted, false);
-        height += 22;
-    }
-    return height;
+        const ink = if (code != 0) c.palette.fail_accent else c.palette.text_subtle;
+        try c.labelStyled(rect(r.x + 2, r.y + height + 3, r.w - 4, 20), label, .{ .px = 11.5, .mono = true, .color = ink });
+        height += 23;
+    };
+    return height + bottom_pad;
 }
 
 fn stop(f: *b.Frame, r: b.R) !void {
@@ -2126,7 +2185,7 @@ fn toggleInspection(f: *b.Frame, key: u64) !void {
     f.c.requestFrame();
 }
 
-fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, clicked: bool, agent_live: ?bool, comptime nested: bool) !f32 {
+fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tools.ToolInfo, read_path: []const u8, clicked: bool, agent_live: ?bool, comptime nested: bool) !f32 {
     const c = f.c;
     const inspected = &f.s.timeline.inspected;
     if (clicked) try toggleInspection(f, key);
@@ -2146,7 +2205,7 @@ fn inspectionHeight(f: *b.Frame, key: u64, detail: b.R, e: b.p.Entry, info: tool
         const data = try agents.conversation(f, c.temp(), e, live, true);
         return reveal.height(c, try agentBody(f, b.keyId(key, "agent"), detail, data));
     };
-    return reveal.height(c, try inspect(f, key, detail, e, info.target));
+    return reveal.height(c, try inspect(f, key, detail, e, info, read_path));
 }
 
 fn overlaps(a: b.p.Entry, other: b.p.Entry, live: bool) bool {
@@ -2327,7 +2386,12 @@ fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: 
         }
     }
     if (!painted_favicon) {
-        try b.live_shimmer.paintGlyph(c, info.icon, b.live_shimmer.centered(icon_slot, size), ink);
+        const read_file = if (info.category == .read and !current.running and !old.running) read_card.stripRangeSuffix(info.target) else "";
+        if (read_file.len > 0 and b.rich.file_icons.iconForPath(read_file) != .file_generic) {
+            try c.fileIcon(read_file, b.live_shimmer.centered(icon_slot, size));
+        } else {
+            try b.live_shimmer.paintGlyph(c, info.icon, b.live_shimmer.centered(icon_slot, size), ink);
+        }
     }
 
     const badge_x = tile.right() - ToolLabel.slotWidth(old.state_w, current.state_w, p) - 5;
@@ -2402,7 +2466,11 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         const status = Status.from(e, step_active);
         const v: w.Interaction = if (visible and interactive and progress >= 1) try c.control(key, tile, true) else .{};
         if (visible) {
-            if (v.hovered or v.focused or inspected) try c.box(tile, 7, c.palette.surface_hover);
+            if (v.hovered or v.focused) {
+                try c.box(tile, 8, c.palette.surface_hover);
+            } else if (inspected) {
+                try c.border(tile, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
+            }
             if (delegation) {
                 const fold = if (s.inspected.get(key)) |tw| tw.value else 0;
                 try agentHeading(f, key, tile, agentIdentity(tm), @floatCast(fold));
@@ -2410,7 +2478,7 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
         }
         y += reveal.heightWithSlide(c, tile.h, 6);
         if (inspected or v.clicked) {
-            const details = try inspectionHeight(f, key, rect(tile.x + 26, y, tile.w - 36, 0), e, info, v.clicked, if (delegation) active else null, false);
+            const details = try inspectionHeight(f, key, rect(tile.x + 26, y, @max(1, tile.w - 31), 0), e, info, tm.read_path, v.clicked, if (delegation) active else null, false);
             y += details;
             extra += details;
         }
@@ -2574,7 +2642,11 @@ fn agentSteps(f: *b.Frame, key: u64, r: b.R, data: agents.SubagentData) !f32 {
             const reveal = try ToolReveal.begin(c, row_r, progress);
             defer reveal.end(c);
             if (visible) {
-                if (hit.hovered or hit.focused or inspected) try c.box(row_r, 7, c.palette.surface_hover);
+                if (hit.hovered or hit.focused) {
+                    try c.box(row_r, 8, c.palette.surface_hover);
+                } else if (inspected) {
+                    try c.border(row_r, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
+                }
                 var status = Status.from(e, live);
                 if (status == .running and !live) status = if (data.status == .completed or e.EndedAt.len > 0) .complete else .stopped;
                 try paintToolStatus(f, id, row_r, motion, step.tool, status, e.Status, live);
@@ -2582,7 +2654,8 @@ fn agentSteps(f: *b.Frame, key: u64, r: b.R, data: agents.SubagentData) !f32 {
             height += reveal.heightWithSlide(c, row_r.h, 6);
         }
         if (inspected or hit.clicked) {
-            height += try inspectionHeight(f, id, rect(row_r.x + 26, r.y + height, @max(1, row_r.w - 36), 0), e, step.tool, hit.clicked, null, true);
+            const child_read_path = if (step.tool.read_paths.len > 0) step.tool.read_paths[0] else read_card.stripRangeSuffix(step.tool.target);
+            height += try inspectionHeight(f, id, rect(row_r.x + 26, r.y + height, @max(1, row_r.w - 31), 0), e, step.tool, child_read_path, hit.clicked, null, true);
         }
     }
     return height;

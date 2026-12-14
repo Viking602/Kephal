@@ -15,6 +15,8 @@ pub const ToolInfo = struct {
     /// Public website hostname extracted for `.web` / `.browser` rows (e.g. `ask.oceanbase.com`).
     site_host: []const u8 = "",
     read_paths: []const []const u8 = &.{},
+    read_start_line: usize = 0,
+    read_end_line: usize = 0,
     diff_add: usize = 0,
     diff_del: usize = 0,
     is_plan_update: bool = false,
@@ -125,12 +127,17 @@ pub const Payload = struct {
     root: V = .null,
     args: V = .null,
     trailing: []const u8 = "",
+    trailing_raw: []const u8 = "",
 };
+
+fn trimNewlines(s: []const u8) []const u8 {
+    return std.mem.trim(u8, s, "\r\n");
+}
 
 // A tool call can be followed by a newline and an independent result object or prose.
 fn leadingJson(a: A, s: []const u8) !Payload {
     const raw = trim(s);
-    if (raw.len == 0 or (raw[0] != '{' and raw[0] != '[')) return .{ .trailing = raw };
+    if (raw.len == 0 or (raw[0] != '{' and raw[0] != '[')) return .{ .trailing = raw, .trailing_raw = trimNewlines(s) };
     var depth: usize = 0;
     var quoted = false;
     var escaped = false;
@@ -149,7 +156,12 @@ fn leadingJson(a: A, s: []const u8) !Payload {
                         error.OutOfMemory => return err,
                         else => return .{},
                     };
-                    return .{ .root = value, .args = value, .trailing = trim(raw[i + 1 ..]) };
+                    return .{
+                        .root = value,
+                        .args = value,
+                        .trailing = trim(raw[i + 1 ..]),
+                        .trailing_raw = trimNewlines(raw[i + 1 ..]),
+                    };
                 }
             },
             else => {},
@@ -256,6 +268,154 @@ pub fn outputPreview(a: A, e: b.p.Entry) ![]const u8 {
     if (end == output.len) return output;
     while (end > 0 and output[end] & 0xc0 == 0x80) end -= 1;
     return std.mem.concat(a, u8, &.{ output[0..end], "\n…" });
+}
+
+fn collectRawOutput(a: A, v: V, depth: usize, parts: *std.ArrayList([]const u8)) A.Error!void {
+    if (depth >= 12) return;
+    switch (v) {
+        .string => if (trimNewlines(v.string).len > 0) {
+            try parts.append(a, trimNewlines(v.string));
+        },
+        .array => for (v.array.items) |part| try collectRawOutput(a, part, depth + 1, parts),
+        .object => {
+            const primary = field(v, &.{ "final_summary", "summary", "output", "stdout", "result", "response", "content", "message", "text", "detail", "structuredContent" });
+            try collectRawOutput(a, primary, depth + 1, parts);
+            const err_val = field(v, &.{ "error", "stderr" });
+            if (err_val != .null) {
+                const prev = parts.items.len;
+                try collectRawOutput(a, err_val, depth + 1, parts);
+                if (prev > 0 and parts.items.len > prev and b.same(parts.items[prev - 1], parts.items[prev])) {
+                    _ = parts.orderedRemove(prev);
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+fn isToolEnvelopeObject(v: V) bool {
+    if (v != .object or v.object.count() == 0) return false;
+    var has_payload = false;
+    var it = v.object.iterator();
+    while (it.next()) |entry| {
+        const k = entry.key_ptr.*;
+        if (oneOf(k, &.{ "final_summary", "summary", "output", "stdout", "result", "response", "content", "message", "text", "detail", "structuredContent", "error", "stderr" })) {
+            has_payload = true;
+        } else if (!oneOf(k, &.{ "type", "status", "isError", "is_error", "exitCode", "exit_code", "truncated", "metadata", "meta", "ok", "success" })) {
+            return false;
+        }
+    }
+    return has_payload;
+}
+
+fn isToolEnvelope(v: V) bool {
+    return switch (v) {
+        .object => isToolEnvelopeObject(v),
+        .array => blk: {
+            if (v.array.items.len == 0) break :blk false;
+            for (v.array.items) |item| {
+                if (item != .object or !isToolEnvelopeObject(item)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn outputTextPreserveIndent(a: A, raw: []const u8) ![]const u8 {
+    const trimmed_all = trim(raw);
+    if (trimmed_all.len == 0 or b.same(trimmed_all, "null")) return "";
+    // Plain code/text output: preserve leading horizontal indentation on line 1.
+    if (trimmed_all[0] != '"' and trimmed_all[0] != '{' and trimmed_all[0] != '[') {
+        return trimNewlines(raw);
+    }
+    var rest = trimmed_all;
+    var parts: std.ArrayList([]const u8) = .empty;
+    while (rest.len != 0 and !b.same(rest, "null")) {
+        if (rest[0] == '"') {
+            const value = std.json.parseFromSliceLeaky([]const u8, a, rest, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return trimNewlines(raw),
+            };
+            try parts.append(a, trimNewlines(value));
+            break;
+        }
+        if (rest[0] != '{' and rest[0] != '[') {
+            try parts.append(a, trimNewlines(rest));
+            break;
+        }
+        const before_len = parts.items.len;
+        const doc = try leadingJson(a, rest);
+        // Only unwrap top-level JSON objects/arrays that match a tool-result envelope;
+        // reading a real `.json` file keeps its raw formatted text intact.
+        if (doc.root == .null or !isToolEnvelope(doc.root)) {
+            if (parts.items.len == 0) return trimNewlines(raw);
+            try parts.append(a, trimNewlines(rest));
+            break;
+        }
+        try collectRawOutput(a, doc.root, 0, &parts);
+        if (parts.items.len == before_len) {
+            const consumed_len = rest.len - doc.trailing.len;
+            const raw_json = trim(rest[0..consumed_len]);
+            if (raw_json.len > 0 and !b.same(raw_json, "{}") and !b.same(raw_json, "[]")) {
+                try parts.append(a, raw_json);
+            }
+        }
+        rest = doc.trailing_raw;
+    }
+    return if (parts.items.len == 1) parts.items[0] else try std.mem.join(a, "\n", parts.items);
+}
+
+fn stripXmlTagWrapper(s: []const u8, open_tag: []const u8, close_tag: []const u8) ?[]const u8 {
+    const t = trimNewlines(s);
+    if (!std.mem.startsWith(u8, t, open_tag)) return null;
+    const after_open = t[open_tag.len..];
+    if (after_open.len == 0 or (after_open[0] != '\n' and after_open[0] != '\r')) return null;
+    if (!std.mem.endsWith(u8, t, close_tag)) return null;
+    return trimNewlines(after_open[0 .. after_open.len - close_tag.len]);
+}
+
+pub const ReadOutput = struct {
+    text: []const u8 = "",
+    truncated: bool = false,
+};
+
+/// Indentation-preserving code output for `.read` tool inspections (bounded safely
+/// to 300 lines / 32 KiB so large reads scroll smoothly without hard 16-line cuts).
+pub fn readOutput(a: A, e: b.p.Entry) !ReadOutput {
+    const doc = try payload(a, e.Text);
+    const retained = if (trimNewlines(e.OutputTail).len > 0)
+        e.OutputTail
+    else if (trimNewlines(e.OutputHead).len > 0)
+        e.OutputHead
+    else
+        doc.trailing_raw;
+    var raw = if (retained.len > 0) try outputTextPreserveIndent(a, retained) else blk: {
+        var parts: std.ArrayList([]const u8) = .empty;
+        try collectRawOutput(a, field(doc.root, &.{ "output", "stdout", "result", "response", "error", "stderr" }), 0, &parts);
+        break :blk try std.mem.join(a, "\n", parts.items);
+    };
+    if (stripXmlTagWrapper(raw, "<file>", "</file>")) |inner| raw = inner;
+    if (stripXmlTagWrapper(raw, "<content>", "</content>")) |inner| raw = inner;
+    const sample = raw[0..@min(raw.len, 32 * 1024)];
+    const output = try b.app.shell_output.repairAlloc(a, sample) orelse raw;
+
+    const max_bytes: usize = 32 * 1024;
+    const max_lines: usize = 300;
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    var end: usize = 0;
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        const line_end = @intFromPtr(line.ptr) - @intFromPtr(output.ptr) + line.len;
+        count += 1;
+        if (count > max_lines or line_end > max_bytes) {
+            if (end == 0) end = @min(output.len, max_bytes);
+            while (end > 0 and end < output.len and output[end] & 0xc0 == 0x80) end -= 1;
+            return .{ .text = output[0..end], .truncated = true };
+        }
+        end = line_end;
+    }
+    return .{ .text = output, .truncated = false };
 }
 
 fn info(category: ToolCategory) ToolInfo {
@@ -659,6 +819,8 @@ fn shellInfo(a: A, raw: []const u8) !ToolInfo {
     if (!read and !search) return command;
     var paths: std.ArrayList([]const u8) = .empty;
     var sed_range = sed;
+    var sed_start: usize = 0;
+    var sed_end: usize = 0;
     var listing = oneOf(exe, &.{ "ls", "dir", "get-childitem" });
     while (rest.len > 0) {
         const quoted = rest[0] == '\'' or rest[0] == '"';
@@ -675,6 +837,14 @@ fn shellInfo(a: A, raw: []const u8) !ToolInfo {
         if (sed_range) {
             sed_range = false;
             if (word[word.len - 1] != 'p') return command;
+            const body = word[0 .. word.len - 1];
+            if (std.mem.indexOfScalar(u8, body, ',')) |comma| {
+                sed_start = std.fmt.parseInt(usize, body[0..comma], 10) catch 0;
+                sed_end = std.fmt.parseInt(usize, body[comma + 1 ..], 10) catch 0;
+            } else {
+                sed_start = std.fmt.parseInt(usize, body, 10) catch 0;
+                sed_end = sed_start;
+            }
             continue;
         }
         if (search) {
@@ -696,6 +866,10 @@ fn shellInfo(a: A, raw: []const u8) !ToolInfo {
     var result = info(if (read) .read else .search);
     result.tool_name = exe;
     result.listing = listing;
+    if (read and paths.items.len == 1 and sed_start > 0) {
+        result.read_start_line = sed_start;
+        result.read_end_line = if (sed_end >= sed_start) sed_end else 0;
+    }
     if (paths.items.len == 0) {
         result.target = preview(cmd);
     } else {
@@ -944,6 +1118,8 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
                 const limit = number(args, &.{"limit"});
                 var end = number(args, &.{"endLine"});
                 if (end == 0 and limit > 0) end = start +| (limit - 1);
+                result.read_start_line = start;
+                result.read_end_line = if (end >= start) end else 0;
                 result.target = if (end >= start) try std.fmt.allocPrint(a, "{s} L{d}-L{d}", .{ path, start, end }) else try std.fmt.allocPrint(a, "{s} L{d}", .{ path, start });
             }
         },

@@ -227,9 +227,9 @@ fn paintProcessRow(c: *b.C, index: usize, row_r: b.R) !void {
     const p_cpu = if (snap.has_rate_delta) try formatPercent(a, proc.cpu_percent) else "…";
     const p_cpu_ink = if (!snap.has_rate_delta)
         p.text_subtle
-    else if (proc.cpu_percent >= 80)
+    else if (proc.cpu_percent >= 50)
         p.fail_accent
-    else if (proc.cpu_percent >= 30)
+    else if (proc.cpu_percent >= 20)
         p.wait_accent
     else if (proc.cpu_percent >= 0.5)
         p.text
@@ -308,7 +308,7 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
     const tile_w = (r.w - 14) / 3;
     var tile = rect(r.x, r.y + 29, tile_w, 52);
     const cpu_val = if (snap.has_rate_delta) try formatPercent(a, snap.total_cpu_percent) else "…";
-    const cpu_ink = if (snap.total_cpu_percent >= 150) p.fail_accent else if (snap.total_cpu_percent >= 60) p.wait_accent else p.accent;
+    const cpu_ink = if (snap.total_cpu_percent >= 75) p.fail_accent else if (snap.total_cpu_percent >= 35) p.wait_accent else p.accent;
     try metricTile(c, tile, s.tr("CPU usage", "CPU 占用"), cpu_val, cpu_ink);
 
     tile.x += tile_w + 7;
@@ -352,9 +352,8 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
     try c.box(rect(r.x, y, r.w, 1), 0, p.border_subtle);
     y += 7;
 
-    const footer_h: f32 = 26;
     const list_y = y + 22;
-    const list_r = rect(r.x, list_y, r.w, @max(40, r.bottom() - footer_h - list_y));
+    const list_r = rect(r.x, list_y, r.w, @max(40, r.bottom() - list_y));
     const content_h = b.num(snap.processes.len) * proc_row_h;
     const scrollable = content_h > list_r.h + 0.5;
     const scroll_pad: f32 = if (scrollable) 10 else 0;
@@ -389,16 +388,6 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
             }
         };
     }
-
-    // 6. Subtle divider + footer notice
-    try c.box(rect(r.x, r.bottom() - 22, r.w, 1), 0, p.border_subtle);
-    try c.label(
-        rect(r.x, r.bottom() - 16, r.w, 16),
-        s.tr("Sampled live only while open; never persisted.", "仅在打开时实时采集，关闭后停止且不保存记录。"),
-        10.5,
-        p.text_subtle,
-        false,
-    );
 }
 
 pub fn popover(f: *b.Frame) !void {
@@ -431,7 +420,7 @@ pub fn popover(f: *b.Frame) !void {
     const snap = mon.snapshot orelse pm.Snapshot{};
     const has_gpu_line = snap.device_gpu_name.len > 0 or snap.device_gpu_percent != null or snap.device_gpu_mem_bytes > 0 or snap.self_gpu_mem_bytes > 0;
     const list_h = std.math.clamp(b.num(@max(1, snap.processes.len)) * 40.0, 44.0, 248.0);
-    const h: f32 = 26 + 29 + 52 + 9 + (if (has_gpu_line) @as(f32, 21) else 0) + 1 + 7 + 22 + list_h + 26;
+    const h: f32 = 26 + 29 + 52 + 9 + (if (has_gpu_line) @as(f32, 21) else 0) + 1 + 7 + 22 + list_h;
 
     _ = try w.popover(f.c, popover_id, mon.anchor, .{
         .w = 436,

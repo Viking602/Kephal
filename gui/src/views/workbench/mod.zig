@@ -27,6 +27,7 @@ pub const mermaid_view = @import("mermaid_view.zig");
 pub const image_lightbox = @import("image_lightbox.zig");
 pub const live_shimmer = @import("live_shimmer.zig");
 pub const subagent_card = @import("subagent_card.zig");
+pub const read_card = @import("read_card.zig");
 pub const ask_card = @import("ask_card.zig");
 const plan_card = @import("plan_card.zig");
 pub const telemetry = @import("telemetry.zig");

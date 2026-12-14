@@ -59,6 +59,18 @@ pub const Snapshot = struct {
     }
 };
 
+fn logicalCpuCount() usize {
+    const n = std.Thread.getCpuCount() catch 1;
+    return @max(@as(usize, 1), n);
+}
+
+fn normalizeCpuPercent(dcpu_ns: u64, dt_ns: i128, cpu_count: usize) f64 {
+    if (dt_ns <= 0) return 0;
+    const cores: f64 = @floatFromInt(@max(@as(usize, 1), cpu_count));
+    const denom: f64 = @as(f64, @floatFromInt(dt_ns)) * cores;
+    return std.math.clamp(100.0 * @as(f64, @floatFromInt(dcpu_ns)) / denom, 0.0, 100.0);
+}
+
 pub const Sampler = struct {
     prev_sample_ns: i128 = 0,
     prev_procs: std.AutoHashMapUnmanaged(u32, PrevCounters) = .empty,
@@ -94,6 +106,7 @@ pub const Sampler = struct {
         var total_mem: u64 = 0;
         var total_gpu: f64 = 0;
         var any_proc_gpu = false;
+        const cpu_count = logicalCpuCount();
 
         for (snap.processes) |*proc| {
             total_mem +|= proc.memory_bytes;
@@ -102,8 +115,7 @@ pub const Sampler = struct {
                 if (self.prev_procs.get(proc.pid)) |prev| {
                     const dt_f: f64 = @floatFromInt(dt_ns);
                     if (proc.cpu_time_ns >= prev.cpu_ns) {
-                        const dcpu: f64 = @floatFromInt(proc.cpu_time_ns - prev.cpu_ns);
-                        const pct = std.math.clamp(100.0 * dcpu / dt_f, 0.0, 6400.0);
+                        const pct = normalizeCpuPercent(proc.cpu_time_ns - prev.cpu_ns, dt_ns, cpu_count);
                         proc.cpu_percent = @floatCast(pct);
                         total_cpu += pct;
                     }
@@ -117,7 +129,7 @@ pub const Sampler = struct {
             }
         }
 
-        snap.total_cpu_percent = @floatCast(total_cpu);
+        snap.total_cpu_percent = @floatCast(std.math.clamp(total_cpu, 0.0, 100.0));
         snap.total_memory_bytes = total_mem;
         snap.total_gpu_percent = @floatCast(std.math.clamp(total_gpu, 0.0, 100.0));
         snap.has_proc_gpu = any_proc_gpu;
@@ -772,5 +784,15 @@ test "Sampler collects live self process memory and computes CPU delta without l
     var second = try sampler.sample(a, null);
     defer second.deinit(a);
     try std.testing.expect(second.has_rate_delta);
-    try std.testing.expect(second.total_cpu_percent >= 0);
+    try std.testing.expect(second.total_cpu_percent >= 0 and second.total_cpu_percent <= 100.0);
+}
+
+test "normalizeCpuPercent scales multi-core CPU time onto a 0-100 percent machine scale" {
+    const dt: i128 = 1_000_000_000; // 1s wall time
+    // 2 full cores active on a 16-core machine = 12.5% of total CPU.
+    try std.testing.expectApproxEqAbs(@as(f64, 12.5), normalizeCpuPercent(2_000_000_000, dt, 16), 0.001);
+    // 1.34 cores active on an 8-core machine = 16.75%, never 134%.
+    try std.testing.expectApproxEqAbs(@as(f64, 16.75), normalizeCpuPercent(1_340_000_000, dt, 8), 0.001);
+    // Saturating beyond total cores clamps cleanly at 100%.
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), normalizeCpuPercent(20_000_000_000, dt, 16), 0.001);
 }

@@ -1067,3 +1067,234 @@ test "web search extracts site host for site: queries and URLs and renders favic
     }
     try expect(found_favicon_quad);
 }
+
+test "read code parser preserves indentation, strips runtime line prefixes, and keeps raw JSON files intact" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 1. Pi read output keeps leading spaces on line 1 and starts line numbers at offset 2910.
+    const pi_entry = b.p.Entry{
+        .Kind = "tool",
+        .Title = "read",
+        .Text = "{\"path\":\"daemon/src/runtime/auth.zig\",\"offset\":2910,\"limit\":65}\n    try testing.expectEqualStrings(\"\", parse(\"Not signed in.\\n\"));\n}\n",
+        .ExitCode = 0,
+    };
+    const info = try tools.classifyIn(alloc, pi_entry);
+    try eq(tools.ToolCategory.read, info.category);
+    try eq(@as(usize, 2910), info.read_start_line);
+    try eq(@as(usize, 2974), info.read_end_line);
+    const out = try tools.readOutput(alloc, pi_entry);
+    try expect(!out.truncated);
+    const parsed = try b.read_card.parseLines(alloc, out.text, info.read_start_line, out.truncated);
+    try eq(@as(usize, 2), parsed.lines.len);
+    try eq(@as(usize, 2910), parsed.lines[0].number);
+    try eq(@as(usize, 2911), parsed.lines[1].number);
+    try strings("    try testing.expectEqualStrings(\"\", parse(\"Not signed in.\\n\"));", parsed.lines[0].text);
+    try strings("}", parsed.lines[1].text);
+
+    // 2. Claude arrow line-number prefixes are parsed into gutter numbers and stripped from copy text.
+    const claude = try b.read_card.parseLines(alloc, "  10\xe2\x86\x92const a = 1;\n  11\xe2\x86\x92    return a;\n", 1, false);
+    try eq(@as(usize, 10), claude.first_line);
+    try eq(@as(usize, 11), claude.last_line);
+    try strings("const a = 1;", claude.lines[0].text);
+    try strings("    return a;", claude.lines[1].text);
+    try strings("const a = 1;\n    return a;", claude.copy_text);
+
+    // 3. OpenCode `<file>` + `00001|` format is unwrapped cleanly.
+    const oc_entry = b.p.Entry{
+        .Kind = "tool",
+        .Title = "read",
+        .Text = "{\"filePath\":\"src/app.ts\"}\n<file>\n00001| export const x = 42;\n00002| // comment\n</file>",
+    };
+    const oc_out = try tools.readOutput(alloc, oc_entry);
+    const oc_parsed = try b.read_card.parseLines(alloc, oc_out.text, 1, oc_out.truncated);
+    try eq(@as(usize, 1), oc_parsed.first_line);
+    try eq(@as(usize, 2), oc_parsed.last_line);
+    try strings("export const x = 42;", oc_parsed.lines[0].text);
+    try strings("// comment", oc_parsed.lines[1].text);
+
+    // 4. Reading a real `.json` file is NOT unwrapped as a tool envelope.
+    const json_entry = b.p.Entry{
+        .Kind = "tool",
+        .Title = "read",
+        .Text = "{\"path\":\"package.json\"}\n{\n  \"name\": \"kephal\",\n  \"content\": \"real field\"\n}",
+    };
+    const json_out = try tools.readOutput(alloc, json_entry);
+    try strings("{\n  \"name\": \"kephal\",\n  \"content\": \"real field\"\n}", json_out.text);
+
+    // 5. `sed -n '5,13p'` extracts line range without altering target string.
+    const sed_info = try tools.classifyIn(alloc, .{
+        .Kind = "tool",
+        .Title = "Shell · sed -n '5,13p' src/app/repo.go",
+    });
+    try eq(tools.ToolCategory.read, sed_info.category);
+    try eq(@as(usize, 5), sed_info.read_start_line);
+    try eq(@as(usize, 13), sed_info.read_end_line);
+    try strings("src/app/repo.go", sed_info.target);
+}
+
+test "RTX 5070 read code inspection renders syntax-highlighted tokens, line numbers, copy action, and omits exit 0" {
+    const tester = try b.ui.tester.Tester.init(a, 960, 620, true);
+    defer tester.deinit();
+    tester.ctx.palette = b.ui.theme.palette(.spring_missive, false);
+    tester.ctx.scheduler.reduce_motion = true;
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    state.language = .zh_CN;
+    state.auto_fold = false;
+    var store = try b.Store.init(a, "gui:read-card:1");
+    defer store.deinit();
+    try store.select("p", "t");
+    const zig_snippet =
+        \\    try testing.expectEqualStrings("", parseAgyLoginStatusEmail("Not signed in.\n"));
+        \\}
+        \\
+        \\test "RuntimeAuthManager statusJsonAlloc omits succeeded/cancelled jobs and hides auth URL when failed" {
+        \\    const a = testing.allocator;
+        \\    var mgr: RuntimeAuthManager = .{ .allocator = a };
+        \\    defer mgr.deinit();
+        \\    // Verify job fields
+        \\    const ok_job = try a.create(RuntimeAuthManager.LiveAuthJob);
+        \\    ok_job.* = .{ .runtime = "pi", .state = "succeeded" };
+        \\}
+    ;
+    const snap = try b.p.parse(b.p.Snapshot, a,
+        \\{"CutoffSeq":10,"Projects":[{"ID":"p","Name":"P"}],"Threads":[{"ID":"t","ProjectID":"p","Title":"Read Card","Runtime":"pi"}],"Timeline":[
+        \\{"Seq":1,"ID":"e1","RunID":"r1","Kind":"input","Text":"inspect auth.zig"},
+        \\{"Seq":2,"ID":"e2","RunID":"r1","Kind":"tool","Title":"read","Status":"completed","ExitCode":0,"Text":"{\"path\":\"daemon/src/runtime/auth.zig\",\"offset\":2910,\"limit\":11}\n    try testing.expectEqualStrings(\"\", parseAgyLoginStatusEmail(\"Not signed in.\\n\"));\n}\n\ntest \"RuntimeAuthManager statusJsonAlloc omits succeeded/cancelled jobs and hides auth URL when failed\" {\n    const a = testing.allocator;\n    var mgr: RuntimeAuthManager = .{ .allocator = a };\n    defer mgr.deinit();\n    // Verify job fields\n    const ok_job = try a.create(RuntimeAuthManager.LiveAuthJob);\n    ok_job.* = .{ .runtime = \"pi\", .state = \"succeeded\" };\n}"},
+        \\{"Seq":3,"ID":"e3","RunID":"r1","Kind":"assistant","Text":"Done."}]}
+    );
+    try store.applySnapshot(snap, "t");
+
+    const Host = struct {
+        state: *b.WorkbenchState,
+        store: *b.Store,
+        last_actions: []const b.WorkbenchAction = &.{},
+        fn paint(c: *b.C, r: b.R) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            h.last_actions = try b.paintChecked(c, h.state, h.store, r);
+        }
+        fn region(c: *b.C, id: u64) ?b.R {
+            for (c.layout.regions.items) |rg| if (rg.id == id) return rg.rect;
+            return null;
+        }
+    };
+    var host = Host{ .state = &state, .store = &store };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    try tester.frame();
+
+    // Open the turn -> open the tool group -> click the read step to inspect it.
+    for (state.timeline.segments.items) |seg| {
+        if (seg.kind == .turn) {
+            if (Host.region(tester.ctx, seg.key)) |hr| {
+                try tester.click(hr.x + hr.w / 2, hr.y + hr.h / 2);
+                try tester.frame();
+                try tester.advance(300);
+            }
+            break;
+        }
+    }
+    for (state.timeline.segments.items) |seg| {
+        if (seg.kind == .tools) {
+            if (Host.region(tester.ctx, seg.key)) |tr| {
+                try tester.click(tr.x + tr.w / 2, tr.y + tr.h / 2);
+                try tester.frame();
+                try tester.advance(300);
+            }
+            break;
+        }
+    }
+    const step_key = b.w.childId(b.chat.entryKey("t", store.timeline[1]), b.id("trace.step"));
+    const step_r = Host.region(tester.ctx, step_key) orelse return error.MissingStep;
+    try tester.click(step_r.x + step_r.w / 2, step_r.y + step_r.h / 2);
+    try tester.frame();
+    try tester.advance(300);
+
+    // Verify syntax highlighting emitted distinct keyword (`accent2`), string (`ok_text`),
+    // and type/func (`info`) colored glyphs inside the scene.
+    const pal = tester.ctx.palette;
+    var saw_keyword = false;
+    var saw_string = false;
+    var saw_info = false;
+    for (tester.ctx.scene.items.items) |it| {
+        if (it.i.uv[2] <= 0 or it.i.uv[3] <= 0) continue; // glyph quad
+        if (std.meta.eql(it.i.color, pal.codeInk(.keyword))) saw_keyword = true;
+        if (std.meta.eql(it.i.color, pal.codeInk(.string))) saw_string = true;
+        if (std.meta.eql(it.i.color, pal.codeInk(.func))) saw_info = true;
+    }
+    try expect(saw_keyword);
+    try expect(saw_string);
+    try expect(saw_info);
+
+    // Verify Copy button exists on the read card and emits the clean Zig snippet.
+    const copy_key = b.keyId(step_key, "read.copy");
+    const copy_r = Host.region(tester.ctx, copy_key) orelse return error.MissingCopyButton;
+    try tester.click(copy_r.x + copy_r.w / 2, copy_r.y + copy_r.h / 2);
+    try tester.frame();
+    var copied_ok = false;
+    for (host.last_actions) |act| switch (act) {
+        .copy_text => |txt| if (std.mem.eql(u8, txt, zig_snippet)) {
+            copied_ok = true;
+        },
+        else => {},
+    };
+    try expect(copied_ok);
+
+    // Verify "退出码 0" is NOT rendered anywhere for a successful read tool.
+    var exit_line = try tester.ctx.text.shapeSingleLine("退出码 0", .{ .px = 12 * tester.ctx.scale });
+    defer exit_line.deinit();
+    var ref_scene = b.ui.scene.Scene.init(a, 960, 620, pal.canvas);
+    defer ref_scene.deinit();
+    try exit_line.emit(&ref_scene, 0, 0, pal.text_muted);
+    var cursor: usize = 0;
+    var matched_all = ref_scene.items.items.len > 0;
+    for (ref_scene.items.items) |glyph| {
+        while (cursor < tester.ctx.scene.items.items.len) {
+            const it = tester.ctx.scene.items.items[cursor].i;
+            cursor += 1;
+            if (std.meta.eql(it.uv, glyph.i.uv)) break;
+        } else {
+            matched_all = false;
+            break;
+        }
+    }
+    try expect(!matched_all);
+
+    // Verify long reads (65 lines) cap their height and register a bounded virtual scroll list.
+    var long_buf: std.ArrayList(u8) = .empty;
+    defer long_buf.deinit(a);
+    try long_buf.appendSlice(a, "{\"path\":\"daemon/src/runtime/auth.zig\",\"offset\":2910,\"limit\":65}\n");
+    for (0..65) |idx| {
+        try long_buf.print(a, "    const line_{d} = \"val_{d}\";\n", .{ idx, idx });
+    }
+    var long_entry = store.timeline[1];
+    long_entry.ID = "e2_long";
+    long_entry.Text = long_buf.items;
+    long_entry.ExitCode = 2; // Non-zero exit code should render cleanly in header without crashing.
+    const long_key = b.id("read.long.test");
+    const LongHost = struct {
+        state: *b.WorkbenchState,
+        store: *b.Store,
+        entry: b.p.Entry,
+        key: u64,
+        height: f32 = 0,
+        fn paint(c: *b.C, _: b.R) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var f = b.Frame{ .c = c, .s = h.state, .store = h.store, .snap = .{}, .run = null };
+            const out = try tools.readOutput(c.temp(), h.entry);
+            h.height = try b.read_card.paintReadCode(&f, h.key, rect(16, 16, 620, 0), .{
+                .path = "daemon/src/runtime/auth.zig",
+                .start_line = 2910,
+                .end_line = 2974,
+                .exit_code = h.entry.ExitCode,
+            }, out.text, out.truncated, null);
+        }
+    };
+    var long_host = LongHost{ .state = &state, .store = &store, .entry = long_entry, .key = long_key };
+    tester.setView(LongHost.paint, &long_host);
+    try tester.frame();
+    try expect(long_host.height <= 360 and long_host.height >= 340);
+    try expect(state.timeline.diff_lists.contains(b.keyId(long_key, "read.scroll")));
+}
