@@ -356,7 +356,7 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         const name = std.mem.sliceTo(name_z, 0);
         if (name.len == 0 or !std.ascii.isDigit(name[0])) continue;
         const pid = std.fmt.parseUnsigned(u32, name, 10) catch continue;
-        const stat_path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch continue;
+        const stat_path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch continue;
         const raw = readSmallFile(stat_path, &stat_buf) orelse continue;
         const lp = std.mem.indexOfScalar(u8, raw, '(') orelse continue;
         const rp = std.mem.lastIndexOfScalar(u8, raw, ')') orelse continue;
@@ -422,7 +422,8 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
         break :blk if (v > 0) @intCast(v) else 4096;
     };
     const clk_tck: u64 = blk: {
-        const v = std.c.sysconf(@intFromEnum(std.c._SC.CLK_TCK));
+        // _SC_CLK_TCK is 2 on glibc and musl. std.c._SC has no member for it.
+        const v = std.c.sysconf(2);
         break :blk if (v > 0) @intCast(v) else 100;
     };
 
@@ -436,10 +437,10 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
     for (nodes.items) |n| {
         if (!n.selected) continue;
         const comm = n.comm[0..n.comm_len];
-        const cmd_path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/cmdline", .{n.pid}) catch "";
+        const cmd_path: [:0]const u8 = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/cmdline", .{n.pid}, 0) catch "";
         var cmd_len: usize = 0;
         if (cmd_path.len > 0) {
-            if (readSmallFile(@ptrCast(cmd_path.ptr), &cmd_raw)) |bytes| {
+            if (readSmallFile(cmd_path, &cmd_raw)) |bytes| {
                 var first_arg = true;
                 var pos: usize = 0;
                 while (pos < bytes.len and cmd_len + 1 < cmd_fmt.len) {
@@ -486,14 +487,14 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
     var dev_vram: u64 = 0;
     var sys_buf: [64]u8 = undefined;
     for (0..4) |card| {
-        const busy_path = std.fmt.bufPrintZ(&path_buf, "/sys/class/drm/card{d}/device/gpu_busy_percent", .{card}) catch continue;
+        const busy_path = std.fmt.bufPrintSentinel(&path_buf, "/sys/class/drm/card{d}/device/gpu_busy_percent", .{card}, 0) catch continue;
         if (readSmallFile(busy_path, &sys_buf)) |s| {
             const trimmed = std.mem.trim(u8, s, " \t\r\n");
             if (std.fmt.parseFloat(f32, trimmed)) |pct| {
                 dev_gpu_pct = pct;
             } else |_| {}
         }
-        const vram_path = std.fmt.bufPrintZ(&path_buf, "/sys/class/drm/card{d}/device/mem_info_vram_used", .{card}) catch continue;
+        const vram_path = std.fmt.bufPrintSentinel(&path_buf, "/sys/class/drm/card{d}/device/mem_info_vram_used", .{card}, 0) catch continue;
         if (readSmallFile(vram_path, &sys_buf)) |s| {
             const trimmed = std.mem.trim(u8, s, " \t\r\n");
             if (std.fmt.parseUnsigned(u64, trimmed, 10)) |bytes| {
@@ -509,10 +510,12 @@ fn collectLinux(a: Allocator, gui_pid: u32, daemon_pid: ?u32) !Snapshot {
     };
 }
 
-fn readLinuxProcDrmGpu(pid: u32) struct { gpu_ns: u64 = 0, vram_bytes: u64 = 0, has_gpu: bool = false } {
-    var res: struct { gpu_ns: u64 = 0, vram_bytes: u64 = 0, has_gpu: bool = false } = .{};
+const DrmGpu = struct { gpu_ns: u64 = 0, vram_bytes: u64 = 0, has_gpu: bool = false };
+
+fn readLinuxProcDrmGpu(pid: u32) DrmGpu {
+    var res: DrmGpu = .{};
     var dir_buf: [64]u8 = undefined;
-    const dir_path = std.fmt.bufPrintZ(&dir_buf, "/proc/{d}/fdinfo", .{pid}) catch return res;
+    const dir_path = std.fmt.bufPrintSentinel(&dir_buf, "/proc/{d}/fdinfo", .{pid}, 0) catch return res;
     const dir = std.c.opendir(dir_path.ptr) orelse return res;
     defer _ = std.c.closedir(dir);
 
@@ -525,7 +528,7 @@ fn readLinuxProcDrmGpu(pid: u32) struct { gpu_ns: u64 = 0, vram_bytes: u64 = 0, 
         const name_z: [*:0]const u8 = @ptrCast(&ent.name);
         const name = std.mem.sliceTo(name_z, 0);
         if (name.len == 0 or !std.ascii.isDigit(name[0])) continue;
-        const p = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/fdinfo/{s}", .{ pid, name }) catch continue;
+        const p = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/fdinfo/{s}", .{ pid, name }, 0) catch continue;
         const raw = readSmallFile(p, &file_buf) orelse continue;
         if (std.mem.indexOf(u8, raw, "drm-client-id:") == null) continue;
         res.has_gpu = true;
