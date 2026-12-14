@@ -215,6 +215,25 @@ pub fn selectFiles(a: std.mem.Allocator, _: ?*Window) ![][]u8 {
     return &.{};
 }
 
+pub fn clipboardReadFiles(a: std.mem.Allocator, _: ?*Window) ![][]u8 {
+    var env = try clipboardEnvironment(a);
+    defer env.deinit();
+    const probes = [_][]const []const u8{
+        &.{ "wl-paste", "--no-newline", "--type", "text/uri-list" },
+        &.{ "wl-paste", "--no-newline", "--type", "x-special/gnome-copied-files" },
+        &.{ "xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o" },
+        &.{ "xclip", "-selection", "clipboard", "-t", "x-special/gnome-copied-files", "-o" },
+    };
+    for (probes) |argv| {
+        if (captureOutput(a, argv, &env)) |raw| {
+            defer a.free(raw);
+            const files = try ui.parseUriListFilesAlloc(a, raw);
+            if (files.len > 0) return files;
+        } else |_| {}
+    }
+    return &.{};
+}
+
 pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
     var env = try clipboardEnvironment(a);
     defer env.deinit();

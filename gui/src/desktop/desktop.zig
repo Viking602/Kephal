@@ -1145,7 +1145,7 @@ pub const Desktop = struct {
             },
             .key_down => |k| if (try d.shortcut(k)) return,
             .file_drop => |paths| {
-                for (paths) |path| try actions.attach(d, path);
+                try actions.attachFilePaths(d, paths, d.work.timeline.queue_edit.isActive());
                 c.requestFrame();
                 return;
             },

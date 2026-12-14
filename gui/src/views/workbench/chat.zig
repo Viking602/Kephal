@@ -3354,6 +3354,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     // Measure multi-line text area height (2..6 lines) using exact shaped line wrapping.
     const options = w.EditorOptions{
         .placeholder = f.s.tr("Edit queued message…", "编辑排队消息…"),
+        .before_paste = b.composer.pasteQueueEditAttachment,
         .paste_text = b.composer.pasteMessage,
         .inline_tokens = b.composer.sessionRefTokens,
         .borderless = true,
@@ -3420,7 +3421,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
         y += att_h + 8;
     }
 
-    // Keyboard shortcuts on inline queue editor: Esc cancels, Cmd/Ctrl+Enter saves, Cmd/Ctrl+V pastes image.
+    // Keyboard shortcuts on inline queue editor: Esc cancels, Cmd/Ctrl+Enter saves (Cmd/Ctrl+V handled by editor before_paste).
     var trigger_save = false;
     var trigger_cancel = false;
     var ev_i: usize = 0;
@@ -3439,24 +3440,17 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
                 _ = c.events.orderedRemove(ev_i);
                 continue;
             }
-            if (on_editor and k.code == .v and k.mods.primary() and !k.mods.alt and !k.mods.shift) {
-                if (try b.composer.tryClipboardImagePaste(f)) {
-                    _ = c.events.orderedRemove(ev_i);
-                    continue;
-                }
-            }
         }
         ev_i += 1;
     }
 
     const ed_rect = rect(x, y, inner_w, ed_h);
-    const ed_res = try w.textArea(c, editor_id, ed_rect, &q.editor, options);
+    _ = try w.textArea(c, editor_id, ed_rect, &q.editor, options);
     if (q.focus_pending) {
         q.focus_pending = false;
         c.layout.focused = editor_id;
         c.requestFrame();
     }
-    if (ed_res.pasted_empty) _ = try b.composer.tryClipboardImagePaste(f);
     y += ed_h + 8;
 
     // Bottom action toolbar: Left [Image/Attach], Right [Cancel] [Save]
@@ -3473,7 +3467,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     try c.labelWeight(rect(attach_r.x + 26, attach_r.y, attach_w - 34, toolbar_h), attach_lbl, 12, .medium, if (att_hit.hovered) p.text else p.text_muted, false);
     if (att_hit.hovered) {
         const hover_age = c.now - c.hover_since;
-        if (hover_age >= 0.4) try w.tooltip(c, attach_r, f.s.tr("Add images or files (or paste with Cmd+V)", "添加图片或文件（也支持粘贴图片）")) else c.scheduleWake(0.4 - hover_age);
+        if (hover_age >= 0.4) try w.tooltip(c, attach_r, f.s.tr("Add images or files (or paste with Cmd+V)", "添加图片或文件（也支持粘贴图片或文件）")) else c.scheduleWake(0.4 - hover_age);
     }
     if (att_hit.clicked) try f.emit(.pick_queue_edit_attachments);
 

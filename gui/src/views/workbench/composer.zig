@@ -263,6 +263,7 @@ pub const State = struct {
     chip_config_index: ?usize = null,
     chip_config_open: bool = false,
     chip_config_anchor: b.R = .{},
+    clipboard_has_files: bool = false,
     clipboard_has_image: bool = false,
     send_on_enter: bool = true,
     trigger_index: usize = 0,
@@ -402,10 +403,16 @@ pub const State = struct {
         d.hydrated = true;
     }
 
-    /// Called for a native file drop or a completed file-picker intent.
+    /// Called for a native file drop, clipboard file paste, or completed file-picker intent.
     pub fn addAttachment(s: *State, file: b.p.Attachment) !void {
         if (s.current == null) return error.NoActiveComposer;
         const d = s.draft();
+        if (d.files.items.len >= 10) return;
+        if (file.path.len > 0) {
+            for (d.files.items) |existing| {
+                if (b.same(existing.path, file.path)) return;
+            }
+        }
         const a = d.storage.allocator();
         try d.files.append(a, try copyFile(a, file));
     }
@@ -901,14 +908,23 @@ fn acceptTrigger(f: *b.Frame, tr: b.core.editor_core.Trigger, choice: Choice) !v
     f.c.requestFrame();
 }
 
-pub fn tryClipboardImagePaste(f: *b.Frame) !bool {
+pub fn tryClipboardAttachmentPasteFor(f: *b.Frame, target: b.PasteTarget) !bool {
     const s = &f.s.compose;
+    if (s.clipboard_has_files) {
+        s.clipboard_has_files = false;
+        try f.emit(.{ .paste_clipboard_files = target });
+        return true;
+    }
     if (s.clipboard_has_image) {
         s.clipboard_has_image = false;
         try f.emit(.paste_clipboard_image);
         return true;
     }
     if (f.c.window) |win| {
+        if (b.ui.platform.clipboardHasFiles(f.c.a, win)) {
+            try f.emit(.{ .paste_clipboard_files = target });
+            return true;
+        }
         if (b.ui.platform.clipboardHasImage(f.c.a, win)) {
             try f.emit(.paste_clipboard_image);
             return true;
@@ -917,13 +933,22 @@ pub fn tryClipboardImagePaste(f: *b.Frame) !bool {
     return false;
 }
 
+pub fn tryClipboardImagePaste(f: *b.Frame) !bool {
+    return tryClipboardAttachmentPasteFor(f, .composer);
+}
+
+pub fn pasteComposerAttachment(c: *b.C) !bool {
+    return tryClipboardAttachmentPasteFor(b.Frame.get(c), .composer);
+}
+
+pub fn pasteQueueEditAttachment(c: *b.C) !bool {
+    return tryClipboardAttachmentPasteFor(b.Frame.get(c), .queue_edit);
+}
+
 fn intercept(f: *b.Frame, k: w.Key, mods: w.Mods) !bool {
     const s = &f.s.compose;
     const e = &s.draft().editor;
     if (e.composition() != null) return false;
-    if (k == .v and mods.primary() and !mods.alt and !mods.shift) {
-        if (try tryClipboardImagePaste(f)) return true;
-    }
     if (e.activeTrigger()) |tr| {
         const stamp = triggerStamp(tr);
         if (s.hidden_trigger != stamp) {
@@ -1027,6 +1052,7 @@ fn textArea(f: *b.Frame, r: b.R) !void {
         .borderless = true,
         .placeholder = composerPlaceholder(f),
         .auto_grow_lines = s.editor_max_lines,
+        .before_paste = pasteComposerAttachment,
         .paste_text = pasteMessage,
         .inline_tokens = sessionRefTokens,
     };
@@ -1034,7 +1060,7 @@ fn textArea(f: *b.Frame, r: b.R) !void {
     for (routed, 0..) |ev, i| {
         if (ev.target != editor_id or ev.input != .key) continue;
         const k = ev.input.key;
-        if (k.code != .enter and k.code != .tab and k.code != .escape and k.code != .up and k.code != .down and !(k.code == .v and k.mods.primary())) continue;
+        if (k.code != .enter and k.code != .tab and k.code != .escape and k.code != .up and k.code != .down) continue;
         if (i > start) {
             const parent = c.layer;
             try c.pushOverlay(null, false);
@@ -1050,7 +1076,6 @@ fn textArea(f: *b.Frame, r: b.R) !void {
     c.events.items = routed[start..];
     const d = s.draft();
     const result = try w.textArea(c, editor_id, r, &d.editor, options);
-    if (result.pasted_empty) _ = try tryClipboardImagePaste(f);
     if (result.changed) {
         d.dirty_draft = true;
         d.last_edit_time = c.now;

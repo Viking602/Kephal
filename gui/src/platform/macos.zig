@@ -63,6 +63,9 @@ extern "c" fn kephal_macos_open_url([*]const u8, usize) bool;
 extern "c" fn kephal_macos_reveal_path([*]const u8, usize) bool;
 extern "c" fn kephal_macos_open_path([*]const u8, usize) bool;
 extern "c" fn kephal_macos_clipboard_read_image_png(*usize) ?[*]u8;
+extern "c" fn kephal_macos_clipboard_has_files() bool;
+extern "c" fn kephal_macos_clipboard_read_files(*usize) ?[*]u8;
+extern "c" fn kephal_macos_test_pasteboard_files([*]const [*:0]const u8, usize, bool, bool, *usize) ?[*]u8;
 const MacNotifyOutcomeCb = *const fn (?*anyopaque, u64, u8) callconv(.c) void;
 const MacNotifyClickCb = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 extern "c" fn kephal_macos_set_notification_handlers(?*Handle, ?*anyopaque, ?MacNotifyOutcomeCb, ?MacNotifyClickCb) void;
@@ -200,6 +203,24 @@ pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
     const raw = kephal_macos_clipboard_read_image_png(&len) orelse return null;
     defer kephal_macos_free(raw);
     return try a.dupe(u8, raw[0..len]);
+}
+
+pub fn clipboardHasFiles() bool {
+    return kephal_macos_clipboard_has_files();
+}
+
+pub fn clipboardReadFiles(a: std.mem.Allocator, _: ?*Window) ![][]u8 {
+    var len: usize = 0;
+    const raw = kephal_macos_clipboard_read_files(&len) orelse return &.{};
+    defer kephal_macos_free(raw);
+    return ui.parseNulSeparatedPathsAlloc(a, raw[0..len]);
+}
+
+pub fn testPasteboardFiles(a: std.mem.Allocator, paths: []const [*:0]const u8, use_file_ref: bool, use_legacy_plist: bool) ![][]u8 {
+    var len: usize = 0;
+    const raw = kephal_macos_test_pasteboard_files(paths.ptr, paths.len, use_file_ref, use_legacy_plist, &len) orelse return &.{};
+    defer kephal_macos_free(raw);
+    return ui.parseNulSeparatedPathsAlloc(a, raw[0..len]);
 }
 
 var notify_outcome_cb: ?ui.NotifyOutcomeFn = null;

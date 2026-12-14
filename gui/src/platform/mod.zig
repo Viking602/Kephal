@@ -241,6 +241,121 @@ pub fn revealPath(a: std.mem.Allocator, path: []const u8) !void {
     };
 }
 
+pub fn freeStringList(a: std.mem.Allocator, items: [][]u8) void {
+    for (items) |item| a.free(item);
+    if (items.len > 0) a.free(items);
+}
+
+pub fn parseNulSeparatedPathsAlloc(a: std.mem.Allocator, raw: []const u8) ![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |p| a.free(p);
+        out.deinit(a);
+    }
+    var it = std.mem.splitScalar(u8, raw, 0);
+    while (it.next()) |item| {
+        if (item.len == 0) continue;
+        var dup = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing, item)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        try out.append(a, try a.dupe(u8, item));
+    }
+    return try out.toOwnedSlice(a);
+}
+
+fn hexNibble(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+fn decodeFileUriPathAlloc(a: std.mem.Allocator, uri: []const u8) !?[]u8 {
+    if (!std.ascii.startsWithIgnoreCase(uri, "file://")) return null;
+    var rest = uri["file://".len..];
+    if (std.ascii.startsWithIgnoreCase(rest, "localhost/")) {
+        rest = rest["localhost".len..];
+    }
+    if (rest.len == 0 or rest[0] != '/') return null;
+    var decoded: std.ArrayList(u8) = .empty;
+    errdefer decoded.deinit(a);
+    var i: usize = 0;
+    while (i < rest.len) {
+        if (rest[i] == '%' and i + 2 < rest.len) {
+            if (hexNibble(rest[i + 1])) |hi| {
+                if (hexNibble(rest[i + 2])) |lo| {
+                    const byte: u8 = (hi << 4) | lo;
+                    if (byte == 0) return null;
+                    try decoded.append(a, byte);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        try decoded.append(a, rest[i]);
+        i += 1;
+    }
+    if (decoded.items.len == 0) return null;
+    return try decoded.toOwnedSlice(a);
+}
+
+/// Parses `text/uri-list` and `x-special/gnome-copied-files` payloads into local POSIX paths.
+pub fn parseUriListFilesAlloc(a: std.mem.Allocator, raw: []const u8) ![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |p| a.free(p);
+        out.deinit(a);
+    }
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.ascii.eqlIgnoreCase(line, "copy") or std.ascii.eqlIgnoreCase(line, "cut")) continue;
+        const path = (try decodeFileUriPathAlloc(a, line)) orelse continue;
+        var dup = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing, path)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            a.free(path);
+            continue;
+        }
+        try out.append(a, path);
+    }
+    return try out.toOwnedSlice(a);
+}
+
+pub fn clipboardHasFiles(a: std.mem.Allocator, window: ?*Window) bool {
+    return switch (builtin.os.tag) {
+        .windows => impl.clipboardHasFiles(window),
+        .macos => impl.clipboardHasFiles(),
+        .linux => blk: {
+            const files = impl.clipboardReadFiles(a, window) catch break :blk false;
+            if (files.len == 0) break :blk false;
+            freeStringList(a, files);
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+pub fn clipboardReadFiles(a: std.mem.Allocator, window: ?*Window) ![][]u8 {
+    return switch (builtin.os.tag) {
+        .windows, .macos, .linux => impl.clipboardReadFiles(a, window),
+        else => &.{},
+    };
+}
+
 pub fn clipboardHasImage(a: std.mem.Allocator, window: ?*Window) bool {
     return switch (builtin.os.tag) {
         .windows => impl.clipboardHasImage(window),
@@ -428,6 +543,77 @@ test "VBlank modulo phase, scaled titlebar exclusions and resize corners" {
     try std.testing.expectEqual(Hit.bottom_right, hitTest(.{ .x = 797, .y = 599 }, 800, 600, 144, false, 44, 132));
     try std.testing.expectEqual(Hit.caption, hitTest(.{ .x = 350, .y = 30 }, 800, 600, 144, true, 44, 132));
     try std.testing.expectEqual(Hit.client, hitTest(.{ .x = 700, .y = 30 }, 800, 600, 144, true, 44, 132));
+}
+
+test "clipboard file payload parsers decode NUL lists and URI lists" {
+    const a = std.testing.allocator;
+    const nul_paths = try parseNulSeparatedPathsAlloc(a, "/tmp/one.pdf\x00/tmp/two files/报告.txt\x00/tmp/one.pdf\x00\x00");
+    defer freeStringList(a, nul_paths);
+    try std.testing.expectEqual(@as(usize, 2), nul_paths.len);
+    try std.testing.expectEqualStrings("/tmp/one.pdf", nul_paths[0]);
+    try std.testing.expectEqualStrings("/tmp/two files/报告.txt", nul_paths[1]);
+
+    const uri_payload =
+        \\# comment
+        \\copy
+        \\file:///tmp/my%20doc.pdf
+        \\file://localhost/tmp/%E4%B8%AD%E6%96%87.txt
+        \\https://example.com/ignored.png
+        \\file://remote-host/share/ignored.txt
+        \\file:///tmp/my%20doc.pdf
+    ;
+    const uri_paths = try parseUriListFilesAlloc(a, uri_payload);
+    defer freeStringList(a, uri_paths);
+    try std.testing.expectEqual(@as(usize, 2), uri_paths.len);
+    try std.testing.expectEqualStrings("/tmp/my doc.pdf", uri_paths[0]);
+    try std.testing.expectEqualStrings("/tmp/中文.txt", uri_paths[1]);
+}
+
+test "macOS pasteboard reads file URLs, Finder file reference URLs, and legacy NSFilenamesPboardType" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "report.pdf", .data = "%PDF-1.4" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes 1.txt", .data = "hello" });
+    try tmp.dir.createDir(std.testing.io, "folder", .default_dir);
+
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const p1 = try std.fs.path.joinZ(a, &.{ root, "report.pdf" });
+    defer a.free(p1);
+    const p2 = try std.fs.path.joinZ(a, &.{ root, "notes 1.txt" });
+    defer a.free(p2);
+    const pdir = try std.fs.path.joinZ(a, &.{ root, "folder" });
+    defer a.free(pdir);
+    const missing = try std.fs.path.joinZ(a, &.{ root, "missing.txt" });
+    defer a.free(missing);
+
+    const input = [_][*:0]const u8{ p1.ptr, p2.ptr, pdir.ptr, missing.ptr, p1.ptr };
+
+    // 1. Standard file URLs
+    const std_paths = try impl.testPasteboardFiles(a, &input, false, false);
+    defer freeStringList(a, std_paths);
+    try std.testing.expectEqual(@as(usize, 3), std_paths.len);
+    try std.testing.expectEqualStrings(p1, std_paths[0]);
+    try std.testing.expectEqualStrings(p2, std_paths[1]);
+    try std.testing.expectEqualStrings(pdir, std_paths[2]);
+
+    // 2. Finder-style file reference URLs (`file:///.file/id=...`) resolve back to real POSIX paths.
+    const ref_paths = try impl.testPasteboardFiles(a, &input, true, false);
+    defer freeStringList(a, ref_paths);
+    try std.testing.expectEqual(@as(usize, 3), ref_paths.len);
+    try std.testing.expectEqualStrings(p1, ref_paths[0]);
+    try std.testing.expectEqualStrings(p2, ref_paths[1]);
+    try std.testing.expectEqualStrings(pdir, ref_paths[2]);
+
+    // 3. Legacy NSFilenamesPboardType alongside plain-text filename string
+    const legacy_paths = try impl.testPasteboardFiles(a, &input, false, true);
+    defer freeStringList(a, legacy_paths);
+    try std.testing.expectEqual(@as(usize, 3), legacy_paths.len);
+    try std.testing.expectEqualStrings(p1, legacy_paths[0]);
+    try std.testing.expectEqualStrings(p2, legacy_paths[1]);
+    try std.testing.expectEqualStrings(pdir, legacy_paths[2]);
 }
 
 test {

@@ -2058,6 +2058,116 @@ uint8_t *kephal_macos_clipboard_read_image_png(size_t *out_len) {
     }
 }
 
+static NSArray<NSString *> *kephal_macos_pasteboard_file_paths(NSPasteboard *pb) {
+    if (!pb) return @[];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
+                                               options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    for (NSURL *url in urls) {
+        if (!url.isFileURL) continue;
+        NSURL *resolved = url.isFileReferenceURL ? url.filePathURL : url;
+        if (!resolved || !resolved.isFileURL) continue;
+        NSString *path = resolved.path;
+        if (!path || path.length == 0) continue;
+        if (![fm fileExistsAtPath:path]) continue;
+        if (![seen containsObject:path]) {
+            [seen addObject:path];
+            [paths addObject:path];
+        }
+    }
+    if (paths.count == 0) {
+        id plist = [pb propertyListForType:@"NSFilenamesPboardType"];
+        if ([plist isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)plist) {
+                if (![item isKindOfClass:[NSString class]]) continue;
+                NSString *path = (NSString *)item;
+                if (path.length == 0) continue;
+                if (![fm fileExistsAtPath:path]) continue;
+                if (![seen containsObject:path]) {
+                    [seen addObject:path];
+                    [paths addObject:path];
+                }
+            }
+        }
+    }
+    return paths;
+}
+
+static char *kephal_macos_encode_nul_paths(NSArray<NSString *> *paths, size_t *out_len) {
+    if (paths.count == 0) return NULL;
+    NSMutableData *buf = [NSMutableData data];
+    for (NSString *path in paths) {
+        const char *utf8 = path.UTF8String;
+        if (!utf8 || utf8[0] == '\0') continue;
+        [buf appendBytes:utf8 length:strlen(utf8) + 1];
+    }
+    if (buf.length == 0) return NULL;
+    char *copy = (char *)malloc(buf.length);
+    if (!copy) return NULL;
+    memcpy(copy, buf.bytes, buf.length);
+    if (out_len) *out_len = buf.length;
+    return copy;
+}
+
+bool kephal_macos_clipboard_has_files(void) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) return false;
+        BOOL has_urls = [pb canReadObjectForClasses:@[[NSURL class]]
+                                            options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+        BOOL has_legacy = ([pb availableTypeFromArray:@[@"NSFilenamesPboardType"]] != nil);
+        if (!has_urls && !has_legacy) return false;
+        return kephal_macos_pasteboard_file_paths(pb).count > 0;
+    }
+}
+
+char *kephal_macos_clipboard_read_files(size_t *out_len) {
+    @autoreleasepool {
+        NSArray<NSString *> *paths = kephal_macos_pasteboard_file_paths([NSPasteboard generalPasteboard]);
+        return kephal_macos_encode_nul_paths(paths, out_len);
+    }
+}
+
+char *kephal_macos_test_pasteboard_files(const char *const *paths, size_t count, bool use_file_ref, bool use_legacy_plist, size_t *out_len) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+        if (!pb) return NULL;
+        [pb clearContents];
+        if (use_legacy_plist) {
+            NSMutableArray<NSString *> *list = [NSMutableArray arrayWithCapacity:count];
+            for (size_t i = 0; i < count; i++) {
+                if (!paths[i]) continue;
+                NSString *s = [NSString stringWithUTF8String:paths[i]];
+                if (s) [list addObject:s];
+            }
+            [pb declareTypes:@[@"NSFilenamesPboardType", NSPasteboardTypeString] owner:nil];
+            [pb setPropertyList:list forType:@"NSFilenamesPboardType"];
+            [pb setString:@"bare-filename.txt" forType:NSPasteboardTypeString];
+        } else {
+            NSMutableArray<id<NSPasteboardWriting>> *objs = [NSMutableArray arrayWithCapacity:count];
+            for (size_t i = 0; i < count; i++) {
+                if (!paths[i]) continue;
+                NSString *s = [NSString stringWithUTF8String:paths[i]];
+                if (!s) continue;
+                NSURL *url = [NSURL fileURLWithPath:s];
+                if (use_file_ref) {
+                    NSURL *ref = url.fileReferenceURL;
+                    if (ref) url = ref;
+                }
+                if (url) [objs addObject:url];
+            }
+            [pb writeObjects:objs];
+        }
+        NSArray<NSString *> *read_paths = kephal_macos_pasteboard_file_paths(pb);
+        char *encoded = kephal_macos_encode_nul_paths(read_paths, out_len);
+        [pb releaseGlobally];
+        return encoded;
+    }
+}
+
 typedef void (*KephalNotifyOutcomeCb)(void *ctx, uint64_t tag, uint8_t outcome);
 typedef void (*KephalNotifyClickCb)(void *ctx, const uint8_t *id_bytes, size_t id_len);
 

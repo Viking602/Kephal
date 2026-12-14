@@ -3009,3 +3009,48 @@ test "answer_async_ask steers active run with fallback to run.send without touch
     try t.expect(std.mem.indexOf(u8, idle_req.params_json, "\"Text\":\"Next?: Build\"") != null);
     try t.expectEqualStrings("keep my draft", d.work.compose.draft().editor.text());
 }
+
+test "attachFilePaths attaches copied files and folders to composer and queue edit with dedup and error resilience" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "spec.pdf", .data = "%PDF-1.7\nhello" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\n" });
+    try tmp.dir.createDir(t.io, "docs", .default_dir);
+
+    const root_dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root_dir);
+    const pdf_path = try std.fs.path.join(t.allocator, &.{ root_dir, "spec.pdf" });
+    defer t.allocator.free(pdf_path);
+    const png_path = try std.fs.path.join(t.allocator, &.{ root_dir, "shot.png" });
+    defer t.allocator.free(png_path);
+    const dir_path = try std.fs.path.join(t.allocator, &.{ root_dir, "docs" });
+    defer t.allocator.free(dir_path);
+    const missing_path = try std.fs.path.join(t.allocator, &.{ root_dir, "missing.txt" });
+    defer t.allocator.free(missing_path);
+
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p1", "t1");
+    try d.work.compose.restore(d.a, "p1", .{ .ThreadID = "t1", .Text = "" });
+    d.work.compose.current = root.wb.keyId(root.wb.keyId(root.wb.id("draft"), "p1"), "t1");
+
+    // 1. Composer: attaches valid files & folders, skips missing path, deduplicates identical paths.
+    try actions.attachFilePaths(&d, &.{ pdf_path, missing_path, png_path, dir_path, pdf_path }, false);
+    const comp_files = d.work.compose.draft().files.items;
+    try t.expectEqual(@as(usize, 3), comp_files.len);
+    try t.expectEqualStrings("spec.pdf", comp_files[0].name);
+    try t.expectEqualStrings("application/pdf", comp_files[0].mimeType);
+    try t.expectEqual(@as(i64, 14), comp_files[0].sizeBytes);
+    try t.expectEqualStrings("shot.png", comp_files[1].name);
+    try t.expectEqualStrings("image/png", comp_files[1].mimeType);
+    try t.expectEqualStrings("docs", comp_files[2].name);
+    try t.expectEqual(@as(i64, 0), comp_files[2].sizeBytes);
+
+    // 2. Queue edit target attaches to inline queue editor without mutating composer draft.
+    try d.work.timeline.queue_edit.start(d.a, .{ .ID = "run-q1", .ThreadID = "t1", .Input = "queued text" });
+    try actions.attachFilePaths(&d, &.{ pdf_path, png_path }, true);
+    try t.expectEqual(@as(usize, 2), d.work.timeline.queue_edit.files.items.len);
+    try t.expectEqualStrings("spec.pdf", d.work.timeline.queue_edit.files.items[0].name);
+    try t.expectEqualStrings("shot.png", d.work.timeline.queue_edit.files.items[1].name);
+    try t.expectEqual(@as(usize, 3), d.work.compose.draft().files.items.len);
+}

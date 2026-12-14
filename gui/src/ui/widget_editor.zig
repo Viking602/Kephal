@@ -264,6 +264,9 @@ pub const Options = struct {
     /// When > 0, indicates the surrounding container auto-grows up to this many visual lines
     /// on the next frame, so internal scroll_y stays pinned at 0 while lines <= auto_grow_lines.
     auto_grow_lines: usize = 0,
+    /// Optional paste interceptor run before reading plain text from the clipboard.
+    /// Returning true consumes the paste (e.g. attaching copied files or images).
+    before_paste: ?*const fn (*C) anyerror!bool = null,
     /// Optional display text for a paste. The returned slice only needs to
     /// survive the current edit, so a caller can use the UI frame allocator.
     paste_text: ?*const fn (*C, []const u8) anyerror![]const u8 = null,
@@ -496,6 +499,9 @@ fn readClipboard(c: *C) !?[]u8 {
     return null;
 }
 fn pasteClipboard(c: *C, e: *Editor, o: Options) !bool {
+    if (o.before_paste) |hook| {
+        if (try hook(c)) return true;
+    }
     const text = (readClipboard(c) catch null) orelse return false;
     defer c.a.free(text);
     if (text.len == 0) return false;
@@ -636,6 +642,7 @@ fn marks(c: *C, l: fonts.Layout, start: usize, end: usize, x: f32, y: f32, under
 pub const EditMenuOutcome = struct {
     changed: bool = false,
     pasted_empty: bool = false,
+    picked: bool = false,
 };
 
 /// Shared localized Liquid Glass edit context menu (Undo | Cut, Copy, Paste, Delete | Select all),
@@ -704,6 +711,7 @@ fn editMenu(c: *C, menu_id: u64, anchor: ctx.Rect, e: *Editor, o: Options, open:
         .opened_this_frame = opened_this_frame,
     });
     if (pick.changed and pick.index < count) {
+        outcome.picked = true;
         const prev_hash = std.hash.Wyhash.hash(0, e.text());
         switch (actions_buf[pick.index]) {
             .undo => _ = try e.undo(),
@@ -908,6 +916,10 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
     const ctx_menu_y = menu_mem.ctx_menu_y;
     const opened_now = menu_mem.ctx_menu_opened_serial == c.serial;
     const menu_outcome = try editMenu(c, menu_id, ctx.rect(ctx_menu_x, ctx_menu_y, 1, 1), e, o, &ctx_menu_open, opened_now);
+    if (menu_outcome.picked) {
+        _ = c.layout.setFocus(id);
+        result.focused = true;
+    }
     if (menu_outcome.changed) result.changed = true;
     if (menu_outcome.pasted_empty) result.pasted_empty = true;
     (try c.memory(id)).ctx_menu_open = ctx_menu_open;

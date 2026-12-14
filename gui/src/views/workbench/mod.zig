@@ -102,6 +102,7 @@ const chrome_table = std.enums.directEnumArray(Surface, Chrome, 0, .{
     .cli = .{ .project_chip = true, .branch_chip = true, .drawer = false, .workspace_pane = true, .quota_pill = true, .studio_nav = true, .thread_list = false, .launchpad = true, .sidebar_slot = .shared, .plain_ctrl_to_pty = false },
     .terminal = .{ .project_chip = false, .branch_chip = false, .drawer = false, .workspace_pane = false, .quota_pill = false, .studio_nav = false, .thread_list = false, .launchpad = false, .sidebar_slot = .terminal, .plain_ctrl_to_pty = true },
 });
+pub const PasteTarget = enum { composer, queue_edit };
 pub const WorkbenchAction = union(enum) {
     select_project: []const u8,
     select_thread: struct { project: []const u8, thread: []const u8 },
@@ -172,6 +173,7 @@ pub const WorkbenchAction = union(enum) {
     retry_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
     continue_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
     install_runtime: []const u8,
+    paste_clipboard_files: PasteTarget,
     paste_clipboard_image,
     preview_local_web: []const u8,
     invoke_host_command: struct { action: []const u8, args: []const u8 = "" },

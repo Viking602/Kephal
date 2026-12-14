@@ -874,3 +874,69 @@ test "slash menu asks the host for the runtime.commands catalog and uses it once
     try strings("ship", skills[0].name);
     try strings("/plugins/ship/SKILL.md", skills[0].path);
 }
+
+test "pasting copied files via keyboard and context menu attaches files instead of pasting bare filename text" {
+    var f = try ParityFixture.init();
+    defer f.deinit();
+    const projs = [_]b.p.Project{.{ .ID = "p1", .Name = "Kephal" }};
+    const ths = [_]b.p.Thread{.{ .ID = "t1", .ProjectID = "p1", .Title = "Files", .Runtime = "codex" }};
+    const runs = [_]b.p.Run{
+        .{ .ID = "run-live", .ThreadID = "t1", .State = "running", .Input = "working" },
+        .{ .ID = "run-q1", .ThreadID = "t1", .State = "queued", .Input = "queued" },
+    };
+    try f.applyData(.{ .Projects = &projs, .Threads = &ths, .Runs = &runs }, "t1");
+    try f.start();
+
+    // 1. Composer Cmd/Ctrl+V: Finder puts bare filename text + file URL (+ optional icon image).
+    // File paste must win over both text paste and image paste, leaving composer text empty.
+    try f.t.clipboard.appendSlice(a, "report.pdf");
+    try f.click(b.id("composer.editor"));
+    f.state.compose.clipboard_has_files = true;
+    f.state.compose.clipboard_has_image = true;
+    try f.t.keyDown(.v, .{ .ctrl = true });
+    try f.t.frame();
+    const first = (f.hasAction(.paste_clipboard_files) orelse return error.MissingFilePaste).paste_clipboard_files;
+    try eq(b.PasteTarget.composer, first);
+    try expect(f.hasAction(.paste_clipboard_image) == null);
+    try strings("", f.state.compose.draft().editor.text());
+    f.state.compose.clipboard_has_image = false;
+
+    // 2. Composer right-click -> Paste context menu also attaches copied files without pasting bare filename text.
+    const ed_rect = try f.region(b.id("composer.editor"));
+    try f.t.ctx.feed(.{ .context = .{ .x = ed_rect.x + 16, .y = ed_rect.y + 12 } });
+    try f.t.frame();
+    f.state.compose.clipboard_has_files = true;
+    const composer_menu = b.w.childId(b.id("composer.editor"), 0xCE71);
+    try f.click(b.w.childId(composer_menu, 3)); // Undo(0), Cut(1), Copy(2), Paste(3)
+    const menu_paste = (f.hasAction(.paste_clipboard_files) orelse return error.MissingMenuFilePaste).paste_clipboard_files;
+    try eq(b.PasteTarget.composer, menu_paste);
+    try strings("", f.state.compose.draft().editor.text());
+
+    // 3. Plain text paste still works once no copied files/image are present.
+    try f.t.keyDown(.v, .{ .ctrl = true });
+    try f.t.frame();
+    try expect(f.hasAction(.paste_clipboard_files) == null);
+    try strings("report.pdf", f.state.compose.draft().editor.text());
+
+    // 4. Inline queue editor Cmd/Ctrl+V and right-click -> Paste route file paste to queue_edit.
+    const q1 = b.keyId(b.id("queued.run"), "run-q1");
+    try f.click(b.keyId(q1, "edit"));
+    try f.t.frame();
+    try eq(@as(?u64, b.id("queued.edit.editor")), f.t.ctx.layout.focused);
+    f.state.compose.clipboard_has_files = true;
+    try f.t.keyDown(.v, .{ .ctrl = true });
+    try f.t.frame();
+    const q_key_paste = (f.hasAction(.paste_clipboard_files) orelse return error.MissingQueueFilePaste).paste_clipboard_files;
+    try eq(b.PasteTarget.queue_edit, q_key_paste);
+    try strings("queued", f.state.timeline.queue_edit.editor.text());
+
+    const q_rect = try f.region(b.id("queued.edit.editor"));
+    try f.t.ctx.feed(.{ .context = .{ .x = q_rect.x + 16, .y = q_rect.y + 12 } });
+    try f.t.frame();
+    f.state.compose.clipboard_has_files = true;
+    const q_menu = b.w.childId(b.id("queued.edit.editor"), 0xCE71);
+    try f.click(b.w.childId(q_menu, 3));
+    const q_menu_paste = (f.hasAction(.paste_clipboard_files) orelse return error.MissingQueueMenuFilePaste).paste_clipboard_files;
+    try eq(b.PasteTarget.queue_edit, q_menu_paste);
+    try strings("queued", f.state.timeline.queue_edit.editor.text());
+}

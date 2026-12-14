@@ -20,11 +20,36 @@ fn inferAttachmentMime(path: Str) Str {
     return "";
 }
 
+fn attachmentSizeBytes(io: std.Io, path: Str) !i64 {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.IsDir => return 0,
+        else => return err,
+    };
+    return if (stat.kind == .directory) 0 else @intCast(stat.size);
+}
+
 pub fn attach(d: *D, path: Str) !void {
     if (d.work.timeline.queue_edit.isActive()) {
         return attachToQueueEdit(d, path);
     }
     return attachToComposer(d, path);
+}
+
+pub fn attachFilePaths(d: *D, paths: []const []const u8, to_queue: bool) !void {
+    var attached: usize = 0;
+    var first_err: ?anyerror = null;
+    for (paths) |path| {
+        if (path.len == 0) continue;
+        const res = if (to_queue) attachToQueueEdit(d, path) else attachToComposer(d, path);
+        res catch |err| {
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        attached += 1;
+    }
+    if (attached == 0) {
+        if (first_err) |err| return err;
+    }
 }
 
 pub fn attachToComposer(d: *D, path: Str) !void {
@@ -33,12 +58,12 @@ pub fn attachToComposer(d: *D, path: Str) !void {
 
 pub fn attachToComposerNamed(d: *D, path: Str, name: Str) !void {
     if (d.work.compose.current == null) return error.NoActiveComposer;
-    const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
+    const size_bytes = try attachmentSizeBytes(d.io, path);
     try d.work.compose.addAttachment(.{
         .path = path,
         .name = name,
         .mimeType = inferAttachmentMime(path),
-        .sizeBytes = @intCast(stat.size),
+        .sizeBytes = size_bytes,
     });
     d.c.requestFrame();
 }
@@ -49,12 +74,12 @@ pub fn attachToQueueEdit(d: *D, path: Str) !void {
 
 pub fn attachToQueueEditNamed(d: *D, path: Str, name: Str) !void {
     if (!d.work.timeline.queue_edit.isActive()) return;
-    const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
+    const size_bytes = try attachmentSizeBytes(d.io, path);
     try d.work.timeline.queue_edit.addAttachment(.{
         .path = path,
         .name = name,
         .mimeType = inferAttachmentMime(path),
-        .sizeBytes = @intCast(stat.size),
+        .sizeBytes = size_bytes,
     });
     d.c.requestFrame();
 }
@@ -586,6 +611,12 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .install_runtime => |rt| {
             try d.settingsTab(.agents);
             try d.rpc("runtime.install", .{ .Runtime = rt });
+        },
+        .paste_clipboard_files => |target| {
+            const files = try platform.clipboardReadFiles(d.a, d.window);
+            defer platform.freeStringList(d.a, files);
+            const to_queue = target == .queue_edit and d.work.timeline.queue_edit.isActive();
+            try attachFilePaths(d, files, to_queue);
         },
         .paste_clipboard_image => {
             if (try platform.clipboardReadImagePng(d.a, d.window)) |png| {

@@ -199,6 +199,46 @@ fn isClipboardImageExt(path: []const u8) bool {
     return false;
 }
 
+fn readClipboardDropPaths(alloc: std.mem.Allocator) ![][]u8 {
+    const block = w.GetClipboardData(w.CF_HDROP) orelse return &.{};
+    const hdrop: w.HDROP = @ptrCast(@alignCast(block));
+    const count = w.DragQueryFileW(hdrop, 0xffffffff, null, 0);
+    if (count == 0) return &.{};
+    const limit = @min(count, 64);
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |p| alloc.free(p);
+        out.deinit(alloc);
+    }
+    var idx: u32 = 0;
+    while (idx < limit) : (idx += 1) {
+        const n = w.DragQueryFileW(hdrop, idx, null, 0);
+        if (n == 0 or n > 32767) continue;
+        const buf = try alloc.alloc(u16, n + 1);
+        defer alloc.free(buf);
+        const got = w.DragQueryFileW(hdrop, idx, buf.ptr, n + 1);
+        if (got == 0) continue;
+        const utf8 = std.unicode.utf16LeToUtf8Alloc(alloc, buf[0..got]) catch continue;
+        if (utf8.len == 0) {
+            alloc.free(utf8);
+            continue;
+        }
+        var dup = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing, utf8)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            alloc.free(utf8);
+            continue;
+        }
+        try out.append(alloc, utf8);
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
 fn firstClipboardImageDropPath(alloc: std.mem.Allocator) ?[]u8 {
     const block = w.GetClipboardData(w.CF_HDROP) orelse return null;
     const hdrop: w.HDROP = @ptrCast(@alignCast(block));
@@ -530,6 +570,24 @@ fn decodeWicImageToPng(alloc: std.mem.Allocator, bytes: []const u8) !?[]u8 {
     defer alloc.free(rgba);
     if (source.method(7, ClipboardWic.CopyPixels)(source, null, width * 4, @intCast(rgba.len), rgba.ptr) < 0) return null;
     return try encodeRgbaToPng(alloc, width, height, rgba);
+}
+
+pub fn clipboardHasFiles(window: ?*Window) bool {
+    if (w.IsClipboardFormatAvailable(w.CF_HDROP) == 0) return false;
+    const hwnd = if (window) |wnd| wnd.hwnd else null;
+    if (!openClipboardWithRetry(hwnd)) return false;
+    defer _ = w.CloseClipboard();
+    const block = w.GetClipboardData(w.CF_HDROP) orelse return false;
+    const hdrop: w.HDROP = @ptrCast(@alignCast(block));
+    return w.DragQueryFileW(hdrop, 0xffffffff, null, 0) > 0;
+}
+
+pub fn clipboardReadFiles(alloc: std.mem.Allocator, window: ?*Window) ![][]u8 {
+    if (w.IsClipboardFormatAvailable(w.CF_HDROP) == 0) return &.{};
+    const hwnd = if (window) |wnd| wnd.hwnd else null;
+    if (!openClipboardWithRetry(hwnd)) return &.{};
+    defer _ = w.CloseClipboard();
+    return readClipboardDropPaths(alloc);
 }
 
 pub fn clipboardHasImage(window: ?*Window) bool {
