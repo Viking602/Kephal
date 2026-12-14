@@ -2654,6 +2654,15 @@ fn consume(d: *D, node: *const Item) !void {
             try d.studio.board.load(d.a, try parse(p.BoardState, a, bytes));
             break :out .board;
         }
+        // The Sync button is on both board tabs: show the synced issues, also when none is open.
+        if (same(method, "board.sync_github")) {
+            const state = try parse(p.BoardState, a, bytes);
+            if (!same(state.project_id, d.store.active_project)) return loadStudio(d);
+            try d.studio.board.load(d.a, state);
+            d.studio.board.tab = .issues;
+            d.studio.board.selected_card = null;
+            break :out .board;
+        }
         // dag.workflow.save and dag.workflow.delete answer with the studio state
         // of the saved workflow (or the first one after a delete).
         if (same(method, "dag.studio.get") or same(method, "dag.workflow.save") or same(method, "dag.workflow.delete")) {

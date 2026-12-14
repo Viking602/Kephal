@@ -85,7 +85,9 @@ pub const State = struct {
     tab: BoardTab = .board,
     page_reveal: g.PageReveal = .{},
     cards: std.ArrayList(Card) = .empty,
-    board_issues: []const p.GitHubIssue = &.{},
+    /// null until the project has synced with GitHub; empty after a sync that found no open issue.
+    board_issues: ?[]const p.GitHubIssue = null,
+    repo_slug: []const u8 = "",
     tasks: []const p.Task = &.{},
     reviews: []const p.Review = &.{},
     string_pool: std.ArrayList([]u8) = .empty,
@@ -214,7 +216,8 @@ pub const State = struct {
         if (b.snapshot_arena) |*old| old.deinit();
         b.snapshot_arena = arena;
         b.cards = next;
-        b.board_issues = snapshot.issues orelse &.{};
+        b.board_issues = snapshot.issues;
+        b.repo_slug = snapshot.repo_slug;
         b.project_id = snapshot.project_id;
         b.drag = null;
         b.just_dropped = null;
@@ -662,8 +665,14 @@ fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
     const b = &s.board;
     const lang = s.language;
     const search = std.mem.trim(u8, b.filter.text(), " \t\r\n");
-    if (b.board_issues.len == 0) {
+    const issues = b.board_issues orelse {
         _ = try g.w.emptyState(c, body, .inbox, tr(lang, "No GitHub issues synced", "暂无同步的 GitHub 议题"), tr(lang, "Click Sync GitHub to fetch open repository issues.", "点击「同步 GitHub」拉取仓库议题。"), "");
+        return;
+    };
+    if (issues.len == 0) {
+        const repo = if (b.repo_slug.len > 0) b.repo_slug else tr(lang, "The repository", "该仓库");
+        const detail = try std.mem.concat(c.temp(), u8, &.{ repo, tr(lang, " has no open issues on GitHub.", " 在 GitHub 上没有开放的议题。") });
+        _ = try g.w.emptyState(c, body, .inbox, tr(lang, "No open GitHub issues", "没有开放的 GitHub 议题"), detail, "");
         return;
     }
     const owner = g.id("board.issues.scroll");
@@ -672,12 +681,12 @@ fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
     try c.region(owner, body, false, .default);
     const stride: f32 = 96;
     var matched: usize = 0;
-    for (b.board_issues) |iss| {
+    for (issues) |iss| {
         if (search.len == 0 or std.ascii.findIgnoreCase(iss.title, search) != null or std.ascii.findIgnoreCase(iss.body, search) != null) matched += 1;
     }
     g.wheelOffset(c, owner, &b.issues_scroll, g.num(matched) * stride, body.h);
     var y = body.y - b.issues_scroll;
-    for (b.board_issues, 0..) |iss, i| {
+    for (issues, 0..) |iss, i| {
         if (search.len > 0) {
             var num_buf: [24]u8 = undefined;
             const num_s = std.fmt.bufPrint(&num_buf, "#{d}", .{iss.number}) catch "";

@@ -499,6 +499,44 @@ fn reply(d: *D, ticket: u64, method: []const u8, params: []const u8, result: []c
     data.completion(d, &item);
 }
 
+test "Sync GitHub shows the fetched issues and tells an empty repository from a board that never synced" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p", "");
+    try d.switchMode(.board);
+    const list = try expectRequest(&d, "board.list", .{ .project_id = "p" });
+    try reply(&d, list, "board.list", "{\"project_id\":\"p\"}", "{\"project_id\":\"p\",\"repo_slug\":\"\",\"gh_available\":true,\"items\":[]}");
+    const board = &d.studio.board;
+    try t.expect(board.board_issues == null);
+
+    // The board shows the Kanban tab; Sync GitHub must show what it fetched.
+    try actions.studioAction(&d, .board_sync_github);
+    const sync = try expectRequest(&d, "board.sync_github", .{ .project_id = "p" });
+    try reply(&d, sync, "board.sync_github", "{\"project_id\":\"p\"}",
+        \\{"project_id":"p","repo_slug":"acme/kephal","gh_available":true,"items":[],
+        \\ "issues":[{"number":28,"title":"Providers RPC is empty","state":"open","url":"https://github.com/acme/kephal/issues/28","labels":["bug"]}]}
+    );
+    try t.expectEqual(.issues, board.tab);
+    try t.expectEqual(@as(i64, 28), board.board_issues.?[0].number);
+
+    // A repository without open issues is a finished sync, not a board that never synced.
+    try actions.studioAction(&d, .board_sync_github);
+    const empty = try expectRequest(&d, "board.sync_github", .{ .project_id = "p" });
+    try reply(&d, empty, "board.sync_github", "{\"project_id\":\"p\"}", "{\"project_id\":\"p\",\"repo_slug\":\"acme/empty\",\"gh_available\":true,\"items\":[],\"issues\":[]}");
+    try t.expectEqual(@as(usize, 0), board.board_issues.?.len);
+    try t.expectEqualStrings("acme/empty", board.repo_slug);
+
+    // A reply that arrives after the user opened another project reloads that project's board.
+    try actions.studioAction(&d, .board_sync_github);
+    const late = try expectRequest(&d, "board.sync_github", .{ .project_id = "p" });
+    try d.store.select("q", "");
+    try reply(&d, late, "board.sync_github", "{\"project_id\":\"p\"}", "{\"project_id\":\"p\",\"repo_slug\":\"acme/kephal\",\"gh_available\":true,\"items\":[],\"issues\":[]}");
+    try t.expectEqualStrings("acme/empty", board.repo_slug);
+    _ = try expectRequest(&d, "board.list", .{ .project_id = "q" });
+}
+
 test "title and notification edits survive consecutive saves, stale replies and re-projection" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

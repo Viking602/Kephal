@@ -158,15 +158,33 @@ pub fn main(init: std.process.Init) !void {
         try a.dupeSentinel(u8, if (raw_args.len > 0) raw_args[0] else "kephal", 0);
     defer a.free(self_exe);
 
-    // Strip macOS Finder `-psn_*` argument just like Go `stripLaunchArgs`
-    var cmd: []const u8 = "gui";
-    var arg_start: usize = 1;
-    if (raw_args.len >= 2 and !std.mem.startsWith(u8, raw_args[1], "-")) {
-        cmd = raw_args[1];
-        arg_start = 2;
-    } else if (raw_args.len >= 2 and (std.mem.eql(u8, raw_args[1], "--version") or std.mem.eql(u8, raw_args[1], "-version"))) {
-        cmd = "version";
-        arg_start = 2;
+    // The command word can follow global flags (`kephal --data-dir d flow ls`).
+    // Only an argument list without a command word opens the GUI.
+    const argv = raw_args[1..];
+    const cmd_index = cli.args.positionalIndex(argv, &.{"--mode"});
+    var cmd: []const u8 = if (cmd_index) |n| argv[n] else "gui";
+    // The arguments without the command word.
+    const rest: []const [:0]const u8 = if (cmd_index) |n| blk: {
+        if (n == 0) break :blk argv[1..];
+        const r = try init.arena.allocator().alloc([:0]const u8, argv.len - 1);
+        @memcpy(r[0..n], argv[0..n]);
+        @memcpy(r[n..], argv[n + 1 ..]);
+        break :blk r;
+    } else argv;
+    if (cmd_index == null) for (rest) |x| {
+        if (std.mem.eql(u8, x, "--version") or std.mem.eql(u8, x, "-version")) cmd = "version";
+    };
+    // A registered CLI command prints its own help. Help for every other mode
+    // prints the usage here, before any GUI, daemon or MCP server starts.
+    const help = std.mem.eql(u8, cmd, "help") or (!isCliCommand(cmd) and for (rest) |x| {
+        if (cli.args.isHelpFlag(x)) break true;
+    } else false);
+    if (help) {
+        var obuf: [4096]u8 = undefined;
+        var ow = std.Io.File.stdout().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &obuf);
+        try writeUsage(&ow.interface);
+        try ow.interface.flush();
+        return;
     }
 
     if (std.mem.eql(u8, cmd, "version")) {
@@ -185,27 +203,40 @@ pub fn main(init: std.process.Init) !void {
     var exit_with_parent = false;
     var external = false;
     var mode_opt: ?[]const u8 = null;
-    var i: usize = arg_start;
-    while (i < raw_args.len) : (i += 1) {
-        if (std.mem.eql(u8, raw_args[i], "--data-dir") and i + 1 < raw_args.len) {
-            i += 1;
-            data_dir_opt = raw_args[i];
-        } else if (std.mem.eql(u8, raw_args[i], "--token") and i + 1 < raw_args.len) {
-            i += 1;
-            token_opt = raw_args[i];
-        } else if (std.mem.eql(u8, raw_args[i], "--thread-id") and i + 1 < raw_args.len) {
-            i += 1;
-            thread_opt = raw_args[i];
-        } else if (std.mem.eql(u8, raw_args[i], "--command-id") and i + 1 < raw_args.len) {
-            i += 1;
-            command_id_opt = raw_args[i];
-        } else if (std.mem.eql(u8, raw_args[i], "--exit-with-parent")) {
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        // "--flag value" and "--flag=value", as the CLI parser of args.zig accepts them.
+        const eq = std.mem.indexOfScalar(u8, rest[i], '=');
+        const name = rest[i][0 .. eq orelse rest[i].len];
+        const inline_value: ?[]const u8 = if (eq) |e| rest[i][e + 1 ..] else null;
+        const value_ptr: ?*[]const u8 = if (std.mem.eql(u8, name, "--data-dir"))
+            &data_dir_opt
+        else if (std.mem.eql(u8, name, "--token"))
+            &token_opt
+        else if (std.mem.eql(u8, name, "--thread-id"))
+            &thread_opt
+        else if (std.mem.eql(u8, name, "--command-id"))
+            &command_id_opt
+        else
+            null;
+        if (value_ptr) |p| {
+            if (inline_value) |v| {
+                p.* = v;
+            } else if (i + 1 < rest.len) {
+                i += 1;
+                p.* = rest[i];
+            }
+        } else if (std.mem.eql(u8, rest[i], "--exit-with-parent")) {
             exit_with_parent = true;
-        } else if (std.mem.eql(u8, raw_args[i], "--external")) {
+        } else if (std.mem.eql(u8, rest[i], "--external")) {
             external = true;
-        } else if (std.mem.eql(u8, raw_args[i], "--mode")) {
-            i += 1;
-            mode_opt = if (i < raw_args.len) raw_args[i] else "";
+        } else if (std.mem.eql(u8, name, "--mode")) {
+            if (inline_value) |v| {
+                mode_opt = v;
+            } else {
+                i += 1;
+                mode_opt = if (i < rest.len) rest[i] else "";
+            }
         }
     }
 
@@ -224,6 +255,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "daemon")) {
+        // Before any thread starts: the children of the daemon get the host environment.
+        workspace.restoreHostEnviron();
         const io = std.Io.Threaded.global_single_threaded.io();
         try std.Io.Dir.cwd().createDirPath(io, data_dir);
         // A second launch must lose ownership before opening the store and
@@ -267,7 +300,7 @@ pub fn main(init: std.process.Init) !void {
     {
         var buf: [4096]u8 = undefined;
         var w = std.Io.File.stdout().writerStreaming(std.Io.Threaded.global_single_threaded.io(), &buf);
-        const ctx: cli.Ctx = .{ .a = a, .self_exe = self_exe, .data_dir = data_dir, .token = token_opt, .thread_id = thread_opt, .command_id = command_id_opt, .args = raw_args[arg_start..], .out = &w.interface };
+        const ctx: cli.Ctx = .{ .a = a, .self_exe = self_exe, .data_dir = data_dir, .token = token_opt, .thread_id = thread_opt, .command_id = command_id_opt, .args = rest, .out = &w.interface };
         const ran = try cli.dispatch(cmd, &ctx);
         try w.interface.flush();
         if (ran) return;
@@ -295,9 +328,43 @@ pub fn main(init: std.process.Init) !void {
     // Go: `unknown mode %q. Use gui, daemon, ...`; the list here is the modes this binary has.
     ew.interface.print("unknown mode \"{s}\". Use gui, daemon, mcp, browser-mcp, computer-mcp, doctor, version", .{cmd}) catch {};
     for (cli.commands) |c| ew.interface.print(", {s}", .{c.command}) catch {};
-    ew.interface.writeAll("\n") catch {};
+    ew.interface.writeAll("\nRun \"kephal --help\" for usage.\n") catch {};
     ew.interface.flush() catch {};
     std.process.exit(1);
+}
+
+fn isCliCommand(cmd: []const u8) bool {
+    for (cli.commands) |c| if (std.mem.eql(u8, c.command, cmd)) return true;
+    return false;
+}
+
+fn writeUsage(w: *std.Io.Writer) !void {
+    try w.writeAll(
+        \\Usage: kephal [command] [flags]
+        \\
+        \\Without a command, kephal opens the desktop window (gui).
+        \\
+        \\Commands:
+        \\  gui [--mode desktop|tui|terminal]  Open the desktop window.
+        \\  daemon [--exit-with-parent]        Run the daemon in the foreground.
+        \\  mcp, browser-mcp, computer-mcp     Serve MCP tools over stdio.
+        \\  doctor                             Print a JSON health report.
+        \\  version                            Print the version.
+        \\  help                               Print this text.
+        \\
+    );
+    try w.writeAll("  ");
+    for (cli.commands, 0..) |c, n| try w.print("{s}{s}", .{ if (n == 0) "" else ", ", c.command });
+    try w.writeAll(
+        \\
+        \\      CLI commands. They never open a window. A command that needs the
+        \\      daemon starts a headless daemon when none runs.
+        \\      Run "kephal <command> --help" for its subcommands and flags.
+        \\
+        \\Global flags:
+        \\  --data-dir <dir>  Data directory (default: $KEPHAL_DATA_DIR, else ~/.kephal).
+        \\
+    );
 }
 
 test "end-to-end Core Actor + full Subsystems router covers all golden fixtures" {

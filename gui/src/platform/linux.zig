@@ -694,6 +694,47 @@ const text_manager_interface = WlInterface{
     .events = null,
 };
 
+// cursor-shape-v1.xml, interface version 1. Without this global the compositor
+// keeps showing the cursor image of the previous client over the window.
+const cursor_shape_device_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "set_shape", .signature = "uu", .types = &null_types },
+};
+const cursor_shape_device_interface = WlInterface{
+    .name = "wp_cursor_shape_device_v1",
+    .version = 1,
+    .method_count = cursor_shape_device_requests.len,
+    .methods = &cursor_shape_device_requests,
+    .event_count = 0,
+    .events = null,
+};
+const get_cursor_shape_device_types = [_]?*const WlInterface{ &cursor_shape_device_interface, null };
+const cursor_shape_manager_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "get_pointer", .signature = "no", .types = &get_cursor_shape_device_types },
+    .{ .name = "get_tablet_tool_v2", .signature = "no", .types = &get_cursor_shape_device_types },
+};
+const cursor_shape_manager_interface = WlInterface{
+    .name = "wp_cursor_shape_manager_v1",
+    .version = 1,
+    .method_count = cursor_shape_manager_requests.len,
+    .methods = &cursor_shape_manager_requests,
+    .event_count = 0,
+    .events = null,
+};
+
+fn cursorShape(cursor: ui.Cursor) u32 {
+    return switch (cursor) {
+        .arrow => 1, // default
+        .hand => 4, // pointer
+        .ibeam => 9, // text
+        .resize_ns => 27,
+        .resize_ew => 26,
+        .resize_nwse => 29,
+        .resize_nesw => 28,
+    };
+}
+
 const TextInputListener = extern struct {
     enter: *const fn (?*anyopaque, *WlProxy, ?*WlProxy) callconv(.c) void,
     leave: *const fn (?*anyopaque, *WlProxy, ?*WlProxy) callconv(.c) void,
@@ -1316,6 +1357,9 @@ pub const Window = struct {
     text_manager_name: ?u32 = null,
     text_input: ?*WlProxy = null,
     ime: WaylandIme = .{},
+    cursor_shape_manager: ?*WlProxy = null,
+    cursor_shape_manager_name: ?u32 = null,
+    cursor_shape_device: ?*WlProxy = null,
     outputs: std.ArrayList(Output) = .empty,
     seen_surface_enter: bool = false,
     preferred_scale: ?i32 = null,
@@ -1364,6 +1408,7 @@ pub const Window = struct {
     pointer_x: i32 = 0,
     pointer_y: i32 = 0,
     pointer_enter_serial: u32 = 0,
+    pointer_inside: bool = false,
     last_caption_click_ms: u64 = 0,
     axis_dx: f32 = 0,
     axis_dy: f32 = 0,
@@ -1577,6 +1622,7 @@ pub const Window = struct {
             self.releaseActivation(api);
             self.releaseSeat(api);
             self.releaseTextManager(api);
+            self.releaseCursorShapeManager(api);
             self.ime.deinit();
             for (self.outputs.items) |output| releaseOutput(api, output.proxy);
             self.outputs.deinit(std.heap.c_allocator);
@@ -1991,7 +2037,34 @@ pub const Window = struct {
     }
 
     pub fn setCursor(self: *Window, shape: ui.Cursor) void {
+        if (shape == self.cursor) return;
         self.cursor = shape;
+        self.applyCursor();
+    }
+
+    fn applyCursor(self: *Window) void {
+        if (!self.pointer_inside) return;
+        const device = self.cursor_shape_device orelse return;
+        var args = [_]WlArgument{ .{ .u = self.pointer_enter_serial }, .{ .u = cursorShape(self.cursor) } };
+        self.wl.?.marshal(device, 1, &args); // set_shape
+    }
+
+    fn bindCursorShape(self: *Window) void {
+        const api = self.wl orelse return;
+        const manager = self.cursor_shape_manager orelse return;
+        const pointer = self.pointer orelse return;
+        if (self.cursor_shape_device != null) return;
+        var args = [_]WlArgument{ .{ .o = null }, .{ .o = pointer } };
+        self.cursor_shape_device = api.marshalConstructor(manager, 1, &cursor_shape_device_interface, &args);
+        self.applyCursor();
+    }
+
+    fn releaseCursorShapeManager(self: *Window, api: *const WlApi) void {
+        if (self.cursor_shape_device) |device| api.marshalDestroy(device, 0);
+        self.cursor_shape_device = null;
+        if (self.cursor_shape_manager) |manager| api.marshalDestroy(manager, 0);
+        self.cursor_shape_manager = null;
+        self.cursor_shape_manager_name = null;
     }
 
     pub fn setImeTarget(self: *Window, target: ?ui.ImeTarget) void {
@@ -2044,6 +2117,14 @@ pub const Window = struct {
     }
 
     fn leaveTextInput(self: *Window) void {
+        // Disable an enabled text input on leave and before destroy. Hyprland
+        // keeps it enabled across leave, so the enable at the next enter is a
+        // plain commit and the input method stays inactive. On destroy alone it
+        // sends no done: fcitx5 keeps its keyboard grab after Kephal quits.
+        if (self.text_input) |input| if (self.ime.active != null) {
+            self.wl.?.marshal(input, 2, null); // disable
+            self.commitTextInput(input);
+        };
         if (self.ime.composing and self.initialized) self.send(.ime_end);
         self.ime.deactivate();
         self.ime.entered = false;
@@ -2103,6 +2184,9 @@ pub const Window = struct {
     }
 
     fn releasePointer(self: *Window, api: *const WlApi) void {
+        self.pointer_inside = false;
+        if (self.cursor_shape_device) |device| api.marshalDestroy(device, 0);
+        self.cursor_shape_device = null;
         if (self.pointer) |p| {
             if (api.proxy_get_version(p) >= 3) {
                 api.marshalDestroy(p, 1); // wl_pointer.release
@@ -2303,6 +2387,12 @@ pub const Window = struct {
                 self.text_manager_name = name;
                 self.bindTextInput();
             }
+        } else if (std.mem.eql(u8, iface_name, "wp_cursor_shape_manager_v1") and self.cursor_shape_manager == null) {
+            if (api.registryBind(registry, name, &cursor_shape_manager_interface, 1)) |manager| {
+                self.cursor_shape_manager = manager;
+                self.cursor_shape_manager_name = name;
+                self.bindCursorShape();
+            }
         } else if (std.mem.eql(u8, iface_name, "xdg_activation_v1") and self.xdg_activation == null) {
             if (api.registryBind(registry, name, &xdg_activation_v1_interface, 1)) |act| {
                 self.xdg_activation = act;
@@ -2328,6 +2418,7 @@ pub const Window = struct {
         const self = fromData(data) orelse return;
         if (self.xdg_activation_name == name) return self.releaseActivation(&self.wl.?);
         if (self.text_manager_name == name) return self.releaseTextManager(&self.wl.?);
+        if (self.cursor_shape_manager_name == name) return self.releaseCursorShapeManager(&self.wl.?);
         if (self.seat_name == name) {
             self.releaseSeat(&self.wl.?);
             self.repeat_evdev = null;
@@ -2512,6 +2603,7 @@ pub const Window = struct {
                 if (api.marshalConstructor(seat, 0, api.iface_pointer, &args)) |p| {
                     self.pointer = p;
                     _ = api.proxy_add_listener(p, &pointer_listener, self);
+                    self.bindCursorShape();
                 }
             }
         } else {
@@ -2539,6 +2631,8 @@ pub const Window = struct {
     fn onPointerEnter(data: ?*anyopaque, _: *WlProxy, serial: u32, _: ?*WlProxy, sx: i32, sy: i32) callconv(.c) void {
         const self = fromData(data) orelse return;
         self.pointer_enter_serial = serial;
+        self.pointer_inside = true;
+        self.applyCursor();
         const pt = self.pointerPixels(sx, sy);
         self.pointer_x = pt.x;
         self.pointer_y = pt.y;
@@ -2547,6 +2641,7 @@ pub const Window = struct {
 
     fn onPointerLeave(data: ?*anyopaque, _: *WlProxy, _: u32, _: ?*WlProxy) callconv(.c) void {
         const self = fromData(data) orelse return;
+        self.pointer_inside = false;
         self.flushScroll();
         self.send(.pointer_leave);
     }
@@ -3159,4 +3254,215 @@ test "Niri IPC focusNiriWindow queries Windows and sends FocusWindow for matchin
 
 test {
     _ = linux_notify;
+}
+
+test "Wayland disables an enabled text input before it destroys it" {
+    const Trace = struct {
+        requests: std.ArrayList(u8) = .empty,
+        fn request(proxy: *WlProxy, op: u32, _: ?[*]WlArgument) callconv(.c) void {
+            const trace: *@This() = @ptrCast(@alignCast(proxy));
+            const name = switch (op) {
+                0 => "destroy ",
+                1 => "enable ",
+                2 => "disable ",
+                5 => "type ",
+                6 => "rect ",
+                7 => "commit ",
+                else => unreachable,
+            };
+            trace.requests.appendSlice(std.testing.allocator, name) catch unreachable;
+        }
+        fn freed(_: *WlProxy) callconv(.c) void {}
+        fn event(_: *anyopaque, _: ui.Event) void {}
+    };
+    var trace: Trace = .{};
+    defer trace.requests.deinit(std.testing.allocator);
+    var api: WlApi = undefined;
+    api.proxy_marshal_array_flags = null;
+    api.proxy_marshal_array = Trace.request;
+    api.proxy_destroy = Trace.freed;
+    const surface: *WlProxy = @ptrFromInt(1);
+    const input: *WlProxy = @ptrCast(&trace);
+    var win: Window = .{ .wl = api, .wl_surface = surface, .initialized = true, .context = &trace, .handler = Trace.event };
+    defer win.ime.deinit();
+
+    // An editor has the focus: the text input is enabled when the window closes.
+    win.text_input = input;
+    Window.onTextEnter(&win, input, surface);
+    win.setImeTarget(.{ .id = 7, .caret = .{ .x = 1, .y = 1, .w = 1, .h = 10 } });
+    trace.requests.clearRetainingCapacity();
+    win.releaseTextInput(&win.wl.?);
+    try std.testing.expectEqualStrings("disable commit destroy ", trace.requests.items);
+
+    // A text input that no editor enabled is destroyed without a disable.
+    win.setImeTarget(null);
+    win.text_input = input;
+    Window.onTextEnter(&win, input, surface);
+    trace.requests.clearRetainingCapacity();
+    win.releaseTextInput(&win.wl.?);
+    try std.testing.expectEqualStrings("destroy ", trace.requests.items);
+}
+
+test "Wayland sets the cursor shape on every pointer enter and on each change while inside" {
+    const Trace = struct {
+        requests: std.ArrayList(u8) = .empty,
+        manager: u8 = 0,
+        device: u8 = 0,
+
+        var active: ?*@This() = null;
+
+        fn name(proxy: *WlProxy) []const u8 {
+            const tr = active.?;
+            if (proxy == @as(*WlProxy, @ptrCast(&tr.manager))) return "manager";
+            if (proxy == @as(*WlProxy, @ptrCast(&tr.device))) return "device";
+            unreachable;
+        }
+        fn request(proxy: *WlProxy, op: u32, args: ?[*]WlArgument) callconv(.c) void {
+            const buf = &active.?.requests;
+            const a = std.testing.allocator;
+            switch (op) {
+                0 => buf.print(a, "{s}.destroy ", .{name(proxy)}) catch unreachable,
+                1 => buf.print(a, "shape({d},{d}) ", .{ args.?[0].u, args.?[1].u }) catch unreachable,
+                else => unreachable,
+            }
+        }
+        fn bind(_: *WlProxy, _: u32, _: ?[*]WlArgument, iface: *const WlInterface, _: u32) callconv(.c) ?*WlProxy {
+            std.debug.assert(iface == &cursor_shape_manager_interface);
+            return @ptrCast(&active.?.manager);
+        }
+        fn create(proxy: *WlProxy, op: u32, args: ?[*]WlArgument, _: *const WlInterface) callconv(.c) ?*WlProxy {
+            const tr = active.?;
+            std.debug.assert(op == 1 and args.?[1].o == @as(?*WlProxy, @ptrFromInt(8)));
+            tr.requests.print(std.testing.allocator, "{s}.get_pointer ", .{name(proxy)}) catch unreachable;
+            return @ptrCast(&tr.device);
+        }
+        fn version(_: *WlProxy) callconv(.c) u32 {
+            return 1;
+        }
+        fn freed(_: *WlProxy) callconv(.c) void {}
+        fn event(_: *anyopaque, _: ui.Event) void {}
+    };
+    var trace: Trace = .{};
+    defer trace.requests.deinit(std.testing.allocator);
+    Trace.active = &trace;
+    defer Trace.active = null;
+    var api: WlApi = undefined;
+    api.proxy_marshal_array_flags = null;
+    api.proxy_marshal_array = Trace.request;
+    api.proxy_marshal_array_constructor = Trace.create;
+    api.proxy_marshal_array_constructor_versioned = Trace.bind;
+    api.proxy_get_version = Trace.version;
+    api.proxy_destroy = Trace.freed;
+    const registry: *WlProxy = @ptrFromInt(16);
+    const pointer: *WlProxy = @ptrFromInt(8);
+    var win: Window = .{ .wl = api, .pointer = pointer, .context = &trace, .handler = Trace.event };
+
+    // A compositor without cursor-shape-v1 gets no requests.
+    win.setCursor(.ibeam);
+    Window.onPointerEnter(&win, pointer, 5, null, 0, 0);
+    try std.testing.expectEqualStrings("", trace.requests.items);
+
+    // The global binds a device for the pointer, which is inside, so the shape is set at once.
+    Window.onRegistryGlobal(&win, registry, 30, "wp_cursor_shape_manager_v1", 2);
+    try std.testing.expectEqualStrings("manager.get_pointer shape(5,9) ", trace.requests.items);
+
+    // Inside the window each change is sent once, with the serial of the last enter.
+    trace.requests.clearRetainingCapacity();
+    win.setCursor(.ibeam);
+    win.setCursor(.hand);
+    win.setCursor(.hand);
+    try std.testing.expectEqualStrings("shape(5,4) ", trace.requests.items);
+
+    // Outside the window a change waits for the next enter.
+    trace.requests.clearRetainingCapacity();
+    Window.onPointerLeave(&win, pointer, 6, null);
+    win.setCursor(.arrow);
+    try std.testing.expectEqualStrings("", trace.requests.items);
+    Window.onPointerEnter(&win, pointer, 7, null, 0, 0);
+    try std.testing.expectEqualStrings("shape(7,1) ", trace.requests.items);
+
+    // Every ui.Cursor value maps to its cursor-shape-v1 enum value.
+    const shapes = [_]struct { ui.Cursor, u32 }{
+        .{ .hand, 4 },         .{ .ibeam, 9 },        .{ .resize_ns, 27 }, .{ .resize_ew, 26 },
+        .{ .resize_nwse, 29 }, .{ .resize_nesw, 28 }, .{ .arrow, 1 },
+    };
+    try std.testing.expectEqual(std.enums.values(ui.Cursor).len, shapes.len);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(std.testing.allocator);
+    trace.requests.clearRetainingCapacity();
+    for (shapes) |entry| {
+        win.setCursor(entry[0]);
+        try expected.print(std.testing.allocator, "shape(7,{d}) ", .{entry[1]});
+    }
+    try std.testing.expectEqualStrings(expected.items, trace.requests.items);
+
+    // Losing the pointer destroys the device; the next pointer gets a new one.
+    trace.requests.clearRetainingCapacity();
+    Window.onSeatCapabilities(&win, @ptrFromInt(24), 0);
+    win.setCursor(.hand);
+    try std.testing.expectEqualStrings("device.destroy ", trace.requests.items);
+    win.pointer = pointer;
+    win.bindCursorShape();
+    Window.onPointerEnter(&win, pointer, 9, null, 0, 0);
+    try std.testing.expectEqualStrings("device.destroy manager.get_pointer shape(9,4) ", trace.requests.items);
+
+    // Removing the global destroys the device before the manager, and the cursor stops following.
+    trace.requests.clearRetainingCapacity();
+    Window.onRegistryGlobalRemove(&win, registry, 30);
+    win.setCursor(.ibeam);
+    try std.testing.expectEqualStrings("device.destroy manager.destroy ", trace.requests.items);
+}
+
+test "Wayland text input disables on leave and enables again in the next enter" {
+    const Trace = struct {
+        requests: std.ArrayList(u8) = .empty,
+        commits: std.ArrayList(u8) = .empty,
+        fn request(proxy: *WlProxy, op: u32, _: ?[*]WlArgument) callconv(.c) void {
+            const trace: *@This() = @ptrCast(@alignCast(proxy));
+            const name = switch (op) {
+                1 => "enable ",
+                2 => "disable ",
+                5 => "type ",
+                6 => "rect ",
+                7 => "commit ",
+                else => unreachable,
+            };
+            trace.requests.appendSlice(std.testing.allocator, name) catch unreachable;
+        }
+        fn event(ctx: *anyopaque, ev: ui.Event) void {
+            const trace: *@This() = @ptrCast(@alignCast(ctx));
+            trace.commits.appendSlice(std.testing.allocator, ev.ime_commit) catch unreachable;
+        }
+    };
+    var trace: Trace = .{};
+    defer trace.requests.deinit(std.testing.allocator);
+    defer trace.commits.deinit(std.testing.allocator);
+    var api: WlApi = undefined;
+    api.proxy_marshal_array_flags = null;
+    api.proxy_marshal_array = Trace.request;
+    const surface: *WlProxy = @ptrFromInt(1);
+    const input: *WlProxy = @ptrCast(&trace);
+    var win: Window = .{ .wl = api, .wl_surface = surface, .text_input = input, .initialized = true, .context = &trace, .handler = Trace.event };
+    defer win.ime.deinit();
+
+    Window.onTextEnter(&win, input, surface);
+    win.setImeTarget(.{ .id = 3, .caret = .{ .x = 1, .y = 1, .w = 1, .h = 10 } });
+    try std.testing.expectEqualStrings("enable type rect commit ", trace.requests.items);
+
+    // Another window takes the keyboard. The compositor must see the text input disabled.
+    trace.requests.clearRetainingCapacity();
+    Window.onTextLeave(&win, input, surface);
+    try std.testing.expectEqualStrings("disable commit ", trace.requests.items);
+
+    // Back in Kephal, the same editor is enabled in the enter handler, before any frame.
+    trace.requests.clearRetainingCapacity();
+    Window.onTextEnter(&win, input, surface);
+    try std.testing.expectEqualStrings("enable type rect commit ", trace.requests.items);
+
+    // The serial counts all three commits: a batch for the disable is stale, the next one applies.
+    Window.onCommitString(&win, input, "旧");
+    Window.onTextDone(&win, input, 2);
+    Window.onCommitString(&win, input, "好");
+    Window.onTextDone(&win, input, 3);
+    try std.testing.expectEqualStrings("好", trace.commits.items);
 }

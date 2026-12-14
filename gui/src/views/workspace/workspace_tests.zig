@@ -1311,6 +1311,17 @@ test "split terminal draws every pane, routes focus and resize per pane and drag
     try strings("1", (try tf.last(.terminal_focus_pane)).text());
     try eq(@as(i32, 1), ts.active_pane);
     try expect(ts.activeView() == ts);
+    // Only the active pane sends wheel input to its app.
+    try ts.feed("\x1b[?1049h");
+    try second.feed("\x1b[?1049h");
+    tf.events.clearRetainingCapacity();
+    try tf.t.wheel(second.viewport.x + 12, second.viewport.y + 12, -second.cell_height);
+    try tf.t.wheel(ts.viewport.x + 12, ts.viewport.y + 12, -ts.cell_height);
+    try tf.t.frame();
+    var input_buf: [64]u8 = undefined;
+    try strings("\x1b[A", try terminalInput(tf, &input_buf));
+    try ts.feed("\x1b[?1049l");
+    try second.feed("\x1b[?1049l");
 
     // Dragging the divider moves the split and sends the ratio, clamped to 0.15..0.85.
     tf.events.clearRetainingCapacity();
@@ -1708,6 +1719,84 @@ test "terminal keeps the input method on while TUIs hide the cursor or history i
     s.exited = true;
     try t.frame();
     try expect(t.ctx.ime_target == null);
+}
+
+fn terminalInput(f: *Fixture, buf: []u8) ![]const u8 {
+    var stream = std.Io.Writer.fixed(buf);
+    for (f.events.items) |*e| if (e.tag == .terminal_input) try stream.writeAll(e.text());
+    return stream.buffered();
+}
+
+test "terminal wheel reaches a mouse-tracking TUI as wheel buttons at the pointer cell" {
+    const f = try Fixture.init(.terminal);
+    defer f.deinit();
+    const t = f.t;
+    const s = &f.state.terminal;
+    s.open(testGhosttyLib()) catch |err| if (builtin.os.tag != .windows and err == error.LibraryNotFound) return error.SkipZigTest else return err;
+    try t.frame();
+    try expect(t.ctx.layout.setFocus(term.viewport_id));
+    try s.feed(repeat("history\r\n", 64) ++ "\x1b[?1000h\x1b[?1006h");
+    try t.frame();
+    const at_bottom = s.grid.?.scrollback_offset;
+    f.events.clearRetainingCapacity();
+    const cell = term.cellRect(s, 4, 2, 1);
+    try t.wheel(cell.x + 2, cell.y + 2, -s.cell_height * 2);
+    try t.wheel(cell.x + 2, cell.y + 2, s.cell_height);
+    try t.frame();
+    var buf: [128]u8 = undefined;
+    try strings("\x1b[<64;5;3M\x1b[<64;5;3M\x1b[<65;5;3M", try terminalInput(f, &buf));
+    try eq(at_bottom, s.grid.?.scrollback_offset);
+}
+
+test "terminal wheel sends cursor keys on the alternate screen until the app turns alternate scroll off" {
+    const f = try Fixture.init(.terminal);
+    defer f.deinit();
+    const t = f.t;
+    const s = &f.state.terminal;
+    s.open(testGhosttyLib()) catch |err| if (builtin.os.tag != .windows and err == error.LibraryNotFound) return error.SkipZigTest else return err;
+    try t.frame();
+    try expect(t.ctx.layout.setFocus(term.viewport_id));
+    try s.feed(repeat("history\r\n", 64) ++ "\x1b[?1049h");
+    try t.frame();
+    f.events.clearRetainingCapacity();
+    const cell = term.cellRect(s, 4, 2, 1);
+    try t.wheel(cell.x + 2, cell.y + 2, -s.cell_height * 2);
+    try t.wheel(cell.x + 2, cell.y + 2, s.cell_height);
+    try t.frame();
+    var buf: [128]u8 = undefined;
+    try strings("\x1b[A\x1b[A\x1b[B", try terminalInput(f, &buf));
+    // Application cursor keys (DECCKM) change the arrow encoding.
+    try s.feed("\x1b[?1h");
+    f.events.clearRetainingCapacity();
+    try t.wheel(cell.x + 2, cell.y + 2, -s.cell_height);
+    try t.frame();
+    try strings("\x1bOA", try terminalInput(f, &buf));
+    // DECRST 1007 gives the wheel back to the viewport, which has no history here.
+    try s.feed("\x1b[?1007l");
+    f.events.clearRetainingCapacity();
+    try t.wheel(cell.x + 2, cell.y + 2, -s.cell_height);
+    try t.frame();
+    try strings("", try terminalInput(f, &buf));
+}
+
+test "terminal wheel scrolls history again after a TUI leaves the alternate screen and mouse mode" {
+    const f = try Fixture.init(.terminal);
+    defer f.deinit();
+    const t = f.t;
+    const s = &f.state.terminal;
+    s.open(testGhosttyLib()) catch |err| if (builtin.os.tag != .windows and err == error.LibraryNotFound) return error.SkipZigTest else return err;
+    try t.frame();
+    try expect(t.ctx.layout.setFocus(term.viewport_id));
+    try s.feed(repeat("history\r\n", 64) ++ "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1000l\x1b[?1049l");
+    try t.frame();
+    const at_bottom = s.grid.?.scrollback_offset;
+    f.events.clearRetainingCapacity();
+    const cell = term.cellRect(s, 4, 2, 1);
+    try t.wheel(cell.x + 2, cell.y + 2, -s.cell_height * 3);
+    try t.frame();
+    try eq(at_bottom - 3, s.grid.?.scrollback_offset);
+    var buf: [128]u8 = undefined;
+    try strings("", try terminalInput(f, &buf));
 }
 
 test "Mermaid preview switches source, copies the fenced text and opens a zoomed diagram" {
