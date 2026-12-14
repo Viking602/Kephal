@@ -1612,3 +1612,40 @@ test "workspace file editor sanitizes invalid UTF-8 files and clipboard pastes w
     try expect(std.mem.endsWith(u8, s.editor.text(), "clip\u{FFFD}\u{FFFD}\u{FFFD}o"));
 }
 
+test "Issue #21: focused browser page reports IME target, forwards CJK preedit/commit, and suppresses raw keys while composing" {
+    const f = try Fixture.init(.browser);
+    defer f.deinit();
+    const s = &f.state.browser;
+    const t = f.t;
+    const tabs = [_]@import("rich").browser_shm.BrowserTabRecord{
+        .{ .snapshot = .{ .tab_id = 77, .title = "Search", .url = "https://example.com" } },
+    };
+    s.tabs = &tabs;
+    s.active_tab = 77;
+    try t.frame();
+
+    // Clicking inside the browser page focuses page_id and exposes an IME target anchored at the click point.
+    const v = s.viewport;
+    try t.click(v.x + 42, v.y + 38);
+    try t.frame();
+    try eq(browser.page_id, t.ctx.layout.focused.?);
+    const ime = t.ctx.ime_target orelse return error.MissingImeTarget;
+    try eq(browser.page_id, ime.id);
+    try expect(ime.multiline);
+    try expect(ime.caret.x >= @as(i32, @intFromFloat(v.x + 40)) and ime.caret.y >= @as(i32, @intFromFloat(v.y + 36)));
+
+    // IME preedit marks browser as composing and forwards preedit text; raw keydowns are suppressed during composition.
+    try t.ctx.platformEvent(.{ .ime_composition = .{ .text = "nihao", .caret = 5 } });
+    try t.frame();
+    try expect(s.composing);
+    try strings("nihao", (try f.last(.browser_key)).text());
+    const raw_key = ui.platform.Key{ .code = 13, .scan = 28, .extended = false, .repeated = false, .shift = false, .ctrl = false, .alt = false };
+    try expect(!f.state.forwardNative(t.ctx, .{ .key_down = raw_key }));
+
+    // IME commit delivers Chinese text cleanly and exits composing so normal keys resume.
+    try t.ctx.platformEvent(.{ .ime_commit = "你好世界" });
+    try t.frame();
+    try expect(!s.composing);
+    try strings("你好世界", (try f.last(.browser_key)).text());
+    try expect(f.state.forwardNative(t.ctx, .{ .key_down = raw_key }));
+}

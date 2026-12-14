@@ -597,6 +597,7 @@ pub const CefTab = struct {
         const h = self.host orelse return;
         const lib = self.backend.lib orelse return;
         const f = h.ime_commit_text orelse return;
+        self.setFocus(true);
         var s = lib.toCefString(text);
         defer lib.clearCefString(&s);
         const r: t.Range = .{ .from = std.math.maxInt(u32), .to = std.math.maxInt(u32) };
@@ -611,6 +612,7 @@ pub const CefTab = struct {
             return;
         }
         const set_fn = h.ime_set_composition orelse return;
+        self.setFocus(true);
         var s = lib.toCefString(text);
         defer lib.clearCefString(&s);
         const total: u32 = @intCast(s.length);
