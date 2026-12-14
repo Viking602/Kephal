@@ -236,7 +236,7 @@ test "sidebar scope filter, running-only, magnetic snap-to-rail, rail flyout, na
     try f.start();
     // Date bucket divider headers ("Today"/"Yesterday"/"Previous 7 days") are not emitted in the sidebar list.
     for (f.state.side.rows.items) |side_row| {
-        try expect(side_row != .date_header);
+        try expect(side_row.kind != .date_header);
     }
 
     // Multi-project scope filter popover + Add project trigger

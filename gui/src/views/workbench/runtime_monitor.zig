@@ -15,7 +15,10 @@ const button_id = b.id("runtime.monitor");
 pub const State = struct {
     open: bool = false,
     anchor: b.R = .{},
-    scroll_y: f32 = 0,
+    list: ?b.core.virtual_list.VirtualList = null,
+    hovered_proc: ?usize = null,
+    hovered_anchor: b.R = .{},
+    col_scroll_pad: f32 = 0,
     sampler: pm.Sampler = .{},
     snapshot: ?pm.Snapshot = null,
     last_sample_at: f64 = -100,
@@ -32,9 +35,24 @@ pub const State = struct {
             snap.deinit(a);
             self.snapshot = null;
         }
+        if (self.list) |*l| {
+            l.deinit();
+            self.list = null;
+        }
         self.sampler.reset();
         self.last_sample_at = -100;
-        self.scroll_y = 0;
+        self.hovered_proc = null;
+        self.hovered_anchor = .{};
+    }
+
+    fn ensureList(self: *State, a: A) *b.core.virtual_list.VirtualList {
+        if (self.list == null) {
+            var l = b.core.virtual_list.VirtualList.init(a);
+            l.setEstimatedHeight(40);
+            l.preserve_anchor = false;
+            self.list = l;
+        }
+        return &self.list.?;
     }
 
     pub fn close(self: *State, a: A) void {
@@ -171,6 +189,88 @@ fn metricTile(c: *b.C, r: b.R, label: []const u8, value: []const u8, ink: Color)
     try c.labelStyled(rect(r.x + 6, label_y, r.w - 12, 13), label, .{ .px = 10.5, .weight = b.weight(500), .color = p.text_subtle, .align_x = .center });
 }
 
+const gpu_col_w: f32 = 54;
+const mem_col_w: f32 = 74;
+const cpu_col_w: f32 = 54;
+const proc_row_h: f32 = 40;
+
+fn paintProcessRow(c: *b.C, index: usize, row_r: b.R) !void {
+    const f = b.Frame.get(c);
+    const mon = &f.s.monitor;
+    const snap = mon.snapshot orelse return;
+    if (index >= snap.processes.len) return;
+    const proc = snap.processes[index];
+    const p = c.palette;
+    const a = c.temp();
+
+    const content_r = rect(row_r.x, row_r.y, @max(0, row_r.w - mon.col_scroll_pad), row_r.h);
+    const gpu_x = content_r.right() - gpu_col_w;
+    const mem_x = gpu_x - mem_col_w - 4;
+    const cpu_x = mem_x - cpu_col_w - 4;
+
+    const row_hit = try c.control(w.childId(b.id("monitor.row"), proc.pid), content_r, true);
+    if (row_hit.hovered) {
+        try c.box(content_r.inset(.{ .top = 1, .bottom = 1 }), 8, b.ui.glass.glassHoverBg(p));
+        mon.hovered_proc = index;
+        mon.hovered_anchor = content_r;
+    }
+    // Role status dot
+    try c.box(rect(content_r.x + 4, content_r.y + 10.5, 6, 6), 3, roleColor(p, proc.role));
+    // Primary title + secondary PID & command
+    const title_x = content_r.x + 16;
+    const title_w = @max(40, cpu_x - title_x - 6);
+    try c.labelWeight(rect(title_x, content_r.y + 4, title_w, 18), roleLabel(f, proc), 12, .medium, p.text, false);
+    const sub = try std.fmt.allocPrint(a, "PID {d} · {s}", .{ proc.pid, proc.cmdline });
+    try c.labelStyled(rect(title_x, content_r.y + 21, title_w, 15), sub, .{ .px = 10.5, .mono = true, .color = p.text_subtle });
+
+    // Tabular CPU / Memory / GPU columns
+    const p_cpu = if (snap.has_rate_delta) try formatPercent(a, proc.cpu_percent) else "…";
+    const p_cpu_ink = if (!snap.has_rate_delta)
+        p.text_subtle
+    else if (proc.cpu_percent >= 80)
+        p.fail_accent
+    else if (proc.cpu_percent >= 30)
+        p.wait_accent
+    else if (proc.cpu_percent >= 0.5)
+        p.text
+    else
+        p.text_muted;
+    try c.labelStyled(rect(cpu_x, content_r.y, cpu_col_w, content_r.h), p_cpu, .{
+        .px = 11.5,
+        .weight = .medium,
+        .mono = true,
+        .align_x = .right,
+        .color = p_cpu_ink,
+    });
+
+    const p_mem = try formatBytes(a, proc.memory_bytes);
+    try c.labelStyled(rect(mem_x, content_r.y, mem_col_w, content_r.h), p_mem, .{
+        .px = 11.5,
+        .weight = .medium,
+        .mono = true,
+        .align_x = .right,
+        .color = p.text,
+    });
+
+    const p_gpu = if (proc.has_gpu)
+        (if (snap.has_rate_delta) try formatPercent(a, proc.gpu_percent) else "…")
+    else
+        "—";
+    const p_gpu_ink = if (!proc.has_gpu)
+        p.text_subtle
+    else if (snap.has_rate_delta and proc.gpu_percent >= 0.5)
+        p.info
+    else
+        p.text_muted;
+    try c.labelStyled(rect(gpu_x, content_r.y, gpu_col_w, content_r.h), p_gpu, .{
+        .px = 11.5,
+        .weight = .medium,
+        .mono = true,
+        .align_x = .right,
+        .color = p_gpu_ink,
+    });
+}
+
 fn paintPopoverContent(c: *b.C, panel: b.R) !void {
     const f = b.Frame.get(c);
     const s = f.s;
@@ -252,10 +352,15 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
     try c.box(rect(r.x, y, r.w, 1), 0, p.border_subtle);
     y += 7;
 
-    const gpu_col_w: f32 = 54;
-    const mem_col_w: f32 = 74;
-    const cpu_col_w: f32 = 54;
-    const gpu_x = r.right() - gpu_col_w;
+    const footer_h: f32 = 26;
+    const list_y = y + 22;
+    const list_r = rect(r.x, list_y, r.w, @max(40, r.bottom() - footer_h - list_y));
+    const content_h = b.num(snap.processes.len) * proc_row_h;
+    const scrollable = content_h > list_r.h + 0.5;
+    const scroll_pad: f32 = if (scrollable) 10 else 0;
+    mon.col_scroll_pad = scroll_pad;
+
+    const gpu_x = r.right() - scroll_pad - gpu_col_w;
     const mem_x = gpu_x - mem_col_w - 4;
     const cpu_x = mem_x - cpu_col_w - 4;
     const name_w = @max(60, cpu_x - r.x - 8);
@@ -264,124 +369,25 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
     try c.labelStyled(rect(cpu_x, y, cpu_col_w, 18), "CPU", .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
     try c.labelStyled(rect(mem_x, y, mem_col_w, 18), s.tr("MEM", "内存"), .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
     try c.labelStyled(rect(gpu_x, y, gpu_col_w, 18), "GPU", .{ .px = 10.5, .weight = .medium, .color = p.text_subtle, .align_x = .right });
-    y += 22;
 
-    // 5. Scrollable process rows
-    const footer_h: f32 = 26;
-    const list_r = rect(r.x, y, r.w, @max(40, r.bottom() - footer_h - y));
-    const row_h: f32 = 40;
-    const content_h = b.num(snap.processes.len) * row_h;
-    const max_scroll = @max(0, content_h - list_r.h);
+    // 5. Scrollable process rows (VirtualList owns wheel routing, smooth scrolling, and scrollbar drag)
     const scroll_id = b.id("monitor.list.scroll");
-    if (list_r.contains(c.pointer)) {
-        for (c.events.items) |ev| {
-            if (ev.target == scroll_id and ev.input == .scroll) {
-                mon.scroll_y = std.math.clamp(mon.scroll_y + ev.input.scroll.dy, 0, max_scroll);
-                c.requestFrame();
-            }
-        }
-    }
-    mon.scroll_y = std.math.clamp(mon.scroll_y, 0, max_scroll);
-    if (max_scroll > 0.5) {
-        const old_wheel = c.layer.wheel;
-        c.layer.wheel = scroll_id;
-        try c.region(scroll_id, list_r, false, .default);
-        c.layer.wheel = old_wheel;
-    }
-
+    mon.hovered_proc = null;
     if (snap.processes.len == 0) {
         try c.label(rect(list_r.x, list_r.y + 8, list_r.w, 22), s.tr("No active Kephal processes found.", "未检测到活跃进程。"), 12, p.text_subtle, false);
     } else {
-        var hovered_proc: ?struct { proc: pm.ProcessInfo, anchor: b.R } = null;
-        try c.scene.pushClip(c.pixels(list_r), 0);
-        const old_hit_clip = c.layer.hit_clip;
-        c.layer.hit_clip = c.layer.hitClip().intersect(list_r);
-        defer {
-            c.layer.hit_clip = old_hit_clip;
-            c.scene.popClip() catch unreachable;
-        }
-
-        for (snap.processes, 0..) |proc, i| {
-            const ry = list_r.y + b.num(i) * row_h - mon.scroll_y;
-            if (ry + row_h < list_r.y or ry > list_r.bottom()) continue;
-            const row_r = rect(list_r.x, ry, list_r.w, row_h);
-            const row_hit = try c.control(w.childId(b.id("monitor.row"), proc.pid), row_r, true);
-            if (row_hit.hovered) {
-                try c.box(row_r.inset(.{ .top = 1, .bottom = 1 }), 8, b.ui.glass.glassHoverBg(p));
-                hovered_proc = .{ .proc = proc, .anchor = row_r };
-            }
-            // Role status dot
-            try c.box(rect(row_r.x + 4, row_r.y + 10.5, 6, 6), 3, roleColor(p, proc.role));
-            // Primary title + secondary PID & command
-            const title_x = row_r.x + 16;
-            const title_w = @max(40, cpu_x - title_x - 6);
-            try c.labelWeight(rect(title_x, row_r.y + 4, title_w, 18), roleLabel(f, proc), 12, .medium, p.text, false);
-            const sub = try std.fmt.allocPrint(a, "PID {d} · {s}", .{ proc.pid, proc.cmdline });
-            try c.labelStyled(rect(title_x, row_r.y + 21, title_w, 15), sub, .{ .px = 10.5, .mono = true, .color = p.text_subtle });
-
-            // Tabular CPU / Memory / GPU columns
-            const p_cpu = if (snap.has_rate_delta) try formatPercent(a, proc.cpu_percent) else "…";
-            const p_cpu_ink = if (!snap.has_rate_delta)
-                p.text_subtle
-            else if (proc.cpu_percent >= 80)
-                p.fail_accent
-            else if (proc.cpu_percent >= 30)
-                p.wait_accent
-            else if (proc.cpu_percent >= 0.5)
-                p.text
-            else
-                p.text_muted;
-            try c.labelStyled(rect(cpu_x, row_r.y, cpu_col_w, row_r.h), p_cpu, .{
-                .px = 11.5,
-                .weight = .medium,
-                .mono = true,
-                .align_x = .right,
-                .color = p_cpu_ink,
-            });
-
-            const p_mem = try formatBytes(a, proc.memory_bytes);
-            try c.labelStyled(rect(mem_x, row_r.y, mem_col_w, row_r.h), p_mem, .{
-                .px = 11.5,
-                .weight = .medium,
-                .mono = true,
-                .align_x = .right,
-                .color = p.text,
-            });
-
-            const p_gpu = if (proc.has_gpu)
-                (if (snap.has_rate_delta) try formatPercent(a, proc.gpu_percent) else "…")
-            else
-                "—";
-            const p_gpu_ink = if (!proc.has_gpu)
-                p.text_subtle
-            else if (snap.has_rate_delta and proc.gpu_percent >= 0.5)
-                p.info
-            else
-                p.text_muted;
-            try c.labelStyled(rect(gpu_x, row_r.y, gpu_col_w, row_r.h), p_gpu, .{
-                .px = 11.5,
-                .weight = .medium,
-                .mono = true,
-                .align_x = .right,
-                .color = p_gpu_ink,
-            });
-        }
-
-        if (max_scroll > 0.5) {
-            const thumb_h = @max(24, list_r.h * (list_r.h / content_h));
-            const thumb_y = list_r.y + (list_r.h - thumb_h) * (mon.scroll_y / max_scroll);
-            try c.box(rect(list_r.right() - 3, thumb_y, 3, thumb_h), 1.5, b.ui.theme.withAlpha(p.text_subtle, 0.35));
-        }
-
-        if (hovered_proc) |hp| {
+        const list = mon.ensureList(s.allocator);
+        try w.virtualListView(c, scroll_id, list_r, list, snap.processes.len, paintProcessRow);
+        if (mon.hovered_proc) |idx| if (idx < snap.processes.len) {
+            const hp = snap.processes[idx];
             const elapsed = c.now - c.hover_since;
             if (elapsed >= 0.45) {
-                const tip = try std.fmt.allocPrint(a, "PID {d} (PPID {d}) · {s}", .{ hp.proc.pid, hp.proc.ppid, hp.proc.cmdline });
-                try w.tooltip(c, hp.anchor, tip);
+                const tip = try std.fmt.allocPrint(a, "PID {d} (PPID {d}) · {s}", .{ hp.pid, hp.ppid, hp.cmdline });
+                try w.tooltip(c, mon.hovered_anchor, tip);
             } else {
                 c.scheduleWake(0.45 - elapsed);
             }
-        }
+        };
     }
 
     // 6. Subtle divider + footer notice
@@ -508,4 +514,88 @@ test "runtime monitor samples on demand when opened and frees state on close wit
     try tester.advance(250);
     try std.testing.expect(!state.monitor.open);
     try std.testing.expect(state.monitor.snapshot == null);
+    try std.testing.expect(state.monitor.list == null);
+}
+
+test "runtime monitor process list scrolls when wheel or trackpad events target a process row" {
+    const a = std.testing.allocator;
+    const tester = try b.ui.tester.Tester.init(a, 1280, 820, false);
+    defer tester.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    state.language = .zh_CN;
+    var store = try b.Store.init(a, "monitor-scroll-test");
+    defer store.deinit();
+    try store.select("p", "t");
+    const snap = try b.p.parse(b.p.Snapshot, a,
+        \\{"Projects":[{"ID":"p","Name":"Kephal"}],"Threads":[{"ID":"t","ProjectID":"p","Title":"滚动测试","Runtime":"pi","Model":"gemini-4-neon"}],"Timeline":[]}
+    );
+    try store.applySnapshot(snap, "t");
+
+    // Seed 10 processes so content (400px) exceeds the 248px viewport and requires scrolling.
+    var procs = try a.alloc(pm.ProcessInfo, 10);
+    for (0..10) |i| {
+        procs[i] = .{
+            .pid = @intCast(1000 + i),
+            .ppid = 1000,
+            .role = if (i == 0) .gui else .child,
+            .name = try std.fmt.allocPrint(a, "worker-{d}", .{i}),
+            .label = try std.fmt.allocPrint(a, "Worker {d}", .{i}),
+            .cmdline = try std.fmt.allocPrint(a, "kephal-worker --idx={d}", .{i}),
+            .memory_bytes = 16 * 1024 * 1024,
+            .cpu_time_ns = 0,
+            .gpu_time_ns = 0,
+            .cpu_percent = 1.5,
+            .gpu_percent = if (i == 0) 3.1 else 0,
+            .has_gpu = i == 0,
+        };
+    }
+    state.monitor.freeze_snapshot = true;
+    state.monitor.snapshot = .{
+        .processes = procs,
+        .total_memory_bytes = 160 * 1024 * 1024,
+        .total_cpu_percent = 15.0,
+        .has_rate_delta = true,
+    };
+
+    const Host = struct {
+        state: *b.WorkbenchState,
+        store: *b.Store,
+        fn paint(c: *b.C, r: b.R) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            _ = try b.paintChecked(c, h.state, h.store, r);
+        }
+        fn region(c: *b.C, id: u64) !b.R {
+            for (c.layout.regions.items) |rg| if (rg.id == id) {
+                const vis = rg.rect.intersect(rg.clip);
+                if (!vis.isEmpty()) return vis;
+            };
+            return error.MissingControl;
+        }
+    };
+    var host = Host{ .state = &state, .store = &store };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    try tester.frame();
+
+    const btn = try Host.region(tester.ctx, button_id);
+    try tester.click(btn.x + btn.w / 2, btn.y + btn.h / 2);
+    try tester.frame();
+    try tester.advance(280);
+
+    // Row 0 is visible; row 9 is below the clipped viewport before scrolling.
+    const row0 = try Host.region(tester.ctx, w.childId(b.id("monitor.row"), 1000));
+    try std.testing.expectError(error.MissingControl, Host.region(tester.ctx, w.childId(b.id("monitor.row"), 1009)));
+
+    // Scroll directly over row 0 (a child control inside the scroll region) with trackpad & wheel.
+    const cx = row0.x + row0.w / 2;
+    const cy = row0.y + row0.h / 2;
+    try tester.trackpad(cx, cy, 180);
+    try tester.frame();
+    try tester.advance(32);
+
+    try std.testing.expect(state.monitor.list != null);
+    try std.testing.expect(state.monitor.list.?.scroll_y > 100);
+    // Row 9 is now visible inside the popover after scrolling!
+    _ = try Host.region(tester.ctx, w.childId(b.id("monitor.row"), 1009));
 }

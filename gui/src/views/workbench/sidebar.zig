@@ -40,6 +40,17 @@ const Row = union(enum) {
     dag: dag_tree.DagRow,
 };
 
+const RowEntry = struct {
+    kind: Row,
+    project_key: u64 = 0,
+    in_overflow: bool = false,
+};
+
+const FoldAnim = struct {
+    tween: b.core.motion.Tween,
+    open: bool,
+};
+
 const CliRow = union(enum) {
     tab: usize,
     dag: dag_tree.DagRow,
@@ -80,11 +91,13 @@ pub const State = struct {
     search: Editor,
     rename: Editor,
     list: b.core.virtual_list.VirtualList,
-    rows: std.ArrayList(Row) = .empty,
+    rows: std.ArrayList(RowEntry) = .empty,
     projects: Index = .empty,
     threads: Index = .empty,
     runs: Index = .empty,
     collapsed: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    project_folds: std.AutoHashMapUnmanaged(u64, FoldAnim) = .empty,
+    overflow_folds: std.AutoHashMapUnmanaged(u64, FoldAnim) = .empty,
     seen: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     revision: ?u64 = null,
     active_run_count: usize = 0,
@@ -105,6 +118,7 @@ pub const State = struct {
     sel_last_y: f32 = 0,
     sel_last_h: f32 = 36,
     sel_tracked: bool = false,
+    sel_last_thread: u64 = 0,
     cli_glide_row_index: ?usize = null,
     cli_glide_list_rect: b.R = .{},
     cli_glide_painted: bool = false,
@@ -163,6 +177,7 @@ pub const State = struct {
         errdefer scope_search.deinit();
         var list = b.core.virtual_list.VirtualList.init(a);
         list.setEstimatedHeight(38);
+        list.preserve_anchor = false;
         return .{ .search = search, .rename = rename, .scope_search = scope_search, .list = list };
     }
 
@@ -174,7 +189,7 @@ pub const State = struct {
         s.dag_tree.deinit(a);
         for (s.nav_history.items) |*item| item.deinit(a);
         s.nav_history.deinit(a);
-        inline for (.{ "rows", "cli_rows", "projects", "threads", "runs", "wait_phases", "seen", "collapsed", "project_filter_ids", "expanded_projects" }) |name|
+        inline for (.{ "rows", "cli_rows", "projects", "threads", "runs", "wait_phases", "seen", "collapsed", "project_folds", "overflow_folds", "project_filter_ids", "expanded_projects" }) |name|
             @field(s, name).deinit(a);
     }
 };
@@ -365,13 +380,89 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
     }
 }
 
+fn naturalRowHeight(kind: Row) f32 {
+    return switch (kind) {
+        .project => 34,
+        .thread => 38,
+        .date_header => 26,
+        .project_overflow => 28,
+        .dag => 36,
+    };
+}
+
+fn projectHasThreads(f: *const b.Frame, project_id: []const u8) bool {
+    for (f.snap.Threads orelse &.{}) |t| {
+        if (t.Archived) continue;
+        if (std.ascii.eqlIgnoreCase(t.Role, "dag_node") or std.ascii.eqlIgnoreCase(t.Role, "dag-node") or std.ascii.eqlIgnoreCase(t.Role, "dag")) continue;
+        if (b.same(t.ProjectID, project_id)) return true;
+    }
+    return false;
+}
+
+fn startFold(f: *b.Frame, map: *std.AutoHashMapUnmanaged(u64, FoldAnim), key: u64, open: bool) !void {
+    const c = f.c;
+    const target: f64 = if (open) 1 else 0;
+    const cur: f64 = if (map.get(key)) |existing|
+        std.math.clamp(existing.tween.value, 0, 1)
+    else if (open)
+        0
+    else
+        1;
+    const snap = c.paused() or c.instant_transition or c.scheduler.reduce_motion;
+    const dur: f64 = if (snap) 0 else if (open) 0.24 else 0.20;
+    const ease: b.core.motion.Easing = if (open) .disclosureOpen else .easeInOutCubic;
+    var tw = b.core.motion.Tween.init(if (snap) target else cur, target, dur, ease);
+    if (!snap and tw.active) {
+        tw.retargetProportional(target, dur, 0.08, ease);
+    }
+    if (!tw.active) {
+        _ = map.remove(key);
+        return;
+    }
+    try map.put(f.s.allocator, key, .{ .tween = tw, .open = open });
+    c.animate();
+}
+
+fn stepFoldMap(c: *b.C, map: *std.AutoHashMapUnmanaged(u64, FoldAnim)) bool {
+    if (map.count() == 0) return false;
+    var done_keys: [32]u64 = undefined;
+    var done_count: usize = 0;
+    var closed_finished = false;
+    const snap = c.paused() or c.instant_transition or c.scheduler.reduce_motion;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        const anim = entry.value_ptr;
+        if (snap) {
+            anim.tween.snap();
+        } else {
+            _ = anim.tween.step(c.dt);
+        }
+        if (anim.tween.active) {
+            if (!c.paused()) c.animate();
+        } else if (done_count < done_keys.len) {
+            done_keys[done_count] = entry.key_ptr.*;
+            done_count += 1;
+            if (!anim.open) closed_finished = true;
+        }
+    }
+    for (done_keys[0..done_count]) |k| _ = map.remove(k);
+    return closed_finished;
+}
+
+fn stepFolds(f: *b.Frame) void {
+    const s = &f.s.side;
+    const proj_closed = stepFoldMap(f.c, &s.project_folds);
+    const ov_closed = stepFoldMap(f.c, &s.overflow_folds);
+    if (proj_closed or ov_closed) s.filter_hash = null;
+}
+
 fn prepareThreadGlide(f: *b.Frame, list_r: b.R) void {
     const s = &f.s.side;
     var active_idx: ?usize = null;
     if (!f.s.surface.usesSessions() and f.s.mode == .chat and f.store.active_thread.len > 0) {
         const threads = f.snap.Threads orelse &.{};
         for (s.rows.items, 0..) |item, idx| {
-            switch (item) {
+            switch (item.kind) {
                 .thread => |ti| if (ti < threads.len and b.same(threads[ti].ID, f.store.active_thread)) {
                     active_idx = idx;
                     break;
@@ -406,22 +497,38 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
     }
 
     const has_target = s.sel_row_index != null;
-    const alpha_val = try c.tween(b.id("sidebar.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
+    var alpha_val = try c.tween(b.id("sidebar.sel.alpha"), if (has_target) 1.0 else 0.0, 0.15, .softEase);
     var pill_y = s.sel_last_y;
     var pill_h = s.sel_last_h;
+    var row_clip: ?b.R = null;
     if (s.sel_row_index) |idx| {
-        const target_y: f32 = list_r.y + @as(f32, @floatCast(s.list.rowOffset(idx) - s.list.scroll_y)) + 1.0;
-        const target_h: f32 = @max(10, @as(f32, @floatCast(s.list.rowHeight(idx))) - 2.0);
-        if (!s.sel_tracked or alpha_val <= 0.01) {
+        const row_h: f32 = @floatCast(s.list.rowHeight(idx));
+        const full_h = naturalRowHeight(s.rows.items[idx].kind);
+        const row_top: f32 = list_r.y + @as(f32, @floatCast(s.list.rowOffset(idx) - s.list.scroll_y));
+        const target_y: f32 = row_top + 1.0;
+        const target_h: f32 = @max(10, full_h - 2.0);
+        const active_hash = hash(f.store.active_thread);
+        const folding = s.project_folds.count() != 0 or s.overflow_folds.count() != 0;
+        if (!s.sel_tracked or alpha_val <= 0.01 or (folding and s.sel_last_thread == active_hash)) {
             (try c.memory(y_id)).spring = b.core.motion.Spring.fromDurationBounce(target_y, 0.26, 0.08, 0.25);
             s.sel_tracked = true;
         }
+        s.sel_last_thread = active_hash;
         pill_y = try c.springAmbient(y_id, 0.26, 0.08, 0.25, target_y);
         pill_h = target_h;
         s.sel_last_y = pill_y;
         s.sel_last_h = pill_h;
+        if (row_h < full_h - 0.25) {
+            if (row_h < 2.0) return;
+            const rev = std.math.clamp(row_h / full_h, 0.0, 1.0);
+            const smooth = rev * rev * (3.0 - 2.0 * rev);
+            alpha_val *= smooth;
+            if (!c.scheduler.reduce_motion) pill_y -= (1.0 - smooth) * 4.0;
+            row_clip = rect(list_r.x, row_top, list_r.w, row_h);
+        }
     } else if (alpha_val <= 0.01) {
         s.sel_tracked = false;
+        s.sel_last_thread = 0;
     }
     if (alpha_val > 0.01 and pill_h > 10) {
         const rail = list_r.w < 60;
@@ -435,23 +542,78 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
                     .right = @intFromFloat(@ceil(list_r.right() * c.scale)),
                 };
             }
-            try b.ui.glass.paintLiquidActivePill(c, pill_r, 8.5, alpha_val);
+            if (row_clip) |rc| {
+                const clipped = c.layer.clip.intersect(rc);
+                if (clipped.isEmpty()) return;
+                try c.scene.pushClip(c.pixels(clipped), 0);
+                defer c.scene.popClip() catch unreachable;
+                try b.ui.glass.paintLiquidActivePill(c, pill_r, 8.5, alpha_val);
+            } else {
+                try b.ui.glass.paintLiquidActivePill(c, pill_r, 8.5, alpha_val);
+            }
         }
     }
 }
 
 fn syncRowHeights(f: *b.Frame) !void {
     const s = &f.s.side;
-    if (s.list.itemCount() != s.rows.items.len) try s.list.setItemCount(s.rows.items.len);
-    for (s.rows.items, 0..) |item, i| {
-        const h: f32 = switch (item) {
-            .project => 34,
-            .thread => 38,
-            .date_header => 26,
-            .project_overflow => 28,
-            .dag => 36,
-        };
-        s.list.updateItemHeight(i, h);
+    const rows = s.rows.items;
+    if (s.list.itemCount() != rows.len) try s.list.setItemCount(rows.len);
+    const query_empty = s.search.text().len == 0;
+    const single_scope = s.project_filter_ids.count() == 1;
+    const allow_proj_folds = query_empty and !s.running_only;
+    const allow_ov_folds = allow_proj_folds and !single_scope;
+
+    var i: usize = 0;
+    while (i < rows.len) {
+        const pkey = rows[i].project_key;
+        if (pkey == 0) {
+            s.list.updateItemHeight(i, naturalRowHeight(rows[i].kind));
+            i += 1;
+            continue;
+        }
+        var end = i + 1;
+        while (end < rows.len and rows[end].project_key == pkey) : (end += 1) {}
+        const ov_p: f32 = if (allow_ov_folds)
+            (if (s.overflow_folds.get(pkey)) |anim| @floatCast(std.math.clamp(anim.tween.value, 0, 1)) else 1.0)
+        else
+            1.0;
+        const proj_p: f32 = if (allow_proj_folds)
+            (if (s.project_folds.get(pkey)) |anim| @floatCast(std.math.clamp(anim.tween.value, 0, 1)) else 1.0)
+        else
+            1.0;
+
+        if (ov_p >= 0.9999 and proj_p >= 0.9999) {
+            for (rows[i..end], i..) |item, k| {
+                s.list.updateItemHeight(k, naturalRowHeight(item.kind));
+            }
+        } else {
+            var ov_total: f32 = 0;
+            var core_total: f32 = 0;
+            for (rows[i..end]) |item| {
+                const nat = naturalRowHeight(item.kind);
+                if (item.in_overflow) ov_total += nat else core_total += nat;
+            }
+            const ov_budget = ov_total * ov_p;
+            const proj_budget = (core_total + ov_budget) * proj_p;
+            var cum_ov: f32 = 0;
+            var cum_proj: f32 = 0;
+            for (rows[i..end], i..) |item, k| {
+                const nat = naturalRowHeight(item.kind);
+                const h_ov: f32 = if (item.in_overflow) blk: {
+                    const rem = @max(@as(f32, 0), ov_budget - cum_ov);
+                    cum_ov += nat;
+                    break :blk @min(nat, rem);
+                } else nat;
+                const h_final: f32 = blk: {
+                    const rem = @max(@as(f32, 0), proj_budget - cum_proj);
+                    cum_proj += h_ov;
+                    break :blk @min(h_ov, rem);
+                };
+                s.list.updateItemHeight(k, h_final);
+            }
+        }
+        i = end;
     }
 }
 
@@ -535,6 +697,20 @@ fn filterFingerprint(f: *const b.Frame) u64 {
     h.update(std.mem.asBytes(&xor_ids));
     const ecount = s.expanded_projects.count();
     h.update(std.mem.asBytes(&ecount));
+    var eit = s.expanded_projects.keyIterator();
+    var xor_exp: u64 = 0;
+    while (eit.next()) |k| xor_exp ^= k.*;
+    h.update(std.mem.asBytes(&xor_exp));
+    const ccount = s.collapsed.count();
+    h.update(std.mem.asBytes(&ccount));
+    var cit = s.collapsed.keyIterator();
+    var xor_col: u64 = 0;
+    while (cit.next()) |k| xor_col ^= k.*;
+    h.update(std.mem.asBytes(&xor_col));
+    const pfcount = s.project_folds.count();
+    const ofcount = s.overflow_folds.count();
+    h.update(std.mem.asBytes(&pfcount));
+    h.update(std.mem.asBytes(&ofcount));
     const dlen = f.s.dag_runs.len;
     h.update(std.mem.asBytes(&dlen));
     for (f.s.dag_runs) |dr| {
@@ -582,42 +758,50 @@ fn rebuild(f: *b.Frame) !void {
         if (!projectMatchesScope(s, p.ID)) continue;
         if (groups[i].items.len == 0 and (p.Archived or s.running_only or !b.contains(p.Name, query))) continue;
         const pkey = hash(p.ID);
-        try s.rows.append(alloc, .{ .project = i });
-        if (s.collapsed.contains(pkey) and query.len == 0 and !s.running_only) continue;
+        try s.rows.append(alloc, .{ .kind = .{ .project = i } });
+        const project_collapsed = s.collapsed.contains(pkey) and query.len == 0 and !s.running_only;
+        const project_folding = s.project_folds.contains(pkey) and query.len == 0 and !s.running_only;
+        if (project_collapsed and !project_folding) continue;
 
         const list = groups[i].items;
         const expanded = s.expanded_projects.contains(pkey) or query.len > 0 or single_scope or s.running_only;
-        const limit = if (expanded or list.len <= s.max_visible_per_project) list.len else s.max_visible_per_project;
-        var emitted: usize = 0;
+        const overflow_folding = s.overflow_folds.contains(pkey) and query.len == 0 and !single_scope and !s.running_only;
+        const limit = if (expanded or overflow_folding or list.len <= s.max_visible_per_project) list.len else s.max_visible_per_project;
+        var core_emitted: usize = 0;
         for (list, 0..) |ti, idx| {
             const t = threads[ti];
             const is_active = b.same(t.ID, f.store.active_thread);
             if (idx >= limit and !is_active) continue;
-            try s.rows.append(alloc, .{ .thread = ti });
-            emitted += 1;
+            const is_overflow_row = idx >= s.max_visible_per_project and !is_active and query.len == 0 and !single_scope and !s.running_only;
+            try s.rows.append(alloc, .{ .kind = .{ .thread = ti }, .project_key = pkey, .in_overflow = is_overflow_row });
+            if (!is_overflow_row) core_emitted += 1;
             if (!s.dag_tree.hidden and dag_runs.len > 0) {
                 var dag_rows: std.ArrayList(dag_tree.DagRow) = .empty;
                 const ck = try std.fmt.allocPrint(a, "thread:{s}", .{t.ID});
                 try dag_tree.appendCallerRows(a, a, dag_runs, ck, &s.dag_tree.expanded, placed_dags, &dag_rows);
-                for (dag_rows.items) |dr| try s.rows.append(alloc, .{ .dag = dr });
+                for (dag_rows.items) |dr| try s.rows.append(alloc, .{ .kind = .{ .dag = dr }, .project_key = pkey, .in_overflow = is_overflow_row });
             }
         }
         if (list.len > s.max_visible_per_project and query.len == 0 and !single_scope) {
-            const hidden = list.len -| emitted;
+            const hidden = if (expanded) 0 else list.len -| core_emitted;
             if (hidden > 0 or expanded) {
-                try s.rows.append(alloc, .{ .project_overflow = .{ .project_index = i, .hidden_count = hidden, .expanded = expanded } });
+                try s.rows.append(alloc, .{
+                    .kind = .{ .project_overflow = .{ .project_index = i, .hidden_count = hidden, .expanded = expanded } },
+                    .project_key = pkey,
+                    .in_overflow = false,
+                });
             }
         }
     };
 
     for (groups[projects.len].items) |ti| {
         const t = threads[ti];
-        try s.rows.append(alloc, .{ .thread = ti });
+        try s.rows.append(alloc, .{ .kind = .{ .thread = ti } });
         if (!s.dag_tree.hidden and dag_runs.len > 0) {
             var dag_rows: std.ArrayList(dag_tree.DagRow) = .empty;
             const ck = try std.fmt.allocPrint(a, "thread:{s}", .{t.ID});
             try dag_tree.appendCallerRows(a, a, dag_runs, ck, &s.dag_tree.expanded, placed_dags, &dag_rows);
-            for (dag_rows.items) |dr| try s.rows.append(alloc, .{ .dag = dr });
+            for (dag_rows.items) |dr| try s.rows.append(alloc, .{ .kind = .{ .dag = dr } });
         }
     }
 
@@ -625,7 +809,7 @@ fn rebuild(f: *b.Frame) !void {
     if (!s.dag_tree.hidden and dag_runs.len > 0) {
         var orphan_rows: std.ArrayList(dag_tree.DagRow) = .empty;
         try dag_tree.appendOrphanRows(a, a, dag_runs, &s.dag_tree.expanded, placed_dags, &orphan_rows);
-        for (orphan_rows.items) |dr| try s.rows.append(alloc, .{ .dag = dr });
+        for (orphan_rows.items) |dr| try s.rows.append(alloc, .{ .kind = .{ .dag = dr } });
     }
 
     s.filter_hash = stamp;
@@ -653,10 +837,42 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
     const f = b.Frame.get(c);
     const s = &f.s.side;
     try paintThreadGlideIfNeeded(f);
+    const entry = s.rows.items[index];
+    const full_h = naturalRowHeight(entry.kind);
+    const folding_row = entry.project_key != 0 and
+        (s.project_folds.contains(entry.project_key) or (entry.in_overflow and s.overflow_folds.contains(entry.project_key)));
+    const reveal = std.math.clamp(r.h / full_h, 0.0, 1.0);
+    if (folding_row and reveal < 0.999) {
+        if (r.h < 1.0) return;
+        const prev_clip = c.layer.clip;
+        const slot_clip = prev_clip.intersect(r);
+        if (slot_clip.isEmpty()) return;
+        try c.scene.pushClip(c.pixels(slot_clip), 0);
+        c.layer.clip = slot_clip;
+        defer {
+            c.layer.clip = prev_clip;
+            c.scene.popClip() catch unreachable;
+        }
+        const first_item = c.scene.items.items.len;
+        const first_clip = c.scene.clips.items.len;
+        const reg_start = c.layer.regions.items.len;
+        try paintRowContent(c, f, entry.kind, rect(r.x, r.y, r.w, full_h));
+        const smooth = reveal * reveal * (3.0 - 2.0 * reveal);
+        const alpha = std.math.clamp(smooth * 1.15, 0.0, 1.0);
+        const dy = if (c.scheduler.reduce_motion) @as(f32, 0) else -(1.0 - smooth) * 4.0 * c.scale;
+        c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, alpha);
+        if (reveal < 0.6) c.layer.regions.shrinkRetainingCapacity(reg_start);
+        return;
+    }
+    try paintRowContent(c, f, entry.kind, r);
+}
+
+fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
+    const s = &f.s.side;
     const rail = r.w < 60;
     const tile = r.inset(.symmetric(if (rail) 1 else 6, 1));
     const query = s.search.text();
-    switch (s.rows.items[index]) {
+    switch (kind) {
         .date_header => |bucket| {
             if (rail) return;
             try c.labelWeight(rect(tile.x + 16, tile.y + 4, tile.w - 24, tile.h - 4), bucket.label(f.s), 11, .medium, c.palette.text_subtle, false);
@@ -669,7 +885,9 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             const v = try c.control(key, tile, true);
             if (v.hovered or v.focused) try c.box(tile, 7, c.palette.sidebar_row_hover);
             if (v.clicked) {
-                if (!s.expanded_projects.remove(pkey)) try s.expanded_projects.put(f.s.allocator, pkey, {});
+                const now_expanded = !s.expanded_projects.remove(pkey);
+                if (now_expanded) try s.expanded_projects.put(f.s.allocator, pkey, {});
+                try startFold(f, &s.overflow_folds, pkey, now_expanded);
                 s.filter_hash = null;
                 c.requestFrame();
             }
@@ -679,7 +897,13 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
                 try std.fmt.allocPrint(c.temp(), "Show {d} more", .{ov.hidden_count})
             else
                 try std.fmt.allocPrint(c.temp(), "展开另外 {d} 个", .{ov.hidden_count});
-            try c.icon(if (ov.expanded) .chevron_up else .chevron_down, rect(tile.x + 17, tile.y + (tile.h - 12) / 2, 12, 12), c.palette.text_subtle);
+            const ov_p: f32 = if (s.overflow_folds.get(pkey)) |anim|
+                @floatCast(std.math.clamp(anim.tween.value, 0, 1))
+            else if (ov.expanded)
+                1.0
+            else
+                0.0;
+            try b.live_shimmer.paintDownChevron(c, rect(tile.x + 17, tile.y + (tile.h - 12) / 2, 12, 12), ov_p, c.palette.text_subtle);
             try c.labelWeight(rect(tile.x + 35, tile.y, tile.w - 42, tile.h), lbl, 12, .medium, c.palette.text_subtle, false);
         },
         .dag => |dag_item| {
@@ -709,7 +933,13 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             const hdr_r = rect(tile.x, tile.y, @max(0, tile.w - trailing_w), tile.h);
             const v = try c.control(key, hdr_r, true);
             if (v.clicked) {
-                if (!s.collapsed.remove(project_key)) try s.collapsed.put(f.s.allocator, project_key, {});
+                const now_collapsed = !s.collapsed.remove(project_key);
+                if (now_collapsed) try s.collapsed.put(f.s.allocator, project_key, {});
+                if (projectHasThreads(f, project.ID)) {
+                    try startFold(f, &s.project_folds, project_key, !now_collapsed);
+                } else {
+                    _ = s.project_folds.remove(project_key);
+                }
                 s.filter_hash = null;
                 c.requestFrame();
             }
@@ -1310,9 +1540,16 @@ fn threadList(f: *b.Frame, r: b.R) !void {
         }
         return;
     }
+    stepFolds(f);
     try rebuild(f);
     try syncRowHeights(f);
     if (!r.isEmpty()) {
+        if ((f.s.side.project_folds.count() != 0 or f.s.side.overflow_folds.count() != 0) and f.c.scene.moving_column == null) {
+            f.c.scene.moving_column = .{
+                .first = f.c.scene.items.items.len,
+                .right = @intFromFloat(@ceil(r.right() * f.c.scale)),
+            };
+        }
         prepareThreadGlide(f, r);
         try w.virtualListView(f.c, b.id("side.list"), r, &f.s.side.list, f.s.side.rows.items.len, row);
     }
@@ -2083,4 +2320,155 @@ test "sidebar activity phases gate wakes and report live duration" {
     try paintMiniArcSpinner(&f, 50, 50, 6);
     try std.testing.expect(!c.needsFrame());
     try std.testing.expectEqual(@as(f64, 0), c.next_wake_at);
+}
+
+test "sidebar project collapse and overflow expand animate smoothly and settle to idle" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    c.scheduler.reduce_motion = false;
+    c.scheduler.window_visible = true;
+    c.scheduler.window_focused = true;
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var store = try b.Store.init(a, "sidebar-anim-test");
+    defer store.deinit();
+    try store.select("p1", "t0");
+
+    const proj_list = [_]b.p.Project{
+        .{ .ID = "p1", .Name = "Kephal", .Path = "/kephal" },
+        .{ .ID = "p2", .Name = "Other", .Path = "/other" },
+    };
+    const thread_list = [_]b.p.Thread{
+        .{ .ID = "t0", .ProjectID = "p1", .Title = "Thread 0" },
+        .{ .ID = "t1", .ProjectID = "p1", .Title = "Thread 1" },
+        .{ .ID = "t2", .ProjectID = "p1", .Title = "Thread 2" },
+        .{ .ID = "t3", .ProjectID = "p1", .Title = "Thread 3" },
+        .{ .ID = "t4", .ProjectID = "p1", .Title = "Thread 4" },
+        .{ .ID = "t5", .ProjectID = "p1", .Title = "Thread 5" },
+        .{ .ID = "t6", .ProjectID = "p1", .Title = "Thread 6" },
+        .{ .ID = "o0", .ProjectID = "p2", .Title = "Other 0" },
+    };
+    const snap = b.p.Snapshot{ .Projects = &proj_list, .Threads = &thread_list };
+    const area = rect(0, 0, 260, 600);
+    const p1_key = hash("p1");
+
+    const H = struct {
+        fn tick(ctx: *b.C, st: *b.WorkbenchState, st_store: *b.Store, sn: b.p.Snapshot, r: b.R, now: f64) !void {
+            var frame = b.Frame{ .c = ctx, .s = st, .store = st_store, .snap = sn };
+            ctx.user_data = &frame;
+            defer ctx.user_data = null;
+            try ctx.beginFrame(260, 600, 1, now);
+            try prepare(&frame);
+            try threadList(&frame, r);
+        }
+        fn overflowHeight(st: *const b.WorkbenchState, pkey: u64) f64 {
+            var sum: f64 = 0;
+            for (st.side.rows.items, 0..) |entry, idx| {
+                if (entry.project_key == pkey and entry.in_overflow) sum += st.side.list.rowHeight(idx);
+            }
+            return sum;
+        }
+        fn projectChildrenHeight(st: *const b.WorkbenchState, pkey: u64) f64 {
+            var sum: f64 = 0;
+            for (st.side.rows.items, 0..) |entry, idx| {
+                if (entry.project_key == pkey) sum += st.side.list.rowHeight(idx);
+            }
+            return sum;
+        }
+    };
+
+    // Initial steady frame: 5 visible threads + overflow toggle = 5*38 + 28 = 218.
+    try H.tick(c, &state, &store, snap, area, 1.0);
+    try std.testing.expectEqual(@as(f64, 218), H.projectChildrenHeight(&state, p1_key));
+    try std.testing.expectEqual(@as(f64, 0), H.overflowHeight(&state, p1_key));
+
+    // 1. Expand overflow ("Show 2 more"): height sweeps smoothly 0 -> 76.
+    {
+        var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+        try state.side.expanded_projects.put(a, p1_key, {});
+        try startFold(&frame, &state.side.overflow_folds, p1_key, true);
+        state.side.filter_hash = null;
+    }
+    try H.tick(c, &state, &store, snap, area, 1.08);
+    const mid_ov = H.overflowHeight(&state, p1_key);
+    try std.testing.expect(mid_ov > 1.0 and mid_ov < 75.0);
+    try std.testing.expect(c.needsFrame());
+    try H.tick(c, &state, &store, snap, area, 1.40);
+    try std.testing.expectEqual(@as(f64, 76), H.overflowHeight(&state, p1_key));
+    try std.testing.expectEqual(@as(usize, 0), state.side.overflow_folds.count());
+
+    // 2. Collapse overflow ("Show less"): height sweeps smoothly 76 -> 0 and drops rows on settle.
+    {
+        var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+        _ = state.side.expanded_projects.remove(p1_key);
+        try startFold(&frame, &state.side.overflow_folds, p1_key, false);
+        state.side.filter_hash = null;
+    }
+    try H.tick(c, &state, &store, snap, area, 1.48);
+    const mid_ov_close = H.overflowHeight(&state, p1_key);
+    try std.testing.expect(mid_ov_close > 1.0 and mid_ov_close < 75.0);
+    try H.tick(c, &state, &store, snap, area, 1.80);
+    try std.testing.expectEqual(@as(f64, 0), H.overflowHeight(&state, p1_key));
+    try std.testing.expectEqual(@as(usize, 0), state.side.overflow_folds.count());
+
+    // 3. Collapse project folder: children sweep smoothly 218 -> 0 and are removed on settle.
+    {
+        var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+        try state.side.collapsed.put(a, p1_key, {});
+        try startFold(&frame, &state.side.project_folds, p1_key, false);
+        state.side.filter_hash = null;
+    }
+    try H.tick(c, &state, &store, snap, area, 1.88);
+    const mid_proj_close = H.projectChildrenHeight(&state, p1_key);
+    try std.testing.expect(mid_proj_close > 1.0 and mid_proj_close < 217.0);
+    try H.tick(c, &state, &store, snap, area, 2.20);
+    try std.testing.expectEqual(@as(f64, 0), H.projectChildrenHeight(&state, p1_key));
+    try std.testing.expectEqual(@as(usize, 0), state.side.project_folds.count());
+
+    // 4. Expand project folder and reverse mid-flight, then expand to full height cleanly.
+    {
+        var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+        _ = state.side.collapsed.remove(p1_key);
+        try startFold(&frame, &state.side.project_folds, p1_key, true);
+        state.side.filter_hash = null;
+    }
+    try H.tick(c, &state, &store, snap, area, 2.28);
+    const mid_proj_open = H.projectChildrenHeight(&state, p1_key);
+    try std.testing.expect(mid_proj_open > 1.0 and mid_proj_open < 217.0);
+    // Reverse mid-flight back to closed: stays monotonic from current progress without jumping to 218.
+    {
+        var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+        try state.side.collapsed.put(a, p1_key, {});
+        try startFold(&frame, &state.side.project_folds, p1_key, false);
+        state.side.filter_hash = null;
+    }
+    try H.tick(c, &state, &store, snap, area, 2.31);
+    const mid_proj_rev = H.projectChildrenHeight(&state, p1_key);
+    try std.testing.expect(mid_proj_rev < mid_proj_open);
+    try H.tick(c, &state, &store, snap, area, 2.55);
+    try std.testing.expectEqual(@as(f64, 0), H.projectChildrenHeight(&state, p1_key));
+    try std.testing.expectEqual(@as(usize, 0), state.side.project_folds.count());
+    // Expand again to full height and settle.
+    {
+        var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+        _ = state.side.collapsed.remove(p1_key);
+        try startFold(&frame, &state.side.project_folds, p1_key, true);
+        state.side.filter_hash = null;
+    }
+    try H.tick(c, &state, &store, snap, area, 2.90);
+    try std.testing.expectEqual(@as(f64, 218), H.projectChildrenHeight(&state, p1_key));
+    try std.testing.expectEqual(@as(usize, 0), state.side.project_folds.count());
+
+    // 5. Reduced motion snaps immediately without keeping active fold tweens.
+    c.scheduler.reduce_motion = true;
+    {
+        var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+        try state.side.collapsed.put(a, p1_key, {});
+        try startFold(&frame, &state.side.project_folds, p1_key, false);
+        state.side.filter_hash = null;
+    }
+    try std.testing.expectEqual(@as(usize, 0), state.side.project_folds.count());
+    try H.tick(c, &state, &store, snap, area, 3.00);
+    try std.testing.expectEqual(@as(f64, 0), H.projectChildrenHeight(&state, p1_key));
 }

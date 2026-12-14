@@ -2047,11 +2047,11 @@ test "folding and adding a thread target the hovered project and preserve the ac
     try f.click(add);
     try strings("other", (try f.one()).new_thread);
     try f.click(header);
-    try f.t.frame();
+    try f.t.advance(300);
     try std.testing.expectError(error.MissingVisibleControl, f.region(thread));
     try strings("t", f.store.active_thread);
     try f.click(header);
-    try f.t.frame();
+    try f.t.advance(300);
     _ = try f.region(thread);
 }
 
