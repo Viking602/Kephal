@@ -433,6 +433,9 @@ pub const Frame = struct {
     quota_providers: []const p.ProviderQuotaInfo = &.{},
     thread_model: Model = .{ .runtime = "", .model = "" },
     project: p.Project = .{},
+    /// The project that a new terminal session starts in. On a session surface it is
+    /// the one project of the sidebar scope; otherwise it is `project`.
+    launch_project: p.Project = .{},
     run: ?p.Run = null,
     pub fn get(c: *C) *Frame {
         return @ptrCast(@alignCast(c.user_data.?));

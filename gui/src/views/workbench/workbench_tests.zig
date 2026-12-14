@@ -4439,3 +4439,40 @@ test "history messages branch from here, and edit and resend sends the edit to a
     try expect(!q.isActive());
     for (f.actions) |act| try expect(act != .branch_thread);
 }
+
+test "CLI launchpad starts a terminal in the project that the sidebar scope selects" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.surface = .cli;
+    f.state.language = .zh_CN;
+    const two = [_]b.p.Project{
+        .{ .ID = "p", .Name = "Kephal", .Path = "/code/Kephal", .Branch = "main" },
+        .{ .ID = "r", .Name = "Ryn", .Path = "/code/Ryn", .Branch = "main" },
+    };
+    try f.applyData(.{ .Projects = &two, .Threads = &threads });
+    try f.start();
+    try f.t.advance(250);
+    try expectLabel(&f, f.state.stage_rect, "在 Kephal 启动终端", 18.5, b.weight(650));
+    // Pick Ryn in the sidebar scope. The active project of the Desktop surface stays "p".
+    try f.click(b.id("side.scope.open"));
+    try f.t.advance(250);
+    try f.click(b.w.childId(b.id("side.scope.item"), 1));
+    try f.t.advance(250);
+    try strings("p", f.store.active_project);
+    try expectLabel(&f, f.state.stage_rect, "在 Ryn 启动终端", 18.5, b.weight(650));
+    try expectFontLabel(&f, f.state.stage_rect, "/code/Ryn", 11, .regular, true);
+    try f.click(b.id("cli.launch"));
+    var spawned: ?[]const u8 = null;
+    for (f.actions) |action| if (action == .cli_spawn) {
+        spawned = action.cli_spawn.project_id;
+    };
+    try strings("r", spawned orelse return error.TestExpectedSpawn);
+    // A quick-launch card also starts in Ryn.
+    try f.click(b.keyId(b.id("cli.agent"), "shell"));
+    spawned = null;
+    for (f.actions) |action| if (action == .cli_spawn) {
+        spawned = action.cli_spawn.project_id;
+    };
+    try strings("r", spawned orelse return error.TestExpectedSpawn);
+}

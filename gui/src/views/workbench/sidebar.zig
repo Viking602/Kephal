@@ -508,6 +508,12 @@ pub fn prepare(f: *b.Frame) !void {
         try s.recordNavigation(a, f.thread.ProjectID, f.thread.ID);
     }
     if (s.projects.get(hash(b.fallback(f.store.active_project, f.thread.ProjectID)))) |i| f.project = projects[i];
+    f.launch_project = f.project;
+    // A session surface starts terminals in the project that the sidebar scope shows.
+    if (f.s.surface.usesSessions() and s.project_filter_ids.count() == 1) {
+        var it = s.project_filter_ids.keyIterator();
+        if (s.projects.get(it.next().?.*)) |i| f.launch_project = projects[i];
+    }
     if (s.runs.get(hash(f.store.active_thread))) |i| f.run = f.store.active_runs[i];
 }
 
@@ -1936,7 +1942,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     if (try flatRow(f, b.id("new.thread"), new, if (f.s.surface.usesSessions()) .plus else .square_pen, if (f.s.surface.usesSessions()) f.s.tr("New terminal", "新建终端") else f.s.tr("New session", "新建会话"), false, if (show_shortcut) shortcut_w + 6 else 4)) {
         if (term) {
             // The terminal surface has no launchpad: the row starts a shell at once.
-            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.store.active_project) } });
+            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.launch_project.ID) } });
         } else if (f.s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project });
     }
     if (show_shortcut) try c.labelStyled(rect(new.right() - shortcut_w - 7, new.y, shortcut_w, 34), shortcut_lbl, .{
@@ -1980,7 +1986,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         }
         rx -= 28;
         if ((try w.iconButton(c, b.id("cli.side.shell"), rect(rx - 26, hdr.y + 1, 26, 26), .plus, .{ .tooltip = f.s.tr("Quick local shell", "快速打开本地 Shell"), .icon_size = 13.5 })).clicked) {
-            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.project.ID) } });
+            try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.launch_project.ID) } });
         }
         rx -= 30;
         try c.labelWeight(rect(tx, hdr.y, @max(0, rx - tx), hdr.h), term_lbl, 12, .medium, c.palette.text_muted, false);

@@ -217,7 +217,7 @@ const LaunchLayout = struct {
 fn spawn(f: *b.Frame, kind: []const u8) !void {
     if (!f.store.connected) return;
     f.s.cli_agent = kind;
-    try f.emit(.{ .cli_spawn = .{ .agent = kind, .prompt = try f.c.temp().dupe(u8, f.s.cli_prompt.text()), .project_id = f.store.active_project } });
+    try f.emit(.{ .cli_spawn = .{ .agent = kind, .prompt = try f.c.temp().dupe(u8, f.s.cli_prompt.text()), .project_id = f.launch_project.ID } });
     try f.s.cli_prompt.setText("");
     f.s.cli_composing = false;
     f.c.requestFrame();
@@ -260,19 +260,20 @@ fn launchpad(c: *b.C, _: usize, r: b.R) !void {
         if ((try w.button(c, b.id("cli.back"), rect(x, y, @min(width, 38 + try b.textWidth(c, label, 14, .medium)), 26), .{ .label = label, .leading = .arrow_left, .variant = .ghost })).clicked) try select(f, tab);
         y += 36;
     }
+    const project = f.launch_project;
     const brand = rect(x, y + 6, 32, 32);
-    if (f.project.Name.len == 0) try c.kephalMark(brand) else try projectBadge(c, brand, f.project);
-    const title = if (f.project.Name.len == 0) s.tr("New Terminal", "新建终端") else if (s.language == .en)
-        try std.fmt.allocPrint(c.temp(), "New Terminal in {s}", .{f.project.Name})
+    if (project.Name.len == 0) try c.kephalMark(brand) else try projectBadge(c, brand, project);
+    const title = if (project.Name.len == 0) s.tr("New Terminal", "新建终端") else if (s.language == .en)
+        try std.fmt.allocPrint(c.temp(), "New Terminal in {s}", .{project.Name})
     else
-        try std.fmt.allocPrint(c.temp(), "在 {s} 启动终端", .{f.project.Name});
+        try std.fmt.allocPrint(c.temp(), "在 {s} 启动终端", .{project.Name});
     const compact = width < 450;
     const metadata_width = @min(width, 228);
     const title_w = @max(0, width - 43 - (if (compact) @as(f32, 0) else metadata_width + 12));
     try c.labelWeight(rect(x + 43, y, title_w, 24), title, 18.5, b.weight(650), c.palette.text, false);
     const path = rect(x + 43, y + 24, title_w, 20);
     if ((try c.control(b.id("cli.project"), path, true)).clicked) try f.emit(.open_project_picker);
-    try c.labelStyled(path, b.fallback(f.project.Path, s.tr("Home directory (~) · Select project", "默认主目录 (~) · 点击选择项目")), .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
+    try c.labelStyled(path, b.fallback(project.Path, s.tr("Home directory (~) · Select project", "默认主目录 (~) · 点击选择项目")), .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
     const metadata = rect(if (compact) x else x + width - metadata_width, if (compact) y + 52 else y + 8, metadata_width, 28);
     const host = b.fallback(s.cli_host_label, s.tr("Built-in", "内置终端"));
     const shell = b.fallback(s.cli_shell_label, s.tr("Default shell", "默认 Shell"));
@@ -402,7 +403,7 @@ fn spawnMenu(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
     if (try agentRows(c, r, f.s.tr("New session", "新建会话"), b.id("cli.spawn.option"), try spawnKinds(f), "")) |kind| {
         (try c.memory(b.id("cli.spawn"))).flag = false;
-        try f.emit(.{ .cli_spawn = .{ .agent = kind, .prompt = "", .project_id = f.s.surface.spawnProject(f.store.active_project) } });
+        try f.emit(.{ .cli_spawn = .{ .agent = kind, .prompt = "", .project_id = f.s.surface.spawnProject(f.launch_project.ID) } });
         c.requestFrame();
     }
 }
@@ -532,7 +533,7 @@ fn emptyState(f: *b.Frame, pane: b.R) !void {
     const bw = (width - 40) / 2;
     const open_r = rect(card.x + 16, card.bottom() - 46, bw, 30);
     if ((try w.button(c, b.id("cli.empty.open"), open_r, .{ .label = if (s.cli_starting) s.tr("Starting…", "正在启动…") else s.tr("Open terminal", "打开终端"), .variant = .primary, .leading = .terminal, .disabled = !f.store.connected or s.cli_starting })).clicked)
-        try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = s.surface.spawnProject(f.store.active_project) } });
+        try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = s.surface.spawnProject(f.launch_project.ID) } });
     if ((try w.button(c, b.id("cli.empty.settings"), rect(open_r.right() + 8, open_r.y, bw, 30), .{ .label = s.tr("Terminal settings", "终端设置"), .variant = .ghost })).clicked)
         try f.emit(.open_terminal_settings);
 }
