@@ -68,6 +68,9 @@ pub const Window = struct {
     pub fn takeAppearanceChanged(_: *Window) bool {
         return false;
     }
+    pub fn takeSurfaceInvalidated(_: *Window) bool {
+        return false;
+    }
     pub fn refreshRate(self: *const Window) u32 {
         return self.refresh_hz;
     }

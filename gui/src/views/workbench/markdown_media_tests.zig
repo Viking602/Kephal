@@ -426,4 +426,42 @@ test "native one-shot copy timer wakes an idle host for one settle repaint" {
     window.pump();
     try T.expect(!window.takeTimerFired());
 }
+
+test "ImageCache enforces VRAM LRU cap and transparently reloads evicted textures" {
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes: [47000]u8 = undefined;
+    const png = try attachmentPng(&bytes);
+    try tmp.dir.writeFile(T.io, .{ .sub_path = "a.png", .data = png });
+    try tmp.dir.writeFile(T.io, .{ .sub_path = "b.png", .data = png });
+    const path_a = try tmp.dir.realPathFileAlloc(T.io, "a.png", a);
+    defer a.free(path_a);
+    const path_b = try tmp.dir.realPathFileAlloc(T.io, "b.png", a);
+    defer a.free(path_b);
+
+    const t = try Tester.init(a, 320, 240, true);
+    defer t.deinit();
+    const renderer = t.ctx.renderer.?;
+    var cache = media.ImageCache.init(a, T.io);
+    defer cache.deinit(renderer) catch unreachable;
+    t.ctx.serial = 1;
+    const tex_a = (try cache.get(t.ctx, path_a, .thumbnail)).?;
+    // Set budget to exactly one thumbnail so loading a second image forces LRU eviction of the first.
+    cache.max_gpu_bytes = @as(usize, tex_a.width) * tex_a.height * 4;
+    try T.expectEqual(cache.max_gpu_bytes, cache.gpu_bytes);
+    try T.expect(renderer.resources.textures.contains(tex_a.handle));
+
+    t.ctx.serial = 2;
+    const tex_b = (try cache.get(t.ctx, path_b, .thumbnail)).?;
+    try T.expect(cache.gpu_bytes <= cache.max_gpu_bytes);
+    try T.expect(renderer.resources.textures.contains(tex_b.handle));
+    try T.expect(!renderer.resources.textures.contains(tex_a.handle));
+
+    // Requesting path_a again transparently re-uploads it and evicts path_b.
+    t.ctx.serial = 3;
+    const tex_a2 = (try cache.get(t.ctx, path_a, .thumbnail)).?;
+    try T.expect(tex_a2.handle != tex_a.handle);
+    try T.expect(renderer.resources.textures.contains(tex_a2.handle));
+    try T.expect(!renderer.resources.textures.contains(tex_b.handle));
+}
 fn unusedWindowEvent(_: *anyopaque, _: b.ui.platform.Event) void {}

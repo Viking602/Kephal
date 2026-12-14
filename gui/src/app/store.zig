@@ -200,8 +200,8 @@ pub const AppStore = struct {
         self.timeline_rows.clearRetainingCapacity();
         self.timeline_agent_count = 0;
         self.timeline_index.clearRetainingCapacity();
-        _ = self.timeline_arena.reset(.retain_capacity);
-        _ = self.tail_arena.reset(.retain_capacity);
+        _ = self.timeline_arena.reset(.{ .retain_with_limit = 1024 * 1024 });
+        _ = self.tail_arena.reset(.{ .retain_with_limit = 256 * 1024 });
         self.tail_in_tail_arena = false;
         self.timeline_stale_bytes = 0;
         self.timeline = &.{};
@@ -222,7 +222,7 @@ pub const AppStore = struct {
         const promoted = try copyRow(self.timeline_arena.allocator(), self.timeline_rows.items[last_idx]);
         self.timeline_rows.items[last_idx] = promoted;
         try self.timeline_index.put(self.allocator, promoted.ID, last_idx);
-        _ = self.tail_arena.reset(.retain_capacity);
+        _ = self.tail_arena.reset(.{ .retain_with_limit = 256 * 1024 });
         self.tail_in_tail_arena = false;
     }
     fn compactTimelineArena(self: *AppStore) !void {
@@ -237,7 +237,7 @@ pub const AppStore = struct {
         @memcpy(self.timeline_rows.items, new_rows);
         self.timeline_arena.deinit();
         self.timeline_arena = fresh_arena;
-        _ = self.tail_arena.reset(.retain_capacity);
+        _ = self.tail_arena.reset(.{ .retain_with_limit = 256 * 1024 });
         self.tail_in_tail_arena = false;
         self.timeline_stale_bytes = 0;
         try self.rebuildTimelineIndex();
@@ -260,7 +260,7 @@ pub const AppStore = struct {
         self.timeline_agent_count = agents;
         self.timeline_arena.deinit();
         self.timeline_arena = fresh_arena;
-        _ = self.tail_arena.reset(.retain_capacity);
+        _ = self.tail_arena.reset(.{ .retain_with_limit = 256 * 1024 });
         self.tail_in_tail_arena = false;
         self.timeline_stale_bytes = 0;
         try self.rebuildTimelineIndex();
@@ -448,8 +448,8 @@ pub const AppStore = struct {
                     const last_idx = self.timeline_rows.items.len - 1;
                     // The previous title may be owned by the arena we reset below.
                     const previous = self.timeline_rows.items[last_idx].agentCount();
-                    if (!self.tail_in_tail_arena) self.timeline_stale_bytes += self.timeline_rows.items[last_idx].Text.len;
-                    _ = self.tail_arena.reset(.retain_capacity);
+                    if (!self.tail_in_tail_arena) self.timeline_stale_bytes += self.timeline_rows.items[last_idx].Text.len + self.timeline_rows.items[last_idx].Title.len;
+                    _ = self.tail_arena.reset(.{ .retain_with_limit = 256 * 1024 });
                     const owned = try copyRow(self.tail_arena.allocator(), fresh_timeline[0]);
                     self.timeline_agent_count = self.timeline_agent_count - previous + owned.agentCount();
                     self.timeline_rows.items[last_idx] = owned;
@@ -481,7 +481,7 @@ pub const AppStore = struct {
                         std.mem.sort(p.Entry, self.timeline_rows.items, {}, bySequence);
                         try self.rebuildTimelineIndex();
                     }
-                    if (self.timeline_stale_bytes > 4 << 20) try self.compactTimelineArena();
+                    if (self.timeline_stale_bytes > 2 << 20) try self.compactTimelineArena();
                 }
             } else if (keep_prefix > 0) {
                 try self.promoteTail();

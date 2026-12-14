@@ -352,8 +352,11 @@ pub const Resources = struct {
     backdrop_image: Image = .{},
     backdrop: [2]Image = @splat(.{}),
     blur_tmp: [2]Image = @splat(.{}),
+    backdrop_frame: u64 = 0,
+    blur_tmp_frame: u64 = 0,
     blurred: std.ArrayList(u64) = .empty,
     scroll_handles: [2]u64 = .{ 0, 0 },
+    scroll_frame: u64 = 0,
     scroll_idx: u1 = 0,
     used: usize = 0,
     next: u64 = 1,
@@ -486,8 +489,68 @@ pub const Resources = struct {
             r.scroll_handles[slot_idx] = try r.insert(.{ .image = .{}, .kind = .blurred, .id = r.next, .format = d3d.DXGI_FORMAT_B8G8R8A8_UNORM, .last_frame = r.frame });
         }
         const handle = r.scroll_handles[slot_idx];
+        r.scroll_frame = r.frame;
         try r.fit(try r.resolve(handle), w, h, d3d.DXGI_FORMAT_B8G8R8A8_UNORM, d3d.D3D11_BIND_SHADER_RESOURCE | d3d.D3D11_BIND_RENDER_TARGET);
         return handle;
+    }
+
+    pub fn hasScrollLayer(r: *const Resources) bool {
+        const handle = r.scroll_handles[r.scroll_idx];
+        if (handle == 0) return false;
+        const entry = r.textures.get(handle) orelse return false;
+        return entry.image.tex != null;
+    }
+
+    pub fn hasTransientMemory(r: *const Resources) bool {
+        for (r.scroll_handles) |h| if (h != 0) return true;
+        for (r.backdrop) |im| if (im.tex != null) return true;
+        for (r.blur_tmp) |im| if (im.tex != null) return true;
+        return r.blurred.items.len > 0;
+    }
+
+    pub fn releaseScrollLayers(r: *Resources) void {
+        for (&r.scroll_handles) |*slot_h| {
+            const h = slot_h.*;
+            if (h == 0) continue;
+            slot_h.* = 0;
+            if (r.textures.fetchRemove(h)) |gone| {
+                var im = gone.value.image;
+                im.destroy();
+            }
+        }
+        r.scroll_idx = 0;
+    }
+
+    pub fn trimTransient(r: *Resources, max_idle: u64, force_scratch: bool) !void {
+        if (force_scratch or r.frame -| r.scroll_frame > max_idle) r.releaseScrollLayers();
+        if (force_scratch or r.frame -| r.backdrop_frame > max_idle) {
+            for (&r.backdrop) |*im| im.destroy();
+        }
+        if (force_scratch or r.frame -| r.blur_tmp_frame > max_idle) {
+            for (&r.blur_tmp) |*im| im.destroy();
+        }
+        if (r.blurred.items.len > 0) {
+            var all_idle = true;
+            for (r.blurred.items) |h| {
+                if (r.textures.get(h)) |entry| {
+                    if (!force_scratch and r.frame -| entry.last_frame <= max_idle) {
+                        all_idle = false;
+                        break;
+                    }
+                }
+            }
+            if (all_idle) {
+                for (r.blurred.items) |h| {
+                    if (r.textures.fetchRemove(h)) |gone| {
+                        var im = gone.value.image;
+                        im.destroy();
+                    }
+                }
+                r.blurred.clearRetainingCapacity();
+                r.used = 0;
+            }
+        }
+        try r.sweepCanvases(max_idle);
     }
 
     pub fn drop(r: *Resources, handle: u64) !void {
@@ -640,6 +703,7 @@ const Sample = struct {
     image: Image = .{},
     down_image: Image = .{},
     key: ?u64 = null,
+    last_frame: u64 = 0,
 };
 
 const TimerSlot = struct {
@@ -836,6 +900,66 @@ pub const Renderer = struct {
         @memset(r.samples.items[old..], .{});
     }
 
+    pub fn touchSample(r: *Renderer, index: usize) void {
+        if (index < r.samples.items.len) r.samples.items[index].last_frame = r.resources.frame;
+    }
+
+    pub fn hasScrollLayer(r: *const Renderer) bool {
+        return r.resources.hasScrollLayer();
+    }
+
+    pub fn hasBackdropImage(r: *const Renderer) bool {
+        return r.resources.backdrop_image.tex != null;
+    }
+
+    pub fn hasTransientMemory(r: *const Renderer) bool {
+        if (r.resources.hasTransientMemory()) return true;
+        if (r.resources.backdrop_image.tex != null) return true;
+        for (r.samples.items) |sample| {
+            if ((sample.image.tex != null or sample.down_image.tex != null) and r.resources.frame -| sample.last_frame > 30) return true;
+        }
+        return false;
+    }
+
+    pub fn releaseIdleBackdrop(r: *Renderer) void {
+        if (r.cb != null) return;
+        if (r.resources.backdrop_image.tex == null) return;
+        d3d.omSetRenderTargets(r.ctx, &.{});
+        r.resources.backdrop_image.destroy();
+        r.valid_backdrop = false;
+    }
+
+    pub fn trimIdle(r: *Renderer, max_idle: u64, force_scratch: bool) void {
+        if (r.cb != null) return;
+        if (!r.valid_backdrop and r.resources.backdrop_image.tex != null) {
+            d3d.omSetRenderTargets(r.ctx, &.{});
+            r.resources.backdrop_image.destroy();
+        }
+        for (r.samples.items) |*sample| {
+            if (r.resources.frame -| sample.last_frame > max_idle) {
+                sample.image.destroy();
+                sample.down_image.destroy();
+                sample.key = null;
+            }
+        }
+        r.resources.trimTransient(max_idle, force_scratch) catch {};
+    }
+
+    pub fn reclaimBackground(r: *Renderer) void {
+        if (r.cb != null) r.abandon();
+        r.present_deferred = false;
+        d3d.omSetRenderTargets(r.ctx, &.{});
+        d3d.flush(r.ctx);
+        r.resources.backdrop_image.destroy();
+        for (r.samples.items) |*sample| {
+            sample.image.destroy();
+            sample.down_image.destroy();
+            sample.key = null;
+        }
+        r.resources.trimTransient(0, true) catch {};
+        r.invalidate();
+    }
+
     fn invalidate(r: *Renderer) void {
         for (r.samples.items) |*s| s.key = null;
         r.pending_count = 0;
@@ -983,6 +1107,7 @@ pub const Renderer = struct {
             try r.resources.fit(dc, bk.width, bk.height, d3d.DXGI_FORMAT_R8G8B8A8_UNORM, bind);
             break :blk dc;
         } else blk: {
+            r.resources.blur_tmp_frame = r.resources.frame;
             try r.resources.fitPair(&r.resources.blur_tmp, bk.width, bk.height);
             break :blk &r.resources.blur_tmp[0];
         };
@@ -1014,6 +1139,7 @@ pub const Renderer = struct {
         if (bk.has_blur == 0) {
             try r.runPass(from, to, reg.down, &bk.down, try r.shaders.pixel(.down));
         } else {
+            r.resources.blur_tmp_frame = r.resources.frame;
             try r.resources.fitPair(&r.resources.blur_tmp, bk.width, bk.height);
             try r.runPass(from, tmp, reg.down, &bk.down, try r.shaders.pixel(.down));
             try r.runPass(tmp, &r.resources.blur_tmp[1], reg.horiz, &bk.blur_h, try r.shaders.pixel(.blur));
@@ -1175,6 +1301,7 @@ pub const Renderer = struct {
                 const bk = &backdrops[b.backdrop_index - 1];
                 const bind = d3d.D3D11_BIND_SHADER_RESOURCE | d3d.D3D11_BIND_RENDER_TARGET | d3d.D3D11_BIND_UNORDERED_ACCESS;
                 if (r.retainedSample(b)) |slot| {
+                    slot.last_frame = r.resources.frame;
                     const need_sample = slot.key != b.shader_textures[1] or slot.image.tex == null or slot.image.width != bk.width or slot.image.height != bk.height;
                     if (need_sample) {
                         const resized = slot.image.tex == null or slot.image.width != bk.width or slot.image.height != bk.height;
@@ -1190,6 +1317,7 @@ pub const Renderer = struct {
                     cur_bk_srv = slot.image.srv;
                     try bindTarget(r, im, list, inst_srv, stop_srv, mask_img, color_img, cur_bk_srv);
                 } else {
+                    r.resources.backdrop_frame = r.resources.frame;
                     try r.resources.fit(&r.resources.backdrop[0], bk.width, bk.height, d3d.DXGI_FORMAT_R8G8B8A8_UNORM, bind);
                     if (b.flags & uniform_sample != 0) {
                         d3d.clearRTV(r.ctx, r.resources.backdrop[0].rtv.?, @bitCast(b.shader_textures[2..4].*));

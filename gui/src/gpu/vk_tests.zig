@@ -490,3 +490,121 @@ test "image Gaussian blur and full-strength ScrollEdge sample the same pixels" {
     try r.readback(&result, w * 4);
     try std.testing.expectEqualSlices(u8, &reference, &result);
 }
+
+test "trimIdle and reclaimBackground free scroll layers, blur scratch, and oversized host buffers while preserving owned textures" {
+    const w = 64;
+    const h = 64;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const colors = [_]Inst{shape(.{ 0, 0, w, h }, .{ 0.2, 0.4, 0.8, 1 })};
+    const bg = batch(w, h, 0, 1, 2);
+    const scene = list(w, h, &colors, &.{bg}, &.{});
+    const bk = backdrop(w, h, 1, 4);
+
+    // Seed an owned texture (e.g. glyph atlas), a scroll layer, blur scratch, and a 6 MiB upload buffer.
+    const big = try std.testing.allocator.alloc(u8, 6 << 20);
+    defer std.testing.allocator.free(big);
+    @memset(big, 0);
+    try r.begin();
+    const owned_tex = try r.uploadImage(0, 1, 1, 2, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, &.{ 255, 0, 0, 255 }, 4);
+    _ = try r.resources.slot().reserve(r.backend.device, big.len, 16);
+    _ = try r.updateScrollLayer(w, h, 0, &scene, &.{}, true);
+    const c_handle = try r.drawCanvas(99, &scene);
+    _ = try r.blurImage(c_handle, &bk);
+    try r.submitFrame(2, &scene, &scene, &.{}, false);
+
+    try std.testing.expect(r.hasScrollLayer());
+    try std.testing.expect(r.hasTransientMemory());
+    try std.testing.expect(r.resources.backdrop_image.handle != null);
+    try std.testing.expect(r.resources.textures.contains(owned_tex));
+
+    // Settle GPU and trim idle scratch: scroll layers, blur scratch, and oversized staging buffer are reclaimed,
+    // while the caller-owned texture and backdrop_image stay intact.
+    r.backend.target.settle();
+    r.trimIdle(0, true);
+    try std.testing.expect(!r.hasScrollLayer());
+    try std.testing.expectEqual(@as(usize, 0), r.resources.blurred.items.len);
+    for (r.resources.slots) |slot_item| {
+        var total: usize = 0;
+        for (slot_item.hosts.items) |buf| total += buf.size;
+        try std.testing.expect(total <= 2 << 20);
+    }
+    try std.testing.expect(r.resources.textures.contains(owned_tex));
+    try std.testing.expect(r.resources.backdrop_image.handle != null);
+
+    // Idle backdrop release frees backdrop_image while preserving surface and owned textures.
+    r.releaseIdleBackdrop();
+    try std.testing.expect(!r.hasBackdropImage());
+    try std.testing.expect(!r.valid_backdrop and r.valid_surface);
+    try std.testing.expect(r.resources.textures.contains(owned_tex));
+
+    // Re-capture works cleanly after idle backdrop release.
+    try r.begin();
+    try r.submitFrame(2, &scene, &scene, &.{}, false);
+    try std.testing.expect(r.hasBackdropImage());
+    try std.testing.expect(r.valid_backdrop);
+
+    // Background reclamation also frees backdrop_image and surface while preserving owned textures.
+    r.reclaimBackground();
+    try std.testing.expect(r.resources.backdrop_image.handle == null);
+    try std.testing.expect(r.resources.surfaceImage().handle == null);
+    try std.testing.expect(r.resources.textures.contains(owned_tex));
+    try std.testing.expect(!r.valid_backdrop and !r.valid_surface);
+}
+
+test "no_cdm graphics path handles host_image_copy subrects, render-pass scroll copy, and fragment blur" {
+    const w = 16;
+    const h = 16;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const can_hic = r.backend.extra.vkTransitionImageLayoutEXT != null and r.backend.extra.vkCopyMemoryToImageEXT != null;
+    r.backend.no_cdm = true;
+    r.backend.host_copy = can_hic;
+
+    // 1) Partial subrect upload via host_image_copy (with strided rows) leaves outer pixels zeroed.
+    try r.begin();
+    const src_bytes = [_]u8{
+        0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, // row 0 (3rd texel is stride padding)
+        0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, // row 1
+    };
+    const tex = try r.uploadImage(0, 8, 8, 2, .{ .x = 2, .y = 3, .w = 2, .h = 2 }, &src_bytes, 12);
+    const quad = textured(.{ 0, 0, 8, 8 });
+    var b = batch(w, h, 0, 1, 64);
+    b.image = tex;
+    const l = list(w, h, &.{quad}, &.{b}, &.{});
+    try r.submitFrame(0, &l, null, &.{}, false);
+    var out: [w * h * 4]u8 = undefined;
+    try r.readback(&out, w * 4);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, &pixel(&out, w, 0, 0));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, &pixel(&out, w, 2, 3));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, &pixel(&out, w, 3, 4));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, &pixel(&out, w, 4, 4));
+
+    // 2) Render-pass scroll copy shifts previous content down by dy_px=4 without vkCmdCopyImage.
+    try r.begin();
+    const top_band = [_]Inst{
+        shape(.{ 0, 0, w, 4 }, .{ 1, 0, 0, 1 }),
+        shape(.{ 0, 4, w, h - 4 }, .{ 0, 0, 1, 1 }),
+    };
+    const seed = list(w, h, &top_band, &.{batch(w, h, 0, 2, 2)}, &.{});
+    _ = try r.updateScrollLayer(w, h, 0, &seed, &.{}, true);
+    const exposed = [_]Inst{shape(.{ 0, 0, w, 4 }, .{ 0, 1, 0, 1 })};
+    const strip = list(w, h, &exposed, &.{batch(w, h, 0, 1, 2)}, &.{});
+    const scrolled = try r.updateScrollLayer(w, h, 4, &strip, &.{.{ .left = 0, .top = 0, .right = w, .bottom = 4 }}, false);
+    const sq = textured(.{ 0, 0, w, h });
+    var sb = batch(w, h, 0, 1, 64);
+    sb.image = scrolled.handle;
+    const show = list(w, h, &.{sq}, &.{sb}, &.{});
+    try r.submitFrame(0, &show, null, &.{}, false);
+    try r.readback(&out, w * 4);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, &pixel(&out, w, 2, 1)); // newly exposed green strip
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, &pixel(&out, w, 2, 5)); // old red band shifted to y=4..7 (BGRA)
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, &pixel(&out, w, 2, 10)); // old blue shifted to y=8..15 (BGRA)
+
+    // 3) Fragment blur path runs cleanly without compiling compute shaders.
+    try r.begin();
+    const bk = backdrop(w, h, 1, 4);
+    _ = try r.blurImage(scrolled.handle, &bk);
+    try r.submitFrame(2, &show, null, &.{}, false);
+    try std.testing.expect(r.shaders.down_comp_pipe == null and r.shaders.blur_fused_pipe == null);
+}

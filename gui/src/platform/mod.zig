@@ -189,6 +189,12 @@ pub fn currentPid() u32 {
     };
 }
 
+/// Ask the system C allocator to return unused dirty pages to the OS after
+/// releasing caches or entering an idle/background state.
+pub fn reclaimAllocatorMemory() void {
+    if (builtin.os.tag == .macos) impl.reclaimAllocatorMemory();
+}
+
 pub fn systemPrefersDark() bool {
     return switch (builtin.os.tag) {
         .windows, .macos, .linux => impl.systemPrefersDark(),

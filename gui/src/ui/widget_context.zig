@@ -762,10 +762,22 @@ pub const UiContext = struct {
             else => {},
         };
     }
+    /// Safely release frame-arena and input-arena backing memory when the window
+    /// goes to the background. Detaches `selection` blocks before freeing `arena`,
+    /// and never resets `input_arena` while `events` still references it.
+    pub fn releaseFrameArenas(c: *UiContext) void {
+        c.selection.detachFrame(c.a) catch c.selection.clear();
+        c.copy_request = null;
+        _ = c.arena.reset(.free_all);
+        if (c.events.items.len == 0) {
+            c.events = .empty;
+            _ = c.input_arena.reset(.free_all);
+        }
+    }
     pub fn beginFrame(c: *UiContext, width: u32, height: u32, scale: f32, now: f64) !void {
         if (!(scale > 0) or !std.math.isFinite(scale)) return error.InvalidScale;
         try c.selection.beginFrame(c.a);
-        _ = c.arena.reset(.retain_capacity);
+        _ = c.arena.reset(.{ .retain_with_limit = 512 * 1024 });
         c.dt = @max(0, now - c.now);
         c.now = now;
         if (c.hover_changed) c.hover_since = now;
@@ -866,7 +878,7 @@ pub const UiContext = struct {
     /// Apply a desktop transition after all overlay layers and text atlases are ready.
     pub fn finishFrameWithEffect(c: *UiContext, present: bool, effect: ?*const fn (*UiContext) anyerror!void) !draw.Mode {
         defer {
-            _ = c.input_arena.reset(.retain_capacity);
+            _ = c.input_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             c.events = .empty;
             c.copy_request = null;
         }
@@ -930,7 +942,7 @@ pub const UiContext = struct {
     }
     pub fn paintFrame(c: *UiContext, width: u32, height: u32, scale: f32, now: f64, view: View, present: bool) !draw.Mode {
         errdefer {
-            _ = c.input_arena.reset(.retain_capacity);
+            _ = c.input_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             c.events = .empty;
             c.copy_request = null;
             if (c.renderer) |r| if (r.cb != null) r.abandon();
@@ -1158,4 +1170,60 @@ test "keyed elasticPill stays locked during scroll and resize while gliding on s
     try std.testing.expect(mid.x > resized.x and mid.x < next_seg.x);
     c.now += 0.4;
     try std.testing.expectEqual(next_seg, try c.elasticPillFor(9, 2, next_seg, true, 0.15, false));
+}
+
+test "releaseFrameArenas detaches selection and preserves queued input events without use-after-free" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+
+    const DummyCtx = struct {
+        magic: u64 = 0x1122334455667788,
+        fn hit(raw: ?*const anyopaque, _: *const selection_api.Block, p: [2]f32) usize {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            std.debug.assert(self.magic == 0x1122334455667788);
+            return if (p[0] > 40) 5 else 0;
+        }
+        fn rects(raw: ?*const anyopaque, a: std.mem.Allocator, _: *const selection_api.Block, _: [2]usize) std.mem.Allocator.Error![]const selection_api.Rect {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            std.debug.assert(self.magic == 0x1122334455667788);
+            const out = try a.alloc(selection_api.Rect, 1);
+            out[0] = .{ .x = 0, .y = 0, .w = 80, .h = 20 };
+            return out;
+        }
+    };
+
+    try c.beginFrame(200, 100, 1, 1.0);
+    const ctx = try c.temp().create(DummyCtx);
+    ctx.* = .{};
+    try c.registerSelectable(99, rect(0, 0, 100, 24), "hello world", .{ .ctx = ctx, .hit = DummyCtx.hit, .rects = DummyCtx.rects });
+    try c.region(100, rect(110, 0, 80, 24), false, .pointer);
+    _ = try c.finishFrame(false);
+
+    // Select text and queue a tracked pointer_move event in `input_arena`.
+    try c.platformEvent(.{ .pointer_down = .{ .at = .{ .x = 4, .y = 10 }, .button = .left } });
+    try c.platformEvent(.{ .pointer_move = .{ .x = 80, .y = 10 } });
+    try c.platformEvent(.{ .pointer_up = .{ .at = .{ .x = 80, .y = 10 }, .button = .left } });
+    try c.platformEvent(.{ .pointer_move = .{ .x = 130, .y = 12 } });
+    try t.expect(c.events.items.len > 0);
+
+    // Background reclamation frees `c.arena`, must snapshot selection first and keep queued `c.events` valid.
+    c.releaseFrameArenas();
+    try t.expectEqual(@as(usize, 0), c.selection.state.blocks.items.len);
+    const copied = (try c.selection.selectedText(t.allocator)).?;
+    defer t.allocator.free(copied);
+    try t.expectEqualStrings("hello", copied);
+
+    // Subsequent pointer_move coalesces into `c.events` without touching freed memory.
+    try c.platformEvent(.{ .pointer_move = .{ .x = 140, .y = 14 } });
+
+    // Next frame consumes events, resets `input_arena`, and empty `releaseFrameArenas` frees `input_arena` cleanly.
+    try c.beginFrame(200, 100, 1, 2.0);
+    try c.region(100, rect(110, 0, 80, 24), false, .pointer);
+    _ = try c.finishFrame(false);
+    try t.expectEqual(@as(usize, 0), c.events.items.len);
+    c.releaseFrameArenas();
+    try t.expectEqual(@as(usize, 0), c.events.capacity);
+    try c.platformEvent(.{ .pointer_move = .{ .x = 125, .y = 12 } });
+    try t.expectEqual(@as(usize, 1), c.events.items.len);
 }

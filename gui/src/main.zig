@@ -105,7 +105,7 @@ const Host = struct {
             d.c.requestFrame();
             return;
         }
-        if (d.quit or h.window.isMinimized()) return;
+        if (d.quit or h.window.isMinimized() or !h.window.drawable()) return;
         const size = h.window.size();
         if (size.w == 0 or size.h == 0) return;
         const scale = kit.scene.number(h.window.dpi) / 96;
@@ -126,7 +126,7 @@ const Host = struct {
                 r.backend.target.stale = true;
             }
             d.c.requestFrame();
-            d.notice(@errorName(err));
+            if (h.window.drawable() and err != error.GpuTimeout) d.noticeError(err);
             return;
         };
         if (d.c.serial != before_serial) d.c.requested = false;
@@ -150,7 +150,7 @@ const Host = struct {
         if (ev == .resize or ev == .dpi_change) host.needs_unfocused_paint = true;
         d.event(ev) catch |err| {
             logGuiError(d.io, d.config.dir, "event", err);
-            d.notice(@errorName(err));
+            d.noticeError(err);
         };
         if (ev == .resize or ev == .dpi_change) host.paintLiveResize();
     }
@@ -206,6 +206,8 @@ const Host = struct {
         was_idle: bool = true,
         last_unchanged: bool = false,
         input: u64 = 0,
+        idle_trim_at: i64 = 0,
+        idle_trimmed: bool = true,
     };
 
     fn dispatch(h: *Host, loop: *Loop, frame_due: bool) !u32 {
@@ -251,36 +253,55 @@ const Host = struct {
         // Present Frame 1 immediately on all platforms (without waiting for async
         // window-activation focus events) so cold-start shows the painted UI at T+0.
         // Keep rendering whenever the window is visible on screen (even if unfocused,
-        // e.g. side-by-side or on a second display); pause only when minimized or fully
-        // occluded (`!h.window.drawable()`).
+        // e.g. side-by-side or on a second display); pause whenever minimized, occluded,
+        // screen-locked, or display-asleep (`!h.window.drawable()`).
+        const surface_invalidated = h.window.takeSurfaceInvalidated();
         const bootstrap = h.frame_start == 0 or (h.window.needsInitialPresent() and (builtin.os.tag == .windows or d.c.renderer.?.present_deferred));
         const size = h.window.size();
-        const resized = d.size.w != 0 and (size.w != d.size.w or size.h != d.size.h);
         const drawable = h.window.drawable();
-        const visible = (bootstrap or drawable or (!h.window.isMinimized() and (resized or h.needs_unfocused_paint))) and size.w > 0 and size.h > 0;
+        const visible = (bootstrap or drawable) and size.w > 0 and size.h > 0;
         d.c.scheduler.window_visible = visible;
         const timer_fired = h.window.takeTimerFired();
         if (!visible) {
+            if (loop.was_visible or surface_invalidated) {
+                d.reclaimBackground();
+                h.consecutive_frame_errors = 0;
+            }
             loop.was_visible = false;
             loop.was_idle = true;
             loop.last_unchanged = false;
+            loop.idle_trim_at = 0;
+            loop.idle_trimmed = true;
             if (!h.bounds_dirty) h.window.cancelWake();
             return 0;
         }
-        const became_visible = !loop.was_visible;
+        const now_ticks_for_trim = kit.platform.now();
+        var consumed_idle_trim_timer = false;
+        if (timer_fired and loop.idle_trim_at != 0 and now_ticks_for_trim >= loop.idle_trim_at) {
+            loop.idle_trim_at = 0;
+            loop.idle_trimmed = true;
+            d.reclaimIdle();
+            if (d.c.next_wake_at == 0) consumed_idle_trim_timer = true;
+        }
+        const became_visible = !loop.was_visible or surface_invalidated;
         if (became_visible) {
             if (d.c.renderer) |r| {
+                r.present_deferred = false;
                 r.present_whole = true;
                 r.backend.target.stale = true;
             }
+            h.consecutive_frame_errors = 0;
             d.c.requestFrame();
             loop.allow_followup = true;
-        } else if (timer_fired) {
+        } else if ((timer_fired and !consumed_idle_trim_timer) or h.needs_unfocused_paint) {
             d.c.requestFrame();
             loop.allow_followup = true;
         }
         const had_input = h.input_serial != loop.input;
-        if (had_input) loop.allow_followup = true;
+        if (had_input) {
+            h.consecutive_frame_errors = 0;
+            loop.allow_followup = true;
+        }
         loop.input = h.input_serial;
         loop.was_visible = true;
         // Waking from 0-FPS idle on user input, timer wake, visibility restore, or incoming
@@ -306,9 +327,9 @@ const Host = struct {
                     r.present_deferred = false;
                     r.backend.target.stale = true;
                 }
-                d.notice(@errorName(err));
+                if (h.window.drawable() and err != error.GpuTimeout) d.noticeError(err);
                 h.consecutive_frame_errors +|= 1;
-                if (h.consecutive_frame_errors <= 12) {
+                if (h.window.drawable() and h.consecutive_frame_errors <= 12) {
                     d.c.requestFrame();
                     h.window.scheduleWakeAfterMs(@min(500, 32 * h.consecutive_frame_errors));
                 }
@@ -320,7 +341,10 @@ const Host = struct {
                 profMark(h.window.frequency, "window.show");
             }
             loop.last_unchanged = mode == .unchanged;
-            if (d.c.serial != serial) loop.was_idle = false;
+            if (d.c.serial != serial) {
+                loop.was_idle = false;
+                loop.idle_trimmed = false;
+            }
             if (!had_overlay and d.overlay() and d.c.requested) {
                 // An action emitted during this frame (e.g. clicking the Settings button)
                 // just opened a modal/overlay. Present its first frame immediately instead
@@ -344,6 +368,15 @@ const Host = struct {
         if (rate == 0) {
             loop.was_idle = true;
             loop.last_unchanged = false;
+            if (h.sample_seconds == 0 and d.wave == null and loop.idle_trim_at == 0 and d.c.next_wake_at == 0) {
+                const needs_gpu_trim = if (d.c.renderer) |r| r.hasTransientMemory() else false;
+                if (needs_gpu_trim or !loop.idle_trimmed) {
+                    loop.idle_trim_at = kit.platform.now() + @divTrunc(h.window.frequency * 25, 10);
+                    h.window.scheduleWakeAfterMs(2500);
+                }
+            }
+        } else {
+            loop.idle_trim_at = 0;
         }
         return rate;
     }

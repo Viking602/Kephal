@@ -79,6 +79,9 @@ pub const Desktop = struct {
     wave_origin: ?wb.Point = null,
     wave_frames: usize = 0,
     backdrop_items: usize = 0,
+    last_mem_trim_at: f64 = 0,
+    last_alloc_reclaim_at: f64 = 0,
+    last_scroll_blit_at: f64 = -10,
     wallpaper: u64 = 0,
     wallpaper_size: [2]f32 = .{ 1, 1 },
     wallpaper_key: ?u64 = null,
@@ -1156,10 +1159,11 @@ pub const Desktop = struct {
                         d.wallpaper_luminance = gen.luminance;
                     }
                 } else {
-                    const bytes = try std.Io.Dir.cwd().readFileAlloc(d.io, p.Wallpaper, c.temp(), .limited(256 << 20));
+                    const bytes = try std.Io.Dir.cwd().readFileAlloc(d.io, p.Wallpaper, d.a, .limited(256 << 20));
+                    defer d.a.free(bytes);
                     var img = try rich.image_decode.decode(d.a, bytes);
                     defer img.deinit(d.a);
-                    try rich.image_decode.downscaleToFit(d.a, &img, 4096, 4096);
+                    try rich.image_decode.downscaleToFit(d.a, &img, 2560, 2560);
                     d.wallpaper_luminance = wallpapers.averageLuminance(img.pixels, img.width, img.height);
                     const r = c.renderer orelse return;
                     if (r.cb == null) try r.begin();
@@ -1302,12 +1306,39 @@ pub const Desktop = struct {
         c.scene.* = scene;
         d.wave_frames += 1;
     }
+    /// Reclaim idle GPU scratch (including the full-window frozen backdrop) and
+    /// stale off-screen text flows after the window settles to 0-FPS idle.
+    /// Keep `c.arena` and `c.input_arena` intact while visible so interactive
+    /// text selection hit-testing and queued events never dangle.
+    pub fn reclaimIdle(d: *Desktop) void {
+        if (d.c.renderer) |r| {
+            if (d.wave == null) {
+                r.trimIdle(120, true);
+                r.releaseIdleBackdrop();
+                d.c.cache.scroll_blit_valid = false;
+            }
+        }
+        d.work.timeline.markdown.trimStaleFlows(d.c.serial, 60);
+        platform.reclaimAllocatorMemory();
+    }
+
+    /// Reclaim recreatable GPU targets and CPU layout caches when the window is
+    /// minimized, occluded, hidden, or screen-locked.
+    pub fn reclaimBackground(d: *Desktop) void {
+        if (d.c.renderer) |r| r.reclaimBackground();
+        d.c.cache.scroll_blit_valid = false;
+        d.c.text.trimShapeCache();
+        d.work.timeline.markdown.clearFlowCache();
+        d.c.releaseFrameArenas();
+        platform.reclaimAllocatorMemory();
+    }
+
     pub fn frame(d: *Desktop, width: u32, height: u32, scale: f32, now: f64, present: bool) !draw.Mode {
         if (width == 0 or height == 0) return .unchanged;
         const c = d.c;
         const r = c.renderer;
         errdefer {
-            _ = c.input_arena.reset(.retain_capacity);
+            _ = c.input_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             c.events = .empty;
             c.copy_request = null;
             if (r) |renderer| if (renderer.cb != null) renderer.abandon();
@@ -1453,11 +1484,23 @@ pub const Desktop = struct {
         if (toast_count > 0) try w.toastOverlay(c, c.viewport, toast_buf[0..toast_count]);
         // A busy swapchain can defer presentation after paint has consumed a click.
         // Deliver this frame's intents once and retry only the presentation.
-        // Periodically reclaim stale offscreen clip masks and transient canvases
-        // without invalidating caller-owned textures (glyph atlases, wallpaper, avatars).
-        if (r) |renderer| if (c.serial % 300 == 0 and renderer.cb == null and d.wave == null) {
-            renderer.resources.sweepCanvases(600) catch {};
+        if (c.scene.scroll_blit != null) d.last_scroll_blit_at = now;
+        if (d.last_mem_trim_at == 0) d.last_mem_trim_at = now;
+        if (d.last_alloc_reclaim_at == 0) d.last_alloc_reclaim_at = now;
+        // Periodically reclaim stale offscreen clip masks, scroll-blit caches,
+        // and transient blur/upload buffers without invalidating caller-owned textures.
+        if (r) |renderer| if (renderer.cb == null and d.wave == null) {
+            if (c.serial % 120 == 0 or now - d.last_mem_trim_at >= 3.0) {
+                const scroll_idle = c.scene.scroll_blit == null and now - d.last_scroll_blit_at >= 2.5;
+                renderer.trimIdle(180, scroll_idle);
+                d.work.timeline.markdown.trimStaleFlows(c.serial, 180);
+                d.last_mem_trim_at = now;
+            }
         };
+        if (now - d.last_alloc_reclaim_at >= 15.0) {
+            platform.reclaimAllocatorMemory();
+            d.last_alloc_reclaim_at = now;
+        }
         const mode = try c.finishFrame(present);
         if (d.window) |wnd| {
             wnd.setBackgroundDark(c.palette.dark);

@@ -261,7 +261,7 @@ pub const Renderer = struct {
             return shown[0..n];
         }
     };
-    const Sample = struct { key: ?u64 = null, image: Image = .{} };
+    const Sample = struct { key: ?u64 = null, last_frame: u64 = 0, image: Image = .{} };
     samples: std.ArrayList(Sample) = .empty,
     backend: ext.VkBackend,
     shaders: pipes.Shaders,
@@ -309,6 +309,10 @@ pub const Renderer = struct {
             .resources = .{
                 .t = backend.target,
                 .max_dim = backend.props.limits.maxImageDimension2D,
+                .no_cdm = backend.no_cdm,
+                .host_copy = backend.host_copy,
+                .transition_layout = backend.extra.vkTransitionImageLayoutEXT,
+                .copy_memory_to_image = backend.extra.vkCopyMemoryToImageEXT,
             },
             .stats = stats,
             .current = stats,
@@ -333,7 +337,7 @@ pub const Renderer = struct {
         r.shaders.cache_dirty = false;
     }
     pub fn close(r: *Renderer) void {
-        r.backend.target.settle();
+        r.backend.settle();
         _ = r.backend.device.d.vkDeviceWaitIdle(r.backend.device.handle);
         for (r.samples.items) |*sample| sample.image.destroy(r.backend.device);
         r.samples.deinit(alloc);
@@ -363,6 +367,74 @@ pub const Renderer = struct {
         try r.samples.resize(alloc, count);
         @memset(r.samples.items[old..], .{});
     }
+    pub fn touchSample(r: *Renderer, index: usize) void {
+        if (index < r.samples.items.len) r.samples.items[index].last_frame = r.resources.frame;
+    }
+    pub fn hasScrollLayer(r: *const Renderer) bool {
+        return r.resources.hasScrollLayer();
+    }
+    pub fn hasBackdropImage(r: *const Renderer) bool {
+        return r.resources.backdrop_image.handle != null;
+    }
+    pub fn hasTransientMemory(r: *const Renderer) bool {
+        if (r.resources.hasTransientMemory()) return true;
+        if (r.resources.backdrop_image.handle != null) return true;
+        for (r.samples.items) |sample| {
+            if (sample.image.handle != null and r.resources.frame -| sample.last_frame > 30) return true;
+        }
+        return false;
+    }
+    /// Release the full-window frozen backdrop image when the UI goes idle.
+    /// `Scene.render` detects `!r.hasBackdropImage()` and re-captures cleanly on the next frame.
+    pub fn releaseIdleBackdrop(r: *Renderer) void {
+        if (r.cb != null or r.backend.target.recording) return;
+        if (r.resources.backdrop_image.handle == null) return;
+        const gpu_idle = r.backend.trim();
+        r.resources.releaseBackdropImage(gpu_idle) catch {};
+        r.valid_backdrop = false;
+    }
+    /// Reclaim idle transient GPU targets without stalling in-flight GPU work.
+    pub fn trimIdle(r: *Renderer, max_idle: u64, force_scratch: bool) void {
+        if (r.cb != null or r.backend.target.recording) return;
+        const gpu_idle = r.backend.trim();
+        const d = r.backend.device;
+        if (!r.valid_backdrop and r.resources.backdrop_image.handle != null) {
+            r.resources.releaseBackdropImage(gpu_idle) catch {};
+        }
+        for (r.samples.items) |*sample| {
+            if (sample.image.handle == null) continue;
+            if (r.resources.frame -| sample.last_frame > max_idle) {
+                sample.key = null;
+                if (gpu_idle) {
+                    sample.image.destroy(d);
+                } else {
+                    const retired = &r.resources.slot().retired_images;
+                    retired.append(alloc, sample.image) catch continue;
+                    sample.image = .{};
+                }
+            }
+        }
+        r.resources.trimTransient(max_idle, force_scratch, false, gpu_idle) catch {};
+    }
+    /// Reclaim all recreatable GPU surfaces when the window is hidden, minimized,
+    /// occluded, or screen-locked. Caller-owned `.texture` handles stay alive.
+    pub fn reclaimBackground(r: *Renderer) void {
+        if (r.cb != null or r.backend.target.recording) r.abandon();
+        r.present_deferred = false;
+        r.backend.settle();
+        _ = r.backend.trim();
+        const d = r.backend.device;
+        r.resources.backdrop_image.destroy(d);
+        r.resources.surfaceImage().destroy(d);
+        for (r.samples.items) |*sample| {
+            sample.image.destroy(d);
+            sample.key = null;
+        }
+        r.resources.trimTransient(0, true, true, true) catch {};
+        r.backend.destroySwapchain();
+        r.invalidate();
+        r.backend.target.stale = true;
+    }
     fn invalidate(r: *Renderer) void {
         for (r.samples.items) |*sample| sample.key = null;
         r.present_images = @splat(.{});
@@ -376,7 +448,8 @@ pub const Renderer = struct {
         if (r.measured) |idx| {
             const t = r.backend.target;
             const s = &t.slots[idx];
-            if (s.pending and t.device.d.vkWaitForFences(t.device.handle, 1, &s.fence, 1, if (wait) std.math.maxInt(u64) else 0) != vk.VK_SUCCESS) return 0;
+            const timeout: u64 = if (!wait) 0 else if (r.backend.has_window) 2 * std.time.ns_per_s else std.math.maxInt(u64);
+            if (s.pending and t.device.d.vkWaitForFences(t.device.handle, 1, &s.fence, 1, timeout) != vk.VK_SUCCESS) return 0;
             r.stats.gpu_ns = (r.backend.time(idx, wait) orelse return 0) + r.deferred_gpu_ns;
             r.deferred_gpu_ns = 0;
             r.measured = null;
@@ -399,7 +472,7 @@ pub const Renderer = struct {
     // next whole/miss reconstructs retained contents after an incomplete draw.
     pub fn abandon(r: *Renderer) void {
         r.invalidate();
-        r.backend.target.send() catch {};
+        r.backend.send() catch {};
         r.cb = null;
     }
 
@@ -724,13 +797,14 @@ pub const Renderer = struct {
 
     fn readBackdrop(r: *Renderer, target: *Image, bk: *const VkBackdrop) !void {
         const pair = &r.resources.backdrop;
-        if (canUseFusedDirect(bk)) {
-            try r.resources.fitFormat(&pair[0], bk.width, bk.height, res.rgba, res.storage_attachment);
+        r.resources.backdrop_frame = r.resources.frame;
+        if (!r.backend.no_cdm and canUseFusedDirect(bk)) {
+            try r.resources.fitFormat(&pair[0], bk.width, bk.height, res.rgba, r.resources.attachmentUsage());
             try r.fusedBlur(target, &pair[0], bk, VkScissor.full(bk.width, bk.height));
             return;
         }
         try r.resources.fitPair(pair, bk.width, bk.height, false);
-        if (canUseFusedBlur(bk)) {
+        if (!r.backend.no_cdm and canUseFusedBlur(bk)) {
             const full_bk = VkScissor.full(bk.width, bk.height);
             try r.downCompute(target, &pair[1], bk, full_bk);
             try r.fusedBlurHV(&pair[1], &pair[0], bk, full_bk);
@@ -759,16 +833,18 @@ pub const Renderer = struct {
         const im = try r.resources.resolve(input);
         if (bk.has_blur == 0) {
             try r.pass(im, out, bk.width, bk.height, &bk.down, try r.shaders.getPass(.down));
-        } else if (canUseFusedDirect(bk)) {
+        } else if (!r.backend.no_cdm and canUseFusedDirect(bk)) {
             try r.fusedBlur(im, out, bk, VkScissor.full(bk.width, bk.height));
-        } else if (canUseFusedBlur(bk)) {
+        } else if (!r.backend.no_cdm and canUseFusedBlur(bk)) {
             const tmp = &r.resources.blur_tmp;
+            r.resources.blur_tmp_frame = r.resources.frame;
             try r.resources.fitSingleStorage(&tmp[0], bk.width, bk.height, false);
             const full_bk = VkScissor.full(bk.width, bk.height);
             try r.downCompute(im, &tmp[0], bk, full_bk);
             try r.fusedBlurHV(&tmp[0], out, bk, full_bk);
         } else {
             const tmp = &r.resources.blur_tmp;
+            r.resources.blur_tmp_frame = r.resources.frame;
             try r.resources.fitPair(tmp, bk.width, bk.height, false);
             try r.pass(im, &tmp[0], bk.width, bk.height, &bk.down, try r.shaders.getPass(.down));
             try r.pass(&tmp[0], &tmp[1], bk.width, bk.height, &bk.blur_h, try r.shaders.getPass(.blur));
@@ -914,12 +990,16 @@ pub const Renderer = struct {
         // A small hover/animation update doesn't justify setting up a full-screen pipeline.
         var restore: []const VkScissor = &.{};
         if (foreground) {
-            for (areas) |box| {
-                if (box.large()) {
-                    restore = areas;
-                    break;
-                }
-            } else try r.copy(&r.resources.backdrop_image, im, areas);
+            if (r.backend.no_cdm) {
+                restore = areas;
+            } else {
+                for (areas) |box| {
+                    if (box.large()) {
+                        restore = areas;
+                        break;
+                    }
+                } else try r.copy(&r.resources.backdrop_image, im, areas);
+            }
         }
         try r.mainRendering(im, list, scene, render_area, clear, restore, if (direct_occluder) |o| o.core else null);
         var rendering_active = true;
@@ -956,24 +1036,30 @@ pub const Renderer = struct {
                     d.vkCmdEndRendering(r.cb);
                     rendering_active = false;
                     if (sample) |slot| {
-                        try r.resources.fitFormat(&slot.image, bk.width, bk.height, res.rgba, res.storage_retained);
+                        slot.last_frame = r.resources.frame;
+                        try r.resources.fitFormat(&slot.image, bk.width, bk.height, res.rgba, r.resources.sampleUsage());
                         if (b.flags & uniform_sample != 0) {
-                            try res.move(r.backend.target, &slot.image, res.dst);
-                            d.vkCmdClearColorImage(r.cb, slot.image.handle, res.dst, &.{ .float32 = @bitCast(b.shader_textures[2..4].*) }, 1, &res.range);
+                            // Clear via render pass instead of vkCmdClearColorImage so Apple Silicon
+                            // never spawns an MTLBlitCommandEncoder / AGX CDM context.
+                            try res.move(r.backend.target, &slot.image, res.color);
+                            r.rendering(&slot.image, VkScissor.full(bk.width, bk.height), vk.VK_ATTACHMENT_LOAD_OP_CLEAR, @bitCast(b.shader_textures[2..4].*));
+                            d.vkCmdEndRendering(r.cb);
                             try res.move(r.backend.target, &slot.image, res.read);
                         } else if (bk.has_blur == 0) {
                             try r.pass(im, &slot.image, bk.width, bk.height, &bk.down, try r.shaders.getPass(.down));
-                        } else if (canUseFusedDirect(bk)) {
+                        } else if (!r.backend.no_cdm and canUseFusedDirect(bk)) {
                             const region = sampleRegion(bk, b);
                             try r.fusedBlur(im, &slot.image, bk, region.output);
-                        } else if (canUseFusedBlur(bk)) {
+                        } else if (!r.backend.no_cdm and canUseFusedBlur(bk)) {
                             const pair = &r.resources.backdrop;
+                            r.resources.backdrop_frame = r.resources.frame;
                             try r.resources.fitSingleStorage(&pair[0], bk.width, bk.height, true);
                             const region = sampleRegion(bk, b);
                             try r.downCompute(im, &pair[0], bk, region.down);
                             try r.fusedBlurHV(&pair[0], &slot.image, bk, region.output);
                         } else {
                             const pair = &r.resources.backdrop;
+                            r.resources.backdrop_frame = r.resources.frame;
                             try r.resources.fitPair(pair, bk.width, bk.height, true);
                             const region = sampleRegion(bk, b);
                             try r.passRegion(im, &pair[0], region.down, &bk.down, try r.shaders.getPass(.down));
@@ -1143,17 +1229,37 @@ pub const Renderer = struct {
         const copy_h: u32 = height - shift;
         const src_y: i32 = if (dy_px > 0) 0 else @intCast(shift);
         const dst_y: i32 = if (dy_px > 0) @intCast(shift) else 0;
-        try res.move(t, prev_im, res.src);
-        try res.move(t, cur_im, res.dst);
-        const region = vk.VkImageCopy{
-            .srcSubresource = res.layers,
-            .srcOffset = .{ .x = 0, .y = src_y, .z = 0 },
-            .dstSubresource = res.layers,
-            .dstOffset = .{ .x = 0, .y = dst_y, .z = 0 },
-            .extent = .{ .width = width, .height = copy_h, .depth = 1 },
-        };
-        r.backend.device.d.vkCmdCopyImage(r.cb, prev_im.handle, res.src, cur_im.handle, res.dst, 1, &region);
-        try res.move(t, prev_im, res.read);
+        if (r.backend.no_cdm) {
+            const p = VkPass{
+                .origin = .{ 0, -dy_px },
+                .limit = .{ @intCast(width - 1), @intCast(height - 1) },
+                .shift = .{ 0, 0 },
+                .dir = .{ 0, 0 },
+                .down = 1,
+                .radius = 0,
+                .sigma = 0,
+                .mode = 0,
+            };
+            const dst_area = VkScissor{
+                .left = 0,
+                .top = dst_y,
+                .right = @intCast(width),
+                .bottom = dst_y + @as(i32, @intCast(copy_h)),
+            };
+            try r.passRegion(prev_im, cur_im, dst_area, &p, try r.shaders.getPass(.scroll_copy));
+        } else {
+            try res.move(t, prev_im, res.src);
+            try res.move(t, cur_im, res.dst);
+            const region = vk.VkImageCopy{
+                .srcSubresource = res.layers,
+                .srcOffset = .{ .x = 0, .y = src_y, .z = 0 },
+                .dstSubresource = res.layers,
+                .dstOffset = .{ .x = 0, .y = dst_y, .z = 0 },
+                .extent = .{ .width = width, .height = copy_h, .depth = 1 },
+            };
+            r.backend.device.d.vkCmdCopyImage(r.cb, prev_im.handle, res.src, cur_im.handle, res.dst, 1, &region);
+            try res.move(t, prev_im, res.read);
+        }
         if (list) |l| {
             if (strip_areas.len > 0) {
                 try r.drawBuilt(cur_im, l, strip_areas, .clear_areas, false);
@@ -1197,8 +1303,52 @@ pub const Renderer = struct {
         }
         return result.items;
     }
+    fn blitBoxes(r: *Renderer, from: *Image, to: *Image, boxes: []const VkScissor) !void {
+        const visible = VkScissor.full(@min(from.width, to.width), @min(from.height, to.height));
+        const render_area = VkScissor.enclosing(boxes, visible);
+        if (render_area.empty()) return;
+        const d = &r.backend.device.d;
+        const blit = try r.shaders.getPass(.blit);
+        try res.move(r.backend.target, from, res.read);
+        const desc = try r.passSet(from.view);
+        try res.move(r.backend.target, to, res.color);
+        const full_replace = boxes.len == 1 and std.meta.eql(boxes[0].intersect(visible), render_area);
+        r.rendering(to, render_area, if (full_replace) vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE else vk.VK_ATTACHMENT_LOAD_OP_LOAD, @splat(0));
+        d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, blit);
+        r.bind(r.shaders.pass_layout, 0, desc);
+        for (boxes) |box| {
+            const clipped = box.intersect(visible);
+            if (clipped.empty()) continue;
+            d.vkCmdSetScissor(r.cb, 0, 1, &clipped.rect());
+            d.vkCmdDraw(r.cb, 4, 1, 0, 0);
+            r.current.draw_calls += 1;
+        }
+        d.vkCmdEndRendering(r.cb);
+    }
+
+    fn blitPresent(r: *Renderer, from: *Image, to: *Image) !void {
+        const d = &r.backend.device.d;
+        const blit = try r.shaders.getPass(.blit);
+        try res.move(r.backend.target, from, res.read);
+        const desc = try r.passSet(from.view);
+        res.moveSwapchainToColor(r.cb, r.backend.device, to);
+        const full_to = VkScissor.full(to.width, to.height);
+        const copy_box = VkScissor.full(@min(from.width, to.width), @min(from.height, to.height));
+        const exact = copy_box.right == full_to.right and copy_box.bottom == full_to.bottom;
+        r.rendering(to, full_to, if (exact) vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE else vk.VK_ATTACHMENT_LOAD_OP_CLEAR, .{ 0, 0, 0, 1 });
+        if (!copy_box.empty()) {
+            d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, blit);
+            r.bind(r.shaders.pass_layout, 0, desc);
+            d.vkCmdSetScissor(r.cb, 0, 1, &copy_box.rect());
+            d.vkCmdDraw(r.cb, 4, 1, 0, 0);
+        }
+        d.vkCmdEndRendering(r.cb);
+        try res.move(r.backend.target, to, vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
+
     fn copy(r: *Renderer, from: *Image, to: *Image, boxes: []const VkScissor) !void {
         if (boxes.len == 0) return;
+        if (r.backend.no_cdm) return r.blitBoxes(from, to, boxes);
         try r.copy_regions.resize(alloc, boxes.len);
         try res.move(r.backend.target, from, res.src);
         try res.move(r.backend.target, to, res.dst);
@@ -1223,10 +1373,33 @@ pub const Renderer = struct {
         const t = r.backend.target;
         if (acquired == .rebuilt) r.present_images = @splat(.{});
         const index = t.current orelse return error.AcquireFailed;
+        if (r.backend.no_cdm) {
+            r.present_images = @splat(.{});
+            const im = &t.frames[index];
+            if (im.view == null) {
+                var target_view: vk.VkImageView = null;
+                try ext.check(r.backend.device.d.vkCreateImageView(r.backend.device.handle, &.{
+                    .sType = vk.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                    .image = im.handle,
+                    .viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
+                    .format = res.bgra,
+                    .subresourceRange = res.range,
+                }, null, &target_view));
+                im.view = target_view;
+            }
+            try r.blitPresent(r.resources.surfaceImage(), im);
+            return r.backend.presentCopied(&.{});
+        }
         // macOS MoltenVK CAMetalLayer drawables are non-retained across present;
         // always blit the full retained offscreen canvas to prevent black/stale regions.
         if (builtin.os.tag == .macos or index >= r.present_images.len or t.tapping or t.exports.len != 0) {
             r.present_images = @splat(.{});
+            if (r.backend.owned_wsi) {
+                const im = &t.frames[index];
+                try r.copy(r.resources.surfaceImage(), im, &.{VkScissor.full(@min(r.resources.surfaceImage().width, im.width), @min(r.resources.surfaceImage().height, im.height))});
+                try res.move(t, im, vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                return r.backend.presentCopied(&.{});
+            }
             t.whole = true;
             return t.present();
         }
@@ -1266,6 +1439,7 @@ pub const Renderer = struct {
     // Rebuild just those pixels before the next suffix-only restore.
     pub fn repairBackdrop(r: *Renderer, prefix: *const VkDrawList, boxes: []const VkScissor) !void {
         if (r.cb == null) return error.NoFrame;
+        r.resources.backdrop_image_frame = r.resources.frame;
         const areas = try r.dirty(boxes, VkScissor.full(prefix.width, prefix.height));
         try r.drawBuilt(&r.resources.backdrop_image, prefix, areas, .clear_areas, false);
     }
@@ -1350,12 +1524,12 @@ pub const Renderer = struct {
         if (r.cb == null) return error.NoFrame;
         errdefer if (r.cb != null) r.abandon();
         const t = r.backend.target;
-        if (present and r.backend.canvas == null) return error.NoWindow;
+        if (present and !r.backend.has_window) return error.NoWindow;
         const full = [1]VkScissor{VkScissor.full(t.width, t.height)};
         const areas: []const VkScissor = if (mode == 1 or mode == 3) try r.dirty(boxes, full[0]) else &full;
         const surface_image = r.resources.surfaceImage();
         const backdrop_image = &r.resources.backdrop_image;
-        const early = direct and present and !t.stale and t.swapchain != null and !t.tapping and t.exports.len == 0 and
+        const early = direct and present and !r.backend.no_cdm and !t.stale and t.swapchain != null and !t.tapping and t.exports.len == 0 and
             ((mode == 3 and suffix != null and suffix.?.batch_count != 0) or
                 (mode == 1 and prefix != null and prefix.?.batch_count != 0 and prefix.?.backdrop_count == 0));
         const window = if (early) try r.backend.acquire() else null;
@@ -1376,8 +1550,9 @@ pub const Renderer = struct {
                 r.valid_backdrop = false;
             },
             2, 3 => {
+                r.resources.backdrop_image_frame = r.resources.frame;
                 if (mode == 2) {
-                    try r.resources.fit(backdrop_image, t.width, t.height, res.retained);
+                    try r.resources.fit(backdrop_image, t.width, t.height, r.resources.retainedUsage());
                     try r.drawBuilt(backdrop_image, prefix orelse return error.MissingList, areas, .clear_whole, false);
                 } else {
                     if (!r.valid_backdrop) return error.MissingBackdrop;
@@ -1409,7 +1584,7 @@ pub const Renderer = struct {
             try r.presentCanvas(acquired);
             r.present_whole = false;
         } else {
-            try t.send();
+            try r.backend.send();
             r.present_whole = true;
         }
         r.cb = null;
@@ -1474,7 +1649,7 @@ pub const Renderer = struct {
             .dstAccessMask = vk.VK_ACCESS_HOST_READ_BIT,
         };
         t.device.d.vkCmdPipelineBarrier(cb, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, null, 0, null);
-        try t.send();
+        try r.backend.send();
         try ext.check(t.device.d.vkWaitForFences(t.device.handle, 1, &t.slots[t.slot].fence, 1, std.math.maxInt(u64)));
         for (0..t.height) |y| @memcpy(out[y * stride ..][0..row], buffer.bytes[y * row ..][0..row]);
         buffer.destroy(t.device);

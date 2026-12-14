@@ -296,8 +296,8 @@ fn renderParagraph(c: *C, runs: []const ui.text.InlineSpan, area: Rect, top: f32
     if (runs.len == 0) return 0;
     var paragraph = try c.text.shapeInline(runs);
     defer paragraph.deinit();
-    const stops = paragraph.data.stops.items;
-    const cells = paragraph.data.cells.items;
+    const stops = paragraph.data.stops;
+    const cells = paragraph.data.cells;
     var first: usize = 0;
     var run_index: usize = 0;
     var run_start: usize = 0;

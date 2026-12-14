@@ -142,17 +142,21 @@ pub const Engine = struct {
     fonts: *catalog.Catalog,
     faces: *std.ArrayList(catalog.Face),
     coverage: std.AutoHashMapUnmanaged(Coverage, u16) = .empty,
-    shapes: [512][4]?*ShapeData = @splat(@splat(null)),
+    shapes: [256][4]?*ShapeData = @splat(@splat(null)),
     shape_clock: u64 = 0,
-    layouts: [64][4]?*CachedLayout = @splat(@splat(null)),
+    layouts: [32][4]?*CachedLayout = @splat(@splat(null)),
     layout_clock: u64 = 0,
     buffer: *hb.hb_buffer_t,
     inline_bytes: std.ArrayList(u8) = .empty,
     inline_styles: std.ArrayList(Style) = .empty,
+    scratch_levels: std.ArrayList(u8) = .empty,
+    scratch_stops: std.ArrayList(Stop) = .empty,
+    scratch_cells: std.ArrayList(Cell) = .empty,
+    scratch_runs: std.ArrayList(Run) = .empty,
     cache: std.AutoHashMapUnmanaged(Key, Glyph) = .empty,
     mask_scratch: std.ArrayList(u8) = .empty,
     mask: Atlas = .{ .bpp = 1 },
-    color: Atlas = .{ .bpp = 4 },
+    color: Atlas = .{ .width = 512, .height = 512, .bpp = 4 },
     version: u64 = 0,
     preferred_sans: ?u16 = null,
     preferred_mono: ?u16 = null,
@@ -182,6 +186,10 @@ pub const Engine = struct {
         };
         e.inline_bytes.clearAndFree(e.a);
         e.inline_styles.clearAndFree(e.a);
+        e.scratch_levels.clearAndFree(e.a);
+        e.scratch_stops.clearAndFree(e.a);
+        e.scratch_cells.clearAndFree(e.a);
+        e.scratch_runs.clearAndFree(e.a);
         for (&e.shapes) |*bucket| for (bucket) |*slot| {
             if (slot.*) |data| data.release();
             slot.* = null;
@@ -473,16 +481,13 @@ pub const Engine = struct {
             if (clean_styles.len > 0) clean_styles[clean_styles.len - 1].end = clean_buf.items.len;
             return e.shaped(clean_buf.items, clean_styles, null);
         };
-        const data = try e.a.create(ShapeData);
-        data.* = .{ .a = e.a, .arena = .init(e.a), .hash = h, .used = e.shape_clock, .prefs = prefs, .context_levels = levels != null };
-        errdefer data.release();
-        const a = data.arena.allocator();
-        data.text = try a.dupe(u8, bytes);
-        data.styles = try a.dupe(Style, styles);
-        data.levels = try a.alloc(u8, bytes.len);
-        if (levels) |lev| @memcpy(data.levels, lev) else _ = unicode.bidi.levels(bytes, null, data.levels);
-        var runs: std.ArrayList(Run) = .empty;
-        defer runs.deinit(e.a);
+        e.scratch_levels.clearRetainingCapacity();
+        e.scratch_stops.clearRetainingCapacity();
+        e.scratch_cells.clearRetainingCapacity();
+        e.scratch_runs.clearRetainingCapacity();
+        try e.scratch_levels.resize(e.a, bytes.len);
+        const scratch_levels = e.scratch_levels.items;
+        if (levels) |lev| @memcpy(scratch_levels, lev) else _ = unicode.bidi.levels(bytes, null, scratch_levels);
         var style_idx: usize = 0;
         var next_break = unicode.line.next(bytes, 0).end;
         var at: usize = 0;
@@ -490,8 +495,8 @@ pub const Engine = struct {
             while (at >= styles[style_idx].end) style_idx += 1;
             const style = styles[style_idx];
             const span_start = if (style_idx == 0) 0 else styles[style_idx - 1].end;
-            if (style.break_before and at == span_start and data.stops.items.len > 0) {
-                data.stops.items[data.stops.items.len - 1].legal = true;
+            if (style.break_before and at == span_start and e.scratch_stops.items.len > 0) {
+                e.scratch_stops.items[e.scratch_stops.items.len - 1].legal = true;
             }
             const cp = scalar(cluster);
             var key = e.choose(cp, style.spec);
@@ -507,19 +512,19 @@ pub const Engine = struct {
                 }
             }
             var script = hb.hb_unicode_script(hb.hb_unicode_funcs_get_default(), cp);
-            const level = data.levels[at];
-            const prev = runs.getLastOrNull();
+            const level = scratch_levels[at];
+            const prev = e.scratch_runs.getLastOrNull();
             if (weakScript(script) and prev != null and prev.?.style.placeholder_advance == 0) script = prev.?.script;
             if (prev == null or prev.?.style.placeholder_advance != 0 or style.placeholder_advance != 0 or
                 prev.?.key.face != key.face or prev.?.level != level or
                 (!weakScript(prev.?.script) and prev.?.script != script) or
                 !std.meta.eql(prev.?.style.spec, style.spec))
             {
-                try runs.append(e.a, .{ .key = key, .level = level, .script = script, .first = data.stops.items.len, .end = 0, .style = style });
+                try e.scratch_runs.append(e.a, .{ .key = key, .level = level, .script = script, .first = e.scratch_stops.items.len, .end = 0, .style = style });
             }
-            const run = &runs.items[runs.items.len - 1];
+            const run = &e.scratch_runs.items[e.scratch_runs.items.len - 1];
             if (weakScript(run.script)) run.script = script;
-            run.end = data.stops.items.len + 1;
+            run.end = e.scratch_stops.items.len + 1;
             const end = at + cluster.len;
             while (next_break < end) next_break = unicode.line.next(bytes, next_break).end;
             const legal = if (style.no_break)
@@ -533,25 +538,44 @@ pub const Engine = struct {
                     true)
             else
                 end == next_break;
-            try data.stops.append(a, .{ .from = at, .to = end, .rtl = level & 1 != 0, .legal = legal });
+            try e.scratch_stops.append(e.a, .{ .from = at, .to = end, .rtl = level & 1 != 0, .legal = legal });
             at = end;
         }
-        reorder(runs.items);
+        reorder(e.scratch_runs.items);
+        var metrics = ShapeMetrics{};
         // Start with the paragraph font even if every glyph needs a
         // fallback. A Chinese-only line and a mixed line share the baseline.
-        if (runs.items.len == 0 or builtin.os.tag == .windows)
-            try e.fontMetrics(data, e.choose('M', styles[0].spec));
-        for (runs.items) |run| try e.shapeSegment(data, run);
-        data.line_height = @max(data.line_height, data.ascent + data.descent);
+        if (e.scratch_runs.items.len == 0 or builtin.os.tag == .windows)
+            try e.fontMetrics(&metrics, e.choose('M', styles[0].spec));
+        for (e.scratch_runs.items) |run| try e.shapeSegment(&metrics, bytes, styles, run);
+        metrics.line_height = @max(metrics.line_height, metrics.ascent + metrics.descent);
+        const data = try packShapeData(e.a, .{
+            .hash = h,
+            .used = e.shape_clock,
+            .prefs = prefs,
+            .context_levels = levels != null,
+            .metrics = metrics,
+            .text = bytes,
+            .styles = styles,
+            .levels = scratch_levels,
+            .cells = e.scratch_cells.items,
+            .stops = e.scratch_stops.items,
+        });
         // Bound retained shape memory while avoiding thrashing across long timelines.
-        if (data.arena.queryCapacity() <= 64 * 1024) {
+        if (data.backing.len <= 64 * 1024) {
             if (replace.*) |old| old.release();
             replace.* = data;
             return data.retain();
         }
         return data.line();
     }
-    fn fontMetrics(e: *Engine, d: *ShapeData, key: Key) !void {
+    const ShapeMetrics = struct {
+        width: f32 = 0,
+        ascent: f32 = 0,
+        descent: f32 = 0,
+        line_height: f32 = 0,
+    };
+    fn fontMetrics(e: *Engine, d: *ShapeMetrics, key: Key) !void {
         if (builtin.os.tag == .windows) if (e.faces.items[key.face].native) |native| {
             const m = native.metrics;
             const unit = num(key.size_64) / (64 * num(m.designUnitsPerEm));
@@ -567,13 +591,13 @@ pub const Engine = struct {
         d.descent = @max(d.descent, -num(m.descender) * scale / 64);
         d.line_height = @max(d.line_height, num(m.height) * scale / 64);
     }
-    fn shapeSegment(e: *Engine, d: *ShapeData, r: Run) !void {
+    fn shapeSegment(e: *Engine, d: *ShapeMetrics, text_bytes: []const u8, styles: []const Style, r: Run) !void {
         if (r.style.placeholder_advance > 0) {
             try e.fontMetrics(d, e.choose('M', r.style.spec));
-            const stops = d.stops.items[r.first..r.end];
+            const stops = e.scratch_stops.items[r.first..r.end];
             const from = stops[0].from;
             const end = stops[stops.len - 1].to;
-            const first = d.cells.items.len;
+            const first = e.scratch_cells.items.len;
             const g = Glyph{
                 .face_idx = 0,
                 .glyph_id = 0,
@@ -583,10 +607,10 @@ pub const Engine = struct {
                 .scale = 1,
                 .is_color = false,
             };
-            try d.cells.append(d.arena.allocator(), .{
+            try e.scratch_cells.append(e.a, .{
                 .start = from,
                 .end = end,
-                .cp = scalar(d.text[from..]),
+                .cp = scalar(text_bytes[from..]),
                 .g = g,
                 .x = d.width,
                 .color = r.style.color,
@@ -601,7 +625,7 @@ pub const Engine = struct {
             return;
         }
         try e.fontMetrics(d, r.key);
-        const stops = d.stops.items[r.first..r.end];
+        const stops = e.scratch_stops.items[r.first..r.end];
         const from = stops[0].from;
         const end = stops[stops.len - 1].to;
         const font = e.faces.items[r.key.face].hb_font;
@@ -620,7 +644,7 @@ pub const Engine = struct {
         hb.hb_font_set_scale(font, scale, scale);
         const buf = e.buffer;
         hb.hb_buffer_clear_contents(buf);
-        hb.hb_buffer_add_utf8(buf, d.text.ptr, @intCast(d.text.len), @intCast(from), @intCast(end - from));
+        hb.hb_buffer_add_utf8(buf, text_bytes.ptr, @intCast(text_bytes.len), @intCast(from), @intCast(end - from));
         // Preserve the surrounding segment context from add_utf8 while using
         // Unicode 17 extended graphemes as the smallest possible cluster.
         var input_count: c_uint = 0;
@@ -654,8 +678,8 @@ pub const Engine = struct {
             while (j < count and infos[j].cluster == cluster) j += 1;
             const limit = if (rtl) upper else if (j < count) infos[j].cluster else end;
             upper = cluster;
-            const ink = d.colorAt(cluster);
-            const first = d.cells.items.len;
+            const ink = styleColorAt(styles, cluster);
+            const first = e.scratch_cells.items.len;
             const x = d.width;
             for (i..j) |n| {
                 var key = r.key;
@@ -669,7 +693,7 @@ pub const Engine = struct {
                 g.advance = if (fixed_hinted and hb_adv > 0 and g.advance > 0) g.advance else hb_adv;
                 g.bearing[0] += offset;
                 g.bearing[1] += num(pos[n].y_offset) * unit;
-                try d.cells.append(d.arena.allocator(), .{ .start = cluster, .end = limit, .cp = scalar(d.text[cluster..]), .g = g, .x = d.width, .color = ink });
+                try e.scratch_cells.append(e.a, .{ .start = cluster, .end = limit, .cp = scalar(text_bytes[cluster..]), .g = g, .x = d.width, .color = ink });
                 d.width += g.advance;
             }
             const lo = stopAt(stops, cluster);
@@ -691,7 +715,7 @@ pub const Engine = struct {
                     num(n + 1) / num(group.len);
                 const stop = &group[if (rtl) group.len - 1 - n else n];
                 stop.first = first;
-                stop.last = d.cells.items.len - 1;
+                stop.last = e.scratch_cells.items.len - 1;
                 stop.left = left;
                 stop.right = right;
                 left = right;
@@ -762,7 +786,7 @@ pub const Engine = struct {
             }
             var para = try e.shapeSingleLine(bytes[start..end], spec);
             defer para.deinit();
-            const stops = para.data.stops.items;
+            const stops = para.data.stops;
             var first: usize = 0;
             while (true) {
                 var last = stops.len;
@@ -771,7 +795,7 @@ pub const Engine = struct {
                 if (truncated) {
                     var dot = try e.shapeSingleLine("…", spec);
                     defer dot.deinit();
-                    if (dot.width <= limit and dot.data.cells.items.len != 0) dots = dot.data.cells.items[0].g;
+                    if (dot.width <= limit and dot.data.cells.len != 0) dots = dot.data.cells[0].g;
                 }
                 const available = limit - if (dots) |g| g.advance else 0;
                 if ((wrap != .none or truncated) and para.width > available)
@@ -850,7 +874,7 @@ pub const Engine = struct {
             const para_styles = try sliceStyles(ta, styles, start, end, base_spec);
             var para = try e.shaped(bytes[start..end], para_styles, null);
             defer para.deinit();
-            const stops = para.data.stops.items;
+            const stops = para.data.stops;
             var first: usize = 0;
             while (true) {
                 var last = stops.len;
@@ -1066,34 +1090,88 @@ fn hardBreak(cp: u21) bool {
         else => false,
     };
 }
+const shape_align = @max(@alignOf(Style), @max(@alignOf(Cell), @alignOf(Stop)));
+
+fn styleColorAt(styles: []const Style, byte: usize) ?scene.Vec4 {
+    var lo: usize = 0;
+    var hi = styles.len - 1;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (byte < styles[mid].end) hi = mid else lo = mid + 1;
+    }
+    return styles[lo].color;
+}
+
+const PackShapeInput = struct {
+    hash: u64,
+    used: u64,
+    prefs: [2]u16,
+    context_levels: bool,
+    metrics: Engine.ShapeMetrics,
+    text: []const u8,
+    styles: []const Style,
+    levels: []const u8,
+    cells: []const Cell,
+    stops: []const Stop,
+};
+
+fn packShapeData(a: A, in: PackShapeInput) !*ShapeData {
+    const style_off: usize = 0;
+    const cell_off = std.mem.alignForward(usize, style_off + in.styles.len * @sizeOf(Style), @alignOf(Cell));
+    const stop_off = std.mem.alignForward(usize, cell_off + in.cells.len * @sizeOf(Cell), @alignOf(Stop));
+    const text_off = stop_off + in.stops.len * @sizeOf(Stop);
+    const level_off = text_off + in.text.len;
+    const total = level_off + in.levels.len;
+    const backing: []align(shape_align) u8 = if (total > 0) try a.alignedAlloc(u8, .fromByteUnits(shape_align), total) else &.{};
+    errdefer if (backing.len > 0) a.free(backing);
+    const data = try a.create(ShapeData);
+    const styles_dst: []Style = if (in.styles.len > 0) @as([*]Style, @ptrCast(@alignCast(backing.ptr + style_off)))[0..in.styles.len] else &.{};
+    const cells_dst: []Cell = if (in.cells.len > 0) @as([*]Cell, @ptrCast(@alignCast(backing.ptr + cell_off)))[0..in.cells.len] else &.{};
+    const stops_dst: []Stop = if (in.stops.len > 0) @as([*]Stop, @ptrCast(@alignCast(backing.ptr + stop_off)))[0..in.stops.len] else &.{};
+    const text_dst: []u8 = if (in.text.len > 0) backing[text_off..][0..in.text.len] else &.{};
+    const levels_dst: []u8 = if (in.levels.len > 0) backing[level_off..][0..in.levels.len] else &.{};
+    if (in.styles.len > 0) @memcpy(styles_dst, in.styles);
+    if (in.cells.len > 0) @memcpy(cells_dst, in.cells);
+    if (in.stops.len > 0) @memcpy(stops_dst, in.stops);
+    if (in.text.len > 0) @memcpy(text_dst, in.text);
+    if (in.levels.len > 0) @memcpy(levels_dst, in.levels);
+    data.* = .{
+        .a = a,
+        .backing = backing,
+        .hash = in.hash,
+        .used = in.used,
+        .text = text_dst,
+        .styles = styles_dst,
+        .levels = levels_dst,
+        .context_levels = in.context_levels,
+        .prefs = in.prefs,
+        .width = in.metrics.width,
+        .ascent = in.metrics.ascent,
+        .descent = in.metrics.descent,
+        .line_height = in.metrics.line_height,
+        .cells = cells_dst,
+        .stops = stops_dst,
+    };
+    return data;
+}
+
 const ShapeData = struct {
     a: A,
-    arena: std.heap.ArenaAllocator,
+    backing: []align(shape_align) u8 = &.{},
     refs: usize = 1,
     hash: u64 = 0,
     used: u64 = 0,
     text: []const u8 = "",
     styles: []const Style = &.{},
-    levels: []u8 = &.{},
+    levels: []const u8 = &.{},
     context_levels: bool,
     prefs: [2]u16,
     width: f32 = 0,
     ascent: f32 = 0,
     descent: f32 = 0,
     line_height: f32 = 0,
-    cells: std.ArrayList(Cell) = .empty,
-    stops: std.ArrayList(Stop) = .empty,
-    // Color changes alone preserve kerning. A glyph spanning two colors takes
-    // the color of its first logical grapheme, including OpenType ligatures.
-    fn colorAt(d: *const ShapeData, byte: usize) ?scene.Vec4 {
-        var lo: usize = 0;
-        var hi = d.styles.len - 1;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (byte < d.styles[mid].end) hi = mid else lo = mid + 1;
-        }
-        return d.styles[lo].color;
-    }
+    cells: []Cell = &.{},
+    stops: []Stop = &.{},
     fn line(d: *ShapeData) ShapedLine {
         return .{ .data = d, .width = d.width, .ascent = d.ascent, .descent = d.descent, .line_height = d.line_height };
     }
@@ -1104,7 +1182,7 @@ const ShapeData = struct {
     fn release(d: *ShapeData) void {
         d.refs -= 1;
         if (d.refs == 0) {
-            d.arena.deinit();
+            if (d.backing.len > 0) d.a.free(d.backing);
             d.a.destroy(d);
         }
     }
@@ -1125,18 +1203,18 @@ pub const ShapedLine = struct {
     }
     pub fn emit(l: ShapedLine, s: *scene.Scene, x: f32, baseline: f32, color: scene.Vec4) !void {
         // Masks already encode the fractional positions relative to the run.
-        for (l.data.cells.items) |c| try emitGlyph(s, c.g, @round(x) + c.x, @round(baseline), c.color orelse color);
+        for (l.data.cells) |c| try emitGlyph(s, c.g, @round(x) + c.x, @round(baseline), c.color orelse color);
     }
     pub fn byteOffsetAtX(l: ShapedLine, x: f32) usize {
-        return offsetAt(l.data.stops.items, l.data.cells.items, x, 0);
+        return offsetAt(l.data.stops, l.data.cells, x, 0);
     }
     pub fn xForByteOffset(l: ShapedLine, off: usize) f32 {
-        return xAt(l.data.stops.items, l.data.cells.items, off);
+        return xAt(l.data.stops, l.data.cells, off);
     }
     pub fn selectionRects(l: ShapedLine, a: A, start: usize, end: usize) ![]scene.Rect {
         var rects: std.ArrayList(scene.Rect) = .empty;
         errdefer rects.deinit(a);
-        try appendRects(&rects, a, l.data.stops.items, l.data.cells.items, start, end, 0, l.line_height);
+        try appendRects(&rects, a, l.data.stops, l.data.cells, start, end, 0, l.line_height);
         return rects.toOwnedSlice(a);
     }
 };
@@ -1147,7 +1225,7 @@ fn closing(cp: u21) bool {
     };
 }
 fn previousBreak(para: ShapedLine, first: usize, last: usize, wrap: Wrap, trunc: bool) usize {
-    const stops = para.data.stops.items;
+    const stops = para.data.stops;
     var i = last - 1;
     if (trunc) return i;
     if (wrap == .word) {
@@ -1162,20 +1240,20 @@ fn wrapEnd(para: ShapedLine, first: usize, limit: f32, wrap: Wrap, trunc: bool) 
     var i = first;
     var legal = first;
     var width: f32 = 0;
-    while (i < d.stops.items.len) {
-        const stop = d.stops.items[i];
-        const edges = stop.bounds(d.cells.items);
+    while (i < d.stops.len) {
+        const stop = d.stops[i];
+        const edges = stop.bounds(d.cells);
         width += edges[1] - edges[0];
         if (width > limit) break;
         i += 1;
         if (stop.legal) legal = i;
     }
-    if (trunc or i == d.stops.items.len) return i;
+    if (trunc or i == d.stops.len) return i;
     if (wrap == .word and legal > first) return legal;
     i = @max(first + 1, i);
     // An oversized word can split at a grapheme. Keep closing punctuation
     // with its preceding grapheme even if that pair is wider than the viewport.
-    while (i < d.stops.items.len and closing(scalar(d.text[d.stops.items[i].from..]))) i += 1;
+    while (i < d.stops.len and closing(scalar(d.text[d.stops[i].from..]))) i += 1;
     return i;
 }
 pub const Line = struct {
@@ -1258,15 +1336,15 @@ pub const Layout = struct {
         const d = shaped.data;
         const first = l.cells.items.len;
         const stop_first = l.stops.items.len;
-        try l.cells.ensureUnusedCapacity(l.a, d.cells.items.len);
-        try l.stops.ensureUnusedCapacity(l.a, d.stops.items.len);
-        for (d.cells.items) |cell| {
+        try l.cells.ensureUnusedCapacity(l.a, d.cells.len);
+        try l.stops.ensureUnusedCapacity(l.a, d.stops.len);
+        for (d.cells) |cell| {
             var c = cell;
             c.start += from;
             c.end += from;
             l.cells.appendAssumeCapacity(c);
         }
-        for (d.stops.items) |stop| {
+        for (d.stops) |stop| {
             var s = stop;
             s.from += from;
             s.to += from;
@@ -1416,7 +1494,7 @@ test "Windows natural metrics keep fractional code advances and primary line met
         const scaled = try e.measure(code, .{ .px = spec.px * zoom, .mono = true }, 0);
         try t.expectApproxEqAbs(line.width * zoom, scaled.width, 0.001);
     }
-    for (line.data.cells.items, 0..) |part, i| try t.expectApproxEqAbs(advance * num(i), part.x, 0.001);
+    for (line.data.cells, 0..) |part, i| try t.expectApproxEqAbs(advance * num(i), part.x, 0.001);
 
     const text = FontSpec{ .px = 14 };
     const chinese = try e.measure("正在运行", text, 0);
@@ -1521,7 +1599,7 @@ test "OpenType kerning, tabular figures and ligature grapheme carets survive cac
     defer fi.deinit();
     var separate = try e.shapeSingleLine("fi", .{ .px = spec.px, .liga = false });
     defer separate.deinit();
-    try std.testing.expect(fi.data.cells.items.len < separate.data.cells.items.len);
+    try std.testing.expect(fi.data.cells.len < separate.data.cells.len);
     var same = try e.shapeSingleLine("fi", spec);
     defer same.deinit();
     try std.testing.expect(same.data == fi.data);
@@ -1675,7 +1753,7 @@ test "small proportional labels preserve shaped letter and digit spacing at frac
             defer out.deinit();
             try line.emit(&out, 10.49, 30, .{ 1, 1, 1, 1 });
             var i: usize = 0;
-            for (line.data.cells.items) |cell| {
+            for (line.data.cells) |cell| {
                 if (cell.g.rect[2] == 0) continue;
                 const base = try e.glyph(cell.cp, spec);
                 const actual = out.items.items[i].i.rect[0] + maskCenterX(&e, cell.g);
@@ -1712,14 +1790,14 @@ test "bundled small monospace keeps solid stems and integer non-overlapping adva
     // adjacent glyphs ('r'+'e', 'i'+'t', 'f'+'o') never collide on pixel rounding.
     var line = try e.shapeSingleLine("agy exited before returning a response.", mono_small);
     defer line.deinit();
-    const first_adv = line.data.cells.items[0].g.advance;
+    const first_adv = line.data.cells[0].g.advance;
     try std.testing.expectEqual(@round(first_adv), first_adv);
-    for (line.data.cells.items) |cell| {
+    for (line.data.cells) |cell| {
         try std.testing.expectEqual(first_adv, cell.g.advance);
     }
     // Verify consecutive non-space glyphs do not overlap horizontally on screen.
     var prev_right: f32 = -1e9;
-    for (line.data.cells.items) |cell| {
+    for (line.data.cells) |cell| {
         if (cell.g.rect[2] == 0) continue;
         const left = @round(cell.x + cell.g.bearing[0]);
         try std.testing.expect(left >= prev_right);

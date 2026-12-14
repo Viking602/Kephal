@@ -1063,6 +1063,9 @@ pub const Window = struct {
         self.appearance_changed = false;
         return changed;
     }
+    pub fn takeSurfaceInvalidated(_: *Window) bool {
+        return false;
+    }
     fn scheduleWakeAt(self: *Window, deadline: i64) void {
         if (self.hwnd == null or self.isMinimized()) return;
         if (self.wake_deadline == 0 or deadline < self.wake_deadline) self.wake_deadline = deadline;

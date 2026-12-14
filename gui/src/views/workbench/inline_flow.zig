@@ -86,8 +86,11 @@ pub const CacheKey = struct {
     theme_sig: u64,
 };
 
+const cached_flow_align = @max(@alignOf(Row), @alignOf(Fragment));
+
 pub const CachedFlow = struct {
-    arena: std.heap.ArenaAllocator,
+    allocator: A,
+    backing: []align(cached_flow_align) u8 = &.{},
     key: CacheKey,
     touched: u64 = 0,
     bytes: []const u8 = "",
@@ -102,7 +105,7 @@ pub const CachedFlow = struct {
             var owned = frag.line;
             owned.deinit();
         }
-        self.arena.deinit();
+        if (self.backing.len > 0) self.allocator.free(self.backing);
         self.* = undefined;
     }
 
@@ -463,31 +466,59 @@ pub const Flow = struct {
     }
 
     pub fn toCached(flow: *const Flow, allocator: A, cache_key: CacheKey, touched: u64) !CachedFlow {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        errdefer arena.deinit();
-        const aa = arena.allocator();
-        const bytes = try aa.dupe(u8, flow.bytes.items);
-        const rows = try aa.dupe(Row, flow.rows.items);
-        const frags = try aa.alloc(Fragment, flow.fragments.items.len);
-        var retained: usize = 0;
-        errdefer for (frags[0..retained]) |frag| {
-            var owned = frag.line;
-            owned.deinit();
-        };
+        const frag_off: usize = 0;
+        const row_off = std.mem.alignForward(usize, frag_off + flow.fragments.items.len * @sizeOf(Fragment), @alignOf(Row));
+        const bytes_off = row_off + flow.rows.items.len * @sizeOf(Row);
+        var str_off = bytes_off + flow.bytes.items.len;
+        for (flow.fragments.items) |src| {
+            if (src.run.style.file) |p| str_off += p.len;
+            if (src.run.style.url) |u| str_off += u.len;
+        }
+        const total = str_off;
+        const backing: []align(cached_flow_align) u8 = if (total > 0)
+            try allocator.alignedAlloc(u8, .fromByteUnits(cached_flow_align), total)
+        else
+            &.{};
+        errdefer if (backing.len > 0) allocator.free(backing);
+        const frags: []Fragment = if (flow.fragments.items.len > 0)
+            @as([*]Fragment, @ptrCast(@alignCast(backing.ptr + frag_off)))[0..flow.fragments.items.len]
+        else
+            &.{};
+        const rows: []Row = if (flow.rows.items.len > 0)
+            @as([*]Row, @ptrCast(@alignCast(backing.ptr + row_off)))[0..flow.rows.items.len]
+        else
+            &.{};
+        const bytes: []u8 = if (flow.bytes.items.len > 0)
+            backing[bytes_off..][0..flow.bytes.items.len]
+        else
+            &.{};
+        if (flow.rows.items.len > 0) @memcpy(rows, flow.rows.items);
+        if (flow.bytes.items.len > 0) @memcpy(bytes, flow.bytes.items);
+        var cursor = bytes_off + flow.bytes.items.len;
         for (flow.fragments.items, frags) |src, *dst| {
             dst.* = src;
             dst.x -= flow.area.x;
             dst.box.x -= flow.area.x;
             dst.box.y -= flow.area.y;
             dst.baseline -= flow.area.y;
-            if (src.run.style.file) |p| dst.run.style.file = try aa.dupe(u8, p);
-            if (src.run.style.url) |u| dst.run.style.url = try aa.dupe(u8, u);
+            if (src.run.style.file) |p| {
+                const copy = backing[cursor..][0..p.len];
+                @memcpy(copy, p);
+                cursor += p.len;
+                dst.run.style.file = copy;
+            }
+            if (src.run.style.url) |u| {
+                const copy = backing[cursor..][0..u.len];
+                @memcpy(copy, u);
+                cursor += u.len;
+                dst.run.style.url = copy;
+            }
             dst.tabbed = if (src.tabbed != null) bytes[src.start..src.end] else null;
             dst.line = src.line.retain();
-            retained += 1;
         }
         return .{
-            .arena = arena,
+            .allocator = allocator,
+            .backing = backing,
             .key = cache_key,
             .touched = touched,
             .bytes = bytes,

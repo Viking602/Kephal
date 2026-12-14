@@ -108,6 +108,11 @@ pub const Document = struct {
         d.scratch.deinit(d.allocator);
         d.* = undefined;
     }
+    /// Release temporary inline-parser scratch buffers once a document is settled.
+    pub fn releaseScratch(d: *Document) void {
+        d.scratch.deinit(d.allocator);
+        d.scratch = .{};
+    }
     pub fn text(d: *const Document, ref: Text) []const u8 {
         return ref.range.slice(switch (ref.buffer) {
             .source => d.source,
@@ -506,6 +511,7 @@ pub fn parse(allocator: Allocator, source: []const u8) Allocator.Error!Document 
     var d = Document.init(allocator);
     errdefer d.deinit();
     try d.feed(source);
+    d.releaseScratch();
     return d;
 }
 

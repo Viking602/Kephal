@@ -26,6 +26,27 @@ pub const MarkdownState = struct {
         while (it.next()) |cf| cf.deinit();
         self.flow_cache.clearRetainingCapacity();
     }
+    pub fn trimStaleFlows(self: *MarkdownState, current_serial: u64, max_age: u64) void {
+        var victims: [64]u64 = undefined;
+        while (true) {
+            var removed: usize = 0;
+            var it = self.flow_cache.iterator();
+            while (it.next()) |kv| {
+                if (current_serial -| kv.value_ptr.touched > max_age) {
+                    victims[removed] = kv.key_ptr.*;
+                    removed += 1;
+                    if (removed == victims.len) break;
+                }
+            }
+            if (removed == 0) break;
+            for (victims[0..removed]) |vk| {
+                if (self.flow_cache.fetchRemove(vk)) |gone| {
+                    var cf = gone.value;
+                    cf.deinit();
+                }
+            }
+        }
+    }
     pub fn clearFragments(self: *MarkdownState, allocator: std.mem.Allocator) void {
         var it = self.fragments.valueIterator();
         while (it.next()) |ptr| {
@@ -90,23 +111,22 @@ fn lookupCachedFlow(state: ?*MarkdownState, cache_id: u64, ck: inline_flow.Cache
 
 fn storeCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_id: u64, flow: *const Flow, ck: inline_flow.CacheKey, serial: u64) !?*const inline_flow.CachedFlow {
     const s = state orelse return null;
-    const max_cached_flows: usize = 1024;
-    if (s.flow_cache.count() >= max_cached_flows and !s.flow_cache.contains(cache_id)) {
-        // Evict stale off-screen blocks older than the current frame.
-        var removed: usize = 0;
-        var victims: [64]u64 = undefined;
+    const max_cached_flows: usize = 128;
+    while (s.flow_cache.count() >= max_cached_flows and !s.flow_cache.contains(cache_id)) {
+        // Evict the least-recently-used off-screen block.
+        var oldest_key: ?u64 = null;
+        var oldest_touched: u64 = std.math.maxInt(u64);
         var it = s.flow_cache.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.touched != serial and removed < victims.len) {
-                victims[removed] = kv.key_ptr.*;
-                removed += 1;
+            if (kv.value_ptr.touched != serial and kv.value_ptr.touched < oldest_touched) {
+                oldest_touched = kv.value_ptr.touched;
+                oldest_key = kv.key_ptr.*;
             }
         }
-        for (victims[0..removed]) |vk| {
-            if (s.flow_cache.fetchRemove(vk)) |gone| {
-                var cf = gone.value;
-                cf.deinit();
-            }
+        const victim = oldest_key orelse break;
+        if (s.flow_cache.fetchRemove(victim)) |gone| {
+            var cf = gone.value;
+            cf.deinit();
         }
     }
     var next = try flow.toCached(allocator, ck, serial);

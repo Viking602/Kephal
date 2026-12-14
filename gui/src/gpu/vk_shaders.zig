@@ -58,6 +58,7 @@ pub const Shaders = struct {
     down_pipe: vk.VkPipeline = null,
     blur_pipe: vk.VkPipeline = null,
     blit_pipe: vk.VkPipeline = null,
+    scroll_copy_pipe: vk.VkPipeline = null,
     down_comp_pipe: vk.VkPipeline = null,
     blur_fused_pipe: vk.VkPipeline = null,
     mask_pipe: [2]vk.VkPipeline = @splat(null),
@@ -123,7 +124,7 @@ pub const Shaders = struct {
 
     // A frame uses either compute or graphics for each backdrop pass. Compile
     // only the paths we actually record, and keep their handles for later frames.
-    pub fn getPass(s: *Shaders, comptime pass: enum { down, blur, blit, down_comp, blur_fused }) !vk.VkPipeline {
+    pub fn getPass(s: *Shaders, comptime pass: enum { down, blur, blit, scroll_copy, down_comp, blur_fused }) !vk.VkPipeline {
         const slot = &@field(s, @tagName(pass) ++ "_pipe");
         if (slot.*) |p| return p;
         const d = s.device;
@@ -133,12 +134,14 @@ pub const Shaders = struct {
                 defer d.d.vkDestroyShaderModule(d.handle, cs, null);
                 break :blk try s.computePipeline(cs, s.compute_layout);
             },
-            .down, .blur, .blit => blk: {
+            .down, .blur, .blit, .scroll_copy => blk: {
                 const vs = try s.module(embedded("pass_vertex"));
                 defer d.d.vkDestroyShaderModule(d.handle, vs, null);
-                const fs = try s.module(embedded(@tagName(pass)));
+                const fs_name = if (pass == .scroll_copy) "down" else @tagName(pass);
+                const fs = try s.module(embedded(fs_name));
                 defer d.d.vkDestroyShaderModule(d.handle, fs, null);
-                break :blk try s.pipelineWithFormat(vs, fs, s.pass_layout, .none, null, if (pass == .blit) format else rgba_format, 15);
+                const out_fmt = if (pass == .blit or pass == .scroll_copy) format else rgba_format;
+                break :blk try s.pipelineWithFormat(vs, fs, s.pass_layout, .none, null, out_fmt, 15);
             },
         };
         return slot.*;
@@ -416,7 +419,7 @@ pub const Shaders = struct {
         }
         s.effect_modules.deinit(alloc);
         for ([_]vk.VkPipeline{
-            s.down_pipe,         s.blur_pipe,         s.blit_pipe,         s.down_comp_pipe,   s.blur_fused_pipe,
+            s.down_pipe,         s.blur_pipe,         s.blit_pipe,         s.scroll_copy_pipe, s.down_comp_pipe,   s.blur_fused_pipe,
             s.mask_pipe[0],      s.mask_pipe[1],      s.fast_ui_pipe[0],   s.fast_ui_pipe[1],  s.fast_ui_pipe[2],
             s.fast_grad_pipe[0], s.fast_grad_pipe[1], s.fast_grad_pipe[2], s.fast_shadow_pipe,
         }) |p| {

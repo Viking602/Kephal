@@ -66,10 +66,25 @@ typedef struct KephalMacWindow {
     int8_t bg_dark;
     bool timer_fired;
     bool appearance_changed;
+    _Atomic(bool) screen_locked;
+    _Atomic(bool) session_inactive;
+    _Atomic(bool) screens_asleep;
+    _Atomic(bool) system_asleep;
+    _Atomic(bool) surface_invalidated;
+    int64_t last_lock_poll_ns;
+    int64_t locked_at_ns;
     int64_t timer_deadline_ns;
     dispatch_source_t wake_timer;
     NSInteger window_id;
     id appearance_observer;
+    id lock_observer;
+    id unlock_observer;
+    id ws_session_resign_observer;
+    id ws_session_active_observer;
+    id ws_screens_sleep_observer;
+    id ws_screens_wake_observer;
+    id ws_will_sleep_observer;
+    id ws_did_wake_observer;
     id visible_activity;
 } KephalMacWindow;
 
@@ -127,10 +142,38 @@ static void recordNormalFrameIfStable(KephalMacWindow *w) {
 static NSInteger g_next_window_id = 1;
 static KephalMacWindow *g_notify_window = NULL;
 void kephal_macos_window_post_wake(KephalMacWindow *w);
+bool kephal_macos_window_drawable(const KephalMacWindow *w);
+static void syncMetalLayer(KephalMacWindow *w);
+
+static bool isCgSessionScreenLocked(void) {
+    CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+    if (!dict) return false;
+    bool locked = false;
+    CFTypeRef val = CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
+    if (val) {
+        if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+            locked = CFBooleanGetValue((CFBooleanRef)val);
+        } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+            int n = 0;
+            if (CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &n)) locked = (n != 0);
+        }
+    }
+    CFRelease(dict);
+    return locked;
+}
+
+static bool isWindowSuspended(const KephalMacWindow *w) {
+    if (!w || w->closed) return true;
+    return atomic_load(&w->screen_locked) ||
+           atomic_load(&w->session_inactive) ||
+           atomic_load(&w->screens_asleep) ||
+           atomic_load(&w->system_asleep);
+}
 
 static void syncVisibilityActivity(KephalMacWindow *w) {
     if (!w || w->closed || !w->window) return;
-    bool visible = w->window.isVisible && !w->window.isMiniaturized &&
+    bool visible = !isWindowSuspended(w) &&
+                   w->window.isVisible && !w->window.isMiniaturized &&
                    (w->window.occlusionState & NSWindowOcclusionStateVisible) != 0;
     if (visible && !w->visible_activity) {
         w->visible_activity = [[NSProcessInfo processInfo]
@@ -140,6 +183,28 @@ static void syncVisibilityActivity(KephalMacWindow *w) {
         [[NSProcessInfo processInfo] endActivity:w->visible_activity];
         w->visible_activity = nil;
     }
+}
+
+static void setScreenLocked(KephalMacWindow *w, bool locked) {
+    if (!w || w->closed) return;
+    int64_t ts = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    w->last_lock_poll_ns = ts;
+    if (locked) w->locked_at_ns = ts;
+    atomic_store(&w->screen_locked, locked);
+}
+
+static void resumeIfUnlockedOnInteraction(KephalMacWindow *w) {
+    if (!w || w->closed) return;
+    if (!isWindowSuspended(w)) return;
+    if (isCgSessionScreenLocked()) return;
+    atomic_store(&w->screen_locked, false);
+    atomic_store(&w->session_inactive, false);
+    atomic_store(&w->screens_asleep, false);
+    atomic_store(&w->system_asleep, false);
+    atomic_store(&w->surface_invalidated, true);
+    syncMetalLayer(w);
+    syncVisibilityActivity(w);
+    kephal_macos_window_post_wake(w);
 }
 
 static uint32_t macKeyCodeToVk(unsigned short keyCode, bool *extended_out) {
@@ -329,7 +394,12 @@ static void presentSynchronouslyForResize(KephalMacWindow *w) {
     syncMetalLayer(w);
     uint32_t pw = (uint32_t)llround(fmax(0.0, w->metal_layer.drawableSize.width));
     uint32_t ph = (uint32_t)llround(fmax(0.0, w->metal_layer.drawableSize.height));
-    if (!w->ready || w->in_resize_paint || pw == 0 || ph == 0 || !w->window.isVisible || w->window.isMiniaturized) {
+    if (isCgSessionScreenLocked()) {
+        setScreenLocked(w, true);
+        syncVisibilityActivity(w);
+    }
+    if (!w->ready || w->in_resize_paint || pw == 0 || ph == 0 || !kephal_macos_window_drawable(w)) {
+        atomic_store(&w->surface_invalidated, true);
         w->cb.on_resize(w->cb.ctx, pw, ph);
         return;
     }
@@ -378,7 +448,12 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.opaque = YES;
-    layer.framebufferOnly = NO;
+    // Double-buffered swapchain (2 drawables instead of 3) saves one full-resolution
+    // IOSurface (~52.5 MB on 5K Retina), and framebufferOnly enables Apple Silicon
+    // lossless framebuffer compression when presenting via render pass.
+    layer.framebufferOnly = YES;
+    layer.maximumDrawableCount = 2;
+    layer.allowsNextDrawableTimeout = YES;
     layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
     layer.contentsGravity = kCAGravityTopLeft;
     return layer;
@@ -415,6 +490,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 - (void)mouseMoved:(NSEvent *)event {
     KephalMacWindow *w = self.owner;
     if (!w || w->closed) return;
+    resumeIfUnlockedOnInteraction(w);
     int32_t x = 0, y = 0;
     [self eventPixelPoint:event outX:&x outY:&y];
     w->cb.on_pointer_move(w->cb.ctx, x, y);
@@ -430,6 +506,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 - (void)mouseDown:(NSEvent *)event {
     KephalMacWindow *w = self.owner;
     if (!w || w->closed) return;
+    resumeIfUnlockedOnInteraction(w);
     [self.window makeFirstResponder:self];
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     if (w->cb.is_caption_point && w->cb.is_caption_point(w->cb.ctx, (float)pt.x, (float)pt.y)) {
@@ -503,6 +580,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 - (void)scrollWheel:(NSEvent *)event {
     KephalMacWindow *w = self.owner;
     if (!w || w->closed) return;
+    resumeIfUnlockedOnInteraction(w);
     int32_t x = 0, y = 0;
     [self eventPixelPoint:event outX:&x outY:&y];
     float dx = (float)event.scrollingDeltaX;
@@ -524,6 +602,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 - (void)keyDown:(NSEvent *)event {
     KephalMacWindow *w = self.owner;
     if (!w || w->closed) return;
+    resumeIfUnlockedOnInteraction(w);
 
     NSEventModifierFlags mods = event.modifierFlags;
     bool shift = (mods & NSEventModifierFlagShift) != 0;
@@ -816,6 +895,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
+        resumeIfUnlockedOnInteraction(w);
         positionTrafficLights(w);
         w->cb.on_focus_change(w->cb.ctx, true);
     }
@@ -825,8 +905,20 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
+        if (isCgSessionScreenLocked()) {
+            setScreenLocked(w, true);
+            syncVisibilityActivity(w);
+        }
         positionTrafficLights(w);
         w->cb.on_focus_change(w->cb.ctx, false);
+    }
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    (void)notification;
+    KephalMacWindow *w = self.owner;
+    if (w && !w->closed) {
+        resumeIfUnlockedOnInteraction(w);
     }
 }
 
@@ -834,6 +926,10 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
+        // Avoid calling CGSessionCopyCurrentDictionary() synchronously inside
+        // SkyLight's datagram dispatch callback; force a fresh poll on the next
+        // main-loop drawable() check instead.
+        w->last_lock_poll_ns = 0;
         syncVisibilityActivity(w);
         kephal_macos_window_post_wake(w);
     }
@@ -849,6 +945,10 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 }
 
 - (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
+    KephalMacWindow *w = self.owner;
+    if (w && !w->closed) {
+        atomic_store(&w->surface_invalidated, true);
+    }
     [self windowDidChangeScreen:notification];
 }
 
@@ -856,6 +956,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
+        atomic_store(&w->surface_invalidated, true);
         syncVisibilityActivity(w);
         w->cb.on_wake(w->cb.ctx);
     }
@@ -865,6 +966,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
+        resumeIfUnlockedOnInteraction(w);
         syncVisibilityActivity(w);
         w->cb.on_wake(w->cb.ctx);
     }
@@ -1154,7 +1256,9 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
         syncMetalLayer(w);
 
         __weak KephalWindowDelegate *weakDel = delegate;
-        w->appearance_observer = [[NSDistributedNotificationCenter defaultCenter]
+        NSDistributedNotificationCenter *distCenter = [NSDistributedNotificationCenter defaultCenter];
+        NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
+        w->appearance_observer = [distCenter
             addObserverForName:@"AppleInterfaceThemeChangedNotification"
                         object:nil
                          queue:[NSOperationQueue mainQueue]
@@ -1163,6 +1267,127 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                         KephalWindowDelegate *del = weakDel;
                         if (del && del.owner && !del.owner->closed) {
                             del.owner->appearance_changed = true;
+                            kephal_macos_window_post_wake(del.owner);
+                        }
+                    }];
+        w->lock_observer = [distCenter
+            addObserverForName:@"com.apple.screenIsLocked"
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        KephalWindowDelegate *del = weakDel;
+                        if (del && del.owner && !del.owner->closed) {
+                            setScreenLocked(del.owner, true);
+                            syncVisibilityActivity(del.owner);
+                            kephal_macos_window_post_wake(del.owner);
+                        }
+                    }];
+        w->unlock_observer = [distCenter
+            addObserverForName:@"com.apple.screenIsUnlocked"
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        KephalWindowDelegate *del = weakDel;
+                        if (del && del.owner && !del.owner->closed) {
+                            atomic_store(&del.owner->screen_locked, false);
+                            atomic_store(&del.owner->session_inactive, false);
+                            atomic_store(&del.owner->screens_asleep, false);
+                            atomic_store(&del.owner->system_asleep, false);
+                            atomic_store(&del.owner->surface_invalidated, true);
+                            syncMetalLayer(del.owner);
+                            syncVisibilityActivity(del.owner);
+                            kephal_macos_window_post_wake(del.owner);
+                        }
+                    }];
+        w->ws_session_resign_observer = [wsCenter
+            addObserverForName:NSWorkspaceSessionDidResignActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        KephalWindowDelegate *del = weakDel;
+                        if (del && del.owner && !del.owner->closed) {
+                            atomic_store(&del.owner->session_inactive, true);
+                            syncVisibilityActivity(del.owner);
+                            kephal_macos_window_post_wake(del.owner);
+                        }
+                    }];
+        w->ws_session_active_observer = [wsCenter
+            addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        KephalWindowDelegate *del = weakDel;
+                        if (del && del.owner && !del.owner->closed) {
+                            atomic_store(&del.owner->session_inactive, false);
+                            atomic_store(&del.owner->screen_locked, isCgSessionScreenLocked());
+                            atomic_store(&del.owner->screens_asleep, false);
+                            atomic_store(&del.owner->system_asleep, false);
+                            atomic_store(&del.owner->surface_invalidated, true);
+                            syncMetalLayer(del.owner);
+                            syncVisibilityActivity(del.owner);
+                            kephal_macos_window_post_wake(del.owner);
+                        }
+                    }];
+        w->ws_screens_sleep_observer = [wsCenter
+            addObserverForName:NSWorkspaceScreensDidSleepNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        KephalWindowDelegate *del = weakDel;
+                        if (del && del.owner && !del.owner->closed) {
+                            atomic_store(&del.owner->screens_asleep, true);
+                            syncVisibilityActivity(del.owner);
+                            kephal_macos_window_post_wake(del.owner);
+                        }
+                    }];
+        w->ws_screens_wake_observer = [wsCenter
+            addObserverForName:NSWorkspaceScreensDidWakeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        KephalWindowDelegate *del = weakDel;
+                        if (del && del.owner && !del.owner->closed) {
+                            atomic_store(&del.owner->screens_asleep, false);
+                            atomic_store(&del.owner->screen_locked, isCgSessionScreenLocked());
+                            atomic_store(&del.owner->surface_invalidated, true);
+                            syncMetalLayer(del.owner);
+                            syncVisibilityActivity(del.owner);
+                            kephal_macos_window_post_wake(del.owner);
+                        }
+                    }];
+        w->ws_will_sleep_observer = [wsCenter
+            addObserverForName:NSWorkspaceWillSleepNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        KephalWindowDelegate *del = weakDel;
+                        if (del && del.owner && !del.owner->closed) {
+                            atomic_store(&del.owner->system_asleep, true);
+                            syncVisibilityActivity(del.owner);
+                            kephal_macos_window_post_wake(del.owner);
+                        }
+                    }];
+        w->ws_did_wake_observer = [wsCenter
+            addObserverForName:NSWorkspaceDidWakeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        KephalWindowDelegate *del = weakDel;
+                        if (del && del.owner && !del.owner->closed) {
+                            atomic_store(&del.owner->system_asleep, false);
+                            atomic_store(&del.owner->screens_asleep, false);
+                            atomic_store(&del.owner->screen_locked, isCgSessionScreenLocked());
+                            atomic_store(&del.owner->surface_invalidated, true);
+                            syncMetalLayer(del.owner);
+                            syncVisibilityActivity(del.owner);
                             kephal_macos_window_post_wake(del.owner);
                         }
                     }];
@@ -1224,9 +1449,43 @@ void kephal_macos_window_close(KephalMacWindow *w) {
             [[NSProcessInfo processInfo] endActivity:w->visible_activity];
             w->visible_activity = nil;
         }
+        NSDistributedNotificationCenter *distCenter = [NSDistributedNotificationCenter defaultCenter];
+        NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
         if (w->appearance_observer) {
-            [[NSDistributedNotificationCenter defaultCenter] removeObserver:w->appearance_observer];
+            [distCenter removeObserver:w->appearance_observer];
             w->appearance_observer = nil;
+        }
+        if (w->lock_observer) {
+            [distCenter removeObserver:w->lock_observer];
+            w->lock_observer = nil;
+        }
+        if (w->unlock_observer) {
+            [distCenter removeObserver:w->unlock_observer];
+            w->unlock_observer = nil;
+        }
+        if (w->ws_session_resign_observer) {
+            [wsCenter removeObserver:w->ws_session_resign_observer];
+            w->ws_session_resign_observer = nil;
+        }
+        if (w->ws_session_active_observer) {
+            [wsCenter removeObserver:w->ws_session_active_observer];
+            w->ws_session_active_observer = nil;
+        }
+        if (w->ws_screens_sleep_observer) {
+            [wsCenter removeObserver:w->ws_screens_sleep_observer];
+            w->ws_screens_sleep_observer = nil;
+        }
+        if (w->ws_screens_wake_observer) {
+            [wsCenter removeObserver:w->ws_screens_wake_observer];
+            w->ws_screens_wake_observer = nil;
+        }
+        if (w->ws_will_sleep_observer) {
+            [wsCenter removeObserver:w->ws_will_sleep_observer];
+            w->ws_will_sleep_observer = nil;
+        }
+        if (w->ws_did_wake_observer) {
+            [wsCenter removeObserver:w->ws_did_wake_observer];
+            w->ws_did_wake_observer = nil;
         }
         if (w->window) {
             w->delegate.owner = NULL;
@@ -1338,6 +1597,7 @@ void kephal_macos_window_caption(KephalMacWindow *w, uint8_t action) {
 void kephal_macos_window_bring_to_front(KephalMacWindow *w) {
     if (!w || w->closed || !w->window) return;
     @autoreleasepool {
+        resumeIfUnlockedOnInteraction(w);
         [NSApp unhide:nil];
         [NSApp activateIgnoringOtherApps:YES];
         if (w->window.isMiniaturized) [w->window deminiaturize:nil];
@@ -1346,8 +1606,48 @@ void kephal_macos_window_bring_to_front(KephalMacWindow *w) {
 }
 
 bool kephal_macos_window_drawable(const KephalMacWindow *w) {
-    return w && w->window.isVisible && !w->window.isMiniaturized &&
+    if (!w || w->closed || !w->window) return false;
+    KephalMacWindow *mw = (KephalMacWindow *)w;
+    int64_t now_ns = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now_ns - mw->last_lock_poll_ns >= 250000000LL) {
+        mw->last_lock_poll_ns = now_ns;
+        bool cg_locked = isCgSessionScreenLocked();
+        bool prev_locked = atomic_load(&mw->screen_locked);
+        if (cg_locked) {
+            if (!prev_locked) {
+                mw->locked_at_ns = now_ns;
+                atomic_store(&mw->screen_locked, true);
+            }
+        } else if (prev_locked && (now_ns - mw->locked_at_ns >= 1000000000LL)) {
+            atomic_store(&mw->screen_locked, false);
+            atomic_store(&mw->session_inactive, false);
+            atomic_store(&mw->surface_invalidated, true);
+        }
+    }
+    if (isWindowSuspended(w)) return false;
+    return w->window.isVisible && !w->window.isMiniaturized &&
            (w->window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+}
+
+bool kephal_macos_window_take_surface_invalidated(KephalMacWindow *w) {
+    if (!w) return false;
+    return atomic_exchange(&w->surface_invalidated, false);
+}
+
+void kephal_macos_test_post_workspace_notification(uint8_t kind) {
+    @autoreleasepool {
+        NSNotificationName name = nil;
+        switch (kind) {
+            case 0: name = NSWorkspaceSessionDidResignActiveNotification; break;
+            case 1: name = NSWorkspaceSessionDidBecomeActiveNotification; break;
+            case 2: name = NSWorkspaceScreensDidSleepNotification; break;
+            case 3: name = NSWorkspaceScreensDidWakeNotification; break;
+            case 4: name = NSWorkspaceWillSleepNotification; break;
+            case 5: name = NSWorkspaceDidWakeNotification; break;
+            default: return;
+        }
+        [[[NSWorkspace sharedWorkspace] notificationCenter] postNotificationName:name object:[NSWorkspace sharedWorkspace]];
+    }
 }
 
 bool kephal_macos_window_focused(const KephalMacWindow *w) {

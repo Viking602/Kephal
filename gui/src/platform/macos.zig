@@ -35,6 +35,8 @@ extern "c" fn kephal_macos_window_bring_to_front(?*Handle) void;
 extern "c" fn kephal_macos_window_drawable(?*const Handle) bool;
 extern "c" fn kephal_macos_window_focused(?*const Handle) bool;
 extern "c" fn kephal_macos_window_take_appearance_changed(?*Handle) bool;
+extern "c" fn kephal_macos_window_take_surface_invalidated(?*Handle) bool;
+extern "c" fn kephal_macos_test_post_workspace_notification(u8) void;
 extern "c" fn kephal_macos_window_is_minimized(?*const Handle) bool;
 extern "c" fn kephal_macos_window_is_maximized(?*const Handle) bool;
 extern "c" fn kephal_macos_window_is_fullscreen(?*const Handle) bool;
@@ -172,6 +174,13 @@ pub fn selectFiles(a: std.mem.Allocator, window: ?*Window) ![][]u8 {
         try out.append(a, try a.dupe(u8, line));
     }
     return try out.toOwnedSlice(a);
+}
+
+extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;
+
+/// Purge unused macOS libmalloc small/large magazines back to the OS.
+pub fn reclaimAllocatorMemory() void {
+    _ = malloc_zone_pressure_relief(null, 0);
 }
 
 pub fn openUrl(_: std.mem.Allocator, url: []const u8) !void {
@@ -350,6 +359,9 @@ pub const Window = struct {
     }
     pub fn takeAppearanceChanged(self: *Window) bool {
         return kephal_macos_window_take_appearance_changed(self.handle);
+    }
+    pub fn takeSurfaceInvalidated(self: *Window) bool {
+        return kephal_macos_window_take_surface_invalidated(self.handle);
     }
     pub fn beginFrame(self: *Window, ts: i64) void {
         self.frame_start = ts;
@@ -548,3 +560,48 @@ pub const Window = struct {
         return true;
     }
 };
+
+test "macOS session resign, screen sleep and wake pause drawability and invalidate surface on resume" {
+    const Dummy = struct {
+        wakes: usize = 0,
+        fn onEvent(ctx: *anyopaque, ev: ui.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev == .wake) self.wakes += 1;
+        }
+    };
+    var dummy = Dummy{};
+    var win: Window = undefined;
+    try win.openConfigured(&dummy, Dummy.onEvent, true, .{ .width = 640, .height = 480 });
+    defer win.close();
+    win.pump();
+    const initially_drawable = win.drawable();
+
+    // Session resign (screen lock / fast user switch) must immediately suspend rendering.
+    kephal_macos_test_post_workspace_notification(0);
+    win.pump();
+    try std.testing.expect(!win.drawable());
+
+    // Session resume must clear suspension and request swapchain invalidation.
+    kephal_macos_test_post_workspace_notification(1);
+    win.pump();
+    try std.testing.expect(win.takeSurfaceInvalidated());
+    try std.testing.expectEqual(initially_drawable, win.drawable());
+
+    // Display sleep -> wake must also suspend and then invalidate surface on wake.
+    kephal_macos_test_post_workspace_notification(2);
+    win.pump();
+    try std.testing.expect(!win.drawable());
+    kephal_macos_test_post_workspace_notification(3);
+    win.pump();
+    try std.testing.expect(win.takeSurfaceInvalidated());
+    try std.testing.expectEqual(initially_drawable, win.drawable());
+
+    // System sleep -> wake must also suspend and invalidate surface on wake.
+    kephal_macos_test_post_workspace_notification(4);
+    win.pump();
+    try std.testing.expect(!win.drawable());
+    kephal_macos_test_post_workspace_notification(5);
+    win.pump();
+    try std.testing.expect(win.takeSurfaceInvalidated());
+    try std.testing.expectEqual(initially_drawable, win.drawable());
+}

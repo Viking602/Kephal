@@ -19,6 +19,8 @@ pub const Texture = struct {
 };
 const Entry = struct {
     textures: [2]?Texture = .{ null, null },
+    last_used: [2]u64 = .{ 0, 0 },
+    last_serial: [2]u64 = .{ 0, 0 },
     in_flight: [2]bool = .{ false, false },
     retry_after: f64 = 0,
     remote_retry_delay: f64 = 8,
@@ -219,14 +221,63 @@ const AsyncDecoder = struct {
 };
 
 pub const ImageCache = struct {
+    pub const default_max_gpu_bytes: usize = 48 * 1024 * 1024;
+
     allocator: std.mem.Allocator,
     io: std.Io,
     entries: std.StringHashMapUnmanaged(Entry) = .empty,
     decoder: ?*AsyncDecoder = null,
     gallery_storage: std.heap.ArenaAllocator.State = .{},
+    max_gpu_bytes: usize = default_max_gpu_bytes,
+    gpu_bytes: usize = 0,
+    access_clock: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) ImageCache {
         return .{ .allocator = allocator, .io = io };
+    }
+    fn textureGpuBytes(tex: Texture) usize {
+        return @as(usize, tex.width) * @as(usize, tex.height) * 4;
+    }
+    fn storeTexture(self: *ImageCache, c: *b.C, r: *Renderer, entry: *Entry, idx: usize, tex: Texture) void {
+        if (entry.textures[idx]) |old| {
+            r.resources.drop(old.handle) catch {};
+            self.gpu_bytes -|= textureGpuBytes(old);
+        }
+        self.access_clock +%= 1;
+        entry.textures[idx] = tex;
+        entry.last_used[idx] = self.access_clock;
+        entry.last_serial[idx] = c.serial;
+        self.gpu_bytes +|= textureGpuBytes(tex);
+        self.evictIfOverBudget(r, c.serial);
+    }
+    fn evictIfOverBudget(self: *ImageCache, r: *Renderer, current_serial: u64) void {
+        while (self.gpu_bytes > self.max_gpu_bytes) {
+            var victim_entry: ?*Entry = null;
+            var victim_idx: usize = 0;
+            var victim_used: u64 = std.math.maxInt(u64);
+            // Prefer evicting stale full-resolution lightbox textures before thumbnails.
+            for ([_]usize{ @backingInt(ImageSize.full), @backingInt(ImageSize.thumbnail) }) |pass_idx| {
+                var it = self.entries.valueIterator();
+                while (it.next()) |entry| {
+                    if (entry.textures[pass_idx] == null) continue;
+                    if (entry.last_serial[pass_idx] == current_serial) continue;
+                    if (entry.last_used[pass_idx] < victim_used) {
+                        victim_used = entry.last_used[pass_idx];
+                        victim_entry = entry;
+                        victim_idx = pass_idx;
+                    }
+                }
+                if (victim_entry != null) break;
+            }
+            const entry = victim_entry orelse break;
+            if (entry.textures[victim_idx]) |tex| {
+                r.resources.drop(tex.handle) catch {};
+                self.gpu_bytes -|= textureGpuBytes(tex);
+                entry.textures[victim_idx] = null;
+                entry.last_used[victim_idx] = 0;
+                entry.last_serial[victim_idx] = 0;
+            }
+        }
     }
     pub fn deinit(self: *ImageCache, renderer: *Renderer) !void {
         if (self.decoder) |dec| {
@@ -249,6 +300,7 @@ pub const ImageCache = struct {
         while (paths.next()) |path| self.allocator.free(path.*);
         self.entries.deinit(self.allocator);
         self.entries = .empty;
+        self.gpu_bytes = 0;
         if (failure) |err| return err;
     }
 
@@ -289,7 +341,7 @@ pub const ImageCache = struct {
             };
             entry.remote_retry_delay = 8;
             entry.retry_after = 0;
-            entry.textures[idx] = .{
+            self.storeTexture(c, r, entry, idx, .{
                 .handle = handle,
                 .width = item.width,
                 .height = item.height,
@@ -297,7 +349,7 @@ pub const ImageCache = struct {
                 .original_height = item.original_height,
                 .is_svg = item.is_svg,
                 .size_bytes = item.size_bytes,
-            };
+            });
         }
     }
 
@@ -314,7 +366,12 @@ pub const ImageCache = struct {
         };
         const idx = @backingInt(size);
         const slot = &entry.textures[idx];
-        if (slot.*) |image| return image;
+        if (slot.*) |image| {
+            self.access_clock +%= 1;
+            entry.last_used[idx] = self.access_clock;
+            entry.last_serial[idx] = c.serial;
+            return image;
+        }
         if (c.now < entry.retry_after) return null;
         const is_favicon = std.mem.startsWith(u8, path, "favicon://");
         if (is_favicon) {
@@ -355,7 +412,7 @@ pub const ImageCache = struct {
         defer self.allocator.free(img.pixels);
         if (r.cb == null) try r.begin();
         const handle = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
-        slot.* = .{
+        const tex = Texture{
             .handle = handle,
             .width = img.width,
             .height = img.height,
@@ -364,7 +421,8 @@ pub const ImageCache = struct {
             .is_svg = img.is_svg,
             .size_bytes = @intCast(bytes.len),
         };
-        return slot.*;
+        self.storeTexture(c, r, entry, idx, tex);
+        return tex;
     }
 
     pub fn getFavicon(self: *ImageCache, c: *b.C, host: []const u8) !?Texture {
@@ -400,7 +458,7 @@ pub const ImageCache = struct {
             .is_svg = img.is_svg,
             .size_bytes = @intCast(bytes.len),
         };
-        entry.textures[@backingInt(ImageSize.thumbnail)] = tex;
+        self.storeTexture(c, r, entry, @backingInt(ImageSize.thumbnail), tex);
         return tex;
     }
 };

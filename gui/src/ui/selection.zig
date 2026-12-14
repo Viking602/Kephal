@@ -18,6 +18,7 @@ pub const Controller = struct {
     prior_bounds: ?geo.Rect = null,
     prior_anchor_end: ?geo.Vec2 = null,
     revision: u64 = 0,
+    detached: bool = false,
 
     pub fn deinit(c: *Controller, a: A) void {
         c.state.deinit(a);
@@ -25,7 +26,18 @@ pub const Controller = struct {
         c.prior_ranges.deinit(a);
         c.prior_text.deinit(a);
     }
+    /// Snapshot any active selection into `a`-owned storage and clear block
+    /// pointers before freeing the frame arena (e.g. background reclamation).
+    pub fn detachFrame(c: *Controller, a: A) !void {
+        if (c.detached) return;
+        try c.beginFrame(a);
+        c.detached = true;
+    }
     pub fn beginFrame(c: *Controller, a: A) !void {
+        if (c.detached) {
+            c.detached = false;
+            return;
+        }
         c.prior_ranges.clearRetainingCapacity();
         c.prior_text.clearRetainingCapacity();
         c.prior_bounds = null;

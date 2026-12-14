@@ -576,7 +576,7 @@ pub const Scene = struct {
     }
     pub fn render(s: *Scene, r: *R, c: *Cache, present: bool) !Mode {
         var arena = c.scratch.promote(c.allocator);
-        _ = arena.reset(.retain_capacity);
+        _ = arena.reset(.{ .retain_with_limit = 512 * 1024 });
         defer c.scratch = arena.state;
         const a = arena.allocator();
         var frame = s.*;
@@ -661,6 +661,7 @@ pub const Scene = struct {
             if (split == j + 1) prefix_content = full;
         }
         try r.reserveSamples(effects);
+        for (0..effects) |ei| r.touchSample(ei);
         const retained = c.last_renderer == r and c.last_submission == r.submission_id and !(present and r.present_whole);
         if (retained and c.full == full and r.valid_surface and r.cb == null and (present or r.pending_count == 0)) return .unchanged;
         const retained_base = retained and c.base == base and r.valid_surface;
@@ -683,7 +684,7 @@ pub const Scene = struct {
             if (regions == null) regions = base;
         }
         const new_overlay = overlay_underlay != null and (c.overlay_underlay == null or effects > c.glass_count);
-        const capture = regions != null and (!retained_base or c.prefix == null or new_overlay);
+        const capture = regions != null and (!retained_base or c.prefix == null or new_overlay or !r.hasBackdropImage());
         const frozen = regions != null and !capture and c.prefix_content == prefix_content and (r.valid_backdrop or samples_match or scrolling);
         const repair = frozen and !r.valid_backdrop;
         // Allow stationary prefix blurs (e.g. wallpaper + island glass) and
@@ -883,7 +884,7 @@ pub const Scene = struct {
         }
         const bw: u32 = @intCast(view.right - view.left);
         const bh: u32 = @intCast(view.bottom - view.top);
-        const same_cache = c.scroll_blit_valid and c.last_renderer == r and c.scroll_blit_key == sb.content_key and std.meta.eql(c.scroll_blit_rect, view);
+        const same_cache = c.scroll_blit_valid and c.last_renderer == r and r.hasScrollLayer() and c.scroll_blit_key == sb.content_key and std.meta.eql(c.scroll_blit_rect, view);
         const dy_px: i32 = if (same_cache) c.scroll_blit_y - sb.scroll_y_px else 0;
         const full_seed = !same_cache or @abs(dy_px) >= bh;
 

@@ -1804,6 +1804,9 @@ pub const Window = struct {
     pub fn takeAppearanceChanged(_: *Window) bool {
         return false;
     }
+    pub fn takeSurfaceInvalidated(_: *Window) bool {
+        return false;
+    }
 
     pub fn beginFrame(self: *Window, ts: i64) void {
         self.frame_start = ts;

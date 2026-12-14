@@ -600,6 +600,7 @@ fn document(f: *b.Frame, key: u64, text: []const u8) !*md.Document {
             cached.doc.deinit();
             cached.doc = next;
         }
+        if (key != f.s.timeline.markdown.streaming_key) cached.doc.releaseScratch();
         cached.revision = f.store.dirty_chat;
     }
     return &cached.doc;
@@ -5398,7 +5399,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     }
     // Retain parsed Markdown ASTs in a bounded LRU cache so scrolling through
     // long conversations does not re-parse off-screen turns every frame.
-    const max_cached_docs: usize = 256;
+    const max_cached_docs: usize = 96;
     while (s.docs.count() > max_cached_docs) {
         var oldest_key: ?u64 = null;
         var oldest_serial: u64 = std.math.maxInt(u64);

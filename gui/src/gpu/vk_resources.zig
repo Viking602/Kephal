@@ -52,6 +52,10 @@ fn layoutUse(layout: vk.VkImageLayout) struct { stage: vk.VkPipelineStageFlags, 
             .stage = vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             .access = vk.VK_ACCESS_SHADER_WRITE_BIT,
         },
+        vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR => .{
+            .stage = vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            .access = 0,
+        },
         else => .{ .stage = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, .access = 0 },
     };
 }
@@ -72,10 +76,39 @@ pub fn move(t: *ext.Target, im: *Image, layout: vk.VkImageLayout) !void {
             .image = im.handle,
             .subresourceRange = range,
         };
-        const cb = try t.commands();
+        const cb = if (t.recording) t.slots[t.slot].commands else try t.commands();
         t.device.d.vkCmdPipelineBarrier(cb, from.stage, to.stage, 0, 0, null, 0, null, 1, &barrier);
         im.layout = layout;
     }
+}
+
+/// Transition a freshly acquired swapchain image to COLOR_ATTACHMENT_OPTIMAL,
+/// chaining onto the queue submit's COLOR_ATTACHMENT_OUTPUT semaphore wait.
+pub fn moveSwapchainToColor(cb: vk.VkCommandBuffer, d: *Device, im: *Image) void {
+    const barrier = vk.VkImageMemoryBarrier{
+        .sType = vk.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = 0,
+        .dstAccessMask = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .oldLayout = im.layout,
+        .newLayout = color,
+        .srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
+        .image = im.handle,
+        .subresourceRange = range,
+    };
+    d.d.vkCmdPipelineBarrier(
+        cb,
+        vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        0,
+        0,
+        null,
+        0,
+        null,
+        1,
+        &barrier,
+    );
+    im.layout = color;
 }
 
 /// Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (ReBAR / unified VRAM) for CPU-write,
@@ -108,8 +141,13 @@ pub const Span = struct { info: vk.VkDescriptorBufferInfo, bytes: []u8 };
 
 pub const FrameSlot = struct {
     const sets_per_pool = 128;
+    const steady_host_cap: usize = 2 << 20;
+    const shrink_host_threshold: usize = 4 << 20;
+    const shrink_idle_frames: u32 = 16;
 
     hosts: std.ArrayList(Buffer) = .empty,
+    peak_used: usize = 0,
+    oversize_frames: u32 = 0,
     pools: std.ArrayList(vk.VkDescriptorPool) = .empty,
     pool_index: usize = 0,
     sets_in_pool: u32 = 0,
@@ -145,8 +183,37 @@ pub const FrameSlot = struct {
             }
             s.hosts.clearRetainingCapacity();
             s.hosts.appendAssumeCapacity(try createUploadBuffer(d, total, host_usage));
+            s.oversize_frames = 0;
+            s.peak_used = 0;
+        } else if (s.hosts.items.len == 1 and s.hosts.items[0].size > shrink_host_threshold) {
+            const prev_used = s.hosts.items[0].used;
+            if (prev_used <= steady_host_cap) {
+                s.peak_used = @max(s.peak_used, prev_used);
+                s.oversize_frames += 1;
+                if (s.oversize_frames >= shrink_idle_frames) {
+                    s.hosts.items[0].destroy(d);
+                    s.hosts.clearRetainingCapacity();
+                    const keep = @min(steady_host_cap, @max(@as(usize, 256 << 10), std.math.ceilPowerOfTwoAssert(usize, @max(@as(usize, 1), s.peak_used))));
+                    s.hosts.appendAssumeCapacity(try createUploadBuffer(d, keep, host_usage));
+                    s.oversize_frames = 0;
+                    s.peak_used = 0;
+                }
+            } else {
+                s.oversize_frames = 0;
+                s.peak_used = prev_used;
+            }
         }
         for (s.hosts.items) |*buf| buf.used = 0;
+    }
+
+    pub fn releaseIdleHosts(s: *FrameSlot, d: *Device, keep_limit: usize) void {
+        var total: usize = 0;
+        for (s.hosts.items) |buf| total += buf.size;
+        if (total <= keep_limit) return;
+        for (s.hosts.items) |*buf| buf.destroy(d);
+        s.hosts.clearRetainingCapacity();
+        s.oversize_frames = 0;
+        s.peak_used = 0;
     }
 
     pub fn deinit(s: *FrameSlot, d: *Device) void {
@@ -229,16 +296,24 @@ pub const FrameSlot = struct {
 pub const Resources = struct {
     t: *ext.Target,
     max_dim: u32,
+    no_cdm: bool = false,
+    host_copy: bool = false,
+    transition_layout: @FieldType(ext.Extra, "vkTransitionImageLayoutEXT") = null,
+    copy_memory_to_image: @FieldType(ext.Extra, "vkCopyMemoryToImageEXT") = null,
     slots: [2]FrameSlot = @splat(.{}),
     textures: std.AutoHashMapUnmanaged(u64, TexEntry) = .empty,
     canvases: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     dummy: Image = .{},
     // The surface_image lives in t.canvas so ZUI presents it directly.
     backdrop_image: Image = .{},
+    backdrop_image_frame: u64 = 0,
     backdrop: [2]Image = @splat(.{}),
     blur_tmp: [2]Image = @splat(.{}),
+    backdrop_frame: u64 = 0,
+    blur_tmp_frame: u64 = 0,
     blurred: std.ArrayList(u64) = .empty,
     scroll_handles: [2]u64 = .{ 0, 0 },
+    scroll_frame: u64 = 0,
     scroll_idx: u1 = 0,
     used: usize = 0,
     next: u64 = 1,
@@ -250,24 +325,150 @@ pub const Resources = struct {
     pub fn slot(r: *Resources) *FrameSlot {
         return &r.slots[r.t.slot];
     }
+    pub fn attachmentUsage(r: *const Resources) u32 {
+        return if (r.no_cdm) attachment else storage_attachment;
+    }
+    pub fn retainedUsage(r: *const Resources) u32 {
+        return if (r.no_cdm) attachment else retained;
+    }
+    pub fn sampleUsage(r: *const Resources) u32 {
+        return if (r.no_cdm) attachment else storage_retained;
+    }
+    fn canHostCopy(r: *const Resources) bool {
+        return r.host_copy and r.transition_layout != null and r.copy_memory_to_image != null;
+    }
+
+    fn hostTransitionToRead(r: *Resources, im: *Image) !void {
+        const transition = r.transition_layout orelse return error.MissingVulkanFunction;
+        const tr = vk.VkHostImageLayoutTransitionInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
+            .image = im.handle,
+            .oldLayout = im.layout,
+            .newLayout = read,
+            .subresourceRange = range,
+        };
+        try check(transition(r.t.device.handle, 1, &tr));
+        im.layout = read;
+    }
+
+    fn hostCopyBox(r: *Resources, im: *Image, box: UploadRect, bytes: []const u8, stride: usize, bpp: usize) !void {
+        const copy_fn = r.copy_memory_to_image orelse return error.MissingVulkanFunction;
+        const row = @as(usize, box.w) * bpp;
+        if (stride % bpp == 0) {
+            const region = vk.VkMemoryToImageCopy{
+                .sType = vk.VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+                .pHostPointer = bytes.ptr,
+                .memoryRowLength = @intCast(stride / bpp),
+                .memoryImageHeight = 0,
+                .imageSubresource = layers,
+                .imageOffset = .{ .x = @intCast(box.x), .y = @intCast(box.y), .z = 0 },
+                .imageExtent = .{ .width = box.w, .height = box.h, .depth = 1 },
+            };
+            const info = vk.VkCopyMemoryToImageInfo{
+                .sType = vk.VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+                .dstImage = im.handle,
+                .dstImageLayout = read,
+                .regionCount = 1,
+                .pRegions = &region,
+            };
+            try check(copy_fn(r.t.device.handle, &info));
+            return;
+        }
+        const packed_buf = try alloc.alloc(u8, row * box.h);
+        defer alloc.free(packed_buf);
+        for (0..box.h) |y| @memcpy(packed_buf[y * row ..][0..row], bytes[y * stride ..][0..row]);
+        const region = vk.VkMemoryToImageCopy{
+            .sType = vk.VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+            .pHostPointer = packed_buf.ptr,
+            .memoryRowLength = 0,
+            .memoryImageHeight = 0,
+            .imageSubresource = layers,
+            .imageOffset = .{ .x = @intCast(box.x), .y = @intCast(box.y), .z = 0 },
+            .imageExtent = .{ .width = box.w, .height = box.h, .depth = 1 },
+        };
+        const info = vk.VkCopyMemoryToImageInfo{
+            .sType = vk.VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+            .dstImage = im.handle,
+            .dstImageLayout = read,
+            .regionCount = 1,
+            .pRegions = &region,
+        };
+        try check(copy_fn(r.t.device.handle, &info));
+    }
+
+    fn hostZeroImage(r: *Resources, im: *Image, width: u32, height: u32, bpp: usize) !void {
+        const copy_fn = r.copy_memory_to_image orelse return error.MissingVulkanFunction;
+        const full_row = @as(usize, width) * bpp;
+        var stack_zeros: [65536]u8 = @splat(0);
+        const heap_zeros: ?[]u8 = if (full_row > stack_zeros.len) try alloc.alloc(u8, full_row) else null;
+        defer if (heap_zeros) |buf| alloc.free(buf);
+        if (heap_zeros) |buf| @memset(buf, 0);
+        const buf: []const u8 = if (heap_zeros) |h| h else &stack_zeros;
+        const rows_per_chunk: u32 = @intCast(@max(@as(usize, 1), buf.len / full_row));
+        var y: u32 = 0;
+        while (y < height) {
+            const chunk_h = @min(rows_per_chunk, height - y);
+            const region = vk.VkMemoryToImageCopy{
+                .sType = vk.VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+                .pHostPointer = buf.ptr,
+                .memoryRowLength = 0,
+                .memoryImageHeight = 0,
+                .imageSubresource = layers,
+                .imageOffset = .{ .x = 0, .y = @intCast(y), .z = 0 },
+                .imageExtent = .{ .width = width, .height = chunk_h, .depth = 1 },
+            };
+            const info = vk.VkCopyMemoryToImageInfo{
+                .sType = vk.VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+                .dstImage = im.handle,
+                .dstImageLayout = read,
+                .regionCount = 1,
+                .pRegions = &region,
+            };
+            try check(copy_fn(r.t.device.handle, &info));
+            y += chunk_h;
+        }
+    }
 
     pub fn begin(r: *Resources, backend: *ext.VkBackend) !void {
+        r.no_cdm = backend.no_cdm;
+        r.host_copy = backend.host_copy;
+        r.transition_layout = backend.extra.vkTransitionImageLayoutEXT;
+        r.copy_memory_to_image = backend.extra.vkCopyMemoryToImageEXT;
         try r.slot().reset(backend);
         r.frame += 1;
         r.used = 0;
         if (r.dummy.handle == null) {
-            var dummy = try Image.create(r.t.device, .{ .width = 1, .height = 1 }, formats[2], vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-            errdefer dummy.destroy(r.t.device);
-            try r.zero(&dummy);
-            try move(r.t, &dummy, read);
-            r.dummy = dummy;
+            if (r.canHostCopy()) {
+                var dummy = try Image.create(
+                    r.t.device,
+                    .{ .width = 1, .height = 1 },
+                    formats[2],
+                    vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT,
+                );
+                errdefer dummy.destroy(r.t.device);
+                try r.hostTransitionToRead(&dummy);
+                const zero_px = [4]u8{ 0, 0, 0, 0 };
+                try r.hostCopyBox(&dummy, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, &zero_px, 4, 4);
+                r.dummy = dummy;
+            } else {
+                var dummy = try Image.create(r.t.device, .{ .width = 1, .height = 1 }, formats[2], vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                errdefer dummy.destroy(r.t.device);
+                try r.zero(&dummy);
+                try move(r.t, &dummy, read);
+                r.dummy = dummy;
+            }
         }
-        try r.fit(r.surfaceImage(), r.t.width, r.t.height, retained);
+        const surface_usage: u32 = if (r.no_cdm and !backend.has_window)
+            attachment | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        else
+            r.retainedUsage();
+        try r.fit(r.surfaceImage(), r.t.width, r.t.height, surface_usage);
     }
 
     fn zero(r: *Resources, im: *Image) !void {
         try move(r.t, im, dst);
-        r.t.device.d.vkCmdClearColorImage(try r.t.commands(), im.handle, dst, &.{ .float32 = @splat(0) }, 1, &range);
+        const cb = if (r.t.recording) r.t.slots[r.t.slot].commands else try r.t.commands();
+        r.t.device.d.vkCmdClearColorImage(cb, im.handle, dst, &.{ .float32 = @splat(0) }, 1, &range);
     }
 
     pub fn fit(r: *Resources, im: *Image, width: u32, height: u32, usage: u32) !void {
@@ -288,14 +489,14 @@ pub const Resources = struct {
         if (width == 0 or height == 0) return error.InvalidExtent;
         const w = if (headroom) @max(pair[0].width, if (pair[0].width != 0 and width > pair[0].width) width +| width / 4 else width) else width;
         const h = if (headroom) @max(pair[0].height, if (pair[0].height != 0 and height > pair[0].height) height +| height / 4 else height) else height;
-        for (pair) |*im| try r.fitFormat(im, @min(w, r.max_dim), @min(h, r.max_dim), rgba, storage_attachment);
+        for (pair) |*im| try r.fitFormat(im, @min(w, r.max_dim), @min(h, r.max_dim), rgba, r.attachmentUsage());
     }
 
     pub fn fitSingleStorage(r: *Resources, im: *Image, width: u32, height: u32, headroom: bool) !void {
         if (width == 0 or height == 0) return error.InvalidExtent;
         const w = @max(im.width, if (headroom and im.width != 0 and width > im.width) width +| width / 4 else width);
         const h = @max(im.height, if (headroom and im.height != 0 and height > im.height) height +| height / 4 else height);
-        try r.fitFormat(im, @min(w, r.max_dim), @min(h, r.max_dim), rgba, storage_attachment);
+        try r.fitFormat(im, @min(w, r.max_dim), @min(h, r.max_dim), rgba, r.attachmentUsage());
     }
 
     fn insert(r: *Resources, entry: TexEntry) !u64 {
@@ -317,6 +518,30 @@ pub const Resources = struct {
         const bpp = [_]usize{ 1, 2, 4, 4 };
         const row = @as(usize, box.w) * bpp[fmt];
         if (stride < row or bytes.len < row or (box.h - 1) > (bytes.len - row) / stride) return error.ShortUpload;
+        if (r.canHostCopy()) {
+            var handle = old;
+            if (handle == 0) {
+                var im = try Image.create(
+                    r.t.device,
+                    .{ .width = width, .height = height },
+                    formats[fmt],
+                    vk.VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT | vk.VK_IMAGE_USAGE_SAMPLED_BIT,
+                );
+                errdefer im.destroy(r.t.device);
+                handle = try r.insert(.{ .image = im, .format = formats[fmt], .kind = .texture, .id = r.next, .last_frame = r.frame });
+            }
+            const e = r.textures.getPtr(handle) orelse return error.InvalidHandle;
+            const im = &e.image;
+            if (e.kind != .texture or im.width != width or im.height != height or e.format != formats[fmt]) return error.InvalidUpload;
+            if (im.layout == vk.VK_IMAGE_LAYOUT_UNDEFINED) {
+                try r.hostTransitionToRead(im);
+                if (box.w != width or box.h != height) try r.hostZeroImage(im, width, height, bpp[fmt]);
+            }
+            try r.hostCopyBox(im, box, bytes, stride, bpp[fmt]);
+            e.last_frame = r.frame;
+            e.revision +%= 1;
+            return handle;
+        }
         const span = try r.slot().reserve(r.t.device, row * box.h, 4);
         for (0..box.h) |y| @memcpy(span.bytes[y * row ..][0..row], bytes[y * stride ..][0..row]);
         var handle = old;
@@ -336,7 +561,8 @@ pub const Resources = struct {
             .imageOffset = .{ .x = @intCast(box.x), .y = @intCast(box.y) },
             .imageExtent = .{ .width = box.w, .height = box.h, .depth = 1 },
         };
-        r.t.device.d.vkCmdCopyBufferToImage(try r.t.commands(), span.info.buffer, im.handle, dst, 1, &copy);
+        const cb = if (r.t.recording) r.t.slots[r.t.slot].commands else try r.t.commands();
+        r.t.device.d.vkCmdCopyBufferToImage(cb, span.info.buffer, im.handle, dst, 1, &copy);
         try move(r.t, im, read);
         e.last_frame = r.frame;
         e.revision +%= 1;
@@ -344,13 +570,14 @@ pub const Resources = struct {
     }
 
     pub fn canvas(r: *Resources, id: u64, w: u32, h: u32) !u64 {
+        const usage: u32 = if (r.no_cdm) attachment else attachment | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         if (r.canvases.get(id)) |handle| {
-            try r.fit(try r.resolve(handle), w, h, attachment | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            try r.fit(try r.resolve(handle), w, h, usage);
             return handle;
         }
         try r.canvases.ensureUnusedCapacity(alloc, 1);
         var im: Image = .{};
-        try r.fit(&im, w, h, attachment | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        try r.fit(&im, w, h, usage);
         errdefer im.destroy(r.t.device);
         const handle = try r.insert(.{ .image = im, .format = bgra, .kind = .canvas, .last_frame = r.frame, .id = id });
         r.canvases.putAssumeCapacity(id, handle);
@@ -418,7 +645,7 @@ pub const Resources = struct {
             r.blurred.appendAssumeCapacity(handle);
         }
         const handle = r.blurred.items[r.used];
-        try r.fitFormat(try r.resolve(handle), w, h, rgba, storage_attachment);
+        try r.fitFormat(try r.resolve(handle), w, h, rgba, r.attachmentUsage());
         r.used += 1;
         return handle;
     }
@@ -431,8 +658,102 @@ pub const Resources = struct {
             r.scroll_handles[slot_idx] = try r.insert(.{ .image = .{}, .kind = .blurred, .id = r.next, .format = bgra, .last_frame = r.frame });
         }
         const handle = r.scroll_handles[slot_idx];
-        try r.fitFormat(try r.resolve(handle), @min(w, r.max_dim), @min(h, r.max_dim), bgra, retained);
+        r.scroll_frame = r.frame;
+        try r.fitFormat(try r.resolve(handle), @min(w, r.max_dim), @min(h, r.max_dim), bgra, r.retainedUsage());
         return handle;
+    }
+
+    pub fn hasScrollLayer(r: *const Resources) bool {
+        const handle = r.scroll_handles[r.scroll_idx];
+        if (handle == 0) return false;
+        const entry = r.textures.get(handle) orelse return false;
+        return entry.image.handle != null;
+    }
+
+    pub fn hasTransientMemory(r: *const Resources) bool {
+        for (r.scroll_handles) |h| if (h != 0) return true;
+        for (r.backdrop) |im| if (im.handle != null) return true;
+        for (r.blur_tmp) |im| if (im.handle != null) return true;
+        if (r.blurred.items.len > 0) return true;
+        for (r.slots) |slot_item| {
+            var total: usize = 0;
+            for (slot_item.hosts.items) |buf| total += buf.size;
+            if (total > FrameSlot.steady_host_cap) return true;
+        }
+        return false;
+    }
+
+    fn retireOrDestroyImage(r: *Resources, im: *Image, immediate: bool) !void {
+        if (im.handle == null and im.view == null) return;
+        if (immediate) {
+            im.destroy(r.t.device);
+        } else {
+            const retired = &r.slot().retired_images;
+            try retired.ensureUnusedCapacity(alloc, 1);
+            retired.appendAssumeCapacity(im.*);
+            im.* = .{};
+        }
+    }
+
+    pub fn releaseBackdropImage(r: *Resources, immediate: bool) !void {
+        try r.retireOrDestroyImage(&r.backdrop_image, immediate);
+    }
+
+    pub fn releaseScrollLayers(r: *Resources, immediate: bool) !void {
+        for (&r.scroll_handles) |*slot_h| {
+            const h = slot_h.*;
+            if (h == 0) continue;
+            slot_h.* = 0;
+            if (r.textures.fetchRemove(h)) |gone| {
+                var im = gone.value.image;
+                try r.retireOrDestroyImage(&im, immediate);
+            }
+        }
+        r.scroll_idx = 0;
+    }
+
+    /// Reclaim idle GPU scratch targets (`scroll_handles`, `backdrop`, `blur_tmp`,
+    /// `blurred`, stale `.canvas`/`.mask_canvas`, and oversized upload staging buffers).
+    /// When `immediate` is true, the caller guarantees all GPU submissions are idle.
+    pub fn trimTransient(r: *Resources, max_idle: u64, force_scratch: bool, release_all_hosts: bool, immediate: bool) !void {
+        if (force_scratch or r.frame -| r.scroll_frame > max_idle) {
+            try r.releaseScrollLayers(immediate);
+        }
+        if (force_scratch or r.frame -| r.backdrop_frame > max_idle) {
+            for (&r.backdrop) |*im| try r.retireOrDestroyImage(im, immediate);
+        }
+        if (force_scratch or r.frame -| r.blur_tmp_frame > max_idle) {
+            for (&r.blur_tmp) |*im| try r.retireOrDestroyImage(im, immediate);
+        }
+        if (r.blurred.items.len > 0) {
+            var all_idle = true;
+            for (r.blurred.items) |h| {
+                if (r.textures.get(h)) |entry| {
+                    if (!force_scratch and r.frame -| entry.last_frame <= max_idle) {
+                        all_idle = false;
+                        break;
+                    }
+                }
+            }
+            if (all_idle) {
+                for (r.blurred.items) |h| {
+                    if (r.textures.fetchRemove(h)) |gone| {
+                        var im = gone.value.image;
+                        try r.retireOrDestroyImage(&im, immediate);
+                    }
+                }
+                r.blurred.clearRetainingCapacity();
+                r.used = 0;
+            }
+        }
+        try r.sweepCanvases(max_idle);
+        if (immediate) {
+            const d = r.t.device;
+            for (&r.slots) |*s| {
+                s.collect(d);
+                s.releaseIdleHosts(d, if (release_all_hosts) 0 else FrameSlot.steady_host_cap);
+            }
+        }
     }
 
     pub fn drop(r: *Resources, handle: u64) !void {
