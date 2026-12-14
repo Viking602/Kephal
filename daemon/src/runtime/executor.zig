@@ -846,8 +846,17 @@ fn runCodexLive(
     const io = daemon.runtime_io.io();
     const full_access = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access") or std.mem.eql(u8, spec.permission_mode, "auto");
 
-    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{
-        exe, spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, spec.model,
+    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+    defer daemon.allocator.free(settings_snap);
+    var child_env = try buildChildEnv(a);
+    defer child_env.deinit();
+    const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, &child_env);
+    defer if (route) |r| r.deinit(a);
+    const effective_model = if (route) |r| (r.upstream_model orelse spec.model) else spec.model;
+    const route_fp: u64 = if (route) |r| r.fingerprint else 0;
+
+    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}", .{
+        exe, spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp,
     });
     defer a.free(pool_key);
 
@@ -862,9 +871,8 @@ fn runCodexLive(
                 warm.killAndDestroy();
             }
         }
-        var env = try buildChildEnv(a);
-        defer env.deinit();
-        warm_pool.applyFastStartupEnv(&env);
+        var env = &child_env;
+        warm_pool.applyFastStartupEnv(env);
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(a);
@@ -932,16 +940,15 @@ fn runCodexLive(
             }
         }
 
-        // A custom Chat Completions model goes through the daemon provider proxy.
-        const settings_snap = try daemon.snapshotSettingsJsonAlloc();
-        defer daemon.allocator.free(settings_snap);
-        const route = try providers.codexRouteAlloc(a, daemon.data_dir, settings_snap, spec.model);
-        defer if (route) |r| r.deinit(a);
-        if (route) |r| try argv.appendSlice(a, r.args);
+        // Custom model provider routing: native openai-responses or Chat Completions bridge.
+        if (route) |r| {
+            try argv.appendSlice(a, r.args);
+            for (r.env_vars) |ev| try env.put(ev.key, ev.value);
+        }
         var child = try std.process.spawn(io, .{
             .argv = argv.items,
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
-            .environ_map = &env,
+            .environ_map = env,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
@@ -995,6 +1002,7 @@ fn runCodexLive(
         codex_rt: *reg.codex.CodexAdapter,
         usage: reg.codex.TurnUsage,
         spec: *const LiveTurnSpec,
+        effective_model: []const u8,
         sink: *LiveSink,
         full_access: bool,
         phase: enum { wait_init, wait_thread, wait_turn, done } = .wait_init,
@@ -1017,7 +1025,7 @@ fn runCodexLive(
                 rb.fieldString(st.a, &pf, "threadId", st.spec.provider_id) catch return;
             }
             if (st.spec.cwd.len > 0) rb.fieldString(st.a, &pf, "cwd", st.spec.cwd) catch return;
-            if (st.spec.model.len > 0) rb.fieldString(st.a, &pf, "model", st.spec.model) catch return;
+            if (st.effective_model.len > 0) rb.fieldString(st.a, &pf, "model", st.effective_model) catch return;
             if (st.full_access) {
                 rb.fieldString(st.a, &pf, "approvalPolicy", "never") catch return;
                 rb.fieldString(st.a, &pf, "sandbox", "danger-full-access") catch return;
@@ -1040,7 +1048,7 @@ fn runCodexLive(
             rb.beginObject(st.a) catch return;
             rb.fieldString(st.a, &pf, "threadId", st.bound_thread_id) catch return;
             rb.fieldString(st.a, &pf, "clientUserMessageId", st.spec.run_id) catch return;
-            if (st.spec.model.len > 0) rb.fieldString(st.a, &pf, "model", st.spec.model) catch return;
+            if (st.effective_model.len > 0) rb.fieldString(st.a, &pf, "model", st.effective_model) catch return;
             if (st.spec.effort.len > 0) rb.fieldString(st.a, &pf, "effort", st.spec.effort) catch return;
             rb.fieldString(st.a, &pf, "summary", "detailed") catch return;
             if (std.mem.eql(u8, st.spec.service_tier, "fast") or std.mem.eql(u8, st.spec.service_tier, "ultrafast")) {
@@ -1266,6 +1274,7 @@ fn runCodexLive(
         .codex_rt = &codex_rt,
         .usage = .{ .resumed = spec.provider_id.len > 0, .thread_id = spec.provider_id },
         .spec = spec,
+        .effective_model = effective_model,
         .sink = sink,
         .full_access = full_access,
     };
