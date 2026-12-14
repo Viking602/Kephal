@@ -276,7 +276,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .nav_back, .nav_forward => return,
         .request_mermaid_bitmap, .set_favorite_model, .restart_daemon, .pick_attachments, .pick_queue_edit_attachments, .copy_text => {},
         .rename_thread, .archive_thread, .delete_thread, .unarchive_thread, .generate_thread_title, .cancel_run => {},
-        .decide_approval, .answer_ask_user, .refresh_quotas, .checkout_branch, .create_branch => {},
+        .decide_approval, .answer_ask_user, .answer_async_ask, .refresh_quotas, .checkout_branch, .create_branch => {},
         .set_permission_mode, .set_service_tier, .set_orchestrator, .save_draft, .edit_queued_run, .promote_queued_run => {},
         .cancel_dag_run, .close_dag_run, .clear_dag_history, .cli_reopen_tab => {},
         else => d.c.requestFrame(),
@@ -348,6 +348,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.changed();
         },
         .decide_approval, .answer_ask_user => |v| try d.rpc("approval.decide", v),
+        .answer_async_ask => |v| try d.sendAsyncAskAnswer(v.thread_id, v.run_id, v.text),
         .open_settings => try d.settingsTab(.appearance),
         .open_command_palette => try d.modal.showPalette(),
         .open_project_picker => try d.modal.showProjectPicker(),

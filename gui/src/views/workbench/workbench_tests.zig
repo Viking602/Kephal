@@ -4533,6 +4533,95 @@ test "CLI launchpad starts a terminal in the project that the sidebar scope sele
     try strings("r", spawned orelse return error.TestExpectedSpawn);
 }
 
+test "async_user_input renders divider and interactive card, submits without clobbering draft, skips, deduplicates, and retires on input" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.language = .zh_CN;
+    const ev = b.p.Entry{
+        .ID = "async-ask-1",
+        .Seq = 1,
+        .RunID = "run",
+        .Kind = "event",
+        .Title = "async_user_input",
+        .Status = "completed",
+        .Text = "{\"itemId\":\"item-async-1\",\"isBlocking\":false,\"questions\":[{\"id\":\"q1\",\"question\":\"要保留缓存吗？\",\"options\":[{\"label\":\"保留\"},{\"label\":\"清理\"}]}]}",
+    };
+    try f.apply(&.{ev}, true, &.{});
+    try f.start();
+    // Seed an active composer draft to confirm async-ask submission leaves it untouched.
+    try f.state.compose.draft().editor.setText("草稿内容");
+    try f.t.frame();
+    try eq(@as(usize, 1), f.state.timeline.async_asks.items.len);
+    // Raw JSON must NOT be parsed as a prose markdown document.
+    try expect(f.state.timeline.docs.get(b.chat.entryKey("t", ev)) == null);
+
+    // Select option and submit while the run is active -> emits answer_async_ask with active run_id.
+    const id = b.ask_card.asyncDraftId(ev);
+    const card = b.keyId(id, ev.Text);
+    const qkey = b.keyId(card, "q1");
+    try f.click(b.keyId(qkey, "保留"));
+    try f.click(b.keyId(card, "submit"));
+    const ans = (try f.one()).answer_async_ask;
+    try strings("t", ans.thread_id);
+    try strings("run", ans.run_id);
+    try strings("要保留缓存吗？: 保留", ans.text);
+    // Composer draft stayed untouched and the card was dismissed locally.
+    try strings("草稿内容", f.state.compose.draft().editor.text());
+    try f.t.frame();
+    try eq(@as(usize, 0), f.state.timeline.async_asks.items.len);
+
+    // A second async_user_input while idle submits with empty run_id, and Skip dismisses locally.
+    const ev2 = b.p.Entry{
+        .ID = "async-ask-2",
+        .Seq = 2,
+        .Kind = "event",
+        .Title = "async_user_input",
+        .Status = "completed",
+        .Text = "{\"itemId\":\"item-async-2\",\"isBlocking\":false,\"questions\":[{\"id\":\"q2\",\"question\":\"下一步？\",\"options\":[\"测试\",\"跳过\"]}]}",
+    };
+    try f.apply(&.{ ev, ev2 }, false, &.{});
+    try f.t.frame();
+    try eq(@as(usize, 1), f.state.timeline.async_asks.items.len);
+    const id2 = b.ask_card.asyncDraftId(ev2);
+    const card2 = b.keyId(id2, ev2.Text);
+    try f.click(b.keyId(card2, "decline"));
+    try eq(@as(usize, 0), f.actions.len);
+    try f.t.frame();
+    try eq(@as(usize, 0), f.state.timeline.async_asks.items.len);
+
+    // Deduplication: an event sharing itemId with a pending item/tool/requestUserInput approval does not duplicate the card.
+    const ev3 = b.p.Entry{
+        .ID = "async-ask-3",
+        .Seq = 3,
+        .Kind = "event",
+        .Title = "async_user_input",
+        .Text = "{\"itemId\":\"dup-1\",\"isBlocking\":false,\"questions\":[{\"id\":\"q3\",\"question\":\"合并？\",\"options\":[\"是\"]}]}",
+    };
+    const dup_ap = b.p.Approval{
+        .ID = "ap-dup-1",
+        .ThreadID = "t",
+        .Digest = "d1",
+        .Method = "item/tool/requestUserInput",
+        .State = "pending",
+        .Summary = "{\"itemId\":\"dup-1\",\"isBlocking\":false,\"questions\":[{\"id\":\"q3\",\"question\":\"合并？\",\"options\":[{\"label\":\"是\"}]}]}",
+    };
+    try f.apply(&.{ ev, ev2, ev3 }, true, &.{dup_ap});
+    try f.t.frame();
+    try eq(@as(usize, 1), f.state.timeline.approvals.items.len);
+    try eq(@as(usize, 0), f.state.timeline.async_asks.items.len);
+
+    // Once the approval resolves, ev3 shows as an async card until a subsequent user input retires it.
+    try f.apply(&.{ ev, ev2, ev3 }, false, &.{});
+    try f.t.frame();
+    try eq(@as(usize, 0), f.state.timeline.approvals.items.len);
+    try eq(@as(usize, 1), f.state.timeline.async_asks.items.len);
+    const user_reply = b.p.Entry{ .ID = "u4", .Seq = 4, .Kind = "input", .Text = "好的" };
+    try f.apply(&.{ ev, ev2, ev3, user_reply }, false, &.{});
+    try f.t.frame();
+    try eq(@as(usize, 0), f.state.timeline.async_asks.items.len);
+}
+
 test "switching back to a live streaming thread renders existing text immediately without replaying and still paces new deltas" {
     var f = try Fixture.init();
     defer f.deinit();

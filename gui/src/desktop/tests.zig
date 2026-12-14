@@ -2970,3 +2970,42 @@ test "Issue #27: Settings refresh_usage tracks loading across quotas+probe and r
     try t.expect(!d.modal.data.quotas_refresh_ok);
     try t.expectEqualStrings("OpenCode Go returned HTTP 404", d.modal.data.quotas_refresh_error);
 }
+
+test "answer_async_ask steers active run with fallback to run.send without touching composer draft" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p1", "t1");
+    try d.work.compose.restore(d.a, "p1", .{ .ThreadID = "t1", .Text = "keep my draft" });
+    d.work.compose.current = root.wb.keyId(root.wb.keyId(root.wb.id("draft"), "p1"), "t1");
+
+    // 1. Active run -> dispatches run.steer and preserves composer draft.
+    try actions.workAction(&d, .{ .answer_async_ask = .{ .thread_id = "t1", .run_id = "run-1", .text = "Keep cache?: Yes" } });
+    const steer_req = try takeRequest(&d, "run.steer");
+    defer steer_req.deinit();
+    try t.expect(std.mem.indexOf(u8, steer_req.params_json, "\"ThreadID\":\"t1\"") != null);
+    try t.expect(std.mem.indexOf(u8, steer_req.params_json, "\"RunID\":\"run-1\"") != null);
+    try t.expect(std.mem.indexOf(u8, steer_req.params_json, "\"Text\":\"Keep cache?: Yes\"") != null);
+    try t.expectEqualStrings("keep my draft", d.work.compose.draft().editor.text());
+
+    // 2. If run.steer errors (run completed in flight), automatically falls back to run.send without error toast or draft change.
+    const steer_err = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"conflict","message":"run is not active"}}
+    , "mock");
+    defer steer_err.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = steer_req.ticket, .method = "run.steer", .params_json = steer_req.params_json, .outcome = .{ .rpc = steer_err } });
+    try t.expect(!d.toast_active);
+    const fallback_req = try takeRequest(&d, "run.send");
+    defer fallback_req.deinit();
+    try t.expect(std.mem.indexOf(u8, fallback_req.params_json, "\"ThreadID\":\"t1\"") != null);
+    try t.expect(std.mem.indexOf(u8, fallback_req.params_json, "\"Text\":\"Keep cache?: Yes\"") != null);
+    try t.expectEqualStrings("keep my draft", d.work.compose.draft().editor.text());
+
+    // 3. Idle thread (empty run_id) -> dispatches run.send directly.
+    try actions.workAction(&d, .{ .answer_async_ask = .{ .thread_id = "t1", .run_id = "", .text = "Next?: Build" } });
+    const idle_req = try takeRequest(&d, "run.send");
+    defer idle_req.deinit();
+    try t.expect(std.mem.indexOf(u8, idle_req.params_json, "\"Text\":\"Next?: Build\"") != null);
+    try t.expectEqualStrings("keep my draft", d.work.compose.draft().editor.text());
+}

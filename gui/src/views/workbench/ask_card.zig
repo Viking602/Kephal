@@ -46,18 +46,45 @@ pub const AskState = struct {
         self.* = undefined;
     }
     pub fn forget(self: *AskState, id: []const u8) void {
-        if (self.drafts.fetchRemove(b.keyId(b.id("ask"), id))) |removed| {
+        self.forgetKey(b.keyId(b.id("ask"), id));
+    }
+    pub fn forgetKey(self: *AskState, key: u64) void {
+        if (self.drafts.fetchRemove(key)) |removed| {
             var draft = removed.value;
             draft.deinit(self.allocator);
         }
     }
     pub fn retainPending(self: *AskState, approvals: []const b.p.Approval, pending: []const usize) void {
+        self.retainPendingAll(approvals, pending, &.{}, &.{});
+    }
+    pub fn retainPendingAll(
+        self: *AskState,
+        approvals: []const b.p.Approval,
+        pending: []const usize,
+        entries: []const b.p.Entry,
+        async_pending: []const usize,
+    ) void {
         var it = self.drafts.iterator();
         while (it.next()) |entry| {
+            var keep = false;
             for (pending) |i| {
                 const key = b.keyId(b.id("ask"), approvals[i].ID);
-                if (key == entry.key_ptr.* and entry.value_ptr.digest == b.keyId(key, approvals[i].Digest)) break;
-            } else {
+                if (key == entry.key_ptr.* and entry.value_ptr.digest == b.keyId(key, approvals[i].Digest)) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (!keep) {
+                for (async_pending) |i| {
+                    if (i >= entries.len) continue;
+                    const key = asyncDraftId(entries[i]);
+                    if (key == entry.key_ptr.* and entry.value_ptr.digest == b.keyId(key, entries[i].Text)) {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+            if (!keep) {
                 entry.value_ptr.deinit(self.allocator);
                 _ = self.drafts.remove(entry.key_ptr.*);
             }
@@ -90,13 +117,102 @@ pub fn isAsyncUserInput(method: []const u8) bool {
     return b.contains(method, "request_user_input_async") or b.contains(method, "async");
 }
 
+pub fn isAsyncUserInputEvent(e: b.p.Entry) bool {
+    return b.same(e.Kind, "event") and std.ascii.eqlIgnoreCase(t.trim(e.Title), "async_user_input");
+}
+
+pub fn asyncDraftId(e: b.p.Entry) u64 {
+    return if (e.ID.len > 0) b.keyId(b.id("ask.async"), e.ID) else b.keyId(b.id("ask.async"), std.mem.asBytes(&e.Seq));
+}
+
+fn skipJsonWs(s: []const u8, pos: usize) usize {
+    var i = pos;
+    while (i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == '\r' or s[i] == '\n')) : (i += 1) {}
+    return i;
+}
+
+fn skipJsonString(s: []const u8, pos: usize) ?usize {
+    if (pos >= s.len or s[pos] != '"') return null;
+    var i = pos + 1;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '\\') {
+            i += 1;
+            if (i >= s.len) return null;
+        } else if (s[i] == '"') {
+            return i + 1;
+        }
+    }
+    return null;
+}
+
+fn skipJsonValue(s: []const u8, start: usize) ?usize {
+    var i = skipJsonWs(s, start);
+    if (i >= s.len) return null;
+    switch (s[i]) {
+        '"' => return skipJsonString(s, i),
+        '{', '[' => {
+            var depth: usize = 0;
+            while (i < s.len) {
+                switch (s[i]) {
+                    '"' => i = skipJsonString(s, i) orelse return null,
+                    '{', '[' => {
+                        depth += 1;
+                        i += 1;
+                    },
+                    '}', ']' => {
+                        depth -= 1;
+                        i += 1;
+                        if (depth == 0) return i;
+                    },
+                    else => i += 1,
+                }
+            }
+            return null;
+        },
+        else => {
+            while (i < s.len) : (i += 1) {
+                switch (s[i]) {
+                    ',', '}', ']', ' ', '\t', '\r', '\n' => return i,
+                    else => {},
+                }
+            }
+            return i;
+        },
+    }
+}
+
+fn findTopLevelJsonBool(raw: []const u8, key: []const u8) ?bool {
+    var i = skipJsonWs(raw, 0);
+    if (i >= raw.len or raw[i] != '{') return null;
+    i += 1;
+    while (true) {
+        i = skipJsonWs(raw, i);
+        if (i >= raw.len or raw[i] == '}') return null;
+        if (raw[i] == ',') {
+            i += 1;
+            continue;
+        }
+        if (raw[i] != '"') return null;
+        const key_end = skipJsonString(raw, i) orelse return null;
+        const k = raw[i + 1 .. key_end - 1];
+        i = skipJsonWs(raw, key_end);
+        if (i >= raw.len or raw[i] != ':') return null;
+        i = skipJsonWs(raw, i + 1);
+        if (std.mem.eql(u8, k, key)) {
+            const val_end = skipJsonValue(raw, i) orelse return null;
+            const val = raw[i..val_end];
+            if (std.mem.eql(u8, val, "false")) return false;
+            if (std.mem.eql(u8, val, "true")) return true;
+            return null;
+        }
+        i = skipJsonValue(raw, i) orelse return null;
+    }
+}
+
 pub fn isNonblockingApproval(item: b.p.Approval) bool {
     if (isAsyncUserInput(item.Method)) return true;
     if (!b.same(item.Method, "item/tool/requestUserInput") or std.mem.indexOf(u8, item.Summary, "\"isBlocking\"") == null) return false;
-    var scratch: [512]u8 = undefined;
-    var buf = std.heap.FixedBufferAllocator.init(&scratch);
-    const flags = std.json.parseFromSliceLeaky(struct { isBlocking: ?bool = null }, buf.allocator(), item.Summary, b.p.parse_options) catch return false;
-    return flags.isBlocking == false;
+    return findTopLevelJsonBool(item.Summary, "isBlocking") == false;
 }
 
 test "blocking and asynchronous Codex approvals carry the same method" {
@@ -104,6 +220,47 @@ test "blocking and asynchronous Codex approvals carry the same method" {
     try std.testing.expect(isNonblockingApproval(.{ .Method = method, .Summary = "{\"questions\":[],\"isBlocking\":false}" }));
     try std.testing.expect(!isNonblockingApproval(.{ .Method = method, .Summary = "{\"questions\":[],\"isBlocking\":true}" }));
     try std.testing.expect(!isNonblockingApproval(.{ .Method = method, .Summary = "{\"questions\":[]}" }));
+    // Large (>1KB) multi-option JSON must not fail due to small stack scratch limits.
+    const big = "{\"itemId\":\"nb-big\",\"questions\":[{\"id\":\"q1\",\"header\":\"Architecture\",\"question\":\"Choose the persistence and synchronization approach for the new multi-window workspace engine across macOS, Linux and Windows platforms with offline support and conflict recovery\",\"options\":[{\"label\":\"Option A (Recommended)\",\"description\":\"Full WAL-backed SQLite store with deterministic sequence numbers and incremental timeline pagination across sessions\"},{\"label\":\"Option B\",\"description\":\"Append-only event log with background compaction and periodic snapshot checkpoints for low write amplification\"},{\"label\":\"Option C\",\"description\":\"Hybrid in-memory projection with durable journaled mutations and optimistic local state reconciliation\"}]}],\"isBlocking\":false}";
+    try std.testing.expect(big.len > 600);
+    try std.testing.expect(isNonblockingApproval(.{ .Method = method, .Summary = big }));
+    // Nested "isBlocking":false inside a question string must NOT mark a blocking ask as non-blocking.
+    try std.testing.expect(!isNonblockingApproval(.{ .Method = method, .Summary = "{\"questions\":[{\"question\":\"Check \\\"isBlocking\\\":false flag\"}],\"isBlocking\":true}" }));
+}
+
+test "parseAsyncQuestions supports string options, title fallback, default custom input, and answer text formatting" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const ev = b.p.Entry{
+        .ID = "async-ask-m1",
+        .Kind = "event",
+        .Title = "async_user_input",
+        .Text = "{\"itemId\":\"m1\",\"isBlocking\":false,\"questions\":[{\"title\":\"Keep cache?\",\"options\":[\"Yes\",\"No\"]},{\"id\":\"mode\",\"question\":\"Mode?\",\"options\":[{\"label\":\"Fast\"},{\"label\":\"Safe\"}]}]}",
+    };
+    try std.testing.expect(isAsyncUserInputEvent(ev));
+    try std.testing.expectEqualStrings("m1", try asyncItemId(alloc, ev.Text));
+    try std.testing.expectEqualStrings("Keep cache?", try firstQuestionPreview(alloc, ev.Text));
+    const qs = try parseAsyncQuestions(alloc, ev);
+    try std.testing.expectEqual(@as(usize, 2), qs.len);
+    try std.testing.expectEqualStrings("Keep cache?", qs[0].question);
+    try std.testing.expectEqualStrings("Yes", qs[0].options.?[0].label);
+    try std.testing.expect(customAllowed(qs[0]));
+
+    var draft = Draft{ .digest = 1 };
+    defer draft.deinit(std.testing.allocator);
+    const key: u64 = 12345;
+    const q0_key = b.keyId(key, try questionId(alloc, qs[0], 0));
+    var a0: Answer = .{};
+    try a0.selected.put(std.testing.allocator, b.keyId(q0_key, "Yes"), {});
+    try draft.answers.put(std.testing.allocator, q0_key, a0);
+    try std.testing.expectEqualStrings("Keep cache?: Yes", try formatAnswersText(alloc, qs, key, &draft));
+
+    const q1_key = b.keyId(key, try questionId(alloc, qs[1], 1));
+    var a1: Answer = .{};
+    try a1.selected.put(std.testing.allocator, b.keyId(q1_key, "Safe"), {});
+    try draft.answers.put(std.testing.allocator, q1_key, a1);
+    try std.testing.expectEqualStrings("- Keep cache?: Yes\n- Mode?: Safe", try formatAnswersText(alloc, qs, key, &draft));
 }
 
 fn parseExpiresUnix(raw: []const u8) ?i64 {
@@ -134,7 +291,9 @@ fn parseExpiresUnix(raw: []const u8) ?i64 {
     return days * 86400 + @as(i64, h) * 3600 + @as(i64, m) * 60 + sec - offset;
 }
 
-pub fn formatExpiry(a: A, s: *const b.WorkbenchState, expires_at: []const u8, now_unix: i64) !?struct { label: []const u8, tone: b.w.Tone } {
+pub const ExpiryBadge = struct { label: []const u8, tone: b.w.Tone };
+
+pub fn formatExpiry(a: A, s: *const b.WorkbenchState, expires_at: []const u8, now_unix: i64) !?ExpiryBadge {
     if (expires_at.len == 0 or now_unix <= 0) return null;
     const exp = parseExpiresUnix(expires_at) orelse return null;
     const remain = exp - now_unix;
@@ -169,14 +328,125 @@ fn customAllowed(q: Q) bool {
     return opts.len == 0 or (q.allow_custom orelse q.isOther orelse q.is_other orelse false);
 }
 
-fn questions(a: A, raw: []const u8) ![]const Q {
+fn jsonBoolOpt(v: std.json.Value, names: []const []const u8) ?bool {
+    const val = t.field(v, names);
+    return if (val == .bool) val.bool else null;
+}
+
+fn parseQuestionsInner(a: A, raw: []const u8, default_custom: bool) ![]const Q {
     if (!b.contains(raw, "\"questions\"")) return &.{};
-    const Body = struct { questions: ?[]const Q = null };
-    const value = std.json.parseFromSliceLeaky(Body, a, raw, b.p.parse_options) catch |err| switch (err) {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return &.{},
     };
-    return value.questions orelse &.{};
+    const qv = t.field(root, &.{"questions"});
+    if (qv != .array or qv.array.items.len == 0) return &.{};
+    var out: std.ArrayList(Q) = .empty;
+    for (qv.array.items) |item| {
+        if (item != .object) continue;
+        const header = t.trim(t.string(item, &.{"header"}));
+        const qtext = t.trim(t.string(item, &.{ "question", "title", "prompt", "text" }));
+        var opts: std.ArrayList(b.p.AskUserOption) = .empty;
+        const ov = t.field(item, &.{"options"});
+        if (ov == .array) {
+            for (ov.array.items) |opt| {
+                switch (opt) {
+                    .string => {
+                        const lbl = t.trim(opt.string);
+                        if (lbl.len > 0) try opts.append(a, .{ .label = lbl });
+                    },
+                    .object => {
+                        const lbl = t.trim(t.string(opt, &.{ "label", "title", "value" }));
+                        const desc = t.trim(t.string(opt, &.{"description"}));
+                        if (lbl.len > 0) try opts.append(a, .{ .label = lbl, .description = desc });
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (qtext.len == 0 and header.len == 0 and opts.items.len == 0) continue;
+        const allow_custom = jsonBoolOpt(item, &.{"allow_custom"});
+        const is_other_camel = jsonBoolOpt(item, &.{"isOther"});
+        const is_other_snake = jsonBoolOpt(item, &.{"is_other"});
+        const resolved_other: ?bool = if (allow_custom == null and is_other_camel == null and is_other_snake == null and default_custom) true else is_other_camel;
+        try out.append(a, .{
+            .id = t.trim(t.string(item, &.{"id"})),
+            .header = header,
+            .question = qtext,
+            .options = if (opts.items.len > 0) opts.items else null,
+            .multi_select = jsonBoolOpt(item, &.{"multi_select"}) orelse false,
+            .multiSelect = jsonBoolOpt(item, &.{"multiSelect"}) orelse false,
+            .is_multi_select = jsonBoolOpt(item, &.{"is_multi_select"}) orelse false,
+            .isMultiSelect = jsonBoolOpt(item, &.{"isMultiSelect"}) orelse false,
+            .allow_custom = allow_custom,
+            .isOther = resolved_other,
+            .is_other = is_other_snake,
+            .secret = jsonBoolOpt(item, &.{"secret"}) orelse false,
+            .isSecret = jsonBoolOpt(item, &.{"isSecret"}) orelse false,
+        });
+    }
+    return out.items;
+}
+
+fn questions(a: A, raw: []const u8) ![]const Q {
+    return parseQuestionsInner(a, raw, false);
+}
+
+pub fn parseAsyncQuestions(a: A, e: b.p.Entry) ![]const Q {
+    if (!isAsyncUserInputEvent(e)) return &.{};
+    return parseQuestionsInner(a, e.Text, true);
+}
+
+pub fn asyncItemId(a: A, raw: []const u8) ![]const u8 {
+    if (!b.contains(raw, "\"itemId\"")) return "";
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return "",
+    };
+    return t.trim(t.string(root, &.{"itemId"}));
+}
+
+pub fn firstQuestionPreview(a: A, raw: []const u8) ![]const u8 {
+    const qs = try parseQuestionsInner(a, raw, false);
+    for (qs) |q| {
+        const txt = t.trim(b.fallback(q.question, q.header));
+        if (txt.len > 0) return txt;
+    }
+    return "";
+}
+
+pub fn formatAnswersText(a: A, qs: []const Q, key: u64, draft: *const Draft) ![]const u8 {
+    const Row = struct { label: []const u8, value: []const u8 };
+    var rows: std.ArrayList(Row) = .empty;
+    for (qs, 0..) |q, i| {
+        const qid = try questionId(a, q, i);
+        const qkey = b.keyId(key, qid);
+        const answer = draft.answers.getPtr(qkey) orelse continue;
+        var values: std.ArrayList([]const u8) = .empty;
+        for (q.options orelse &.{}) |opt| {
+            if (!other(opt.label) and answer.selected.contains(b.keyId(qkey, opt.label))) try values.append(a, opt.label);
+        }
+        if (answer.text().len > 0) try values.append(a, answer.text());
+        if (values.items.len == 0) continue;
+        try rows.append(a, .{
+            .label = t.trim(b.fallback(q.question, b.fallback(q.header, qid))),
+            .value = try std.mem.join(a, ", ", values.items),
+        });
+    }
+    if (rows.items.len == 0) return "";
+    if (rows.items.len == 1) {
+        const row = rows.items[0];
+        return if (row.label.len > 0) try std.fmt.allocPrint(a, "{s}: {s}", .{ row.label, row.value }) else row.value;
+    }
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (rows.items) |row| {
+        if (row.label.len > 0) {
+            try lines.append(a, try std.fmt.allocPrint(a, "- {s}: {s}", .{ row.label, row.value }));
+        } else {
+            try lines.append(a, try std.fmt.allocPrint(a, "- {s}", .{row.value}));
+        }
+    }
+    return try std.mem.join(a, "\n", lines.items);
 }
 
 fn questionId(a: A, q: Q, i: usize) ![]const u8 {
@@ -516,20 +786,55 @@ fn askAction(c: *b.C, key: u64, r: b.R, label: []const u8, icon: ?b.w.IconId, pr
     return hit.clicked;
 }
 
+pub const AsyncPaintResult = struct {
+    height: f32,
+    dismissed: bool,
+};
+
+const CardMode = union(enum) {
+    approval: b.p.Approval,
+    async_event: b.p.Entry,
+};
+
 pub fn paintApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval) !f32 {
     const c = f.c;
     const qs = try questions(c.temp(), a.Summary);
     const id = b.keyId(b.id("ask"), a.ID);
     const key = b.keyId(id, a.Digest);
     if (qs.len == 0) return toolApproval(f, r, a, key);
+    const expiry = try formatExpiry(c.temp(), f.s, a.ExpiresAt, f.s.now_unix);
+    const res = try paintQuestionsCard(f, state, r, id, key, qs, isNonblockingApproval(a), expiry, .{ .approval = a });
+    return res.height;
+}
+
+pub fn paintAsyncEvent(f: *b.Frame, state: *AskState, r: b.R, e: b.p.Entry) !AsyncPaintResult {
+    const c = f.c;
+    const qs = try parseAsyncQuestions(c.temp(), e);
+    if (qs.len == 0) return .{ .height = 0, .dismissed = false };
+    const id = asyncDraftId(e);
+    const key = b.keyId(id, e.Text);
+    return paintQuestionsCard(f, state, r, id, key, qs, true, null, .{ .async_event = e });
+}
+
+fn paintQuestionsCard(
+    f: *b.Frame,
+    state: *AskState,
+    r: b.R,
+    id: u64,
+    key: u64,
+    qs: []const Q,
+    is_async: bool,
+    expiry: ?ExpiryBadge,
+    mode: CardMode,
+) !AsyncPaintResult {
+    const c = f.c;
     const draft = try state.get(id, key);
     draft.active = @min(draft.active, qs.len - 1);
     const x = r.x + 14;
     const width = @max(1, r.w - 28);
     var y = r.y + 12;
     const p = c.palette;
-    const is_async = isNonblockingApproval(a);
-    const expiry = try formatExpiry(c.temp(), f.s, a.ExpiresAt, f.s.now_unix);
+    var dismissed = false;
 
     // Pre-compute total card height so floating frosted glass renders cleanly beneath all content.
     const step = draft.active;
@@ -671,7 +976,15 @@ pub fn paintApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval) !f3
     y += 4;
     try c.box(rect(x, y, width, 1), 0, p.border_subtle);
     y += 10;
-    if (try askAction(c, b.keyId(key, "decline"), rect(x, y, skip_w, 28), skip_label, null, false, true)) try decision(f, a, "decline");
+    if (try askAction(c, b.keyId(key, "decline"), rect(x, y, skip_w, 28), skip_label, null, false, true)) {
+        switch (mode) {
+            .approval => |ap| try decision(f, ap, "decline"),
+            .async_event => {
+                state.forgetKey(id);
+                dismissed = true;
+            },
+        }
+    }
     if (wrap_footer) y += 34;
     const primary_x = x + width - primary_w;
     if (step > 0 and try askAction(c, b.keyId(key, "prev"), rect(primary_x - 6 - prev_w, y, prev_w, 28), prev_label, .chevron_left, false, true)) {
@@ -679,15 +992,29 @@ pub fn paintApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval) !f3
         c.requestFrame();
     }
     const action_key = if (last) b.keyId(key, "submit") else b.keyId(key, "next");
-    if (try askAction(c, action_key, rect(primary_x, y, primary_w, 28), primary_label, if (last) .check else .chevron_right, true, answered(draft, qkey, q))) {
+    if (try askAction(c, action_key, rect(primary_x, y, primary_w, 28), primary_label, if (last) .check else .chevron_right, true, !dismissed and answered(draft, qkey, q))) {
         if (last) {
-            try submit(f, a, key, draft, qs);
+            switch (mode) {
+                .approval => |ap| try submit(f, ap, key, draft, qs),
+                .async_event => {
+                    const formatted = try formatAnswersText(c.temp(), qs, key, draft);
+                    if (formatted.len > 0) {
+                        try f.emit(.{ .answer_async_ask = .{
+                            .thread_id = f.thread.ID,
+                            .run_id = if (f.run) |run| run.ID else "",
+                            .text = formatted,
+                        } });
+                    }
+                    state.forgetKey(id);
+                    dismissed = true;
+                },
+            }
         } else {
             draft.active = step + 1;
             c.requestFrame();
         }
     }
-    return y + 28 + 12 - r.y;
+    return .{ .height = y + 28 + 12 - r.y, .dismissed = dismissed };
 }
 
 test "human approval and question cards remain idle throughout a running turn" {

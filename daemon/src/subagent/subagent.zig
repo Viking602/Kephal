@@ -116,6 +116,7 @@ pub const AskHub = struct {
         const i = self.indexOf(id) orelse return true;
         if (self.entries.items[i].decision != null) return false;
         freeEntry(a, self.entries.orderedRemove(i));
+        self.cv.broadcast(io);
         return true;
     }
 };

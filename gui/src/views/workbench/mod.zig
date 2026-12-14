@@ -117,6 +117,7 @@ pub const WorkbenchAction = union(enum) {
     select_effort: []const u8,
     decide_approval: p.ApprovalParams,
     answer_ask_user: p.ApprovalParams,
+    answer_async_ask: struct { thread_id: []const u8, run_id: []const u8, text: []const u8 },
     open_settings,
     open_command_palette,
     open_project_picker,

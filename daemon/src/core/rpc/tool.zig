@@ -433,17 +433,140 @@ fn saveAskLocked(d: *Daemon, a: Allocator, row: AskRow, state: []const u8, decis
     d.broadcastDelta(seq, .{ .approvals = true }, row.thread_id, .approval_upsert, json);
 }
 
-/// Validate the questions and return the card summary {"questions":[...]}.
-fn askSummaryAlloc(a: Allocator, questions: ?std.json.Value) ![]u8 {
-    const qs = questions orelse return error.InvalidParams;
-    if (qs != .array or qs.array.items.len == 0 or qs.array.items.len > 8) return error.InvalidParams;
-    for (qs.array.items) |q| {
-        if (q != .object) return error.InvalidParams;
-        if (std.mem.trim(u8, getStr(q.object, "question"), " \t\r\n").len == 0) return error.InvalidParams;
+fn getOptBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const v = obj.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+
+const NormalizedAskQuestion = struct {
+    id: []u8,
+    header: []u8,
+    question: []u8,
+};
+
+const NormalizedAskSummary = struct {
+    json: []u8,
+    questions: []NormalizedAskQuestion,
+
+    fn deinit(self: *const NormalizedAskSummary, a: Allocator) void {
+        a.free(self.json);
+        for (self.questions) |q| {
+            a.free(q.id);
+            a.free(q.header);
+            a.free(q.question);
+        }
+        a.free(self.questions);
     }
-    const enc = try std.json.Stringify.valueAlloc(a, qs, .{});
-    defer a.free(enc);
-    return std.fmt.allocPrint(a, "{{\"questions\":{s}}}", .{enc});
+};
+
+/// Validate and normalize ask_user questions into Kephal's canonical Ask Card
+/// summary JSON `{"questions":[...]}` (matching Go internal/app/ask_user.go).
+/// Accepts both structured `{label|title|value, description}` and plain string
+/// options, defaults `id` to `q1..qN`, and defaults `isOther` to `true`.
+fn normalizeAskSummaryAlloc(a: Allocator, questions: ?std.json.Value) !NormalizedAskSummary {
+    const qs = questions orelse return error.InvalidParams;
+    if (qs != .array or qs.array.items.len == 0) return error.InvalidParams;
+
+    var rb: RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var meta: std.ArrayList(NormalizedAskQuestion) = .empty;
+    errdefer {
+        for (meta.items) |q| {
+            a.free(q.id);
+            a.free(q.header);
+            a.free(q.question);
+        }
+        meta.deinit(a);
+    }
+
+    try rb.appendRaw(a, "{\"questions\":[");
+    var first_q = true;
+    const max_questions: usize = 8;
+    const max_options: usize = 12;
+
+    for (qs.array.items) |q| {
+        if (meta.items.len >= max_questions) break;
+        if (q != .object) return error.InvalidParams;
+        const qo = q.object;
+        const q_text = std.mem.trim(u8, getStr(qo, "question"), " \t\r\n");
+        if (q_text.len == 0) return error.InvalidParams;
+
+        const raw_id = std.mem.trim(u8, getStr(qo, "id"), " \t\r\n");
+        const qid = if (raw_id.len > 0)
+            try a.dupe(u8, raw_id)
+        else
+            try std.fmt.allocPrint(a, "q{d}", .{meta.items.len + 1});
+        errdefer a.free(qid);
+
+        const header_trim = std.mem.trim(u8, getStr(qo, "header"), " \t\r\n");
+        const header_copy = try a.dupe(u8, header_trim);
+        errdefer a.free(header_copy);
+        const q_copy = try a.dupe(u8, q_text);
+        errdefer a.free(q_copy);
+
+        const multi = (getOptBool(qo, "multi_select") orelse false) or
+            (getOptBool(qo, "multiSelect") orelse false) or
+            (getOptBool(qo, "is_multi_select") orelse false) or
+            (getOptBool(qo, "isMultiSelect") orelse false);
+        const secret = (getOptBool(qo, "secret") orelse false) or
+            (getOptBool(qo, "isSecret") orelse false);
+        var allow_other = getOptBool(qo, "allow_custom") orelse
+            getOptBool(qo, "isOther") orelse
+            getOptBool(qo, "is_other") orelse true;
+
+        var opt_buf: RawBuilder = .{};
+        defer opt_buf.deinit(a);
+        var opt_count: usize = 0;
+        if (qo.get("options")) |ov| {
+            if (ov == .array) {
+                try opt_buf.beginArray(a);
+                for (ov.array.items) |opt| {
+                    if (opt_count >= max_options) break;
+                    var lbl: []const u8 = "";
+                    var desc: []const u8 = "";
+                    if (opt == .string) {
+                        lbl = std.mem.trim(u8, opt.string, " \t\r\n");
+                    } else if (opt == .object) {
+                        lbl = std.mem.trim(u8, getStr(opt.object, "label"), " \t\r\n");
+                        if (lbl.len == 0) lbl = std.mem.trim(u8, getStr(opt.object, "title"), " \t\r\n");
+                        if (lbl.len == 0) lbl = std.mem.trim(u8, getStr(opt.object, "value"), " \t\r\n");
+                        desc = std.mem.trim(u8, getStr(opt.object, "description"), " \t\r\n");
+                    }
+                    if (lbl.len == 0) continue;
+                    if (opt_count > 0) try opt_buf.appendByte(a, ',');
+                    var of = true;
+                    try opt_buf.beginObject(a);
+                    try opt_buf.fieldString(a, &of, "label", lbl);
+                    if (desc.len > 0) try opt_buf.fieldString(a, &of, "description", desc);
+                    try opt_buf.endObject(a);
+                    opt_count += 1;
+                }
+                try opt_buf.endArray(a);
+            }
+        }
+        if (opt_count == 0) allow_other = true;
+
+        if (!first_q) try rb.appendByte(a, ',') else first_q = false;
+        var qf = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &qf, "id", qid);
+        if (header_trim.len > 0) try rb.fieldString(a, &qf, "header", header_trim);
+        try rb.fieldString(a, &qf, "question", q_text);
+        try rb.fieldBool(a, &qf, "isOther", allow_other);
+        if (multi) try rb.fieldBool(a, &qf, "multiSelect", true);
+        if (secret) try rb.fieldBool(a, &qf, "isSecret", true);
+        if (opt_count > 0) try rb.fieldRaw(a, &qf, "options", opt_buf.bytes());
+        try rb.endObject(a);
+
+        try meta.append(a, .{ .id = qid, .header = header_copy, .question = q_copy });
+    }
+
+    if (meta.items.len == 0) return error.InvalidParams;
+    try rb.appendRaw(a, "]}");
+    return .{
+        .json = try rb.buf.toOwnedSlice(a),
+        .questions = try meta.toOwnedSlice(a),
+    };
 }
 
 /// Show structured questions to the person as a card and wait for the answer.
@@ -459,8 +582,9 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
     const p = try ctx.parse(P);
     defer p.deinit();
     try requireThread(p.value.ThreadID);
-    const summary = try askSummaryAlloc(a, p.value.questions);
-    defer a.free(summary);
+    const norm = try normalizeAskSummaryAlloc(a, p.value.questions);
+    defer norm.deinit(a);
+    const summary = norm.json;
     const wait_s = clampWait(p.value.timeout_seconds, max_wait_seconds);
 
     var id = randomHex(16);
@@ -545,12 +669,69 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
     try rb.fieldBool(a, &f, "Declined", !std.mem.eql(u8, status, "answered"));
     try rb.fieldBool(a, &f, "TimedOut", std.mem.eql(u8, status, "expired"));
     // Answers come from the GUI as a JSON object; anything else is passed as text.
-    const answers_ok = blk: {
-        const parsed = std.json.parseFromSlice(std.json.Value, a, answers, .{}) catch break :blk false;
-        defer parsed.deinit();
-        break :blk parsed.value == .object;
-    };
+    const parsed_answers = std.json.parseFromSlice(std.json.Value, a, answers, .{}) catch null;
+    defer if (parsed_answers) |pa| pa.deinit();
+    const answers_ok = parsed_answers != null and parsed_answers.?.value == .object;
     if (answers_ok) try rb.fieldRaw(a, &f, "Answers", answers) else try rb.fieldString(a, &f, "Answers", answers);
+
+    if (std.mem.eql(u8, status, "answered") and answers_ok) {
+        var summary_buf: std.ArrayList(u8) = .empty;
+        defer summary_buf.deinit(a);
+        try rb.fieldKey(a, &f, "Details");
+        try rb.beginArray(a);
+        var first_d = true;
+        const amap = parsed_answers.?.value.object;
+        for (norm.questions) |nq| {
+            if (!first_d) try rb.appendByte(a, ',') else first_d = false;
+            var df = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &df, "ID", nq.id);
+            if (nq.header.len > 0) try rb.fieldString(a, &df, "Header", nq.header);
+            try rb.fieldString(a, &df, "Question", nq.question);
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(a);
+            try rb.fieldKey(a, &df, "Selected");
+            try rb.beginArray(a);
+            var first_sel = true;
+            if (amap.get(nq.id)) |av| {
+                if (av == .array) {
+                    for (av.array.items) |sv| {
+                        if (sv != .string) continue;
+                        if (!first_sel) {
+                            try rb.appendByte(a, ',');
+                            try joined.appendSlice(a, ", ");
+                        } else first_sel = false;
+                        try rb.appendQuoted(a, sv.string);
+                        try joined.appendSlice(a, sv.string);
+                    }
+                } else if (av == .string) {
+                    try rb.appendQuoted(a, av.string);
+                    try joined.appendSlice(a, av.string);
+                }
+            }
+            try rb.endArray(a);
+            try rb.fieldString(a, &df, "Answer", joined.items);
+            try rb.endObject(a);
+            if (joined.items.len > 0) {
+                if (summary_buf.items.len > 0) try summary_buf.append(a, '\n');
+                if (nq.header.len > 0) {
+                    try summary_buf.appendSlice(a, nq.header);
+                    try summary_buf.appendSlice(a, " — ");
+                }
+                try summary_buf.appendSlice(a, nq.question);
+                try summary_buf.appendSlice(a, ": ");
+                try summary_buf.appendSlice(a, joined.items);
+            }
+        }
+        try rb.endArray(a);
+        if (summary_buf.items.len > 0) try rb.fieldString(a, &f, "Summary", summary_buf.items);
+    } else if (std.mem.eql(u8, status, "cancelled")) {
+        try rb.fieldString(a, &f, "Summary", "The question was cancelled before the user replied.");
+    } else if (std.mem.eql(u8, status, "expired")) {
+        try rb.fieldString(a, &f, "Summary", "The question timed out waiting for user input.");
+    } else {
+        try rb.fieldString(a, &f, "Summary", "User skipped answering the question(s).");
+    }
     try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
 }

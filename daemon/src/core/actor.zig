@@ -1243,6 +1243,7 @@ pub const Daemon = struct {
                 .effort = try a.dupe(u8, effort),
                 .permission_mode = try a.dupe(u8, perm),
                 .service_tier = try a.dupe(u8, tier),
+                .role = try a.dupe(u8, jsonGetStr(t_obj, "Role")),
                 .provider_id = try a.dupe(u8, prov_id),
                 .cwd = try a.dupe(u8, cwd_opt orelse ""),
                 .prompt = prompt_text,

@@ -272,8 +272,27 @@ pub const CodexAdapter = struct {
             if (iid.len == 0) return;
 
             if (std.mem.eql(u8, kind, "agentMessage")) {
+                const msg_text = getStr(item, "text");
+                const async_payload = buildAsyncAgentQuestionsAlloc(a, iid, item) catch null;
+                defer if (async_payload) |p| a.free(p);
+                if (async_payload) |payload| {
+                    if (done and std.mem.trim(u8, msg_text, " \t\r\n").len > 0) {
+                        sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed" });
+                    }
+                    var ev_id_buf: [128]u8 = undefined;
+                    const ev_id = std.fmt.bufPrint(&ev_id_buf, "async-ask-{s}", .{iid}) catch "async-ask";
+                    sink.emit(.{
+                        .kind = .event,
+                        .id = ev_id,
+                        .title = "async_user_input",
+                        .text = payload,
+                        .status = if (done) "completed" else "inProgress",
+                        .replace = true,
+                    });
+                    return;
+                }
                 if (done) {
-                    sink.emit(.{ .kind = .text_end, .id = iid, .text = getStr(item, "text"), .status = "completed" });
+                    sink.emit(.{ .kind = .text_end, .id = iid, .text = msg_text, .status = "completed" });
                 }
                 return;
             }
@@ -424,6 +443,89 @@ pub const CodexAdapter = struct {
         }
     }
 };
+
+/// Build Kephal's `async_user_input` event JSON from a Codex `agentMessage` item carrying
+/// `questions` (Codex `send_message_to_user_async` / `request_user_input_async`, matching Go
+/// `internal/runtime/codex/events.go` `emitAsyncAgentQuestions`). Returns null when the item
+/// has no valid questions.
+fn buildAsyncAgentQuestionsAlloc(a: Allocator, iid: []const u8, item: std.json.ObjectMap) !?[]u8 {
+    const qv = item.get("questions") orelse return null;
+    if (qv != .array or qv.array.items.len == 0) return null;
+
+    var qrb: shared.json_raw.RawBuilder = .{};
+    defer qrb.deinit(a);
+    try qrb.beginArray(a);
+    var count: usize = 0;
+    for (qv.array.items) |q| {
+        if (q != .object) continue;
+        const qo = q.object;
+        const raw_title = std.mem.trim(u8, getStr(qo, "title"), " \t\r\n");
+        const title = if (raw_title.len > 0) raw_title else std.mem.trim(u8, getStr(qo, "question"), " \t\r\n");
+        if (title.len == 0) continue;
+
+        if (count > 0) try qrb.appendByte(a, ',');
+        count += 1;
+        var qid_buf: [24]u8 = undefined;
+        const raw_id = std.mem.trim(u8, getStr(qo, "id"), " \t\r\n");
+        const qid = if (raw_id.len > 0) raw_id else (std.fmt.bufPrint(&qid_buf, "q{d}", .{count}) catch "q1");
+        const header = std.mem.trim(u8, getStr(qo, "header"), " \t\r\n");
+
+        var qf = true;
+        try qrb.beginObject(a);
+        try qrb.fieldString(a, &qf, "id", qid);
+        if (header.len > 0) try qrb.fieldString(a, &qf, "header", header);
+        try qrb.fieldString(a, &qf, "question", title);
+        try qrb.fieldBool(a, &qf, "isOther", true);
+        if (qo.get("options")) |ov| {
+            if (ov == .array and ov.array.items.len > 0) {
+                var ob: shared.json_raw.RawBuilder = .{};
+                defer ob.deinit(a);
+                try ob.beginArray(a);
+                var oc: usize = 0;
+                for (ov.array.items) |opt| {
+                    var lbl: []const u8 = "";
+                    var desc: []const u8 = "";
+                    if (opt == .string) {
+                        lbl = std.mem.trim(u8, opt.string, " \t\r\n");
+                    } else if (opt == .object) {
+                        lbl = std.mem.trim(u8, getStr(opt.object, "label"), " \t\r\n");
+                        if (lbl.len == 0) lbl = std.mem.trim(u8, getStr(opt.object, "title"), " \t\r\n");
+                        desc = std.mem.trim(u8, getStr(opt.object, "description"), " \t\r\n");
+                    }
+                    if (lbl.len == 0) continue;
+                    if (oc > 0) try ob.appendByte(a, ',');
+                    var of = true;
+                    try ob.beginObject(a);
+                    try ob.fieldString(a, &of, "label", lbl);
+                    if (desc.len > 0) try ob.fieldString(a, &of, "description", desc);
+                    try ob.endObject(a);
+                    oc += 1;
+                }
+                try ob.endArray(a);
+                if (oc > 0) try qrb.fieldRaw(a, &qf, "options", ob.bytes());
+            }
+        }
+        try qrb.endObject(a);
+    }
+    try qrb.endArray(a);
+    if (count == 0) return null;
+
+    const raw_delivery = std.mem.trim(u8, getStr(item, "delivery"), " \t\r\n");
+    const delivery = if (raw_delivery.len > 0) raw_delivery else "async";
+    const text_trim = std.mem.trim(u8, getStr(item, "text"), " \t\r\n");
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &f, "itemId", iid);
+    try rb.fieldString(a, &f, "delivery", delivery);
+    try rb.fieldBool(a, &f, "isBlocking", false);
+    if (text_trim.len > 0) try rb.fieldString(a, &f, "text", text_trim);
+    try rb.fieldRaw(a, &f, "questions", qrb.bytes());
+    try rb.endObject(a);
+    return try rb.buf.toOwnedSlice(a);
+}
 
 fn formatFileChangesAlloc(a: Allocator, val_opt: ?std.json.Value) ![]u8 {
     const val = val_opt orelse return &.{};
@@ -719,4 +821,81 @@ test "Codex without a resume baseline counts only last, survives resets and hand
     )).?.output_tokens);
     var fresh: TurnUsage = .{};
     try std.testing.expectEqual(134754, (try Fixture.sample(&fresh, total_only)).?.output_tokens);
+}
+
+test "Codex agentMessage with async delivery and questions emits async_user_input event" {
+    const a = std.testing.allocator;
+    var adapter = try CodexAdapter.init(a, "codex");
+    defer adapter.deinit();
+    var tracker: TurnUsage = .{};
+    const Recorder = struct {
+        a: Allocator,
+        text_ends: usize = 0,
+        event_count: usize = 0,
+        last_id: []u8 = &.{},
+        last_title: []u8 = &.{},
+        last_status: []u8 = &.{},
+        last_text: []u8 = &.{},
+        last_replace: bool = false,
+
+        fn deinit(self: *@This()) void {
+            if (self.last_id.len > 0) self.a.free(self.last_id);
+            if (self.last_title.len > 0) self.a.free(self.last_title);
+            if (self.last_status.len > 0) self.a.free(self.last_status);
+            if (self.last_text.len > 0) self.a.free(self.last_text);
+        }
+
+        fn emit(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.kind == .text_end) {
+                self.text_ends += 1;
+            } else if (ev.kind == .event) {
+                self.event_count += 1;
+                if (self.last_id.len > 0) self.a.free(self.last_id);
+                if (self.last_title.len > 0) self.a.free(self.last_title);
+                if (self.last_status.len > 0) self.a.free(self.last_status);
+                if (self.last_text.len > 0) self.a.free(self.last_text);
+                self.last_id = self.a.dupe(u8, ev.id) catch &.{};
+                self.last_title = self.a.dupe(u8, ev.title) catch &.{};
+                self.last_status = self.a.dupe(u8, ev.status) catch &.{};
+                self.last_text = self.a.dupe(u8, ev.text) catch &.{};
+                self.last_replace = ev.replace;
+            }
+        }
+    };
+    var rec: Recorder = .{ .a = a };
+    defer rec.deinit();
+    const sink = core.TurnSink{ .ctx = &rec, .emit_fn = Recorder.emit };
+
+    try adapter.handleNotificationLine(
+        \\{"method":"item/started","params":{"item":{"id":"m1","type":"agentMessage","delivery":"async","text":"Running tests...","questions":[{"title":"Keep cache?","options":["Yes","No"]}]}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(@as(usize, 0), rec.text_ends);
+    try std.testing.expectEqual(@as(usize, 1), rec.event_count);
+    try std.testing.expectEqualStrings("async-ask-m1", rec.last_id);
+    try std.testing.expectEqualStrings("async_user_input", rec.last_title);
+    try std.testing.expectEqualStrings("inProgress", rec.last_status);
+    try std.testing.expect(rec.last_replace);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_text, "\"isBlocking\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_text, "\"delivery\":\"async\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_text, "\"itemId\":\"m1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_text, "\"question\":\"Keep cache?\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_text, "\"isOther\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_text, "\"label\":\"Yes\"") != null);
+
+    // Completed with non-empty text emits both text_end and completed async_user_input event.
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"item":{"id":"m1","type":"agentMessage","delivery":"async","text":"Running tests...","questions":[{"title":"Keep cache?","options":["Yes","No"]}]}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(@as(usize, 1), rec.text_ends);
+    try std.testing.expectEqual(@as(usize, 2), rec.event_count);
+    try std.testing.expectEqualStrings("completed", rec.last_status);
+
+    // Completed with empty text emits only async_user_input event (no blank assistant bubble).
+    try adapter.handleNotificationLine(
+        \\{"method":"item/completed","params":{"item":{"id":"m2","type":"agentMessage","delivery":"async","text":"   ","questions":[{"title":"Next step?"}]}}}
+    , sink, &tracker);
+    try std.testing.expectEqual(@as(usize, 1), rec.text_ends);
+    try std.testing.expectEqual(@as(usize, 3), rec.event_count);
+    try std.testing.expectEqualStrings("async-ask-m2", rec.last_id);
 }

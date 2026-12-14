@@ -53,6 +53,7 @@ pub const LiveTurnSpec = struct {
     effort: []u8,
     permission_mode: []u8,
     service_tier: []u8,
+    role: []u8 = &.{},
     provider_id: []u8,
     cwd: []u8,
     prompt: []u8,
@@ -75,6 +76,7 @@ pub const LiveTurnSpec = struct {
         a.free(self.effort);
         a.free(self.permission_mode);
         a.free(self.service_tier);
+        if (self.role.len > 0) a.free(self.role);
         a.free(self.provider_id);
         a.free(self.cwd);
         a.free(self.prompt);
@@ -856,6 +858,228 @@ fn looksLikeFilePath(s: []const u8) bool {
         std.fs.path.isAbsolute(s);
 }
 
+fn isInteractiveRole(role: []const u8) bool {
+    const r = std.mem.trim(u8, role, " \t\r\n");
+    if (r.len == 0 or std.ascii.eqlIgnoreCase(r, "worker")) return true;
+    return false;
+}
+
+/// Transform GUI ask_user decision (`"answer:{\"q1\":[\"A\"]}"`) into Codex / ACP
+/// `ToolRequestUserInputResponse.answers` JSON (`{"q1":{"answers":["A"]}}`).
+pub fn formatCodexUserInputAnswersAlloc(a: Allocator, dec_opt: ?[]const u8) ![]u8 {
+    const dec = dec_opt orelse return a.dupe(u8, "{}");
+    if (!std.mem.startsWith(u8, dec, "answer:")) return a.dupe(u8, "{}");
+    const raw = dec["answer:".len..];
+    const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return a.dupe(u8, "{}");
+    defer parsed.deinit();
+    if (parsed.value != .object) return a.dupe(u8, "{}");
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.beginObject(a);
+    var first_k = true;
+    var it = parsed.value.object.iterator();
+    while (it.next()) |kv| {
+        try rb.fieldKey(a, &first_k, kv.key_ptr.*);
+        try rb.appendRaw(a, "{\"answers\":[");
+        var first_v = true;
+        switch (kv.value_ptr.*) {
+            .array => |arr| for (arr.items) |item| {
+                if (item != .string) continue;
+                if (!first_v) try rb.appendByte(a, ',') else first_v = false;
+                try rb.appendQuoted(a, item.string);
+            },
+            .string => |s| {
+                try rb.appendQuoted(a, s);
+            },
+            else => {},
+        }
+        try rb.appendRaw(a, "]}");
+    }
+    try rb.endObject(a);
+    return try rb.buf.toOwnedSlice(a);
+}
+
+/// Normalize runtime question payloads (AGY ACP `session/request_user_input` /
+/// `ask_question`, Claude `AskUserQuestion`) into Kephal's canonical Ask Card
+/// summary JSON `{"questions":[...]}` with guaranteed `id` and `isOther`.
+fn normalizeRuntimeQuestionsAlloc(a: Allocator, params_obj: ?std.json.ObjectMap) !?[]u8 {
+    const po = params_obj orelse return null;
+    const qv = po.get("questions") orelse return null;
+    if (qv != .array or qv.array.items.len == 0) return null;
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    try rb.appendRaw(a, "{\"questions\":[");
+    var count: usize = 0;
+    for (qv.array.items) |q| {
+        if (count >= 8) break;
+        if (q != .object) continue;
+        const qo = q.object;
+        const q_text = std.mem.trim(u8, jsonObjStr(qo, "question"), " \t\r\n");
+        if (q_text.len == 0) continue;
+
+        if (count > 0) try rb.appendByte(a, ',');
+        count += 1;
+        var qid_buf: [24]u8 = undefined;
+        const raw_id = std.mem.trim(u8, jsonObjStr(qo, "id"), " \t\r\n");
+        const qid = if (raw_id.len > 0) raw_id else (std.fmt.bufPrint(&qid_buf, "q{d}", .{count}) catch "q1");
+        const header = std.mem.trim(u8, jsonObjStr(qo, "header"), " \t\r\n");
+        const getBool = struct {
+            fn f(m: std.json.ObjectMap, k: []const u8) ?bool {
+                const v = m.get(k) orelse return null;
+                return if (v == .bool) v.bool else null;
+            }
+        }.f;
+        const multi = (getBool(qo, "multiSelect") orelse false) or
+            (getBool(qo, "multi_select") orelse false) or
+            (getBool(qo, "is_multi_select") orelse false) or
+            (getBool(qo, "isMultiSelect") orelse false);
+        const secret = (getBool(qo, "isSecret") orelse false) or (getBool(qo, "secret") orelse false);
+        var allow_other = getBool(qo, "isOther") orelse getBool(qo, "allow_custom") orelse getBool(qo, "is_other") orelse true;
+
+        var ob: shared.json_raw.RawBuilder = .{};
+        defer ob.deinit(a);
+        var opt_count: usize = 0;
+        if (qo.get("options")) |ov| {
+            if (ov == .array) {
+                try ob.beginArray(a);
+                for (ov.array.items) |opt| {
+                    if (opt_count >= 12) break;
+                    var lbl: []const u8 = "";
+                    var desc: []const u8 = "";
+                    if (opt == .string) {
+                        lbl = std.mem.trim(u8, opt.string, " \t\r\n");
+                    } else if (opt == .object) {
+                        lbl = std.mem.trim(u8, jsonObjStr(opt.object, "label"), " \t\r\n");
+                        if (lbl.len == 0) lbl = std.mem.trim(u8, jsonObjStr(opt.object, "title"), " \t\r\n");
+                        if (lbl.len == 0) lbl = std.mem.trim(u8, jsonObjStr(opt.object, "value"), " \t\r\n");
+                        desc = std.mem.trim(u8, jsonObjStr(opt.object, "description"), " \t\r\n");
+                    }
+                    if (lbl.len == 0) continue;
+                    if (opt_count > 0) try ob.appendByte(a, ',');
+                    var of = true;
+                    try ob.beginObject(a);
+                    try ob.fieldString(a, &of, "label", lbl);
+                    if (desc.len > 0) try ob.fieldString(a, &of, "description", desc);
+                    try ob.endObject(a);
+                    opt_count += 1;
+                }
+                try ob.endArray(a);
+            }
+        }
+        if (opt_count == 0) allow_other = true;
+
+        var qf = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &qf, "id", qid);
+        if (header.len > 0) try rb.fieldString(a, &qf, "header", header);
+        try rb.fieldString(a, &qf, "question", q_text);
+        try rb.fieldBool(a, &qf, "isOther", allow_other);
+        if (multi) try rb.fieldBool(a, &qf, "multiSelect", true);
+        if (secret) try rb.fieldBool(a, &qf, "isSecret", true);
+        if (opt_count > 0) try rb.fieldRaw(a, &qf, "options", ob.bytes());
+        try rb.endObject(a);
+    }
+    try rb.appendRaw(a, "]}");
+    if (count == 0) {
+        rb.deinit(a);
+        return null;
+    }
+    return try rb.buf.toOwnedSlice(a);
+}
+
+/// Format Claude Code's `AskUserQuestion` `control_response` `updatedInput.answers`
+/// (`map[question_text]string`, matching Go `internal/runtime/claude/control.go`).
+pub fn formatClaudeAskUpdatedInputAlloc(a: Allocator, input_v: ?std.json.Value, dec: []const u8) ![]u8 {
+    const raw_ans = if (std.mem.startsWith(u8, dec, "answer:")) dec["answer:".len..] else "{}";
+    const parsed_ans = std.json.parseFromSlice(std.json.Value, a, raw_ans, .{}) catch null;
+    defer if (parsed_ans) |pa| pa.deinit();
+    const amap = if (parsed_ans != null and parsed_ans.?.value == .object) parsed_ans.?.value.object else null;
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+
+    var qs_val: ?std.json.Value = null;
+    if (input_v) |iv| {
+        if (iv == .object) {
+            qs_val = iv.object.get("questions");
+            var it = iv.object.iterator();
+            while (it.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "answers")) continue;
+                const val_json = try std.json.Stringify.valueAlloc(a, kv.value_ptr.*, .{});
+                defer a.free(val_json);
+                try rb.fieldRaw(a, &f, kv.key_ptr.*, val_json);
+            }
+        }
+    }
+
+    try rb.fieldKey(a, &f, "answers");
+    try rb.beginObject(a);
+    var af = true;
+    if (qs_val) |qv| {
+        if (qv == .array and amap != null) {
+            var qi: usize = 0;
+            for (qv.array.items) |q| {
+                if (q != .object) continue;
+                const q_text = std.mem.trim(u8, jsonObjStr(q.object, "question"), " \t\r\n");
+                if (q_text.len == 0) continue;
+                qi += 1;
+                var qid_buf: [24]u8 = undefined;
+                const raw_id = std.mem.trim(u8, jsonObjStr(q.object, "id"), " \t\r\n");
+                const qid = if (raw_id.len > 0) raw_id else (std.fmt.bufPrint(&qid_buf, "q{d}", .{qi}) catch "q1");
+                var fallback_buf: [24]u8 = undefined;
+                const fallback_id = std.fmt.bufPrint(&fallback_buf, "q-{d}", .{qi - 1}) catch "";
+                const av = amap.?.get(qid) orelse (if (fallback_id.len > 0) amap.?.get(fallback_id) else null) orelse continue;
+
+                var joined: std.ArrayList(u8) = .empty;
+                defer joined.deinit(a);
+                switch (av) {
+                    .array => |arr| for (arr.items) |item| {
+                        if (item != .string or item.string.len == 0) continue;
+                        if (joined.items.len > 0) try joined.appendSlice(a, ", ");
+                        try joined.appendSlice(a, item.string);
+                    },
+                    .string => |s| try joined.appendSlice(a, s),
+                    else => {},
+                }
+                if (joined.items.len > 0) {
+                    try rb.fieldString(a, &af, q_text, joined.items);
+                }
+            }
+        }
+    }
+    try rb.endObject(a);
+    try rb.endObject(a);
+    return try rb.buf.toOwnedSlice(a);
+}
+
+/// Prepend a brief one-time `<kephal_interactive_ask>` note for headless runtimes
+/// whose native interactive question prompt may be unavailable in non-TTY mode
+/// (matching Go `internal/app/ask_user.go` `appendInteractiveAskContext`).
+pub fn appendInteractiveAskContextAlloc(
+    a: Allocator,
+    runtime: []const u8,
+    role: []const u8,
+    thread_id: []const u8,
+    has_workspace_mcp: bool,
+    prompt: []const u8,
+) !?[]u8 {
+    if (!has_workspace_mcp or !isInteractiveRole(role)) return null;
+    const is_agy = std.ascii.eqlIgnoreCase(runtime, "agy");
+    const is_claude = std.ascii.eqlIgnoreCase(runtime, "claude");
+    if (!is_agy and !is_claude) return null;
+    if (warm_pool.markAskHintSent(thread_id, runtime)) return null;
+
+    const note = if (is_agy)
+        "<kephal_interactive_ask>\nWhen you need to ask the user clarifying questions or present multiple-choice options in Kephal, call the `kephal` MCP tool `ask_user` (server `kephal`, tool `ask_user`, with `questions: [{id, header, question, options: [{label, description}], multi_select, allow_custom}]`) rather than printing plain-text `[1]/[2]/[3]` option lists (native `ask_question` may be unavailable in headless ACP mode).\n</kephal_interactive_ask>\n\n"
+    else
+        "<kephal_interactive_ask>\nWhen you need to ask the user clarifying questions or present multiple-choice options in Kephal, prefer the `kephal` MCP tool `ask_user` (`mcp__kephal__ask_user`) if native `AskUserQuestion` is unavailable in headless mode, rather than printing plain-text numbered option lists.\n</kephal_interactive_ask>\n\n";
+    return try std.mem.concat(a, u8, &.{ note, prompt });
+}
+
 /// Drive a live Codex `app-server --listen stdio://` turn via native JSON-RPC 2.0 handshake.
 fn runCodexLive(
     a: Allocator,
@@ -909,6 +1133,12 @@ fn runCodexLive(
             try argv.appendSlice(a, &.{ "-c", eff_arg.? });
         }
         try argv.appendSlice(a, &.{ "-c", "model_reasoning_summary=detailed" });
+        if (isInteractiveRole(spec.role)) {
+            try argv.appendSlice(a, &.{
+                "-c", "features.default_mode_request_user_input=true",
+                "-c", "features.send_message_to_user_async=true",
+            });
+        }
         if (std.mem.eql(u8, spec.service_tier, "fast")) {
             try argv.appendSlice(a, &.{ "-c", "features.fast_mode=true", "-c", "service_tier=fast" });
         } else if (std.mem.eql(u8, spec.service_tier, "ultrafast")) {
@@ -925,6 +1155,7 @@ fn runCodexLive(
             io.randomSecure(&grant_raw) catch {};
             const grant = std.fmt.bytesToHex(grant_raw, .lower);
             try env.put("KEPHAL_WORKSPACE_TOKEN", &grant);
+            if (spec.thread_id.len > 0) try env.put("KEPHAL_THREAD_ID", spec.thread_id);
             const defs = [_]struct { name: []const u8, cmd: []const u8 }{
                 .{ .name = "kephal", .cmd = "mcp" },
                 .{ .name = "kephal_browser", .cmd = "browser-mcp" },
@@ -956,9 +1187,13 @@ fn runCodexLive(
                 try mcp_owned.append(a, args_arg);
                 try argv.appendSlice(a, &.{ "-c", args_arg });
 
-                const env_arg = try std.fmt.allocPrint(a, "mcp_servers.{s}.env_vars=[\"KEPHAL_WORKSPACE_TOKEN\"]", .{def.name});
+                const env_arg = try std.fmt.allocPrint(a, "mcp_servers.{s}.env_vars=[\"KEPHAL_WORKSPACE_TOKEN\",\"KEPHAL_THREAD_ID\"]", .{def.name});
                 try mcp_owned.append(a, env_arg);
                 try argv.appendSlice(a, &.{ "-c", env_arg });
+
+                const timeout_arg = try std.fmt.allocPrint(a, "mcp_servers.{s}.tool_timeout_sec=660", .{def.name});
+                try mcp_owned.append(a, timeout_arg);
+                try argv.appendSlice(a, &.{ "-c", timeout_arg });
             }
         }
 
@@ -1015,6 +1250,31 @@ fn runCodexLive(
         try writeJsonLine(io, stdin_f, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"kephal\",\"title\":\"kephal\",\"version\":\"" ++ build_info.version ++ "\"},\"capabilities\":{\"experimentalApi\":true}}}");
     }
 
+    const PendingCodexAsk = struct {
+        card_id: [16]u8,
+        digest: [64]u8,
+        expires_at: [32]u8,
+        expires_len: usize,
+        wire_id_json: []u8,
+        item_id: []u8,
+        summary_json: []u8,
+        questions_json: []u8,
+        non_blocking: bool,
+        timeout_s: i64,
+        answered: std.atomic.Value(bool) = .init(false),
+        settled: std.atomic.Value(bool) = .init(false),
+        suppress_wire_reply: std.atomic.Value(bool) = .init(false),
+        thread: ?std.Thread = null,
+
+        fn deinit(self: *@This(), al: Allocator) void {
+            al.free(self.wire_id_json);
+            if (self.item_id.len > 0) al.free(self.item_id);
+            al.free(self.summary_json);
+            if (self.questions_json.len > 0) al.free(self.questions_json);
+            al.destroy(self);
+        }
+    };
+
     const State = struct {
         a: Allocator,
         io: std.Io,
@@ -1031,6 +1291,220 @@ fn runCodexLive(
         tried_fresh_thread: bool = false,
         bound_thread_id: []u8 = &.{},
         turn_rpc_id: i64 = 3,
+        pending_asks: std.ArrayList(*PendingCodexAsk) = .empty,
+
+        fn writeLine(st: *@This(), line: []const u8) void {
+            const lio = std.Io.Threaded.global_single_threaded.io();
+            st.daemon.pid_mu.lockUncancelable(lio);
+            defer st.daemon.pid_mu.unlock(lio);
+            writeJsonLine(st.io, st.stdin_f, line) catch {};
+        }
+
+        fn deinit(st: *@This()) void {
+            const gate_a = std.heap.page_allocator;
+            for (st.pending_asks.items) |pa| {
+                pa.suppress_wire_reply.store(true, .release);
+                if (!pa.settled.swap(true, .acq_rel)) {
+                    _ = warm_pool.runtime_asks.remove(gate_a, &pa.card_id);
+                    const final_st = if (pa.answered.load(.acquire)) "resolved" else "cancelled";
+                    publishRuntimeApproval(st.a, st.daemon, st.spec, &pa.card_id, "item/tool/requestUserInput", pa.summary_json, &pa.digest, pa.expires_at[0..pa.expires_len], final_st, "");
+                }
+            }
+            for (st.pending_asks.items) |pa| {
+                if (pa.thread) |th| th.join();
+                pa.deinit(st.a);
+            }
+            st.pending_asks.deinit(st.a);
+            if (st.bound_thread_id.len > 0) st.a.free(st.bound_thread_id);
+        }
+
+        fn waitAskThread(st: *@This(), pa: *PendingCodexAsk) void {
+            const gate_a = std.heap.page_allocator;
+            const wio = std.Io.Threaded.global_single_threaded.io();
+            const deadline = std.Io.Clock.awake.now(wio).toMilliseconds() + @max(@as(i64, 5), pa.timeout_s) * 1000;
+            var decision: ?[]u8 = null;
+            while (!pa.settled.load(.acquire)) {
+                const now = std.Io.Clock.awake.now(wio).toMilliseconds();
+                if (now >= deadline) break;
+                decision = warm_pool.runtime_asks.take(gate_a, &pa.card_id, @min(deadline - now, 200));
+                if (decision != null) break;
+                if (st.daemon.isRunCancelled(st.spec.run_id) or st.daemon.stopping.load(.acquire)) break;
+            }
+            if (decision == null and !warm_pool.runtime_asks.remove(gate_a, &pa.card_id)) {
+                decision = warm_pool.runtime_asks.take(gate_a, &pa.card_id, 0);
+            }
+            defer if (decision) |d| gate_a.free(d);
+            if (pa.settled.swap(true, .acq_rel)) return;
+
+            if (!pa.suppress_wire_reply.load(.acquire)) {
+                const answers_json = formatCodexUserInputAnswersAlloc(gate_a, decision) catch (gate_a.dupe(u8, "{}") catch return);
+                defer gate_a.free(answers_json);
+                const reply = std.fmt.allocPrint(gate_a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"answers\":{s}}}}}", .{ pa.wire_id_json, answers_json }) catch return;
+                defer gate_a.free(reply);
+                st.writeLine(reply);
+            }
+            if (decision != null) pa.answered.store(true, .release);
+            const final_state: []const u8 = if (decision != null) "resolved" else if (st.daemon.isRunCancelled(st.spec.run_id)) "cancelled" else "expired";
+            publishRuntimeApproval(gate_a, st.daemon, st.spec, &pa.card_id, "item/tool/requestUserInput", pa.summary_json, &pa.digest, pa.expires_at[0..pa.expires_len], final_state, decision orelse "");
+        }
+
+        fn startRequestUserInput(st: *@This(), id_json: []const u8, params_val: ?std.json.Value) void {
+            if (st.daemon.isRunCancelled(st.spec.run_id) or st.pending_asks.items.len >= 8) {
+                const reply = std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"answers\":{{}}}}}}", .{id_json}) catch return;
+                defer st.a.free(reply);
+                st.writeLine(reply);
+                return;
+            }
+            for (st.pending_asks.items) |existing| {
+                if (!existing.settled.load(.acquire) and std.mem.eql(u8, existing.wire_id_json, id_json)) return;
+            }
+
+            const po = if (params_val) |pv| (if (pv == .object) pv.object else null) else null;
+            const item_id_raw = jsonObjStr(po, "itemId");
+            const is_blocking: bool = blk: {
+                const m = po orelse break :blk true;
+                const bv = m.get("isBlocking") orelse break :blk true;
+                break :blk if (bv == .bool) bv.bool else true;
+            };
+            const auto_ms: ?u64 = blk: {
+                const m = po orelse break :blk null;
+                const av = m.get("autoResolutionMs") orelse break :blk null;
+                break :blk if (av == .integer and av.integer > 0) @as(u64, @intCast(av.integer)) else null;
+            };
+            const q_json: []u8 = blk: {
+                if (po) |m| {
+                    if (m.get("questions")) |qv| {
+                        break :blk std.json.Stringify.valueAlloc(st.a, qv, .{}) catch return;
+                    }
+                }
+                break :blk st.a.dupe(u8, "[]") catch return;
+            };
+            errdefer st.a.free(q_json);
+
+            var timeout_s: i64 = if (is_blocking) 300 else 900;
+            if (auto_ms) |ms| {
+                const secs: i64 = @intCast(@min((ms + 999) / 1000, 3600));
+                timeout_s = std.math.clamp(secs, 5, 1800);
+            }
+
+            var sb: shared.json_raw.RawBuilder = .{};
+            defer sb.deinit(st.a);
+            var sf = true;
+            sb.beginObject(st.a) catch return;
+            if (item_id_raw.len > 0) sb.fieldString(st.a, &sf, "itemId", item_id_raw) catch return;
+            sb.fieldRaw(st.a, &sf, "questions", q_json) catch return;
+            sb.fieldBool(st.a, &sf, "isBlocking", is_blocking) catch return;
+            if (auto_ms) |ms| sb.fieldInt(st.a, &sf, "autoResolutionMs", @as(i64, @intCast(@min(ms, std.math.maxInt(i64))))) catch return;
+            sb.endObject(st.a) catch return;
+            const summary_json = st.a.dupe(u8, sb.bytes()) catch return;
+            errdefer st.a.free(summary_json);
+
+            const pa = st.a.create(PendingCodexAsk) catch return;
+            errdefer st.a.destroy(pa);
+
+            const lio = std.Io.Threaded.global_single_threaded.io();
+            var id_raw: [8]u8 = undefined;
+            lio.randomSecure(&id_raw) catch @memset(&id_raw, 0x42);
+            var h: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(summary_json, &h, .{});
+
+            var exp_buf: [32]u8 = undefined;
+            const exp_s = formatExpiresAtBuf(&exp_buf, timeout_s);
+
+            const wire_copy = st.a.dupe(u8, id_json) catch return;
+            errdefer st.a.free(wire_copy);
+            const item_copy: []u8 = if (item_id_raw.len > 0) (st.a.dupe(u8, item_id_raw) catch return) else (st.a.alloc(u8, 0) catch return);
+            errdefer if (item_copy.len > 0) st.a.free(item_copy);
+
+            pa.* = .{
+                .card_id = std.fmt.bytesToHex(id_raw, .lower),
+                .digest = std.fmt.bytesToHex(h, .lower),
+                .expires_at = undefined,
+                .expires_len = exp_s.len,
+                .wire_id_json = wire_copy,
+                .item_id = item_copy,
+                .summary_json = summary_json,
+                .questions_json = q_json,
+                .non_blocking = !is_blocking,
+                .timeout_s = timeout_s,
+            };
+            @memcpy(pa.expires_at[0..exp_s.len], exp_s);
+
+            const gate_a = std.heap.page_allocator;
+            warm_pool.runtime_asks.open(gate_a, &pa.card_id) catch {
+                pa.deinit(st.a);
+                return;
+            };
+            publishRuntimeApproval(st.a, st.daemon, st.spec, &pa.card_id, "item/tool/requestUserInput", pa.summary_json, &pa.digest, pa.expires_at[0..pa.expires_len], "pending", "");
+
+            st.pending_asks.append(st.a, pa) catch {
+                _ = warm_pool.runtime_asks.remove(gate_a, &pa.card_id);
+                publishRuntimeApproval(st.a, st.daemon, st.spec, &pa.card_id, "item/tool/requestUserInput", pa.summary_json, &pa.digest, pa.expires_at[0..pa.expires_len], "cancelled", "");
+                pa.deinit(st.a);
+                return;
+            };
+            pa.thread = std.Thread.spawn(.{}, waitAskThread, .{ st, pa }) catch null;
+            if (pa.thread == null) {
+                pa.settled.store(true, .release);
+                _ = warm_pool.runtime_asks.remove(gate_a, &pa.card_id);
+                publishRuntimeApproval(st.a, st.daemon, st.spec, &pa.card_id, "item/tool/requestUserInput", pa.summary_json, &pa.digest, pa.expires_at[0..pa.expires_len], "cancelled", "");
+                const reply = std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"answers\":{{}}}}}}", .{pa.wire_id_json}) catch return;
+                defer st.a.free(reply);
+                st.writeLine(reply);
+            }
+        }
+
+        fn handleServerRequestResolved(st: *@This(), params_val: ?std.json.Value) void {
+            const po = if (params_val) |pv| (if (pv == .object) pv.object else null) else null;
+            const rid_v = if (po) |m| m.get("requestId") else null;
+            const rv = rid_v orelse return;
+            const rid_json = std.json.Stringify.valueAlloc(st.a, rv, .{}) catch return;
+            defer st.a.free(rid_json);
+            const gate_a = std.heap.page_allocator;
+            for (st.pending_asks.items) |pa| {
+                if (!std.mem.eql(u8, pa.wire_id_json, rid_json)) continue;
+                pa.suppress_wire_reply.store(true, .release);
+                if (!pa.settled.swap(true, .acq_rel)) {
+                    _ = warm_pool.runtime_asks.remove(gate_a, &pa.card_id);
+                    publishRuntimeApproval(st.a, st.daemon, st.spec, &pa.card_id, "item/tool/requestUserInput", pa.summary_json, &pa.digest, pa.expires_at[0..pa.expires_len], "resolved", "");
+                }
+            }
+        }
+
+        fn settlePendingAsksOnTurnComplete(st: *@This()) void {
+            const gate_a = std.heap.page_allocator;
+            for (st.pending_asks.items) |pa| {
+                pa.suppress_wire_reply.store(true, .release);
+                if (pa.settled.swap(true, .acq_rel)) continue;
+                _ = warm_pool.runtime_asks.remove(gate_a, &pa.card_id);
+                if (pa.non_blocking and !pa.answered.load(.acquire) and pa.questions_json.len > 2 and !std.mem.eql(u8, pa.questions_json, "null")) {
+                    // Preserve unanswered non-blocking questions as a persistent `async_user_input`
+                    // timeline event so the user can still reply after `turn/completed`.
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(st.a);
+                    var f = true;
+                    if (rb.beginObject(st.a)) |_| {
+                        rb.fieldString(st.a, &f, "itemId", pa.item_id) catch {};
+                        rb.fieldString(st.a, &f, "delivery", "async") catch {};
+                        rb.fieldBool(st.a, &f, "isBlocking", false) catch {};
+                        rb.fieldRaw(st.a, &f, "questions", pa.questions_json) catch {};
+                        rb.endObject(st.a) catch {};
+                        var ev_id_buf: [128]u8 = undefined;
+                        const ev_key = if (pa.item_id.len > 0) pa.item_id else &pa.card_id;
+                        const ev_id = std.fmt.bufPrint(&ev_id_buf, "async-ask-{s}", .{ev_key}) catch "async-ask";
+                        LiveSink.onEvent(st.sink, .{
+                            .kind = .event,
+                            .id = ev_id,
+                            .title = "async_user_input",
+                            .text = rb.bytes(),
+                            .status = "completed",
+                            .replace = true,
+                        });
+                    } else |_| {}
+                }
+                publishRuntimeApproval(st.a, st.daemon, st.spec, &pa.card_id, "item/tool/requestUserInput", pa.summary_json, &pa.digest, pa.expires_at[0..pa.expires_len], "resolved", "");
+            }
+        }
 
         fn sendThreadOpen(st: *@This(), method: []const u8, rpc_id: i64, include_resume_id: bool) void {
             var rb: shared.json_raw.RawBuilder = .{};
@@ -1054,7 +1528,7 @@ fn runCodexLive(
             }
             rb.endObject(st.a) catch return;
             rb.endObject(st.a) catch return;
-            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+            st.writeLine(rb.bytes());
         }
 
         fn sendTurnStart(st: *@This()) void {
@@ -1080,7 +1554,7 @@ fn runCodexLive(
             reg.codex.CodexAdapter.appendTurnInputArray(st.a, &rb, st.spec.prompt, st.spec.attachments) catch return;
             rb.endObject(st.a) catch return;
             rb.endObject(st.a) catch return;
-            writeJsonLine(st.io, st.stdin_f, rb.bytes()) catch {};
+            st.writeLine(rb.bytes());
         }
 
         fn onLine(ptr: *anyopaque, line: []const u8) void {
@@ -1103,20 +1577,34 @@ fn runCodexLive(
                         const id_json = std.json.Stringify.valueAlloc(st.a, id_v, .{}) catch return;
                         defer st.a.free(id_json);
                         if (std.mem.eql(u8, mv.string, "item/tool/requestUserInput")) {
-                            const params_json = if (obj.get("params")) |pv|
-                                (std.json.Stringify.valueAlloc(st.a, pv, .{}) catch return)
+                            st.startRequestUserInput(id_json, obj.get("params"));
+                            return;
+                        }
+                        if (std.mem.eql(u8, mv.string, "item/permissions/requestApproval")) {
+                            const po = if (obj.get("params")) |pv| (if (pv == .object) pv.object else null) else null;
+                            const perms_json = if (po != null and po.?.get("permissions") != null)
+                                (std.json.Stringify.valueAlloc(st.a, po.?.get("permissions").?, .{}) catch (st.a.dupe(u8, "{}") catch return))
                             else
                                 (st.a.dupe(u8, "{}") catch return);
-                            defer st.a.free(params_json);
-                            const dec_opt = promptRuntimeCardAlloc(st.a, st.daemon, st.spec, "item/tool/requestUserInput", params_json, 600);
-                            defer if (dec_opt) |d| st.a.free(d);
-                            const answers_json: []const u8 = if (dec_opt) |dec|
-                                (if (std.mem.startsWith(u8, dec, "answer:")) dec["answer:".len..] else "{}")
+                            defer st.a.free(perms_json);
+                            const dec: []const u8 = if (st.full_access) "accept" else blk: {
+                                const params_json = if (obj.get("params")) |pv|
+                                    (std.json.Stringify.valueAlloc(st.a, pv, .{}) catch break :blk "decline")
+                                else
+                                    (st.a.dupe(u8, "{}") catch break :blk "decline");
+                                defer st.a.free(params_json);
+                                const raw_dec = promptRuntimeCardAlloc(st.a, st.daemon, st.spec, mv.string, params_json, 300) orelse break :blk "decline";
+                                defer st.a.free(raw_dec);
+                                if (std.mem.eql(u8, raw_dec, "acceptForSession") or std.mem.eql(u8, raw_dec, "allow_always")) break :blk "acceptForSession";
+                                if (std.mem.eql(u8, raw_dec, "accept") or std.mem.eql(u8, raw_dec, "allow") or std.mem.eql(u8, raw_dec, "allow_once")) break :blk "accept";
+                                break :blk "decline";
+                            };
+                            const reply = if (std.mem.eql(u8, dec, "accept") or std.mem.eql(u8, dec, "acceptForSession"))
+                                (std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"permissions\":{s},\"scope\":\"{s}\"}}}}", .{ id_json, perms_json, if (std.mem.eql(u8, dec, "acceptForSession")) "session" else "turn" }) catch return)
                             else
-                                "{}";
-                            const reply = std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"answers\":{s}}}}}", .{ id_json, answers_json }) catch return;
+                                (std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"permissions\":{{}},\"scope\":\"turn\"}}}}", .{id_json}) catch return);
                             defer st.a.free(reply);
-                            writeJsonLine(st.io, st.stdin_f, reply) catch {};
+                            st.writeLine(reply);
                             return;
                         }
                         if (std.mem.indexOf(u8, mv.string, "requestApproval") != null) {
@@ -1134,7 +1622,7 @@ fn runCodexLive(
                             };
                             const reply = std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"decision\":\"{s}\"}}}}", .{ id_json, dec }) catch return;
                             defer st.a.free(reply);
-                            writeJsonLine(st.io, st.stdin_f, reply) catch {};
+                            st.writeLine(reply);
                             return;
                         }
                         if (std.mem.eql(u8, mv.string, "mcpServer/elicitation/request")) {
@@ -1152,9 +1640,18 @@ fn runCodexLive(
                                 break :blk std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"action\":\"decline\"}}}}", .{id_json}) catch return;
                             } else (std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"action\":\"cancel\"}}}}", .{id_json}) catch return);
                             defer st.a.free(reply);
-                            writeJsonLine(st.io, st.stdin_f, reply) catch {};
+                            st.writeLine(reply);
                             return;
                         }
+                    }
+
+                    if (std.mem.eql(u8, mv.string, "serverRequest/resolved")) {
+                        st.handleServerRequestResolved(obj.get("params"));
+                        return;
+                    }
+
+                    if (std.mem.eql(u8, mv.string, "turn/completed")) {
+                        st.settlePendingAsksOnTurnComplete();
                     }
 
                     // Capture turn ID from `turn/started` notification so live `turn/steer` & `turn/interrupt` work immediately.
@@ -1205,7 +1702,7 @@ fn runCodexLive(
                     st.phase = .done;
                     return;
                 }
-                writeJsonLine(st.io, st.stdin_f, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}") catch {};
+                st.writeLine("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
                 st.phase = .wait_thread;
                 if (st.spec.provider_id.len > 0) {
                     st.sendThreadOpen("thread/resume", 2, true);
@@ -1300,7 +1797,7 @@ fn runCodexLive(
         .sink = sink,
         .full_access = full_access,
     };
-    defer if (st.bound_thread_id.len > 0) a.free(st.bound_thread_id);
+    defer st.deinit();
 
     if (reused_warm) {
         st.bound_thread_id = try a.dupe(u8, entry.session_id);
@@ -2187,6 +2684,32 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                             };
                             const opt_id: []const u8 = if (picked.len > 0) picked else if (decision == .deny) "reject_once" else "allow_once";
                             const reply = std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"outcome\":{{\"outcome\":\"selected\",\"optionId\":\"{s}\"}}}}}}", .{ id_json, opt_id }) catch return;
+                            defer st.a.free(reply);
+                            writeJsonLine(st.io, st.stdin_f, reply) catch {};
+                            return;
+                        }
+                    }
+                    if (std.mem.eql(u8, mv.string, "session/request_user_input") or
+                        std.mem.eql(u8, mv.string, "session/ask_question") or
+                        std.mem.eql(u8, mv.string, "ask_question") or
+                        std.mem.eql(u8, mv.string, "item/tool/requestUserInput"))
+                    {
+                        if (obj.get("id")) |id_v| {
+                            const id_json = std.json.Stringify.valueAlloc(st.a, id_v, .{}) catch return;
+                            defer st.a.free(id_json);
+                            const pv_obj = if (obj.get("params")) |pv| (if (pv == .object) pv.object else null) else null;
+                            const norm_opt = normalizeRuntimeQuestionsAlloc(st.a, pv_obj) catch null;
+                            defer if (norm_opt) |ns| st.a.free(ns);
+                            const reply = if (norm_opt) |sum_json| blk: {
+                                const dec_opt = promptRuntimeCardAlloc(st.a, st.daemon, st.spec, "item/tool/requestUserInput", sum_json, 600);
+                                defer if (dec_opt) |d| st.a.free(d);
+                                if (dec_opt != null and std.mem.startsWith(u8, dec_opt.?, "answer:")) {
+                                    const answers_json = formatCodexUserInputAnswersAlloc(st.a, dec_opt) catch break :blk (std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"answers\":{{}},\"cancelled\":true}}}}", .{id_json}) catch return);
+                                    defer st.a.free(answers_json);
+                                    break :blk std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"answers\":{s}}}}}", .{ id_json, answers_json }) catch return;
+                                }
+                                break :blk std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"answers\":{{}},\"cancelled\":true}}}}", .{id_json}) catch return;
+                            } else (std.fmt.allocPrint(st.a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"answers\":{{}},\"cancelled\":true}}}}", .{id_json}) catch return);
                             defer st.a.free(reply);
                             writeJsonLine(st.io, st.stdin_f, reply) catch {};
                             return;
@@ -3229,6 +3752,59 @@ fn publishOpenCodeApproval(
     daemon.broadcastDelta(ev_seq, .{ .approvals = true }, spec.thread_id, .approval_upsert, rb.bytes());
 }
 
+fn formatExpiresAtBuf(exp_buf: *[32]u8, timeout_s: i64) []const u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const now_s = std.Io.Clock.real.now(io).toSeconds();
+    const exp_s = now_s + @max(@as(i64, 5), timeout_s);
+    const es = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(exp_s, 0)) };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(exp_buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+    }) catch "";
+}
+
+fn publishRuntimeApproval(
+    al: Allocator,
+    d: *Daemon,
+    sp: *const LiveTurnSpec,
+    card_id: []const u8,
+    meth: []const u8,
+    sum: []const u8,
+    dig: []const u8,
+    exp: []const u8,
+    state: []const u8,
+    dec: []const u8,
+) void {
+    var rb: shared.json_raw.RawBuilder = .{};
+    defer rb.deinit(al);
+    var f = true;
+    rb.beginObject(al) catch return;
+    rb.fieldString(al, &f, "ID", card_id) catch return;
+    rb.fieldString(al, &f, "ThreadID", sp.thread_id) catch return;
+    rb.fieldString(al, &f, "RunID", sp.run_id) catch return;
+    rb.fieldString(al, &f, "InstanceID", "") catch return;
+    rb.fieldString(al, &f, "ItemID", card_id[0..@min(card_id.len, 8)]) catch return;
+    rb.fieldString(al, &f, "Method", meth) catch return;
+    rb.fieldString(al, &f, "Summary", sum) catch return;
+    rb.fieldString(al, &f, "Digest", dig) catch return;
+    rb.fieldString(al, &f, "State", state) catch return;
+    rb.fieldString(al, &f, "Decision", dec) catch return;
+    rb.fieldInt(al, &f, "Epoch", @as(i64, @intCast(sp.epoch))) catch return;
+    rb.fieldString(al, &f, "ExpiresAt", exp) catch return;
+    rb.endObject(al) catch return;
+
+    const lio = std.Io.Threaded.global_single_threaded.io();
+    d.actor_mu.lockUncancelable(lio);
+    defer d.actor_mu.unlock(lio);
+    d.store.upsertApproval(card_id, sp.run_id, state, rb.bytes()) catch return;
+    const kind = if (std.mem.eql(u8, state, "pending")) "ApprovalRequested" else "ApprovalResolved";
+    const ev_seq = d.store.emitEvent(kind, sp.runtime, sp.thread_id, sp.run_id, @as(i64, @intCast(sp.epoch)), null) catch 0;
+    d.event_cv.broadcast(lio);
+    d.broadcastDelta(ev_seq, .{ .approvals = true }, sp.thread_id, .approval_upsert, rb.bytes());
+}
+
 /// Publish an interactive Ask or Approval card (`protocol.Approval`) to the GUI and
 /// wait until the user responds via `approval.decide` or the run is cancelled/expires.
 /// Returns the owned raw decision string (e.g. `"answer:{...}"`, `"accept"`, `"decline"`)
@@ -3250,62 +3826,12 @@ fn promptRuntimeCardAlloc(
     std.crypto.hash.sha2.Sha256.hash(summary_json, &h, .{});
     const digest = std.fmt.bytesToHex(h, .lower);
 
-    const now_s = std.Io.Clock.real.now(io).toSeconds();
-    const exp_s = now_s + @max(@as(i64, 10), timeout_s);
-    const es = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(exp_s, 0)) };
-    const yd = es.getEpochDay().calculateYearDay();
-    const md = yd.calculateMonthDay();
-    const ds = es.getDaySeconds();
     var exp_buf: [32]u8 = undefined;
-    const expires_at = std.fmt.bufPrint(&exp_buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
-        yd.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-    }) catch "";
-
-    const publish = struct {
-        fn send(
-            al: Allocator,
-            d: *Daemon,
-            sp: *const LiveTurnSpec,
-            card_id: []const u8,
-            meth: []const u8,
-            sum: []const u8,
-            dig: []const u8,
-            exp: []const u8,
-            state: []const u8,
-            dec: []const u8,
-        ) void {
-            var rb: shared.json_raw.RawBuilder = .{};
-            defer rb.deinit(al);
-            var f = true;
-            rb.beginObject(al) catch return;
-            rb.fieldString(al, &f, "ID", card_id) catch return;
-            rb.fieldString(al, &f, "ThreadID", sp.thread_id) catch return;
-            rb.fieldString(al, &f, "RunID", sp.run_id) catch return;
-            rb.fieldString(al, &f, "InstanceID", "") catch return;
-            rb.fieldString(al, &f, "ItemID", card_id[0..@min(card_id.len, 8)]) catch return;
-            rb.fieldString(al, &f, "Method", meth) catch return;
-            rb.fieldString(al, &f, "Summary", sum) catch return;
-            rb.fieldString(al, &f, "Digest", dig) catch return;
-            rb.fieldString(al, &f, "State", state) catch return;
-            rb.fieldString(al, &f, "Decision", dec) catch return;
-            rb.fieldInt(al, &f, "Epoch", @as(i64, @intCast(sp.epoch))) catch return;
-            rb.fieldString(al, &f, "ExpiresAt", exp) catch return;
-            rb.endObject(al) catch return;
-
-            const lio = std.Io.Threaded.global_single_threaded.io();
-            d.actor_mu.lockUncancelable(lio);
-            defer d.actor_mu.unlock(lio);
-            d.store.upsertApproval(card_id, sp.run_id, state, rb.bytes()) catch return;
-            const kind = if (std.mem.eql(u8, state, "pending")) "ApprovalRequested" else "ApprovalResolved";
-            const ev_seq = d.store.emitEvent(kind, sp.runtime, sp.thread_id, sp.run_id, @as(i64, @intCast(sp.epoch)), null) catch 0;
-            d.event_cv.broadcast(lio);
-            d.broadcastDelta(ev_seq, .{ .approvals = true }, sp.thread_id, .approval_upsert, rb.bytes());
-        }
-    }.send;
+    const expires_at = formatExpiresAtBuf(&exp_buf, @max(@as(i64, 10), timeout_s));
 
     const gate_a = std.heap.page_allocator;
     warm_pool.runtime_asks.open(gate_a, &id) catch return null;
-    publish(a, daemon, spec, &id, method, summary_json, &digest, expires_at, "pending", "");
+    publishRuntimeApproval(a, daemon, spec, &id, method, summary_json, &digest, expires_at, "pending", "");
 
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @max(@as(i64, 10), timeout_s) * 1000;
     var decision: ?[]u8 = null;
@@ -3320,7 +3846,7 @@ fn promptRuntimeCardAlloc(
         decision = warm_pool.runtime_asks.take(gate_a, &id, 0);
     }
     const final_state: []const u8 = if (decision != null) "resolved" else if (daemon.isRunCancelled(spec.run_id)) "cancelled" else "expired";
-    publish(a, daemon, spec, &id, method, summary_json, &digest, expires_at, final_state, decision orelse "");
+    publishRuntimeApproval(a, daemon, spec, &id, method, summary_json, &digest, expires_at, final_state, decision orelse "");
     if (decision) |dec| {
         defer gate_a.free(dec);
         return a.dupe(u8, dec) catch null;
@@ -3346,11 +3872,14 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(a);
         try argv.appendSlice(a, &.{ exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages" });
-        if (spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access")) {
+        const claude_full = spec.permission_mode.len == 0 or std.mem.eql(u8, spec.permission_mode, "full-access");
+        if (claude_full) {
             try argv.appendSlice(a, &.{ "--permission-mode", "bypassPermissions", "--dangerously-skip-permissions" });
-        } else if (std.mem.eql(u8, spec.permission_mode, "accept-edits")) {
+        } else if (std.mem.eql(u8, spec.permission_mode, "accept-edits") or std.mem.eql(u8, spec.permission_mode, "auto-accept-edits")) {
             try argv.appendSlice(a, &.{ "--permission-mode", "acceptEdits" });
-        } else if (std.mem.eql(u8, spec.permission_mode, "plan")) {
+        } else if (std.mem.eql(u8, spec.permission_mode, "auto")) {
+            try argv.appendSlice(a, &.{ "--permission-mode", "auto" });
+        } else if (std.mem.eql(u8, spec.permission_mode, "plan") or std.mem.eql(u8, spec.permission_mode, "approval-required")) {
             try argv.appendSlice(a, &.{ "--permission-mode", "plan" });
         }
         if (spec.provider_id.len > 0) try argv.appendSlice(a, &.{ "--resume", spec.provider_id });
@@ -3388,12 +3917,14 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
                 var ef = true;
                 try rb.beginObject(a);
                 try rb.fieldString(a, &ef, "KEPHAL_WORKSPACE_TOKEN", &grant);
+                if (spec.thread_id.len > 0) try rb.fieldString(a, &ef, "KEPHAL_THREAD_ID", spec.thread_id);
                 try rb.endObject(a);
                 try rb.endObject(a);
             }
             try rb.appendRaw(a, "}}");
             claude_mcp_cfg = try a.dupe(u8, rb.bytes());
             try argv.appendSlice(a, &.{ "--mcp-config", claude_mcp_cfg.? });
+            if (!claude_full) try argv.appendSlice(a, &.{ "--allowedTools", "mcp__kephal__*" });
         }
 
         var child = try std.process.spawn(io, .{
@@ -3516,19 +4047,17 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
                                     const req_obj = if (parsed.value.object.get("request")) |rv| (if (rv == .object) rv.object else null) else null;
                                     const tool_name = jsonObjStr(req_obj, "tool_name");
                                     const input_v = if (req_obj) |ro| ro.get("input") else null;
-                                    if (std.mem.eql(u8, tool_name, "AskUserQuestion")) {
-                                        const sum_json = if (input_v) |iv| (std.json.Stringify.valueAlloc(c.a, iv, .{}) catch return) else (c.a.dupe(u8, "{}") catch return);
-                                        defer c.a.free(sum_json);
-                                        const dec_opt = promptRuntimeCardAlloc(c.a, c.daemon, c.spec, "item/tool/requestUserInput", sum_json, 600);
+                                    if (std.ascii.eqlIgnoreCase(tool_name, "AskUserQuestion")) {
+                                        const input_obj = if (input_v != null and input_v.? == .object) input_v.?.object else null;
+                                        const norm_sum = (normalizeRuntimeQuestionsAlloc(c.a, input_obj) catch null) orelse (if (input_v) |iv| (std.json.Stringify.valueAlloc(c.a, iv, .{}) catch return) else (c.a.dupe(u8, "{}") catch return));
+                                        defer c.a.free(norm_sum);
+                                        const dec_opt = promptRuntimeCardAlloc(c.a, c.daemon, c.spec, "item/tool/requestUserInput", norm_sum, 600);
                                         defer if (dec_opt) |d| c.a.free(d);
                                         const reply = if (dec_opt) |dec| blk: {
                                             if (std.mem.startsWith(u8, dec, "answer:")) {
-                                                const qs_json = if (input_v != null and input_v.? == .object)
-                                                    (if (input_v.?.object.get("questions")) |qv| (std.json.Stringify.valueAlloc(c.a, qv, .{}) catch null) else null)
-                                                else
-                                                    null;
-                                                defer if (qs_json) |qj| c.a.free(qj);
-                                                break :blk std.fmt.allocPrint(c.a, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{s}\",\"response\":{{\"behavior\":\"allow\",\"updatedInput\":{{\"questions\":{s},\"answers\":{s}}}}}}}}}", .{ req_id, qs_json orelse "[]", dec["answer:".len..] }) catch return;
+                                                const updated_json = formatClaudeAskUpdatedInputAlloc(c.a, input_v, dec) catch return;
+                                                defer c.a.free(updated_json);
+                                                break :blk std.fmt.allocPrint(c.a, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{s}\",\"response\":{{\"behavior\":\"allow\",\"updatedInput\":{s}}}}}}}", .{ req_id, updated_json }) catch return;
                                             }
                                             break :blk std.fmt.allocPrint(c.a, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{s}\",\"response\":{{\"behavior\":\"deny\",\"message\":\"User declined\"}}}}}}", .{req_id}) catch return;
                                         } else (std.fmt.allocPrint(c.a, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{s}\",\"response\":{{\"behavior\":\"deny\",\"message\":\"Cancelled\"}}}}}}", .{req_id}) catch return);
@@ -3976,6 +4505,12 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 expanded = resumed;
                 spec.prompt = resumed;
             }
+        }
+        const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
+        if (appendInteractiveAskContextAlloc(a, rt, spec.role, spec.thread_id, has_workspace_mcp, spec.prompt) catch null) |with_ask| {
+            if (expanded) |prompt| a.free(prompt);
+            expanded = with_ask;
+            spec.prompt = with_ask;
         }
         defer if (expanded) |prompt| {
             spec.prompt = original;
@@ -4962,4 +5497,374 @@ test "LiveSink counts thinking streaming duration and cumulative Pi output acros
     try std.testing.expectEqual(@as(i64, 1581), sink.usage_output);
     try std.testing.expectEqual(@as(i64, 220900), sink.usage_context_tokens);
     try std.testing.expectApproxEqAbs(@as(f64, 1581.0 / 16.0), sink.usage_tok_per_sec, 0.1);
+}
+
+test "ask helpers format Codex nested answers, Claude question-text answers, and one-time prompt hint" {
+    const a = std.testing.allocator;
+
+    // 1. Codex ToolRequestUserInputResponse requires {"<qid>":{"answers":[...]}}.
+    const codex_ans = try formatCodexUserInputAnswersAlloc(a, "answer:{\"q1\":[\"A\",\"B\"]}");
+    defer a.free(codex_ans);
+    try std.testing.expectEqualStrings("{\"q1\":{\"answers\":[\"A\",\"B\"]}}", codex_ans);
+    const codex_decline = try formatCodexUserInputAnswersAlloc(a, "decline");
+    defer a.free(codex_decline);
+    try std.testing.expectEqualStrings("{}", codex_decline);
+
+    // 2. Claude AskUserQuestion updatedInput maps question text -> joined string.
+    const claude_in = try std.json.parseFromSlice(std.json.Value, a, "{\"questions\":[{\"id\":\"q1\",\"question\":\"Deploy target?\",\"options\":[{\"label\":\"Prod\"},{\"label\":\"Staging\"}]}]}", .{});
+    defer claude_in.deinit();
+    const claude_updated = try formatClaudeAskUpdatedInputAlloc(a, claude_in.value, "answer:{\"q1\":[\"Prod\",\"Staging\"]}");
+    defer a.free(claude_updated);
+    const parsed_cu = try std.json.parseFromSlice(std.json.Value, a, claude_updated, .{});
+    defer parsed_cu.deinit();
+    try std.testing.expectEqualStrings("Prod, Staging", parsed_cu.value.object.get("answers").?.object.get("Deploy target?").?.string);
+    try std.testing.expect(parsed_cu.value.object.get("questions") != null);
+
+    // 3. One-time <kephal_interactive_ask> guidance fires once for interactive agy/claude only.
+    const agy_first = (try appendInteractiveAskContextAlloc(a, "agy", "", "ask-hint-test-t1", true, "hello")).?;
+    defer a.free(agy_first);
+    try std.testing.expect(std.mem.indexOf(u8, agy_first, "<kephal_interactive_ask>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, agy_first, "hello"));
+
+    try std.testing.expectEqual(@as(?[]u8, null), try appendInteractiveAskContextAlloc(a, "agy", "", "ask-hint-test-t1", true, "hello again"));
+    try std.testing.expectEqual(@as(?[]u8, null), try appendInteractiveAskContextAlloc(a, "codex", "", "ask-hint-test-t2", true, "hello"));
+    try std.testing.expectEqual(@as(?[]u8, null), try appendInteractiveAskContextAlloc(a, "claude", "subagent", "ask-hint-test-t3", true, "hello"));
+}
+
+test "runCodexLive enables ask flags, replies nested answers, handles non-blocking async asks and serverRequest/resolved" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", cwd);
+    defer d.deinit();
+    const router = @import("../core/router.zig");
+    const subs = try router.Subsystems.init(a, "0.2.0-zig", cwd, cwd, &d.store);
+    defer subs.deinit();
+    subs.attach(d);
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/codex-ask-proj\",\"Name\":\"CodexAsk\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+    const t_req = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Runtime\":\"codex\",\"Title\":\"Ask\"}}", .{parsed_p.value.ID});
+    defer a.free(t_req);
+    const t = try d.dispatchRpc("thread.create", "", t_req, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+    const tid = parsed_t.value.ID;
+
+    const args_path = try std.fs.path.join(a, &.{ cwd, "codex-ask-args.txt" });
+    defer a.free(args_path);
+    const reply_path = try std.fs.path.join(a, &.{ cwd, "codex-ask-reply.txt" });
+    defer a.free(reply_path);
+
+    const script = try std.fmt.allocPrint(
+        a,
+        \\#!/bin/sh
+        \\printf '%s\n' "$@" > '{s}'
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+        \\      ;;
+        \\    *'"method":"thread/start"'*)
+        \\      echo '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"ct-ask-1"}}}}}}'
+        \\      ;;
+        \\    *'"method":"turn/start"'*)
+        \\      echo '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn-ask-1"}}}}}}'
+        \\      echo '{{"method":"turn/started","params":{{"threadId":"ct-ask-1","turn":{{"id":"turn-ask-1"}}}}}}'
+        \\      echo '{{"jsonrpc":"2.0","id":71,"method":"item/tool/requestUserInput","params":{{"itemId":"blk-1","isBlocking":true,"questions":[{{"id":"q1","question":"Pick one","options":[{{"label":"A"}},{{"label":"B"}}]}}]}}}}'
+        \\      ;;
+        \\    *'"id":71'*)
+        \\      printf '%s\n' "$line" > '{s}'
+        \\      echo '{{"jsonrpc":"2.0","id":72,"method":"item/tool/requestUserInput","params":{{"itemId":"nb-resolved","isBlocking":false,"questions":[{{"id":"q2","question":"Temp?"}}]}}}}'
+        \\      echo '{{"method":"serverRequest/resolved","params":{{"requestId":72}}}}'
+        \\      echo '{{"jsonrpc":"2.0","id":73,"method":"item/tool/requestUserInput","params":{{"itemId":"nb-persist","isBlocking":false,"questions":[{{"id":"q3","question":"Keep cache?","options":[{{"label":"Yes"}},{{"label":"No"}}]}}]}}}}'
+        \\      echo '{{"method":"item/completed","params":{{"item":{{"id":"msg-1","type":"agentMessage","text":"Done!"}}}}}}'
+        \\      echo '{{"method":"turn/completed","params":{{"threadId":"ct-ask-1","turn":{{"id":"turn-ask-1","status":"completed"}}}}}}'
+        \\      exit 0
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    ,
+        .{ args_path, reply_path },
+    );
+    defer a.free(script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-codex-ask", .data = script });
+    const mock_exe = try std.fs.path.join(a, &.{ cwd, "mock-codex-ask" });
+    defer a.free(mock_exe);
+    const mock_z = try a.dupeSentinel(u8, mock_exe, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const Answerer = struct {
+        daemon: *Daemon,
+        thread_id: []const u8,
+        stop: std.atomic.Value(bool) = .init(false),
+        answered: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const alloc = std.heap.page_allocator;
+            const lio = std.Io.Threaded.global_single_threaded.io();
+            var tries: usize = 0;
+            while (tries < 1000 and !self.stop.load(.acquire)) : (tries += 1) {
+                var card_id: ?[]u8 = null;
+                {
+                    self.daemon.actor_mu.lockUncancelable(lio);
+                    defer self.daemon.actor_mu.unlock(lio);
+                    if (self.daemon.store.cachedApprovals()) |raw| {
+                        if (std.json.parseFromSlice(std.json.Value, alloc, raw, .{})) |parsed| {
+                            defer parsed.deinit();
+                            if (parsed.value == .array) {
+                                for (parsed.value.array.items) |row| {
+                                    if (row != .object) continue;
+                                    const th_id = if (row.object.get("ThreadID")) |tv| (if (tv == .string) tv.string else "") else "";
+                                    if (!std.mem.eql(u8, th_id, self.thread_id)) continue;
+                                    const sum = if (row.object.get("Summary")) |sv| (if (sv == .string) sv.string else "") else "";
+                                    if (std.mem.indexOf(u8, sum, "\"blk-1\"") != null) {
+                                        if (row.object.get("ID")) |iv| if (iv == .string) {
+                                            card_id = alloc.dupe(u8, iv.string) catch null;
+                                            break;
+                                        };
+                                    }
+                                }
+                            }
+                        } else |_| {}
+                    } else |_| {}
+                }
+                if (card_id) |cid| {
+                    defer alloc.free(cid);
+                    const req = std.fmt.allocPrint(alloc, "{{\"ID\":\"{s}\",\"Decision\":\"answer:{{\\\"q1\\\":[\\\"B\\\"]}}\"}}", .{cid}) catch return;
+                    defer alloc.free(req);
+                    if (self.daemon.dispatchRpc("approval.decide", "", req, false)) |res| {
+                        res.deinit(self.daemon.allocator);
+                        self.answered.store(true, .release);
+                        return;
+                    } else |_| {}
+                }
+                lio.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+        }
+    };
+
+    var ans: Answerer = .{ .daemon = d, .thread_id = tid };
+    const th = try std.Thread.spawn(.{}, Answerer.run, .{&ans});
+    defer {
+        ans.stop.store(true, .release);
+        th.join();
+    }
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast(tid),
+        .run_id = @constCast("run-codex-ask"),
+        .writer_id = @constCast("w-codex-ask"),
+        .epoch = 1,
+        .runtime = @constCast("codex"),
+        .model = @constCast(""),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast(cwd),
+        .prompt = @constCast("hi"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    try d.store.upsertRun(spec.run_id, tid, "running", 1, "{\"ID\":\"run-codex-ask\",\"State\":\"running\"}", "{\"ID\":\"run-codex-ask\",\"State\":\"running\"}");
+    var sink: LiveSink = .{ .a = a, .daemon = d, .thread_id = spec.thread_id, .run_id = spec.run_id, .runtime_id = "codex", .epoch = 0 };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+    var guard: thread_lock.TurnLockGuard = .{ .allocator = a, .lock_dir = &.{} };
+    defer guard.release();
+
+    try runCodexLive(a, d, &spec, mock_exe, &sink, &guard);
+    try std.testing.expect(ans.answered.load(.acquire));
+
+    // 1. Codex was launched with both interactive ask and async ask feature flags.
+    const args_txt = try tmp.dir.readFileAlloc(io, "codex-ask-args.txt", a, .limited(1 << 16));
+    defer a.free(args_txt);
+    try std.testing.expect(std.mem.indexOf(u8, args_txt, "features.default_mode_request_user_input=true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, args_txt, "features.send_message_to_user_async=true") != null);
+
+    // 2. Blocking requestUserInput reply used nested {"answers":{"q1":{"answers":["B"]}}} format.
+    const reply_txt = try tmp.dir.readFileAlloc(io, "codex-ask-reply.txt", a, .limited(1 << 16));
+    defer a.free(reply_txt);
+    try std.testing.expect(std.mem.indexOf(u8, reply_txt, "\"answers\":{\"q1\":{\"answers\":[\"B\"]}}") != null);
+
+    // 3. Unanswered non-blocking requestUserInput was converted to persistent async_user_input event on turn/completed.
+    const page = try d.store.queryThreadTimelinePageAlloc(tid, 0, 0, 50);
+    defer a.free(page.entries_json);
+    try std.testing.expect(std.mem.indexOf(u8, page.entries_json, "\"Kind\":\"event\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page.entries_json, "\"Title\":\"async_user_input\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page.entries_json, "nb-persist") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page.entries_json, "Keep cache?") != null);
+
+    // 4. All approvals (blocking, serverRequest/resolved, and non-blocking on turn/completed) were settled.
+    {
+        const lio = std.Io.Threaded.global_single_threaded.io();
+        d.actor_mu.lockUncancelable(lio);
+        defer d.actor_mu.unlock(lio);
+        const pending = try d.store.cachedApprovals();
+        try std.testing.expectEqualStrings("[]", pending);
+    }
+}
+
+test "runAgyLive handles session/ask_question server request and replies with nested answers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(cwd);
+
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", cwd);
+    defer d.deinit();
+    const router = @import("../core/router.zig");
+    const subs = try router.Subsystems.init(a, "0.2.0-zig", cwd, cwd, &d.store);
+    defer subs.deinit();
+    subs.attach(d);
+
+    const p = try d.dispatchRpc("project.open", "", "{\"Path\":\"/tmp/agy-ask-proj\",\"Name\":\"AgyAsk\"}", false);
+    defer p.deinit(a);
+    const parsed_p = try shared.protocol.parse(shared.protocol.Project, a, p.body);
+    defer parsed_p.deinit();
+    const t_req = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Runtime\":\"agy\",\"Title\":\"AgyAsk\"}}", .{parsed_p.value.ID});
+    defer a.free(t_req);
+    const t = try d.dispatchRpc("thread.create", "", t_req, false);
+    defer t.deinit(a);
+    const parsed_t = try shared.protocol.parse(shared.protocol.Thread, a, t.body);
+    defer parsed_t.deinit();
+    const tid = parsed_t.value.ID;
+
+    const reply_path = try std.fs.path.join(a, &.{ cwd, "agy-ask-reply.txt" });
+    defer a.free(reply_path);
+    const script = try std.fmt.allocPrint(
+        a,
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*)
+        \\      echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+        \\      ;;
+        \\    *'"method":"session/new"'*)
+        \\      echo '{{"jsonrpc":"2.0","id":20,"result":{{"sessionId":"agy-s-ask"}}}}'
+        \\      ;;
+        \\    *'"method":"session/prompt"'*)
+        \\      echo '{{"jsonrpc":"2.0","id":88,"method":"session/ask_question","params":{{"questions":[{{"question":"Target?","options":["A","B"]}}]}}}}'
+        \\      ;;
+        \\    *'"id":88'*)
+        \\      printf '%s\n' "$line" > '{s}'
+        \\      echo '{{"jsonrpc":"2.0","id":5,"result":{{"stopReason":"end_turn"}}}}'
+        \\      exit 0
+        \\      ;;
+        \\  esac
+        \\done
+        \\
+    ,
+        .{reply_path},
+    );
+    defer a.free(script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mock-agy-ask", .data = script });
+    const mock_exe = try std.fs.path.join(a, &.{ cwd, "mock-agy-ask" });
+    defer a.free(mock_exe);
+    const mock_z = try a.dupeSentinel(u8, mock_exe, 0);
+    defer a.free(mock_z);
+    _ = std.c.chmod(mock_z.ptr, 0o755);
+
+    const Answerer = struct {
+        daemon: *Daemon,
+        thread_id: []const u8,
+        stop: std.atomic.Value(bool) = .init(false),
+        answered: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const alloc = std.heap.page_allocator;
+            const lio = std.Io.Threaded.global_single_threaded.io();
+            var tries: usize = 0;
+            while (tries < 1000 and !self.stop.load(.acquire)) : (tries += 1) {
+                var card_id: ?[]u8 = null;
+                {
+                    self.daemon.actor_mu.lockUncancelable(lio);
+                    defer self.daemon.actor_mu.unlock(lio);
+                    if (self.daemon.store.cachedApprovals()) |raw| {
+                        if (std.json.parseFromSlice(std.json.Value, alloc, raw, .{})) |parsed| {
+                            defer parsed.deinit();
+                            if (parsed.value == .array) {
+                                for (parsed.value.array.items) |row| {
+                                    if (row != .object) continue;
+                                    const th_id = if (row.object.get("ThreadID")) |tv| (if (tv == .string) tv.string else "") else "";
+                                    if (!std.mem.eql(u8, th_id, self.thread_id)) continue;
+                                    if (row.object.get("ID")) |iv| if (iv == .string) {
+                                        card_id = alloc.dupe(u8, iv.string) catch null;
+                                        break;
+                                    };
+                                }
+                            }
+                        } else |_| {}
+                    } else |_| {}
+                }
+                if (card_id) |cid| {
+                    defer alloc.free(cid);
+                    const req = std.fmt.allocPrint(alloc, "{{\"ID\":\"{s}\",\"Decision\":\"answer:{{\\\"q1\\\":[\\\"A\\\"]}}\"}}", .{cid}) catch return;
+                    defer alloc.free(req);
+                    if (self.daemon.dispatchRpc("approval.decide", "", req, false)) |res| {
+                        res.deinit(self.daemon.allocator);
+                        self.answered.store(true, .release);
+                        return;
+                    } else |_| {}
+                }
+                lio.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+        }
+    };
+
+    var ans: Answerer = .{ .daemon = d, .thread_id = tid };
+    const th = try std.Thread.spawn(.{}, Answerer.run, .{&ans});
+    defer {
+        ans.stop.store(true, .release);
+        th.join();
+    }
+
+    const spec: LiveTurnSpec = .{
+        .thread_id = @constCast(tid),
+        .run_id = @constCast("run-agy-ask"),
+        .writer_id = @constCast("w-agy-ask"),
+        .epoch = 1,
+        .runtime = @constCast("agy"),
+        .model = @constCast(""),
+        .effort = @constCast(""),
+        .permission_mode = @constCast("full-access"),
+        .service_tier = @constCast(""),
+        .provider_id = @constCast(""),
+        .cwd = @constCast(cwd),
+        .prompt = @constCast("hi"),
+        .created_at = @constCast(""),
+        .started_at = @constCast(""),
+    };
+    try d.store.upsertRun(spec.run_id, tid, "running", 1, "{\"ID\":\"run-agy-ask\",\"State\":\"running\"}", "{\"ID\":\"run-agy-ask\",\"State\":\"running\"}");
+    var sink: LiveSink = .{ .a = a, .daemon = d, .thread_id = spec.thread_id, .run_id = spec.run_id, .runtime_id = "agy", .epoch = 0 };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+
+    try runAgyLive(a, d, &spec, mock_exe, &sink);
+    try std.testing.expect(ans.answered.load(.acquire));
+
+    const reply_txt = try tmp.dir.readFileAlloc(io, "agy-ask-reply.txt", a, .limited(1 << 16));
+    defer a.free(reply_txt);
+    try std.testing.expect(std.mem.indexOf(u8, reply_txt, "\"id\":88") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply_txt, "\"answers\":{\"q1\":{\"answers\":[\"A\"]}}") != null);
 }

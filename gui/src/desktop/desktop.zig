@@ -54,6 +54,7 @@ fn systemAppearance() Appearance {
 pub const Message = struct { project: Str, params: app.protocol.TextParams };
 pub const Desktop = struct {
     messages: std.AutoHashMapUnmanaged(u64, std.json.Parsed(Message)) = .empty,
+    async_ask_steers: std.AutoHashMapUnmanaged(u64, std.json.Parsed(app.protocol.TextParams)) = .empty,
     a: std.mem.Allocator,
     io: std.Io,
     config: Config,
@@ -316,6 +317,9 @@ pub const Desktop = struct {
         var messages = d.messages.valueIterator();
         while (messages.next()) |msg| msg.deinit();
         d.messages.deinit(d.a);
+        var async_steers = d.async_ask_steers.valueIterator();
+        while (async_steers.next()) |st| st.deinit();
+        d.async_ask_steers.deinit(d.a);
         d.store.deinit();
         d.prefs.deinit();
         if (d.wallpaper != 0) if (d.c.renderer) |r| r.resources.drop(d.wallpaper) catch {};
@@ -740,6 +744,26 @@ pub const Desktop = struct {
         try d.messages.ensureUnusedCapacity(d.a, 1);
         if (msg.ThreadID.len == 0) try d.createThreadForMessage(project, msg) else try d.rpc(if (steer) "run.steer" else "run.send", msg);
         d.messages.putAssumeCapacity(d.worker.?.next_ticket - 1, saved);
+    }
+    /// Deliver an async-ask card reply via `run.steer` while a run is active (falling back to
+    /// `run.send` if the run finishes in flight) or `run.send` when idle, without touching the
+    /// user's composer draft.
+    pub fn sendAsyncAskAnswer(d: *Desktop, thread_id: Str, run_id: Str, text: Str) anyerror!void {
+        const tid = wb.fallback(thread_id, d.store.active_thread);
+        const body = std.mem.trim(u8, text, " \t\r\n");
+        if (tid.len == 0 or body.len == 0) return;
+        if (run_id.len > 0) {
+            const params = app.protocol.TextParams{ .ThreadID = tid, .RunID = run_id, .Text = body };
+            const bytes = try std.json.Stringify.valueAlloc(d.a, params, .{});
+            defer d.a.free(bytes);
+            const saved = try app.protocol.parse(app.protocol.TextParams, d.a, bytes);
+            errdefer saved.deinit();
+            try d.async_ask_steers.ensureUnusedCapacity(d.a, 1);
+            const ticket = try d.submit("run.steer", params);
+            d.async_ask_steers.putAssumeCapacity(ticket, saved);
+            return;
+        }
+        try d.rpc("run.send", app.protocol.TextParams{ .ThreadID = tid, .Text = body });
     }
     /// Edit and resend must always select a specific history entry.
     pub fn branchThread(d: *Desktop, thread_id: Str, entry_id: Str, title: Str, text: ?Str, attachments: ?[]const app.protocol.Attachment) !void {

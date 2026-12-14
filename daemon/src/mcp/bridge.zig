@@ -23,7 +23,7 @@ pub const Mode = enum {
 
 const workspace_instructions =
     \\Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools:
-    \\- Use ask_user whenever you need to ask the user clarifying questions or choices.
+    \\- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Kephal renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] or bulleted option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
     \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, and subagent_cancel for cross-agent delegation.
     \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
 ;
@@ -63,7 +63,16 @@ const computer_tools = [_]ToolSpec{
 };
 
 const workspace_tools = [_]ToolSpec{
-    .{ .name = "ask_user", .ipc_method = "tool.ask_user", .description = "Ask the user structured clarifying questions via Kephal native interactive card. Waits for the answer up to timeout_seconds (default and maximum 600).", .input_schema = "{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"questions\"]}", .timeout_ms = 630_000 },
+    .{
+        .name = "ask_user",
+        .ipc_method = "tool.ask_user",
+        .description = "Ask the user one or more structured clarifying questions in Kephal's native interactive question card (supports single-select, multi-select, and custom free-text answers) and wait for their reply up to timeout_seconds (default and maximum 600). Use this instead of printing plain-text numbered or bulleted option lists.",
+        .input_schema =
+        \\{"type":"object","properties":{"questions":{"type":"array","description":"One to six structured questions to present in Kephal's interactive question card","items":{"type":"object","properties":{"id":{"type":"string","description":"Optional stable question identifier (defaults to q1, q2, ...)"},"header":{"type":"string","description":"Optional short category badge (e.g. 'Auth', 'Scope', 'Target')"},"question":{"type":"string","description":"The question text to present to the user"},"options":{"type":"array","description":"Selectable choices; omit for a free-text input question","items":{"type":"object","properties":{"label":{"type":"string","description":"Concise choice label displayed on the selectable option button"},"description":{"type":"string","description":"Optional brief explanation or trade-off shown beneath the label"}},"required":["label"]}},"multi_select":{"type":"boolean","description":"Set true to allow selecting multiple options"},"allow_custom":{"type":"boolean","description":"Allow typing a custom free-text answer in addition to options (default true)"},"secret":{"type":"boolean","description":"Mask custom text input (for tokens or passwords)"}},"required":["question"]}},"timeout_seconds":{"type":"integer","description":"Maximum seconds to wait for a user answer (default and maximum 600)"}},"required":["questions"]}
+        ,
+        .read_only = true,
+        .timeout_ms = 630_000,
+    },
     .{ .name = "list_agents", .ipc_method = "tool.list_agents", .description = "List available agent runtimes, models, and thinking effort levels.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
     .{ .name = "delegate_task", .ipc_method = "tool.subagent_start", .description = "Delegate a subtask to a specific coding agent, model, and effort.", .input_schema = "{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"read_only\":{\"type\":\"boolean\"},\"background\":{\"type\":\"boolean\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"agent\",\"prompt\"]}", .timeout_ms = 630_000 },
     .{ .name = "subagent_wait", .ipc_method = "tool.subagent_wait", .description = "Wait for delegated background subagents to complete.", .input_schema = "{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_seconds\":{\"type\":\"integer\"}}}", .read_only = true, .timeout_ms = 630_000 },
@@ -725,4 +734,40 @@ test "MCP bridge outside a DAG node hides dag_node_result and keeps ask_user and
     const call_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"dag_node_result\",\"arguments\":{}}}")).?;
     defer a.free(call_resp);
     try std.testing.expect(std.mem.indexOf(u8, call_resp, "unknown tool") != null);
+}
+
+test "MCP ask_user schema defines items on questions and options and advertises readOnlyHint" {
+    const a = std.testing.allocator;
+    var bridge: Bridge = .{
+        .allocator = a,
+        .mode = .workspace,
+        .data_dir = "/nonexistent-kephal-ask-schema-test",
+        .token = "012345678901234567890123456789012345678901234",
+        .thread_id = "",
+    };
+    defer bridge.deinit();
+
+    const init_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")).?;
+    defer a.free(init_resp);
+    try std.testing.expect(std.mem.indexOf(u8, init_resp, "ask_user") != null);
+
+    const list_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+    defer a.free(list_resp);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, list_resp, .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+    var found = false;
+    for (tools) |tool| {
+        if (!std.mem.eql(u8, tool.object.get("name").?.string, "ask_user")) continue;
+        found = true;
+        const ann = tool.object.get("annotations").?.object;
+        try std.testing.expect(ann.get("readOnlyHint").?.bool);
+        const schema = tool.object.get("inputSchema").?.object;
+        const q_items = schema.get("properties").?.object.get("questions").?.object.get("items").?.object;
+        const opt_items = q_items.get("properties").?.object.get("options").?.object.get("items").?.object;
+        try std.testing.expectEqualStrings("object", opt_items.get("type").?.string);
+        try std.testing.expect(opt_items.get("properties").?.object.get("label") != null);
+        break;
+    }
+    try std.testing.expect(found);
 }

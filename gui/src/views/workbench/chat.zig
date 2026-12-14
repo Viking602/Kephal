@@ -443,6 +443,8 @@ pub const State = struct {
     diff_lists: std.AutoHashMapUnmanaged(u64, b.core.virtual_list.VirtualList) = .empty,
     diff_files_expanded: Set = .empty,
     approvals: std.ArrayList(usize) = .empty,
+    async_asks: std.ArrayList(usize) = .empty,
+    dismissed_async_asks: Set = .empty,
     navigator: b.chat_navigator.NavState = .{},
     annotations: b.chat_annotations.AnnotationState = .{},
     live_collapsed: Set = .empty,
@@ -571,6 +573,8 @@ pub const State = struct {
         inline for (.{ "plan_expanded", "changes_expanded", "diff_files_expanded", "live_collapsed", "hooks_expanded", "known_entries" }) |name| @field(s, name).deinit(a);
         s.expanded.deinit(a);
         s.approvals.deinit(a);
+        s.async_asks.deinit(a);
+        s.dismissed_async_asks.deinit(a);
         s.queued_runs.deinit(a);
         s.queue_edit.deinit(a);
         s.measurements.deinit(a);
@@ -1074,6 +1078,23 @@ fn turnKey(thread: []const u8, run: []const u8) u64 {
     return b.keyId(b.keyId(b.id("chat.turn"), thread), run);
 }
 
+fn hasBlockingApproval(f: *const b.Frame) bool {
+    const approvals = f.snap.Approvals orelse return false;
+    for (f.s.timeline.approvals.items) |i| {
+        if (i >= approvals.len) continue;
+        const approval = approvals[i];
+        if (approval.Decision.len != 0 or ask_card.isNonblockingApproval(approval)) continue;
+        if (f.run != null and approval.RunID.len != 0 and !b.same(approval.RunID, f.run.?.ID)) continue;
+        return true;
+    }
+    return false;
+}
+
+fn asyncDismissKey(thread_id: []const u8, e: b.p.Entry) u64 {
+    const parent = b.keyId(b.id("chat.async_ask.dismiss"), thread_id);
+    return if (e.ID.len > 0) b.keyId(parent, e.ID) else b.keyId(parent, std.mem.asBytes(&e.Seq));
+}
+
 fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_duration: i64) !void {
     const s = &f.s.timeline;
     const a = f.s.allocator;
@@ -1099,9 +1120,10 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
         if (body.len > 0) {
             const tail = &body[body.len - 1];
             const last = entries[tail.end - 1];
+            const blocking_approval = hasBlockingApproval(f);
             const waiting_elsewhere = f.s.needs_reconcile or
                 (f.run != null and b.same(f.run.?.State, "needs_reconcile")) or
-                s.approvals.items.len > 0 or
+                blocking_approval or
                 s.live_agents.running > 0 or
                 s.latest_tool != null;
             // Codex completes each reasoning summary item (`Status = "completed"`,
@@ -1114,7 +1136,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             if (tail.live and tail.kind != .tools) s.markdown.streaming_key = tail.key;
             const collapsed = s.live_collapsed.contains(header.key);
             tail.activity_footer = !collapsed and tail.kind == .entry and b.same(last.Kind, "assistant") and
-                (tail.live or s.approvals.items.len == 0);
+                (tail.live or !blocking_approval);
             s.show_now = collapsed or (!tail.live and !tail.activity_footer);
         } else s.show_now = true;
         for (body[0..body.len -| 1]) |g| {
@@ -1210,7 +1232,7 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
 }
 
 fn outsideReceipt(e: b.p.Entry, index: usize, first_reply: usize, steered: bool) bool {
-    return (b.same(e.Kind, "assistant") and (index >= first_reply or steered)) or inputEntry(e) or b.same(e.Kind, "changes") or b.same(e.Kind, "result");
+    return (b.same(e.Kind, "assistant") and (index >= first_reply or steered)) or inputEntry(e) or b.same(e.Kind, "changes") or b.same(e.Kind, "result") or ask_card.isAsyncUserInputEvent(e);
 }
 
 const TurnStart = struct { entry: usize = 0, segment: usize = 0 };
@@ -1539,8 +1561,12 @@ fn tailActivity(f: *b.Frame) !Activity {
     const s = &f.s.timeline;
     for (s.approvals.items) |i| {
         const approval = f.snap.Approvals.?[i];
-        if (approval.Decision.len == 0 and !ask_card.isNonblockingApproval(approval) and (approval.RunID.len == 0 or b.same(approval.RunID, f.run.?.ID)))
-            return .{ .phase = .approval, .verb = f.s.tr("Waiting for your approval", "等待你批准"), .detail = tools.firstLine(approval.Summary) };
+        if (approval.Decision.len == 0 and !ask_card.isNonblockingApproval(approval) and (approval.RunID.len == 0 or b.same(approval.RunID, f.run.?.ID))) {
+            const is_ask = b.same(approval.Method, "item/tool/requestUserInput") or ask_card.isAsyncUserInput(approval.Method);
+            const verb = if (is_ask) f.s.tr("Waiting for your answer", "等待你回答") else f.s.tr("Waiting for your approval", "等待你批准");
+            const detail = if (is_ask) b.fallback(try ask_card.firstQuestionPreview(f.c.temp(), approval.Summary), tools.firstLine(approval.Summary)) else tools.firstLine(approval.Summary);
+            return .{ .phase = .approval, .verb = verb, .detail = detail };
+        }
     }
     if (s.live_agents.running > 0) {
         var detail: []const u8 = "";
@@ -3767,6 +3793,36 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, status: [
     return bottom - r.y;
 }
 
+fn paintAsyncAskDivider(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
+    const c = f.c;
+    const p = c.palette;
+    const qs = try ask_card.parseAsyncQuestions(c.temp(), e);
+    const preview_q = if (qs.len > 0) tools.trim(b.fallback(qs[0].question, qs[0].header)) else "";
+    const base = if (qs.len > 1)
+        (if (f.s.language == .en)
+            try std.fmt.allocPrint(c.temp(), "Async questions ({d})", .{qs.len})
+        else
+            try std.fmt.allocPrint(c.temp(), "异步提问 · {d} 题", .{qs.len}))
+    else
+        f.s.tr("Async question", "异步提问");
+    const label = if (preview_q.len > 0)
+        try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ base, preview_q })
+    else
+        base;
+    const max_pill_w = @max(80, r.w - 32);
+    const tw = @min(max_pill_w - 34, try b.textWidth(c, label, 11.5, .medium));
+    const pill_w = @min(max_pill_w, 22 + 12 + 6 + tw);
+    const pill = rect(r.x + (r.w - pill_w) / 2, r.y + 2, pill_w, 24);
+    const line_col = b.ui.theme.withAlpha(p.border_subtle, 0.75);
+    const line_y = pill.y + pill.h / 2;
+    if (pill.x > r.x + 12) try c.box(rect(r.x, line_y, pill.x - r.x - 12, 1), 0, line_col);
+    if (r.right() > pill.right() + 12) try c.box(rect(pill.right() + 12, line_y, r.right() - pill.right() - 12, 1), 0, line_col);
+    try c.border(pill, 12, p.surface, p.border_subtle, 1);
+    try c.icon(.circle_help, rect(pill.x + 10, pill.y + 6, 12, 12), p.accent);
+    try c.labelWeight(rect(pill.x + 26, pill.y, @max(0, pill.w - 34), pill.h), label, 11.5, .medium, p.text_muted, false);
+    return 28;
+}
+
 fn paintDiagnosticBanner(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const c = f.c;
     const p = c.palette;
@@ -3969,7 +4025,8 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     const failed_run = failedRunFor(f);
     const has_recovery = failed_run != null and !(total > 0 and s.segments.items[total - 1].start < entries.len and b.same(entries[s.segments.items[total - 1].start].Kind, "result"));
     const approval_end = total + s.approvals.items.len;
-    const recovery_end = approval_end + @as(usize, @intFromBool(has_recovery));
+    const async_end = approval_end + s.async_asks.items.len;
+    const recovery_end = async_end + @as(usize, @intFromBool(has_recovery));
     const now_end = recovery_end + @as(usize, @intFromBool(s.show_now));
     const q_rows = queueRowCount(s);
     const queue_end = now_end + q_rows;
@@ -4038,6 +4095,8 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             if (expanded != s.changes_expanded.contains(key)) try toggle(&s.changes_expanded, f, key);
         } else if (b.same(e.Kind, "diagnostic")) {
             h = try paintDiagnosticBanner(f, r, e);
+        } else if (ask_card.isAsyncUserInputEvent(e)) {
+            h = try paintAsyncAskDivider(f, r, e);
         } else if (b.same(e.Kind, "hook")) {
             h = try paintHookRow(f, key, r, e);
         } else if (b.same(e.Kind, "result") and (b.contains(e.Status, "fail") or b.contains(e.Status, "err") or b.contains(e.Status, "interrupt") or b.contains(e.Status, "cancel"))) {
@@ -4138,6 +4197,15 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         if (!b.chat_navigator.isSelfHighlightedRow(segment.kind, e)) try b.chat_navigator.paintArrivalHighlight(f, key, rect(r.x, r.y, r.w, h));
     } else if (i < approval_end) {
         h = try ask_card.paintApproval(f, &s.ask, r, f.snap.Approvals.?[s.approvals.items[i - total]]);
+    } else if (i < async_end) {
+        const ae = entries[s.async_asks.items[i - approval_end]];
+        const res = try ask_card.paintAsyncEvent(f, &s.ask, r, ae);
+        h = res.height;
+        if (res.dismissed) {
+            try s.dismissed_async_asks.put(f.s.allocator, asyncDismissKey(f.store.active_thread, ae), {});
+            s.revision = null;
+            c.requestFrame();
+        }
     } else if (has_recovery and i < recovery_end) {
         const fr = failed_run.?;
         h = try paintRecoveryBar(f, b.keyId(b.id("chat.recovery"), fr.ID), r, fr.ID, fr.State, fr.Detail);
@@ -4204,7 +4272,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     else
         semanticGap(f, s, i, total);
     const content_h = snapHeight(c.scale, h + row_gap);
-    const rk = rowKeyFor(f, s, failed_run, has_recovery, index, total, approval_end, recovery_end, now_end, queue_end);
+    const rk = rowKeyFor(f, s, failed_run, has_recovery, index, total, approval_end, async_end, recovery_end, now_end, queue_end);
     try s.row_heights.put(f.s.allocator, rk, content_h);
     if (folding_turn) {
         // The virtual list already owns the reveal edge. Keep glyphs at
@@ -4639,6 +4707,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.superseded_steps.clearRetainingCapacity();
         s.dock_drag = null;
         s.segments.clearRetainingCapacity();
+        s.async_asks.clearRetainingCapacity();
         s.queued_runs.clearRetainingCapacity();
         s.queued_revision = null;
         s.queue_collapsed = false;
@@ -4674,11 +4743,36 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     }
     if (s.revision != f.store.dirty_chat) {
         s.approvals.clearRetainingCapacity();
-        for (f.snap.Approvals orelse &.{}, 0..) |a, i| {
+        const all_approvals = f.snap.Approvals orelse &.{};
+        for (all_approvals, 0..) |a, i| {
             if (!b.same(a.ThreadID, f.store.active_thread) or !(a.State.len == 0 or b.same(a.State, "pending"))) continue;
             try s.approvals.append(f.s.allocator, i);
         }
-        s.ask.retainPending(f.snap.Approvals orelse &.{}, s.approvals.items);
+        s.async_asks.clearRetainingCapacity();
+        var ei = f.store.timeline.len;
+        while (ei > 0) {
+            ei -= 1;
+            const e = f.store.timeline[ei];
+            if (inputEntry(e)) break;
+            if (!ask_card.isAsyncUserInputEvent(e)) continue;
+            if (s.dismissed_async_asks.contains(asyncDismissKey(f.store.active_thread, e))) continue;
+            if ((try ask_card.parseAsyncQuestions(f.c.temp(), e)).len == 0) continue;
+            const ev_item_id = try ask_card.asyncItemId(f.c.temp(), e.Text);
+            var dup_approval = false;
+            if (ev_item_id.len > 0) {
+                for (s.approvals.items) |ai| {
+                    const ap = all_approvals[ai];
+                    if (b.same(ap.Method, "item/tool/requestUserInput") and b.same(try ask_card.asyncItemId(f.c.temp(), ap.Summary), ev_item_id)) {
+                        dup_approval = true;
+                        break;
+                    }
+                }
+            }
+            if (dup_approval) continue;
+            try s.async_asks.append(f.s.allocator, ei);
+        }
+        std.mem.reverse(usize, s.async_asks.items);
+        s.ask.retainPendingAll(all_approvals, s.approvals.items, f.store.timeline, s.async_asks.items);
         const anchor = @max(@as(usize, @intFromBool(s.history_slot)), s.list.visibleRange(s.list.viewport_h, 0).first);
         const offset = s.list.rowOffset(anchor) - s.list.scroll_y;
         const old_len = s.segments.items.len;
@@ -4728,11 +4822,12 @@ fn movedAnchor(s: *const State, old: usize, key: ?u64, old_len: usize) ?usize {
     return if (new == old and old_len == s.segments.items.len) null else new;
 }
 
-fn rowKeyFor(f: *const b.Frame, s: *const State, failed_run: ?b.p.Run, has_recovery: bool, index: usize, total: usize, approval_end: usize, recovery_end: usize, now_end: usize, queue_end: usize) u64 {
+fn rowKeyFor(f: *const b.Frame, s: *const State, failed_run: ?b.p.Run, has_recovery: bool, index: usize, total: usize, approval_end: usize, async_end: usize, recovery_end: usize, now_end: usize, queue_end: usize) u64 {
     if (s.history_slot and index == 0) return b.id("chat.row.history");
     const i = index - @intFromBool(s.history_slot);
     if (i < total) return s.segments.items[i].key;
     if (i < approval_end) return b.keyId(b.id("chat.row.approval"), f.snap.Approvals.?[s.approvals.items[i - total]].ID);
+    if (i < async_end) return b.keyId(b.id("chat.row.async_ask"), std.mem.asBytes(&entryKey(f.store.active_thread, f.store.timeline[s.async_asks.items[i - approval_end]])));
     if (has_recovery and i < recovery_end) return b.keyId(b.id("chat.row.recovery"), failed_run.?.ID);
     if (s.show_now and i < now_end) return b.keyId(b.id("chat.row.now"), if (f.run) |run| run.ID else "");
     if (i < queue_end) {
@@ -4800,7 +4895,7 @@ fn snapHeight(scale: f32, h: f32) f32 {
 /// Keep VirtualList heights aligned with each row's semantic key when segments
 /// or status rows are inserted/removed above queued messages, preventing
 /// 1-frame height-slot mismatches and vertical flicker.
-fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, recovery_end: usize, now_end: usize, queue_end: usize, tail: usize) !void {
+fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, async_end: usize, recovery_end: usize, now_end: usize, queue_end: usize, tail: usize) !void {
     const s = &f.s.timeline;
     const sc = f.c.scale;
     const old_top_pad = s.top_pad;
@@ -4816,7 +4911,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
     try s.row_keys.ensureTotalCapacity(f.s.allocator, tail + 1);
     var idx: usize = 0;
     while (idx <= tail) : (idx = @max(idx + 1, stable_end)) {
-        const k = rowKeyFor(f, s, failed_run, has_recovery, idx, total, approval_end, recovery_end, now_end, queue_end);
+        const k = rowKeyFor(f, s, failed_run, has_recovery, idx, total, approval_end, async_end, recovery_end, now_end, queue_end);
         const row_top: f32 = if (idx == 0) top_pad else 0;
         const slot_changed = idx >= old_len or s.row_keys.items[idx] != k;
         const i = idx -| hist_off;
@@ -4941,7 +5036,7 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
         return snapHeight(c.scale, h + gap);
     }
     if (g.kind == .entry) {
-        if (b.same(entry.Kind, "changes") or b.same(entry.Kind, "diagnostic") or b.same(entry.Kind, "hook") or b.same(entry.Kind, "result")) return null;
+        if (b.same(entry.Kind, "changes") or b.same(entry.Kind, "diagnostic") or b.same(entry.Kind, "hook") or b.same(entry.Kind, "result") or ask_card.isAsyncUserInputEvent(entry)) return null;
         if (g.live or g.activity_footer or s.streams.contains(g.key)) return null;
         const doc = try document(f, g.key, b.fallback(entry.Text, entry.Title));
         const area = rect(0, 0, width, 0);
@@ -5057,7 +5152,7 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
 // Pre-measure active streaming tail rows (reasoning + assistant), live unfold
 // status, and queued bubbles before virtualListView computes scroll_y so rows
 // below streaming output never jump down 1 frame and snap back up the next.
-fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, recovery_end: usize, now_end: usize, queue_end: usize) !void {
+fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, async_end: usize, recovery_end: usize, now_end: usize, queue_end: usize) !void {
     const s = &f.s.timeline;
     const c = f.c;
     const hist_off: usize = @intFromBool(s.history_slot);
@@ -5213,7 +5308,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
         s.prev_now_slot = full_now + 14;
         const now_h = full_now * statusProgress(f, null);
         const content_h = snapHeight(c.scale, now_h + 14);
-        const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, recovery_end, now_end, queue_end);
+        const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, async_end, recovery_end, now_end, queue_end);
         try s.row_heights.put(f.s.allocator, nk, content_h);
         s.list.updateItemHeight(now_idx, content_h + row_top);
     } else if (f.run == null) {
@@ -5262,7 +5357,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     const failed_run = failedRunFor(f);
     const has_recovery = failed_run != null and !(s.segments.items.len > 0 and s.segments.items[s.segments.items.len - 1].start < f.store.timeline.len and b.same(f.store.timeline[s.segments.items[s.segments.items.len - 1].start].Kind, "result"));
     const q_rows = queueRowCount(s);
-    const count = s.segments.items.len + s.approvals.items.len + @as(usize, @intFromBool(has_recovery)) + @as(usize, @intFromBool(s.show_now)) + q_rows;
+    const count = s.segments.items.len + s.approvals.items.len + s.async_asks.items.len + @as(usize, @intFromBool(has_recovery)) + @as(usize, @intFromBool(s.show_now)) + q_rows;
 
     // Centered New Session Canvas uses the full pane around the centered composer dock.
     if (count == 0 and !f.store.has_older and b.composer.isNewSessionCanvas(f)) {
@@ -5293,13 +5388,14 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     } else {
         const total = s.segments.items.len;
         const approval_end = total + s.approvals.items.len;
-        const recovery_end = approval_end + @as(usize, @intFromBool(has_recovery));
+        const async_end = approval_end + s.async_asks.items.len;
+        const recovery_end = async_end + @as(usize, @intFromBool(has_recovery));
         const now_end = recovery_end + @as(usize, @intFromBool(s.show_now));
         const queue_end = now_end + q_rows;
         const tail = count + @as(usize, @intFromBool(s.history_slot));
-        try syncRowHeights(f, failed_run, has_recovery, top_pad, total, approval_end, recovery_end, now_end, queue_end, tail);
+        try syncRowHeights(f, failed_run, has_recovery, top_pad, total, approval_end, async_end, recovery_end, now_end, queue_end, tail);
         try premeasureAroundViewport(f, b.columnWidth(r), r.h, top_pad, total);
-        try measureLiveTail(f, b.columnWidth(r), failed_run, has_recovery, top_pad, total, approval_end, recovery_end, now_end, queue_end);
+        try measureLiveTail(f, b.columnWidth(r), failed_run, has_recovery, top_pad, total, approval_end, async_end, recovery_end, now_end, queue_end);
         layoutTurnFolds(s, c.scale, r.h);
         if (history_anchor) |anchor| anchor.restore(&s.list);
         const list_first_item = c.scene.items.items.len;

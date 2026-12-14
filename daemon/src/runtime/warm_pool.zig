@@ -538,6 +538,33 @@ pub fn putCachedExe(probe_json: []const u8, runtime_id: []const u8, path: []cons
     }
 }
 
+// ── Per-thread one-time interactive ask_user guidance tracking ───────────────
+
+var ask_hint_mu: std.Io.Mutex = .init;
+var ask_hint_ring: [512]u64 = @splat(0);
+var ask_hint_cursor: usize = 0;
+
+/// Returns true if the one-time interactive ask guidance has already been sent
+/// for `(thread_id, runtime)` in this daemon process; otherwise records it and
+/// returns false (matching Go `hostAskState.markHintSent`).
+pub fn markAskHintSent(thread_id: []const u8, runtime: []const u8) bool {
+    if (thread_id.len == 0 or runtime.len == 0) return true;
+    var h = std.hash.Wyhash.init(0x6a73_6b5f_6869_6e74);
+    h.update(thread_id);
+    h.update(":");
+    h.update(runtime);
+    const sig = h.final() | 1; // never 0
+    const io = std.Io.Threaded.global_single_threaded.io();
+    ask_hint_mu.lockUncancelable(io);
+    defer ask_hint_mu.unlock(io);
+    for (ask_hint_ring) |slot| {
+        if (slot == sig) return true;
+    }
+    ask_hint_ring[ask_hint_cursor] = sig;
+    ask_hint_cursor = (ask_hint_cursor + 1) % ask_hint_ring.len;
+    return false;
+}
+
 test "exe cache round-trip and probe hash invalidation" {
     const a = std.testing.allocator;
     putCachedExe("{\"codex\":{\"Path\":\"/a/codex\"}}", "codex", "/a/codex");

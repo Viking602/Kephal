@@ -456,6 +456,62 @@ test "bridge ask_user blocks until the GUI answers and returns the answers" {
     try std.testing.expect(still == null);
 }
 
+test "bridge ask_user normalizes string options, default ids, allow_custom and returns Summary and Details" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, test_tmp.path("b1-ask-normalize"));
+    defer env.destroy();
+    const t = try env.createThread(env.project_id, "Asker");
+    defer a.free(t);
+    a.free(try env.startRun(t));
+
+    var b = env.bridge(.workspace, t);
+    defer b.deinit();
+    var call: AskCall = .{
+        .b = &b,
+        .args = "{\"questions\":[{\"question\":\"Which runtime?\",\"options\":[\"Codex\",\"AGY\"],\"multi_select\":true}],\"timeout_seconds\":30}",
+    };
+    const th = try std.Thread.spawn(.{}, AskCall.run, .{&call});
+    var ask_id: ?[]u8 = null;
+    var n: usize = 0;
+    while (ask_id == null and n < 2000) : (n += 1) {
+        ask_id = try pendingAskIdAlloc(env);
+        if (ask_id == null) io().sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const id = ask_id orelse {
+        th.join();
+        return error.QuestionNeverShown;
+    };
+    defer a.free(id);
+
+    // Verify stored approval summary was normalized with default id, option objects, isOther=true, multiSelect=true.
+    {
+        env.d.actor_mu.lockUncancelable(io());
+        defer env.d.actor_mu.unlock(io());
+        const rows = try env.d.store.queryRawJsonArray("SELECT data FROM approvals WHERE id=?", &.{id});
+        defer a.free(rows);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, rows, .{});
+        defer parsed.deinit();
+        const summary_str = parsed.value.array.items[0].object.get("Summary").?.string;
+        try std.testing.expect(std.mem.indexOf(u8, summary_str, "\"id\":\"q1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, summary_str, "\"label\":\"Codex\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, summary_str, "\"label\":\"AGY\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, summary_str, "\"isOther\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, summary_str, "\"multiSelect\":true") != null);
+    }
+
+    const decide = try std.fmt.allocPrint(a, "{{\"ID\":\"{s}\",\"Decision\":\"answer:{{\\\"q1\\\":[\\\"Codex\\\",\\\"AGY\\\"]}}\"}}", .{id});
+    defer a.free(decide);
+    a.free(try env.rpc("approval.decide", decide));
+    th.join();
+    const r = call.reply orelse return error.NoReply;
+    defer r.deinit(a);
+    try std.testing.expect(!r.is_error);
+    try std.testing.expect(r.has("\"Status\":\"answered\""));
+    try std.testing.expect(r.has("\"q1\":[\"Codex\",\"AGY\"]"));
+    try std.testing.expect(r.has("\"Summary\":"));
+    try std.testing.expect(r.has("\"Details\":"));
+}
+
 test "bridge ask_user expires when nobody answers before the timeout" {
     const a = std.testing.allocator;
     const env = try Env.create(a, test_tmp.path("b1-ask-timeout"));

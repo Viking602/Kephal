@@ -910,8 +910,28 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
             tool = "apply_patch";
         }
     }
-    var result = info(categoryFor(e, raw_tool, tool, doc));
     const hint = if (acp_file_title) stripFilePrefix(title) else if (sep) |s| trim(title[s + " · ".len ..]) else "";
+    const is_ask_tool = oneOf(tool, &.{ "ask_user", "askuserquestion", "ask_question", "request_user_input", "request_user_input_async", "send_message_to_user_async" });
+    if (is_ask_tool) {
+        const is_async_tool = oneOf(tool, &.{ "request_user_input_async", "send_message_to_user_async" });
+        var ask_res: ToolInfo = .{
+            .category = .other,
+            .icon = .circle_help,
+            .verb_en = if (is_async_tool) "Async question" else "Asked user",
+            .verb_zh = if (is_async_tool) "发送异步提问" else "向你提问",
+            .tool_name = preview(tool),
+        };
+        const qv = field(args, &.{"questions"});
+        if (qv == .array and qv.array.items.len > 0) {
+            ask_res.target = string(qv.array.items[0], &.{ "question", "title", "header", "prompt", "text" });
+        }
+        if (ask_res.target.len == 0) {
+            ask_res.target = b.fallback(string(args, &.{ "question", "message", "title", "header", "prompt", "text" }), hint);
+        }
+        ask_res.target = preview(ask_res.target);
+        return ask_res;
+    }
+    var result = info(categoryFor(e, raw_tool, tool, doc));
     switch (result.category) {
         .read => {
             const read_hint = stripFilePrefix(hint);
