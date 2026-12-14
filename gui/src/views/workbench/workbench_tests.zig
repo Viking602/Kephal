@@ -4673,3 +4673,74 @@ test "switching back to a live streaming thread renders existing text immediatel
     try expect(after.shown < live_entry.Text.len);
     try expect(after.pacing or after.reveal.len > 0);
 }
+
+test "shared model pool includes opencode and quick config agent grid scales with scrolling for many agents" {
+    const models = @import("model_catalog.zig");
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    f.store.settings = try b.p.parse(b.p.SettingsState, a,
+        \\{"settings":{"model_providers":[{"id":"opencode-go","name":"OpenCode Go","api":"multi","enabled":true,"models":[{"id":"subq-savant-1.4-free","name":"SubQ Savant 1.4 Free","enabled":true,"efforts":["low","high","max"]}]}]}}
+    );
+    try f.apply(&.{}, false, &.{});
+    try f.start();
+
+    try f.click(b.id("model.open"));
+    try f.click(models.Catalog.groupKey("opencode-go", true));
+    const row = modelId("codex", "opencode-go/subq-savant-1.4-free", "opencode-go");
+    const badge = b.w.childId(row, 1);
+    const menu = b.w.childId(row, b.id("effort.menu"));
+    try f.click(badge);
+
+    const card = try f.region(b.keyId(menu, "popover"));
+    try expectLabel(&f, card, "5 个可用", 10, .medium);
+    // All 5 agents (codex, claude, dim, pi, opencode) are laid out in a uniform 2-column grid.
+    const codex_r = try f.region(b.keyId(menu, "codex"));
+    const claude_r = try f.region(b.keyId(menu, "claude"));
+    const oc_r = try f.region(b.keyId(menu, "opencode"));
+    try eq(codex_r.w, claude_r.w);
+    try eq(codex_r.y, claude_r.y);
+    try expect(oc_r.y > codex_r.y);
+    try expect(oc_r.bottom() <= card.bottom());
+
+    // Selecting opencode and applying routes the shared model to the opencode runtime.
+    try f.click(b.keyId(menu, "opencode"));
+    try f.click(b.keyId(menu, "apply"));
+    try eq(@as(usize, 2), f.actions.len);
+    try strings("opencode", f.actions[0].select_model.runtime);
+    try strings("opencode-go/subq-savant-1.4-free", f.actions[0].select_model.model);
+    try strings("opencode-go", f.actions[0].select_model.provider);
+
+    // Future-proofing: 9 agents on one shared model stay bounded in a scrollable tray and scroll to reveal row 5.
+    var f2 = try Fixture.init();
+    defer f2.deinit();
+    f2.state.language = .zh_CN;
+    const levels = [_][]const u8{ "low", "high" };
+    f2.state.runtimes = &.{
+        .{ .ID = "codex", .Models = &.{.{ .id = "omni", .name = "Omni", .efforts = &levels }} },
+        .{ .ID = "agy", .Models = &.{.{ .id = "omni", .name = "Omni", .efforts = &levels }} },
+        .{ .ID = "claude", .Models = &.{.{ .id = "omni", .name = "Omni", .efforts = &levels }} },
+        .{ .ID = "dim", .Models = &.{.{ .id = "omni", .name = "Omni", .efforts = &levels }} },
+        .{ .ID = "pi", .Models = &.{.{ .id = "omni", .name = "Omni", .efforts = &levels }} },
+        .{ .ID = "opencode", .Models = &.{.{ .id = "omni", .name = "Omni", .efforts = &levels }} },
+        .{ .ID = "agent-seven", .Models = &.{.{ .id = "omni", .name = "Omni", .efforts = &levels }} },
+        .{ .ID = "agent-eight", .Models = &.{.{ .id = "omni", .name = "Omni", .efforts = &levels }} },
+        .{ .ID = "agent-nine", .Models = &.{.{ .id = "omni", .name = "Omni", .efforts = &levels }} },
+    };
+    try f2.apply(&.{}, false, &.{});
+    try f2.start();
+    try f2.click(b.id("model.open"));
+    const omni = modelId("codex", "omni", "");
+    const omni_menu = b.w.childId(omni, b.id("effort.menu"));
+    try f2.click(b.w.childId(omni, 1));
+    const card2 = try f2.region(b.keyId(omni_menu, "popover"));
+    try expectLabel(&f2, card2, "9 个可用", 10, .medium);
+    const tray = try f2.region(b.keyId(omni_menu, "agents.scroll"));
+    try expect(tray.h <= 110);
+    // Scroll down inside the agent tray to reveal and click the 9th agent.
+    try f2.t.wheel(tray.x + tray.w / 2, tray.y + tray.h / 2, 160);
+    try f2.t.frame();
+    try f2.click(b.keyId(omni_menu, "agent-nine"));
+    try f2.click(b.keyId(omni_menu, "apply"));
+    try strings("agent-nine", f2.actions[0].select_model.runtime);
+}

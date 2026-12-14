@@ -321,12 +321,21 @@ fn descriptionHeight(c: *b.C, desc: Str, width: f32) !f32 {
 
 const AgentChip = struct { row: models.Row, bounds: b.R, hit: w.Interaction = .{} };
 
+const agent_tray_top: f32 = 57;
+const agent_tray_pad: f32 = 3;
+const agent_tile_h: f32 = 26;
+const agent_col_gap: f32 = 4;
+const agent_row_gap: f32 = 4;
+const agent_max_visible_rows: f32 = 3.35;
+
 const ConfigCard = struct {
     f: *b.Frame,
     key: u64,
     row: models.Row,
     provider: Str,
     chips: []AgentChip,
+    tray_h: f32,
+    content_h: f32,
     agents_bottom: f32,
     desc_h: f32,
     open: bool = true,
@@ -337,19 +346,68 @@ const ConfigCard = struct {
         const config = &f.s.compose.picker;
         const p = c.palette;
         const inner = r.inset(.symmetric(11, 10));
-        for (card.chips) |*chip| {
-            const rt = chip.row.choice.runtime;
-            const tile = rect(inner.x + chip.bounds.x, inner.y + chip.bounds.y, chip.bounds.w, chip.bounds.h);
-            chip.bounds = tile;
-            if (card.chips.len > 1) chip.hit = try c.control(b.keyId(card.key, rt), tile, true);
-            if (chip.hit.clicked and !b.same(rt, card.row.choice.runtime)) {
-                if (card.row.matches(composer.selection(f))) try composer.selectRow(f, chip.row, null);
-                card.row = chip.row;
-                config.config_model = composer.modelKey(chip.row.choice);
-                config.config_effort = null;
-                c.requestFrame();
+        const tray = rect(inner.x, inner.y + agent_tray_top, inner.w, card.tray_h);
+        const tray_clip = tray.inset(.all(1));
+        const max_scroll = @max(0, card.content_h - card.tray_h);
+        const scrollable = max_scroll > 0.5;
+        const scroll_key = b.keyId(card.key, "agents.scroll");
+        var scroll_y: f32 = 0;
+
+        const prev_wheel = c.layer.wheel;
+        if (scrollable) {
+            c.layer.wheel = scroll_key;
+            try c.region(scroll_key, tray, false, .default);
+            const mem = try c.memory(scroll_key);
+            if (!mem.flag) {
+                mem.flag = true;
+                for (card.chips) |chip| {
+                    if (b.same(chip.row.choice.runtime, card.row.choice.runtime)) {
+                        if (chip.bounds.bottom() + agent_tray_pad > card.tray_h) {
+                            mem.scroll_x = chip.bounds.bottom() + agent_tray_pad - card.tray_h;
+                        }
+                        break;
+                    }
+                }
+            }
+            for (c.events.items) |ev| {
+                if (ev.target == scroll_key and ev.input == .scroll) {
+                    mem.scroll_x += ev.input.scroll.dy;
+                    c.requestFrame();
+                }
+            }
+            mem.scroll_x = std.math.clamp(mem.scroll_x, 0, max_scroll);
+            scroll_y = mem.scroll_x;
+        }
+        {
+            const prev_clip = c.layer.clip;
+            c.layer.clip = prev_clip.intersect(tray_clip);
+            defer c.layer.clip = prev_clip;
+            for (card.chips) |*chip| {
+                const chip_rt = chip.row.choice.runtime;
+                const tile = rect(tray.x + chip.bounds.x, tray.y + chip.bounds.y - scroll_y, chip.bounds.w, chip.bounds.h);
+                if (card.chips.len > 1 and !tile.intersect(tray_clip).isEmpty()) {
+                    chip.hit = try c.control(b.keyId(card.key, chip_rt), tile, true);
+                }
+                if (chip.hit.clicked and !b.same(chip_rt, card.row.choice.runtime)) {
+                    if (card.row.matches(composer.selection(f))) try composer.selectRow(f, chip.row, null);
+                    card.row = chip.row;
+                    config.config_model = composer.modelKey(chip.row.choice);
+                    config.config_effort = null;
+                    if (scrollable) {
+                        const mem = try c.memory(scroll_key);
+                        if (chip.bounds.y - agent_tray_pad < mem.scroll_x) {
+                            mem.scroll_x = @max(0, chip.bounds.y - agent_tray_pad);
+                        } else if (chip.bounds.bottom() + agent_tray_pad > mem.scroll_x + card.tray_h) {
+                            mem.scroll_x = std.math.clamp(chip.bounds.bottom() + agent_tray_pad - card.tray_h, 0, max_scroll);
+                        }
+                        scroll_y = mem.scroll_x;
+                    }
+                    c.requestFrame();
+                }
             }
         }
+        c.layer.wheel = prev_wheel;
+
         const active = card.row.matches(composer.selection(f));
         const rt = card.row.choice.runtime;
 
@@ -362,30 +420,68 @@ const ConfigCard = struct {
         if ((try w.iconButton(c, b.keyId(card.key, "close"), close, .x, .{ .icon_size = 11 })).clicked) card.open = false;
         try c.box(rect(inner.x, inner.y + 33, inner.w, 1), 0, p.border_subtle);
         try c.labelWeight(rect(inner.x, inner.y + 39, inner.w, 15), f.s.tr("Execution agent", "执行 Agent"), 10.5, .medium, p.text_subtle, false);
-        var active_chip_tile: ?b.R = null;
-        for (card.chips) |chip| {
-            const chip_rt = chip.row.choice.runtime;
-            const cur = b.same(rt, chip_rt);
-            if (cur) {
-                active_chip_tile = chip.bounds;
-            } else {
-                try c.border(chip.bounds, 7, if (chip.hit.hovered) p.surface_hover else p.surface, p.border_subtle, 1);
+        if (card.chips.len > 1) {
+            const count_lbl = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ card.chips.len, f.s.tr("agents", "个可用") });
+            try c.labelStyled(rect(inner.x, inner.y + 39, inner.w, 15), count_lbl, .{ .px = 10, .weight = .medium, .align_x = .right, .color = p.text_subtle });
+        }
+
+        const tray_bg = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.035) else b.ui.theme.withAlpha(p.surface, 0.72);
+        try c.border(tray, 9, tray_bg, p.border_subtle, 1);
+
+        {
+            try c.scene.pushClip(c.pixels(tray_clip), 8 * c.scale);
+            defer c.scene.popClip() catch unreachable;
+
+            var active_rel: ?b.R = null;
+            for (card.chips) |chip| {
+                const chip_rt = chip.row.choice.runtime;
+                const cur = b.same(rt, chip_rt);
+                const tile = rect(tray.x + chip.bounds.x, tray.y + chip.bounds.y - scroll_y, chip.bounds.w, chip.bounds.h);
+                if (cur) {
+                    active_rel = chip.bounds;
+                } else if (chip.hit.hovered and !tile.intersect(tray_clip).isEmpty()) {
+                    try c.border(tile, 7, p.surface_hover, b.ui.theme.withAlpha(p.border_subtle, 0.6), 1);
+                }
+            }
+            if (active_rel) |rel| {
+                var agent_pill = try c.elasticPillFor(b.keyId(card.key, "agent.pill"), b.keyId(card.key, rt), rel, true, 0.10, c.focus_visible);
+                agent_pill.x += tray.x;
+                agent_pill.y += tray.y - scroll_y;
+                if (!agent_pill.intersect(tray_clip).isEmpty()) {
+                    try w.paintLiquidActivePill(c, agent_pill, 7, 1);
+                }
+            }
+            for (card.chips) |chip| {
+                const chip_rt = chip.row.choice.runtime;
+                const cur = b.same(rt, chip_rt);
+                const tile = rect(tray.x + chip.bounds.x, tray.y + chip.bounds.y - scroll_y, chip.bounds.w, chip.bounds.h);
+                if (tile.intersect(tray_clip).isEmpty()) continue;
+                const hit = chip.hit;
+                if (hit.focused and c.focus_visible) try c.border(tile, 7, @splat(0), p.focus, 1);
+                try c.runtimeBrand(chip_rt, rect(tile.x + 6, tile.y + 7, 12, 12), null);
+                const show_dot = cur and card.chips.len > 1;
+                const right_pad: f32 = if (show_dot) 13 else 6;
+                try c.labelWeight(
+                    rect(tile.x + 22, tile.y, @max(0, tile.w - 22 - right_pad), tile.h),
+                    agentLabel(chip_rt, card.chips.len),
+                    10.5,
+                    .medium,
+                    if (cur) p.text else p.text_muted,
+                    false,
+                );
+                if (show_dot) {
+                    const dot = b.ui.theme.hex(b.rich.ai_logo.agentSpec(chip_rt, p.dark).accent);
+                    try c.box(rect(tile.right() - 10, tile.y + 10.5, 5, 5), 2.5, dot);
+                }
             }
         }
-        if (active_chip_tile) |sel_tile| {
-            var agent_pill = try c.elasticPillFor(b.keyId(card.key, "agent.pill"), b.keyId(card.key, rt), rect(sel_tile.x - inner.x, sel_tile.y - inner.y, sel_tile.w, sel_tile.h), true, 0.10, c.focus_visible);
-            agent_pill.x += inner.x;
-            agent_pill.y += inner.y;
-            try w.paintLiquidActivePill(c, agent_pill, 7, 1);
-        }
-        for (card.chips) |chip| {
-            const chip_rt = chip.row.choice.runtime;
-            const cur = b.same(rt, chip_rt);
-            const tile = chip.bounds;
-            const hit = chip.hit;
-            if (hit.focused and c.focus_visible) try c.border(tile, 7, @splat(0), p.focus, 1);
-            try c.runtimeBrand(chip_rt, rect(tile.x + 6, tile.y + 5.5, 12, 12), null);
-            try c.labelWeight(rect(tile.x + 22, tile.y, tile.w - 28, tile.h), agentLabel(chip_rt, card.chips.len), 10.5, .medium, if (cur) p.text else p.text_muted, false);
+
+        if (scrollable) {
+            const track_top = tray.y + 5;
+            const track_h = @max(12, tray.h - 10);
+            const thumb_h = @max(16, track_h * (card.tray_h / card.content_h));
+            const thumb_y = track_top + (track_h - thumb_h) * (scroll_y / max_scroll);
+            try c.box(rect(tray.right() - 5, thumb_y, 3, thumb_h), 1.5, b.ui.theme.withAlpha(p.text_subtle, 0.42));
         }
 
         const steps = try Steps.init(f, card.row, false);
@@ -452,7 +548,30 @@ const ConfigCard = struct {
 };
 
 fn agentLabel(rt: Str, count: usize) Str {
-    return if (count >= 3) rt else models.runtimeName(rt);
+    if (count <= 2) return models.runtimeName(rt);
+    inline for (.{
+        .{ "codex", "Codex" },
+        .{ "agy", "AGY" },
+        .{ "claude", "Claude Code" },
+        .{ "dim", "DimAgent" },
+        .{ "pi", "Pi" },
+        .{ "opencode", "OpenCode" },
+    }) |pair| {
+        if (b.same(rt, pair[0])) return pair[1];
+    }
+    return models.runtimeName(rt);
+}
+
+fn runtimeOrderIndex(rt: Str) usize {
+    for (models.runtime_order, 0..) |id, i| if (b.same(id, rt)) return i;
+    return models.runtime_order.len;
+}
+
+fn agentChipLess(_: void, a: AgentChip, rhs: AgentChip) bool {
+    const ia = runtimeOrderIndex(a.row.choice.runtime);
+    const ib = runtimeOrderIndex(rhs.row.choice.runtime);
+    if (ia != ib) return ia < ib;
+    return std.ascii.lessThanIgnoreCase(a.row.choice.runtime, rhs.row.choice.runtime);
 }
 
 fn renderQuickConfig(
@@ -482,28 +601,48 @@ fn renderQuickConfig(
     if (chips.items.len == 0) {
         try chips.append(c.temp(), .{ .row = opener, .bounds = .{} });
     }
-    var x: f32 = 0;
-    var y: f32 = 57;
-    for (chips.items) |*chip| {
-        const rt = chip.row.choice.runtime;
-        const chip_w = @min(@max(0, width - 22), 30 + try b.textWidth(c, agentLabel(rt, chips.items.len), 10.5, .medium));
-        if (x > 0 and x + chip_w > width - 22) {
-            x = 0;
-            y += 27;
-        }
-        chip.bounds = rect(x, y, chip_w, 23);
-        x += chip_w + 4;
+    std.mem.sort(AgentChip, chips.items, {}, agentChipLess);
+
+    const inner_w = @max(0, width - 22);
+    const cols: usize = if (chips.items.len <= 1) 1 else 2;
+    const rows: usize = (chips.items.len + cols - 1) / cols;
+    const content_h = agent_tray_pad * 2 + b.num(rows) * agent_tile_h + b.num(rows -| 1) * agent_row_gap;
+    const max_tray_h = agent_tray_pad * 2 + agent_tile_h * agent_max_visible_rows + agent_row_gap * 3;
+    const tray_h = if (rows <= 3) content_h else @min(content_h, max_tray_h);
+    const scrollable = content_h > tray_h + 0.5;
+    const scroll_reserve: f32 = if (scrollable) 7 else 0;
+    const grid_w = @max(0, inner_w - agent_tray_pad * 2 - scroll_reserve);
+    const cell_w = if (cols == 1) grid_w else @max(0, (grid_w - agent_col_gap) / 2);
+    for (chips.items, 0..) |*chip, idx| {
+        const col = idx % cols;
+        const row_idx = idx / cols;
+        chip.bounds = rect(
+            agent_tray_pad + b.num(col) * (cell_w + agent_col_gap),
+            agent_tray_pad + b.num(row_idx) * (agent_tile_h + agent_row_gap),
+            cell_w,
+            agent_tile_h,
+        );
     }
-    const agents_bottom = y + 23;
-    var desc_h = try descriptionHeight(c, models.effortDescription(f.s, ""), width - 22);
-    for (row.levels) |level| desc_h = @max(desc_h, try descriptionHeight(c, models.effortDescription(f.s, level), width - 22));
+    const agents_bottom = agent_tray_top + tray_h;
+    var desc_h = try descriptionHeight(c, models.effortDescription(f.s, ""), inner_w);
+    for (row.levels) |level| desc_h = @max(desc_h, try descriptionHeight(c, models.effortDescription(f.s, level), inner_w));
     const height = 20 + agents_bottom + 8 + 19 + effort.flowCapsuleHeight(false) + 8 + desc_h + 32;
     const popup = popupBounds(c.viewport, anchor, width, height, side);
     if (!try beginPopup(c, b.keyId(key, "popover"), popup, anchor, if (row.levels.len > 1) key else b.keyId(key, "close"), anchors)) {
         return false;
     }
     defer c.popOverlay();
-    var card = ConfigCard{ .f = f, .row = row, .key = key, .provider = provider, .chips = chips.items, .agents_bottom = agents_bottom, .desc_h = desc_h };
+    var card = ConfigCard{
+        .f = f,
+        .row = row,
+        .key = key,
+        .provider = provider,
+        .chips = chips.items,
+        .tray_h = tray_h,
+        .content_h = content_h,
+        .agents_bottom = agents_bottom,
+        .desc_h = desc_h,
+    };
     const prev = c.user_data;
     c.user_data = &card;
     defer c.user_data = prev;
@@ -514,6 +653,7 @@ fn renderQuickConfig(
     } else try ConfigCard.paint(c, 0, popup);
     if (!card.open) {
         _ = c.state.remove(b.keyId(b.keyId(key, "popover"), "enter"));
+        _ = c.state.remove(b.keyId(key, "agents.scroll"));
         _ = c.layer.parent.?.children.pop();
         c.requestFrame();
         return false;
@@ -577,21 +717,17 @@ fn countConcreteEfforts(row: models.Row) usize {
 
 fn countEligibleAgents(f: *b.Frame, row: models.Row) usize {
     const cat = f.s.compose.picker.catalog orelse return 1;
-    var seen: [8]Str = undefined;
-    var n: usize = 0;
+    var seen: std.ArrayList(Str) = .empty;
     for (cat.groups.items) |g| for (g.rows.items) |cand| {
         if (!row.sameDeployment(cand)) continue;
         var dup = false;
-        for (seen[0..n]) |rt| if (b.same(rt, cand.choice.runtime)) {
+        for (seen.items) |rt| if (b.same(rt, cand.choice.runtime)) {
             dup = true;
             break;
         };
-        if (!dup and n < seen.len) {
-            seen[n] = cand.choice.runtime;
-            n += 1;
-        }
+        if (!dup) seen.append(f.c.temp(), cand.choice.runtime) catch break;
     };
-    return @max(@as(usize, 1), n);
+    return @max(@as(usize, 1), seen.items.len);
 }
 
 fn rowSubtitle(f: *b.Frame, row: models.Row, group_name: Str, show_provider: bool) !Str {
