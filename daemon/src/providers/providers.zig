@@ -213,22 +213,26 @@ pub const ProviderProxy = struct {
                 return;
             };
             defer a.free(translated);
-            const auth_hdr = std.fmt.allocPrint(a, "Bearer {s}", .{up_key.?}) catch return;
-            defer a.free(auth_hdr);
-            const headers = [_]http.HeaderKV{
-                .{ .name = "Content-Type", .value = "application/json" },
-                .{ .name = "Authorization", .value = auth_hdr },
-            };
+            var req_hdrs: [2]http.HeaderKV = undefined;
+            var hdr_n: usize = 0;
+            req_hdrs[hdr_n] = .{ .name = "Content-Type", .value = "application/json" };
+            hdr_n += 1;
+            const auth_hdr = if (up_key.?.len > 0) (std.fmt.allocPrint(a, "Bearer {s}", .{up_key.?}) catch return) else null;
+            defer if (auth_hdr) |ah| a.free(ah);
+            if (auth_hdr) |ah| {
+                req_hdrs[hdr_n] = .{ .name = "Authorization", .value = ah };
+                hdr_n += 1;
+            }
             // Codex asks for a stream; answer with Responses API events as
             // upstream chunks arrive.
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayStream(a, cfd, up_url.?, &headers, translated, &self.stopping);
+                relayStream(a, cfd, up_url.?, req_hdrs[0..hdr_n], translated, &self.stopping);
                 return;
             }
             const resp = http.fetch(a, .{
                 .method = "POST",
                 .url = up_url.?,
-                .headers = &headers,
+                .headers = req_hdrs[0..hdr_n],
                 .body = translated,
                 .timeout_ms = 60_000,
                 .cancel = &self.stopping,
@@ -400,19 +404,43 @@ pub fn stopSharedProxy() void {
     g_proxy = null;
 }
 
-/// Codex `-c` overrides that send one turn to the shared proxy.
+pub const EnvPair = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+/// Codex `-c` overrides and child environment variables that route one turn to a
+/// custom model provider (direct `openai-responses` or Chat Completions bridge).
 pub const CodexRoute = struct {
     args: []const []const u8,
+    env_vars: []const EnvPair = &.{},
+    upstream_model: ?[]const u8 = null,
+    fingerprint: u64 = 0,
 
     pub fn deinit(self: CodexRoute, a: Allocator) void {
         for (self.args) |s| a.free(s);
         a.free(self.args);
+        for (self.env_vars) |ev| {
+            a.free(ev.key);
+            a.free(ev.value);
+        }
+        if (self.env_vars.len > 0) a.free(self.env_vars);
+        if (self.upstream_model) |m| a.free(m);
     }
 };
 
 fn jsonEnabled(obj: std.json.ObjectMap) bool {
     const v = obj.get("enabled") orelse return true;
     return v != .bool or v.bool;
+}
+
+fn supportsCodexAgent(obj: std.json.ObjectMap) bool {
+    const av = obj.get("agents") orelse return true;
+    if (av != .array or av.array.items.len == 0) return true;
+    for (av.array.items) |it| {
+        if (it == .string and std.ascii.eqlIgnoreCase(std.mem.trim(u8, it.string, " \t\r\n"), "codex")) return true;
+    }
+    return false;
 }
 
 fn safeProviderKey(id: []const u8) bool {
@@ -423,12 +451,83 @@ fn safeProviderKey(id: []const u8) bool {
     return true;
 }
 
-/// Find the enabled custom provider that serves `model` through Chat
-/// Completions (api "openai-completions" or "multi"). Register it with the
-/// shared proxy and return the Codex overrides that point the turn at the
-/// proxy. Returns null when no such provider serves `model`.
-/// `settings_json` is the daemon settings, with or without the "settings" wrapper.
-pub fn codexRouteAlloc(a: Allocator, home_dir: []const u8, settings_json: []const u8, model: []const u8) !?CodexRoute {
+fn tomlQuoteAlloc(a: Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.append(a, '"');
+    for (raw) |ch| {
+        switch (ch) {
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '"' => try out.appendSlice(a, "\\\""),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            else => try out.append(a, ch),
+        }
+    }
+    try out.append(a, '"');
+    return out.toOwnedSlice(a);
+}
+
+fn providerEnvKeyNameAlloc(a: Allocator, pid: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "KEPHAL_PROVIDER_");
+    for (pid) |ch| {
+        if (std.ascii.isAlphanumeric(ch)) {
+            try out.append(a, std.ascii.toUpper(ch));
+        } else {
+            try out.append(a, '_');
+        }
+    }
+    try out.appendSlice(a, "_API_KEY");
+    return out.toOwnedSlice(a);
+}
+
+fn protocolUrl(obj: std.json.ObjectMap, proto: []const u8) []const u8 {
+    const pv = obj.get("protocol_urls") orelse return "";
+    if (pv != .object) return "";
+    return qJsonStr(pv.object, proto);
+}
+
+fn modelPrefersResponses(model_obj: std.json.ObjectMap) bool {
+    const ev = model_obj.get("native_endpoints") orelse return false;
+    if (ev != .array) return false;
+    for (ev.array.items) |it| {
+        if (it != .string) continue;
+        if (std.ascii.endsWithIgnoreCase(std.mem.trimEnd(u8, it.string, "/"), "/responses")) return true;
+    }
+    return false;
+}
+
+fn computeRouteFingerprint(args: []const []const u8, env_vars: []const EnvPair, upstream_model: ?[]const u8) u64 {
+    var h = std.hash.Wyhash.init(0xc0de7007);
+    for (args) |s| {
+        h.update(s);
+        h.update(&.{0});
+    }
+    for (env_vars) |ev| {
+        h.update(ev.key);
+        h.update(&.{1});
+        h.update(ev.value);
+        h.update(&.{0});
+    }
+    if (upstream_model) |m| h.update(m);
+    return h.final();
+}
+
+/// Find the enabled custom provider that serves `model` for Codex — supporting
+/// both native OpenAI Responses (`openai-responses` / default / `multi` with
+/// Responses endpoint) and Chat Completions (`openai-completions` / `multi`
+/// bridged through the local loopback proxy).
+/// Returns null when no enabled custom provider serves `model`.
+pub fn codexRouteAlloc(
+    a: Allocator,
+    data_dir: []const u8,
+    settings_json: []const u8,
+    model: []const u8,
+    child_env: ?*const std.process.Environ.Map,
+) !?CodexRoute {
     if (model.len == 0) return null;
     const parsed = std.json.parseFromSlice(std.json.Value, a, std.mem.trim(u8, settings_json, " \t\r\n"), .{}) catch return null;
     defer parsed.deinit();
@@ -437,33 +536,191 @@ pub fn codexRouteAlloc(a: Allocator, home_dir: []const u8, settings_json: []cons
     const mp_v = root_obj.get("model_providers") orelse return null;
     if (mp_v != .array) return null;
 
+    var fallback_env: ?std.process.Environ.Map = null;
+    defer if (fallback_env) |*fe| fe.deinit();
+    const env_ptr: *const std.process.Environ.Map = if (child_env) |ce| ce else blk: {
+        fallback_env = (std.process.Environ{
+            .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) },
+        }).createMap(a) catch std.process.Environ.Map.init(a);
+        break :blk &fallback_env.?;
+    };
+
     for (mp_v.array.items) |item| {
-        if (item != .object or !jsonEnabled(item.object)) continue;
+        if (item != .object or !jsonEnabled(item.object) or !supportsCodexAgent(item.object)) continue;
         const pid = qJsonStr(item.object, "id");
-        const api = qJsonStr(item.object, "api");
-        const base_url = qJsonStr(item.object, "base_url");
-        if (!safeProviderKey(pid) or base_url.len == 0) continue;
-        if (!std.mem.eql(u8, api, "openai-completions") and !std.mem.eql(u8, api, "multi")) continue;
+        const api_raw = qJsonStr(item.object, "api");
+        const api = if (api_raw.len == 0) "openai-responses" else api_raw;
+        const base_url = std.mem.trimEnd(u8, qJsonStr(item.object, "base_url"), "/");
+        if (!safeProviderKey(pid)) continue;
+        const is_responses = std.mem.eql(u8, api, "openai-responses");
+        const is_completions = std.mem.eql(u8, api, "openai-completions");
+        const is_multi = std.mem.eql(u8, api, "multi") or std.mem.eql(u8, api, "magpie");
+        if (!is_responses and !is_completions and !is_multi) continue;
+
         const models = item.object.get("models") orelse continue;
         if (models != .array) continue;
-        const serves = for (models.array.items) |m| {
-            if (m == .object and jsonEnabled(m.object) and std.mem.eql(u8, qJsonStr(m.object, "id"), model)) break true;
-        } else false;
-        if (!serves) continue;
 
-        const proxy = try sharedProxy(home_dir);
-        try proxy.registerProvider(pid, base_url, qJsonStr(item.object, "api_key"));
-        const base = try proxy.baseUrlAlloc(a);
-        defer a.free(base);
+        var matched_model: ?std.json.ObjectMap = null;
+        var matched_id: []const u8 = "";
+        for (models.array.items) |m| {
+            if (m != .object or !jsonEnabled(m.object) or !supportsCodexAgent(m.object)) continue;
+            const mid = qJsonStr(m.object, "id");
+            if (mid.len == 0) continue;
+            if (std.mem.eql(u8, mid, model)) {
+                matched_model = m.object;
+                matched_id = mid;
+                break;
+            }
+            // Also accept "<provider_id>/<model_id>" prefixed selection and strip to upstream model ID.
+            if (model.len > pid.len + 1 and std.mem.startsWith(u8, model, pid) and model[pid.len] == '/' and std.mem.eql(u8, model[pid.len + 1 ..], mid)) {
+                matched_model = m.object;
+                matched_id = mid;
+                break;
+            }
+        }
+        const m_obj = matched_model orelse continue;
+
+        const resp_proto_url = std.mem.trimEnd(u8, protocolUrl(item.object, "openai-responses"), "/");
+        const chat_proto_url = std.mem.trimEnd(u8, protocolUrl(item.object, "openai-completions"), "/");
+        const use_direct_responses = is_responses or (is_multi and (resp_proto_url.len > 0 or modelPrefersResponses(m_obj)));
+
+        // Resolve API credential (OAuth for OpenCode Go or API key / $ENV ref).
+        const adapter = detectQuotaAdapter(pid, if (base_url.len > 0) base_url else resp_proto_url);
+        const is_oauth = std.ascii.eqlIgnoreCase(qJsonStr(item.object, "auth_mode"), "oauth");
+        var resolved_key: []u8 = &.{};
+        defer if (resolved_key.len > 0) a.free(resolved_key);
+        var oauth_org: []u8 = &.{};
+        defer if (oauth_org.len > 0) a.free(oauth_org);
+        if (is_oauth and std.mem.eql(u8, adapter, "opencode-go")) {
+            if (loadOpenCodeOAuthTokenAlloc(a, data_dir, pid)) |tok_val| {
+                var tok = tok_val;
+                defer tok.deinit(a);
+                if (!tok.needs_auth and tok.access.len > 0) resolved_key = try a.dupe(u8, tok.access);
+                if (tok.org_id.len > 0) oauth_org = try a.dupe(u8, tok.org_id);
+            }
+        }
+        if (resolved_key.len == 0) {
+            resolved_key = try resolveApiKeyRefAlloc(a, qJsonStr(item.object, "api_key"), env_ptr);
+        }
+
+        const display_name = if (qJsonStr(item.object, "name").len > 0) qJsonStr(item.object, "name") else pid;
 
         var args: std.ArrayList([]const u8) = .empty;
         errdefer {
             for (args.items) |s| a.free(s);
             args.deinit(a);
         }
+        var env_vars: std.ArrayList(EnvPair) = .empty;
+        errdefer {
+            for (env_vars.items) |ev| {
+                a.free(ev.key);
+                a.free(ev.value);
+            }
+            env_vars.deinit(a);
+        }
+
+        if (use_direct_responses) {
+            var target_owned: ?[]u8 = null;
+            defer if (target_owned) |t| a.free(t);
+            const target_url: []const u8 = if (resp_proto_url.len > 0)
+                resp_proto_url
+            else if (base_url.len > 0) blk: {
+                if (is_multi and std.mem.eql(u8, adapter, "opencode-go") and !std.ascii.endsWithIgnoreCase(base_url, "/v1")) {
+                    target_owned = try std.fmt.allocPrint(a, "{s}/openai/v1", .{base_url});
+                    break :blk target_owned.?;
+                }
+                break :blk base_url;
+            } else continue;
+
+            const q_name = try tomlQuoteAlloc(a, display_name);
+            defer a.free(q_name);
+            const q_url = try tomlQuoteAlloc(a, target_url);
+            defer a.free(q_url);
+
+            try args.append(a, try a.dupe(u8, "-c"));
+            try args.append(a, try std.fmt.allocPrint(a, "model_provider=\"kephal-{s}\"", .{pid}));
+            try args.append(a, try a.dupe(u8, "-c"));
+            try args.append(a, try std.fmt.allocPrint(a, "model_providers.kephal-{s}.name={s}", .{ pid, q_name }));
+            try args.append(a, try a.dupe(u8, "-c"));
+            try args.append(a, try std.fmt.allocPrint(a, "model_providers.kephal-{s}.base_url={s}", .{ pid, q_url }));
+            try args.append(a, try a.dupe(u8, "-c"));
+            try args.append(a, try std.fmt.allocPrint(a, "model_providers.kephal-{s}.wire_api=\"responses\"", .{pid}));
+
+            if (resolved_key.len > 0) {
+                const env_key_name = try providerEnvKeyNameAlloc(a, pid);
+                errdefer a.free(env_key_name);
+                const env_val = try a.dupe(u8, resolved_key);
+                errdefer a.free(env_val);
+                try args.append(a, try a.dupe(u8, "-c"));
+                try args.append(a, try std.fmt.allocPrint(a, "model_providers.kephal-{s}.env_key=\"{s}\"", .{ pid, env_key_name }));
+                try env_vars.append(a, .{ .key = env_key_name, .value = env_val });
+            }
+
+            // Forward custom headers (+ x-opencode-org-id when OAuth org is present).
+            var hdr_buf: std.ArrayList(u8) = .empty;
+            defer hdr_buf.deinit(a);
+            var hdr_count: usize = 0;
+            if (item.object.get("headers")) |hv| if (hv == .object) {
+                var hit = hv.object.iterator();
+                while (hit.next()) |kv| {
+                    if (kv.value_ptr.* != .string) continue;
+                    const hk = std.mem.trim(u8, kv.key_ptr.*, " \t\r\n");
+                    const hv_str = std.mem.trim(u8, kv.value_ptr.string, " \t\r\n");
+                    if (hk.len == 0 or hv_str.len == 0) continue;
+                    const qk = try tomlQuoteAlloc(a, hk);
+                    defer a.free(qk);
+                    const qv = try tomlQuoteAlloc(a, hv_str);
+                    defer a.free(qv);
+                    if (hdr_count > 0) try hdr_buf.appendSlice(a, ", ");
+                    try hdr_buf.appendSlice(a, qk);
+                    try hdr_buf.appendSlice(a, " = ");
+                    try hdr_buf.appendSlice(a, qv);
+                    hdr_count += 1;
+                }
+            };
+            if (oauth_org.len > 0) {
+                const qv = try tomlQuoteAlloc(a, oauth_org);
+                defer a.free(qv);
+                if (hdr_count > 0) try hdr_buf.appendSlice(a, ", ");
+                try hdr_buf.appendSlice(a, "\"x-opencode-org-id\" = ");
+                try hdr_buf.appendSlice(a, qv);
+                hdr_count += 1;
+            }
+            if (hdr_count > 0) {
+                try args.append(a, try a.dupe(u8, "-c"));
+                try args.append(a, try std.fmt.allocPrint(a, "model_providers.kephal-{s}.http_headers={{ {s} }}", .{ pid, hdr_buf.items }));
+            }
+
+            const up_model = try a.dupe(u8, matched_id);
+            const args_slice = try args.toOwnedSlice(a);
+            const env_slice = try env_vars.toOwnedSlice(a);
+            const fp = computeRouteFingerprint(args_slice, env_slice, up_model);
+            return .{ .args = args_slice, .env_vars = env_slice, .upstream_model = up_model, .fingerprint = fp };
+        }
+
+        // Chat Completions bridge via local loopback proxy.
+        var chat_owned: ?[]u8 = null;
+        defer if (chat_owned) |t| a.free(t);
+        const chat_url: []const u8 = if (chat_proto_url.len > 0)
+            chat_proto_url
+        else if (base_url.len > 0) blk: {
+            if (is_multi and std.mem.eql(u8, adapter, "opencode-go") and !std.ascii.endsWithIgnoreCase(base_url, "/v1")) {
+                chat_owned = try std.fmt.allocPrint(a, "{s}/openai/v1", .{base_url});
+                break :blk chat_owned.?;
+            }
+            break :blk base_url;
+        } else continue;
+
+        const proxy = try sharedProxy(data_dir);
+        try proxy.registerProvider(pid, chat_url, resolved_key);
+        const base = try proxy.baseUrlAlloc(a);
+        defer a.free(base);
+
+        const q_name = try tomlQuoteAlloc(a, display_name);
+        defer a.free(q_name);
         const values = [_][]u8{
             try std.fmt.allocPrint(a, "model_provider=\"kephal-{s}\"", .{pid}),
-            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.name=\"{s}\"", .{ pid, pid }),
+            try std.fmt.allocPrint(a, "model_providers.kephal-{s}.name={s}", .{ pid, q_name }),
             try std.fmt.allocPrint(a, "model_providers.kephal-{s}.base_url=\"{s}/_kephal/codex-chat/{s}\"", .{ pid, base, pid }),
             try std.fmt.allocPrint(a, "model_providers.kephal-{s}.wire_api=\"responses\"", .{pid}),
             try std.fmt.allocPrint(a, "model_providers.kephal-{s}.http_headers={{ \"{s}\" = \"{s}\" }}", .{ pid, proxy_token_header, @as([]const u8, &proxy.token) }),
@@ -472,7 +729,10 @@ pub fn codexRouteAlloc(a: Allocator, home_dir: []const u8, settings_json: []cons
             try args.append(a, try a.dupe(u8, "-c"));
             try args.append(a, v);
         }
-        return .{ .args = try args.toOwnedSlice(a) };
+        const up_model = try a.dupe(u8, matched_id);
+        const args_slice = try args.toOwnedSlice(a);
+        const fp = computeRouteFingerprint(args_slice, &.{}, up_model);
+        return .{ .args = args_slice, .upstream_model = up_model, .fingerprint = fp };
     }
     return null;
 }
@@ -563,12 +823,76 @@ fn parseQuotaTimestamp(v: std.json.Value) i64 {
 }
 
 fn openCodeGoRootAlloc(a: Allocator, base_url: []const u8) !?[]u8 {
-    const trimmed = std.mem.trimEnd(u8, std.mem.trim(u8, base_url, " \t\r\n"), "/");
+    var trimmed = std.mem.trimEnd(u8, std.mem.trim(u8, base_url, " \t\r\n"), "/");
     if (trimmed.len == 0) return null;
-    if (std.ascii.endsWithIgnoreCase(trimmed, "/v1")) {
-        return try a.dupe(u8, trimmed[0 .. trimmed.len - 3]);
+    // Strip OpenCode Go protocol-specific suffixes (e.g. `/openai/v1`, `/anthropic`,
+    // `/google/v1beta`, `/v1/responses`, `/v1`) so usage always resolves against the Go root.
+    const suffixes = [_][]const u8{
+        "/openai/v1/responses",
+        "/openai/v1/chat/completions",
+        "/openai/v1",
+        "/openai",
+        "/anthropic/v1/messages",
+        "/anthropic/v1",
+        "/anthropic",
+        "/google/v1beta",
+        "/google/v1",
+        "/google",
+        "/v1/responses",
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/usage",
+        "/v1beta",
+        "/v1",
+    };
+    var stripped = true;
+    while (stripped) {
+        stripped = false;
+        for (suffixes) |sfx| {
+            if (trimmed.len > sfx.len and std.ascii.endsWithIgnoreCase(trimmed, sfx)) {
+                trimmed = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - sfx.len], "/");
+                stripped = true;
+                break;
+            }
+        }
     }
+    if (trimmed.len == 0) return null;
     return try a.dupe(u8, trimmed);
+}
+
+fn openCodeGoFallbackRootAlloc(a: Allocator, root: []const u8) !?[]u8 {
+    const uri = std.Uri.parse(root) catch return null;
+    const host = switch (uri.host orelse return null) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    if (!std.ascii.eqlIgnoreCase(host, "opencode.ai") and !std.ascii.endsWithIgnoreCase(host, ".opencode.ai")) return null;
+    const path = std.mem.trimEnd(u8, switch (uri.path) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    }, "/");
+    if (path.len == 0 or std.ascii.eqlIgnoreCase(path, "/zen/go") or std.ascii.eqlIgnoreCase(path, "/zen")) {
+        return try std.fmt.allocPrint(a, "{s}://{s}/inference/go", .{ uri.scheme, host });
+    }
+    if (std.ascii.eqlIgnoreCase(path, "/inference/go")) {
+        return try std.fmt.allocPrint(a, "{s}://{s}/zen/go", .{ uri.scheme, host });
+    }
+    return null;
+}
+
+fn buildQuotaErrorJsonAlloc(a: Allocator, pid: []const u8, pname: []const u8, plan: []const u8, emsg: []const u8, now_sec: i64) ![]u8 {
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldString(a, &f, "provider_id", pid);
+    try rb.fieldString(a, &f, "provider_name", pname);
+    try rb.fieldString(a, &f, "kind", "buckets");
+    if (plan.len > 0) try rb.fieldString(a, &f, "plan", plan);
+    try rb.fieldString(a, &f, "error", emsg);
+    try rb.fieldInt(a, &f, "updated_at", now_sec);
+    try rb.endObject(a);
+    return try rb.buf.toOwnedSlice(a);
 }
 
 fn detectQuotaAdapter(id: []const u8, base_url: []const u8) []const u8 {
@@ -711,24 +1035,35 @@ fn fetchProviderQuotaEntryJsonAlloc(
     if (std.mem.eql(u8, adapter, "opencode-go")) {
         const root = (try openCodeGoRootAlloc(a, base_url)) orelse return null;
         defer a.free(root);
-        const endpoint = try std.fmt.allocPrint(a, "{s}/v1/usage", .{root});
+        var endpoint = try std.fmt.allocPrint(a, "{s}/v1/usage", .{root});
         defer a.free(endpoint);
-        const resp = http.fetch(a, .{ .url = endpoint, .headers = hdrs.items, .timeout_ms = 7_000 }) catch return null;
+        var resp = http.fetch(a, .{ .url = endpoint, .headers = hdrs.items, .timeout_ms = 7_000 }) catch {
+            return try buildQuotaErrorJsonAlloc(a, pid, pname, "Go", "Usage endpoint unreachable", now_sec);
+        };
+        if (resp.status == 404) {
+            if (try openCodeGoFallbackRootAlloc(a, root)) |alt_root| {
+                defer a.free(alt_root);
+                const alt_endpoint = try std.fmt.allocPrint(a, "{s}/v1/usage", .{alt_root});
+                if (http.fetch(a, .{ .url = alt_endpoint, .headers = hdrs.items, .timeout_ms = 7_000 })) |alt_resp| {
+                    resp.deinit(a);
+                    resp = alt_resp;
+                    a.free(endpoint);
+                    endpoint = alt_endpoint;
+                } else |_| {
+                    a.free(alt_endpoint);
+                }
+            }
+        }
         defer resp.deinit(a);
         if (resp.status == 401 or resp.status == 403 or resp.status < 200 or resp.status >= 300) {
-            var rb: shared.json_raw.RawBuilder = .{};
-            errdefer rb.deinit(a);
-            var f = true;
-            try rb.beginObject(a);
-            try rb.fieldString(a, &f, "provider_id", pid);
-            try rb.fieldString(a, &f, "provider_name", pname);
-            try rb.fieldString(a, &f, "kind", "buckets");
-            try rb.fieldString(a, &f, "plan", "Go");
-            const emsg = if (resp.status == 401) (if (is_oauth) "OAuth session expired" else "Invalid API key") else if (resp.status == 403) "No active Go subscription" else "Usage request failed";
-            try rb.fieldString(a, &f, "error", emsg);
-            try rb.fieldInt(a, &f, "updated_at", now_sec);
-            try rb.endObject(a);
-            return try rb.buf.toOwnedSlice(a);
+            var diag_buf: [160]u8 = undefined;
+            const emsg: []const u8 = if (resp.status == 401)
+                (if (is_oauth) "OAuth session expired" else "Invalid API key")
+            else if (resp.status == 403)
+                "No active Go subscription"
+            else
+                std.fmt.bufPrint(&diag_buf, "Usage request failed (HTTP {d}: {s})", .{ resp.status, endpoint }) catch "Usage request failed";
+            return try buildQuotaErrorJsonAlloc(a, pid, pname, "Go", emsg, now_sec);
         }
         const parsed = std.json.parseFromSlice(std.json.Value, a, resp.body, .{}) catch return null;
         defer parsed.deinit();
@@ -1165,3 +1500,101 @@ test "LoopbackServer drops a client that sends no request within the read timeou
     try std.testing.expectEqual(@as(usize, 0), srv.activeConnections());
 }
 
+
+test "Issue #24: codexRouteAlloc routes openai-responses custom providers directly with env_key, headers, and stripped model ID" {
+    const a = std.testing.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("MY_GO_KEY", "sk-env-secret");
+
+    const settings =
+        \\{"settings":{"model_providers":[
+        \\  {"id":"opencode-go","name":"OpenCode Go","api":"openai-responses","base_url":"https://opencode.ai/inference/go/openai/v1/","api_key":"$MY_GO_KEY","headers":{"X-Custom":"hello"},"enabled":true,"agents":["codex","pi"],"models":[{"id":"gpt-5.4","enabled":true}]},
+        \\  {"id":"claude-only","api":"openai-responses","base_url":"https://example.invalid/v1","api_key":"sk-x","enabled":true,"agents":["claude"],"models":[{"id":"only-claude","enabled":true}]}
+        \\]}}
+    ;
+
+    // 1. Bare model ID matches openai-responses provider and routes directly (not via local chat proxy).
+    const route1 = (try codexRouteAlloc(a, ":memory:", settings, "gpt-5.4", &env)) orelse return error.ExpectedRoute;
+    defer route1.deinit(a);
+    const joined = try std.mem.join(a, "\n", route1.args);
+    defer a.free(joined);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "model_provider=\"kephal-opencode-go\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "model_providers.kephal-opencode-go.base_url=\"https://opencode.ai/inference/go/openai/v1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "model_providers.kephal-opencode-go.wire_api=\"responses\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "model_providers.kephal-opencode-go.env_key=\"KEPHAL_PROVIDER_OPENCODE_GO_API_KEY\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "model_providers.kephal-opencode-go.http_headers={ \"X-Custom\" = \"hello\" }") != null);
+    // Secret must never appear in argv; it is passed via child env_vars.
+    try std.testing.expect(std.mem.indexOf(u8, joined, "sk-env-secret") == null);
+    try std.testing.expectEqual(@as(usize, 1), route1.env_vars.len);
+    try std.testing.expectEqualStrings("KEPHAL_PROVIDER_OPENCODE_GO_API_KEY", route1.env_vars[0].key);
+    try std.testing.expectEqualStrings("sk-env-secret", route1.env_vars[0].value);
+    try std.testing.expectEqualStrings("gpt-5.4", route1.upstream_model.?);
+
+    // 2. Prefixed provider/model strips the provider prefix for upstream model ID.
+    const route2 = (try codexRouteAlloc(a, ":memory:", settings, "opencode-go/gpt-5.4", &env)) orelse return error.ExpectedRoute;
+    defer route2.deinit(a);
+    try std.testing.expectEqualStrings("gpt-5.4", route2.upstream_model.?);
+
+    // 3. Provider scoped to non-codex agent is ignored.
+    try std.testing.expect((try codexRouteAlloc(a, ":memory:", settings, "only-claude", &env)) == null);
+}
+
+test "Issue #23: OpenCode Go quota strips protocol path suffixes and reports diagnosable HTTP errors" {
+    const a = std.testing.allocator;
+    for ([_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "https://opencode.ai/inference/go", .want = "https://opencode.ai/inference/go" },
+        .{ .in = "https://opencode.ai/inference/go/v1", .want = "https://opencode.ai/inference/go" },
+        .{ .in = "https://opencode.ai/inference/go/openai/v1/", .want = "https://opencode.ai/inference/go" },
+        .{ .in = "https://opencode.ai/inference/go/anthropic", .want = "https://opencode.ai/inference/go" },
+        .{ .in = "https://opencode.ai/inference/go/google/v1beta", .want = "https://opencode.ai/inference/go" },
+        .{ .in = "https://opencode.ai/zen/go/openai/v1", .want = "https://opencode.ai/zen/go" },
+    }) |tc| {
+        const root = (try openCodeGoRootAlloc(a, tc.in)) orelse return error.ExpectedRoot;
+        defer a.free(root);
+        try std.testing.expectEqualStrings(tc.want, root);
+    }
+
+    // Live loopback test: /inference/go/openai/v1 base_url must hit /inference/go/v1/usage (200),
+    // and an actual 404 returns a diagnosable error containing "HTTP 404".
+    const Mock = struct {
+        fail_404: bool = false,
+        last_target: [96]u8 = undefined,
+        last_len: usize = 0,
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const n = @min(req.target.len, self.last_target.len);
+            @memcpy(self.last_target[0..n], req.target[0..n]);
+            self.last_len = n;
+            if (!self.fail_404 and std.mem.eql(u8, req.target, "/inference/go/v1/usage")) {
+                http.LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 200, "application/json", "{\"usage\":{\"rolling\":{\"percent\":23.5,\"resetsAt\":1800000000}}}");
+            } else {
+                http.LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 404, "application/json", "{\"error\":\"not found\"}");
+            }
+        }
+    };
+    var mock: Mock = .{};
+    const srv = try http.LoopbackServer.start(a, &mock, Mock.handle);
+    defer srv.stop();
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const prov_json = try std.fmt.allocPrint(
+        a,
+        "{{\"id\":\"opencode-go\",\"name\":\"OpenCode Go\",\"api\":\"openai-responses\",\"base_url\":\"http://127.0.0.1:{d}/inference/go/openai/v1\",\"api_key\":\"sk-test\",\"enabled\":true}}",
+        .{srv.port},
+    );
+    defer a.free(prov_json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, prov_json, .{});
+    defer parsed.deinit();
+
+    const ok_entry = (try fetchProviderQuotaEntryJsonAlloc(a, ":memory:", parsed.value.object, &env, 1700000000)) orelse return error.ExpectedQuotaEntry;
+    defer a.free(ok_entry);
+    try std.testing.expectEqualStrings("/inference/go/v1/usage", mock.last_target[0..mock.last_len]);
+    try std.testing.expect(std.mem.indexOf(u8, ok_entry, "\"used_percent\":23.50") != null);
+
+    mock.fail_404 = true;
+    const err_entry = (try fetchProviderQuotaEntryJsonAlloc(a, ":memory:", parsed.value.object, &env, 1700000000)) orelse return error.ExpectedErrorEntry;
+    defer a.free(err_entry);
+    try std.testing.expect(std.mem.indexOf(u8, err_entry, "HTTP 404") != null);
+}

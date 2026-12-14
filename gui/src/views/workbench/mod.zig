@@ -30,6 +30,7 @@ pub const subagent_card = @import("subagent_card.zig");
 pub const ask_card = @import("ask_card.zig");
 const plan_card = @import("plan_card.zig");
 pub const telemetry = @import("telemetry.zig");
+pub const runtime_monitor = @import("runtime_monitor.zig");
 pub const attachment_names = @import("attachment_names.zig");
 pub const StudioMode = enum { chat, board, dag, hud, models, tern };
 pub const Model = struct { runtime: []const u8, model: []const u8, provider: []const u8 = "" };
@@ -163,9 +164,9 @@ pub const WorkbenchAction = union(enum) {
     set_workspace_mode: []const u8,
     save_draft: struct { thread_id: []const u8 = "", text: []const u8 },
     edit_queued_run: struct { run_id: []const u8, thread_id: []const u8 = "", text: []const u8 = "", attachments: ?[]const p.Attachment = null },
-    /// thread.fork at a history entry. With text: edit and resend, the branch stops before
-    /// the entry and the text is sent on the branch.
-    branch_thread: struct { thread_id: []const u8 = "", entry_id: []const u8, title: []const u8 = "", text: ?[]const u8 = null, attachments: ?[]const p.Attachment = null },
+    /// An empty entry selects the full session. With text, fork before the
+    /// selected message and send the replacement on the new branch.
+    branch_thread: struct { thread_id: []const u8 = "", entry_id: []const u8 = "", title: []const u8 = "", text: ?[]const u8 = null, attachments: ?[]const p.Attachment = null },
     promote_queued_run: p.PromoteRunParams,
     retry_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
     continue_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
@@ -240,7 +241,7 @@ pub fn displayThreadBranch(thread_branch: []const u8, thread_id: []const u8, pro
         std.mem.startsWith(u8, b, "kephal-") or
         std.mem.startsWith(u8, b, "wt/") or
         (thread_id.len >= 6 and std.mem.indexOf(u8, b, thread_id[0..@min(thread_id.len, 8)]) != null and
-        (std.mem.startsWith(u8, b, "wt-") or std.mem.startsWith(u8, b, "worktree/") or std.mem.startsWith(u8, b, "thread/")));
+            (std.mem.startsWith(u8, b, "wt-") or std.mem.startsWith(u8, b, "worktree/") or std.mem.startsWith(u8, b, "thread/")));
     if (is_auto and project_branch.len > 0) return std.mem.trim(u8, project_branch, " \t\r\n");
     return b;
 }
@@ -281,6 +282,7 @@ pub const WorkbenchState = struct {
     chat_font_size: f32 = 15,
     /// Fold finished reasoning and tool steps while a turn runs (prefs AutoFoldSteps).
     auto_fold: bool = true,
+    stream_config: ui.stream_text.Config = .{},
     language: app.i18n.Language = .en,
     mode: StudioMode = .chat,
     last_runtime: []const u8 = "",
@@ -293,7 +295,9 @@ pub const WorkbenchState = struct {
     now_unix: i64 = 0,
     stats_pop_open: bool = false,
     stats_rect: R = .{},
+    monitor: runtime_monitor.State = .{},
     quota_open: bool = false,
+    session_menu_open: bool = false,
     quota_rect: R = .{},
     quota_list: core.virtual_list.VirtualList,
     surface: Surface = .desktop,
@@ -390,6 +394,7 @@ pub const WorkbenchState = struct {
     }
     pub fn deinit(s: *WorkbenchState) void {
         s.detach();
+        s.monitor.deinit(s.allocator);
         s.telemetry_cache.tier.deinit(s.allocator);
         s.cli_prompt.deinit();
         s.cli_launch_list.deinit();
@@ -442,10 +447,80 @@ pub const Frame = struct {
             std.mem.trim(u8, f.project.Branch, " \t\r\n") };
     }
 
+    pub fn branchTitle(f: *Frame, t: p.Thread) ![]const u8 {
+        const suffix = f.s.tr(" (branch)", "（分支）");
+        const base = fallback(t.Title, f.s.tr("New thread", "新会话"));
+        var len = @min(base.len, 240 - suffix.len);
+        while (len < base.len and len > 0 and (base[len] & 0xc0) == 0x80) len -= 1;
+        return std.mem.concat(f.c.temp(), u8, &.{ base[0..len], suffix });
+    }
+
+    pub fn sessionActions(f: *Frame) [2][]const u8 {
+        return .{ f.s.tr("Branch session", "创建分支会话"), f.s.tr("Copy session ID", "复制会话 ID") };
+    }
+
+    pub fn sessionAction(f: *Frame, t: p.Thread, index: usize) !void {
+        switch (index) {
+            0 => try f.emit(.{ .branch_thread = .{ .thread_id = t.ID, .title = try f.branchTitle(t) } }),
+            1 => try f.emit(.{ .copy_text = t.ID }),
+            else => unreachable,
+        }
+    }
+
     pub fn emit(f: *Frame, action: WorkbenchAction) !void {
         try f.actions.append(f.c.temp(), action);
     }
 };
+
+pub fn streamConfigFromPrefs(p_val: app.prefs.Prefs) ui.stream_text.Config {
+    const st = p_val.streamText();
+    return .{
+        .effect = ui.stream_text.Effect.parse(st.effect),
+        .unit = ui.stream_text.Unit.parse(st.unit),
+        .smart_context = st.smart_context,
+        .pace_cps = st.pace_cps,
+        .buffer_ms = st.buffer_ms,
+        .transition_ms = st.transition_ms,
+        .wait_figure = st.wait_figure,
+    };
+}
+
+pub fn isDefaultThreadTitle(raw: []const u8) bool {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return t.len == 0 or same(t, "New thread") or same(t, "新会话") or same(t, "New session");
+}
+
+/// Animate an AI-generated title update with a crisp Rise by phrase without
+/// replaying on cold load, thread switch, or reduced motion.
+pub fn applyGeneratedTitleRise(f: *Frame, mem_key: u64, raw_title: []const u8, first_item: usize, first_clip: usize) !void {
+    const c = f.c;
+    const mem = try c.memory(mem_key);
+    const title_hash: usize = @truncate(std.hash.Wyhash.hash(0x7171e, raw_title));
+    const non_zero: usize = if (title_hash == 0) 1 else title_hash;
+    const is_default = isDefaultThreadTitle(raw_title);
+    if (mem.first == 0) {
+        mem.first = non_zero;
+        mem.flag = is_default;
+        mem.stamp = -10.0;
+        return;
+    }
+    if (mem.first != non_zero) {
+        if (!is_default and (mem.flag or f.store.connected) and !c.scheduler.reduce_motion and !c.paused() and !c.instant_transition) {
+            mem.stamp = c.now;
+        } else {
+            mem.stamp = -10.0;
+        }
+        mem.first = non_zero;
+        mem.flag = is_default;
+    }
+    const dur = f.s.stream_config.transitionSec();
+    const age = c.now - mem.stamp;
+    if (mem.stamp >= 0 and age >= 0 and age < dur and !c.scheduler.reduce_motion and !c.paused() and !c.instant_transition) {
+        const p_val: f32 = @floatCast(std.math.clamp(age / dur, 0.0, 1.0));
+        ui.stream_text.applyRiseToRange(c, first_item, first_clip, p_val);
+        c.animateAmbient();
+    }
+}
 
 pub fn stageColor(pal: ui.theme.Palette) ui.theme.Color {
     return switch (pal.preset) {
@@ -584,7 +659,25 @@ fn header(f: *Frame, r: R) !void {
         try w.badge(c, rect(edge, r.y + 10, bw, 20), lbl, .info);
         edge -= 6;
     }
-    try c.labelWeight(rect(dot.right() + 8, r.y, @max(0, edge - dot.right() - 18), r.h), fallback(f.thread.Title, s.tr("New thread", "新会话")), 13, weight(620), c.palette.text, false);
+    const name = fallback(f.thread.Title, s.tr("New thread", "新会话"));
+    const title_x = dot.right() + 8;
+    const available = @max(0, edge - title_x - 6);
+    const show_menu = f.thread.ID.len != 0 and available >= 26;
+    const title_w = if (show_menu) @min(available - 26, @ceil(try textWidth(c, name, 13, weight(620))) + 2) else available;
+    const title_first_item = c.scene.items.items.len;
+    const title_first_clip = c.scene.clips.items.len;
+    try c.labelWeight(rect(title_x, r.y, title_w, r.h), name, 13, weight(620), c.palette.text, false);
+    if (f.thread.ID.len != 0) {
+        try applyGeneratedTitleRise(f, keyId(id("header.title.rise"), f.thread.ID), f.thread.Title, title_first_item, title_first_clip);
+    }
+    if (show_menu) {
+        const button = rect(title_x + title_w + 2, r.y + (r.h - 24) / 2, 24, 24);
+        const hit = try w.iconButton(c, id("header.session.actions"), button, .ellipsis, .{ .active = s.session_menu_open });
+        if (hit.clicked) s.session_menu_open = !s.session_menu_open;
+        if (hit.hovered and !s.session_menu_open) try w.tooltip(c, button, s.tr("Session actions", "会话操作"));
+        const choice = try w.contextMenu(c, id("header.session.menu"), button, &f.sessionActions(), std.math.maxInt(usize), &s.session_menu_open);
+        if (choice.changed) try f.sessionAction(f.thread, choice.index);
+    } else s.session_menu_open = false;
 }
 
 /// Rectangles are in client DIPs. Apply them to caption candidates after
@@ -805,6 +898,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     }
     if (s.stats_rect.isEmpty()) s.stats_pop_open = false else try telemetry.sessionPopover(&f);
     try quota_popover.paint(&f);
+    try runtime_monitor.popover(&f);
     try titlebar.paintOverlays(&f);
     if (s.images) |*cache| try image_lightbox.paintLightbox(c, cache, &s.lightbox, viewport);
     return f.actions.items;
@@ -812,6 +906,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
 test {
     _ = @import("workbench_tests.zig");
     _ = @import("motion_effects_tests.zig");
+    _ = runtime_monitor;
     _ = @import("cards_tests.zig");
     _ = @import("markdown_media_tests.zig");
     _ = @import("parity_tests.zig");

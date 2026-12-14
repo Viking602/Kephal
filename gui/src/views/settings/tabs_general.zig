@@ -105,29 +105,16 @@ fn appearance(p: *Pane) !void {
         true,
         true,
     );
-    const chat_sizes = [_]u8{ 13, 14, 15, 16 };
-    const chat_labels = [_]m.Str{ "13px", "14px", "15px", "16px" };
-    const cur_sz = pref.chatFontSize();
-    const sz_idx: usize = for (chat_sizes, 0..) |sz, i| {
-        if (cur_sz == sz) break i;
-    } else if (cur_sz < 13) 0 else if (cur_sz > 16) 3 else 1;
-    const size_r = try p.flatRow(
-        s.local("Message font size", "正文字号"),
-        s.local("Adjust reading size for chat messages and composer (default 14px).", "调整对话正文与输入框的阅读字号（默认 14px）。"),
-        204,
-        30,
-        true,
-    );
-    if (try p.segmentAt(id("chat.size"), size_r, &chat_labels, sz_idx)) |i| {
-        pref.ChatFontSize = chat_sizes[i];
-        try f.emit(.{ .set_chat_font_size = chat_sizes[i] });
-    }
+    try previews.chatFontSizeRow(p);
     const fold = try p.flatRow(s.tr(.auto_fold_steps), s.tr(.auto_fold_steps_note), 44, 24, false);
     if (try p.toggleAt(id("chat.auto_fold"), fold, pref.AutoFoldSteps)) |v| {
         pref.AutoFoldSteps = v;
         try f.emit(.{ .set_auto_fold = v });
     }
     try previews.typographyPreview(p);
+
+    try p.section(s.local("Streaming text", "流式文本动效"));
+    try previews.streamingTextSection(p);
 
     try titleGeneration(p);
     try notifications(p);

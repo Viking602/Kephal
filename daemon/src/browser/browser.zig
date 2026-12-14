@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const app_proxy = @import("../net/proxy.zig");
+const workspace = @import("../workspace/workspace.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ResidencyPhase = enum { active, hidden, frozen, hibernated };
@@ -331,6 +332,21 @@ fn openWithSystem(a: Allocator, target: []const u8) !void {
     th.detach();
 }
 
+fn browserEngineEnvironment(a: Allocator) !std.process.Environ.Map {
+    var env = try workspace.processEnviron().createMap(a);
+    errdefer env.deinit();
+    for ([_][]const u8{
+        "CLAUDECODE",
+        "CODEX_THREAD_ID",
+        "KEPHAL_WORKSPACE_TOKEN",
+        "KEPHAL_THREAD_ID",
+        "OSC7577_TOKEN",
+    }) |key| {
+        _ = env.swapRemove(key);
+    }
+    return env;
+}
+
 fn runOpener(a: Allocator, target: []u8) void {
     defer a.free(target);
     const prog = switch (builtin.os.tag) {
@@ -338,7 +354,7 @@ fn runOpener(a: Allocator, target: []u8) void {
         .windows => "explorer",
         else => "xdg-open",
     };
-    var threaded = std.Io.Threaded.init(a, .{});
+    var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
     defer threaded.deinit();
     const io = threaded.io();
     var child = std.process.spawn(io, .{
@@ -700,6 +716,14 @@ pub const BrowserManager = struct {
     fn discoverBundledEngineAlloc(a: Allocator, self_exe: []const u8) ![]u8 {
         if (self_exe.len == 0) return error.NotFound;
         const io = std.Io.Threaded.global_single_threaded.io();
+        if (std.c.getenv("KEPHAL_BROWSER_ENGINE")) |env_p| {
+            const trimmed = std.mem.trim(u8, std.mem.span(env_p), " \t\r\n");
+            if (trimmed.len > 0) {
+                if (std.Io.Dir.cwd().statFile(io, trimmed, .{})) |_| {
+                    return a.dupe(u8, trimmed);
+                } else |_| {}
+            }
+        }
         const exe_dir = std.fs.path.dirname(self_exe) orelse ".";
         const candidates = switch (builtin.os.tag) {
             .macos => [_][]const []const u8{
@@ -716,6 +740,8 @@ pub const BrowserManager = struct {
                 &.{ exe_dir, "Kephal Browser Engine", "kephal-browser-engine" },
                 &.{ exe_dir, "kephal-browser-engine" },
                 &.{ exe_dir, "..", "Kephal Browser Engine", "kephal-browser-engine" },
+                &.{ exe_dir, "..", "libexec", "kephal", "kephal-browser-engine" },
+                &.{ exe_dir, "..", "lib", "kephal", "kephal-browser-engine" },
             },
         };
         for (candidates) |parts| {
@@ -1205,7 +1231,7 @@ pub const BrowserManager = struct {
         }
 
         const a = self.allocator;
-        var threaded = std.Io.Threaded.init(a, .{});
+        var threaded = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() });
         defer threaded.deinit();
         const io = threaded.io();
 
@@ -1248,8 +1274,11 @@ pub const BrowserManager = struct {
             owned_start = 7;
         }
         for (proxy_sw) |sw| try argv.append(a, try std.fmt.allocPrint(a, "--proxy-switch={s}", .{sw}));
+        var child_env = try browserEngineEnvironment(a);
+        defer child_env.deinit();
         var child = try std.process.spawn(io, .{
             .argv = argv.items,
+            .environ_map = &child_env,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
@@ -2257,4 +2286,66 @@ test "languageTagFor maps app languages to engine tags" {
     try std.testing.expectEqualStrings("zh-CN", languageTagFor("zh-Hans"));
     try std.testing.expectEqualStrings("en-US", languageTagFor("en"));
     try std.testing.expectEqualStrings("", languageTagFor("fr"));
+}
+
+test "BrowserManager passes inherited runtime environment to the browser engine without agent tokens" {
+    if (builtin.os.tag == .windows) return;
+    const a = std.testing.allocator;
+    const EnvC = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    var env = try browserEngineEnvironment(a);
+    defer env.deinit();
+    if (std.c.getenv("PATH")) |path| {
+        try std.testing.expectEqualStrings(std.mem.span(path), env.get("PATH") orelse return error.MissingPath);
+    }
+    try std.testing.expect(env.get("KEPHAL_WORKSPACE_TOKEN") == null);
+
+    // Spawn a mock browser engine via ensureRunning() and verify it receives CEF_PATH / PATH
+    // while internal agent-session tokens are stripped.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir_path);
+    const engine_path = try std.fs.path.join(a, &.{ dir_path, "kephal-browser-engine" });
+    defer a.free(engine_path);
+    const dump_path = try std.fs.path.join(a, &.{ dir_path, "env.txt" });
+    defer a.free(dump_path);
+
+    const script = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\printf 'CEF=%s\nPATH_SET=%s\nTOK=%s\n' "$CEF_PATH" "${{PATH:+yes}}" "$KEPHAL_WORKSPACE_TOKEN" > "{s}"
+        \\exit 1
+        \\
+    , .{dump_path});
+    defer a.free(script);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kephal-browser-engine", .data = script });
+    const engine_z = try a.dupeSentinel(u8, engine_path, 0);
+    defer a.free(engine_z);
+    _ = std.c.chmod(engine_z.ptr, 0o755);
+
+    const prev_cef = if (std.c.getenv("CEF_PATH")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        if (prev_cef) |v| {
+            _ = EnvC.setenv("CEF_PATH", v.ptr, 1);
+            a.free(v);
+        } else {
+            _ = EnvC.unsetenv("CEF_PATH");
+        }
+    }
+    _ = EnvC.setenv("CEF_PATH", "/nix/store/fake-cef-158", 1);
+    _ = EnvC.setenv("KEPHAL_WORKSPACE_TOKEN", "secret-token", 1);
+    defer _ = EnvC.unsetenv("KEPHAL_WORKSPACE_TOKEN");
+
+    var bm = try BrowserManager.init(a, dir_path, "");
+    defer bm.deinit();
+    a.free(bm.engine_bin);
+    bm.engine_bin = try a.dupe(u8, engine_path);
+    try std.testing.expectError(error.BrowserEngineStartFailed, bm.ensureRunning());
+
+    const dumped = try tmp.dir.readFileAlloc(std.testing.io, "env.txt", a, .limited(1024));
+    defer a.free(dumped);
+    try std.testing.expectEqualStrings("CEF=/nix/store/fake-cef-158\nPATH_SET=yes\nTOK=\n", dumped);
 }

@@ -143,6 +143,21 @@ test "canonical runtime IDs accept wire IDs, display names and aliases" {
     try t.expectEqualStrings("", p.canonicalRuntimeId("my-provider"));
 }
 
+test "message font size defaults, bounds and custom values survive layout save and reload" {
+    try t.expectEqual(14, (prefs.Prefs{}).chatFontSize());
+    try t.expectEqual(14, (prefs.Prefs{ .ChatFontSize = -1 }).chatFontSize());
+    try t.expectEqual(8, (prefs.Prefs{ .ChatFontSize = 2 }).chatFontSize());
+    try t.expectEqual(48, (prefs.Prefs{ .ChatFontSize = 1000 }).chatFontSize());
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]i32{ 8, 11, 15, 21, 29, 48 }) |size| {
+        try prefs.saveFile(a, io, tmp.dir, .go_layout, .{ .ChatFontSize = size });
+        var loaded = try prefs.loadFile(a, io, tmp.dir, .go_layout);
+        defer loaded.deinit();
+        try t.expectEqual(size, loaded.value.chatFontSize());
+    }
+}
+
 test "terminal edits round trip the Go layout and retain untouched JSON members" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

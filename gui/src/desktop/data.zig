@@ -62,6 +62,7 @@ const Slot = enum {
     mcp_probe,
     hook_test,
     codex_reset,
+    quota_err,
 };
 /// The runtime.commands catalog of the GUI slash menu (Go
 /// desktop.runtimeCommands for one key). The key is "runtime|worktree|project".
@@ -108,6 +109,10 @@ pub const Models = struct {
     market: []const root.settings.MarketItem = &.{},
     quotas: []const p.ProviderQuotaInfo = &.{},
     quota_requests: usize = 0,
+    manual_quota_pending: usize = 0,
+    manual_quota_had_error: bool = false,
+    quotas_refresh_error: Str = "",
+    quotas_refresh_ok: bool = false,
     catalog_refresh: bool = false,
     backends: []const p.SandboxBackendOption = &.{},
     sandbox_policy_preview: Str = "",
@@ -308,6 +313,9 @@ pub fn project(d: *D) void {
     view.pi_compat = m.pi_compat;
     view.codex_reset_busy = m.codex_reset_busy;
     view.codex_reset_error = m.codex_reset_error;
+    view.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
+    view.quotas_refresh_error = m.quotas_refresh_error;
+    view.quotas_refresh_ok = !view.quotas_loading and m.quotas_refresh_ok and m.quotas_refresh_error.len == 0;
     view.reduce_transparency = d.prefs.value.ReduceTransparency;
     view.custom_wallpapers = d.custom_wallpapers;
     if (d.store.daemon) |info| view.active_jobs = info.value.ActiveDAGRuns + info.value.ActiveRuns;
@@ -410,7 +418,7 @@ pub fn project(d: *D) void {
     d.work.last_effort = d.prefs.value.LastEffort;
     d.work.runtimes = m.runtimes;
     d.work.quotas = m.quotas;
-    d.work.quotas_loading = m.quota_requests > 0;
+    d.work.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
     d.work.dag_runs = m.dag_runs;
     d.work.update_state = m.updater;
     d.work.branches = m.branches;
@@ -1462,6 +1470,52 @@ pub fn quotaSubmitted(d: *D) void {
     d.work.quotas_loading = true;
 }
 
+pub fn beginManualQuotaRefresh(d: *D, count: usize) void {
+    const m = &d.catalog;
+    m.manual_quota_pending += count;
+    m.manual_quota_had_error = false;
+    m.quotas_refresh_error = "";
+    m.quotas_refresh_ok = false;
+    d.work.quotas_loading = true;
+    d.c.requestFrame();
+}
+
+pub fn setManualQuotaError(d: *D, msg: Str) void {
+    const m = &d.catalog;
+    var err_arena = std.heap.ArenaAllocator.init(d.a);
+    const copied = err_arena.allocator().dupe(u8, msg) catch "Refresh failed";
+    const dest = &m.arenas[@backingInt(Slot.quota_err)];
+    if (dest.*) |*old| old.deinit();
+    dest.* = err_arena;
+    m.quotas_refresh_error = copied;
+    m.manual_quota_had_error = true;
+    m.quotas_refresh_ok = false;
+    d.c.requestFrame();
+}
+
+pub fn finishManualQuotaRequest(d: *D, err_msg: ?Str) void {
+    const m = &d.catalog;
+    if (err_msg) |msg| setManualQuotaError(d, msg);
+    m.manual_quota_pending -|= 1;
+    if (m.manual_quota_pending == 0) {
+        if (!m.manual_quota_had_error) {
+            m.quotas_refresh_ok = true;
+            // Surface provider-level quota errors if all providers failed or any reported an error.
+            for (m.quotas) |q| {
+                if (q.@"error".len > 0) {
+                    const name = if (q.provider_name.len > 0) q.provider_name else q.provider_id;
+                    var buf: [256]u8 = undefined;
+                    const detail = std.fmt.bufPrint(&buf, "{s}: {s}", .{ name, q.@"error" }) catch q.@"error";
+                    setManualQuotaError(d, detail);
+                    break;
+                }
+            }
+        }
+    }
+    d.work.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
+    d.c.requestFrame();
+}
+
 pub fn applyCachedProbe(d: *D, bytes: Str) void {
     var arena = std.heap.ArenaAllocator.init(d.a);
     errdefer arena.deinit();
@@ -1847,9 +1901,14 @@ fn consume(d: *D, node: *const Item) !void {
     const cli_mutation = same(method, "tern.spawn") or same(method, "tern.reopen") or same(method, "tern.close") or same(method, "tern.focus");
     // A tab can be closed and reselected while its first attach is still in flight.
     if (attach and node.ticket != d.terminal_attach_ticket) return;
+    const is_manual_quota = m.manual_quota_pending > 0 and
+        ((same(method, "providers.quotas") and std.mem.indexOf(u8, node.params_json, "\"force\":true") != null) or
+            (same(method, "probe") and std.mem.indexOf(u8, node.params_json, "\"ManualQuota\":true") != null));
+    var manual_quota_done = false;
+    defer if (is_manual_quota and !manual_quota_done) finishManualQuotaRequest(d, "Invalid quota response");
     if (same(method, "providers.quotas")) {
         m.quota_requests -|= 1;
-        d.work.quotas_loading = m.quota_requests > 0;
+        d.work.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
     }
     const branch_query = same(method, "git.branches");
     const git_mutation = same(method, "git.action") or same(method, "git.sync") or same(method, "git.checkout");
@@ -1879,6 +1938,10 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "codex.quota.reset")) {
             m.codex_reset_busy = false;
             m.codex_reset_error = @errorName(err);
+        }
+        if (is_manual_quota) {
+            manual_quota_done = true;
+            finishManualQuotaRequest(d, @errorName(err));
         }
         if (same(method, "sandbox.config.get") and (!isTransientDaemonError(err) or d.store.connected)) {
             setSandboxStatusError(d, @errorName(err));
@@ -1914,6 +1977,10 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "sandbox.config.get")) {
             setSandboxStatusError(d, if (err.message.len > 0) err.message else err.code);
+        }
+        if (is_manual_quota) {
+            manual_quota_done = true;
+            finishManualQuotaRequest(d, if (err.message.len > 0) err.message else err.code);
         }
         if (same(method, "settings.save") or same(method, "tern.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) d.restarting = false;
@@ -2799,6 +2866,10 @@ fn consume(d: *D, node: *const Item) !void {
     if (github_load) |load| {
         load.status = .ready;
         load.completed = d.c.now;
+    }
+    if (is_manual_quota) {
+        manual_quota_done = true;
+        finishManualQuotaRequest(d, null);
     }
     // Run any fallible follow-up RPCs or native handles ONLY AFTER the slot arena
     // has been committed so persistent slices in d.*/m.* can never dangle on error.

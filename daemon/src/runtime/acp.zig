@@ -648,15 +648,20 @@ pub fn extractUsageEvent(u: std.json.ObjectMap) ?core.TurnEvent {
     const ctx_tok = getIntAny(u, &.{ "used", "contextTokens", "context_tokens" });
     const ctx_win = getIntAny(u, &.{ "size", "contextWindow", "context_window", "maxContextTokens", "max_context_tokens" });
 
-    // Some providers include cached tokens inside `inputTokens`; avoid double-counting when total shows inclusivity.
-    var out_tok = raw_out;
-    if (out_tok == 0 and thought > 0) out_tok = thought;
+    // Some providers include cached tokens inside `inputTokens` or report thought tokens separately from `outputTokens`.
     var uncached_in = raw_in;
+    var out_tok = if (raw_out > 0 and thought > 0 and raw_total > 0 and (raw_in +| raw_out +| thought) <= raw_total)
+        raw_out +| thought
+    else
+        @max(raw_out, thought);
     if (cache_read > 0 and raw_total > 0 and (raw_in + cache_read + cache_write + out_tok) > raw_total and uncached_in >= cache_read) {
         uncached_in -= cache_read;
     }
     if (cache_write > 0 and raw_total > 0 and (uncached_in + cache_read + cache_write + out_tok) > raw_total and uncached_in >= cache_write) {
         uncached_in -= cache_write;
+    }
+    if (raw_out > 0 and thought > 0 and out_tok == @max(raw_out, thought) and raw_total > 0 and (uncached_in +| cache_read +| cache_write +| raw_out +| thought) <= raw_total) {
+        out_tok = raw_out +| thought;
     }
     const sum_tok = uncached_in + cache_read + cache_write + out_tok;
     const total = if (raw_total > 0) @max(raw_total, sum_tok) else sum_tok;

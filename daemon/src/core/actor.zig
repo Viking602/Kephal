@@ -10,6 +10,7 @@ const pty_mod = @import("../pty/pty.zig");
 const workspace = @import("../workspace/workspace.zig");
 const workspace_dirs = @import("workspace_dirs.zig");
 const executor = @import("../runtime/executor.zig");
+const session_context = @import("../runtime/session_context.zig");
 const rt_core = @import("../runtime/core.zig");
 const codex_rt = @import("../runtime/codex.zig");
 const pi_rt = @import("../runtime/pi.zig");
@@ -179,7 +180,7 @@ pub const Daemon = struct {
 
         self.* = .{
             .allocator = a,
-            .runtime_io = std.Io.Threaded.init(a, .{}),
+            .runtime_io = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() }),
             .data_dir = dir_copy,
             .version = version,
             .build_id = bid_copy,
@@ -704,6 +705,12 @@ pub const Daemon = struct {
             .agy => ctrl.codex_thread_id.len > 0,
             .pi, .dim => true,
         };
+    }
+
+    fn deliverSteerLocked(self: *Daemon, thread_id: []const u8, run_id: []const u8, steer_id: []const u8, text: []const u8, attachments: []const rt_core.OwnedAttachment) !void {
+        const prompt = try session_context.expandLocked(self.allocator, &self.store, thread_id, text, 0);
+        defer if (prompt) |owned| self.allocator.free(owned);
+        if (!self.tryDeliverSteer(run_id, steer_id, prompt orelse text, attachments)) return error.Conflict;
     }
 
     pub fn tryDeliverCodexSteer(self: *Daemon, run_id: []const u8, steer_id: []const u8, text: []const u8, attachments: []const rt_core.OwnedAttachment) bool {
@@ -1239,6 +1246,7 @@ pub const Daemon = struct {
                 .provider_id = try a.dupe(u8, prov_id),
                 .cwd = try a.dupe(u8, cwd_opt orelse ""),
                 .prompt = prompt_text,
+                .user_offset = prompt_text.len - text.len,
                 .attachments = try dupeOwnedAttachmentsAlloc(a, attachments),
                 .created_at = try a.dupe(u8, created),
                 .started_at = try a.dupe(u8, iso_now),
@@ -3207,9 +3215,7 @@ pub const Daemon = struct {
             const steer_eid = std.fmt.bufPrint(&eid_buf, "{s}-steer-{d}", .{ target_run_id, user_seq }) catch "steer";
 
             // Deliver over the SINGLE live writer's stdin (Codex / AGY / Pi); reject with Conflict if not steerable.
-            if (!self.tryDeliverSteer(target_run_id, steer_eid, p.value.Text, norm_atts)) {
-                return error.Conflict;
-            }
+            try self.deliverSteerLocked(target_thread, target_run_id, steer_eid, p.value.Text, norm_atts);
 
             const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
             defer a.free(iso_now);
@@ -3468,7 +3474,7 @@ pub const Daemon = struct {
                 const user_seq = self.store.nextTimelineSeq(tid);
                 var eid_buf: [64]u8 = undefined;
                 const steer_eid = std.fmt.bufPrint(&eid_buf, "{s}-psteer-{d}", .{ lease.run_id, user_seq }) catch "psteer";
-                if (!self.tryDeliverSteer(lease.run_id, steer_eid, q_text, q_atts)) return error.Conflict;
+                try self.deliverSteerLocked(tid, lease.run_id, steer_eid, q_text, q_atts);
 
                 const arena = parsed.arena.allocator();
                 try parsed.value.object.put(arena, "State", .{ .string = "cancelled" });

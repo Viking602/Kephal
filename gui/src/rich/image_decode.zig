@@ -218,7 +218,9 @@ const CliStdinCtx = struct {
 };
 
 fn decodeViaCommand(a: Allocator, argv: []const []const u8, bytes: []const u8) !DecodedImage {
-    var threaded = std.Io.Threaded.init(a, .{});
+    var threaded = std.Io.Threaded.init(a, .{
+        .environ = .{ .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) } },
+    });
     defer threaded.deinit();
     const io = threaded.io();
 

@@ -630,7 +630,7 @@ fn labelBounds(a: *Tester, text: m.Str, opts: w.LabelOptions, area: ?w.Rect) !w.
     c.scene = &reference;
     defer c.scene = page;
     try c.labelStyled(rect(0, 0, 2000, 42), text, opts);
-    return glyphRunBounds(page, &reference, text, area);
+    return glyphRunBounds(page, &reference, text, area, false);
 }
 
 fn expectNumber(a: *Tester, text: m.Str, size: f32, weight: w.FontWeight, area: w.Rect) !void {
@@ -640,10 +640,27 @@ fn expectNumber(a: *Tester, text: m.Str, size: f32, weight: w.FontWeight, area: 
     var line = try c.text.layoutLines(c.temp(), text, .{ .px = size * c.scale, .tnum = true, .weight = weight }, 0, .none, false);
     defer line.deinit();
     try line.emitGlyphs(&reference, 0, 0, c.palette.text);
-    _ = try glyphRunBounds(c.scene, &reference, text, area);
+    _ = try glyphRunBounds(c.scene, &reference, text, area, false);
 }
 
-fn glyphRunBounds(page: *ui.scene.Scene, reference: *ui.scene.Scene, text: m.Str, area: ?w.Rect) !w.Rect {
+// Shape the whole line so glyphs have the same subpixel positions as the preview.
+fn expectZigLine(a: *Tester, text: m.Str, size: f32, tokens: []const struct { m.Str, w.Color }) !void {
+    const c = a.ctx;
+    var reference = ui.scene.Scene.init(t.allocator, a.width, a.height, c.palette.canvas);
+    defer reference.deinit();
+    var line = try c.text.layoutLines(c.temp(), text, .{ .px = size * c.scale, .mono = true, .tnum = true }, 0, .none, false);
+    defer line.deinit();
+    for (tokens) |token| {
+        const start = std.mem.find(u8, text, token[0]) orelse return error.MissingToken;
+        for (line.cells.items) |*cell| {
+            if (cell.start >= start and cell.start < start + token[0].len) cell.color = token[1];
+        }
+    }
+    try line.emitGlyphs(&reference, 0, 0, @splat(0));
+    _ = try glyphRunBounds(c.scene, &reference, text, null, true);
+}
+
+fn glyphRunBounds(page: *ui.scene.Scene, reference: *ui.scene.Scene, text: m.Str, area: ?w.Rect, check_colors: bool) !w.Rect {
     const want = reference.items.items;
     try t.expect(want.len > 0);
     for (page.items.items, 0..) |_, start| {
@@ -655,6 +672,7 @@ fn glyphRunBounds(page: *ui.scene.Scene, reference: *ui.scene.Scene, text: m.Str
         }
         for (run, want) |actual, expected| {
             if (actual.classes != expected.classes or !std.meta.eql(actual.i.uv, expected.i.uv)) break;
+            if (check_colors and expected.i.color[3] != 0 and !std.meta.eql(actual.i.color, expected.i.color)) break;
         } else {
             var ink = rect(0, 0, 0, 0);
             for (run) |item| {
@@ -1024,13 +1042,13 @@ test "RTX 5070 Appearance renders split Atelier windows, liquid theme chips, wal
         };
         try t.expect(changed >= 5);
     }
-    try a.wheel(page.x + 20, page.y + 30, 1000);
+    try a.wheel(page.x + 20, page.y + 30, 2200);
     try a.frame();
     try click(a, w.childId(m.id("diff.split"), 1));
     try t.expect(h.last.?.set_diff_split and h.s.prefs.DiffSplit);
     try click(a, w.childId(m.id("diff.split"), 0));
     try t.expect(!h.last.?.set_diff_split and !h.s.prefs.DiffSplit);
-    for (0..60) |_| try a.advance(16);
+    for (0..220) |_| try a.advance(16);
     try expectIdle(a);
 }
 
@@ -1592,6 +1610,87 @@ test "4-source Project Picker has visible Clone Git Repo URL input plus Import a
     try t.expect(!h.s.picker.open);
 }
 
+test "large Zig preview wraps inside the card and recolors cached glyphs on a theme change" {
+    const Preview = struct {
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const s: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            c.palette = s.appearancePalette(c.palette.dark);
+            var f = m.Frame{ .s = s, .c = c };
+            var scroll: m.Scroll = .{};
+            var pane = try @import("controls.zig").Pane.begin(&f, r, r.w, m.id("preview.test"), &scroll);
+            defer pane.restore();
+            try @import("appearance_previews.zig").typographyPreview(&pane);
+        }
+    };
+    const a = try Tester.init(t.allocator, 410, 1800, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.prefs.Language = "zh-Hans";
+    h.s.prefs.ChatFontSize = 48;
+    a.setView(Preview.paint, &h.s);
+    for ([_]m.Str{ "light", "dark" }) |mode| {
+        h.s.prefs.Appearance = mode;
+        try a.frame();
+        const last = try labelBounds(a, "}", .{ .px = 46.5, .mono = true }, null);
+        try t.expect(last.y > 600 and last.bottom() < 1800);
+        var strings: usize = 0;
+        for (a.ctx.scene.items.items) |item| {
+            if (item.classes != 16) continue;
+            const q = item.i.rect;
+            try t.expect(q[0] >= 0 and q[0] + q[2] <= 410);
+            if (std.meta.eql(item.i.color, a.ctx.palette.ok_text)) strings += 1;
+        }
+        try t.expect(strings >= 13);
+    }
+}
+
+test "message size accepts typed values, arrow steps, slider endpoints and independent reset" {
+    const a = try Tester.init(t.allocator, 1600, 1000, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.prefs.CodeFont = "Consolas";
+    h.s.show(.appearance);
+    a.setView(Harness.paint, &h);
+    try a.frame();
+    const page = try bounds(a, w.childId(m.id("settings.page"), 0));
+    try a.wheel(page.x + 30, page.y + 80, 680);
+    try a.frame();
+    const key = m.id("chat.size.input");
+    try click(a, key);
+    try a.textInput("2");
+    try a.frame();
+    try t.expectEqual(14, h.s.prefs.chatFontSize());
+    try a.textInput("1");
+    try a.frame();
+    try t.expectEqual(21, h.last.?.set_chat_font_size);
+    try expectLabel(a, "At 8 am, the ferry Kephal sails through the mist toward a small island.", .{ .px = 21 });
+    try a.keyDown(.up, .{});
+    try a.frame();
+    try t.expectEqual(22, h.last.?.set_chat_font_size);
+    try a.textInput("99");
+    try a.keyDown(.enter, .{});
+    try a.frame();
+    try t.expectEqual(22, h.s.prefs.chatFontSize());
+    try t.expectEqualStrings("22", (try h.s.editor(key, "22", false)).text());
+    try click(a, m.id("chat.size.minus"));
+    try t.expectEqual(21, h.last.?.set_chat_font_size);
+    try click(a, m.id("chat.size.plus"));
+    try t.expectEqual(22, h.last.?.set_chat_font_size);
+    const slider = try bounds(a, m.id("chat.size"));
+    try a.click(slider.right() - 1, slider.y + 10);
+    try a.frame();
+    try t.expectEqual(48, h.last.?.set_chat_font_size);
+    try a.keyDown(.home, .{});
+    try a.frame();
+    try t.expectEqual(8, h.last.?.set_chat_font_size);
+    try click(a, m.id("chat.size.reset"));
+    try t.expectEqual(14, h.last.?.set_chat_font_size);
+    try t.expectEqualStrings("Consolas", h.s.prefs.CodeFont);
+    try t.expectEqualStrings("14", (try h.s.editor(key, "14", false)).text());
+}
+
 test "Searchable Font Picker popover, live samples, Reset, Wallpaper Paste/Delete, and ReduceTransparency" {
     const a = try Tester.init(t.allocator, 1600, 1000, false);
     defer a.deinit();
@@ -1620,9 +1719,12 @@ test "Searchable Font Picker popover, live samples, Reset, Wallpaper Paste/Delet
     try a.wheel(page.x + 30, page.y + 80, 360);
     try a.frame();
     // Live sample previews rendered
-    try expectLabel(a, "Kephal built 12 projects and ran 345 tests.", .{ .px = 14 });
+    try expectLabel(a, "At 8 am, the ferry Kephal sails through the mist toward a small island.", .{ .px = 14 });
     try expectLabel(a, "System default", .{ .px = 12.5, .weight = .medium });
-    try expectLabel(a, "func resolveFont(name string) string { return \"0O1l != =>\" }", .{ .px = 12.5, .mono = true });
+    try expectLabel(a, "Zig", .{ .px = 11.5, .weight = .semibold });
+    const pal = h.s.appearancePalette(a.ctx.palette.dark);
+    try expectZigLine(a, "pub fn status(hour: u8) []const u8 {", 12.5, &.{ .{ "pub fn", pal.accent2 }, .{ "u8", pal.info } });
+    try expectZigLine(a, "    if (hour < 8) return \"Docked\";", 12.5, &.{ .{ "8", pal.wait_accent }, .{ "\"Docked\"", pal.ok_text } });
     // Open searchable Code Font picker popover, filter for "OpenSI", select it, then reset
     try click(a, m.id("code.font"));
     try t.expectEqual(@as(?u64, m.id("code.font")), h.s.font_picker_open);
@@ -2206,4 +2308,88 @@ test "provider wizard step 3 keeps Back and Save inline on a short pane" {
     try a.frame();
     // All 25 rows push Save below the fold: on a short pane it is not pinned.
     try t.expectError(error.ControlNotVisible, bounds(a, w.childId(pid, 5)));
+}
+
+test "Appearance streaming text tuning controls update prefs, run live GPU preview, and honor reduced motion" {
+    const a = try Tester.init(t.allocator, 1600, 1000, true);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.appearance);
+    a.setView(Harness.paint, &h);
+    try a.frame();
+
+    const page = try bounds(a, w.childId(m.id("settings.page"), 0));
+    try a.wheel(page.x + 30, page.y + 80, 1180);
+    try a.frame();
+
+    // Select Pixel trail chip (index 3) and verify set_stream_config intent + prefs update.
+    try click(a, w.childId(m.id("stream.effect"), 3));
+    try t.expectEqualStrings("pixel-trail", h.s.prefs.streamText().effect);
+    try t.expectEqualStrings("pixel-trail", h.last.?.set_stream_config.effect);
+
+    // Select Phrase unit (index 3).
+    try click(a, w.childId(m.id("stream.unit"), 3));
+    try t.expectEqualStrings("phrase", h.s.prefs.streamText().unit);
+
+    // Toggle smart matching off.
+    try click(a, m.id("stream.smart"));
+    try t.expect(!h.s.prefs.streamText().smart_context);
+
+    // Advance into the live preview wait + stream phases and verify pixels animate on Vulkan.
+    try a.wheel(page.x + 30, page.y + 80, 280);
+    try a.frame();
+    const wait_frame = try a.readbackBGRA(t.allocator);
+    defer t.allocator.free(wait_frame);
+    try a.advance(1100);
+    const stream_frame = try a.readbackBGRA(t.allocator);
+    defer t.allocator.free(stream_frame);
+    try t.expect(!std.mem.eql(u8, wait_frame, stream_frame));
+
+    // Reset restores defaults cleanly.
+    try click(a, m.id("stream.reset_all"));
+    try t.expect(h.s.prefs.streamText().isDefault());
+
+    // After finishing its one-shot preview, it parks cleanly at 0.0 FPS.
+    for (0..220) |_| try a.advance(16);
+    try expectIdle(a);
+
+    // Reduced motion parks the live preview immediately at 0 FPS even right after Replay.
+    a.ctx.scheduler.reduce_motion = true;
+    try click(a, m.id("stream.preview.replay"));
+    try a.advance(50);
+    try expectIdle(a);
+}
+
+test "Issue #27: Usage tab displays live loading state, updated confirmation, and readable error banner on quota refresh" {
+    const a = try Tester.init(t.allocator, 1400, 900, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.usage);
+    a.setView(Harness.paint, &h);
+
+    // 1. Loading state shows "Refreshing..." button label, in-progress banner, and animates spinner.
+    h.s.data.quotas_loading = true;
+    try a.frame();
+    try expectLabel(a, "Refreshing…", .{ .px = 12, .weight = w.numericWeight(540) });
+    try expectLabel(a, "Refreshing quota from connected providers…", .{ .px = 12 });
+    try t.expect(a.frameRequested());
+
+    // 2. Error state clears spinner, shows readable failure banner, and settles to 0 FPS.
+    h.s.data.quotas_loading = false;
+    h.s.data.quotas_refresh_error = "HTTP 404 from /v1/usage";
+    try a.frame();
+    try expectLabel(a, "Refresh quota", .{ .px = 12, .weight = w.numericWeight(540) });
+    try expectLabel(a, "Quota refresh failed: HTTP 404 from /v1/usage", .{ .px = 12 });
+    for (0..40) |_| try a.advance(16);
+    try expectIdle(a);
+
+    // 3. Success state shows confirmation banner even when quota numbers did not change.
+    h.s.data.quotas_refresh_error = "";
+    h.s.data.quotas_refresh_ok = true;
+    try a.frame();
+    try expectLabel(a, "Quota refreshed.", .{ .px = 12 });
+    for (0..40) |_| try a.advance(16);
+    try expectIdle(a);
 }

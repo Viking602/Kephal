@@ -53,6 +53,7 @@ const Usage = struct {
     window: i64 = 0,
     speed: f32 = 0,
     duration: i64 = 0,
+    stream_ms: i64 = 0,
     scope: rates.Scope = .provider,
     tier: []const u8 = "",
 
@@ -142,6 +143,7 @@ fn usageFromObject(root: Value, runtime: []const u8) ?Usage {
         .context = f.count(&.{ "context_tokens", "contextTokens" }),
         .window = f.count(&.{ "context_window", "contextWindow" }),
         .duration = duration_ms,
+        .stream_ms = stream_ms,
         .speed = @floatCast(scope.rate(output, duration_ms, stream_ms, speed)),
         .scope = scope,
         .tier = if (tier == .string) tier.string else "",
@@ -262,6 +264,8 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
     var latest_run: []const u8 = "";
     var live_tokens: i64 = 0;
     var live_stream_ms: i64 = 0;
+    var inflight_tokens: i64 = 0;
+    var inflight_stream_ms: i64 = 0;
     var average: rates.Average = .{};
     const codex = b.same(thread.Runtime, "codex");
     var has_usage = false;
@@ -279,13 +283,21 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
         } else if (b.same(e.Kind, "reasoning")) {
             st.steps += 1;
             if (active != null and b.same(active.?.ID, e.RunID)) {
-                live_tokens +|= estimateTokens(e.Text);
+                const est = estimateTokens(e.Text);
+                live_tokens +|= est;
+                const in_progress = b.same(e.Status, "inProgress");
+                var span_ms: i64 = 0;
                 if (timestampMs(e.StartedAt)) |s_ms| {
-                    const e_ms = if (b.same(e.Status, "inProgress") or e.EndedAt.len == 0)
+                    const e_ms = if (in_progress or e.EndedAt.len == 0)
                         now * 1000
                     else
                         timestampMs(e.EndedAt) orelse s_ms;
-                    if (e_ms > s_ms) live_stream_ms +|= e_ms - s_ms;
+                    if (e_ms > s_ms) span_ms = e_ms - s_ms;
+                }
+                live_stream_ms +|= span_ms;
+                if (in_progress) {
+                    inflight_tokens +|= est;
+                    inflight_stream_ms +|= span_ms;
                 }
             }
         } else if (b.same(e.Kind, "event") and std.ascii.eqlIgnoreCase(std.mem.trim(u8, e.Title, " \t\r\n"), "compact")) {
@@ -312,13 +324,21 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
                 average.add(m.output, m.speed);
             }
         } else if (b.same(e.Kind, "assistant") and active != null and b.same(active.?.ID, e.RunID)) {
-            live_tokens +|= estimateTokens(e.Text);
+            const est = estimateTokens(e.Text);
+            live_tokens +|= est;
+            const in_progress = b.same(e.Status, "inProgress");
+            var span_ms: i64 = 0;
             if (timestampMs(e.StartedAt)) |s_ms| {
-                const e_ms = if (b.same(e.Status, "inProgress") or e.EndedAt.len == 0)
+                const e_ms = if (in_progress or e.EndedAt.len == 0)
                     now * 1000
                 else
                     timestampMs(e.EndedAt) orelse s_ms;
-                if (e_ms > s_ms) live_stream_ms +|= e_ms - s_ms;
+                if (e_ms > s_ms) span_ms = e_ms - s_ms;
+            }
+            live_stream_ms +|= span_ms;
+            if (in_progress) {
+                inflight_tokens +|= est;
+                inflight_stream_ms +|= span_ms;
             }
         }
     }
@@ -333,12 +353,41 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
         run_total_ms +|= dur;
         if (b.same(run.ID, target)) st.turn_duration_ms = dur;
     }
-    // During tool waits there may be no new usage events for minutes. Use the
-    // same running clock as the duration beside the rate in the header.
+    // Fold live streaming thinking/assistant output into the active turn's
+    // usage record (both before output usage arrives and during multi-step
+    // streaming after an earlier step emitted usage).
     if (st.running) if (usage_by_run.getPtr(target)) |m| {
-        if (m.scope == .turn) {
+        if (m.output == 0 and live_tokens > 0) {
+            m.output = live_tokens;
+            if (m.total == 0) m.total = live_tokens;
+            const live_ms = if (m.scope == .turn or live_stream_ms == 0)
+                @max(st.turn_duration_ms, m.duration)
+            else
+                live_stream_ms;
+            m.speed = @floatCast(rates.perSecond(live_tokens, live_ms, 0));
+        } else if (m.scope == .turn) {
+            // During tool waits there may be no new usage events for minutes. Use the
+            // same running clock as the duration beside the rate in the header.
             st.turn_duration_ms = @max(st.turn_duration_ms, m.duration);
+            if (inflight_tokens > 0) {
+                m.output +|= inflight_tokens;
+                m.total +|= inflight_tokens;
+            }
             m.speed = @floatCast(rates.perSecond(m.output, st.turn_duration_ms, 0));
+        } else if (inflight_tokens > 0) {
+            const base_ms: i64 = if (m.stream_ms > 0)
+                m.stream_ms
+            else if (m.output > 0 and m.speed > 0)
+                @intFromFloat(@round(1000.0 * @as(f64, @floatFromInt(m.output)) / @as(f64, m.speed)))
+            else
+                m.duration;
+            const total_out = m.output +| inflight_tokens;
+            const total_ms = base_ms +| inflight_stream_ms;
+            m.output = total_out;
+            m.total +|= inflight_tokens;
+            if (total_ms > 500) {
+                m.speed = @floatCast(rates.perSecond(total_out, total_ms, 0));
+            }
         }
     };
     var usages = usage_by_run.valueIterator();
@@ -493,6 +542,7 @@ pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
         const open = !s.ctx_pop_open;
         b.composer.closeAllMenus(s);
         f.s.stats_pop_open = false;
+        f.s.monitor.open = false;
         s.ctx_pop_open = open;
         c.requestFrame();
     }
@@ -665,6 +715,7 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
     const hit = try c.control(b.id("header.telemetry"), pill, true);
     if (hit.clicked) {
         b.composer.closeAllMenus(&s.compose);
+        s.monitor.open = false;
         s.stats_pop_open = !s.stats_pop_open;
         c.requestFrame();
     }
@@ -1104,4 +1155,38 @@ test "parseUsage decodes both snake_case and legacy camelCase daemon payloads" {
     try std.testing.expectEqual(@as(i64, 1500), camel.duration);
     try std.testing.expectApproxEqAbs(@as(f32, 14.0), camel.speed, 0.01);
     try std.testing.expectEqualStrings("fast", camel.tier);
+}
+
+test "streaming thinking updates live output and tok/s after context-only or earlier-step usage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const thread = b.p.Thread{ .ID = "t", .Runtime = "pi" };
+    const run = b.p.Run{ .ThreadID = "t", .ID = "r1", .StartedAt = "1970-01-01T00:00:00Z" };
+    // 400 ASCII chars -> 100 estimated thinking tokens over 2s = 50 tok/s.
+    const thinking_400: [400]u8 = @splat('a');
+    const thinking_slice: []const u8 = &thinking_400;
+
+    // 1. Context-only usage (output=0, e.g. message_start / usage_update) + live thinking block:
+    //    must report live thinking output and streaming rate instead of 0.
+    const ctx_only = [_]b.p.Entry{
+        .{ .Kind = "usage", .RunID = "r1", .Text = "{\"context_tokens\":200000,\"context_window\":1048576}" },
+        .{ .Kind = "reasoning", .RunID = "r1", .Status = "inProgress", .StartedAt = "1970-01-01T00:00:08Z", .Text = thinking_slice },
+    };
+    const st1 = try buildSessionStats(a, thread, &ctx_only, &.{run}, run, 10, 1_000_000, .{});
+    try std.testing.expectEqual(@as(i64, 200_000), st1.context_tokens);
+    try std.testing.expectEqual(@as(i64, 100), st1.turn_output);
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), st1.tok_per_sec, 0.1);
+
+    // 2. Multi-step turn: Step 1 committed 1500 output over 15s (100 tok/s), then Step 2 streams
+    //    100 thinking tokens over 2s -> live combined output = 1600 over 17s = 94.1 tok/s.
+    const multi_step = [_]b.p.Entry{
+        .{ .Kind = "reasoning", .RunID = "r1", .Status = "completed", .StartedAt = "1970-01-01T00:00:01Z", .EndedAt = "1970-01-01T00:00:16Z", .Text = "step1" },
+        .{ .Kind = "usage", .RunID = "r1", .Text = "{\"input_tokens\":2000,\"output_tokens\":1500,\"cache_read_tokens\":196500,\"total_tokens\":200000,\"context_tokens\":200000,\"duration_ms\":60000,\"stream_duration_ms\":15000,\"tok_per_sec\":100.0}" },
+        .{ .Kind = "reasoning", .RunID = "r1", .Status = "inProgress", .StartedAt = "1970-01-01T00:00:58Z", .Text = thinking_slice },
+    };
+    const st2 = try buildSessionStats(a, thread, &multi_step, &.{run}, run, 60, 1_000_000, .{});
+    try std.testing.expectEqual(@as(i64, 1600), st2.turn_output);
+    try std.testing.expectApproxEqAbs(@as(f32, 1600.0 / 17.0), st2.tok_per_sec, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 1600.0 / 17.0), st2.overall_speed, 0.1);
 }

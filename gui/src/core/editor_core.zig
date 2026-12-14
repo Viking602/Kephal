@@ -156,17 +156,76 @@ pub const EditorCore = struct {
         return self.line_starts.items[line + 1] - 1;
     }
 
-    fn normalize(self: *const EditorCore, input: []const u8) ![]u8 {
-        if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
-        const result = try self.allocator.alloc(u8, input.len - std.mem.count(u8, input, "\r\n"));
-        var i: usize = 0;
-        for (result) |*out| {
-            const c = input[i];
-            i += 1;
-            if (c == '\r' and i < input.len and input[i] == '\n') i += 1;
-            out.* = if (c == '\r' or c == '\n') (if (self.options.multiline) @as(u8, '\n') else ' ') else c;
+    const Normalized = struct { bytes: []u8, caret: usize };
+
+    fn normalize(self: *const EditorCore, input: []const u8) Allocator.Error![]u8 {
+        return (try self.normalizeWithCaret(input, null)).bytes;
+    }
+
+    /// Normalizes line endings (`\r\n`/`\r` -> `\n`, or `' '` in single-line mode)
+    /// and replaces invalid/truncated UTF-8 bytes with U+FFFD so external files,
+    /// filenames, terminal output, IME preedit and clipboard bytes never fail edits.
+    fn normalizeWithCaret(self: *const EditorCore, input: []const u8, caret_raw: ?usize) Allocator.Error!Normalized {
+        if (std.unicode.utf8ValidateSlice(input)) {
+            const result = try self.allocator.alloc(u8, input.len - std.mem.count(u8, input, "\r\n"));
+            var i: usize = 0;
+            for (result) |*out| {
+                const c = input[i];
+                i += 1;
+                if (c == '\r' and i < input.len and input[i] == '\n') i += 1;
+                out.* = if (c == '\r' or c == '\n') (if (self.options.multiline) @as(u8, '\n') else ' ') else c;
+            }
+            const mapped: usize = if (caret_raw) |raw| blk: {
+                const prefix = input[0..boundary(input, raw)];
+                break :blk boundary(result, prefix.len - std.mem.count(u8, prefix, "\r\n"));
+            } else 0;
+            return .{ .bytes = result, .caret = mapped };
         }
-        return result;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+        try out.ensureTotalCapacity(self.allocator, input.len);
+        const want_caret = caret_raw orelse input.len;
+        var mapped_caret: usize = 0;
+        var caret_set = false;
+        var i: usize = 0;
+        while (i < input.len) {
+            if (!caret_set and i >= want_caret) {
+                mapped_caret = out.items.len;
+                caret_set = true;
+            }
+            const c = input[i];
+            if (c == '\r' or c == '\n') {
+                if (c == '\r' and i + 1 < input.len and input[i + 1] == '\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                try out.append(self.allocator, if (self.options.multiline) '\n' else ' ');
+                continue;
+            }
+            if (c < 0x80) {
+                try out.append(self.allocator, c);
+                i += 1;
+                continue;
+            }
+            if (std.unicode.utf8ByteSequenceLength(c)) |seq_len| {
+                if (i + seq_len <= input.len) {
+                    if (std.unicode.utf8Decode(input[i..][0..seq_len])) |_| {
+                        try out.appendSlice(self.allocator, input[i..][0..seq_len]);
+                        i += seq_len;
+                        continue;
+                    } else |_| {}
+                }
+            } else |_| {}
+            try out.appendSlice(self.allocator, "\xEF\xBF\xBD");
+            i += 1;
+        }
+        const bytes = try out.toOwnedSlice(self.allocator);
+        const final_caret = if (caret_raw != null)
+            boundary(bytes, if (caret_set) mapped_caret else bytes.len)
+        else
+            0;
+        return .{ .bytes = bytes, .caret = final_caret };
     }
 
     fn reserveReplacement(self: *EditorCore, range: Range, added: []const u8) !void {
@@ -464,10 +523,9 @@ pub const EditorCore = struct {
     }
 
     pub fn imeUpdate(self: *EditorCore, preedit_utf8: []const u8, caret_utf8_offset: usize) !void {
-        const normalized = try self.normalize(preedit_utf8);
+        const norm = try self.normalizeWithCaret(preedit_utf8, caret_utf8_offset);
+        const normalized = norm.bytes;
         errdefer self.allocator.free(normalized);
-        const prefix = preedit_utf8[0..boundary(preedit_utf8, caret_utf8_offset)];
-        const caret = prefix.len - std.mem.count(u8, prefix, "\r\n");
         const range = self.ime_range orelse self.selectionRange();
         const before = self.text()[self.lineStart(self.offsetToLine(range.start))..range.start];
         const after = self.text()[range.end..self.lineEnd(self.offsetToLine(range.end))];
@@ -479,7 +537,7 @@ pub const EditorCore = struct {
         self.preview_line.appendSliceAssumeCapacity(after);
         self.preedit.deinit(self.allocator);
         self.preedit = Bytes.fromOwnedSlice(normalized);
-        self.preedit_caret = boundary(normalized, caret);
+        self.preedit_caret = norm.caret;
     }
 
     pub fn composition(self: *const EditorCore) ?Composition {
@@ -746,11 +804,12 @@ fn wordClass(cp: u21) WordClass {
 }
 
 fn wordAt(bytes: []const u8, at: usize) Range {
+    if (at >= bytes.len) return .{ .start = bytes.len, .end = bytes.len };
     if (bytes[at] == '\n') return .{ .start = at, .end = at + 1 };
     const base = paragraphStart(bytes, at);
     const end = if (std.mem.findScalar(u8, bytes[at..], '\n')) |lf| at + lf else bytes.len;
     const line = bytes[base..end];
-    var words = unicode.wordBounds(line) catch unreachable;
+    var words = unicode.wordBounds(line) catch return .{ .start = at, .end = @min(end, next(bytes, at)) };
     var clusters = trustedGraphemes(line, 0);
     var start = base;
     while (words.next()) |_| {
@@ -761,7 +820,7 @@ fn wordAt(bytes: []const u8, at: usize) Range {
         if (at < stop) return .{ .start = start, .end = stop };
         start = stop;
     }
-    unreachable;
+    return .{ .start = start, .end = end };
 }
 
 fn wordLeft(bytes: []const u8, offset: usize) usize {
@@ -892,7 +951,11 @@ test "single line normalization and malformed UTF-8 leave selection and history 
     try std.testing.expectEqualStrings("a 中 b c", e.text());
     try std.testing.expectEqual(@as(usize, 1), e.lineCount());
     e.setSelection(2, 5);
-    try std.testing.expectError(error.InvalidUtf8, e.insertText("\xff"));
+    try e.insertText("\xff");
+    try std.testing.expectEqualStrings("a \u{FFFD} b c", e.text());
+    try std.testing.expect(std.unicode.utf8ValidateSlice(e.text()));
+    try std.testing.expect(try e.undo());
+    try std.testing.expectEqualStrings("a 中 b c", e.text());
     try std.testing.expectEqualStrings("中", e.selectedText());
     try std.testing.expect(try e.undo());
     try std.testing.expectEqualStrings("", e.text());
@@ -955,8 +1018,10 @@ test "IME preedit replacement, cancellation, atomic commit and reverse selection
     try std.testing.expectEqual(Range{ .start = 1, .end = 4 }, state.range);
     try std.testing.expectEqualStrings("中国", state.preedit);
     try std.testing.expectEqual(@as(usize, 3), state.caret_utf8_offset);
-    try std.testing.expectError(error.InvalidUtf8, e.imeUpdate("\xc0", 0));
-    try std.testing.expectError(error.InvalidUtf8, e.imeCommit("\xff"));
+    try e.imeUpdate("ok\xc0中", 3);
+    try std.testing.expectEqualStrings("ok\u{FFFD}中", e.composition().?.preedit);
+    try std.testing.expectEqual("ok\u{FFFD}".len, e.composition().?.caret_utf8_offset);
+    try e.imeUpdate("中国", 4);
     try std.testing.expectEqualStrings("中国", e.composition().?.preedit);
     e.imeCancel();
     try std.testing.expect(e.composition() == null and !e.canUndo());
@@ -1274,25 +1339,29 @@ test "IME layout segments across replacement seams and preserves committed bytes
     try std.testing.expectEqualStrings("a👩b", e.text());
 }
 
-test "malformed UTF-8 is rejected atomically by document, clipboard and IME inputs" {
+test "malformed UTF-8 is sanitized cleanly across document, clipboard, IME, cursor and undo" {
     var e = try EditorCore.init(std.testing.allocator, .{});
     defer e.deinit();
-    try e.paste("a👍🏽z");
-    e.setSelection(1, "a👍🏽".len);
-    try e.imeUpdate("e\u{301}", 1);
-    for ([_][]const u8{ "\x80", "ok\xff", "\xc0\xaf", "\xf0\x9f", "\xed\xa0\x80", "\xf4\x90\x80\x80" }) |bad| {
-        try std.testing.expectError(error.InvalidUtf8, e.setText(bad));
-        try std.testing.expectError(error.InvalidUtf8, e.insertText(bad));
-        try std.testing.expectError(error.InvalidUtf8, e.paste(bad));
-        try std.testing.expectError(error.InvalidUtf8, e.imeUpdate(bad, bad.len));
-        try std.testing.expectError(error.InvalidUtf8, e.imeCommit(bad));
-        try std.testing.expectEqualStrings("a👍🏽z", e.text());
-        try std.testing.expectEqualStrings("👍🏽", e.selectedText());
-        try std.testing.expectEqualStrings("e\u{301}", e.composition().?.preedit);
-        try std.testing.expectEqual(@as(usize, 0), e.composition().?.caret_utf8_offset);
+    for ([_][]const u8{ "\x80", "ok\xff", "\xc0\xaf", "\xf0\x9f", "\xed\xa0\x80", "\xf4\x90\x80\x80", "前\xff\xfe\r\n后\xe4\xb8!" }) |bad| {
+        try e.setText(bad);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(e.text()));
+        try std.testing.expect(std.mem.indexOf(u8, e.text(), "\u{FFFD}") != null);
+        e.moveDocEnd(false);
+        e.moveLeft(false);
+        e.moveWordLeft(false);
+        e.moveWordRight(false);
+        e.click(0, 2, false);
+        try e.insertText(bad);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(e.text()));
+        try e.paste(bad);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(e.text()));
+        try e.imeUpdate(bad, bad.len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(e.composition().?.preedit));
+        try e.imeCommit(bad);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(e.text()));
+        try e.backspace();
+        try std.testing.expect(std.unicode.utf8ValidateSlice(e.text()));
+        try std.testing.expect(try e.undo());
+        try std.testing.expect(try e.redo());
     }
-    try std.testing.expect(try e.undo());
-    try std.testing.expectEqualStrings("", e.text());
-    try std.testing.expect(try e.redo());
-    try std.testing.expectEqualStrings("a👍🏽z", e.text());
 }

@@ -118,6 +118,8 @@ pub fn appendAttachmentPathsAlloc(a: Allocator, text: []const u8, attachments: [
 
 pub const TurnEventKind = enum {
     session_bound,
+    stream_activity,
+    stream_pause,
     text_delta,
     text_end,
     reasoning_delta,

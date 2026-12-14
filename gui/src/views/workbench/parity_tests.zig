@@ -105,6 +105,113 @@ test "sidebar_dag_tree caller extraction, nested runs, history toggle and clear 
     try expect(f.hasAction(.clear_dag_history) != null);
 }
 
+test "session actions fork the active thread and paste another session's title into the submitted message" {
+    var f = try ParityFixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    const source = "48b8f3527435059daaaa4444";
+    try f.applyData(.{
+        .Projects = &.{.{ .ID = "p1", .Name = "Project", .Path = "/tmp/project" }},
+        .Threads = &.{
+            .{ .ID = "t1", .ProjectID = "p1", .Title = "当前会话", .Runtime = "codex" },
+            .{ .ID = source, .ProjectID = "p1", .Title = "修复登录", .Runtime = "claude" },
+        },
+    }, "t1");
+    try f.start();
+    try f.click(b.id("header.session.actions"));
+    try f.click(b.w.childId(b.id("header.session.menu"), 0));
+    const branch = (f.hasAction(.branch_thread) orelse return error.MissingBranch).branch_thread;
+    try strings("t1", branch.thread_id);
+    try strings("当前会话（分支）", branch.title);
+    try strings("", branch.entry_id);
+    try expect(branch.text == null);
+    try f.t.advance(250);
+
+    const row = try f.region(b.keyId(b.id("sidebar.row"), source));
+    try f.t.ctx.feed(.{ .context = .{ .x = row.x + 18, .y = row.y + 8 } });
+    try f.t.frame();
+    try f.click(b.w.childId(b.id("thread.menu"), 9));
+    const copied = (f.hasAction(.copy_text) orelse return error.MissingCopySession).copy_text;
+    try strings(source, copied);
+    try f.t.clipboard.appendSlice(a, copied);
+    try f.t.advance(250);
+    try f.click(b.id("composer.editor"));
+    try f.t.textInput("继续 ");
+    try f.t.keyDown(.v, .{ .ctrl = true });
+    try f.t.frame();
+    const visible = "继续 【会话 · 修复登录 · " ++ source ++ "】";
+    try strings(visible, f.state.compose.draft().editor.text());
+    try f.t.keyDown(.enter, .{});
+    try f.t.frame();
+    const sent = (f.hasAction(.send_message) orelse return error.MissingSend).send_message;
+    try strings("t1", sent.ThreadID);
+    try strings(visible, sent.Text);
+
+    f.t.clipboard.clearRetainingCapacity();
+    try f.t.clipboard.appendSlice(a, "log: " ++ source);
+    try f.t.keyDown(.v, .{ .ctrl = true });
+    try f.t.frame();
+    try strings("log: " ++ source, f.state.compose.draft().editor.text());
+}
+
+test "session references render as compact inline blue icon+title tokens in composer, user bubbles and queued bubbles" {
+    var f = try ParityFixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    const source = "28f46b9b4d8f76a2a4950f2c";
+    const marker = "【会话 · 将客户端侧改为 Rust · " ++ source ++ "】";
+    try f.applyData(.{
+        .Projects = &.{.{ .ID = "p1", .Name = "Project", .Path = "/tmp/project" }},
+        .Threads = &.{
+            .{ .ID = "t1", .ProjectID = "p1", .Title = "当前会话", .Runtime = "codex" },
+            .{ .ID = source, .ProjectID = "p1", .Title = "将客户端侧改为 Rust", .Runtime = "claude" },
+        },
+        .Runs = &.{
+            .{ .ID = "r-active", .ThreadID = "t1", .State = "running", .Input = "执行中" },
+            .{ .ID = "r-queued", .ThreadID = "t1", .State = "queued", .Input = "排队 " ++ marker },
+        },
+        .Timeline = &.{
+            .{ .ID = "e-user", .Seq = 1, .Kind = "input", .Text = "参考 " ++ marker },
+        },
+    }, "t1");
+    try f.start();
+
+    // Paste session ID into composer: underlying text keeps canonical marker, visually shows compact blue icon+title.
+    try f.t.clipboard.appendSlice(a, source);
+    try f.click(b.id("composer.editor"));
+    try f.t.keyDown(.v, .{ .ctrl = true });
+    try f.t.frame();
+    try strings(marker, f.state.compose.draft().editor.text());
+
+    const ref_col = b.composer.sessionRefColor(f.t.ctx.palette);
+    const ed_px = f.t.ctx.pixels(f.state.compose.editor_rect);
+    var composer_blue: usize = 0;
+    for (f.t.ctx.scene.items.items) |it| {
+        const inside_ed = it.i.rect[0] >= ed_px[0] and it.i.rect[1] >= ed_px[1] and
+            it.i.rect[0] < ed_px[0] + ed_px[2] and it.i.rect[1] < ed_px[1] + ed_px[3];
+        if (inside_ed and @abs(it.i.color[0] - ref_col[0]) < 0.03 and @abs(it.i.color[2] - ref_col[2]) < 0.03 and it.i.color[3] > 0.5) {
+            composer_blue += 1;
+        }
+    }
+    try expect(composer_blue >= 10);
+
+    // One Backspace removes the whole reference atomically; Ctrl+Z restores it.
+    try f.t.keyDown(.backspace, .{});
+    try f.t.frame();
+    try strings("", f.state.compose.draft().editor.text());
+    try f.t.keyDown(.z, .{ .ctrl = true });
+    try f.t.frame();
+    try strings(marker, f.state.compose.draft().editor.text());
+
+    // Clicking the rendered session reference inside the sent user bubble navigates to the referenced thread.
+    const entry_key = b.chat.entryKey("t1", .{ .ID = "e-user", .Seq = 1, .Kind = "input" });
+    const ref_hit_id = b.w.childId(b.keyId(b.w.childId(entry_key, 0), "session.ref"), 0);
+    try f.click(ref_hit_id);
+    const nav = (f.hasAction(.select_thread) orelse return error.MissingSelectThread).select_thread;
+    try strings("p1", nav.project);
+    try strings(source, nav.thread);
+}
+
 test "sidebar scope filter, running-only, magnetic snap-to-rail, rail flyout, nav history, date buckets and full context menu" {
     const today_unix: i64 = 1_750_000_000; // 2025-06-15
     try eq(b.sidebar.DateBucket.today, b.sidebar.classifyDate("2025-06-15T10:00:00Z", today_unix).?);
@@ -606,6 +713,38 @@ test "empty runtime catalog exposes provider actions and accepts a custom model"
     const model = f.hasAction(.select_model) orelse return error.MissingCustomModel;
     try strings("my-deployment", model.select_model.model);
     try strings("codex", model.select_model.runtime);
+}
+
+test "changing the message size reflows a multiline draft and scrolls large text within a short pane" {
+    var f = try ParityFixture.initSized(1024, 580);
+    defer f.deinit();
+    try f.applyData(.{
+        .Projects = &.{.{ .ID = "p1", .Name = "Project" }},
+        .Threads = &.{.{ .ID = "t1", .ProjectID = "p1", .Runtime = "codex" }},
+    }, "t1");
+    try f.start();
+    const compose = &f.state.compose;
+    const draft = &compose.draft().editor;
+    const text = "one\n二\nthree\n四\nfive\n六\nseven";
+    try draft.setText(text);
+    f.state.chat_font_size = 8;
+    try f.t.frame();
+    const small = compose.editor_rect.h;
+    f.state.chat_font_size = 48;
+    try f.t.frame();
+    try expect(compose.editor_rect.h > small);
+    try expect(compose.editor_max_lines < 7);
+    try expect(compose.dock_rect.h < f.state.content_rect.h * 0.6);
+    try f.click(b.id("composer.editor"));
+    draft.moveDocEnd(false);
+    try f.t.textInput("!");
+    try f.t.frame();
+    try expect(draft.scroll_y > 0);
+    f.state.chat_font_size = 8;
+    try f.t.frame();
+    try eq(small, compose.editor_rect.h);
+    try eq(@as(f32, 0), draft.scroll_y);
+    try strings(text ++ "!", draft.text());
 }
 
 test "narrow composer exposes a 30px Steer pill for the current draft" {

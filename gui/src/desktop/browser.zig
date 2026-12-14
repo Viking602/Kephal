@@ -185,13 +185,25 @@ pub fn action(d: *D, a: root.workspace.WorkspaceAction) !void {
                     (@as(u8, @intFromBool(v.mods.super)) << 3),
             },
             .text, .commit => .{ .type = "ime", .tab_id = v.tab_id, .commit = v.text },
-            .preedit, .cancel_ime => .{ .type = "ime", .tab_id = v.tab_id, .preedit = v.text, .caret = @intCast(v.caret) },
+            .preedit, .cancel_ime => .{ .type = "ime", .tab_id = v.tab_id, .preedit = v.text, .caret = utf8RuneOffset(v.text, v.caret) },
             .blur => .{ .type = "focus_tab", .tab_id = v.tab_id, .focused = false },
         },
         .browser_frame_read => |v| return s.send(v),
         else => unreachable,
     };
     try s.send(msg);
+}
+fn utf8RuneOffset(bytes: []const u8, byte_off: usize) i64 {
+    const end = @min(byte_off, bytes.len);
+    var count: i64 = 0;
+    var i: usize = 0;
+    while (i < end) {
+        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
+        if (i + n > end) break;
+        i += n;
+        count += 1;
+    }
+    return count;
 }
 fn keyName(code: u32) Str {
     return switch (code) {

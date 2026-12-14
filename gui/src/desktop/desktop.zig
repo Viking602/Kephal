@@ -437,7 +437,10 @@ pub const Desktop = struct {
     pub fn focusNotifiedThread(d: *Desktop, thread_id: Str) void {
         if (d.window) |wnd| wnd.bringToFront();
         const trimmed = std.mem.trim(u8, thread_id, " \t\r\n");
-        if (trimmed.len == 0) return;
+        if (trimmed.len == 0) {
+            d.c.requestFrame();
+            return;
+        }
         if (d.store.snapshot) |snap| {
             for (snap.value.Threads orelse &.{}) |t| {
                 if (std.mem.eql(u8, t.ID, trimmed)) {
@@ -454,6 +457,8 @@ pub const Desktop = struct {
             }
         }
         d.notifications.setPendingThread(trimmed);
+        d.store.refresh_snapshot = true;
+        d.c.requestFrame();
     }
     pub fn consumePendingNotifiedThread(d: *Desktop) void {
         const pending = d.notifications.peekPendingThread() orelse return;
@@ -733,11 +738,14 @@ pub const Desktop = struct {
         if (msg.ThreadID.len == 0) try d.createThreadForMessage(project, msg) else try d.rpc(if (steer) "run.steer" else "run.send", msg);
         d.messages.putAssumeCapacity(d.worker.?.next_ticket - 1, saved);
     }
-    /// Create a branch session at a history entry (thread.fork). With `text` (edit and
-    /// resend), the branch stops before the entry and `completion` sends the text on it.
+    /// Edit and resend must always select a specific history entry.
     pub fn branchThread(d: *Desktop, thread_id: Str, entry_id: Str, title: Str, text: ?Str, attachments: ?[]const app.protocol.Attachment) !void {
         const tid = wb.fallback(thread_id, d.store.active_thread);
-        if (tid.len == 0 or entry_id.len == 0) return;
+        if (tid.len == 0) return;
+        if (entry_id.len == 0) {
+            if (text != null) return error.InvalidParams;
+            return d.rpc("thread.fork", .{ .ThreadID = tid, .Latest = true, .Title = title });
+        }
         const params = .{ .ThreadID = tid, .EntryID = entry_id, .Before = text != null, .Title = title };
         const body = text orelse return d.rpc("thread.fork", params);
         const msg = app.protocol.TextParams{ .Text = body, .Attachments = attachments };
@@ -1349,6 +1357,7 @@ pub const Desktop = struct {
         c.is_zh = d.modal.language() != .en;
         d.work.chat_font_size = num(d.prefs.value.chatFontSize());
         d.work.auto_fold = d.prefs.value.AutoFoldSteps;
+        d.work.stream_config = wb.streamConfigFromPrefs(d.prefs.value);
         c.text.preferred_sans = c.text.familyIndex(d.prefs.value.UIFont);
         c.text.preferred_mono = c.text.familyIndex(d.prefs.value.CodeFont);
         c.scheduler.reduce_motion = reduce_motion;

@@ -308,7 +308,7 @@ const Watch = struct {
 
 fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.Map, cancel: *const std.atomic.Value(bool), result: *Result) !void {
     if (cancel.load(.acquire)) return error.Canceled;
-    var threaded = std.Io.Threaded.init(a, .{});
+    var threaded = std.Io.Threaded.init(a, .{ .environ = @import("../workspace/workspace.zig").processEnviron() });
     defer threaded.deinit();
     const io = threaded.io();
     var child = try std.process.spawn(io, .{

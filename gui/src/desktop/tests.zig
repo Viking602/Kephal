@@ -1964,12 +1964,46 @@ test "desktop notifications report OS denied state, localized test toasts, and c
     try t.expectEqualStrings("t-target", d.notifications.peekPendingThread().?);
 
     try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator,
-        \\{"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t-target","ProjectID":"p1","Title":"Ship glass"}]}
+        \\{"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t-target","ProjectID":"p1","Title":"Ship glass"},{"ID":"t-task","ProjectID":"p1","Title":"Task session"}]}
     ), "");
     d.consumePendingNotifiedThread();
     try t.expect(d.notifications.peekPendingThread() == null);
     try t.expect(!d.modal.open and d.work.surface == .desktop);
     try t.expectEqualStrings("t-target", d.store.active_thread);
+
+    // 5. Clicking a task notification switches directly out of settings/CLI mode into the task's session.
+    d.modal.open = true;
+    d.work.surface = .cli;
+    d.notifications.recordClick("kephal-notify|t-task|completed|task-9");
+    d.drainNotifications();
+    try t.expect(!d.modal.open and d.work.surface == .desktop and d.work.mode == .chat);
+    try t.expectEqualStrings("t-task", d.store.active_thread);
+
+    // 6. Clicking a test notification (empty thread ID) still requests a frame without changing selection.
+    d.c.requested = false;
+    d.notifications.recordClick("kephal-notify||test|test-1");
+    d.drainNotifications();
+    try t.expect(d.c.requested);
+    try t.expectEqualStrings("t-task", d.store.active_thread);
+
+    // 7. On Linux, notification clicks restore a minimized Wayland window via bringToFront before focusing the thread.
+    if (@import("builtin").os.tag == .linux) {
+        var win: root.ui.platform.Window = .{ .mapped = true, .minimized = true, .configured = true };
+        defer {
+            d.bind(null);
+            root.ui.platform.setNotificationHandlers(null, null, null, null);
+            win.close();
+        }
+        d.bind(&win);
+        try t.expect(win.isMinimized() and !win.drawable());
+        d.modal.open = true;
+        d.work.surface = .cli;
+        d.notifications.recordClick("kephal-notify|t-target|completed|run-88");
+        d.drainNotifications();
+        try t.expect(!win.isMinimized() and win.drawable());
+        try t.expect(!d.modal.open and d.work.surface == .desktop and d.work.mode == .chat);
+        try t.expectEqualStrings("t-target", d.store.active_thread);
+    }
 }
 
 test "terminal can open in CLI mode and Workspace panel even with zero projects" {
@@ -2573,6 +2607,32 @@ test "thread.fork selects the new branch session, and edit and resend sends the 
     try t.expectEqualStrings("p1", d.store.active_project);
 }
 
+test "branch session asks for the latest persisted timeline without a local history page" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    try d.store.select("p1", "parent");
+    try actions.workAction(&d, .{ .branch_thread = .{ .thread_id = "parent", .title = "Parent (branch)" } });
+    const fork = try takeRequest(&d, "thread.fork");
+    defer fork.deinit();
+    const params = try std.json.parseFromSlice(struct { ThreadID: []const u8, Latest: bool, Title: []const u8 }, t.allocator, fork.params_json, .{});
+    defer params.deinit();
+    try t.expect(params.value.Latest);
+    try t.expectEqualStrings("parent", params.value.ThreadID);
+    try t.expectEqualStrings("Parent (branch)", params.value.Title);
+    try reply(&d, fork.ticket, fork.method, fork.params_json,
+        \\{"ID":"fresh-branch","ProjectID":"p1","Title":"Parent (branch)","ForkedFrom":"parent"}
+    );
+    try t.expectEqualStrings("fresh-branch", d.store.active_thread);
+    d.worker.?.flushPending();
+    while (d.worker.?.take()) |req| {
+        defer req.deinit();
+        try t.expect(!std.mem.eql(u8, req.method, "run.send"));
+    }
+}
+
 test "branch from here forks through the message and opens the branch without sending" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -2801,4 +2861,54 @@ test "slash catalog, visible browser tab and app language reach the daemon (Go c
     data.project(&d);
     d.worker.?.flushPending();
     try t.expect(d.worker.?.take() == null);
+}
+
+test "Issue #27: Settings refresh_usage tracks loading across quotas+probe and reports success or failure" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try actions.settingsAction(&d, .refresh_usage);
+    data.project(&d);
+    try t.expect(d.modal.data.quotas_loading);
+    try t.expectEqualStrings("", d.modal.data.quotas_refresh_error);
+    try t.expect(!d.modal.data.quotas_refresh_ok);
+
+    const u_req = try takeRequest(&d, "usage.stats");
+    defer u_req.deinit();
+    const q_req = try takeRequest(&d, "providers.quotas");
+    defer q_req.deinit();
+    const p_req = try takeRequest(&d, "probe");
+    defer p_req.deinit();
+
+    // 1. Complete providers.quotas -> still loading while probe is in flight.
+    try reply(&d, q_req.ticket, "providers.quotas", q_req.params_json, "{\"providers\":{},\"updated_at\":1700000000}");
+    data.project(&d);
+    try t.expect(d.modal.data.quotas_loading);
+
+    // 2. Complete manual probe -> loading clears and quotas_refresh_ok becomes true.
+    try reply(&d, p_req.ticket, "probe", p_req.params_json, "{}");
+    data.project(&d);
+    try t.expect(!d.modal.data.quotas_loading);
+    try t.expect(d.modal.data.quotas_refresh_ok);
+    try t.expectEqualStrings("", d.modal.data.quotas_refresh_error);
+
+    // 3. A failed refresh surfaces a readable error and clears loading.
+    try actions.settingsAction(&d, .refresh_usage);
+    const usage2 = try takeRequest(&d, "usage.stats");
+    defer usage2.deinit();
+    const quotas2 = try takeRequest(&d, "providers.quotas");
+    defer quotas2.deinit();
+    const probe2 = try takeRequest(&d, "probe");
+    defer probe2.deinit();
+    const err_resp = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"upstream","message":"OpenCode Go returned HTTP 404"}}
+    , "mock");
+    defer err_resp.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = quotas2.ticket, .method = "providers.quotas", .params_json = quotas2.params_json, .outcome = .{ .rpc = err_resp } });
+    try reply(&d, probe2.ticket, "probe", probe2.params_json, "{}");
+    data.project(&d);
+    try t.expect(!d.modal.data.quotas_loading);
+    try t.expect(!d.modal.data.quotas_refresh_ok);
+    try t.expectEqualStrings("OpenCode Go returned HTTP 404", d.modal.data.quotas_refresh_error);
 }

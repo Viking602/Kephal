@@ -314,7 +314,9 @@ pub const WorkspaceState = struct {
     expanded: bool = false,
     close_requested: bool = false,
     runs_scroll: f32 = 0,
+    runs_content_h: f32 = 0,
     handoffs_scroll: f32 = 0,
+    handoffs_content_h: f32 = 0,
 
     pub fn init(a: std.mem.Allocator) !WorkspaceState {
         var files = try files_diff.State.init(a);
@@ -909,14 +911,23 @@ fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
         c.layer.clip = prev_clip;
     }
     try c.region(scroll_id, body, false, .default);
+    const inner = body.inset(.symmetric(12, 10));
+    var scroll_delta: f32 = 0;
     for (c.events.items) |ev| if (ev.target == scroll_id and ev.input == .scroll) {
-        state.runs_scroll = @max(0, state.runs_scroll + ev.input.scroll.dy);
+        scroll_delta += ev.input.scroll.dy;
     };
+    if (state.runs_content_h > 0) {
+        state.runs_scroll = std.math.clamp(state.runs_scroll + scroll_delta, 0, @max(0, state.runs_content_h - inner.h));
+    } else {
+        state.runs_scroll = @max(0, state.runs_scroll + scroll_delta);
+    }
+    const painted_scroll = state.runs_scroll;
     try c.scene.pushClip(c.pixels(body), 0);
     defer c.scene.popClip() catch unreachable;
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
 
-    const inner = body.inset(.symmetric(12, 10));
-    var y = inner.y - state.runs_scroll;
+    var y = inner.y - painted_scroll;
     const start_y = y;
 
     if (state.runs.len == 0) {
@@ -980,8 +991,15 @@ fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
             y += 68;
         }
     }
-    const max_scroll = @max(0, (y - start_y) - inner.h);
-    if (state.runs_scroll > max_scroll) state.runs_scroll = max_scroll;
+    const content_h = y - start_y;
+    state.runs_content_h = content_h;
+    const max_scroll = @max(0, content_h - inner.h);
+    if (state.runs_scroll > max_scroll) {
+        const dy = (painted_scroll - max_scroll) * c.scale;
+        if (@abs(dy) > 0.01) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, 1);
+        state.runs_scroll = max_scroll;
+        c.requestFrame();
+    }
 }
 
 pub const run_check_input_id = std.hash.Wyhash.hash(0, "workspace.runs.check.input");
@@ -1049,14 +1067,23 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
         c.layer.clip = prev_clip;
     }
     try c.region(scroll_id, body, false, .default);
+    const inner = body.inset(.all(12));
+    var scroll_delta: f32 = 0;
     for (c.events.items) |ev| if (ev.target == scroll_id and ev.input == .scroll) {
-        state.handoffs_scroll = @max(0, state.handoffs_scroll + ev.input.scroll.dy);
+        scroll_delta += ev.input.scroll.dy;
     };
+    if (state.handoffs_content_h > 0) {
+        state.handoffs_scroll = std.math.clamp(state.handoffs_scroll + scroll_delta, 0, @max(0, state.handoffs_content_h - inner.h));
+    } else {
+        state.handoffs_scroll = @max(0, state.handoffs_scroll + scroll_delta);
+    }
+    const painted_scroll = state.handoffs_scroll;
     try c.scene.pushClip(c.pixels(body), 0);
     defer c.scene.popClip() catch unreachable;
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
 
-    const inner = body.inset(.all(12));
-    var y = inner.y - state.handoffs_scroll;
+    var y = inner.y - painted_scroll;
     const start_y = y;
 
     const stages_en = [_][]const u8{ "Queued", "Impl", "Verify", "Review", "Ready" };
@@ -1187,8 +1214,15 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
         y += card_h + 10;
     }
 
-    const max_scroll = @max(0, (y - start_y) - inner.h);
-    if (state.handoffs_scroll > max_scroll) state.handoffs_scroll = max_scroll;
+    const content_h = y - start_y;
+    state.handoffs_content_h = content_h;
+    const max_scroll = @max(0, content_h - inner.h);
+    if (state.handoffs_scroll > max_scroll) {
+        const dy = (painted_scroll - max_scroll) * c.scale;
+        if (@abs(dy) > 0.01) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, 1);
+        state.handoffs_scroll = max_scroll;
+        c.requestFrame();
+    }
 }
 
 pub fn paint(c: *w.UiContext, bounds: w.Rect, state: *WorkspaceState) !void {

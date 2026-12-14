@@ -497,7 +497,7 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
         .extensions => .{ .key = m.id("extensions.header.refresh"), .label = s.local("Refresh", "刷新"), .action = .extension_reload },
         .sandbox => .{ .key = m.id("sandbox.refresh"), .label = s.local("Rescan", "重新检测"), .action = .{ .select_tab = .sandbox } },
         .relay => .{ .key = m.id("relay.refresh"), .label = s.local("Refresh", "刷新"), .action = .relay_refresh },
-        .usage => .{ .key = m.id("usage.refresh"), .label = s.local("Refresh quota", "刷新配额"), .action = .refresh_usage },
+        .usage => .{ .key = m.id("usage.refresh"), .label = if (s.data.quotas_loading) s.local("Refreshing…", "查询中…") else s.local("Refresh quota", "刷新配额"), .action = .refresh_usage },
         .automation => .{ .key = m.id("cua.refresh"), .label = s.local("Refresh", "刷新"), .action = .computer_refresh },
         .about => .{ .key = m.id("about.releases"), .label = "GitHub Releases", .icon = .external_link, .action = .open_releases },
         else => null,
@@ -532,6 +532,8 @@ fn settingsContent(f: *m.Frame, view: w.Rect) !void {
                 if (s.tab == .relay) {
                     if (!s.data.connected or s.relay_refresh_snapshot != relay_snapshot) s.relay_refresh_deadline = 0;
                     loading = s.data.relay_loading or c.now < s.relay_refresh_deadline;
+                } else if (s.tab == .usage) {
+                    loading = s.data.quotas_loading;
                 }
                 if (try layout.glassButtonState(c, btn.key, rect(actions.x, actions.y, actions.w, 28), btn.label, btn.icon, true, loading)) {
                     if (s.tab == .relay and s.data.connected) {

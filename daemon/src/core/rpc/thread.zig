@@ -22,14 +22,17 @@ const dropped_fields = [_][]const u8{
     "NativeEvicted",
 };
 
-/// Params: ThreadID (parent), EntryID (selected history message), Before (true for
-/// "edit and resend": the branch stops before the selected user message), Title (optional).
+/// Use Latest to copy the complete persisted timeline, including rows the GUI hasn't
+/// loaded. Otherwise EntryID selects a history message and Before excludes it on edit.
 /// Result: the new Thread. The parent thread and its timeline do not change.
 fn threadFork(ctx: *const rpc.Ctx) anyerror![]u8 {
-    const P = struct { ThreadID: []const u8 = "", EntryID: []const u8 = "", Before: bool = false, Title: []const u8 = "" };
+    const P = struct { ThreadID: []const u8 = "", EntryID: []const u8 = "", Latest: bool = false, Before: bool = false, Title: []const u8 = "" };
     const p = try ctx.parse(P);
     defer p.deinit();
-    if (p.value.ThreadID.len == 0 or p.value.EntryID.len == 0 or p.value.Title.len > 240) return error.InvalidParams;
+    if (p.value.ThreadID.len == 0 or p.value.Title.len > 240) return error.InvalidParams;
+    if (p.value.Latest) {
+        if (p.value.Before or p.value.EntryID.len > 0) return error.InvalidParams;
+    } else if (p.value.EntryID.len == 0) return error.InvalidParams;
 
     const a = ctx.a;
     const d = ctx.daemon;
@@ -73,7 +76,6 @@ fn threadFork(ctx: *const rpc.Ctx) anyerror![]u8 {
     try obj.put(arena, "StorageTier", .{ .string = "warm" });
     try obj.put(arena, "LastActiveAt", .{ .string = iso_now });
     try obj.put(arena, "ForkedFrom", .{ .string = p.value.ThreadID });
-    try obj.put(arena, "ForkEntryID", .{ .string = p.value.EntryID });
 
     // One transaction: the thread row comes first (timeline rows reference it),
     // then the copied rows, then the row again with the ForkSeq that the copy found.
@@ -85,7 +87,9 @@ fn threadFork(ctx: *const rpc.Ctx) anyerror![]u8 {
         defer a.free(first);
         try store.upsertThread(tid, project_id, worktree, seq, "warm", iso_now, first, first);
     }
-    const copied = try fork.copyTimeline(store, a, p.value.ThreadID, tid, p.value.EntryID, if (p.value.Before) .before else .through);
+    const cut: fork.Cut = if (p.value.Latest) .latest else if (p.value.Before) .before else .through;
+    const copied = try fork.copyTimeline(store, arena, p.value.ThreadID, tid, p.value.EntryID, cut);
+    try obj.put(arena, "ForkEntryID", .{ .string = copied.entry_id });
     try obj.put(arena, "ForkSeq", .{ .integer = copied.fork_seq });
     const t_json = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
     errdefer a.free(t_json);

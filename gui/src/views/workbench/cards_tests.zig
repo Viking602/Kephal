@@ -895,3 +895,118 @@ test "plan top shade blinks while in progress, switches to check on completion a
     const tab_cancelled = try h.area(280, 18, 76, 24);
     try expect(tab_cancelled != tab_done and tab_cancelled != tab_t0);
 }
+
+test "web search extracts site host for site: queries and URLs and renders favicon with globe fallback" {
+    // 1. `site:<domain>` operator extraction (case-insensitive, preserves subdomain, rejects local/private).
+    var q1 = tools.classify(.{
+        .Kind = "tool",
+        .Title = "web_search",
+        .Text = "{\"query\":\"site:Ask.OceanBase.com OceanBase 3.1.4 NOT NULL 1138\"}",
+    });
+    defer q1.deinit();
+    try eq(tools.ToolCategory.web, q1.category);
+    try std.testing.expectEqualStrings("ask.oceanbase.com", q1.site_host);
+
+    var q2 = tools.classify(.{
+        .Kind = "tool",
+        .Title = "web_fetch",
+        .Text = "{\"url\":\"https://docs.ziglang.org/learn/overview/\"}",
+    });
+    defer q2.deinit();
+    try std.testing.expectEqualStrings("docs.ziglang.org", q2.site_host);
+
+    var q3 = tools.classify(.{
+        .Kind = "tool",
+        .Title = "web_search",
+        .Text = "{\"query\":\"zig allocPrint\"}\nResult: https://www.google.com/search?q=zig and https://ziglang.org/documentation/master/",
+    });
+    defer q3.deinit();
+    try std.testing.expectEqualStrings("ziglang.org", q3.site_host);
+
+    var q4 = tools.classify(.{
+        .Kind = "tool",
+        .Title = "web_search",
+        .Text = "{\"query\":\"site:localhost:8080 test\"}",
+    });
+    defer q4.deinit();
+    try std.testing.expectEqualStrings("", q4.site_host);
+
+    // 2. Live Vulkan paint: falls back to default globe when uncached, renders favicon image quad once loaded.
+    const tester = try b.ui.tester.Tester.init(a, 960, 560, true);
+    defer tester.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    state.language = .zh_CN;
+    state.auto_fold = false;
+    state.images = b.image_lightbox.ImageCache.init(a, std.testing.io);
+    defer state.deinitImages(tester.ctx.renderer.?);
+
+    var store = try b.Store.init(a, "favicon-test");
+    defer store.deinit();
+    try store.select("p", "t");
+    const snap = try b.p.parse(b.p.Snapshot, a,
+        \\{"CutoffSeq":10,"Projects":[{"ID":"p","Name":"P"}],"Threads":[{"ID":"t","ProjectID":"p","Title":"Favicon","Runtime":"codex"}],"Timeline":[
+        \\{"Seq":1,"ID":"e1","RunID":"r1","Kind":"input","Text":"search oceanbase"},
+        \\{"Seq":2,"ID":"e2","RunID":"r1","Kind":"tool","Title":"web_search","Status":"completed","Text":"{\"query\":\"site:ask.oceanbase.com OceanBase 3.1.4\"}"},
+        \\{"Seq":3,"ID":"e3","RunID":"r1","Kind":"assistant","Text":"Found OceanBase docs."}]}
+    );
+    try store.applySnapshot(snap, "t");
+    const Host = struct {
+        state: *b.WorkbenchState,
+        store: *b.Store,
+        fn paint(c: *b.C, r: b.R) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            _ = try b.paintChecked(c, h.state, h.store, r);
+        }
+        fn region(c: *b.C, id: u64) ?b.R {
+            for (c.layout.regions.items) |rg| if (rg.id == id) return rg.rect;
+            return null;
+        }
+    };
+    var host = Host{ .state = &state, .store = &store };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    try tester.frame();
+    // Click the completed turn header to expand it, then click the tool group header to reveal the web_search row.
+    for (state.timeline.segments.items) |seg| {
+        if (seg.kind == .turn) {
+            if (Host.region(tester.ctx, seg.key)) |hr| {
+                try tester.click(hr.x + hr.w / 2, hr.y + hr.h / 2);
+                try tester.frame();
+                try tester.advance(300);
+            }
+            break;
+        }
+    }
+    for (state.timeline.segments.items) |seg| {
+        if (seg.kind == .tools) {
+            if (Host.region(tester.ctx, seg.key)) |tr| {
+                try tester.click(tr.x + tr.w / 2, tr.y + tr.h / 2);
+                try tester.frame();
+                try tester.advance(300);
+            }
+            break;
+        }
+    }
+
+    // Uncached: no image item drawn yet (default .globe glyph used).
+    var img_items_before: usize = 0;
+    for (tester.ctx.scene.items.items) |it| if (it.image != 0) {
+        img_items_before += 1;
+    };
+    try eq(@as(usize, 0), img_items_before);
+
+    // Seed a valid SVG favicon for ask.oceanbase.com -> row now renders the cached favicon texture quad.
+    const svg_icon = "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><circle cx='12' cy='12' r='10' fill='#0066FF'/></svg>";
+    const tex = (try state.images.?.putFaviconBytes(tester.ctx, "ask.oceanbase.com", svg_icon)).?;
+    try tester.frame();
+
+    var found_favicon_quad = false;
+    for (tester.ctx.scene.items.items) |it| {
+        if (it.image == tex.handle) {
+            found_favicon_quad = true;
+            break;
+        }
+    }
+    try expect(found_favicon_quad);
+}

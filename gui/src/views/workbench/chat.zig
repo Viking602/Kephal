@@ -98,11 +98,12 @@ const ReplyIntro = struct {
             }
             const full = s.row_heights.get(g.key) orelse continue;
             const prose = full - semanticGap(f, s, i, total) - @as(f32, if (g.activity_footer) activity_height else 0);
-            // A standalone indicator already owns its slot. A previous tool
-            // heading stays behind, so the incoming footer needs its own slot.
+            // A standalone indicator (including a 1.5x line-height wait figure) already owns
+            // its slot. A previous tool heading stays behind, so the incoming footer needs its own slot.
+            const wait_slot = @max(activity_slot, s.prev_now_slot);
             const growth = if (thinking)
-                (if (step) full else @max(0, full - activity_slot))
-            else if (step) prose + activity_slot else prose;
+                (if (step) full else @max(0, full - wait_slot))
+            else if (step) prose + activity_slot else @max(0, prose - (wait_slot - activity_slot));
             hidden += @round(growth * (1 - u) * c.scale) / c.scale;
             if (step and source == null) source = prev.key;
             if (g.activity_footer) opacity = u;
@@ -295,6 +296,7 @@ const CachedToolMeta = struct {
     verb_en: []const u8,
     verb_zh: []const u8,
     target: []const u8,
+    site_host: []const u8 = "",
     diff_add: usize,
     diff_del: usize,
     is_plan_update: bool,
@@ -312,6 +314,7 @@ const CachedToolMeta = struct {
             .verb_en = self.verb_en,
             .verb_zh = self.verb_zh,
             .target = self.target,
+            .site_host = self.site_host,
             .diff_add = self.diff_add,
             .diff_del = self.diff_del,
             .is_plan_update = self.is_plan_update,
@@ -368,6 +371,7 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         .verb_en = if (info.verb_en.len > 0) try aa.dupe(u8, info.verb_en) else "",
         .verb_zh = if (info.verb_zh.len > 0) try aa.dupe(u8, info.verb_zh) else "",
         .target = if (target.len > 0) try aa.dupe(u8, target) else "",
+        .site_host = if (info.site_host.len > 0) try aa.dupe(u8, info.site_host) else "",
         .diff_add = info.diff_add,
         .diff_del = info.diff_del,
         .is_plan_update = info.is_plan_update,
@@ -398,6 +402,7 @@ pub const State = struct {
     /// the turn completes, so a reopened turn shows the same fold state as the run.
     superseded_steps: Set = .empty,
     show_now: bool = false,
+    prev_now_slot: f32 = activity_slot,
     queued_runs: std.ArrayList(usize) = .empty,
     queued_revision: ?u64 = null,
     queue_collapsed: bool = false,
@@ -602,16 +607,21 @@ fn document(f: *b.Frame, key: u64, text: []const u8) !*md.Document {
 const BubbleText = struct {
     layout: b.ui.text.Layout,
     scale: f32,
+    proj: w.TokenProjection = .{},
 
     fn hit(ctx: ?*const anyopaque, block: *const b.ui.selection.Block, p: [2]f32) usize {
         const self: *const BubbleText = @ptrCast(@alignCast(ctx.?));
         const line_index: usize = @intFromFloat(std.math.clamp(@floor((p[1] - block.rect.y) * self.scale / self.layout.line_height), 0, b.num(self.layout.lines.items.len - 1)));
-        return self.layout.caretIndexForX(line_index, (p[0] - block.rect.x) * self.scale);
+        const px_x = (p[0] - block.rect.x) * self.scale;
+        const disp = self.layout.caretIndexForX(line_index, px_x);
+        return if (!self.proj.isEmpty()) self.proj.dispToRawAt(self.layout, line_index, px_x, disp) else disp;
     }
 
     fn rects(ctx: ?*const anyopaque, a: std.mem.Allocator, block: *const b.ui.selection.Block, range: [2]usize) std.mem.Allocator.Error![]const b.ui.selection.Rect {
         const self: *const BubbleText = @ptrCast(@alignCast(ctx.?));
-        const areas = try self.layout.selectionRects(a, range[0], range[1]);
+        const r0 = if (!self.proj.isEmpty()) self.proj.rawToDisp(range[0]) else range[0];
+        const r1 = if (!self.proj.isEmpty()) self.proj.rawToDisp(range[1]) else range[1];
+        const areas = try self.layout.selectionRects(a, r0, r1);
         defer a.free(areas);
         const result = try a.alloc(b.ui.selection.Rect, areas.len);
         for (areas, result) |q, *r| r.* = .{ .x = block.rect.x + q[0] / self.scale, .y = block.rect.y + q[1] / self.scale, .w = q[2] / self.scale, .h = q[3] / self.scale };
@@ -761,8 +771,10 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const available = @max(1, @min(580, r.w) - 2 * padx);
     const data = try c.temp().create(BubbleText);
     try f.s.timeline.bubble_layouts.ensureUnusedCapacity(f.s.allocator, 1);
-    data.* = .{ .layout = try c.text.layoutLines(f.s.allocator, bytes, .{ .px = f.s.chat_font_size * c.scale }, @max(1, available - 2 * inner) * c.scale, .word, false), .scale = c.scale };
-    data.layout.line_height = f.s.chat_font_size * 1.56 * c.scale;
+    const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+    var pl = try w.layoutProjectedTokens(c, f.s.allocator, bytes, ref_tokens, .{ .px = f.s.chat_font_size }, @max(1, available - 2 * inner) * c.scale, .word);
+    pl.layout.line_height = f.s.chat_font_size * 1.56 * c.scale;
+    data.* = .{ .layout = pl.layout, .scale = c.scale, .proj = pl.proj };
     f.s.timeline.bubble_layouts.appendAssumeCapacity(data.layout);
     const text_h = if (bytes.len == 0) 0 else b.num(data.layout.lines.items.len) * data.layout.line_height / c.scale;
     var media_w: f32 = 0;
@@ -780,8 +792,43 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
         const body = rect(bubble.x + padx + inner, bubble.y + top + media_h + gap, @max(1, width - 2 * (padx + inner)), text_h);
         const id = b.keyId(key, "bubble.text");
         try c.registerSelectable(id, body, bytes, .{ .ctx = data, .hit = BubbleText.hit, .rects = BubbleText.rects });
+        if (!data.proj.isEmpty()) {
+            for (data.proj.mapped, 0..) |m, mi| {
+                const target_thread: ?b.p.Thread = for (f.snap.Threads orelse &.{}) |th| {
+                    if (b.same(th.ID, m.token.payload)) break th;
+                } else null;
+                const rects = try w.projectedTokenRects(c, data.layout, m, body.x * c.scale, body.y * c.scale);
+                var hovered_ref = false;
+                var clicked_ref = false;
+                var anchor_r: b.R = .{};
+                for (rects, 0..) |tr, ri| {
+                    if (ri == 0) anchor_r = tr;
+                    if (target_thread != null) {
+                        const hit_id = w.childId(b.keyId(w.childId(key, mi), "session.ref"), ri);
+                        const h = try c.control(hit_id, tr, true);
+                        if (h.hovered or (c.focus_visible and h.focused)) hovered_ref = true;
+                        if (h.clicked) clicked_ref = true;
+                    }
+                }
+                if (hovered_ref and !c.isSelecting()) {
+                    const tint = b.ui.theme.withAlpha(m.token.color, if (p.dark) 0.16 else 0.10);
+                    for (rects) |tr| try c.box(tr.inset(.{ .left = -3, .right = -3, .top = 0, .bottom = 0 }), 5, tint);
+                    const hover_age = c.now - c.hover_since;
+                    if (hover_age >= 0.4) {
+                        const tip = try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ f.s.tr("Open session", "打开会话"), m.token.label });
+                        try w.tooltip(c, anchor_r, tip);
+                    } else {
+                        c.scheduleWake(0.4 - hover_age);
+                    }
+                }
+                if (clicked_ref) {
+                    if (target_thread) |th| try f.emit(.{ .select_thread = .{ .project = th.ProjectID, .thread = th.ID } });
+                }
+            }
+        }
         try c.paintSelectionFor(id, p.selection_bg);
         try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, p.text);
+        try w.paintProjectedTokenIcons(c, data.layout, data.proj, body.x * c.scale, body.y * c.scale, 1);
     }
     if (!delegated) paintLaunch(f, key, entry, bubble, first, clip);
     if (bytes.len == 0) return bubble.h;
@@ -835,9 +882,7 @@ fn paintMessageAction(f: *b.Frame, hit: anytype, r: b.R, icon: anytype, tip: []c
 /// Ask for a branch of the open thread at a history entry (thread.fork). With text, the
 /// edited user message is sent on the branch; the open thread does not change.
 fn emitBranch(f: *b.Frame, entry_id: []const u8, text: ?[]const u8, files: ?[]const b.p.Attachment) !void {
-    const suffix = f.s.tr(" (branch)", "（分支）");
-    const base = f.thread.Title;
-    const title = if (base.len > 0 and base.len + suffix.len <= 240) try std.mem.concat(f.c.temp(), u8, &.{ base, suffix }) else "";
+    const title = try f.branchTitle(f.thread);
     try f.emit(.{ .branch_thread = .{ .thread_id = f.thread.ID, .entry_id = entry_id, .title = title, .text = text, .attachments = files } });
 }
 
@@ -1400,12 +1445,38 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, path: []const u8) !f32 {
     const files = try diffs.stepFiles(c.temp(), e, path);
     var height: f32 = 0;
     if (files.len == 0) {
-        const output = b.fallback(try tools.outputPreview(c.temp(), e), f.s.tr("No output", "无输出"));
-        var layout = try c.text.layoutLines(c.temp(), output, .{ .px = 12.5 * c.scale, .mono = true }, @max(1, (r.w - 16) * c.scale), .word, false);
-        defer layout.deinit();
-        height = 8 + layout.metrics.height / c.scale;
-        try c.box(rect(r.x, r.y, r.w, height), 6, c.palette.code_bg);
-        try layout.emitGlyphs(c.scene, (r.x + 8) * c.scale, (r.y + 4) * c.scale, c.palette.text);
+        const raw_output = try tools.outputPreview(c.temp(), e);
+        const tool_live = f.run != null and e.EndedAt.len == 0 and Status.from(e, true) == .running;
+        const out_key = b.keyId(key, "tool.out");
+        var display = b.fallback(raw_output, f.s.tr("No output", "无输出"));
+        var reveal: ?*const stream.StreamReveal = null;
+        if (raw_output.len > 0 and (tool_live or f.s.timeline.streams.contains(out_key))) {
+            const slot = try f.s.timeline.streams.getOrPut(f.s.allocator, out_key);
+            const p = slot.value_ptr;
+            if (!slot.found_existing) p.* = .{};
+            if (!(slot.found_existing and c.serial != 0 and p.stepped_serial == c.serial)) {
+                p.stepWithConfig(c.now, raw_output, f.store.dirty_chat, tool_live, tool_live, !motionAllowed(f), f.s.stream_config, .code, false);
+                p.stepped_serial = c.serial;
+            }
+            display = raw_output[0..p.shown];
+            reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty());
+        }
+        const spec = b.ui.text.FontSpec{ .px = 12.5 * c.scale, .mono = true };
+        if (display.len == 0 and tool_live and f.s.stream_config.wait_figure) {
+            height = 28;
+            try c.box(rect(r.x, r.y, r.w, height), 6, c.palette.code_bg);
+            try stream.paintWaitFigure(c, rect(r.x + 8, r.y + 5, 18, 18), f.s.stream_config.resolveEffect(.code), motionAllowed(f), 1.0);
+        } else {
+            var layout = try c.text.layoutLines(c.temp(), display, spec, @max(1, (r.w - 16) * c.scale), .word, false);
+            defer layout.deinit();
+            height = 8 + layout.metrics.height / c.scale;
+            try c.box(rect(r.x, r.y, r.w, height), 6, c.palette.code_bg);
+            const first_glyph = c.scene.items.items.len;
+            try layout.emitGlyphs(c.scene, (r.x + 8) * c.scale, (r.y + 4) * c.scale, c.palette.text);
+            if (reveal) |track| {
+                try stream.applyLayoutReveal(c, &layout, first_glyph, track, f.s.stream_config.resolveEffect(.code), spec, 12.5);
+            }
+        }
     } else for (files, 0..) |file, i| {
         if (i > 0) height += 8;
         height += try diffs.paintFile(f, w.childId(key, i), rect(r.x, r.y + height, r.w, 0), file, 32);
@@ -1571,9 +1642,10 @@ fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight:
     }
     var progress: f32 = 1;
     if (m.previous) |old| {
-        if (moving and motionAllowed(f) and c.now - m.changed < 0.16) {
-            progress = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp((c.now - m.changed) / 0.16, 0, 1)));
-            try c.labelWeight(r, old, size, weight, b.ui.theme.withAlpha(ink, ink[3] * (1 - progress)), false);
+        if (moving and motionAllowed(f) and c.now - m.changed < 0.18) {
+            progress = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp((c.now - m.changed) / 0.18, 0, 1)));
+            const out_r = rect(r.x, r.y - 3.0 * progress, r.w, r.h);
+            try c.labelWeight(out_r, old, size, weight, b.ui.theme.withAlpha(ink, ink[3] * (1 - progress)), false);
             if (!c.paused()) c.animateAmbient();
         } else {
             a.free(old);
@@ -1581,9 +1653,10 @@ fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight:
         }
     }
     const color = b.ui.theme.withAlpha(ink, ink[3] * progress);
+    const in_r = if (progress < 1) rect(r.x, r.y + 4.0 * (1 - progress), r.w, r.h) else r;
     if (shimmer and moving) {
-        try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), r, text, size, weight, color, c.palette.run_accent, true);
-    } else try c.labelWeight(r, text, size, weight, color, false);
+        try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), in_r, text, size, weight, color, c.palette.run_accent, true);
+    } else try c.labelWeight(in_r, text, size, weight, color, false);
 }
 
 fn avatarStrip(f: *b.Frame, x: *f32, area: b.R, item: Activity, moving: bool) !void {
@@ -1607,20 +1680,55 @@ fn traceDetail(f: *b.Frame, key: u64, x: f32, head: b.R, item: Activity, size: f
 const activity_height = 26;
 const activity_slot = activity_height + 14;
 
+/// True when a run has started and no reasoning, tool, subagent, or answer text
+/// has appeared yet — the exact moment to show the 1.5x line-height wait figure
+/// where the reply will begin.
+fn isInitialWait(f: *const b.Frame) bool {
+    if (!f.s.stream_config.wait_figure or f.run == null) return false;
+    const s = &f.s.timeline;
+    if (s.latest != null or s.latest_tool != null or s.live_agents.running > 0) return false;
+    if (f.s.needs_reconcile or b.same(f.run.?.State, "needs_reconcile")) return false;
+    for (s.approvals.items) |i| {
+        const approval = f.snap.Approvals.?[i];
+        if (approval.Decision.len == 0 and !ask_card.isNonblockingApproval(approval) and (approval.RunID.len == 0 or b.same(approval.RunID, f.run.?.ID)))
+            return false;
+    }
+    return b.isAnimatingRun(f, f.run);
+}
+
+fn nowRowHeight(f: *const b.Frame) f32 {
+    return if (isInitialWait(f)) @max(activity_height, stream.waitFigureSide(f.s.chat_font_size)) else activity_height;
+}
+
 fn liveStatus(f: *b.Frame, head: b.R, standalone: bool) !void {
     const c = f.c;
     const key = b.keyId(b.id("trace.now.label"), f.run.?.ID);
     if (standalone) try c.region(b.keyId(b.id("trace.now"), f.run.?.ID), head, false, .default);
     const item = try tailActivity(f);
     const waiting = item.phase == .approval or item.phase == .confirm or !b.isAnimatingRun(f, f.run);
-    const leading: f32 = if (waiting) 10 else 4;
-    const area = try liveActions(f, head.inset(.{ .left = leading }));
+    const initial_wait = standalone and isInitialWait(f);
+    const leading: f32 = if (waiting) 10 else if (initial_wait) 0 else 4;
+    const action_strip = if (initial_wait and head.h > activity_height)
+        rect(head.x, head.bottom() - activity_height, head.w, activity_height)
+    else
+        head;
+    const action_area = try liveActions(f, action_strip.inset(.{ .left = leading }));
+    const area = rect(action_area.x, head.y, action_area.w, head.h);
     if (waiting) try c.box(rect(head.x, head.y, 2, head.h), 0, c.palette.wait_accent);
-    const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
-    try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 14, glyph, !waiting);
+    var label_offset: f32 = 28;
+    if (initial_wait) {
+        const side = stream.waitFigureSide(f.s.chat_font_size);
+        try stream.paintWaitFigure(c, rect(area.x, area.y + (area.h - side) / 2, side, side), f.s.stream_config.resolveEffect(.prose), !waiting, 1.0);
+        label_offset = side + 10;
+    } else if (!waiting and item.phase == .streaming and f.s.stream_config.wait_figure) {
+        try stream.paintWaitFigure(c, rect(area.x + 2, area.y + (area.h - 16) / 2, 16, 16), f.s.stream_config.resolveEffect(.prose), true, 1.0);
+    } else {
+        const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
+        try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 14, glyph, !waiting);
+    }
     const weight: w.FontWeight = .medium;
-    const width = @min(@max(0, area.w - 28), 2 + try b.tnumWidth(c, item.verb, 12.5, weight));
-    const lead = rect(area.x + 28, area.y, width, area.h);
+    const width = @min(@max(0, area.w - label_offset), 2 + try b.tnumWidth(c, item.verb, 12.5, weight));
+    const lead = rect(area.x + label_offset, area.y, width, area.h);
     try traceText(f, key, lead, item.verb, 12.5, weight, if (waiting) c.palette.wait_accent else c.palette.text_muted, !waiting, true);
     var x = lead.right();
     try avatarStrip(f, &x, area, item, !waiting);
@@ -1677,7 +1785,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
         if (group) |g| _ = s.arrival_times.remove(g.key);
         return if (group) |g| toolSegment(f, g, r) else nowLine(f, r);
     }
-    const height = if (group) |g| toolHeight(f, g) else activity_height * u;
+    const height = if (group) |g| toolHeight(f, g) else nowRowHeight(f) * u;
     const clip = c.layer.clip;
     c.layer.clip = clip.intersect(rect(r.x, r.y, r.w, height));
     defer c.layer.clip = clip;
@@ -1694,7 +1802,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
 }
 
 fn nowLine(f: *b.Frame, r: b.R) !f32 {
-    const head = rect(r.x, r.y, r.w, activity_height);
+    const head = rect(r.x, r.y, r.w, nowRowHeight(f));
     try liveStatus(f, head, true);
     return head.h;
 }
@@ -2161,7 +2269,25 @@ fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: 
     const accent = if (strength > 0) b.live_shimmer.breathInk(f, !c.scheduler.reduce_motion and b.isAnimatingRun(f, f.run)) else c.palette.run_accent;
     const ink = b.ui.theme.mix(c.palette.icon_muted, accent, strength);
     const size = 13.5 - 4 * p * (1 - p);
-    try b.live_shimmer.paintGlyph(c, info.icon, b.live_shimmer.centered(rect(tile.x + 2, tile.y + 4, 20, 20), size), ink);
+    const icon_slot = rect(tile.x + 2, tile.y + 4, 20, 20);
+    var painted_favicon = false;
+    if ((info.category == .web or info.category == .browser) and info.site_host.len > 0) {
+        if (f.s.images) |*cache| {
+            if (try cache.getFavicon(c, info.site_host)) |tex| {
+                const fav_sz: f32 = 14.0 - 3.0 * p * (1.0 - p);
+                const fav_r = b.live_shimmer.centered(icon_slot, fav_sz);
+                if (c.palette.dark) {
+                    const bg_r = b.live_shimmer.centered(icon_slot, fav_sz + 2.0);
+                    try c.border(bg_r, 4.0, b.ui.theme.rgba(255, 255, 255, 0.10), b.ui.theme.rgba(255, 255, 255, 0.14), 0.75);
+                }
+                try c.scene.image(c.pixels(fav_r), 3.5 * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+                painted_favicon = true;
+            }
+        }
+    }
+    if (!painted_favicon) {
+        try b.live_shimmer.paintGlyph(c, info.icon, b.live_shimmer.centered(icon_slot, size), ink);
+    }
 
     const badge_x = tile.right() - ToolLabel.slotWidth(old.state_w, current.state_w, p) - 5;
     var edge = badge_x;
@@ -2466,7 +2592,12 @@ fn agentBody(f: *b.Frame, key: u64, r: b.R, input: agents.SubagentData) !f32 {
         height += try agentProse(f, b.keyId(key, "reply"), rect(r.x, r.y + height, r.w, 0), data.summary, live, true);
     } else if (data.prompt.len == 0 and data.steps.len == 0 and duration == 0) {
         const hint = if (live) f.s.tr("Waiting for output…", "等待子智能体输出…") else f.s.tr("No output", "无输出");
-        try c.label(rect(r.x, r.y + height, r.w, 24), hint, 12, c.palette.text_subtle, false);
+        if (live and f.s.stream_config.wait_figure) {
+            try stream.paintWaitFigure(c, rect(r.x, r.y + height + 3, 18, 18), f.s.stream_config.resolveEffect(.prose), motionAllowed(f), 1.0);
+            try c.label(rect(r.x + 24, r.y + height, @max(0, r.w - 24), 24), hint, 12, c.palette.text_subtle, false);
+        } else {
+            try c.label(rect(r.x, r.y + height, r.w, 24), hint, 12, c.palette.text_subtle, false);
+        }
         height += 24;
     }
     if (agents.childThread(f, data.thread_id)) |th| {
@@ -2717,7 +2848,8 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
     }
     const is_superseded = !g.live and s.segments.items.len > 0 and g.key != s.segments.items[s.segments.items.len - 1].key;
     const arrived = if (s.arrival_times.get(g.key)) |at| f.c.now - at < 1.5 else false;
-    p.step(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded);
+    const ctx: stream.Context = if (g.kind == .reasoning) .reasoning else .prose;
+    p.stepWithConfig(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded, f.s.stream_config, ctx, true);
     p.stepped_serial = f.c.serial;
     return p;
 }
@@ -2807,7 +2939,7 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     if (progress <= 0.001) return head.h;
     const src = if (child) |entry| try normalizeReasoningMarkdown(c.temp(), entry.Text) else try reasoningSource(f, g);
     const p = try paced(f, g, src);
-    const opts = render.ProseOptions{ .reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()), .line_height = 1.58 };
+    const opts = render.ProseOptions{ .reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()), .context = .reasoning, .line_height = 1.58 };
     const doc = try document(f, g.key, src[0..p.shown]);
     const body_gap = 2 * progress;
     const body = rect(r.x + 28.75, head.bottom() + body_gap, @max(1, r.w - 32.75), 0);
@@ -3175,7 +3307,15 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     }
 
     // Measure multi-line text area height (2..6 lines) using exact shaped line wrapping.
-    const ed_content_h = w.measureEditorHeight(c, &q.editor, .{ .borderless = true, .font = .{ .px = 13.5 } }, @max(1, inner_w - 16), 2, 6);
+    const options = w.EditorOptions{
+        .placeholder = f.s.tr("Edit queued message…", "编辑排队消息…"),
+        .paste_text = b.composer.pasteMessage,
+        .inline_tokens = b.composer.sessionRefTokens,
+        .borderless = true,
+        .font = .{ .px = f.s.chat_font_size },
+        .auto_grow_lines = 6,
+    };
+    const ed_content_h = w.measureEditorHeight(c, &q.editor, options, @max(1, inner_w - 16), 2, options.auto_grow_lines);
     const ed_h = @max(@as(f32, 44), @ceil(ed_content_h) + 18);
     const toolbar_h: f32 = 26;
 
@@ -3265,12 +3405,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     }
 
     const ed_rect = rect(x, y, inner_w, ed_h);
-    const ed_res = try w.textArea(c, editor_id, ed_rect, &q.editor, .{
-        .placeholder = f.s.tr("Edit queued message…", "编辑排队消息…"),
-        .borderless = true,
-        .font = .{ .px = 13.5 },
-        .auto_grow_lines = 6,
-    });
+    const ed_res = try w.textArea(c, editor_id, ed_rect, &q.editor, options);
     if (q.focus_pending) {
         q.focus_pending = false;
         c.layout.focused = editor_id;
@@ -3378,20 +3513,23 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
     const max_w = @min(580, r.w);
     const available = @max(1, max_w - 2 * padx);
 
-    const font_px: f32 = 13.5;
+    const font_px = f.s.chat_font_size;
     const line_h_dip: f32 = font_px * 1.5;
     var text_layout: ?b.ui.text.Layout = null;
+    var text_proj: w.TokenProjection = .{};
     defer if (text_layout) |*l| l.deinit();
     var text_w: f32 = 0;
     var text_h: f32 = 0;
     var line_count: usize = 0;
     if (bytes.len > 0) {
-        var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = font_px * c.scale }, @max(1, available - 2 * inner_pad) * c.scale, .word, false);
-        lay.line_height = line_h_dip * c.scale;
-        line_count = lay.lines.items.len;
-        text_w = lay.metrics.width / c.scale + 2 * inner_pad;
+        const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+        var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = font_px }, @max(1, available - 2 * inner_pad) * c.scale, .word);
+        pl.layout.line_height = line_h_dip * c.scale;
+        line_count = pl.layout.lines.items.len;
+        text_w = pl.layout.metrics.width / c.scale + 2 * inner_pad;
         text_h = b.num(line_count) * line_h_dip;
-        text_layout = lay;
+        text_layout = pl.layout;
+        text_proj = pl.proj;
     }
 
     var media_w: f32 = 0;
@@ -3442,6 +3580,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
     if (text_layout) |*lay| {
         const ink = b.ui.theme.withAlpha(p.text, 0.88);
         try lay.emitGlyphs(c.scene, (bubble.x + padx + inner_pad) * c.scale, cy * c.scale, ink);
+        try w.paintProjectedTokenIcons(c, lay.*, text_proj, (bubble.x + padx + inner_pad) * c.scale, cy * c.scale, 0.92);
     }
 
     // Subtle right-aligned inline action row right underneath the dashed bubble:
@@ -3912,11 +4051,16 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             }
             const body = rect(r.x, r.y + h, r.w, 0);
             const reveal = if (pstream) |pacer| revealFor(f, pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
+            const awaiting_prose = pstream != null and pstream.?.shown == 0 and segment.live and f.s.stream_config.wait_figure;
             const clip_h = if (intro != null and segment.activity_footer)
                 intro.?.visible_prose
             else
                 ReplyWrap.clipHeight(s, key, c.scale);
-            if (clip_h) |visible| {
+            if (awaiting_prose) {
+                const side = stream.waitFigureSide(f.s.chat_font_size);
+                try stream.paintWaitFigure(c, rect(body.x, body.y, side, side), f.s.stream_config.resolveEffect(.prose), motionAllowed(f), 1.0);
+                h += side + 4;
+            } else if (clip_h) |visible| {
                 // Clip text and controls to the space opened above the live status.
                 const clip = c.layer.clip;
                 c.layer.clip = clip.intersect(rect(clip.x, clip.y, clip.w, @max(0, body.y + visible - clip.y)));
@@ -4602,13 +4746,14 @@ fn measureQueuedItemHeight(f: *b.Frame, run: b.p.Run, width: f32) !f32 {
     const inner_pad: f32 = if (media and !only_media) 6 else 0;
     const max_w = @min(580, width);
     const available = @max(1, max_w - 2 * padx);
-    const font_px: f32 = 13.5;
+    const font_px = f.s.chat_font_size;
     const line_h_dip: f32 = font_px * 1.5;
     var text_h: f32 = 0;
     if (bytes.len > 0) {
-        var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = font_px * c.scale }, @max(1, available - 2 * inner_pad) * c.scale, .word, false);
-        defer lay.deinit();
-        text_h = b.num(lay.lines.items.len) * line_h_dip;
+        const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+        var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = font_px }, @max(1, available - 2 * inner_pad) * c.scale, .word);
+        defer pl.layout.deinit();
+        text_h = b.num(pl.layout.lines.items.len) * line_h_dip;
     }
     const att_key = b.keyId(rk, "attachments");
     const media_h = if (media) try attachmentGrid(f, att_key, rect(0, 0, available, 0), files, false, false, null) else 0;
@@ -4668,7 +4813,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
                 const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
                     activity_height + semanticGap(f, s, i, total)
                 else if (s.show_now and i >= recovery_end and i < now_end)
-                    activity_slot
+                    nowRowHeight(f) + 14
                 else
                     44;
                 s.list.updateItemHeight(idx, snapHeight(sc, est) + row_top);
@@ -5015,7 +5160,8 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 } else blk: {
                     const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
                     const area = rect(0, 0, width, 0);
-                    const prose = try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
+                    const awaiting_prose = pacer.shown == 0 and g.live and f.s.stream_config.wait_figure;
+                    const prose = if (awaiting_prose) stream.waitFigureSide(f.s.chat_font_size) + 4 else try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
                     var extra: f32 = if (!g.omit_avatar) 28 else 0;
                     if (g.activity_footer) extra += activity_height;
                     if (!g.live and !g.activity_footer and !revealing) {
@@ -5044,11 +5190,15 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
         const now_i = recovery_end;
         const now_idx = now_i + hist_off;
         const row_top: f32 = if (now_idx == 0) top_pad else 0;
-        const now_h = activity_height * statusProgress(f, null);
+        const full_now = nowRowHeight(f);
+        s.prev_now_slot = full_now + 14;
+        const now_h = full_now * statusProgress(f, null);
         const content_h = snapHeight(c.scale, now_h + 14);
         const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, recovery_end, now_end, queue_end);
         try s.row_heights.put(f.s.allocator, nk, content_h);
         s.list.updateItemHeight(now_idx, content_h + row_top);
+    } else if (f.run == null) {
+        s.prev_now_slot = activity_slot;
     }
 
     if (queue_end > now_end and !(s.queue_collapsed and s.queued_runs.items.len > 1)) {
@@ -5297,6 +5447,9 @@ test "Vulkan Silky reply ink rises across Markdown blocks, survives remount and 
     defer t.deinit();
     var work = try b.WorkbenchState.init(a);
     defer work.deinit();
+    work.stream_config.effect = .rise;
+    work.stream_config.transition_ms = 360;
+    work.stream_config.smart_context = false;
     var store = try b.Store.init(a, "ink");
     defer store.deinit();
     store.connected = true;
@@ -5708,4 +5861,103 @@ test "activePlan detects cancelled run for incomplete plan and clears blink" {
     try std.testing.expectEqual(plans.StepStatus.completed, plan.effectiveStepStatus(plan.steps[0]));
     try std.testing.expectEqual(plans.StepStatus.cancelled, plan.effectiveStepStatus(plan.steps[1]));
     try std.testing.expectEqual(plans.StepStatus.cancelled, plan.effectiveStepStatus(plan.steps[2]));
+}
+
+test "Vulkan all five streaming text effects, live code fences, tool output stream, and wait figure settle identically" {
+    const a = std.testing.allocator;
+    const t = try b.ui.tester.Tester.init(a, 320, 140, true);
+    defer t.deinit();
+
+    const EffectProbe = struct {
+        frame: b.Frame,
+        text: []const u8,
+        live: bool = true,
+        const key = 4041;
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const f = &self.frame;
+            const p = try paced(f, .{ .key = key, .start = 0, .end = 1, .live = self.live }, self.text);
+            const doc = try document(f, key, self.text[0..p.shown]);
+            _ = try render.paintProse(f, key, doc, rect(12, 12, 290, 0), true, &f.s.timeline.markdown, 16, @splat(1), .{ .reveal = revealFor(f, p, true) });
+        }
+    };
+
+    var settled_ref: ?[]u8 = null;
+    defer if (settled_ref) |buf| a.free(buf);
+    var mid_hashes: [stream.Effect.all.len]u64 = undefined;
+
+    for (stream.Effect.all, 0..) |eff, ei| {
+        var work = try b.WorkbenchState.init(a);
+        defer work.deinit();
+        work.stream_config = .{ .effect = eff, .unit = .word, .smart_context = false, .transition_ms = 320, .pace_cps = 240 };
+        var store = try b.Store.init(a, "fx");
+        defer store.deinit();
+        store.connected = true;
+        var probe = EffectProbe{
+            .frame = .{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} },
+            .text = "Hello world",
+            .live = true,
+        };
+        t.setView(EffectProbe.draw, &probe);
+        t.ctx.now = 10.0;
+        try t.frame();
+        try t.advance(75);
+        const mid_px = try t.readbackBGRA(a);
+        defer a.free(mid_px);
+        mid_hashes[ei] = std.hash.Wyhash.hash(0, mid_px);
+
+        // Settle past transition_ms + pacing drain: every effect lands on the exact same crisp text!
+        probe.live = false;
+        store.dirty_chat += 1;
+        for (0..30) |_| try t.advance(25);
+        const end_px = try t.readbackBGRA(a);
+        if (settled_ref) |ref| {
+            defer a.free(end_px);
+            try std.testing.expectEqualSlices(u8, ref, end_px);
+        } else {
+            settled_ref = end_px;
+        }
+        try std.testing.expect(!t.frameRequested());
+    }
+    // Every transition effect produces visually distinct mid-reveal pixels.
+    for (0..mid_hashes.len) |i| {
+        for (i + 1..mid_hashes.len) |j| {
+            try std.testing.expect(mid_hashes[i] != mid_hashes[j]);
+        }
+    }
+
+    // Open code fence streams live by letter without waiting for closing backticks.
+    var code_pacer: stream.StreamPacer = .{};
+    const open_fence = "Intro.\n\n```zig\nconst answer = 42;\n";
+    code_pacer.stepWithConfig(1.0, open_fence, 1, true, true, false, .{ .unit = .phrase }, .prose, true);
+    var tm: f64 = 1.0;
+    while (code_pacer.shown < open_fence.len and tm < 4.0) {
+        tm += 0.016;
+        code_pacer.stepWithConfig(tm, open_fence, 1, true, true, false, .{ .unit = .phrase }, .prose, true);
+    }
+    try std.testing.expectEqual(open_fence.len, code_pacer.shown);
+
+    // Wait figure animates when live and freezes at 0 FPS under reduced motion.
+    const WaitProbe = struct {
+        eff: stream.Effect = .blur_in,
+        active: bool = true,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try stream.paintWaitFigure(c, rect(16, 16, stream.waitFigureSide(15), stream.waitFigureSide(15)), self.eff, self.active, 1.0);
+        }
+    };
+    var wp = WaitProbe{};
+    t.setView(WaitProbe.draw, &wp);
+    t.ctx.scheduler.reduce_motion = false;
+    try t.frame();
+    const w0 = try t.readbackBGRA(a);
+    defer a.free(w0);
+    try t.advance(160);
+    const w1 = try t.readbackBGRA(a);
+    defer a.free(w1);
+    try std.testing.expect(!std.mem.eql(u8, w0, w1));
+    try std.testing.expect(t.frameRequested());
+    t.ctx.scheduler.reduce_motion = true;
+    try t.frame();
+    try std.testing.expect(!t.frameRequested());
 }

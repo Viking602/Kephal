@@ -199,6 +199,7 @@ pub const State = struct {
     pointer_inside: bool = false,
     captured_buttons: u8 = 0,
     composing: bool = false,
+    last_click: ?core.geometry.Vec2 = null,
     first_tab: usize = 0,
     library_offset: f32 = 0,
     zoom_open: bool = false,
@@ -312,6 +313,7 @@ pub const State = struct {
         self.pointer_inside = false;
         self.captured_buttons = 0;
         self.composing = false;
+        self.last_click = null;
         c.requestFrame();
         sink.emit(.{ .browser_select_tab = tab_id });
     }
@@ -324,7 +326,7 @@ pub const State = struct {
         const tab = self.presented_tab;
         switch (ev) {
             .key_down, .key_up => |key| {
-                if (c.layout.focused != page_id or isShortcut(key.code, key.primary())) return false;
+                if (c.layout.focused != page_id or self.composing or isShortcut(key.code, key.primary())) return false;
                 sink.emit(.{ .browser_key = .{ .tab_id = tab, .kind = if (ev == .key_down) .down else .up, .code = key.code, .mods = .{ .ctrl = key.ctrl, .shift = key.shift, .alt = key.alt, .super = key.super }, .scan = key.scan, .extended = key.extended, .repeated = key.repeated } });
             },
             .pointer_down, .pointer_up => |p| {
@@ -438,6 +440,7 @@ fn routeEvents(c: *C, s: *State, sink: Sink) !void {
                     .y = p.y - s.viewport.y,
                 };
                 s.pointer_inside = s.viewport.contains(p);
+                if (e.input == .down and s.pointer_inside) s.last_click = p;
                 sink.emit(.{ .browser_pointer = at });
                 if (e.input == .context) {
                     var release = at;
@@ -450,7 +453,7 @@ fn routeEvents(c: *C, s: *State, sink: Sink) !void {
                 }
             },
             .scroll => |v| sink.emit(.{ .browser_wheel = .{ .tab_id = tab_id, .x = v.at.x - s.viewport.x, .y = v.at.y - s.viewport.y, .dy = -v.dy, .precise = v.source == .trackpad } }),
-            .key => |k| sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .down, .code = @backingInt(k.code), .mods = k.mods } }),
+            .key => |k| if (!s.composing) sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .down, .code = @backingInt(k.code), .mods = k.mods } }),
             .text => |value| sink.emit(.{ .browser_key = .{ .tab_id = tab_id, .kind = .text, .text = value } }),
             .preedit => |v| {
                 s.composing = true;
@@ -1202,6 +1205,11 @@ fn drawPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     if (isNewTabUrl(t.url)) {
         try paintNewTabPage(c, r, s, tab, sink);
         return;
+    }
+    if (c.layout.focused == page_id) {
+        const cx = if (s.last_click) |pt| std.math.clamp(pt.x, r.x, r.right()) else r.x + @min(@as(f32, 24), r.w * 0.5);
+        const cy = if (s.last_click) |pt| std.math.clamp(pt.y, r.y, r.bottom()) else r.y + @min(@as(f32, 24), r.h * 0.5);
+        c.setImeCaret(page_id, c.pixels(rect(cx, cy, 2, 18)), .{ .multiline = true });
     }
     var painted_tex = false;
     if (c.renderer) |renderer| {

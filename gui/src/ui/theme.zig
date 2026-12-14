@@ -112,6 +112,19 @@ pub const Palette = struct {
     inline_code_border: Color = undefined,
     trace_bar_bg: Color = undefined,
     trace_bar_border: Color = undefined,
+
+    /// Token colors shared by chat code blocks and the typography preview.
+    pub fn codeInk(p: *const Palette, kind: @import("rich").syntax.TokenKind) Color {
+        return switch (kind) {
+            .keyword, .diff_hunk => p.accent2,
+            .type_name, .func => p.info,
+            .string, .diff_add => p.ok_text,
+            .number, .property => p.wait_accent,
+            .comment => p.text_subtle,
+            .diff_del => p.fail_accent,
+            else => p.text,
+        };
+    }
 };
 // Accessed only by the UI thread. Settings and workbench resolve palettes independently.
 pub threadlocal var system_high_contrast: bool = false;

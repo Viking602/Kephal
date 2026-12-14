@@ -850,6 +850,8 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             const info_w: f32 = if (trail_text.len > 0) @ceil(trail_layout.metrics.width / c.scale) + 12 else 20;
             const trail_w = if (t.Archived) info_w else @max(48, info_w);
 
+            const title_first = c.scene.items.items.len;
+            const title_clip = c.scene.clips.items.len;
             try paintHighlightedLabel(
                 c,
                 rect(tile.x + 38, tile.y, @max(0, tile.w - 38 - trail_w), tile.h),
@@ -859,6 +861,9 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
                 .regular,
                 c.palette.text,
             );
+            if (t.ID.len != 0) {
+                try b.applyGeneratedTitleRise(f, b.keyId(b.id("side.title.rise"), t.ID), t.Title, title_first, title_clip);
+            }
 
             if (row_hover and !t.Archived) {
                 const can_settle = !running and !waiting;
@@ -1824,7 +1829,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
             f.s.tr("Open project settings", "项目设置"),
             f.s.tr("Copy branch name", "复制分支名"),
             f.s.tr("Copy worktree path", "复制工作目录路径"),
-        };
+        } ++ f.sessionActions();
         const choice = try w.contextMenu(c, b.id("thread.menu"), s.anchor, &menu_items, std.math.maxInt(usize), &s.menu);
         if (choice.changed) switch (choice.index) {
             0 => {
@@ -1859,10 +1864,11 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
                 const br = if (b.same(t.ID, f.thread.ID)) f.branchHead().name else b.fallback(t.Branch, proj.Branch);
                 if (br.len > 0) try f.emit(.{ .copy_text = br });
             },
-            else => {
+            7 => {
                 const wt = b.fallback(t.Worktree, proj.Path);
                 if (wt.len > 0) try f.emit(.{ .copy_text = wt });
             },
+            else => try f.sessionAction(t, choice.index - 8),
         };
         _ = try w.popover(c, b.id("rename.pop"), s.anchor, .{ .w = 260, .h = 84 }, &s.renaming, renameContent);
         _ = try w.popover(c, b.id("archive.confirm.pop"), s.anchor, .{ .w = 260, .h = 104 }, &s.archive_confirm_open, archiveConfirmContent);
