@@ -346,6 +346,16 @@ pub fn paint(p: *Pane) !void {
     const now = nowSeconds();
     const today = LocalTime.from(now) orelse return error.InvalidLocalTime;
 
+    // 0. Live quota refresh status / result / error feedback (#27)
+    if (s.data.quotas_loading) {
+        try l.banner(p, s.local("Refreshing quota from connected providers…", "正在查询最新配额…"), .info);
+    } else if (s.data.quotas_refresh_error.len > 0) {
+        const msg = try f.fmt("{s}: {s}", .{ s.local("Quota refresh failed", "配额刷新失败"), s.data.quotas_refresh_error });
+        try l.banner(p, msg, .danger);
+    } else if (s.data.quotas_refresh_ok) {
+        try l.banner(p, s.local("Quota refreshed.", "配额已刷新。"), .success);
+    }
+
     // 1. Quota Cockpit (header + 2x2 / 3-col radial dial cards or compact rows)
     try cockpitDeck(p, cockpit, now, today);
 
@@ -1999,14 +2009,18 @@ fn cockpitEmptyCard(p: *Pane, show_refresh: bool) !void {
     try l.glassCardRadius(c, r, 14);
     const body = r.inset(.symmetric(18, 14));
     try c.icon(.gauge, rect(body.x, body.y + (body.h - 18) / 2, 18, 18), pal.icon_muted);
-    const btn_lbl = s.local("Refresh quota", "刷新配额");
-    const btn_w = if (show_refresh) @min(140, try l.buttonWidth(c, btn_lbl, .refresh)) else 0;
+    const btn_lbl = if (s.data.quotas_loading) s.local("Refreshing…", "查询中…") else s.local("Refresh quota", "刷新配额");
+    const btn_w = if (show_refresh) @min(148, try l.buttonWidth(c, btn_lbl, .refresh)) else 0;
     const text_x = body.x + 30;
     const text_w = @max(40, body.right() - text_x - (if (btn_w > 0) btn_w + 12 else 0));
     try c.labelWeight(rect(text_x, body.y + 1, text_w, 19), s.local("Quota overview", "配额驾驶舱"), 13.5, .semibold, pal.text, false);
-    try c.label(rect(text_x, body.y + 21, text_w, 17), s.local("No live quota reported yet.", "暂无实时配额数据。"), 12, pal.text_muted, false);
+    const sub = if (s.data.quotas_loading)
+        s.local("Checking connected providers for live quota…", "正在向已连接供应商查询实时配额…")
+    else
+        s.local("No live quota reported yet.", "暂无实时配额数据。");
+    try c.label(rect(text_x, body.y + 21, text_w, 17), sub, 12, pal.text_muted, false);
     if (show_refresh) {
-        if (try l.glassButton(c, id("usage.empty.refresh"), rect(body.right() - btn_w, body.y + (body.h - 28) / 2, btn_w, 28), btn_lbl, .refresh, true)) {
+        if (try l.glassButtonState(c, id("usage.empty.refresh"), rect(body.right() - btn_w, body.y + (body.h - 28) / 2, btn_w, 28), btn_lbl, .refresh, true, s.data.quotas_loading)) {
             try f.emit(.refresh_usage);
         }
     }

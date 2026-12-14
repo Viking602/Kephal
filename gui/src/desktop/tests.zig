@@ -2527,3 +2527,53 @@ test "sandbox.config.get survives scope changes, surfaces errors instead of hang
     try t.expectEqualStrings("", d.modal.data.sandbox_status);
     try t.expectEqualStrings("No sandbox: processes run on the host with your full user rights.", d.modal.data.sandbox_policy_preview);
 }
+
+test "Issue #27: Settings refresh_usage tracks loading across quotas+probe and reports success or failure" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try actions.settingsAction(&d, .refresh_usage);
+    data.project(&d);
+    try t.expect(d.modal.data.quotas_loading);
+    try t.expectEqualStrings("", d.modal.data.quotas_refresh_error);
+    try t.expect(!d.modal.data.quotas_refresh_ok);
+
+    const u_req = try takeRequest(&d, "usage.stats");
+    defer u_req.deinit();
+    const q_req = try takeRequest(&d, "providers.quotas");
+    defer q_req.deinit();
+    const p_req = try takeRequest(&d, "probe");
+    defer p_req.deinit();
+
+    // 1. Complete providers.quotas -> still loading while probe is in flight.
+    try reply(&d, q_req.ticket, "providers.quotas", q_req.params_json, "{\"providers\":{},\"updated_at\":1700000000}");
+    data.project(&d);
+    try t.expect(d.modal.data.quotas_loading);
+
+    // 2. Complete manual probe -> loading clears and quotas_refresh_ok becomes true.
+    try reply(&d, p_req.ticket, "probe", p_req.params_json, "{}");
+    data.project(&d);
+    try t.expect(!d.modal.data.quotas_loading);
+    try t.expect(d.modal.data.quotas_refresh_ok);
+    try t.expectEqualStrings("", d.modal.data.quotas_refresh_error);
+
+    // 3. A failed refresh surfaces a readable error and clears loading.
+    try actions.settingsAction(&d, .refresh_usage);
+    const usage2 = try takeRequest(&d, "usage.stats");
+    defer usage2.deinit();
+    const quotas2 = try takeRequest(&d, "providers.quotas");
+    defer quotas2.deinit();
+    const probe2 = try takeRequest(&d, "probe");
+    defer probe2.deinit();
+    const err_resp = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"upstream","message":"OpenCode Go returned HTTP 404"}}
+    , "mock");
+    defer err_resp.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = quotas2.ticket, .method = "providers.quotas", .params_json = quotas2.params_json, .outcome = .{ .rpc = err_resp } });
+    try reply(&d, probe2.ticket, "probe", probe2.params_json, "{}");
+    data.project(&d);
+    try t.expect(!d.modal.data.quotas_loading);
+    try t.expect(!d.modal.data.quotas_refresh_ok);
+    try t.expectEqualStrings("OpenCode Go returned HTTP 404", d.modal.data.quotas_refresh_error);
+}

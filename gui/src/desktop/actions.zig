@@ -886,9 +886,19 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return;
         },
         .refresh_usage => {
-            try d.rpc("usage.stats", null);
-            try d.rpc("providers.quotas", .{ .force = true });
-            return d.rpc("probe", p.ProbeParams{ .Force = true, .ManualQuota = true });
+            if (d.worker == null) {
+                data.setManualQuotaError(d, d.modal.local("Backend is offline — unable to refresh quota.", "后端未连接，无法刷新配额。"));
+                return;
+            }
+            data.beginManualQuotaRefresh(d, 2);
+            d.rpc("usage.stats", null) catch {};
+            d.rpc("providers.quotas", .{ .force = true }) catch |err| {
+                data.finishManualQuotaRequest(d, @errorName(err));
+            };
+            d.rpc("probe", p.ProbeParams{ .Force = true, .ManualQuota = true }) catch |err| {
+                data.finishManualQuotaRequest(d, @errorName(err));
+            };
+            return;
         },
         .reset_codex_quota => {
             const state = d.store.settings orelse return error.SettingsNotLoaded;

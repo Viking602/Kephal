@@ -2328,3 +2328,36 @@ test "provider wizard step 3 keeps Back and Save inline on a short pane" {
     // All 25 rows push Save below the fold: on a short pane it is not pinned.
     try t.expectError(error.ControlNotVisible, bounds(a, w.childId(pid, 5)));
 }
+
+test "Issue #27: Usage tab displays live loading state, updated confirmation, and readable error banner on quota refresh" {
+    const a = try Tester.init(t.allocator, 1400, 900, false);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.usage);
+    a.setView(Harness.paint, &h);
+
+    // 1. Loading state shows "Refreshing..." button label, in-progress banner, and animates spinner.
+    h.s.data.quotas_loading = true;
+    try a.frame();
+    try expectLabel(a, "Refreshing…", .{ .px = 12, .weight = w.numericWeight(540) });
+    try expectLabel(a, "Refreshing quota from connected providers…", .{ .px = 12 });
+    try t.expect(a.frameRequested());
+
+    // 2. Error state clears spinner, shows readable failure banner, and settles to 0 FPS.
+    h.s.data.quotas_loading = false;
+    h.s.data.quotas_refresh_error = "HTTP 404 from /v1/usage";
+    try a.frame();
+    try expectLabel(a, "Refresh quota", .{ .px = 12, .weight = w.numericWeight(540) });
+    try expectLabel(a, "Quota refresh failed: HTTP 404 from /v1/usage", .{ .px = 12 });
+    for (0..40) |_| try a.advance(16);
+    try expectIdle(a);
+
+    // 3. Success state shows confirmation banner even when quota numbers did not change.
+    h.s.data.quotas_refresh_error = "";
+    h.s.data.quotas_refresh_ok = true;
+    try a.frame();
+    try expectLabel(a, "Quota refreshed.", .{ .px = 12 });
+    for (0..40) |_| try a.advance(16);
+    try expectIdle(a);
+}
