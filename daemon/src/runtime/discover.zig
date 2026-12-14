@@ -2765,6 +2765,22 @@ test "infoJson recomputes UpdateAvailable against cached LatestVersion when vers
     defer parsed.deinit();
     try testing.expectEqualStrings("0.175.0", parsed.value.LatestVersion);
     try testing.expect(parsed.value.UpdateAvailable);
+
+    const oc_spec = findSpec("opencode").?;
+    var oc_extra = try std.json.parseFromSlice(std.json.Value, a, "{\"LatestVersion\":\"2.5.1\",\"UpdateAvailable\":false}", .{});
+    defer oc_extra.deinit();
+    var oc_r: ProbeResult = .{
+        .path = try a.dupe(u8, "/usr/bin/opencode2"),
+        .version = try a.dupe(u8, "opencode v2.2.5"),
+        .available = true,
+    };
+    defer oc_r.deinit(a);
+    const oc_info = try infoJsonAlloc(a, oc_spec, &oc_r, oc_extra.value);
+    defer a.free(oc_info);
+    const parsed_oc = try std.json.parseFromSlice(P, a, oc_info, .{ .ignore_unknown_fields = true });
+    defer parsed_oc.deinit();
+    try testing.expectEqualStrings("2.5.1", parsed_oc.value.LatestVersion);
+    try testing.expect(parsed_oc.value.UpdateAvailable);
 }
 
 test "probeAll preserves cached catalog fields and skips non-selected runtimes" {

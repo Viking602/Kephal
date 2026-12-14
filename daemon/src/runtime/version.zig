@@ -112,7 +112,7 @@ fn comparePreRelease(a: []const u8, b: []const u8) std.math.Order {
 // ── In-memory 15-minute version cache (zero heap allocations) ───────────────
 
 const version_cache_ttl_ms: i64 = 15 * 60 * 1000;
-const cache_keys = [_][]const u8{ "codex", "claude", "agy", "pi", "dim" };
+const cache_keys = [_][]const u8{ "codex", "claude", "agy", "pi", "dim", "opencode" };
 
 const CacheSlot = struct {
     buf: [64]u8 = @splat(0),
@@ -234,6 +234,10 @@ fn fetchLatestVersionAlloc(
         if (fetchJsonTagVersionAlloc(a, "https://registry.npmjs.org/dimcode-alpha/alpha", timeout_ms)) |v| return v;
         return fetchGitHubReleaseArrayVersionAlloc(a, "https://api.github.com/repos/arcships/dim/releases?per_page=5", timeout_ms);
     }
+    if (std.mem.eql(u8, runtime_id, "opencode")) {
+        if (fetchJsonTagVersionAlloc(a, "https://registry.npmjs.org/@opencode/cli/latest", timeout_ms)) |v| return v;
+        return fetchJsonTagVersionAlloc(a, "https://api.github.com/repos/anomalyco/opencode/releases/latest", timeout_ms);
+    }
     return null;
 }
 
@@ -336,11 +340,15 @@ test "extractSemver parses all runtime CLI version formats" {
     try testing.expectEqualStrings("0.175.0", extractSemver("rust-v0.175.0"));
     try testing.expectEqualStrings("1.5.28", extractSemver("1.5.28"));
     try testing.expectEqualStrings("0.1.0-alpha.32", extractSemver("dimcode 0.1.0-alpha.32"));
+    try testing.expectEqualStrings("2.2.5", extractSemver("opencode v2.2.5"));
     try testing.expectEqualStrings("", extractSemver("no version here"));
 }
 
 test "isNewerVersion compares core and prerelease versions accurately" {
     try testing.expect(isNewerVersion("codex-cli 0.174.0", "0.175.0"));
+    try testing.expect(isNewerVersion("opencode v2.2.5", "2.5.1"));
+    try testing.expect(!isNewerVersion("opencode v2.5.1", "2.5.1"));
+    try testing.expect(slotIndex("opencode") != null);
     try testing.expect(isNewerVersion("2.1.337 (Claude Code)", "2.1.341"));
     try testing.expect(!isNewerVersion("1.5.28", "1.5.28"));
     try testing.expect(!isNewerVersion("1.5.29", "1.5.28"));
@@ -366,4 +374,12 @@ test "JSON release parsers extract versions cleanly" {
     const v3 = parseGitHubReleaseArrayVersionAlloc(a, "[{\"tag_name\":\"v0.1.0-alpha.35\",\"draft\":true},{\"tag_name\":\"v0.1.0-alpha.34\",\"draft\":false}]").?;
     defer a.free(v3);
     try testing.expectEqualStrings("0.1.0-alpha.34", v3);
+
+    const v4 = parseTagOrVersionAlloc(a, "{\"name\":\"@opencode/cli\",\"version\":\"2.5.1\"}").?;
+    defer a.free(v4);
+    try testing.expectEqualStrings("2.5.1", v4);
+
+    const v5 = parseTagOrVersionAlloc(a, "{\"tag_name\":\"v2.5.1\"}").?;
+    defer a.free(v5);
+    try testing.expectEqualStrings("2.5.1", v5);
 }
