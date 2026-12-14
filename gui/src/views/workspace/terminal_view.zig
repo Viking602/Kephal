@@ -132,6 +132,9 @@ const SetMods = *const fn (Handle, u16) callconv(.c) void;
 const Scroll = extern struct { tag: c_int, value: [2]i64 };
 const Mode = extern struct { mode: u16, value: bool = false };
 const Rgb = extern struct { r: u8, g: u8, b: u8 };
+/// GhosttyMouseEncoderSize. The padding is top, bottom, right, left.
+const MouseSize = extern struct { size: usize = @sizeOf(MouseSize), screen_width: u32, screen_height: u32, cell_width: u32, cell_height: u32, padding: [4]u32 = @splat(0) };
+const MousePosition = extern struct { x: f32, y: f32 };
 
 const Native = struct {
     row_get: *const fn (u64, c_int, *anyopaque) callconv(.c) c_int,
@@ -151,6 +154,16 @@ const Native = struct {
     key_event_set_utf8: *const fn (Handle, ?[*]const u8, usize) callconv(.c) void,
     key_encoder_encode: *const fn (Handle, Handle, [*]u8, usize, *usize) callconv(.c) c_int,
     paste_encode: *const fn ([*]u8, usize, bool, [*]u8, usize, *usize) callconv(.c) c_int,
+    mouse_encoder_new: New,
+    mouse_encoder_free: Free,
+    mouse_encoder_setopt: *const fn (Handle, c_int, ?*const anyopaque) callconv(.c) void,
+    mouse_encoder_setopt_from_terminal: *const fn (Handle, Handle) callconv(.c) void,
+    mouse_encoder_encode: *const fn (Handle, Handle, [*]u8, usize, *usize) callconv(.c) c_int,
+    mouse_event_new: New,
+    mouse_event_free: Free,
+    mouse_event_set_action: SetInt,
+    mouse_event_set_button: SetInt,
+    mouse_event_set_position: *const fn (Handle, MousePosition) callconv(.c) void,
 
     fn load(terminal: *vt.TerminalVT) !Native {
         var n: Native = undefined;
@@ -176,6 +189,8 @@ const InputDriver = struct {
     api: Native,
     encoder: Handle,
     event: Handle,
+    mouse_encoder: Handle,
+    mouse_event: Handle,
     keys: [256]c_int = @splat(0),
     delta_tag: c_int,
     bottom_tag: c_int,
@@ -193,6 +208,12 @@ const InputDriver = struct {
     opt_color_palette: c_int,
     scheme_light: c_int,
     scheme_dark: c_int,
+    mouse_tracking_key: c_int,
+    screen_key: c_int,
+    alternate_screen: c_int,
+    mouse_size_opt: c_int,
+    wheel_up: c_int,
+    wheel_down: c_int,
 
     fn init(a: Allocator, term: *vt.TerminalVT) !InputDriver {
         const n = try Native.load(term);
@@ -207,7 +228,8 @@ const InputDriver = struct {
         if (try integer(scroll_ty, "size") != @sizeOf(Scroll) or
             try integer(try field(scroll_fields, "value"), "offset") != @offsetOf(Scroll, "value") or
             try integer(mode_ty, "size") != @sizeOf(Mode) or
-            try integer(try field(try field(mode_ty, "fields"), "value"), "offset") != @offsetOf(Mode, "value")) return error.InvalidTerminalAbi;
+            try integer(try field(try field(mode_ty, "fields"), "value"), "offset") != @offsetOf(Mode, "value") or
+            try integer(try field(types, "GhosttyMouseEncoderSize"), "size") != @sizeOf(MouseSize)) return error.InvalidTerminalAbi;
         const scroll_tags = try field(try field(types, "GhosttyTerminalScrollViewportTag"), "values");
         const data = try field(try field(types, "GhosttyTerminalData"), "values");
         const term_opts = try field(try field(types, "GhosttyTerminalOption"), "values");
@@ -225,10 +247,20 @@ const InputDriver = struct {
         if (n.key_event_new(null, &event) != 0) return error.KeyEventInit;
         errdefer n.key_event_free(event);
         n.key_event_set_action(event, try integer(action, "PRESS"));
+        const buttons = try field(try field(types, "GhosttyMouseButton"), "values");
+        var mouse_encoder: Handle = undefined;
+        var mouse_event: Handle = undefined;
+        if (n.mouse_encoder_new(null, &mouse_encoder) != 0) return error.MouseEncoderInit;
+        errdefer n.mouse_encoder_free(mouse_encoder);
+        if (n.mouse_event_new(null, &mouse_event) != 0) return error.MouseEventInit;
+        errdefer n.mouse_event_free(mouse_event);
+        n.mouse_event_set_action(mouse_event, try integer(try field(try field(types, "GhosttyMouseAction"), "values"), "PRESS"));
         var d = InputDriver{
             .api = n,
             .encoder = encoder,
             .event = event,
+            .mouse_encoder = mouse_encoder,
+            .mouse_event = mouse_event,
             .delta_tag = try integer(scroll_tags, "DELTA"),
             .bottom_tag = try integer(scroll_tags, "BOTTOM"),
             .mode_key = try integer(data, "MODE"),
@@ -245,6 +277,12 @@ const InputDriver = struct {
             .rows_key = try integer(render, "ROW_ITERATOR"),
             .raw_row_key = try integer(row_data, "RAW"),
             .wrap_key = try integer(row, "WRAP"),
+            .mouse_tracking_key = try integer(data, "MOUSE_TRACKING"),
+            .screen_key = try integer(data, "ACTIVE_SCREEN"),
+            .alternate_screen = try integer(try field(try field(types, "GhosttyTerminalScreen"), "values"), "ALTERNATE"),
+            .mouse_size_opt = try integer(try field(try field(types, "GhosttyMouseEncoderOption"), "values"), "SIZE"),
+            .wheel_up = try integer(buttons, "FOUR"),
+            .wheel_down = try integer(buttons, "FIVE"),
         };
         for ('A'..'Z' + 1) |v| d.keys[v] = try integer(keys, &.{@intCast(v)});
         var buf: [12]u8 = undefined;
@@ -271,6 +309,8 @@ const InputDriver = struct {
     }
 
     fn deinit(d: *InputDriver) void {
+        d.api.mouse_event_free(d.mouse_event);
+        d.api.mouse_encoder_free(d.mouse_encoder);
         d.api.key_event_free(d.event);
         d.api.key_encoder_free(d.encoder);
     }
@@ -750,6 +790,42 @@ pub const State = struct {
         s.dirty = true;
     }
 
+    /// Route whole wheel lines like ghostty: a mouse-tracking app gets wheel
+    /// buttons 4/5 at `cell`, the alternate screen gets cursor keys while
+    /// alternate scroll (DECSET 1007) is on, and other output scrolls the viewport.
+    fn wheel(s: *State, lines: i64, cell: CellPos, sink: Sink) !void {
+        const d = &s.driver.?;
+        const t = &s.terminal.?;
+        // Terminal input goes to the active pane, so an inactive split pane scrolls its own viewport.
+        if (!s.pane_focused) return s.scroll(d.delta_tag, lines);
+        var tracking = false;
+        if (t.api.terminal_get(t.term, d.mouse_tracking_key, &tracking) != 0) return error.TerminalMode;
+        if (tracking) {
+            // Whole-pixel cells keep the encoder on the same cell as `cellAt`.
+            const cw: u32 = @intFromFloat(@max(1, @round(s.cell_width)));
+            const ch: u32 = @intFromFloat(@max(1, @round(s.cell_height)));
+            const size = MouseSize{ .screen_width = cw * s.cols, .screen_height = ch * s.rows, .cell_width = cw, .cell_height = ch };
+            d.api.mouse_encoder_setopt_from_terminal(d.mouse_encoder, t.term);
+            d.api.mouse_encoder_setopt(d.mouse_encoder, d.mouse_size_opt, &size);
+            d.api.mouse_event_set_button(d.mouse_event, if (lines < 0) d.wheel_up else d.wheel_down);
+            d.api.mouse_event_set_position(d.mouse_event, .{ .x = (number(cell.col) + 0.5) * number(cw), .y = (number(cell.row) + 0.5) * number(ch) });
+            var bytes: [64]u8 = undefined;
+            var len: usize = 0;
+            if (d.api.mouse_encoder_encode(d.mouse_encoder, d.mouse_event, &bytes, bytes.len, &len) != 0 or len > bytes.len) return error.MouseEncoding;
+            if (len > 0) for (0..@abs(lines)) |_| sink.emit(.{ .terminal_input = bytes[0..len] });
+            return;
+        }
+        var screen: c_int = 0;
+        var alt_scroll = Mode{ .mode = 1007 };
+        if (t.api.terminal_get(t.term, d.screen_key, &screen) != 0 or
+            t.api.terminal_get(t.term, d.mode_key, &alt_scroll) != 0) return error.TerminalMode;
+        if (screen == d.alternate_screen and alt_scroll.value) {
+            for (0..@abs(lines)) |_| try d.key(t, if (lines < 0) 38 else 40, .{}, sink);
+            return;
+        }
+        s.scroll(d.delta_tag, lines);
+    }
+
     fn followOutput(s: *State) void {
         if (s.grid) |grid| if (grid.scrollback_offset < grid.total_rows -| grid.rows) {
             s.scroll(s.driver.?.bottom_tag, 0);
@@ -965,7 +1041,7 @@ fn handleEvent(c: *w.UiContext, s: *State, sink: Sink, event: anytype) !void {
             s.wheel_remainder += wheel.dy / s.cell_height;
             const lines = @trunc(s.wheel_remainder);
             if (lines != 0) {
-                s.scroll(driver.delta_tag, @intFromFloat(lines));
+                try s.wheel(@intFromFloat(lines), cellAt(s, wheel.at), sink);
                 s.wheel_remainder -= lines;
             }
         },
