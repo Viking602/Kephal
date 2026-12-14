@@ -135,7 +135,7 @@ jobs:
           if (-not (Test-Path "$mingw\bin\libfreetype.dll") -and (Test-Path "$mingw\bin\libfreetype-6.dll")) {
             Copy-Item "$mingw\bin\libfreetype-6.dll" "$mingw\bin\libfreetype.dll" -Force
           }
-          & pwsh -File packaging/windows/package-windows.ps1 -FreeTypePrefix $mingw
+          & pwsh -File packaging/windows/package-windows.ps1 -FreeTypePrefix $mingw -HarfBuzzPrefix $mingw
           if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
 
       - name: Verify Windows installer artifact
@@ -145,6 +145,27 @@ jobs:
           $out = 'dist\Kephal-Setup-windows-amd64.exe'
           if (-not (Test-Path -LiteralPath $out -PathType Leaf)) { throw "Missing $out" }
           if ((Get-Item -LiteralPath $out).Length -le 0) { throw "Empty $out" }
+          & pwsh -File packaging/windows/pe-deps.ps1 -VerifyFile $out
+          if ($LASTEXITCODE -ne 0) { throw "Setup stub DLL verification failed" }
+
+          $verifyDir = Join-Path $env:RUNNER_TEMP ('kephal-verify-' + [guid]::NewGuid().ToString('N'))
+          try {
+            $proc = Start-Process -FilePath (Resolve-Path -LiteralPath $out).Path -ArgumentList @('-extract-only', '-dir', $verifyDir) -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Installer extraction failed with exit code $($proc.ExitCode)" }
+            foreach ($req in @('kephal.exe', 'kephal-gui.exe', 'ghostty-vt.dll', 'Kephal Browser Engine\kephal-browser-engine.exe', 'Kephal Browser Engine\libcef.dll')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $verifyDir $req) -PathType Leaf)) {
+                throw "Missing required payload file in Windows installer: $req"
+              }
+            }
+            Write-Host "Bundled top-level DLLs:"
+            Get-ChildItem -LiteralPath $verifyDir -Filter '*.dll' -File | Sort-Object Name | ForEach-Object { Write-Host "  - $($_.Name)" }
+            & pwsh -File packaging/windows/pe-deps.ps1 -VerifyDirectory $verifyDir -VerifyLoad
+            if ($LASTEXITCODE -ne 0) { throw "Extracted installer DLL verification failed" }
+          } finally {
+            if (Test-Path -LiteralPath $verifyDir) {
+              Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
           Get-FileHash -Algorithm SHA256 -LiteralPath $out | Format-List
 
       - name: Upload Windows installer artifact

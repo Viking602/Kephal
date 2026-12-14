@@ -3,11 +3,13 @@ param(
     [switch]$SkipBrowserBundle,
     [switch]$KeepZip,
     [string]$Version = '',
-    [string]$FreeTypePrefix = $env:KEPHAL_FREETYPE_PREFIX
+    [string]$FreeTypePrefix = $env:KEPHAL_FREETYPE_PREFIX,
+    [string]$HarfBuzzPrefix = $(if ($env:KEPHAL_HARFBUZZ_PREFIX) { $env:KEPHAL_HARFBUZZ_PREFIX } elseif ($env:ZUI_WINDOWS_HARFBUZZ) { $env:ZUI_WINDOWS_HARFBUZZ } else { $env:ZUI_HARFBUZZ })
 )
 
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+. (Join-Path $PSScriptRoot 'pe-deps.ps1')
 $zig = if ($env:ZIG) { $env:ZIG } else { 'zig' }
 $packageRoot = $null
 
@@ -46,6 +48,7 @@ try {
 
     # 1. Build pure-Zig Vulkan GUI + runtime DLLs
     $guiArgs = @{ FreeTypePrefix = $FreeTypePrefix; OutputDirectory = $stage; GuiOnly = $true }
+    if ($HarfBuzzPrefix) { $guiArgs.HarfBuzzPrefix = $HarfBuzzPrefix }
     if ($Dev) { $guiArgs.Dev = $true }
     & (Join-Path $source 'scripts\build-gui-windows.ps1') @guiArgs
 
@@ -169,6 +172,9 @@ try {
         Copy-Item -LiteralPath (Join-Path $source 'docs\acceptance.md') -Destination $docs -Force
     }
 
+    # 4.5. Verify every staged executable and DLL has all non-OS runtime DLLs bundled and loadable
+    Assert-KephalBundleDlls -BundleDirectory $stage -VerifyLoad
+
     # 5. Build pure-Zig self-extracting Windows Setup stub + packer
     # Both variants can have identical sizes and timestamps. A shared install
     # path lets an incremental build reuse the GUI binary as the CLI packer.
@@ -193,6 +199,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $freshSetup -PathType Leaf)) {
         throw 'packing single-file Windows installer failed'
     }
+    Assert-KephalBundleDlls -FilePath $freshSetup
     Copy-Item -LiteralPath $freshSetup -Destination $setupOut -Force
 
     if ($KeepZip) {

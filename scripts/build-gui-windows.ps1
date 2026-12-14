@@ -8,6 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $root 'packaging\windows\pe-deps.ps1')
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root 'bin' }
 if (-not $FreeTypePrefix) {
     $pkg = Get-Command pkg-config -ErrorAction SilentlyContinue
@@ -31,12 +32,20 @@ try {
     if ($hbPrefix) { $argsForZig += "-Dharfbuzz-prefix=$hbPrefix" }
     if ($env:KEPHAL_VERSION) { $argsForZig += "-Dversion=$($env:KEPHAL_VERSION -replace '^[vV]', '')" }
     $importLib = Join-Path $prefix 'lib/libfreetype.dll.a'
+    $hbImport = $null
     if (-not $staticFreeType -and (Test-Path -LiteralPath $importLib -PathType Leaf)) {
         $argsForZig += "-Dfreetype-import-lib=$importLib"
-        # MSYS2's static archive also needs Graphite2 and Uniscribe. When both
-        # libraries share a prefix, the PE dependency walk below ships their DLLs.
-        $hbImport = Join-Path $prefix 'lib/libharfbuzz.dll.a'
-        if ((-not $hbPrefix -or $hbPrefix -eq $prefix) -and (Test-Path -LiteralPath $hbImport -PathType Leaf)) {
+    }
+    # MSYS2's static HarfBuzz archive also needs Graphite2, GLib, and Uniscribe.
+    # Use the HarfBuzz import library when sharing a prefix (MSYS2) or when a
+    # separate HarfBuzz prefix only provides a dynamic import library; the PE
+    # dependency walk below bundles and verifies every transitive DLL.
+    $hbRoot = if ($hbPrefix) { $hbPrefix } else { $prefix }
+    $hbStatic = Join-Path $hbRoot 'lib/libharfbuzz.a'
+    $hbCandidateImport = Join-Path $hbRoot 'lib/libharfbuzz.dll.a'
+    if (Test-Path -LiteralPath $hbCandidateImport -PathType Leaf) {
+        if (-not $hbPrefix -or $hbPrefix -eq $prefix -or -not (Test-Path -LiteralPath $hbStatic -PathType Leaf)) {
+            $hbImport = $hbCandidateImport
             $argsForZig += "-Dharfbuzz-import-lib=$hbImport"
         }
     }
@@ -59,50 +68,31 @@ if ((Resolve-Path -LiteralPath $ghosttyLib).Path -ne $destGhostty) {
     Copy-Item -LiteralPath $ghosttyLib -Destination $destGhostty -Force
 }
 
-# Walk the PE import table so a prefix with shared zlib, PNG or Brotli ships
-# the matching runtime libraries alongside FreeType.
+# Walk the full PE import closure of the built GUI and its bundled runtime DLLs
+# so every transitive non-OS DLL (FreeType, HarfBuzz, GLib, Graphite2, Brotli,
+# libpng, zlib, bzip2, libgcc, libstdc++, libwinpthread, etc.) is shipped and
+# missing dependencies fail the build immediately instead of at user install time.
 $prefixBin = Join-Path $prefix 'bin'
 if (-not $staticFreeType -and (Test-Path -LiteralPath $importLib -PathType Leaf) -and
     -not (Test-Path -LiteralPath $prefixBin -PathType Container)) {
     throw "FreeType import library found, but its runtime DLL directory is missing: $prefixBin"
 }
+$dllSearchDirs = [Collections.Generic.List[string]]::new()
 if (Test-Path -LiteralPath $prefixBin -PathType Container) {
-    $dump = Get-Command objdump,llvm-objdump -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $dump) { throw 'Install objdump or llvm-objdump to resolve GUI runtime DLLs.' }
-    $images = [Collections.Generic.Queue[string]]::new()
-    $images.Enqueue((Join-Path $destination $guiExe))
-    $seen = @{}
-    $freeType = Join-Path $prefixBin 'libfreetype.dll'
-    if (-not $staticFreeType -and (Test-Path -LiteralPath $freeType -PathType Leaf)) {
-        $destFreeType = Join-Path $destination 'libfreetype.dll'
-        if (-not ($Dev -and (Test-Path -LiteralPath $destFreeType -PathType Leaf))) {
-            Copy-Item -LiteralPath $freeType -Destination $destination -Force
-        }
-        $seen['libfreetype.dll'] = $true
-        $images.Enqueue($freeType)
+    $dllSearchDirs.Add($prefixBin)
+}
+if ($hbPrefix) {
+    $hbBin = Join-Path $hbPrefix 'bin'
+    if ($hbImport -and -not (Test-Path -LiteralPath $hbBin -PathType Container)) {
+        throw "HarfBuzz import library found, but its runtime DLL directory is missing: $hbBin"
     }
-    while ($images.Count -gt 0) {
-        $image = $images.Dequeue()
-        $headers = & $dump -p $image
-        if ($LASTEXITCODE -ne 0) { throw "Cannot read PE imports for $image" }
-        foreach ($line in $headers) {
-            if ($line -notmatch 'DLL Name:\s*([^\\/:\s]+\.dll)\s*$') { continue }
-            $name = $Matches[1]
-            $source = Join-Path $prefixBin $name
-            if ($seen[$name]) { continue }
-            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-                if ($name -match 'freetype|harfbuzz') { throw "Required GUI dependency missing: $source" }
-                continue
-            }
-            $seen[$name] = $true
-            $destDll = Join-Path $destination $name
-            if (-not ($Dev -and (Test-Path -LiteralPath $destDll -PathType Leaf))) {
-                Copy-Item -LiteralPath $source -Destination $destination -Force
-            }
-            $images.Enqueue($source)
-        }
+    if (Test-Path -LiteralPath $hbBin -PathType Container) {
+        $dllSearchDirs.Add($hbBin)
     }
 }
+$rootImages = [Collections.Generic.List[string]]::new()
+$rootImages.Add((Join-Path $destination $guiExe))
+$rootImages.Add($destGhostty)
 if (-not $GuiOnly) {
     Push-Location (Join-Path $root 'daemon')
     try {
@@ -111,6 +101,13 @@ if (-not $GuiOnly) {
         if ($env:KEPHAL_VERSION) { $daemonArgs += "-Dversion=$($env:KEPHAL_VERSION -replace '^[vV]', '')" }
         & $zig @daemonArgs
         if ($LASTEXITCODE -ne 0) { throw 'Zig launcher and daemon build failed.' }
-        Copy-Item -LiteralPath "zig-out/bin/$launcherExe" -Destination $destination -Force
+        $destLauncher = Join-Path $destination $launcherExe
+        Copy-Item -LiteralPath "zig-out/bin/$launcherExe" -Destination $destLauncher -Force
+        $rootImages.Add($destLauncher)
     } finally { Pop-Location }
 }
+Resolve-KephalPeDependencies `
+    -RootImages $rootImages.ToArray() `
+    -Destination $destination `
+    -SearchDirectories $dllSearchDirs.ToArray() `
+    -SkipExisting:$Dev

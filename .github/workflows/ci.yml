@@ -347,8 +347,12 @@ jobs:
             -VulkanInclude "$mingw\include" `
             -GuiOnly
           if ($LASTEXITCODE -ne 0) { throw "Windows GUI build failed" }
-          Test-Path -LiteralPath "bin\kephal-gui.exe"
-          if (-not (Test-Path -LiteralPath "bin\ghostty-vt.dll")) { throw "ghostty-vt.dll is missing beside kephal-gui.exe" }
+          if (-not (Test-Path -LiteralPath "bin\kephal-gui.exe" -PathType Leaf)) { throw "kephal-gui.exe is missing" }
+          if (-not (Test-Path -LiteralPath "bin\ghostty-vt.dll" -PathType Leaf)) { throw "ghostty-vt.dll is missing beside kephal-gui.exe" }
+          Write-Host "Bundled Windows GUI DLLs:"
+          Get-ChildItem -LiteralPath "bin" -Filter "*.dll" -File | Sort-Object Name | ForEach-Object { Write-Host "  - $($_.Name)" }
+          & pwsh -File packaging/windows/pe-deps.ps1 -VerifyDirectory bin -VerifyLoad
+          if ($LASTEXITCODE -ne 0) { throw "Windows GUI DLL verification failed" }
 
   protocol-contract:
     name: Protocol Golden Fixture Contract (Pure Zig)
