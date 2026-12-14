@@ -392,7 +392,7 @@ pub fn build(b: *std.Build) void {
     // ── Native GUI executables (release + isolated dev) ─────────────────────
     if (os_tag == .macos) app_mod.addRPathSpecial("@executable_path");
     if (os_tag == .linux) app_mod.addRPathSpecial("$ORIGIN");
-    const version = b.option([]const u8, "version", "Application version for the Windows version resource") orelse "0.2.0-zig";
+    const version = b.option([]const u8, "version", "Application version for the Windows version resource") orelse "0.2.0";
     addWindowsResource(b, app_mod, version, "Kephal", "kephal-gui.exe");
 
     const exe = b.addExecutable(.{ .name = "kephal-gui", .root_module = app_mod });

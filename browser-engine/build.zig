@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     engine_mod.addImport("shared", shared_mod);
-    const version = b.option([]const u8, "version", "Application version for the Windows version resource") orelse "0.2.0-zig";
+    const version = b.option([]const u8, "version", "Application version for the Windows version resource") orelse "0.2.0";
     addWindowsResource(b, engine_mod, version, "Kephal Browser Engine", "kephal-browser-engine.exe");
     if (os_tag == .windows) {
         for ([_][]const u8{ "kernel32", "user32", "winmm", "ws2_32" }) |lib| {

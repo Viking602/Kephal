@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
     const zstd_lib = tp_dep.artifact("kephal_zstd");
     const qr_lib = tp_dep.artifact("kephal_qrcodegen");
 
-    const version = b.option([]const u8, "version", "Application version stamped into the binary") orelse "0.2.0-zig";
+    const version = b.option([]const u8, "version", "Application version stamped into the binary") orelse "0.2.0";
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
     const deps: ModuleDeps = .{

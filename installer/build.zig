@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     mod.linkLibrary(zstd_lib);
-    const version = b.option([]const u8, "version", "Application version for the Windows version resource") orelse "0.2.0-zig";
+    const version = b.option([]const u8, "version", "Application version for the Windows version resource") orelse "0.2.0";
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
     options.addOption(bool, "dev", b.option(bool, "dev", "Install Kephal Dev separately") orelse false);

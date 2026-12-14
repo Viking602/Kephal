@@ -155,7 +155,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Keep the sentinel type so `free` releases the same length that was allocated.
     const self_exe: [:0]u8 = std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), a) catch
-        try a.dupeSentinel(u8, if (raw_args.len > 0) raw_args[0] else "kephal-zig", 0);
+        try a.dupeSentinel(u8, if (raw_args.len > 0) raw_args[0] else "kephal", 0);
     defer a.free(self_exe);
 
     // Strip macOS Finder `-psn_*` argument just like Go `stripLaunchArgs`

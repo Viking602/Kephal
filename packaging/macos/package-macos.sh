@@ -111,16 +111,10 @@ fi
 
 if [[ "$DEV_MODE" -eq 1 ]]; then
   BIN_NAME="kephal-dev"
-  DISPLAY_NAME="Kephal Zig Dev"
+  DISPLAY_NAME="Kephal Dev"
   DMG_PREFIX="Kephal-Dev"
   BUNDLE_ID="dev.kephal.desktop.dev"
   DAEMON_FLAGS=(-Ddev=true)
-elif [[ "$SHARED_PREVIEW" -eq 1 ]]; then
-  BIN_NAME="kephal"
-  DISPLAY_NAME="Kephal Zig"
-  DMG_PREFIX="Kephal-Zig"
-  BUNDLE_ID="dev.kephal.desktop.zig"
-  DAEMON_FLAGS=()
 else
   BIN_NAME="kephal"
   DISPLAY_NAME="Kephal"
