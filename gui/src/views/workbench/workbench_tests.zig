@@ -3037,6 +3037,37 @@ test "RTX 5070 live reasoning merges full notes and stays expanded between indep
     try strings("run", (try f.one()).cancel_run.RunID);
 }
 
+test "Codex completed reasoning items stay live in the top reasoning header without a duplicate bottom status row" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    f.state.auto_fold = false;
+    f.store.connected = true;
+    f.t.ctx.scheduler.reduce_motion = true;
+    const codex_rows = [_]b.p.Entry{
+        .{ .ID = "r1", .Seq = 1, .RunID = "run", .Kind = "reasoning", .Status = "completed", .StartedAt = "2026-04-12T10:00:00Z", .EndedAt = "2026-04-12T10:00:01Z", .Text = "**Restructuring the report**" },
+        .{ .ID = "r2", .Seq = 2, .RunID = "run", .Kind = "reasoning", .Status = "completed", .StartedAt = "2026-04-12T10:00:01Z", .EndedAt = "2026-04-12T10:00:02Z", .Text = "**我正在重构报表项目标题**" },
+        .{ .ID = "r3", .Seq = 3, .RunID = "run", .Kind = "reasoning", .Status = "completed", .StartedAt = "2026-04-12T10:00:02Z", .EndedAt = "2026-04-12T10:00:02Z", .Text = "**核实报表数据源和口径**" },
+    };
+    try f.apply(&codex_rows, true, &.{});
+    try f.start();
+    const notes_key = b.chat.entryKey("t", codex_rows[0]);
+    const now = b.keyId(b.id("trace.now"), "run");
+    const head = try f.region(notes_key);
+    try expectShapedLabel(&f, head, "思考中 · 3 段", .{ .px = 12, .weight = b.weight(540), .tnum = true });
+    try eq(head.y + 1, (try f.region(b.id("trace.stop"))).y);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(now));
+
+    // Once the next step (e.g. a tool call) starts, the reasoning header settles to its duration.
+    const with_tool = codex_rows ++ [_]b.p.Entry{
+        .{ .ID = "t1", .Seq = 4, .RunID = "run", .Kind = "tool", .Title = "read_file", .Status = "running", .StartedAt = "2026-04-12T10:00:03Z", .Text = "{\"Path\":\"a.zig\"}" },
+    };
+    try f.apply(&with_tool, true, &.{});
+    try f.t.frame();
+    const settled_head = try f.region(notes_key);
+    try expectShapedLabel(&f, settled_head, "思考了 2 秒 · 3 段", .{ .px = 12, .weight = b.weight(540), .tnum = true });
+}
+
 test "RTX 5070 settled receipt reveals default-open reasoning and separate tool segments above a single final reply" {
     var f = try Fixture.init();
     defer f.deinit();

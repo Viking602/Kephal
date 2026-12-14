@@ -1099,7 +1099,18 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
         if (body.len > 0) {
             const tail = &body[body.len - 1];
             const last = entries[tail.end - 1];
-            tail.live = tail.kind == .tools or ((tail.kind == .reasoning or b.same(last.Kind, "assistant")) and Status.from(last, true) == .running and timestamp(last.EndedAt) == null);
+            const waiting_elsewhere = f.s.needs_reconcile or
+                (f.run != null and b.same(f.run.?.State, "needs_reconcile")) or
+                s.approvals.items.len > 0 or
+                s.live_agents.running > 0 or
+                s.latest_tool != null;
+            // Codex completes each reasoning summary item (`Status = "completed"`,
+            // `EndedAt != ""`) while the turn is still thinking. Keep the tail
+            // reasoning header live so "思考中" and [Esc] 中断 stay at the top
+            // instead of spawning a duplicate standalone status row below it.
+            tail.live = tail.kind == .tools or
+                (tail.kind == .reasoning and (!waiting_elsewhere or (Status.from(last, true) == .running and timestamp(last.EndedAt) == null))) or
+                (b.same(last.Kind, "assistant") and Status.from(last, true) == .running and timestamp(last.EndedAt) == null);
             if (tail.live and tail.kind != .tools) s.markdown.streaming_key = tail.key;
             const collapsed = s.live_collapsed.contains(header.key);
             tail.activity_footer = !collapsed and tail.kind == .entry and b.same(last.Kind, "assistant") and
