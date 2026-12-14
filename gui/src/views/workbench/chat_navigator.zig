@@ -172,7 +172,7 @@ pub fn advance(f: *b.Frame) void {
 
 fn railRect(r: b.R, top: f32, n: usize, max_scroll: f64) ?b.R {
     const available = r.h - top - 24;
-    if (r.w < 260 or available < 96 or (n < 2 and max_scroll <= 60) or (n == 0 and max_scroll <= 120)) return null;
+    if (n == 0 or r.w < 260 or available < 96 or (n < 2 and max_scroll <= 60)) return null;
     const budget = @min(available, @max(120, available * 0.68));
     const h = if (n < 2) @min(budget, std.math.clamp(available * 0.36, 72, 148)) else @min(budget, b.num(n - 1) * 8.5 + 16);
     const narrow = r.w < 840;
@@ -293,14 +293,6 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     try c.region(rail_id, rail, true, .pointer);
 
     const rail_hovered = rail.contains(c.pointer) and c.layout.focus_trap == null;
-    if (markers.len == 0) {
-        const track = rect(rail.x + 2, rail.y + 8, 2, rail.h - 16);
-        try c.box(track, 1, b.ui.theme.withAlpha(c.palette.text_subtle, if (rail_hovered) 0.36 else 0.2));
-        const fraction: f32 = @floatCast(s.list.scroll_y / @max(1, s.list.maxScroll()));
-        const ratio: f32 = @floatCast(s.list.viewport_h / @max(1, s.list.maxScroll() + s.list.viewport_h));
-        const thumb_h = @max(10, track.h * std.math.clamp(ratio, 0.12, 1));
-        try c.box(rect(track.x, track.y + (track.h - thumb_h) * fraction, 2, thumb_h), 1, if (nav.dragging) c.palette.accent else b.ui.theme.withAlpha(if (rail_hovered) c.palette.text else c.palette.text_muted, if (rail_hovered) 0.78 else 0.55));
-    }
     for (c.events.items) |ev| {
         if (ev.input == .key and ev.input.key.mods.primary() and ev.input.key.mods.alt and markers.len > 0) {
             if (ev.input.key.code == .up or ev.input.key.code == .down) {
@@ -334,9 +326,6 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
             s.list.scrollTo(frac * s.list.maxScroll());
             s.list.following_bottom = frac >= 0.995;
             c.requestFrame();
-        } else if (markers.len == 0) {
-            s.list.scrollTo(frac * s.list.maxScroll());
-            s.list.following_bottom = frac >= 0.995;
         } else {
             const chosen = markers[nearestMarkerIndex(rail, y, markers.len)];
             jumpTo(f, chosen);
@@ -398,7 +387,7 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
 test "navigator left rail, sparse thresholds and slot pitch" {
     try std.testing.expect(railRect(rect(0, 0, 259, 300), 0, 4, 200) == null);
     try std.testing.expect(railRect(rect(0, 0, 840, 300), 0, 0, 120) == null);
-    try std.testing.expectEqual(@as(f32, 24), railRect(rect(0, 0, 840, 300), 0, 0, 121).?.w);
+    try std.testing.expect(railRect(rect(0, 0, 840, 300), 0, 0, 500) == null);
     try std.testing.expectEqual(@as(f32, 4), railRect(rect(0, 0, 839, 300), 0, 1, 61).?.x);
     try std.testing.expectEqual(@as(f32, 33), railRect(rect(0, 0, 840, 300), 0, 3, 0).?.h);
 }

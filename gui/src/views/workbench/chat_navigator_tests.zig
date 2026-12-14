@@ -156,3 +156,29 @@ test "navigator arrival highlight stays inside the user bubble and moves no text
     defer a.free(err_extras);
     try expect(err_extras.len > 0);
 }
+
+test "navigator hides the left rail when a paginated tail page has no user markers" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const projs = [_]b.p.Project{.{ .ID = "p1", .Name = "Kephal" }};
+    const ths = [_]b.p.Thread{.{ .ID = "t1", .ProjectID = "p1", .Title = "Long tail", .Runtime = "codex" }};
+    var rows: [30]b.p.Entry = undefined;
+    for (&rows, 0..) |*e, i| {
+        e.* = .{
+            .ID = "",
+            .Seq = @intCast(i + 100),
+            .RunID = "r1",
+            .Kind = "assistant",
+            .Title = "Codex",
+            .Text = "A long paragraph of output in a paginated tail window that exceeds one viewport height so maxScroll is well above 120 DIP.",
+        };
+    }
+    try f.applyData(.{ .Projects = &projs, .Threads = &ths, .Timeline = &rows, .HasOlder = true });
+    try f.start();
+    try f.t.frame();
+    try expect(f.state.timeline.list.maxScroll() > 120);
+    try expect(f.markers().len == 0);
+    for (f.t.ctx.layout.regions.items) |rg| {
+        try expect(rg.id != b.id("chat.nav.rail"));
+    }
+}
