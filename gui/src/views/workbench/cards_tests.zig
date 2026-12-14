@@ -271,6 +271,59 @@ test "Pi and Codex tool rows read their target from the stored entry text" {
     try strings("zig build test", (try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = "Shell · zig build test", .Text = "All 3 tests passed." })).target);
 }
 
+test "POSIX shell previews skip Codex umask/set/export/cd/date preambles and preserve standalone commands" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Real Codex zsh wrapper: umask + set -o pipefail + multiple exports + heredoc python command.
+    const uv_cmd =
+        \\Shell · /bin/zsh -lc "umask 077; set -o pipefail; export XLS=/tmp/a.xlsx; export D=\"/tmp/out dir\"; export W=\"/tmp/w\"; uv run --project scripts --no-sync python -B - <<'IPCHECK'
+        \\print('ok')
+        \\IPCHECK"
+    ;
+    const uv = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = uv_cmd });
+    try eq(tools.ToolCategory.shell, uv.category);
+    try strings("zsh", uv.tool_name);
+    try strings("uv run --project scripts --no-sync python -B - <<'IPCHECK'", uv.target);
+
+    // Codex preamble ending in date + sed read command classifies as a file read.
+    const sed_cmd =
+        \\Shell · /bin/zsh -lc "umask 077; set -o pipefail; export W=\"/tmp/w\"; date; sed -n '5,13p' src/app/repo.go"
+    ;
+    const read = try tools.classifyIn(alloc, .{ .Kind = "tool", .Title = sed_cmd });
+    try eq(tools.ToolCategory.read, read.category);
+    try strings("src/app/repo.go", read.target);
+
+    // Chained with `&&` instead of `;`.
+    const chained = try tools.classifyIn(alloc, .{
+        .Kind = "tool",
+        .Title = "Shell · /bin/bash -lc 'umask 077 && set -euo pipefail && cd /repo && rg -n \"needle\" src'",
+    });
+    try eq(tools.ToolCategory.search, chained.category);
+    try strings("needle", chained.target);
+
+    // Plain POSIX assignment line skipped, while inline `FOO=1 cmd` is preserved.
+    const assign_skip = try tools.classifyIn(alloc, .{
+        .Kind = "tool",
+        .Title = "Shell · /bin/sh -c 'XLS=/tmp/a.xlsx\npython3 check.py'",
+    });
+    try strings("python3 check.py", assign_skip.target);
+
+    const inline_env = try tools.classifyIn(alloc, .{
+        .Kind = "tool",
+        .Title = "Shell · /bin/sh -c 'umask 077; FOO=1 pytest -q'",
+    });
+    try strings("FOO=1 pytest -q", inline_env.target);
+
+    // A standalone `umask 077` with no following command is kept verbatim.
+    const solo = try tools.classifyIn(alloc, .{
+        .Kind = "tool",
+        .Title = "Shell · /bin/zsh -lc 'umask 077'",
+    });
+    try strings("umask 077", solo.target);
+}
+
 test "plan wire and markdown formats retain order, terminal states, nested wrappers and invalid input" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

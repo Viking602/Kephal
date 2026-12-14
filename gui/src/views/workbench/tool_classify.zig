@@ -379,9 +379,15 @@ fn unquoteScript(a: A, raw: []const u8) ![]const u8 {
 fn statement(rest: *[]const u8, separator: u8) []const u8 {
     const src = rest.*;
     var quote: u8 = 0;
-    for (src, 0..) |ch, i| {
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        const ch = src[i];
         if (quote != 0) {
-            if (ch == quote) quote = 0;
+            if (quote == '"' and ch == '\\' and i + 1 < src.len) {
+                i += 1;
+            } else if (ch == quote) {
+                quote = 0;
+            }
         } else if (ch == '"' or ch == '\'') {
             quote = ch;
         } else if (ch == separator or ch == '\n') {
@@ -391,6 +397,106 @@ fn statement(rest: *[]const u8, separator: u8) []const u8 {
     }
     rest.* = "";
     return trim(src);
+}
+
+fn isPosixIdentStart(ch: u8) bool {
+    return std.ascii.isAlphabetic(ch) or ch == '_';
+}
+
+fn isPosixIdentChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+/// True when `line` is solely a POSIX variable assignment (`NAME=VALUE`) with no
+/// trailing command on the same statement (so `FOO=1 pytest` is NOT skipped).
+fn isPosixAssignmentOnly(line: []const u8) bool {
+    if (line.len < 2 or !isPosixIdentStart(line[0])) return false;
+    var i: usize = 1;
+    while (i < line.len and isPosixIdentChar(line[i])) : (i += 1) {}
+    if (i >= line.len or line[i] != '=') return false;
+    i += 1;
+    var quote: u8 = 0;
+    var parens: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const ch = line[i];
+        if (quote != 0) {
+            if (quote == '"' and ch == '\\' and i + 1 < line.len) {
+                i += 1;
+            } else if (ch == quote) {
+                quote = 0;
+            }
+        } else if (ch == '\\' and i + 1 < line.len) {
+            i += 1;
+        } else if (ch == '\'' or ch == '"') {
+            quote = ch;
+        } else if (ch == '(') {
+            parens += 1;
+        } else if (ch == ')' and parens > 0) {
+            parens -= 1;
+        } else if (parens == 0 and (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn startsWithWord(line: []const u8, word: []const u8) bool {
+    if (!std.ascii.startsWithIgnoreCase(line, word)) return false;
+    return line.len == word.len or line[word.len] == ' ' or line[word.len] == '\t';
+}
+
+/// Non-substantive shell setup / preamble statement that should be skipped in
+/// previews whenever a real command follows it.
+fn isShellSetup(line: []const u8) bool {
+    if (line.len == 0) return true;
+    if (line[0] == '#') return true;
+    // Windows / PowerShell preamble
+    if (std.ascii.startsWithIgnoreCase(line, "[Console]::OutputEncoding") or
+        std.ascii.startsWithIgnoreCase(line, "[Console]::InputEncoding") or
+        std.ascii.startsWithIgnoreCase(line, "chcp 65001") or
+        std.ascii.startsWithIgnoreCase(line, "Get-Date -Format ") or
+        std.ascii.startsWithIgnoreCase(line, "Push-Location ") or
+        std.ascii.startsWithIgnoreCase(line, "Set-Location ")) return true;
+    // POSIX / Bash / Zsh preamble (e.g. Codex `umask 077; set -o pipefail; export ...; cd ...; date; <cmd>`)
+    if (startsWithWord(line, "umask") or
+        startsWithWord(line, "export") or
+        startsWithWord(line, "unset") or
+        startsWithWord(line, "readonly") or
+        startsWithWord(line, "typeset") or
+        startsWithWord(line, "declare") or
+        startsWithWord(line, "local") or
+        startsWithWord(line, "setopt") or
+        startsWithWord(line, "unsetopt") or
+        startsWithWord(line, "shopt") or
+        startsWithWord(line, "cd") or
+        startsWithWord(line, "pushd") or
+        startsWithWord(line, "popd") or
+        startsWithWord(line, "date")) return true;
+    if (std.mem.startsWith(u8, line, "set -") or std.mem.startsWith(u8, line, "set +")) return true;
+    if (isPosixAssignmentOnly(line)) return true;
+    return false;
+}
+
+/// Split `head && tail` at the first unquoted `&&` so leading setup chains like
+/// `umask 077 && set -e && cd /repo && rg foo` skip to the real command.
+fn splitAndPrefix(line: []const u8) ?struct { head: []const u8, tail: []const u8 } {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i + 1 < line.len) : (i += 1) {
+        const ch = line[i];
+        if (quote != 0) {
+            if (quote == '"' and ch == '\\' and i + 1 < line.len) {
+                i += 1;
+            } else if (ch == quote) {
+                quote = 0;
+            }
+        } else if (ch == '\'' or ch == '"') {
+            quote = ch;
+        } else if (ch == '&' and line[i + 1] == '&') {
+            return .{ .head = trim(line[0..i]), .tail = trim(line[i + 2 ..]) };
+        }
+    }
+    return null;
 }
 
 fn commandPreview(script: []const u8) []const u8 {
@@ -407,10 +513,11 @@ fn commandPreview(script: []const u8) []const u8 {
         }
         var line = statement(&rest, ';');
         if (line.len == 0) continue;
-        if (rest.len > 0 and (line[0] == '#' or std.ascii.startsWithIgnoreCase(line, "[Console]::OutputEncoding") or
-            std.ascii.startsWithIgnoreCase(line, "[Console]::InputEncoding") or std.ascii.startsWithIgnoreCase(line, "chcp 65001") or
-            std.ascii.startsWithIgnoreCase(line, "Get-Date -Format ") or
-            std.ascii.startsWithIgnoreCase(line, "Push-Location ") or std.ascii.startsWithIgnoreCase(line, "Set-Location "))) continue;
+        while (splitAndPrefix(line)) |pair| {
+            if (pair.tail.len == 0 or !isShellSetup(pair.head)) break;
+            line = pair.tail;
+        }
+        if (rest.len > 0 and isShellSetup(line)) continue;
         if (line[0] == '$') {
             if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
                 const key = trim(line[1..eq]);
@@ -506,6 +613,7 @@ fn bareCommand(title: []const u8) bool {
     const exe = executableName(word);
     return shellOperation(exe) != .shell or oneOf(exe, &.{
         "powershell",      "pwsh",        "cmd",      "bash",        "sh",         "zsh",          "fish",     "git",     "zig", "python", "python3", "node", "npm", "tar",
+        "umask",           "set",         "export",   "cd",          "uv",
         "get-ciminstance", "get-process", "get-item", "get-command", "write-host", "write-output", "add-type", "foreach",
     });
 }
