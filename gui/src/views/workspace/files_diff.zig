@@ -188,6 +188,8 @@ pub const State = struct {
     markdown_preview: bool = false,
     md_cache: md_preview.Cache,
     md_scroll: f32 = 0,
+    md_content_h: f32 = 0,
+    md_content_w: f32 = 0,
     pending_open_path: ?[]u8 = null,
     /// Optional raw encoded image bytes supplied by host for image preview.
     image_bytes: []const u8 = "",
@@ -270,6 +272,8 @@ pub const State = struct {
         self.language = rich.syntax.normalizeLanguage(name);
         self.markdown_preview = !file.Binary and isMarkdownPath(name);
         self.md_scroll = 0;
+        self.md_content_h = 0;
+        self.md_content_w = 0;
         self.horizontal = 0;
         self.states.clearRetainingCapacity();
     }
@@ -546,13 +550,14 @@ fn requestSave(s: *State, sink: Sink) void {
 }
 fn clipboard(c: *C, e: *Editor, k: w.Key) !bool {
     if (k == .v) {
-        const bytes = if (c.clipboard) |cb| try cb.read(cb.context, c.a) else if (c.window) |win| try win.clipboardRead(c.a) else return false;
+        const bytes = (if (c.clipboard) |cb| cb.read(cb.context, c.a) else if (c.window) |win| win.clipboardRead(c.a) else return false) catch return false;
         defer c.a.free(bytes);
+        if (bytes.len == 0) return false;
         try e.paste(bytes);
         return true;
     }
     if (!e.hasSelection()) return false;
-    if (c.clipboard) |cb| try cb.write(cb.context, e.selectedText()) else if (c.window) |win| try win.clipboardWrite(e.selectedText()) else return false;
+    (if (c.clipboard) |cb| cb.write(cb.context, e.selectedText()) else if (c.window) |win| win.clipboardWrite(e.selectedText()) else return false) catch return false;
     if (k == .x) try e.deleteForward();
     return k == .x;
 }
@@ -752,19 +757,39 @@ fn paintMarkdownPane(c: *C, r: Rect, s: *State) !void {
     const scope = try Scope.begin(c, r, ids.md_scroll);
     defer scope.end(c);
     try c.region(ids.md_scroll, r, false, .default);
-    for (c.events.items) |ev| if (ev.target == ids.md_scroll and ev.input == .scroll) {
-        s.md_scroll = @max(0, s.md_scroll + ev.input.scroll.dy);
-    };
     const area = r.inset(.{ .top = 20, .right = 24, .bottom = 36, .left = 24 });
     const doc = try s.md_cache.ensure(s.editor.text());
     if (doc.blocks.len == 0) {
+        s.md_scroll = 0;
+        s.md_content_h = 0;
+        s.md_content_w = area.w;
         try c.label(rect(area.x, area.y, area.w, 20), tr(s.ui_language, "Empty document", "空文档"), 12.5, p.text_subtle, false);
         return;
     }
-    const content_h = try md_preview.paintDocumentWithDiagrams(c, area, doc, area.y - s.md_scroll, s.ui_language, s.diagrams);
+    var scroll_delta: f32 = 0;
+    for (c.events.items) |ev| if (ev.target == ids.md_scroll and ev.input == .scroll) {
+        scroll_delta += ev.input.scroll.dy;
+    };
+    if (s.md_content_h > 0 and @abs(s.md_content_w - area.w) < 0.5) {
+        const known_max = @max(0, s.md_content_h - area.h);
+        s.md_scroll = std.math.clamp(s.md_scroll + scroll_delta, 0, known_max);
+    } else {
+        s.md_scroll = @max(0, s.md_scroll + scroll_delta);
+    }
+    const painted_scroll = s.md_scroll;
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+    const content_h = try md_preview.paintDocumentWithDiagrams(c, area, doc, area.y - painted_scroll, s.ui_language, s.diagrams);
     const max_scroll = @max(0, content_h - area.h);
-    if (s.md_scroll > max_scroll) s.md_scroll = max_scroll;
-    if (content_h > area.h and area.h > 0) {
+    s.md_content_h = content_h;
+    s.md_content_w = area.w;
+    if (s.md_scroll > max_scroll) {
+        const dy = (painted_scroll - max_scroll) * c.scale;
+        if (@abs(dy) > 0.01) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, 1);
+        s.md_scroll = max_scroll;
+        c.requestFrame();
+    }
+    if (max_scroll > 0.5 and area.h > 0) {
         const thumb = @min(area.h, @max(20, area.h * area.h / content_h));
         const top = (s.md_scroll / max_scroll) * (area.h - thumb);
         try c.box(rect(r.right() - 4, area.y + top, 3, thumb), 1.5, ui.theme.withAlpha(p.text_subtle, 0.5));
