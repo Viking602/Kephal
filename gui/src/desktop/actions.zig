@@ -110,13 +110,21 @@ fn favorite(d: *D, m: wb.Model, enabled: ?bool) !void {
     }
     d.changed();
 }
+fn activeProject(d: *D) ?p.Project {
+    const snap = (d.store.snapshot orelse return null).value;
+    for (snap.Projects orelse &.{}) |project| {
+        if (same(project.ID, d.store.active_project)) return project;
+    }
+    return null;
+}
+
 fn workspaceRoot(d: *D) !Str {
     const snap = (d.store.snapshot orelse return error.NoActiveProject).value;
     for (snap.Threads orelse &.{}) |thread| {
         if (same(thread.ID, d.store.active_thread) and thread.Worktree.len != 0) return thread.Worktree;
     }
-    for (snap.Projects orelse &.{}) |project| {
-        if (same(project.ID, d.store.active_project) and project.Path.len != 0) return project.Path;
+    if (activeProject(d)) |project| {
+        if (project.Path.len != 0) return project.Path;
     }
     return error.NoActiveProject;
 }
@@ -161,14 +169,39 @@ fn answerFilePicker(d: *D, v: root.workspace.BrowserFilePickerReply) !void {
     try d.rpc("browser.file_picker", .{ .tab_id = v.tab_id, .id = v.picker_id, .paths = paths.items });
 }
 
-fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
-    if (wb.markdown_view.fileTarget(url) == null) {
-        if (mode == .reveal) return error.InvalidFilePath;
-        return platform.openUrl(d.a, url);
+fn resolveWorkspaceDiskPath(a: std.mem.Allocator, root_dir: Str, folders: []const p.WorkspaceFolder, path: Str) !Str {
+    if (std.fs.path.isAbsolute(path) or root_dir.len == 0) return path;
+    for (folders) |folder| {
+        if (folder.Alias.len == 0 or folder.Path.len == 0) continue;
+        if (path.len > folder.Alias.len + 1 and
+            std.mem.startsWith(u8, path, folder.Alias) and
+            path[folder.Alias.len] == '/')
+        {
+            return std.fs.path.resolveAlloc(a, &.{ folder.Path, path[folder.Alias.len + 1 ..] });
+        }
     }
-    const path = try wb.markdown_view.workspaceFile(d.c.temp(), try workspaceRoot(d), url);
-    if (mode == .reveal) return workspaceAction(d, .{ .reveal_file = path });
-    if (mode == .external) return workspaceAction(d, .{ .open_external_file = path });
+    return std.fs.path.resolveAlloc(a, &.{ root_dir, path });
+}
+
+fn ensureLocalFileExists(io: std.Io, path: Str) !void {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.FileNotFound,
+        else => return err,
+    };
+}
+
+fn fileUrlFromPath(a: std.mem.Allocator, path: Str) !Str {
+    const norm = try a.dupe(u8, path);
+    for (norm) |*ch| if (ch.* == '\\') {
+        ch.* = '/';
+    };
+    if (norm.len >= 2 and std.ascii.isAlphabetic(norm[0]) and norm[1] == ':') {
+        return std.fmt.allocPrint(a, "file:///{s}", .{norm});
+    }
+    return std.fmt.allocPrint(a, "file://{s}", .{norm});
+}
+
+fn openWorkspaceCitation(d: *D, url: Str, path: Str) !void {
     var first: usize = 0;
     var last: usize = 0;
     if (std.mem.indexOf(u8, url, "#L")) |i| {
@@ -186,6 +219,56 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
     }
     const ticket = try d.submit("file", p.FileParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .Path = path });
     d.citation = .{ .ticket = ticket, .first = first, .last = last };
+}
+
+fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
+    if (wb.markdown_view.fileTarget(url) == null) {
+        if (mode == .reveal) return error.InvalidFilePath;
+        return platform.openUrl(d.a, url);
+    }
+    const temp = d.c.temp();
+    const root_dir = workspaceRoot(d) catch "";
+    const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
+    if (root_dir.len != 0) {
+        if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, url)) |path| {
+            if (mode == .reveal) return workspaceAction(d, .{ .reveal_file = path });
+            if (mode == .external) return workspaceAction(d, .{ .open_external_file = path });
+            return openWorkspaceCitation(d, url, path);
+        } else |err| switch (err) {
+            error.FileOutsideWorkspace => {},
+            else => return err,
+        }
+    }
+    // Outside the active workspace: allow only clean absolute local paths
+    // (relative `..` traversals and UNC/network paths remain rejected).
+    const abs = try wb.markdown_view.externalAbsoluteFile(temp, url);
+    const projects: []const p.Project = if (d.store.snapshot) |snap| (snap.value.Projects orelse &.{}) else &.{};
+    const in_registered_project = (try wb.markdown_view.projectLocalFile(temp, projects, url)) != null;
+    const is_image = wb.markdown_view.isLocalImagePath(abs);
+    switch (mode) {
+        .reveal => {
+            try ensureLocalFileExists(d.io, abs);
+            return platform.revealPath(d.a, abs);
+        },
+        .external => {
+            if (!in_registered_project and !is_image) return error.FileOutsideWorkspace;
+            try ensureLocalFileExists(d.io, abs);
+            return platform.openPath(d.a, abs);
+        },
+        .normal => {
+            if (is_image) {
+                try ensureLocalFileExists(d.io, abs);
+                d.work.lightbox.openImage(abs, std.fs.path.basename(abs));
+                d.c.requestFrame();
+                return;
+            }
+            if (in_registered_project) {
+                try ensureLocalFileExists(d.io, abs);
+                return platform.revealPath(d.a, abs);
+            }
+            return error.FileOutsideWorkspace;
+        },
+    }
 }
 
 pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
@@ -529,10 +612,23 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             }
         },
         .preview_local_web => |path| {
-            const url = if (std.ascii.startsWithIgnoreCase(path, "http://") or std.ascii.startsWithIgnoreCase(path, "https://") or std.ascii.startsWithIgnoreCase(path, "file://"))
+            const temp = d.c.temp();
+            const url = if (std.ascii.startsWithIgnoreCase(path, "http://") or std.ascii.startsWithIgnoreCase(path, "https://"))
                 path
-            else
-                try std.fmt.allocPrint(d.c.temp(), "file://{s}", .{path});
+            else blk: {
+                const root_dir = workspaceRoot(d) catch "";
+                const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
+                const full = if (root_dir.len != 0)
+                    if (wb.markdown_view.workspaceFileWithFolders(temp, root_dir, folders, path)) |rel|
+                        try resolveWorkspaceDiskPath(temp, root_dir, folders, rel)
+                    else |err| switch (err) {
+                        error.FileOutsideWorkspace => try wb.markdown_view.externalAbsoluteFile(temp, path),
+                        else => return err,
+                    }
+                else
+                    try wb.markdown_view.externalAbsoluteFile(temp, path);
+                break :blk try fileUrlFromPath(temp, full);
+            };
             d.pane.tab = .browser;
             pref.WorkspacePage = @backingInt(d.pane.tab);
             if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
@@ -1163,12 +1259,14 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .open_dir => |path| try d.rpc("files", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path }),
         .reveal_file => |path| {
             const root_dir = workspaceRoot(d) catch "";
-            const full = if (std.fs.path.isAbsolute(path) or root_dir.len == 0) path else try std.fs.path.resolveAlloc(d.c.temp(), &.{ root_dir, path });
+            const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
+            const full = try resolveWorkspaceDiskPath(d.c.temp(), root_dir, folders, path);
             try platform.revealPath(d.a, full);
         },
         .open_external_file => |path| {
             const root_dir = workspaceRoot(d) catch "";
-            const full = if (std.fs.path.isAbsolute(path) or root_dir.len == 0) path else try std.fs.path.join(d.c.temp(), &.{ root_dir, path });
+            const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
+            const full = try resolveWorkspaceDiskPath(d.c.temp(), root_dir, folders, path);
             try platform.openPath(d.a, full);
         },
         .open_file_line => |v| {

@@ -148,6 +148,14 @@ pub fn isLocalWebPreviewPath(path: []const u8) bool {
     return false;
 }
 
+pub fn isLocalImagePath(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg" }) |cand| {
+        if (std.ascii.eqlIgnoreCase(ext, cand)) return true;
+    }
+    return false;
+}
+
 pub fn isSafeImageUrl(raw: []const u8) bool {
     const url = std.mem.trim(u8, raw, " \t\r\n");
     if (url.len == 0) return false;
@@ -174,11 +182,7 @@ pub fn isSafeImageUrl(raw: []const u8) bool {
         return true;
     }
     const target = fileTarget(url) orelse return false;
-    const ext = std.fs.path.extension(target);
-    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg" }) |cand| {
-        if (std.ascii.eqlIgnoreCase(ext, cand)) return true;
-    }
-    return false;
+    return isLocalImagePath(target);
 }
 
 pub fn fileTarget(url: []const u8) ?[]const u8 {
@@ -196,12 +200,22 @@ pub fn fileTarget(url: []const u8) ?[]const u8 {
     return path;
 }
 
-/// Chat file links are URLs. Resolve them once in the same worktree for the
-/// preview, editor, system viewer and file manager. The result is relative
-/// to root and uses the forward slashes expected by workspace RPCs.
-pub fn workspaceFile(a: std.mem.Allocator, root: []const u8, url: []const u8) ![]const u8 {
+fn isAbsoluteNormalized(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/') return true;
+    return path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and path[2] == '/';
+}
+
+fn hasParentSegment(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
+}
+
+fn decodeLocalFileUrl(a: std.mem.Allocator, url: []const u8) ![]const u8 {
     const raw = fileTarget(url) orelse return error.InvalidFilePath;
-    if (root.len == 0) return error.NoActiveProject;
     var decoded = std.Uri.percentDecodeInPlace(try a.dupe(u8, raw));
     // Normalize encoded separators before checking containment, including
     // Windows paths pasted into a conversation viewed on a Unix host.
@@ -218,12 +232,92 @@ pub fn workspaceFile(a: std.mem.Allocator, root: []const u8, url: []const u8) ![
     if (std.mem.indexOfAny(u8, decoded, "\x00\r\n") != null or !std.unicode.utf8ValidateSlice(decoded)) return error.InvalidFilePath;
     if (std.mem.startsWith(u8, decoded, "//")) return error.FileOutsideWorkspace;
     if (@import("builtin").os.tag == .windows and std.mem.indexOfScalar(u8, decoded, '"') != null) return error.InvalidFilePath;
+    return decoded;
+}
+
+fn relativeInsideRoot(a: std.mem.Allocator, root: []const u8, decoded: []const u8) !?[]const u8 {
+    if (root.len == 0) return null;
     const path = try std.fs.path.relativeAlloc(a, root, null, root, decoded);
     for (path) |*ch| if (ch.* == '\\') {
         ch.* = '/';
     };
-    if (path.len == 0 or std.fs.path.isAbsolute(path) or b.same(path, "..") or std.mem.startsWith(u8, path, "../")) return error.FileOutsideWorkspace;
-    return path;
+    if (path.len != 0 and !std.fs.path.isAbsolute(path) and !b.same(path, "..") and !std.mem.startsWith(u8, path, "../")) {
+        return path;
+    }
+    // On case-insensitive filesystems (macOS APFS / Windows NTFS), a link may
+    // differ only in letter case from the saved workspace root.
+    const case_insensitive = @import("builtin").os.tag == .macos or @import("builtin").os.tag == .windows;
+    if (case_insensitive and isAbsoluteNormalized(decoded) and !hasParentSegment(decoded)) {
+        const norm_root_buf = try a.dupe(u8, root);
+        for (norm_root_buf) |*ch| if (ch.* == '\\') {
+            ch.* = '/';
+        };
+        const norm_root = std.mem.trimEnd(u8, norm_root_buf, "/");
+        if (norm_root.len > 0 and isAbsoluteNormalized(norm_root) and decoded.len > norm_root.len and
+            std.ascii.eqlIgnoreCase(decoded[0..norm_root.len], norm_root) and decoded[norm_root.len] == '/')
+        {
+            const sub = std.mem.trimStart(u8, decoded[norm_root.len + 1 ..], "/");
+            if (sub.len > 0 and !hasParentSegment(sub)) return try a.dupe(u8, sub);
+        }
+    }
+    return null;
+}
+
+/// Chat file links are URLs. Resolve them once in the same worktree for the
+/// preview, editor, system viewer and file manager. The result is relative
+/// to root and uses the forward slashes expected by workspace RPCs.
+pub fn workspaceFile(a: std.mem.Allocator, root: []const u8, url: []const u8) ![]const u8 {
+    return workspaceFileWithFolders(a, root, &.{}, url);
+}
+
+/// Resolve a chat file link relative to `root`, or map an explicit absolute
+/// path inside any bound multi-folder Workspace directory to `<Alias>/<rel>`.
+pub fn workspaceFileWithFolders(a: std.mem.Allocator, root: []const u8, folders: []const b.p.WorkspaceFolder, url: []const u8) ![]const u8 {
+    const decoded = try decodeLocalFileUrl(a, url);
+    if (root.len == 0) return error.NoActiveProject;
+    if (try relativeInsideRoot(a, root, decoded)) |rel| return rel;
+    if (isAbsoluteNormalized(decoded) and !hasParentSegment(decoded)) {
+        for (folders) |folder| {
+            if (folder.Path.len == 0 or folder.Alias.len == 0) continue;
+            if (try relativeInsideRoot(a, folder.Path, decoded)) |sub| {
+                return try std.fmt.allocPrint(a, "{s}/{s}", .{ folder.Alias, sub });
+            }
+        }
+    }
+    return error.FileOutsideWorkspace;
+}
+
+/// Validate an explicit absolute local path outside the active workspace.
+/// Relative traversals (`..`, `%2e%2e/...`) and UNC/network paths are rejected.
+pub fn externalAbsoluteFile(a: std.mem.Allocator, url: []const u8) ![]const u8 {
+    const decoded = try decodeLocalFileUrl(a, url);
+    if (!isAbsoluteNormalized(decoded) or hasParentSegment(decoded)) return error.FileOutsideWorkspace;
+    if (!std.fs.path.isAbsolute(decoded)) return error.FileOutsideWorkspace;
+    return try std.fs.path.resolveAlloc(a, &.{decoded});
+}
+
+/// Resolve an explicit absolute local file path if it lies inside any
+/// registered Kephal project (or one of its multi-folder Workspace folders).
+pub fn projectLocalFile(a: std.mem.Allocator, projects: []const b.p.Project, url: []const u8) !?[]const u8 {
+    const decoded = decodeLocalFileUrl(a, url) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (!isAbsoluteNormalized(decoded) or hasParentSegment(decoded)) return null;
+    for (projects) |proj| {
+        if (proj.Path.len != 0) {
+            if (try relativeInsideRoot(a, proj.Path, decoded)) |sub| {
+                return try std.fs.path.resolveAlloc(a, &.{ proj.Path, sub });
+            }
+        }
+        for (proj.Folders orelse &.{}) |folder| {
+            if (folder.Path.len == 0) continue;
+            if (try relativeInsideRoot(a, folder.Path, decoded)) |sub| {
+                return try std.fs.path.resolveAlloc(a, &.{ folder.Path, sub });
+            }
+        }
+    }
+    return null;
 }
 
 fn fileLabel(c: *b.C, path: []const u8, label: []const u8) ![]const u8 {
@@ -1263,11 +1357,36 @@ fn inlineImage(f: *b.Frame, key: u64, doc: *const md.Document, span: md.InlineSp
     if (!isSafeImageUrl(url)) return null;
     const path = if (remote) url else blk: {
         const root = b.fallback(f.thread.Worktree, f.project.Path);
-        const file = workspaceFile(a, root, url) catch |err| switch (err) {
+        const folders = f.project.Folders orelse &.{};
+        if (workspaceFileWithFolders(a, root, folders, url)) |file| {
+            // If resolved via a bound Workspace folder alias, resolve against
+            // the folder's real path when available so symlinks aren't required.
+            for (folders) |folder| {
+                if (folder.Alias.len == 0 or folder.Path.len == 0) continue;
+                if (file.len > folder.Alias.len + 1 and
+                    std.mem.startsWith(u8, file, folder.Alias) and
+                    file[folder.Alias.len] == '/')
+                {
+                    break :blk try std.fs.path.resolveAlloc(a, &.{ folder.Path, file[folder.Alias.len + 1 ..] });
+                }
+            }
+            break :blk try std.fs.path.resolveAlloc(a, &.{ root, file });
+        } else |err| switch (err) {
             error.OutOfMemory => return err,
+            error.FileOutsideWorkspace, error.NoActiveProject => {
+                // Allow inline preview for clean absolute image links inside any
+                // registered Kephal project (e.g. sibling frontend/backend repo).
+                const projects = f.snap.Projects orelse &.{};
+                if (projectLocalFile(a, projects, url) catch |perr| switch (perr) {
+                    error.OutOfMemory => return perr,
+                    else => null,
+                }) |abs| {
+                    break :blk abs;
+                }
+                return null;
+            },
             else => return null,
-        };
-        break :blk try std.fs.path.resolveAlloc(a, &.{ root, file });
+        }
     };
     return .{ .path = path, .url = url, .alt = b.fallback(alt, std.fs.path.basename(path)), .link = link, .local = !remote, .key = key };
 }

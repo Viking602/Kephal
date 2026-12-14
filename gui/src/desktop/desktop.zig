@@ -347,7 +347,7 @@ pub const Desktop = struct {
     }
     fn workspaceSink(ptr: ?*anyopaque, action: workspace.WorkspaceAction) void {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
-        actions.workspaceAction(d, action) catch |err| d.notice(@errorName(err));
+        actions.workspaceAction(d, action) catch |err| d.noticeError(err);
     }
     fn refreshChanges(ptr: ?*anyopaque) void {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
@@ -759,6 +759,18 @@ pub const Desktop = struct {
     }
     pub fn notice(d: *Desktop, msg: Str) void {
         d.noticeKind(.err, msg);
+    }
+    pub fn noticeError(d: *Desktop, err: anyerror) void {
+        const msg: Str = switch (err) {
+            error.FileOutsideWorkspace => d.work.tr("File is outside the current workspace", "该文件不在当前工作区内"),
+            error.InvalidFilePath => d.work.tr("Invalid file path", "无效的文件路径"),
+            error.FileNotFound => d.work.tr("File not found", "文件不存在"),
+            error.NoActiveProject => d.work.tr("No active project", "当前未选择项目"),
+            error.OpenLinkFailed => d.work.tr("Failed to open link or file", "无法打开该链接或文件"),
+            error.UnsupportedLink => d.work.tr("Unsupported link", "不支持的链接类型"),
+            else => @errorName(err),
+        };
+        d.notice(msg);
     }
     pub fn noticeKind(d: *Desktop, kind: w.Toast.Kind, msg: Str) void {
         d.noticeKindIcon(kind, msg, null);
@@ -1463,8 +1475,8 @@ pub const Desktop = struct {
                 else => .arrow,
             }) else wnd.setCursor(.arrow);
         }
-        for (work_jobs) |job| actions.workAction(d, job) catch |err| d.notice(@errorName(err));
-        for ([_][]const settings.SettingsAction{ modal_jobs, palette_jobs, picker_jobs }) |jobs| for (jobs) |job| actions.settingsAction(d, job) catch |err| d.notice(@errorName(err));
+        for (work_jobs) |job| actions.workAction(d, job) catch |err| d.noticeError(err);
+        for ([_][]const settings.SettingsAction{ modal_jobs, palette_jobs, picker_jobs }) |jobs| for (jobs) |job| actions.settingsAction(d, job) catch |err| d.noticeError(err);
         if (d.disconnect_retry_clicked) {
             d.store.refresh_info = true;
             d.store.refresh_snapshot = true;

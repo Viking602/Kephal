@@ -2415,6 +2415,31 @@ test "workspace image paths use the same file for the preview, default app and f
     try std.testing.expectError(error.FileOutsideWorkspace, resolve(alloc, root, "art%5C..%5C..%5Cprivate.png"));
     try std.testing.expectError(error.FileOutsideWorkspace, resolve(alloc, root, "file://host/share/img.png"));
     try std.testing.expectError(error.InvalidFilePath, resolve(alloc, root, "https://example.org/test.png"));
+
+    // Multi-folder Workspaces map explicit real folder paths to `<Alias>/<rel>`.
+    const folders = [_]b.p.WorkspaceFolder{
+        .{ .Alias = "frontend", .Path = if (win) "C:\\repos\\shark-h5" else "/repos/shark-h5" },
+    };
+    const ws_root = if (win) "C:\\data\\workspaces\\ws-1" else "/data/workspaces/ws-1";
+    const folder_url = if (win) "C:/repos/shark-h5/output/vm.png" else "/repos/shark-h5/output/vm.png";
+    try strings("frontend/output/vm.png", try b.markdown_view.workspaceFileWithFolders(alloc, ws_root, &folders, folder_url));
+    try std.testing.expectError(error.FileOutsideWorkspace, b.markdown_view.workspaceFileWithFolders(alloc, ws_root, &folders, "../shark-h5/output/vm.png"));
+
+    // External absolute helper allows clean absolute paths and blocks traversal / UNC.
+    const ext_url = if (win) "file:///C:/tmp/shot%201.png" else "file:///tmp/shot%201.png";
+    const resolved_ext = try b.markdown_view.externalAbsoluteFile(alloc, ext_url);
+    try expect(std.mem.endsWith(u8, resolved_ext, "shot 1.png"));
+    try std.testing.expectError(error.FileOutsideWorkspace, b.markdown_view.externalAbsoluteFile(alloc, "%2e%2e/outside.png"));
+    try std.testing.expectError(error.FileOutsideWorkspace, b.markdown_view.externalAbsoluteFile(alloc, if (win) "C:/tmp/../secret.png" else "/tmp/../secret.png"));
+    try std.testing.expectError(error.FileOutsideWorkspace, b.markdown_view.externalAbsoluteFile(alloc, "file://host/share/img.png"));
+
+    // Registered sibling/parent projects resolve clean absolute links for inline preview.
+    const registered_projects = [_]b.p.Project{
+        .{ .ID = "parent", .Path = if (win) "C:\\repos" else "/repos" },
+    };
+    const sibling_img = (try b.markdown_view.projectLocalFile(alloc, &registered_projects, folder_url)).?;
+    try expect(std.mem.endsWith(u8, sibling_img, "vm.png"));
+    try expect((try b.markdown_view.projectLocalFile(alloc, &registered_projects, ext_url)) == null);
 }
 
 test "ordinary image links use the worktree, open the gallery and reveal the original URL" {

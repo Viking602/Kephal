@@ -1802,6 +1802,64 @@ test "default-app chat links enforce the workspace boundary before opening a fil
     try t.expectError(error.FileOutsideWorkspace, actions.workAction(&d, .{ .reveal_link = "%2e%2e/screenshot.png" }));
     try t.expectError(error.InvalidFilePath, actions.workAction(&d, .{ .reveal_link = "docs/a%00b.png" }));
     try t.expectError(error.InvalidFilePath, actions.workAction(&d, .{ .reveal_link = "https://example.org/demo.png" }));
+    // External non-image file outside all registered projects stays blocked.
+    const outside_txt = if (@import("builtin").os.tag == .windows) "C:/other/secret.txt" else "/other/secret.txt";
+    try t.expectError(error.FileOutsideWorkspace, actions.workAction(&d, .{ .open_external_link = outside_txt }));
+    try t.expectError(error.FileOutsideWorkspace, actions.workAction(&d, .{ .open_link = outside_txt }));
+    // User-facing error toast translates FileOutsideWorkspace instead of dumping raw Zig error names.
+    d.work.language = .zh_CN;
+    d.noticeError(error.FileOutsideWorkspace);
+    try t.expect(d.toast_active);
+    try t.expectEqualStrings("该文件不在当前工作区内", d.toast[0..d.toast_len]);
+    d.work.language = .en;
+    d.noticeError(error.FileOutsideWorkspace);
+    try t.expectEqualStrings("File is outside the current workspace", d.toast[0..d.toast_len]);
+}
+
+test "external local images open in lightbox and multi-folder Workspace paths resolve by alias" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const img_dir = "external";
+    try tmp.dir.createDirPath(t.io, img_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "external/vm-combined.png", .data = "not-a-real-png-just-exists" });
+    const abs_img = try tmp.dir.realPathFileAlloc(t.io, "external/vm-combined.png", t.allocator);
+    defer t.allocator.free(abs_img);
+    const missing_img = try std.fmt.allocPrint(t.allocator, "{s}.missing.png", .{abs_img});
+    defer t.allocator.free(missing_img);
+
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    try d.store.select("ws", "t");
+    const ws_json = if (@import("builtin").os.tag == .windows)
+        \\{"Projects":[{"ID":"ws","Kind":"workspace","Path":"C:/data/workspaces/ws","Folders":[{"Alias":"shark-h5","Path":"C:/repos/shark-h5"}]}],"Threads":[{"ID":"t","ProjectID":"ws","Worktree":"C:/data/workspaces/ws"}]}
+    else
+        \\{"Projects":[{"ID":"ws","Kind":"workspace","Path":"/data/workspaces/ws","Folders":[{"Alias":"shark-h5","Path":"/repos/shark-h5"}]}],"Threads":[{"ID":"t","ProjectID":"ws","Worktree":"/data/workspaces/ws"}]}
+    ;
+    try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator, ws_json), "t");
+
+    // Clicking an existing absolute image outside the workspace opens the in-app Lightbox.
+    try actions.workAction(&d, .{ .open_link = abs_img });
+    try t.expect(d.work.lightbox.open);
+    try t.expectEqualStrings(abs_img, d.work.lightbox.path_buf[0..d.work.lightbox.path_len]);
+    // Missing external image reports FileNotFound instead of FileOutsideWorkspace.
+    try t.expectError(error.FileNotFound, actions.workAction(&d, .{ .open_link = missing_img }));
+
+    // A real path inside a bound multi-folder Workspace directory resolves to `<Alias>/<rel>`.
+    const real_code_url = if (@import("builtin").os.tag == .windows)
+        "file:///C:/repos/shark-h5/src/query.ts#L5-L7"
+    else
+        "/repos/shark-h5/src/query.ts#L5-L7";
+    try actions.workAction(&d, .{ .open_link = real_code_url });
+    (try takeRequest(&d, "files")).deinit();
+    const file = try takeRequest(&d, "file");
+    defer file.deinit();
+    const args = try protocol.parse(protocol.FileParams, t.allocator, file.params_json);
+    defer args.deinit();
+    try t.expectEqualStrings("shark-h5/src/query.ts", args.value.Path);
+
+    // Local web preview resolves relative paths against the workspace and blocks traversal.
+    try t.expectError(error.FileOutsideWorkspace, actions.workAction(&d, .{ .preview_local_web = "../../evil.html" }));
 }
 
 test "a Markdown file citation opens its decoded workspace path and selects the cited lines" {
