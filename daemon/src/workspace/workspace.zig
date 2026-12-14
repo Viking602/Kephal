@@ -9,6 +9,41 @@ pub fn processEnviron() std.process.Environ {
     return .{ .block = if (@import("builtin").os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) } };
 }
 
+/// The variables that the launcher wrapper of a Kephal package (the Nix package
+/// wraps bin/kephal) prefixes for Kephal's own binaries: kephal-gui and the CEF
+/// engine load libraries and GTK/GIO modules through them. The wrapper saves the
+/// value it found as KEPHAL_HOST_<name>; "" means that the variable was unset.
+pub const wrapper_vars = [_][:0]const u8{ "LD_LIBRARY_PATH", "XDG_DATA_DIRS", "GIO_EXTRA_MODULES", "GDK_PIXBUF_MODULE_FILE" };
+
+/// The wrapper values that restoreHostEnviron took out of this process.
+var wrapper_values: [wrapper_vars.len]?[]const u8 = @splat(null);
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// Gives this process the values that the launcher wrapper found, so terminals,
+/// agent runtimes and DAG nodes (every child that inherits processEnviron) never
+/// get the library path of the Kephal package. putWrapperEnviron gives the wrapper
+/// values back to Kephal's own sidecars. Call it once at daemon start, before any
+/// thread starts. Without KEPHAL_HOST_<name> it changes nothing.
+pub fn restoreHostEnviron() void {
+    if (@import("builtin").os.tag == .windows) return;
+    inline for (wrapper_vars, 0..) |name, i| {
+        const host_key = "KEPHAL_HOST_" ++ name;
+        if (std.c.getenv(host_key)) |saved| {
+            if (std.c.getenv(name)) |value| wrapper_values[i] = std.heap.c_allocator.dupe(u8, std.mem.span(value)) catch null;
+            _ = if (saved[0] == 0) unsetenv(name) else setenv(name, saved, 1);
+            _ = unsetenv(host_key);
+        }
+    }
+}
+
+/// Puts the wrapper values back into env, for a Kephal sidecar that needs the
+/// libraries of the Kephal package (the CEF engine).
+pub fn putWrapperEnviron(env: *std.process.Environ.Map) !void {
+    for (wrapper_vars, wrapper_values) |name, value| if (value) |v| try env.put(name, v);
+}
+
 pub const CommandOutput = struct {
     exit_code: u8,
     stdout: []u8,

@@ -344,6 +344,8 @@ fn browserEngineEnvironment(a: Allocator) !std.process.Environ.Map {
     }) |key| {
         _ = env.swapRemove(key);
     }
+    // The engine loads GTK, NSS and other libraries of the Kephal package.
+    try workspace.putWrapperEnviron(&env);
     return env;
 }
 

@@ -2028,6 +2028,14 @@ pub const Window = struct {
     }
 
     fn releaseTextInput(self: *Window, api: *const WlApi) void {
+        // Disable an enabled text input before destroy, so the compositor ends the
+        // input method session with a done event. Hyprland handles destroy alone
+        // with deactivate and no done: fcitx5 never applies it, keeps its keyboard
+        // grab, and Chinese input stays broken in every app after Kephal quits.
+        if (self.text_input) |input| if (self.ime.active != null) {
+            api.marshal(input, 2, null); // disable
+            api.marshal(input, 7, null); // commit
+        };
         self.leaveTextInput();
         if (self.text_input) |input| api.marshalDestroy(input, 0);
         self.text_input = null;
@@ -3137,4 +3145,51 @@ test "Niri IPC focusNiriWindow queries Windows and sends FocusWindow for matchin
 
 test {
     _ = linux_notify;
+}
+
+test "Wayland disables an enabled text input before it destroys it" {
+    const Trace = struct {
+        requests: std.ArrayList(u8) = .empty,
+        fn request(proxy: *WlProxy, op: u32, _: ?[*]WlArgument) callconv(.c) void {
+            const trace: *@This() = @ptrCast(@alignCast(proxy));
+            const name = switch (op) {
+                0 => "destroy ",
+                1 => "enable ",
+                2 => "disable ",
+                5 => "type ",
+                6 => "rect ",
+                7 => "commit ",
+                else => unreachable,
+            };
+            trace.requests.appendSlice(std.testing.allocator, name) catch unreachable;
+        }
+        fn freed(_: *WlProxy) callconv(.c) void {}
+        fn event(_: *anyopaque, _: ui.Event) void {}
+    };
+    var trace: Trace = .{};
+    defer trace.requests.deinit(std.testing.allocator);
+    var api: WlApi = undefined;
+    api.proxy_marshal_array_flags = null;
+    api.proxy_marshal_array = Trace.request;
+    api.proxy_destroy = Trace.freed;
+    const surface: *WlProxy = @ptrFromInt(1);
+    const input: *WlProxy = @ptrCast(&trace);
+    var win: Window = .{ .wl = api, .wl_surface = surface, .initialized = true, .context = &trace, .handler = Trace.event };
+    defer win.ime.deinit();
+
+    // An editor has the focus: the text input is enabled when the window closes.
+    win.text_input = input;
+    Window.onTextEnter(&win, input, surface);
+    win.setImeTarget(.{ .id = 7, .caret = .{ .x = 1, .y = 1, .w = 1, .h = 10 } });
+    trace.requests.clearRetainingCapacity();
+    win.releaseTextInput(&win.wl.?);
+    try std.testing.expectEqualStrings("disable commit destroy ", trace.requests.items);
+
+    // A text input that no editor enabled is destroyed without a disable.
+    win.setImeTarget(null);
+    win.text_input = input;
+    Window.onTextEnter(&win, input, surface);
+    trace.requests.clearRetainingCapacity();
+    win.releaseTextInput(&win.wl.?);
+    try std.testing.expectEqualStrings("destroy ", trace.requests.items);
 }

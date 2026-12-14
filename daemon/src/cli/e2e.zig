@@ -254,3 +254,129 @@ test "e2e: unknown mode and unknown flag exit 1 with the Go messages" {
     try std.testing.expect(std.mem.startsWith(u8, flag.stderr, "flag provided but not defined: -bogus\n"));
     try std.testing.expectEqualStrings("", flag.stdout);
 }
+
+/// Points KEPHAL_GUI_EXE at a fake kephal-gui that writes <root>/gui-started when kephal starts it.
+/// Returns the path of that marker file. The caller frees it.
+fn fakeGui(env: *Env) ![]u8 {
+    const gui = try std.fs.path.join(env.a, &.{ env.bin_dir, "fake-kephal-gui" });
+    defer env.a.free(gui);
+    const marker = try std.fs.path.join(env.a, &.{ env.root, "gui-started" });
+    errdefer env.a.free(marker);
+    const script = try std.fmt.allocPrint(env.a, "#!/bin/sh\necho \"$@\" >> '{s}'\n", .{marker});
+    defer env.a.free(script);
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = gui, .data = script, .flags = .{ .permissions = .fromMode(0o755) } });
+    try env.environ.put("KEPHAL_GUI_EXE", gui);
+    return marker;
+}
+
+fn expectNoGui(marker: []const u8) !void {
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io(), marker, .{}));
+}
+
+test "e2e: help prints the usage and starts no GUI, daemon or MCP server" {
+    var env = try Env.init(std.testing.allocator);
+    defer env.deinit();
+    const marker = try fakeGui(&env);
+    defer env.a.free(marker);
+    const cases = [_][]const []const u8{
+        &.{"--help"},
+        &.{"-h"},
+        &.{"help"},
+        &.{ "--mode", "terminal", "--help" },
+        &.{ "daemon", "--help" },
+        &.{ "mcp", "--help" },
+        &.{ "doctor", "-h" },
+    };
+    for (cases) |argv| {
+        var r = try env.run(argv, null);
+        defer r.deinit(env.a);
+        try std.testing.expectEqual(@as(?u8, 0), r.code);
+        try std.testing.expect(contains(r.stdout, "Usage: kephal [command] [flags]"));
+    }
+    try expectNoGui(marker);
+    var raw: ?[]u8 = null;
+    try std.testing.expect(args.ping(env.a, env.data_dir, &raw) == null);
+}
+
+test "e2e: a global flag before the command word runs the command, not the GUI" {
+    var env = try Env.init(std.testing.allocator);
+    defer env.deinit();
+    const marker = try fakeGui(&env);
+    defer env.a.free(marker);
+    {
+        var r = try env.run(&.{ "--data-dir", env.data_dir, "flow", "--help" }, null);
+        defer r.deinit(env.a);
+        try std.testing.expectEqual(@as(?u8, 0), r.code);
+        try std.testing.expect(contains(r.stdout, "Usage: kephal flow <subcommand> [flags]"));
+    }
+    {
+        // The alias prints its own name, and a global flag can come before the subcommand.
+        var r = try env.run(&.{ "dag", "--data-dir", env.data_dir, "help" }, null);
+        defer r.deinit(env.a);
+        try std.testing.expectEqual(@as(?u8, 0), r.code);
+        try std.testing.expect(contains(r.stdout, "Usage: kephal dag <subcommand> [flags]"));
+        try std.testing.expect(contains(r.stdout, "\n  dag ls "));
+    }
+    {
+        // --data-dir=<dir> selects the same data directory as --data-dir <dir>.
+        const flag = try std.fmt.allocPrint(env.a, "--data-dir={s}", .{env.data_dir});
+        defer env.a.free(flag);
+        const go = try std.fs.path.join(env.a, &.{ env.data_dir, "workflows", "go_flow" });
+        defer env.a.free(go);
+        try std.Io.Dir.cwd().createDirPath(io(), go);
+        const go_file = try std.fs.path.join(env.a, &.{ go, "flow.json" });
+        defer env.a.free(go_file);
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = go_file, .data = "{\"id\":\"go_flow\",\"name\":\"Go flow\",\"nodes\":[]}" });
+        var r = try env.run(&.{ flag, "flow", "ls", "--cwd", env.root }, null);
+        defer r.deinit(env.a);
+        try std.testing.expectEqual(@as(?u8, 0), r.code);
+        try std.testing.expect(contains(r.stdout, "go_flow\tcatalog\tGo flow\n"));
+    }
+    try expectNoGui(marker);
+}
+
+test "e2e: flow ls names an empty catalog instead of printing nothing" {
+    var env = try Env.init(std.testing.allocator);
+    defer env.deinit();
+    const marker = try fakeGui(&env);
+    defer env.a.free(marker);
+    var r = try env.run(&.{ "flow", "ls", "--cwd", env.root }, null);
+    defer r.deinit(env.a);
+    try std.testing.expectEqual(@as(?u8, 0), r.code);
+    try std.testing.expect(contains(r.stdout, "# no flows in the catalog of "));
+    try expectNoGui(marker);
+}
+
+test "e2e: DAG shell nodes get the environment from before the launcher wrapper" {
+    var env = try Env.init(std.testing.allocator);
+    defer env.deinit();
+    // What the Nix wrapper of bin/kephal exports: its own values, and the host values it found.
+    try env.environ.put("LD_LIBRARY_PATH", "/kephal-package/lib");
+    try env.environ.put("KEPHAL_HOST_LD_LIBRARY_PATH", "");
+    try env.environ.put("GIO_EXTRA_MODULES", "/kephal-package/gio:/host/gio");
+    try env.environ.put("KEPHAL_HOST_GIO_EXTRA_MODULES", "/host/gio");
+    // PATH holds only <root>/bin. The shell node needs sh.
+    const sh = try std.fs.path.join(env.a, &.{ env.bin_dir, "sh" });
+    defer env.a.free(sh);
+    try std.Io.Dir.cwd().symLink(io(), "/bin/sh", sh, .{});
+    try env.startDaemon(&.{}, .ignore);
+
+    const flow_path = try std.fs.path.join(env.a, &.{ env.root, "envflow.json" });
+    defer env.a.free(flow_path);
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = flow_path, .data =
+        \\{"id":"envflow","nodes":[{"id":"a","kind":"shell","outputs":["next"],
+        \\ "prompt":"printf '%s|%s|%s' \"${LD_LIBRARY_PATH-unset}\" \"${GIO_EXTRA_MODULES-unset}\" \"${KEPHAL_HOST_GIO_EXTRA_MODULES-unset}\" > env.txt"}],"edges":[]}
+    });
+    var saved = try env.run(&.{ "flow", "save", flow_path }, null);
+    defer saved.deinit(env.a);
+    try std.testing.expectEqual(@as(?u8, 0), saved.code);
+    var ran = try env.run(&.{ "flow", "run", "envflow", "--cwd", env.root, "--json" }, null);
+    defer ran.deinit(env.a);
+    if (ran.code != 0) std.debug.print("flow run: {s}\n{s}\n", .{ ran.stdout, ran.stderr });
+    try std.testing.expectEqual(@as(?u8, 0), ran.code);
+    const out = try std.fs.path.join(env.a, &.{ env.root, "env.txt" });
+    defer env.a.free(out);
+    const got = try std.Io.Dir.cwd().readFileAlloc(io(), out, env.a, .limited(4096));
+    defer env.a.free(got);
+    try std.testing.expectEqualStrings("unset|/host/gio|unset", got);
+}

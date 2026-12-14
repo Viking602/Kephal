@@ -153,6 +153,8 @@ pub fn listCatalog(c: *Call, kind: []const u8) !u8 {
     }
     for (rows.items) |r| try c.out.print("{s}\t{s}\t{s}\n", .{ r.id, r.source, r.name });
     for (skipped.items) |sk| try c.out.print("# {s} {s} {s} at {s} (run: kephal flow trust {s})\n", .{ sk.state, sk.kind, sk.id, sk.path, sk.path });
+    if (rows.items.len == 0 and skipped.items.len == 0)
+        try c.out.print("# no {s}s in the catalog of {s} or in {s}/.kephal/{s}s\n", .{ kind, c.ctx.data_dir, cwd, kind });
     return args.exit_ok;
 }
 

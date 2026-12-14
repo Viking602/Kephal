@@ -230,14 +230,30 @@ fn badFlag(c: *Call, sub: Sub, kind: BadFlag, arg: []const u8, flag: []const u8)
 
 /// The first argument that is not a flag and not the value of a global flag, or "".
 pub fn firstPositional(argv: []const []const u8) []const u8 {
+    return if (positionalIndex(argv, &.{})) |i| argv[i] else "";
+}
+
+/// Index of the first argument that is not a flag and not the value of a global
+/// value flag or of a flag in more_value_flags, or null.
+pub fn positionalIndex(argv: []const []const u8, more_value_flags: []const []const u8) ?usize {
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const x = argv[i];
-        if (std.mem.eql(u8, x, "--")) return if (i + 1 < argv.len) argv[i + 1] else "";
-        if (x.len < 2 or x[0] != '-') return x;
-        if (globalKind(x) == .value and std.mem.indexOfScalar(u8, x, '=') == null) i += 1;
+        if (std.mem.eql(u8, x, "--")) return if (i + 1 < argv.len) i + 1 else null;
+        if (x.len < 2 or x[0] != '-') return i;
+        if (std.mem.indexOfScalar(u8, x, '=') != null) continue;
+        if (globalKind(x) == .value) {
+            i += 1;
+        } else for (more_value_flags) |f| if (std.mem.eql(u8, x, f)) {
+            i += 1;
+            break;
+        };
     }
-    return "";
+    return null;
+}
+
+pub fn isHelpFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "-help") or std.mem.eql(u8, arg, "--help");
 }
 
 /// Run one Sub that no subcommand word selects (kephal ctl, kephal history).
@@ -296,16 +312,22 @@ pub fn dispatchGroup(ctx: *const cli.Ctx, group: []const u8, subs: []const Sub) 
 
 fn dispatchIn(c: *Call, group: []const u8, subs: []const Sub) !u8 {
     const args = c.ctx.args;
-    const word: []const u8 = if (args.len > 0) args[0] else "";
-    if (word.len == 0 or std.mem.eql(u8, word, "-h") or std.mem.eql(u8, word, "--help") or std.mem.eql(u8, word, "help")) {
-        try printGroupUsage(if (word.len == 0) c.err else c.out, group, subs);
-        return if (word.len == 0) exit_error else exit_ok;
+    // Global flags can come before the subcommand word (`kephal dag --data-dir d ls`).
+    const at = positionalIndex(args, &.{});
+    const word: []const u8 = if (at) |i| args[i] else "";
+    const help = std.mem.eql(u8, word, "help") or (at == null and for (args) |x| {
+        if (isHelpFlag(x)) break true;
+    } else false);
+    if (word.len == 0 or help) {
+        try printGroupUsage(if (help) c.out else c.err, group, subs);
+        return if (help) exit_ok else exit_error;
     }
     for (subs) |sub| {
         const name = sub.path[std.mem.lastIndexOfScalar(u8, sub.path, ' ').? + 1 ..];
         if (!std.mem.eql(u8, name, word)) continue;
         var rest = try c.a.alloc([]const u8, args.len - 1);
-        for (args[1..], 0..) |x, i| rest[i] = x;
+        for (args[0..at.?], 0..) |x, i| rest[i] = x;
+        for (args[at.? + 1 ..], at.?..) |x, i| rest[i] = x;
         c.sub = sub;
         c.p = try parse(c, sub, rest);
         if (c.p.has("--help")) {
@@ -321,8 +343,9 @@ fn dispatchIn(c: *Call, group: []const u8, subs: []const Sub) !u8 {
 
 fn printGroupUsage(w: *std.Io.Writer, group: []const u8, subs: []const Sub) !void {
     try w.print("Usage: kephal {s} <subcommand> [flags]\n\nSubcommands:\n", .{group});
-    for (subs) |s| try w.print("  {s} {s}\n      {s}\n", .{ s.path, s.args, s.help });
-    try w.writeAll("\nRun \"kephal <group> <subcommand> --help\" for the flags of one subcommand.\n");
+    // The paths name the main group. Print the word the user typed (`dag` for the alias of `flow`).
+    for (subs) |s| try w.print("  {s} {s} {s}\n      {s}\n", .{ group, s.path[std.mem.lastIndexOfScalar(u8, s.path, ' ').? + 1 ..], s.args, s.help });
+    try w.print("\nRun \"kephal {s} <subcommand> --help\" for the flags of one subcommand.\n", .{group});
 }
 
 fn printSubUsage(w: *std.Io.Writer, sub: Sub) !void {
