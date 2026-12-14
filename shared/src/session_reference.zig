@@ -29,29 +29,58 @@ pub fn format(a: std.mem.Allocator, id: []const u8, name: []const u8, zh: bool) 
     return result;
 }
 
-pub const Iterator = struct {
-    rest: []const u8,
+pub const Span = struct {
+    start: usize,
+    end: usize,
+    title: []const u8,
+    id: []const u8,
+};
 
-    pub fn next(it: *Iterator) ?[]const u8 {
-        while (std.mem.indexOf(u8, it.rest, "【")) |at| {
-            const tail = it.rest[at..];
-            it.rest = tail["【".len..];
-            const label = if (std.mem.startsWith(u8, tail, zh_start))
-                tail[zh_start.len..]
+pub const SpanIterator = struct {
+    source: []const u8,
+    pos: usize = 0,
+
+    pub fn next(it: *SpanIterator) ?Span {
+        while (std.mem.indexOfPos(u8, it.source, it.pos, "【")) |at| {
+            const tail = it.source[at..];
+            it.pos = at + "【".len;
+            const prefix_len: usize = if (std.mem.startsWith(u8, tail, zh_start))
+                zh_start.len
             else if (std.mem.startsWith(u8, tail, en_start))
-                tail[en_start.len..]
+                en_start.len
             else
                 continue;
+            const label = tail[prefix_len..];
             const close = std.mem.indexOf(u8, label[0..@min(1024, label.len)], end) orelse continue;
             const content = label[0..close];
             if (std.mem.indexOf(u8, content, "【") != null or std.mem.indexOfAny(u8, content, "\r\n") != null) continue;
             const split = std.mem.lastIndexOf(u8, content, separator) orelse continue;
             const id = content[split + separator.len ..];
             if (split == 0 or !validId(id)) continue;
-            it.rest = label[close + end.len ..];
-            return id;
+            const end_pos = at + prefix_len + close + end.len;
+            it.pos = end_pos;
+            return .{
+                .start = at,
+                .end = end_pos,
+                .title = content[0..split],
+                .id = id,
+            };
         }
         return null;
+    }
+};
+
+pub const Iterator = struct {
+    rest: []const u8,
+
+    pub fn next(it: *Iterator) ?[]const u8 {
+        var spans: SpanIterator = .{ .source = it.rest };
+        const span = spans.next() orelse {
+            it.rest = it.rest[it.rest.len..];
+            return null;
+        };
+        it.rest = it.rest[span.end..];
+        return span.id;
     }
 };
 
@@ -69,4 +98,15 @@ test "session references keep Unicode titles and only resolve explicit pasted ma
     try std.testing.expectEqualStrings("abc-123", it.next().?);
     try std.testing.expectEqualStrings("other", it.next().?);
     try std.testing.expect(it.next() == null);
+
+    var spans: SpanIterator = .{ .source = text };
+    const first = spans.next().?;
+    try std.testing.expectEqualStrings(zh, text[first.start..first.end]);
+    try std.testing.expectEqualStrings("编译 · 排查 ［会话 · old · secret］", first.title);
+    try std.testing.expectEqualStrings("abc-123", first.id);
+    const second = spans.next().?;
+    try std.testing.expectEqualStrings(en, text[second.start..second.end]);
+    try std.testing.expectEqualStrings("New thread", second.title);
+    try std.testing.expectEqualStrings("other", second.id);
+    try std.testing.expect(spans.next() == null);
 }

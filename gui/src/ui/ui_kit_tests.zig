@@ -1411,3 +1411,109 @@ test "editor baseline and caret stay pixel-locked across empty, ASCII, CJK, and 
         try eq(empty_caret[3], cjk_caret[3]);
     }
 }
+
+test "editor inline tokens render compact blue icon+label with atomic caret, backspace undo, double-click, and IME" {
+    const t = try Tester.init(a, 520, 120, false);
+    defer t.deinit();
+    const theme = @import("theme.zig");
+    const blue = theme.hex(0x235AD1);
+    const marker = "【会话 · 将客户端侧改为 Rust · 28f46b9b4d8f76a2a4950f2c】";
+    const TokenView = struct {
+        editor: core.editor_core.EditorCore,
+        measured_lines: usize = 0,
+        fn extract(c: *C, source: []const u8) ![]const w.InlineToken {
+            const at = std.mem.indexOf(u8, source, marker) orelse return &.{};
+            const list = try c.temp().alloc(w.InlineToken, 1);
+            list[0] = .{
+                .start = at,
+                .end = at + marker.len,
+                .label = "将客户端侧改为 Rust",
+                .icon = .message_circle,
+                .color = @import("theme.zig").hex(0x235AD1),
+                .payload = "28f46b9b4d8f76a2a4950f2c",
+            };
+            return list;
+        }
+        fn paint(c: *C, r: Rect) !void {
+            const s = state(@This(), c);
+            const opts = w.EditorOptions{
+                .borderless = true,
+                .font = .{ .px = 14 },
+                .auto_grow_lines = 4,
+                .inline_tokens = extract,
+            };
+            s.measured_lines = w.measureEditor(c, &s.editor, opts, r.w - 16).lines;
+            _ = try w.textArea(c, 102, r, &s.editor, opts);
+        }
+    };
+    var v = TokenView{ .editor = try .init(a, .{}) };
+    defer v.editor.deinit();
+    const raw = "继续 " ++ marker ++ " 问题";
+    try v.editor.setText(raw);
+    v.editor.setSelection("继续 ".len + marker.len, "继续 ".len + marker.len);
+    t.setView(TokenView.paint, &v);
+    try t.frame();
+
+    // Compact display fits cleanly on 1 line and emits both blue text glyphs and the speech-bubble icon.
+    try eq(@as(usize, 1), v.measured_lines);
+    var blue_items: usize = 0;
+    for (t.ctx.scene.items.items) |it| {
+        if (@abs(it.i.color[0] - blue[0]) < 0.03 and @abs(it.i.color[2] - blue[2]) < 0.03 and it.i.color[3] > 0.5) {
+            blue_items += 1;
+        }
+    }
+    try expect(blue_items >= 10); // speech-bubble icon + "将客户端侧改为 Rust" glyphs
+
+    // Focus the editor cleanly at the end of the token.
+    _ = t.ctx.layout.setFocus(102);
+    v.editor.setSelection("继续 ".len + marker.len, "继续 ".len + marker.len);
+    try t.frame();
+    const after_caret = t.ctx.caret_screen_rect.?;
+
+    // Single Left arrow jumps over the entire marker atomically.
+    try t.keyDown(.left, .{});
+    try t.frame();
+    try eq("继续 ".len, v.editor.caret);
+    const before_caret = t.ctx.caret_screen_rect.?;
+    try expect(after_caret[0] > before_caret[0] + 80);
+
+    // Single Right arrow jumps back over the entire marker atomically.
+    try t.keyDown(.right, .{});
+    try t.frame();
+    try eq("继续 ".len + marker.len, v.editor.caret);
+
+    // Shift+Left selects the entire marker in one step.
+    try t.keyDown(.left, .{ .shift = true });
+    try t.frame();
+    try eq("继续 ".len, v.editor.selectionRange().start);
+    try eq("继续 ".len + marker.len, v.editor.selectionRange().end);
+
+    // Collapse to end, then single Backspace deletes the entire marker, and Cmd/Ctrl+Z restores it.
+    v.editor.setSelection("继续 ".len + marker.len, "继续 ".len + marker.len);
+    try t.keyDown(.backspace, .{});
+    try t.frame();
+    try std.testing.expectEqualStrings("继续  问题", v.editor.text());
+    try t.keyDown(.z, .{ .ctrl = true });
+    try t.frame();
+    try std.testing.expectEqualStrings(raw, v.editor.text());
+
+    // Double-click in the middle of the rendered token selects the entire marker.
+    const mid_x = (before_caret[0] + after_caret[0]) * 0.5 / t.ctx.scale;
+    const mid_y = (before_caret[1] + before_caret[3] * 0.5) / t.ctx.scale;
+    try t.click(mid_x, mid_y);
+    try t.frame();
+    try t.advance(50);
+    try t.click(mid_x, mid_y);
+    try t.frame();
+    try eq("继续 ".len, v.editor.selectionRange().start);
+    try eq("继续 ".len + marker.len, v.editor.selectionRange().end);
+
+    // IME preedit directly before the token keeps the token intact and visible.
+    v.editor.setSelection("继续 ".len, "继续 ".len);
+    try t.imeUpdate("kan", 3);
+    try t.frame();
+    try expect(t.ctx.preedit_underlines >= 1);
+    try t.imeCommit("看");
+    try t.frame();
+    try std.testing.expectEqualStrings("继续 看" ++ marker ++ " 问题", v.editor.text());
+}

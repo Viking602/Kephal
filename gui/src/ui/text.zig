@@ -382,14 +382,30 @@ pub const Engine = struct {
         if (spans.len == 0) return e.shapeSingleLine("", .{});
         if (spans.len == 1) {
             const span = spans[0];
-            return e.shaped(span.text, &.{.{ .end = span.text.len, .spec = span.spec, .color = span.color }}, null);
+            return e.shaped(span.text, &.{.{
+                .end = span.text.len,
+                .spec = span.spec,
+                .color = span.color,
+                .placeholder_advance = span.placeholder_advance,
+                .no_break = span.no_break,
+                .keep_trailing = span.keep_trailing,
+                .break_before = span.break_before,
+            }}, null);
         }
         e.inline_bytes.clearRetainingCapacity();
         e.inline_styles.clearRetainingCapacity();
         for (spans) |span| {
             if (span.text.len == 0) continue;
             try e.inline_bytes.appendSlice(e.a, span.text);
-            try e.inline_styles.append(e.a, .{ .end = e.inline_bytes.items.len, .spec = span.spec, .color = span.color });
+            try e.inline_styles.append(e.a, .{
+                .end = e.inline_bytes.items.len,
+                .spec = span.spec,
+                .color = span.color,
+                .placeholder_advance = span.placeholder_advance,
+                .no_break = span.no_break,
+                .keep_trailing = span.keep_trailing,
+                .break_before = span.break_before,
+            });
         }
         if (e.inline_styles.items.len == 0) return e.shapeSingleLine("", spans[0].spec);
         return e.shaped(e.inline_bytes.items, e.inline_styles.items, null);
@@ -401,9 +417,19 @@ pub const Engine = struct {
         for (styles) |style| {
             if (!std.math.isFinite(style.spec.px) or style.spec.px <= 0) return error.FontSize;
             hash.update(std.mem.asBytes(&style.spec.px));
-            hash.update(&.{ @backingInt(style.spec.weight), @intFromBool(style.spec.italic), @intFromBool(style.spec.mono), @intFromBool(style.spec.tnum), @intFromBool(style.spec.liga) });
+            hash.update(&.{
+                @backingInt(style.spec.weight),
+                @intFromBool(style.spec.italic),
+                @intFromBool(style.spec.mono),
+                @intFromBool(style.spec.tnum),
+                @intFromBool(style.spec.liga),
+                @intFromBool(style.no_break),
+                @intFromBool(style.keep_trailing),
+                @intFromBool(style.break_before),
+            });
             hash.update(std.mem.asBytes(&style.end));
             if (style.color) |color| hash.update(std.mem.asBytes(&color));
+            if (style.placeholder_advance != 0) hash.update(std.mem.asBytes(&style.placeholder_advance));
         }
         const prefs = e.fontKeys();
         hash.update(std.mem.asBytes(&prefs));
@@ -463,11 +489,15 @@ pub const Engine = struct {
         while (it.next()) |cluster| {
             while (at >= styles[style_idx].end) style_idx += 1;
             const style = styles[style_idx];
+            const span_start = if (style_idx == 0) 0 else styles[style_idx - 1].end;
+            if (style.break_before and at == span_start and data.stops.items.len > 0) {
+                data.stops.items[data.stops.items.len - 1].legal = true;
+            }
             const cp = scalar(cluster);
             var key = e.choose(cp, style.spec);
             // VS16 and joined pictographs request emoji presentation even when
             // the UI font has a monochrome outline for the first scalar.
-            if (cluster.len > 1 and (std.mem.find(u8, cluster, "\u{fe0f}") != null or std.mem.find(u8, cluster, "\u{200d}") != null)) {
+            if (style.placeholder_advance == 0 and cluster.len > 1 and (std.mem.find(u8, cluster, "\u{fe0f}") != null or std.mem.find(u8, cluster, "\u{200d}") != null)) {
                 if (e.fonts.familyIndex("Segoe UI Emoji")) |emoji| {
                     if (ft.FT_Get_Char_Index(e.faces.items[emoji].ptr, cp) != 0) {
                         key.face = emoji;
@@ -479,8 +509,9 @@ pub const Engine = struct {
             var script = hb.hb_unicode_script(hb.hb_unicode_funcs_get_default(), cp);
             const level = data.levels[at];
             const prev = runs.getLastOrNull();
-            if (weakScript(script) and prev != null) script = prev.?.script;
-            if (prev == null or prev.?.key.face != key.face or prev.?.level != level or
+            if (weakScript(script) and prev != null and prev.?.style.placeholder_advance == 0) script = prev.?.script;
+            if (prev == null or prev.?.style.placeholder_advance != 0 or style.placeholder_advance != 0 or
+                prev.?.key.face != key.face or prev.?.level != level or
                 (!weakScript(prev.?.script) and prev.?.script != script) or
                 !std.meta.eql(prev.?.style.spec, style.spec))
             {
@@ -491,7 +522,18 @@ pub const Engine = struct {
             run.end = data.stops.items.len + 1;
             const end = at + cluster.len;
             while (next_break < end) next_break = unicode.line.next(bytes, next_break).end;
-            try data.stops.append(a, .{ .from = at, .to = end, .rtl = level & 1 != 0, .legal = end == next_break });
+            const legal = if (style.no_break)
+                (if (end < style.end)
+                    false
+                else if (style.keep_trailing)
+                    false
+                else if (end < bytes.len and closing(scalar(bytes[end..])))
+                    false
+                else
+                    true)
+            else
+                end == next_break;
+            try data.stops.append(a, .{ .from = at, .to = end, .rtl = level & 1 != 0, .legal = legal });
             at = end;
         }
         reorder(runs.items);
@@ -526,6 +568,38 @@ pub const Engine = struct {
         d.line_height = @max(d.line_height, num(m.height) * scale / 64);
     }
     fn shapeSegment(e: *Engine, d: *ShapeData, r: Run) !void {
+        if (r.style.placeholder_advance > 0) {
+            try e.fontMetrics(d, e.choose('M', r.style.spec));
+            const stops = d.stops.items[r.first..r.end];
+            const from = stops[0].from;
+            const end = stops[stops.len - 1].to;
+            const first = d.cells.items.len;
+            const g = Glyph{
+                .face_idx = 0,
+                .glyph_id = 0,
+                .rect = .{ 0, 0, 0, 0 },
+                .bearing = .{ 0, 0 },
+                .advance = r.style.placeholder_advance,
+                .scale = 1,
+                .is_color = false,
+            };
+            try d.cells.append(d.arena.allocator(), .{
+                .start = from,
+                .end = end,
+                .cp = scalar(d.text[from..]),
+                .g = g,
+                .x = d.width,
+                .color = r.style.color,
+            });
+            d.width += g.advance;
+            for (stops) |*stop| {
+                stop.first = first;
+                stop.last = first;
+                stop.left = 0;
+                stop.right = 1;
+            }
+            return;
+        }
         try e.fontMetrics(d, r.key);
         const stops = d.stops.items[r.first..r.end];
         const from = stops[0].from;
@@ -728,6 +802,91 @@ pub const Engine = struct {
         out.metrics.height = out.line_height * num(out.metrics.line_count);
         return out;
     }
+
+    /// Multi-span wrapped paragraph layout with support for inline object
+    /// placeholders and mixed ink/weight spans.
+    pub fn layoutInlineLines(e: *Engine, a: A, spans: []const InlineSpan, base_spec: FontSpec, max_width: f32, wrap: Wrap) !Layout {
+        var tmp = std.heap.ArenaAllocator.init(e.a);
+        defer tmp.deinit();
+        const ta = tmp.allocator();
+        var bytes_list: std.ArrayList(u8) = .empty;
+        var styles_list: std.ArrayList(Style) = .empty;
+        for (spans) |span| {
+            if (span.text.len == 0) continue;
+            try bytes_list.appendSlice(ta, span.text);
+            try styles_list.append(ta, .{
+                .end = bytes_list.items.len,
+                .spec = span.spec,
+                .color = span.color,
+                .placeholder_advance = span.placeholder_advance,
+                .no_break = span.no_break,
+                .keep_trailing = span.keep_trailing,
+                .break_before = span.break_before,
+            });
+        }
+        if (bytes_list.items.len == 0) return e.layoutLines(a, "", base_spec, max_width, wrap, false);
+        const bytes = bytes_list.items;
+        const styles = styles_list.items;
+
+        var out = Layout{ .a = a, .metrics = .{ .ascent = 0, .descent = 0 }, .line_height = 0 };
+        errdefer out.deinit();
+        const limit = if (max_width > 0) max_width else std.math.inf(f32);
+        var start: usize = 0;
+        var pos: usize = 0;
+        while (true) {
+            var end = bytes.len;
+            var next: ?usize = null;
+            while (pos < bytes.len) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(bytes[pos]) catch 1;
+                const step = if (pos + seq_len <= bytes.len) seq_len else 1;
+                const cp = scalar(bytes[pos..][0..step]);
+                pos += step;
+                if (!hardBreak(cp)) continue;
+                end = pos - step;
+                if (cp == '\r' and pos < bytes.len and bytes[pos] == '\n') pos += 1;
+                next = pos;
+                break;
+            }
+            const para_styles = try sliceStyles(ta, styles, start, end, base_spec);
+            var para = try e.shaped(bytes[start..end], para_styles, null);
+            defer para.deinit();
+            const stops = para.data.stops.items;
+            var first: usize = 0;
+            while (true) {
+                var last = stops.len;
+                if (wrap != .none and para.width > limit)
+                    last = wrapEnd(para, first, limit, wrap, false);
+                const lo = if (first < stops.len) stops[first].from else 0;
+                var hi = if (last > first) stops[last - 1].to else lo;
+                var line = if (lo == 0 and hi == para.data.text.len)
+                    para.data.retain()
+                else blk: {
+                    const sub = try sliceStyles(ta, para_styles, lo, hi, base_spec);
+                    break :blk try e.shaped(para.data.text[lo..hi], sub, para.data.levels[lo..hi]);
+                };
+                defer line.deinit();
+                while (wrap != .none and line.width > limit and last > first + 1) {
+                    const prev = previousBreak(para, first, last, wrap, false);
+                    if (prev == last) break;
+                    last = prev;
+                    hi = if (last > first) stops[last - 1].to else lo;
+                    const sub = try sliceStyles(ta, para_styles, lo, hi, base_spec);
+                    const replacement = try e.shaped(para.data.text[lo..hi], sub, para.data.levels[lo..hi]);
+                    line.deinit();
+                    line = replacement;
+                }
+                try out.appendLine(line, start + lo, null);
+                if (last == stops.len) break;
+                first = last;
+            }
+            if (next == null) break;
+            start = next.?;
+        }
+        out.metrics.line_count = out.lines.items.len;
+        out.line_height = @max(out.line_height, out.metrics.ascent + out.metrics.descent);
+        out.metrics.height = out.line_height * num(out.metrics.line_count);
+        return out;
+    }
     pub fn measure(e: *Engine, bytes: []const u8, spec: FontSpec, max_width: f32) !Metrics {
         const view = std.unicode.Utf8View.init(bytes) catch {
             const clean = try sanitizeUtf8Alloc(e.a, bytes);
@@ -756,8 +915,47 @@ pub const Engine = struct {
 };
 pub const Wrap = enum { none, word, character };
 pub const Metrics = struct { width: f32 = 0, height: f32 = 0, line_count: usize = 0, ascent: f32, descent: f32 };
-pub const InlineSpan = struct { text: []const u8, spec: FontSpec = .{}, color: ?scene.Vec4 = null };
-const Style = struct { end: usize, spec: FontSpec, color: ?scene.Vec4 = null };
+pub const InlineSpan = struct {
+    text: []const u8,
+    spec: FontSpec = .{},
+    color: ?scene.Vec4 = null,
+    placeholder_advance: f32 = 0,
+    no_break: bool = false,
+    keep_trailing: bool = false,
+    break_before: bool = false,
+};
+const Style = struct {
+    end: usize,
+    spec: FontSpec,
+    color: ?scene.Vec4 = null,
+    placeholder_advance: f32 = 0,
+    no_break: bool = false,
+    keep_trailing: bool = false,
+    break_before: bool = false,
+};
+fn sliceStyles(a: A, styles: []const Style, from: usize, to: usize, fallback_spec: FontSpec) ![]Style {
+    if (to <= from) {
+        const single = try a.alloc(Style, 1);
+        single[0] = .{ .end = 0, .spec = fallback_spec };
+        return single;
+    }
+    var out: std.ArrayList(Style) = .empty;
+    var prev: usize = 0;
+    for (styles) |st| {
+        const seg_start = prev;
+        const seg_end = st.end;
+        prev = seg_end;
+        const ov_start = @max(seg_start, from);
+        const ov_end = @min(seg_end, to);
+        if (ov_end <= ov_start) continue;
+        var copy = st;
+        copy.end = ov_end - from;
+        if (ov_start != seg_start) copy.break_before = false;
+        try out.append(a, copy);
+    }
+    if (out.items.len == 0) try out.append(a, .{ .end = to - from, .spec = fallback_spec });
+    return out.items;
+}
 fn stylesEqual(a: []const Style, b: []const Style) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
@@ -1532,4 +1730,47 @@ test "bundled small monospace keeps solid stems and integer non-overlapping adva
     var liga = try e.shapeSingleLine("a -> b != c === d ┌─┐", .{ .px = 12, .mono = true });
     defer liga.deinit();
     try std.testing.expect(liga.width > 0);
+}
+
+test "layoutInlineLines reserves placeholder advance without drawing glyphs and keeps tokens together across wraps" {
+    const a = std.testing.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    const spec = FontSpec{ .px = 14 };
+    const blue: scene.Vec4 = .{ 0.14, 0.35, 0.82, 1 };
+    const spans = [_]InlineSpan{
+        .{ .text = "继续 ", .spec = spec },
+        .{ .text = "\u{FFFC}", .spec = spec, .color = blue, .placeholder_advance = 20, .no_break = true, .keep_trailing = true, .break_before = true },
+        .{ .text = "将客户端侧改为 Rust", .spec = .{ .px = 14, .weight = .medium }, .color = blue, .no_break = true },
+        .{ .text = "\n下一行\n", .spec = spec },
+    };
+    var layout = try e.layoutInlineLines(a, &spans, spec, 400, .word);
+    defer layout.deinit();
+    // "继续 <icon>将客户端侧改为 Rust", "下一行", trailing empty line after '\n'.
+    try std.testing.expectEqual(@as(usize, 3), layout.lines.items.len);
+    const icon_byte = "继续 ".len;
+    const icon_x = layout.xForCaretIndex(0, icon_byte);
+    const title_x = layout.xForCaretIndex(0, icon_byte + "\u{FFFC}".len);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), title_x - icon_x, 0.01);
+
+    // Narrow width that fits the token on its own line but not after the prefix:
+    // wraps cleanly BEFORE the icon, keeping icon + title intact on line 2.
+    const prefix_w = icon_x;
+    const token_w = layout.lines.items[0].width - icon_x;
+    var wrapped = try e.layoutInlineLines(a, &spans, spec, @max(token_w + 6, prefix_w + 10), .word);
+    defer wrapped.deinit();
+    try std.testing.expectEqual(@as(usize, 4), wrapped.lines.items.len);
+    try std.testing.expectEqual(icon_byte, wrapped.lines.items[1].from);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), wrapped.xForCaretIndex(1, icon_byte), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), wrapped.xForCaretIndex(1, icon_byte + "\u{FFFC}".len), 0.01);
+
+    // Placeholder emits zero glyph quads into the Scene while title glyphs carry the blue ink.
+    var out = scene.Scene.init(a, 500, 120, .{ 1, 1, 1, 1 });
+    defer out.deinit();
+    try layout.emitGlyphs(&out, 0, 0, .{ 0, 0, 0, 1 });
+    var blue_glyphs: usize = 0;
+    for (out.items.items) |it| {
+        if (@abs(it.i.color[2] - blue[2]) < 0.02 and @abs(it.i.color[0] - blue[0]) < 0.02) blue_glyphs += 1;
+    }
+    try std.testing.expect(blue_glyphs >= 8);
 }

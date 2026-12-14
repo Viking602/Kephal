@@ -12,6 +12,8 @@ pub const ToolInfo = struct {
     // Concrete invocation, independent of the localized action and its operand.
     tool_name: []const u8 = "",
     target: []const u8 = "",
+    /// Public website hostname extracted for `.web` / `.browser` rows (e.g. `ask.oceanbase.com`).
+    site_host: []const u8 = "",
     read_paths: []const []const u8 = &.{},
     diff_add: usize = 0,
     diff_del: usize = 0,
@@ -894,7 +896,119 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
     }
     if (result.category == .edit and result.target.len == 0 and args == .null) result.target = try partialPath(a, e.Text);
     if (result.category != .shell) result.target = preview(b.fallback(result.target, b.fallback(hint, if (doc.root == .null) preview(e.Text) else "")));
+    if (result.category == .web or result.category == .browser) {
+        result.site_host = try extractWebHost(a, result.target, e.Text);
+    }
     return result;
+}
+
+fn isValidWebHost(host: []const u8) bool {
+    if (host.len < 3 or host.len > 253) return false;
+    if (host[0] == '.' or host[host.len - 1] == '.' or host[0] == '-' or host[host.len - 1] == '-') return false;
+    var has_dot = false;
+    var has_alpha = false;
+    var prev_dot = false;
+    for (host) |ch| {
+        if (ch == '.') {
+            if (prev_dot) return false;
+            has_dot = true;
+            prev_dot = true;
+        } else if (std.ascii.isAlphabetic(ch)) {
+            has_alpha = true;
+            prev_dot = false;
+        } else if (std.ascii.isDigit(ch) or ch == '-') {
+            prev_dot = false;
+        } else return false;
+    }
+    if (!has_dot or !has_alpha) return false;
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.ascii.endsWithIgnoreCase(host, ".localhost") or
+        std.ascii.endsWithIgnoreCase(host, ".local") or
+        std.ascii.endsWithIgnoreCase(host, ".internal")) return false;
+    return true;
+}
+
+fn isGenericSearchEngineHost(host: []const u8) bool {
+    const engines = [_][]const u8{
+        "google.com",
+        "www.google.com",
+        "bing.com",
+        "www.bing.com",
+        "duckduckgo.com",
+        "www.duckduckgo.com",
+        "api.tavily.com",
+        "api.exa.ai",
+        "api.brave.com",
+        "api.search.brave.com",
+        "api.perplexity.ai",
+        "google.serper.dev",
+    };
+    for (engines) |eng| if (std.ascii.eqlIgnoreCase(host, eng)) return true;
+    return false;
+}
+
+fn lowerHost(a: A, raw: []const u8) ![]const u8 {
+    const out = try a.alloc(u8, raw.len);
+    for (raw, out) |ch, *dst| dst.* = std.ascii.toLower(ch);
+    return out;
+}
+
+fn extractHostFromToken(raw: []const u8) ?[]const u8 {
+    var s = raw;
+    if (std.ascii.startsWithIgnoreCase(s, "https://")) {
+        s = s["https://".len..];
+    } else if (std.ascii.startsWithIgnoreCase(s, "http://")) {
+        s = s["http://".len..];
+    }
+    // Strip userinfo if present before path.
+    const slash = std.mem.indexOfAny(u8, s, "/?# \t\r\n\"'<>()[]{}`") orelse s.len;
+    s = s[0..slash];
+    if (std.mem.lastIndexOfScalar(u8, s, '@')) |at| s = s[at + 1 ..];
+    if (std.mem.indexOfScalar(u8, s, ':')) |colon| s = s[0..colon];
+    s = std.mem.trim(u8, s, ".,;");
+    return if (isValidWebHost(s)) s else null;
+}
+
+fn findSiteOperatorHost(text: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i + 5 < text.len) : (i += 1) {
+        if (!std.ascii.eqlIgnoreCase(text[i..][0..5], "site:")) continue;
+        if (i > 0) {
+            const prev = text[i - 1];
+            if (std.ascii.isAlphanumeric(prev) or prev == '_' or prev == '-') continue;
+        }
+        const rest = std.mem.trimStart(u8, text[i + 5 ..], "\"'");
+        if (extractHostFromToken(rest)) |host| return host;
+    }
+    return null;
+}
+
+fn findUrlHost(text: []const u8, skip_search_engines: bool) ?[]const u8 {
+    var i: usize = 0;
+    while (i + 8 < text.len) : (i += 1) {
+        if (text[i] != 'h' and text[i] != 'H') continue;
+        const is_https = i + 8 <= text.len and std.ascii.eqlIgnoreCase(text[i..][0..8], "https://");
+        const is_http = !is_https and i + 7 <= text.len and std.ascii.eqlIgnoreCase(text[i..][0..7], "http://");
+        if (!is_https and !is_http) continue;
+        if (extractHostFromToken(text[i..])) |host| {
+            if (!skip_search_engines or !isGenericSearchEngineHost(host)) return host;
+        }
+        i += 6;
+    }
+    return null;
+}
+
+/// Extract the best public website hostname from a web search/fetch/browser tool row:
+/// 1) explicit `site:<domain>` operator in target or input,
+/// 2) direct `http(s)://` URL in target,
+/// 3) first non-search-engine `http(s)://` URL in the tool payload/results.
+pub fn extractWebHost(a: A, target: []const u8, raw_text: []const u8) ![]const u8 {
+    if (findSiteOperatorHost(target)) |host| return lowerHost(a, host);
+    if (findUrlHost(target, false)) |host| return lowerHost(a, host);
+    const bounded = raw_text[0..@min(raw_text.len, 8192)];
+    if (findSiteOperatorHost(bounded)) |host| return lowerHost(a, host);
+    if (findUrlHost(bounded, true)) |host| return lowerHost(a, host);
+    return "";
 }
 
 /// The name of an unclassified tool, or "" when the runtime sent none.

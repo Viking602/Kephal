@@ -772,6 +772,13 @@ pub const measureEditor = @import("widget_editor.zig").measureContent;
 pub const paintEditContextMenu = @import("widget_editor.zig").paintEditContextMenu;
 pub const EditorOptions = @import("widget_editor.zig").Options;
 pub const EditorResult = @import("widget_editor.zig").Result;
+pub const InlineToken = @import("widget_editor.zig").InlineToken;
+pub const MappedToken = @import("widget_editor.zig").MappedToken;
+pub const TokenProjection = @import("widget_editor.zig").TokenProjection;
+pub const ProjectedLayout = @import("widget_editor.zig").ProjectedLayout;
+pub const layoutProjectedTokens = @import("widget_editor.zig").layoutProjectedTokens;
+pub const paintProjectedTokenIcons = @import("widget_editor.zig").paintProjectedTokenIcons;
+pub const projectedTokenRects = @import("widget_editor.zig").projectedTokenRects;
 pub const RowView = *const fn (*UiContext, usize, Rect) anyerror!void;
 pub const ListBgView = *const fn (*UiContext, Rect) anyerror!void;
 pub fn virtualListView(c: *UiContext, id: u64, r: Rect, list: *core.virtual_list.VirtualList, item_count: usize, render_row: RowView) !void {

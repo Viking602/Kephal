@@ -413,6 +413,7 @@ pub const DrawerState = struct {
     status_filter: StatusFilter = .all,
     expanded: std.AutoHashMapUnmanaged(u64, void) = .empty,
     scroll_y: f32 = 0,
+    content_h: f32 = 0,
     slide_serial: ?u64 = null,
     slide: f32 = 0,
 
@@ -705,18 +706,27 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     if (body.isEmpty()) return;
     const scroll_id = b.id("subagent.drawer.scroll");
     c.layer.wheel = scroll_id;
+    var scroll_delta: f32 = 0;
     for (c.events.items) |ev| {
         if (ev.target == scroll_id and ev.input == .scroll) {
-            d.scroll_y = @max(0, d.scroll_y + ev.input.scroll.dy);
+            scroll_delta += ev.input.scroll.dy;
         }
     }
+    if (d.content_h > 0) {
+        d.scroll_y = std.math.clamp(d.scroll_y + scroll_delta, 0, @max(0, d.content_h - body.h));
+    } else {
+        d.scroll_y = @max(0, d.scroll_y + scroll_delta);
+    }
+    const painted_scroll = d.scroll_y;
     try c.scene.pushClip(c.pixels(body), 0);
     defer c.scene.popClip() catch unreachable;
     const old_clip = c.layer.clip;
     c.layer.clip = old_clip.intersect(body);
     defer c.layer.clip = old_clip;
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
 
-    var cy = body.y - d.scroll_y;
+    var cy = body.y - painted_scroll;
     var rendered: usize = 0;
 
     // 1. Task / handoff status cards
@@ -794,9 +804,15 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     if (rendered == 0) {
         try c.label(rect(body.x + 12, body.y + 24, body.w - 24, 28), f.s.tr("No matching subagents or tasks", "暂无匹配的子智能体或任务"), 12.5, p.text_subtle, true);
     }
-    const content_h = cy + d.scroll_y - body.y;
+    const content_h = cy + painted_scroll - body.y;
+    d.content_h = content_h;
     const max_scroll = @max(0, content_h - body.h);
-    d.scroll_y = std.math.clamp(d.scroll_y, 0, max_scroll);
+    if (d.scroll_y > max_scroll) {
+        const dy = (painted_scroll - max_scroll) * c.scale;
+        if (@abs(dy) > 0.01) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, 1);
+        d.scroll_y = max_scroll;
+        c.requestFrame();
+    }
 }
 
 test "subagent drawer reserves the conversation and slides by its own size" {

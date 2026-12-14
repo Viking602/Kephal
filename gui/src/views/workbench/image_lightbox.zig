@@ -187,7 +187,13 @@ const AsyncDecoder = struct {
 
             var res = DecodedResult{ .path = job.path, .size = job.size };
             blk: {
-                const bytes = (if (std.ascii.startsWithIgnoreCase(job.path, "https://")) remote.fetch(a, self.io, job.path) else std.Io.Dir.cwd().readFileAlloc(self.io, job.path, a, .limited(128 << 20))) catch break :blk;
+                const is_favicon = std.mem.startsWith(u8, job.path, "favicon://");
+                const bytes = (if (is_favicon)
+                    remote.fetchFavicon(a, self.io, job.path["favicon://".len..])
+                else if (std.ascii.startsWithIgnoreCase(job.path, "https://"))
+                    remote.fetch(a, self.io, job.path)
+                else
+                    std.Io.Dir.cwd().readFileAlloc(self.io, job.path, a, .limited(128 << 20))) catch break :blk;
                 defer a.free(bytes);
                 const img = decodeFileBytes(a, job.path, bytes, job.size) catch break :blk;
                 res.ok = true;
@@ -258,7 +264,10 @@ pub const ImageCache = struct {
             const idx = @backingInt(item.size);
             entry.in_flight[idx] = false;
             if (!item.ok) {
-                if (std.ascii.startsWithIgnoreCase(item.path, "https://")) {
+                if (std.mem.startsWith(u8, item.path, "favicon://")) {
+                    // Missing favicons fall back cleanly to the default globe icon without frequent retries.
+                    entry.retry_after = c.now + 300;
+                } else if (std.ascii.startsWithIgnoreCase(item.path, "https://")) {
                     // Only a subsequent visible paint can retry. A network
                     // failure never keeps the renderer awake on its own.
                     entry.retry_after = c.now + entry.remote_retry_delay;
@@ -307,6 +316,17 @@ pub const ImageCache = struct {
         const slot = &entry.textures[idx];
         if (slot.*) |image| return image;
         if (c.now < entry.retry_after) return null;
+        const is_favicon = std.mem.startsWith(u8, path, "favicon://");
+        if (is_favicon) {
+            if (c.window != null and !entry.in_flight[idx]) {
+                if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
+                entry.in_flight[idx] = true;
+                self.decoder.?.enqueue(path, size) catch {
+                    entry.in_flight[idx] = false;
+                };
+            }
+            return null;
+        }
         if (c.window != null or std.ascii.startsWithIgnoreCase(path, "https://")) {
             if (!entry.in_flight[idx]) {
                 if (self.decoder == null) self.decoder = try AsyncDecoder.start(self.allocator, self.io, c.window);
@@ -345,6 +365,43 @@ pub const ImageCache = struct {
             .size_bytes = @intCast(bytes.len),
         };
         return slot.*;
+    }
+
+    pub fn getFavicon(self: *ImageCache, c: *b.C, host: []const u8) !?Texture {
+        if (host.len == 0 or host.len > 253) return null;
+        var key_buf: [280]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "favicon://{s}", .{host}) catch return null;
+        return self.get(c, key, .thumbnail);
+    }
+
+    /// Upload image bytes directly into the favicon cache slot (used by offline Vulkan tests).
+    pub fn putFaviconBytes(self: *ImageCache, c: *b.C, host: []const u8, bytes: []const u8) !?Texture {
+        const r = c.renderer orelse return null;
+        if (host.len == 0 or host.len > 253) return null;
+        var key_buf: [280]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "favicon://{s}", .{host}) catch return null;
+        const img = try decodeFileBytes(self.allocator, key, bytes, .thumbnail);
+        defer self.allocator.free(img.pixels);
+        if (r.cb == null) try r.begin();
+        const handle = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
+        const entry = self.entries.getPtr(key) orelse fresh: {
+            const duped = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(duped);
+            const kv = try self.entries.getOrPut(self.allocator, duped);
+            kv.value_ptr.* = .{};
+            break :fresh kv.value_ptr;
+        };
+        const tex = Texture{
+            .handle = handle,
+            .width = img.width,
+            .height = img.height,
+            .original_width = img.original_width,
+            .original_height = img.original_height,
+            .is_svg = img.is_svg,
+            .size_bytes = @intCast(bytes.len),
+        };
+        entry.textures[@backingInt(ImageSize.thumbnail)] = tex;
+        return tex;
     }
 };
 

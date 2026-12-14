@@ -295,6 +295,7 @@ const CachedToolMeta = struct {
     verb_en: []const u8,
     verb_zh: []const u8,
     target: []const u8,
+    site_host: []const u8 = "",
     diff_add: usize,
     diff_del: usize,
     is_plan_update: bool,
@@ -312,6 +313,7 @@ const CachedToolMeta = struct {
             .verb_en = self.verb_en,
             .verb_zh = self.verb_zh,
             .target = self.target,
+            .site_host = self.site_host,
             .diff_add = self.diff_add,
             .diff_del = self.diff_del,
             .is_plan_update = self.is_plan_update,
@@ -368,6 +370,7 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         .verb_en = if (info.verb_en.len > 0) try aa.dupe(u8, info.verb_en) else "",
         .verb_zh = if (info.verb_zh.len > 0) try aa.dupe(u8, info.verb_zh) else "",
         .target = if (target.len > 0) try aa.dupe(u8, target) else "",
+        .site_host = if (info.site_host.len > 0) try aa.dupe(u8, info.site_host) else "",
         .diff_add = info.diff_add,
         .diff_del = info.diff_del,
         .is_plan_update = info.is_plan_update,
@@ -602,16 +605,21 @@ fn document(f: *b.Frame, key: u64, text: []const u8) !*md.Document {
 const BubbleText = struct {
     layout: b.ui.text.Layout,
     scale: f32,
+    proj: w.TokenProjection = .{},
 
     fn hit(ctx: ?*const anyopaque, block: *const b.ui.selection.Block, p: [2]f32) usize {
         const self: *const BubbleText = @ptrCast(@alignCast(ctx.?));
         const line_index: usize = @intFromFloat(std.math.clamp(@floor((p[1] - block.rect.y) * self.scale / self.layout.line_height), 0, b.num(self.layout.lines.items.len - 1)));
-        return self.layout.caretIndexForX(line_index, (p[0] - block.rect.x) * self.scale);
+        const px_x = (p[0] - block.rect.x) * self.scale;
+        const disp = self.layout.caretIndexForX(line_index, px_x);
+        return if (!self.proj.isEmpty()) self.proj.dispToRawAt(self.layout, line_index, px_x, disp) else disp;
     }
 
     fn rects(ctx: ?*const anyopaque, a: std.mem.Allocator, block: *const b.ui.selection.Block, range: [2]usize) std.mem.Allocator.Error![]const b.ui.selection.Rect {
         const self: *const BubbleText = @ptrCast(@alignCast(ctx.?));
-        const areas = try self.layout.selectionRects(a, range[0], range[1]);
+        const r0 = if (!self.proj.isEmpty()) self.proj.rawToDisp(range[0]) else range[0];
+        const r1 = if (!self.proj.isEmpty()) self.proj.rawToDisp(range[1]) else range[1];
+        const areas = try self.layout.selectionRects(a, r0, r1);
         defer a.free(areas);
         const result = try a.alloc(b.ui.selection.Rect, areas.len);
         for (areas, result) |q, *r| r.* = .{ .x = block.rect.x + q[0] / self.scale, .y = block.rect.y + q[1] / self.scale, .w = q[2] / self.scale, .h = q[3] / self.scale };
@@ -761,8 +769,10 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const available = @max(1, @min(580, r.w) - 2 * padx);
     const data = try c.temp().create(BubbleText);
     try f.s.timeline.bubble_layouts.ensureUnusedCapacity(f.s.allocator, 1);
-    data.* = .{ .layout = try c.text.layoutLines(f.s.allocator, bytes, .{ .px = f.s.chat_font_size * c.scale }, @max(1, available - 2 * inner) * c.scale, .word, false), .scale = c.scale };
-    data.layout.line_height = f.s.chat_font_size * 1.56 * c.scale;
+    const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+    var pl = try w.layoutProjectedTokens(c, f.s.allocator, bytes, ref_tokens, .{ .px = f.s.chat_font_size }, @max(1, available - 2 * inner) * c.scale, .word);
+    pl.layout.line_height = f.s.chat_font_size * 1.56 * c.scale;
+    data.* = .{ .layout = pl.layout, .scale = c.scale, .proj = pl.proj };
     f.s.timeline.bubble_layouts.appendAssumeCapacity(data.layout);
     const text_h = if (bytes.len == 0) 0 else b.num(data.layout.lines.items.len) * data.layout.line_height / c.scale;
     var media_w: f32 = 0;
@@ -780,8 +790,43 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
         const body = rect(bubble.x + padx + inner, bubble.y + top + media_h + gap, @max(1, width - 2 * (padx + inner)), text_h);
         const id = b.keyId(key, "bubble.text");
         try c.registerSelectable(id, body, bytes, .{ .ctx = data, .hit = BubbleText.hit, .rects = BubbleText.rects });
+        if (!data.proj.isEmpty()) {
+            for (data.proj.mapped, 0..) |m, mi| {
+                const target_thread: ?b.p.Thread = for (f.snap.Threads orelse &.{}) |th| {
+                    if (b.same(th.ID, m.token.payload)) break th;
+                } else null;
+                const rects = try w.projectedTokenRects(c, data.layout, m, body.x * c.scale, body.y * c.scale);
+                var hovered_ref = false;
+                var clicked_ref = false;
+                var anchor_r: b.R = .{};
+                for (rects, 0..) |tr, ri| {
+                    if (ri == 0) anchor_r = tr;
+                    if (target_thread != null) {
+                        const hit_id = w.childId(b.keyId(w.childId(key, mi), "session.ref"), ri);
+                        const h = try c.control(hit_id, tr, true);
+                        if (h.hovered or (c.focus_visible and h.focused)) hovered_ref = true;
+                        if (h.clicked) clicked_ref = true;
+                    }
+                }
+                if (hovered_ref and !c.isSelecting()) {
+                    const tint = b.ui.theme.withAlpha(m.token.color, if (p.dark) 0.16 else 0.10);
+                    for (rects) |tr| try c.box(tr.inset(.{ .left = -3, .right = -3, .top = 0, .bottom = 0 }), 5, tint);
+                    const hover_age = c.now - c.hover_since;
+                    if (hover_age >= 0.4) {
+                        const tip = try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ f.s.tr("Open session", "打开会话"), m.token.label });
+                        try w.tooltip(c, anchor_r, tip);
+                    } else {
+                        c.scheduleWake(0.4 - hover_age);
+                    }
+                }
+                if (clicked_ref) {
+                    if (target_thread) |th| try f.emit(.{ .select_thread = .{ .project = th.ProjectID, .thread = th.ID } });
+                }
+            }
+        }
         try c.paintSelectionFor(id, p.selection_bg);
         try data.layout.emitGlyphs(c.scene, body.x * c.scale, body.y * c.scale, p.text);
+        try w.paintProjectedTokenIcons(c, data.layout, data.proj, body.x * c.scale, body.y * c.scale, 1);
     }
     if (!delegated) paintLaunch(f, key, entry, bubble, first, clip);
     if (bytes.len == 0) return bubble.h;
@@ -2159,7 +2204,25 @@ fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: 
     const accent = if (strength > 0) b.live_shimmer.breathInk(f, !c.scheduler.reduce_motion and b.isAnimatingRun(f, f.run)) else c.palette.run_accent;
     const ink = b.ui.theme.mix(c.palette.icon_muted, accent, strength);
     const size = 13.5 - 4 * p * (1 - p);
-    try b.live_shimmer.paintGlyph(c, info.icon, b.live_shimmer.centered(rect(tile.x + 2, tile.y + 4, 20, 20), size), ink);
+    const icon_slot = rect(tile.x + 2, tile.y + 4, 20, 20);
+    var painted_favicon = false;
+    if ((info.category == .web or info.category == .browser) and info.site_host.len > 0) {
+        if (f.s.images) |*cache| {
+            if (try cache.getFavicon(c, info.site_host)) |tex| {
+                const fav_sz: f32 = 14.0 - 3.0 * p * (1.0 - p);
+                const fav_r = b.live_shimmer.centered(icon_slot, fav_sz);
+                if (c.palette.dark) {
+                    const bg_r = b.live_shimmer.centered(icon_slot, fav_sz + 2.0);
+                    try c.border(bg_r, 4.0, b.ui.theme.rgba(255, 255, 255, 0.10), b.ui.theme.rgba(255, 255, 255, 0.14), 0.75);
+                }
+                try c.scene.image(c.pixels(fav_r), 3.5 * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+                painted_favicon = true;
+            }
+        }
+    }
+    if (!painted_favicon) {
+        try b.live_shimmer.paintGlyph(c, info.icon, b.live_shimmer.centered(icon_slot, size), ink);
+    }
 
     const badge_x = tile.right() - ToolLabel.slotWidth(old.state_w, current.state_w, p) - 5;
     var edge = badge_x;
@@ -3176,6 +3239,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     const options = w.EditorOptions{
         .placeholder = f.s.tr("Edit queued message…", "编辑排队消息…"),
         .paste_text = b.composer.pasteMessage,
+        .inline_tokens = b.composer.sessionRefTokens,
         .borderless = true,
         .font = .{ .px = f.s.chat_font_size },
         .auto_grow_lines = 6,
@@ -3381,17 +3445,20 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
     const font_px = f.s.chat_font_size;
     const line_h_dip: f32 = font_px * 1.5;
     var text_layout: ?b.ui.text.Layout = null;
+    var text_proj: w.TokenProjection = .{};
     defer if (text_layout) |*l| l.deinit();
     var text_w: f32 = 0;
     var text_h: f32 = 0;
     var line_count: usize = 0;
     if (bytes.len > 0) {
-        var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = font_px * c.scale }, @max(1, available - 2 * inner_pad) * c.scale, .word, false);
-        lay.line_height = line_h_dip * c.scale;
-        line_count = lay.lines.items.len;
-        text_w = lay.metrics.width / c.scale + 2 * inner_pad;
+        const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+        var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = font_px }, @max(1, available - 2 * inner_pad) * c.scale, .word);
+        pl.layout.line_height = line_h_dip * c.scale;
+        line_count = pl.layout.lines.items.len;
+        text_w = pl.layout.metrics.width / c.scale + 2 * inner_pad;
         text_h = b.num(line_count) * line_h_dip;
-        text_layout = lay;
+        text_layout = pl.layout;
+        text_proj = pl.proj;
     }
 
     var media_w: f32 = 0;
@@ -3442,6 +3509,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
     if (text_layout) |*lay| {
         const ink = b.ui.theme.withAlpha(p.text, 0.88);
         try lay.emitGlyphs(c.scene, (bubble.x + padx + inner_pad) * c.scale, cy * c.scale, ink);
+        try w.paintProjectedTokenIcons(c, lay.*, text_proj, (bubble.x + padx + inner_pad) * c.scale, cy * c.scale, 0.92);
     }
 
     // Subtle right-aligned inline action row right underneath the dashed bubble:
@@ -4606,9 +4674,10 @@ fn measureQueuedItemHeight(f: *b.Frame, run: b.p.Run, width: f32) !f32 {
     const line_h_dip: f32 = font_px * 1.5;
     var text_h: f32 = 0;
     if (bytes.len > 0) {
-        var lay = try c.text.layoutLines(c.temp(), bytes, .{ .px = font_px * c.scale }, @max(1, available - 2 * inner_pad) * c.scale, .word, false);
-        defer lay.deinit();
-        text_h = b.num(lay.lines.items.len) * line_h_dip;
+        const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+        var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = font_px }, @max(1, available - 2 * inner_pad) * c.scale, .word);
+        defer pl.layout.deinit();
+        text_h = b.num(pl.layout.lines.items.len) * line_h_dip;
     }
     const att_key = b.keyId(rk, "attachments");
     const media_h = if (media) try attachmentGrid(f, att_key, rect(0, 0, available, 0), files, false, false, null) else 0;

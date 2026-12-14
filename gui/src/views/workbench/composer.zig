@@ -719,7 +719,7 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     const max_h = @max(1, pane.h - below_reserve);
     // Use the same limit for the measured height and the editor's internal
     // scroll. A large font may fill the dock with fewer than eight lines.
-    const metrics = w.measureEditor(f.c, &d.editor, .{ .font = .{ .px = f.s.chat_font_size } }, @max(1, width - side_pad * 2 - 16));
+    const metrics = w.measureEditor(f.c, &d.editor, .{ .font = .{ .px = f.s.chat_font_size }, .inline_tokens = sessionRefTokens }, @max(1, width - side_pad * 2 - 16));
     const limit = @min(max_h, if (new_session) pane.h * 0.42 else pane.h * 0.55);
     s.editor_max_lines = @intFromFloat(std.math.clamp(@floor((limit - extra_h - 80) / metrics.line_height), 1, 8));
     const height = @min(max_h, @max(118, @ceil(metrics.height(1, s.editor_max_lines)) + 80) + extra_h);
@@ -964,6 +964,30 @@ fn composerPlaceholder(f: *b.Frame) []const u8 {
     return f.s.tr("Type a message to queue…", "输入下一条排队消息，当前回合结束后自动发送…");
 }
 
+pub fn sessionRefColor(p: b.ui.theme.Palette) b.ui.theme.Color {
+    return if (p.dark) b.ui.theme.hex(0x6BA4FF) else b.ui.theme.hex(0x235AD1);
+}
+
+/// Project explicit cross-session markers (`【会话 · title · id】` / `【Session · title · id】`)
+/// into compact inline tokens (`💬 title`) while keeping the underlying document canonical.
+pub fn sessionRefTokens(c: *b.C, text: []const u8) ![]const w.InlineToken {
+    if (std.mem.indexOf(u8, text, "【") == null) return &.{};
+    var out: std.ArrayList(w.InlineToken) = .empty;
+    var it: b.app.session_reference.SpanIterator = .{ .source = text };
+    const color = sessionRefColor(c.palette);
+    while (it.next()) |span| {
+        try out.append(c.temp(), .{
+            .start = span.start,
+            .end = span.end,
+            .label = span.title,
+            .icon = .message_circle,
+            .color = color,
+            .payload = span.id,
+        });
+    }
+    return out.items;
+}
+
 /// Resolve only a standalone clipboard ID against the local thread list.
 /// Normal text, including logs containing IDs, passes through unchanged.
 pub fn pasteMessage(c: *b.C, text: []const u8) ![]const u8 {
@@ -996,6 +1020,7 @@ fn textArea(f: *b.Frame, r: b.R) !void {
         .placeholder = composerPlaceholder(f),
         .auto_grow_lines = s.editor_max_lines,
         .paste_text = pasteMessage,
+        .inline_tokens = sessionRefTokens,
     };
     var start: usize = 0;
     for (routed, 0..) |ev, i| {

@@ -154,6 +154,64 @@ test "session actions fork the active thread and paste another session's title i
     try strings("log: " ++ source, f.state.compose.draft().editor.text());
 }
 
+test "session references render as compact inline blue icon+title tokens in composer, user bubbles and queued bubbles" {
+    var f = try ParityFixture.init();
+    defer f.deinit();
+    f.state.language = .zh_CN;
+    const source = "28f46b9b4d8f76a2a4950f2c";
+    const marker = "【会话 · 将客户端侧改为 Rust · " ++ source ++ "】";
+    try f.applyData(.{
+        .Projects = &.{.{ .ID = "p1", .Name = "Project", .Path = "/tmp/project" }},
+        .Threads = &.{
+            .{ .ID = "t1", .ProjectID = "p1", .Title = "当前会话", .Runtime = "codex" },
+            .{ .ID = source, .ProjectID = "p1", .Title = "将客户端侧改为 Rust", .Runtime = "claude" },
+        },
+        .Runs = &.{
+            .{ .ID = "r-active", .ThreadID = "t1", .State = "running", .Input = "执行中" },
+            .{ .ID = "r-queued", .ThreadID = "t1", .State = "queued", .Input = "排队 " ++ marker },
+        },
+        .Timeline = &.{
+            .{ .ID = "e-user", .Seq = 1, .Kind = "input", .Text = "参考 " ++ marker },
+        },
+    }, "t1");
+    try f.start();
+
+    // Paste session ID into composer: underlying text keeps canonical marker, visually shows compact blue icon+title.
+    try f.t.clipboard.appendSlice(a, source);
+    try f.click(b.id("composer.editor"));
+    try f.t.keyDown(.v, .{ .ctrl = true });
+    try f.t.frame();
+    try strings(marker, f.state.compose.draft().editor.text());
+
+    const ref_col = b.composer.sessionRefColor(f.t.ctx.palette);
+    const ed_px = f.t.ctx.pixels(f.state.compose.editor_rect);
+    var composer_blue: usize = 0;
+    for (f.t.ctx.scene.items.items) |it| {
+        const inside_ed = it.i.rect[0] >= ed_px[0] and it.i.rect[1] >= ed_px[1] and
+            it.i.rect[0] < ed_px[0] + ed_px[2] and it.i.rect[1] < ed_px[1] + ed_px[3];
+        if (inside_ed and @abs(it.i.color[0] - ref_col[0]) < 0.03 and @abs(it.i.color[2] - ref_col[2]) < 0.03 and it.i.color[3] > 0.5) {
+            composer_blue += 1;
+        }
+    }
+    try expect(composer_blue >= 10);
+
+    // One Backspace removes the whole reference atomically; Ctrl+Z restores it.
+    try f.t.keyDown(.backspace, .{});
+    try f.t.frame();
+    try strings("", f.state.compose.draft().editor.text());
+    try f.t.keyDown(.z, .{ .ctrl = true });
+    try f.t.frame();
+    try strings(marker, f.state.compose.draft().editor.text());
+
+    // Clicking the rendered session reference inside the sent user bubble navigates to the referenced thread.
+    const entry_key = b.chat.entryKey("t1", .{ .ID = "e-user", .Seq = 1, .Kind = "input" });
+    const ref_hit_id = b.w.childId(b.keyId(b.w.childId(entry_key, 0), "session.ref"), 0);
+    try f.click(ref_hit_id);
+    const nav = (f.hasAction(.select_thread) orelse return error.MissingSelectThread).select_thread;
+    try strings("p1", nav.project);
+    try strings(source, nav.thread);
+}
+
 test "sidebar scope filter, running-only, magnetic snap-to-rail, rail flyout, nav history, date buckets and full context menu" {
     const today_unix: i64 = 1_750_000_000; // 2025-06-15
     try eq(b.sidebar.DateBucket.today, b.sidebar.classifyDate("2025-06-15T10:00:00Z", today_unix).?);

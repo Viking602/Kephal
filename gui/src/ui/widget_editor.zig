@@ -5,8 +5,251 @@ const fonts = @import("text.zig");
 const draw = @import("scene.zig");
 const overlays = @import("widget_overlays.zig");
 const theme = ctx.theme;
+const IconId = @import("icon_renderer.zig").IconId;
 const Editor = core.editor_core.EditorCore;
 const C = ctx.UiContext;
+pub const InlineToken = struct {
+    /// Byte range `[start, end)` in the underlying document string.
+    start: usize,
+    end: usize,
+    /// Display text rendered in place of `source[start..end]`.
+    label: []const u8,
+    /// Optional leading icon rendered inline before `label`.
+    icon: ?IconId = null,
+    /// Tint color for both the icon and label text.
+    color: theme.Color,
+    /// Optional opaque payload (e.g. referenced thread ID) for read-only click actions.
+    payload: []const u8 = "",
+};
+
+pub const MappedToken = struct {
+    raw_start: usize,
+    raw_end: usize,
+    disp_start: usize,
+    disp_label: usize,
+    disp_end: usize,
+    icon_lead_px: f32,
+    icon_size_px: f32,
+    token: InlineToken,
+};
+
+pub const TokenProjection = struct {
+    mapped: []const MappedToken = &.{},
+    font_px_scaled: f32 = 14,
+
+    pub fn isEmpty(p: TokenProjection) bool {
+        return p.mapped.len == 0;
+    }
+
+    pub fn rawToDisp(p: TokenProjection, raw_off: usize) usize {
+        var raw_cur: usize = 0;
+        var disp_cur: usize = 0;
+        for (p.mapped) |m| {
+            if (raw_off <= m.raw_start) return disp_cur + (raw_off - raw_cur);
+            if (raw_off < m.raw_end) {
+                return if (raw_off - m.raw_start < m.raw_end - raw_off) m.disp_start else m.disp_end;
+            }
+            raw_cur = m.raw_end;
+            disp_cur = m.disp_end;
+        }
+        return disp_cur + (raw_off - raw_cur);
+    }
+
+    pub fn dispToRawAt(p: TokenProjection, layout: fonts.Layout, row: usize, x_px: f32, disp_off: usize) usize {
+        var raw_cur: usize = 0;
+        var disp_cur: usize = 0;
+        for (p.mapped) |m| {
+            if (disp_off <= m.disp_start) return raw_cur + (disp_off - disp_cur);
+            if (disp_off < m.disp_end) {
+                if (row < layout.lines.items.len) {
+                    const line = layout.lines.items[row];
+                    const lo = @max(m.disp_start, line.from);
+                    const hi = @min(m.disp_end, line.to);
+                    if (hi > lo) {
+                        const left_x = layout.xForCaretIndex(row, lo);
+                        const right_x = layout.xForCaretIndex(row, hi);
+                        return if (x_px < (left_x + right_x) * 0.5) m.raw_start else m.raw_end;
+                    }
+                }
+                return if (disp_off - m.disp_start < m.disp_end - disp_off) m.raw_start else m.raw_end;
+            }
+            raw_cur = m.raw_end;
+            disp_cur = m.disp_end;
+        }
+        return raw_cur + (disp_off - disp_cur);
+    }
+
+    pub fn tokenAtVisual(p: TokenProjection, layout: fonts.Layout, row: usize, x_px: f32) ?MappedToken {
+        if (row >= layout.lines.items.len) return null;
+        const line = layout.lines.items[row];
+        for (p.mapped) |m| {
+            const lo = @max(m.disp_start, line.from);
+            const hi = @min(m.disp_end, line.to);
+            if (hi <= lo) continue;
+            const left_x = layout.xForCaretIndex(row, lo) + if (lo == m.disp_start) m.icon_lead_px else 0;
+            const right_x = layout.xForCaretIndex(row, hi);
+            if (x_px >= left_x and x_px <= right_x) return m;
+        }
+        return null;
+    }
+};
+
+pub const ProjectedLayout = struct {
+    layout: fonts.Layout,
+    proj: TokenProjection,
+};
+
+/// Build a wrapped text layout where each `InlineToken` replaces `source[t.start..t.end]`
+/// with an optional leading icon placeholder plus its styled display label.
+pub fn layoutProjectedTokens(
+    c: *C,
+    layout_alloc: std.mem.Allocator,
+    source: []const u8,
+    tokens: []const InlineToken,
+    font: fonts.FontSpec,
+    max_width_px: f32,
+    wrap: fonts.Wrap,
+) !ProjectedLayout {
+    var base_spec = font;
+    base_spec.px *= c.scale;
+    if (tokens.len == 0) {
+        return .{
+            .layout = try c.text.layoutLines(layout_alloc, source, base_spec, max_width_px, wrap, false),
+            .proj = .{ .font_px_scaled = base_spec.px },
+        };
+    }
+
+    const ta = c.temp();
+    var spans: std.ArrayList(fonts.InlineSpan) = .empty;
+    var mapped: std.ArrayList(MappedToken) = .empty;
+    const icon_size_px = @max(@round(8 * c.scale), @round(base_spec.px * 1.04));
+    const icon_gap_px = @max(@round(2.5 * c.scale), @round(base_spec.px * 0.30));
+    var title_spec = base_spec;
+    if (title_spec.weight == .regular) title_spec.weight = .medium;
+
+    var raw_cur: usize = 0;
+    var disp_cur: usize = 0;
+    for (tokens) |t| {
+        if (t.start < raw_cur or t.start >= t.end or t.end > source.len or t.label.len == 0) continue;
+        if (t.start > raw_cur) {
+            const plain = source[raw_cur..t.start];
+            try spans.append(ta, .{ .text = plain, .spec = base_spec });
+            disp_cur += plain.len;
+        }
+        const need_lead = t.start > 0 and switch (source[t.start - 1]) {
+            ' ', '\t', '\n', '\r' => false,
+            else => true,
+        };
+        const icon_lead_px: f32 = if (need_lead) @round(base_spec.px * 0.26) else 0;
+        const disp_start = disp_cur;
+        if (t.icon != null) {
+            try spans.append(ta, .{
+                .text = "\u{FFFC}",
+                .spec = base_spec,
+                .color = t.color,
+                .placeholder_advance = icon_lead_px + icon_size_px + icon_gap_px,
+                .no_break = true,
+                .keep_trailing = true,
+                .break_before = true,
+            });
+            disp_cur += "\u{FFFC}".len;
+        }
+        const disp_label = disp_cur;
+        try spans.append(ta, .{
+            .text = t.label,
+            .spec = title_spec,
+            .color = t.color,
+            .no_break = true,
+            .keep_trailing = false,
+            .break_before = t.icon == null,
+        });
+        disp_cur += t.label.len;
+        try mapped.append(ta, .{
+            .raw_start = t.start,
+            .raw_end = t.end,
+            .disp_start = disp_start,
+            .disp_label = disp_label,
+            .disp_end = disp_cur,
+            .icon_lead_px = icon_lead_px,
+            .icon_size_px = icon_size_px,
+            .token = t,
+        });
+        raw_cur = t.end;
+    }
+    if (mapped.items.len == 0) {
+        return .{
+            .layout = try c.text.layoutLines(layout_alloc, source, base_spec, max_width_px, wrap, false),
+            .proj = .{ .font_px_scaled = base_spec.px },
+        };
+    }
+    if (raw_cur < source.len) {
+        try spans.append(ta, .{ .text = source[raw_cur..], .spec = base_spec });
+    }
+    const layout = try c.text.layoutInlineLines(layout_alloc, spans.items, base_spec, max_width_px, wrap);
+    return .{
+        .layout = layout,
+        .proj = .{ .mapped = mapped.items, .font_px_scaled = base_spec.px },
+    };
+}
+
+pub fn paintProjectedTokenIcons(
+    c: *C,
+    layout: fonts.Layout,
+    proj: TokenProjection,
+    origin_x_px: f32,
+    origin_y_px: f32,
+    alpha: f32,
+) !void {
+    if (proj.mapped.len == 0) return;
+    for (proj.mapped) |m| {
+        const icon_id = m.token.icon orelse continue;
+        for (layout.lines.items, 0..) |line, j| {
+            if (m.disp_start < line.from or m.disp_start >= line.to) continue;
+            for (layout.cells.items[line.first..line.end]) |cell| {
+                if (cell.start != m.disp_start) continue;
+                const baseline = @round(origin_y_px + layout.metrics.ascent + draw.number(j) * layout.line_height);
+                const icon_x = @round(origin_x_px) + cell.x + m.icon_lead_px;
+                const icon_y = @round(baseline - proj.font_px_scaled * 0.36 - m.icon_size_px * 0.5);
+                const ink = if (alpha < 0.999) theme.withAlpha(m.token.color, m.token.color[3] * alpha) else m.token.color;
+                try c.icon(icon_id, .{
+                    .x = icon_x / c.scale,
+                    .y = icon_y / c.scale,
+                    .w = m.icon_size_px / c.scale,
+                    .h = m.icon_size_px / c.scale,
+                }, ink);
+                break;
+            }
+            break;
+        }
+    }
+}
+
+pub fn projectedTokenRects(
+    c: *C,
+    layout: fonts.Layout,
+    m: MappedToken,
+    origin_x_px: f32,
+    origin_y_px: f32,
+) ![]const ctx.Rect {
+    var out: std.ArrayList(ctx.Rect) = .empty;
+    for (layout.lines.items, 0..) |line, j| {
+        const lo = @max(m.disp_start, line.from);
+        const hi = @min(m.disp_end, line.to);
+        if (hi <= lo) continue;
+        const left_px = layout.xForCaretIndex(j, lo) + if (lo == m.disp_start) m.icon_lead_px else 0;
+        const right_px = layout.xForCaretIndex(j, hi);
+        if (right_px <= left_px) continue;
+        const line_top = origin_y_px + draw.number(j) * layout.line_height;
+        try out.append(c.temp(), .{
+            .x = (@round(origin_x_px) + left_px) / c.scale,
+            .y = line_top / c.scale,
+            .w = (right_px - left_px) / c.scale,
+            .h = layout.line_height / c.scale,
+        });
+    }
+    return out.items;
+}
+
 pub const Options = struct {
     placeholder: []const u8 = "",
     font: fonts.FontSpec = .{ .px = 14 },
@@ -24,6 +267,9 @@ pub const Options = struct {
     /// Optional display text for a paste. The returned slice only needs to
     /// survive the current edit, so a caller can use the UI frame allocator.
     paste_text: ?*const fn (*C, []const u8) anyerror![]const u8 = null,
+    /// Optional inline atomic token extractor (e.g. cross-session references).
+    /// Returned slice is allocated on `c.temp()` and sorted by non-overlapping `[start, end)`.
+    inline_tokens: ?*const fn (*C, []const u8) anyerror![]const InlineToken = null,
 };
 pub const Result = struct { changed: bool = false, submitted: bool = false, focused: bool = false, pasted_empty: bool = false, caret_screen_rect: ?draw.Rect = null };
 
@@ -103,6 +349,59 @@ fn stableMetrics(c: *C, font: fonts.FontSpec) !StableMetrics {
         .line_height = lh,
     };
 }
+fn extractTokens(c: *C, source: []const u8, o: Options, exclude: ?[2]usize) ![]const InlineToken {
+    if (o.password) return &.{};
+    const getter = o.inline_tokens orelse return &.{};
+    const raw = try getter(c, source);
+    if (raw.len == 0) return &.{};
+    const ex = exclude orelse return raw;
+    var filtered: std.ArrayList(InlineToken) = .empty;
+    for (raw) |t| {
+        if (t.end > ex[0] and t.start < ex[1]) continue;
+        try filtered.append(c.temp(), t);
+    }
+    return filtered.items;
+}
+fn tokenBefore(tokens: []const InlineToken, off: usize) ?InlineToken {
+    for (tokens) |t| {
+        if (t.start < off and off <= t.end) return t;
+    }
+    return null;
+}
+fn tokenAfter(tokens: []const InlineToken, off: usize) ?InlineToken {
+    for (tokens) |t| {
+        if (t.start <= off and off < t.end) return t;
+    }
+    return null;
+}
+fn tokenInterior(tokens: []const InlineToken, off: usize) ?InlineToken {
+    for (tokens) |t| {
+        if (t.start < off and off < t.end) return t;
+    }
+    return null;
+}
+fn expandSelectionToTokens(e: *Editor, tokens: []const InlineToken) void {
+    if (tokens.len == 0 or !e.hasSelection()) return;
+    const range = e.selectionRange();
+    var s = range.start;
+    var end = range.end;
+    if (tokenInterior(tokens, s)) |t| s = t.start;
+    if (tokenInterior(tokens, end)) |t| end = t.end;
+    if (s != range.start or end != range.end) {
+        if (e.anchor <= e.caret) e.setSelection(s, end) else e.setSelection(end, s);
+    }
+}
+fn projectedEditorLayout(c: *C, s: []const u8, o: Options, width: f32, multi: bool, exclude: ?[2]usize) !ProjectedLayout {
+    const tokens = try extractTokens(c, s, o, exclude);
+    var pl = try layoutProjectedTokens(c, c.temp(), s, tokens, o.font, if (multi) @max(1, width) else 0, if (multi) .word else .none);
+    if (stableMetrics(c, o.font)) |m| {
+        pl.layout.metrics.ascent = m.ascent;
+        pl.layout.metrics.descent = m.descent;
+        pl.layout.line_height = m.line_height;
+        pl.layout.metrics.height = m.line_height * draw.number(pl.layout.lines.items.len);
+    } else |_| {}
+    return pl;
+}
 fn textLayout(c: *C, s: []const u8, o: Options, width: f32, multi: bool) !fonts.Layout {
     var spec = o.font;
     spec.px *= c.scale;
@@ -130,9 +429,10 @@ pub fn measureContent(c: *C, e: *const Editor, o: Options, inner_width_dip: f32)
         std.mem.concat(c.temp(), u8, &.{ document[0..p.range.start], p.preedit, document[p.range.end..] }) catch document
     else
         document;
-    var l = textLayout(c, display, o, @max(1, inner_width_dip) * c.scale, true) catch return .{ .lines = 1, .line_height = @ceil(o.font.px * 1.4) };
-    defer l.deinit();
-    return .{ .lines = l.lines.items.len, .line_height = @max(1, l.line_height / c.scale) };
+    const exclude: ?[2]usize = if (composition) |p| .{ p.range.start, p.range.start + p.preedit.len } else null;
+    var pl = projectedEditorLayout(c, display, o, @max(1, inner_width_dip) * c.scale, true, exclude) catch return .{ .lines = 1, .line_height = @ceil(o.font.px * 1.4) };
+    defer pl.layout.deinit();
+    return .{ .lines = pl.layout.lines.items.len, .line_height = @max(1, pl.layout.line_height / c.scale) };
 }
 pub fn measureContentHeight(c: *C, e: *const Editor, o: Options, inner_width_dip: f32, min_lines: usize, max_lines: usize) f32 {
     return measureContent(c, e, o, inner_width_dip).height(min_lines, max_lines);
@@ -143,13 +443,35 @@ fn originY(q: draw.Rect, l: fonts.Layout, multi: bool, scroll: f32) f32 {
 fn pointerEdit(c: *C, e: *Editor, p: ctx.Point, q: draw.Rect, o: Options, multi: bool, hscroll: f32, clicks: usize, extend: bool) !void {
     const raw = e.text();
     const shown = if (o.password) try maskTextAlloc(c.temp(), raw) else raw;
-    var l = try textLayout(c, shown, o, q[2], multi);
-    defer l.deinit();
+    var pl = try projectedEditorLayout(c, shown, o, q[2], multi, null);
+    defer pl.layout.deinit();
+    const l = pl.layout;
     const y = p.y * c.scale - originY(q, l, multi, e.scroll_y * c.scale);
     const row: usize = @intFromFloat(std.math.clamp(@floor(y / l.line_height), 0, draw.number(l.lines.items.len - 1)));
-    const at_shown = l.caretIndexForX(row, p.x * c.scale - q[0] + hscroll * c.scale);
-    const at = if (o.password) maskedToRealByte(raw, at_shown) else at_shown;
+    const click_x = p.x * c.scale - q[0] + hscroll * c.scale;
+    if (!o.password and !pl.proj.isEmpty() and clicks == 2 and !extend) {
+        if (pl.proj.tokenAtVisual(l, row, click_x)) |m| {
+            e.setSelection(m.raw_start, m.raw_end);
+            return;
+        }
+    }
+    const at_shown = l.caretIndexForX(row, click_x);
+    const at = if (o.password)
+        maskedToRealByte(raw, at_shown)
+    else if (!pl.proj.isEmpty())
+        pl.proj.dispToRawAt(l, row, click_x, at_shown)
+    else
+        at_shown;
     e.click(at, clicks, extend);
+    if (!o.password and !pl.proj.isEmpty()) {
+        const tokens = try extractTokens(c, raw, o, null);
+        if (clicks == 2 and !extend) {
+            expandSelectionToTokens(e, tokens);
+        } else if (tokenInterior(tokens, e.caret)) |t| {
+            const snapped = if (e.caret - t.start < t.end - e.caret) t.start else t.end;
+            e.setSelection(if (extend) e.anchor else snapped, snapped);
+        }
+    }
 }
 fn countClicks(state: *ctx.Memory, p: ctx.Point, now_sec: f64) usize {
     const now_ms: u64 = @as(u64, @intFromFloat(@max(0, now_sec) * 1000)) + 1;
@@ -206,9 +528,38 @@ fn keyEdit(c: *C, e: *Editor, k: ctx.Key, mods: ctx.Mods, o: Options, multi: boo
     };
     const is_mac = @import("builtin").os.tag == .macos;
     const word_mod = if (is_mac) mods.alt or mods.ctrl else mods.ctrl;
+    const tokens = try extractTokens(c, e.text(), o, null);
     switch (k) {
-        .left => if (is_mac and mods.super) e.moveLineStart(mods.shift) else if (word_mod) e.moveWordLeft(mods.shift) else e.moveLeft(mods.shift),
-        .right => if (is_mac and mods.super) e.moveLineEnd(mods.shift) else if (word_mod) e.moveWordRight(mods.shift) else e.moveRight(mods.shift),
+        .left => if (is_mac and mods.super)
+            e.moveLineStart(mods.shift)
+        else if (tokens.len > 0 and !mods.shift and e.hasSelection()) {
+            e.moveLeft(false);
+            if (tokenInterior(tokens, e.caret)) |t| e.setSelection(t.start, t.start);
+        } else if (tokens.len > 0 and tokenBefore(tokens, e.caret) != null) {
+            const t = tokenBefore(tokens, e.caret).?;
+            e.setSelection(if (mods.shift) e.anchor else t.start, t.start);
+        } else if (word_mod) {
+            e.moveWordLeft(mods.shift);
+            if (tokenInterior(tokens, e.caret)) |t| e.setSelection(if (mods.shift) e.anchor else t.start, t.start);
+        } else {
+            e.moveLeft(mods.shift);
+            if (tokenInterior(tokens, e.caret)) |t| e.setSelection(if (mods.shift) e.anchor else t.start, t.start);
+        },
+        .right => if (is_mac and mods.super)
+            e.moveLineEnd(mods.shift)
+        else if (tokens.len > 0 and !mods.shift and e.hasSelection()) {
+            e.moveRight(false);
+            if (tokenInterior(tokens, e.caret)) |t| e.setSelection(t.end, t.end);
+        } else if (tokens.len > 0 and tokenAfter(tokens, e.caret) != null) {
+            const t = tokenAfter(tokens, e.caret).?;
+            e.setSelection(if (mods.shift) e.anchor else t.end, t.end);
+        } else if (word_mod) {
+            e.moveWordRight(mods.shift);
+            if (tokenInterior(tokens, e.caret)) |t| e.setSelection(if (mods.shift) e.anchor else t.end, t.end);
+        } else {
+            e.moveRight(mods.shift);
+            if (tokenInterior(tokens, e.caret)) |t| e.setSelection(if (mods.shift) e.anchor else t.end, t.end);
+        },
         .home => if (mods.primary()) e.moveDocStart(mods.shift) else e.moveLineStart(mods.shift),
         .end => if (mods.primary()) e.moveDocEnd(mods.shift) else e.moveLineEnd(mods.shift),
         .up, .down => {
@@ -216,21 +567,53 @@ fn keyEdit(c: *C, e: *Editor, k: ctx.Key, mods: ctx.Mods, o: Options, multi: boo
                 if (k == .up) e.moveDocStart(mods.shift) else e.moveDocEnd(mods.shift);
                 return;
             }
-            var l = try textLayout(c, e.text(), o, width, multi);
-            defer l.deinit();
-            const from = rowFor(l, e.caret);
+            var pl = try projectedEditorLayout(c, e.text(), o, width, multi, null);
+            defer pl.layout.deinit();
+            const l = pl.layout;
+            const disp_caret = pl.proj.rawToDisp(e.caret);
+            const from = rowFor(l, disp_caret);
             const to = if (k == .up) from -| 1 else @min(from + 1, l.lines.items.len - 1);
-            const at = l.caretIndexForX(to, l.xForCaretIndex(from, e.caret));
+            const target_x = l.xForCaretIndex(from, disp_caret);
+            const disp_at = l.caretIndexForX(to, target_x);
+            const at = if (!pl.proj.isEmpty()) pl.proj.dispToRawAt(l, to, target_x, disp_at) else disp_at;
             e.setSelection(if (mods.shift) e.anchor else at, at);
         },
         .enter => if (!multi) {
             result.submitted = true;
         } else if (!o.read_only) try e.insertNewline(),
         .backspace => if (!o.read_only) {
-            if (word_mod) try e.deleteWordBack() else try e.backspace();
+            if (e.hasSelection()) {
+                expandSelectionToTokens(e, tokens);
+                try e.backspace();
+            } else if (tokenBefore(tokens, e.caret)) |t| {
+                e.setSelection(t.start, t.end);
+                try e.deleteForward();
+            } else if (word_mod and tokens.len > 0) {
+                e.moveWordLeft(true);
+                expandSelectionToTokens(e, tokens);
+                if (e.hasSelection()) try e.deleteForward();
+            } else if (word_mod) {
+                try e.deleteWordBack();
+            } else {
+                try e.backspace();
+            }
         },
         .delete => if (!o.read_only) {
-            if (word_mod) try e.deleteWordForward() else try e.deleteForward();
+            if (e.hasSelection()) {
+                expandSelectionToTokens(e, tokens);
+                try e.deleteForward();
+            } else if (tokenAfter(tokens, e.caret)) |t| {
+                e.setSelection(t.start, t.end);
+                try e.deleteForward();
+            } else if (word_mod and tokens.len > 0) {
+                e.moveWordRight(true);
+                expandSelectionToTokens(e, tokens);
+                if (e.hasSelection()) try e.deleteForward();
+            } else if (word_mod) {
+                try e.deleteWordForward();
+            } else {
+                try e.deleteForward();
+            }
         },
         else => {},
     }
@@ -432,10 +815,12 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
     const document = e.text();
     const raw_display = if (composition) |p| try std.mem.concat(c.temp(), u8, &.{ document[0..p.range.start], p.preedit, document[p.range.end..] }) else document;
     const display = if (o.password) try maskTextAlloc(c.temp(), raw_display) else raw_display;
-    var l = try textLayout(c, display, o, q[2], multi);
-    defer l.deinit();
+    const preedit_exclude: ?[2]usize = if (composition) |p| .{ p.range.start, p.range.start + p.preedit.len } else null;
+    var pl = try projectedEditorLayout(c, display, o, q[2], multi, preedit_exclude);
+    defer pl.layout.deinit();
+    const l = pl.layout;
     const raw_caret = if (composition) |p| p.range.start + p.caret_utf8_offset else e.caret;
-    const caret = if (o.password) realToMaskedByte(raw_display, raw_caret) else raw_caret;
+    const caret = if (o.password) realToMaskedByte(raw_display, raw_caret) else pl.proj.rawToDisp(raw_caret);
     const row = rowFor(l, caret);
     const cx = l.xForCaretIndex(row, caret);
     const cy = draw.number(row) * l.line_height;
@@ -462,10 +847,23 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
     }
     const x = q[0] - (try c.memory(id)).scroll_x * c.scale;
     const y = originY(q, l, multi, e.scroll_y * c.scale);
+    if (!pl.proj.isEmpty() and c.hovered == id and !e.hasSelection()) {
+        const py = c.pointer.y * c.scale - y;
+        if (py >= 0 and py < draw.number(l.lines.items.len) * l.line_height) {
+            const hrow: usize = @intFromFloat(std.math.clamp(@floor(py / l.line_height), 0, draw.number(l.lines.items.len - 1)));
+            const hx = c.pointer.x * c.scale - x;
+            if (pl.proj.tokenAtVisual(l, hrow, hx)) |hovered_tok| {
+                const tint = theme.withAlpha(hovered_tok.token.color, if (c.palette.dark) 0.14 else 0.08);
+                for (try projectedTokenRects(c, l, hovered_tok, x, y)) |tr| {
+                    try c.box(tr.inset(.{ .left = -3, .right = -3, .top = 0, .bottom = 0 }), 5, tint);
+                }
+            }
+        }
+    }
     if (composition == null and e.hasSelection()) {
         const range = e.selectionRange();
-        const sel_start = if (o.password) realToMaskedByte(raw_display, range.start) else range.start;
-        const sel_end = if (o.password) realToMaskedByte(raw_display, range.end) else range.end;
+        const sel_start = if (o.password) realToMaskedByte(raw_display, range.start) else pl.proj.rawToDisp(range.start);
+        const sel_end = if (o.password) realToMaskedByte(raw_display, range.end) else pl.proj.rawToDisp(range.end);
         try marks(c, l, sel_start, sel_end, x, y, false);
     }
     var caret_y = y + cy;
@@ -477,10 +875,13 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
         try placeholder.emitGlyphs(c.scene, x, py, c.palette.text_subtle);
         caret_y = py;
         caret_h = @max(l.line_height, placeholder.line_height);
-    } else try l.emitGlyphs(c.scene, x, y, c.palette.text);
+    } else {
+        try l.emitGlyphs(c.scene, x, y, c.palette.text);
+        try paintProjectedTokenIcons(c, l, pl.proj, x, y, 1);
+    }
     if (composition) |p| {
-        const pre_start = if (o.password) realToMaskedByte(raw_display, p.range.start) else p.range.start;
-        const pre_end = if (o.password) realToMaskedByte(raw_display, p.range.start + p.preedit.len) else p.range.start + p.preedit.len;
+        const pre_start = if (o.password) realToMaskedByte(raw_display, p.range.start) else pl.proj.rawToDisp(p.range.start);
+        const pre_end = if (o.password) realToMaskedByte(raw_display, p.range.start + p.preedit.len) else pl.proj.rawToDisp(p.range.start + p.preedit.len);
         try marks(c, l, pre_start, pre_end, x, y, true);
     }
     if (result.focused) {
