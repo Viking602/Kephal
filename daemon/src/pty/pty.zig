@@ -630,10 +630,109 @@ pub const PtySession = struct {
         return self;
     }
 
-    fn readLoop(self: *PtySession) void {
+/// Minimal ECMA-48 / VT500 stream scanner that answers stateless terminal
+/// capability queries (DA1, DA2, DSR-5, XTVERSION) directly on the PTY.
+/// Answering in `PtySession.readLoop` guarantees sub-millisecond, strictly
+/// in-order responses even before a GUI attaches (e.g. `fish` startup DA1 probe).
+pub const VtQueryResponder = struct {
+    state: State = .ground,
+    prefix: u8 = 0,
+    params: [24]u8 = undefined,
+    param_len: usize = 0,
+    has_inter: bool = false,
+    overflow: bool = false,
+
+    const State = enum { ground, esc, esc_inter, csi, str_body, str_esc };
+
+    fn resetCsi(self: *VtQueryResponder) void {
+        self.prefix = 0;
+        self.param_len = 0;
+        self.has_inter = false;
+        self.overflow = false;
+    }
+
+    pub fn feed(self: *VtQueryResponder, bytes: []const u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), []const u8) void) void {
+        for (bytes) |b| {
+            if (b == 0x18 or b == 0x1a) {
+                self.state = .ground;
+                continue;
+            }
+            if (b == 0x1b) {
+                if (self.state == .str_body) {
+                    self.state = .str_esc;
+                } else {
+                    self.resetCsi();
+                    self.state = .esc;
+                }
+                continue;
+            }
+            switch (self.state) {
+                .ground => {},
+                .esc => switch (b) {
+                    '[' => {
+                        self.resetCsi();
+                        self.state = .csi;
+                    },
+                    ']', 'P', 'X', '^', '_' => self.state = .str_body,
+                    0x20...0x2f => self.state = .esc_inter,
+                    else => self.state = .ground,
+                },
+                .esc_inter => switch (b) {
+                    0x20...0x2f => {},
+                    else => self.state = .ground,
+                },
+                .str_body => {
+                    if (b == 0x07) self.state = .ground;
+                },
+                .str_esc => switch (b) {
+                    '\\' => self.state = .ground,
+                    0x07 => self.state = .ground,
+                    else => self.state = .str_body,
+                },
+                .csi => {
+                    if (b < 0x20) continue; // C0 controls execute within CSI without aborting it.
+                    if (b >= 0x40 and b <= 0x7e) {
+                        const params = self.params[0..self.param_len];
+                        const reply: ?[]const u8 = if (!self.overflow and !self.has_inter) blk: {
+                            if (b == 'c' and self.prefix == 0 and (params.len == 0 or std.mem.eql(u8, params, "0")))
+                                break :blk "\x1b[?62;22c";
+                            if (b == 'c' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
+                                break :blk "\x1b[>1;0;0c";
+                            if (b == 'n' and self.prefix == 0 and std.mem.eql(u8, params, "5"))
+                                break :blk "\x1b[0n";
+                            if (b == 'q' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
+                                break :blk "\x1bP>|Kephal\x1b\\";
+                            break :blk null;
+                        } else null;
+                        self.state = .ground;
+                        if (reply) |r| emit(ctx, r);
+                    } else if (b >= 0x20 and b <= 0x2f) {
+                        self.has_inter = true;
+                    } else if (b >= 0x3c and b <= 0x3f and self.param_len == 0 and !self.has_inter and self.prefix == 0) {
+                        self.prefix = b;
+                    } else if ((b >= '0' and b <= '9') or b == ';' or b == ':') {
+                        if (self.has_inter) {
+                            self.overflow = true;
+                        } else if (self.param_len < self.params.len) {
+                            self.params[self.param_len] = b;
+                            self.param_len += 1;
+                        } else {
+                            self.overflow = true;
+                        }
+                    } else {
+                        self.state = .ground;
+                    }
+                },
+            }
+        }
+    }
+};
+
+fn readLoop(self: *PtySession) void {
         defer self.release();
         const io = std.Io.Threaded.global_single_threaded.io();
         var buf: [8192]u8 = undefined;
+        var vt_responder: VtQueryResponder = .{};
         while (if (is_windows) true else !self.closed.load(.acquire)) {
             const n_bytes: usize = if (is_windows) blk: {
                 const h = self.win_out_read orelse break;
@@ -656,6 +755,7 @@ pub const PtySession = struct {
             self.seq += 1;
             self.cv.broadcast(io);
             self.mu.unlock(io);
+            vt_responder.feed(chunk, self, PtySession.writeRawReply);
             if (self.on_output) |cb| {
                 if (self.on_output_ctx) |ctx| cb(ctx, self.id, chunk);
             }
@@ -678,6 +778,29 @@ pub const PtySession = struct {
             if (self.on_exit) |cb| {
                 if (self.on_exit_ctx) |ctx| cb(ctx, self, self.exit_code.load(.acquire));
             }
+        }
+    }
+
+    fn writeRawReply(self: *PtySession, data: []const u8) void {
+        if (self.closed.load(.acquire) or self.exited.load(.acquire)) return;
+        if (is_windows) {
+            const h = self.win_in_write orelse return;
+            var pos: usize = 0;
+            while (pos < data.len) {
+                const chunk_len: win_pty.DWORD = @intCast(@min(data.len - pos, 65536));
+                var written: win_pty.DWORD = 0;
+                if (win_pty.WriteFile(h, data[pos..].ptr, chunk_len, &written, null) == 0 or written == 0) return;
+                pos += @intCast(written);
+            }
+            return;
+        }
+        const fd = self.master_fd;
+        if (fd < 0) return;
+        var pos: usize = 0;
+        while (pos < data.len) {
+            const n = std.c.write(fd, data[pos..].ptr, data.len - pos);
+            if (n <= 0) return;
+            pos += @intCast(n);
         }
     }
 
@@ -2127,4 +2250,58 @@ test "Unix shell candidates resolve through PATH" {
         try std.testing.expect(std.fs.path.isAbsolute(p));
         try std.testing.expectEqualStrings("bash", std.fs.path.basename(p));
     }
+}
+
+test "Issue #25: VtQueryResponder answers DA1/DA2/DSR/XTVERSION across split chunks and ignores OSC/UTF-8" {
+    const a = std.testing.allocator;
+    const Sink = struct {
+        a: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        fn emit(self: *@This(), data: []const u8) void {
+            self.buf.appendSlice(self.a, data) catch {};
+        }
+    };
+    var sink: Sink = .{ .a = a };
+    defer sink.buf.deinit(a);
+    var r: PtySession.VtQueryResponder = .{};
+
+    // Split DA1 across chunks, plus DA1 with explicit 0 param, DA2, DSR-5, XTVERSION.
+    r.feed("hello \x1b", &sink, Sink.emit);
+    r.feed("[c", &sink, Sink.emit);
+    try std.testing.expectEqualStrings("\x1b[?62;22c", sink.buf.items);
+
+    sink.buf.clearRetainingCapacity();
+    r.feed("\x1b[0c\x1b[>c\x1b[5n\x1b[>0q", &sink, Sink.emit);
+    try std.testing.expectEqualStrings("\x1b[?62;22c\x1b[>1;0;0c\x1b[0n\x1bP>|Kephal\x1b\\", sink.buf.items);
+
+    // Must ignore DA1 bytes embedded inside an OSC title string or UTF-8 containing 0x9b.
+    sink.buf.clearRetainingCapacity();
+    r.feed("\x1b]0;title \x1b[c\x07\xe4\xb8\x9b[c\x1b(c", &sink, Sink.emit);
+    try std.testing.expectEqual(@as(usize, 0), sink.buf.items.len);
+}
+
+test "Issue #25: live PTY responds to fish-style DA1 query automatically" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Put PTY into raw/-echo mode, emit DA1 (\033[c), and print the received reply bytes in hex.
+    const sess = try PtySession.spawnEx(a, "da1-live", .{
+        .shell_path = "/bin/sh",
+        .args = &.{ "-c", "stty -echo raw; printf '\\033[c'; dd bs=1 count=9 2>/dev/null | od -An -tx1; exit 0" },
+        .cols = 80,
+        .rows = 24,
+    });
+    defer {
+        sess.stop(true);
+        sess.release();
+    }
+    var tries: usize = 0;
+    while (tries < 200 and !sess.exited.load(.acquire)) : (tries += 1) {
+        io.sleep(.fromMilliseconds(15), .awake) catch break;
+    }
+    try std.testing.expect(sess.exited.load(.acquire));
+    const out = try sess.replayAlloc(a);
+    defer a.free(out);
+    // "\x1b[?62;22c" in hex bytes = "1b 5b 3f 36 32 3b 32 32 63"
+    try std.testing.expect(std.mem.indexOf(u8, out, "1b") != null and std.mem.indexOf(u8, out, "3f") != null and std.mem.indexOf(u8, out, "63") != null);
 }
