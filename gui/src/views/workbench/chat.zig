@@ -1401,7 +1401,7 @@ fn segments(f: *b.Frame) !usize {
         if (s.reveal_on_load and entries.len != 0 and motionAllowed(f))
             s.reveal_start = f.c.now;
         for (s.segments.items) |seg| try s.known_entries.put(f.s.allocator, seg.key, {});
-        s.known_seeded = entries.len != 0 or f.snap.Timeline != null or f.store.timeline_cutoff != 0;
+        s.known_seeded = !f.store.timeline_pending and (entries.len != 0 or f.snap.Timeline != null or f.store.timeline_cutoff != 0);
     } else {
         const older = if (oldest) |prev| entries.len != 0 and entries[0].Seq < prev else false;
         if (older) s.history_arrivals.clearRetainingCapacity();
@@ -1467,7 +1467,10 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, path: []const u8) !f32 {
             const p = slot.value_ptr;
             if (!slot.found_existing) p.* = .{};
             if (!(slot.found_existing and c.serial != 0 and p.stepped_serial == c.serial)) {
-                p.stepWithConfig(c.now, raw_output, f.store.dirty_chat, tool_live, tool_live, !motionAllowed(f), f.s.stream_config, .code, false);
+                const step_key = toolStepKey(f, e);
+                const tool_arrived = if (f.s.timeline.tool_arrivals.get(step_key)) |ta| c.now - ta.at < 1.5 else false;
+                const seed_existing = !slot.found_existing and f.s.timeline.known_entries.contains(step_key) and !tool_arrived and raw_output.len > 0;
+                p.stepWithConfig(c.now, raw_output, f.store.dirty_chat, tool_live, tool_live, !motionAllowed(f) or seed_existing, f.s.stream_config, .code, false);
                 p.stepped_serial = c.serial;
             }
             display = raw_output[0..p.shown];
@@ -2860,8 +2863,12 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
     }
     const is_superseded = !g.live and s.segments.items.len > 0 and g.key != s.segments.items[s.segments.items.len - 1].key;
     const arrived = if (s.arrival_times.get(g.key)) |at| f.c.now - at < 1.5 else false;
+    // An entry already present when a thread first mounts (seeded without an arrival timestamp)
+    // must show its already-received text immediately instead of replaying from character 0,
+    // while keeping `live_seen = g.live` so subsequent streaming deltas still pace smoothly.
+    const seed_existing = !slot.found_existing and s.known_entries.contains(g.key) and !arrived and src.len > 0;
     const ctx: stream.Context = if (g.kind == .reasoning) .reasoning else .prose;
-    p.stepWithConfig(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded, f.s.stream_config, ctx, true);
+    p.stepWithConfig(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded or seed_existing, f.s.stream_config, ctx, true);
     p.stepped_serial = f.c.serial;
     return p;
 }

@@ -4532,3 +4532,55 @@ test "CLI launchpad starts a terminal in the project that the sidebar scope sele
     };
     try strings("r", spawned orelse return error.TestExpectedSpawn);
 }
+
+test "switching back to a live streaming thread renders existing text immediately without replaying and still paces new deltas" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.store.connected = true;
+    f.state.language = .zh_CN;
+    const initial_text = "发现新增的两个 mock 运行时测试里 Answerer 查询了不存在的列，正在重新运行验证全部新增测试通过。";
+    const more_text = " 接着追加一段新的流式输出，确认后续增量仍然保持平滑打字机效果。";
+    var live_entry = b.p.Entry{
+        .ID = "live-switch",
+        .Seq = 1,
+        .RunID = "run",
+        .Kind = "assistant",
+        .Status = "streaming",
+        .Text = initial_text,
+    };
+    const other_threads = [_]b.p.Thread{
+        threads[0],
+        .{ .ID = "other", .ProjectID = "p", .Title = "Other", .Runtime = "codex" },
+    };
+    // Mount "other" first, then switch to active streaming thread "t".
+    try f.store.select("p", "other");
+    {
+        const snap = b.p.Snapshot{ .Projects = &projects, .Threads = &other_threads, .Timeline = &.{.{ .ID = "o1", .Seq = 1, .Kind = "assistant", .Text = "Other thread" }}, .CutoffSeq = 1 };
+        const json = try std.json.Stringify.valueAlloc(a, snap, .{});
+        defer a.free(json);
+        try f.store.applySnapshot(try b.p.parse(b.p.Snapshot, a, json), "other");
+    }
+    try f.start();
+
+    // Switch to "t" while "t" already has an in-progress streaming reply.
+    try f.store.select("p", "t");
+    try f.t.frame(); // pending frame before snapshot arrives
+    try f.apply(&.{live_entry}, true, &.{});
+    try f.t.frame();
+
+    const key = b.chat.entryKey("t", live_entry);
+    const pacer = f.state.timeline.streams.getPtr(key) orelse return error.MissingStreamPacer;
+    try eq(initial_text.len, pacer.shown);
+    try eq(@as(usize, 0), pacer.reveal.len);
+    try expect(!pacer.pacing);
+    try expect(pacer.live_seen);
+
+    // Subsequent streaming delta on the same reply still paces smoothly instead of jumping all at once.
+    live_entry.Text = initial_text ++ more_text;
+    try f.apply(&.{live_entry}, true, &.{});
+    try f.t.advance(16);
+    const after = f.state.timeline.streams.getPtr(key).?;
+    try expect(after.shown >= initial_text.len);
+    try expect(after.shown < live_entry.Text.len);
+    try expect(after.pacing or after.reveal.len > 0);
+}
