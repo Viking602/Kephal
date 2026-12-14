@@ -49,7 +49,93 @@ const Fake = struct {
             \\{"object":"list","data":[{"id":"zz-model","object":"model"},{"id":"group/coding","object":"model","magpie_label":"Coding routing group"}]}
         );
         if (std.mem.startsWith(u8, t, "/v1/magpie/quotas")) return http.LoopbackServer.writeResponse(a, fd, 200, json, "{\"data\":[{},{}]}");
+        // Magpie gateways under a path prefix. Each prefix has one behavior.
+        if (std.mem.eql(u8, t, "/rich/v1/models")) return http.LoopbackServer.writeResponse(a, fd, 200, json, rich_catalog);
+        if (std.mem.eql(u8, t, "/old/v1/models")) return http.LoopbackServer.writeResponse(a, fd, 200, json,
+            \\{"object":"list","data":[{"id":"old-model","object":"model"}]}
+        );
+        if (std.mem.eql(u8, t, "/e401/api/hello")) return http.LoopbackServer.writeResponse(a, fd, 200, json, "{\"name\":\"magpie\",\"version\":\"2.0.0\"}");
+        if (std.mem.eql(u8, t, "/e401/v1/models")) return http.LoopbackServer.writeResponse(a, fd, 401, json, "{\"error\":\"invalid key\"}");
+        if (std.mem.eql(u8, t, "/e500/v1/models")) return http.LoopbackServer.writeResponse(a, fd, 500, "text/plain", e500_body);
+        if (std.mem.eql(u8, t, "/badjson/v1/models")) return http.LoopbackServer.writeResponse(a, fd, 200, json, "{not json");
         http.LoopbackServer.writeResponse(a, fd, 404, json, "{}");
+    }
+};
+
+const e500_body = "upstream down " ++ @as([300]u8, @splat('x'));
+
+/// A Magpie /v1/models page with every capability field the catalog reads, plus
+/// non-chat models that fetch_models must drop.
+const rich_catalog =
+    \\{"object":"list","data":[
+    \\ {"id":"gpt-5.4","object":"model","owned_by":"openai","magpie_label":"GPT 5.4","display_name":"ignored",
+    \\  "context_window":400000,"max_output_tokens":128000,"reasoning":true,"reasoning_levels":["HIGH","low"],
+    \\  "modalities":{"input":["text","image"]},"supported_parameters":["tools","temperature"],"native_endpoints":["/v1/responses"]},
+    \\ {"id":"auto/coding","object":"model","owned_by":"group","display_name":"Coding","context_length":200000,"max_tokens":64000,
+    \\  "reasoning":false,"supports_function_calling":false,"modalities":{"input":["text"]}},
+    \\ {"id":"text-embedding-3-large","object":"model","owned_by":"openai"},
+    \\ {"id":"bge-rerank-v2","object":"model"},
+    \\ {"id":"flux-pro","object":"model","kind":"image"},
+    \\ {"id":"gpt-image-2","object":"model","type":"image"}
+    \\]}
+;
+
+/// The reply shapes that the GUI parses (gui/src/app/protocol.zig). The tests parse
+/// without ignore_unknown_fields, so a field the GUI does not know fails the test.
+const Gui = struct {
+    const ServiceTierOption = struct { tier: []const u8 = "", name: []const u8 = "", description: []const u8 = "" };
+    const CustomModelEntry = struct {
+        id: []const u8 = "",
+        name: []const u8 = "",
+        enabled: bool = false,
+        reasoning: bool = false,
+        efforts: ?[]const []const u8 = null,
+        service_tiers: ?[]const ServiceTierOption = null,
+        default_service_tier: []const u8 = "",
+        context_window: i64 = 0,
+        max_tokens: i64 = 0,
+        input_images: bool = false,
+        tool_calling: ?bool = null,
+        owned_by: []const u8 = "",
+        is_group: bool = false,
+        native_endpoints: ?[]const []const u8 = null,
+        agents: ?[]const []const u8 = null,
+    };
+    const FetchResult = struct {
+        models: ?[]const CustomModelEntry = null,
+        magpie_version: []const u8 = "",
+        group_count: i64 = 0,
+        @"error": []const u8 = "",
+    };
+    const TestResult = struct {
+        ok: bool = false,
+        latency_ms: i64 = 0,
+        model_count: i64 = 0,
+        group_count: i64 = 0,
+        version: []const u8 = "",
+        sample_model: []const u8 = "",
+        @"error": []const u8 = "",
+    };
+    /// gui/src/desktop/data.zig reads found, base_url, version and error; the
+    /// other fields are the rest of the detect_magpie reply.
+    const DetectResult = struct {
+        found: bool = false,
+        installed: bool = false,
+        running: bool = false,
+        base_url: []const u8 = "",
+        source: []const u8 = "",
+        version: []const u8 = "",
+        latency_ms: i64 = 0,
+        model_count: i64 = 0,
+        group_count: i64 = 0,
+        quota_count: i64 = 0,
+        models: ?[]const CustomModelEntry = null,
+        @"error": []const u8 = "",
+        synced: bool = false,
+    };
+
+    fn parse(comptime T: type, a: Allocator, body: []const u8) !std.json.Parsed(T) {
+        return std.json.parseFromSlice(T, a, body, .{ .allocate = .alloc_always });
     }
 };
 
@@ -150,6 +236,136 @@ test "providers.detect_magpie and the magpie connection test probe a gateway" {
     defer a.free(t);
     try std.testing.expect(std.mem.indexOf(u8, t, "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, t, "\"sample_model\":\"group/coding\"") != null);
+}
+
+test "providers.fetch_models maps the Magpie catalog fields and drops non-chat models" {
+    const a = std.testing.allocator;
+    var e = try Env.create(a);
+    defer e.deinit(a);
+
+    // A trailing /v1beta is accepted; the configured key goes to the gateway.
+    const body = try e.call(a, "providers.fetch_models", "{{\"api\":\"magpie\",\"base_url\":\"http://127.0.0.1:{d}/rich/v1beta\",\"api_key\":\"sk-user\"}}", .{e.srv.port});
+    defer a.free(body);
+    try std.testing.expectEqualStrings("Bearer sk-user", e.fake.last_auth[0..e.fake.last_auth_len]);
+    const r = try Gui.parse(Gui.FetchResult, a, body);
+    defer r.deinit();
+    try std.testing.expectEqualStrings("", r.value.@"error");
+    try std.testing.expectEqual(@as(i64, 1), r.value.group_count);
+    const models = r.value.models.?;
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+
+    // Routing groups come first.
+    const grp = models[0];
+    try std.testing.expectEqualStrings("auto/coding", grp.id);
+    try std.testing.expectEqualStrings("Coding", grp.name);
+    try std.testing.expect(grp.enabled and grp.is_group);
+    try std.testing.expectEqualStrings("group", grp.owned_by);
+    try std.testing.expectEqual(@as(i64, 200_000), grp.context_window);
+    try std.testing.expectEqual(@as(i64, 64_000), grp.max_tokens);
+    try std.testing.expect(!grp.reasoning and !grp.input_images);
+    try std.testing.expectEqual(@as(?bool, false), grp.tool_calling);
+
+    const m = models[1];
+    try std.testing.expectEqualStrings("gpt-5.4", m.id);
+    try std.testing.expectEqualStrings("GPT 5.4", m.name);
+    try std.testing.expect(m.enabled and !m.is_group and m.reasoning and m.input_images);
+    try std.testing.expectEqualStrings("openai", m.owned_by);
+    try std.testing.expectEqual(@as(i64, 400_000), m.context_window);
+    try std.testing.expectEqual(@as(i64, 128_000), m.max_tokens);
+    try std.testing.expectEqual(@as(usize, 2), m.efforts.?.len);
+    try std.testing.expectEqualStrings("low", m.efforts.?[0]);
+    try std.testing.expectEqualStrings("high", m.efforts.?[1]);
+    try std.testing.expectEqual(@as(?bool, true), m.tool_calling);
+    try std.testing.expectEqual(@as(usize, 1), m.native_endpoints.?.len);
+    try std.testing.expectEqualStrings("/v1/responses", m.native_endpoints.?[0]);
+}
+
+test "Magpie probe without /api/hello falls back to /v1/models" {
+    const a = std.testing.allocator;
+    var e = try Env.create(a);
+    defer e.deinit(a);
+    const port = e.srv.port;
+
+    const body = try e.call(a, "providers.detect_magpie", "{{\"base_url\":\"http://127.0.0.1:{d}/old/v1/\"}}", .{port});
+    defer a.free(body);
+    const d = try Gui.parse(Gui.DetectResult, a, body);
+    defer d.deinit();
+    try std.testing.expectEqualStrings("", d.value.@"error");
+    try std.testing.expect(d.value.found);
+    try std.testing.expectEqualStrings("", d.value.version);
+    try std.testing.expectEqual(@as(i64, 1), d.value.model_count);
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/old", .{port});
+    defer a.free(url);
+    try std.testing.expectEqualStrings(url, d.value.base_url);
+
+    const t = try e.call(a, "providers.test_connection", "{{\"api\":\"magpie\",\"base_url\":\"http://127.0.0.1:{d}/old\"}}", .{port});
+    defer a.free(t);
+    const tr = try Gui.parse(Gui.TestResult, a, t);
+    defer tr.deinit();
+    try std.testing.expect(tr.value.ok);
+    try std.testing.expectEqual(@as(i64, 1), tr.value.model_count);
+    try std.testing.expectEqualStrings("old-model", tr.value.sample_model);
+}
+
+test "Magpie errors reach every providers method with the HTTP status" {
+    const a = std.testing.allocator;
+    var e = try Env.create(a);
+    defer e.deinit(a);
+
+    // A port with no listener: connection refused.
+    const gone = try http.LoopbackServer.start(std.heap.c_allocator, e.fake, Fake.handle);
+    const dead_port = gone.port;
+    gone.stop();
+
+    const Case = struct { base: []const u8, port: u16, err_prefix: []const u8 };
+    const cases = [_]Case{
+        .{ .base = "/e401", .port = e.srv.port, .err_prefix = "HTTP 401: {\"error\":\"invalid key\"}" },
+        .{ .base = "/e500", .port = e.srv.port, .err_prefix = "HTTP 500: upstream down xxx" },
+        .{ .base = "", .port = dead_port, .err_prefix = "request failed: " },
+    };
+    for (cases) |c| {
+        const f = try e.call(a, "providers.fetch_models", "{{\"api\":\"magpie\",\"base_url\":\"http://127.0.0.1:{d}{s}/v1\"}}", .{ c.port, c.base });
+        defer a.free(f);
+        const fr = try Gui.parse(Gui.FetchResult, a, f);
+        defer fr.deinit();
+        try std.testing.expectStringStartsWith(fr.value.@"error", c.err_prefix);
+        try std.testing.expectEqual(@as(usize, 0), if (fr.value.models) |ms| ms.len else 0);
+
+        const t = try e.call(a, "providers.test_connection", "{{\"api\":\"magpie\",\"base_url\":\"http://127.0.0.1:{d}{s}\"}}", .{ c.port, c.base });
+        defer a.free(t);
+        const tr = try Gui.parse(Gui.TestResult, a, t);
+        defer tr.deinit();
+        try std.testing.expect(!tr.value.ok);
+        try std.testing.expectStringStartsWith(tr.value.@"error", c.err_prefix);
+
+        const d = try e.call(a, "providers.detect_magpie", "{{\"base_url\":\"http://127.0.0.1:{d}{s}\"}}", .{ c.port, c.base });
+        defer a.free(d);
+        const dr = try Gui.parse(Gui.DetectResult, a, d);
+        defer dr.deinit();
+        try std.testing.expect(!dr.value.found and !dr.value.running);
+        try std.testing.expectStringStartsWith(dr.value.@"error", c.err_prefix);
+    }
+
+    // A long error body is cut to an excerpt.
+    const long = try e.call(a, "providers.fetch_models", "{{\"api\":\"magpie\",\"base_url\":\"http://127.0.0.1:{d}/e500\"}}", .{e.srv.port});
+    defer a.free(long);
+    const lr = try Gui.parse(Gui.FetchResult, a, long);
+    defer lr.deinit();
+    try std.testing.expect(lr.value.@"error".len < 260);
+    try std.testing.expectStringEndsWith(lr.value.@"error", "…");
+
+    // A 2xx reply that is not JSON is an error, not an empty catalog.
+    const bad = try e.call(a, "providers.fetch_models", "{{\"api\":\"magpie\",\"base_url\":\"http://127.0.0.1:{d}/badjson\"}}", .{e.srv.port});
+    defer a.free(bad);
+    const br = try Gui.parse(Gui.FetchResult, a, bad);
+    defer br.deinit();
+    try std.testing.expect(br.value.@"error".len > 0);
+    const bt = try e.call(a, "providers.test_connection", "{{\"api\":\"magpie\",\"base_url\":\"http://127.0.0.1:{d}/badjson\"}}", .{e.srv.port});
+    defer a.free(bt);
+    try std.testing.expect(std.mem.indexOf(u8, bt, "\"ok\":false") != null);
+    const bd = try e.call(a, "providers.detect_magpie", "{{\"base_url\":\"http://127.0.0.1:{d}/badjson\"}}", .{e.srv.port});
+    defer a.free(bd);
+    try std.testing.expect(std.mem.indexOf(u8, bd, "\"found\":false") != null);
 }
 
 test "providers.oauth status and cancel answer from the OAuth manager" {
@@ -283,4 +499,3 @@ test "Magpie auto-sync runs at daemon start and on forced runtime probes" {
     r.deinit(a);
     try std.testing.expect(T.hasMagpie(d));
 }
-
