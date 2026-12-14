@@ -120,6 +120,7 @@ const rect = b.rect;
 const Ink = b.w.Color;
 pub const ProseOptions = struct {
     reveal: ?*const @import("stream_pacer.zig").StreamReveal = null,
+    context: @import("stream_pacer.zig").Context = .prose,
     offset: usize = 0,
     projection: ?*const inline_flow.Projection = null,
     line_height: f32 = 1.64,
@@ -127,6 +128,7 @@ pub const ProseOptions = struct {
     fn bind(opts: ProseOptions, flow: *Flow, start: usize) void {
         flow.projection = opts.projection;
         flow.reveal = if (flow.draw) opts.reveal else null;
+        flow.stream_context = opts.context;
         flow.source_cursor = opts.offset + start;
     }
 
@@ -353,6 +355,7 @@ fn prepareCodeBody(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: []co
     }
     var flow = Flow.init(f, key, area, 19, draw);
     opts.bind(&flow, start);
+    flow.stream_context = .code;
     const style = Style{ .mono = true, .tnum = true, .size = 12.5 };
     var lines = std.mem.splitScalar(u8, src, '\n');
     var ls: syntax.LineState = .{};

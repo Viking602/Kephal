@@ -1042,13 +1042,13 @@ test "RTX 5070 Appearance renders split Atelier windows, liquid theme chips, wal
         };
         try t.expect(changed >= 5);
     }
-    try a.wheel(page.x + 20, page.y + 30, 1000);
+    try a.wheel(page.x + 20, page.y + 30, 2200);
     try a.frame();
     try click(a, w.childId(m.id("diff.split"), 1));
     try t.expect(h.last.?.set_diff_split and h.s.prefs.DiffSplit);
     try click(a, w.childId(m.id("diff.split"), 0));
     try t.expect(!h.last.?.set_diff_split and !h.s.prefs.DiffSplit);
-    for (0..60) |_| try a.advance(16);
+    for (0..220) |_| try a.advance(16);
     try expectIdle(a);
 }
 
@@ -2327,6 +2327,57 @@ test "provider wizard step 3 keeps Back and Save inline on a short pane" {
     try a.frame();
     // All 25 rows push Save below the fold: on a short pane it is not pinned.
     try t.expectError(error.ControlNotVisible, bounds(a, w.childId(pid, 5)));
+}
+
+test "Appearance streaming text tuning controls update prefs, run live GPU preview, and honor reduced motion" {
+    const a = try Tester.init(t.allocator, 1600, 1000, true);
+    defer a.deinit();
+    var h = Harness.init();
+    defer h.s.deinit();
+    h.s.show(.appearance);
+    a.setView(Harness.paint, &h);
+    try a.frame();
+
+    const page = try bounds(a, w.childId(m.id("settings.page"), 0));
+    try a.wheel(page.x + 30, page.y + 80, 1180);
+    try a.frame();
+
+    // Select Pixel trail chip (index 3) and verify set_stream_config intent + prefs update.
+    try click(a, w.childId(m.id("stream.effect"), 3));
+    try t.expectEqualStrings("pixel-trail", h.s.prefs.streamText().effect);
+    try t.expectEqualStrings("pixel-trail", h.last.?.set_stream_config.effect);
+
+    // Select Phrase unit (index 3).
+    try click(a, w.childId(m.id("stream.unit"), 3));
+    try t.expectEqualStrings("phrase", h.s.prefs.streamText().unit);
+
+    // Toggle smart matching off.
+    try click(a, m.id("stream.smart"));
+    try t.expect(!h.s.prefs.streamText().smart_context);
+
+    // Advance into the live preview wait + stream phases and verify pixels animate on Vulkan.
+    try a.wheel(page.x + 30, page.y + 80, 280);
+    try a.frame();
+    const wait_frame = try a.readbackBGRA(t.allocator);
+    defer t.allocator.free(wait_frame);
+    try a.advance(1100);
+    const stream_frame = try a.readbackBGRA(t.allocator);
+    defer t.allocator.free(stream_frame);
+    try t.expect(!std.mem.eql(u8, wait_frame, stream_frame));
+
+    // Reset restores defaults cleanly.
+    try click(a, m.id("stream.reset_all"));
+    try t.expect(h.s.prefs.streamText().isDefault());
+
+    // After finishing its one-shot preview, it parks cleanly at 0.0 FPS.
+    for (0..220) |_| try a.advance(16);
+    try expectIdle(a);
+
+    // Reduced motion parks the live preview immediately at 0 FPS even right after Replay.
+    a.ctx.scheduler.reduce_motion = true;
+    try click(a, m.id("stream.preview.replay"));
+    try a.advance(50);
+    try expectIdle(a);
 }
 
 test "Issue #27: Usage tab displays live loading state, updated confirmation, and readable error banner on quota refresh" {

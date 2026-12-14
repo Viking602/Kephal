@@ -251,6 +251,7 @@ pub const SettingsAction = union(enum) {
     set_reduce_motion: bool,
     set_chat_font_size: u8,
     set_auto_fold: bool,
+    set_stream_config: app.prefs.StreamTextPrefs,
     set_ui_font: Str,
     set_code_font: Str,
     set_diff_split: bool,
@@ -508,6 +509,28 @@ pub const PickerDirEntry = struct {
 };
 const runtime_count = @import("tabs_general.zig").runtime_ids.len;
 
+pub const StreamPreviewState = struct {
+    start_at: f64 = -1,
+    settled_at: f64 = -1,
+    config_sig: u64 = 0,
+    sample_mode: u8 = 0, // 0 = Chat + Code, 1 = Prose, 2 = Code
+    bursty: bool = true,
+    loop: bool = false,
+    prose_pacer: ui.stream_text.StreamPacer = .{},
+    code_pacer: ui.stream_text.StreamPacer = .{},
+    prose_rev: u64 = 0,
+    code_rev: u64 = 0,
+
+    pub fn restart(self: *StreamPreviewState, now: f64) void {
+        self.start_at = now;
+        self.settled_at = -1;
+        self.prose_pacer = .{};
+        self.code_pacer = .{};
+        self.prose_rev = 0;
+        self.code_rev = 0;
+    }
+};
+
 pub const SettingsState = struct {
     allocator: std.mem.Allocator,
     open: bool = false,
@@ -658,6 +681,7 @@ pub const SettingsState = struct {
     sandbox_project_backend: ?u64 = null,
     sandbox_project_read: ?bool = null,
     sandbox_new_access: usize = 0,
+    stream_preview: StreamPreviewState = .{},
     editors: std.AutoHashMapUnmanaged(u64, *BoundEditor) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) SettingsState {

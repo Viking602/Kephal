@@ -113,6 +113,9 @@ fn appearance(p: *Pane) !void {
     }
     try previews.typographyPreview(p);
 
+    try p.section(s.local("Streaming text", "流式文本动效"));
+    try previews.streamingTextSection(p);
+
     try titleGeneration(p);
     try notifications(p);
     try p.section(s.local("Workspace defaults", "工作区默认设置"));

@@ -98,11 +98,12 @@ const ReplyIntro = struct {
             }
             const full = s.row_heights.get(g.key) orelse continue;
             const prose = full - semanticGap(f, s, i, total) - @as(f32, if (g.activity_footer) activity_height else 0);
-            // A standalone indicator already owns its slot. A previous tool
-            // heading stays behind, so the incoming footer needs its own slot.
+            // A standalone indicator (including a 1.5x line-height wait figure) already owns
+            // its slot. A previous tool heading stays behind, so the incoming footer needs its own slot.
+            const wait_slot = @max(activity_slot, s.prev_now_slot);
             const growth = if (thinking)
-                (if (step) full else @max(0, full - activity_slot))
-            else if (step) prose + activity_slot else prose;
+                (if (step) full else @max(0, full - wait_slot))
+            else if (step) prose + activity_slot else @max(0, prose - (wait_slot - activity_slot));
             hidden += @round(growth * (1 - u) * c.scale) / c.scale;
             if (step and source == null) source = prev.key;
             if (g.activity_footer) opacity = u;
@@ -401,6 +402,7 @@ pub const State = struct {
     /// the turn completes, so a reopened turn shows the same fold state as the run.
     superseded_steps: Set = .empty,
     show_now: bool = false,
+    prev_now_slot: f32 = activity_slot,
     queued_runs: std.ArrayList(usize) = .empty,
     queued_revision: ?u64 = null,
     queue_collapsed: bool = false,
@@ -1443,12 +1445,38 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, path: []const u8) !f32 {
     const files = try diffs.stepFiles(c.temp(), e, path);
     var height: f32 = 0;
     if (files.len == 0) {
-        const output = b.fallback(try tools.outputPreview(c.temp(), e), f.s.tr("No output", "无输出"));
-        var layout = try c.text.layoutLines(c.temp(), output, .{ .px = 12.5 * c.scale, .mono = true }, @max(1, (r.w - 16) * c.scale), .word, false);
-        defer layout.deinit();
-        height = 8 + layout.metrics.height / c.scale;
-        try c.box(rect(r.x, r.y, r.w, height), 6, c.palette.code_bg);
-        try layout.emitGlyphs(c.scene, (r.x + 8) * c.scale, (r.y + 4) * c.scale, c.palette.text);
+        const raw_output = try tools.outputPreview(c.temp(), e);
+        const tool_live = f.run != null and e.EndedAt.len == 0 and Status.from(e, true) == .running;
+        const out_key = b.keyId(key, "tool.out");
+        var display = b.fallback(raw_output, f.s.tr("No output", "无输出"));
+        var reveal: ?*const stream.StreamReveal = null;
+        if (raw_output.len > 0 and (tool_live or f.s.timeline.streams.contains(out_key))) {
+            const slot = try f.s.timeline.streams.getOrPut(f.s.allocator, out_key);
+            const p = slot.value_ptr;
+            if (!slot.found_existing) p.* = .{};
+            if (!(slot.found_existing and c.serial != 0 and p.stepped_serial == c.serial)) {
+                p.stepWithConfig(c.now, raw_output, f.store.dirty_chat, tool_live, tool_live, !motionAllowed(f), f.s.stream_config, .code, false);
+                p.stepped_serial = c.serial;
+            }
+            display = raw_output[0..p.shown];
+            reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty());
+        }
+        const spec = b.ui.text.FontSpec{ .px = 12.5 * c.scale, .mono = true };
+        if (display.len == 0 and tool_live and f.s.stream_config.wait_figure) {
+            height = 28;
+            try c.box(rect(r.x, r.y, r.w, height), 6, c.palette.code_bg);
+            try stream.paintWaitFigure(c, rect(r.x + 8, r.y + 5, 18, 18), f.s.stream_config.resolveEffect(.code), motionAllowed(f), 1.0);
+        } else {
+            var layout = try c.text.layoutLines(c.temp(), display, spec, @max(1, (r.w - 16) * c.scale), .word, false);
+            defer layout.deinit();
+            height = 8 + layout.metrics.height / c.scale;
+            try c.box(rect(r.x, r.y, r.w, height), 6, c.palette.code_bg);
+            const first_glyph = c.scene.items.items.len;
+            try layout.emitGlyphs(c.scene, (r.x + 8) * c.scale, (r.y + 4) * c.scale, c.palette.text);
+            if (reveal) |track| {
+                try stream.applyLayoutReveal(c, &layout, first_glyph, track, f.s.stream_config.resolveEffect(.code), spec, 12.5);
+            }
+        }
     } else for (files, 0..) |file, i| {
         if (i > 0) height += 8;
         height += try diffs.paintFile(f, w.childId(key, i), rect(r.x, r.y + height, r.w, 0), file, 32);
@@ -1614,9 +1642,10 @@ fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight:
     }
     var progress: f32 = 1;
     if (m.previous) |old| {
-        if (moving and motionAllowed(f) and c.now - m.changed < 0.16) {
-            progress = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp((c.now - m.changed) / 0.16, 0, 1)));
-            try c.labelWeight(r, old, size, weight, b.ui.theme.withAlpha(ink, ink[3] * (1 - progress)), false);
+        if (moving and motionAllowed(f) and c.now - m.changed < 0.18) {
+            progress = @floatCast(b.core.motion.Easing.sample(.easeOut, std.math.clamp((c.now - m.changed) / 0.18, 0, 1)));
+            const out_r = rect(r.x, r.y - 3.0 * progress, r.w, r.h);
+            try c.labelWeight(out_r, old, size, weight, b.ui.theme.withAlpha(ink, ink[3] * (1 - progress)), false);
             if (!c.paused()) c.animateAmbient();
         } else {
             a.free(old);
@@ -1624,9 +1653,10 @@ fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight:
         }
     }
     const color = b.ui.theme.withAlpha(ink, ink[3] * progress);
+    const in_r = if (progress < 1) rect(r.x, r.y + 4.0 * (1 - progress), r.w, r.h) else r;
     if (shimmer and moving) {
-        try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), r, text, size, weight, color, c.palette.run_accent, true);
-    } else try c.labelWeight(r, text, size, weight, color, false);
+        try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), in_r, text, size, weight, color, c.palette.run_accent, true);
+    } else try c.labelWeight(in_r, text, size, weight, color, false);
 }
 
 fn avatarStrip(f: *b.Frame, x: *f32, area: b.R, item: Activity, moving: bool) !void {
@@ -1650,20 +1680,55 @@ fn traceDetail(f: *b.Frame, key: u64, x: f32, head: b.R, item: Activity, size: f
 const activity_height = 26;
 const activity_slot = activity_height + 14;
 
+/// True when a run has started and no reasoning, tool, subagent, or answer text
+/// has appeared yet — the exact moment to show the 1.5x line-height wait figure
+/// where the reply will begin.
+fn isInitialWait(f: *const b.Frame) bool {
+    if (!f.s.stream_config.wait_figure or f.run == null) return false;
+    const s = &f.s.timeline;
+    if (s.latest != null or s.latest_tool != null or s.live_agents.running > 0) return false;
+    if (f.s.needs_reconcile or b.same(f.run.?.State, "needs_reconcile")) return false;
+    for (s.approvals.items) |i| {
+        const approval = f.snap.Approvals.?[i];
+        if (approval.Decision.len == 0 and !ask_card.isNonblockingApproval(approval) and (approval.RunID.len == 0 or b.same(approval.RunID, f.run.?.ID)))
+            return false;
+    }
+    return b.isAnimatingRun(f, f.run);
+}
+
+fn nowRowHeight(f: *const b.Frame) f32 {
+    return if (isInitialWait(f)) @max(activity_height, stream.waitFigureSide(f.s.chat_font_size)) else activity_height;
+}
+
 fn liveStatus(f: *b.Frame, head: b.R, standalone: bool) !void {
     const c = f.c;
     const key = b.keyId(b.id("trace.now.label"), f.run.?.ID);
     if (standalone) try c.region(b.keyId(b.id("trace.now"), f.run.?.ID), head, false, .default);
     const item = try tailActivity(f);
     const waiting = item.phase == .approval or item.phase == .confirm or !b.isAnimatingRun(f, f.run);
-    const leading: f32 = if (waiting) 10 else 4;
-    const area = try liveActions(f, head.inset(.{ .left = leading }));
+    const initial_wait = standalone and isInitialWait(f);
+    const leading: f32 = if (waiting) 10 else if (initial_wait) 0 else 4;
+    const action_strip = if (initial_wait and head.h > activity_height)
+        rect(head.x, head.bottom() - activity_height, head.w, activity_height)
+    else
+        head;
+    const action_area = try liveActions(f, action_strip.inset(.{ .left = leading }));
+    const area = rect(action_area.x, head.y, action_area.w, head.h);
     if (waiting) try c.box(rect(head.x, head.y, 2, head.h), 0, c.palette.wait_accent);
-    const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
-    try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 14, glyph, !waiting);
+    var label_offset: f32 = 28;
+    if (initial_wait) {
+        const side = stream.waitFigureSide(f.s.chat_font_size);
+        try stream.paintWaitFigure(c, rect(area.x, area.y + (area.h - side) / 2, side, side), f.s.stream_config.resolveEffect(.prose), !waiting, 1.0);
+        label_offset = side + 10;
+    } else if (!waiting and item.phase == .streaming and f.s.stream_config.wait_figure) {
+        try stream.paintWaitFigure(c, rect(area.x + 2, area.y + (area.h - 16) / 2, 16, 16), f.s.stream_config.resolveEffect(.prose), true, 1.0);
+    } else {
+        const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
+        try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 14, glyph, !waiting);
+    }
     const weight: w.FontWeight = .medium;
-    const width = @min(@max(0, area.w - 28), 2 + try b.tnumWidth(c, item.verb, 12.5, weight));
-    const lead = rect(area.x + 28, area.y, width, area.h);
+    const width = @min(@max(0, area.w - label_offset), 2 + try b.tnumWidth(c, item.verb, 12.5, weight));
+    const lead = rect(area.x + label_offset, area.y, width, area.h);
     try traceText(f, key, lead, item.verb, 12.5, weight, if (waiting) c.palette.wait_accent else c.palette.text_muted, !waiting, true);
     var x = lead.right();
     try avatarStrip(f, &x, area, item, !waiting);
@@ -1720,7 +1785,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
         if (group) |g| _ = s.arrival_times.remove(g.key);
         return if (group) |g| toolSegment(f, g, r) else nowLine(f, r);
     }
-    const height = if (group) |g| toolHeight(f, g) else activity_height * u;
+    const height = if (group) |g| toolHeight(f, g) else nowRowHeight(f) * u;
     const clip = c.layer.clip;
     c.layer.clip = clip.intersect(rect(r.x, r.y, r.w, height));
     defer c.layer.clip = clip;
@@ -1737,7 +1802,7 @@ fn unfoldStatus(f: *b.Frame, r: b.R, group: ?Segment) !f32 {
 }
 
 fn nowLine(f: *b.Frame, r: b.R) !f32 {
-    const head = rect(r.x, r.y, r.w, activity_height);
+    const head = rect(r.x, r.y, r.w, nowRowHeight(f));
     try liveStatus(f, head, true);
     return head.h;
 }
@@ -2527,7 +2592,12 @@ fn agentBody(f: *b.Frame, key: u64, r: b.R, input: agents.SubagentData) !f32 {
         height += try agentProse(f, b.keyId(key, "reply"), rect(r.x, r.y + height, r.w, 0), data.summary, live, true);
     } else if (data.prompt.len == 0 and data.steps.len == 0 and duration == 0) {
         const hint = if (live) f.s.tr("Waiting for output…", "等待子智能体输出…") else f.s.tr("No output", "无输出");
-        try c.label(rect(r.x, r.y + height, r.w, 24), hint, 12, c.palette.text_subtle, false);
+        if (live and f.s.stream_config.wait_figure) {
+            try stream.paintWaitFigure(c, rect(r.x, r.y + height + 3, 18, 18), f.s.stream_config.resolveEffect(.prose), motionAllowed(f), 1.0);
+            try c.label(rect(r.x + 24, r.y + height, @max(0, r.w - 24), 24), hint, 12, c.palette.text_subtle, false);
+        } else {
+            try c.label(rect(r.x, r.y + height, r.w, 24), hint, 12, c.palette.text_subtle, false);
+        }
         height += 24;
     }
     if (agents.childThread(f, data.thread_id)) |th| {
@@ -2778,7 +2848,8 @@ fn paced(f: *b.Frame, g: Segment, src: []const u8) !*stream.StreamPacer {
     }
     const is_superseded = !g.live and s.segments.items.len > 0 and g.key != s.segments.items[s.segments.items.len - 1].key;
     const arrived = if (s.arrival_times.get(g.key)) |at| f.c.now - at < 1.5 else false;
-    p.step(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded);
+    const ctx: stream.Context = if (g.kind == .reasoning) .reasoning else .prose;
+    p.stepWithConfig(f.c.now, src, f.store.dirty_chat, g.live, arrived, !motionAllowed(f) or is_superseded, f.s.stream_config, ctx, true);
     p.stepped_serial = f.c.serial;
     return p;
 }
@@ -2868,7 +2939,7 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     if (progress <= 0.001) return head.h;
     const src = if (child) |entry| try normalizeReasoningMarkdown(c.temp(), entry.Text) else try reasoningSource(f, g);
     const p = try paced(f, g, src);
-    const opts = render.ProseOptions{ .reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()), .line_height = 1.58 };
+    const opts = render.ProseOptions{ .reveal = revealFor(f, p, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()), .context = .reasoning, .line_height = 1.58 };
     const doc = try document(f, g.key, src[0..p.shown]);
     const body_gap = 2 * progress;
     const body = rect(r.x + 28.75, head.bottom() + body_gap, @max(1, r.w - 32.75), 0);
@@ -3980,11 +4051,16 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             }
             const body = rect(r.x, r.y + h, r.w, 0);
             const reveal = if (pstream) |pacer| revealFor(f, pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
+            const awaiting_prose = pstream != null and pstream.?.shown == 0 and segment.live and f.s.stream_config.wait_figure;
             const clip_h = if (intro != null and segment.activity_footer)
                 intro.?.visible_prose
             else
                 ReplyWrap.clipHeight(s, key, c.scale);
-            if (clip_h) |visible| {
+            if (awaiting_prose) {
+                const side = stream.waitFigureSide(f.s.chat_font_size);
+                try stream.paintWaitFigure(c, rect(body.x, body.y, side, side), f.s.stream_config.resolveEffect(.prose), motionAllowed(f), 1.0);
+                h += side + 4;
+            } else if (clip_h) |visible| {
                 // Clip text and controls to the space opened above the live status.
                 const clip = c.layer.clip;
                 c.layer.clip = clip.intersect(rect(clip.x, clip.y, clip.w, @max(0, body.y + visible - clip.y)));
@@ -4737,7 +4813,7 @@ fn syncRowHeights(f: *b.Frame, failed_run: ?b.p.Run, has_recovery: bool, top_pad
                 const est: f32 = if (i < total and s.segments.items[i].kind == .tools)
                     activity_height + semanticGap(f, s, i, total)
                 else if (s.show_now and i >= recovery_end and i < now_end)
-                    activity_slot
+                    nowRowHeight(f) + 14
                 else
                     44;
                 s.list.updateItemHeight(idx, snapHeight(sc, est) + row_top);
@@ -5084,7 +5160,8 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 } else blk: {
                     const doc = try document(f, g.key, entry.Text[0..pacer.shown]);
                     const area = rect(0, 0, width, 0);
-                    const prose = try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
+                    const awaiting_prose = pacer.shown == 0 and g.live and f.s.stream_config.wait_figure;
+                    const prose = if (awaiting_prose) stream.waitFigureSide(f.s.chat_font_size) + 4 else try render.paintWithState(f, g.key, doc, area, false, &s.markdown);
                     var extra: f32 = if (!g.omit_avatar) 28 else 0;
                     if (g.activity_footer) extra += activity_height;
                     if (!g.live and !g.activity_footer and !revealing) {
@@ -5113,11 +5190,15 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
         const now_i = recovery_end;
         const now_idx = now_i + hist_off;
         const row_top: f32 = if (now_idx == 0) top_pad else 0;
-        const now_h = activity_height * statusProgress(f, null);
+        const full_now = nowRowHeight(f);
+        s.prev_now_slot = full_now + 14;
+        const now_h = full_now * statusProgress(f, null);
         const content_h = snapHeight(c.scale, now_h + 14);
         const nk = rowKeyFor(f, s, failed_run, has_recovery, now_idx, total, approval_end, recovery_end, now_end, queue_end);
         try s.row_heights.put(f.s.allocator, nk, content_h);
         s.list.updateItemHeight(now_idx, content_h + row_top);
+    } else if (f.run == null) {
+        s.prev_now_slot = activity_slot;
     }
 
     if (queue_end > now_end and !(s.queue_collapsed and s.queued_runs.items.len > 1)) {
@@ -5366,6 +5447,9 @@ test "Vulkan Silky reply ink rises across Markdown blocks, survives remount and 
     defer t.deinit();
     var work = try b.WorkbenchState.init(a);
     defer work.deinit();
+    work.stream_config.effect = .rise;
+    work.stream_config.transition_ms = 360;
+    work.stream_config.smart_context = false;
     var store = try b.Store.init(a, "ink");
     defer store.deinit();
     store.connected = true;
@@ -5777,4 +5861,103 @@ test "activePlan detects cancelled run for incomplete plan and clears blink" {
     try std.testing.expectEqual(plans.StepStatus.completed, plan.effectiveStepStatus(plan.steps[0]));
     try std.testing.expectEqual(plans.StepStatus.cancelled, plan.effectiveStepStatus(plan.steps[1]));
     try std.testing.expectEqual(plans.StepStatus.cancelled, plan.effectiveStepStatus(plan.steps[2]));
+}
+
+test "Vulkan all five streaming text effects, live code fences, tool output stream, and wait figure settle identically" {
+    const a = std.testing.allocator;
+    const t = try b.ui.tester.Tester.init(a, 320, 140, true);
+    defer t.deinit();
+
+    const EffectProbe = struct {
+        frame: b.Frame,
+        text: []const u8,
+        live: bool = true,
+        const key = 4041;
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const f = &self.frame;
+            const p = try paced(f, .{ .key = key, .start = 0, .end = 1, .live = self.live }, self.text);
+            const doc = try document(f, key, self.text[0..p.shown]);
+            _ = try render.paintProse(f, key, doc, rect(12, 12, 290, 0), true, &f.s.timeline.markdown, 16, @splat(1), .{ .reveal = revealFor(f, p, true) });
+        }
+    };
+
+    var settled_ref: ?[]u8 = null;
+    defer if (settled_ref) |buf| a.free(buf);
+    var mid_hashes: [stream.Effect.all.len]u64 = undefined;
+
+    for (stream.Effect.all, 0..) |eff, ei| {
+        var work = try b.WorkbenchState.init(a);
+        defer work.deinit();
+        work.stream_config = .{ .effect = eff, .unit = .word, .smart_context = false, .transition_ms = 320, .pace_cps = 240 };
+        var store = try b.Store.init(a, "fx");
+        defer store.deinit();
+        store.connected = true;
+        var probe = EffectProbe{
+            .frame = .{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} },
+            .text = "Hello world",
+            .live = true,
+        };
+        t.setView(EffectProbe.draw, &probe);
+        t.ctx.now = 10.0;
+        try t.frame();
+        try t.advance(75);
+        const mid_px = try t.readbackBGRA(a);
+        defer a.free(mid_px);
+        mid_hashes[ei] = std.hash.Wyhash.hash(0, mid_px);
+
+        // Settle past transition_ms + pacing drain: every effect lands on the exact same crisp text!
+        probe.live = false;
+        store.dirty_chat += 1;
+        for (0..30) |_| try t.advance(25);
+        const end_px = try t.readbackBGRA(a);
+        if (settled_ref) |ref| {
+            defer a.free(end_px);
+            try std.testing.expectEqualSlices(u8, ref, end_px);
+        } else {
+            settled_ref = end_px;
+        }
+        try std.testing.expect(!t.frameRequested());
+    }
+    // Every transition effect produces visually distinct mid-reveal pixels.
+    for (0..mid_hashes.len) |i| {
+        for (i + 1..mid_hashes.len) |j| {
+            try std.testing.expect(mid_hashes[i] != mid_hashes[j]);
+        }
+    }
+
+    // Open code fence streams live by letter without waiting for closing backticks.
+    var code_pacer: stream.StreamPacer = .{};
+    const open_fence = "Intro.\n\n```zig\nconst answer = 42;\n";
+    code_pacer.stepWithConfig(1.0, open_fence, 1, true, true, false, .{ .unit = .phrase }, .prose, true);
+    var tm: f64 = 1.0;
+    while (code_pacer.shown < open_fence.len and tm < 4.0) {
+        tm += 0.016;
+        code_pacer.stepWithConfig(tm, open_fence, 1, true, true, false, .{ .unit = .phrase }, .prose, true);
+    }
+    try std.testing.expectEqual(open_fence.len, code_pacer.shown);
+
+    // Wait figure animates when live and freezes at 0 FPS under reduced motion.
+    const WaitProbe = struct {
+        eff: stream.Effect = .blur_in,
+        active: bool = true,
+        fn draw(c: *b.C, _: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try stream.paintWaitFigure(c, rect(16, 16, stream.waitFigureSide(15), stream.waitFigureSide(15)), self.eff, self.active, 1.0);
+        }
+    };
+    var wp = WaitProbe{};
+    t.setView(WaitProbe.draw, &wp);
+    t.ctx.scheduler.reduce_motion = false;
+    try t.frame();
+    const w0 = try t.readbackBGRA(a);
+    defer a.free(w0);
+    try t.advance(160);
+    const w1 = try t.readbackBGRA(a);
+    defer a.free(w1);
+    try std.testing.expect(!std.mem.eql(u8, w0, w1));
+    try std.testing.expect(t.frameRequested());
+    t.ctx.scheduler.reduce_motion = true;
+    try t.frame();
+    try std.testing.expect(!t.frameRequested());
 }

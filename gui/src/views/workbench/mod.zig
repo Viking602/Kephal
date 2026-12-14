@@ -281,6 +281,7 @@ pub const WorkbenchState = struct {
     chat_font_size: f32 = 15,
     /// Fold finished reasoning and tool steps while a turn runs (prefs AutoFoldSteps).
     auto_fold: bool = true,
+    stream_config: ui.stream_text.Config = .{},
     language: app.i18n.Language = .en,
     mode: StudioMode = .chat,
     last_runtime: []const u8 = "",
@@ -467,6 +468,56 @@ pub const Frame = struct {
     }
 };
 
+pub fn streamConfigFromPrefs(p_val: app.prefs.Prefs) ui.stream_text.Config {
+    const st = p_val.streamText();
+    return .{
+        .effect = ui.stream_text.Effect.parse(st.effect),
+        .unit = ui.stream_text.Unit.parse(st.unit),
+        .smart_context = st.smart_context,
+        .pace_cps = st.pace_cps,
+        .buffer_ms = st.buffer_ms,
+        .transition_ms = st.transition_ms,
+        .wait_figure = st.wait_figure,
+    };
+}
+
+pub fn isDefaultThreadTitle(raw: []const u8) bool {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return t.len == 0 or same(t, "New thread") or same(t, "新会话") or same(t, "New session");
+}
+
+/// Animate an AI-generated title update with a crisp Rise by phrase without
+/// replaying on cold load, thread switch, or reduced motion.
+pub fn applyGeneratedTitleRise(f: *Frame, mem_key: u64, raw_title: []const u8, first_item: usize, first_clip: usize) !void {
+    const c = f.c;
+    const mem = try c.memory(mem_key);
+    const title_hash: usize = @truncate(std.hash.Wyhash.hash(0x7171e, raw_title));
+    const non_zero: usize = if (title_hash == 0) 1 else title_hash;
+    const is_default = isDefaultThreadTitle(raw_title);
+    if (mem.first == 0) {
+        mem.first = non_zero;
+        mem.flag = is_default;
+        mem.stamp = -10.0;
+        return;
+    }
+    if (mem.first != non_zero) {
+        if (!is_default and (mem.flag or f.store.connected) and !c.scheduler.reduce_motion and !c.paused() and !c.instant_transition) {
+            mem.stamp = c.now;
+        } else {
+            mem.stamp = -10.0;
+        }
+        mem.first = non_zero;
+        mem.flag = is_default;
+    }
+    const dur = f.s.stream_config.transitionSec();
+    const age = c.now - mem.stamp;
+    if (mem.stamp >= 0 and age >= 0 and age < dur and !c.scheduler.reduce_motion and !c.paused() and !c.instant_transition) {
+        const p_val: f32 = @floatCast(std.math.clamp(age / dur, 0.0, 1.0));
+        ui.stream_text.applyRiseToRange(c, first_item, first_clip, p_val);
+        c.animateAmbient();
+    }
+}
+
 pub fn stageColor(pal: ui.theme.Palette) ui.theme.Color {
     return switch (pal.preset) {
         .spring_missive => ui.theme.hex(if (pal.dark) 0x171E32 else 0xFCFBF8),
@@ -609,7 +660,12 @@ fn header(f: *Frame, r: R) !void {
     const available = @max(0, edge - title_x - 6);
     const show_menu = f.thread.ID.len != 0 and available >= 26;
     const title_w = if (show_menu) @min(available - 26, @ceil(try textWidth(c, name, 13, weight(620))) + 2) else available;
+    const title_first_item = c.scene.items.items.len;
+    const title_first_clip = c.scene.clips.items.len;
     try c.labelWeight(rect(title_x, r.y, title_w, r.h), name, 13, weight(620), c.palette.text, false);
+    if (f.thread.ID.len != 0) {
+        try applyGeneratedTitleRise(f, keyId(id("header.title.rise"), f.thread.ID), f.thread.Title, title_first_item, title_first_clip);
+    }
     if (show_menu) {
         const button = rect(title_x + title_w + 2, r.y + (r.h - 24) / 2, 24, 24);
         const hit = try w.iconButton(c, id("header.session.actions"), button, .ellipsis, .{ .active = s.session_menu_open });

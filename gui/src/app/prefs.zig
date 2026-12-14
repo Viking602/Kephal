@@ -26,6 +26,44 @@ pub const TerminalStyle = struct {
     theme: []const u8 = "system",
 };
 
+pub const StreamTextPrefs = struct {
+    pub const pace_min: u16 = 40;
+    pub const pace_max: u16 = 260;
+    pub const pace_default: u16 = 110;
+    pub const buffer_min: u16 = 100;
+    pub const buffer_max: u16 = 800;
+    pub const buffer_default: u16 = 400;
+    pub const transition_min: u16 = 120;
+    pub const transition_max: u16 = 550;
+    pub const transition_default: u16 = 300;
+
+    effect: []const u8 = "blur-in",
+    unit: []const u8 = "auto",
+    smart_context: bool = true,
+    pace_cps: u16 = pace_default,
+    buffer_ms: u16 = buffer_default,
+    transition_ms: u16 = transition_default,
+    wait_figure: bool = true,
+
+    pub fn isDefault(self: StreamTextPrefs) bool {
+        return std.mem.eql(u8, self.effect, "blur-in") and
+            std.mem.eql(u8, self.unit, "auto") and
+            self.smart_context and
+            self.pace_cps == pace_default and
+            self.buffer_ms == buffer_default and
+            self.transition_ms == transition_default and
+            self.wait_figure;
+    }
+};
+
+const stream_effects = [_][]const u8{ "blur-in", "soft-edge", "decode", "pixel-trail", "rise" };
+const stream_units = [_][]const u8{ "auto", "letter", "word", "phrase" };
+
+fn validStreamChoice(value: []const u8, choices: []const []const u8, default: []const u8) []const u8 {
+    for (choices) |choice| if (std.mem.eql(u8, value, choice)) return choice;
+    return default;
+}
+
 const cursor_shapes = [_][]const u8{ "program", "block", "bar", "underline" };
 
 fn terminalString(obj: std.json.ObjectMap, key: []const u8, legacy: []const u8, fallback: []const u8) []const u8 {
@@ -90,9 +128,38 @@ pub const Prefs = struct {
     ActiveCLIBlockID: []const u8 = "",
     WorkspaceTabs: ?[]const i32 = null,
     WorkspacePage: i32 = 0,
+    StreamEffect: []const u8 = "",
+    StreamUnit: []const u8 = "",
+    StreamSmartContext: ?bool = null,
+    StreamPaceCps: ?i32 = null,
+    StreamBufferMs: ?i32 = null,
+    StreamTransitionMs: ?i32 = null,
+    StreamWaitFigure: ?bool = null,
 
     pub fn chatFontSize(self: Prefs) i32 {
         return if (self.ChatFontSize > 0) std.math.clamp(self.ChatFontSize, ChatFont.min, ChatFont.max) else ChatFont.default;
+    }
+
+    pub fn streamText(self: Prefs) StreamTextPrefs {
+        return .{
+            .effect = validStreamChoice(self.StreamEffect, &stream_effects, "blur-in"),
+            .unit = validStreamChoice(self.StreamUnit, &stream_units, "auto"),
+            .smart_context = self.StreamSmartContext orelse true,
+            .pace_cps = @intCast(std.math.clamp(self.StreamPaceCps orelse StreamTextPrefs.pace_default, StreamTextPrefs.pace_min, StreamTextPrefs.pace_max)),
+            .buffer_ms = @intCast(std.math.clamp(self.StreamBufferMs orelse StreamTextPrefs.buffer_default, StreamTextPrefs.buffer_min, StreamTextPrefs.buffer_max)),
+            .transition_ms = @intCast(std.math.clamp(self.StreamTransitionMs orelse StreamTextPrefs.transition_default, StreamTextPrefs.transition_min, StreamTextPrefs.transition_max)),
+            .wait_figure = self.StreamWaitFigure orelse true,
+        };
+    }
+
+    pub fn applyStreamText(self: *Prefs, v: StreamTextPrefs) void {
+        self.StreamEffect = validStreamChoice(v.effect, &stream_effects, "blur-in");
+        self.StreamUnit = validStreamChoice(v.unit, &stream_units, "auto");
+        self.StreamSmartContext = v.smart_context;
+        self.StreamPaceCps = std.math.clamp(v.pace_cps, StreamTextPrefs.pace_min, StreamTextPrefs.pace_max);
+        self.StreamBufferMs = std.math.clamp(v.buffer_ms, StreamTextPrefs.buffer_min, StreamTextPrefs.buffer_max);
+        self.StreamTransitionMs = std.math.clamp(v.transition_ms, StreamTextPrefs.transition_min, StreamTextPrefs.transition_max);
+        self.StreamWaitFigure = v.wait_figure;
     }
 
     pub fn terminalStyle(self: Prefs) TerminalStyle {
@@ -359,4 +426,36 @@ test "shared MyGo nebula spelling round trips through Zig appearance preferences
     const bytes = try dir.dir.readFileAlloc(io, "layout.json", a, .limited(1 << 20));
     defer a.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"Theme\":\"nebula\"") != null);
+}
+
+test "streaming text preferences default cleanly and round trip through layout.json" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const empty = try loadFile(a, io, dir.dir, .go_layout);
+    defer empty.deinit();
+    try std.testing.expect(empty.value.streamText().isDefault());
+
+    var p_val = empty.value;
+    p_val.applyStreamText(.{
+        .effect = "pixel-trail",
+        .unit = "phrase",
+        .smart_context = false,
+        .pace_cps = 150,
+        .buffer_ms = 520,
+        .transition_ms = 340,
+        .wait_figure = false,
+    });
+    try saveFile(a, io, dir.dir, .go_layout, p_val);
+    const loaded = try loadFile(a, io, dir.dir, .go_layout);
+    defer loaded.deinit();
+    const st = loaded.value.streamText();
+    try std.testing.expectEqualStrings("pixel-trail", st.effect);
+    try std.testing.expectEqualStrings("phrase", st.unit);
+    try std.testing.expect(!st.smart_context);
+    try std.testing.expectEqual(@as(u16, 150), st.pace_cps);
+    try std.testing.expectEqual(@as(u16, 520), st.buffer_ms);
+    try std.testing.expectEqual(@as(u16, 340), st.transition_ms);
+    try std.testing.expect(!st.wait_figure);
 }

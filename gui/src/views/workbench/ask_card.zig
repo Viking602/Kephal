@@ -435,7 +435,7 @@ fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const 
                     editor.selectAll();
                 },
                 .v => if (k.mods.primary()) {
-                    const paste = if (c.clipboard) |cb| try cb.read(cb.context, c.a) else if (c.window) |window| try window.clipboardRead(c.a) else null;
+                    const paste: ?[]u8 = if (c.clipboard) |cb| cb.read(cb.context, c.a) catch null else if (c.window) |window| window.clipboardRead(c.a) catch null else null;
                     if (paste) |value| {
                         defer c.a.free(value);
                         try editor.paste(value);

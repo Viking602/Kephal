@@ -1352,6 +1352,7 @@ pub const Desktop = struct {
         c.is_zh = d.modal.language() != .en;
         d.work.chat_font_size = num(d.prefs.value.chatFontSize());
         d.work.auto_fold = d.prefs.value.AutoFoldSteps;
+        d.work.stream_config = wb.streamConfigFromPrefs(d.prefs.value);
         c.text.preferred_sans = c.text.familyIndex(d.prefs.value.UIFont);
         c.text.preferred_mono = c.text.familyIndex(d.prefs.value.CodeFont);
         c.scheduler.reduce_motion = reduce_motion;

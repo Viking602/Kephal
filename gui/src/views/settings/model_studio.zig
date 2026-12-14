@@ -393,7 +393,7 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
                     e.selectAll();
                 },
                 .v => if (k.mods.primary()) {
-                    const paste = if (c.clipboard) |cb| try cb.read(cb.context, c.a) else if (c.window) |window| try window.clipboardRead(c.a) else null;
+                    const paste: ?[]u8 = if (c.clipboard) |cb| cb.read(cb.context, c.a) catch null else if (c.window) |window| window.clipboardRead(c.a) catch null else null;
                     if (paste) |text| {
                         defer c.a.free(text);
                         try e.paste(text);

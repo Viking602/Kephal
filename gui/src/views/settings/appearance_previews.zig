@@ -7,6 +7,8 @@ const g = @import("tabs_general.zig");
 const matches = @import("settings_modal.zig").matches;
 const Mode = @import("app").prefs.AppearanceMode;
 const ChatFont = @import("app").prefs.ChatFont;
+const StreamTextPrefs = @import("app").prefs.StreamTextPrefs;
+const stream = ui.stream_text;
 const syntax = @import("rich").syntax;
 const rect = w.rect;
 const alpha = ui.theme.withAlpha;
@@ -1148,4 +1150,619 @@ pub fn typographyPreview(p: *l.Pane) !void {
     try c.box(rect(inner.x + 50, heading_y + 10, @max(0, inner.w - 50), 1 / c.scale), 0, pal.border_subtle);
     for (code.cells.items) |*cell| cell.color = pal.codeInk(zig_kinds[cell.start]);
     try code.emitGlyphs(c.scene, inner.x * c.scale, (heading_y + 26) * c.scale, pal.text);
+}
+
+fn streamConfigOf(sp: StreamTextPrefs) stream.Config {
+    return .{
+        .effect = stream.Effect.parse(sp.effect),
+        .unit = stream.Unit.parse(sp.unit),
+        .smart_context = sp.smart_context,
+        .pace_cps = sp.pace_cps,
+        .buffer_ms = sp.buffer_ms,
+        .transition_ms = sp.transition_ms,
+        .wait_figure = sp.wait_figure,
+    };
+}
+
+fn streamRangeSlider(
+    p: *l.Pane,
+    key: u64,
+    title: m.Str,
+    desc: m.Str,
+    value: u16,
+    min_v: u16,
+    max_v: u16,
+    step_v: u16,
+    default_v: u16,
+    unit_suffix: m.Str,
+    divider: bool,
+) !?u16 {
+    const area = try p.flatRow(title, desc, 256, 30, divider);
+    if (area.intersect(p.view).isEmpty()) return null;
+    const c = p.f.c;
+    const pal = c.palette;
+    const reset_w: f32 = 24;
+    const val_w: f32 = 64;
+    const slider_w: f32 = @max(48, area.w - val_w - reset_w - 14);
+    const slider_r = rect(area.x, area.y + 2, slider_w, 26);
+    const val_r = rect(slider_r.right() + 6, area.y, val_w, 28);
+    const reset_r = rect(area.right() - reset_w, area.y + 2, reset_w, 24);
+
+    const v = try c.control(key, slider_r, true);
+    const span_f: f32 = @floatFromInt(max_v - min_v);
+    const clamped = std.math.clamp(value, min_v, max_v);
+    const start = slider_r.x + 8;
+    const width = @max(1, slider_r.w - 16);
+    var frac: f32 = @as(f32, @floatFromInt(clamped - min_v)) / span_f;
+    var interacted = false;
+    for (c.events.items) |ev| if (ev.target == key) {
+        switch (ev.input) {
+            .down, .up => |pt| {
+                frac = std.math.clamp((pt.x - start) / width, 0, 1);
+                interacted = true;
+            },
+            .move => |pt| if (v.pressed) {
+                frac = std.math.clamp((pt.x - start) / width, 0, 1);
+                interacted = true;
+            },
+            .key => |k| {
+                const step_frac = @as(f32, @floatFromInt(step_v)) / span_f;
+                switch (k.code) {
+                    .right, .up => {
+                        frac = std.math.clamp(frac + step_frac, 0, 1);
+                        interacted = true;
+                    },
+                    .left, .down => {
+                        frac = std.math.clamp(frac - step_frac, 0, 1);
+                        interacted = true;
+                    },
+                    .home => {
+                        frac = 0;
+                        interacted = true;
+                    },
+                    .end => {
+                        frac = 1;
+                        interacted = true;
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+    };
+    var next_val: u16 = clamped;
+    if (interacted) {
+        const raw = min_v + @as(u16, @intFromFloat(@round(frac * span_f)));
+        const steps = (raw - min_v + step_v / 2) / step_v;
+        next_val = std.math.clamp(min_v + steps * step_v, min_v, max_v);
+        frac = @as(f32, @floatFromInt(next_val - min_v)) / span_f;
+    }
+
+    const cy = slider_r.y + slider_r.h / 2;
+    const track_h: f32 = 4.5;
+    const track_y = cy - track_h / 2;
+    const track_bg = if (pal.dark) alpha(hex(0xffffff), 0.14) else alpha(pal.border_strong, 0.55);
+    try c.box(rect(start, track_y, width, track_h), track_h / 2, track_bg);
+    const def_x = start + width * (@as(f32, @floatFromInt(default_v - min_v)) / span_f);
+    try c.box(rect(def_x - 0.75, track_y - 2.5, 1.5, track_h + 5), 0.75, alpha(pal.text_subtle, 0.45));
+    const fill_w = width * frac;
+    if (fill_w > 1) try c.box(rect(start, track_y, fill_w, track_h), track_h / 2, pal.accent_fill);
+    const thumb_d: f32 = if (v.pressed) 15 else if (v.hovered) 14.5 else 14;
+    const thumb = rect(start + fill_w - thumb_d / 2, cy - thumb_d / 2, thumb_d, thumb_d);
+    try c.box(rect(thumb.x, thumb.y + 1, thumb.w, thumb.h), thumb_d / 2, alpha(hex(0x0f172a), if (pal.dark) 0.42 else 0.16));
+    const thumb_fill = if (pal.dark) hex(0xf3f6fa) else hex(0xffffff);
+    const thumb_rim = if (v.focused and c.focus_visible) pal.focus else alpha(pal.accent, if (v.hovered or v.pressed) 0.85 else 0.48);
+    try c.border(thumb, thumb_d / 2, thumb_fill, thumb_rim, 1.25);
+
+    const is_default = next_val == default_v;
+    const rst = try c.control(w.childId(key, 99), reset_r, !is_default);
+    if (rst.clicked and !is_default) next_val = default_v;
+    if (!is_default and (rst.hovered or rst.pressed)) {
+        try c.border(reset_r, 7, if (rst.pressed) pal.surface_pressed else ui.glass.glassHoverBg(pal), ui.glass.glassHoverBorder(pal), 1 / c.scale);
+    } else if (rst.focused and c.focus_visible) {
+        try c.border(reset_r, 7, @splat(0), pal.focus, 1 / c.scale);
+    }
+    try c.icon(.rotate_ccw, l.centered(reset_r, 12.5, 12.5), if (is_default) alpha(pal.icon_muted, 0.34) else pal.icon_muted);
+
+    try l.numericLabel(c, val_r, try p.f.fmt("{d}{s}", .{ next_val, unit_suffix }), 11.5, pal.text);
+    return if (next_val != clamped) next_val else null;
+}
+
+fn utf8SnapPrefix(bytes: []const u8, max_chars: usize) usize {
+    var i: usize = 0;
+    var count: usize = 0;
+    while (i < bytes.len and count < max_chars) {
+        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
+        if (i + n > bytes.len) break;
+        i += n;
+        count += 1;
+    }
+    return i;
+}
+
+fn simulatedArrivedBytes(bytes: []const u8, elapsed_sec: f64, bursty: bool) usize {
+    if (elapsed_sec <= 0) return 0;
+    if (!bursty) {
+        // Steady network chunks arriving every 60ms (~120 chars/s).
+        const ticks: usize = @intFromFloat(@floor(elapsed_sec / 0.06));
+        const chars = @max(@as(usize, 6), ticks * 7);
+        return utf8SnapPrefix(bytes, chars);
+    }
+    // Realistic jagged LLM bursts + inter-chunk stalls: 24-56 chars in uneven bursts.
+    const schedule = [_]struct { t: f64, chars: usize }{
+        .{ .t = 0.00, .chars = 18 },
+        .{ .t = 0.22, .chars = 48 },
+        .{ .t = 0.56, .chars = 96 },
+        .{ .t = 0.82, .chars = 148 },
+        .{ .t = 1.12, .chars = 260 },
+    };
+    var chars: usize = 0;
+    for (schedule) |ev| {
+        if (elapsed_sec >= ev.t) chars = ev.chars;
+    }
+    if (elapsed_sec > 1.25) chars = bytes.len;
+    return utf8SnapPrefix(bytes, chars);
+}
+
+fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    const is_zh = s.language() != .en;
+    const pv = &s.stream_preview;
+
+    // Header row: Live preview + Sample tabs + Bursty toggle + Replay + Reset
+    p.y += 6;
+    const head = p.spacedRow(26, 6);
+    if (!head.intersect(p.view).isEmpty()) {
+        const title = s.local("Live preview", "实时预览");
+        const tw = @ceil((try c.text.measure(title, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale);
+        try c.labelWeight(rect(head.x, head.y, tw + 4, head.h), title, 11.5, .medium, pal.text_subtle, false);
+
+        // Compact sample switcher next to label
+        const sample_labels = [_]m.Str{
+            s.local("Chat + Code", "对话 + 代码"),
+            s.local("Prose", "长文"),
+            s.local("Code", "代码"),
+        };
+        var sx = head.x + tw + 12;
+        const sample_w_limit = head.right() - 220;
+        if (sx + 130 < sample_w_limit) {
+            for (sample_labels, 0..) |lbl, idx| {
+                const lw = @ceil((try c.text.measure(lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0)).width / c.scale) + 14;
+                if (sx + lw > sample_w_limit) break;
+                const pill = rect(sx, head.y + 2, lw, 22);
+                const hit = try c.control(w.childId(m.id("stream.preview.sample"), idx), pill, true);
+                const active = pv.sample_mode == idx;
+                if (active) {
+                    try c.border(pill, 11, pal.accent_surface, alpha(pal.accent, 0.36), 1 / c.scale);
+                } else if (hit.hovered) {
+                    try c.border(pill, 11, pal.surface_hover, pal.border_subtle, 1 / c.scale);
+                }
+                try c.labelWeight(pill, lbl, 11, .medium, if (active) pal.accent else pal.text_muted, true);
+                if (hit.clicked and !active) {
+                    pv.sample_mode = @intCast(idx);
+                    pv.restart(c.now);
+                    c.requestFrame();
+                }
+                sx += lw + 4;
+            }
+        }
+
+        // Right-aligned controls: Reset (if customized), Replay, Bursty toggle
+        var rx = head.right();
+        if (!sp.isDefault()) {
+            const rst_lbl = s.local("Reset", "恢复默认");
+            const rw = try l.buttonWidth(c, rst_lbl, .rotate_ccw);
+            rx -= rw;
+            if (try l.glassButton(c, m.id("stream.reset_all"), rect(rx, head.y + 1, rw, 24), rst_lbl, .rotate_ccw, true)) {
+                const def = StreamTextPrefs{};
+                s.prefs.applyStreamText(def);
+                try f.emit(.{ .set_stream_config = def });
+                pv.restart(c.now);
+            }
+            rx -= 6;
+        }
+        const rep_lbl = s.local("Replay", "重播");
+        const rep_w = try l.buttonWidth(c, rep_lbl, .play);
+        rx -= rep_w;
+        if (try l.glassButton(c, m.id("stream.preview.replay"), rect(rx, head.y + 1, rep_w, 24), rep_lbl, .play, true)) {
+            pv.restart(c.now);
+            c.requestFrame();
+        }
+        rx -= 6;
+        const loop_lbl = s.local("Loop", "循环");
+        const loop_w = @ceil((try c.text.measure(loop_lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0)).width / c.scale) + 14;
+        rx -= loop_w;
+        if (rx > sx + 4) {
+            const lr = rect(rx, head.y + 2, loop_w, 22);
+            const lhit = try c.control(m.id("stream.preview.loop"), lr, true);
+            const lfill = if (pv.loop) pal.accent_surface else if (lhit.hovered) pal.surface_hover else pal.surface;
+            const lrim = if (pv.loop) alpha(pal.accent, 0.36) else pal.border_subtle;
+            try c.border(lr, 11, lfill, lrim, 1 / c.scale);
+            try c.labelWeight(lr, loop_lbl, 11, .medium, if (pv.loop) pal.accent else pal.text_muted, true);
+            if (lhit.clicked) {
+                pv.loop = !pv.loop;
+                if (pv.loop) pv.restart(c.now);
+                c.requestFrame();
+            }
+        }
+        rx -= 6;
+        const burst_lbl = if (pv.bursty) s.local("Bursty", "模拟抖动") else s.local("Steady", "匀速流");
+        const bw = @ceil((try c.text.measure(burst_lbl, .{ .px = 11 * c.scale, .weight = .medium }, 0)).width / c.scale) + 16;
+        rx -= bw;
+        if (rx > sx + 4) {
+            const br = rect(rx, head.y + 2, bw, 22);
+            const bhit = try c.control(m.id("stream.preview.bursty"), br, true);
+            const bfill = if (pv.bursty) pal.accent_surface else if (bhit.hovered) pal.surface_hover else pal.surface;
+            const brim = if (pv.bursty) alpha(pal.accent, 0.36) else pal.border_subtle;
+            try c.border(br, 11, bfill, brim, 1 / c.scale);
+            try c.labelWeight(br, burst_lbl, 11, .medium, if (pv.bursty) pal.accent else pal.text_muted, true);
+            if (bhit.clicked) {
+                pv.bursty = !pv.bursty;
+                pv.restart(c.now);
+                c.requestFrame();
+            }
+        }
+    }
+
+    // Prepare typography matching the user's real chat font & size settings.
+    const saved_sans = c.text.preferred_sans;
+    const saved_mono = c.text.preferred_mono;
+    defer {
+        c.text.preferred_sans = saved_sans;
+        c.text.preferred_mono = saved_mono;
+    }
+    c.text.preferred_sans = c.text.familyIndex(s.prefs.UIFont);
+    c.text.preferred_mono = c.text.familyIndex(s.prefs.CodeFont);
+
+    const chat_px: f32 = std.math.clamp(@as(f32, @floatFromInt(s.prefs.chatFontSize())), 12, 22);
+    const code_px: f32 = @max(11.5, chat_px - 1.5);
+    const width = @max(1, p.body.w - 28) * c.scale;
+
+    const show_prose = pv.sample_mode != 2;
+    const show_code = pv.sample_mode != 1;
+    const prose_text: m.Str = if (pv.sample_mode == 1)
+        s.local(
+            "When tokens arrive in jagged bursts, the buffer smooths every phrase into a calm cadence. Numbers like 3.14, 1,000, and links like https://kephal.dev stay intact from start to finish.",
+            "当模型输出忽快忽慢、成块突发时，缓冲层会将其抚平为稳定阅读节奏。像 3.14、1,000 与 https://kephal.dev 这样的数值和链接会完整保留，直到最后一个字落定。",
+        )
+    else
+        s.local(
+            "At 8 am, the 0.4s buffer smooths bursty chunks, keeping 3.14 and 1,000 intact as words flow in.",
+            "清晨 8 点，0.4s 缓冲层抚平突发片段，数值 3.14 与 1,000 完整不误断，文字顺滑流入画布。",
+        );
+
+    const prose_spec = ui.text.FontSpec{ .px = chat_px * c.scale };
+    const code_spec = ui.text.FontSpec{ .px = code_px * c.scale, .mono = true, .tnum = true };
+
+    var full_prose_h: f32 = 0;
+    if (show_prose) {
+        var fp = try c.text.layoutLines(c.temp(), prose_text, prose_spec, width, .word, false);
+        defer fp.deinit();
+        fp.line_height = @max(fp.line_height, @ceil(chat_px * 1.60 * c.scale));
+        full_prose_h = @max(stream.waitFigureSide(chat_px), fp.line_height * l.num(fp.lines.items.len) / c.scale);
+    }
+    var full_code_h: f32 = 0;
+    if (show_code) {
+        var fc = try c.text.layoutLines(c.temp(), zig_sample, code_spec, width, .word, false);
+        defer fc.deinit();
+        fc.line_height = @max(fc.line_height, @ceil(code_px * 1.50 * c.scale));
+        full_code_h = @max(stream.waitFigureSide(chat_px), fc.line_height * l.num(fc.lines.items.len) / c.scale);
+    }
+    const divider_gap: f32 = if (show_prose and show_code) 32 else 0;
+    const footer_h: f32 = 24;
+    const box = p.spacedRow(24 + full_prose_h + divider_gap + full_code_h + footer_h, 8);
+    if (box.intersect(p.view).isEmpty()) return;
+
+    // Auto-restart preview whenever config, language, or sample changes.
+    var h = std.hash.Wyhash.init(0x57ea11);
+    h.update(&.{ @backingInt(cfg.effect), @backingInt(cfg.unit), @intFromBool(cfg.smart_context), @intFromBool(cfg.wait_figure), pv.sample_mode, @intFromBool(pv.bursty), @intFromBool(is_zh) });
+    h.update(std.mem.asBytes(&cfg.pace_cps));
+    h.update(std.mem.asBytes(&cfg.buffer_ms));
+    h.update(std.mem.asBytes(&cfg.transition_ms));
+    const sig = h.final();
+    if (pv.start_at < 0 or pv.config_sig != sig) {
+        pv.config_sig = sig;
+        pv.restart(c.now);
+    }
+
+    try c.border(box, 12, pal.code_bg, pal.border_subtle, 1 / c.scale);
+    const inner = box.inset(.symmetric(14, 12));
+
+    const reduced = c.scheduler.reduce_motion or c.paused() or c.instant_transition;
+    const wait_dur: f64 = if (cfg.wait_figure and !reduced) 0.65 else 0.0;
+    const elapsed = @max(0.0, c.now - pv.start_at);
+    const in_wait = !reduced and elapsed < wait_dur;
+
+    var status_phase: m.Str = s.local("Settled", "已落定");
+    var prose_shown_len: usize = if (show_prose) prose_text.len else 0;
+    var code_shown_len: usize = if (show_code) zig_sample.len else 0;
+    var prose_reveal: ?*const stream.RevealTrack = null;
+    var code_reveal: ?*const stream.RevealTrack = null;
+
+    if (reduced) {
+        status_phase = s.local("Reduced motion (instant)", "减少动效（立即显示）");
+    } else if (in_wait) {
+        prose_shown_len = 0;
+        code_shown_len = 0;
+        status_phase = s.local("Waiting for first token…", "等待首个字抵达…");
+        c.animateAmbient();
+    } else {
+        const stream_t = elapsed - wait_dur;
+        var prose_done = !show_prose;
+        if (show_prose) {
+            const arrived = simulatedArrivedBytes(prose_text, stream_t, pv.bursty);
+            if (arrived != pv.prose_pacer.last_limit) pv.prose_rev += 1;
+            const still_arriving = arrived < prose_text.len;
+            pv.prose_pacer.stepWithConfig(c.now, prose_text[0..arrived], pv.prose_rev, still_arriving, true, false, cfg, .prose, false);
+            prose_shown_len = pv.prose_pacer.shown;
+            if (pv.prose_pacer.reveal.len > 0) prose_reveal = &pv.prose_pacer.reveal;
+            prose_done = !still_arriving and prose_shown_len >= prose_text.len and !pv.prose_pacer.active(c.now);
+        }
+
+        var code_done = !show_code;
+        if (show_code) {
+            // Start code right after prose finishes arriving (or immediately in Code-only mode).
+            const code_delay: f64 = if (show_prose) (if (pv.bursty) 0.90 else 0.75) else 0.0;
+            const code_t = @max(0.0, stream_t - code_delay);
+            const arrived = simulatedArrivedBytes(zig_sample, code_t, pv.bursty);
+            if (arrived != pv.code_pacer.last_limit) pv.code_rev += 1;
+            const still_arriving = arrived < zig_sample.len;
+            if (arrived > 0) {
+                pv.code_pacer.stepWithConfig(c.now, zig_sample[0..arrived], pv.code_rev, still_arriving, true, false, cfg, .code, false);
+                code_shown_len = pv.code_pacer.shown;
+                if (pv.code_pacer.reveal.len > 0) code_reveal = &pv.code_pacer.reveal;
+            } else {
+                code_shown_len = 0;
+            }
+            code_done = !still_arriving and code_shown_len >= zig_sample.len and !pv.code_pacer.active(c.now);
+        }
+
+        if (prose_done and code_done) {
+            if (pv.settled_at < 0) pv.settled_at = c.now;
+            if (pv.loop) {
+                const rest_age = c.now - pv.settled_at;
+                if (rest_age >= 1.8) {
+                    pv.restart(c.now);
+                    c.animateAmbient();
+                } else {
+                    // Sleep cleanly between loops instead of burning GPU at idle.
+                    c.scheduleWake(1.8 - rest_age);
+                }
+                status_phase = s.local("Settled · replaying soon", "已落定 · 即将重播");
+            } else {
+                // Park cleanly at 0.0 FPS once settled until Replay or a setting changes.
+                status_phase = s.local("Settled", "已落定");
+            }
+        } else {
+            pv.settled_at = -1;
+            status_phase = s.local("Streaming…", "流式输出中…");
+            c.animateAmbient();
+        }
+    }
+
+    var cursor_y = inner.y;
+    if (in_wait) {
+        const side = stream.waitFigureSide(chat_px);
+        const eff = cfg.resolveEffect(if (show_prose) .prose else .code);
+        try stream.paintWaitFigure(c, rect(inner.x, cursor_y, side, side), eff, true, 1.0);
+        try c.label(rect(inner.x + side + 10, cursor_y, @max(0, inner.w - side - 10), side), s.local("Waiting for first token…", "等待首个字抵达…"), 12, pal.text_subtle, false);
+    } else {
+        if (show_prose) {
+            if (prose_shown_len > 0) {
+                var layout = try c.text.layoutLines(c.temp(), prose_text[0..prose_shown_len], prose_spec, width, .word, false);
+                defer layout.deinit();
+                layout.line_height = @max(layout.line_height, @ceil(chat_px * 1.60 * c.scale));
+                const first_glyph = c.scene.items.items.len;
+                try layout.emitGlyphs(c.scene, inner.x * c.scale, cursor_y * c.scale, pal.text);
+                if (prose_reveal) |track| {
+                    try stream.applyLayoutReveal(c, &layout, first_glyph, track, cfg.resolveEffect(.prose), prose_spec, chat_px);
+                }
+            }
+            cursor_y += full_prose_h;
+        }
+        if (show_code) {
+            if (show_prose) {
+                const heading_y = cursor_y + 6;
+                try c.icon(.file_zig, rect(inner.x, heading_y + 2, 16, 16), pal.accent2);
+                try c.labelWeight(rect(inner.x + 21, heading_y, 28, 20), "Zig", 11.5, .semibold, pal.text_muted, false);
+                try c.box(rect(inner.x + 50, heading_y + 10, @max(0, inner.w - 50), 1 / c.scale), 0, pal.border_subtle);
+                cursor_y = heading_y + 26;
+            }
+            if (code_shown_len > 0) {
+                var code_layout = try c.text.layoutLines(c.temp(), zig_sample[0..code_shown_len], code_spec, width, .word, false);
+                defer code_layout.deinit();
+                code_layout.line_height = @max(code_layout.line_height, @ceil(code_px * 1.50 * c.scale));
+                for (code_layout.cells.items) |*cell| {
+                    if (cell.start < zig_kinds.len) cell.color = pal.codeInk(zig_kinds[cell.start]);
+                }
+                const first_code = c.scene.items.items.len;
+                try code_layout.emitGlyphs(c.scene, inner.x * c.scale, cursor_y * c.scale, pal.text);
+                if (code_reveal) |track| {
+                    try stream.applyLayoutReveal(c, &code_layout, first_code, track, cfg.resolveEffect(.code), code_spec, code_px);
+                }
+            }
+        }
+    }
+
+    // Quiet status strip at bottom of preview card showing resolved effects & pace.
+    const foot_y = box.bottom() - footer_h - 2;
+    try c.box(rect(inner.x, foot_y - 2, inner.w, 1 / c.scale), 0, alpha(pal.border_subtle, 0.7));
+    const prose_eff = cfg.resolveEffect(.prose).label(is_zh);
+    const code_eff = cfg.resolveEffect(.code).label(is_zh);
+    const summary = try f.fmt(
+        "{s} · {s}/{s} · {d} {s}",
+        .{ status_phase, prose_eff, code_eff, cfg.pace_cps, s.local("ch/s", "字/秒") },
+    );
+    try c.label(rect(inner.x, foot_y + 2, inner.w, 18), summary, 11, pal.text_subtle, false);
+}
+
+/// Complete Streaming Text tuning controls + live preview inside Settings -> Appearance.
+pub fn streamingTextSection(p: *l.Pane) !void {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const is_zh = s.language() != .en;
+    var sp = s.prefs.streamText();
+    var changed = false;
+
+    // 1. Five transition effects as tactile liquid-glass chips (matching Theme picker).
+    const active_eff = stream.Effect.parse(sp.effect);
+    var chip_row = p.spacedRow(34, 4);
+    var x = chip_row.x;
+    var chips: [stream.Effect.all.len]?w.Rect = @splat(null);
+    var inputs: [stream.Effect.all.len]w.Interaction = @splat(.{});
+    for (stream.Effect.all, 0..) |eff, i| {
+        const lbl = eff.label(is_zh);
+        const sz = try c.text.measure(lbl, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
+        const width = @min(chip_row.w, @ceil(sz.width / c.scale) + 28);
+        if (i != 0 and x + width > chip_row.right()) {
+            chip_row = p.spacedRow(34, 4);
+            x = chip_row.x;
+        }
+        const chip = rect(x, chip_row.y, width, chip_row.h);
+        x += width + 8;
+        if (chip.intersect(p.view).isEmpty()) continue;
+        chips[i] = chip;
+        const cid = w.childId(m.id("stream.effect"), i);
+        inputs[i] = try c.control(cid, chip, true);
+        if (inputs[i].clicked and eff != active_eff) {
+            sp.effect = eff.key();
+            changed = true;
+        }
+    }
+    const active_idx: usize = @backingInt(stream.Effect.parse(sp.effect));
+    for (stream.Effect.all, 0..) |_, i| {
+        const chip = chips[i] orelse continue;
+        if (i == active_idx) continue;
+        const cid = w.childId(m.id("stream.effect"), i);
+        const ht = try c.tween(w.childId(cid, 777), if (inputs[i].hovered) 1.0 else 0.0, 0.15, .softEase);
+        const bg = ui.theme.mix(l.glassTint(c.palette, 0.58, 0.52), l.glassTint(c.palette, 0.84, 0.64), ht);
+        const edge = ui.theme.mix(c.palette.border_subtle, c.palette.border_strong, ht);
+        try c.border(chip, 8, bg, edge, 1 / c.scale);
+    }
+    if (chips[active_idx]) |sel_chip| {
+        var pill = try c.elasticPillFor(m.id("stream.effect.pill"), active_idx, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
+        pill.x += p.body.x;
+        pill.y += p.start;
+        if (!pill.intersect(p.view).isEmpty()) try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
+    }
+    for (stream.Effect.all, 0..) |eff, i| {
+        const chip = chips[i] orelse continue;
+        if (inputs[i].focused and c.focus_visible) try c.border(chip, 8, @splat(0), c.palette.focus, 1 / c.scale);
+        try c.labelWeight(chip, eff.label(is_zh), 12.5, .medium, if (i == active_idx) c.palette.text else c.palette.text_muted, true);
+    }
+
+    // Short caption describing the selected transition effect.
+    const desc_row = p.spacedRow(18, 8);
+    if (!desc_row.intersect(p.view).isEmpty()) {
+        try c.label(desc_row, stream.Effect.parse(sp.effect).description(is_zh), 11.5, c.palette.text_muted, false);
+    }
+
+    // 2. Unit segmented control: Auto | Letter | Word | Phrase
+    const unit_labels = [_]m.Str{
+        stream.Unit.auto.label(is_zh),
+        stream.Unit.letter.label(is_zh),
+        stream.Unit.word.label(is_zh),
+        stream.Unit.phrase.label(is_zh),
+    };
+    const unit_area = try p.flatRow(
+        s.local("Reveal unit", "呈现单位"),
+        s.local("Choose whether prose reveals by letter, word, or phrase. Code and tool output always stream by letter.", "选择正文按逐字、逐词或逐句呈现；代码与工具输出始终保持逐字以免误断数值与链接。"),
+        268,
+        30,
+        true,
+    );
+    if (try p.segmentAt(m.id("stream.unit"), unit_area, &unit_labels, @backingInt(stream.Unit.parse(sp.unit)))) |idx| {
+        sp.unit = stream.Unit.all[idx].key();
+        changed = true;
+    }
+
+    // 3. Smart per-content matching toggle
+    const smart_r = try p.flatRow(
+        s.local("Smart per-content matching", "按内容智能匹配"),
+        s.local("Use Decode / Pixel trail for code & tool output and Rise for titles while prose uses your chosen effect.", "对话正文使用所选动效，代码与工具输出自动采用字符解码/像素尾迹，标题采用轻盈上浮。"),
+        44,
+        24,
+        true,
+    );
+    if (try p.toggleAt(m.id("stream.smart"), smart_r, sp.smart_context)) |v| {
+        sp.smart_context = v;
+        changed = true;
+    }
+
+    // 4. Waiting figure toggle
+    const wait_r = try p.flatRow(
+        s.local("Waiting figure", "等待图形"),
+        s.local("Show a living figure where the reply begins before the first token arrives.", "在首个字符抵达前，于回复起始位置展示呼吸式等待图形，替代通用旋转图标。"),
+        44,
+        24,
+        true,
+    );
+    if (try p.toggleAt(m.id("stream.wait"), wait_r, sp.wait_figure)) |v| {
+        sp.wait_figure = v;
+        changed = true;
+    }
+
+    // 5. Pace / Buffer / Duration sliders
+    if (try streamRangeSlider(
+        p,
+        m.id("stream.pace"),
+        s.local("Reading pace", "流式语速"),
+        s.local("Steady character release rate (default 110 ch/s). Automatically accelerates on fast models.", "基础稳定输出速率（默认 110 字/秒），高速模型会自动平滑提速追赶。"),
+        sp.pace_cps,
+        StreamTextPrefs.pace_min,
+        StreamTextPrefs.pace_max,
+        10,
+        StreamTextPrefs.pace_default,
+        s.local(" ch/s", " 字/秒"),
+        true,
+    )) |v| {
+        sp.pace_cps = v;
+        changed = true;
+    }
+
+    if (try streamRangeSlider(
+        p,
+        m.id("stream.buffer"),
+        s.local("Smoothing buffer", "平滑缓冲窗口"),
+        s.local("Target lookahead buffer to absorb burst-and-stall network chunks (default 400 ms).", "用于吸收网络突发与卡顿的平滑缓冲时间（默认 400 ms）。"),
+        sp.buffer_ms,
+        StreamTextPrefs.buffer_min,
+        StreamTextPrefs.buffer_max,
+        20,
+        StreamTextPrefs.buffer_default,
+        " ms",
+        true,
+    )) |v| {
+        sp.buffer_ms = v;
+        changed = true;
+    }
+
+    if (try streamRangeSlider(
+        p,
+        m.id("stream.duration"),
+        s.local("Transition duration", "过渡时长"),
+        s.local("How long each newly revealed unit takes to settle into final crisp ink (default 300 ms).", "每个新出现单位从过渡态落定为清晰文字的耗时（默认 300 ms）。"),
+        sp.transition_ms,
+        StreamTextPrefs.transition_min,
+        StreamTextPrefs.transition_max,
+        20,
+        StreamTextPrefs.transition_default,
+        " ms",
+        false,
+    )) |v| {
+        sp.transition_ms = v;
+        changed = true;
+    }
+
+    if (changed) {
+        s.prefs.applyStreamText(sp);
+        try f.emit(.{ .set_stream_config = sp });
+    }
+
+    // 6. Interactive Live Preview card driven by the exact same StreamPacer & GPU reveal engine!
+    try streamPreviewCard(p, sp, streamConfigOf(sp));
 }

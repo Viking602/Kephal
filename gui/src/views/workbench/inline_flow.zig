@@ -3,6 +3,7 @@
 const std = @import("std");
 const unicode = @import("unicode");
 const b = @import("mod.zig");
+const stream = @import("stream_pacer.zig");
 const text = b.ui.text;
 const selection = b.ui.selection;
 const A = std.mem.Allocator;
@@ -253,7 +254,8 @@ pub const Flow = struct {
     runs: std.ArrayList(Run) = .empty,
     fragments: std.ArrayList(Fragment) = .empty,
     rows: std.ArrayList(Row) = .empty,
-    reveal: ?*const @import("stream_pacer.zig").StreamReveal = null,
+    reveal: ?*const stream.StreamReveal = null,
+    stream_context: stream.Context = .prose,
     source_cursor: usize = 0,
     projection: ?*const Projection = null,
     first_run: usize = 0,
@@ -448,11 +450,16 @@ pub const Flow = struct {
         return if (flow.projection) |p| p.original(at) else at;
     }
 
+    fn fragmentEffect(flow: *const Flow, frag: Fragment) stream.Effect {
+        const ctx: stream.Context = if (frag.run.style.code or frag.run.style.mono) .code else flow.stream_context;
+        return flow.f.s.stream_config.resolveEffect(ctx);
+    }
+
     fn fadeDecoration(flow: *Flow, frag: Fragment, first: usize) void {
         const track = flow.reveal orelse return;
         const c = flow.f.c;
         const sample = track.sampleAt(c.now, flow.sourceByte(frag, frag.start));
-        c.scene.applyPoseAndOpacity(first, c.scene.clips.items.len, 0, sample.dy * c.scale, 1, 1, 0, 0, sample.alpha);
+        stream.applyDecorationReveal(c, first, c.scene.clips.items.len, sample, flow.fragmentEffect(frag));
     }
 
     pub fn toCached(flow: *const Flow, allocator: A, cache_key: CacheKey, touched: u64) !CachedFlow {
@@ -561,20 +568,25 @@ pub const Flow = struct {
             try frag.line.emit(c.scene, frag.x * c.scale, frag.baseline * c.scale, frag.run.ink);
             if (flow.reveal) |track| {
                 if (flow.sourceByte(frag, frag.end - 1) >= track.settledPrefix()) {
-                    for (c.scene.items.items[first_glyph..]) |*item| {
-                        const q = item.i.rect;
-                        const center = q[0] + q[2] / 2 - frag.x * c.scale;
-                        const caret = frag.line.byteOffsetAtX(center);
-                        // Hit testing returns the nearest caret, including the
-                        // far edge. Sample the glyph on this side of that edge.
-                        const edge = frag.line.xForByteOffset(caret);
-                        const trailing = if (frag.run.level % 2 == 0) edge > center else edge < center;
-                        const byte = @min(frag.end - 1, frag.start + (frag.sourceOffset(caret) -| @intFromBool(trailing)));
-                        const sample = track.sampleAt(c.now, flow.sourceByte(frag, byte));
-                        item.i.color[3] *= sample.alpha;
-                        const dy = sample.dy * c.scale;
-                        item.i.rect[1] += dy;
-                        item.area.bottom += @intFromFloat(@ceil(dy));
+                    const emitted = c.scene.items.items[first_glyph..];
+                    if (emitted.len > 0) {
+                        const infos = try c.temp().alloc(stream.GlyphInfo, emitted.len);
+                        for (emitted, infos) |item, *info| {
+                            const q = item.i.rect;
+                            const center = q[0] + q[2] / 2 - frag.x * c.scale;
+                            const caret = frag.line.byteOffsetAtX(center);
+                            // Hit testing returns the nearest caret, including the
+                            // far edge. Sample the glyph on this side of that edge.
+                            const edge = frag.line.xForByteOffset(caret);
+                            const trailing = if (frag.run.level % 2 == 0) edge > center else edge < center;
+                            const byte = @min(frag.end - 1, frag.start + (frag.sourceOffset(caret) -| @intFromBool(trailing)));
+                            const src_byte = flow.sourceByte(frag, byte);
+                            info.* = .{
+                                .sample = track.sampleAt(c.now, src_byte),
+                                .byte_offset = src_byte,
+                            };
+                        }
+                        try stream.applyGlyphsReveal(c, first_glyph, infos, flow.fragmentEffect(frag), s.spec(c.scale), s.size);
                     }
                 }
             }

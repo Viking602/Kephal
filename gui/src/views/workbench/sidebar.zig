@@ -850,6 +850,8 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
             const info_w: f32 = if (trail_text.len > 0) @ceil(trail_layout.metrics.width / c.scale) + 12 else 20;
             const trail_w = if (t.Archived) info_w else @max(48, info_w);
 
+            const title_first = c.scene.items.items.len;
+            const title_clip = c.scene.clips.items.len;
             try paintHighlightedLabel(
                 c,
                 rect(tile.x + 38, tile.y, @max(0, tile.w - 38 - trail_w), tile.h),
@@ -859,6 +861,9 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
                 .regular,
                 c.palette.text,
             );
+            if (t.ID.len != 0) {
+                try b.applyGeneratedTitleRise(f, b.keyId(b.id("side.title.rise"), t.ID), t.Title, title_first, title_clip);
+            }
 
             if (row_hover and !t.Archived) {
                 const can_settle = !running and !waiting;
