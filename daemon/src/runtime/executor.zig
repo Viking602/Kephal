@@ -316,6 +316,12 @@ const LiveSink = struct {
                     self.outcome.bound_session_id = self.a.dupe(u8, ev.id) catch &.{};
                 }
             },
+            .stream_activity => {
+                self.noteStreamDelta();
+            },
+            .stream_pause => {
+                self.closeStreamSpan();
+            },
             .text_delta => {
                 if (ev.text.len == 0) return;
                 self.finishReasoningIfOpen();
@@ -349,6 +355,7 @@ const LiveSink = struct {
                 );
             },
             .text_end => {
+                if (self.stream_span_start_ms > 0) self.noteStreamDelta();
                 self.finishReasoningIfOpen();
                 if (self.assistant_seq != 0) {
                     if (self.assistant_buf.items.len == 0 and ev.text.len > 0) {
@@ -356,14 +363,17 @@ const LiveSink = struct {
                         self.assistant_buf.appendSlice(self.a, ev.text) catch {};
                     }
                     self.finishAssistantIfOpen();
-                } else if (ev.text.len > 0) {
-                    self.outcome.text_bytes += ev.text.len;
-                    const seq = self.allocSeq();
-                    var eid_buf: [64]u8 = undefined;
-                    const eid = std.fmt.bufPrint(&eid_buf, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
-                    var ts_buf: [32]u8 = undefined;
-                    const ts = formatIsoNowBuf(&ts_buf);
-                    self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, null);
+                } else {
+                    self.closeStreamSpan();
+                    if (ev.text.len > 0) {
+                        self.outcome.text_bytes += ev.text.len;
+                        const seq = self.allocSeq();
+                        var eid_buf: [64]u8 = undefined;
+                        const eid = std.fmt.bufPrint(&eid_buf, "{s}-asst-{d}", .{ self.run_id, seq }) catch "asst";
+                        var ts_buf: [32]u8 = undefined;
+                        const ts = formatIsoNowBuf(&ts_buf);
+                        self.upsertEntry(eid, seq, "assistant", "", ev.text, "completed", ts, ts, null);
+                    }
                 }
             },
             .reasoning_delta => {
@@ -399,20 +409,24 @@ const LiveSink = struct {
                 );
             },
             .reasoning_end => {
+                if (self.stream_span_start_ms > 0) self.noteStreamDelta();
                 if (self.reasoning_seq != 0) {
                     if (self.reasoning_buf.items.len == 0 and ev.text.len > 0) {
                         self.outcome.reasoning_bytes += ev.text.len;
                         self.reasoning_buf.appendSlice(self.a, ev.text) catch {};
                     }
                     self.finishReasoningIfOpen();
-                } else if (ev.text.len > 0) {
-                    self.outcome.reasoning_bytes += ev.text.len;
-                    const seq = self.allocSeq();
-                    var eid_buf: [64]u8 = undefined;
-                    const eid = std.fmt.bufPrint(&eid_buf, "{s}-reason-{d}", .{ self.run_id, seq }) catch "reason";
-                    var ts_buf: [32]u8 = undefined;
-                    const ts = formatIsoNowBuf(&ts_buf);
-                    self.upsertEntry(eid, seq, "reasoning", "Thinking", ev.text, "completed", ts, ts, null);
+                } else {
+                    self.closeStreamSpan();
+                    if (ev.text.len > 0) {
+                        self.outcome.reasoning_bytes += ev.text.len;
+                        const seq = self.allocSeq();
+                        var eid_buf: [64]u8 = undefined;
+                        const eid = std.fmt.bufPrint(&eid_buf, "{s}-reason-{d}", .{ self.run_id, seq }) catch "reason";
+                        var ts_buf: [32]u8 = undefined;
+                        const ts = formatIsoNowBuf(&ts_buf);
+                        self.upsertEntry(eid, seq, "reasoning", "Thinking", ev.text, "completed", ts, ts, null);
+                    }
                 }
             },
             .tool_start, .tool_update, .tool_end => {
@@ -2717,6 +2731,11 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         while (it.next()) |k| a.free(k.*);
         part_lens.deinit(a);
     }
+    var oc_turn_in: i64 = 0;
+    var oc_turn_out: i64 = 0;
+    var oc_turn_cr: i64 = 0;
+    var oc_turn_cw: i64 = 0;
+    var oc_turn_total: i64 = 0;
     while (true) {
         if (daemon.isRunCancelled(spec.run_id)) {
             const path = try std.fmt.allocPrint(a, "/api/session/{s}/interrupt", .{session_id});
@@ -2753,18 +2772,21 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         if (reasoning or std.mem.startsWith(u8, ev_type, "session.text.")) {
             const ending = std.mem.endsWith(u8, ev_type, ".ended");
             const val = jsonObjStr(props, if (ending) "text" else "delta");
-            if (val.len == 0) continue;
-            const key = try std.fmt.allocPrint(a, "{s}-{s}-{d}", .{ jsonObjStr(props, "assistantMessageID"), if (reasoning) "r" else "t", opencodeJsonInt(props.get("ordinal")) });
-            const slot = part_lens.getOrPut(a, key) catch |err| {
-                a.free(key);
-                return err;
-            };
-            if (slot.found_existing) a.free(key) else slot.value_ptr.* = 0;
-            const offset = if (ending) @min(val.len, slot.value_ptr.*) else 0;
-            if (offset < val.len) LiveSink.onEvent(sink, .{ .kind = if (reasoning) .reasoning_delta else .text_delta, .id = slot.key_ptr.*, .text = val[offset..] });
-            slot.value_ptr.* += val.len - offset;
+            if (val.len > 0) {
+                const key = try std.fmt.allocPrint(a, "{s}-{s}-{d}", .{ jsonObjStr(props, "assistantMessageID"), if (reasoning) "r" else "t", opencodeJsonInt(props.get("ordinal")) });
+                const slot = part_lens.getOrPut(a, key) catch |err| {
+                    a.free(key);
+                    return err;
+                };
+                if (slot.found_existing) a.free(key) else slot.value_ptr.* = 0;
+                const offset = if (ending) @min(val.len, slot.value_ptr.*) else 0;
+                if (offset < val.len) LiveSink.onEvent(sink, .{ .kind = if (reasoning) .reasoning_delta else .text_delta, .id = slot.key_ptr.*, .text = val[offset..] });
+                slot.value_ptr.* += val.len - offset;
+            }
+            if (ending) LiveSink.onEvent(sink, .{ .kind = if (reasoning) .reasoning_end else .text_end });
         } else if (eq(u8, ev_type, "session.tool.input.started")) {
             LiveSink.onEvent(sink, .{ .kind = .tool_start, .id = jsonObjStr(props, "id"), .title = jsonObjStr(props, "name"), .status = "inProgress" });
+            LiveSink.onEvent(sink, .{ .kind = .stream_pause });
         } else if (eq(u8, ev_type, "session.tool.success") or eq(u8, ev_type, "session.tool.failed")) {
             const failed = eq(u8, ev_type, "session.tool.failed");
             var output = jsonObjStr(ocObject(props, "error"), "message");
@@ -2777,6 +2799,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
             };
             LiveSink.onEvent(sink, .{ .kind = .tool_end, .id = jsonObjStr(props, "id"), .text = output, .status = if (failed) "failed" else "completed", .replace = true });
         } else if (eq(u8, ev_type, "session.step.ended")) {
+            LiveSink.onEvent(sink, .{ .kind = .stream_pause });
             if (props.get("tokens")) |tv| if (tv == .object) {
                 const in_t = opencodeJsonInt(tv.object.get("input"));
                 const out_t = opencodeJsonInt(tv.object.get("output")) +| opencodeJsonInt(tv.object.get("reasoning"));
@@ -2786,7 +2809,22 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                     cr = opencodeJsonInt(cv.object.get("read"));
                     cw = opencodeJsonInt(cv.object.get("write"));
                 };
-                LiveSink.onEvent(sink, .{ .kind = .usage, .input_tokens = in_t, .output_tokens = out_t, .cache_read_tokens = cr, .cache_write_tokens = cw, .cache_known = true });
+                const step_total = in_t +| cr +| cw +| out_t;
+                oc_turn_in +|= in_t;
+                oc_turn_out +|= out_t;
+                oc_turn_cr +|= cr;
+                oc_turn_cw +|= cw;
+                oc_turn_total +|= step_total;
+                LiveSink.onEvent(sink, .{
+                    .kind = .usage,
+                    .input_tokens = oc_turn_in,
+                    .output_tokens = oc_turn_out,
+                    .cache_read_tokens = oc_turn_cr,
+                    .cache_write_tokens = oc_turn_cw,
+                    .total_tokens = oc_turn_total,
+                    .cache_known = oc_turn_total > 0,
+                    .context_tokens = step_total,
+                });
             };
         } else if (eq(u8, ev_type, "permission.asked")) {
             const perm_id = jsonObjStr(props, "id");
@@ -4586,4 +4624,43 @@ test "LiveSink merges partial usage_update and prompt result usage into snake_ca
     try std.testing.expectEqual(@as(i64, 42), parsed_page2.value[0].Seq);
     try std.testing.expectEqualStrings("usage", parsed_page2.value[1].Kind);
     try std.testing.expect(std.mem.indexOf(u8, parsed_page2.value[1].Text, "\"context_tokens\":9844") != null);
+}
+
+test "LiveSink counts thinking streaming duration and cumulative Pi output across multi-step turns" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-pi-rate-test");
+    defer d.deinit();
+    var sink: LiveSink = .{
+        .a = a,
+        .daemon = d,
+        .thread_id = "t",
+        .run_id = "r",
+        .runtime_id = "pi",
+        .model = "gemini-4-neon",
+        .epoch = 0,
+        .usage_duration_ms = 690_000, // 11m30s wall clock including tool runs
+    };
+    defer {
+        sink.outcome.deinit(a);
+        sink.deinit();
+    }
+    var adapter = try reg.pi.PiAdapter.init(a, "pi");
+    defer adapter.deinit();
+    const ts: core.TurnSink = .{ .ctx = &sink, .emit_fn = LiveSink.onEvent };
+
+    // Step 1: 15s of thinking + toolcall streaming produced 1500 output tokens (including thinking).
+    sink.stream_active_ms = 15_000;
+    try adapter.handleEventLine("{\"type\":\"agent_start\"}", ts);
+    try adapter.handleEventLine("{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", ts);
+    try adapter.handleEventLine("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"usage\":{\"input\":2000,\"cacheRead\":196500,\"cacheWrite\":0,\"output\":1500,\"reasoning\":1400,\"totalTokens\":200000}}}", ts);
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), sink.usage_tok_per_sec, 0.1);
+
+    // Step 2: 1s trailing toolcall produced 81 output tokens after a long tool wait.
+    // Cumulative output = 1581 over 16s active streaming = 98.8 tok/s (not 81 / 16s or 0.4 tok/s).
+    sink.stream_active_ms = 16_000;
+    try adapter.handleEventLine("{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", ts);
+    try adapter.handleEventLine("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"usage\":{\"input\":3200,\"cacheRead\":217619,\"cacheWrite\":0,\"output\":81,\"reasoning\":40,\"totalTokens\":220900}}}", ts);
+    try std.testing.expectEqual(@as(i64, 1581), sink.usage_output);
+    try std.testing.expectEqual(@as(i64, 220900), sink.usage_context_tokens);
+    try std.testing.expectApproxEqAbs(@as(f64, 1581.0 / 16.0), sink.usage_tok_per_sec, 0.1);
 }

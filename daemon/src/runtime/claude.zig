@@ -15,10 +15,37 @@ pub const ClaudeAdapter = struct {
     approvals: core.ApprovalGate = .{},
     last_context_tokens: i64 = 0,
     context_window: i64 = 0,
+    turn_usage: UsageBucket = .{},
+    cur_msg_usage: UsageBucket = .{},
+    cur_msg_id: []u8 = &.{},
     /// Open tool_use content blocks of the current message, by block index.
     blocks: std.AutoHashMapUnmanaged(i64, ToolBlock) = .empty,
     /// Complete tool input JSON by tool_use id, kept until the tool_result arrives.
     tool_inputs: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    const UsageBucket = struct {
+        input: i64 = 0,
+        output: i64 = 0,
+        cache_read: i64 = 0,
+        cache_write: i64 = 0,
+        fn hasData(self: UsageBucket) bool {
+            return self.input > 0 or self.output > 0 or self.cache_read > 0 or self.cache_write > 0;
+        }
+        fn total(self: UsageBucket) i64 {
+            return self.input +| self.cache_read +| self.cache_write +| self.output;
+        }
+        fn add(self: *UsageBucket, other: UsageBucket) void {
+            self.input +|= other.input;
+            self.output +|= other.output;
+            self.cache_read +|= other.cache_read;
+            self.cache_write +|= other.cache_write;
+        }
+        fn plus(self: UsageBucket, other: UsageBucket) UsageBucket {
+            var res = self;
+            res.add(other);
+            return res;
+        }
+    };
 
     const ToolBlock = struct {
         id: []u8,
@@ -46,6 +73,12 @@ pub const ClaudeAdapter = struct {
     pub fn resetTurnState(self: *ClaudeAdapter) void {
         self.last_context_tokens = 0;
         self.context_window = 0;
+        self.turn_usage = .{};
+        self.cur_msg_usage = .{};
+        if (self.cur_msg_id.len > 0) {
+            self.allocator.free(self.cur_msg_id);
+            self.cur_msg_id = &.{};
+        }
         var bit = self.blocks.valueIterator();
         while (bit.next()) |blk| self.freeBlock(blk);
         self.blocks.clearRetainingCapacity();
@@ -171,17 +204,42 @@ pub const ClaudeAdapter = struct {
         });
     }
 
-    fn noteMessageUsage(self: *ClaudeAdapter, u: std.json.ObjectMap, sink: core.TurnSink) void {
+    fn beginMessage(self: *ClaudeAdapter, msg_id: []const u8) void {
+        if (msg_id.len > 0 and self.cur_msg_id.len > 0 and std.mem.eql(u8, msg_id, self.cur_msg_id)) return;
+        if (self.cur_msg_usage.hasData()) {
+            self.turn_usage.add(self.cur_msg_usage);
+            self.cur_msg_usage = .{};
+        }
+        if (self.cur_msg_id.len > 0) {
+            self.allocator.free(self.cur_msg_id);
+            self.cur_msg_id = &.{};
+        }
+        if (msg_id.len > 0) self.cur_msg_id = self.allocator.dupe(u8, msg_id) catch &.{};
+    }
+
+    fn noteMessageUsage(self: *ClaudeAdapter, msg_id: []const u8, u: std.json.ObjectMap, sink: core.TurnSink) void {
+        if (msg_id.len > 0) self.beginMessage(msg_id);
         const inp = getInt(u, "input_tokens");
         const cr = getInt(u, "cache_read_input_tokens");
         const cw = getInt(u, "cache_creation_input_tokens");
         const out_t = getInt(u, "output_tokens");
-        const ctx = inp + cr + cw + out_t;
-        if (ctx > 0) {
-            self.last_context_tokens = ctx;
+        self.cur_msg_usage.input = @max(self.cur_msg_usage.input, inp);
+        self.cur_msg_usage.cache_read = @max(self.cur_msg_usage.cache_read, cr);
+        self.cur_msg_usage.cache_write = @max(self.cur_msg_usage.cache_write, cw);
+        self.cur_msg_usage.output = @max(self.cur_msg_usage.output, out_t);
+        const ctx = self.cur_msg_usage.total();
+        if (ctx > 0) self.last_context_tokens = ctx;
+        const cum = self.turn_usage.plus(self.cur_msg_usage);
+        if (cum.total() > 0 or ctx > 0 or self.context_window > 0) {
             sink.emit(.{
                 .kind = .usage,
-                .context_tokens = ctx,
+                .input_tokens = cum.input,
+                .output_tokens = cum.output,
+                .cache_read_tokens = cum.cache_read,
+                .cache_write_tokens = cum.cache_write,
+                .total_tokens = cum.total(),
+                .cache_known = cum.total() > 0,
+                .context_tokens = self.last_context_tokens,
                 .context_window = self.context_window,
             });
         }
@@ -202,8 +260,14 @@ pub const ClaudeAdapter = struct {
             const ev_type = getStr(ev, "type");
             if (std.mem.eql(u8, ev_type, "message_start")) {
                 if (getObj(ev, "message")) |msg| {
-                    if (getObj(msg, "usage")) |u| self.noteMessageUsage(u, sink);
+                    const mid = getStr(msg, "id");
+                    self.beginMessage(mid);
+                    if (getObj(msg, "usage")) |u| self.noteMessageUsage(mid, u, sink);
                 }
+            } else if (std.mem.eql(u8, ev_type, "message_delta")) {
+                if (getObj(ev, "usage")) |u| self.noteMessageUsage("", u, sink);
+            } else if (std.mem.eql(u8, ev_type, "message_stop")) {
+                sink.emit(.{ .kind = .stream_pause });
             } else if (std.mem.eql(u8, ev_type, "content_block_delta")) {
                 const delta = getObj(ev, "delta") orelse return;
                 const dt = getStr(delta, "type");
@@ -212,6 +276,7 @@ pub const ClaudeAdapter = struct {
                 } else if (std.mem.eql(u8, dt, "thinking_delta")) {
                     sink.emit(.{ .kind = .reasoning_delta, .text = getStr(delta, "thinking") });
                 } else if (std.mem.eql(u8, dt, "input_json_delta")) {
+                    sink.emit(.{ .kind = .stream_activity });
                     const blk = self.blocks.getPtr(getInt(ev, "index")) orelse return;
                     try blk.input.appendSlice(self.allocator, getStr(delta, "partial_json"));
                     // Show the partial input early, then only when it doubles, so a long input is not copied per chunk.
@@ -223,7 +288,10 @@ pub const ClaudeAdapter = struct {
                 }
             } else if (std.mem.eql(u8, ev_type, "content_block_start")) {
                 const cb = getObj(ev, "content_block") orelse return;
-                if (std.mem.eql(u8, getStr(cb, "type"), "tool_use")) {
+                const cbt = getStr(cb, "type");
+                if (std.mem.eql(u8, cbt, "thinking") or std.mem.eql(u8, cbt, "text")) {
+                    sink.emit(.{ .kind = .stream_activity });
+                } else if (std.mem.eql(u8, cbt, "tool_use")) {
                     const id = getStr(cb, "id");
                     if (id.len == 0) return;
                     try self.openBlock(getInt(ev, "index"), id);
@@ -234,10 +302,12 @@ pub const ClaudeAdapter = struct {
                     else
                         try std.json.Stringify.valueAlloc(self.allocator, value, .{});
                     sink.emit(.{ .kind = .tool_start, .id = id, .title = getStr(cb, "name"), .text = input orelse "", .status = "inProgress", .replace = input != null });
+                    sink.emit(.{ .kind = .stream_activity });
                     if (input) |json| self.saveToolInput(id, json);
                 }
             } else if (std.mem.eql(u8, ev_type, "content_block_stop")) {
                 if (self.blocks.fetchRemove(getInt(ev, "index"))) |kv| {
+                    sink.emit(.{ .kind = .stream_activity });
                     var blk = kv.value;
                     defer self.freeBlock(&blk);
                     if (blk.input.items.len == 0 and self.tool_inputs.contains(blk.id)) return;
@@ -253,9 +323,10 @@ pub const ClaudeAdapter = struct {
         } else if (std.mem.eql(u8, kind, "assistant") or std.mem.eql(u8, kind, "user")) {
             // Messages of a subagent carry its parent tool id. The author shows only top-level tool rows.
             if (getStr(obj, "parent_tool_use_id").len > 0) return;
+            if (std.mem.eql(u8, kind, "user")) sink.emit(.{ .kind = .stream_pause });
             const msg = getObj(obj, "message") orelse return;
             if (std.mem.eql(u8, kind, "assistant")) {
-                if (getObj(msg, "usage")) |u| self.noteMessageUsage(u, sink);
+                if (getObj(msg, "usage")) |u| self.noteMessageUsage(getStr(msg, "id"), u, sink);
             }
             const content = msg.get("content") orelse return;
             if (content != .array) return;

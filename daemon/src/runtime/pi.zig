@@ -25,7 +25,40 @@ pub const PiAdapter = struct {
     last_stop_reason: []u8 = &.{},
     last_error_msg: []u8 = &.{},
     context_window: i64 = 0,
+    turn_usage: UsageBucket = .{},
+    msg_usage: UsageBucket = .{},
     tool_inputs: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    pub const UsageBucket = struct {
+        input: i64 = 0,
+        output: i64 = 0,
+        cache_read: i64 = 0,
+        cache_write: i64 = 0,
+        total: i64 = 0,
+
+        fn hasData(self: UsageBucket) bool {
+            return self.input > 0 or self.output > 0 or self.cache_read > 0 or self.cache_write > 0 or self.total > 0;
+        }
+
+        fn add(self: *UsageBucket, other: UsageBucket) void {
+            self.input +|= other.input;
+            self.output +|= other.output;
+            self.cache_read +|= other.cache_read;
+            self.cache_write +|= other.cache_write;
+            self.total +|= other.total;
+        }
+
+        fn plus(self: UsageBucket, other: UsageBucket) UsageBucket {
+            var res = self;
+            res.add(other);
+            return res;
+        }
+    };
+
+    pub fn resetTurnUsage(self: *PiAdapter) void {
+        self.turn_usage = .{};
+        self.msg_usage = .{};
+    }
 
     pub fn init(a: Allocator, exe: []const u8) !PiAdapter {
         return .{
@@ -197,6 +230,7 @@ pub const PiAdapter = struct {
                     }
                 }
             } else if (std.mem.eql(u8, cmd, "prompt")) {
+                self.resetTurnUsage();
                 if (getObj(obj, "data")) |data| {
                     const disp = getStr(data, "disposition");
                     // Pi versions reporting prompt dispositions also emit agent_settled
@@ -210,9 +244,18 @@ pub const PiAdapter = struct {
             return;
         }
 
+        if (std.mem.eql(u8, kind, "agent_start")) {
+            self.resetTurnUsage();
+            return;
+        }
+
         if (std.mem.eql(u8, kind, "message_start")) {
             if (getObj(obj, "message")) |msg| {
                 if (std.mem.eql(u8, getStr(msg, "role"), "assistant")) {
+                    if (self.msg_usage.hasData()) {
+                        self.turn_usage.add(self.msg_usage);
+                        self.msg_usage = .{};
+                    }
                     self.msg_has_text_delta = false;
                     self.msg_has_thinking_delta = false;
                 }
@@ -223,7 +266,9 @@ pub const PiAdapter = struct {
         if (std.mem.eql(u8, kind, "message_update")) {
             if (getObj(obj, "assistantMessageEvent")) |ev| {
                 const et = getStr(ev, "type");
-                if (std.mem.eql(u8, et, "text_delta")) {
+                if (std.mem.eql(u8, et, "thinking_start") or std.mem.eql(u8, et, "text_start")) {
+                    sink.emit(.{ .kind = .stream_activity });
+                } else if (std.mem.eql(u8, et, "text_delta")) {
                     const d = getStr(ev, "delta");
                     if (d.len > 0) {
                         self.msg_has_text_delta = true;
@@ -249,7 +294,11 @@ pub const PiAdapter = struct {
                     if (tid.len > 0 and tname.len > 0) {
                         sink.emit(.{ .kind = .tool_start, .id = tid, .title = tname, .status = "inProgress" });
                     }
+                    sink.emit(.{ .kind = .stream_activity });
+                } else if (std.mem.eql(u8, et, "toolcall_delta")) {
+                    sink.emit(.{ .kind = .stream_activity });
                 } else if (std.mem.eql(u8, et, "toolcall_end")) {
+                    sink.emit(.{ .kind = .stream_activity });
                     if (getObj(ev, "toolCall")) |tc| {
                         const tid = getStr(tc, "id");
                         const tname = getStr(tc, "name");
@@ -274,7 +323,7 @@ pub const PiAdapter = struct {
                     }
                 }
             }
-            if (getObj(obj, "usage")) |u| emitPiUsage(u, self.context_window, sink);
+            if (getObj(obj, "usage")) |u| self.recordPiUsage(u, false, sink);
             return;
         }
 
@@ -304,13 +353,15 @@ pub const PiAdapter = struct {
             }
             sink.emit(.{ .kind = .reasoning_end });
             sink.emit(.{ .kind = .text_end });
+            sink.emit(.{ .kind = .stream_pause });
             self.setStopReason(getStr(msg, "stopReason"));
             self.setErrorMsg(getStr(msg, "errorMessage"));
-            if (getObj(msg, "usage")) |u| emitPiUsage(u, self.context_window, sink);
+            if (getObj(msg, "usage")) |u| self.recordPiUsage(u, true, sink);
             return;
         }
 
         if (std.mem.eql(u8, kind, "tool_execution_start")) {
+            sink.emit(.{ .kind = .stream_pause });
             const tid = getStr(obj, "toolCallId");
             const tname = getStr(obj, "toolName");
             const args_s = stringifyCompactAlloc(a, obj.get("args")) catch &.{};
@@ -379,37 +430,58 @@ pub const PiAdapter = struct {
             }
         }
     }
-};
-
-fn emitPiUsage(u: std.json.ObjectMap, fallback_window: i64, sink: core.TurnSink) void {
-    const in_tok = getInt(u, "input");
-    const out_tok = @max(getInt(u, "output"), getInt(u, "reasoning"));
-    const cr = getInt(u, "cacheRead");
-    const cw = getInt(u, "cacheWrite");
-    const raw_tot = getInt(u, "totalTokens");
-    const sum = in_tok + cr + cw + out_tok;
-    const tot = if (raw_tot > 0) @max(raw_tot, sum) else sum;
-    const win = blk: {
-        const w1 = getInt(u, "contextWindow");
-        if (w1 > 0) break :blk w1;
-        const w2 = getInt(u, "context_window");
-        if (w2 > 0) break :blk w2;
-        break :blk fallback_window;
-    };
-    if (tot > 0 or in_tok > 0 or out_tok > 0 or win > 0) {
-        sink.emit(.{
-            .kind = .usage,
-            .input_tokens = in_tok,
-            .output_tokens = out_tok,
-            .cache_read_tokens = cr,
-            .cache_write_tokens = cw,
-            .total_tokens = tot,
-            .cache_known = tot > 0,
-            .context_tokens = tot,
-            .context_window = win,
-        });
+    fn recordPiUsage(self: *PiAdapter, u: std.json.ObjectMap, final_msg: bool, sink: core.TurnSink) void {
+        const in_tok = getInt(u, "input");
+        const raw_out = getInt(u, "output");
+        const reason_tok = getInt(u, "reasoning");
+        const cr = getInt(u, "cacheRead");
+        const cw = getInt(u, "cacheWrite");
+        const raw_tot = getInt(u, "totalTokens");
+        // Pi-ai providers generally include reasoning tokens inside `output`; only add
+        // `reasoning` separately when `totalTokens` proves `output` excluded it.
+        const out_tok = if (raw_out > 0 and reason_tok > 0 and raw_tot > 0 and (in_tok +| cr +| cw +| raw_out +| reason_tok) <= raw_tot)
+            raw_out +| reason_tok
+        else
+            @max(raw_out, reason_tok);
+        const sum = in_tok +| cr +| cw +| out_tok;
+        const tot = if (raw_tot > 0) @max(raw_tot, sum) else sum;
+        const win = blk: {
+            const w1 = getInt(u, "contextWindow");
+            if (w1 > 0) break :blk w1;
+            const w2 = getInt(u, "context_window");
+            if (w2 > 0) break :blk w2;
+            break :blk self.context_window;
+        };
+        const step = UsageBucket{
+            .input = in_tok,
+            .output = out_tok,
+            .cache_read = cr,
+            .cache_write = cw,
+            .total = tot,
+        };
+        const cumulative = if (final_msg) blk: {
+            self.msg_usage = .{};
+            self.turn_usage.add(step);
+            break :blk self.turn_usage;
+        } else blk: {
+            self.msg_usage = step;
+            break :blk self.turn_usage.plus(self.msg_usage);
+        };
+        if (cumulative.hasData() or tot > 0 or win > 0) {
+            sink.emit(.{
+                .kind = .usage,
+                .input_tokens = cumulative.input,
+                .output_tokens = cumulative.output,
+                .cache_read_tokens = cumulative.cache_read,
+                .cache_write_tokens = cumulative.cache_write,
+                .total_tokens = cumulative.total,
+                .cache_known = cumulative.total > 0,
+                .context_tokens = tot,
+                .context_window = win,
+            });
+        }
     }
-}
+};
 
 fn stringifyCompactAlloc(a: Allocator, val_opt: ?std.json.Value) ![]u8 {
     const v = val_opt orelse return &.{};
@@ -548,4 +620,68 @@ test "Pi prompts wait for settled across intermediate agent ends unless handled"
     completed = 0;
     try adapter.handleEventLine(response ++ "handled\"}}", sink);
     try std.testing.expectEqual(1, completed);
+}
+
+test "Pi accumulates output and thinking tokens across multi-step tool calls while keeping latest context" {
+    const a = std.testing.allocator;
+    var adapter = try PiAdapter.init(a, "pi");
+    defer adapter.deinit();
+
+    const Rec = struct {
+        stream_activities: usize = 0,
+        stream_pauses: usize = 0,
+        last_usage: ?core.TurnEvent = null,
+    };
+    var rec: Rec = .{};
+    const sink: core.TurnSink = .{
+        .ctx = &rec,
+        .emit_fn = struct {
+            fn f(ctx: *anyopaque, ev: core.TurnEvent) void {
+                const r: *Rec = @ptrCast(@alignCast(ctx));
+                switch (ev.kind) {
+                    .stream_activity => r.stream_activities += 1,
+                    .stream_pause => r.stream_pauses += 1,
+                    .usage => r.last_usage = ev,
+                    else => {},
+                }
+            }
+        }.f,
+    };
+
+    // Step 1: thinking + toolcall -> 1500 output tokens (already includes 1400 reasoning), 200k context.
+    try adapter.handleEventLine("{\"type\":\"agent_start\"}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_start\"}}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_delta\",\"delta\":\"analyzing...\"}}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_end\",\"content\":\"analyzing...\"}}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"toolcall_start\",\"id\":\"tc1\",\"toolName\":\"bash\"}}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"toolcall_delta\",\"delta\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"usage\":{\"input\":2000,\"cacheRead\":196500,\"cacheWrite\":0,\"output\":1500,\"reasoning\":1400,\"totalTokens\":200000}}}", sink);
+    try adapter.handleEventLine("{\"type\":\"tool_execution_start\",\"toolCallId\":\"tc1\",\"toolName\":\"bash\",\"args\":{\"cmd\":\"ls\"}}", sink);
+
+    const usage1 = rec.last_usage.?;
+    try std.testing.expectEqual(@as(i64, 1500), usage1.output_tokens);
+    try std.testing.expectEqual(@as(i64, 200000), usage1.context_tokens);
+    try std.testing.expect(rec.stream_activities >= 3);
+    try std.testing.expect(rec.stream_pauses >= 2);
+
+    // Step 2: short trailing step -> 81 output tokens, 220.9k context.
+    // Cumulative output must be 1500 + 81 = 1581 (never overwritten to 81!), while context stays latest 220900.
+    try adapter.handleEventLine("{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"usage\":{\"input\":3200,\"cacheRead\":217619,\"cacheWrite\":0,\"output\":81,\"reasoning\":40,\"totalTokens\":220900}}}", sink);
+
+    const usage2 = rec.last_usage.?;
+    try std.testing.expectEqual(@as(i64, 1581), usage2.output_tokens);
+    try std.testing.expectEqual(@as(i64, 5200), usage2.input_tokens);
+    try std.testing.expectEqual(@as(i64, 414119), usage2.cache_read_tokens);
+    try std.testing.expectEqual(@as(i64, 420900), usage2.total_tokens);
+    try std.testing.expectEqual(@as(i64, 220900), usage2.context_tokens);
+
+    // Separate reasoning field excluded from output (sum fits totalTokens): must add output + reasoning.
+    try adapter.handleEventLine("{\"type\":\"agent_start\"}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}", sink);
+    try adapter.handleEventLine("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"usage\":{\"input\":1000,\"cacheRead\":0,\"cacheWrite\":0,\"output\":80,\"reasoning\":500,\"totalTokens\":1580}}}", sink);
+    const usage3 = rec.last_usage.?;
+    try std.testing.expectEqual(@as(i64, 580), usage3.output_tokens);
+    try std.testing.expectEqual(@as(i64, 1580), usage3.context_tokens);
 }
