@@ -629,7 +629,7 @@ pub const Store = struct {
     }
 
     pub fn updateThreadJson(self: *Store, id: []const u8, json_data: []const u8) !void {
-        const sql = "UPDATE threads SET data=?, summary_json=? WHERE id=?";
+        const sql = "UPDATE threads SET data=?1, summary_json=?2, last_active_at=COALESCE(NULLIF(json_extract(CAST(?1 AS TEXT),'$.LastActiveAt'),''), last_active_at) WHERE id=?3";
         var stmt: ?*sqlite.Stmt = null;
         if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
         defer _ = sqlite.sqlite3_finalize(stmt.?);
@@ -950,11 +950,10 @@ pub const Store = struct {
 
     pub fn cachedThreads(self: *Store) ![]const u8 {
         if (!self.cache.threads.valid) {
-            // Matches Go `backend/internal/store/queries.go:432-435`
             self.cache.threads.bytes = try self.queryRawJsonArray(
                 \\SELECT COALESCE(t.summary_json, t.data) FROM threads t
                 \\WHERE COALESCE(json_extract(CAST(t.data AS TEXT),'$.Role'),'') NOT IN ('dag-node','dag-node-readonly')
-                \\ORDER BY t.ordinal DESC
+                \\ORDER BY COALESCE(julianday(NULLIF(json_extract(CAST(t.data AS TEXT),'$.LastActiveAt'),'')), julianday(NULLIF(t.last_active_at,'')), 0) DESC, t.ordinal DESC
             ,
                 &.{},
             );
@@ -2075,4 +2074,40 @@ test "Store reads warm timeline_chunks + cold .karc archive and sets has_older o
     const idx2 = std.mem.indexOf(u8, page2.entries_json, "archived ans") orelse return error.MissingArchive2;
     const idx3 = std.mem.indexOf(u8, page2.entries_json, "new q") orelse return error.MissingHot3;
     try std.testing.expect(idx1 < idx2 and idx2 < idx3);
+}
+
+test "cachedThreads sorts by LastActiveAt descending across UTC and timezone offsets and syncs last_active_at column" {
+    const a = std.testing.allocator;
+    var st = try Store.open(a, ":memory:");
+    defer st.close();
+
+    try st.upsertProject("p1", "/repo", "{\"ID\":\"p1\",\"Name\":\"Kephal\",\"Path\":\"/repo\"}");
+    // Older creation ordinal (1), newer activity later via updateThreadJson.
+    try st.upsertThread("t-old", "p1", "/repo", 1, "hot", "2026-12-14T03:00:00Z", "{\"ID\":\"t-old\",\"ProjectID\":\"p1\",\"Title\":\"Old\",\"LastActiveAt\":\"2026-12-14T03:00:00Z\"}", "{\"ID\":\"t-old\",\"ProjectID\":\"p1\",\"Title\":\"Old\",\"LastActiveAt\":\"2026-12-14T03:00:00Z\"}");
+    // Newer creation ordinal (2), timestamp with +08:00 offset (= 07:00:00Z).
+    try st.upsertThread("t-mid", "p1", "/repo", 2, "hot", "2026-12-14T15:00:00+08:00", "{\"ID\":\"t-mid\",\"ProjectID\":\"p1\",\"Title\":\"Mid\",\"LastActiveAt\":\"2026-12-14T15:00:00+08:00\"}", "{\"ID\":\"t-mid\",\"ProjectID\":\"p1\",\"Title\":\"Mid\",\"LastActiveAt\":\"2026-12-14T15:00:00+08:00\"}");
+    // Newest creation ordinal (3), earlier activity (05:00:00Z).
+    try st.upsertThread("t-new", "p1", "/repo", 3, "hot", "2026-12-14T05:00:00Z", "{\"ID\":\"t-new\",\"ProjectID\":\"p1\",\"Title\":\"New\",\"LastActiveAt\":\"2026-12-14T05:00:00Z\"}", "{\"ID\":\"t-new\",\"ProjectID\":\"p1\",\"Title\":\"New\",\"LastActiveAt\":\"2026-12-14T05:00:00Z\"}");
+
+    // Initial order: t-mid (07:00Z) > t-new (05:00Z) > t-old (03:00Z).
+    {
+        const raw = try st.cachedThreads();
+        const i_mid = std.mem.indexOf(u8, raw, "\"t-mid\"") orelse return error.MissingMid;
+        const i_new = std.mem.indexOf(u8, raw, "\"t-new\"") orelse return error.MissingNew;
+        const i_old = std.mem.indexOf(u8, raw, "\"t-old\"") orelse return error.MissingOld;
+        try std.testing.expect(i_mid < i_new and i_new < i_old);
+    }
+
+    // Sending a new message in historical thread t-old bumps LastActiveAt to 08:15:00Z -> pins t-old to the top!
+    try st.updateThreadJson("t-old", "{\"ID\":\"t-old\",\"ProjectID\":\"p1\",\"Title\":\"Old\",\"LastActiveAt\":\"2026-12-14T08:15:00Z\"}");
+    {
+        const raw = try st.cachedThreads();
+        const i_old = std.mem.indexOf(u8, raw, "\"t-old\"") orelse return error.MissingOld;
+        const i_mid = std.mem.indexOf(u8, raw, "\"t-mid\"") orelse return error.MissingMid;
+        const i_new = std.mem.indexOf(u8, raw, "\"t-new\"") orelse return error.MissingNew;
+        try std.testing.expect(i_old < i_mid and i_mid < i_new);
+    }
+    const col = try st.queryRawJsonArray("SELECT json_quote(last_active_at) FROM threads WHERE id=?", &.{"t-old"});
+    defer a.free(col);
+    try std.testing.expect(std.mem.indexOf(u8, col, "2026-12-14T08:15:00Z") != null);
 }

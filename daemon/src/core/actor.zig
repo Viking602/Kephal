@@ -3219,6 +3219,21 @@ pub const Daemon = struct {
 
             const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
             defer a.free(iso_now);
+            if (try self.store.getThreadJsonAlloc(target_thread)) |t_raw| {
+                defer a.free(t_raw);
+                if (std.json.parseFromSlice(std.json.Value, a, t_raw, .{})) |t_parsed| {
+                    defer t_parsed.deinit();
+                    if (t_parsed.value == .object) {
+                        var obj = t_parsed.value.object;
+                        const t_arena = t_parsed.arena.allocator();
+                        obj.put(t_arena, "LastActiveAt", .{ .string = t_arena.dupe(u8, iso_now) catch "" }) catch {};
+                        if (std.json.Stringify.valueAlloc(a, std.json.Value{ .object = obj }, .{})) |updated_t| {
+                            defer a.free(updated_t);
+                            self.store.updateThreadJson(target_thread, updated_t) catch {};
+                        } else |_| {}
+                    }
+                } else |_| {}
+            }
             var urb: shared.json_raw.RawBuilder = .{};
             defer urb.deinit(a);
             var uf = true;
@@ -3236,7 +3251,7 @@ pub const Daemon = struct {
             try self.store.upsertTimelineEntry(steer_eid, target_thread, target_run_id, user_seq, urb.bytes());
             const ev_seq = try self.store.emitEvent("EntryUpdated", "steer", target_thread, target_run_id, @as(i64, @intCast(lease.epoch)), user_seq);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
-            self.broadcastDelta(ev_seq, .{ .timeline = true }, target_thread, .entry_upsert, urb.bytes());
+            self.broadcastDelta(ev_seq, .{ .threads = true, .timeline = true }, target_thread, .entry_upsert, urb.bytes());
 
             const run_raw = (try self.store.getRunJsonAlloc(target_run_id)) orelse try a.dupe(u8, "{}");
             return .{ .codec = .json, .body = run_raw };

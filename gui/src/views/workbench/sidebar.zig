@@ -724,6 +724,25 @@ fn filterFingerprint(f: *const b.Frame) u64 {
     return h.final();
 }
 
+fn sortThreadsByLastActive(threads: []const b.p.Thread, indices: []usize) void {
+    const Ctx = struct {
+        threads: []const b.p.Thread,
+        pub fn lessThan(ctx: @This(), a_idx: usize, b_idx: usize) bool {
+            const ta = parseIsoUnix(ctx.threads[a_idx].LastActiveAt);
+            const tb = parseIsoUnix(ctx.threads[b_idx].LastActiveAt);
+            if (ta != null and tb != null) {
+                if (ta.? != tb.?) return ta.? > tb.?;
+            } else if (ta != null) {
+                return true;
+            } else if (tb != null) {
+                return false;
+            }
+            return a_idx < b_idx;
+        }
+    };
+    std.mem.sort(usize, indices, Ctx{ .threads = threads }, Ctx.lessThan);
+}
+
 fn rebuild(f: *b.Frame) !void {
     const s = &f.s.side;
     const query = s.search.text();
@@ -746,6 +765,7 @@ fn rebuild(f: *b.Frame) !void {
         if (query.len > 0 and !b.contains(t.Title, query) and !b.contains(t.Branch, query) and !b.contains(t.Model, query) and !b.contains(t.Runtime, query) and !(pi < projects.len and b.contains(projects[pi].Name, query))) continue;
         try groups[pi].append(a, i);
     }
+    for (groups) |*g| sortThreadsByLastActive(threads, g.items);
 
     const dag_runs = f.s.dag_runs;
     const placed_dags = try a.alloc(bool, dag_runs.len);
@@ -1345,6 +1365,7 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
     for (threads, 0..) |t, ti| {
         if (!t.Archived and b.same(t.ProjectID, project.ID)) try matched.append(c.temp(), ti);
     }
+    sortThreadsByLastActive(threads, matched.items);
     const max_rows = @min(matched.items.len, 8);
     const pop_h: f32 = 46 + @max(@as(f32, 34), b.num(max_rows) * 32 + 8);
     const pop_x = rail_area.right() + 6;
@@ -2471,4 +2492,46 @@ test "sidebar project collapse and overflow expand animate smoothly and settle t
     try std.testing.expectEqual(@as(usize, 0), state.side.project_folds.count());
     try H.tick(c, &state, &store, snap, area, 3.00);
     try std.testing.expectEqual(@as(f64, 0), H.projectChildrenHeight(&state, p1_key));
+}
+
+test "sidebar orders project threads by LastActiveAt descending so newly active historical sessions move to top" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "side-sort");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+
+    const projects = [_]b.p.Project{.{ .ID = "p1", .Name = "shark-cmdb", .Path = "/tmp/shark-cmdb" }};
+    var threads = [_]b.p.Thread{
+        .{ .ID = "t-5h", .ProjectID = "p1", .Title = "5小时前", .LastActiveAt = "2026-12-14T03:00:00Z" },
+        .{ .ID = "t-16m", .ProjectID = "p1", .Title = "16分钟前", .LastActiveAt = "2026-12-14T08:00:00Z" },
+        .{ .ID = "t-45m", .ProjectID = "p1", .Title = "45分钟前", .LastActiveAt = "2026-12-14T15:30:00+08:00" }, // 07:30Z
+    };
+    const snap = b.p.Snapshot{ .Projects = &projects, .Threads = &threads };
+    try c.beginFrame(320, 720, 1, 1.0);
+    var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+    try prepare(&frame);
+    try rebuild(&frame);
+    _ = try c.finishFrame(false);
+
+    // Row 0 is project header; rows 1..3 must be ordered 16m (08:00Z), 45m (07:30Z), 5h (03:00Z).
+    try std.testing.expectEqual(@as(usize, 4), state.side.rows.items.len);
+    try std.testing.expectEqualStrings("t-16m", threads[state.side.rows.items[1].kind.thread].ID);
+    try std.testing.expectEqualStrings("t-45m", threads[state.side.rows.items[2].kind.thread].ID);
+    try std.testing.expectEqualStrings("t-5h", threads[state.side.rows.items[3].kind.thread].ID);
+
+    // Sending a new message in t-5h bumps its LastActiveAt -> immediately promoted to top!
+    threads[0].LastActiveAt = "2026-12-14T08:20:00Z";
+    store.dirty_sidebar += 1;
+    try c.beginFrame(320, 720, 1, 2.0);
+    var frame2 = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+    try prepare(&frame2);
+    try rebuild(&frame2);
+    _ = try c.finishFrame(false);
+
+    try std.testing.expectEqualStrings("t-5h", threads[state.side.rows.items[1].kind.thread].ID);
+    try std.testing.expectEqualStrings("t-16m", threads[state.side.rows.items[2].kind.thread].ID);
+    try std.testing.expectEqualStrings("t-45m", threads[state.side.rows.items[3].kind.thread].ID);
 }

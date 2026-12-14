@@ -193,7 +193,7 @@ fn threadList(ctx: *const rpc.Ctx) ![]u8 {
         try st.queryRawJsonArray(
             \\SELECT data FROM threads WHERE project_id=?
             \\AND COALESCE(json_extract(CAST(data AS TEXT),'$.Role'),'') NOT IN ('dag-node','dag-node-readonly')
-            \\ORDER BY ordinal DESC
+            \\ORDER BY COALESCE(julianday(NULLIF(json_extract(CAST(data AS TEXT),'$.LastActiveAt'),'')), julianday(NULLIF(last_active_at,'')), 0) DESC, ordinal DESC
         , &.{project_id})
     else
         try st.queryRawJsonArray("SELECT data FROM threads WHERE id=?", &.{p.value.ThreadID});
