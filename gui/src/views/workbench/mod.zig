@@ -171,6 +171,7 @@ pub const WorkbenchAction = union(enum) {
     /// selected message and send the replacement on the new branch.
     branch_thread: struct { thread_id: []const u8 = "", entry_id: []const u8 = "", title: []const u8 = "", text: ?[]const u8 = null, attachments: ?[]const p.Attachment = null },
     promote_queued_run: p.PromoteRunParams,
+    reorder_queued_runs: p.ReorderQueuedRunsParams,
     retry_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
     continue_turn: struct { thread_id: []const u8 = "", run_id: []const u8 = "" },
     install_runtime: []const u8,
@@ -534,6 +535,10 @@ pub fn stageColor(pal: ui.theme.Palette) ui.theme.Color {
         .spring_missive => ui.theme.hex(if (pal.dark) 0x171E32 else 0xFCFBF8),
         .nebula => ui.theme.hex(if (pal.dark) 0x120F28 else 0xFFFFFF),
         .graphite => pal.surface,
+        .velvet_eclipse => ui.theme.hex(if (pal.dark) 0x120B14 else 0xFAF6F3),
+        .glacier_violet => ui.theme.hex(if (pal.dark) 0x0F1221 else 0xF4F6FC),
+        .wonder_horizon => ui.theme.hex(if (pal.dark) 0x140B1D else 0xFAF4F7),
+        .aurora_slate => ui.theme.hex(if (pal.dark) 0x0B131C else 0xF2F8FA),
     };
 }
 

@@ -171,6 +171,10 @@ pub fn themes(p: *l.Pane) !void {
                 .spring_missive => 0x24b3a2,
                 .nebula => 0x8b5cf6,
                 .graphite => 0x2f2f2f,
+                .velvet_eclipse => 0x9a2e4b,
+                .glacier_violet => 0x7c6eb8,
+                .wonder_horizon => 0xc64a9e,
+                .aurora_slate => 0x2b8b84,
             }));
         }
         try c.border(dot, 7, @splat(0), pal.border_strong, 1 / c.scale);
@@ -300,6 +304,10 @@ pub fn settingsSliderPreview(c: *w.UiContext, r: w.Rect, kind: PreviewKind, valu
             .spring_missive => if (pal.dark) .{ 0x132f34, 0x1e4745, 0x393424 } else .{ 0x88dccb, 0xd9ece3, 0xebd29e },
             .nebula => if (pal.dark) .{ 0x1e1a48, 0x43247a, 0x163e5c } else .{ 0xb89dfb, 0xd9d4f8, 0x95d5fa },
             .graphite => if (pal.dark) .{ 0x1a1d24, 0x2f3542, 0x14171d } else .{ 0xd2d7e0, 0xeff2f7, 0xc6cdd8 },
+            .velvet_eclipse => if (pal.dark) .{ 0x0a070a, 0x6e2342, 0x3e254d } else .{ 0xe8c49a, 0xebb9c8, 0xd4c2e0 },
+            .glacier_violet => if (pal.dark) .{ 0x080912, 0x4d4682, 0x2a436e } else .{ 0xdde4f4, 0xcac2ee, 0xa8c2e6 },
+            .wonder_horizon => if (pal.dark) .{ 0x0d0614, 0x8d3475, 0x4f6a7e } else .{ 0xefd1c2, 0xe8b2d6, 0xbad0df },
+            .aurora_slate => if (pal.dark) .{ 0x060b10, 0x246b6b, 0x243d78 } else .{ 0xbbe9f4, 0x9edcd7, 0xa5c0e4 },
         };
         try c.scene.gradient(q, 6 * c.scale, false, .{ q[0], q[1], q[0] + q[2], q[1] + q[3] }, &.{
             .{ .at = 0, .color = hex(gcols[0]) },
@@ -311,11 +319,19 @@ pub fn settingsSliderPreview(c: *w.UiContext, r: w.Rect, kind: PreviewKind, valu
             .spring_missive => alpha(hex(if (pal.dark) 0x4ad4c2 else 0x209e90), 0.55),
             .nebula => alpha(hex(if (pal.dark) 0xa78bfa else 0x7c3aed), 0.52),
             .graphite => alpha(hex(if (pal.dark) 0xe4eaf2 else 0x1c2028), 0.42),
+            .velvet_eclipse => alpha(hex(if (pal.dark) 0xcfa06a else 0x9a2e4b), 0.58),
+            .glacier_violet => alpha(hex(if (pal.dark) 0xdde4f4 else 0x7c6eb8), 0.54),
+            .wonder_horizon => alpha(hex(if (pal.dark) 0xd7b7a6 else 0xc64a9e), 0.56),
+            .aurora_slate => alpha(hex(if (pal.dark) 0xbbe9f4 else 0x2b8b84), 0.56),
         };
         const orb2 = switch (pal.preset) {
             .spring_missive => alpha(hex(if (pal.dark) 0xe0c486 else 0xfff0c4), 0.72),
             .nebula => alpha(hex(if (pal.dark) 0x38bdf8 else 0x60b8ff), 0.65),
             .graphite => alpha(hex(if (pal.dark) 0x6ec6a2 else 0xffffff), 0.72),
+            .velvet_eclipse => alpha(hex(if (pal.dark) 0x9a2e4b else 0xcfa06a), 0.68),
+            .glacier_violet => alpha(hex(if (pal.dark) 0x7c6eb8 else 0x4a6da8), 0.66),
+            .wonder_horizon => alpha(hex(if (pal.dark) 0xc64a9e else 0x4f6a7e), 0.68),
+            .aurora_slate => alpha(hex(if (pal.dark) 0x2b8b84 else 0x243d78), 0.68),
         };
         try c.box(rect(r.x + 5, r.y + 3, 14, 14), 7, orb1);
         try c.box(rect(r.right() - 19, r.bottom() - 15, 14, 14), 7, orb2);

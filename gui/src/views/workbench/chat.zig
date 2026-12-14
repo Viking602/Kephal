@@ -204,6 +204,15 @@ pub const QueueEdit = struct {
     focus_pending: bool = false,
     /// The card edits a sent user message: saving sends the edit on a new branch.
     history: bool = false,
+    enter_tween: b.core.motion.Tween = .init(1, 1, 0, .disclosureOpen),
+    enter_started: bool = false,
+    origin_h: f32 = 0,
+    last_card_h: f32 = 0,
+    exit_tween: b.core.motion.Tween = .init(0, 0, 0, .easeInOutCubic),
+    exit_started: bool = false,
+    exit_id_buf: [128]u8 = undefined,
+    exit_id_len: usize = 0,
+    exit_from_h: f32 = 0,
 
     pub fn init(a: std.mem.Allocator) !QueueEdit {
         return .{
@@ -228,7 +237,15 @@ pub const QueueEdit = struct {
         return q.run_id.len > 0 and b.same(q.run_id, id);
     }
 
+    pub fn isExiting(q: *const QueueEdit, id: []const u8) bool {
+        return q.exit_id_len > 0 and b.same(q.exit_id_buf[0..q.exit_id_len], id);
+    }
+
     pub fn start(q: *QueueEdit, a: std.mem.Allocator, run: b.p.Run) !void {
+        try q.startWithOrigin(a, run, 0);
+    }
+
+    pub fn startWithOrigin(q: *QueueEdit, a: std.mem.Allocator, run: b.p.Run, origin_h: f32) !void {
         q.cancel(a);
         q.run_id = try a.dupe(u8, run.ID);
         errdefer {
@@ -242,12 +259,32 @@ pub const QueueEdit = struct {
             for (atts) |att| try q.addAttachment(att);
         }
         q.focus_pending = true;
+        q.origin_h = origin_h;
+        q.last_card_h = origin_h;
+        q.enter_started = false;
+        q.enter_tween = .init(0, 1, 0.24, .disclosureOpen);
+        q.exit_id_len = 0;
     }
 
     /// Edit a sent user message in the same card. The parent thread does not change.
     pub fn startHistory(q: *QueueEdit, a: std.mem.Allocator, entry: b.p.Entry, thread_id: []const u8) !void {
         try q.start(a, .{ .ID = entry.ID, .ThreadID = thread_id, .Input = entry.Text, .Attachments = entry.Attachments });
         q.history = true;
+    }
+
+    pub fn cancelAnimated(q: *QueueEdit, a: std.mem.Allocator) void {
+        if (q.run_id.len > 0 and q.run_id.len <= q.exit_id_buf.len and q.last_card_h > 0) {
+            @memcpy(q.exit_id_buf[0..q.run_id.len], q.run_id);
+            const saved_len = q.run_id.len;
+            const saved_h = q.last_card_h;
+            q.cancel(a);
+            q.exit_id_len = saved_len;
+            q.exit_from_h = saved_h;
+            q.exit_started = false;
+            q.exit_tween = .init(1, 0, 0.19, .easeInOutCubic);
+            return;
+        }
+        q.cancel(a);
     }
 
     pub fn cancel(q: *QueueEdit, a: std.mem.Allocator) void {
@@ -264,6 +301,13 @@ pub const QueueEdit = struct {
         _ = q.storage.reset(.free_all);
         q.editor.setText("") catch {};
         q.focus_pending = false;
+        q.origin_h = 0;
+        q.last_card_h = 0;
+        q.enter_started = false;
+        q.enter_tween = .init(1, 1, 0, .disclosureOpen);
+        q.exit_id_len = 0;
+        q.exit_started = false;
+        q.exit_tween = .init(0, 0, 0, .easeInOutCubic);
     }
 
     pub fn addAttachment(q: *QueueEdit, att: b.p.Attachment) !void {
@@ -286,6 +330,35 @@ pub const QueueEdit = struct {
         if (idx >= q.files.items.len) return;
         _ = q.files.orderedRemove(idx);
         if (q.files.items.len == 0) _ = q.storage.reset(.free_all);
+    }
+};
+
+const QueueDrag = struct {
+    const max_slots = 32;
+    pressed: bool = false,
+    active: bool = false,
+    run_id_buf: [128]u8 = undefined,
+    run_id_len: usize = 0,
+    source_idx: usize = 0,
+    target_idx: usize = 0,
+    start_pos: b.Point = .{},
+    pointer: b.Point = .{},
+    grab_offset_y: f32 = 0,
+    dragged_rect: b.R = .{},
+    slot_rects: [max_slots]b.R = @splat(.{}),
+    slot_count: usize = 0,
+    pending_dirty: ?u64 = null,
+
+    fn reset(self: *QueueDrag) void {
+        self.pressed = false;
+        self.active = false;
+        self.run_id_len = 0;
+        self.source_idx = 0;
+        self.target_idx = 0;
+    }
+
+    fn isDraggingId(self: *const QueueDrag, id: []const u8) bool {
+        return self.active and self.run_id_len > 0 and b.same(self.run_id_buf[0..self.run_id_len], id);
     }
 };
 
@@ -420,6 +493,7 @@ pub const State = struct {
     queued_revision: ?u64 = null,
     queue_collapsed: bool = false,
     queue_edit: QueueEdit,
+    queue_drag: QueueDrag = .{},
     tail_at: f64 = -10,
     morphs: std.AutoHashMapUnmanaged(u64, TextMorph) = .empty,
     latest: ?usize = null,
@@ -751,6 +825,22 @@ fn bubbleMaterial(c: *b.C, bubble: b.R, radius: f32, tail: f32) !void {
                 .{ t.rgba(139, 92, 246, 0.22), @splat(0), t.rgba(56, 189, 248, 0.13) }
             else
                 .{ t.rgba(248, 246, 255, 0.84), t.rgba(234, 230, 254, 0.68), t.rgba(228, 244, 254, 0.62) },
+            .velvet_eclipse => if (p.dark)
+                .{ t.rgba(154, 46, 75, 0.24), @splat(0), t.rgba(207, 160, 106, 0.15) }
+            else
+                .{ t.rgba(253, 246, 244, 0.84), t.rgba(246, 230, 235, 0.70), t.rgba(250, 238, 224, 0.66) },
+            .glacier_violet => if (p.dark)
+                .{ t.rgba(124, 110, 184, 0.24), @splat(0), t.rgba(59, 93, 150, 0.16) }
+            else
+                .{ t.rgba(246, 248, 255, 0.86), t.rgba(233, 232, 251, 0.70), t.rgba(226, 236, 250, 0.66) },
+            .wonder_horizon => if (p.dark)
+                .{ t.rgba(198, 74, 158, 0.24), @splat(0), t.rgba(215, 183, 166, 0.14) }
+            else
+                .{ t.rgba(253, 246, 250, 0.84), t.rgba(246, 229, 241, 0.70), t.rgba(248, 236, 230, 0.66) },
+            .aurora_slate => if (p.dark)
+                .{ t.rgba(43, 139, 132, 0.24), @splat(0), t.rgba(59, 122, 168, 0.16) }
+            else
+                .{ t.rgba(244, 252, 253, 0.86), t.rgba(225, 244, 244, 0.70), t.rgba(226, 238, 250, 0.66) },
         };
         const angle = @as(f32, if (mono) 138 else 136) * std.math.pi / 180;
         const ux = @sin(angle);
@@ -3232,7 +3322,7 @@ fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, 
         const id = w.childId(key, i);
         if (f.s.images != null and media.isImage(file)) {
             if (try media.sourceThumbnail(f, id, tile, path, file.name, true)) clicked = images.items.len;
-            try images.append(c.temp(), .{ .path = path, .title = file.name, .tile = tile, .key = id, .size = file.sizeBytes });
+            try images.append(c.temp(), .{ .path = path, .title = file.name, .tile = tile, .key = id, .size = file.sizeBytes, .contain_extreme = true });
         } else {
             try c.border(tile, 10, c.palette.surface, c.palette.border_subtle, 1);
             try c.fileIcon(b.fallback(path, file.name), rect(tile.x + 8, tile.y + (tile.h - 16) / 2, 16, 16));
@@ -3443,12 +3533,36 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     if (att_h > 0) total_h += att_h + 8;
     total_h += ed_h + 8 + toolbar_h + 8; // editor + gap + toolbar + bottom pad
 
+    q.last_card_h = total_h;
+    if (!motionAllowed(f) or c.paused() or c.instant_transition) {
+        q.enter_tween.snap();
+    } else if (q.enter_started) {
+        if (q.enter_tween.step(c.dt)) c.animate();
+    }
+    q.enter_started = true;
+    if (q.enter_tween.active) c.animate();
+    const enter_t: f32 = @floatCast(q.enter_tween.value);
+    const vis_h: f32 = if (enter_t >= 0.999)
+        total_h
+    else if (q.origin_h > 0)
+        q.origin_h + (total_h - q.origin_h) * enter_t
+    else
+        total_h * (0.68 + 0.32 * enter_t);
+
     const card = rect(r.right() - card_w, r.y, card_w, total_h);
+    const anim_clip = enter_t < 0.999;
+    const first_item = c.scene.items.items.len;
+    const first_clip = c.scene.clips.items.len;
+    if (anim_clip) {
+        try c.scene.pushClip(c.pixels(rect(card.x - 18, card.y - 14, card.w + 36, vis_h + 30)), 0);
+    }
+    defer if (anim_clip) c.scene.popClip() catch unreachable;
+
     const cq = c.pixels(card);
     try c.scene.shadow(
         .{ cq[0], cq[1] + 4 * c.scale, cq[2], cq[3] },
         16 * c.scale,
-        b.ui.theme.withAlpha(p.shadow, if (p.dark) 0.45 else 0.16),
+        b.ui.theme.withAlpha(p.shadow, (if (p.dark) @as(f32, 0.45) else 0.16) * enter_t),
         14 * c.scale,
         cq,
         false,
@@ -3526,24 +3640,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     }
     y += ed_h + 8;
 
-    // Bottom action toolbar: Left [Image/Attach], Right [Cancel] [Save]
-    const attach_lbl = f.s.tr("Add image", "添加图片");
-    const attach_w = 34 + try b.textWidth(c, attach_lbl, 12, .medium);
-    const attach_r = rect(x, y, attach_w, toolbar_h);
-    const att_hit = try c.control(b.keyId(rk, "edit.attach"), attach_r, true);
-    if (att_hit.hovered or (c.focus_visible and att_hit.focused)) {
-        try c.border(attach_r, 8, p.surface_hover, p.border_subtle, 1);
-    } else {
-        try c.border(attach_r, 8, b.ui.theme.withAlpha(p.surface, 0.6), p.border_subtle, 1);
-    }
-    try c.icon(.image, rect(attach_r.x + 9, attach_r.y + 6.5, 13, 13), if (att_hit.hovered) p.accent else p.icon_muted);
-    try c.labelWeight(rect(attach_r.x + 26, attach_r.y, attach_w - 34, toolbar_h), attach_lbl, 12, .medium, if (att_hit.hovered) p.text else p.text_muted, false);
-    if (att_hit.hovered) {
-        const hover_age = c.now - c.hover_since;
-        if (hover_age >= 0.4) try w.tooltip(c, attach_r, f.s.tr("Add images or files (or paste with Cmd+V)", "添加图片或文件（也支持粘贴图片或文件）")) else c.scheduleWake(0.4 - hover_age);
-    }
-    if (att_hit.clicked) try f.emit(.pick_queue_edit_attachments);
-
+    // Bottom action toolbar: Right [Cancel] [Save] (images remain supported via paste & drag-drop).
     const has_payload = dels.len > 0 or sks.len > 0 or q.files.items.len > 0;
     const raw_txt = q.editor.text();
     const can_save = (has_payload or std.mem.trim(u8, raw_txt, " \t\r\n").len > 0) and raw_txt.len <= 256 * 1024;
@@ -3569,8 +3666,15 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
         trigger_save = true;
     }
 
+    if (anim_clip) {
+        const sc: f32 = 0.975 + 0.025 * enter_t;
+        const dy: f32 = (1 - enter_t) * 5 * c.scale;
+        const op: f32 = 0.55 + 0.45 * enter_t;
+        c.scene.applyPoseAndOpacity(first_item, first_clip + 1, 0, dy, sc, sc, card.right() * c.scale, card.y * c.scale, op);
+    }
+
     if (trigger_cancel) {
-        q.cancel(f.s.allocator);
+        q.cancelAnimated(f.s.allocator);
         c.requestFrame();
     } else if (trigger_save and can_save) {
         const tmp_a = c.temp();
@@ -3595,14 +3699,185 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
                 .attachments = atts_copy,
             } });
         }
-        q.cancel(f.s.allocator);
+        q.cancelAnimated(f.s.allocator);
         c.requestFrame();
     }
 
-    return card.h;
+    return vis_h;
 }
 
-fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !f32 {
+fn paintGripDots(c: *b.C, cx: f32, cy: f32, ink: w.Color) !void {
+    const d: f32 = 2.0;
+    for ([_]f32{ -2.2, 2.2 }) |dx| {
+        for ([_]f32{ -4.2, 0, 4.2 }) |dy| {
+            try c.box(rect(cx + dx - d / 2, cy + dy - d / 2, d, d), d / 2, ink);
+        }
+    }
+}
+
+fn handleQueueDrag(f: *b.Frame) !void {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const drag = &s.queue_drag;
+    if (!drag.pressed and !drag.active) return;
+    if (s.queued_runs.items.len < 2 or s.queue_collapsed or s.queue_edit.isActive()) {
+        drag.reset();
+        return;
+    }
+    const runs = f.snap.Runs orelse &.{};
+    // Verify dragged run is still queued and keep `source_idx` synced.
+    const cur_src: ?usize = for (s.queued_runs.items, 0..) |ri, qi| {
+        if (ri < runs.len and drag.run_id_len > 0 and b.same(runs[ri].ID, drag.run_id_buf[0..drag.run_id_len])) break qi;
+    } else null;
+    if (cur_src) |idx| {
+        drag.source_idx = idx;
+    } else {
+        drag.reset();
+        return;
+    }
+
+    var ev_i: usize = 0;
+    while (ev_i < c.events.items.len) {
+        const ev = c.events.items[ev_i];
+        switch (ev.input) {
+            .key => |k| if (drag.active and k.code == .escape) {
+                drag.reset();
+                _ = c.events.orderedRemove(ev_i);
+                c.requestFrame();
+                return;
+            },
+            .move => |pt| {
+                drag.pointer = pt;
+                if (!drag.active) {
+                    const dx = pt.x - drag.start_pos.x;
+                    const dy = pt.y - drag.start_pos.y;
+                    if (dx * dx + dy * dy >= 25.0) {
+                        drag.active = true;
+                        c.requestFrame();
+                    }
+                }
+                if (drag.active) {
+                    const count = @min(drag.slot_count, s.queued_runs.items.len);
+                    if (count > 0) {
+                        const drag_cy = pt.y - drag.grab_offset_y + drag.dragged_rect.h / 2;
+                        var next_target: usize = 0;
+                        for (0..count) |i| {
+                            if (i == drag.source_idx) continue;
+                            const sr = drag.slot_rects[i];
+                            if (sr.h <= 0) continue;
+                            if (drag_cy > sr.y + sr.h / 2) next_target += 1;
+                        }
+                        if (next_target != drag.target_idx) {
+                            drag.target_idx = next_target;
+                            c.requestFrame();
+                        }
+                    }
+                    c.requestFrame();
+                }
+            },
+            .up => {
+                if (drag.active and drag.target_idx != drag.source_idx and drag.source_idx < s.queued_runs.items.len and drag.target_idx < s.queued_runs.items.len) {
+                    const moved = s.queued_runs.orderedRemove(drag.source_idx);
+                    try s.queued_runs.insert(f.s.allocator, drag.target_idx, moved);
+                    drag.pending_dirty = f.store.dirty_any;
+                    const tmp = c.temp();
+                    const ids = try tmp.alloc([]const u8, s.queued_runs.items.len);
+                    for (s.queued_runs.items, ids) |ri, *dst| {
+                        dst.* = if (ri < runs.len) runs[ri].ID else "";
+                    }
+                    try f.emit(.{ .reorder_queued_runs = .{
+                        .ThreadID = f.thread.ID,
+                        .RunIDs = ids,
+                    } });
+                }
+                drag.reset();
+                c.requestFrame();
+                return;
+            },
+            .blur => {
+                drag.reset();
+                c.requestFrame();
+                return;
+            },
+            else => {},
+        }
+        ev_i += 1;
+    }
+}
+
+fn paintQueueDragOverlay(f: *b.Frame, viewport: b.R) !void {
+    const c = f.c;
+    const p = c.palette;
+    const s = &f.s.timeline;
+    const drag = &s.queue_drag;
+    if (!drag.active) return;
+    const runs = f.snap.Runs orelse &.{};
+    if (drag.source_idx >= s.queued_runs.items.len) return;
+    const ri = s.queued_runs.items[drag.source_idx];
+    if (ri >= runs.len) return;
+    const run = runs[ri];
+
+    try c.scene.pushClip(c.pixels(viewport), 0);
+    defer c.scene.popClip() catch unreachable;
+
+    // 1. Crisp insertion line showing the exact landing priority boundary.
+    if (drag.target_idx != drag.source_idx and drag.target_idx < drag.slot_count) {
+        const sr = drag.slot_rects[drag.target_idx];
+        if (sr.w > 0 and sr.h > 0) {
+            const line_y = if (drag.target_idx < drag.source_idx) sr.y - 5 else sr.bottom() + 4;
+            const line_w = @max(@as(f32, 120), @min(drag.dragged_rect.w, viewport.w - 32));
+            const line_x = sr.right() - line_w;
+            const accent = b.ui.theme.withAlpha(p.accent, 0.85);
+            try c.box(rect(line_x, line_y, line_w - 4, 2), 1, accent);
+            try c.box(rect(line_x + line_w - 6, line_y - 2, 6, 6), 3, p.accent);
+        }
+    }
+
+    // 2. Lifted floating preview card following the pointer with live priority badge `#N`.
+    const base_r = drag.dragged_rect;
+    if (base_r.w <= 0 or base_r.h <= 0) return;
+    const float_h = @min(base_r.h, 112);
+    const raw_y = drag.pointer.y - drag.grab_offset_y;
+    const float_y = std.math.clamp(raw_y, viewport.y + 4, @max(viewport.y + 4, viewport.bottom() - float_h - 4));
+    const float_w = @max(@as(f32, 120), base_r.w);
+    const card = rect(base_r.right() - float_w, float_y, float_w, float_h);
+    const cq = c.pixels(card);
+    try c.scene.shadow(
+        .{ cq[0], cq[1] + 10 * c.scale, cq[2], cq[3] },
+        16 * c.scale,
+        b.ui.theme.rgba(0, 0, 0, if (p.dark) 0.44 else 0.16),
+        20 * c.scale,
+        cq,
+        false,
+    );
+    const bg = if (p.dark) b.ui.theme.withAlpha(p.panel_opaque, 0.94) else b.ui.theme.withAlpha(p.surface_raised, 0.96);
+    try c.border(card, 16, bg, b.ui.theme.withAlpha(p.accent, 0.82), 1.5);
+
+    const badge_lbl = try std.fmt.allocPrint(c.temp(), "#{d}", .{drag.target_idx + 1});
+    const badge_w = @max(@as(f32, 26), 12 + try b.tnumWidth(c, badge_lbl, 11, .semibold));
+    const badge_r = rect(card.x + 10, card.y + (card.h - 20) / 2, badge_w, 20);
+    try c.border(badge_r, 6, p.accent_surface, b.ui.theme.withAlpha(p.accent, 0.35), 1);
+    try b.composer.drawTnumLabel(c, rect(badge_r.x + 6, badge_r.y, badge_r.w - 12, badge_r.h), badge_lbl, 11, .semibold, true, p.accent);
+
+    const preview = blk: {
+        const trimmed = tools.trim(run.Input);
+        if (trimmed.len > 0) break :blk tools.firstLine(trimmed);
+        const atts = run.Attachments orelse &.{};
+        if (atts.len > 0) break :blk if (f.s.language == .en)
+            try std.fmt.allocPrint(c.temp(), "{d} attachment(s)", .{atts.len})
+        else
+            try std.fmt.allocPrint(c.temp(), "{d} 个附件", .{atts.len});
+        break :blk f.s.tr("Queued message", "排队消息");
+    };
+    const tx = badge_r.right() + 8;
+    try c.labelStyled(rect(tx, card.y + 8, @max(0, card.right() - tx - 14), card.h - 16), preview, .{
+        .px = @min(14, f.s.chat_font_size),
+        .weight = .medium,
+        .color = p.text,
+    });
+}
+
+fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q_idx: usize) !f32 {
     const c = f.c;
     const p = c.palette;
     const s = &f.s.timeline;
@@ -3664,6 +3939,8 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
     if (body_h == 0) body_h = line_h_dip;
 
     const bubble_h = top_pad + body_h + bot_pad;
+    const bar_h: f32 = 22;
+    const full_item_h = bubble_h + 4 + bar_h;
     const bubble = rect(r.right() - width, r.y, width, bubble_h);
     const colors = queuedBubbleColors(p);
     const radius: f32 = if (only_media)
@@ -3675,10 +3952,51 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
     else
         18;
 
+    const can_drag = s.queued_runs.items.len >= 2 and !s.queue_edit.isActive() and !s.queue_collapsed;
+    if (q_idx < QueueDrag.max_slots) {
+        s.queue_drag.slot_rects[q_idx] = rect(bubble.x, bubble.y, bubble.w, full_item_h);
+        s.queue_drag.slot_count = @max(s.queue_drag.slot_count, q_idx + 1);
+    }
+
+    const drag_id = b.keyId(rk, "drag");
+    const is_dragged = s.queue_drag.isDraggingId(run.ID);
+    const drag_zone = rect(@max(r.x, bubble.x - 18), bubble.y, bubble.w + @min(@as(f32, 18), bubble.x - r.x), bubble.h);
+    var drag_hovered = false;
+    if (can_drag) {
+        try c.region(drag_id, drag_zone, false, if (is_dragged) .grabbing else .grab);
+        drag_hovered = c.hovered == drag_id;
+        if (!s.queue_drag.pressed) {
+            for (c.events.items) |ev| {
+                if (ev.target == drag_id and ev.input == .down) {
+                    const pt = ev.input.down;
+                    s.queue_drag.pressed = true;
+                    s.queue_drag.active = false;
+                    s.queue_drag.source_idx = q_idx;
+                    s.queue_drag.target_idx = q_idx;
+                    s.queue_drag.start_pos = pt;
+                    s.queue_drag.pointer = pt;
+                    s.queue_drag.grab_offset_y = pt.y - bubble.y;
+                    s.queue_drag.dragged_rect = bubble;
+                    const n = @min(run.ID.len, s.queue_drag.run_id_buf.len);
+                    @memcpy(s.queue_drag.run_id_buf[0..n], run.ID[0..n]);
+                    s.queue_drag.run_id_len = n;
+                    break;
+                }
+            }
+        }
+    }
+
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
 
-    try c.scene.border(c.pixels(bubble), radius * c.scale, colors.fill, colors.border, @splat(1.15 * c.scale), true);
+    // Subtle 6-dot grip indicator on the left edge of draggable queued bubbles.
+    if (can_drag and bubble.x - r.x >= 16) {
+        const grip_alpha: f32 = if (is_dragged or drag_hovered) 0.78 else 0.28;
+        try paintGripDots(c, bubble.x - 10, bubble.y + bubble.h / 2, b.ui.theme.withAlpha(p.text_subtle, p.text_subtle[3] * grip_alpha));
+    }
+
+    const border_col = if (drag_hovered and !s.queue_drag.active) b.ui.theme.withAlpha(p.accent, 0.55) else colors.border;
+    try c.scene.border(c.pixels(bubble), radius * c.scale, colors.fill, border_col, @splat(1.15 * c.scale), true);
 
     var cy = bubble.y + top_pad;
     if (badge_h > 0) {
@@ -3698,7 +4016,6 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
     // Subtle right-aligned inline action row right underneath the dashed bubble:
     //   [HH:MM]   [↑ 立即发送]   [✎]   [×]
     const bar_y = bubble.bottom() + 4;
-    const bar_h: f32 = 22;
     var rx = r.right() - 4;
 
     // × Remove from queue
@@ -3727,7 +4044,8 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
         if (hover_age >= 0.4) try w.tooltip(c, edit_r, f.s.tr("Edit", "编辑")) else c.scheduleWake(0.4 - hover_age);
     }
     if (edit_hit.clicked) {
-        try s.queue_edit.start(f.s.allocator, run);
+        s.queue_drag.reset();
+        try s.queue_edit.startWithOrigin(f.s.allocator, run, full_item_h);
         c.requestFrame();
     }
     rx = edit_r.x - 6;
@@ -3769,8 +4087,53 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R) !
         });
     }
 
+    // Active drag visual displacement: dim source ghost, smoothly part neighbors.
+    if (s.queue_drag.active) {
+        if (is_dragged) {
+            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, 0.22);
+        } else {
+            const src_i = s.queue_drag.source_idx;
+            const tgt_i = s.queue_drag.target_idx;
+            const target_shift: f32 = if (src_i < tgt_i and q_idx > src_i and q_idx <= tgt_i)
+                -10.0
+            else if (src_i > tgt_i and q_idx >= tgt_i and q_idx < src_i)
+                10.0
+            else
+                0.0;
+            const dy = if (motionAllowed(f)) try c.spring(b.keyId(rk, "qdrag.y"), target_shift) else target_shift;
+            if (@abs(dy) > 0.05) {
+                c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy * c.scale, 1, 1, 0, 0, 1);
+            }
+        }
+    } else if (motionAllowed(f)) {
+        // Spring neighbors cleanly back to 0 when drag ends.
+        const dy = try c.spring(b.keyId(rk, "qdrag.y"), 0);
+        if (@abs(dy) > 0.05) {
+            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy * c.scale, 1, 1, 0, 0, 1);
+        }
+    }
+
     paintQueuedLaunch(f, rk, run, bubble, first_item, first_clip);
-    return bubble_h + 4 + bar_h;
+
+    // Smooth height/opacity settle when exiting inline edit.
+    if (s.queue_edit.isExiting(run.ID)) {
+        const qe = &s.queue_edit;
+        if (!motionAllowed(f) or c.paused() or c.instant_transition) {
+            qe.exit_tween.snap();
+        } else if (qe.exit_started) {
+            if (qe.exit_tween.step(c.dt)) c.animate();
+        }
+        qe.exit_started = true;
+        if (qe.exit_tween.active) {
+            c.animate();
+            const et: f32 = @floatCast(qe.exit_tween.value);
+            c.scene.applyPoseAndOpacity(first_item, first_clip, 0, -et * 4 * c.scale, 1, 1, 0, 0, 0.72 + 0.28 * (1 - et));
+            return full_item_h + (qe.exit_from_h - full_item_h) * et;
+        }
+        qe.exit_id_len = 0;
+    }
+
+    return full_item_h;
 }
 
 fn failedRunFor(f: *const b.Frame) ?b.p.Run {
@@ -4291,7 +4654,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 const prev_min = try formatLocalHHMM(c.temp(), runs[s.queued_runs.items[q_idx - 1]].CreatedAt);
                 if (b.same(prev_min, cur_min)) show_clock = "";
             }
-            h = try paintQueuedItem(f, run, show_clock, r);
+            h = try paintQueuedItem(f, run, show_clock, r, q_idx);
         } else {
             h = try paintQueueCollapseToggle(f, r, true);
         }
@@ -4363,7 +4726,7 @@ pub fn installerHeight(f: *const b.Frame) f32 {
 
 fn nebulaPalette(p: b.ui.theme.Palette) bool {
     return switch (p.preset) {
-        .spring_missive, .nebula, .graphite => true,
+        .spring_missive, .nebula, .graphite, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => true,
     };
 }
 
@@ -4714,7 +5077,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     const s = &f.s.timeline;
     const compose = &f.s.compose;
     const composer_has_escape = compose.picker_open or compose.effort_open or compose.perm_open or compose.tier_open or compose.orch_open or compose.worktree_open or (f.c.layout.focused == b.id("composer.editor") and (compose.draft().editor.composition() != null or (compose.trigger_key != null and compose.hidden_trigger != compose.trigger_key)));
-    if (f.run != null and !s.dock_expanded and !s.queue_edit.isActive() and !f.s.subagent_drawer.open and f.c.layout.focus_trap == null and !composer_has_escape and !f.s.lightbox.open and !f.s.quota_open and !f.s.side.menu and !f.s.chrome.branch_open and f.c.layout.focused != b.id("side.search")) {
+    if (f.run != null and !s.dock_expanded and !s.queue_edit.isActive() and !s.queue_drag.active and !f.s.subagent_drawer.open and f.c.layout.focus_trap == null and !composer_has_escape and !f.s.lightbox.open and !f.s.quota_open and !f.s.side.menu and !f.s.chrome.branch_open and f.c.layout.focused != b.id("side.search")) {
         for (f.c.events.items) |event| {
             if (event.input == .key and event.input.key.code == .escape) {
                 try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });
@@ -4779,6 +5142,8 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.queued_revision = null;
         s.queue_collapsed = false;
         s.queue_edit.cancel(f.s.allocator);
+        s.queue_drag.reset();
+        s.queue_drag.pending_dirty = null;
     }
     if (!s.history_slot and f.store.has_older) {
         try s.prependRows(1);
@@ -4854,25 +5219,30 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.revision = f.store.dirty_chat;
     }
     if (s.queued_revision != f.store.dirty_any) {
-        s.queued_runs.clearRetainingCapacity();
-        var edit_still_queued = false;
-        // Daemon snapshots return Runs in `ORDER BY ordinal DESC` (newest first for
-        // history). Iterate in reverse so the inline chat queue displays in FIFO
-        // execution order (`ordinal ASC`, oldest / promoted-to-front at top).
-        const runs = f.snap.Runs orelse &.{};
-        var idx = runs.len;
-        while (idx > 0) {
-            idx -= 1;
-            const run = runs[idx];
-            if (!b.same(run.ThreadID, f.store.active_thread)) continue;
-            if (!b.same(run.State, "queued")) continue;
-            if (run.Kind.len > 0 and !b.same(run.Kind, "agent")) continue;
-            try s.queued_runs.append(f.s.allocator, idx);
-            if (s.queue_edit.isEditing(run.ID)) edit_still_queued = true;
+        if (s.queue_drag.pending_dirty) |pd| {
+            if (pd != f.store.dirty_any) s.queue_drag.pending_dirty = null;
         }
-        if (s.queued_runs.items.len <= 1) s.queue_collapsed = false;
-        if (s.queue_edit.isActive() and !s.queue_edit.history and !edit_still_queued) s.queue_edit.cancel(f.s.allocator);
-        s.queued_revision = f.store.dirty_any;
+        if (s.queue_drag.pending_dirty == null) {
+            s.queued_runs.clearRetainingCapacity();
+            var edit_still_queued = false;
+            // Daemon snapshots return Runs in `ORDER BY ordinal DESC` (newest first for
+            // history). Iterate in reverse so the inline chat queue displays in FIFO
+            // execution order (`ordinal ASC`, oldest / promoted-to-front at top).
+            const runs = f.snap.Runs orelse &.{};
+            var idx = runs.len;
+            while (idx > 0) {
+                idx -= 1;
+                const run = runs[idx];
+                if (!b.same(run.ThreadID, f.store.active_thread)) continue;
+                if (!b.same(run.State, "queued")) continue;
+                if (run.Kind.len > 0 and !b.same(run.Kind, "agent")) continue;
+                try s.queued_runs.append(f.s.allocator, idx);
+                if (s.queue_edit.isEditing(run.ID)) edit_still_queued = true;
+            }
+            if (s.queued_runs.items.len <= 1) s.queue_collapsed = false;
+            if (s.queue_edit.isActive() and !s.queue_edit.history and !edit_still_queued) s.queue_edit.cancel(f.s.allocator);
+            s.queued_revision = f.store.dirty_any;
+        }
     }
     return history_anchor;
 }
@@ -5387,7 +5757,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
         for (s.queued_runs.items, 0..) |run_idx, q_idx| {
             if (run_idx >= runs.len) continue;
             const run = runs[run_idx];
-            if (s.queue_edit.isEditing(run.ID)) continue;
+            if (s.queue_edit.isEditing(run.ID) or s.queue_edit.isExiting(run.ID)) continue;
             const i = now_end + q_idx;
             const list_idx = i + hist_off;
             const row_top: f32 = if (list_idx == 0) top_pad else 0;
@@ -5476,11 +5846,15 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         if (s.history_arrivals.count() != 0 and !motionAllowed(f)) s.history_arrivals.clearRetainingCapacity();
         var rows_end: usize = list_first_item;
         var paint_rect: b.R = r;
+        try handleQueueDrag(f);
+        s.queue_drag.slot_rects = @splat(.{});
+        s.queue_drag.slot_count = 0;
         try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{
             .paint_below = paint_below,
             .out_rows_end = &rows_end,
             .out_paint_rect = &paint_rect,
         });
+        try paintQueueDragOverlay(f, r);
         // The scroll offset includes wheel inertia, navigation and follow-tail
         // corrections. Keep all rows and the lens that reads them in paint order.
         // Without glass there is no later lens boundary to return to at rest.
@@ -5491,6 +5865,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
             c.scene.scroll_base == list_first_item and
             rows_end > list_first_item and
             !c.scroll_edge_fade and
+            !s.queue_drag.active and
+            !s.queue_edit.enter_tween.active and
+            !s.queue_edit.exit_tween.active and
             s.reveal_start == null and
             !s.history_moving and
             s.arrival_times.count() == 0 and

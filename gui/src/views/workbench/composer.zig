@@ -1645,6 +1645,10 @@ fn paintUnifiedCapsule(
         .spring_missive => b.ui.theme.rgba(234, 246, 242, 0.54),
         .nebula => b.ui.theme.rgba(238, 234, 255, 0.52),
         .graphite => b.ui.theme.rgba(238, 244, 246, 0.48),
+        .velvet_eclipse => b.ui.theme.rgba(248, 234, 238, 0.54),
+        .glacier_violet => b.ui.theme.rgba(234, 238, 252, 0.54),
+        .wonder_horizon => b.ui.theme.rgba(248, 234, 244, 0.54),
+        .aurora_slate => b.ui.theme.rgba(230, 246, 248, 0.54),
     };
     try c.scene.linearOklab(q, rad, .{ q[0], q[1], q[0] + q[2], q[1] + q[3] * 0.18 }, &.{
         .{ .at = 0, .color = grad_a },
@@ -1795,6 +1799,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
                 b.ui.theme.withAlpha(b.ui.theme.hex(0x3BB4A5), 0.10 * s.marquee.focus_alpha),
             .nebula => b.ui.theme.withAlpha(p.primary_fill, (if (p.dark) @as(f32, 0.22) else 0.18) * s.marquee.focus_alpha),
             .graphite => b.ui.theme.withAlpha(p.shadow, 0.12 * s.marquee.focus_alpha),
+            .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => b.ui.theme.withAlpha(p.primary_fill, (if (p.dark) @as(f32, 0.20) else 0.15) * s.marquee.focus_alpha),
         };
         try c.scene.shadow(.{ q[0], q[1] + 10 * c.scale, q[2], q[3] }, 14 * c.scale, glow_col, 15 * c.scale, q, false);
     }

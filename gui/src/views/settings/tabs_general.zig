@@ -7,8 +7,8 @@ const usage_tab = @import("usage_tab.zig");
 const Pane = l.Pane;
 const rect = w.rect;
 const id = m.id;
-pub const presets = [_]m.Theme{ .spring_missive, .nebula, .graphite };
-pub const theme_names = [_]m.Str{ "spring-missive", "nebula-glass", "graphite" };
+pub const presets = [_]m.Theme{ .spring_missive, .nebula, .graphite, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate };
+pub const theme_names = [_]m.Str{ "spring-missive", "nebula-glass", "graphite", "velvet-eclipse", "glacier-violet", "wonder-horizon", "aurora-slate" };
 pub const runtime_ids = [_]m.Str{ "codex", "agy", "claude", "dim", "pi", "opencode" };
 pub const runtime_names = [_]m.Str{ "Codex", "AGY", "Claude Code", "DimAgent", "pi", "OpenCode 2" };
 pub fn runtime(data: *const m.SettingsData, name: m.Str) ?m.protocol.RuntimeInfo {

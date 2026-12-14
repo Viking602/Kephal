@@ -887,12 +887,12 @@ const Materials = struct {
         if (s.dock) try glass.paintFloatingGlass(c, rect(12, 12, 452, 54), 20, true);
     }
 };
-test "atmosphere, all four shell materials and selection pills have distinct live coverage across six palettes" {
+test "atmosphere, all four shell materials and selection pills have distinct live coverage across all palettes" {
     const t = try Tester.init(a, 480, 220, true);
     defer t.deinit();
     var fixture = Materials{};
     t.setView(Materials.paint, &fixture);
-    var hashes: [6][3]u64 = undefined;
+    var hashes: [std.enums.values(palette_api.Preset).len * 2][3]u64 = undefined;
     var n: usize = 0;
     for (std.enums.values(palette_api.Preset)) |preset| for ([_]bool{ false, true }) |dark| {
         t.ctx.palette = palette_api.palette(preset, dark);

@@ -464,4 +464,107 @@ test "ImageCache enforces VRAM LRU cap and transparently reloads evicted texture
     try T.expect(renderer.resources.textures.contains(tex_a2.handle));
     try T.expect(!renderer.resources.textures.contains(tex_b.handle));
 }
+
+fn portraitPng(out: []u8) ![]const u8 {
+    // Indexed 120 x 160 (3:4 portrait): top half red, bottom half blue.
+    var pixels: [16 * 160]u8 = undefined;
+    for (0..160) |y| {
+        const row = pixels[y * 16 ..][0..16];
+        row[0] = 0; // PNG filter type None
+        @memset(row[1..], if (y < 80) @as(u8, 0) else @as(u8, 255));
+    }
+    var data: [pixels.len + 11]u8 = undefined;
+    var z = std.Io.Writer.fixed(&data);
+    try z.writeAll(&.{ 0x78, 0x01, 0x01 });
+    try z.writeInt(u16, pixels.len, .little);
+    try z.writeInt(u16, ~@as(u16, pixels.len), .little);
+    try z.writeAll(&pixels);
+    try z.writeInt(u32, std.hash.Adler32.hash(&pixels), .big);
+    var w = std.Io.Writer.fixed(out);
+    try w.writeAll("\x89PNG\r\n\x1a\n");
+    try pngChunk(&w, "IHDR", &.{ 0, 0, 0, 120, 0, 0, 0, 160, 1, 3, 0, 0, 0 });
+    try pngChunk(&w, "PLTE", &.{ 255, 0, 0, 0, 0, 255 });
+    try pngChunk(&w, "IDAT", z.buffered());
+    try pngChunk(&w, "IEND", &.{});
+    return w.buffered();
+}
+
+test "lightbox closing morph into a cover-cropped square thumbnail has zero blank frames and pixel-identical handoff" {
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    var png_buf: [4096]u8 = undefined;
+    try tmp.dir.writeFile(T.io, .{ .sub_path = "portrait.png", .data = try portraitPng(&png_buf) });
+    const path = try tmp.dir.realPathFileAlloc(T.io, "portrait.png", a);
+    defer a.free(path);
+
+    const t = try Tester.init(a, 640, 480, true);
+    defer t.deinit();
+    const renderer = t.ctx.renderer.?;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "lightbox-handoff");
+    defer store.deinit();
+    work.images = media.ImageCache.init(a, T.io);
+    defer work.deinitImages(renderer);
+
+    const tile = rect(40, 40, 104, 104);
+    const thumb_key = b.id("portrait.thumb");
+    const Host = struct {
+        work: *b.WorkbenchState,
+        store: *b.Store,
+        path: []const u8,
+        tile: b.R,
+        key: u64,
+        fn paint(c: *b.C, viewport: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = b.Frame{ .c = c, .s = self.work, .store = self.store, .snap = .{} };
+            if (try media.sourceThumbnail(&frame, self.key, self.tile, self.path, "Portrait", true)) {
+                self.work.lightbox.openImageFrom(self.path, "Portrait", self.tile, 10, self.key, 0);
+                self.work.lightbox.origin_contain_extreme = true;
+            }
+            try media.paintLightbox(c, &self.work.images.?, &self.work.lightbox, viewport);
+        }
+    };
+    var host = Host{ .work = &work, .store = &store, .path = path, .tile = tile, .key = thumb_key };
+    t.setView(Host.paint, &host);
+    try t.frame();
+    try t.frame();
+
+    // Baseline resting cover-cropped square thumbnail pixels (no hover).
+    const baseline = try cropHash(t, tile);
+
+    // Open lightbox and advance to fully open.
+    work.lightbox.openImageFrom(path, "Portrait", tile, 10, thumb_key, 0);
+    work.lightbox.origin_contain_extreme = true;
+    try t.frame();
+    try t.advance(340);
+    try T.expect(work.lightbox.open);
+
+    // Dismiss and step through the closing morph; the box must stay >= 104px wide and smoothly re-crop.
+    work.lightbox.close();
+    try t.frame();
+    try t.advance(130);
+    try T.expect(work.lightbox.closing_active);
+    var saw_cropped_mid = false;
+    for (t.ctx.scene.items.items) |it| {
+        if (it.image != 0) {
+            try T.expect(it.i.rect[2] >= tile.w - 0.5);
+            try T.expect(it.i.uv[1] > 0.0 and it.i.uv[3] < 1.0);
+            saw_cropped_mid = true;
+            break;
+        }
+    }
+    try T.expect(saw_cropped_mid);
+
+    // Final closing frame N: `sourceThumbnail` skipped painting, yet `paintLightbox` must paint
+    // the exact resting thumbnail before clearing state — zero 1-frame blank hole!
+    try t.advance(140);
+    try T.expect(!work.lightbox.closing_active);
+    const final_close_frame = try cropHash(t, tile);
+    try T.expectEqual(baseline, final_close_frame);
+
+    // Handoff frame N+1: `sourceThumbnail` paints again and must match frame N pixel-for-pixel.
+    try t.frame();
+    try T.expectEqual(baseline, try cropHash(t, tile));
+}
 fn unusedWindowEvent(_: *anyopaque, _: b.ui.platform.Event) void {}

@@ -3618,6 +3618,23 @@ pub const Daemon = struct {
             return error.InvalidParams;
         }
 
+        if (std.mem.eql(u8, method, "run.reorder")) {
+            const P = struct {
+                ThreadID: []const u8 = "",
+                RunIDs: []const []const u8 = &.{},
+            };
+            const p = try shared.protocol.parse(P, a, params_json);
+            defer p.deinit();
+            if (p.value.ThreadID.len == 0 or p.value.RunIDs.len == 0) return error.InvalidParams;
+            const count = try self.store.reorderQueuedRuns(a, p.value.ThreadID, p.value.RunIDs);
+            const ev_seq = try self.store.emitEvent("RunReordered", "core", p.value.ThreadID, p.value.RunIDs[0], 0, null);
+            self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+            const meta = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Count\":{d}}}", .{ p.value.ThreadID, count });
+            defer a.free(meta);
+            self.broadcastDelta(ev_seq, .{ .runs = true }, p.value.ThreadID, .event_meta, meta);
+            return .{ .codec = .json, .body = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Count\":{d}}}", .{ p.value.ThreadID, count }) };
+        }
+
         if (std.mem.eql(u8, method, "run.reconcile")) {
             const P = struct { RunID: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, params_json);
@@ -5559,4 +5576,50 @@ test "onRuntimeInstallFinished updates probe_json immediately without clearing f
     try std.testing.expectEqualStrings("opencode v2.5.1", oc.get("Version").?.string);
     try std.testing.expectEqualStrings("C:\\npm\\opencode2.cmd", oc.get("Path").?.string);
     try std.testing.expect(parsed.value.object.get("codex").?.object.get("Available").?.bool);
+}
+
+test "run.reorder atomically updates arbitrary queued priority order and preserves unlisted queued runs" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0", "release:1:1", "/tmp/kephal");
+    defer d.deinit();
+
+    try d.store.upsertProject("p1", "/tmp/reorder", "{\"ID\":\"p1\",\"Path\":\"/tmp/reorder\",\"Name\":\"P\"}");
+    try d.store.upsertThread("t1", "p1", "/tmp/reorder", 1, "hot", "", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"pi\"}", "{\"ID\":\"t1\",\"ProjectID\":\"p1\",\"Runtime\":\"pi\"}");
+    try d.store.upsertRun("r-live", "t1", "running", 10, "{\"ID\":\"r-live\",\"ThreadID\":\"t1\",\"State\":\"running\",\"Input\":\"active\"}", "{\"ID\":\"r-live\",\"ThreadID\":\"t1\",\"State\":\"running\",\"Input\":\"active\"}");
+    try d.store.upsertRun("r-q1", "t1", "queued", 11, "{\"ID\":\"r-q1\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Input\":\"first\"}", "{\"ID\":\"r-q1\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Input\":\"first\"}");
+    try d.store.upsertRun("r-q2", "t1", "queued", 12, "{\"ID\":\"r-q2\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Input\":\"second\"}", "{\"ID\":\"r-q2\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Input\":\"second\"}");
+    try d.store.upsertRun("r-q3", "t1", "queued", 13, "{\"ID\":\"r-q3\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Input\":\"third\"}", "{\"ID\":\"r-q3\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Input\":\"third\"}");
+    try d.store.upsertRun("r-q4", "t1", "queued", 14, "{\"ID\":\"r-q4\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Input\":\"fourth\"}", "{\"ID\":\"r-q4\",\"ThreadID\":\"t1\",\"State\":\"queued\",\"Input\":\"fourth\"}");
+
+    // Reorder [r-q3, r-q1, r-q2] (leaving r-q4 unlisted to verify concurrent enqueue preservation at tail).
+    const res = try d.dispatchRpc("run.reorder", "", "{\"ThreadID\":\"t1\",\"RunIDs\":[\"r-q3\",\"r-q1\",\"r-q2\"]}", false);
+    defer res.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, res.body, "\"Count\":4") != null);
+
+    // Next queued run must now be r-q3!
+    const next_raw = (try d.store.getNextQueuedRunJsonForThreadAlloc("t1")).?;
+    defer a.free(next_raw);
+    try std.testing.expect(std.mem.indexOf(u8, next_raw, "\"ID\":\"r-q3\"") != null);
+
+    // Full snapshot Returns runs in ordinal DESC, so reversing queued runs yields [r-q3, r-q1, r-q2, r-q4].
+    const snap_res = try d.dispatchRpc("snapshot", "", "{\"ThreadID\":\"t1\"}", false);
+    defer snap_res.deinit(a);
+    const snap = try std.json.parseFromSlice(std.json.Value, a, snap_res.body, .{});
+    defer snap.deinit();
+    const runs = snap.value.object.get("Runs").?.array.items;
+    var fifo: std.ArrayList([]const u8) = .empty;
+    defer fifo.deinit(a);
+    var idx = runs.len;
+    while (idx > 0) {
+        idx -= 1;
+        const obj = runs[idx].object;
+        if (std.mem.eql(u8, obj.get("State").?.string, "queued")) {
+            try fifo.append(a, obj.get("ID").?.string);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), fifo.items.len);
+    try std.testing.expectEqualStrings("r-q3", fifo.items[0]);
+    try std.testing.expectEqualStrings("r-q1", fifo.items[1]);
+    try std.testing.expectEqualStrings("r-q2", fifo.items[2]);
+    try std.testing.expectEqualStrings("r-q4", fifo.items[3]);
 }

@@ -95,11 +95,7 @@ fn restart(d: *D) !void {
     d.c.requestFrame();
 }
 fn appearance(d: *D, preset: ?root.ui.theme.Preset, dark: ?bool, origin: ?wb.Point) void {
-    if (preset) |v| d.prefs.value.Theme = switch (v) {
-        .spring_missive => "spring-missive",
-        .nebula => "nebula-glass",
-        .graphite => "graphite",
-    };
+    if (preset) |v| d.prefs.value.Theme = v.id();
     if (dark) |v| d.prefs.value.Appearance = if (v) "dark" else "light";
     if (origin == null) d.wave = null;
     d.wave_origin = origin;
@@ -302,7 +298,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .request_mermaid_bitmap, .set_favorite_model, .restart_daemon, .pick_attachments, .pick_queue_edit_attachments, .copy_text => {},
         .rename_thread, .archive_thread, .delete_thread, .unarchive_thread, .generate_thread_title, .cancel_run => {},
         .decide_approval, .answer_ask_user, .answer_async_ask, .refresh_quotas, .checkout_branch, .create_branch => {},
-        .set_permission_mode, .set_service_tier, .set_orchestrator, .save_draft, .edit_queued_run, .promote_queued_run => {},
+        .set_permission_mode, .set_service_tier, .set_orchestrator, .save_draft, .edit_queued_run, .promote_queued_run, .reorder_queued_runs => {},
         .cancel_dag_run, .close_dag_run, .clear_dag_history, .cli_reopen_tab => {},
         else => d.c.requestFrame(),
     }
@@ -589,6 +585,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             .Attachments = v.attachments,
         }),
         .promote_queued_run => |v| try d.rpc("run.promote", v),
+        .reorder_queued_runs => |v| try d.rpc("run.reorder", v),
         .branch_thread => |v| try d.branchThread(v.thread_id, v.entry_id, v.title, v.text, v.attachments),
         .retry_turn => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);

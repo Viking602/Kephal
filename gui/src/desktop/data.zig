@@ -2867,7 +2867,7 @@ fn consume(d: *D, node: *const Item) !void {
             }
             break :out .provider;
         }
-        if (same(method, "run.edit") or same(method, "run.promote") or same(method, "run.steer") or same(method, "run.cancel")) {
+        if (same(method, "run.edit") or same(method, "run.promote") or same(method, "run.reorder") or same(method, "run.steer") or same(method, "run.cancel")) {
             d.store.refresh_snapshot = true;
             d.c.requestFrame();
             return;

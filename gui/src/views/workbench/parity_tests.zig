@@ -805,24 +805,35 @@ test "inline queued timeline supports collapse/expand, steer promotion, and inli
     try strings("steer", promo.Mode);
     try strings("run-live", promo.ActiveRunID);
 
-    // 3. Inline edit card: open, auto-focuses editor, Esc cancels edit without cancelling active run.
+    // 3. Inline edit card: animated enter, auto-focuses editor, Esc cancels edit with animated exit without cancelling active run.
+    f.t.ctx.scheduler.reduce_motion = false;
     try f.click(b.keyId(q1, "edit"));
     try expect(f.state.timeline.queue_edit.isEditing("run-q1"));
     try eq(@as(usize, 1), f.state.timeline.queue_edit.files.items.len);
     try f.t.frame();
+    try expect(f.state.timeline.queue_edit.enter_tween.active);
+    try f.t.advance(120);
+    try expect(f.state.timeline.queue_edit.enter_tween.value > 0.1 and f.state.timeline.queue_edit.enter_tween.value < 1.0);
+    try f.t.advance(160);
+    try expect(!f.state.timeline.queue_edit.enter_tween.active);
     try eq(@as(?u64, b.id("queued.edit.editor")), f.t.ctx.layout.focused);
     try f.t.keyDown(.escape, .{});
     try f.t.frame();
     try expect(!f.state.timeline.queue_edit.isActive());
+    try expect(f.state.timeline.queue_edit.isExiting("run-q1"));
     try expect(f.hasAction(.cancel_run) == null);
     try f.t.frame();
+    try f.t.advance(100);
+    try expect(f.state.timeline.queue_edit.exit_tween.active);
+    try f.t.advance(140);
+    try expect(!f.state.timeline.queue_edit.isExiting("run-q1"));
 
-    // 4. Re-open inline edit, click "+ Add image", paste clipboard image, add image, clear text, save image-only!
+    // 4. Re-open inline edit: no visible "Add image" button, while clipboard image paste and image-only save still work!
+    f.t.ctx.scheduler.reduce_motion = true;
     try f.click(b.keyId(q1, "edit"));
     try expect(f.state.timeline.queue_edit.isEditing("run-q1"));
     try f.t.frame();
-    try f.click(b.keyId(q1, "edit.attach"));
-    try expect(f.hasAction(.pick_queue_edit_attachments) != null);
+    try std.testing.expectError(error.MissingVisibleControl, f.region(b.keyId(q1, "edit.attach")));
 
     f.state.compose.clipboard_has_image = true;
     _ = f.t.ctx.layout.setFocus(b.id("queued.edit.editor"));
@@ -842,6 +853,40 @@ test "inline queued timeline supports collapse/expand, steer promotion, and inli
     try strings("/tmp/before.png", out_atts[0].path);
     try strings("/tmp/added.png", out_atts[1].path);
     try expect(!f.state.timeline.queue_edit.isActive());
+
+    // 5. Drag-and-drop arbitrary priority reorder across 3 queued runs!
+    const runs3 = [_]b.p.Run{
+        .{ .ID = "run-q3", .ThreadID = "t1", .State = "queued", .Input = "Third queued", .CreatedAt = "2026-12-10T10:03:00Z" },
+        .{ .ID = "run-q2", .ThreadID = "t1", .State = "queued", .Input = "Second queued", .CreatedAt = "2026-12-10T10:02:00Z" },
+        .{ .ID = "run-q1", .ThreadID = "t1", .State = "queued", .Input = "First queued", .CreatedAt = "2026-12-10T10:01:00Z" },
+        .{ .ID = "run-live", .ThreadID = "t1", .State = "running", .Input = "Active task" },
+    };
+    const projs3 = [_]b.p.Project{.{ .ID = "p1", .Name = "Kephal" }};
+    const ths3 = [_]b.p.Thread{.{ .ID = "t1", .ProjectID = "p1", .Title = "Queue", .Runtime = "pi" }};
+    try f.applyData(.{ .Projects = &projs3, .Threads = &ths3, .Runs = &runs3 }, "t1");
+    try f.t.frame();
+    try f.t.frame();
+
+    const q3 = b.keyId(b.id("queued.run"), "run-q3");
+    const drag1 = try f.region(b.keyId(q1, "drag"));
+    const drag3 = try f.region(b.keyId(q3, "drag"));
+    try expect(drag3.y > drag1.y);
+
+    // Drag run-q3 above run-q1 -> emits reorder_queued_runs ["run-q3", "run-q1", "run-q2"]!
+    try f.t.mouseDown(drag3.x + drag3.w / 2, drag3.y + drag3.h / 2);
+    try f.t.frame();
+    try f.t.moveMouse(drag3.x + drag3.w / 2, drag1.y + 2);
+    try f.t.frame();
+    try expect(f.state.timeline.queue_drag.active);
+    try eq(@as(usize, 0), f.state.timeline.queue_drag.target_idx);
+    try f.t.mouseUp(drag3.x + drag3.w / 2, drag1.y + 2);
+    try f.t.frame();
+    const reordered = (f.hasAction(.reorder_queued_runs) orelse return error.MissingReorder).reorder_queued_runs;
+    try strings("t1", reordered.ThreadID);
+    try eq(@as(usize, 3), reordered.RunIDs.len);
+    try strings("run-q3", reordered.RunIDs[0]);
+    try strings("run-q1", reordered.RunIDs[1]);
+    try strings("run-q2", reordered.RunIDs[2]);
 }
 
 test "slash menu asks the host for the runtime.commands catalog and uses it once loaded (Go commandsFor)" {

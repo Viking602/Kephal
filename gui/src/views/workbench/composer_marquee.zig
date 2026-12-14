@@ -46,6 +46,26 @@ pub fn composerMarqueePalette(p: theme.Palette) MarqueeColors {
             .beam1 = colors(.{ 0x52525B, 0x2F2F33, 0x18181B, 0x6B6B73 }),
             .beam2 = colors(.{ 0x71717A, 0x3F3F46, 0x27272A, 0x8E8E96 }),
         },
+        .velvet_eclipse => .{
+            .base_rim = theme.withAlpha(theme.hex(0xCFA06A), if (p.dark) 0.24 else 0.22),
+            .beam1 = colors(.{ 0xCFA06A, 0x9A2E4B, 0x6D4585, 0xF2D3A8 }),
+            .beam2 = colors(.{ 0x9A2E4B, 0xCFA06A, 0xD87093, 0x3E254D }),
+        },
+        .glacier_violet => .{
+            .base_rim = theme.withAlpha(theme.hex(0x7C6EB8), if (p.dark) 0.26 else 0.22),
+            .beam1 = colors(.{ 0xDDE4F4, 0x7C6EB8, 0x3B5D96, 0xB7C8EC }),
+            .beam2 = colors(.{ 0x7C6EB8, 0x2A436E, 0xA89CE2, 0xDDE4F4 }),
+        },
+        .wonder_horizon => .{
+            .base_rim = theme.withAlpha(theme.hex(0xC64A9E), if (p.dark) 0.26 else 0.22),
+            .beam1 = colors(.{ 0xD7B7A6, 0xC64A9E, 0x4F6A7E, 0xF2D8CA }),
+            .beam2 = colors(.{ 0xC64A9E, 0x6D8CA4, 0xE88AC8, 0xD7B7A6 }),
+        },
+        .aurora_slate => .{
+            .base_rim = theme.withAlpha(theme.hex(0x2B8B84), if (p.dark) 0.26 else 0.22),
+            .beam1 = colors(.{ 0xBBE9F4, 0x2B8B84, 0x243D78, 0x8DE0EC }),
+            .beam2 = colors(.{ 0x2B8B84, 0x3E66B8, 0x5CC8C0, 0xBBE9F4 }),
+        },
     };
 }
 

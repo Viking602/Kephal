@@ -952,7 +952,7 @@ test "RTX 5070 Appearance renders split Atelier windows, liquid theme chips, wal
         const pal = ui.theme.palette(preset, a.ctx.palette.dark);
         const sidebar = ui.theme.mix(pal.canvas, pal.sidebar, pal.sidebar[3]);
         try t.expect(distance(pixel(a, pixels, chip.x + 15, chip.y + 18), rgb(sidebar)) < 7);
-        try t.expect(distance(pixel(a, pixels, chip.x + 22, chip.y + 18), rgb(ui.theme.hex(([_]u24{ 0x24b3a2, 0x8b5cf6, 0x2f2f2f })[i]))) < 7);
+        try t.expect(distance(pixel(a, pixels, chip.x + 22, chip.y + 18), rgb(ui.theme.hex(([_]u24{ 0x24b3a2, 0x8b5cf6, 0x2f2f2f, 0x9a2e4b, 0x7c6eb8, 0xc64a9e, 0x2b8b84 })[i]))) < 7);
         const gradient = for (a.ctx.scene.items.items) |item| {
             if (item.stops_len == 3 and item.i.params[2] == 4 and std.meta.eql(item.i.rect, a.ctx.pixels(chip))) break true;
         } else false;

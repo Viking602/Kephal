@@ -47,6 +47,10 @@ pub fn resolveThemeColors(p: theme.Palette, phase: Phase) Colors {
             .spring_missive => .{ p.primary, if (p.dark) p.accent2 else theme.mix(p.primary, p.accent2, 0.36) },
             .nebula => .{ if (p.dark) theme.mix(p.primary, theme.hex(0xffffff), 0.14) else p.primary, p.accent },
             .graphite => if (p.dark) .{ theme.hex(0xd4d4da), theme.hex(0x8e8e96) } else .{ theme.hex(0x2f2f33), theme.hex(0x6b6b73) },
+            .velvet_eclipse => .{ p.primary, if (p.dark) p.accent2 else p.accent },
+            .glacier_violet => .{ if (p.dark) p.primary else p.primary, p.accent },
+            .wonder_horizon => .{ p.primary, if (p.dark) p.accent2 else p.accent },
+            .aurora_slate => .{ p.primary, p.accent },
         },
     };
     return .{ .primary = pair[0], .secondary = pair[1], .tint = fade(pair[0], tint) };

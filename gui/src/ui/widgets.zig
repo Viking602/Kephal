@@ -920,6 +920,10 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
                 .spring_missive => theme.rgba(48, 43, 36, 1),
                 .nebula => theme.rgba(34, 28, 66, 1),
                 .graphite => theme.rgba(32, 32, 36, 1),
+                .velvet_eclipse => theme.rgba(62, 37, 64, 1),
+                .glacier_violet => theme.rgba(42, 60, 98, 1),
+                .wonder_horizon => theme.rgba(68, 44, 72, 1),
+                .aurora_slate => theme.rgba(28, 56, 74, 1),
             };
             const op: f32 = if (dragging) (if (p.dark) 0.52 else 0.56) else if (hovering) (if (p.dark) 0.34 else 0.38) else (if (p.dark) 0.18 else 0.20);
             const thumb = rect(bar.thumb.x + (bar.thumb.w - 4) * 0.5, bar.thumb.y, 4, bar.thumb.h);

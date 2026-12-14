@@ -325,6 +325,10 @@ fn pillColors(p: b.ui.theme.Palette) struct { bg: Color, hov: Color, track: Colo
                 .spring_missive => b.ui.theme.hex(0x4ac2b2),
                 .nebula => b.ui.theme.hex(0xa78bfa),
                 .graphite => b.ui.theme.rgba(232, 234, 242, 0.80),
+                .velvet_eclipse => b.ui.theme.hex(0xcfa06a),
+                .glacier_violet => b.ui.theme.hex(0xa396de),
+                .wonder_horizon => b.ui.theme.hex(0xe078be),
+                .aurora_slate => b.ui.theme.hex(0x4fc2b8),
             },
         };
     }
@@ -346,6 +350,30 @@ fn pillColors(p: b.ui.theme.Palette) struct { bg: Color, hov: Color, track: Colo
             .hov = alpha(b.ui.theme.hex(0xffffff), 0.58),
             .track = b.ui.theme.rgba(24, 28, 36, 0.12),
             .bar = b.ui.theme.rgba(32, 36, 44, 0.76),
+        },
+        .velvet_eclipse => .{
+            .bg = alpha(b.ui.theme.hex(0xffffff), 0.44),
+            .hov = alpha(b.ui.theme.hex(0xffffff), 0.68),
+            .track = b.ui.theme.rgba(62, 37, 77, 0.13),
+            .bar = b.ui.theme.hex(0x9a2e4b),
+        },
+        .glacier_violet => .{
+            .bg = alpha(b.ui.theme.hex(0xffffff), 0.44),
+            .hov = alpha(b.ui.theme.hex(0xffffff), 0.68),
+            .track = b.ui.theme.rgba(42, 67, 110, 0.13),
+            .bar = b.ui.theme.hex(0x6e60ae),
+        },
+        .wonder_horizon => .{
+            .bg = alpha(b.ui.theme.hex(0xffffff), 0.44),
+            .hov = alpha(b.ui.theme.hex(0xffffff), 0.68),
+            .track = b.ui.theme.rgba(79, 54, 92, 0.13),
+            .bar = b.ui.theme.hex(0xb83e91),
+        },
+        .aurora_slate => .{
+            .bg = alpha(b.ui.theme.hex(0xffffff), 0.44),
+            .hov = alpha(b.ui.theme.hex(0xffffff), 0.68),
+            .track = b.ui.theme.rgba(36, 61, 120, 0.13),
+            .bar = b.ui.theme.hex(0x2b8b84),
         },
     };
 }

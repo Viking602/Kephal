@@ -858,6 +858,11 @@ pub const PromoteRunParams = struct {
     ActiveRunID: String = "",
 };
 
+pub const ReorderQueuedRunsParams = struct {
+    ThreadID: String = "",
+    RunIDs: []const String = &.{},
+};
+
 pub const EditRunParams = struct {
     RunID: String = "",
     ThreadID: String = "",

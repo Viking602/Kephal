@@ -514,6 +514,7 @@ pub const GalleryItem = struct {
     key: u64,
     size: i64,
     radius: f32 = 10,
+    contain_extreme: bool = false,
 };
 
 pub fn openAttachmentGallery(f: *b.Frame, items: []const GalleryItem, index: usize) !void {
@@ -521,6 +522,7 @@ pub fn openAttachmentGallery(f: *b.Frame, items: []const GalleryItem, index: usi
     const lb = &f.s.lightbox;
     if (items.len == 1) {
         lb.openImageFrom(item.path, item.title, item.tile, item.radius, item.key, item.size);
+        lb.origin_contain_extreme = item.contain_extreme;
     } else {
         // Paths and tile bounds are assembled during layout. Own the gallery across frames.
         const cache = &f.s.images.?;
@@ -535,6 +537,7 @@ pub fn openAttachmentGallery(f: *b.Frame, items: []const GalleryItem, index: usi
             path.* = it.path;
         }
         lb.openGalleryFrom(paths, index, item.title, item.tile, item.radius, item.key, item.size);
+        lb.origin_contain_extreme = item.contain_extreme;
         lb.gallery_items = saved;
         cache.gallery_storage.promote(cache.allocator).deinit();
         cache.gallery_storage = arena.state;
@@ -554,7 +557,13 @@ pub fn attachmentThumbnail(f: *b.Frame, key: u64, r: b.R, file: b.p.Attachment) 
 
 pub fn sourceThumbnail(f: *b.Frame, key: u64, r: b.R, path: []const u8, title: []const u8, message: bool) !bool {
     const lb = &f.s.lightbox;
-    if (lb.open and lb.origin_key == key) lb.origin_rect = r;
+    if (lb.open and lb.origin_key == key) {
+        lb.origin_rect = r;
+        lb.origin_contain_extreme = message;
+    } else if (lb.closing_active and lb.closing_origin_key == key and lb.closing_origin_rect != null) {
+        lb.closing_origin_rect = r;
+        lb.closing_origin_contain_extreme = message;
+    }
     if (lb.isOriginHidden(key, f.c.scheduler.reduce_motion))
         return (try f.c.control(key, r, true)).clicked;
     const first = f.c.scene.items.items.len;
@@ -616,6 +625,7 @@ pub const LightboxState = struct {
     origin_rect: ?b.R = null,
     origin_radius: f32 = 10,
     origin_key: u64 = 0,
+    origin_contain_extreme: bool = false,
     file_size_bytes: i64 = 0,
     closing_active: bool = false,
     closing_path: [512]u8 = undefined,
@@ -623,6 +633,7 @@ pub const LightboxState = struct {
     closing_origin_rect: ?b.R = null,
     closing_origin_radius: f32 = 10,
     closing_origin_key: u64 = 0,
+    closing_origin_contain_extreme: bool = false,
     closing_zoom: f32 = 1,
     closing_pan_x: f32 = 0,
     closing_pan_y: f32 = 0,
@@ -734,6 +745,7 @@ pub const LightboxState = struct {
         lb.origin_radius = if (item) |it| it.radius else lb.origin_radius;
         lb.origin_rect = if (item) |it| it.tile else null;
         lb.origin_key = if (item) |it| it.key else 0;
+        lb.origin_contain_extreme = if (item) |it| it.contain_extreme else false;
         lb.file_size_bytes = if (item) |it| it.size else 0;
         if (item == null) if (lb.gallery_source) |source| {
             if (source.index == next) {
@@ -762,6 +774,7 @@ pub const LightboxState = struct {
         lb.closing_origin_rect = if (lb.rotation == 0 and lb.zoom <= 1.05) lb.origin_rect else null;
         lb.closing_origin_radius = lb.origin_radius;
         lb.closing_origin_key = lb.origin_key;
+        lb.closing_origin_contain_extreme = lb.origin_contain_extreme;
         lb.closing_rotation = lb.rotation;
         lb.closing_zoom = lb.zoom;
         lb.closing_pan_x = lb.pan_x;
@@ -1041,16 +1054,37 @@ pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: 
         lb.slide_started = true;
     }
     const closing = lb.closing_active;
-    if (closing and !lb.morph.active) {
+    const closing_done = closing and !lb.morph.active;
+    if (lb.morph.active or lb.gallery_slide_tween.active) c.active[1] = true;
+    const k: f32 = if (closing_done) 0 else @floatCast(lb.morph.value);
+    const u: f32 = if (closing_done) 1 else @floatCast(lb.morph.elapsed / @max(0.001, lb.morph.duration));
+    const backdrop = if (closing_done) @as(f32, 0) else if (rm or !closing) k else unit(1 - u / 0.72);
+    const chrome = if (closing_done) @as(f32, 0) else if (rm) k else if (closing) unit(1 - u / 0.30) else unit((k - 0.48) / 0.52);
+
+    const path = if (closing) lb.closing_path[0..lb.path_len] else lb.path_buf[0..lb.path_len];
+    const title = if (closing) lb.closing_title[0..lb.title_len] else lb.title_buf[0..lb.title_len];
+    const thumb_cached = if (cache.entries.get(path)) |entry| entry.textures[0] else null;
+    // Paint the cached thumbnail at full geometry while the full resolution upload is in flight,
+    // and hand off directly to the thumbnail texture on the final resting close frame (`k == 0`)
+    // so the frame-N -> frame-N+1 transition back to `sourceThumbnail` is bit-for-bit identical.
+    const image = if (closing_done)
+        (thumb_cached orelse try cache.get(c, path, .full))
+    else
+        (try cache.get(c, path, .full)) orelse thumb_cached;
+    const origin = if (closing) lb.closing_origin_rect else lb.origin_rect;
+    const origin_contain = if (closing) lb.closing_origin_contain_extreme else lb.origin_contain_extreme;
+    const hero = !rm and validOrigin(origin) and !origin.?.intersect(viewport).isEmpty() and image != null and lb.mermaid_len == 0;
+
+    // On the final closing frame, `sourceThumbnail` has already skipped painting the
+    // underlying tile because `closing_active` was still true during timeline layout.
+    // For hero transitions we MUST paint the resting `k == 0` tile in this frame before
+    // clearing lightbox state, avoiding a 1-frame blank hole flash.
+    if (closing_done and !hero) {
         lb.clearContent();
         c.requestFrame();
         return;
     }
-    if (lb.morph.active or lb.gallery_slide_tween.active) c.active[1] = true;
-    const k: f32 = @floatCast(lb.morph.value);
-    const u: f32 = @floatCast(lb.morph.elapsed / @max(0.001, lb.morph.duration));
-    const backdrop = if (rm or !closing) k else unit(1 - u / 0.72);
-    const chrome = if (rm) k else if (closing) unit(1 - u / 0.30) else unit((k - 0.48) / 0.52);
+
     try c.pushOverlay(if (lb.open) modal_id else null, lb.open);
     defer c.popOverlay();
     c.layer.topmost = true;
@@ -1064,12 +1098,6 @@ pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: 
     if (backdrop > 0) {
         try c.box(viewport, 0, b.ui.theme.rgba(6, 4, 16, 0.86 * backdrop));
     }
-    const path = if (closing) lb.closing_path[0..lb.path_len] else lb.path_buf[0..lb.path_len];
-    const title = if (closing) lb.closing_title[0..lb.title_len] else lb.title_buf[0..lb.title_len];
-    // Paint the cached thumbnail at full geometry while the full resolution upload is in flight.
-    const image = (try cache.get(c, path, .full)) orelse if (cache.entries.get(path)) |entry| entry.textures[0] else null;
-    const origin = if (closing) lb.closing_origin_rect else lb.origin_rect;
-    const hero = !rm and validOrigin(origin) and !origin.?.intersect(viewport).isEmpty() and image != null;
     const slide: f32 = @floatCast(lb.gallery_slide_tween.value);
     const alpha = (if (hero) @as(f32, 1) else if (closing or rm) k else unit(u / 0.35)) * (if (rm) slide else 0.25 + 0.75 * slide);
     const zoom = if (closing) lb.closing_zoom else lb.zoom;
@@ -1109,30 +1137,64 @@ pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: 
         const my = @max(0, (fit_h * zoom - stage.h) / 2);
         pan_x = std.math.clamp(pan_x, -mx, mx);
         pan_y = std.math.clamp(pan_y, -my, my);
+        const target_w = fit_w * zoom;
+        const target_h = fit_h * zoom;
         var x = cx + pan_x;
         var y = cy + pan_y;
-        var sc = fallback_scale;
+        var width = target_w * fallback_scale;
+        var height = target_h * fallback_scale;
         var radius: f32 = 6;
+        var uv: [4]f32 = .{ 0, 0, 1, 1 };
+        const native = w / @max(0.001, h);
+        var contain_bg_rect: ?b.R = null;
         if (hero) {
-            const o = origin.?;
-            const start = std.math.clamp(@min(o.w / fit_w, o.h / fit_h), 0.05, 1);
-            sc = start + (1 - start) * k;
-            x += (o.x + o.w / 2 - cx) * (1 - k);
-            y += (o.y + o.h / 2 - cy) * (1 - k);
+            const o_raw = origin.?;
+            const is_extreme = origin_contain and (native > 2.5 or native < 0.45);
+            const o = if (is_extreme) blk: {
+                const r_ratio = o_raw.w / @max(0.001, o_raw.h);
+                const uu = @min(@as(f32, 1), r_ratio / native);
+                const vv = @min(@as(f32, 1), native / r_ratio);
+                contain_bg_rect = o_raw;
+                break :blk rect(o_raw.x + (1 - vv) * o_raw.w / 2, o_raw.y + (1 - uu) * o_raw.h / 2, vv * o_raw.w, uu * o_raw.h);
+            } else o_raw;
+            width = o.w + (target_w - o.w) * k;
+            height = o.h + (target_h - o.h) * k;
+            x = o.x + o.w / 2 + (cx + pan_x - (o.x + o.w / 2)) * k;
+            y = o.y + o.h / 2 + (cy + pan_y - (o.y + o.h / 2)) * k;
             const origin_radius = if (closing) lb.closing_origin_radius else lb.origin_radius;
-            radius = origin_radius + (6 - origin_radius) * k;
+            radius = if (is_extreme) 6 * k else origin_radius + (6 - origin_radius) * k;
+            if (!is_extreme and rotation == 0) {
+                // Compute distortion-free cover UV for the intermediate box so square/cropped
+                // thumbnails smoothly un-crop on open and re-crop on close without jumping.
+                const cur_ratio = width / @max(0.001, height);
+                const u_span = @min(@as(f32, 1), cur_ratio / native);
+                const v_span = @min(@as(f32, 1), native / cur_ratio);
+                uv = .{ (1 - u_span) / 2, (1 - v_span) / 2, (1 + u_span) / 2, (1 + v_span) / 2 };
+            }
         }
         if (!rm) x += (1 - slide) * 32 * lb.gallery_slide_dir;
-        const width = fit_w * zoom * sc;
-        const height = fit_h * zoom * sc;
         const frame = rect(x - width / 2, y - height / 2, width, height);
         const dw = if (swapped) height else width;
         const dh = if (swapped) width else height;
         const dest = rect(x - dw / 2, y - dh / 2, dw, dh);
-        try c.region(image_id, frame.intersect(viewport), false, if (lb.drag_at == null) .grab else .grabbing);
+        if (!closing_done) {
+            try c.region(image_id, frame.intersect(viewport), false, if (lb.drag_at == null) .grab else .grabbing);
+        }
         const q = c.pixels(frame);
-        try c.scene.shadow(.{ q[0], q[1] + 14 * c.scale, q[2], q[3] }, radius * c.scale, .{ 0, 0, 0, 0.48 * k }, 22 * c.scale, q, false);
-        try c.scene.image(c.pixels(dest), radius * c.scale, img.handle, .{ 0, 0, 1, 1 }, img.handle);
+        if (k > 0.001) {
+            try c.scene.shadow(.{ q[0], q[1] + 14 * c.scale, q[2], q[3] }, radius * c.scale, .{ 0, 0, 0, 0.48 * k }, 22 * c.scale, q, false);
+        }
+        if (contain_bg_rect) |bg_r| {
+            const bg_alpha = (1 - k);
+            if (bg_alpha > 0.001) {
+                const origin_radius = if (closing) lb.closing_origin_radius else lb.origin_radius;
+                try c.box(bg_r, origin_radius, b.ui.theme.withAlpha(c.palette.surface_raised, c.palette.surface_raised[3] * bg_alpha));
+            }
+        } else if (hero and k < 0.999) {
+            // Preserve the thumbnail's `surface_raised` backing for transparent PNGs as `k -> 0`.
+            try c.box(frame, radius, b.ui.theme.withAlpha(c.palette.surface_raised, c.palette.surface_raised[3] * (1 - k)));
+        }
+        try c.scene.image(c.pixels(dest), radius * c.scale, img.handle, uv, img.handle);
         if (rotation != 0) {
             const angle = b.num(rotation) * (std.math.pi / 2.0);
             const cs = @cos(angle);
@@ -1141,16 +1203,32 @@ pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: 
             const py = y * c.scale;
             c.scene.transformLast(.{ cs, -sn, px - cs * px + sn * py }, .{ sn, cs, py - sn * px - cs * py });
         }
-        try c.border(frame, radius, .{ 0, 0, 0, 0 }, .{ 1, 1, 1, 0.12 * k }, 1);
+        const rim: b.w.Color = if (hero)
+            b.ui.theme.mix(c.palette.border_subtle, .{ 1, 1, 1, 0.12 }, k)
+        else
+            .{ 1, 1, 1, 0.12 * k };
+        if (contain_bg_rect) |bg_r| {
+            const origin_radius = if (closing) lb.closing_origin_radius else lb.origin_radius;
+            if (1 - k > 0.001) try c.border(bg_r, origin_radius, .{ 0, 0, 0, 0 }, b.ui.theme.withAlpha(c.palette.border_subtle, c.palette.border_subtle[3] * (1 - k)), 1);
+            if (k > 0.001) try c.border(frame, radius, .{ 0, 0, 0, 0 }, .{ 1, 1, 1, 0.12 * k }, 1);
+        } else {
+            try c.border(frame, radius, .{ 0, 0, 0, 0 }, rim, 1);
+        }
     } else try c.icon(.image_off, rect(cx - 18, cy - 18, 36, 36), .{ 1, 1, 1, 0.8 });
     if (!closing) {
         lb.pan_x = pan_x;
         lb.pan_y = pan_y;
     }
     c.scene.applyPoseAndOpacity(first, clips, 0, 0, 1, 1, 0, 0, alpha);
-    const chrome_first = c.scene.items.items.len;
-    try paintChrome(c, lb, viewport, image, path, title, viewport.y + viewport.h / 2);
-    c.scene.applyPoseAndOpacity(chrome_first, c.scene.clips.items.len, 0, 0, 1, 1, 0, 0, chrome);
+    if (!closing_done) {
+        const chrome_first = c.scene.items.items.len;
+        try paintChrome(c, lb, viewport, image, path, title, viewport.y + viewport.h / 2);
+        c.scene.applyPoseAndOpacity(chrome_first, c.scene.clips.items.len, 0, 0, 1, 1, 0, 0, chrome);
+    }
+    if (closing_done) {
+        lb.clearContent();
+        c.requestFrame();
+    }
 }
 
 test "lightbox durations follow activation source and remaining travel" {

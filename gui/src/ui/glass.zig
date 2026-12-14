@@ -83,6 +83,42 @@ pub fn paintBackdropAtmosphere(c: *C, r: Rect, radius: f32, over_wallpaper: bool
             try s.glow(0.10, 0.03, 0.56, 480, alpha(white, 0.52), 0.74);
             try s.glow(0.88, 0.90, 0.50, 420, ink(0xe8eef5, 0.36), 0.72);
         },
+        .velvet_eclipse => if (dark) {
+            try s.glow(0.06, 0.94, 0.58, 480, ink(0xcfa06a, 0.34 * boost), 0.72);
+            try s.wash(0.46, 0.98, 0.62, 520, &.{ stop(0, ink(0x9a2e4b, 0.40 * boost)), stop(0.50, ink(0x6e2342, 0.20 * boost)), stop(0.82, ink(0x9a2e4b, 0)) });
+            try s.glow(0.94, 0.80, 0.52, 440, ink(0x3e254d, 0.42 * boost), 0.74);
+        } else {
+            try s.glow(0.08, 0.92, 0.56, 460, ink(0xe7c196, 0.42 * boost), 0.72);
+            try s.glow(0.50, 0.96, 0.58, 480, ink(0xdca0b2, 0.34 * boost), 0.72);
+            try s.glow(0.92, 0.78, 0.48, 400, ink(0xc5b0d4, 0.32 * boost), 0.72);
+        },
+        .glacier_violet => if (dark) {
+            try s.glow(0.04, 0.95, 0.56, 480, ink(0xdde4f4, 0.28 * boost), 0.70);
+            try s.wash(0.46, 0.90, 0.62, 520, &.{ stop(0, ink(0x7c6eb8, 0.36 * boost)), stop(0.48, ink(0x524c8c, 0.18 * boost)), stop(0.82, ink(0x7c6eb8, 0)) });
+            try s.glow(0.94, 0.82, 0.54, 460, ink(0x2a436e, 0.44 * boost), 0.74);
+        } else {
+            try s.glow(0.06, 0.94, 0.54, 460, alpha(white, 0.65 * boost), 0.70);
+            try s.glow(0.48, 0.90, 0.58, 480, ink(0xc0b6ea, 0.38 * boost), 0.72);
+            try s.glow(0.94, 0.82, 0.50, 420, ink(0x9fb8df, 0.36 * boost), 0.72);
+        },
+        .wonder_horizon => if (dark) {
+            try s.glow(0.04, 0.92, 0.56, 480, ink(0xd7b7a6, 0.32 * boost), 0.72);
+            try s.wash(0.46, 0.96, 0.64, 540, &.{ stop(0, ink(0xc64a9e, 0.38 * boost)), stop(0.48, ink(0x883572, 0.18 * boost)), stop(0.82, ink(0xc64a9e, 0)) });
+            try s.glow(0.94, 0.80, 0.54, 460, ink(0x4f6a7e, 0.38 * boost), 0.74);
+        } else {
+            try s.glow(0.06, 0.90, 0.54, 460, ink(0xeed0c1, 0.44 * boost), 0.72);
+            try s.glow(0.48, 0.96, 0.58, 480, ink(0xe4a2cf, 0.36 * boost), 0.72);
+            try s.glow(0.94, 0.82, 0.50, 420, ink(0xb1c7d7, 0.36 * boost), 0.72);
+        },
+        .aurora_slate => if (dark) {
+            try s.glow(0.04, 0.95, 0.56, 480, ink(0xbbe9f4, 0.30 * boost), 0.70);
+            try s.wash(0.46, 0.92, 0.62, 520, &.{ stop(0, ink(0x2b8b84, 0.38 * boost)), stop(0.48, ink(0x1e5c62, 0.19 * boost)), stop(0.82, ink(0x2b8b84, 0)) });
+            try s.glow(0.94, 0.78, 0.54, 460, ink(0x243d78, 0.44 * boost), 0.74);
+        } else {
+            try s.glow(0.06, 0.94, 0.56, 460, ink(0xbbe9f4, 0.48 * boost), 0.72);
+            try s.glow(0.48, 0.90, 0.56, 460, ink(0x8cd3ce, 0.34 * boost), 0.72);
+            try s.glow(0.94, 0.80, 0.50, 420, ink(0x9ab4de, 0.34 * boost), 0.72);
+        },
     }
 }
 
@@ -94,6 +130,10 @@ pub fn paintThemeBackdrop(c: *C, r: Rect, radius: f32) !void {
         .spring_missive => try s.base(145, if (dark) 0x111525 else 0xf5f3ec, if (dark) 0x171e35 else 0xefece4),
         .nebula => try s.base(135, if (dark) 0x120e2a else 0xf7f4ff, if (dark) 0x0b1528 else 0xeef5fb),
         .graphite => try s.base(138, if (dark) 0x16181d else 0xe9ecf0, if (dark) 0x0d0f13 else 0xdfe3ea),
+        .velvet_eclipse => try s.base(175, if (dark) 0x0a070a else 0xfbf6f3, if (dark) 0x1a0e1a else 0xf1e6eb),
+        .glacier_violet => try s.base(175, if (dark) 0x080912 else 0xf4f6fc, if (dark) 0x12192e else 0xe7edf8),
+        .wonder_horizon => try s.base(175, if (dark) 0x0d0614 else 0xfbf4f7, if (dark) 0x1c1026 else 0xedf1f7),
+        .aurora_slate => try s.base(175, if (dark) 0x060b10 else 0xf2f8fa, if (dark) 0x0e1c29 else 0xe7eff8),
     }
     try paintBackdropAtmosphere(c, r, radius, false);
 }
@@ -243,6 +283,10 @@ pub fn paintFloatingDockTopCatchlight(c: *C, r: Rect, _: f32, alpha_val: f32) !v
     const left_col, const right_col, const a1, const a2 = switch (p.preset) {
         .spring_missive => .{ hex(0x248f83), hex(0xcbb27d), (if (p.dark) @as(f32, 0.24) else 0.32) * op, (if (p.dark) @as(f32, 0.28) else 0.42) * op },
         .nebula => .{ p.send_grad[0], p.send_grad[1], (if (p.dark) @as(f32, 0.28) else 0.22) * op, (if (p.dark) @as(f32, 0.28) else 0.22) * op },
+        .velvet_eclipse => .{ hex(0xcfa06a), hex(0x9a2e4b), (if (p.dark) @as(f32, 0.28) else 0.24) * op, (if (p.dark) @as(f32, 0.28) else 0.24) * op },
+        .glacier_violet => .{ hex(0xdde4f4), hex(0x7c6eb8), (if (p.dark) @as(f32, 0.26) else 0.22) * op, (if (p.dark) @as(f32, 0.28) else 0.24) * op },
+        .wonder_horizon => .{ hex(0xd7b7a6), hex(0xc64a9e), (if (p.dark) @as(f32, 0.28) else 0.24) * op, (if (p.dark) @as(f32, 0.28) else 0.24) * op },
+        .aurora_slate => .{ hex(0xbbe9f4), hex(0x2b8b84), (if (p.dark) @as(f32, 0.26) else 0.24) * op, (if (p.dark) @as(f32, 0.28) else 0.24) * op },
         .graphite => unreachable,
     };
     const c1 = scaleGlassSheen(alpha(left_col, a1), p.glass_level);
@@ -295,11 +339,16 @@ fn islandTint(p: Palette, kind: IslandKind) IslandTint {
         .spring_missive => if (d) .{ p.toolbar, hex(0x141a2c), hex(0x171e32), hex(0x161c2e) } else .{ hex(0xf6f4ec), hex(0xf3f1e8), hex(0xfcfbf8), hex(0xfbf9f4) },
         .nebula => if (d) .{ hex(0x161230), hex(0x15112e), hex(0x120f28), hex(0x181434) } else .{ hex(0xf3f0fc), hex(0xf1eefb), white, hex(0xf7f5fd) },
         .graphite => .{ p.toolbar, p.sidebar, p.canvas, p.canvas },
+        .velvet_eclipse => if (d) .{ hex(0x150d16), hex(0x140c15), hex(0x120b14), hex(0x170f19) } else .{ hex(0xfaf3f0), hex(0xf8f0ee), hex(0xfdf9f7), hex(0xfbf5f3) },
+        .glacier_violet => if (d) .{ hex(0x111424), hex(0x101322), hex(0x0f1221), hex(0x131728) } else .{ hex(0xf3f5fc), hex(0xf0f3fb), hex(0xfafbff), hex(0xf5f7fd) },
+        .wonder_horizon => if (d) .{ hex(0x180e22), hex(0x160d20), hex(0x140b1d), hex(0x1a1025) } else .{ hex(0xfaf2f6), hex(0xf7eff4), hex(0xfdf9fb), hex(0xf9f3f7) },
+        .aurora_slate => if (d) .{ hex(0x0d1620), hex(0x0c141d), hex(0x0b131c), hex(0x0f1924) } else .{ hex(0xf0f7f9), hex(0xedf5f8), hex(0xf8fcfd), hex(0xf2f8fa) },
     };
     const opacities: [4]f32 = switch (p.preset) {
         .spring_missive => if (d) .{ 0.76, 0.76, 0.82, 0.80 } else .{ 0.74, 0.74, 0.80, 0.78 },
         .nebula => if (d) .{ 0.72, 0.74, 0.80, 0.78 } else .{ 0.70, 0.70, 0.78, 0.74 },
         .graphite => if (d) .{ 0.76, 0.76, 0.80, 0.80 } else .{ 0.74, 0.72, 0.76, 0.76 },
+        .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => if (d) .{ 0.72, 0.74, 0.79, 0.77 } else .{ 0.72, 0.72, 0.78, 0.76 },
     };
     return .{ .rgb = colors[@backingInt(kind)], .opacity = opacities[@backingInt(kind)] };
 }
@@ -340,6 +389,10 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
         .spring_missive => if (p.dark) ink(0, if (stage) 0.44 else 0.42) else ink(0x242a35, if (stage) 0.085 else 0.08),
         .graphite => if (p.dark) ink(0, if (stage) 0.42 else 0.40) else ink(0x121822, if (stage) 0.09 else 0.085),
         .nebula => if (p.dark) ink(0, if (stage) 0.46 else 0.44) else ink(0x442c98, if (stage) 0.09 else 0.085),
+        .velvet_eclipse => if (p.dark) ink(0, if (stage) 0.48 else 0.46) else ink(0x3e254d, if (stage) 0.09 else 0.085),
+        .glacier_violet => if (p.dark) ink(0, if (stage) 0.46 else 0.44) else ink(0x2a436e, if (stage) 0.09 else 0.085),
+        .wonder_horizon => if (p.dark) ink(0, if (stage) 0.48 else 0.46) else ink(0x6e3262, if (stage) 0.09 else 0.085),
+        .aurora_slate => if (p.dark) ink(0, if (stage) 0.46 else 0.44) else ink(0x18384e, if (stage) 0.09 else 0.085),
     };
     const sh_y: f32 = if (toolbar) 2 else if (right_is) 6 else 4;
     const sh_blur: f32 = if (toolbar) 10 else if (right_is) 22 else 18;
@@ -379,6 +432,34 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
                 try s.glow(0.08, 0.04, 0.38, 320, ink(0xc4b5fd, 0.13), 0.70);
             },
             .graphite => try s.glow(0.08, 0.04, if (p.dark) 0.48 else 0.52, if (p.dark) 360 else 400, alpha(white, if (p.dark) 0.032 else 0.22), 0.74),
+            .velvet_eclipse => if (p.dark) {
+                try s.glow(0.08, 0.94, 0.46, 360, ink(0xcfa06a, 0.12), 0.70);
+                try s.glow(0.88, 0.90, 0.44, 340, ink(0x9a2e4b, 0.13), 0.72);
+            } else {
+                try s.glow(0.08, 0.94, 0.46, 380, ink(0xe7c196, 0.15), 0.72);
+                try s.glow(0.90, 0.90, 0.44, 360, ink(0xdca0b2, 0.12), 0.72);
+            },
+            .glacier_violet => if (p.dark) {
+                try s.glow(0.08, 0.94, 0.46, 360, ink(0xdde4f4, 0.10), 0.70);
+                try s.glow(0.88, 0.90, 0.44, 340, ink(0x7c6eb8, 0.12), 0.72);
+            } else {
+                try s.glow(0.08, 0.94, 0.46, 380, ink(0xc0b6ea, 0.14), 0.72);
+                try s.glow(0.90, 0.90, 0.44, 360, ink(0x9fb8df, 0.13), 0.72);
+            },
+            .wonder_horizon => if (p.dark) {
+                try s.glow(0.08, 0.94, 0.46, 360, ink(0xd7b7a6, 0.11), 0.70);
+                try s.glow(0.88, 0.90, 0.44, 340, ink(0xc64a9e, 0.13), 0.72);
+            } else {
+                try s.glow(0.08, 0.94, 0.46, 380, ink(0xeed0c1, 0.15), 0.72);
+                try s.glow(0.90, 0.90, 0.44, 360, ink(0xe4a2cf, 0.13), 0.72);
+            },
+            .aurora_slate => if (p.dark) {
+                try s.glow(0.08, 0.94, 0.46, 360, ink(0xbbe9f4, 0.11), 0.70);
+                try s.glow(0.88, 0.90, 0.44, 340, ink(0x2b8b84, 0.13), 0.72);
+            } else {
+                try s.glow(0.08, 0.94, 0.46, 380, ink(0xbbe9f4, 0.16), 0.72);
+                try s.glow(0.90, 0.90, 0.44, 360, ink(0x8cd3ce, 0.13), 0.72);
+            },
         }
     } else if (right_is) {
         // MyGo `drawRightIslandAmbientAura`: 3-stop directional workspace glass aura
@@ -402,6 +483,42 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
                 try s.glow(0.34, 0.88, 0.48, 260, ink(0xf472b6, 0.10), 0.72);
             },
             .graphite => try s.glow(0.16, 0.14, 0.50, 260, alpha(white, if (p.dark) 0.036 else 0.24), 0.72),
+            .velvet_eclipse => if (p.dark) {
+                try s.glow(0.16, 0.86, 0.52, 260, ink(0xcfa06a, 0.16), 0.72);
+                try s.glow(0.84, 0.46, 0.48, 240, ink(0x9a2e4b, 0.16), 0.72);
+                try s.glow(0.34, 0.16, 0.48, 240, ink(0x3e254d, 0.14), 0.72);
+            } else {
+                try s.glow(0.16, 0.86, 0.54, 280, ink(0xe7c196, 0.16), 0.72);
+                try s.glow(0.84, 0.46, 0.48, 260, ink(0xdca0b2, 0.14), 0.72);
+                try s.glow(0.34, 0.16, 0.48, 260, ink(0xc5b0d4, 0.11), 0.72);
+            },
+            .glacier_violet => if (p.dark) {
+                try s.glow(0.16, 0.86, 0.52, 260, ink(0xdde4f4, 0.12), 0.72);
+                try s.glow(0.84, 0.46, 0.48, 240, ink(0x7c6eb8, 0.16), 0.72);
+                try s.glow(0.34, 0.16, 0.48, 240, ink(0x2a436e, 0.15), 0.72);
+            } else {
+                try s.glow(0.16, 0.86, 0.54, 280, ink(0xc0b6ea, 0.15), 0.72);
+                try s.glow(0.84, 0.46, 0.48, 260, ink(0x9fb8df, 0.14), 0.72);
+                try s.glow(0.34, 0.16, 0.48, 260, alpha(white, 0.22), 0.72);
+            },
+            .wonder_horizon => if (p.dark) {
+                try s.glow(0.16, 0.86, 0.52, 260, ink(0xd7b7a6, 0.15), 0.72);
+                try s.glow(0.84, 0.46, 0.48, 240, ink(0xc64a9e, 0.17), 0.72);
+                try s.glow(0.34, 0.16, 0.48, 240, ink(0x4f6a7e, 0.14), 0.72);
+            } else {
+                try s.glow(0.16, 0.86, 0.54, 280, ink(0xeed0c1, 0.16), 0.72);
+                try s.glow(0.84, 0.46, 0.48, 260, ink(0xe4a2cf, 0.15), 0.72);
+                try s.glow(0.34, 0.16, 0.48, 260, ink(0xb1c7d7, 0.13), 0.72);
+            },
+            .aurora_slate => if (p.dark) {
+                try s.glow(0.16, 0.86, 0.52, 260, ink(0xbbe9f4, 0.14), 0.72);
+                try s.glow(0.84, 0.46, 0.48, 240, ink(0x2b8b84, 0.17), 0.72);
+                try s.glow(0.34, 0.16, 0.48, 240, ink(0x243d78, 0.15), 0.72);
+            } else {
+                try s.glow(0.16, 0.86, 0.54, 280, ink(0xbbe9f4, 0.18), 0.72);
+                try s.glow(0.84, 0.46, 0.48, 260, ink(0x8cd3ce, 0.14), 0.72);
+                try s.glow(0.34, 0.16, 0.48, 260, ink(0x9ab4de, 0.13), 0.72);
+            },
         }
     }
     try c.border(r, radius, clear, islandBorder(p, kind), 1);
@@ -420,6 +537,10 @@ pub fn floatingDockGlassTint(p: Palette, elevated: bool) Color {
         .spring_missive => if (p.dark) (if (elevated) ink(0x1c233a, 0.30) else ink(0x181e32, 0.22)) else alpha(white, if (elevated) 0.26 else 0.16),
         .nebula => if (p.dark) (if (elevated) ink(0x181238, 0.28) else ink(0x161132, 0.20)) else if (elevated) ink(0xf6f5fc, 0.26) else ink(0xf4f3fa, 0.16),
         .graphite => if (p.dark) (if (elevated) ink(0x22252c, 0.48) else ink(0x1c1f25, 0.36)) else alpha(white, if (elevated) 0.58 else 0.44),
+        .velvet_eclipse => if (p.dark) (if (elevated) ink(0x1b111e, 0.32) else ink(0x160d18, 0.24)) else if (elevated) ink(0xfbf5f3, 0.28) else ink(0xf9f1ef, 0.18),
+        .glacier_violet => if (p.dark) (if (elevated) ink(0x151a30, 0.32) else ink(0x111528, 0.24)) else if (elevated) ink(0xf5f7fd, 0.28) else ink(0xf2f4fc, 0.18),
+        .wonder_horizon => if (p.dark) (if (elevated) ink(0x1e122a, 0.32) else ink(0x180e22, 0.24)) else if (elevated) ink(0xfbf4f8, 0.28) else ink(0xf8f0f5, 0.18),
+        .aurora_slate => if (p.dark) (if (elevated) ink(0x111d2a, 0.32) else ink(0x0d1722, 0.24)) else if (elevated) ink(0xf2f9fb, 0.28) else ink(0xeef6f9, 0.18),
     };
 }
 pub fn floatingDockGlassBorder(p: Palette) Color {
@@ -429,6 +550,10 @@ pub fn floatingDockGlassBorder(p: Palette) Color {
         .spring_missive => 0x243034,
         .nebula => 0x221a52,
         .graphite => 0x181e2a,
+        .velvet_eclipse => 0x3e254d,
+        .glacier_violet => 0x2a436e,
+        .wonder_horizon => 0x4f6a7e,
+        .aurora_slate => 0x243d78,
     }, 0.11);
 }
 pub fn floatingDockGlassShadow(p: Palette) Color {
@@ -437,6 +562,10 @@ pub fn floatingDockGlassShadow(p: Palette) Color {
         .spring_missive => 0x142c2c,
         .nebula => 0x1e164a,
         .graphite => 0x121822,
+        .velvet_eclipse => 0x3e1e36,
+        .glacier_violet => 0x22325c,
+        .wonder_horizon => 0x482446,
+        .aurora_slate => 0x16324a,
     }, 0.11);
 }
 pub fn paintFloatingGlass(c: *C, r: Rect, radius: f32, elevated: bool) !void {
@@ -547,6 +676,22 @@ pub fn choiceTrackColors(p: Palette) ChoiceTrack {
             .bg = ink(0x161a22, 0.072),
             .rim = alpha(white, 0.50),
         },
+        .velvet_eclipse => .{
+            .bg = ink(0x3e254d, 0.08),
+            .rim = alpha(white, 0.62),
+        },
+        .glacier_violet => .{
+            .bg = ink(0x2a436e, 0.08),
+            .rim = alpha(white, 0.64),
+        },
+        .wonder_horizon => .{
+            .bg = ink(0x523050, 0.08),
+            .rim = alpha(white, 0.62),
+        },
+        .aurora_slate => .{
+            .bg = ink(0x1c4252, 0.08),
+            .rim = alpha(white, 0.64),
+        },
     };
 }
 
@@ -562,6 +707,10 @@ pub fn paintLiquidActivePill(c: *C, r: Rect, radius: f32, alpha_value: f32) !voi
             .spring_missive => ink(0x25a999, 0.34),
             .nebula => ink(0x7c3aed, 0.30),
             .graphite => hex(0xb8bdc6),
+            .velvet_eclipse => ink(0x9a2e4b, 0.32),
+            .glacier_violet => ink(0x7c6eb8, 0.32),
+            .wonder_horizon => ink(0xc64a9e, 0.30),
+            .aurora_slate => ink(0x2b8b84, 0.32),
         };
         return c.border(r, rad, fade(bg, op), fade(rim, op), 1);
     }
@@ -569,6 +718,10 @@ pub fn paintLiquidActivePill(c: *C, r: Rect, radius: f32, alpha_value: f32) !voi
         .spring_missive => if (p.dark) .{ ink(0x38b2a4, 0.20 * op), ink(0x4ac2b2, 0.12 * op), ink(0xcbb27d, 0.14 * op), ink(0xdaf6f0, 0.24 * op) } else .{ alpha(white, 0.74 * op), ink(0xe0f6f0, 0.68 * op), ink(0xfefbf3, 0.84 * op), alpha(white, 0.92 * op) },
         .nebula => if (p.dark) .{ ink(0x8b5cf6, 0.24 * op), ink(0x38bdf8, 0.13 * op), ink(0xba9cff, 0.18 * op), ink(0xe8e2ff, 0.24 * op) } else .{ alpha(white, 0.74 * op), ink(0xeee7ff, 0.66 * op), ink(0xe8f8ff, 0.80 * op), alpha(white, 0.92 * op) },
         .graphite => if (p.dark) .{ alpha(white, 0.13 * op), ink(0xcee0e0, 0.095 * op), ink(0xf4f8fc, 0.15 * op), alpha(white, 0.22 * op) } else .{ alpha(white, 0.90 * op), ink(0xf4f8fa, 0.84 * op), alpha(white, 0.96 * op), ink(0x161a22, 0.075 * op) },
+        .velvet_eclipse => if (p.dark) .{ ink(0xcfa06a, 0.22 * op), ink(0x9a2e4b, 0.18 * op), ink(0x5c3670, 0.16 * op), ink(0xf2dcc2, 0.24 * op) } else .{ alpha(white, 0.76 * op), ink(0xf8e7eb, 0.68 * op), ink(0xfaf0e4, 0.82 * op), alpha(white, 0.92 * op) },
+        .glacier_violet => if (p.dark) .{ ink(0x7c6eb8, 0.24 * op), ink(0x3b5d96, 0.16 * op), ink(0xdde4f4, 0.14 * op), ink(0xdde4f4, 0.26 * op) } else .{ alpha(white, 0.76 * op), ink(0xebe8fa, 0.68 * op), ink(0xe7f0fc, 0.82 * op), alpha(white, 0.92 * op) },
+        .wonder_horizon => if (p.dark) .{ ink(0xc64a9e, 0.23 * op), ink(0xd7b7a6, 0.15 * op), ink(0x4f6a7e, 0.16 * op), ink(0xf4dceb, 0.24 * op) } else .{ alpha(white, 0.76 * op), ink(0xf8e6f2, 0.68 * op), ink(0xf7ece6, 0.82 * op), alpha(white, 0.92 * op) },
+        .aurora_slate => if (p.dark) .{ ink(0x2b8b84, 0.24 * op), ink(0xbbe9f4, 0.14 * op), ink(0x243d78, 0.18 * op), ink(0xc9f0f8, 0.25 * op) } else .{ alpha(white, 0.76 * op), ink(0xe2f5f4, 0.68 * op), ink(0xe6f2fc, 0.82 * op), alpha(white, 0.92 * op) },
     };
     if (p.dark) {
         try shadow(c, r, rad, 5, 16, ink(0, 0.42 * op));
@@ -579,11 +732,16 @@ pub fn paintLiquidActivePill(c: *C, r: Rect, radius: f32, alpha_value: f32) !voi
             .spring_missive => 0x163e3a,
             .nebula => 0x382680,
             .graphite => 0x121822,
+            .velvet_eclipse => 0x4e1c36,
+            .glacier_violet => 0x2a3c6e,
+            .wonder_horizon => 0x5c2450,
+            .aurora_slate => 0x18424c,
         };
         const lift: f32 = switch (p.preset) {
             .spring_missive => 0.105,
             .nebula => 0.11,
             .graphite => 0.095,
+            .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => 0.105,
         };
         try shadow(c, r, rad, 5, 16, ink(rgb, lift * op));
         try shadow(c, r, rad, 1, 3, ink(rgb, 0.05 * op));

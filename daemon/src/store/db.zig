@@ -571,6 +571,73 @@ pub const Store = struct {
         self.cache.runs.invalidate(self.allocator);
     }
 
+    /// Atomically reassign `ordinal` slots for queued runs on `thread_id` according to
+    /// `ordered_ids` (index 0 = highest priority / executes next). Any currently queued
+    /// run not listed in `ordered_ids` (e.g. a concurrent enqueue) is preserved at the tail.
+    pub fn reorderQueuedRuns(self: *Store, a: std.mem.Allocator, thread_id: []const u8, ordered_ids: []const []const u8) !usize {
+        const Row = struct { id: []u8, ordinal: i64 };
+        var current: std.ArrayList(Row) = .empty;
+        defer {
+            for (current.items) |row| a.free(row.id);
+            current.deinit(a);
+        }
+
+        const sel = "SELECT id, ordinal FROM runs WHERE thread_id=? AND state='queued' ORDER BY ordinal ASC, rowid ASC";
+        var sstmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sel.ptr, @intCast(sel.len), &sstmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(sstmt.?);
+        try sqlite.bindText(sstmt.?, 1, thread_id);
+        while (sqlite.sqlite3_step(sstmt.?) == sqlite.ROW) {
+            const raw_id = sqlite.columnSlice(sstmt.?, 0);
+            const ord = sqlite.sqlite3_column_int64(sstmt.?, 1);
+            try current.append(a, .{ .id = try a.dupe(u8, raw_id), .ordinal = ord });
+        }
+        if (current.items.len <= 1) return current.items.len;
+
+        var final_ids: std.ArrayList([]const u8) = .empty;
+        defer final_ids.deinit(a);
+        const used = try a.alloc(bool, current.items.len);
+        defer a.free(used);
+        @memset(used, false);
+
+        for (ordered_ids) |req_id| {
+            for (current.items, 0..) |row, idx| {
+                if (!used[idx] and std.mem.eql(u8, row.id, req_id)) {
+                    used[idx] = true;
+                    try final_ids.append(a, row.id);
+                    break;
+                }
+            }
+        }
+        for (current.items, 0..) |row, idx| {
+            if (!used[idx]) try final_ids.append(a, row.id);
+        }
+
+        // Reuse the existing sorted ordinal values (ensuring strict monotonicity) so
+        // queued runs stay ordered relative to non-queued history runs.
+        const ordinals = try a.alloc(i64, final_ids.items.len);
+        defer a.free(ordinals);
+        for (current.items, 0..) |row, i| {
+            ordinals[i] = if (i > 0 and row.ordinal <= ordinals[i - 1]) ordinals[i - 1] + 1 else row.ordinal;
+        }
+
+        const upd = "UPDATE runs SET ordinal=? WHERE id=? AND thread_id=? AND state='queued'";
+        var ustmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, upd.ptr, @intCast(upd.len), &ustmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(ustmt.?);
+
+        for (final_ids.items, ordinals) |id, ord| {
+            _ = sqlite.sqlite3_reset(ustmt.?);
+            _ = sqlite.sqlite3_clear_bindings(ustmt.?);
+            _ = sqlite.sqlite3_bind_int64(ustmt.?, 1, ord);
+            try sqlite.bindText(ustmt.?, 2, id);
+            try sqlite.bindText(ustmt.?, 3, thread_id);
+            if (sqlite.sqlite3_step(ustmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        }
+        self.cache.runs.invalidate(self.allocator);
+        return final_ids.items.len;
+    }
+
     /// Reconcile any active runs left behind by a previously crashed daemon so threads do not stay locked.
     pub fn reconcileOrphanedRunsOnStartup(self: *Store) void {
         const sql = "SELECT id, data FROM runs WHERE state IN ('dispatching','running','cancelling')";

@@ -332,6 +332,10 @@ fn sidebarSectionDividerColor(p: b.ui.theme.Palette) w.Color {
         .graphite => b.ui.theme.rgba(22, 26, 34, 0.15),
         .spring_missive => b.ui.theme.rgba(42, 46, 54, 0.16),
         .nebula => b.ui.theme.rgba(34, 26, 82, 0.15),
+        .velvet_eclipse => b.ui.theme.rgba(62, 37, 77, 0.16),
+        .glacier_violet => b.ui.theme.rgba(42, 67, 110, 0.16),
+        .wonder_horizon => b.ui.theme.rgba(79, 54, 92, 0.16),
+        .aurora_slate => b.ui.theme.rgba(28, 58, 78, 0.16),
     };
 }
 
@@ -351,7 +355,7 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
     const arc_col: w.Color = switch (p.preset) {
         .graphite => b.ui.theme.withAlpha(p.text, 0.78),
         .nebula => if (p.dark) b.ui.theme.hex(0xA78BFA) else p.primary,
-        .spring_missive => p.run_accent,
+        .spring_missive, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => p.run_accent,
     };
     const track_alpha: f32 = if (p.dark) 0.24 else 0.18;
     const stroke: f32 = 1.6;
@@ -1157,7 +1161,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
                 else switch (c.palette.preset) {
                     .graphite => c.palette.text_muted,
                     .nebula => if (c.palette.dark) b.ui.theme.hex(0xC4B5FD) else b.ui.theme.withAlpha(c.palette.primary, 0.90),
-                    .spring_missive => b.ui.theme.withAlpha(c.palette.run_accent, 0.88),
+                    .spring_missive, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => b.ui.theme.withAlpha(c.palette.run_accent, 0.88),
                 };
                 try trail_layout.emitGlyphs(c.scene, (tile.right() - 6) * c.scale - trail_layout.metrics.width, (tile.y + tile.h / 2) * c.scale - trail_layout.line_height / 2, trail_color);
             } else if (s.seen.get(key) != hash(t.LastActiveAt)) {
@@ -1590,7 +1594,15 @@ fn themeButton(f: *b.Frame, slot: b.R) !void {
     if (v.clicked)
         try f.emit(.{ .toggle_theme_dark = .{ .x = slot.x + slot.w / 2, .y = slot.y + slot.h / 2 } });
     if (c.contextClick(key) != null) f.s.side.presets_open = true;
-    const preset = try w.contextMenu(c, b.id("presets"), slot, &.{ "FireFly", "Nebula Glass", "Graphite" }, @backingInt(c.palette.preset), &f.s.side.presets_open);
+    const preset = try w.contextMenu(c, b.id("presets"), slot, &.{
+        "FireFly",
+        "Nebula Glass",
+        "Graphite",
+        "Velvet Eclipse",
+        "Glacier Violet",
+        "Wonder Horizon",
+        "Aurora Slate",
+    }, @backingInt(c.palette.preset), &f.s.side.presets_open);
     if (preset.changed) try f.emit(.{ .switch_theme_preset = @fromBackingInt(@intCast(preset.index)) });
 }
 
@@ -1771,7 +1783,7 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
         const dot_col: w.Color = switch (c.palette.preset) {
             .graphite => b.ui.theme.withAlpha(c.palette.text, 0.75),
             .nebula => c.palette.primary,
-            .spring_missive => c.palette.run_accent,
+            .spring_missive, .velvet_eclipse, .glacier_violet, .wonder_horizon, .aurora_slate => c.palette.run_accent,
         };
         try c.box(rect(cnt_x, bar.y + 9, 6, 6), 3, dot_col);
         cnt_x += 12;

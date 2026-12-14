@@ -1494,7 +1494,11 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
         const hit = try c.control(img.key, img.box, true);
         if (c.contextClick(img.key) != null) f.context_link = b.fallback(img.link, img.url);
         if (img.texture) |tex| {
-            if (f.s.lightbox.open and f.s.lightbox.origin_key == img.key) f.s.lightbox.origin_rect = img.box;
+            if (f.s.lightbox.open and f.s.lightbox.origin_key == img.key) {
+                f.s.lightbox.origin_rect = img.box;
+            } else if (f.s.lightbox.closing_active and f.s.lightbox.closing_origin_key == img.key and f.s.lightbox.closing_origin_rect != null) {
+                f.s.lightbox.closing_origin_rect = img.box;
+            }
             if (img.link.len == 0) {
                 if (hit.clicked) clicked = gallery.items.len;
                 try gallery.append(c.temp(), .{ .path = img.path, .title = img.alt, .tile = img.box, .key = img.key, .size = 0, .radius = img.radius });

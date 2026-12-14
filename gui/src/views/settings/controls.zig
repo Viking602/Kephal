@@ -462,6 +462,10 @@ fn scrollbarThumbColor(pal: ui.theme.Palette, state: f32) w.Color {
         .spring_missive => .{ .r = 48, .g = 43, .b = 36, .rest = 0.20, .hover = 0.38, .active = 0.56 },
         .nebula => .{ .r = 34, .g = 28, .b = 66, .rest = 0.18, .hover = 0.36, .active = 0.54 },
         .graphite => .{ .r = 32, .g = 32, .b = 36, .rest = 0.22, .hover = 0.40, .active = 0.58 },
+        .velvet_eclipse => .{ .r = 62, .g = 37, .b = 64, .rest = 0.20, .hover = 0.38, .active = 0.56 },
+        .glacier_violet => .{ .r = 42, .g = 60, .b = 98, .rest = 0.19, .hover = 0.37, .active = 0.55 },
+        .wonder_horizon => .{ .r = 68, .g = 44, .b = 72, .rest = 0.19, .hover = 0.37, .active = 0.55 },
+        .aurora_slate => .{ .r = 28, .g = 56, .b = 74, .rest = 0.19, .hover = 0.37, .active = 0.55 },
     };
     const a = if (state <= 0.5)
         std.math.lerp(spec.rest, spec.hover, state * 2.0)
