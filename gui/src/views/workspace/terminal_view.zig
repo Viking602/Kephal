@@ -1798,6 +1798,9 @@ fn paintTerminal(c: *w.UiContext, r: w.Rect, s: *State, sink: Sink, on_glass: bo
             if (s.hasLayout()) {
                 try paintSplit(c, canvas, s, sink, font, metrics.ascent, cell_w, cell_h);
             } else {
+                // One pane is always the focused pane. A split that collapsed to
+                // this pane can leave the flag false from paintSplit.
+                s.pane_focused = true;
                 s.cell_width = cell_w;
                 s.cell_height = cell_h;
                 try fitPane(s, term, 0, sink);

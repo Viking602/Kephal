@@ -2076,3 +2076,30 @@ test "Issue #21: focused browser page reports IME target, forwards CJK preedit/c
     try strings("你好世界", (try f.last(.browser_key)).text());
     try expect(f.state.forwardNative(t.ctx, .{ .key_down = raw_key }));
 }
+
+test "terminal keeps the input method on after a split collapses to the root pane" {
+    const tf = try Fixture.init(.terminal);
+    defer tf.deinit();
+    const ts = &tf.state.terminal;
+    ts.open(testGhosttyLib()) catch |err| {
+        if (builtin.os.tag == .windows or err != error.LibraryNotFound) return err;
+        return error.SkipZigTest;
+    };
+    try ts.feed("one");
+    ts.root_pane = 1;
+    // Pane 2 is active, so paintSplit marks the root pane as not focused.
+    const split = try std.json.parseFromSlice(std.json.Value, a, "{\"layout\":{\"split\":1,\"ratio\":0.5,\"a\":{\"pane\":1},\"b\":{\"pane\":2}},\"active\":2,\"layout_rev\":1,\"panes\":[{\"id\":1},{\"id\":2}]}", .{});
+    defer split.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(split.value));
+    _ = try ts.ensurePaneView(2);
+    try tf.t.frame();
+    try expect(!ts.pane_focused);
+    // Pane 2 closes. One pane is left and it is the focused pane.
+    const single = try std.json.parseFromSlice(std.json.Value, a, "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":2,\"panes\":[{\"id\":1}]}", .{});
+    defer single.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(single.value));
+    try expect(tf.t.ctx.layout.setFocus(term.viewport_id));
+    try tf.t.frame();
+    try expect(ts.pane_focused);
+    try eq(term.viewport_id, (tf.t.ctx.ime_target orelse return error.TestExpectedImeTarget).id);
+}
