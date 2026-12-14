@@ -1,15 +1,19 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 #import <UserNotifications/UserNotifications.h>
+#include <libproc.h>
+#include <mach/mach_time.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <time.h>
 
 static const short KEPHAL_WAKE_SUBTYPE = 0x4B57;
@@ -2210,4 +2214,323 @@ char *kephal_macos_font_families(size_t *out_len) {
 
 int64_t kephal_macos_now_ns(void) {
     return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+typedef struct KephalMacProcSample {
+    uint32_t pid;
+    uint32_t ppid;
+    uint64_t memory_bytes;
+    uint64_t cpu_time_ns;
+    uint64_t gpu_time_ns;
+    uint8_t has_gpu;
+    char comm[64];
+    char cmdline[192];
+} KephalMacProcSample;
+
+typedef struct KephalMacGpuDeviceInfo {
+    char name[96];
+    int32_t utilization_pct;
+    uint64_t in_use_mem_bytes;
+    uint64_t self_metal_bytes;
+} KephalMacGpuDeviceInfo;
+
+static void kephalCopyStr(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static bool kephalReadProcCmdline(pid_t pid, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t argmax = 0;
+    if (sysctl(mib, 3, NULL, &argmax, NULL, 0) != 0 || argmax < sizeof(int32_t) || argmax > 4 * 1024 * 1024) {
+        return false;
+    }
+    char *buf = (char *)malloc(argmax);
+    if (!buf) return false;
+    bool ok = false;
+    if (sysctl(mib, 3, buf, &argmax, NULL, 0) == 0 && argmax > sizeof(int32_t)) {
+        int32_t argc = 0;
+        memcpy(&argc, buf, sizeof(argc));
+        if (argc > 0 && argc < 4096) {
+            size_t pos = sizeof(argc);
+            while (pos < argmax && buf[pos] != '\0') pos++;
+            while (pos < argmax && buf[pos] == '\0') pos++;
+            size_t w = 0;
+            for (int32_t i = 0; i < argc && pos < argmax && w + 1 < cap; i++) {
+                size_t start = pos;
+                while (pos < argmax && buf[pos] != '\0') pos++;
+                size_t len = pos - start;
+                pos++;
+                if (len == 0) continue;
+                const char *arg = buf + start;
+                // Keep basename for argv[0] so long /Users/.../.app/Contents/MacOS/ paths stay readable.
+                if (i == 0) {
+                    const char *slash = strrchr(arg, '/');
+                    if (slash && slash[1] != '\0') {
+                        arg = slash + 1;
+                        len = strlen(arg);
+                    }
+                }
+                if (w > 0 && w + 1 < cap) out[w++] = ' ';
+                for (size_t j = 0; j < len && w + 1 < cap; j++) {
+                    unsigned char ch = (unsigned char)arg[j];
+                    out[w++] = (ch < 0x20 || ch == 0x7f) ? ' ' : (char)ch;
+                }
+            }
+            out[w] = '\0';
+            ok = w > 0;
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+static bool kephalCfDictI64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
+    if (!dict || !key || !out) return false;
+    CFTypeRef val = CFDictionaryGetValue(dict, key);
+    if (!val || CFGetTypeID(val) != CFNumberGetTypeID()) return false;
+    return CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, out);
+}
+
+static bool kephalParseCreatorPid(CFStringRef creator, uint32_t *out_pid) {
+    if (!creator || !out_pid) return false;
+    char tmp[128];
+    if (!CFStringGetCString(creator, tmp, sizeof(tmp), kCFStringEncodingUTF8)) return false;
+    if (strncmp(tmp, "pid ", 4) != 0) return false;
+    char *end = NULL;
+    unsigned long v = strtoul(tmp + 4, &end, 10);
+    if (end == tmp + 4 || v == 0 || v > UINT32_MAX) return false;
+    *out_pid = (uint32_t)v;
+    return true;
+}
+
+size_t kephal_macos_sample_processes(
+    uint32_t gui_pid,
+    uint32_t daemon_pid,
+    KephalMacProcSample *out_buf,
+    size_t cap,
+    KephalMacGpuDeviceInfo *out_gpu
+) {
+    if (out_gpu) {
+        memset(out_gpu, 0, sizeof(*out_gpu));
+        out_gpu->utilization_pct = -1;
+    }
+    if (!out_buf || cap == 0) return 0;
+
+    @autoreleasepool {
+        int est_bytes = proc_listallpids(NULL, 0);
+        if (est_bytes <= 0) est_bytes = 4096 * (int)sizeof(pid_t);
+        size_t pid_cap = (size_t)est_bytes / sizeof(pid_t) + 128;
+        pid_t *pids = (pid_t *)malloc(pid_cap * sizeof(pid_t));
+        if (!pids) return 0;
+        int got_bytes = proc_listallpids(pids, (int)(pid_cap * sizeof(pid_t)));
+        size_t total_pids = got_bytes > 0 ? (size_t)got_bytes / sizeof(pid_t) : 0;
+
+        typedef struct {
+            uint32_t pid;
+            uint32_t ppid;
+            char comm[64];
+            bool selected;
+        } ProcNode;
+
+        ProcNode *nodes = (ProcNode *)calloc(total_pids + 2, sizeof(ProcNode));
+        if (!nodes) {
+            free(pids);
+            return 0;
+        }
+        size_t node_count = 0;
+        uint32_t gui_ppid = 0;
+        for (size_t i = 0; i < total_pids; i++) {
+            pid_t p = pids[i];
+            if (p <= 0) continue;
+            struct proc_bsdshortinfo bsd;
+            if (proc_pidinfo(p, PROC_PIDT_SHORTBSDINFO, 0, &bsd, sizeof(bsd)) != (int)sizeof(bsd)) {
+                continue;
+            }
+            ProcNode *n = &nodes[node_count++];
+            n->pid = (uint32_t)p;
+            n->ppid = bsd.pbsi_ppid;
+            kephalCopyStr(n->comm, sizeof(n->comm), bsd.pbsi_comm);
+            if (n->pid == gui_pid) {
+                n->selected = true;
+                gui_ppid = n->ppid;
+            }
+            if (daemon_pid > 0 && n->pid == daemon_pid) {
+                n->selected = true;
+            }
+        }
+        free(pids);
+
+        // Include the macOS .app launcher wrapper parent only when it is `kephal`/`kephal-dev`.
+        if (gui_ppid > 1) {
+            for (size_t i = 0; i < node_count; i++) {
+                if (nodes[i].pid == gui_ppid &&
+                    (strcmp(nodes[i].comm, "kephal") == 0 || strcmp(nodes[i].comm, "kephal-dev") == 0))
+                {
+                    nodes[i].selected = true;
+                    break;
+                }
+            }
+        }
+
+        // Expand descendant tree (fixed-point, bounded depth).
+        for (int pass = 0; pass < 8; pass++) {
+            bool changed = false;
+            for (size_t i = 0; i < node_count; i++) {
+                if (nodes[i].selected || nodes[i].ppid <= 1) continue;
+                for (size_t j = 0; j < node_count; j++) {
+                    if (nodes[j].selected && nodes[j].pid == nodes[i].ppid) {
+                        nodes[i].selected = true;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+
+        mach_timebase_info_data_t tb = { 1, 1 };
+        mach_timebase_info(&tb);
+        if (tb.denom == 0) {
+            tb.numer = 1;
+            tb.denom = 1;
+        }
+
+        size_t out_count = 0;
+        for (size_t i = 0; i < node_count && out_count < cap; i++) {
+            if (!nodes[i].selected) continue;
+            KephalMacProcSample *dst = &out_buf[out_count++];
+            memset(dst, 0, sizeof(*dst));
+            dst->pid = nodes[i].pid;
+            dst->ppid = nodes[i].ppid;
+            kephalCopyStr(dst->comm, sizeof(dst->comm), nodes[i].comm);
+
+            struct rusage_info_v4 ri;
+            memset(&ri, 0, sizeof(ri));
+            if (proc_pid_rusage((int)dst->pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+                dst->memory_bytes = ri.ri_phys_footprint > 0 ? ri.ri_phys_footprint : ri.ri_resident_size;
+                uint64_t ticks = ri.ri_user_time + ri.ri_system_time;
+                dst->cpu_time_ns = (uint64_t)(((__uint128_t)ticks * tb.numer) / tb.denom);
+            } else {
+                struct proc_taskinfo ti;
+                if (proc_pidinfo((int)dst->pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) {
+                    dst->memory_bytes = ti.pti_resident_size;
+                    uint64_t ticks = ti.pti_total_user + ti.pti_total_system;
+                    dst->cpu_time_ns = (uint64_t)(((__uint128_t)ticks * tb.numer) / tb.denom);
+                }
+            }
+
+            if (!kephalReadProcCmdline((pid_t)dst->pid, dst->cmdline, sizeof(dst->cmdline))) {
+                char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
+                if (proc_pidpath((int)dst->pid, pathbuf, sizeof(pathbuf)) > 0) {
+                    const char *slash = strrchr(pathbuf, '/');
+                    kephalCopyStr(dst->cmdline, sizeof(dst->cmdline), (slash && slash[1] != '\0') ? slash + 1 : pathbuf);
+                } else {
+                    kephalCopyStr(dst->cmdline, sizeof(dst->cmdline), dst->comm);
+                }
+            }
+        }
+        free(nodes);
+
+        // Query IOKit IOAccelerator for device GPU metrics and per-process Metal/GPU accumulated time.
+        if (out_gpu) {
+            id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
+            if (mtl) {
+                out_gpu->self_metal_bytes = (uint64_t)[mtl currentAllocatedSize];
+                if (mtl.name) kephalCopyStr(out_gpu->name, sizeof(out_gpu->name), mtl.name.UTF8String);
+            }
+        }
+        io_iterator_t accel_iter = 0;
+        if (IOServiceGetMatchingServices((mach_port_t)0, IOServiceMatching("IOAccelerator"), &accel_iter) == KERN_SUCCESS) {
+            io_service_t svc = 0;
+            while ((svc = IOIteratorNext(accel_iter)) != 0) {
+                if (out_gpu) {
+                    CFTypeRef model_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("model"), kCFAllocatorDefault, 0);
+                    if (model_ref) {
+                        if (CFGetTypeID(model_ref) == CFStringGetTypeID() && out_gpu->name[0] == '\0') {
+                            CFStringGetCString((CFStringRef)model_ref, out_gpu->name, sizeof(out_gpu->name), kCFStringEncodingUTF8);
+                        }
+                        CFRelease(model_ref);
+                    }
+                    CFTypeRef stats_ref = IORegistryEntryCreateCFProperty(svc, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
+                    if (stats_ref) {
+                        if (CFGetTypeID(stats_ref) == CFDictionaryGetTypeID()) {
+                            CFDictionaryRef stats = (CFDictionaryRef)stats_ref;
+                            int64_t util = -1;
+                            if (kephalCfDictI64(stats, CFSTR("Device Utilization %"), &util) && util >= 0) {
+                                if (util > out_gpu->utilization_pct) out_gpu->utilization_pct = (int32_t)util;
+                            }
+                            int64_t in_use = 0;
+                            if (kephalCfDictI64(stats, CFSTR("In use system memory"), &in_use) && in_use > 0) {
+                                out_gpu->in_use_mem_bytes += (uint64_t)in_use;
+                            } else if (kephalCfDictI64(stats, CFSTR("vramUsedBytes"), &in_use) && in_use > 0) {
+                                out_gpu->in_use_mem_bytes += (uint64_t)in_use;
+                            }
+                        }
+                        CFRelease(stats_ref);
+                    }
+                }
+
+                io_iterator_t child_iter = 0;
+                if (IORegistryEntryGetChildIterator(svc, kIOServicePlane, &child_iter) == KERN_SUCCESS) {
+                    io_registry_entry_t child = 0;
+                    while ((child = IOIteratorNext(child_iter)) != 0) {
+                        CFTypeRef creator_ref = IORegistryEntryCreateCFProperty(child, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0);
+                        uint32_t cpid = 0;
+                        bool matched = false;
+                        if (creator_ref) {
+                            if (CFGetTypeID(creator_ref) == CFStringGetTypeID()) {
+                                matched = kephalParseCreatorPid((CFStringRef)creator_ref, &cpid);
+                            }
+                            CFRelease(creator_ref);
+                        }
+                        if (matched) {
+                            KephalMacProcSample *target = NULL;
+                            for (size_t k = 0; k < out_count; k++) {
+                                if (out_buf[k].pid == cpid) {
+                                    target = &out_buf[k];
+                                    break;
+                                }
+                            }
+                            if (target) {
+                                target->has_gpu = 1;
+                                CFTypeRef usage_ref = IORegistryEntryCreateCFProperty(child, CFSTR("AppUsage"), kCFAllocatorDefault, 0);
+                                if (usage_ref) {
+                                    if (CFGetTypeID(usage_ref) == CFArrayGetTypeID()) {
+                                        CFArrayRef arr = (CFArrayRef)usage_ref;
+                                        CFIndex cnt = CFArrayGetCount(arr);
+                                        for (CFIndex u = 0; u < cnt; u++) {
+                                            CFTypeRef item = CFArrayGetValueAtIndex(arr, u);
+                                            if (item && CFGetTypeID(item) == CFDictionaryGetTypeID()) {
+                                                int64_t gpu_ns = 0;
+                                                if (kephalCfDictI64((CFDictionaryRef)item, CFSTR("accumulatedGPUTime"), &gpu_ns) && gpu_ns > 0) {
+                                                    target->gpu_time_ns += (uint64_t)gpu_ns;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    CFRelease(usage_ref);
+                                }
+                            }
+                        }
+                        IOObjectRelease(child);
+                    }
+                    IOObjectRelease(child_iter);
+                }
+                IOObjectRelease(svc);
+            }
+            IOObjectRelease(accel_iter);
+        }
+
+        return out_count;
+    }
 }

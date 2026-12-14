@@ -542,6 +542,7 @@ pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
         const open = !s.ctx_pop_open;
         b.composer.closeAllMenus(s);
         f.s.stats_pop_open = false;
+        f.s.monitor.open = false;
         s.ctx_pop_open = open;
         c.requestFrame();
     }
@@ -714,6 +715,7 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
     const hit = try c.control(b.id("header.telemetry"), pill, true);
     if (hit.clicked) {
         b.composer.closeAllMenus(&s.compose);
+        s.monitor.open = false;
         s.stats_pop_open = !s.stats_pop_open;
         c.requestFrame();
     }

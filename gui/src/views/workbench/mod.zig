@@ -30,6 +30,7 @@ pub const subagent_card = @import("subagent_card.zig");
 pub const ask_card = @import("ask_card.zig");
 const plan_card = @import("plan_card.zig");
 pub const telemetry = @import("telemetry.zig");
+pub const runtime_monitor = @import("runtime_monitor.zig");
 pub const attachment_names = @import("attachment_names.zig");
 pub const StudioMode = enum { chat, board, dag, hud, models, tern };
 pub const Model = struct { runtime: []const u8, model: []const u8, provider: []const u8 = "" };
@@ -292,6 +293,7 @@ pub const WorkbenchState = struct {
     now_unix: i64 = 0,
     stats_pop_open: bool = false,
     stats_rect: R = .{},
+    monitor: runtime_monitor.State = .{},
     quota_open: bool = false,
     session_menu_open: bool = false,
     quota_rect: R = .{},
@@ -387,6 +389,7 @@ pub const WorkbenchState = struct {
     }
     pub fn deinit(s: *WorkbenchState) void {
         s.detach();
+        s.monitor.deinit(s.allocator);
         s.telemetry_cache.tier.deinit(s.allocator);
         s.cli_prompt.deinit();
         s.cli_launch_list.deinit();
@@ -835,6 +838,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     }
     if (s.stats_rect.isEmpty()) s.stats_pop_open = false else try telemetry.sessionPopover(&f);
     try quota_popover.paint(&f);
+    try runtime_monitor.popover(&f);
     try titlebar.paintOverlays(&f);
     if (s.images) |*cache| try image_lightbox.paintLightbox(c, cache, &s.lightbox, viewport);
     return f.actions.items;
@@ -842,6 +846,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
 test {
     _ = @import("workbench_tests.zig");
     _ = @import("motion_effects_tests.zig");
+    _ = runtime_monitor;
     _ = @import("cards_tests.zig");
     _ = @import("markdown_media_tests.zig");
     _ = @import("parity_tests.zig");

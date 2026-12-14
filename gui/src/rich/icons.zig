@@ -123,6 +123,7 @@ pub const IconId = enum {
     locate_fixed,
     lock,
     maximize,
+    message_circle,
     message_square,
     minimize,
     mouse_pointer_click,
@@ -454,6 +455,7 @@ const shapes = struct {
     const lock = [_]Command{ rect(5, 11, 14, 10), move(8, 11), line(8, 7), cubic(8, 1, 16, 1, 16, 7), line(16, 11), move(12, 15), line(12, 17) };
     const maximize = [_]Command{ width(2.3), rect(3.5, 3.5, 17, 17) };
     const restore = [_]Command{ width(2.3), rect(3.5, 7, 13.5, 13.5), move(7.5, 7), line(7.5, 3.5), line(20.5, 3.5), line(20.5, 16.5), line(17, 16.5) };
+    const message_circle = [_]Command{ circle(12, 11.5, 8.5), move(4.5, 16), line(2.5, 21.5), line(8, 19.5) };
     const message_square = [_]Command{ move(3, 3), line(21, 3), line(21, 17), line(10, 17), line(4, 21), line(4, 17), line(3, 17), line(3, 3) };
     const minimize = [_]Command{ width(2.4), move(3, 12), line(21, 12) };
     const window_close = [_]Command{ width(2.4), move(4.5, 4.5), line(19.5, 19.5), move(19.5, 4.5), line(4.5, 19.5) };
@@ -715,6 +717,7 @@ fn iconSvg(comptime id: IconId) []const u8 {
         .maximize => caption_svg_start ++ "<path d='M3.25 1.75H8.75A1.5 1.5 0 0 1 10.25 3.25V8.75A1.5 1.5 0 0 1 8.75 10.25H3.25A1.5 1.5 0 0 1 1.75 8.75V3.25A1.5 1.5 0 0 1 3.25 1.75Z' fill='none' stroke='currentColor' stroke-width='1.15' stroke-linejoin='round'/></svg>",
         .restore => caption_svg_start ++ "<path d='M3 3.5H7.25A1.25 1.25 0 0 1 8.5 4.75V9A1.25 1.25 0 0 1 7.25 10.25H3A1.25 1.25 0 0 1 1.75 9V4.75A1.25 1.25 0 0 1 3 3.5Z' fill='none' stroke='currentColor' stroke-width='1.15' stroke-linejoin='round'/><path d='M3.75 3.5V3A1.25 1.25 0 0 1 5 1.75H9A1.25 1.25 0 0 1 10.25 3V7A1.25 1.25 0 0 1 9 8.25H8.5' fill='none' stroke='currentColor' stroke-width='1.15' stroke-linecap='round' stroke-linejoin='round'/></svg>",
         .window_close => caption_svg_start ++ "<path d='M2.25 2.25L9.75 9.75M9.75 2.25L2.25 9.75' fill='none' stroke='currentColor' stroke-width='1.2' stroke-linecap='round'/></svg>",
+        .message_circle => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M7.9 20A9 9 0 1 0 4 16.1L2 22Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
         .star_filled => filled(.star),
         .sparkles_filled => filled(.sparkles),
         .menu => kubai.svgData(.align_left),

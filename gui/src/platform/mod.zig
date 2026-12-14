@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const directwrite = if (builtin.os.tag == .windows) @import("directwrite.zig") else void;
+pub const process_metrics = @import("process_metrics.zig");
 
 pub const Point = struct { x: i32, y: i32 };
 pub const Size = struct { w: u32, h: u32 };
@@ -425,4 +426,5 @@ test "VBlank modulo phase, scaled titlebar exclusions and resize corners" {
 
 test {
     if (builtin.os.tag == .windows or builtin.os.tag == .linux) _ = impl;
+    _ = process_metrics;
 }

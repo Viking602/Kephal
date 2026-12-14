@@ -20,7 +20,7 @@ pub const State = struct {
     pub fn deinit(s: *State) void {
         s.branch_search.deinit();
     }
-    fn hit(s: *State, r: b.R) b.R {
+    pub fn hit(s: *State, r: b.R) b.R {
         if (s.count < s.buttons.len) {
             s.buttons[s.count] = r;
             s.count += 1;
@@ -678,7 +678,8 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         }
     } else s.chrome.branch_open = false;
 
-    // Render compact outdated-backend icon alert, App Updater pill, and Plugin Badges inside the titlebar.
+    // Render compact Runtime Monitor icon button, outdated-backend alert, App Updater pill, and Plugin Badges inside the titlebar.
+    try b.runtime_monitor.headerButton(f, &edge, x + 8, bar.y);
     try paintBackendRestartIcon(f, &edge, x + 8, bar.y);
     try paintUpdaterPill(f, &edge, x + 8, bar.y);
     if (view.w >= 1060 and s.surface.chrome().plugin_badges) try paintPluginBadges(f, &edge, x + 8, bar.y);
