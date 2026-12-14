@@ -1068,8 +1068,8 @@ test "launch: bwrap, systemd-run, nsjail and container argv follow Go argv.go" {
     sd.backend = "systemd-run";
     const sr = try sd.prefix(a, &.{"FOO"});
     try std.testing.expect(hasSeq(sr, &.{ "-p", "PrivateNetwork=yes" }));
-    try std.testing.expect(hasSeq(sr, &.{ "-p", try cat(a, "BindReadOnlyPaths=-", proj) }));
-    try std.testing.expect(hasSeq(sr, &.{ "-p", try cat(a, "InaccessiblePaths=-", secrets) }));
+    try std.testing.expect(hasSeq(sr, &.{ "-p", try cat(a, "BindReadOnlyPaths=-", try unitQuote(a, proj)) }));
+    try std.testing.expect(hasSeq(sr, &.{ "-p", try cat(a, "InaccessiblePaths=-", try unitQuote(a, secrets)) }));
     try std.testing.expect(hasSeq(sr, &.{ "-E", "FOO", "--" }));
 
     var ns = p;
