@@ -484,6 +484,7 @@ pub const Engine = struct {
             .subtitle = n.subtitle,
             .body = n.body,
             .group = n.thread_id,
+            .action_label = loc(ctx.zh, "Open", "打开"),
             .urgency = n.urgency,
             .silent = n.silent,
         }, tag);

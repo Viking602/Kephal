@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ui = @import("mod.zig");
+const linux_notify = @import("linux_notify.zig");
 const WaylandIme = @import("wayland_ime.zig").State;
 const appearance = @import("kit_appearance");
 const Rect = @import("core").geometry.Rect;
@@ -42,23 +43,102 @@ pub fn systemPrefersDark() bool {
     return appearance.detect().dark;
 }
 
+pub fn processEnviron() std.process.Environ {
+    return .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+}
+
 // Threaded.init defaults to an empty environment. Clipboard clients need
-// the desktop socket and locale, but not credentials from the parent process.
+// PATH (critical on NixOS where helpers live outside /usr/bin), the desktop
+// socket, and locale, without unrelated credentials from the parent process.
 fn clipboardEnvironment(a: std.mem.Allocator) !std.process.Environ.Map {
     var env = std.process.Environ.Map.init(a);
     errdefer env.deinit();
-    for ([_][:0]const u8{ "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "LANG", "LC_CTYPE", "LC_ALL" }) |key| {
+    for ([_][:0]const u8{
+        "PATH",
+        "XDG_RUNTIME_DIR",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XAUTHORITY",
+        "LANG",
+        "LC_CTYPE",
+        "LC_ALL",
+        "LC_MESSAGES",
+        "LOCALE_ARCHIVE",
+    }) |key| {
+        if (std.c.getenv(key)) |value| try env.put(key, std.mem.span(value));
+    }
+    return env;
+}
+
+/// Curated desktop-session environment for Linux desktop helpers (`xdg-open`,
+/// `zenity`, `kdialog`, `notify-send`, `gdbus`). Preserves executable PATH and
+/// Wayland/X11/D-Bus/XDG/GTK/Qt/Fontconfig/NixOS vars while omitting credentials.
+pub fn desktopHelperEnvironment(a: std.mem.Allocator) !std.process.Environ.Map {
+    var env = std.process.Environ.Map.init(a);
+    errdefer env.deinit();
+    for ([_][:0]const u8{
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "DESKTOP_SESSION",
+        "NIRI_SOCKET",
+        "SWAYSOCK",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "XDG_DATA_DIRS",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_DIRS",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "BROWSER",
+        "GIO_EXTRA_MODULES",
+        "GSETTINGS_SCHEMA_DIR",
+        "GTK_THEME",
+        "GTK_USE_PORTAL",
+        "GDK_BACKEND",
+        "GDK_PIXBUF_MODULE_FILE",
+        "QT_QPA_PLATFORM",
+        "QT_PLUGIN_PATH",
+        "FONTCONFIG_FILE",
+        "FONTCONFIG_PATH",
+        "LOCALE_ARCHIVE",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+    }) |key| {
         if (std.c.getenv(key)) |value| try env.put(key, std.mem.span(value));
     }
     return env;
 }
 
 fn spawnAndCapture(a: std.mem.Allocator, argv: []const []const u8) ![]u8 {
-    return captureOutput(a, argv, null);
+    var env = try desktopHelperEnvironment(a);
+    defer env.deinit();
+    return captureOutput(a, argv, &env);
 }
 
 fn captureOutput(a: std.mem.Allocator, argv: []const []const u8, env: ?*const std.process.Environ.Map) ![]u8 {
-    var threaded = std.Io.Threaded.init(a, .{});
+    return captureOutputWithEnviron(a, argv, env, processEnviron());
+}
+
+fn captureOutputWithEnviron(
+    a: std.mem.Allocator,
+    argv: []const []const u8,
+    env: ?*const std.process.Environ.Map,
+    search_environ: std.process.Environ,
+) ![]u8 {
+    // Threaded.init(.{ .environ = search_environ }) supplies the PATH used by
+    // std.process.spawn/run to locate bare helper binaries on non-FHS systems like NixOS.
+    var threaded = std.Io.Threaded.init(a, .{ .environ = search_environ });
     defer threaded.deinit();
     const res = try std.process.run(a, threaded.io(), .{ .argv = argv, .environ_map = env });
     defer a.free(res.stderr);
@@ -70,7 +150,16 @@ fn captureOutput(a: std.mem.Allocator, argv: []const []const u8, env: ?*const st
 }
 
 fn writeClipboardBytes(argv: []const []const u8, payload: []const u8, env: *const std.process.Environ.Map) !void {
-    var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{});
+    return writeClipboardBytesWithEnviron(argv, payload, env, processEnviron());
+}
+
+fn writeClipboardBytesWithEnviron(
+    argv: []const []const u8,
+    payload: []const u8,
+    env: *const std.process.Environ.Map,
+    search_environ: std.process.Environ,
+) !void {
+    var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{ .environ = search_environ });
     defer threaded.deinit();
     var child = std.process.spawn(threaded.io(), .{
         .argv = argv,
@@ -140,113 +229,20 @@ pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
     return null;
 }
 
-const LinuxSpinLock = struct {
+pub const LinuxSpinLock = struct {
     locked: std.atomic.Value(bool) = .init(false),
-    fn lock(self: *LinuxSpinLock) void {
+    pub fn lock(self: *LinuxSpinLock) void {
         while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
             std.atomic.spinLoopHint();
         }
     }
-    fn unlock(self: *LinuxSpinLock) void {
+    pub fn unlock(self: *LinuxSpinLock) void {
         self.locked.store(false, .release);
     }
 };
 
-var linux_notify_mu: LinuxSpinLock = .{};
-var linux_notify_window: ?*Window = null;
-var linux_notify_ctx: ?*anyopaque = null;
-var linux_notify_outcome: ?ui.NotifyOutcomeFn = null;
-
-pub fn setNotificationHandlers(window: ?*Window, ctx: ?*anyopaque, on_outcome: ?ui.NotifyOutcomeFn, _: ?ui.NotifyClickFn) void {
-    linux_notify_mu.lock();
-    defer linux_notify_mu.unlock();
-    linux_notify_window = window;
-    linux_notify_ctx = ctx;
-    linux_notify_outcome = on_outcome;
-}
-
-fn reportLinuxNotify(tag: u64, outcome: ui.NotifyOutcome) void {
-    linux_notify_mu.lock();
-    const cb = linux_notify_outcome;
-    const ctx = linux_notify_ctx;
-    const wnd = linux_notify_window;
-    linux_notify_mu.unlock();
-    if (cb) |f| f(ctx, tag, outcome);
-    if (wnd) |win| win.postWake();
-}
-
-const LinuxNotifyJob = struct {
-    title: []u8,
-    body: []u8,
-    urgency: ui.NotifyUrgency,
-    tag: u64,
-};
-
-fn runLinuxNotify(job: *LinuxNotifyJob) void {
-    const a = std.heap.c_allocator;
-    defer {
-        a.free(job.title);
-        a.free(job.body);
-        a.destroy(job);
-    }
-    const dbus = std.c.getenv("DBUS_SESSION_BUS_ADDRESS");
-    if (dbus == null or std.mem.span(dbus.?).len == 0) {
-        reportLinuxNotify(job.tag, .unavailable);
-        return;
-    }
-    const hints = if (job.urgency == .critical) "{'urgency': <byte 2>}" else "{'urgency': <byte 1>}";
-    if (spawnAndCapture(a, &.{
-        "gdbus",                          "call",                          "--session",
-        "--dest",                         "org.freedesktop.Notifications", "--object-path",
-        "/org/freedesktop/Notifications", "--method",                      "org.freedesktop.Notifications.Notify",
-        "Kephal",                         "0",                             "",
-        job.title,                        job.body,                        "[]",
-        hints,                            "0",
-    })) |out| {
-        a.free(out);
-        reportLinuxNotify(job.tag, .ok);
-        return;
-    } else |_| {}
-    const urg_str = if (job.urgency == .critical) "critical" else "normal";
-    if (spawnAndCapture(a, &.{ "notify-send", "-a", "Kephal", "-u", urg_str, job.title, job.body })) |out| {
-        a.free(out);
-        reportLinuxNotify(job.tag, .ok);
-        return;
-    } else |_| {}
-    reportLinuxNotify(job.tag, .unavailable);
-}
-
-pub fn notifyAsync(_: std.mem.Allocator, spec: ui.NotifySpec, tag: u64) void {
-    const a = std.heap.c_allocator;
-    const job = a.create(LinuxNotifyJob) catch {
-        reportLinuxNotify(tag, .unavailable);
-        return;
-    };
-    const title_src = if (spec.title.len > 0) spec.title else "Kephal";
-    const body_owned = if (spec.subtitle.len > 0 and spec.body.len > 0)
-        std.fmt.allocPrint(a, "{s} — {s}", .{ spec.subtitle, spec.body }) catch null
-    else if (spec.subtitle.len > 0)
-        a.dupe(u8, spec.subtitle) catch null
-    else
-        a.dupe(u8, spec.body) catch null;
-    const title_owned = a.dupe(u8, title_src) catch null;
-    if (title_owned == null or body_owned == null) {
-        if (title_owned) |t| a.free(t);
-        if (body_owned) |b| a.free(b);
-        a.destroy(job);
-        reportLinuxNotify(tag, .unavailable);
-        return;
-    }
-    job.* = .{ .title = title_owned.?, .body = body_owned.?, .urgency = spec.urgency, .tag = tag };
-    const thread = std.Thread.spawn(.{}, runLinuxNotify, .{job}) catch {
-        a.free(job.title);
-        a.free(job.body);
-        a.destroy(job);
-        reportLinuxNotify(tag, .unavailable);
-        return;
-    };
-    thread.detach();
-}
+pub const setNotificationHandlers = linux_notify.setNotificationHandlers;
+pub const notifyAsync = linux_notify.notifyAsync;
 
 pub fn selectPath(a: std.mem.Allocator, _: ?*Window, kind: ui.PathKind) !?[]u8 {
     const zenity_argv: []const []const u8 = switch (kind) {
@@ -688,6 +684,44 @@ const TextInputListener = extern struct {
     done: *const fn (?*anyopaque, *WlProxy, u32) callconv(.c) void,
 };
 
+// xdg-activation-v1.xml, interface version 1 (Niri, GNOME, KDE, Sway, Hyprland, etc.).
+const xdg_activation_token_requests = [_]WlMessage{
+    .{ .name = "set_serial", .signature = "uo", .types = &null_types },
+    .{ .name = "set_app_id", .signature = "s", .types = &null_types },
+    .{ .name = "set_surface", .signature = "o", .types = &null_types },
+    .{ .name = "commit", .signature = "", .types = &null_types },
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+};
+const xdg_activation_token_events = [_]WlMessage{
+    .{ .name = "done", .signature = "s", .types = &null_types },
+};
+const xdg_activation_token_v1_interface = WlInterface{
+    .name = "xdg_activation_token_v1",
+    .version = 1,
+    .method_count = xdg_activation_token_requests.len,
+    .methods = &xdg_activation_token_requests,
+    .event_count = xdg_activation_token_events.len,
+    .events = &xdg_activation_token_events,
+};
+const xdg_activation_get_token_types = [_]?*const WlInterface{&xdg_activation_token_v1_interface};
+const xdg_activation_requests = [_]WlMessage{
+    .{ .name = "destroy", .signature = "", .types = &null_types },
+    .{ .name = "get_activation_token", .signature = "n", .types = &xdg_activation_get_token_types },
+    .{ .name = "activate", .signature = "so", .types = &null_types },
+};
+const xdg_activation_v1_interface = WlInterface{
+    .name = "xdg_activation_v1",
+    .version = 1,
+    .method_count = xdg_activation_requests.len,
+    .methods = &xdg_activation_requests,
+    .event_count = 0,
+    .events = null,
+};
+
+const XdgActivationTokenListener = extern struct {
+    done: *const fn (?*anyopaque, *WlProxy, [*:0]const u8) callconv(.c) void,
+};
+
 // Wayland listener vtables (must remain static for the lifetime of proxies).
 const WlRegistryListener = extern struct {
     global: *const fn (?*anyopaque, *WlProxy, u32, [*:0]const u8, u32) callconv(.c) void,
@@ -1032,12 +1066,12 @@ fn hitToXdgResizeEdge(hit: ui.Hit) ?u32 {
 
 // ── Non-blocking Wakeup Channel (eventfd with pipe fallback) ────────────────
 
-const WakeChannel = struct {
+pub const WakeChannel = struct {
     read_fd: std.c.fd_t = -1,
     write_fd: std.c.fd_t = -1,
     is_eventfd: bool = false,
 
-    fn open() !WakeChannel {
+    pub fn open() !WakeChannel {
         if (builtin.os.tag == .linux) {
             const efd = std.c.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
             if (efd >= 0) {
@@ -1066,7 +1100,7 @@ const WakeChannel = struct {
         _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
     }
 
-    fn close(self: *WakeChannel) void {
+    pub fn close(self: *WakeChannel) void {
         if (self.is_eventfd) {
             if (self.read_fd >= 0) _ = std.c.close(self.read_fd);
         } else {
@@ -1076,7 +1110,7 @@ const WakeChannel = struct {
         self.* = .{};
     }
 
-    fn signal(self: *const WakeChannel) void {
+    pub fn signal(self: *const WakeChannel) void {
         if (self.write_fd < 0) return;
         if (self.is_eventfd) {
             const one: u64 = 1;
@@ -1087,7 +1121,7 @@ const WakeChannel = struct {
         }
     }
 
-    fn drain(self: *const WakeChannel) bool {
+    pub fn drain(self: *const WakeChannel) bool {
         if (self.read_fd < 0) return false;
         if (self.is_eventfd) {
             var count: u64 = 0;
@@ -1107,6 +1141,136 @@ const WakeChannel = struct {
     }
 };
 
+// ── Niri IPC Focus Helper (fallback when no compositor ActivationToken was sent) ──
+
+fn sendUnixJsonLine(a: std.mem.Allocator, socket_path: []const u8, payload: []const u8) ![]u8 {
+    if (socket_path.len == 0 or socket_path.len >= @typeInfo(@FieldType(std.c.sockaddr.un, "path")).array.len) {
+        return error.InvalidSocketPath;
+    }
+    const fd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    if (fd < 0) return error.SocketFailed;
+    defer _ = std.c.close(fd);
+
+    const tv = std.c.timeval{ .sec = 0, .usec = 200_000 };
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(std.c.timeval));
+    _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(std.c.timeval));
+
+    var addr = std.mem.zeroes(std.c.sockaddr.un);
+    addr.family = std.c.AF.UNIX;
+    @memcpy(addr.path[0..socket_path.len], socket_path);
+    const addr_len: std.c.socklen_t = @intCast(@offsetOf(std.c.sockaddr.un, "path") + socket_path.len + 1);
+    if (std.c.connect(fd, @ptrCast(&addr), addr_len) != 0) return error.ConnectFailed;
+
+    var written: usize = 0;
+    while (written < payload.len) {
+        const n = std.c.send(fd, payload.ptr + written, payload.len - written, std.c.MSG.NOSIGNAL);
+        if (n < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return error.WriteFailed;
+        }
+        if (n == 0) return error.WriteFailed;
+        written += @intCast(n);
+    }
+
+    var reply: std.ArrayList(u8) = .empty;
+    errdefer reply.deinit(a);
+    var buf: [4096]u8 = undefined;
+    while (reply.items.len < 256 * 1024) {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            break;
+        }
+        if (n == 0) break;
+        const slice = buf[0..@intCast(n)];
+        if (std.mem.indexOfScalar(u8, slice, '\n')) |nl| {
+            try reply.appendSlice(a, slice[0..nl]);
+            break;
+        }
+        try reply.appendSlice(a, slice);
+    }
+    return try reply.toOwnedSlice(a);
+}
+
+fn focusNiriWindow(socket_path: []const u8, pid: u32, app_id: []const u8) bool {
+    const a = std.heap.c_allocator;
+    const raw = sendUnixJsonLine(a, socket_path, "\"Windows\"\n") catch return false;
+    defer a.free(raw);
+
+    const NiriWindow = struct {
+        id: u64,
+        pid: ?i64 = null,
+        app_id: ?[]const u8 = null,
+        is_focused: bool = false,
+    };
+    const NiriReply = struct {
+        Ok: ?struct {
+            Windows: []const NiriWindow = &.{},
+        } = null,
+    };
+    const parsed = std.json.parseFromSlice(NiriReply, a, raw, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    const ok = parsed.value.Ok orelse return false;
+
+    var chosen: ?NiriWindow = null;
+    for (ok.Windows) |w| {
+        if (w.pid) |wpid| {
+            if (wpid == @as(i64, pid)) {
+                if (chosen == null or (w.app_id != null and std.mem.eql(u8, w.app_id.?, app_id))) {
+                    chosen = w;
+                }
+            }
+        }
+    }
+    if (chosen == null and app_id.len > 0) {
+        for (ok.Windows) |w| {
+            if (w.app_id) |aid| {
+                if (std.mem.eql(u8, aid, app_id)) {
+                    chosen = w;
+                    break;
+                }
+            }
+        }
+    }
+    const target = chosen orelse return false;
+    if (target.is_focused) return true;
+
+    var cmd_buf: [128]u8 = undefined;
+    const cmd = std.fmt.bufPrint(&cmd_buf, "{{\"Action\":{{\"FocusWindow\":{{\"id\":{d}}}}}}}\n", .{target.id}) catch return false;
+    const ack = sendUnixJsonLine(a, socket_path, cmd) catch return false;
+    a.free(ack);
+    return true;
+}
+
+fn spawnNiriFocus(socket_path: []const u8, pid: u32, app_id: []const u8) void {
+    const a = std.heap.c_allocator;
+    const Job = struct {
+        path: []u8,
+        pid: u32,
+        app_id: []const u8,
+        fn run(job: *@This()) void {
+            defer {
+                std.heap.c_allocator.free(job.path);
+                std.heap.c_allocator.destroy(job);
+            }
+            _ = focusNiriWindow(job.path, job.pid, job.app_id);
+        }
+    };
+    const job = a.create(Job) catch return;
+    job.path = a.dupe(u8, socket_path) catch {
+        a.destroy(job);
+        return;
+    };
+    job.pid = pid;
+    job.app_id = app_id;
+    const th = std.Thread.spawn(.{}, Job.run, .{job}) catch {
+        a.free(job.path);
+        a.destroy(job);
+        return;
+    };
+    th.detach();
+}
+
 // ── Wayland Window Backend (zui v0.1.2 VK_KHR_wayland_surface contract) ─────
 
 pub const Window = struct {
@@ -1118,6 +1282,13 @@ pub const Window = struct {
     xdg_wm_base: ?*WlProxy = null,
     xdg_surface: ?*WlProxy = null,
     xdg_toplevel: ?*WlProxy = null,
+    xdg_activation: ?*WlProxy = null,
+    xdg_activation_name: ?u32 = null,
+    activation_token_proxy: ?*WlProxy = null,
+    pending_activation_mu: LinuxSpinLock = .{},
+    pending_activation_token: ?[]u8 = null,
+    pending_bring_to_front: bool = false,
+    last_input_serial: u32 = 0,
     seat: ?*WlProxy = null,
     pointer: ?*WlProxy = null,
     keyboard: ?*WlProxy = null,
@@ -1257,6 +1428,48 @@ pub const Window = struct {
         .configure = onXdgToplevelConfigure,
         .close = onXdgToplevelClose,
     };
+    const xdg_activation_token_listener = XdgActivationTokenListener{
+        .done = onActivationTokenDone,
+    };
+
+    fn createXdgToplevel(self: *Window, start_maximized: bool, smoke: bool) !void {
+        const api = self.wl orelse return error.WaylandUnavailable;
+        const wl_surface = self.wl_surface orelse return error.WaylandSurfaceFailed;
+        const wm_base = self.xdg_wm_base orelse return error.XdgShellUnavailable;
+
+        const xdg_surface = if (self.xdg_surface) |existing| existing else blk: {
+            var xdg_surf_args = [_]WlArgument{ .{ .o = null }, .{ .o = wl_surface } };
+            const xs = api.marshalConstructor(wm_base, 2, &xdg_surface_interface, &xdg_surf_args) orelse
+                return error.XdgSurfaceFailed;
+            self.xdg_surface = xs;
+            _ = api.proxy_add_listener(xs, &xdg_surface_listener, self);
+            break :blk xs;
+        };
+
+        var top_args = [_]WlArgument{.{ .o = null }};
+        const xdg_toplevel = api.marshalConstructor(xdg_surface, 1, &xdg_toplevel_interface, &top_args) orelse
+            return error.XdgToplevelFailed;
+        self.xdg_toplevel = xdg_toplevel;
+        _ = api.proxy_add_listener(xdg_toplevel, &xdg_toplevel_listener, self);
+
+        // Configure title, app_id (matching StartupWMClass=kephal), and minimum window size.
+        var title_args = [_]WlArgument{.{ .s = "Kephal" }};
+        api.marshal(xdg_toplevel, 2, &title_args); // xdg_toplevel.set_title
+        var app_id_args = [_]WlArgument{.{ .s = "kephal" }};
+        api.marshal(xdg_toplevel, 3, &app_id_args); // xdg_toplevel.set_app_id
+        var min_args = [_]WlArgument{ .{ .i = 740 }, .{ .i = 560 } };
+        api.marshal(xdg_toplevel, 8, &min_args); // xdg_toplevel.set_min_size
+        if (start_maximized and !smoke) {
+            self.maximized = true;
+            api.marshal(xdg_toplevel, 9, null); // xdg_toplevel.set_maximized
+        }
+
+        // Initial empty commit triggers compositor's first xdg_surface.configure.
+        self.configured = false;
+        self.seen_surface_enter = false;
+        self.updateOpaqueRegion();
+        api.marshal(wl_surface, 6, null); // wl_surface.commit
+    }
 
     pub fn open(self: *Window, ctx: *anyopaque, cb: ui.Handler, smoke: bool) !void {
         return self.openConfigured(ctx, cb, smoke, .{});
@@ -1300,7 +1513,7 @@ pub const Window = struct {
         if (api.display_roundtrip(display) < 0) return error.WaylandRoundtripFailed;
 
         const compositor = self.compositor orelse return error.WaylandCompositorUnavailable;
-        const wm_base = self.xdg_wm_base orelse return error.XdgShellUnavailable;
+        if (self.xdg_wm_base == null) return error.XdgShellUnavailable;
 
         // 2. Create wl_surface -> xdg_surface -> xdg_toplevel.
         var surf_args = [_]WlArgument{.{ .o = null }};
@@ -1309,33 +1522,7 @@ pub const Window = struct {
         self.wl_surface = wl_surface;
         _ = api.proxy_add_listener(wl_surface, &surface_listener, self);
 
-        var xdg_surf_args = [_]WlArgument{ .{ .o = null }, .{ .o = wl_surface } };
-        const xdg_surface = api.marshalConstructor(wm_base, 2, &xdg_surface_interface, &xdg_surf_args) orelse
-            return error.XdgSurfaceFailed;
-        self.xdg_surface = xdg_surface;
-        _ = api.proxy_add_listener(xdg_surface, &xdg_surface_listener, self);
-
-        var top_args = [_]WlArgument{.{ .o = null }};
-        const xdg_toplevel = api.marshalConstructor(xdg_surface, 1, &xdg_toplevel_interface, &top_args) orelse
-            return error.XdgToplevelFailed;
-        self.xdg_toplevel = xdg_toplevel;
-        _ = api.proxy_add_listener(xdg_toplevel, &xdg_toplevel_listener, self);
-
-        // Configure title, app_id (matching StartupWMClass=kephal), and minimum window size.
-        var title_args = [_]WlArgument{.{ .s = "Kephal" }};
-        api.marshal(xdg_toplevel, 2, &title_args); // xdg_toplevel.set_title
-        var app_id_args = [_]WlArgument{.{ .s = "kephal" }};
-        api.marshal(xdg_toplevel, 3, &app_id_args); // xdg_toplevel.set_app_id
-        var min_args = [_]WlArgument{ .{ .i = 740 }, .{ .i = 560 } };
-        api.marshal(xdg_toplevel, 8, &min_args); // xdg_toplevel.set_min_size
-        if (initial.maximized and !smoke) {
-            self.maximized = true;
-            api.marshal(xdg_toplevel, 9, null); // xdg_toplevel.set_maximized
-        }
-
-        // Initial empty commit triggers compositor's first xdg_surface.configure.
-        self.updateOpaqueRegion();
-        api.marshal(wl_surface, 6, null); // wl_surface.commit
+        try self.createXdgToplevel(initial.maximized, smoke);
         _ = api.display_flush(display);
 
         // Roundtrip to receive initial configure, seat capabilities, output mode/scale, and keymap.
@@ -1353,6 +1540,8 @@ pub const Window = struct {
         self.mapped = false;
         self.repeat_evdev = null;
         self.repeat_deadline_ms = null;
+        if (self.takePendingActivationToken()) |tok| std.heap.c_allocator.free(tok);
+        _ = self.takePendingBringToFront();
 
         if (self.xkb) |*xkb| {
             if (self.xkb_state) |s| xkb.state_unref(s);
@@ -1366,6 +1555,7 @@ pub const Window = struct {
         self.xkb = null;
 
         if (self.wl) |*api| {
+            self.releaseActivation(api);
             self.releaseSeat(api);
             self.releaseTextManager(api);
             self.ime.deinit();
@@ -1463,7 +1653,128 @@ pub const Window = struct {
         }
     }
 
-    pub fn bringToFront(_: *Window) void {}
+    pub fn queueNotificationActivation(self: *Window, activation_token: ?[]const u8, request_bring_to_front: bool) void {
+        self.pending_activation_mu.lock();
+        defer self.pending_activation_mu.unlock();
+        if (activation_token) |tok| {
+            if (tok.len > 0) {
+                if (self.pending_activation_token) |old| std.heap.c_allocator.free(old);
+                self.pending_activation_token = std.heap.c_allocator.dupe(u8, tok) catch null;
+            }
+        }
+        if (request_bring_to_front) self.pending_bring_to_front = true;
+    }
+
+    pub fn takePendingActivationToken(self: *Window) ?[]u8 {
+        self.pending_activation_mu.lock();
+        defer self.pending_activation_mu.unlock();
+        const tok = self.pending_activation_token;
+        self.pending_activation_token = null;
+        return tok;
+    }
+
+    fn takePendingBringToFront(self: *Window) bool {
+        self.pending_activation_mu.lock();
+        defer self.pending_activation_mu.unlock();
+        const pending = self.pending_bring_to_front;
+        self.pending_bring_to_front = false;
+        return pending;
+    }
+
+    fn cancelPendingActivationToken(self: *Window, api: *const WlApi) void {
+        if (self.activation_token_proxy) |tok| {
+            api.marshalDestroy(tok, 4); // xdg_activation_token_v1.destroy
+            self.activation_token_proxy = null;
+        }
+    }
+
+    fn releaseActivation(self: *Window, api: *const WlApi) void {
+        self.cancelPendingActivationToken(api);
+        if (self.xdg_activation) |act| {
+            api.marshalDestroy(act, 0); // xdg_activation_v1.destroy
+            self.xdg_activation = null;
+            self.xdg_activation_name = null;
+        }
+    }
+
+    fn marshalActivate(api: *const WlApi, act: *WlProxy, surf: *WlProxy, token: []const u8) void {
+        const token_z = std.heap.c_allocator.dupeSentinel(u8, token, 0) catch return;
+        defer std.heap.c_allocator.free(token_z);
+        var args = [_]WlArgument{ .{ .s = token_z.ptr }, .{ .o = surf } };
+        api.marshal(act, 2, &args); // xdg_activation_v1.activate
+    }
+
+    fn requestSelfActivation(self: *Window, api: *const WlApi, act: *WlProxy, surf: *WlProxy) void {
+        self.cancelPendingActivationToken(api);
+        var args = [_]WlArgument{.{ .o = null }};
+        const tok = api.marshalConstructor(act, 1, &xdg_activation_token_v1_interface, &args) orelse return;
+        if (api.proxy_add_listener(tok, &xdg_activation_token_listener, self) != 0) {
+            api.marshalDestroy(tok, 4);
+            return;
+        }
+        if (self.has_focus and self.last_input_serial != 0) {
+            if (self.seat) |seat| {
+                var serial_args = [_]WlArgument{ .{ .u = self.last_input_serial }, .{ .o = seat } };
+                api.marshal(tok, 0, &serial_args); // xdg_activation_token_v1.set_serial
+            }
+        }
+        var app_args = [_]WlArgument{.{ .s = "kephal" }};
+        api.marshal(tok, 1, &app_args); // xdg_activation_token_v1.set_app_id
+        var surf_args = [_]WlArgument{.{ .o = surf }};
+        api.marshal(tok, 2, &surf_args); // xdg_activation_token_v1.set_surface
+        api.marshal(tok, 3, null); // xdg_activation_token_v1.commit
+        self.activation_token_proxy = tok;
+    }
+
+    pub fn bringToFront(self: *Window) void {
+        _ = self.takePendingBringToFront();
+        const ext_token = self.takePendingActivationToken();
+        defer if (ext_token) |tok| std.heap.c_allocator.free(tok);
+
+        // 1. Restore minimized / unmapped window state before requesting focus.
+        const was_minimized = self.minimized;
+        self.minimized = false;
+        if (self.xdg_toplevel == null and self.wl_surface != null and self.xdg_wm_base != null) {
+            self.createXdgToplevel(self.maximized, false) catch {};
+        }
+
+        // 2. Request compositor unminimize / workspace switch / focus via xdg_activation_v1.
+        var activated_via_wayland = false;
+        if (self.wl) |api| if (self.xdg_activation) |act| if (self.wl_surface) |surf| {
+            if (ext_token) |tok| {
+                if (tok.len > 0) {
+                    self.cancelPendingActivationToken(&api);
+                    marshalActivate(&api, act, surf, tok);
+                    activated_via_wayland = true;
+                }
+            }
+            if (!activated_via_wayland) {
+                self.requestSelfActivation(&api, act, surf);
+                activated_via_wayland = true;
+            }
+        };
+
+        // 3. Flush surface/activation requests (and commit if restoring without xdg_activation_v1).
+        if (self.wl) |api| {
+            if (was_minimized and !activated_via_wayland) {
+                if (self.wl_surface) |surf| {
+                    self.updateOpaqueRegion();
+                    api.marshal(surf, 6, null); // wl_surface.commit
+                }
+            }
+            if (self.display) |d| _ = api.display_flush(d);
+        }
+
+        // 4. Niri IPC backstop: when running on Niri (NIRI_SOCKET), also focus our window
+        //    so click-to-focus works even when the notification daemon did not provide a
+        //    Wayland ActivationToken (e.g. notify-send fallback or older daemons).
+        if (!self.has_focus and self.display != null) {
+            if (std.c.getenv("NIRI_SOCKET")) |sock_z| {
+                const sock_path = std.mem.span(sock_z);
+                if (sock_path.len > 0) spawnNiriFocus(sock_path, currentPid(), "kephal");
+            }
+        }
+    }
 
     pub fn titlebarInsets(_: *const Window) ui.TitlebarInsets {
         return .{ .left = 0, .right = 0, .native_window_controls = false };
@@ -1477,7 +1788,7 @@ pub const Window = struct {
         return self.configured and !self.minimized and !self.seen_surface_enter;
     }
     pub fn drawable(self: *const Window) bool {
-        return self.mapped and !self.minimized;
+        return (self.mapped or self.has_focus) and !self.minimized;
     }
 
     pub fn focused(self: *const Window) bool {
@@ -1560,6 +1871,9 @@ pub const Window = struct {
         self.pumpKeyRepeat(@intCast(@divTrunc(clock, std.time.ns_per_ms)));
         if (self.wake.drain()) {
             self.send(.wake);
+        }
+        if (self.takePendingBringToFront()) {
+            self.bringToFront();
         }
         if (self.wl) |api| if (self.display) |d| {
             while (api.display_prepare_read(d) != 0) {
@@ -1967,6 +2281,11 @@ pub const Window = struct {
                 self.text_manager_name = name;
                 self.bindTextInput();
             }
+        } else if (std.mem.eql(u8, iface_name, "xdg_activation_v1") and self.xdg_activation == null) {
+            if (api.registryBind(registry, name, &xdg_activation_v1_interface, 1)) |act| {
+                self.xdg_activation = act;
+                self.xdg_activation_name = name;
+            }
         } else if (std.mem.eql(u8, iface_name, "wl_output")) {
             const ver = WlApi.clampVersion(version, api.iface_output, 4);
             if (api.registryBind(registry, name, api.iface_output, ver)) |out| {
@@ -1985,6 +2304,7 @@ pub const Window = struct {
 
     fn onRegistryGlobalRemove(data: ?*anyopaque, _: *WlProxy, name: u32) callconv(.c) void {
         const self = fromData(data) orelse return;
+        if (self.xdg_activation_name == name) return self.releaseActivation(&self.wl.?);
         if (self.text_manager_name == name) return self.releaseTextManager(&self.wl.?);
         if (self.seat_name == name) {
             self.releaseSeat(&self.wl.?);
@@ -2102,6 +2422,21 @@ pub const Window = struct {
         self.send(.close_requested);
     }
 
+    fn onActivationTokenDone(data: ?*anyopaque, proxy: *WlProxy, token_z: [*:0]const u8) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        const api = self.wl orelse return;
+        const is_current = self.activation_token_proxy == proxy;
+        if (is_current) self.activation_token_proxy = null;
+        api.marshalDestroy(proxy, 4); // xdg_activation_token_v1.destroy
+        if (!is_current) return;
+        const act = self.xdg_activation orelse return;
+        const surf = self.wl_surface orelse return;
+        const token = std.mem.span(token_z);
+        if (token.len == 0) return;
+        marshalActivate(&api, act, surf, token);
+        if (self.display) |d| _ = api.display_flush(d);
+    }
+
     fn onXdgSurfaceConfigure(data: ?*anyopaque, xdg_surface: *WlProxy, serial: u32) callconv(.c) void {
         const self = fromData(data) orelse return;
         const api = self.wl orelse return;
@@ -2204,6 +2539,7 @@ pub const Window = struct {
 
     fn onPointerButton(data: ?*anyopaque, _: *WlProxy, serial: u32, _: u32, button: u32, state: u32) callconv(.c) void {
         const self = fromData(data) orelse return;
+        self.last_input_serial = serial;
         const mapped = mapLinuxButton(button) orelse return;
         const down = state != 0;
         const pt = ui.Point{ .x = self.pointer_x, .y = self.pointer_y };
@@ -2332,6 +2668,7 @@ pub const Window = struct {
 
     fn onKeyboardEnter(data: ?*anyopaque, _: *WlProxy, _: u32, _: ?*WlProxy, _: *WlArray) callconv(.c) void {
         const self = fromData(data) orelse return;
+        self.minimized = false;
         self.setFocused(true);
     }
 
@@ -2346,8 +2683,9 @@ pub const Window = struct {
         self.setFocused(false);
     }
 
-    fn onKeyboardKey(data: ?*anyopaque, _: *WlProxy, _: u32, _: u32, key: u32, state: u32) callconv(.c) void {
+    fn onKeyboardKey(data: ?*anyopaque, _: *WlProxy, serial: u32, _: u32, key: u32, state: u32) callconv(.c) void {
         const self = fromData(data) orelse return;
+        self.last_input_serial = serial;
         if (state == wl_keyboard_key_state_pressed) {
             self.emitKeyEvent(key, true, false);
             var repeats = true;
@@ -2410,13 +2748,76 @@ pub const Window = struct {
     }
 };
 
-test "Linux clipboard helpers inherit the display and locale without unrelated process variables" {
+test "Linux clipboard helpers inherit PATH, display and locale without unrelated process variables" {
     var env = try clipboardEnvironment(std.testing.allocator);
     defer env.deinit();
-    for ([_][:0]const u8{ "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "LANG" }) |key| {
+    for ([_][:0]const u8{ "PATH", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "LANG" }) |key| {
         if (std.c.getenv(key)) |value| try std.testing.expectEqualStrings(std.mem.span(value), env.get(key) orelse return error.MissingClipboardEnvironment);
     }
     try std.testing.expect(env.get("USER") == null);
+
+    var desktop_env = try desktopHelperEnvironment(std.testing.allocator);
+    defer desktop_env.deinit();
+    for ([_][:0]const u8{ "PATH", "HOME", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "LANG" }) |key| {
+        if (std.c.getenv(key)) |value| try std.testing.expectEqualStrings(std.mem.span(value), desktop_env.get(key) orelse return error.MissingDesktopEnvironment);
+    }
+    try std.testing.expect(desktop_env.get("USER") == null);
+}
+
+test "Linux clipboard and desktop helper spawners resolve bare commands on non-FHS PATH (NixOS)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bin_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(bin_dir);
+    const out_file = try std.fs.path.join(a, &.{ bin_dir, "copied.txt" });
+    defer a.free(out_file);
+
+    // Put mock clipboard helpers only in a custom directory outside /usr/bin and /bin.
+    const paste_script =
+        \\#!/bin/sh
+        \\printf '%s|%s' "$WAYLAND_DISPLAY" "$PATH"
+        \\
+    ;
+    const copy_script = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\cat > "{s}"
+        \\
+    , .{out_file});
+    defer a.free(copy_script);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mock-wl-paste", .data = paste_script });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mock-wl-copy", .data = copy_script });
+    for ([_][]const u8{ "mock-wl-paste", "mock-wl-copy" }) |name| {
+        const p = try std.fs.path.join(a, &.{ bin_dir, name });
+        defer a.free(p);
+        const pz = try a.dupeSentinel(u8, p, 0);
+        defer a.free(pz);
+        _ = std.c.chmod(pz.ptr, 0o755);
+    }
+
+    const custom_path = try std.fmt.allocPrint(a, "{s}:/bin:/usr/bin", .{bin_dir});
+    defer a.free(custom_path);
+    const path_kv = try std.fmt.allocPrintSentinel(a, "PATH={s}", .{custom_path}, 0);
+    defer a.free(path_kv);
+    const search_block = [_:null]?[*:0]const u8{path_kv.ptr};
+    const search_env = std.process.Environ{ .block = .{ .slice = &search_block } };
+
+    var child_env = std.process.Environ.Map.init(a);
+    defer child_env.deinit();
+    try child_env.put("PATH", custom_path);
+    try child_env.put("WAYLAND_DISPLAY", "wayland-nix-0");
+
+    const pasted = try captureOutputWithEnviron(a, &.{"mock-wl-paste"}, &child_env, search_env);
+    defer a.free(pasted);
+    const expected_paste = try std.fmt.allocPrint(a, "wayland-nix-0|{s}", .{custom_path});
+    defer a.free(expected_paste);
+    try std.testing.expectEqualStrings(expected_paste, pasted);
+
+    try writeClipboardBytesWithEnviron(&.{"mock-wl-copy"}, "hello nix clipboard", &child_env, search_env);
+    const copied = try tmp.dir.readFileAlloc(std.testing.io, "copied.txt", a, .limited(256));
+    defer a.free(copied);
+    try std.testing.expectEqualStrings("hello nix clipboard", copied);
 }
 
 test "Wayland text input follows the entered surface and editor, scales the caret and rejects retired batches" {
@@ -2555,4 +2956,185 @@ test "Wayland key, button, scroll and fixed-point conversions match platform con
     try std.testing.expect(mapWaylandKey(105, 0xff51).extended);
     // Non-Latin keysym falls back to physical evdev keycode for shortcuts
     try std.testing.expectEqual(@as(u32, 'K'), mapWaylandKey(37, 0x06cc).code);
+}
+
+test "Wayland bringToFront restores minimized or unmapped windows and activates via xdg_activation_v1" {
+    const Trace = struct {
+        requests: std.ArrayList(u8) = .empty,
+        token_proxy: u8 = 0,
+        xdg_surf_proxy: u8 = 0,
+        xdg_top_proxy: u8 = 0,
+        act_proxy_ptr: *WlProxy = undefined,
+        wm_proxy_ptr: *WlProxy = undefined,
+        surf_proxy_ptr: *WlProxy = undefined,
+
+        var active: ?*@This() = null;
+
+        fn marshal(proxy: *WlProxy, op: u32, args: ?[*]WlArgument) callconv(.c) void {
+            const tr = active.?;
+            const a = std.testing.allocator;
+            if (proxy == tr.act_proxy_ptr) {
+                if (op == 2) tr.requests.print(a, "activate({s}) ", .{std.mem.span(args.?[0].s.?)}) catch unreachable;
+                if (op == 0) tr.requests.appendSlice(a, "act_destroy ") catch unreachable;
+            } else if (proxy == @as(*WlProxy, @ptrCast(&tr.token_proxy))) {
+                switch (op) {
+                    0 => tr.requests.print(a, "set_serial({d}) ", .{args.?[0].u}) catch unreachable,
+                    1 => tr.requests.print(a, "set_app_id({s}) ", .{std.mem.span(args.?[0].s.?)}) catch unreachable,
+                    2 => tr.requests.appendSlice(a, "set_surface ") catch unreachable,
+                    3 => tr.requests.appendSlice(a, "tok_commit ") catch unreachable,
+                    4 => tr.requests.appendSlice(a, "tok_destroy ") catch unreachable,
+                    else => unreachable,
+                }
+            } else if (proxy == @as(*WlProxy, @ptrCast(&tr.xdg_top_proxy))) {
+                switch (op) {
+                    2 => tr.requests.print(a, "title({s}) ", .{std.mem.span(args.?[0].s.?)}) catch unreachable,
+                    3 => tr.requests.print(a, "app_id({s}) ", .{std.mem.span(args.?[0].s.?)}) catch unreachable,
+                    8 => tr.requests.appendSlice(a, "min_size ") catch unreachable,
+                    else => {},
+                }
+            } else if (proxy == tr.surf_proxy_ptr and op == 6) {
+                tr.requests.appendSlice(a, "surf_commit ") catch unreachable;
+            }
+        }
+
+        fn constructor(proxy: *WlProxy, op: u32, _: ?[*]WlArgument, _: *const WlInterface) callconv(.c) ?*WlProxy {
+            const tr = active.?;
+            const a = std.testing.allocator;
+            if (proxy == tr.act_proxy_ptr and op == 1) {
+                tr.requests.appendSlice(a, "get_token ") catch unreachable;
+                return @ptrCast(&tr.token_proxy);
+            }
+            if (proxy == tr.wm_proxy_ptr and op == 2) {
+                tr.requests.appendSlice(a, "get_xdg_surface ") catch unreachable;
+                return @ptrCast(&tr.xdg_surf_proxy);
+            }
+            if (proxy == @as(*WlProxy, @ptrCast(&tr.xdg_surf_proxy)) and op == 1) {
+                tr.requests.appendSlice(a, "get_toplevel ") catch unreachable;
+                return @ptrCast(&tr.xdg_top_proxy);
+            }
+            return null;
+        }
+
+        fn addListener(_: *WlProxy, _: *const anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+
+        fn destroy(_: *WlProxy) callconv(.c) void {}
+    };
+
+    var act_obj: u8 = 0;
+    var wm_obj: u8 = 0;
+    var surf_obj: u8 = 0;
+    var trace = Trace{
+        .act_proxy_ptr = @ptrCast(&act_obj),
+        .wm_proxy_ptr = @ptrCast(&wm_obj),
+        .surf_proxy_ptr = @ptrCast(&surf_obj),
+    };
+    defer trace.requests.deinit(std.testing.allocator);
+    Trace.active = &trace;
+    defer Trace.active = null;
+
+    var api: WlApi = undefined;
+    api.proxy_marshal_array_flags = null;
+    api.proxy_marshal_array = Trace.marshal;
+    api.proxy_marshal_array_constructor = Trace.constructor;
+    api.proxy_add_listener = Trace.addListener;
+    api.proxy_destroy = Trace.destroy;
+    api.iface_region = null;
+
+    var win: Window = .{
+        .wl = api,
+        .wl_surface = trace.surf_proxy_ptr,
+        .xdg_wm_base = trace.wm_proxy_ptr,
+        .xdg_activation = trace.act_proxy_ptr,
+        .mapped = true,
+        .minimized = true,
+        .configured = true,
+    };
+
+    // 1. Minimized & unmapped toplevel with D-Bus ActivationToken -> recreates toplevel, clears minimized, activates directly.
+    try std.testing.expect(!win.drawable());
+    win.queueNotificationActivation("dbus-wayland-token-1", false);
+    win.bringToFront();
+    try std.testing.expect(!win.isMinimized());
+    try std.testing.expect(win.drawable());
+    try std.testing.expect(win.xdg_toplevel != null);
+    try std.testing.expectEqualStrings(
+        "get_xdg_surface get_toplevel title(Kephal) app_id(kephal) min_size surf_commit activate(dbus-wayland-token-1) ",
+        trace.requests.items,
+    );
+
+    // 2. Without external token -> requests a self-token, then activates on done(token) and destroys the token proxy.
+    trace.requests.clearRetainingCapacity();
+    win.bringToFront();
+    try std.testing.expectEqualStrings("get_token set_app_id(kephal) set_surface tok_commit ", trace.requests.items);
+    trace.requests.clearRetainingCapacity();
+    Window.onActivationTokenDone(&win, @ptrCast(&trace.token_proxy), "compositor-token-2");
+    try std.testing.expectEqualStrings("tok_destroy activate(compositor-token-2) ", trace.requests.items);
+    try std.testing.expect(win.activation_token_proxy == null);
+}
+
+test "Niri IPC focusNiriWindow queries Windows and sends FocusWindow for matching PID" {
+    const a = std.testing.allocator;
+    const sock_path = try std.fmt.allocPrintSentinel(a, "/tmp/kephal-niri-test-{d}-{d}.sock", .{ currentPid(), tickMs() }, 0);
+    defer a.free(sock_path);
+    _ = std.c.unlink(sock_path.ptr);
+    defer _ = std.c.unlink(sock_path.ptr);
+
+    const listen_fd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    try std.testing.expect(listen_fd >= 0);
+    defer _ = std.c.close(listen_fd);
+
+    var addr = std.mem.zeroes(std.c.sockaddr.un);
+    addr.family = std.c.AF.UNIX;
+    @memcpy(addr.path[0..sock_path.len], sock_path);
+    const addr_len: std.c.socklen_t = @intCast(@offsetOf(std.c.sockaddr.un, "path") + sock_path.len + 1);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&addr), addr_len));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 4));
+
+    const MockNiri = struct {
+        fd: std.c.fd_t,
+        target_pid: u32,
+        saw_windows: std.atomic.Value(bool) = .init(false),
+        saw_focus: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var handled: usize = 0;
+            while (handled < 2) : (handled += 1) {
+                const cfd = std.c.accept(self.fd, null, null);
+                if (cfd < 0) return;
+                defer _ = std.c.close(cfd);
+                var buf: [512]u8 = undefined;
+                const n = std.c.read(cfd, &buf, buf.len);
+                if (n <= 0) continue;
+                const req = std.mem.trim(u8, buf[0..@intCast(n)], " \t\r\n");
+                if (std.mem.eql(u8, req, "\"Windows\"")) {
+                    self.saw_windows.store(true, .release);
+                    var reply_buf: [256]u8 = undefined;
+                    const reply = std.fmt.bufPrint(
+                        &reply_buf,
+                        "{{\"Ok\":{{\"Windows\":[{{\"id\":7,\"pid\":999999,\"app_id\":\"other\",\"is_focused\":true}},{{\"id\":42,\"pid\":{d},\"app_id\":\"kephal\",\"is_focused\":false}}]}}}}\n",
+                        .{self.target_pid},
+                    ) catch return;
+                    _ = std.c.send(cfd, reply.ptr, reply.len, std.c.MSG.NOSIGNAL);
+                } else if (std.mem.eql(u8, req, "{\"Action\":{\"FocusWindow\":{\"id\":42}}}")) {
+                    self.saw_focus.store(true, .release);
+                    const reply = "{\"Ok\":\"Handled\"}\n";
+                    _ = std.c.send(cfd, reply.ptr, reply.len, std.c.MSG.NOSIGNAL);
+                }
+            }
+        }
+    };
+
+    var mock = MockNiri{ .fd = listen_fd, .target_pid = 12345 };
+    const th = try std.Thread.spawn(.{}, MockNiri.run, .{&mock});
+    defer th.join();
+
+    try std.testing.expect(focusNiriWindow(sock_path, 12345, "kephal"));
+    try std.testing.expect(mock.saw_windows.load(.acquire));
+    try std.testing.expect(mock.saw_focus.load(.acquire));
+}
+
+test {
+    _ = linux_notify;
 }

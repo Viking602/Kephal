@@ -1903,12 +1903,46 @@ test "desktop notifications report OS denied state, localized test toasts, and c
     try t.expectEqualStrings("t-target", d.notifications.peekPendingThread().?);
 
     try d.store.applySnapshot(try protocol.parse(protocol.Snapshot, t.allocator,
-        \\{"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t-target","ProjectID":"p1","Title":"Ship glass"}]}
+        \\{"Projects":[{"ID":"p1","Name":"Kephal"}],"Threads":[{"ID":"t-target","ProjectID":"p1","Title":"Ship glass"},{"ID":"t-task","ProjectID":"p1","Title":"Task session"}]}
     ), "");
     d.consumePendingNotifiedThread();
     try t.expect(d.notifications.peekPendingThread() == null);
     try t.expect(!d.modal.open and d.work.surface == .desktop);
     try t.expectEqualStrings("t-target", d.store.active_thread);
+
+    // 5. Clicking a task notification switches directly out of settings/CLI mode into the task's session.
+    d.modal.open = true;
+    d.work.surface = .cli;
+    d.notifications.recordClick("kephal-notify|t-task|completed|task-9");
+    d.drainNotifications();
+    try t.expect(!d.modal.open and d.work.surface == .desktop and d.work.mode == .chat);
+    try t.expectEqualStrings("t-task", d.store.active_thread);
+
+    // 6. Clicking a test notification (empty thread ID) still requests a frame without changing selection.
+    d.c.requested = false;
+    d.notifications.recordClick("kephal-notify||test|test-1");
+    d.drainNotifications();
+    try t.expect(d.c.requested);
+    try t.expectEqualStrings("t-task", d.store.active_thread);
+
+    // 7. On Linux, notification clicks restore a minimized Wayland window via bringToFront before focusing the thread.
+    if (@import("builtin").os.tag == .linux) {
+        var win: root.ui.platform.Window = .{ .mapped = true, .minimized = true, .configured = true };
+        defer {
+            d.bind(null);
+            root.ui.platform.setNotificationHandlers(null, null, null, null);
+            win.close();
+        }
+        d.bind(&win);
+        try t.expect(win.isMinimized() and !win.drawable());
+        d.modal.open = true;
+        d.work.surface = .cli;
+        d.notifications.recordClick("kephal-notify|t-target|completed|run-88");
+        d.drainNotifications();
+        try t.expect(!win.isMinimized() and win.drawable());
+        try t.expect(!d.modal.open and d.work.surface == .desktop and d.work.mode == .chat);
+        try t.expectEqualStrings("t-target", d.store.active_thread);
+    }
 }
 
 test "terminal can open in CLI mode and Workspace panel even with zero projects" {

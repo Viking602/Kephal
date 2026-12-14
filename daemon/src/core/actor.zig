@@ -171,7 +171,7 @@ pub const Daemon = struct {
 
         self.* = .{
             .allocator = a,
-            .runtime_io = std.Io.Threaded.init(a, .{}),
+            .runtime_io = std.Io.Threaded.init(a, .{ .environ = workspace.processEnviron() }),
             .data_dir = dir_copy,
             .version = version,
             .build_id = bid_copy,

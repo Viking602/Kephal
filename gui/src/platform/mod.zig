@@ -272,6 +272,7 @@ pub const NotifySpec = struct {
     subtitle: []const u8 = "",
     body: []const u8,
     group: []const u8 = "",
+    action_label: []const u8 = "",
     urgency: NotifyUrgency = .normal,
     silent: bool = false,
 };

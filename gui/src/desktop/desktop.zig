@@ -432,7 +432,10 @@ pub const Desktop = struct {
     pub fn focusNotifiedThread(d: *Desktop, thread_id: Str) void {
         if (d.window) |wnd| wnd.bringToFront();
         const trimmed = std.mem.trim(u8, thread_id, " \t\r\n");
-        if (trimmed.len == 0) return;
+        if (trimmed.len == 0) {
+            d.c.requestFrame();
+            return;
+        }
         if (d.store.snapshot) |snap| {
             for (snap.value.Threads orelse &.{}) |t| {
                 if (std.mem.eql(u8, t.ID, trimmed)) {
@@ -449,6 +452,8 @@ pub const Desktop = struct {
             }
         }
         d.notifications.setPendingThread(trimmed);
+        d.store.refresh_snapshot = true;
+        d.c.requestFrame();
     }
     pub fn consumePendingNotifiedThread(d: *Desktop) void {
         const pending = d.notifications.peekPendingThread() orelse return;
