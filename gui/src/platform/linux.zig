@@ -2095,20 +2095,20 @@ pub const Window = struct {
     }
 
     fn leaveTextInput(self: *Window) void {
+        // Disable an enabled text input on leave and before destroy. Hyprland
+        // keeps it enabled across leave, so the enable at the next enter is a
+        // plain commit and the input method stays inactive. On destroy alone it
+        // sends no done: fcitx5 keeps its keyboard grab after Kephal quits.
+        if (self.text_input) |input| if (self.ime.active != null) {
+            self.wl.?.marshal(input, 2, null); // disable
+            self.commitTextInput(input);
+        };
         if (self.ime.composing and self.initialized) self.send(.ime_end);
         self.ime.deactivate();
         self.ime.entered = false;
     }
 
     fn releaseTextInput(self: *Window, api: *const WlApi) void {
-        // Disable an enabled text input before destroy, so the compositor ends the
-        // input method session with a done event. Hyprland handles destroy alone
-        // with deactivate and no done: fcitx5 never applies it, keeps its keyboard
-        // grab, and Chinese input stays broken in every app after Kephal quits.
-        if (self.text_input) |input| if (self.ime.active != null) {
-            api.marshal(input, 2, null); // disable
-            api.marshal(input, 7, null); // commit
-        };
         self.leaveTextInput();
         if (self.text_input) |input| api.marshalDestroy(input, 0);
         self.text_input = null;
@@ -3389,4 +3389,58 @@ test "Wayland sets the cursor shape on every pointer enter and on each change wh
     Window.onRegistryGlobalRemove(&win, registry, 30);
     win.setCursor(.ibeam);
     try std.testing.expectEqualStrings("device.destroy manager.destroy ", trace.requests.items);
+}
+
+test "Wayland text input disables on leave and enables again in the next enter" {
+    const Trace = struct {
+        requests: std.ArrayList(u8) = .empty,
+        commits: std.ArrayList(u8) = .empty,
+        fn request(proxy: *WlProxy, op: u32, _: ?[*]WlArgument) callconv(.c) void {
+            const trace: *@This() = @ptrCast(@alignCast(proxy));
+            const name = switch (op) {
+                1 => "enable ",
+                2 => "disable ",
+                5 => "type ",
+                6 => "rect ",
+                7 => "commit ",
+                else => unreachable,
+            };
+            trace.requests.appendSlice(std.testing.allocator, name) catch unreachable;
+        }
+        fn event(ctx: *anyopaque, ev: ui.Event) void {
+            const trace: *@This() = @ptrCast(@alignCast(ctx));
+            trace.commits.appendSlice(std.testing.allocator, ev.ime_commit) catch unreachable;
+        }
+    };
+    var trace: Trace = .{};
+    defer trace.requests.deinit(std.testing.allocator);
+    defer trace.commits.deinit(std.testing.allocator);
+    var api: WlApi = undefined;
+    api.proxy_marshal_array_flags = null;
+    api.proxy_marshal_array = Trace.request;
+    const surface: *WlProxy = @ptrFromInt(1);
+    const input: *WlProxy = @ptrCast(&trace);
+    var win: Window = .{ .wl = api, .wl_surface = surface, .text_input = input, .initialized = true, .context = &trace, .handler = Trace.event };
+    defer win.ime.deinit();
+
+    Window.onTextEnter(&win, input, surface);
+    win.setImeTarget(.{ .id = 3, .caret = .{ .x = 1, .y = 1, .w = 1, .h = 10 } });
+    try std.testing.expectEqualStrings("enable type rect commit ", trace.requests.items);
+
+    // Another window takes the keyboard. The compositor must see the text input disabled.
+    trace.requests.clearRetainingCapacity();
+    Window.onTextLeave(&win, input, surface);
+    try std.testing.expectEqualStrings("disable commit ", trace.requests.items);
+
+    // Back in Kephal, the same editor is enabled in the enter handler, before any frame.
+    trace.requests.clearRetainingCapacity();
+    Window.onTextEnter(&win, input, surface);
+    try std.testing.expectEqualStrings("enable type rect commit ", trace.requests.items);
+
+    // The serial counts all three commits: a batch for the disable is stale, the next one applies.
+    Window.onCommitString(&win, input, "旧");
+    Window.onTextDone(&win, input, 2);
+    Window.onCommitString(&win, input, "好");
+    Window.onTextDone(&win, input, 3);
+    try std.testing.expectEqualStrings("好", trace.commits.items);
 }
