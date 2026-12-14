@@ -2094,6 +2094,20 @@ test "Agents hero only shows Up to date when LatestVersion is known and not outd
     }};
     try a.frame();
     try expectLabel(a, "Up to date", .{ .px = 11.5 });
+
+    // 4. OpenCode 2 outdated => shows Agents rail update badge and OpenCode upgrade button.
+    h.s.runtime_index = 5; // opencode
+    h.s.data.runtimes = &.{.{
+        .ID = "opencode",
+        .Available = true,
+        .Path = "C:\\npm\\opencode2.cmd",
+        .Version = "opencode v2.5.0",
+        .LatestVersion = "2.5.1",
+        .UpdateAvailable = true,
+    }};
+    try a.frame();
+    _ = try bounds(a, m.keyed(m.id("runtime.upgrade"), "opencode"));
+    try expectLabel(a, "1 update", .{ .px = 11, .mono = true, .weight = .medium });
 }
 
 test "Sandbox rail hides none badge and page renders badges, sections and test panel" {

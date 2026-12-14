@@ -105,7 +105,9 @@ pub const Manager = struct {
         defer daemon.allocator.free(settings);
         const job = &self.jobs[@backingInt(rt)];
         var result: Result = .{ .state = .succeeded };
-        execute(daemon.allocator, daemon.data_dir, rt, settings, job, &result) catch |err| {
+        var installed_path: ?[]u8 = null;
+        defer if (installed_path) |p| daemon.allocator.free(p);
+        execute(daemon.allocator, daemon.data_dir, rt, settings, job, &result, &installed_path) catch |err| {
             result.state = if (err == error.Canceled) .cancelled else .failed;
             result.message = @errorName(err);
         };
@@ -113,7 +115,11 @@ pub const Manager = struct {
         self.mu.lockUncancelable(io);
         job.result = result;
         self.mu.unlock(io);
-        daemon.onRuntimeInstallFinished(@tagName(rt));
+        daemon.onRuntimeInstallFinished(
+            @tagName(rt),
+            if (result.state == .succeeded) (installed_path orelse "") else "",
+            if (result.state == .succeeded) result.ver[0..result.ver_len] else "",
+        );
     }
 
     pub fn statusJsonAlloc(self: *Manager, a: Allocator) ![]u8 {
@@ -205,7 +211,17 @@ fn dimNpmPrefix(a: Allocator, exe: Str, output: Str) !?Str {
     return prefix;
 }
 
-fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, job: *Job, result: *Result) !void {
+fn openCodeNpmPrefix(a: Allocator, exe: Str) !?Str {
+    if (!windows) return null;
+    const base = std.fs.path.basename(exe);
+    if (!std.ascii.eqlIgnoreCase(base, "opencode2.cmd") and !std.ascii.eqlIgnoreCase(base, "opencode.cmd")) return null;
+    const prefix = std.fs.path.dirname(exe) orelse return null;
+    const pkg = try std.fs.path.join(a, &.{ prefix, "node_modules", "@opencode", "cli", "package.json" });
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), pkg, .{}) catch return null;
+    return prefix;
+}
+
+fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, job: *Job, result: *Result, installed_path: *?[]u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -247,11 +263,16 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, job: 
 
     const argv = try discover.fixedCliArgv(a, cmd, args, &child_env);
     runCommand(gpa, argv, &child_env, &job.cancel, result) catch |err| {
-        if (err != error.CommandFailed or rt != .dim or npm or !job.upgrade) return err;
-        const prefix = try dimNpmPrefix(a, cmd, result.output[0..result.output_len]) orelse return err;
+        if (err != error.CommandFailed or npm or !job.upgrade) return err;
+        const prefix = if (rt == .dim)
+            try dimNpmPrefix(a, cmd, result.output[0..result.output_len]) orelse return err
+        else if (rt == .opencode)
+            try openCodeNpmPrefix(a, cmd) orelse return err
+        else
+            return err;
         const npm_path = try resolve(a, &env, settings, rt, true) orelse return error.NpmNotFound;
         try child_env.put("npm_config_prefix", prefix);
-        const retry = try discover.fixedCliArgv(a, npm_path, &.{ "install", "-g", npmPackage(.dim).? }, &child_env);
+        const retry = try discover.fixedCliArgv(a, npm_path, &.{ "install", "-g", npmPackage(rt) orelse return err }, &child_env);
         result.output_len = 0;
         try runCommand(gpa, retry, &child_env, &job.cancel, result);
     };
@@ -262,6 +283,7 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, job: 
     if (rt == .opencode and !discover.isOpenCode2(after.version)) return error.OpenCode2Required;
     result.setVersion(after.version);
     if (job.upgrade and !version.isNewerVersion(before, after.version)) return error.VersionUnchanged;
+    installed_path.* = try gpa.dupe(u8, installed);
 }
 
 // A .cmd shim can leave node.exe holding both pipes after the shim exits.
@@ -379,9 +401,11 @@ test "Windows Pi update rejects a successful exit with an unchanged version and 
     defer a.free(settings);
     var job: Job = .{ .upgrade = true };
     var result: Result = .{};
-    try t.expectError(error.VersionUnchanged, execute(a, "", .pi, settings, &job, &result));
+    var installed_path: ?[]u8 = null;
+    defer if (installed_path) |p| a.free(p);
+    try t.expectError(error.VersionUnchanged, execute(a, "", .pi, settings, &job, &result, &installed_path));
     try tmp.dir.writeFile(t.io, .{ .sub_path = shim, .data = version_only ++ "echo test_failure 1>&2\r\nexit /b 3\r\n" });
-    try t.expectError(error.CommandFailed, execute(a, "", .pi, settings, &job, &result));
+    try t.expectError(error.CommandFailed, execute(a, "", .pi, settings, &job, &result, &installed_path));
     try t.expect(std.mem.indexOf(u8, result.output[0..result.output_len], "test_failure") != null);
 }
 
@@ -413,7 +437,9 @@ test "Windows Dim stops current and legacy homes and only retries a missing npm 
     const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{ .dim = .{ .executable = exe } } }, .{});
     var job: Job = .{ .upgrade = true };
     var result: Result = .{};
-    try t.expectError(error.CommandFailed, execute(t.allocator, dir, .dim, settings, &job, &result));
+    var installed_path: ?[]u8 = null;
+    defer if (installed_path) |p| t.allocator.free(p);
+    try t.expectError(error.CommandFailed, execute(t.allocator, dir, .dim, settings, &job, &result, &installed_path));
     try tmp.dir.access(t.io, "a & b/.kephal/runtime-profiles/dim/home/marker", .{});
     try tmp.dir.access(t.io, "a & b/.vortex/runtime-profiles/dim/home/marker", .{});
     const missing = "Error: npm: program not found";

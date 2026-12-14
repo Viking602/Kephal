@@ -133,6 +133,9 @@ pub const Daemon = struct {
     /// Serializes live runtime CLI probes (`probe` RPC) so concurrent GUI refreshes share one pass.
     probe_mu: std.Io.Mutex = .init,
     last_full_probe_ms: ?i64 = null,
+    /// Incremented whenever an install immediately updates `probe_json` so an in-flight
+    /// older probe retries against the new catalog instead of overwriting it with stale data.
+    probe_generation: u64 = 0,
     active_pids: std.StringHashMapUnmanaged(std.process.Child.Id) = .empty,
     cancelled_runs: std.StringHashMapUnmanaged(void) = .empty,
     /// Live Codex stdin control channels keyed by `run_id` (protected by `pid_mu`).
@@ -196,6 +199,7 @@ pub const Daemon = struct {
         self.pty.setExitCallback(self, onCliTabExited);
         self.pty.applySettingsJson(a, def_settings) catch {};
         self.auth_mgr.setNotify(self, onRuntimeAuthChanged);
+        auth_probe.detachLegacyCodexAuthHardlinks(a, dir_copy);
         return self;
     }
 
@@ -210,13 +214,21 @@ pub const Daemon = struct {
         self.event_cv.broadcast(io);
     }
 
-    pub fn onRuntimeInstallFinished(self: *Daemon, runtime_id: []const u8) void {
+    pub fn onRuntimeInstallFinished(self: *Daemon, runtime_id: []const u8, installed_path: []const u8, verified_version: []const u8) void {
         if (self.stopping.load(.acquire)) return;
+        version_check.invalidateVersionCache(runtime_id);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
         if (self.stopping.load(.acquire)) return;
-        self.last_full_probe_ms = null;
+        if (installed_path.len > 0 and verified_version.len > 0) {
+            if (discover.mergeVerifiedRuntimeJsonAlloc(self.allocator, self.probe_json, self.settings_json, runtime_id, installed_path, verified_version)) |merged| {
+                self.allocator.free(self.probe_json);
+                self.probe_json = merged;
+                self.probe_generation +%= 1;
+                saveProbeMapJson(self.allocator, self.data_dir, self.probe_json);
+            } else |_| {}
+        }
         _ = self.store.emitEvent("RuntimeInstallFinished", "installer", runtime_id, "", 0, null) catch return;
         self.event_cv.broadcast(io);
     }
@@ -1569,10 +1581,27 @@ pub const Daemon = struct {
         return .{ .codec = .json, .body = updated };
     }
 
+    fn hasCachedRuntimeEntry(a: Allocator, probe_json: []const u8, runtime_id: []const u8) bool {
+        if (probe_json.len == 0 or runtime_id.len == 0) return false;
+        var parsed = std.json.parseFromSlice(std.json.Value, a, probe_json, .{}) catch return false;
+        defer parsed.deinit();
+        return parsed.value == .object and parsed.value.object.contains(runtime_id);
+    }
+
     fn probeRuntimes(self: *Daemon, only: []const u8, cached_only: bool, force: bool) ![]u8 {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         if (only.len > 0 and discover.findSpec(only) == null) return error.InvalidParams;
+
+        // CachedOnly reads return immediately from RAM without queuing behind a slow live probe.
+        if (cached_only) {
+            self.actor_mu.lockUncancelable(io);
+            defer self.actor_mu.unlock(io);
+            const fresh = if (self.last_full_probe_ms) |last| std.Io.Clock.awake.now(io).toMilliseconds() - last < 90_000 else false;
+            if (fresh or (only.len > 0 and hasCachedRuntimeEntry(a, self.probe_json, only))) {
+                return a.dupe(u8, self.probe_json);
+            }
+        }
 
         // Take the snapshot after queuing behind other probes so two per-agent
         // refreshes always merge against the most recently published catalog.
@@ -1582,15 +1611,21 @@ pub const Daemon = struct {
         while (true) {
             var prev: []u8 = undefined;
             var settings: []u8 = undefined;
+            var gen: u64 = 0;
             const full = blk: {
                 self.actor_mu.lockUncancelable(io);
                 defer self.actor_mu.unlock(io);
                 const fresh = if (self.last_full_probe_ms) |last| std.Io.Clock.awake.now(io).toMilliseconds() - last < 90_000 else false;
-                if (cached_only and fresh) return a.dupe(u8, self.probe_json);
+                if (cached_only and (fresh or (only.len > 0 and hasCachedRuntimeEntry(a, self.probe_json, only)))) {
+                    return a.dupe(u8, self.probe_json);
+                }
                 prev = try a.dupe(u8, self.probe_json);
                 errdefer a.free(prev);
                 settings = try a.dupe(u8, self.settings_json);
-                break :blk !fresh or only.len == 0;
+                gen = self.probe_generation;
+                // Keep per-runtime probes targeted so post-install and post-login
+                // refreshes do not re-probe all 6 runtimes when the full cache aged out.
+                break :blk only.len == 0;
             };
             defer a.free(prev);
             defer a.free(settings);
@@ -1599,7 +1634,7 @@ pub const Daemon = struct {
 
             self.actor_mu.lockUncancelable(io);
             defer self.actor_mu.unlock(io);
-            if (!std.mem.eql(u8, self.settings_json, settings)) {
+            if (!std.mem.eql(u8, self.settings_json, settings) or self.probe_generation != gen) {
                 a.free(result);
                 continue;
             }
@@ -5496,4 +5531,32 @@ test "blocking router runs before actor_mu and falls through on null" {
     const ping = try d.dispatchRpc("ping", "", "null", false);
     defer ping.deinit(a);
     try std.testing.expect(ping.body.len > 0);
+}
+
+test "onRuntimeInstallFinished updates probe_json immediately without clearing full probe freshness" {
+    const a = std.testing.allocator;
+    const d = try Daemon.init(a, ":memory:", "0.2.0", "release:1:1", "/tmp/kephal");
+    defer d.deinit();
+
+    const seed =
+        \\{"codex":{"ID":"codex","Available":true,"Version":"0.177.4"},"opencode":{"ID":"opencode","Available":false,"Version":"","Path":""}}
+    ;
+    a.free(d.probe_json);
+    d.probe_json = try a.dupe(u8, seed);
+    d.last_full_probe_ms = 123_456;
+
+    d.onRuntimeInstallFinished("opencode", "C:\\npm\\opencode2.cmd", "opencode v2.5.1");
+    try std.testing.expectEqual(@as(?i64, 123_456), d.last_full_probe_ms);
+    try std.testing.expectEqual(@as(u64, 1), d.probe_generation);
+
+    // CachedOnly probe for the installed runtime returns the updated catalog immediately from RAM.
+    const res = try d.dispatchRpc("probe", "", "{\"Runtime\":\"opencode\",\"CachedOnly\":true}", false);
+    defer res.deinit(a);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, res.body, .{});
+    defer parsed.deinit();
+    const oc = parsed.value.object.get("opencode").?.object;
+    try std.testing.expect(oc.get("Available").?.bool);
+    try std.testing.expectEqualStrings("opencode v2.5.1", oc.get("Version").?.string);
+    try std.testing.expectEqualStrings("C:\\npm\\opencode2.cmd", oc.get("Path").?.string);
+    try std.testing.expect(parsed.value.object.get("codex").?.object.get("Available").?.bool);
 }

@@ -149,6 +149,7 @@ pub const Models = struct {
     auth_jobs: []const p.AuthJob = &.{},
     install_status: ?p.InstallStatusResponse = null,
     install_ticket: u64 = 0,
+    probe_ticket: u64 = 0,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
     pi_compat_target: Str = "",
     pi_compat: ?p.PiCompatReport = null,
@@ -1859,6 +1860,9 @@ fn consume(d: *D, node: *const Item) !void {
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
                 if (same(ev.kind, "RuntimeInstallFinished")) {
                     try d.rpc("runtime.install.status", null);
+                    if (ev.thread_id.len > 0) {
+                        try d.rpc("probe", p.ProbeParams{ .Runtime = ev.thread_id, .CachedOnly = true });
+                    }
                     try d.rpc("probe", p.ProbeParams{ .Runtime = ev.thread_id, .Force = true });
                 }
                 if (same(ev.kind, "RuntimeAuthFinished")) {
@@ -2225,6 +2229,7 @@ fn consume(d: *D, node: *const Item) !void {
             break :out .check_logs;
         }
         if (same(method, "probe")) {
+            if (node.ticket < m.probe_ticket) return;
             var map = try parse(p.Map(p.RuntimeInfo), a, bytes);
             const runtimes = map.map.values();
             const params = try parse(p.ProbeParams, a, node.params_json);
@@ -2236,8 +2241,10 @@ fn consume(d: *D, node: *const Item) !void {
                 }
                 break :blk false;
             };
-            if (params.CachedOnly and (runtimes.len < 5 or missing_models)) {
-                try d.rpc("probe", .{});
+            if (params.CachedOnly) {
+                if (params.Runtime.len == 0 and (runtimes.len < 5 or missing_models)) {
+                    try d.rpc("probe", .{});
+                }
                 if (runtimes.len < m.runtimes.len) return;
             }
             const health = try a.alloc(root.studio.hud_dashboard.Health, runtimes.len);
@@ -2245,6 +2252,7 @@ fn consume(d: *D, node: *const Item) !void {
                 rt.ID = key;
                 dst.* = .{ .runtime = key, .available = rt.Available };
             }
+            m.probe_ticket = node.ticket;
             d.studio.hud.health = health;
             m.runtimes = runtimes;
             d.work.runtimes = runtimes;

@@ -37,10 +37,11 @@ pub fn extractSemver(raw: []const u8) []const u8 {
         while (j < s.len and std.ascii.isDigit(s[j])) : (j += 1) {}
         if (j == patch_start) continue;
 
-        // Optional `-prerelease` matching `[0-9A-Za-z.]+`
-        if (j + 1 < s.len and s[j] == '-' and isPreChar(s[j + 1])) {
+        // Optional `-prerelease` matching SemVer 2.0.0 `[0-9A-Za-z.-]+`
+        if (j + 1 < s.len and s[j] == '-' and isPreStartChar(s[j + 1])) {
             var k = j + 1;
             while (k < s.len and isPreChar(s[k])) : (k += 1) {}
+            while (k > j + 1 and (s[k - 1] == '.' or s[k - 1] == '-')) : (k -= 1) {}
             j = k;
         }
         return s[i..j];
@@ -48,8 +49,18 @@ pub fn extractSemver(raw: []const u8) []const u8 {
     return "";
 }
 
+fn isPreStartChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c);
+}
+
 fn isPreChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '.';
+    return std.ascii.isAlphanumeric(c) or c == '.' or c == '-';
+}
+
+/// Returns the parsed major version number, or `0` if `raw` contains no valid semver.
+pub fn majorVersion(raw: []const u8) u64 {
+    const p = parseSemver(raw);
+    return if (p.valid) p.major else 0;
 }
 
 const ParsedSemver = struct {
@@ -235,8 +246,13 @@ fn fetchLatestVersionAlloc(
         return fetchGitHubReleaseArrayVersionAlloc(a, "https://api.github.com/repos/arcships/dim/releases?per_page=5", timeout_ms);
     }
     if (std.mem.eql(u8, runtime_id, "opencode")) {
-        if (fetchJsonTagVersionAlloc(a, "https://registry.npmjs.org/@opencode/cli/latest", timeout_ms)) |v| return v;
-        return fetchJsonTagVersionAlloc(a, "https://api.github.com/repos/anomalyco/opencode/releases/latest", timeout_ms);
+        if (fetchOpenCode2JsonVersionAlloc(a, "https://opencode.ai/update/api/latest/cli/npm", timeout_ms)) |v| return v;
+        if (fetchOpenCode2JsonVersionAlloc(a, "https://registry.npmjs.org/@opencode/cli/latest", timeout_ms)) |v| return v;
+        if (fetchShortTextAlloc(a, "https://api.github.com/repos/anomalyco/opencode/releases?per_page=20", timeout_ms)) |body| {
+            defer a.free(body);
+            return parseOpenCode2GitHubReleasesAlloc(a, body);
+        }
+        return null;
     }
     return null;
 }
@@ -296,6 +312,37 @@ pub fn parseTagOrVersionAlloc(a: Allocator, body: []const u8) ?[]u8 {
     return null;
 }
 
+fn fetchOpenCode2JsonVersionAlloc(a: Allocator, url: []const u8, timeout_ms: u32) ?[]u8 {
+    const v = fetchJsonTagVersionAlloc(a, url, timeout_ms) orelse return null;
+    if (majorVersion(v) >= 2) return v;
+    a.free(v);
+    return null;
+}
+
+/// Parses `anomalyco/opencode` GitHub releases array, skipping drafts, prereleases,
+/// monorepo non-CLI tags (`process-daemon-v*`, `cli-rs-*`, `vscode-*`), and v1.x tags.
+pub fn parseOpenCode2GitHubReleasesAlloc(a: Allocator, body: []const u8) ?[]u8 {
+    const Entry = struct {
+        tag_name: ?[]const u8 = null,
+        draft: ?bool = null,
+        prerelease: ?bool = null,
+    };
+    const parsed = std.json.parseFromSlice([]const Entry, a, body, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    for (parsed.value) |rel| {
+        if ((rel.draft orelse false) or (rel.prerelease orelse false)) continue;
+        const tag = std.mem.trim(u8, rel.tag_name orelse "", " \t\r\n");
+        if (tag.len == 0) continue;
+        const bare = std.mem.trimStart(u8, tag, "vV");
+        if (bare.len == 0 or !std.ascii.isDigit(bare[0])) continue;
+        const sv = extractSemver(bare);
+        if (sv.len == 0 or !std.mem.eql(u8, sv, bare)) continue;
+        if (majorVersion(sv) < 2) continue;
+        return a.dupe(u8, sv) catch null;
+    }
+    return null;
+}
+
 pub fn parseGitHubReleaseArrayVersionAlloc(a: Allocator, body: []const u8) ?[]u8 {
     const Entry = struct {
         tag_name: ?[]const u8 = null,
@@ -341,12 +388,18 @@ test "extractSemver parses all runtime CLI version formats" {
     try testing.expectEqualStrings("1.5.28", extractSemver("1.5.28"));
     try testing.expectEqualStrings("0.1.0-alpha.32", extractSemver("dimcode 0.1.0-alpha.32"));
     try testing.expectEqualStrings("2.2.5", extractSemver("opencode v2.2.5"));
+    try testing.expectEqualStrings("2.5.2-beta-19", extractSemver("opencode v2.5.2-beta-19"));
     try testing.expectEqualStrings("", extractSemver("no version here"));
+    try testing.expectEqual(@as(u64, 1), majorVersion("1.19.6"));
+    try testing.expectEqual(@as(u64, 2), majorVersion("opencode v2.5.1"));
+    try testing.expectEqual(@as(u64, 3), majorVersion("opencode v3.0.0"));
 }
 
 test "isNewerVersion compares core and prerelease versions accurately" {
     try testing.expect(isNewerVersion("codex-cli 0.174.0", "0.175.0"));
     try testing.expect(isNewerVersion("opencode v2.2.5", "2.5.1"));
+    try testing.expect(isNewerVersion("opencode v2.5.2-beta-1", "2.5.2-beta-2"));
+    try testing.expect(isNewerVersion("opencode v2.5.2-beta-2", "2.5.2"));
     try testing.expect(!isNewerVersion("opencode v2.5.1", "2.5.1"));
     try testing.expect(slotIndex("opencode") != null);
     try testing.expect(isNewerVersion("2.1.337 (Claude Code)", "2.1.341"));
@@ -382,4 +435,15 @@ test "JSON release parsers extract versions cleanly" {
     const v5 = parseTagOrVersionAlloc(a, "{\"tag_name\":\"v2.5.1\"}").?;
     defer a.free(v5);
     try testing.expectEqualStrings("2.5.1", v5);
+
+    const v6 = parseTagOrVersionAlloc(a, "{\"channel\":\"latest\",\"name\":\"cli\",\"distribution\":\"npm\",\"version\":\"2.6.0\"}").?;
+    defer a.free(v6);
+    try testing.expectEqualStrings("2.6.0", v6);
+
+    const oc_gh =
+        \\[{"tag_name":"process-daemon-v0.6.1","draft":false,"prerelease":false},{"tag_name":"cli-rs-v0.1.0-preview.6","draft":false,"prerelease":true},{"tag_name":"vscode-v2.9.0","draft":false,"prerelease":false},{"tag_name":"v1.19.6","draft":false,"prerelease":false},{"tag_name":"v2.6.0","draft":false,"prerelease":false}]
+    ;
+    const v7 = parseOpenCode2GitHubReleasesAlloc(a, oc_gh).?;
+    defer a.free(v7);
+    try testing.expectEqualStrings("2.6.0", v7);
 }

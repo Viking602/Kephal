@@ -2485,6 +2485,7 @@ pub const RuntimeAuthManager = struct {
                 break :blk try std.fmt.bufPrint(&args_buf, "auth login {s}", .{target_prov});
             }
         } else if (std.mem.eql(u8, runtime_id, "codex")) blk: {
+            if (!is_logout) detachLegacyCodexAuthHardlinks(a, self.data_dir);
             break :blk if (is_logout) "logout" else if (no_browser) "login --device-auth" else "login";
         } else if (std.mem.eql(u8, runtime_id, "claude")) blk: {
             break :blk if (is_logout) "auth logout" else "auth login";
@@ -2674,6 +2675,118 @@ fn removePiAuthJsonKey(a: Allocator, key_name: []const u8) void {
     defer a.free(updated);
     const io = std.Io.Threaded.global_single_threaded.io();
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = auth_path, .data = updated }) catch {};
+}
+
+const WinCodexLink = if (is_windows) struct {
+    const HANDLE = std.os.windows.HANDLE;
+    const DWORD = std.os.windows.DWORD;
+    const FILETIME = extern struct { dwLowDateTime: DWORD, dwHighDateTime: DWORD };
+    const BY_HANDLE_FILE_INFORMATION = extern struct {
+        dwFileAttributes: DWORD,
+        ftCreationTime: FILETIME,
+        ftLastAccessTime: FILETIME,
+        ftLastWriteTime: FILETIME,
+        dwVolumeSerialNumber: DWORD,
+        nFileSizeHigh: DWORD,
+        nFileSizeLow: DWORD,
+        nNumberOfLinks: DWORD,
+        nFileIndexHigh: DWORD,
+        nFileIndexLow: DWORD,
+    };
+    const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
+    extern "kernel32" fn CreateFileW(
+        lpFileName: [*:0]const u16,
+        dwDesiredAccess: DWORD,
+        dwShareMode: DWORD,
+        lpSecurityAttributes: ?*anyopaque,
+        dwCreationDisposition: DWORD,
+        dwFlagsAndAttributes: DWORD,
+        hTemplateFile: ?HANDLE,
+    ) callconv(.winapi) HANDLE;
+    extern "kernel32" fn GetFileInformationByHandle(hFile: HANDLE, lpFileInformation: *BY_HANDLE_FILE_INFORMATION) callconv(.winapi) i32;
+    extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) i32;
+
+    const FileId = struct {
+        vol: DWORD,
+        hi: DWORD,
+        lo: DWORD,
+        links: DWORD,
+        fn same(x: FileId, y: FileId) bool {
+            return x.vol == y.vol and x.hi == y.hi and x.lo == y.lo;
+        }
+    };
+
+    fn queryFileId(a: Allocator, path: []const u8) ?FileId {
+        const wpath = std.unicode.utf8ToUtf16LeAllocZ(a, path) catch return null;
+        defer a.free(wpath);
+        // dwDesiredAccess=0 queries metadata only, never opens the file for write.
+        const h = CreateFileW(wpath.ptr, 0, 0x00000007, null, 3, 0x00000080, null);
+        if (h == INVALID_HANDLE_VALUE) return null;
+        defer _ = CloseHandle(h);
+        var info: BY_HANDLE_FILE_INFORMATION = undefined;
+        if (GetFileInformationByHandle(h, &info) == 0) return null;
+        return .{
+            .vol = info.dwVolumeSerialNumber,
+            .hi = info.nFileIndexHigh,
+            .lo = info.nFileIndexLow,
+            .links = info.nNumberOfLinks,
+        };
+    }
+} else void;
+
+/// Legacy Go Kephal / Vortex created NTFS hardlinks from `~/.codex/auth.json` into
+/// `runtime-profiles/codex/*/auth.json` when unprivileged Windows symlinks failed.
+/// Codex CLI >= 0.177 refuses atomic replacement on files with `nNumberOfLinks > 1`
+/// (`atomic credential replacement does not support hard-linked files`).
+/// Pure-Zig Kephal is strictly 0-invasive (never touches `~/.codex`), so we only
+/// detach stale hardlink entries inside `runtime-profiles/codex/` whose NTFS file
+/// identity matches the host `auth.json` — leaving `~/.codex/auth.json` untouched.
+pub fn detachLegacyCodexAuthHardlinks(a: Allocator, data_dir: []const u8) void {
+    if (!is_windows) return;
+    if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return;
+    const host_auth = blk: {
+        if (std.c.getenv("CODEX_HOME")) |v| {
+            const trimmed = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+            if (trimmed.len > 0) break :blk std.fs.path.join(a, &.{ trimmed, "auth.json" }) catch return;
+        }
+        const home = if (std.c.getenv("USERPROFILE")) |p| std.mem.span(p) else return;
+        if (home.len == 0) return;
+        break :blk std.fs.path.join(a, &.{ home, ".codex", "auth.json" }) catch return;
+    };
+    defer a.free(host_auth);
+    detachLegacyCodexAuthHardlinksIn(a, data_dir, host_auth);
+}
+
+fn detachLegacyCodexAuthHardlinksIn(a: Allocator, data_dir: []const u8, host_auth: []const u8) void {
+    if (!is_windows) return;
+    const host_id = WinCodexLink.queryFileId(a, host_auth) orelse return;
+    if (host_id.links <= 1) return;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const current_root = std.fs.path.join(a, &.{ data_dir, "runtime-profiles", "codex" }) catch return;
+    defer a.free(current_root);
+    const legacy_root: ?[]u8 = if (std.ascii.eqlIgnoreCase(std.fs.path.basename(data_dir), ".kephal"))
+        std.fs.path.join(a, &.{ std.fs.path.dirname(data_dir) orelse ".", ".vortex", "runtime-profiles", "codex" }) catch null
+    else
+        null;
+    defer if (legacy_root) |p| a.free(p);
+
+    for ([_]?[]const u8{ current_root, legacy_root }) |maybe_root| {
+        const root = maybe_root orelse continue;
+        var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (entry.kind != .directory) continue;
+            const cand = std.fs.path.join(a, &.{ root, entry.name, "auth.json" }) catch continue;
+            defer a.free(cand);
+            if (std.ascii.eqlIgnoreCase(cand, host_auth)) continue;
+            const cid = WinCodexLink.queryFileId(a, cand) orelse continue;
+            if (cid.links > 1 and WinCodexLink.FileId.same(cid, host_id)) {
+                std.Io.Dir.cwd().deleteFile(io, cand) catch {};
+            }
+        }
+    }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -2961,4 +3074,55 @@ test "RuntimeAuthManager statusJsonAlloc omits succeeded/cancelled jobs and hide
     const json2 = try mgr.statusJsonAlloc(a);
     defer a.free(json2);
     try testing.expect(std.mem.indexOf(u8, json2, "\"codex\"") == null);
+}
+
+test "detachLegacyCodexAuthHardlinks unlinks stale Codex auth hardlinks without touching host auth.json or standalone files" {
+    if (!is_windows) return error.SkipZigTest;
+    const WinLink = struct {
+        extern "kernel32" fn CreateHardLinkW(lpFileName: [*:0]const u16, lpExistingFileName: [*:0]const u16, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) i32;
+    };
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".codex");
+    try tmp.dir.createDirPath(io, ".kephal/runtime-profiles/codex/home");
+    try tmp.dir.createDirPath(io, ".kephal/runtime-profiles/codex/standalone");
+    try tmp.dir.createDirPath(io, ".vortex/runtime-profiles/codex/home");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/auth.json", .data = "{\"auth_mode\":\"chatgpt\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".kephal/runtime-profiles/codex/standalone/auth.json", .data = "{\"keep\":true}" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const host_auth = try std.fs.path.join(a, &.{ root, ".codex", "auth.json" });
+    defer a.free(host_auth);
+    const data_dir = try std.fs.path.join(a, &.{ root, ".kephal" });
+    defer a.free(data_dir);
+    const kephal_link = try std.fs.path.join(a, &.{ root, ".kephal", "runtime-profiles", "codex", "home", "auth.json" });
+    defer a.free(kephal_link);
+    const vortex_link = try std.fs.path.join(a, &.{ root, ".vortex", "runtime-profiles", "codex", "home", "auth.json" });
+    defer a.free(vortex_link);
+
+    const w_host = try std.unicode.utf8ToUtf16LeAllocZ(a, host_auth);
+    defer a.free(w_host);
+    for ([_][]const u8{ kephal_link, vortex_link }) |dst| {
+        const w_dst = try std.unicode.utf8ToUtf16LeAllocZ(a, dst);
+        defer a.free(w_dst);
+        try testing.expect(WinLink.CreateHardLinkW(w_dst.ptr, w_host.ptr, null) != 0);
+    }
+
+    try testing.expectEqual(@as(u32, 3), WinCodexLink.queryFileId(a, host_auth).?.links);
+    detachLegacyCodexAuthHardlinksIn(a, data_dir, host_auth);
+    try testing.expectEqual(@as(u32, 1), WinCodexLink.queryFileId(a, host_auth).?.links);
+
+    // Host auth.json and unrelated standalone file remain intact; legacy hardlinks are gone.
+    const host_raw = try tmp.dir.readFileAlloc(io, ".codex/auth.json", a, .limited(256));
+    defer a.free(host_raw);
+    try testing.expectEqualStrings("{\"auth_mode\":\"chatgpt\"}", host_raw);
+    const keep_raw = try tmp.dir.readFileAlloc(io, ".kephal/runtime-profiles/codex/standalone/auth.json", a, .limited(256));
+    defer a.free(keep_raw);
+    try testing.expectEqualStrings("{\"keep\":true}", keep_raw);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".kephal/runtime-profiles/codex/home/auth.json", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".vortex/runtime-profiles/codex/home/auth.json", .{}));
 }

@@ -2094,7 +2094,7 @@ fn probePiModelsJsonAlloc(
 /// Run `<cli> <spec.models_argv...>` in the runtime profile environment and turn its
 /// stdout (one `provider/model` id per line) into the `Models` JSON array.
 pub fn isOpenCode2(version: []const u8) bool {
-    return std.mem.startsWith(u8, version_check.extractSemver(version), "2.");
+    return version_check.majorVersion(version) >= 2;
 }
 
 pub fn requireOpenCode2(a: Allocator, path: []const u8, env: *const std.process.Environ.Map) !void {
@@ -2607,6 +2607,56 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
     return rb.buf.toOwnedSlice(a);
 }
 
+/// Fast in-memory catalog update once an install or upgrade has already
+/// verified `path` and `ver`. Preserves all other runtimes and any existing
+/// cached fields for `runtime_id`, immediately marking it `Available = true`
+/// with fresh `Path`, `Version`, `Launch`, and recomputed `UpdateAvailable`.
+pub fn mergeVerifiedRuntimeJsonAlloc(
+    a: Allocator,
+    previous_json: []const u8,
+    settings_json: []const u8,
+    runtime_id: []const u8,
+    path: []const u8,
+    ver: []const u8,
+) ![]u8 {
+    const target_spec = findSpec(runtime_id) orelse return error.InvalidParams;
+    var prev = std.json.parseFromSlice(std.json.Value, a, if (previous_json.len > 0) previous_json else "{}", .{}) catch null;
+    defer if (prev) |*p| p.deinit();
+    var settings = std.json.parseFromSlice(std.json.Value, a, if (settings_json.len > 0) settings_json else "{}", .{}) catch null;
+    defer if (settings) |*s| s.deinit();
+    const settings_v: ?std.json.Value = if (settings) |s| s.value else null;
+
+    var res: ProbeResult = .{
+        .path = try a.dupe(u8, path),
+        .version = try a.dupe(u8, ver),
+        .available = true,
+        .launch_json = launchPreviewAlloc(a, target_spec, settings_v, path),
+    };
+    defer res.deinit(a);
+
+    var rb: shared.json_raw.RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    for (&runtime_specs) |*spec| {
+        const prev_entry: ?std.json.Value = if (prev) |p|
+            (if (p.value == .object) p.value.object.get(spec.id) else null)
+        else
+            null;
+        if (std.mem.eql(u8, spec.id, runtime_id)) {
+            const info = try infoJsonAlloc(a, spec, &res, prev_entry);
+            defer a.free(info);
+            try rb.fieldRaw(a, &f, spec.id, info);
+        } else if (prev_entry) |entry| {
+            const raw = try std.json.Stringify.valueAlloc(a, entry, .{});
+            defer a.free(raw);
+            try rb.fieldRaw(a, &f, spec.id, raw);
+        }
+    }
+    try rb.endObject(a);
+    return rb.buf.toOwnedSlice(a);
+}
+
 /// Keep the list_agents wire format while exposing only verified installations.
 pub fn availableAgentsJsonAlloc(a: Allocator, catalog: []const u8) ![]u8 {
     const parsed = try shared.protocol.parse(std.json.ArrayHashMap(struct { Available: bool = false }), a, catalog);
@@ -2971,4 +3021,24 @@ test "OpenCode 2 rejects legacy aliases" {
     try std.testing.expect(!isOpenCode2("1.19.6"));
     try std.testing.expect(isOpenCode2("opencode v2.5.1"));
     try std.testing.expectEqualStrings("opencode2", findSpec("opencode").?.candidates[0]);
+}
+
+test "mergeVerifiedRuntimeJsonAlloc immediately marks installed runtime available while preserving siblings" {
+    const a = testing.allocator;
+    const prev =
+        \\{"codex":{"ID":"codex","Available":true,"Version":"0.177.4"},"opencode":{"ID":"opencode","Available":false,"LatestVersion":"2.5.1","UpdateAvailable":true}}
+    ;
+    const merged = try mergeVerifiedRuntimeJsonAlloc(a, prev, "{}", "opencode", "C:\\npm\\opencode2.cmd", "opencode v2.5.1");
+    defer a.free(merged);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, merged, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const codex = obj.get("codex").?.object;
+    try testing.expect(codex.get("Available").?.bool);
+    try testing.expectEqualStrings("0.177.4", codex.get("Version").?.string);
+    const oc = obj.get("opencode").?.object;
+    try testing.expect(oc.get("Available").?.bool);
+    try testing.expectEqualStrings("C:\\npm\\opencode2.cmd", oc.get("Path").?.string);
+    try testing.expectEqualStrings("opencode v2.5.1", oc.get("Version").?.string);
+    try testing.expect(!oc.get("UpdateAvailable").?.bool);
 }

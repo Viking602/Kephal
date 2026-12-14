@@ -764,6 +764,57 @@ test "workbench quota refresh tracks overlapping requests through success and fa
     try t.expect(params.value.CachedOnly and !params.value.Force);
 }
 
+test "RuntimeInstallFinished immediately refreshes cached runtime availability and drops older stale probes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+
+    // Queue an older slow probe before install completes.
+    try d.rpc("probe", .{ .Force = true });
+    const old_probe = try takeRequest(&d, "probe");
+    defer old_probe.deinit();
+
+    const batch = try protocol.parse(?[]const protocol.DaemonEvent, t.allocator,
+        \\[{"kind":"RuntimeInstallFinished","source":"installer","thread_id":"opencode"}]
+    );
+    defer batch.deinit();
+    const events = root.app.worker.Completion{ .allocator = t.allocator, .outcome = .{ .events = batch } };
+    data.completion(&d, &events);
+
+    const status_req = try takeRequest(&d, "runtime.install.status");
+    defer status_req.deinit();
+    const fast_probe = try takeRequest(&d, "probe");
+    defer fast_probe.deinit();
+    const force_probe = try takeRequest(&d, "probe");
+    defer force_probe.deinit();
+
+    const fast_params = try protocol.parse(protocol.ProbeParams, t.allocator, fast_probe.params_json);
+    defer fast_params.deinit();
+    try t.expectEqualStrings("opencode", fast_params.value.Runtime);
+    try t.expect(fast_params.value.CachedOnly and !fast_params.value.Force);
+
+    const force_params = try protocol.parse(protocol.ProbeParams, t.allocator, force_probe.params_json);
+    defer force_params.deinit();
+    try t.expectEqualStrings("opencode", force_params.value.Runtime);
+    try t.expect(force_params.value.Force and !force_params.value.CachedOnly);
+
+    // Fast cached probe lands first and marks opencode available.
+    try reply(&d, fast_probe.ticket, "probe", fast_probe.params_json,
+        \\{"codex":{"ID":"codex","Available":true,"Version":"0.177.4"},"opencode":{"ID":"opencode","Available":true,"Version":"opencode v2.5.1","Path":"C:\\npm\\opencode2.cmd"}}
+    );
+    try t.expectEqual(@as(usize, 2), d.catalog.runtimes.len);
+    try t.expect(d.catalog.runtimes[1].Available);
+    try t.expectEqualStrings("opencode v2.5.1", d.catalog.runtimes[1].Version);
+
+    // Older pre-install probe arriving late must not revert opencode back to unavailable.
+    try reply(&d, old_probe.ticket, "probe", old_probe.params_json,
+        \\{"codex":{"ID":"codex","Available":true,"Version":"0.177.4"},"opencode":{"ID":"opencode","Available":false,"Version":"","Path":""}}
+    );
+    try t.expect(d.catalog.runtimes[1].Available);
+    try t.expectEqualStrings("opencode v2.5.1", d.catalog.runtimes[1].Version);
+}
+
 test "Git branch requests follow the worktree across clicks and conversation changes" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

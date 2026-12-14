@@ -87,6 +87,17 @@ fn isFastQueryMethod(method: []const u8) bool {
     return false;
 }
 
+fn isFastQuery(method: []const u8, params_json: []const u8) bool {
+    if (isFastQueryMethod(method)) return true;
+    // Targeted CachedOnly runtime probes are guaranteed O(1) RAM reads in the daemon
+    // (e.g. right after CLI install succeeds) and must not wait behind slow background work.
+    return std.mem.eql(u8, method, "probe") and
+        std.mem.indexOf(u8, params_json, "\"CachedOnly\":true") != null and
+        std.mem.indexOf(u8, params_json, "\"Runtime\":\"") != null and
+        std.mem.indexOf(u8, params_json, "\"Runtime\":\"\"") == null and
+        std.mem.indexOf(u8, params_json, "\"Force\":true") == null;
+}
+
 fn isBackgroundMethod(method: []const u8) bool {
     const bg = [_][]const u8{
         "probe",
@@ -138,6 +149,15 @@ test "offline polls give restart a grace period, then wake an idle desktop with 
         try std.testing.expect(retry.failed(when - 1) == .wait);
         try std.testing.expect(retry.failed(when) == .retry);
     }
+}
+
+test "CachedOnly probes route to the fast query lane while live probes stay on the background lane" {
+    try std.testing.expect(isFastQuery("probe", "{\"Runtime\":\"opencode\",\"CachedOnly\":true}"));
+    try std.testing.expect(!isFastQuery("probe", "{\"CachedOnly\":true}"));
+    try std.testing.expect(!isFastQuery("probe", "{\"Runtime\":\"\",\"CachedOnly\":true}"));
+    try std.testing.expect(!isFastQuery("probe", "{\"Runtime\":\"opencode\",\"Force\":true}"));
+    try std.testing.expect(!isFastQuery("probe", "{\"Runtime\":\"opencode\",\"CachedOnly\":true,\"Force\":true}"));
+    try std.testing.expect(!isFastQuery("probe", "{}"));
 }
 
 pub const AsyncWorker = struct {
@@ -272,7 +292,7 @@ pub const AsyncWorker = struct {
         self.next_ticket += 1;
         if (self.input_thread != null and !streaming and isTerminalInputMethod(method)) {
             self.input_pending.push(node);
-        } else if (self.query_thread != null and !streaming and isFastQueryMethod(method)) {
+        } else if (self.query_thread != null and !streaming and isFastQuery(method, params_json)) {
             self.query_pending.push(node);
         } else if (self.bg_thread != null and !streaming and isGitHubRead(method)) {
             // Start only when a GitHub pane is used. Remote reads must not wait

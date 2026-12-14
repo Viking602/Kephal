@@ -252,6 +252,19 @@ const RailMeta = struct { text: m.Str = "", tone: enum { subtle, accent, online 
 fn railMeta(f: *m.Frame, tab: m.SettingsTab) !RailMeta {
     const d = &f.s.data;
     return switch (tab) {
+        .agents => blk: {
+            var updates: usize = 0;
+            for (d.runtimes) |rt| {
+                if (rt.Available and rt.UpdateAvailable and rt.LatestVersion.len > 0) updates += 1;
+            }
+            if (updates > 0) {
+                break :blk .{
+                    .text = try f.fmt("{d} {s}", .{ updates, f.s.local(if (updates == 1) "update" else "updates", "可更新") }),
+                    .tone = .accent,
+                };
+            }
+            break :blk .{};
+        },
         .archived => blk: {
             var count: usize = 0;
             for (d.threads) |thread| count += @intFromBool(thread.Archived);
