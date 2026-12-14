@@ -9,7 +9,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -55,7 +56,8 @@
     "DefaultAgents": [
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -102,7 +104,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -226,7 +229,8 @@
     "ProtocolURLs": null,
     "DefaultAgents": [
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -261,7 +265,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -293,7 +298,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -327,7 +333,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -352,7 +359,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -377,7 +385,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -402,7 +411,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -434,7 +444,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -460,7 +471,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -483,7 +495,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -508,7 +521,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -531,7 +545,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -554,7 +569,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": [
       {
@@ -577,7 +593,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": null,
     "KeyPlaceholder": "lm-studio"
@@ -592,7 +609,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": null,
     "KeyPlaceholder": "EMPTY"
@@ -608,7 +626,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": null,
     "KeyPlaceholder": "sk-..."
@@ -624,7 +643,8 @@
       "codex",
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": null,
     "KeyPlaceholder": "magpie (local) or sk-magpie-..."
@@ -639,7 +659,8 @@
     "DefaultAgents": [
       "claude",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": null,
     "KeyPlaceholder": "sk-ant-..."
@@ -654,7 +675,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": null,
     "KeyPlaceholder": "sk-..."
@@ -669,7 +691,8 @@
     "DefaultAgents": [
       "codex",
       "pi",
-      "dim"
+      "dim",
+      "opencode"
     ],
     "DefaultModels": null,
     "KeyPlaceholder": "sk-..."

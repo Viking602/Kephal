@@ -314,6 +314,7 @@ fn shortAgentName(rid: m.Str) m.Str {
     if (m.equal(cid, "dim")) return "Dim";
     if (m.equal(cid, "claude")) return "Claude";
     if (m.equal(cid, "agy")) return "AGY";
+    if (m.equal(cid, "opencode")) return "OpenCode";
     return m.fallback(cid, rid);
 }
 
@@ -347,6 +348,7 @@ fn builtinDisplayName(rid: m.Str, fallback_name: m.Str) m.Str {
     if (m.equal(rid, "claude")) return "Claude Code";
     if (m.equal(rid, "dim")) return "DimAgent";
     if (m.equal(rid, "pi")) return "Pi";
+    if (m.equal(rid, "opencode")) return "OpenCode 2";
     return m.fallback(fallback_name, rid);
 }
 
@@ -750,19 +752,19 @@ fn ensureModelsArena(s: *m.SettingsState) std.mem.Allocator {
     return s.provider_models_arena.?.allocator();
 }
 
-fn maskFromAgents(agents: []const m.Str, api: m.Str) u8 {
-    var mask: u8 = 0;
+fn maskFromAgents(agents: []const m.Str, api: m.Str) u32 {
+    var mask: u32 = 0;
     const list = if (agents.len > 0) agents else protocolRuntimes(api);
     for (g.runtime_ids, 0..) |rid, i| {
-        if (hasAgent(list, rid)) mask |= (@as(u8, 1) << @intCast(i));
+        if (hasAgent(list, rid)) mask |= (@as(u32, 1) << @intCast(i));
     }
     return mask;
 }
 
-fn agentsFromMask(c: *w.UiContext, mask: u8) ![]const m.Str {
+fn agentsFromMask(c: *w.UiContext, mask: u32) ![]const m.Str {
     var list: std.ArrayList(m.Str) = .empty;
     for (g.runtime_ids, 0..) |rid, i| {
-        if ((mask & (@as(u8, 1) << @intCast(i))) != 0) try list.append(c.temp(), rid);
+        if ((mask & (@as(u32, 1) << @intCast(i))) != 0) try list.append(c.temp(), rid);
     }
     return list.items;
 }
@@ -890,7 +892,7 @@ test "OpenCode Go preset binds its canonical endpoint, agents and advertised mod
     const cfg = try readDraftConfig(&s, c, .{ .key = key, .config = .{ .id = saved_id }, .creating = true });
     try t.expectEqualStrings("multi", cfg.api);
     try t.expectEqualStrings("https://opencode.ai/inference/go", cfg.base_url);
-    try t.expectEqual(@as(usize, 4), cfg.agents.?.len);
+    try t.expectEqual(@as(usize, 5), cfg.agents.?.len);
     try t.expectEqual(@as(usize, 6), cfg.models.?.len);
     const proto = try s.editor(w.childId(key, 7), "openai-responses", false);
     const url = try s.editor(w.childId(key, 1), "", false);
@@ -959,14 +961,26 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
         const agents = protocolRuntimes(pre.api);
         const mark: f32 = 12;
         const right = card.right() - 8;
-        var ax = right - @as(f32, @floatFromInt(agents.len)) * (mark + 2);
-        const badge_w = @min(ax - card.x - 10, 12 + try textWidth(c, protocolShortLabel(s, pre.api), 10, .medium));
+        const proto_lbl = protocolShortLabel(s, pre.api);
+        const badge_need = 12 + try textWidth(c, proto_lbl, 10, .medium);
+        const max_icons_w = @max(0, card.w - 22 - badge_need);
+        const max_icons: usize = @intFromFloat(@floor(max_icons_w / (mark + 2)));
+        const shown_icons = if (agents.len <= max_icons) agents.len else @min(agents.len, max_icons -| 1);
+        const overflow = agents.len - shown_icons;
+        const overflow_txt = if (overflow > 0) try f.fmt("+{d}", .{overflow}) else "";
+        const overflow_w = if (overflow > 0) 6 + try textWidth(c, overflow_txt, 9.5, .medium) else 0;
+        const icons_total_w = @as(f32, @floatFromInt(shown_icons)) * (mark + 2) + overflow_w;
+        var ax = right - icons_total_w;
+        const badge_w = @min(@max(0, ax - card.x - 10), badge_need);
         const badge = rect(card.x + 8, card.y + 40, badge_w, 18);
         try c.border(badge, 5, pal.accent_surface, pal.border_subtle, 1 / c.scale);
-        try c.labelWeight(badge, protocolShortLabel(s, pre.api), 10, .medium, pal.text_muted, true);
-        for (agents) |agent| {
+        try c.labelWeight(badge, proto_lbl, 10, .medium, pal.text_muted, true);
+        for (agents[0..shown_icons]) |agent| {
             try c.runtimeBrand(agent, rect(ax, badge.y + 3, mark, mark), pal.text);
             ax += mark + 2;
+        }
+        if (overflow > 0) {
+            try c.labelWeight(rect(ax + 1, badge.y, overflow_w, badge.h), overflow_txt, 9.5, .medium, pal.text_subtle, false);
         }
         if (hit.clicked) try choosePreset(f, key, pre);
     }
@@ -1051,37 +1065,40 @@ fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.S
     }
     const compat = protocolRuntimes(cfg.api);
     const head_r = p.spacedRow(30, 6);
+    const lbl_w: f32 = @min(96, head_r.w * 0.25);
+    const chips_start_x = head_r.x + lbl_w + 4;
+    const chips_avail_w = @max(60, head_r.right() - chips_start_x);
     if (!head_r.intersect(p.view).isEmpty()) {
-        const lbl_w: f32 = @min(96, head_r.w * 0.25);
         try c.label(rect(head_r.x, head_r.y, lbl_w, 30), s.local("Agents", "绑定智能体"), 12.5, c.palette.text_muted, false);
-        var x = head_r.x + lbl_w + 4;
-        var y = head_r.y;
-        for (g.runtime_ids, g.runtime_names, 0..) |rid, name, i| {
-            const bit: u8 = @as(u8, 1) << @intCast(i);
-            const supported = compat.len == 0 or hasAgent(compat, rid);
-            const on = supported and (s.provider_draft_agents & bit) != 0;
-            const bw = @min(head_r.right() - head_r.x, 13 + 5 + (try textWidth(c, name, 11.5, .medium)) + 18);
-            if (x > head_r.x + lbl_w + 4 and x + bw > head_r.right()) {
-                const next_r = p.spacedRow(30, 4);
-                x = next_r.x;
-                y = next_r.y;
-            }
-            const chip = rect(x, y, bw, 30);
-            x += bw + 6;
-            const act = try c.control(w.childId(w.childId(key, 50), i), chip, supported);
-            if (!supported) {
-                try c.border(chip, 9, l.glassTint(c.palette, 0.30, 0.22), c.palette.border_subtle, 1 / c.scale);
-            } else if (on) {
-                try ui.glass.paintLiquidActivePill(c, chip, 9, 1);
-            } else {
-                try l.choiceSurface(c, chip, act, false);
-            }
-            try c.runtimeBrand(rid, rect(chip.x + 8, chip.y + 8.5, 13, 13), if (!supported) c.palette.text_subtle else null);
-            try c.labelWeight(chip.inset(.{ .left = 26, .right = 6 }), name, 11.5, .medium, if (!supported) c.palette.text_subtle else if (on) c.palette.text else c.palette.text_muted, false);
-            if (act.clicked and supported) {
-                s.provider_draft_agents ^= bit;
-                c.requestFrame();
-            }
+    }
+    var x = chips_start_x;
+    var y = head_r.y;
+    for (g.runtime_ids, g.runtime_names, 0..) |rid, name, i| {
+        const bit: u32 = @as(u32, 1) << @intCast(i);
+        const supported = compat.len == 0 or hasAgent(compat, rid);
+        const on = supported and (s.provider_draft_agents & bit) != 0;
+        const bw = @min(chips_avail_w, 13 + 5 + (try textWidth(c, name, 11.5, .medium)) + 18);
+        if (x > chips_start_x and x + bw > head_r.right()) {
+            const next_r = p.spacedRow(30, 4);
+            x = chips_start_x;
+            y = next_r.y;
+        }
+        const chip = rect(x, y, bw, 30);
+        x += bw + 6;
+        if (chip.intersect(p.view).isEmpty()) continue;
+        const act = try c.control(w.childId(w.childId(key, 50), i), chip, supported);
+        if (!supported) {
+            try c.border(chip, 9, l.glassTint(c.palette, 0.30, 0.22), c.palette.border_subtle, 1 / c.scale);
+        } else if (on) {
+            try ui.glass.paintLiquidActivePill(c, chip, 9, 1);
+        } else {
+            try l.choiceSurface(c, chip, act, false);
+        }
+        try c.runtimeBrand(rid, rect(chip.x + 8, chip.y + 8.5, 13, 13), if (!supported) c.palette.text_subtle else null);
+        try c.labelWeight(chip.inset(.{ .left = 26, .right = 6 }), name, 11.5, .medium, if (!supported) c.palette.text_subtle else if (on) c.palette.text else c.palette.text_muted, false);
+        if (act.clicked and supported) {
+            s.provider_draft_agents ^= bit;
+            c.requestFrame();
         }
     }
     return agentsFromMask(c, s.provider_draft_agents);
@@ -1653,10 +1670,10 @@ fn hasAgent(agents: []const m.Str, rid: m.Str) bool {
 }
 
 fn protocolRuntimes(api: m.Str) []const m.Str {
-    if (m.equal(api, "openai-responses") or m.equal(api, "openai-completions")) return &.{ "codex", "dim", "pi" };
-    if (m.equal(api, "anthropic-messages")) return &.{ "claude", "dim", "pi" };
-    if (m.equal(api, "google-generative-ai") or m.equal(api, "google")) return &.{ "dim", "pi" };
-    if (m.equal(api, "multi") or m.equal(api, "magpie")) return &.{ "codex", "claude", "dim", "pi" };
+    if (m.equal(api, "openai-responses") or m.equal(api, "openai-completions")) return &.{ "codex", "dim", "pi", "opencode" };
+    if (m.equal(api, "anthropic-messages")) return &.{ "claude", "dim", "pi", "opencode" };
+    if (m.equal(api, "google-generative-ai") or m.equal(api, "google")) return &.{ "dim", "pi", "opencode" };
+    if (m.equal(api, "multi") or m.equal(api, "magpie")) return &.{ "codex", "claude", "dim", "pi", "opencode" };
     return &.{};
 }
 
@@ -1891,17 +1908,30 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
         try c.labelWeight(rect(sx, foot_y, max_tw + 2, 20), max_str, 10.5, .medium, pal.text_muted, false);
     }
 
-    // Left-side bound Agent mini-chips
+    // Left-side bound Agent mini-chips with "+N" overflow pill when space is tight
     var agent_buf: [g.runtime_ids.len]m.Str = undefined;
     const card_agents = resolveCardAgents(s, prov, model, &agent_buf);
     var ax = inner_x;
     const agent_limit = inner_right - specs_w - (if (specs_w > 0) @as(f32, 8) else 0);
-    for (card_agents) |rid| {
-        const avail = agent_limit - ax;
+    var shown_agents: usize = 0;
+    for (card_agents, 0..) |rid, idx| {
+        const remaining_after = card_agents.len - idx - 1;
+        const reserve: f32 = if (remaining_after > 0) 32 else 0;
+        const avail = agent_limit - ax - reserve;
         if (avail < 36) break;
         const cw = try agentMiniChip(c, ax, foot_y, avail, rid);
         if (cw <= 0) break;
         ax += cw + 4;
+        shown_agents += 1;
+    }
+    if (shown_agents < card_agents.len) {
+        const more = try f.fmt("+{d}", .{card_agents.len - shown_agents});
+        const mw = @min(@max(0, agent_limit - ax), 12 + try textWidth(c, more, 10.5, .medium));
+        if (mw >= 22) {
+            const fill = if (pal.dark) alpha(white, 0.055) else alpha(white, 0.78);
+            try c.border(rect(ax, foot_y, mw, 20), 5.5, fill, pal.border_subtle, 1 / c.scale);
+            try c.labelWeight(rect(ax, foot_y, mw, 20), more, 10.5, .medium, pal.text_subtle, true);
+        }
     }
 
     // 6. Interactions
@@ -2423,11 +2453,18 @@ fn compactProviders(p: *l.Pane) !void {
     const query = try s.editor(id("provider.search"), "", false);
     const providers = s.data.settings.model_providers orelse &.{};
     const bar = p.row(28);
-    const agent_labels = [_]m.Str{ s.local("All", "全部"), "Codex", "AGY", "Claude", "Dim", "Pi" };
+    var agent_labels: [g.runtime_ids.len + 1]m.Str = undefined;
+    var filter_ids: [g.runtime_ids.len + 1]m.Str = undefined;
+    agent_labels[0] = s.local("All", "全部");
+    filter_ids[0] = "";
+    for (g.runtime_ids, 0..) |rid, idx| {
+        agent_labels[idx + 1] = shortAgentName(rid);
+        filter_ids[idx + 1] = rid;
+    }
+    if (s.provider_agent_filter >= filter_ids.len) s.provider_agent_filter = 0;
     const filter = rect(bar.x, bar.y, @min(bar.w, if (providers.len >= 4) bar.w / 2 else bar.w), 28);
     if (try l.choice(f, id("provider.strip.filter"), filter, &agent_labels, s.provider_agent_filter)) |i| s.provider_agent_filter = i;
     if (providers.len >= 4 or query.text().len > 0) _ = try glassSearchInput(c, id("provider.search"), rect(filter.right() + 8, bar.y, bar.right() - filter.right() - 8, 28), query, s.local("Search providers…", "搜索供应商…"));
-    const filter_ids = [_]m.Str{ "", "codex", "agy", "claude", "dim", "pi" };
     const selected_agent = filter_ids[s.provider_agent_filter];
     var cards: std.ArrayList(Provider) = .empty;
     for (g.runtime_ids, g.runtime_names) |rid, name| {

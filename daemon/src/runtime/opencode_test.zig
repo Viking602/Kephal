@@ -564,3 +564,101 @@ test "OpenCode title generation runs a read-only turn and refuses tool permissio
     while (i < 100 and std.c.kill(pid, probe_sig) == 0) : (i += 1) sleepMs(50);
     try std.testing.expect(std.c.kill(pid, probe_sig) != 0);
 }
+
+test "OpenCode live turn injects OPENCODE_CONFIG_CONTENT and selects shared custom model pool provider" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const data_dir = try std.fs.path.join(a, &.{ root, "data" });
+    defer a.free(data_dir);
+    const proj_dir = try std.fs.path.join(a, &.{ root, "proj" });
+    defer a.free(proj_dir);
+    const log_dir = try std.fs.path.join(a, &.{ root, "log" });
+    defer a.free(log_dir);
+    try std.Io.Dir.cwd().createDirPath(io, data_dir);
+    try std.Io.Dir.cwd().createDirPath(io, proj_dir);
+    try std.Io.Dir.cwd().createDirPath(io, log_dir);
+
+    // Pre-seed settings.json with a legacy full-agent OpenCode Go provider to test BOTH
+    // the one-time settings migration adding "opencode" AND live OPENCODE_CONFIG_CONTENT routing.
+    const settings_path = try std.fs.path.join(a, &.{ data_dir, "settings.json" });
+    defer a.free(settings_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = settings_path,
+        .data =
+        \\{"model_providers":[{"id":"opencode-go","name":"OpenCode Go","api":"multi","base_url":"https://opencode.ai/inference/go","api_key":"sk-test-go","enabled":true,"agents":["codex","claude","pi","dim"],"models":[{"id":"subq-savant-1.4-free","name":"SubQ Savant 1.4 Free","enabled":true,"native_endpoints":["/v1/chat/completions"]}]}]}
+        ,
+    });
+
+    const exe = try std.fs.path.join(a, &.{ root, "opencode2" });
+    defer a.free(exe);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exe, .data = @embedFile("mock_opencode2.py") });
+    const exe_z = try a.dupeSentinel(u8, exe, 0);
+    defer a.free(exe_z);
+    _ = std.c.chmod(exe_z.ptr, 0o755);
+    const log_z = try a.dupeSentinel(u8, log_dir, 0);
+    defer a.free(log_z);
+    _ = setenv("KEPHAL_OPENCODE", exe_z.ptr, 1);
+    _ = setenv("OC_TEST_LOG", log_z.ptr, 1);
+    defer {
+        _ = unsetenv("KEPHAL_OPENCODE");
+        _ = unsetenv("OC_TEST_LOG");
+    }
+
+    const d = try Daemon.init(a, data_dir, "0.2.0", "release:1:1", "/opt/kephal/kephal");
+    defer d.deinit();
+    const subs = try router.Subsystems.init(a, "0.2.0", data_dir, "/opt/kephal/kephal", &d.store);
+    defer subs.deinit();
+    subs.attach(d);
+    defer {
+        var i: usize = 0;
+        while (i < 400 and (d.active_runs.load(.acquire) != 0 or d.active_dag_runs.load(.acquire) != 0)) : (i += 1) sleepMs(50);
+    }
+
+    // 1. Settings load migrated the legacy full-pool provider to include "opencode".
+    const snap = try d.snapshotSettingsJsonAlloc();
+    defer d.allocator.free(snap);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "\"opencode\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "\"provider_agents_opencode_migrated\":true") != null);
+
+    // 2. Sending a turn with the shared model pool entry injects OPENCODE_CONFIG_CONTENT and selects kephal-opencode-go.
+    a.free(try rpc(a, d, "probe", "{\"Runtime\":\"opencode\",\"Force\":true}"));
+    const proj_p = try std.fmt.allocPrint(a, "{{\"Path\":\"{s}\",\"Name\":\"OCPool\"}}", .{proj_dir});
+    defer a.free(proj_p);
+    const proj_body = try rpc(a, d, "project.open", proj_p);
+    defer a.free(proj_body);
+    const pp = try shared.protocol.parse(shared.protocol.Project, a, proj_body);
+    defer pp.deinit();
+
+    const tc_p = try std.fmt.allocPrint(a, "{{\"ProjectID\":\"{s}\",\"Title\":\"Pool\",\"Runtime\":\"opencode\",\"Model\":\"opencode-go/subq-savant-1.4-free\",\"Effort\":\"high\"}}", .{pp.value.ID});
+    defer a.free(tc_p);
+    const t_body = try rpc(a, d, "thread.create", tc_p);
+    defer a.free(t_body);
+    const pt = try shared.protocol.parse(shared.protocol.Thread, a, t_body);
+    defer pt.deinit();
+
+    const send_p = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"Text\":\"hello from pool\"}}", .{pt.value.ID});
+    defer a.free(send_p);
+    const run_body = try rpc(a, d, "run.send", send_p);
+    defer a.free(run_body);
+    const run_rec = try shared.protocol.parse(shared.protocol.Run, a, run_body);
+    defer run_rec.deinit();
+    try waitRunState(a, d, run_rec.value.ID, "completed");
+
+    const cfg_txt = try readLogAlloc(a, log_dir, "config_content.json");
+    defer a.free(cfg_txt);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_txt, "\"kephal-opencode-go\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_txt, "\"package\":\"@opencode/ai/providers/openai-compatible\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_txt, "\"baseURL\":\"https://opencode.ai/inference/go/openai/v1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_txt, "\"apiKey\":\"sk-test-go\"") != null);
+
+    const req_log = try readLogAlloc(a, log_dir, "requests.jsonl");
+    defer a.free(req_log);
+    try std.testing.expect(std.mem.indexOf(u8, req_log, "\"providerID\":\"kephal-opencode-go\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_log, "\"id\":\"subq-savant-1.4-free\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_log, "\"variant\":\"high\"") != null);
+}

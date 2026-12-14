@@ -8,6 +8,10 @@ const builtin = @import("builtin");
 const assets = @import("assets");
 const shared = @import("shared");
 const http = @import("../net/http.zig");
+pub const opencode_route = @import("opencode_route.zig");
+pub const OpenCodeRoute = opencode_route.Route;
+pub const openCodeRouteAlloc = opencode_route.routeAlloc;
+pub const migrateSettingsOpenCodeAgentsAlloc = opencode_route.migrateSettingsOpenCodeAgentsAlloc;
 const Allocator = std.mem.Allocator;
 
 pub const proxy_token_header = "X-Kephal-Proxy-Token";
@@ -1597,4 +1601,8 @@ test "Issue #23: OpenCode Go quota strips protocol path suffixes and reports dia
     const err_entry = (try fetchProviderQuotaEntryJsonAlloc(a, ":memory:", parsed.value.object, &env, 1700000000)) orelse return error.ExpectedErrorEntry;
     defer a.free(err_entry);
     try std.testing.expect(std.mem.indexOf(u8, err_entry, "HTTP 404") != null);
+}
+
+test {
+    _ = opencode_route;
 }

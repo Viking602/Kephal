@@ -239,11 +239,15 @@ pub const Daemon = struct {
         defer a.free(p);
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(2 << 20));
         defer a.free(raw);
+        const migrated = providers_mod.migrateSettingsOpenCodeAgentsAlloc(a, raw) catch null;
+        defer if (migrated) |m| a.free(m);
+        if (migrated) |m| saveSettingsJsonToDisk(a, dir, m);
+        const effective = migrated orelse raw;
         var rb: shared.json_raw.RawBuilder = .{};
         errdefer rb.deinit(a);
         var f = true;
         try rb.beginObject(a);
-        try rb.fieldRaw(a, &f, "settings", std.mem.trim(u8, raw, " \t\r\n"));
+        try rb.fieldRaw(a, &f, "settings", std.mem.trim(u8, effective, " \t\r\n"));
         try rb.fieldString(a, &f, "data_dir", dir);
         try rb.endObject(a);
         return rb.buf.toOwnedSlice(a);

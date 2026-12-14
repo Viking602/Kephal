@@ -112,15 +112,29 @@ pub fn localMcpPostBodyAlloc(
     return try rb.buf.toOwnedSlice(a);
 }
 
-pub fn modelBodyAlloc(a: Allocator, model: []const u8) ![]u8 {
+pub fn modelRefBodyAlloc(a: Allocator, provider_id: []const u8, model_id: []const u8, variant: ?[]const u8) ![]u8 {
+    if (provider_id.len == 0 or model_id.len == 0) return error.InvalidModel;
+    const clean_variant: ?[]const u8 = if (variant) |v| blk: {
+        const t = std.mem.trim(u8, v, " \t\r\n");
+        break :blk if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "default")) null else t;
+    } else null;
+    return std.json.Stringify.valueAlloc(a, .{ .model = .{
+        .providerID = provider_id,
+        .id = model_id,
+        .variant = clean_variant,
+    } }, .{ .emit_null_optional_fields = false });
+}
+
+pub fn modelBodyAllocWithEffort(a: Allocator, model: []const u8, effort: []const u8) ![]u8 {
     const sep = std.mem.indexOfScalar(u8, model, '/') orelse return error.InvalidModel;
     const end = std.mem.indexOfScalar(u8, model, '#') orelse model.len;
     if (sep == 0 or sep + 1 >= end) return error.InvalidModel;
-    return std.json.Stringify.valueAlloc(a, .{ .model = .{
-        .providerID = model[0..sep],
-        .id = model[sep + 1 .. end],
-        .variant = if (end + 1 < model.len) model[end + 1 ..] else null,
-    } }, .{ .emit_null_optional_fields = false });
+    const explicit: ?[]const u8 = if (end + 1 < model.len) model[end + 1 ..] else null;
+    return modelRefBodyAlloc(a, model[0..sep], model[sep + 1 .. end], explicit orelse (if (effort.len > 0) effort else null));
+}
+
+pub fn modelBodyAlloc(a: Allocator, model: []const u8) ![]u8 {
+    return modelBodyAllocWithEffort(a, model, "");
 }
 
 test "opencode serve port parsing and HTTP request builders" {

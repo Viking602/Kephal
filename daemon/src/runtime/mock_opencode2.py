@@ -17,6 +17,8 @@ if cmd != "serve":
 log = Path(os.environ["OC_TEST_LOG"])
 (log / "pid").write_text(str(os.getpid()))
 (log / "env.txt").write_text("".join(f"{k}={v}\n" for k, v in os.environ.items() if k.startswith("XDG_")))
+if "OPENCODE_CONFIG_CONTENT" in os.environ:
+    (log / "config_content.json").write_text(os.environ["OPENCODE_CONFIG_CONTENT"])
 auth = base64.b64encode(("opencode:" + os.environ["OPENCODE_PASSWORD"]).encode()).decode()
 sid = "ses_fake1"
 events = queue.Queue()

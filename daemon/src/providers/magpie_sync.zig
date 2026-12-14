@@ -15,7 +15,7 @@ const magpie = @import("magpie.zig");
 const Allocator = std.mem.Allocator;
 
 /// Runtimes that run Magpie providers (Go RuntimeIDsSupportingProviderAPI(magpie)).
-pub const magpie_agents = [_][]const u8{ "codex", "claude", "pi", "dim" };
+pub const magpie_agents = [_][]const u8{ "codex", "claude", "pi", "dim", "opencode" };
 
 /// The stored model shape (gui CustomModelEntry). Used to compare and to write.
 const StoredModel = struct {
@@ -218,7 +218,7 @@ test "magpie sync merges models without overwriting user choices" {
     const np = s3.object.get("model_providers").?.array.items[1].object;
     try std.testing.expectEqualStrings("magpie-2", np.get("id").?.string);
     try std.testing.expectEqualStrings("http://127.0.0.1:3425", np.get("base_url").?.string);
-    try std.testing.expectEqual(@as(usize, 4), np.get("agents").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 5), np.get("agents").?.array.items.len);
 
     // A failed probe changes nothing.
     try std.testing.expect(!try apply(ar, &s3.object, .{ .running = false, .base_url = "http://127.0.0.1:3425", .models = &found }));

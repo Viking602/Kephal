@@ -137,12 +137,12 @@ fn providerAgents(p: b.p.ProviderConfig) []const Str {
     if (p.agents) |agents| if (agents.len > 0) return agents;
     const api = std.mem.trim(u8, p.api, " \r\n\t");
     inline for (.{ "anthropic", "anthropic-messages", "claude" }) |name|
-        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "claude", "dim", "pi" };
+        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "claude", "dim", "pi", "opencode" };
     inline for (.{ "google", "gemini", "google-generative-ai" }) |name|
-        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "dim", "pi" };
+        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "dim", "pi", "opencode" };
     inline for (.{ "multi", "multi-protocol", "magpie", "magpie-gateway", "opencode-go", "opencode_go", "opencode" }) |name|
-        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "codex", "claude", "dim", "pi" };
-    return &.{ "codex", "dim", "pi" };
+        if (std.ascii.eqlIgnoreCase(api, name)) return &.{ "codex", "claude", "dim", "pi", "opencode" };
+    return &.{ "codex", "dim", "pi", "opencode" };
 }
 
 pub const Group = struct {

@@ -275,10 +275,16 @@ test "Magpie auto-sync runs at daemon start and on forced runtime probes" {
     try std.testing.expect(!T.hasMagpie(d));
 
     // 3. A forced probe of a runtime that cannot use Magpie does not sync.
-    try std.testing.expect(!prov.syncOnForcedProbe(d, "opencode"));
+    try std.testing.expect(!prov.syncOnForcedProbe(d, "agy"));
     try std.testing.expect(!T.hasMagpie(d));
 
-    // 4. A forced probe through the RPC syncs again, also inside the cooldown.
+    // 4. A forced probe of opencode DOES sync Magpie now that opencode joins the shared model pool.
+    try std.testing.expect(prov.syncOnForcedProbe(d, "opencode"));
+    try std.testing.expect(T.hasMagpie(d));
+    try T.clear(d, a);
+    try std.testing.expect(!T.hasMagpie(d));
+
+    // 5. A forced probe through the RPC syncs again, also inside the cooldown.
     const r = try d.dispatchRpc("probe", "", "{\"Runtime\":\"dim\",\"Force\":true}", false);
     r.deinit(a);
     try std.testing.expect(T.hasMagpie(d));

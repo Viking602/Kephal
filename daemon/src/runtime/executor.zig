@@ -3028,7 +3028,16 @@ fn opencodeHttpReq(
 fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
     const io = daemon.runtime_io.io();
 
-    const pool_key = try std.fmt.allocPrint(a, "opencode2\x00{s}\x00{s}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id });
+    const settings_snap = try daemon.snapshotSettingsJsonAlloc();
+    defer daemon.allocator.free(settings_snap);
+    var child_env = try buildChildEnv(a);
+    defer child_env.deinit();
+    const session_hint = if (spec.thread_id.len > 0) spec.thread_id else spec.run_id;
+    const oc_route = try providers.openCodeRouteAlloc(a, daemon.data_dir, settings_snap, spec.model, session_hint, &child_env);
+    defer if (oc_route) |r| r.deinit(a);
+    const route_fp: u64 = if (oc_route) |r| r.fingerprint else 0;
+
+    const pool_key = try std.fmt.allocPrint(a, "opencode2\x00{s}\x00{s}\x00{s}\x00{x}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, route_fp });
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
@@ -3042,14 +3051,14 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
             }
             warm.killAndDestroy();
         }
-        var env = try buildChildEnv(a);
-        defer env.deinit();
+        var env = &child_env;
         _ = env.swapRemove("CLAUDECODE");
         _ = env.swapRemove("CODEX_THREAD_ID");
-        warm_pool.applyFastStartupEnv(&env);
-        try opencode.applyProfileEnv(a, io, daemon.data_dir, &env);
+        warm_pool.applyFastStartupEnv(env);
+        try opencode.applyProfileEnv(a, io, daemon.data_dir, env);
+        if (oc_route) |r| try env.put("OPENCODE_CONFIG_CONTENT", r.config_content);
 
-        try discover.requireOpenCode2(a, exe, &env);
+        try discover.requireOpenCode2(a, exe, env);
         var secret: [16]u8 = undefined;
         try io.randomSecure(&secret);
         const password = std.fmt.bytesToHex(secret, .lower);
@@ -3057,11 +3066,11 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         try env.put("OPENCODE_USERNAME", "opencode");
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const argv = try discover.fixedCliArgv(arena.allocator(), exe, &.{ "serve", "--hostname", "127.0.0.1", "--port", "0" }, &env);
+        const argv = try discover.fixedCliArgv(arena.allocator(), exe, &.{ "serve", "--hostname", "127.0.0.1", "--port", "0" }, env);
         var child = try std.process.spawn(io, .{
-            .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv, &env),
+            .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv, env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
-            .environ_map = &env,
+            .environ_map = env,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .pipe,
@@ -3179,8 +3188,17 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         LiveSink.onEvent(sink, .{ .kind = .session_bound, .id = session_id });
     }
 
-    if (spec.model.len > 0) {
-        const body = try opencode.modelBodyAlloc(a, spec.model);
+    if (oc_route) |r| {
+        const eff: ?[]const u8 = r.variant orelse (if (spec.effort.len > 0) spec.effort else null);
+        const body = try opencode.modelRefBodyAlloc(a, r.provider_id, r.model_id, eff);
+        defer a.free(body);
+        const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{session_id});
+        defer a.free(path);
+        const resp = try opencodeHttpReq(a, io, srv_port, "POST", path, basic, body);
+        defer a.free(resp.body);
+        if (resp.status < 200 or resp.status >= 300) return error.OpenCodeModelSelectionFailed;
+    } else if (spec.model.len > 0) {
+        const body = try opencode.modelBodyAllocWithEffort(a, spec.model, spec.effort);
         defer a.free(body);
         const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{session_id});
         defer a.free(path);
@@ -3493,6 +3511,14 @@ pub fn runOpenCodeEphemeral(
     _ = env.swapRemove("CODEX_THREAD_ID");
     warm_pool.applyFastStartupEnv(&env);
     try opencode.applyProfileEnv(a, io, data_dir, &env);
+    const settings_snap = Daemon.loadSettingsStateJsonAlloc(a, data_dir) catch null;
+    defer if (settings_snap) |s| a.free(s);
+    const oc_route = if (settings_snap) |s|
+        (providers.openCodeRouteAlloc(a, data_dir, s, model, "", &env) catch null)
+    else
+        null;
+    defer if (oc_route) |r| r.deinit(a);
+    if (oc_route) |r| try env.put("OPENCODE_CONFIG_CONTENT", r.config_content);
     var secret: [16]u8 = undefined;
     try io.randomSecure(&secret);
     const password = std.fmt.bytesToHex(secret, .lower);
@@ -3584,7 +3610,16 @@ pub fn runOpenCodeEphemeral(
         if (!validOpenCodeId(sid)) return Fail.emit(sink, &watch, "OpenCode returned an empty session id");
         session_id = try a.dupe(u8, sid);
     }
-    if (model.len > 0) {
+    if (oc_route) |r| {
+        const body = try opencode.modelRefBodyAlloc(a, r.provider_id, r.model_id, r.variant);
+        defer a.free(body);
+        const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{session_id});
+        defer a.free(path);
+        const resp = opencodeHttpReq(a, io, srv_port, "POST", path, basic, body) catch
+            return Fail.emit(sink, &watch, "OpenCode model selection failed");
+        defer a.free(resp.body);
+        if (resp.status < 200 or resp.status >= 300) return Fail.emit(sink, &watch, "OpenCode model selection failed");
+    } else if (model.len > 0) {
         const body = try opencode.modelBodyAlloc(a, model);
         defer a.free(body);
         const path = try std.fmt.allocPrint(a, "/api/session/{s}/model", .{session_id});
