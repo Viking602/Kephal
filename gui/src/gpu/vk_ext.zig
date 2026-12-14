@@ -781,7 +781,12 @@ fn openDevice(with_wsi: bool) !OpenedDevice {
         };
         features(physical, &supported);
         if (modern.dynamicRendering == 0) continue;
-        const enable_hic = apple and has_hic_ext and hic_supported.hostImageCopy != 0;
+        // Apple Virtualization.framework's paravirtualized Metal GPU driver
+        // (`AppleParavirtGPUMetalIOGPUFamily`) segfaults in `_parseComputeInfo` when
+        // MoltenVK binds memory to a `VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT` image.
+        const device_name = std.mem.sliceTo(&props.deviceName, 0);
+        const is_paravirt = std.ascii.findIgnoreCase(device_name, "paravirtual") != null;
+        const enable_hic = apple and !is_paravirt and has_hic_ext and hic_supported.hostImageCopy != 0;
 
         var n: u32 = 0;
         i.vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, null);

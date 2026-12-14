@@ -353,7 +353,9 @@ fn liveFixture(tmp: *t.TmpDir) !void {
         defer w.destroy();
         var state = try store.AppStore.init(a, pong.value.BuildID);
         defer state.deinit();
-        _ = try w.submit("storage.stats", "", "null", 3000);
+        // project.import runs git subprocesses under actor_mu (10s budget), so give
+        // the concurrent storage.stats query the same headroom on slower CI runners.
+        _ = try w.submit("storage.stats", "", "null", 10000);
         const project_path = try std.fs.path.join(a, &.{ base, "project" });
         defer a.free(project_path);
         const project = try client.typed(p.Project, a, "project.import", "fixture-project-import", .{ .Path = project_path }, 10000);
