@@ -397,12 +397,20 @@ test "e2e: flow run, wait, status, logs, cancel, gates, trust, isolation" {
         try expectCode(3, r);
     }
 
-    // --require-isolation fails closed: no node sandbox exists for shell nodes.
+    // --require-isolation (Go dagIsolation): a node that declares deny or
+    // container isolation fails closed while no sandbox backend is selected;
+    // a workflow without such nodes runs.
     {
-        const o = try e.kephal(&.{ "flow", "run", "chain", "--require-isolation" });
+        try e.save("boxed.json",
+            \\{"id":"boxed","nodes":[{"id":"x","kind":"shell","prompt":"echo x","outputs":["next"],"sandbox_cfg":{"mode":"host","mounts":[{"path":".","access":"rw"},{"path":"secret","access":"deny"}]}}]}
+        );
+        const o = try e.kephal(&.{ "flow", "run", "boxed", "--require-isolation" });
         defer o.deinit();
         try expectCode(1, o);
         try std.testing.expect(std.mem.indexOf(u8, o.stderr, "IsolationUnavailable") != null);
+        const c = try e.kephal(&.{ "flow", "run", "chain", "--require-isolation" });
+        defer c.deinit();
+        try expectCode(0, c);
         const g = try e.kephal(&.{ "flow", "run", "gate", "--require-isolation", "--human-timeout", "0s" });
         defer g.deinit();
         try expectCode(2, g);
@@ -520,4 +528,8 @@ test "e2e: flow resume continues an interrupted run after a daemon restart" {
     try expectCode(0, r);
     try std.testing.expect(r.has("\"status\": \"completed\""));
     try std.testing.expect(r.has("after"));
+}
+
+test {
+    _ = @import("sandbox_e2e_test.zig");
 }

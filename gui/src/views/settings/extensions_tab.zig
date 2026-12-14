@@ -440,7 +440,6 @@ const actions = [_][]const Tool{
     },
     &.{
         .{ .key = "ext.market.toggle", .en = "Pi Market", .zh = "Pi 插件市场", .icon = .sparkles },
-        .{ .key = "ext.plugin.create.toggle", .en = "New JS/TS plugin", .zh = "新建 JS/TS 插件", .icon = .plus },
         .{ .key = "ext.plugin.import", .en = "Import plugin", .zh = "导入插件", .icon = .download },
     },
     &.{.{ .key = "ext.hook.add", .en = "Add hook", .zh = "添加钩子", .icon = .plus }},
@@ -463,7 +462,6 @@ fn toolbarAction(f: *m.Frame, i: usize) !void {
                 if (s.ext_market_open and s.data.market.len == 0)
                     try f.emit(.{ .extension_search_market = (try s.editor(id("market.query"), "", false)).text() });
             },
-            1 => s.ext_create_plugin_open = !s.ext_create_plugin_open,
             else => try f.emit(.extension_import_local_plugin),
         },
         3 => {
@@ -592,30 +590,6 @@ fn createSkill(p: *Pane) !void {
                 .name = trimmed,
                 .description = std.mem.trim(u8, desc_ed.text(), " \t"),
                 .content = body_ed.text(),
-            } });
-        }
-        try p.endSection();
-    }
-}
-
-fn createPlugin(p: *Pane) !void {
-    const f = p.f;
-    const s = f.s;
-    const c = f.c;
-    if (s.ext_create_plugin_open) {
-        try p.section(s.local("New JS/TS plugin", "新建 JS/TS 插件"));
-        p.pad(12);
-        const pid_ed = try formEdit(p, id("ext.plugin.id"), s.local("Plugin ID", "插件 ID"), "", "my-plugin");
-        const pname_ed = try formEdit(p, id("ext.plugin.name"), s.local("Name", "名称"), "", "My Script Plugin");
-        const pdesc_ed = try formEdit(p, id("ext.plugin.desc"), s.local("Description", "描述"), "", "");
-        const sr = p.actionRow(28);
-        const trimmed = std.mem.trim(u8, pid_ed.text(), " \t");
-        if (!sr.intersect(p.view).isEmpty() and try rightAccentButton(c, id("ext.plugin.create.save"), sr, s.local("Create plugin", "创建插件"), .save, trimmed.len > 0)) {
-            s.ext_create_plugin_open = false;
-            try f.emit(.{ .extension_create_script_plugin = .{
-                .id = trimmed,
-                .name = m.fallback(std.mem.trim(u8, pname_ed.text(), " \t"), trimmed),
-                .description = std.mem.trim(u8, pdesc_ed.text(), " \t"),
             } });
         }
         try p.endSection();
@@ -1065,11 +1039,6 @@ fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item) 
             },
             .plugin => {
                 if (try actionIcon(c, w.childId(key, 1), &row, .refresh, s.local("Reload", "重载"))) try f.emit(.{ .extension_plugin_reload = item.config_id });
-                if (try actionIcon(c, w.childId(key, 2), &row, .scroll_text, s.local("Logs", "日志"))) {
-                    s.ext_plugin_logs_open = if (s.ext_plugin_logs_open == key) null else key;
-                    if (s.ext_plugin_logs_open != null) try f.emit(.{ .extension_plugin_logs = item.config_id });
-                    c.requestFrame();
-                }
             },
             .hook => {
                 if (try actionIcon(c, m.keyed(id("hook.test"), item.key), &row, .play, s.local("Test hook", "测试钩子"))) try f.emit(.{ .extension_test_hook = item.key });
@@ -1096,89 +1065,9 @@ fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item) 
         .skill => {},
         .mcp => if (m.equal(s.data.mcp_probe_key, item.key)) try l.banner(p, s.data.mcp_probe_status, if (s.data.mcp_probe_ok orelse true) .success else .danger),
         .plugin => {
-            if (raw.script) |script| {
-                const line = p.spacedRow(23, 4);
-                try c.labelStyled(line, try f.fmt("{s}  {s}   {d}MB · {d}ms", .{ s.local("Entry", "入口"), script.entry, script.memory_limit_mb, script.timeout_ms }), .{ .px = 11, .mono = true, .color = c.palette.text_muted });
-                if (script.permissions) |perms| if (perms.len > 0) {
-                    var flow = PillRow.begin(p, 20);
-                    try c.labelWeight(flow.take(try widthOf(c, s.local("Permissions", "权限"), 11)), s.local("Permissions", "权限"), 11, w.numericWeight(580), c.palette.text_muted, false);
-                    for (perms) |perm| {
-                        const cell = flow.take(14 + try widthOf(c, perm, 10.5));
-                        try c.border(cell, 6, l.glassTint(c.palette, 0.44, 0.34), c.palette.border_subtle, 1 / c.scale);
-                        try c.labelStyled(cell, perm, .{ .px = 10.5, .mono = true, .align_x = .center, .color = c.palette.text_muted });
-                    }
-                    p.y += 4;
-                };
-                try scriptActions(p, key, raw);
-            }
-            try l.banner(p, raw.script_error, .danger);
             if (raw.pi_compat) |report| try compatPanel(p, item.config_id, report);
-            if (s.ext_plugin_logs_open == key) try pluginLogs(p, key, item.config_id);
         },
         .hook => if (m.equal(s.data.hook_test_key, item.key)) try l.banner(p, s.data.hook_test_status, if (s.data.hook_test_ok orelse true) .success else .danger),
-    }
-}
-
-fn scriptActions(p: *Pane, key: u64, plugin: pcol.PluginItem) !void {
-    const c = p.f.c;
-    const s = p.f.s;
-    inline for (.{ "script_commands", "script_tools" }, 0..) |field, kind| if (@field(plugin, field)) |items| {
-        if (items.len > 0) {
-            var flow = PillRow.begin(p, 23);
-            const heading = if (kind == 0) s.local("Commands", "命令") else s.local("MCP Tools", "MCP 工具");
-            try c.labelWeight(flow.take(try widthOf(c, heading, 11)), heading, 11, w.numericWeight(580), c.palette.text_muted, false);
-            for (items) |item| {
-                const label = try p.f.fmt("{s}{s}", .{ if (kind == 0) "/" else "plugin_", item.name });
-                const size = try c.text.measure(label, .{ .px = 10.5 * c.scale, .mono = true, .weight = w.numericWeight(580) }, 0);
-                const cell = flow.take(31.5 + size.width / c.scale);
-                if (cell.intersect(p.view).isEmpty()) continue;
-                const enabled = plugin.enabled and s.data.plugin_invoker != null;
-                const hit = try c.control(m.keyed(w.childId(key, kind + 20), item.name), cell, enabled);
-                const pal = c.palette;
-                const ink = if (!enabled) pal.text_subtle else if (kind == 0) pal.accent else pal.text;
-                const edge = if (kind == 0) ui.theme.withAlpha(pal.accent, if (hit.hovered) 1 else 0.28) else if (hit.hovered) pal.border_strong else pal.border_subtle;
-                try c.border(cell, 6, if (kind == 0) pal.accent_surface else l.glassTint(pal, 0.46, 0.36), edge, 1 / c.scale);
-                try c.icon(.zap, rect(cell.x + 8, cell.y + 6.25, 10.5, 10.5), ink);
-                try c.labelStyled(cell.inset(.{ .left = 23.5, .right = 8 }), label, .{ .px = 10.5, .weight = w.numericWeight(580), .mono = true, .color = ink });
-                if (hit.clicked) if (s.data.plugin_invoker) |invoker| {
-                    var request = m.PluginInvocation{ .plugin_id = plugin.id, .command = if (kind == 0) item.name else "", .tool = if (kind == 1) item.name else "" };
-                    for (s.data.projects) |project| if (m.equal(project.ID, s.data.active_project)) {
-                        request.project_path = project.Path;
-                        break;
-                    };
-                    for (s.data.threads) |thread| if (m.equal(thread.ID, s.data.active_thread)) {
-                        request.worktree = thread.Worktree;
-                        break;
-                    };
-                    try invoker.invoke(invoker.context, request);
-                };
-            }
-            p.y += 6;
-        }
-    };
-}
-
-fn pluginLogs(p: *Pane, pk: u64, pid: m.Str) !void {
-    const f = p.f;
-    const s = f.s;
-    const c = f.c;
-    const box = p.row(96);
-    if (!box.intersect(p.view).isEmpty()) {
-        try c.border(box, 8, c.palette.code_bg, c.palette.border_subtle, 1 / c.scale);
-        const inner = box.inset(.all(8));
-        var lp = try l.Pane.begin(f, inner, inner.w, w.childId(pk, 4), &s.plugin_logs_scroll);
-        defer lp.restore();
-        const show_logs = m.equal(s.data.plugin_logs_id, pid) and s.data.plugin_logs.len > 0;
-        if (!show_logs) {
-            try lp.note(s.local("No plugin logs yet.", "暂无插件日志。"));
-        } else for (s.data.plugin_logs) |entry| {
-            const lr = lp.spacedRow(16, 2);
-            if (!lr.intersect(lp.view).isEmpty()) {
-                const txt = try f.fmt("[{s}] {s} {s}", .{ m.fallback(entry.level, "info"), entry.timestamp, entry.message });
-                try c.labelStyled(lr, txt, .{ .px = 11, .mono = true, .color = if (m.equal(entry.level, "error")) c.palette.danger else c.palette.text_muted });
-            }
-        }
-        try lp.finish();
     }
 }
 
@@ -1297,7 +1186,6 @@ fn library(p: *Pane, comptime kind: Kind) !void {
         },
         .mcp => try mcpForm(p),
         .plugin => {
-            try createPlugin(p);
             if (s.ext_market_open) try marketSection(p);
         },
         .hook => {

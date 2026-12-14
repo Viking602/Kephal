@@ -131,6 +131,9 @@ pub fn contains(list: []const []const u8, s: []const u8) bool {
 
 pub const NodeRun = struct {
     state: NodeState = .pending,
+    /// The caller cancelled this node for good (confirm_timeout "cancel"). A
+    /// resume does not run it again; it never takes a failure route.
+    final_cancel: bool = false,
     attempts: u32 = 0,
     iterations: u32 = 0,
     /// Selected output port of the last finished attempt. Points into Graph.outputs
@@ -230,6 +233,20 @@ pub const Sched = struct {
         };
     }
 
+    /// Cancel one running node for good (the caller confirmed "cancel" after a
+    /// possible timeout). It is not a failure: the run keeps running its other
+    /// branches; nodes that depend on it are cancelled too. When nothing else
+    /// runs, the run ends "cancelled" (a failed node elsewhere keeps "failed").
+    pub fn cancelNode(s: *Sched, i: usize) !void {
+        if (!s.state.isActive()) return error.InvalidTransition;
+        const n = &s.nodes[i];
+        if (n.state != .running) return error.InvalidTransition;
+        n.state = .cancelled;
+        n.final_cancel = true;
+        s.propagate();
+        s.settle();
+    }
+
     /// Continue an interrupted run, or retry the failed nodes of a failed run.
     pub fn resumeRun(s: *Sched) !void {
         switch (s.state) {
@@ -238,7 +255,11 @@ pub const Sched = struct {
         }
         for (s.nodes) |*n| switch (n.state) {
             .interrupted, .failed => n.state = .ready,
-            .cancelled => n.state = .pending,
+            // A node the caller cancelled for good stays cancelled; its
+            // dependents go back to pending and propagate cancels them again.
+            .cancelled => if (!n.final_cancel) {
+                n.state = .pending;
+            },
             else => {},
         };
         s.state = .running;
@@ -316,6 +337,8 @@ pub const Sched = struct {
                 var activated: usize = 0;
                 var skipped: usize = 0;
                 var pending: usize = 0;
+                // Inputs from a node cancelled for good (or cancelled because of one).
+                var cancelled: usize = 0;
                 for (s.g.edges) |e| {
                     if (e.back or e.to != i) continue;
                     const src = s.nodes[e.from];
@@ -326,12 +349,17 @@ pub const Sched = struct {
                             skipped += 1;
                         },
                         .skipped => skipped += 1,
+                        .cancelled => cancelled += 1,
                         else => pending += 1,
                     }
                 }
-                if (activated + skipped + pending == 0) continue;
+                if (activated + skipped + pending + cancelled == 0) continue;
+                // A node that needs a cancelled input never runs: it is cancelled
+                // too. Join "any" still runs when another input activated it.
                 const next: ?NodeState = if (s.g.join_any[i])
-                    (if (activated > 0) .ready else if (pending == 0) .skipped else null)
+                    (if (activated > 0) .ready else if (pending == 0) (if (cancelled > 0) NodeState.cancelled else .skipped) else null)
+                else if (cancelled > 0)
+                    .cancelled
                 else if (pending == 0)
                     (if (activated > 0) .ready else .skipped)
                 else
@@ -353,7 +381,12 @@ pub const Sched = struct {
             .waiting_human => waiting = true,
             else => {},
         };
-        s.state = if (running) .running else if (waiting) .waiting_human else .completed;
+        var final_cancel = false;
+        for (s.nodes) |n| if (n.final_cancel and n.state == .cancelled) {
+            final_cancel = true;
+        };
+        s.state = if (running) .running else if (waiting) .waiting_human else if (final_cancel) .cancelled else .completed;
+        if (s.state == .cancelled) s.error_code = "node_cancelled";
     }
 };
 
@@ -483,4 +516,63 @@ test "graph rejects unguarded cycles and unknown ports" {
     const a = arena.allocator();
     try std.testing.expectError(error.UnguardedCycle, Graph.build(a, .{ .nodes = &.{ .{ .id = "a" }, .{ .id = "b" } }, .edges = &.{ .{ .from = "a", .to = "b" }, .{ .from = "b", .to = "a" } } }));
     try std.testing.expectError(error.UnknownEdgePort, Graph.build(a, .{ .nodes = &.{ .{ .id = "a", .outputs = next_out }, .{ .id = "b" } }, .edges = &.{.{ .from = "a", .fromPort = "nope", .to = "b" }} }));
+}
+
+test "a node cancelled for good stops its dependents, not its siblings; the run ends cancelled" {
+    // a -> b, and an independent c.
+    const t = try T.init(.{ .nodes = &.{
+        .{ .id = "a", .kind = "agent", .outputs = next_out },
+        .{ .id = "b", .kind = "shell", .outputs = next_out },
+        .{ .id = "c", .kind = "shell", .outputs = next_out },
+    }, .edges = &.{.{ .from = "a", .to = "b" }} });
+    defer t.deinit();
+    try t.s.start();
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, try t.step());
+    try t.s.cancelNode(0);
+    try std.testing.expectEqual(NodeState.cancelled, t.nodes[0].state);
+    try std.testing.expectEqual(NodeState.cancelled, t.nodes[1].state);
+    // The independent branch keeps running.
+    try std.testing.expectEqual(RunState.running, t.s.state);
+    try t.s.finish(2, "next");
+    try std.testing.expectEqual(NodeState.done, t.nodes[2].state);
+    try std.testing.expectEqual(RunState.cancelled, t.s.state);
+    try std.testing.expectEqualStrings("node_cancelled", t.s.error_code);
+    try std.testing.expectError(error.InvalidTransition, t.s.resumeRun());
+}
+
+test "a failure elsewhere keeps the run failed; a resume does not run the cancelled node again" {
+    const t = try T.init(.{ .nodes = &.{
+        .{ .id = "a", .kind = "agent", .outputs = next_out },
+        .{ .id = "b", .kind = "shell", .outputs = next_out },
+        .{ .id = "c", .kind = "shell", .outputs = next_out },
+    }, .edges = &.{.{ .from = "a", .to = "b" }} });
+    defer t.deinit();
+    try t.s.start();
+    _ = try t.step();
+    try t.s.cancelNode(0);
+    try t.s.fail(2, "node_failed");
+    try std.testing.expectEqual(RunState.failed, t.s.state);
+    // Retry the failed node: only c runs again; a and b stay cancelled.
+    try t.s.resumeRun();
+    try std.testing.expectEqual(NodeState.cancelled, t.nodes[0].state);
+    try std.testing.expectEqual(NodeState.cancelled, t.nodes[1].state);
+    try std.testing.expectEqualSlices(usize, &.{2}, try t.step());
+    try t.s.finish(2, "next");
+    try std.testing.expectEqual(RunState.cancelled, t.s.state);
+}
+
+test "join any still runs when another input activated it" {
+    const t = try T.init(.{ .nodes = &.{
+        .{ .id = "a", .kind = "agent", .outputs = next_out },
+        .{ .id = "b", .kind = "shell", .outputs = next_out },
+        .{ .id = "c", .kind = "shell", .outputs = next_out, .join = "any" },
+    }, .edges = &.{ .{ .from = "a", .to = "c" }, .{ .from = "b", .to = "c" } } });
+    defer t.deinit();
+    try t.s.start();
+    _ = try t.step();
+    try t.s.cancelNode(0);
+    try t.s.finish(1, "next");
+    try std.testing.expectEqualSlices(usize, &.{2}, try t.step());
+    try t.s.finish(2, "next");
+    try std.testing.expectEqual(RunState.cancelled, t.s.state);
 }

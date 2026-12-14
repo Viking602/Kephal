@@ -11,6 +11,7 @@ const mcp_bridge = @import("../../mcp/bridge.zig");
 const Bridge = mcp_bridge.Bridge;
 const executor = @import("../../runtime/executor.zig");
 const sqlite = @import("../../c_libs.zig").sqlite;
+const test_tmp = @import("../../test_tmp.zig");
 const Allocator = std.mem.Allocator;
 
 const token = "0123456789012345678901234567890123456789";
@@ -262,7 +263,7 @@ fn releaseLater(r: *Runner) void {
 
 test "bridge thread_list shows the caller and its project siblings with claimed files" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-thread-list");
+    const env = try Env.create(a, test_tmp.path("b1-thread-list"));
     defer env.destroy();
     const parent = try env.createThread(env.project_id, "Parent");
     defer a.free(parent);
@@ -292,7 +293,7 @@ test "bridge thread_list shows the caller and its project siblings with claimed 
 
 test "bridge task_status returns a handoff task to its participants only" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-task-status");
+    const env = try Env.create(a, test_tmp.path("b1-task-status"));
     defer env.destroy();
     const src = try env.createThread(env.project_id, "Source");
     defer a.free(src);
@@ -325,7 +326,7 @@ test "bridge task_status returns a handoff task to its participants only" {
 
 test "bridge artifact_publish stores numbered revisions that read back" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-artifact-publish");
+    const env = try Env.create(a, test_tmp.path("b1-artifact-publish"));
     defer env.destroy();
     const t = try env.createThread(env.project_id, "Writer");
     defer a.free(t);
@@ -356,7 +357,7 @@ test "bridge artifact_publish stores numbered revisions that read back" {
 
 test "bridge artifact_read lets a sibling read by owner and keeps other projects out" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-artifact-read");
+    const env = try Env.create(a, test_tmp.path("b1-artifact-read"));
     defer env.destroy();
     const owner = try env.createThread(env.project_id, "Owner");
     defer a.free(owner);
@@ -417,7 +418,7 @@ fn pendingAskIdAlloc(env: *Env) !?[]u8 {
 
 test "bridge ask_user blocks until the GUI answers and returns the answers" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-ask-answer");
+    const env = try Env.create(a, test_tmp.path("b1-ask-answer"));
     defer env.destroy();
     const t = try env.createThread(env.project_id, "Asker");
     defer a.free(t);
@@ -457,7 +458,7 @@ test "bridge ask_user blocks until the GUI answers and returns the answers" {
 
 test "bridge ask_user expires when nobody answers before the timeout" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-ask-timeout");
+    const env = try Env.create(a, test_tmp.path("b1-ask-timeout"));
     defer env.destroy();
     const t = try env.createThread(env.project_id, "Asker");
     defer a.free(t);
@@ -472,6 +473,87 @@ test "bridge ask_user expires when nobody answers before the timeout" {
     try std.testing.expect(r.has("\"TimedOut\":true"));
     const still = try pendingAskIdAlloc(env);
     try std.testing.expect(still == null);
+}
+
+/// A tools/call line on the bridge that records the raw reply line (null
+/// when the bridge sends no reply).
+const RawCall = struct {
+    b: *Bridge,
+    line: []const u8,
+    reply: ?[]u8 = null,
+    failed: bool = false,
+
+    fn run(self: *RawCall) void {
+        self.reply = self.b.handleJsonRpcLine(self.line) catch blk: {
+            self.failed = true;
+            break :blk null;
+        };
+    }
+};
+
+test "bridge ask_user ends without a reply when the MCP client cancels the request (Go tool.ask_user_cancel)" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, test_tmp.path("b1-ask-cancel"));
+    defer env.destroy();
+    const t = try env.createThread(env.project_id, "Asker");
+    defer a.free(t);
+    a.free(try env.startRun(t));
+
+    var b = env.bridge(.workspace, t);
+    defer b.deinit();
+    // An agent cannot set AskID: the bridge replaces it.
+    var call: RawCall = .{ .b = &b, .line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_user\",\"arguments\":{\"AskID\":\"00000000000000000000000000000000\",\"questions\":[{\"id\":\"q1\",\"question\":\"Pick\"}],\"timeout_seconds\":30}}}" };
+    const th = try std.Thread.spawn(.{}, RawCall.run, .{&call});
+    var ask_id: ?[]u8 = null;
+    var n: usize = 0;
+    while (ask_id == null and n < 2000) : (n += 1) {
+        ask_id = try pendingAskIdAlloc(env);
+        if (ask_id == null) io().sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const id = ask_id orelse {
+        b.cancelRequest(null);
+        th.join();
+        return error.QuestionNeverShown;
+    };
+    defer a.free(id);
+    try std.testing.expect(!std.mem.eql(u8, id, "00000000000000000000000000000000"));
+
+    // A cancel for another request and a cancel of a foreign session change nothing.
+    try std.testing.expectEqual(@as(?[]u8, null), try b.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":8}}"));
+    const other = try env.createThread(env.project_id, "Other");
+    defer a.free(other);
+    const foreign = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"ID\":\"{s}\"}}", .{ other, id });
+    defer a.free(foreign);
+    a.free(try env.rpc("tool.ask_user_cancel", foreign));
+    io().sleep(.fromMilliseconds(100), .awake) catch {};
+    const still = try pendingAskIdAlloc(env);
+    try std.testing.expect(still != null);
+    if (still) |s| a.free(s);
+    try std.testing.expectEqual(@as(?[]u8, null), call.reply);
+
+    // The cancel of this request ends the wait; MCP gets no reply.
+    try std.testing.expect(b.handleCancelLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7,\"reason\":\"user interrupt\"}}"));
+    th.join();
+    try std.testing.expect(!call.failed);
+    try std.testing.expectEqual(@as(?[]u8, null), call.reply);
+    const gone = try pendingAskIdAlloc(env);
+    try std.testing.expectEqual(@as(?[]u8, null), gone);
+
+    // The approval row ends as cancelled, so the GUI card closes.
+    env.d.actor_mu.lockUncancelable(io());
+    defer env.d.actor_mu.unlock(io());
+    const rows = try env.d.store.queryRawJsonArray("SELECT json_object('s',state) FROM approvals WHERE id=?", &.{id});
+    defer a.free(rows);
+    try std.testing.expect(std.mem.indexOf(u8, rows, "\"s\":\"cancelled\"") != null);
+}
+
+test "the bridge ignores a notifications/cancelled line when no ask_user call waits" {
+    const a = std.testing.allocator;
+    var b: Bridge = .{ .allocator = a, .mode = .workspace, .data_dir = "/nonexistent", .token = token, .thread_id = "t" };
+    defer b.deinit();
+    try std.testing.expect(b.handleCancelLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}"));
+    try std.testing.expect(!b.handleCancelLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_user\",\"arguments\":{\"text\":\"notifications/cancelled\"}}}"));
+    try std.testing.expectEqual(@as(?[]u8, null), try b.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}"));
 }
 
 // -- tool.subagent_* ---------------------------------------------------------
@@ -496,7 +578,7 @@ fn firstSubagentId(a: Allocator, json: []const u8) ![]u8 {
 
 test "bridge delegate_task starts a child session and waits for its output" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-subagent-start");
+    const env = try Env.create(a, test_tmp.path("b1-subagent-start"));
     defer env.destroy();
     const parent = try env.createThread(env.project_id, "Parent");
     defer a.free(parent);
@@ -521,7 +603,7 @@ test "bridge delegate_task starts a child session and waits for its output" {
 
 test "bridge subagent_wait times out on a running child, then returns once it ends" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-subagent-wait");
+    const env = try Env.create(a, test_tmp.path("b1-subagent-wait"));
     defer env.destroy();
     const parent = try env.createThread(env.project_id, "Parent");
     defer a.free(parent);
@@ -550,7 +632,7 @@ test "bridge subagent_wait times out on a running child, then returns once it en
 
 test "bridge subagent_status reports running, then completed with output" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-subagent-status");
+    const env = try Env.create(a, test_tmp.path("b1-subagent-status"));
     defer env.destroy();
     const parent = try env.createThread(env.project_id, "Parent");
     defer a.free(parent);
@@ -586,7 +668,7 @@ test "bridge subagent_status reports running, then completed with output" {
 
 test "bridge subagent_followup sends a new prompt to the same child session" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-subagent-followup");
+    const env = try Env.create(a, test_tmp.path("b1-subagent-followup"));
     defer env.destroy();
     const parent = try env.createThread(env.project_id, "Parent");
     defer a.free(parent);
@@ -626,7 +708,7 @@ test "bridge subagent_followup sends a new prompt to the same child session" {
 
 test "bridge subagent_cancel stops a running child" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-subagent-cancel");
+    const env = try Env.create(a, test_tmp.path("b1-subagent-cancel"));
     defer env.destroy();
     const parent = try env.createThread(env.project_id, "Parent");
     defer a.free(parent);
@@ -654,7 +736,7 @@ test "bridge subagent_cancel stops a running child" {
 
 test "bridge browser list_tools returns the agent browser tools with filter" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-browser-list");
+    const env = try Env.create(a, test_tmp.path("b1-browser-list"));
     defer env.destroy();
     var b = env.bridge(.browser, "t-browser");
     defer b.deinit();
@@ -671,7 +753,7 @@ test "bridge browser list_tools returns the agent browser tools with filter" {
 
 test "bridge browser call_tool opens, lists and closes a tab of the calling session" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-browser-call");
+    const env = try Env.create(a, test_tmp.path("b1-browser-call"));
     defer env.destroy();
     var b = env.bridge(.browser, "t-browser");
     defer b.deinit();
@@ -730,7 +812,7 @@ test "bridge computer call_tool runs one tool on the driver" {
     // The fake driver is a /bin/sh script. Windows cannot run it as a driver process.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-b1-computer-call");
+    const env = try Env.create(a, test_tmp.path("b1-computer-call"));
     defer env.destroy();
     var b = env.bridge(.computer, "t-cua");
     defer b.deinit();
@@ -739,7 +821,7 @@ test "bridge computer call_tool runs one tool on the driver" {
     defer off.deinit(a);
     try std.testing.expect(off.has("DISABLED"));
 
-    const drv = "/tmp/kephal-b1-fake-cua-driver";
+    const drv = test_tmp.path("b1-fake-cua-driver");
     {
         var f = try std.Io.Dir.cwd().createFile(io(), drv, .{});
         defer f.close(io());
@@ -747,7 +829,9 @@ test "bridge computer call_tool runs one tool on the driver" {
         try f.setPermissions(io(), .executable_file);
     }
     defer std.Io.Dir.cwd().deleteFile(io(), drv) catch {};
-    try setSettings(env, "{\"settings\":{\"computer_use\":{\"enabled\":true,\"driver_path\":\"" ++ drv ++ "\"}}}");
+    const drv_settings = try std.fmt.allocPrint(a, "{{\"settings\":{{\"computer_use\":{{\"enabled\":true,\"driver_path\":\"{s}\"}}}}}}", .{drv});
+    defer a.free(drv_settings);
+    try setSettings(env, drv_settings);
 
     const r = try callTool(&b, "call_tool", "{\"name\":\"list_apps\",\"args\":{}}");
     defer r.deinit(a);
@@ -768,7 +852,7 @@ fn activeRunsZero(env: *Env) bool {
 
 test "seam: a running subagent blocks prepare_restart; a draining daemon refuses subagent and ask_user tools" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-m1-drain");
+    const env = try Env.create(a, test_tmp.path("m1-drain"));
     defer env.destroy();
     const parent = try env.createThread(env.project_id, "Parent");
     defer a.free(parent);
@@ -819,7 +903,7 @@ test "seam: a running subagent blocks prepare_restart; a draining daemon refuses
 
 test "seam: thread.delete refuses a thread with a pending ask_user question" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-m1-ask-delete");
+    const env = try Env.create(a, test_tmp.path("m1-ask-delete"));
     defer env.destroy();
     const t = try env.createThread(env.project_id, "Asker");
     defer a.free(t);
@@ -863,7 +947,7 @@ test "seam: thread.delete refuses a thread with a pending ask_user question" {
 
 test "seam: thread.delete of a subagent parent keeps the child; a deleted child reads as missing" {
     const a = std.testing.allocator;
-    const env = try Env.create(a, "/tmp/kephal-m1-sub-delete");
+    const env = try Env.create(a, test_tmp.path("m1-sub-delete"));
     defer env.destroy();
     const parent = try env.createThread(env.project_id, "Parent");
     defer a.free(parent);

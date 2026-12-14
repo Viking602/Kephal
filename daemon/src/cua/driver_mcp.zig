@@ -102,7 +102,7 @@ test "driver MCP client runs initialize and one tools/call on a stdio driver" {
     const a = std.testing.allocator;
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const path = "/tmp/kephal-driver-mcp-unit-test";
+    const path = @import("../test_tmp.zig").path("driver-mcp-unit-test");
     {
         var f = try std.Io.Dir.cwd().createFile(io, path, .{});
         defer f.close(io);

@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const app_proxy = @import("proxy.zig");
+const socks5 = @import("socks5.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
@@ -27,6 +28,12 @@ pub const RequestOptions = struct {
     max_body_bytes: usize = 0,
     /// Skip the application proxy. For a PAC download, which CEF also fetches directly.
     direct: bool = false,
+    /// Abort when no response byte arrives for this long (`0` = only `timeout_ms`).
+    /// libcurl: low-speed limit of 1 byte/s. WinHTTP: the receive timeout.
+    idle_timeout_ms: u32 = 0,
+    /// The request stops within about one second after this flag becomes true
+    /// (libcurl progress callback; WinHTTP checks it between reads).
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 /// How one request reaches its host.
@@ -74,6 +81,10 @@ pub const Response = struct {
 pub const StreamSink = struct {
     ctx: *anyopaque,
     on_chunk: *const fn (ctx: *anyopaque, chunk: []const u8) bool,
+    /// Optional. Receives the final HTTP status once, before the first body chunk.
+    /// With an empty body, the call can be skipped (libcurl), so the caller must
+    /// also handle the status that fetchStream returns.
+    on_status: ?*const fn (ctx: *anyopaque, status: u16) void = null,
 };
 
 // ── Outbound Client: libcurl (macOS/Linux) / WinHTTP (Windows) ───────────────
@@ -100,6 +111,11 @@ const curl = if (!is_windows) struct {
     pub const CURLINFO_HTTP_CONNECTCODE: c_int = 0x200016;
     pub const CURLOPT_PROXY: c_int = 10004;
     pub const CURLOPT_NOPROXY: c_int = 10177;
+    pub const CURLOPT_LOW_SPEED_LIMIT: c_int = 19;
+    pub const CURLOPT_LOW_SPEED_TIME: c_int = 20;
+    pub const CURLOPT_NOPROGRESS: c_int = 43;
+    pub const CURLOPT_XFERINFODATA: c_int = 10057;
+    pub const CURLOPT_XFERINFOFUNCTION: c_int = 20219;
 
     pub extern "c" fn curl_easy_init() ?*CURL;
     pub extern "c" fn curl_easy_cleanup(handle: *CURL) void;
@@ -129,11 +145,32 @@ fn curlWriteBuf(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyopaq
     return total;
 }
 
+/// WRITEDATA of a streamed libcurl request.
+const CurlStream = struct {
+    sink: StreamSink,
+    h: *anyopaque,
+    status_sent: bool = false,
+};
+
 fn curlWriteStream(ptr: [*]const u8, size: usize, nmemb: usize, userdata: ?*anyopaque) callconv(.c) usize {
     const total = size * nmemb;
-    const sink: *const StreamSink = @ptrCast(@alignCast(userdata.?));
-    if (!sink.on_chunk(sink.ctx, ptr[0..total])) return 0;
+    const cs: *CurlStream = @ptrCast(@alignCast(userdata.?));
+    if (!cs.status_sent) {
+        cs.status_sent = true;
+        if (cs.sink.on_status) |f| {
+            var code: c_long = 0;
+            _ = curl.curl_easy_getinfo(@ptrCast(cs.h), curl.CURLINFO_RESPONSE_CODE, &code);
+            f(cs.sink.ctx, @intCast(@max(0, @min(code, 999))));
+        }
+    }
+    if (!cs.sink.on_chunk(cs.sink.ctx, ptr[0..total])) return 0;
     return total;
+}
+
+/// libcurl calls this about once per second. Non-zero aborts the transfer.
+fn curlCancelCheck(userdata: ?*anyopaque, _: i64, _: i64, _: i64, _: i64) callconv(.c) c_int {
+    const flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(userdata.?));
+    return if (flag.load(.acquire)) 1 else 0;
 }
 
 pub fn fetch(a: Allocator, opts: RequestOptions) !Response {
@@ -181,6 +218,15 @@ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
     }
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_TIMEOUT_MS, @as(c_long, opts.timeout_ms));
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, @min(opts.timeout_ms, 15_000)));
+    if (opts.idle_timeout_ms > 0) {
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_LOW_SPEED_LIMIT, @as(c_long, 1));
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_LOW_SPEED_TIME, @as(c_long, @max(1, opts.idle_timeout_ms / 1000)));
+    }
+    if (opts.cancel) |flag| {
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_XFERINFOFUNCTION, &curlCancelCheck);
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_XFERINFODATA, @constCast(flag));
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_NOPROGRESS, @as(c_long, 0));
+    }
     _ = curl.curl_easy_setopt(h, curl.CURLOPT_FOLLOWLOCATION, @as(c_long, if (opts.follow_redirects) 1 else 0));
 
     const method_z = try a.dupeSentinel(u8, opts.method, 0);
@@ -211,10 +257,11 @@ fn fetchCurl(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response {
     var hdr_col: BufCollect = .{ .a = a, .max_bytes = 64 << 10 };
     errdefer hdr_col.list.deinit(a);
 
-    var sink_copy = sink;
-    if (sink_copy != null) {
+    var stream_ctx: CurlStream = undefined;
+    if (sink) |s| {
+        stream_ctx = .{ .sink = s, .h = h };
         _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEFUNCTION, &curlWriteStream);
-        _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEDATA, &sink_copy.?);
+        _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEDATA, &stream_ctx);
     } else {
         _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEFUNCTION, &curlWriteBuf);
         _ = curl.curl_easy_setopt(h, curl.CURLOPT_WRITEDATA, &body_col);
@@ -262,6 +309,8 @@ const winhttp = if (is_windows) struct {
     pub extern "winhttp" fn WinHttpWebSocketCompleteUpgrade(HINTERNET, usize) callconv(.winapi) ?HINTERNET;
     pub extern "winhttp" fn WinHttpWebSocketSend(HINTERNET, u32, ?*const anyopaque, u32) callconv(.winapi) u32;
     pub extern "winhttp" fn WinHttpWebSocketReceive(HINTERNET, *anyopaque, u32, *u32, *u32) callconv(.winapi) u32;
+    pub extern "winhttp" fn WinHttpWebSocketShutdown(HINTERNET, u16, ?*const anyopaque, u32) callconv(.winapi) u32;
+    pub extern "winhttp" fn WinHttpWebSocketQueryCloseStatus(HINTERNET, *u16, ?*anyopaque, u32, *u32) callconv(.winapi) u32;
     pub extern "winhttp" fn WinHttpWebSocketClose(HINTERNET, u16, ?*const anyopaque, u32) callconv(.winapi) u32;
 
     pub const OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114;
@@ -297,10 +346,12 @@ fn winHttpProxyNameAlloc(a: Allocator, raw: []const u8) ?[:0]u16 {
 
 /// WinHTTP access type and proxy name for one request.
 /// WINHTTP_ACCESS_TYPE_NO_PROXY = 1, NAMED_PROXY = 3, AUTOMATIC_PROXY = 4
-fn winHttpAccess(a: Allocator, choice: ProxyChoice, is_https: bool) struct { access_type: u32, name: ?[:0]u16 } {
+/// WinHTTP has no SOCKS support, and it would treat a SOCKS host as an HTTP proxy.
+fn winHttpAccess(a: Allocator, choice: ProxyChoice, is_https: bool) error{UnsupportedProxy}!struct { access_type: u32, name: ?[:0]u16 } {
     return switch (choice) {
         .direct => .{ .access_type = 1, .name = null },
         .via => |p| blk: {
+            if (std.ascii.startsWithIgnoreCase(std.mem.trim(u8, p, " \t"), "socks")) return error.UnsupportedProxy;
             const name = winHttpProxyNameAlloc(a, p);
             break :blk .{ .access_type = if (name != null) 3 else 1, .name = name };
         },
@@ -334,14 +385,15 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
     defer a.free(ua);
     var choice = try chooseProxyAlloc(a, host_str, is_https, opts.direct);
     defer choice.deinit(a);
-    const access = winHttpAccess(a, choice, is_https);
+    const access = try winHttpAccess(a, choice, is_https);
     defer if (access.name) |p| a.free(p);
     const access_type = access.access_type;
     const proxy_ptr: ?[*:0]const u16 = if (access.name) |p| p.ptr else null;
     const sess = winhttp.WinHttpOpen(ua.ptr, access_type, proxy_ptr, null, 0) orelse return error.HttpInitFailed;
     defer _ = winhttp.WinHttpCloseHandle(sess);
     const t: i32 = @intCast(opts.timeout_ms);
-    _ = winhttp.WinHttpSetTimeouts(sess, t, t, t, t);
+    const recv_t: i32 = if (opts.idle_timeout_ms > 0) @intCast(@min(opts.idle_timeout_ms, opts.timeout_ms)) else t;
+    _ = winhttp.WinHttpSetTimeouts(sess, t, t, t, recv_t);
 
     const host_w = try std.unicode.utf8ToUtf16LeAllocZ(a, host_str);
     defer a.free(host_w);
@@ -374,11 +426,13 @@ fn fetchWinHttp(a: Allocator, opts: RequestOptions, sink: ?StreamSink) !Response
     var status_sz: u32 = @sizeOf(u32);
     _ = winhttp.WinHttpQueryHeaders(req, 19 | 0x20000000, null, &status_code, &status_sz, null);
     if (choice == .via and status_code == 407) return error.ProxyAuthFailed;
+    if (sink) |s| if (s.on_status) |f| f(s.ctx, @intCast(@min(status_code, 999)));
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var buf: [16384]u8 = undefined;
     while (true) {
+        if (opts.cancel) |flag| if (flag.load(.acquire)) return error.HttpRequestFailed;
         var read_n: u32 = 0;
         if (winhttp.WinHttpReadData(req, &buf, buf.len, &read_n) == 0) return error.HttpReadFailed;
         if (read_n == 0) break;
@@ -428,6 +482,8 @@ const UnixWs = struct {
     sock_wbuf: [tls_buf_len]u8 = undefined,
     tls_rbuf: [tls_buf_len + 8192]u8 = undefined,
     tls_wbuf: [1024]u8 = undefined,
+    /// Status code of the close frame the server sent (1006 when none arrived).
+    peer_close_code: std.atomic.Value(u16) = .init(1006),
 
     const tls_buf_len = std.crypto.tls.Client.min_buffer_len;
     const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -488,7 +544,11 @@ const UnixWs = struct {
         // Dial the proxy when one is configured for this scheme, else the server.
         var dial_host: []const u8 = host_str;
         var dial_port: u16 = port;
-        var proxied = false;
+        var tunnel: Tunnel = .none;
+        // Owns the proxy URL with an added scheme and the decoded SOCKS credentials.
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var choice = try chooseProxyAlloc(a, host_str, is_tls, false);
         defer choice.deinit(a);
         const proxy_url: ?[]const u8 = switch (choice) {
@@ -497,19 +557,26 @@ const UnixWs = struct {
             .default => proxyFromEnv(is_tls),
         };
         if (proxy_url) |p| {
-            const with_scheme = std.mem.indexOf(u8, p, "://") != null;
-            const purl = if (with_scheme) p else try std.fmt.allocPrint(a, "http://{s}", .{p});
-            defer if (!with_scheme) a.free(purl);
+            const purl = if (std.mem.indexOf(u8, p, "://") != null) p else try std.fmt.allocPrint(arena, "http://{s}", .{p});
             const pu = std.Uri.parse(purl) catch return error.InvalidUrl;
-            if (!std.ascii.eqlIgnoreCase(pu.scheme, "http")) return error.UnsupportedProxy;
             dial_host = switch (pu.host orelse return error.InvalidUrl) {
                 .raw => |s| s,
                 .percent_encoded => |s| s,
             };
-            dial_port = pu.port orelse 80;
-            proxied = true;
+            if (std.ascii.eqlIgnoreCase(pu.scheme, "http")) {
+                dial_port = pu.port orelse 80;
+                tunnel = .http;
+            } else if (socks5.kindOf(pu.scheme)) |kind| {
+                dial_port = pu.port orelse socks5.default_port;
+                tunnel = .{ .socks = .{
+                    .kind = kind,
+                    .user = if (pu.user) |c| try c.toRawMaybeAlloc(arena) else "",
+                    .pass = if (pu.password) |c| try c.toRawMaybeAlloc(arena) else "",
+                } };
+            } else return error.UnsupportedProxy;
         }
-        // dial_host may point into the environment block, which stays alive.
+        // dial_host may point into the environment block, which stays alive, into
+        // the proxy choice or into the arena, which live until the function returns.
         const hn = std.Io.net.HostName.init(dial_host) catch return error.InvalidUrl;
         const stream = hn.connect(io, dial_port, .{ .mode = .stream }) catch return error.HttpConnectFailed;
         var stream_owned = true;
@@ -532,16 +599,35 @@ const UnixWs = struct {
             dog.done.store(true, .release);
             dog_thread.join();
         }
-        self.handshake(a, is_tls, proxied, host_str, port, path_full, headers) catch |err| {
+        self.handshake(a, is_tls, tunnel, host_str, port, path_full, headers) catch |err| {
             if (dog.fired.load(.acquire)) return error.Timeout;
             return err;
         };
         return self;
     }
 
-    fn handshake(self: *UnixWs, a: Allocator, is_tls: bool, proxied: bool, host_str: []const u8, port: u16, path_full: []const u8, headers: []const HeaderKV) !void {
+    /// How the socket reaches the WebSocket server.
+    const Tunnel = union(enum) {
+        none,
+        /// HTTP CONNECT through an http:// proxy.
+        http,
+        socks: struct { kind: socks5.Kind, user: []const u8, pass: []const u8 },
+    };
+
+    fn handshake(self: *UnixWs, a: Allocator, is_tls: bool, tunnel: Tunnel, host_str: []const u8, port: u16, path_full: []const u8, headers: []const HeaderKV) !void {
         const io = self.io;
-        if (proxied) {
+        if (tunnel == .socks) {
+            const s = tunnel.socks;
+            const target: socks5.Target = switch (s.kind) {
+                .socks5h => .{ .name = host_str },
+                .socks5 => .{ .ip = socks5.resolveFirst(io, host_str) catch |err| switch (err) {
+                    error.UnknownHostName => return error.HttpConnectFailed,
+                    error.InvalidUrl => return error.InvalidUrl,
+                } },
+            };
+            try socks5.handshake(&self.sock_r.interface, &self.sock_w.interface, target, port, .{ .user = s.user, .pass = s.pass });
+        }
+        if (tunnel == .http) {
             const w = &self.sock_w.interface;
             w.print("CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n\r\n", .{ host_str, port, host_str, port }) catch return error.HttpRequestFailed;
             w.flush() catch return error.HttpRequestFailed;
@@ -670,7 +756,10 @@ const UnixWs = struct {
                 r.readSliceAll(body) catch return error.ConnectionClosed;
                 for (body, 0..) |*b, i| b.* ^= mask[i % 4];
                 switch (opcode) {
-                    0x8 => return error.ConnectionClosed,
+                    0x8 => {
+                        if (body.len >= 2) self.peer_close_code.store(std.mem.readInt(u16, body[0..2], .big), .release);
+                        return error.ConnectionClosed;
+                    },
                     0x9 => {
                         send_mu.lockUncancelable(self.io);
                         defer send_mu.unlock(self.io);
@@ -748,7 +837,7 @@ pub const WsConn = struct {
         defer a.free(ua);
         var choice = try chooseProxyAlloc(a, host_str, is_tls, false);
         defer choice.deinit(a);
-        const access = winHttpAccess(a, choice, is_tls);
+        const access = try winHttpAccess(a, choice, is_tls);
         defer if (access.name) |p| a.free(p);
         const access_type = access.access_type;
         const proxy_ptr: ?[*:0]const u16 = if (access.name) |p| p.ptr else null;
@@ -814,6 +903,56 @@ pub const WsConn = struct {
         if (winhttp.WinHttpWebSocketSend(ws, winhttp.WS_UTF8_MESSAGE, ptr, @intCast(text.len)) != 0) {
             return error.WsSendFailed;
         }
+    }
+
+    /// Sends one binary message.
+    pub fn sendBinary(self: *WsConn, data: []const u8) !void {
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.send_mu.lockUncancelable(io);
+        defer self.send_mu.unlock(io);
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        if (!is_windows) {
+            const u = self.unix orelse return error.ConnectionClosed;
+            return u.writeFrame(0x2, data);
+        }
+        const ws = self.ws orelse return error.ConnectionClosed;
+        const ptr: ?*const anyopaque = if (data.len > 0) data.ptr else null;
+        if (winhttp.WinHttpWebSocketSend(ws, winhttp.WS_BINARY_MESSAGE, ptr, @intCast(data.len)) != 0) return error.WsSendFailed;
+    }
+
+    /// Sends a close frame with a status code and reason (at most 123 bytes).
+    /// It does not wait for the reply; call signalClose or destroy after it.
+    pub fn sendClose(self: *WsConn, code: u16, reason: []const u8) void {
+        if (self.closed.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.send_mu.lockUncancelable(io);
+        defer self.send_mu.unlock(io);
+        const r = reason[0..@min(reason.len, 123)];
+        if (!is_windows) {
+            const u = self.unix orelse return;
+            var body: [125]u8 = undefined;
+            std.mem.writeInt(u16, body[0..2], code, .big);
+            @memcpy(body[2..][0..r.len], r);
+            u.writeFrame(0x8, body[0 .. 2 + r.len]) catch {};
+            return;
+        }
+        const ws = self.ws orelse return;
+        const ptr: ?*const anyopaque = if (r.len > 0) r.ptr else null;
+        _ = winhttp.WinHttpWebSocketShutdown(ws, code, ptr, @intCast(r.len));
+    }
+
+    /// Status code of the close frame the server sent, or 1006 when none arrived.
+    pub fn closeCode(self: *WsConn) u16 {
+        if (!is_windows) {
+            const u = self.unix orelse return 1006;
+            return u.peer_close_code.load(.acquire);
+        }
+        const ws = self.ws orelse return 1006;
+        var code: u16 = 0;
+        var n: u32 = 0;
+        if (winhttp.WinHttpWebSocketQueryCloseStatus(ws, &code, null, 0, &n) != 0) return 1006;
+        return code;
     }
 
     pub fn recvAlloc(self: *WsConn, a: Allocator, max_bytes: usize) !WsMessage {
@@ -905,6 +1044,20 @@ pub const LoopbackServer = struct {
     port: u16,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    opts: Options = .{},
+    /// Concurrent mode: client sockets that a worker thread still serves.
+    conn_mu: std.Io.Mutex = .init,
+    conns: std.ArrayList(std.Io.net.Socket.Handle) = .empty,
+    active: std.atomic.Value(usize) = .init(0),
+
+    pub const Options = struct {
+        /// Serve each connection on its own thread, so one long response does
+        /// not block other clients. The handler must be safe to run in parallel.
+        concurrent: bool = false,
+        /// POSIX: close a connection when no request byte arrives for this long
+        /// (`0` = wait without limit).
+        read_timeout_ms: u32 = 0,
+    };
 
     /// Client socket handle. It is `std.c.fd_t` on every target: an fd on POSIX, a HANDLE on Windows.
     pub const HandlerFn = *const fn (ctx: *anyopaque, req: HttpRequest, client_fd: std.c.fd_t) void;
@@ -914,6 +1067,10 @@ pub const LoopbackServer = struct {
     }
 
     pub fn start(a: Allocator, ctx: *anyopaque, handler: HandlerFn) !*LoopbackServer {
+        return startWith(a, ctx, handler, .{});
+    }
+
+    pub fn startWith(a: Allocator, ctx: *anyopaque, handler: HandlerFn, opts: Options) !*LoopbackServer {
         const io = std.Io.Threaded.global_single_threaded.io();
         const self = try a.create(LoopbackServer);
         errdefer a.destroy(self);
@@ -926,6 +1083,7 @@ pub const LoopbackServer = struct {
             .allocator = a,
             .server = server,
             .port = server.socket.address.getPort(),
+            .opts = opts,
         };
         self.thread = try std.Thread.spawn(.{}, acceptLoop, .{ self, ctx, handler });
         return self;
@@ -942,8 +1100,25 @@ pub const LoopbackServer = struct {
             if (addr.connect(io, .{ .mode = .stream })) |wake| wake.close(io) else |_| {}
         }
         if (self.thread) |t| t.join();
+        // Concurrent mode: end the open client connections, then wait for
+        // their workers. A worker blocked on upstream stops when its handler
+        // sees the closed socket or its own stop flag.
+        {
+            self.conn_mu.lockUncancelable(io);
+            defer self.conn_mu.unlock(io);
+            if (builtin.os.tag != .windows) {
+                for (self.conns.items) |h| _ = std.c.shutdown(h, std.c.SHUT.RDWR);
+            }
+        }
+        while (self.active.load(.acquire) != 0) io.sleep(.fromMilliseconds(5), .awake) catch {};
+        self.conns.deinit(self.allocator);
         self.server.deinit(io);
         self.allocator.destroy(self);
+    }
+
+    /// Number of connections that worker threads serve now (concurrent mode).
+    pub fn activeConnections(self: *LoopbackServer) usize {
+        return self.active.load(.acquire);
     }
 
     fn acceptLoop(self: *LoopbackServer, ctx: *anyopaque, handler: HandlerFn) void {
@@ -953,26 +1128,75 @@ pub const LoopbackServer = struct {
                 if (self.stopping.load(.acquire)) return;
                 continue;
             };
+            if (self.stopping.load(.acquire)) {
+                stream.close(io);
+                return;
+            }
+            if (self.opts.concurrent and self.track(stream)) {
+                if (std.Thread.spawn(.{}, connMain, .{ self, stream, ctx, handler })) |t| {
+                    t.detach();
+                    continue;
+                } else |_| {
+                    self.untrack(stream);
+                    _ = self.active.fetchSub(1, .acq_rel);
+                }
+            }
             defer stream.close(io);
-            if (self.stopping.load(.acquire)) return;
-            handleOne(self.allocator, stream, ctx, handler);
+            handleOne(self.allocator, stream, ctx, handler, self.opts.read_timeout_ms);
         }
     }
 
-    /// One read call; 0 means the peer closed or the read failed.
-    fn readSome(stream: std.Io.net.Stream, buf: []u8) usize {
+    fn connMain(self: *LoopbackServer, stream: std.Io.net.Stream, ctx: *anyopaque, handler: HandlerFn) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        handleOne(self.allocator, stream, ctx, handler, self.opts.read_timeout_ms);
+        // Leave the list before close, so stop() never shuts down a reused descriptor.
+        self.untrack(stream);
+        stream.close(io);
+        _ = self.active.fetchSub(1, .acq_rel);
+    }
+
+    fn track(self: *LoopbackServer, stream: std.Io.net.Stream) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.conn_mu.lockUncancelable(io);
+        defer self.conn_mu.unlock(io);
+        self.conns.append(self.allocator, stream.socket.handle) catch return false;
+        _ = self.active.fetchAdd(1, .acq_rel);
+        return true;
+    }
+
+    /// Removes the socket from the list that stop() shuts down.
+    fn untrack(self: *LoopbackServer, stream: std.Io.net.Stream) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.conn_mu.lockUncancelable(io);
+        defer self.conn_mu.unlock(io);
+        for (self.conns.items, 0..) |h, i| if (h == stream.socket.handle) {
+            _ = self.conns.swapRemove(i);
+            break;
+        };
+    }
+
+
+    /// One read call; 0 means the peer closed, the read failed, or no byte
+    /// arrived within `timeout_ms` (0 = wait without limit; POSIX only).
+    /// A poll() wait is used because std treats EAGAIN from SO_RCVTIMEO as a bug.
+    fn readSome(stream: std.Io.net.Stream, buf: []u8, timeout_ms: u32) usize {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (builtin.os.tag != .windows and timeout_ms > 0) {
+            var fds = [_]std.c.pollfd{.{ .fd = stream.socket.handle, .events = std.c.POLL.IN, .revents = 0 }};
+            const rc = std.c.poll(&fds, 1, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+            if (rc <= 0) return 0;
+        }
         var data = [_][]u8{buf};
         return stream.read(io, &data) catch 0;
     }
 
-    fn handleOne(a: Allocator, stream: std.Io.net.Stream, ctx: *anyopaque, handler: HandlerFn) void {
+    fn handleOne(a: Allocator, stream: std.Io.net.Stream, ctx: *anyopaque, handler: HandlerFn, read_timeout_ms: u32) void {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         var tmp: [4096]u8 = undefined;
         var header_end: ?usize = null;
         while (header_end == null and buf.items.len < 65536) {
-            const n = readSome(stream, &tmp);
+            const n = readSome(stream, &tmp, read_timeout_ms);
             if (n == 0) return;
             buf.appendSlice(a, tmp[0..n]) catch return;
             header_end = std.mem.indexOf(u8, buf.items, "\r\n\r\n");
@@ -993,7 +1217,7 @@ pub const LoopbackServer = struct {
         }
         const body_start = hend + 4;
         while (buf.items.len < body_start + content_len and buf.items.len < (32 << 20)) {
-            const n = readSome(stream, &tmp);
+            const n = readSome(stream, &tmp, read_timeout_ms);
             if (n == 0) break;
             buf.appendSlice(a, tmp[0..n]) catch return;
         }
@@ -1199,4 +1423,111 @@ test "WsConn wss to a plain server fails with an error" {
     defer a.free(url);
     // The plain server never answers the TLS hello; the watchdog ends the wait.
     try std.testing.expectError(error.Timeout, WsConn.connect(a, url, &.{}, 500));
+}
+
+// -- SOCKS5 application proxy ----------------------------------------------------
+
+test {
+    _ = socks5;
+}
+
+fn installTestProxy(url: []const u8) !void {
+    const settings = try std.fmt.allocPrint(std.testing.allocator, "{{\"proxy\":{{\"mode\":\"manual\",\"url\":\"{s}\"}}}}", .{url});
+    defer std.testing.allocator.free(settings);
+    try app_proxy.installFromSettings(settings);
+}
+
+test "fetch through a SOCKS5 proxy: socks5h sends the host name, socks5 sends a local IP" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    // Echoes the Host header, so the body proves which target the tunnel served.
+    const handler = struct {
+        fn handle(_: *anyopaque, req: HttpRequest, cfd: std.c.fd_t) void {
+            LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 200, "text/plain", req.header("Host") orelse "");
+        }
+    }.handle;
+    var dummy: u8 = 0;
+    const srv = try LoopbackServer.start(a, &dummy, handler);
+    defer srv.stop();
+
+    const Case = struct { scheme: []const u8, auth: []const u8, host: []const u8, atyp: u8 };
+    for ([_]Case{
+        .{ .scheme = "socks5h", .auth = "alice:s3cret@", .host = "kephal-socks.invalid", .atyp = 3 },
+        // 0.0.0.0 is not a loopback host, so it goes through the proxy as an IPv4 address.
+        .{ .scheme = "socks5", .auth = "", .host = "0.0.0.0", .atyp = 1 },
+    }) |c| {
+        var fake: socks5.FakeServer = .{
+            .target_port = srv.port,
+            .user = if (c.auth.len > 0) "alice" else "",
+            .pass = "s3cret",
+        };
+        try fake.start();
+        defer fake.stop();
+        const purl = try std.fmt.allocPrint(a, "{s}://{s}127.0.0.1:{d}", .{ c.scheme, c.auth, fake.port });
+        defer a.free(purl);
+        try installTestProxy(purl);
+        defer app_proxy.resetForTesting();
+
+        const url = try std.fmt.allocPrint(a, "http://{s}:8080/x", .{c.host});
+        defer a.free(url);
+        const resp = try fetch(a, .{ .url = url, .timeout_ms = 5000 });
+        defer resp.deinit(a);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const want_host = try std.fmt.allocPrint(a, "{s}:8080", .{c.host});
+        defer a.free(want_host);
+        try std.testing.expectEqualStrings(want_host, resp.body);
+
+        fake.stop();
+        try std.testing.expectEqual(@as(u32, 1), fake.tunnels);
+        try std.testing.expectEqual(c.atyp, fake.atyp);
+        try std.testing.expectEqual(@as(u16, 8080), fake.req_port);
+        if (c.atyp == 3) {
+            try std.testing.expectEqualStrings(c.host, fake.name());
+        } else {
+            try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &fake.ip4);
+        }
+    }
+}
+
+test "WsConn on Unix through a socks5h proxy with credentials" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Server = struct {
+        fn handle(_: *anyopaque, req: HttpRequest, cfd: std.c.fd_t) void {
+            const key = req.header("Sec-WebSocket-Key") orelse return;
+            var sha: [20]u8 = undefined;
+            var hasher = std.crypto.hash.Sha1.init(.{});
+            hasher.update(key);
+            hasher.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            hasher.final(&sha);
+            var acc: [28]u8 = undefined;
+            _ = std.base64.standard.Encoder.encode(&acc, &sha);
+            var hb: [256]u8 = undefined;
+            const resp = std.fmt.bufPrint(&hb, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{&acc}) catch return;
+            _ = std.c.write(cfd, resp.ptr, resp.len);
+            // Hold the connection open until the client goes away.
+            var b: [64]u8 = undefined;
+            while (std.c.read(cfd, &b, b.len) > 0) {}
+        }
+    };
+    var dummy: u8 = 0;
+    const srv = try LoopbackServer.start(a, &dummy, Server.handle);
+    defer srv.stop();
+    var fake: socks5.FakeServer = .{ .target_port = srv.port, .user = "bob", .pass = "p@ss" };
+    try fake.start();
+    defer fake.stop();
+    // The password is percent-encoded in the URL and decoded for the proxy.
+    const purl = try std.fmt.allocPrint(a, "socks5h://bob:p%40ss@127.0.0.1:{d}", .{fake.port});
+    defer a.free(purl);
+    try installTestProxy(purl);
+    defer app_proxy.resetForTesting();
+
+    const ws = try WsConn.connect(a, "ws://kephal-socks.invalid:9000/relay/ws", &.{}, 5000);
+    ws.destroy(a);
+
+    fake.stop();
+    try std.testing.expectEqual(@as(u32, 1), fake.tunnels);
+    try std.testing.expectEqual(@as(u8, 3), fake.atyp);
+    try std.testing.expectEqualStrings("kephal-socks.invalid", fake.name());
+    try std.testing.expectEqual(@as(u16, 9000), fake.req_port);
 }

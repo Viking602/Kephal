@@ -615,6 +615,10 @@ pub const State = struct {
     selected_item: ?ItemKey = null,
     pr_list_load: HubLoad = .{},
     issue_list_load: HubLoad = .{},
+    /// AuthError of the last PR / issue list reply (gh missing or not signed in).
+    /// The text lives in the same arena as the list.
+    pr_auth_error: str = "",
+    issue_auth_error: str = "",
     detail_load: HubLoad = .{},
     parent_issue: ?struct { number: i64, offset: f32, height: f32, load: HubLoad } = null,
     detail_height: f32 = 0,
@@ -797,6 +801,15 @@ pub const State = struct {
         if (source.len == 0) return 0;
         while (index >= s.snippets.items.len) try s.snippets.append(s.allocator, .{ .cache = .init(s.allocator) });
         return s.snippets.items[index].paint(c, area, top, source, s.language);
+    }
+
+    /// AuthError of the list of the tab ("" when gh works).
+    pub fn listAuthError(s: *const State, kind: HubTab) str {
+        return switch (kind) {
+            .pull_requests => s.pr_auth_error,
+            .issues => s.issue_auth_error,
+            .checks => "",
+        };
     }
 
     pub fn listLoad(s: *State, kind: HubTab) *HubLoad {
@@ -3125,6 +3138,12 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
 
     if (s.filtered_indices.items.len == 0) {
         if (all_items.len == 0) s.selected_item = null;
+        // gh is missing or not signed in: show why the list is empty (Go AuthError).
+        const auth_error = s.listAuthError(s.hub_tab);
+        if (all_items.len == 0 and auth_error.len > 0) {
+            _ = try w.emptyState(c, body, .git_pr, tr(lang, "GitHub CLI is not ready", "GitHub CLI 未就绪"), auth_error, "");
+            return;
+        }
         _ = try w.emptyState(c, body, .inbox, switch (s.hub_tab) {
             .pull_requests => tr(lang, "No pull requests", "暂无拉取请求"),
             .issues => tr(lang, "No issues", "暂无议题"),

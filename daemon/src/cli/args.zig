@@ -51,6 +51,10 @@ pub const Sub = struct {
     errors: Errors = .kephal,
     /// The Go usage line, printed by the Go error styles.
     usage: []const u8 = "",
+    /// False: parsing stops at the first positional, like the Go flag package.
+    interspersed: bool = true,
+    /// True: --help prints usage to stderr and exits 0, like Go flag.ErrHelp.
+    go_help: bool = false,
 };
 
 pub const Errors = enum {
@@ -65,7 +69,7 @@ pub const Errors = enum {
 /// Global flags that main.zig reads from any position. The parser skips them and their values.
 pub const global_value_flags = [_][]const u8{ "--data-dir", "--token", "--thread-id", "--command-id" };
 /// Global flags without a value that main.zig reads from any position. The parser skips them.
-pub const global_bool_flags = [_][]const u8{"--exit-with-parent"};
+pub const global_bool_flags = [_][]const u8{ "--exit-with-parent", "--external" };
 
 const GlobalKind = enum { none, value, boolean };
 
@@ -115,6 +119,10 @@ pub fn parse(c: *Call, sub: Sub, args: []const []const u8) !Parsed {
             break;
         }
         if (x.len < 2 or x[0] != '-') {
+            if (!sub.interspersed) {
+                for (args[i..]) |rest| try p.positionals.append(a, rest);
+                break;
+            }
             try p.positionals.append(a, x);
             continue;
         }
@@ -126,15 +134,18 @@ pub fn parse(c: *Call, sub: Sub, args: []const []const u8) !Parsed {
             .boolean => continue,
             .none => {},
         }
-        if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "--help")) {
+        if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "--help") or (sub.errors == .go_flag and std.mem.eql(u8, x, "-help"))) {
             try p.names.append(a, "--help");
             try p.values.append(a, "");
             continue;
         }
         const eq = std.mem.indexOfScalar(u8, x, '=');
         const name = if (eq) |e| x[0..e] else x;
+        // The Go flag package also accepts one dash before a long name ("-runtime").
+        const go_single = sub.errors == .go_flag and name.len > 2 and name[1] != '-';
         const f = for (sub.flags) |f| {
             if (std.mem.eql(u8, name, f.flag) or (f.short.len > 0 and std.mem.eql(u8, name, f.short))) break f;
+            if (go_single and std.mem.eql(u8, name, f.flag[1..])) break f;
         } else return badFlag(c, sub, .unknown, x, name);
         var val: []const u8 = "";
         if (f.value) {
@@ -147,7 +158,20 @@ pub fn parse(c: *Call, sub: Sub, args: []const []const u8) !Parsed {
                 i += 1;
                 val = args[i];
             }
-        } else if (eq != null) return badFlag(c, sub, .no_value, x, f.flag);
+        } else if (eq) |e| {
+            // A boolean flag takes "=true" or "=false" (Go strconv.ParseBool). The last one wins.
+            const set = goParseBool(x[e + 1 ..]) orelse return badBool(c, sub, x[e + 1 ..], name);
+            if (!set) {
+                var k: usize = p.names.items.len;
+                while (k > 0) {
+                    k -= 1;
+                    if (!std.mem.eql(u8, p.names.items[k], f.flag)) continue;
+                    _ = p.names.orderedRemove(k);
+                    _ = p.values.orderedRemove(k);
+                }
+                continue;
+            }
+        }
         try p.names.append(a, f.flag);
         try p.values.append(a, val);
     }
@@ -166,6 +190,21 @@ pub fn parse(c: *Call, sub: Sub, args: []const []const u8) !Parsed {
 }
 
 const BadFlag = enum { unknown, needs_value, no_value };
+
+/// Go strconv.ParseBool. Null for any other text.
+pub fn goParseBool(s: []const u8) ?bool {
+    for ([_][]const u8{ "1", "t", "T", "TRUE", "true", "True" }) |t| if (std.mem.eql(u8, s, t)) return true;
+    for ([_][]const u8{ "0", "f", "F", "FALSE", "false", "False" }) |t| if (std.mem.eql(u8, s, t)) return false;
+    return null;
+}
+
+/// A boolean flag with a value that is not a boolean, in the error style of sub.
+fn badBool(c: *Call, sub: Sub, val: []const u8, name: []const u8) error{Usage} {
+    return switch (sub.errors) {
+        .go_flag => c.plain("invalid boolean value \"{s}\" for -{s}: parse error\n{s}", .{ val, std.mem.trimStart(u8, name, "-"), sub.usage }),
+        else => c.usage(sub, "{s} takes no value", .{name}),
+    };
+}
 
 /// A bad flag in the error style of sub. arg is the argument as typed, flag the flag name.
 fn badFlag(c: *Call, sub: Sub, kind: BadFlag, arg: []const u8, flag: []const u8) error{Usage} {
@@ -226,7 +265,9 @@ fn runIn(c: *Call, sub: Sub, argv: []const []const u8) !u8 {
     c.sub = sub;
     c.p = try parse(c, sub, argv);
     if (c.p.has("--help")) {
-        try printSubUsage(c.out, sub);
+        if (sub.go_help) {
+            try c.err.print("{s}\n", .{sub.usage});
+        } else try printSubUsage(c.out, sub);
         return exit_ok;
     }
     return sub.run(c);
@@ -350,8 +391,10 @@ pub const Call = struct {
             return c.fail("daemon call {s} failed: {s}", .{ method, @errorName(e) });
         defer reply.deinit(cl.allocator);
         if (reply.is_error) {
-            const msg = try c.a.dupe(u8, if (shared.frame.V2Error.decode(reply.body)) |e| e.message else |_| reply.body);
-            return c.fail("{s}: {s}{s}", .{ method, msg, explain(msg) });
+            const ve = shared.frame.V2Error.decode(reply.body) catch shared.frame.V2Error{ .code = "error", .message = reply.body };
+            const msg = try c.a.dupe(u8, ve.message);
+            const detail = try c.a.dupe(u8, ve.detail);
+            return c.fail("{s}: {s}{s}{s}{s}", .{ method, msg, if (detail.len > 0) ": " else "", detail, explain(msg) });
         }
         return c.a.dupe(u8, reply.body);
     }
@@ -373,11 +416,11 @@ pub const Call = struct {
 };
 
 /// A readable reason for the error names that the dag.* handlers return.
-fn explain(name: []const u8) []const u8 {
+pub fn explain(name: []const u8) []const u8 {
     const table = [_][2][]const u8{
         .{ "UntrustedProjectPackage", " (a project package runs only after a person trusts it: kephal flow trust <flow|path>)" },
         .{ "PackageChangedAfterTrust", " (the package file changed after the trust confirmation: run kephal flow trust again)" },
-        .{ "IsolationUnavailable", " (--require-isolation: the workflow has a shell, agent or judge node, and the engine runs nodes on the host without a node sandbox)" },
+        .{ "IsolationUnavailable", " (--require-isolation: a node asks for container or deny isolation that the selected sandbox backend does not enforce; pick a backend in Settings > Sandbox)" },
         .{ "NestingTooDeep", " (a DAG node can start runs only up to KEPHAL_DAG_DEPTH 4)" },
         .{ "NotFound", " (no such run, node, workflow or package)" },
         .{ "InvalidState", " (the run is not in a state that allows this action)" },
@@ -534,6 +577,8 @@ pub fn printJson(a: std.mem.Allocator, out: *std.Io.Writer, body: []const u8) !v
 pub const CallError = struct {
     code: []const u8,
     message: []const u8,
+    /// Optional short text from the daemon (V2Error tail), for example a gh stderr line.
+    detail: []const u8 = "",
 };
 
 pub const Reply = union(enum) {
@@ -550,7 +595,7 @@ pub fn call(a: std.mem.Allocator, data_dir: []const u8, method: []const u8, comm
     buf_out.* = r.body;
     if (!r.is_error) return .{ .ok = r.body };
     const e = shared.frame.V2Error.decode(r.body) catch return .{ .err = .{ .code = "error", .message = r.body } };
-    return .{ .err = .{ .code = e.code, .message = e.message } };
+    return .{ .err = .{ .code = e.code, .message = e.message, .detail = e.detail } };
 }
 
 /// One RPC that must succeed: on any error it writes "method: message" to stderr and exits 1.
@@ -561,7 +606,7 @@ pub fn callOrExit(ctx: *const cli.Ctx, method: []const u8, params: []const u8) [
         fail("{s}: daemon at {s} is not reachable: {s}", .{ method, ctx.data_dir, @errorName(err) });
     switch (r) {
         .ok => |b| return b,
-        .err => |e| fail("{s}: {s}", .{ method, if (e.message.len > 0) e.message else e.code }),
+        .err => |e| fail("{s}: {s}{s}{s}", .{ method, if (e.message.len > 0) e.message else e.code, if (e.detail.len > 0) ": " else "", e.detail }),
     }
 }
 

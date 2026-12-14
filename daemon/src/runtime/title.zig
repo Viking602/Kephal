@@ -166,7 +166,7 @@ pub fn pickFastTitleModel(models: []const ModelEntry) []const u8 {
     return best_id;
 }
 
-fn runtimeConfiguredModelAlloc(a: Allocator, settings_state_json: []const u8, rt: []const u8) ?[]u8 {
+pub fn runtimeConfiguredModelAlloc(a: Allocator, settings_state_json: []const u8, rt: []const u8) ?[]u8 {
     if (settings_state_json.len < 2 or rt.len == 0) return null;
     const parsed = std.json.parseFromSlice(std.json.Value, a, settings_state_json, .{}) catch return null;
     defer parsed.deinit();
@@ -463,6 +463,10 @@ const TitleCollector = struct {
     completed: bool = false,
     failed: bool = false,
     error_message: []u8 = &.{},
+    /// Watchdog limit for the CLI child.
+    timeout_ms: i64 = title_gen_timeout_ms,
+    /// Codex developer instructions for the ephemeral thread.
+    instructions: []const u8 = title_gen_developer_instructions,
 
     fn deinit(self: *TitleCollector) void {
         self.buf.deinit(self.a);
@@ -522,11 +526,36 @@ pub fn runEphemeralTitleTurnAlloc(
     model: []const u8,
     cwd: []const u8,
     prompt: []const u8,
+    data_dir: []const u8,
+) ![]u8 {
+    return runEphemeralTurnAlloc(a, probe_json, runtime_id, model, cwd, prompt, .{ .data_dir = data_dir });
+}
+
+/// Options for a read-only ephemeral CLI turn. The defaults are the title role.
+pub const EphemeralOpts = struct {
+    timeout_ms: i64 = title_gen_timeout_ms,
+    /// Codex only: developer instructions of the ephemeral thread.
+    instructions: []const u8 = title_gen_developer_instructions,
+    /// Daemon data dir. OpenCode reads its runtime profile (OAuth, config) from
+    /// `<data_dir>/runtime-profiles/opencode`.
+    data_dir: []const u8 = "",
+};
+
+/// Run one read-only CLI turn and return its text. Other roles (board
+/// planning) reuse the title runner with their own timeout and instructions.
+pub fn runEphemeralTurnAlloc(
+    a: Allocator,
+    probe_json: []const u8,
+    runtime_id: []const u8,
+    model: []const u8,
+    cwd: []const u8,
+    prompt: []const u8,
+    opts: EphemeralOpts,
 ) ![]u8 {
     const exe = try executor.resolveRuntimeExeAlloc(a, probe_json, runtime_id);
     defer a.free(exe);
 
-    var collector: TitleCollector = .{ .a = a };
+    var collector: TitleCollector = .{ .a = a, .timeout_ms = opts.timeout_ms, .instructions = opts.instructions };
     defer collector.deinit();
 
     if (std.mem.eql(u8, runtime_id, "codex")) {
@@ -537,6 +566,8 @@ pub fn runEphemeralTitleTurnAlloc(
         try runPiTitle(a, exe, model, cwd, prompt, &collector);
     } else if (std.mem.eql(u8, runtime_id, "agy")) {
         try runAgyTitle(a, exe, model, cwd, prompt, &collector);
+    } else if (std.mem.eql(u8, runtime_id, "opencode")) {
+        try executor.runOpenCodeEphemeral(a, exe, opts.data_dir, model, cwd, prompt, collector.timeout_ms, .{ .ctx = &collector, .emit_fn = TitleCollector.onEvent });
     } else {
         return error.UnsupportedTitleRuntime;
     }
@@ -583,7 +614,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
         .stderr = .ignore,
         .create_no_window = true,
     });
-    var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = title_gen_timeout_ms } else null;
+    var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
     const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
@@ -679,7 +710,7 @@ fn runCodexTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const 
                 rb.beginObject(st.a) catch return;
                 rb.fieldString(st.a, &pf, "approvalPolicy", "never") catch return;
                 rb.fieldString(st.a, &pf, "sandbox", "read-only") catch return;
-                rb.fieldString(st.a, &pf, "developerInstructions", title_gen_developer_instructions) catch return;
+                rb.fieldString(st.a, &pf, "developerInstructions", st.collector.instructions) catch return;
                 if (st.cwd.len > 0) rb.fieldString(st.a, &pf, "cwd", st.cwd) catch return;
                 if (st.model.len > 0) rb.fieldString(st.a, &pf, "model", st.model) catch return;
                 rb.endObject(st.a) catch return;
@@ -814,7 +845,7 @@ fn runClaudeTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const
         .stderr = .ignore,
         .create_no_window = true,
     });
-    var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = title_gen_timeout_ms } else null;
+    var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
     const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
@@ -891,7 +922,7 @@ fn runPiTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8,
         .stderr = .ignore,
         .create_no_window = true,
     });
-    var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = title_gen_timeout_ms } else null;
+    var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
     const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);
@@ -950,7 +981,7 @@ fn runAgyTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const u8
         .stderr = .ignore,
         .create_no_window = true,
     });
-    var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = title_gen_timeout_ms } else null;
+    var wd: ?Watchdog = if (child.id) |pid| .{ .pid = pid, .timeout_ms = collector.timeout_ms } else null;
     const wd_thread = if (wd != null) (std.Thread.spawn(.{}, Watchdog.run, .{&wd.?}) catch null) else null;
     defer {
         if (wd != null) wd.?.done.store(true, .release);

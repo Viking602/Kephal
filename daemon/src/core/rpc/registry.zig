@@ -48,8 +48,16 @@ const domains = .{
     @import("computer.zig"),
     @import("browser.zig"),
     @import("github.zig"),
+    @import("github_lists.zig"),
     @import("thread.zig"),
     @import("board.zig"),
+    @import("storage.zig"),
+    @import("providers.zig"),
+    @import("codex.zig"),
+    @import("task.zig"),
+    @import("run.zig"),
+    @import("extensions.zig"),
+    @import("runtime_commands.zig"),
 };
 
 pub const methods: []const Method = &collect();

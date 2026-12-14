@@ -8,7 +8,8 @@
 //!   environment. Native desktop proxy settings are not read.
 //! - `direct`: no proxy. CEF gets --no-proxy-server, so it skips the OS proxy too.
 //!
-//! Only HTTP and HTTPS proxies are supported. A SOCKS URL, an unknown scheme, or an
+//! HTTP, HTTPS, SOCKS5 (socks5://, local DNS) and SOCKS5h (socks5h://, proxy DNS)
+//! proxies are supported. Other SOCKS versions, an unknown scheme, or an
 //! environment with only ALL_PROXY gives a `problem`. With a problem, backend HTTP
 //! requests fail with error.ProxyMisconfigured instead of a silent direct connection.
 //! Loopback hosts (sidecar, broker, Computer Use driver, provider proxy) always go direct.
@@ -99,17 +100,19 @@ pub fn bypasses(no_proxy: []const u8, host_in: []const u8) bool {
 
 const UrlCheck = union(enum) { ok: []u8, problem: []u8 };
 
-/// Normalizes a proxy URL. A URL without a scheme is http://. Only http and https pass.
+/// Normalizes a proxy URL. A URL without a scheme is http://.
+/// Only http, https, socks5 and socks5h pass.
 fn checkProxyUrl(a: Allocator, raw_in: []const u8, what: []const u8) !UrlCheck {
     const raw = std.mem.trimEnd(u8, std.mem.trim(u8, raw_in, " \t\r\n"), "/");
     const sep = std.mem.indexOf(u8, raw, "://");
     const scheme = if (sep) |i| raw[0..i] else "http";
     const rest = if (sep) |i| raw[i + 3 ..] else raw;
-    if (std.ascii.startsWithIgnoreCase(scheme, "socks")) {
-        return .{ .problem = try std.fmt.allocPrint(a, "{s} uses a SOCKS proxy ({s}). Kephal supports only HTTP and HTTPS proxies.", .{ what, raw }) };
+    const is_socks5 = std.ascii.eqlIgnoreCase(scheme, "socks5") or std.ascii.eqlIgnoreCase(scheme, "socks5h");
+    if (std.ascii.startsWithIgnoreCase(scheme, "socks") and !is_socks5) {
+        return .{ .problem = try std.fmt.allocPrint(a, "{s} uses an unsupported SOCKS version ({s}). Kephal supports socks5:// and socks5h:// proxies.", .{ what, raw }) };
     }
-    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) {
-        return .{ .problem = try std.fmt.allocPrint(a, "{s} has the unsupported scheme \"{s}\". Use http:// or https://.", .{ what, scheme }) };
+    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https") and !is_socks5) {
+        return .{ .problem = try std.fmt.allocPrint(a, "{s} has the unsupported scheme \"{s}\". Use http://, https://, socks5:// or socks5h://.", .{ what, scheme }) };
     }
     const host_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
     const authority = rest[0..host_end];
@@ -302,14 +305,23 @@ pub fn chromiumSwitchesAlloc(a: Allocator, r: *const Resolved) ![][]u8 {
         // Inherit mode reads only environment variables, so the OS proxy is skipped too.
         try out.append(a, try a.dupe(u8, "--no-proxy-server"));
         return out.toOwnedSlice(a);
-    } else if (std.mem.eql(u8, r.http, r.https)) {
-        try out.append(a, try std.fmt.allocPrint(a, "--proxy-server={s}", .{r.http}));
     } else {
         var v: std.ArrayList(u8) = .empty;
         defer v.deinit(a);
         try v.appendSlice(a, "--proxy-server=");
-        if (r.http.len > 0) try v.print(a, "http={s}", .{r.http});
-        if (r.https.len > 0) try v.print(a, "{s}https={s}", .{ if (r.http.len > 0) ";" else "", r.https });
+        if (std.mem.eql(u8, r.http, r.https)) {
+            try appendChromiumProxy(a, &v, r.http);
+        } else {
+            if (r.http.len > 0) {
+                try v.appendSlice(a, "http=");
+                try appendChromiumProxy(a, &v, r.http);
+            }
+            if (r.https.len > 0) {
+                if (r.http.len > 0) try v.append(a, ';');
+                try v.appendSlice(a, "https=");
+                try appendChromiumProxy(a, &v, r.https);
+            }
+        }
         try out.append(a, try v.toOwnedSlice(a));
     }
     var bl: std.ArrayList(u8) = .empty;
@@ -325,6 +337,15 @@ pub fn chromiumSwitchesAlloc(a: Allocator, r: *const Resolved) ![][]u8 {
     }
     try out.append(a, try bl.toOwnedSlice(a));
     return out.toOwnedSlice(a);
+}
+
+/// Chromium knows socks5:// and always resolves names at the proxy, so socks5h:// becomes socks5://.
+fn appendChromiumProxy(a: Allocator, v: *std.ArrayList(u8), url: []const u8) !void {
+    const h = "socks5h://";
+    if (std.ascii.startsWithIgnoreCase(url, h)) {
+        try v.appendSlice(a, "socks5://");
+        try v.appendSlice(a, url[h.len..]);
+    } else try v.appendSlice(a, url);
 }
 
 pub fn freeSwitches(a: Allocator, sw: [][]u8) void {
@@ -393,6 +414,15 @@ pub fn engineSwitchesAlloc(a: Allocator) ![][]u8 {
     if (g_engine_sig) |old| g_alloc.free(old);
     g_engine_sig = sig;
     return sw;
+}
+
+/// Tests only: forget the installed configuration, so the HTTP client returns to
+/// its default environment handling, as before installFromSettings.
+pub fn resetForTesting() void {
+    lock();
+    defer unlock();
+    if (g_current) |*old| old.deinit(g_alloc);
+    g_current = null;
 }
 
 /// Call when the browser engine stops.
@@ -489,7 +519,7 @@ test "inherit mode reads HTTP_PROXY, HTTPS_PROXY and NO_PROXY only" {
     try t.expectEqualStrings("", try n.proxyForHost("example.com", true));
 }
 
-test "SOCKS, unknown schemes and ALL_PROXY give a problem, never a silent direct route" {
+test "SOCKS4, unknown schemes and ALL_PROXY give a problem, never a silent direct route" {
     var env = try testEnv(&.{.{ "ALL_PROXY", "socks5://127.0.0.1:1080" }});
     defer env.deinit();
     var r = try resolveFromSettingsAlloc(t.allocator, "{}", &env);
@@ -501,7 +531,7 @@ test "SOCKS, unknown schemes and ALL_PROXY give a problem, never a silent direct
     var empty = try testEnv(&.{});
     defer empty.deinit();
     var s = try resolveFromSettingsAlloc(t.allocator,
-        \\{"proxy":{"mode":"manual","url":"socks5h://127.0.0.1:1080"}}
+        \\{"proxy":{"mode":"manual","url":"socks4://127.0.0.1:1080"}}
     , &empty);
     defer s.deinit(t.allocator);
     try t.expect(std.mem.indexOf(u8, s.problem, "SOCKS") != null);
@@ -538,6 +568,26 @@ test "agent environment follows the mode" {
     try t.expectEqualStrings("/h", env.get("HOME").?);
 }
 
+test "socks5 and socks5h proxy URLs pass for HTTP, agent environment and backend requests" {
+    var empty = try testEnv(&.{});
+    defer empty.deinit();
+    for ([_][]const u8{ "socks5://127.0.0.1:1080", "SOCKS5H://user:pw@proxy.lan:9050/" }) |url| {
+        var r = try resolveAlloc(t.allocator, .{ .mode = "manual", .url = url }, &empty);
+        defer r.deinit(t.allocator);
+        try t.expectEqualStrings("", r.problem);
+        const want = std.mem.trimEnd(u8, url, "/");
+        try t.expectEqualStrings(want, try r.proxyForHost("example.com", true));
+        try t.expectEqualStrings(want, try r.proxyForHost("example.com", false));
+        try t.expectEqualStrings("", try r.proxyForHost("127.0.0.1", false));
+    }
+    var env = try testEnv(&.{.{ "HTTPS_PROXY", "socks5h://127.0.0.1:1080" }});
+    defer env.deinit();
+    var e = try resolveFromSettingsAlloc(t.allocator, "{}", &env);
+    defer e.deinit(t.allocator);
+    try t.expectEqualStrings("", e.problem);
+    try t.expectEqualStrings("socks5h://127.0.0.1:1080", e.https);
+}
+
 test "browser engine switches: proxy, PAC, direct and inherit without variables" {
     const a = t.allocator;
     var empty = try testEnv(&.{});
@@ -547,7 +597,9 @@ test "browser engine switches: proxy, PAC, direct and inherit without variables"
         .{ .cfg = .{ .mode = "manual", .url = "http://p:3", .pac_url = "http://pac/x.pac" }, .want = "--proxy-pac-url=http://pac/x.pac\n--proxy-bypass-list=localhost;127.0.0.1;[::1]" },
         .{ .cfg = .{ .mode = "direct" }, .want = "--no-proxy-server" },
         .{ .cfg = .{}, .want = "--no-proxy-server" },
-        .{ .cfg = .{ .mode = "manual", .url = "socks5://p:1" }, .want = "" },
+        .{ .cfg = .{ .mode = "manual", .url = "socks5://p:1" }, .want = "--proxy-server=socks5://p:1\n--proxy-bypass-list=localhost;127.0.0.1;[::1]" },
+        .{ .cfg = .{ .mode = "manual", .url = "socks5h://p:1" }, .want = "--proxy-server=socks5://p:1\n--proxy-bypass-list=localhost;127.0.0.1;[::1]" },
+        .{ .cfg = .{ .mode = "manual", .url = "socks4://p:1" }, .want = "" },
     };
     for (cases) |c| {
         var r = try resolveAlloc(a, c.cfg, &empty);

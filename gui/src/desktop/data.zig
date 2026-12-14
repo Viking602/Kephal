@@ -51,8 +51,6 @@ const Slot = enum {
     auth_jobs,
     install_status,
     provider_oauth,
-    plugin_badges,
-    plugin_logs,
     pi_compat,
     skill_content,
     branches,
@@ -66,7 +64,44 @@ const Slot = enum {
     codex_reset,
     quota_err,
 };
+/// The runtime.commands catalog of the GUI slash menu (Go
+/// desktop.runtimeCommands for one key). The key is "runtime|worktree|project".
+pub const RuntimeCommands = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    commands: []const p.AgentCommand = &.{},
+    runtime: []const u8 = "",
+    loaded_key: []u8 = &.{},
+    pending_key: []u8 = &.{},
+    failed_key: []u8 = &.{},
+    failed_at: f64 = 0,
+
+    pub fn setPending(rc: *RuntimeCommands, a: std.mem.Allocator, key: []const u8) !void {
+        const owned = try a.dupe(u8, key);
+        a.free(rc.pending_key);
+        rc.pending_key = owned;
+    }
+
+    fn setKey(a: std.mem.Allocator, slot: *[]u8, key: []const u8) void {
+        const owned = a.dupe(u8, key) catch return;
+        a.free(slot.*);
+        slot.* = owned;
+    }
+
+    pub fn deinit(rc: *RuntimeCommands, a: std.mem.Allocator) void {
+        if (rc.arena) |*ar| ar.deinit();
+        a.free(rc.loaded_key);
+        a.free(rc.pending_key);
+        a.free(rc.failed_key);
+        rc.* = .{};
+    }
+};
+
 pub const Models = struct {
+    runtime_commands: RuntimeCommands = .{},
+    /// The app language last sent to the browser engine.
+    browser_language: ?root.workspace.Language = null,
+    /// Memory of the browser.site_data reply in d.pane.browser.site_data.
+    site_data_arena: ?std.heap.ArenaAllocator = null,
     arenas: [@typeInfo(Slot).@"enum".field_names.len]?std.heap.ArenaAllocator = @splat(null),
     status_bytes: [@typeInfo(Slot).@"enum".field_names.len]?Str = @splat(null),
     runtimes: []const p.RuntimeInfo = &.{},
@@ -115,9 +150,6 @@ pub const Models = struct {
     install_status: ?p.InstallStatusResponse = null,
     install_ticket: u64 = 0,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
-    plugin_badges: []const p.PluginBadge = &.{},
-    plugin_logs_id: Str = "",
-    plugin_logs: []const p.PluginLogEntry = &.{},
     pi_compat_target: Str = "",
     pi_compat: ?p.PiCompatReport = null,
     skill_editor_key: Str = "",
@@ -157,6 +189,8 @@ pub const Models = struct {
         m.thread_runs.deinit(a);
         m.rules.deinit(a);
         if (m.favorites_arena) |*arena| arena.deinit();
+        m.runtime_commands.deinit(a);
+        if (m.site_data_arena) |*ar| ar.deinit();
         if (m.settings_json) |bytes| a.free(bytes);
         if (m.settings_projection) |v| v.deinit();
         if (m.fetch_id) |id| a.free(id);
@@ -275,8 +309,6 @@ pub fn project(d: *D) void {
     view.hook_test_key = m.hook_test_key;
     view.hook_test_status = m.hook_test_status;
     view.hook_test_ok = m.hook_test_ok;
-    view.plugin_logs_id = m.plugin_logs_id;
-    view.plugin_logs = m.plugin_logs;
     view.pi_compat_target = m.pi_compat_target;
     view.pi_compat = m.pi_compat;
     view.codex_reset_busy = m.codex_reset_busy;
@@ -388,7 +420,6 @@ pub fn project(d: *D) void {
     d.work.quotas = m.quotas;
     d.work.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
     d.work.dag_runs = m.dag_runs;
-    d.work.plugin_badges = m.plugin_badges;
     d.work.update_state = m.updater;
     d.work.branches = m.branches;
     d.work.branch_head = m.branch_head;
@@ -402,6 +433,10 @@ pub fn project(d: *D) void {
             }
         }
         d.pane.runs = m.thread_runs.items;
+        d.pane.check_session = d.store.active_thread.len > 0;
+        d.pane.check_task_session = for (snap.value.Threads orelse &.{}) |th| {
+            if (same(th.ID, d.store.active_thread)) break th.TaskID.len > 0;
+        } else false;
         d.pane.tasks = snap.value.Tasks orelse &.{};
         d.studio.board.tasks = snap.value.Tasks orelse &.{};
         var needs_reconcile = false;
@@ -432,6 +467,142 @@ pub fn project(d: *D) void {
     d.studio.board.project_id = d.store.active_project;
     d.studio.tern.capture_context = d;
     d.studio.tern.request_capture = capture;
+    syncBrowserVisibility(d);
+    syncBrowserLanguage(d);
+    projectRuntimeCommands(d);
+}
+
+/// Go writePrefs + "browser.sync_language": a running engine gets the new app
+/// language. The first language seen is the one the engine started with.
+fn syncBrowserLanguage(d: *D) void {
+    if (!d.store.connected) return;
+    const m = &d.catalog;
+    const lang = d.pane.browser.language;
+    const prev = m.browser_language orelse {
+        m.browser_language = lang;
+        return;
+    };
+    if (prev == lang) return;
+    d.rpc("browser.sync_language", .{ .language = if (lang == .zh_CN) "zh-CN" else "en" }) catch return;
+    m.browser_language = lang;
+}
+
+/// Go commandsFor: loads the runtime.commands catalog of a runtime for the
+/// active session worktree and project. One request per key; a failed
+/// request waits 5 s before the next try.
+pub fn loadRuntimeCommands(d: *D, runtime: Str) !void {
+    const rc = &d.catalog.runtime_commands;
+    var scope_buf: [2048]u8 = undefined;
+    const scope = commandScope(d, &scope_buf);
+    var key_buf: [2200]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "{s}|{s}", .{ runtime, scope }) catch return;
+    if (same(key, rc.pending_key) or same(key, rc.loaded_key)) return;
+    if (same(key, rc.failed_key) and d.c.now - rc.failed_at < 5000) return;
+    const sep = std.mem.indexOfScalar(u8, scope, '|') orelse return;
+    try rc.setPending(d.a, key);
+    errdefer rc.setPending(d.a, "") catch {};
+    try d.rpc("runtime.commands", .{ .Runtime = runtime, .Worktree = scope[0..sep], .ProjectPath = scope[sep + 1 ..] });
+}
+
+/// Stores the runtime.commands reply when it answers the pending key. A
+/// failed reply keeps the probed commands and allows a new try after 5 s.
+fn runtimeCommandsReply(d: *D, node: *const Item) void {
+    const rc = &d.catalog.runtime_commands;
+    const P = struct { Runtime: Str = "", Worktree: Str = "", ProjectPath: Str = "" };
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    var keep = false;
+    defer if (!keep) arena.deinit();
+    const a = arena.allocator();
+    const params = std.json.parseFromSliceLeaky(P, a, node.params_json, .{ .ignore_unknown_fields = true }) catch return;
+    const key = std.fmt.allocPrint(a, "{s}|{s}|{s}", .{ params.Runtime, params.Worktree, params.ProjectPath }) catch return;
+    if (!same(key, rc.pending_key)) return;
+    rc.setPending(d.a, "") catch {};
+    const cmds: ?[]const p.AgentCommand = blk: {
+        const result = node.outcome.rpc catch break :blk null;
+        if (result.response.value.@"error" != null) break :blk null;
+        break :blk (parse(?[]const p.AgentCommand, a, result.response.value.result.bytes) catch break :blk null) orelse &.{};
+    };
+    const list = cmds orelse {
+        RuntimeCommands.setKey(d.a, &rc.failed_key, key);
+        rc.failed_at = d.c.now;
+        return;
+    };
+    const runtime = a.dupe(u8, params.Runtime) catch return;
+    if (rc.arena) |*old| old.deinit();
+    rc.arena = arena;
+    keep = true;
+    rc.commands = list;
+    rc.runtime = runtime;
+    RuntimeCommands.setKey(d.a, &rc.loaded_key, key);
+    d.c.requestFrame();
+}
+
+/// Stores the browser.site_data reply for the site popover. A failed reply
+/// leaves no data, so the popover says the data is unavailable.
+fn siteDataReply(d: *D, node: *const Item) void {
+    const b = &d.pane.browser;
+    const m = &d.catalog;
+    b.site_data_loading = false;
+    d.c.requestFrame();
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    var keep = false;
+    defer if (!keep) arena.deinit();
+    const a = arena.allocator();
+    const P = struct { tab_id: u64 = 0 };
+    const params = std.json.parseFromSliceLeaky(P, a, node.params_json, .{ .ignore_unknown_fields = true }) catch return;
+    b.site_data_tab = params.tab_id;
+    b.site_data = null;
+    const result = node.outcome.rpc catch return;
+    if (result.response.value.@"error" != null) return;
+    const data = parse(shm.BrowserSiteData, a, result.response.value.result.bytes) catch return;
+    if (m.site_data_arena) |*old| old.deinit();
+    m.site_data_arena = arena;
+    keep = true;
+    b.site_data = data;
+}
+
+/// "worktree|project" of the active session: the part of a runtime.commands
+/// key that does not name the runtime.
+fn commandScope(d: *D, buf: []u8) []const u8 {
+    var worktree: Str = "";
+    var project_path: Str = "";
+    if (d.store.snapshot) |snap| {
+        for (snap.value.Threads orelse &.{}) |th| if (same(th.ID, d.store.active_thread)) {
+            worktree = th.Worktree;
+            break;
+        };
+        for (snap.value.Projects orelse &.{}) |pr| if (same(pr.ID, d.store.active_project)) {
+            project_path = pr.Path;
+            break;
+        };
+    }
+    return std.fmt.bufPrint(buf, "{s}|{s}", .{ worktree, project_path }) catch "";
+}
+
+/// Shows the loaded catalog only in the session it was loaded for. In
+/// another session the slash menu asks for a new catalog.
+fn projectRuntimeCommands(d: *D) void {
+    const rc = &d.catalog.runtime_commands;
+    var buf: [2048]u8 = undefined;
+    const scope = commandScope(d, &buf);
+    const loaded_scope = if (std.mem.indexOfScalar(u8, rc.loaded_key, '|')) |i| rc.loaded_key[i + 1 ..] else "";
+    const ok = rc.runtime.len > 0 and same(scope, loaded_scope);
+    d.work.runtime_commands = if (ok) rc.commands else &.{};
+    d.work.runtime_commands_runtime = if (ok) rc.runtime else "";
+}
+
+/// Go syncBrowserVisibility: tells the daemon which browser tab the GUI shows
+/// ("browser.visible"), so the other tabs stop sending frames. No tab is
+/// visible when the browser pane is not shown. Sends only on a change.
+pub fn syncBrowserVisibility(d: *D) void {
+    if (!d.store.connected) return;
+    const b = &d.pane.browser;
+    const shown = d.work.workspace_open and d.pane.tab == .browser and !d.pane.launcher_open;
+    const visible: u64 = if (shown and b.record(b.active_tab) != null) b.active_tab else 0;
+    if (b.sent_visible_tab == visible) return;
+    const ids: []const u64 = if (visible != 0) &.{visible} else &.{};
+    d.rpc("browser.visible", .{ .tab_ids = ids }) catch return;
+    b.sent_visible_tab = visible;
 }
 fn terminalColor(rgba: ?[4]u8) ?root.ui.theme.Color {
     const channels = rgba orelse return null;
@@ -542,14 +713,19 @@ pub fn loadStudio(d: *D) !void {
     if (d.worker == null) return;
     switch (d.work.mode) {
         .dag => {
-            try d.rpc("dag.studio.get", .{});
-            try d.rpc("dag.run.list", .{ .project_id = d.store.active_project, .limit = 20 });
+            // Keep the selected workflow: an empty template_id makes the daemon
+            // answer with the first saved workflow.
+            try d.rpc("dag.studio.get", .{ .template_id = d.studio.dag.workflow.id });
+            try loadDagRuns(d);
         },
         .board => try d.rpc("board.list", .{ .project_id = d.store.active_project }),
         .tern => try refreshCli(d),
         .hud => try loadTab(d, .usage),
         else => {},
     }
+}
+fn loadDagRuns(d: *D) !void {
+    try d.rpc("dag.run.list", .{ .project_id = d.store.active_project, .limit = 20 });
 }
 pub fn requestBranches(d: *D, project_id: Str, thread_id: Str) !void {
     const m = &d.catalog;
@@ -606,6 +782,8 @@ pub fn scopeChanged(d: *D, same_workspace: bool) !void {
     d.pane.git.clearSnippets();
     d.pane.git.pr_list_load = .{};
     d.pane.git.issue_list_load = .{};
+    d.pane.git.pr_auth_error = "";
+    d.pane.git.issue_auth_error = "";
     d.pane.git.detail_load = .{};
     try d.studio.board.load(d.a, .{});
     try loadPane(d);
@@ -622,6 +800,11 @@ pub fn stopTerminal(d: *D) void {
         q.destroy();
         d.terminal_worker = null;
     }
+    for (d.terminal_pane_streams.items) |ps| ps.worker.destroy();
+    d.terminal_pane_streams.deinit(d.a);
+    d.terminal_pane_streams = .empty;
+    d.terminal_layout_asked = -1;
+    d.pane.terminal.clearLayout();
     d.pane.terminal.close();
     d.a.free(d.terminal_target);
     d.terminal_target = "";
@@ -839,6 +1022,7 @@ fn subscribeTerminal(d: *D) !void {
     _ = try d.terminal_worker.?.subscribe(if (d.terminal_is_cli) "tern.pty.stream" else "terminal.stream", json);
 }
 pub fn drainTerminal(d: *D) !void {
+    drainPaneStreams(d);
     if (d.catalog.surface) |s| s.drain(d) catch |err| {
         s.close();
         d.catalog.surface = null;
@@ -856,7 +1040,8 @@ pub fn drainTerminal(d: *D) !void {
             return;
         };
         if (result.response.value.@"error") |err| {
-            d.notice(err.message);
+            var nbuf: [384]u8 = undefined;
+            d.notice(err.noticeText(&nbuf));
             stopTerminal(d);
             return;
         }
@@ -867,6 +1052,153 @@ pub fn drainTerminal(d: *D) !void {
         if (done) return;
     }
 }
+/// When the shell exits (`exit` / Ctrl+D), immediately close the terminal
+/// tab (switching to the next open tab or new-terminal screen) or close the
+/// session terminal drawer instead of leaving a dead pane open.
+fn endTerminal(d: *D) !void {
+    if (d.terminal_is_cli) {
+        const ended_id = d.terminal_target;
+        const fallback_id = for (d.work.cli_tabs) |tab| {
+            if (!same(tab.block_id, ended_id)) break tab.block_id;
+        } else "";
+        try d.setActiveCliBlock(fallback_id);
+        if (fallback_id.len == 0) d.work.cli_composing = true;
+        stopTerminal(d);
+        if (d.worker != null) refreshCli(d) catch |err| d.notice(@errorName(err));
+        if (fallback_id.len != 0) syncTerminal(d) catch |err| d.notice(@errorName(err));
+    } else {
+        stopTerminal(d);
+        if (d.work.workspace_open and d.pane.tab == .terminal) d.togglePane() catch |err| d.notice(@errorName(err));
+    }
+    d.c.requestFrame();
+}
+
+/// The stream of one extra pane of a split terminal (docs/terminal-panes.md).
+pub const PaneStream = struct {
+    pane: i32,
+    worker: *root.app.worker.AsyncWorker,
+    seq: i64 = 0,
+};
+
+/// Ask the daemon for the layout state. `rev` null always asks; else only
+/// when `rev` is newer than the applied layout and the last request.
+pub fn requestTerminalLayout(d: *D, rev: ?i64) !void {
+    if (!d.terminal_ready or d.terminal_target.len == 0) return;
+    if (rev) |r| {
+        if (r <= d.pane.terminal.layout_rev or r <= d.terminal_layout_asked) return;
+        d.terminal_layout_asked = r;
+    }
+    if (d.terminal_is_cli) {
+        try d.rpc("tern.pty.layout", .{ .block_id = d.terminal_target, .attachment = &d.attachment });
+    } else try d.rpc("terminal.layout", .{ .ThreadID = d.terminal_target, .Attachment = &d.attachment });
+}
+
+/// Open one stream for every pane of the layout that has none, and drop the
+/// streams of panes that left the layout. The root stream carries root_pane.
+pub fn syncPaneStreams(d: *D) !void {
+    const term = &d.pane.terminal;
+    var i = d.terminal_pane_streams.items.len;
+    while (i > 0) {
+        i -= 1;
+        const ps = d.terminal_pane_streams.items[i];
+        if (term.hasPane(ps.pane) and ps.pane != term.root_pane) continue;
+        ps.worker.destroy();
+        _ = d.terminal_pane_streams.orderedRemove(i);
+    }
+    if (!term.hasLayout() or term.root_pane == 0 or !d.terminal_ready) return;
+    const client = (d.worker orelse return).client;
+    for (term.layout.items) |node| {
+        if (node.split != 0 or node.pane == term.root_pane) continue;
+        const known = for (d.terminal_pane_streams.items) |ps| {
+            if (ps.pane == node.pane) break true;
+        } else false;
+        if (known) continue;
+        _ = try term.ensurePaneView(node.pane);
+        const worker = try root.app.worker.AsyncWorker.createRpcOnly(d.a, client, D.wake, d.window);
+        errdefer worker.destroy();
+        const json = if (d.terminal_is_cli)
+            try std.json.Stringify.valueAlloc(d.a, .{ .block_id = d.terminal_target, .attachment = &d.attachment, .after = @as(i64, 0), .pane = node.pane }, .{})
+        else
+            try std.json.Stringify.valueAlloc(d.a, .{ .ThreadID = d.terminal_target, .Attachment = &d.attachment, .after = @as(i64, 0), .pane = node.pane }, .{});
+        defer d.a.free(json);
+        _ = try worker.subscribe(if (d.terminal_is_cli) "tern.pty.stream" else "terminal.stream", json);
+        try d.terminal_pane_streams.append(d.a, .{ .pane = node.pane, .worker = worker });
+    }
+}
+
+fn drainPaneStreams(d: *D) void {
+    var i: usize = 0;
+    while (i < d.terminal_pane_streams.items.len) : (i += 1) {
+        const q = d.terminal_pane_streams.items[i].worker;
+        while (q.take()) |node| {
+            defer node.deinit();
+            // A closed pane fails its stream (PaneNotFound); the layout reply
+            // already removed it, so a pane stream error is not shown.
+            const result = node.outcome.rpc catch break;
+            if (result.response.value.@"error" != null) break;
+            applyPaneUpdate(d, &d.terminal_pane_streams.items[i], result) catch |err| d.notice(@errorName(err));
+            if (i >= d.terminal_pane_streams.items.len or d.terminal_pane_streams.items[i].worker != q) return;
+        }
+    }
+}
+
+/// Apply one update of an extra pane stream to the VT of that pane.
+pub fn applyPaneUpdate(d: *D, ps: *PaneStream, result: root.app.ipc_client.CallResult) !void {
+    const update = try result.decode(struct {
+        raw: ?Str = null,
+        seq: i64 = 0,
+        reset: bool = false,
+        replay: bool = false,
+        cols: u16 = 0,
+        rows: u16 = 0,
+        ended: bool = false,
+        active: i32 = 0,
+        pane: i32 = 0,
+        layout_rev: i64 = 0,
+        cwd: Str = "",
+        title: Str = "",
+        location: Str = "",
+    }, d.a);
+    defer update.deinit();
+    const u = update.value;
+    if (u.seq > 0 and u.seq <= ps.seq) return;
+    if (u.seq > 0) ps.seq = u.seq;
+    const pane = ps.pane;
+    const term = &d.pane.terminal;
+    if (u.active > 0) {
+        d.terminal_pane = u.active;
+        term.active_pane = u.active;
+    }
+    if (u.layout_rev > term.layout_rev) try requestTerminalLayout(d, u.layout_rev);
+    if (term.paneView(pane)) |view| {
+        if ((u.reset or u.replay) and u.cols > 0 and u.rows > 0) view.resizeVtForReplay(u.cols, u.rows) catch {};
+        if (u.reset) try view.feed("\x1b[0m\x1b[3J\x1b[2J\x1b[H");
+        if (u.raw) |b64| if (b64.len > 0) {
+            const dec = std.base64.standard.Decoder;
+            const decoded = try d.a.alloc(u8, try dec.calcSizeForSlice(b64));
+            defer d.a.free(decoded);
+            try dec.decode(decoded, b64);
+            try view.feed(decoded);
+        };
+    }
+    _ = try term.notePaneTitle(pane, u.title, if (u.location.len > 0) u.location else u.cwd);
+    if (u.ended) {
+        try term.markPaneEnded(pane);
+        if (term.allPanesEnded()) return endTerminal(d);
+        try requestTerminalLayout(d, null);
+    }
+    d.c.requestFrame();
+}
+
+/// Methods whose reply is the layout state (docs/terminal-panes.md).
+fn isPaneLayoutMethod(method: Str) bool {
+    for ([_]Str{ "layout", "split", "closePane", "focus", "ratio" }) |name| {
+        if (method.len == "terminal.".len + name.len and std.mem.startsWith(u8, method, "terminal.") and std.mem.endsWith(u8, method, name)) return true;
+        if (method.len == "tern.pty.".len + name.len and std.mem.startsWith(u8, method, "tern.pty.") and std.mem.endsWith(u8, method, name)) return true;
+    }
+    return false;
+}
+
 pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool {
         const update = try result.decode(struct {
             frame: ?TerminalFrame = null,
@@ -878,6 +1210,8 @@ pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool 
             rows: u16 = 0,
             ended: bool = false,
             active: i32 = 0,
+            pane: i32 = 0,
+            layout_rev: i64 = 0,
             cwd: Str = "",
             title: Str = "",
             location: Str = "",
@@ -895,32 +1229,32 @@ pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool 
             const pane_changed = d.terminal_pane != update.value.active;
             if (update.value.seq > 0) d.terminal_seq = update.value.seq;
             d.terminal_pane = update.value.active;
+            if (update.value.active > 0 and d.pane.terminal.hasLayout()) d.pane.terminal.active_pane = update.value.active;
+            if (update.value.pane > 0 and d.pane.terminal.root_pane == 0) {
+                d.pane.terminal.root_pane = update.value.pane;
+                try syncPaneStreams(d);
+            }
+            if (update.value.layout_rev > d.pane.terminal.layout_rev) try requestTerminalLayout(d, update.value.layout_rev);
+            // A split terminal ends only when every pane in the layout has ended
+            // (docs/terminal-panes.md, Amendment 1). An ended pane keeps its screen.
+            if (update.value.ended and d.pane.terminal.hasLayout()) {
+                const id = if (update.value.pane > 0) update.value.pane else d.pane.terminal.root_pane;
+                try d.pane.terminal.markPaneEnded(id);
+                if (!d.pane.terminal.allPanesEnded()) {
+                    try requestTerminalLayout(d, null);
+                    d.c.requestFrame();
+                    return true;
+                }
+                try endTerminal(d);
+                return true;
+            }
             const was_ended = d.terminal_ended;
             var meta_changed = d.terminal_ended != update.value.ended or d.pane.terminal.exited != update.value.ended;
             d.terminal_ended = update.value.ended;
             d.pane.terminal.exited = update.value.ended;
-            // When the shell exits (`exit` / Ctrl+D), immediately close the terminal
-            // tab (switching to the next open tab or new-terminal screen) or close the
-            // session terminal drawer instead of leaving a dead pane open.
             if (update.value.ended and !was_ended) {
-                if (d.terminal_is_cli) {
-                    const ended_id = d.terminal_target;
-                    const fallback_id = for (d.work.cli_tabs) |tab| {
-                        if (!same(tab.block_id, ended_id)) break tab.block_id;
-                    } else "";
-                    try d.setActiveCliBlock(fallback_id);
-                    if (fallback_id.len == 0) d.work.cli_composing = true;
-                    stopTerminal(d);
-                    if (d.worker != null) refreshCli(d) catch |err| d.notice(@errorName(err));
-                    if (fallback_id.len != 0) syncTerminal(d) catch |err| d.notice(@errorName(err));
-                    d.c.requestFrame();
-                    return true;
-                } else {
-                    stopTerminal(d);
-                    if (d.work.workspace_open and d.pane.tab == .terminal) d.togglePane() catch |err| d.notice(@errorName(err));
-                    d.c.requestFrame();
-                    return true;
-                }
+                try endTerminal(d);
+                return true;
             }
             var grid_changed = false;
             if ((update.value.reset or update.value.replay) and update.value.cols > 0 and update.value.rows > 0) {
@@ -1108,7 +1442,6 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.rpc("computer.check_update", .{ .force = false }) catch {};
             d.rpc("relay.status", null) catch {};
             d.rpc("sandbox.config.get", .{}) catch {};
-            d.rpc("extensions.plugin.badges", .{}) catch {};
             d.rpc("dag.run.list", .{ .limit = 20 }) catch {};
             if (d.modal.open and d.modal.tab != .sandbox and d.modal.tab != .relay and d.modal.tab != .about) {
                 loadTab(d, d.modal.tab) catch {};
@@ -1496,6 +1829,8 @@ fn consume(d: *D, node: *const Item) !void {
         .events => |batch| {
             var workspace_dirty = false;
             var studio_dirty = false;
+            // DAGRun* events change runs only: reload the run list, not the canvas.
+            var dag_runs_dirty = false;
             var tern_dirty = false;
             var browser_dirty = false;
             var quota_dirty = false;
@@ -1505,7 +1840,9 @@ fn consume(d: *D, node: *const Item) !void {
             for (batch.value orelse &.{}) |ev| {
                 quota_dirty = quota_dirty or same(ev.kind, "QuotaUpdated");
                 browser_dirty = browser_dirty or same(ev.kind, "browser.updated");
-                studio_dirty = studio_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "dag") or std.ascii.startsWithIgnoreCase(ev.kind, "board");
+                const dag_run_event = std.ascii.startsWithIgnoreCase(ev.kind, "dagrun");
+                dag_runs_dirty = dag_runs_dirty or dag_run_event;
+                studio_dirty = studio_dirty or (!dag_run_event and std.ascii.startsWithIgnoreCase(ev.kind, "dag")) or std.ascii.startsWithIgnoreCase(ev.kind, "board");
                 tern_dirty = tern_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "tern");
                 const finished = same(ev.kind, "RunFinished");
                 if (finished) d.catalog.branches_dirty = true;
@@ -1533,7 +1870,11 @@ fn consume(d: *D, node: *const Item) !void {
             if (workspace_dirty and d.work.workspace_open and d.pane.tab != .terminal and d.pane.tab != .browser) try loadPane(d);
             if (workspace_dirty) d.refresh_change_summary = !(d.work.workspace_open and d.pane.tab == .changes);
             if (tern_dirty) try refreshCli(d);
-            if (studio_dirty and !(tern_dirty and d.work.mode == .tern)) try loadStudio(d);
+            if (studio_dirty and !(tern_dirty and d.work.mode == .tern)) {
+                try loadStudio(d);
+            } else if (dag_runs_dirty and d.worker != null and d.work.mode == .dag) {
+                try loadDagRuns(d);
+            }
             return;
         },
         .connection => |err| {
@@ -1579,6 +1920,8 @@ fn consume(d: *D, node: *const Item) !void {
         m.branches_loading = false;
         d.c.requestFrame();
     }
+    if (same(method, "runtime.commands")) return runtimeCommandsReply(d, node);
+    if (same(method, "browser.site_data")) return siteDataReply(d, node);
     if (same(method, "tern.spawn")) {
         d.cli_spawn_in_flight = false;
         if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
@@ -1614,6 +1957,8 @@ fn consume(d: *D, node: *const Item) !void {
         return err;
     };
     if (result.response.value.@"error") |err| {
+        // An older daemon has no layout method; a gone terminal has no layout.
+        if (same(method, "terminal.layout") or same(method, "tern.pty.layout")) return;
         if (same(method, "updater.check")) {
             showUpdateHint(d);
             return;
@@ -1648,7 +1993,9 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(err.message, "MethodNotFound") and d.store.outdated_version) {
             d.notice(d.modal.local("Backend is outdated — click Restart in the top bar.", "后端版本较旧，请点击顶部重启图标更新后端。"));
         } else {
-            d.notice(err.message);
+            // "GhCommandFailed: <first gh stderr line>" when the daemon sent a detail.
+            var nbuf: [384]u8 = undefined;
+            d.notice(err.noticeText(&nbuf));
         }
         return;
     }
@@ -1724,7 +2071,7 @@ fn consume(d: *D, node: *const Item) !void {
     const passive: ?Slot = inline for (.{
         .{ "updater.status", Slot.updater },                .{ "computer.status", Slot.computer },
         .{ "computer.list_tools", Slot.computer_tools },    .{ "runtime.auth.status", Slot.auth_jobs },
-        .{ "runtime.install.status", Slot.install_status }, .{ "extensions.plugin.badges", Slot.plugin_badges },
+        .{ "runtime.install.status", Slot.install_status },
     }) |entry| {
         if (same(method, entry[0])) break entry[1];
     } else null;
@@ -1739,6 +2086,7 @@ fn consume(d: *D, node: *const Item) !void {
         git_commit_detail: Str,
         git_commit_diffs,
         dag_run_get: Str,
+        dag_run_list,
         settings_get,
         browser_surface_open,
     };
@@ -1813,18 +2161,6 @@ fn consume(d: *D, node: *const Item) !void {
             d.noticeKind(if (v.found) .success else .info, m.magpie_status);
             break :out .magpie;
         }
-        if (same(method, "extensions.plugin.badges")) {
-            m.plugin_badges = try parseListOrWrapped(p.PluginBadge, struct { badges: ?[]const p.PluginBadge = null }, "badges", a, bytes);
-            break :out .plugin_badges;
-        }
-        if (same(method, "extensions.plugin.logs")) {
-            const Req = struct { plugin_id: Str = "" };
-            const req: Req = parse(Req, a, node.params_json) catch .{};
-            const logs = try parseListOrWrapped(p.PluginLogEntry, struct { logs: ?[]const p.PluginLogEntry = null }, "logs", a, bytes);
-            m.plugin_logs_id = req.plugin_id;
-            m.plugin_logs = logs;
-            break :out .plugin_logs;
-        }
         if (same(method, "extensions.skill.read")) {
             const Req = struct { key: Str = "" };
             const req: Req = parse(Req, a, node.params_json) catch .{};
@@ -1840,15 +2176,6 @@ fn consume(d: *D, node: *const Item) !void {
             m.pi_compat_target = fallback(req.spec, req.name);
             m.pi_compat = compat;
             break :out .pi_compat;
-        }
-        if (same(method, "extensions.plugin.invoke")) {
-            const v = try parse(p.PluginInvokeResult, a, bytes);
-            if (v.toast.len > 0) d.noticeKind(if (v.ok) .success else .err, v.toast);
-            if (v.badges) |badges| {
-                m.plugin_badges = badges;
-                break :out .plugin_badges;
-            }
-            return;
         }
         if (branch_query) {
             const v = try parse(p.GitBranchesResult, a, bytes);
@@ -2232,9 +2559,11 @@ fn consume(d: *D, node: *const Item) !void {
                 IsCurrentBranch: bool = false,
                 Labels: ?[]const Str = null,
             };
-            const v = try parse(struct { PRs: ?[]const Row = null, Issues: ?[]const Row = null }, a, bytes);
+            const v = try parse(struct { PRs: ?[]const Row = null, Issues: ?[]const Row = null, AuthError: Str = "" }, a, bytes);
             const prs = same(method, "github.pr.list");
             const rows = (if (prs) v.PRs else v.Issues) orelse return error.InvalidGitHubList;
+            // gh missing or not signed in: the panel shows the reason (same arena as the list).
+            (if (prs) &d.pane.git.pr_auth_error else &d.pane.git.issue_auth_error).* = std.mem.trim(u8, v.AuthError, " \t\r\n");
             const items = try a.alloc(root.workspace.git_github.Item, rows.len);
             for (rows, items) |row, *dst| dst.* = .{
                 .number = row.Number,
@@ -2308,11 +2637,15 @@ fn consume(d: *D, node: *const Item) !void {
             try d.studio.board.load(d.a, try parse(p.BoardState, a, bytes));
             break :out .board;
         }
-        if (same(method, "dag.studio.get")) {
+        // dag.workflow.save and dag.workflow.delete answer with the studio state
+        // of the saved workflow (or the first one after a delete).
+        if (same(method, "dag.studio.get") or same(method, "dag.workflow.save") or same(method, "dag.workflow.delete")) {
             const v = try parse(p.DAGStudioState, a, bytes);
             try d.studio.dag.load(d.a, v.workflow);
             d.studio.dag.workflows = v.workflows orelse &.{};
             d.studio.dag.node_plugins = v.nodes orelse &.{};
+            // load() cleared the run panel; a save or delete reply brings no runs.
+            if (!same(method, "dag.studio.get")) post_commit = .dag_run_list;
             break :out .dag;
         }
         if (same(method, "dag.run.list")) {
@@ -2320,11 +2653,16 @@ fn consume(d: *D, node: *const Item) !void {
             const rows = v.runs orelse &.{};
             m.dag_runs = rows;
             d.studio.dag.run_history = rows;
+            // Keep the selected run when it is still listed; else select the newest.
+            var pick: usize = 0;
+            for (rows, 0..) |row, i| {
+                if (same(row.id, d.studio.dag.run_id)) pick = i;
+            }
             d.studio.dag.run_active = false;
             d.studio.dag.run_id = "";
             d.studio.dag.run_summary = "";
             if (rows.len != 0) {
-                const row = rows[0];
+                const row = rows[pick];
                 d.studio.dag.run_id = row.id;
                 d.studio.dag.run_active = same(row.state, "running") or same(row.state, "waiting") or same(row.state, "waiting_human");
                 d.studio.dag.run_summary = row.summary;
@@ -2437,6 +2775,25 @@ fn consume(d: *D, node: *const Item) !void {
             d.pane.browser.downloads = (try parse(?[]const shm.BrowserDownload, a, bytes)) orelse &.{};
             break :out .downloads;
         }
+        if (isPaneLayoutMethod(method)) {
+            if (!d.terminal_ready) return;
+            const req = parse(struct { ThreadID: Str = "", block_id: Str = "" }, a, node.params_json) catch return;
+            const target = if (std.mem.startsWith(u8, method, "tern.pty.")) req.block_id else req.ThreadID;
+            if (!same(target, d.terminal_target)) return;
+            const parsed = std.json.parseFromSlice(std.json.Value, d.a, bytes, .{}) catch return;
+            defer parsed.deinit();
+            switch (try d.pane.terminal.setLayout(parsed.value)) {
+                .stale => {},
+                .applied => {
+                    if (d.pane.terminal.active_pane > 0) d.terminal_pane = d.pane.terminal.active_pane;
+                    try syncPaneStreams(d);
+                    if (d.pane.terminal.hasLayout() and d.pane.terminal.allPanesEnded()) try endTerminal(d);
+                },
+                .empty => try endTerminal(d),
+            }
+            d.c.requestFrame();
+            return;
+        }
         if (attach) {
             m.pending_terminal = false;
             d.c.requestFrame();
@@ -2446,6 +2803,7 @@ fn consume(d: *D, node: *const Item) !void {
                 d.terminal_worker = try root.app.worker.AsyncWorker.createRpcOnly(d.a, d.worker.?.client, D.wake, d.window);
                 d.terminal_ready = true;
                 try subscribeTerminal(d);
+                try requestTerminalLayout(d, null);
                 const size = terminalSize(d);
                 try @import("actions.zig").workspaceAction(d, .{ .terminal_resize = .{ .cols = size.Cols, .rows = size.Rows } });
             }
@@ -2489,6 +2847,11 @@ fn consume(d: *D, node: *const Item) !void {
             return;
         }
         if (same(method, "storage.maintain")) return d.rpc("storage.stats", null);
+        // Run and terminal methods change runs, not the workflow on the canvas.
+        if (std.mem.startsWith(u8, method, "dag.run.") or std.mem.startsWith(u8, method, "dag.trust.") or same(method, "dag.node.launch") or same(method, "dag.node.open_terminal") or same(method, "dag.node.confirm_timeout")) {
+            if (d.worker != null and d.work.mode == .dag) try loadDagRuns(d);
+            return;
+        }
         if (std.mem.startsWith(u8, method, "board.") or std.mem.startsWith(u8, method, "dag.")) return loadStudio(d);
         if (std.mem.startsWith(u8, method, "git") or same(method, "file.save")) return loadPane(d);
         if (std.mem.startsWith(u8, method, "browser.") and !same(method, "browser.ensure")) return browserStatus(d);
@@ -2528,6 +2891,7 @@ fn consume(d: *D, node: *const Item) !void {
             }
         },
         .dag_run_get => |run_id| try d.rpc("dag.run.get", .{ .run_id = run_id }),
+        .dag_run_list => try loadDagRuns(d),
         .settings_get => try d.rpc("settings.get", null),
         .browser_surface_open => {
             if (d.work.workspace_open and d.pane.tab == .browser and d.pane.browser.engine.socket_path.len != 0 and m.surface == null) {

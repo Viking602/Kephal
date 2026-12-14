@@ -1924,27 +1924,17 @@ test "dirty agent footer stays pinned and reset restores the executable draft" {
     try t.expectError(error.ControlNotVisible, bounds(a, save));
 }
 
-test "project overrides emit per-project settings and script controls route the active worktree" {
+test "project overrides emit per-project settings" {
     const Local = struct {
         state: m.SettingsState,
         scroll: m.Scroll = .{},
-        invocations: usize = 0,
         override_disabled: bool = false,
-        plugin_page: bool = false,
-        fn invoke(ctx: ?*anyopaque, call: m.PluginInvocation) !void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            try t.expectEqualStrings("notes", call.plugin_id);
-            try t.expectEqualStrings("/repo", call.project_path);
-            try t.expectEqualStrings("/repo/topic", call.worktree);
-            if (self.invocations == 0) try t.expectEqualStrings("summary", call.command) else try t.expectEqualStrings("lookup", call.tool);
-            self.invocations += 1;
-        }
         fn paint(c: *w.UiContext, r: w.Rect) !void {
             const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
             var frame = m.Frame{ .s = &self.state, .c = c };
             var pane = try @import("controls.zig").Pane.begin(&frame, r, r.w, m.id("test.project.plugins"), &self.scroll);
             defer pane.restore();
-            if (self.plugin_page) try @import("extensions_tab.zig").paint(&pane) else try @import("extensions_tab.zig").projectOverrides(&pane, self.state.data.projects[0]);
+            try @import("extensions_tab.zig").projectOverrides(&pane, self.state.data.projects[0]);
             try pane.finish();
             for (frame.actions.items) |action| if (action == .extensions_save_settings) {
                 const projects_map = action.extensions_save_settings.project_overrides.?;
@@ -1957,7 +1947,7 @@ test "project overrides emit per-project settings and script controls route the 
     defer a.deinit();
     var v = Local{ .state = m.SettingsState.init(t.allocator) };
     defer v.state.deinit();
-    v.state.data = .{ .projects = &.{.{ .ID = "repo", .Path = "/repo" }}, .threads = &.{.{ .ID = "topic", .Worktree = "/repo/topic" }}, .active_project = "repo", .active_thread = "topic", .plugin_invoker = .{ .context = &v, .invoke = Local.invoke }, .extensions = .{ .skills = &.{.{ .key = "managed:lint", .name = "Lint" }}, .plugins = &.{.{ .key = "script:notes", .id = "notes", .name = "Notes", .enabled = true, .script = .{ .entry = "main.ts" }, .script_commands = &.{.{ .name = "summary" }}, .script_tools = &.{.{ .name = "lookup" }} }} } };
+    v.state.data = .{ .projects = &.{.{ .ID = "repo", .Path = "/repo" }}, .threads = &.{.{ .ID = "topic", .Worktree = "/repo/topic" }}, .active_project = "repo", .active_thread = "topic", .extensions = .{ .skills = &.{.{ .key = "managed:lint", .name = "Lint" }} } };
     a.setView(Local.paint, &v);
     try a.frame();
     const scope = m.keyed(m.id("project.extensions"), "repo");
@@ -1965,15 +1955,6 @@ test "project overrides emit per-project settings and script controls route the 
     try a.frame();
     try click(a, w.childId(m.keyed(w.childId(scope, 10), "managed:lint"), 2));
     try t.expect(v.override_disabled);
-    v.plugin_page = true;
-    v.state.extension_tab = 2;
-    try a.frame();
-    const key = m.keyed(m.id("plugin.item"), "script:notes");
-    const cmd = m.keyed(w.childId(key, 20), "summary");
-    try t.expectEqual(@as(f32, 23), (try bounds(a, cmd)).h);
-    try click(a, cmd);
-    try click(a, m.keyed(w.childId(key, 21), "lookup"));
-    try t.expectEqual(@as(usize, 2), v.invocations);
 }
 
 test "switch track and thumb keep their dimensions inside a larger hit target and segmented items are 26 high" {

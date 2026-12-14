@@ -601,9 +601,11 @@ test "Tern quick send, custom launch args, DAG badge & HUD Remaining% + ZH i18n"
     try click(t, g.id("tern.bar.launch"));
     try std.testing.expectEqualStrings("--model test", h.last.?.tern_launch.extra_args);
     try click(t, g.id("tern.send.approve"));
-    try std.testing.expectEqualStrings("y\n", h.last.?.tern_send.data);
+    try std.testing.expectEqualStrings("text", h.last.?.tern_send.kind);
+    try std.testing.expectEqualStrings("y\n", h.last.?.tern_send.value);
     try click(t, g.id("tern.send.ctrlc"));
-    try std.testing.expectEqualStrings("\x03", h.last.?.tern_send.data);
+    try std.testing.expectEqualStrings("keys", h.last.?.tern_send.kind);
+    try std.testing.expectEqualStrings("ctrl+c", h.last.?.tern_send.value);
     try click(t, g.id("tern.split.h"));
     try eq(false, h.last.?.tern_split.vertical);
     try click(t, g.id("tern.dag.badge"));
@@ -808,4 +810,133 @@ test "template launch controls wrap at 940 pixels and deliver the selected lead 
     try t.frame();
     try click(t, g.id("dag.run"));
     try expect(h.goal_received);
+}
+
+test "DAG soft timeout: parse and format the minutes field, collect notices of every run" {
+    const att = studio.dag_attention;
+    try std.testing.expectEqual(@as(?i64, 0), att.parse(""));
+    try std.testing.expectEqual(@as(?i64, 0), att.parse("  0 "));
+    try std.testing.expectEqual(@as(?i64, -1), att.parse("off"));
+    try std.testing.expectEqual(@as(?i64, -1), att.parse("OFF"));
+    try std.testing.expectEqual(@as(?i64, -1), att.parse("-3"));
+    try std.testing.expectEqual(@as(?i64, 2700), att.parse("45"));
+    try std.testing.expectEqual(@as(?i64, 90), att.parse("1.5"));
+    try std.testing.expectEqual(@as(?i64, null), att.parse("soon"));
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("", att.format(&buf, 0));
+    try std.testing.expectEqualStrings("off", att.format(&buf, -1));
+    try std.testing.expectEqualStrings("45", att.format(&buf, 2700));
+    try std.testing.expectEqualStrings("1.5", att.format(&buf, 90));
+
+    // The snapshot of the selected run wins over its list row; other rows add
+    // their own notices, newest first; a run without attention adds none.
+    const old = app.protocol.DAGRunAttention{ .kind = "possible_timeout", .node_id = "x", .attempt = 1 };
+    const fresh = app.protocol.DAGRunAttention{ .kind = "possible_timeout", .node_id = "a", .attempt = 2 };
+    const rows = [_]app.protocol.DAGRunRecord{
+        .{ .id = "r3", .state = "running" },
+        .{ .id = "r2", .state = "running", .attention = old },
+        .{ .id = "r1", .state = "running", .attention = .{ .kind = "possible_timeout", .node_id = "b", .attempt = 1 } },
+    };
+    var notices: [att.max_notices]att.Notice = undefined;
+    const got = att.collect(&notices, "r2", "r2", fresh, &rows);
+    try eq(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("r2", got[0].run_id);
+    try std.testing.expectEqualStrings("a", got[0].attention.node_id);
+    try std.testing.expectEqualStrings("r1", got[1].run_id);
+    try std.testing.expectEqualStrings("b", got[1].attention.node_id);
+    // A confirmed snapshot (no attention) hides the stale list row.
+    try eq(@as(usize, 1), att.collect(&notices, "r2", "r2", null, &rows).len);
+}
+
+test "DAG soft timeout notices, confirm buttons and soft timeout fields" {
+    const att = studio.dag_attention;
+    const t = try Tester.init(a, 1160, 720, true);
+    defer t.deinit();
+    var host = Host{ .state = try studio.StudioState.init(a) };
+    defer host.state.deinit();
+    const d = &host.state.dag;
+    try d.load(a, .{ .id = "soft", .name = "Soft Flow", .agent_soft_timeout_sec = 600, .nodes = &.{
+        .{ .id = "a", .kind = "agent", .title = "Agent", .runner = "codex", .x = 0, .y = 0, .agent_soft_timeout_sec = 2700 },
+        .{ .id = "s", .kind = "shell", .title = "Shell", .x = 320, .y = 0 },
+    }, .edges = &.{} });
+    // Two runs wait for a confirmation: r2 is selected and read in full, r1
+    // (older) is only a run list row.
+    d.run_history = &.{
+        .{ .id = "r2", .state = "running" },
+        .{ .id = "r1", .state = "running", .attention = .{ .kind = "possible_timeout", .node_id = "a", .attempt = 2, .elapsed_sec = 4000, .soft_timeout_sec = 1800 } },
+    };
+    try d.applyRunSnapshot(a, .{
+        .attention = .{ .kind = "possible_timeout", .node_id = "a", .attempt = 1, .elapsed_sec = 1900, .soft_timeout_sec = 1800, .hint = "Agent node a has run 31 min" },
+        .run = .{ .id = "r2", .state = "running" },
+        .nodes = &.{.{ .dag_run_id = "r2", .node_id = "a", .state = "running" }},
+    });
+    try std.testing.expectEqualStrings("Agent node a has run 31 min", d.run_summary);
+    try std.testing.expectEqualStrings("Agent node a has run 31 min", d.runs[0].output);
+    try host.bind(t);
+    try t.frame();
+
+    // 1. One notice per waiting run on the canvas; the older run has one too.
+    _ = try bounds(t, g.w.childId(att.notice_region_id, 0));
+    try click(t, g.w.childId(att.notice_continue_id, 1));
+    var conf = host.last.?.dag_confirm_timeout;
+    try std.testing.expectEqualStrings("r1", conf.target.run_id);
+    try std.testing.expectEqualStrings("a", conf.target.node_id);
+    try expect(!conf.cancel);
+    try click(t, g.w.childId(att.notice_cancel_id, 0));
+    conf = host.last.?.dag_confirm_timeout;
+    try std.testing.expectEqualStrings("r2", conf.target.run_id);
+    try expect(conf.cancel);
+
+    // 2. The node inspector (run tab) of the waiting node shows both buttons.
+    try std.testing.expectEqual(studio.dag_canvas.nodeId("a"), d.selected.?);
+    host.last = null;
+    try click(t, att.node_continue_id);
+    conf = host.last.?.dag_confirm_timeout;
+    try std.testing.expectEqualStrings("r2", conf.target.run_id);
+    try std.testing.expectEqualStrings("a", conf.target.node_id);
+    try expect(!conf.cancel);
+    try click(t, att.node_cancel_id);
+    try expect(host.last.?.dag_confirm_timeout.cancel);
+
+    // 3. The node editor shows the soft timeout in minutes and writes seconds.
+    d.inspector_tab = .edit;
+    try t.frame();
+    try std.testing.expectEqualStrings("45", d.ed_soft_timeout.text());
+    try click(t, att.node_field_id);
+    try t.keyDown(.a, .{ .ctrl = true });
+    try t.textInput("90");
+    try t.frame();
+    try eq(@as(i64, 5400), d.nodes.items[0].agent_soft_timeout_sec);
+    try t.keyDown(.a, .{ .ctrl = true });
+    try t.textInput("off");
+    try t.frame();
+    try eq(@as(i64, -1), d.nodes.items[0].agent_soft_timeout_sec);
+    try t.keyDown(.a, .{ .ctrl = true });
+    try t.keyDown(.backspace, .{});
+    try t.frame();
+    try eq(@as(i64, 0), d.nodes.items[0].agent_soft_timeout_sec);
+    try t.keyDown(.a, .{ .ctrl = true });
+    try t.textInput("12");
+    try t.frame();
+
+    // A shell node runs no agent turn: no soft timeout field.
+    d.selected = studio.dag_canvas.nodeId("s");
+    try t.frame();
+    try std.testing.expectError(error.MissingVisibleControl, bounds(t, att.node_field_id));
+
+    // 4. With no node selected, the inspector edits the workflow value.
+    d.selected = null;
+    try t.frame();
+    try std.testing.expectEqualStrings("10", d.ed_wf_soft_timeout.text());
+    try click(t, att.workflow_field_id);
+    try t.keyDown(.a, .{ .ctrl = true });
+    try t.textInput("off");
+    try t.frame();
+    try eq(@as(i64, -1), d.workflow.agent_soft_timeout_sec);
+
+    // 5. A save carries both values.
+    try click(t, g.id("dag.save"));
+    const saved = host.last.?.dag_save_workflow;
+    try eq(@as(i64, -1), saved.agent_soft_timeout_sec);
+    try eq(@as(i64, 720), saved.nodes.?[0].agent_soft_timeout_sec);
 }

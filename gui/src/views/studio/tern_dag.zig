@@ -212,13 +212,13 @@ fn quickSendStrip(c: *g.C, bar: Rect, s: *studio.StudioState) !void {
     const btn_h = inner.h;
     const app_w: f32 = if (lang == .zh_CN) 82 else 90;
     if ((try g.w.button(c, g.id("tern.send.approve"), rect(x, inner.y, app_w, btn_h), .{ .variant = .accent_pill, .label = tr(lang, "Approve y", "同意 y"), .disabled = disabled })).clicked and !disabled) {
-        s.emit(.{ .tern_send = .{ .pane_id = target_id, .data = "y\n" } });
+        s.emit(.{ .tern_send = .{ .pane_id = target_id, .kind = "text", .value = "y\n" } });
     }
     x += app_w + 5;
 
     const int_w: f32 = if (lang == .zh_CN) 78 else 86;
     if ((try g.w.button(c, g.id("tern.send.ctrlc"), rect(x, inner.y, int_w, btn_h), .{ .variant = .danger, .label = "Ctrl+C", .disabled = disabled })).clicked and !disabled) {
-        s.emit(.{ .tern_send = .{ .pane_id = target_id, .data = "\x03" } });
+        s.emit(.{ .tern_send = .{ .pane_id = target_id, .kind = "keys", .value = "ctrl+c" } });
     }
     x += int_w + 5;
 
@@ -247,7 +247,7 @@ fn quickSendStrip(c: *g.C, bar: Rect, s: *studio.StudioState) !void {
     });
     if ((send_btn.clicked or res.submitted) and !disabled and txt.len > 0) {
         const payload = try std.fmt.allocPrint(c.temp(), "{s}\n", .{txt});
-        s.emit(.{ .tern_send = .{ .pane_id = target_id, .data = payload } });
+        s.emit(.{ .tern_send = .{ .pane_id = target_id, .kind = "text", .value = payload } });
         try t.send_input.setText("");
         c.requestFrame();
     }

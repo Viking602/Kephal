@@ -79,7 +79,6 @@ fn isFastQueryMethod(method: []const u8) bool {
         "runtime.auth.status",
         "runtime.install.status",
         "extensions.get",
-        "extensions.plugin.badges",
         "board.list",
         "dag.studio.get",
         "dag.run.list",

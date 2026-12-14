@@ -1127,12 +1127,6 @@ pub const PluginItem = struct {
     claude_native_extra: ?[]const String = null,
     pi_native_extra: ?[]const String = null,
     pi_compat: ?PiCompatReport = null,
-    script: ?PluginScriptConfig = null,
-    script_commands: ?[]const PluginCommandSpec = null,
-    script_tools: ?[]const PluginToolSpec = null,
-    script_hooks: ?[]const PluginHookSpec = null,
-    badge_handler: String = "",
-    script_error: String = "",
 };
 
 pub const PiCompatReport = struct {
@@ -1155,40 +1149,6 @@ pub const PiCompatIssue = struct {
     title_zh: String = "",
     detail: String = "",
     detail_zh: String = "",
-};
-
-pub const PluginScriptConfig = struct {
-    entry: String = "",
-    timeout_ms: i64 = 0,
-    memory_limit_mb: i64 = 0,
-    permissions: ?[]const String = null,
-};
-
-pub const PluginCommandSpec = struct {
-    plugin_id: String = "",
-    plugin_name: String = "",
-    name: String = "",
-    title: String = "",
-    description: String = "",
-    handler: String = "",
-};
-
-pub const PluginToolSpec = struct {
-    plugin_id: String = "",
-    plugin_name: String = "",
-    plugin_dir: String = "",
-    name: String = "",
-    description: String = "",
-    handler: String = "",
-    read_only: bool = false,
-    input_schema: String = "",
-};
-
-pub const PluginHookSpec = struct {
-    event: String = "",
-    matcher: String = "",
-    handler: String = "",
-    timeout_sec: i64 = 0,
 };
 
 pub const HookItem = struct {
@@ -1599,6 +1559,8 @@ pub const DagWorkflow = struct {
     description: String = "",
     properties: ?[]const NodeProperty = null,
     human_timeout_sec: i64 = 0,
+    /// Soft timeout of agent nodes (0 = daemon default 1800 s, negative = off).
+    agent_soft_timeout_sec: i64 = 0,
     success_ports: ?[]const String = null,
     nodes: ?[]const DAGNode = null,
     edges: ?[]const DAGEdge = null,
@@ -1625,6 +1587,7 @@ pub const DAGNode = struct {
     join: String = "",
     max_loops: i64 = 0,
     timeout_sec: i64 = 0,
+    agent_soft_timeout_sec: i64 = 0,
     desc: String = "",
     prompt: String = "",
     prop_values: ?Map(String) = null,
@@ -1818,38 +1781,6 @@ pub const InstallStatusResponse = struct {
     options: ?Map(?[]const InstallOption) = null,
 };
 
-pub const PluginBadge = struct {
-    plugin_id: String = "",
-    id: String = "",
-    label: String = "",
-    value: String = "",
-    tone: String = "",
-    tooltip: String = "",
-    command: String = "",
-};
-
-pub const PluginLogEntry = struct {
-    timestamp: String = "",
-    level: String = "",
-    message: String = "",
-};
-
-pub const PluginInvokeResult = struct {
-    ok: bool = false,
-    plugin_id: String = "",
-    handler: String = "",
-    value_json: String = "",
-    text: String = "",
-    insert_text: String = "",
-    prompt: String = "",
-    toast: String = "",
-    toast_level: String = "",
-    badges: ?[]const PluginBadge = null,
-    logs: ?[]const PluginLogEntry = null,
-    latency_ms: i64 = 0,
-    @"error": String = "",
-};
-
 pub const Finding = struct {
     file: String = "",
     line: i64 = 0,
@@ -2026,6 +1957,8 @@ pub const DAGRunRecord = struct {
     created_at: i64 = 0,
     updated_at: i64 = 0,
     ended_at: ?i64 = null,
+    /// A pending possible_timeout of the run (dag.run.list only; no hint).
+    attention: ?DAGRunAttention = null,
 };
 
 pub const DAGNodeStateRecord = struct {
@@ -2061,7 +1994,18 @@ pub const DAGNodeAttemptRecord = struct {
     duration_ms: i64 = 0,
 };
 
+/// A pending question from the daemon: an agent node ran past its soft timeout.
+pub const DAGRunAttention = struct {
+    kind: String = "",
+    node_id: String = "",
+    attempt: i64 = 0,
+    elapsed_sec: i64 = 0,
+    soft_timeout_sec: i64 = 0,
+    hint: String = "",
+};
+
 pub const DAGRunSnapshot = struct {
+    attention: ?DAGRunAttention = null,
     run: DAGRunRecord = .{},
     nodes: ?[]const DAGNodeStateRecord = null,
     attempts: ?[]const DAGNodeAttemptRecord = null,

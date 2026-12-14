@@ -832,9 +832,17 @@ fn candidates(f: *b.Frame, tr: b.core.editor_core.Trigger) ![]const Choice {
         for (f.s.runtimes) |rt| try addChoice(a, &items, .{ .name = models.runtimeID(rt), .description = tag, .kind = .agent }, tr.query);
         for (f.s.mention_files) |path| if (b.contains(path, tr.query)) try items.append(a, .{ .name = path, .description = f.s.tr("File", "文件"), .path = path, .kind = .file });
     } else {
-        for (f.s.runtimes) |rt| if (b.same(models.runtimeID(rt), selection(f).runtime)) for (rt.Commands orelse &.{}) |cmd|
+        // Go commandsFor: the runtime.commands catalog when it is loaded, else
+        // the probed commands while the host loads it.
+        const runtime = selection(f).runtime;
+        const catalog: ?[]const b.p.AgentCommand = if (f.s.runtime_commands_runtime.len > 0 and b.same(f.s.runtime_commands_runtime, runtime)) f.s.runtime_commands else null;
+        if (catalog == null and runtime.len > 0) try f.emit(.{ .load_runtime_commands = runtime });
+        const probed: []const b.p.AgentCommand = catalog orelse for (f.s.runtimes) |rt| {
+            if (b.same(models.runtimeID(rt), runtime)) break rt.Commands orelse &.{};
+        } else &.{};
+        for (probed) |cmd|
             try addChoice(a, &items, .{
-                .name = std.mem.trimStart(u8, cmd.name, "/"),
+                .name = std.mem.trimStart(u8, std.mem.trimStart(u8, cmd.name, "/"), "$"),
                 .description = b.fallback(cmd.description, cmd.argumentHint),
                 .path = cmd.path,
                 .host_action = cmd.hostAction,

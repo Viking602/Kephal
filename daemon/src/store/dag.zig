@@ -105,17 +105,19 @@ pub const NodeRow = struct {
     last_run_id: []const u8,
     last_output_rel: []const u8,
     blocked_since: ?i64,
+    /// Pending "possible_timeout" attention as a JSON object, or "" (none).
+    attention_json: []const u8 = "",
 };
 
 pub fn upsertNode(st: *Store, run_id: []const u8, n: NodeRow, now: i64) !void {
     try exec(st,
-        \\INSERT INTO dag_node_states(dag_run_id,node_id,state,attempts,iterations,last_ports_json,last_summary,last_run_id,last_output_rel,blocked_since,updated_at)
-        \\VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        \\INSERT INTO dag_node_states(dag_run_id,node_id,state,attempts,iterations,last_ports_json,last_summary,last_run_id,last_output_rel,blocked_since,attention_json,updated_at)
+        \\VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
         \\ON CONFLICT(dag_run_id,node_id) DO UPDATE SET state=excluded.state, attempts=excluded.attempts,
         \\ iterations=excluded.iterations, last_ports_json=excluded.last_ports_json, last_summary=excluded.last_summary,
         \\ last_run_id=excluded.last_run_id, last_output_rel=excluded.last_output_rel, blocked_since=excluded.blocked_since,
-        \\ updated_at=excluded.updated_at
-    , .{ run_id, n.node_id, n.state, n.attempts, n.iterations, n.last_ports_json, n.last_summary, n.last_run_id, n.last_output_rel, n.blocked_since, now });
+        \\ attention_json=excluded.attention_json, updated_at=excluded.updated_at
+    , .{ run_id, n.node_id, n.state, n.attempts, n.iterations, n.last_ports_json, n.last_summary, n.last_run_id, n.last_output_rel, n.blocked_since, n.attention_json, now });
 }
 
 pub fn insertAttempt(st: *Store, run_id: []const u8, node_id: []const u8, attempt: i64, iteration: i64, output_rel: []const u8, now: i64) !void {
@@ -141,11 +143,18 @@ pub fn finishAttempt(st: *Store, dag_run_id: []const u8, node_id: []const u8, at
     , .{ e.state, e.selected_ports_json, e.summary, e.err, e.thread_id, e.run_id, now, now, dag_run_id, node_id, attempt });
 }
 
+/// List rows also carry the first pending possible_timeout attention of an
+/// active run (node_id and elapsed_sec added; no hint), so a caller sees every
+/// run that waits for a confirmation, not only the one it reads in full.
 const run_obj_list =
     \\json_object('id',id,'kind',kind,'workflow_id',workflow_id,'workflow_name',workflow_name,'project_id',project_id,
     \\'cwd',cwd,'goal',goal,'props_json',props_json,'state',state,'terminal_ports_json',terminal_ports_json,
     \\'summary',summary,'run_dir',run_dir,'caller_kind',caller_kind,'caller_pane_id',caller_pane_id,
-    \\'human_timeout_sec',human_timeout_sec,'error',error,'created_at',created_at,'updated_at',updated_at,'ended_at',ended_at)
+    \\'human_timeout_sec',human_timeout_sec,'error',error,'created_at',created_at,'updated_at',updated_at,'ended_at',ended_at,
+    \\'attention',json((SELECT json_set(n.attention_json,'$.node_id',n.node_id,'$.elapsed_sec',
+    \\MAX(0,CAST(strftime('%s','now') AS INTEGER)-COALESCE(json_extract(n.attention_json,'$.started_at'),0)))
+    \\FROM dag_node_states n WHERE n.dag_run_id=dag_runs.id AND n.state='running' AND n.attention_json!=''
+    \\AND dag_runs.state IN ('running','waiting_human') ORDER BY n.rowid LIMIT 1)))
 ;
 const run_obj_full =
     \\json_object('id',id,'kind',kind,'workflow_id',workflow_id,'workflow_name',workflow_name,'project_id',project_id,
@@ -167,7 +176,8 @@ pub fn nodesJsonAlloc(st: *Store, a: Allocator, id: []const u8) ![]u8 {
     return jsonArray(st, a,
         \\SELECT json_object('dag_run_id',dag_run_id,'node_id',node_id,'state',state,'attempts',attempts,'iterations',iterations,
         \\'last_ports_json',last_ports_json,'last_summary',last_summary,'last_run_id',last_run_id,'last_output_rel',last_output_rel,
-        \\'blocked_since',blocked_since,'notified_at',notified_at,'updated_at',updated_at)
+        \\'blocked_since',blocked_since,'notified_at',notified_at,'updated_at',updated_at,
+        \\'attention',json(NULLIF(attention_json,'')))
         \\FROM dag_node_states WHERE dag_run_id=? ORDER BY rowid
     , .{id});
 }

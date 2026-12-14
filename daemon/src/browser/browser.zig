@@ -43,6 +43,12 @@ pub const BrowserTabState = struct {
     dialog_json: []u8 = &.{},
     permission_id: u64 = 0,
     permission_json: []u8 = &.{},
+    /// The open page context menu and file chooser, as the JSON objects that the
+    /// engine sent. Empty when none.
+    context_menu_id: u64 = 0,
+    context_menu_json: []u8 = &.{},
+    file_picker_id: u64 = 0,
+    file_picker_json: []u8 = &.{},
 
     fn deinit(t: *BrowserTabState, a: Allocator) void {
         a.free(t.thread_id);
@@ -52,6 +58,8 @@ pub const BrowserTabState = struct {
         a.free(t.find_query);
         a.free(t.dialog_json);
         a.free(t.permission_json);
+        a.free(t.context_menu_json);
+        a.free(t.file_picker_json);
     }
 
     fn clearDialog(t: *BrowserTabState, a: Allocator) void {
@@ -64,6 +72,18 @@ pub const BrowserTabState = struct {
         a.free(t.permission_json);
         t.permission_json = &.{};
         t.permission_id = 0;
+    }
+
+    fn clearContextMenu(t: *BrowserTabState, a: Allocator) void {
+        a.free(t.context_menu_json);
+        t.context_menu_json = &.{};
+        t.context_menu_id = 0;
+    }
+
+    fn clearFilePicker(t: *BrowserTabState, a: Allocator) void {
+        a.free(t.file_picker_json);
+        t.file_picker_json = &.{};
+        t.file_picker_id = 0;
     }
 };
 
@@ -138,6 +158,51 @@ pub fn isUrlAllowed(url: []const u8) bool {
 
 /// "scheme://host[:port]" of an http(s) URL without credentials, else "".
 /// The same rule as the engine (browser-engine/src/policy.zig sitePermissionOrigin).
+/// A closed tab that browser.reopen_tab can open again (Go savedTab).
+const ClosedTab = struct {
+    thread_id: []u8,
+    url: []u8,
+    pinned: bool,
+
+    fn deinit(c: ClosedTab, a: Allocator) void {
+        a.free(c.thread_id);
+        a.free(c.url);
+    }
+};
+
+/// Go keeps the 25 newest closed tabs of each session.
+const max_closed_tabs_per_thread = 25;
+
+/// The page context menu commands that the engine accepts (Go ContextMenuAction).
+const context_menu_commands = [_][]const u8{ "dismiss", "open_link", "open_image", "inspect", "save_link", "save_image", "undo", "redo", "cut", "paste", "selectAll" };
+
+/// The engine language tag for an app language preference ("zh-Hans" gives
+/// "zh-CN", "en" gives "en-US"). Empty for an unknown language.
+pub fn languageTagFor(pref: []const u8) []const u8 {
+    if (std.ascii.startsWithIgnoreCase(pref, "zh")) return "zh-CN";
+    if (std.ascii.startsWithIgnoreCase(pref, "en")) return "en-US";
+    return "";
+}
+
+/// Resolve the main UI language from persisted prefs (`layout.json` / `prefs.json`)
+/// so Chromium's Accept-Language and locale match the app language.
+fn persistedLanguageTag(a: Allocator, io: std.Io, data_dir: []const u8) []const u8 {
+    for ([_][]const u8{ "layout.json", "prefs.json" }) |fname| {
+        const p = std.fs.path.join(a, &.{ data_dir, fname }) catch continue;
+        defer a.free(p);
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(256 * 1024)) catch continue;
+        defer a.free(raw);
+        const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const lv = parsed.value.object.get("Language") orelse continue;
+        if (lv != .string) continue;
+        const tag = languageTagFor(lv.string);
+        if (tag.len > 0) return tag;
+    }
+    return "";
+}
+
 pub fn siteOrigin(raw: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return "";
@@ -193,6 +258,8 @@ const EngineEvent = struct {
     dialog: ?std.json.Value = null,
     request: ?std.json.Value = null,
     file: ?std.json.Value = null,
+    context_menu: ?std.json.Value = null,
+    file_picker: ?std.json.Value = null,
 };
 
 /// The browser library file. The keys match the Go app ("browser/state.json").
@@ -318,6 +385,9 @@ pub const BrowserManager = struct {
     revision: u64 = 0,
     next_tab_id: u64 = 1,
     tabs: std.ArrayList(BrowserTabState) = .empty,
+    /// The tabs that the GUI shows (browser.visible), or null before the
+    /// first report: then every tab is visible.
+    visible_tabs: ?std.AutoArrayHashMapUnmanaged(u64, void) = null,
     /// CDP replies from the engine ("cdp_response"), guarded by "mu". "cdp_cv" wakes
     /// the "cdpCallAlloc" waiters.
     cdp_cv: std.Io.Condition = .init,
@@ -334,6 +404,8 @@ pub const BrowserManager = struct {
     /// "media|<origin>|<kind>" -> allow. A prompt whose kinds all have a decision
     /// gets that answer without the GUI.
     remembered: std.StringArrayHashMapUnmanaged(bool) = .empty,
+    /// Recently closed tabs, oldest first, for browser.reopen_tab. Kept in memory only.
+    closed_tabs: std.ArrayList(ClosedTab) = .empty,
     notify_ctx: ?*anyopaque = null,
     notify_fn: ?NotifyFn = null,
 
@@ -409,6 +481,9 @@ pub const BrowserManager = struct {
         self.history.deinit(a);
         for (self.remembered.keys()) |k| a.free(k);
         self.remembered.deinit(a);
+        for (self.closed_tabs.items) |c| c.deinit(a);
+        self.closed_tabs.deinit(a);
+        if (self.visible_tabs) |*v| v.deinit(a);
         a.free(self.downloads_dir);
         if (self.data_dir.len > 0) a.free(self.data_dir);
         if (self.self_exe.len > 0) a.free(self.self_exe);
@@ -965,6 +1040,23 @@ pub const BrowserManager = struct {
         } else if (std.mem.eql(u8, kind, "permission_dismissed")) {
             if (t.permission_id != ev.id) return false;
             t.clearPermission(a);
+        } else if (std.mem.eql(u8, kind, "context_menu")) {
+            const v = ev.context_menu orelse return false;
+            const id = jsonUint(v, "id") orelse return false;
+            const js = try std.json.Stringify.valueAlloc(a, v, .{});
+            a.free(t.context_menu_json);
+            t.context_menu_json = js;
+            t.context_menu_id = id;
+        } else if (std.mem.eql(u8, kind, "file_picker")) {
+            const v = ev.file_picker orelse return false;
+            const id = jsonUint(v, "id") orelse return false;
+            const js = try std.json.Stringify.valueAlloc(a, v, .{});
+            a.free(t.file_picker_json);
+            t.file_picker_json = js;
+            t.file_picker_id = id;
+        } else if (std.mem.eql(u8, kind, "file_picker_closed")) {
+            if (t.file_picker_id != ev.id) return false;
+            t.clearFilePicker(a);
         } else if (std.mem.eql(u8, kind, "find_result")) {
             t.find_count = ev.count;
             t.find_active = ev.active_match;
@@ -1074,20 +1166,54 @@ pub const BrowserManager = struct {
         try self.sendDownloadCommandLocked(tab_id, id, "save", path);
     }
 
+    /// Tells the engine which tabs send frames. Before the GUI reports the
+    /// visible tabs (browser.visible), every tab is visible.
     fn sendVisibleTabsLocked(self: *BrowserManager) void {
         if (!self.isConnected()) return;
         const a = self.allocator;
         var rb: shared.json_raw.RawBuilder = .{};
         defer rb.deinit(a);
         rb.appendRaw(a, "{\"type\":\"set_visible_tabs\",\"tab_ids\":[") catch return;
-        for (self.tabs.items, 0..) |t, i| {
-            if (i > 0) rb.appendByte(a, ',') catch return;
+        var first = true;
+        for (self.tabs.items) |t| {
+            if (!self.isTabVisibleLocked(t.tab_id)) continue;
+            if (!first) rb.appendByte(a, ',') catch return;
+            first = false;
             var tmp: [24]u8 = undefined;
             const s = std.fmt.bufPrint(&tmp, "{d}", .{t.tab_id}) catch continue;
             rb.appendRaw(a, s) catch return;
         }
         rb.appendRaw(a, "]}") catch return;
         self.sendControlLine(rb.bytes());
+    }
+
+    fn isTabVisibleLocked(self: *const BrowserManager, tab_id: u64) bool {
+        const set = self.visible_tabs orelse return true;
+        return set.contains(tab_id);
+    }
+
+    /// Go SetVisibleTabs ("browser.visible"): only these tabs send frames to the
+    /// GUI. A visible tab becomes active again; an active tab that is not
+    /// visible becomes hidden. Hibernated tabs keep their phase.
+    pub fn setVisibleTabs(self: *BrowserManager, tab_ids: []const u64) !void {
+        const a = self.allocator;
+        var next: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+        errdefer next.deinit(a);
+        for (tab_ids) |id| try next.put(a, id, {});
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.visible_tabs) |*old| old.deinit(a);
+        self.visible_tabs = next;
+        for (self.tabs.items) |*t| {
+            if (next.contains(t.tab_id)) {
+                if (t.phase == .hidden or t.phase == .frozen) t.phase = .active;
+            } else if (t.phase == .active) {
+                t.phase = .hidden;
+            }
+        }
+        self.revision += 1;
+        self.sendVisibleTabsLocked();
     }
 
     /// Ensure the bundled pure-Zig CEF 158 sidecar is running and connected over AF_UNIX NDJSON.
@@ -1130,25 +1256,7 @@ pub const BrowserManager = struct {
 
         // Resolve main UI language from persisted prefs (`layout.json` / `prefs.json`)
         // so Chromium's Accept-Language and locale match the app language.
-        const lang_tag: []const u8 = blk: {
-            for ([_][]const u8{ "layout.json", "prefs.json" }) |fname| {
-                const p = std.fs.path.join(a, &.{ self.data_dir, fname }) catch continue;
-                defer a.free(p);
-                const raw = std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(256 * 1024)) catch continue;
-                defer a.free(raw);
-                const parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch continue;
-                defer parsed.deinit();
-                if (parsed.value == .object) {
-                    if (parsed.value.object.get("Language")) |lv| {
-                        if (lv == .string) {
-                            if (std.ascii.startsWithIgnoreCase(lv.string, "zh")) break :blk "zh-CN";
-                            if (std.ascii.startsWithIgnoreCase(lv.string, "en")) break :blk "en-US";
-                        }
-                    }
-                }
-            }
-            break :blk "";
-        };
+        const lang_tag = persistedLanguageTag(a, io, self.data_dir);
 
         // Proxy switches go in as --proxy-switch=<switch>; the engine hands
         // them to CEF before its own defaults.
@@ -1372,6 +1480,7 @@ pub const BrowserManager = struct {
         for (self.tabs.items, 0..) |t, i| {
             if (t.tab_id == tab_id) {
                 var rem = self.tabs.orderedRemove(i);
+                self.rememberClosedTabLocked(rem);
                 const pinned = rem.pinned;
                 rem.deinit(a);
                 self.revision += 1;
@@ -1676,6 +1785,279 @@ pub const BrowserManager = struct {
 
     // ── Library ──────────────────────────────────────────────────────────────
 
+    // -- Page menu, file chooser, language, site settings, reopen ----------------
+
+    /// Run a command of the open page context menu (Go ContextMenuAction). The
+    /// engine runs the command and closes the menu. "open_link" and "open_image"
+    /// open the menu target in a new tab of the same session.
+    pub fn contextMenuAction(self: *BrowserManager, tab_id: u64, menu_id: u64, action: []const u8) !void {
+        var known = false;
+        for (context_menu_commands) |c| {
+            if (std.mem.eql(u8, c, action)) known = true;
+        }
+        if (!known) return error.UnknownMenuCommand;
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var open_url: []u8 = &.{};
+        defer a.free(open_url);
+        var thread_id: []u8 = &.{};
+        defer a.free(thread_id);
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const t = try self.liveTabLocked(tab_id);
+            if (t.context_menu_json.len == 0 or t.context_menu_id != menu_id) return error.MenuClosed;
+            const open_link = std.mem.eql(u8, action, "open_link");
+            if (open_link or std.mem.eql(u8, action, "open_image")) {
+                const Menu = struct { link: []const u8 = "", image: []const u8 = "" };
+                const p = std.json.parseFromSlice(Menu, a, t.context_menu_json, .{ .ignore_unknown_fields = true }) catch return error.MenuClosed;
+                defer p.deinit();
+                const target = if (open_link) p.value.link else p.value.image;
+                if (target.len == 0) return error.NoMenuTarget;
+                open_url = try a.dupe(u8, target);
+                thread_id = try a.dupe(u8, t.thread_id);
+            }
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(a);
+            var f = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &f, "type", "context_menu_action");
+            try rb.fieldInt(a, &f, "tab_id", tab_id);
+            try rb.fieldInt(a, &f, "id", menu_id);
+            try rb.fieldString(a, &f, "cmd", action);
+            try rb.endObject(a);
+            try self.sendBuilderLocked(&rb);
+            t.clearContextMenu(a);
+            self.revision += 1;
+        }
+        if (open_url.len > 0) _ = try self.openTab(thread_id, open_url);
+    }
+
+    /// Answer the open page file chooser (Go AnswerFilePicker). No paths cancel
+    /// the chooser. Every path must be absolute.
+    pub fn answerFilePicker(self: *BrowserManager, tab_id: u64, picker_id: u64, paths: []const []const u8) !void {
+        for (paths) |p| {
+            if (!std.fs.path.isAbsolute(p)) return error.PathNotAbsolute;
+        }
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const t = try self.liveTabLocked(tab_id);
+        if (t.file_picker_json.len == 0 or t.file_picker_id != picker_id) return error.FilePickerClosed;
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "type", "answer_file_picker");
+        try rb.fieldInt(a, &f, "tab_id", tab_id);
+        try rb.fieldInt(a, &f, "id", picker_id);
+        try rb.fieldKey(a, &f, "paths");
+        try rb.beginArray(a);
+        for (paths, 0..) |p, i| {
+            if (i > 0) try rb.appendByte(a, ',');
+            try rb.appendQuoted(a, p);
+        }
+        try rb.endArray(a);
+        try rb.endObject(a);
+        try self.sendBuilderLocked(&rb);
+        t.clearFilePicker(a);
+        self.revision += 1;
+    }
+
+    /// Send the app language to the running engine (Go SyncLanguage). An empty
+    /// `language` reads the persisted prefs. Without a running engine this does
+    /// nothing: the next engine start reads the prefs.
+    pub fn syncLanguage(self: *BrowserManager, language: []const u8) !void {
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const tag = if (language.len > 0) languageTagFor(language) else persistedLanguageTag(a, io, self.data_dir);
+        if (tag.len == 0) return;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (!self.isConnected()) return;
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &f, "type", "set_language");
+        try rb.fieldString(a, &f, "language", tag);
+        try rb.endObject(a);
+        try self.sendBuilderLocked(&rb);
+    }
+
+    /// The URL of the tab when it still shows `origin` (Go siteDataURL).
+    fn siteUrlAlloc(self: *BrowserManager, a: Allocator, tab_id: u64, origin: []const u8) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const t = self.findTabLocked(tab_id) orelse return error.TabNotFound;
+        const actual = siteOrigin(t.url);
+        if (origin.len == 0 or !std.mem.eql(u8, actual, origin)) return error.SiteChanged;
+        return a.dupe(u8, t.url);
+    }
+
+    /// Cookie count and saved permission choices of the site in the tab (Go
+    /// ReadSiteData). Cookie names and values stay in the engine. Result:
+    /// {"cookie_count":n,"permissions":{"camera":true,...}}.
+    pub fn siteDataJsonAlloc(self: *BrowserManager, a: Allocator, tab_id: u64, origin: []const u8) ![]u8 {
+        const ma = self.allocator;
+        const page_url = try self.siteUrlAlloc(a, tab_id, origin);
+        defer a.free(page_url);
+        const site_url = try std.fmt.allocPrint(a, "{s}/", .{origin});
+        defer a.free(site_url);
+        var pb: shared.json_raw.RawBuilder = .{};
+        defer pb.deinit(a);
+        var pf = true;
+        try pb.beginObject(a);
+        try pb.fieldKey(a, &pf, "urls");
+        try pb.beginArray(a);
+        try pb.appendQuoted(a, page_url);
+        try pb.appendByte(a, ',');
+        try pb.appendQuoted(a, site_url);
+        try pb.endArray(a);
+        try pb.endObject(a);
+        const cookies = try self.cdpCallAlloc(tab_id, "Network.getCookies", pb.bytes(), cdp_timeout_ms);
+        defer ma.free(cookies.result);
+        if (!cookies.ok) return error.SiteDataFailed;
+        const Cookies = struct { cookies: []const std.json.Value = &.{} };
+        const cp = std.json.parseFromSlice(Cookies, a, cookies.result, .{ .ignore_unknown_fields = true }) catch return error.SiteDataFailed;
+        defer cp.deinit();
+
+        var perms: std.StringArrayHashMapUnmanaged(bool) = .empty;
+        defer perms.deinit(a);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const op = try std.fmt.allocPrint(a, "{{\"origin\":{f}}}", .{std.json.fmt(origin, .{})});
+        defer a.free(op);
+        // Engine permission settings are optional, as in Go: a failure leaves them out.
+        if (self.cdpCallAlloc(tab_id, "Kephal.sitePermissions", op, cdp_timeout_ms)) |settings| {
+            defer ma.free(settings.result);
+            if (settings.ok) {
+                if (std.json.parseFromSliceLeaky(std.json.Value, aa, settings.result, .{})) |v| {
+                    if (v == .object) {
+                        var it = v.object.iterator();
+                        while (it.next()) |kv| {
+                            if (kv.value_ptr.* == .bool) try perms.put(a, kv.key_ptr.*, kv.value_ptr.bool);
+                        }
+                    }
+                } else |_| {}
+            }
+        } else |_| {}
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const prefix = try std.fmt.allocPrint(aa, "media|{s}|", .{origin});
+            for (self.remembered.keys(), self.remembered.values()) |k, allow| {
+                if (!std.mem.startsWith(u8, k, prefix)) continue;
+                try perms.put(a, try aa.dupe(u8, k[prefix.len..]), allow);
+            }
+        }
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldInt(a, &f, "cookie_count", cp.value.cookies.len);
+        if (perms.count() > 0) {
+            try rb.fieldKey(a, &f, "permissions");
+            try rb.beginObject(a);
+            var pf2 = true;
+            for (perms.keys(), perms.values()) |k, v| try rb.fieldBool(a, &pf2, k, v);
+            try rb.endObject(a);
+        }
+        try rb.endObject(a);
+        return rb.buf.toOwnedSlice(a);
+    }
+
+    /// Reset the engine permission settings of the site in the tab and forget
+    /// the remembered prompt answers of that origin (Go ResetSitePermissions).
+    pub fn resetSitePermissions(self: *BrowserManager, tab_id: u64, origin: []const u8) !void {
+        const a = self.allocator;
+        const page_url = try self.siteUrlAlloc(a, tab_id, origin);
+        a.free(page_url);
+        const op = try std.fmt.allocPrint(a, "{{\"origin\":{f},\"reset\":true}}", .{std.json.fmt(origin, .{})});
+        defer a.free(op);
+        const reply = try self.cdpCallAlloc(tab_id, "Kephal.sitePermissions", op, cdp_timeout_ms);
+        defer a.free(reply.result);
+        if (!reply.ok) return error.SitePermissionsFailed;
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const media = try std.fmt.allocPrint(a, "media|{s}|", .{origin});
+        defer a.free(media);
+        const plain = try std.fmt.allocPrint(a, "{s}|", .{origin});
+        defer a.free(plain);
+        var removed = false;
+        var i: usize = 0;
+        while (i < self.remembered.count()) {
+            const k = self.remembered.keys()[i];
+            if (std.mem.startsWith(u8, k, media) or std.mem.startsWith(u8, k, plain)) {
+                self.remembered.orderedRemoveAt(i);
+                a.free(k);
+                removed = true;
+            } else i += 1;
+        }
+        if (removed) self.savePersistedLocked();
+        self.revision += 1;
+    }
+
+    /// Remember a tab that the GUI closed (Go rememberClosedTabLocked). Pages
+    /// without a web origin are not kept. Caller holds `mu`.
+    fn rememberClosedTabLocked(self: *BrowserManager, t: BrowserTabState) void {
+        if (!isHistoryUrl(t.url)) return;
+        const a = self.allocator;
+        var count: usize = 0;
+        var oldest: ?usize = null;
+        for (self.closed_tabs.items, 0..) |c, i| {
+            if (!std.mem.eql(u8, c.thread_id, t.thread_id)) continue;
+            count += 1;
+            if (oldest == null) oldest = i;
+        }
+        if (count >= max_closed_tabs_per_thread) {
+            if (oldest) |i| self.closed_tabs.orderedRemove(i).deinit(a);
+        }
+        const thread_id = a.dupe(u8, t.thread_id) catch return;
+        const url = a.dupe(u8, t.url) catch {
+            a.free(thread_id);
+            return;
+        };
+        self.closed_tabs.append(a, .{ .thread_id = thread_id, .url = url, .pinned = t.pinned }) catch {
+            a.free(thread_id);
+            a.free(url);
+        };
+    }
+
+    /// Open the most recently closed tab of a session again (Go ReopenClosedTab).
+    /// Returns the new tab ID.
+    pub fn reopenClosedTab(self: *BrowserManager, thread_id: []const u8) !u64 {
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const last: ClosedTab = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            var i = self.closed_tabs.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (std.mem.eql(u8, self.closed_tabs.items[i].thread_id, thread_id)) break :blk self.closed_tabs.orderedRemove(i);
+            }
+            return error.NoClosedTab;
+        };
+        const tab_id = self.openTab(last.thread_id, last.url) catch |err| {
+            // Keep the entry so a later reopen can try again.
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            self.closed_tabs.append(a, last) catch last.deinit(a);
+            return err;
+        };
+        defer last.deinit(a);
+        if (last.pinned) self.setPinned(tab_id, true) catch {};
+        return tab_id;
+    }
+
     /// Save (saved) or remove (not saved) a bookmark. Removing a missing bookmark is a no-op.
     pub fn setBookmark(self: *BrowserManager, url: []const u8, title: []const u8, saved: bool) !void {
         if (siteOrigin(url).len == 0) return error.InvalidBookmarkUrl;
@@ -1808,6 +2190,8 @@ pub const BrowserManager = struct {
             }
             if (t.dialog_json.len > 0) try rb.fieldRaw(a, &rf, "pending_dialog", t.dialog_json);
             if (t.permission_json.len > 0) try rb.fieldRaw(a, &rf, "pending_permission", t.permission_json);
+            if (t.context_menu_json.len > 0) try rb.fieldRaw(a, &rf, "context_menu", t.context_menu_json);
+            if (t.file_picker_json.len > 0) try rb.fieldRaw(a, &rf, "file_picker", t.file_picker_json);
             try rb.fieldKey(a, &rf, "downloads");
             try rb.beginArray(a);
             var df = true;
@@ -1845,6 +2229,63 @@ test "stepZoom, siteOrigin, and rfc3339" {
     const s = try rfc3339Alloc(std.testing.allocator, 1_700_000_000);
     defer std.testing.allocator.free(s);
     try std.testing.expectEqualStrings("2023-11-14T22:13:20Z", s);
+}
+
+test "BrowserManager tracks the page menu and file chooser, and reopens closed tabs" {
+    const a = std.testing.allocator;
+    var bm = try BrowserManager.init(a, ":memory:", "");
+    defer bm.deinit();
+    const id = try bm.openTab("t1", "https://example.com/a");
+
+    // The engine reports an open page menu and an open file chooser.
+    const lines = [_][]const u8{
+        "{{\"type\":\"context_menu\",\"tab_id\":{d},\"context_menu\":{{\"id\":7,\"x\":3,\"y\":4,\"link\":\"https://example.com/b\"}}}}",
+        "{{\"type\":\"file_picker\",\"tab_id\":{d},\"file_picker\":{{\"id\":9,\"mode\":\"open\"}}}}",
+    };
+    inline for (lines) |fmt| {
+        const line = try std.fmt.allocPrint(a, fmt, .{id});
+        defer a.free(line);
+        const ev = try std.json.parseFromSlice(EngineEvent, a, line, .{ .ignore_unknown_fields = true });
+        defer ev.deinit();
+        try std.testing.expect(try bm.applyEventLocked(ev.value));
+    }
+    const js = try bm.stateJsonAlloc();
+    defer a.free(js);
+    try std.testing.expect(std.mem.indexOf(u8, js, "\"context_menu\":{\"id\":7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "\"file_picker\":{\"id\":9") != null);
+
+    // Answers check the command and the paths before they need the engine.
+    try std.testing.expectError(error.UnknownMenuCommand, bm.contextMenuAction(id, 7, "format_disk"));
+    try std.testing.expectError(error.BrowserEngineNotRunning, bm.contextMenuAction(id, 7, "dismiss"));
+    try std.testing.expectError(error.PathNotAbsolute, bm.answerFilePicker(id, 9, &.{"rel/file.txt"}));
+
+    // The engine closes the file chooser.
+    const closed = try std.fmt.allocPrint(a, "{{\"type\":\"file_picker_closed\",\"tab_id\":{d},\"id\":9}}", .{id});
+    defer a.free(closed);
+    const cev = try std.json.parseFromSlice(EngineEvent, a, closed, .{ .ignore_unknown_fields = true });
+    defer cev.deinit();
+    try std.testing.expect(try bm.applyEventLocked(cev.value));
+    const js2 = try bm.stateJsonAlloc();
+    defer a.free(js2);
+    try std.testing.expect(std.mem.indexOf(u8, js2, "\"file_picker\"") == null);
+
+    // A closed web tab opens again in its own session only; a blank tab is not kept.
+    const blank = try bm.openTab("t1", "");
+    try std.testing.expect(bm.closeTab(id));
+    try std.testing.expect(bm.closeTab(blank));
+    try std.testing.expectError(error.NoClosedTab, bm.reopenClosedTab("t2"));
+    const again = try bm.reopenClosedTab("t1");
+    try std.testing.expect(again != id);
+    const js3 = try bm.stateJsonAlloc();
+    defer a.free(js3);
+    try std.testing.expect(std.mem.indexOf(u8, js3, "https://example.com/a") != null);
+    try std.testing.expectError(error.NoClosedTab, bm.reopenClosedTab("t1"));
+}
+
+test "languageTagFor maps app languages to engine tags" {
+    try std.testing.expectEqualStrings("zh-CN", languageTagFor("zh-Hans"));
+    try std.testing.expectEqualStrings("en-US", languageTagFor("en"));
+    try std.testing.expectEqualStrings("", languageTagFor("fr"));
 }
 
 test "BrowserManager passes inherited runtime environment to the browser engine without agent tokens" {

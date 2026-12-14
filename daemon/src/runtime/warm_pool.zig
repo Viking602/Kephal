@@ -331,6 +331,36 @@ pub fn release(entry: *WarmEntry) void {
     for (evicted[0..evicted_n]) |e| e.killAndDestroy();
 }
 
+/// Kill the parked processes of one thread: an entry that holds session_id, or whose
+/// key has thread_id as a NUL-separated part. Used when a native session is evicted.
+pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var doomed: [max_pooled_entries + 4]*WarmEntry = undefined;
+    var n: usize = 0;
+    pool_mu.lockUncancelable(io);
+    var i: usize = 0;
+    while (i < pool_entries.items.len) {
+        const e = pool_entries.items[i];
+        const by_sid = session_id.len > 0 and std.mem.eql(u8, e.session_id, session_id);
+        var by_key = false;
+        if (thread_id.len > 0) {
+            var it = std.mem.splitScalar(u8, e.key, 0);
+            while (it.next()) |part| if (std.mem.eql(u8, part, thread_id)) {
+                by_key = true;
+                break;
+            };
+        }
+        if ((by_sid or by_key) and n < doomed.len) {
+            doomed[n] = pool_entries.swapRemove(i);
+            n += 1;
+            continue;
+        }
+        i += 1;
+    }
+    pool_mu.unlock(io);
+    for (doomed[0..n]) |e| e.killAndDestroy();
+}
+
 /// Kill and destroy all parked warm processes (called on daemon shutdown).
 pub fn shutdownAll() void {
     const a = std.heap.page_allocator;

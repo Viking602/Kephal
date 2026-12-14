@@ -329,6 +329,11 @@ test "bound Tern, GitHub issue and media permission controls enqueue the daemon 
     d.prefs.value.LastRuntime = "claude";
     d.studio.tern.on_launch.?(d.studio.action_context, .{ .agent_kind = "pi", .initial_prompt = "Review the change", .parent_id = "pane", .extra_args = "" });
     _ = try expectRequest(&d, "tern.spawn", .{ .project_id = "p", .agent_kind = "pi", .initial_prompt = "Review the change" });
+    // The Tern DAG preview buttons send Go tern.send: text, or a named key.
+    try actions.studioAction(&d, .{ .tern_send = .{ .pane_id = "vpty-3", .kind = "keys", .value = "ctrl+c" } });
+    _ = try expectRequest(&d, "tern.send", .{ .block_id = "vpty-3", .kind = "keys", .value = "ctrl+c" });
+    try actions.studioAction(&d, .{ .tern_send = .{ .pane_id = "vpty-3", .value = "y\n" } });
+    _ = try expectRequest(&d, "tern.send", .{ .block_id = "vpty-3", .kind = "text", .value = "y\n" });
     d.pane.git.hub_state = .closed;
     d.pane.git.selected_item = .{ .kind = .issues, .number = 73 };
     try d.pane.git.hub_search.setText("regression");
@@ -341,6 +346,60 @@ test "bound Tern, GitHub issue and media permission controls enqueue the daemon 
     _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 203, .allow = true, .persist = true });
     d.pane.sink.emit(.{ .browser_permission_reply = .{ .tab_id = 7, .request_id = 204, .allow = true } });
     _ = try expectRequest(&d, "browser.permission", .{ .tab_id = 7, .id = 204, .allow = true, .persist = false });
+    d.pane.sink.emit(.{ .browser_context_menu = .{ .tab_id = 7, .menu_id = 31, .action = "dismiss" } });
+    _ = try expectRequest(&d, "browser.context_menu", .{ .tab_id = 7, .id = 31, .action = "dismiss" });
+    // Cancel of a page file chooser answers without paths; the page does not wait.
+    d.pane.sink.emit(.{ .browser_file_picker = .{ .tab_id = 7, .picker_id = 12, .choose = false } });
+    _ = try expectRequest(&d, "browser.file_picker", .{ .tab_id = 7, .id = 12, .paths = &[_][]const u8{} });
+    // A chooser that is gone from the state also gets an empty answer.
+    d.pane.sink.emit(.{ .browser_file_picker = .{ .tab_id = 7, .picker_id = 13, .choose = true } });
+    _ = try expectRequest(&d, "browser.file_picker", .{ .tab_id = 7, .id = 13, .paths = &[_][]const u8{} });
+    d.pane.sink.emit(.{ .browser_site_data = .{ .tab_id = 7, .reset_permissions = true } });
+    _ = try expectRequest(&d, "browser.reset_site_permissions", .{ .tab_id = 7, .origin = "" });
+    const site = try expectRequest(&d, "browser.site_data", .{ .tab_id = 7, .origin = "" });
+    try reply(&d, site, "browser.site_data", "{\"tab_id\":7,\"origin\":\"\"}", "{\"cookie_count\":3,\"permissions\":{\"camera\":true}}");
+    try t.expectEqual(@as(u64, 7), d.pane.browser.site_data_tab);
+    try t.expectEqual(@as(u64, 3), d.pane.browser.site_data.?.cookie_count);
+    try t.expect(d.pane.browser.site_data.?.permissions.?.map.get("camera").?);
+    d.pane.sink.emit(.{ .browser_command = .{ .tab_id = 7, .command = .reopen_tab } });
+    _ = try expectRequest(&d, "browser.reopen_tab", .{ .thread_id = "t" });
+}
+
+test "GitHub list replies keep the gh AuthError for the panel and clear it when gh works" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.bind(null);
+    try d.store.select("p", "t");
+    d.work.workspace_open = true;
+    d.pane.tab = .github;
+    const git = &d.pane.git;
+    git.hub_tab = .pull_requests;
+    git.hub_state = .open;
+    try data.loadPane(&d);
+    const list = try takeRequest(&d, "github.pr.list");
+    defer list.deinit();
+    // gh is not signed in: the daemon replies an empty list and the gh text.
+    try reply(&d, list.ticket, list.method, list.params_json,
+        \\{"RepoSlug":"a/b","GHAvailable":true,"GHAuthenticated":false,"AuthError":"To get started with GitHub CLI, please run:  gh auth login\n","PRs":[]}
+    );
+    try t.expect(git.pr_list_load.status == .ready);
+    try t.expectEqual(@as(usize, 0), git.pull_requests.len);
+    try t.expectEqualStrings("To get started with GitHub CLI, please run:  gh auth login", git.listAuthError(.pull_requests));
+    try t.expectEqualStrings("", git.listAuthError(.issues));
+
+    // The next reply with a list (current-branch PR first) clears the text.
+    git.pr_list_load = .{};
+    try data.loadPane(&d);
+    const again = try takeRequest(&d, "github.pr.list");
+    defer again.deinit();
+    try reply(&d, again.ticket, again.method, again.params_json,
+        \\{"GHAuthenticated":true,"PRs":[{"Number":4,"Title":"Mine","IsCurrentBranch":true},{"Number":9,"Title":"Other"}]}
+    );
+    try t.expectEqualStrings("", git.listAuthError(.pull_requests));
+    try t.expectEqual(@as(usize, 2), git.pull_requests.len);
+    try t.expect(git.pull_requests[0].is_current_branch and !git.pull_requests[1].is_current_branch);
 }
 
 test "GitHub only requests the active list, keeps its preview on failure and accepts the latest retry" {
@@ -1177,6 +1236,7 @@ test "desktop routes CLI and GUI terminal attach, stream, input, resize and rest
     try reply(&d, first, "tern.pty.attach", "{}", "{\"Protocol\":1}");
     try t.expect(d.terminal_ready and !d.catalog.pending_terminal);
     try expectStream(&d, "tern.pty.stream", .{ .block_id = "vpty-2", .attachment = owner, .after = @as(i64, 0) });
+    _ = try expectRequest(&d, "tern.pty.layout", .{ .block_id = "vpty-2", .attachment = owner });
     _ = try expectRequest(&d, "tern.pty.resize", .{ .block_id = "vpty-2", .attachment = owner, .pane = @as(i32, 0), .size = initial });
     d.terminal_pane = 7;
     try actions.workspaceAction(&d, .{ .terminal_input = "\x00\xff" });
@@ -1209,6 +1269,7 @@ test "desktop routes CLI and GUI terminal attach, stream, input, resize and rest
     try t.expect(!d.terminal_ready and d.catalog.pending_terminal and !d.terminal_is_cli);
     try reply(&d, gui, "terminal.attach", "{}", "{\"Protocol\":1}");
     try expectStream(&d, "terminal.stream", .{ .ThreadID = "gui", .Attachment = owner, .after = @as(i64, 0) });
+    _ = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "gui", .Attachment = owner });
     _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "gui", .Attachment = owner, .pane = @as(i32, 0), .size = initial });
     try actions.workspaceAction(&d, .{ .terminal_input = "hi" });
     _ = try expectRequest(&d, "terminal.input", .{ .ThreadID = "gui", .Attachment = owner, .pane = @as(i32, 0), .input = "aGk=" });
@@ -1977,6 +2038,7 @@ test "terminal can open in CLI mode and Workspace panel even with zero projects"
     try t.expect(d.pane.terminal.host_label.len > 0);
     try reply(&d, attach, "terminal.attach", "{}", "{\"Protocol\":1}");
     try expectStream(&d, "terminal.stream", .{ .ThreadID = "__global__", .Attachment = owner, .after = @as(i64, 0) });
+    _ = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "__global__", .Attachment = owner });
     _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 0), .size = initial });
     try actions.workspaceAction(&d, .{ .terminal_input = "ls\r" });
     _ = try expectRequest(&d, "terminal.input", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 0), .input = "bHMN" });
@@ -1984,6 +2046,110 @@ test "terminal can open in CLI mode and Workspace panel even with zero projects"
     const stop = try expectRequest(&d, "terminal.stop", .{ .ThreadID = "__global__", .Attachment = owner });
     try reply(&d, stop, "terminal.stop", "{\"ThreadID\":\"__global__\"}", "true");
     _ = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "__global__", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
+}
+
+fn paneUpdate(d: *D, ps: ?*data.PaneStream, result_json: []const u8) !void {
+    const json = try std.fmt.allocPrint(t.allocator, "{{\"version\":1,\"request_id\":\"mock\",\"result\":{s}}}", .{result_json});
+    defer t.allocator.free(json);
+    const result = try root.app.ipc_client.framing.decodeResponse(t.allocator, json, "mock");
+    defer result.deinit();
+    if (ps) |stream| try data.applyPaneUpdate(d, stream, result) else _ = try data.applyTerminalUpdate(d, result);
+}
+
+fn expectPaneStream(d: *D, pane: i32, params: anytype) !void {
+    const ps = for (d.terminal_pane_streams.items) |*ps| {
+        if (ps.pane == pane) break ps;
+    } else return error.MissingStream;
+    ps.worker.flushPending();
+    const req = ps.worker.take() orelse return error.MissingStream;
+    defer req.deinit();
+    try t.expectEqualStrings("terminal.stream", req.method);
+    try t.expect(req.streaming);
+    const expected = try std.json.Stringify.valueAlloc(t.allocator, params, .{});
+    defer t.allocator.free(expected);
+    try t.expectEqualStrings(expected, req.params_json);
+}
+
+test "split terminal panes follow the layout state with one stream and one VT per pane" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try reply(&d, 1, "snapshot", "{}", "{\"Projects\":[]}");
+    data.openTerminalLibrary(&d) catch |err| return if (err == error.LibraryNotFound) error.SkipZigTest else err;
+    const owner = d.attachment[0..];
+    const initial = .{ .Cols = @as(u16, 80), .Rows = @as(u16, 24) };
+    const key = "{\"ThreadID\":\"__global__\"}";
+    d.work.surface = .desktop;
+    d.work.workspace_open = true;
+    d.pane.tab = .terminal;
+    try data.loadPane(&d);
+    const attach = try expectRequest(&d, "terminal.attach", .{ .ThreadID = "__global__", .Attachment = owner, .protocol = @as(u8, 1), .Reopen = true, .size = initial });
+    try reply(&d, attach, "terminal.attach", "{}", "{\"Protocol\":1}");
+    try expectStream(&d, "terminal.stream", .{ .ThreadID = "__global__", .Attachment = owner, .after = @as(i64, 0) });
+    const first_layout = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "__global__", .Attachment = owner });
+    _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 0), .size = initial });
+
+    // The root stream names its pane. A newer layout_rev asks for the layout once.
+    try paneUpdate(&d, null, "{\"raw\":\"cm9vdA==\",\"seq\":1,\"pane\":1,\"active\":1,\"layout_rev\":1}");
+    try t.expectEqual(@as(i32, 1), d.pane.terminal.root_pane);
+    _ = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "__global__", .Attachment = owner });
+    try paneUpdate(&d, null, "{\"seq\":2,\"pane\":1,\"active\":1,\"layout_rev\":1}");
+    try t.expect(d.worker.?.take() == null);
+
+    // A split layout opens one stream for the new pane and makes it active.
+    const split =
+        \\{"layout":{"split":1,"ratio":0.5,"a":{"pane":1},"b":{"pane":2}},"active":2,"layout_rev":1,
+        \\"panes":[{"id":1,"title":"zsh","cwd":"/repo","location":"","ended":false,"exit_code":0},
+        \\{"id":2,"title":"","cwd":"/repo","location":"","ended":false,"exit_code":0}]}
+    ;
+    try reply(&d, first_layout, "terminal.layout", key, split);
+    try t.expectEqual(@as(usize, 2), d.pane.terminal.paneCount());
+    try t.expectEqual(@as(i32, 2), d.terminal_pane);
+    try t.expectEqual(@as(usize, 1), d.terminal_pane_streams.items.len);
+    try expectPaneStream(&d, 2, .{ .ThreadID = "__global__", .Attachment = owner, .after = @as(i64, 0), .pane = @as(i32, 2) });
+    const second = d.pane.terminal.paneView(2).?;
+    try t.expect(second != &d.pane.terminal and second.terminal != null);
+
+    // Keyboard input and resize follow the pane; each pane stream feeds its own VT.
+    try actions.workspaceAction(&d, .{ .terminal_input = "ls\r" });
+    _ = try expectRequest(&d, "terminal.input", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 2), .input = "bHMN" });
+    try actions.workspaceAction(&d, .{ .terminal_resize = .{ .cols = 40, .rows = 24, .pane = 1 } });
+    _ = try expectRequest(&d, "terminal.resize", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 1), .size = .{ .Cols = @as(u16, 40), .Rows = @as(u16, 24) } });
+    try paneUpdate(&d, &d.terminal_pane_streams.items[0], "{\"raw\":\"cGFuZTI=\",\"seq\":1,\"pane\":2,\"active\":2,\"layout_rev\":1}");
+    var grid = try second.terminal.?.snapshotGrid(t.allocator);
+    defer grid.deinit();
+    try t.expectEqual(@as(u32, 'p'), grid.at(0, 0).?.codepoint);
+    var root_grid = try d.pane.terminal.terminal.?.snapshotGrid(t.allocator);
+    defer root_grid.deinit();
+    try t.expectEqual(@as(u32, 'r'), root_grid.at(0, 0).?.codepoint);
+
+    // Focus and divider ratio requests carry the contract fields.
+    try actions.workspaceAction(&d, .{ .terminal_focus_pane = "1" });
+    try t.expectEqual(@as(i32, 1), d.terminal_pane);
+    _ = try expectRequest(&d, "terminal.focus", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 1) });
+    try actions.workspaceAction(&d, .{ .terminal_split_ratio = .{ .split = 1, .ratio = 0.3 } });
+    _ = try expectRequest(&d, "terminal.ratio", .{ .ThreadID = "__global__", .Attachment = owner, .split = @as(i32, 1), .ratio = @as(f32, 0.3) });
+
+    // An exited pane stays with its screen and an exit mark (Amendment 1).
+    try paneUpdate(&d, &d.terminal_pane_streams.items[0], "{\"seq\":2,\"pane\":2,\"ended\":true,\"layout_rev\":1}");
+    try t.expect(d.terminal_ready and d.pane.terminal.paneView(2) != null);
+    try t.expect(d.pane.terminal.paneMeta(2).?.ended);
+    const after_exit = try expectRequest(&d, "terminal.layout", .{ .ThreadID = "__global__", .Attachment = owner });
+
+    // A reply for another terminal is ignored; closePane drops the pane, its stream and the split tree.
+    try reply(&d, after_exit, "terminal.layout", "{\"ThreadID\":\"other\"}", "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":9,\"panes\":[{\"id\":1}]}");
+    try t.expectEqual(@as(usize, 2), d.pane.terminal.paneCount());
+    try actions.workspaceAction(&d, .{ .terminal_close_pane = "2" });
+    const close = try expectRequest(&d, "terminal.closePane", .{ .ThreadID = "__global__", .Attachment = owner, .pane = @as(i32, 2) });
+    try reply(&d, close, "terminal.closePane", key, "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":3,\"panes\":[{\"id\":1}]}");
+    try t.expect(!d.pane.terminal.hasLayout());
+    try t.expectEqual(@as(usize, 0), d.terminal_pane_streams.items.len);
+    try t.expectEqual(@as(i32, 1), d.terminal_pane);
+
+    // The last pane ending ends the terminal as before.
+    try paneUpdate(&d, null, "{\"seq\":3,\"pane\":1,\"ended\":true,\"layout_rev\":3}");
+    try t.expect(!d.terminal_ready and d.pane.terminal.terminal == null);
 }
 
 test "slot arenas commit before follow-up RPCs or browser surface open so failures never cause UAF" {
@@ -2490,6 +2656,37 @@ test "branch from here forks through the message and opens the branch without se
     }
 }
 
+test "a failed github RPC shows the daemon error detail next to the error name" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+
+    // A daemon with error details: the notice shows the name and the first gh stderr line.
+    const with_detail = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"operation_failed","message":"GhCommandFailed","detail":"HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls)"}}
+    , "mock");
+    defer with_detail.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = 1, .method = "github.pr.comment", .params_json = "{}", .outcome = .{ .rpc = with_detail } });
+    try t.expectEqualStrings("GhCommandFailed: HTTP 404: Not Found (https://api.github.com/repos/o/r/pulls)", d.toast[0..d.toast_len]);
+
+    // An older daemon sends no detail: the notice stays the error name.
+    const without = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"mock","error":{"code":"operation_failed","message":"GhNotAuthenticated"}}
+    , "mock");
+    defer without.deinit();
+    data.completion(&d, &.{ .allocator = t.allocator, .ticket = 2, .method = "github.pr.comment", .params_json = "{}", .outcome = .{ .rpc = without } });
+    try t.expectEqualStrings("GhNotAuthenticated", d.toast[0..d.toast_len]);
+
+    // A long detail is cut at a UTF-8 boundary inside the notice buffer.
+    var small: [12]u8 = undefined;
+    const e: root.app.ipc_client.framing.RpcError = .{ .code = "x", .message = "Gh", .detail = "  \u{4e2d}\u{6587}\u{6587}\u{6587}\n" };
+    const cut = e.noticeText(&small);
+    try t.expect(std.unicode.utf8ValidateSlice(cut));
+    try t.expectEqualStrings("Gh: \u{4e2d}\u{6587}", cut);
+}
+
 test "sandbox.config.get survives scope changes, surfaces errors instead of hanging, and parses Windows backends" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -2526,6 +2723,144 @@ test "sandbox.config.get survives scope changes, surfaces errors instead of hang
     try t.expect(d.modal.data.sandbox_backends[2].available);
     try t.expectEqualStrings("", d.modal.data.sandbox_status);
     try t.expectEqualStrings("No sandbox: processes run on the host with your full user rights.", d.modal.data.sandbox_policy_preview);
+}
+
+
+test "DAG studio reloads keep the selected workflow" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    d.work.mode = .dag;
+    try reply(&d, 1, "dag.studio.get", "{\"template_id\":\"w2\"}",
+        \\{"workflow":{"id":"w2","name":"Second","nodes":[{"id":"a"},{"id":"b"}],"edges":[]},"workflows":[{"id":"w1","name":"First"},{"id":"w2","name":"Second"}],"nodes":[]}
+    );
+    try t.expectEqualStrings("w2", d.studio.dag.workflow.id);
+    // A reload of the same workflow keeps the selected node.
+    const dag_canvas = root.studio.dag_canvas;
+    d.studio.dag.selected = dag_canvas.nodeId("b");
+    try reply(&d, 4, "dag.studio.get", "{\"template_id\":\"w2\"}",
+        \\{"workflow":{"id":"w2","name":"Second","nodes":[{"id":"a"},{"id":"b"}],"edges":[]},"workflows":[],"nodes":[]}
+    );
+    try t.expectEqual(dag_canvas.nodeId("b"), d.studio.dag.selected.?);
+    // A run method reloads the run list only; the canvas keeps its workflow.
+    try reply(&d, 2, "dag.run.cancel", "{\"run_id\":\"r1\"}", "{}");
+    _ = try expectRequest(&d, "dag.run.list", .{ .project_id = d.store.active_project, .limit = @as(i64, 20) });
+    try expectNoRequest(&d, &.{"dag.studio.get"});
+    // Other dag.* replies reload the studio for the selected workflow, not the first one.
+    try reply(&d, 3, "dag.node.save", "{}", "{}");
+    _ = try expectRequest(&d, "dag.studio.get", .{ .template_id = "w2" });
+    var runs = try takeRequest(&d, "dag.run.list");
+    runs.deinit();
+    // A studio reload from an event also asks for the selected workflow.
+    try data.loadStudio(&d);
+    _ = try expectRequest(&d, "dag.studio.get", .{ .template_id = "w2" });
+}
+
+
+test "a DAG run snapshot with a possible timeout shows the hint" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    d.work.mode = .dag;
+    try reply(&d, 1, "dag.run.get", "{\"run_id\":\"r1\"}",
+        \\{"attention":{"kind":"possible_timeout","node_id":"a","attempt":1,"elapsed_sec":1805,"soft_timeout_sec":1800,"hint":"Agent node a has run 30 min"},"run":{"id":"r1","state":"running","summary":""},"nodes":[{"node_id":"a","state":"running","last_summary":"","attention":{"kind":"possible_timeout"}}],"attempts":[]}
+    );
+    try t.expectEqualStrings("Agent node a has run 30 min", d.studio.dag.run_summary);
+    try t.expectEqualStrings("Agent node a has run 30 min", d.studio.dag.runs[0].output);
+}
+
+test "a DAG soft timeout confirm sends dag.node.confirm_timeout and the run list keeps every notice" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    d.work.mode = .dag;
+    // The user confirms on the older run r1, not the newest one.
+    try actions.studioAction(&d, .{ .dag_confirm_timeout = .{ .target = .{ .run_id = "r1", .node_id = "a" }, .cancel = false } });
+    const ticket = try expectRequest(&d, "dag.node.confirm_timeout", .{ .run_id = "r1", .node_id = "a", .action = "continue" });
+    try actions.studioAction(&d, .{ .dag_confirm_timeout = .{ .target = .{ .run_id = "r1", .node_id = "a" }, .cancel = true } });
+    _ = try expectRequest(&d, "dag.node.confirm_timeout", .{ .run_id = "r1", .node_id = "a", .action = "cancel" });
+    d.studio.dag.run_id = try d.own("r1");
+    try reply(&d, ticket, "dag.node.confirm_timeout", "{\"run_id\":\"r1\",\"node_id\":\"a\",\"action\":\"continue\"}",
+        \\{"run":{"id":"r1","state":"running"},"nodes":[],"attempts":[]}
+    );
+    const list = try expectRequest(&d, "dag.run.list", .{ .project_id = d.store.active_project, .limit = @as(i64, 20) });
+    // The list keeps the selected run r1 and reads the attention of every row.
+    try reply(&d, list, "dag.run.list", "{}",
+        \\{"runs":[{"id":"r2","state":"running","summary":"newest","attention":{"kind":"possible_timeout","node_id":"b","attempt":1,"elapsed_sec":1900,"soft_timeout_sec":1800}},{"id":"r1","state":"running","summary":"older"}]}
+    );
+    try t.expectEqualStrings("r1", d.studio.dag.run_id);
+    try t.expectEqualStrings("older", d.studio.dag.run_summary);
+    _ = try expectRequest(&d, "dag.run.get", .{ .run_id = "r1" });
+    const att = d.studio.dag.attentionFor("r2") orelse return error.MissingAttention;
+    try t.expectEqualStrings("b", att.node_id);
+    try t.expectEqual(@as(i64, 1900), att.elapsed_sec);
+    try t.expect(d.studio.dag.attentionFor("r1") == null);
+}
+
+test "a DAG node cancelled after a possible timeout shows as cancelled" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    d.store.connected = true;
+    d.work.mode = .dag;
+    try reply(&d, 1, "dag.run.get", "{\"run_id\":\"r1\"}",
+        \\{"run":{"id":"r1","state":"cancelled","summary":""},"nodes":[{"node_id":"a","state":"cancelled","last_summary":"","attention":{"kind":"timeout_cancelled"}},{"node_id":"b","state":"cancelled","last_summary":""},{"node_id":"c","state":"done","last_summary":""}],"attempts":[]}
+    );
+    try t.expect(d.studio.dag.runs[0].status == .cancelled);
+    try t.expect(d.studio.dag.runs[1].status == .cancelled);
+    try t.expect(d.studio.dag.runs[2].status == .succeeded);
+    try t.expect(!d.studio.dag.run_active);
+}
+
+test "slash catalog, visible browser tab and app language reach the daemon (Go commandsFor, syncBrowserVisibility, sync_language)" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try queuedDesktop(tmp.dir);
+    defer d.deinit();
+    try d.store.select("p", "t");
+    d.store.connected = true;
+    // runtime.commands: one request per key; the reply feeds the composer.
+    try actions.workAction(&d, .{ .load_runtime_commands = "claude" });
+    try actions.workAction(&d, .{ .load_runtime_commands = "claude" });
+    const params = "{\"Runtime\":\"claude\",\"Worktree\":\"\",\"ProjectPath\":\"\"}";
+    const rc = try expectRequest(&d, "runtime.commands", .{ .Runtime = "claude", .Worktree = "", .ProjectPath = "" });
+    try reply(&d, rc, "runtime.commands", params, "[{\"name\":\"deploy\",\"kind\":\"skill\",\"scope\":\"plugin\",\"path\":\"/p/SKILL.md\"}]");
+    data.project(&d);
+    try t.expectEqualStrings("claude", d.work.runtime_commands_runtime);
+    try t.expectEqual(@as(usize, 1), d.work.runtime_commands.len);
+    try t.expectEqualStrings("deploy", d.work.runtime_commands[0].name);
+    // A loaded key sends nothing more.
+    try actions.workAction(&d, .{ .load_runtime_commands = "claude" });
+    d.worker.?.flushPending();
+    try t.expect(d.worker.?.take() == null);
+
+    // browser.visible: the shown tab, then none when the pane hides.
+    var rec: @import("rich").browser_shm.BrowserTabRecord = .{ .snapshot = .{ .tab_id = 5, .url = "https://a.example/" } };
+    d.pane.browser.tabs = (&rec)[0..1];
+    d.pane.browser.active_tab = 5;
+    d.work.workspace_open = true;
+    d.pane.tab = .browser;
+    data.project(&d);
+    _ = try expectRequest(&d, "browser.visible", .{ .tab_ids = &[_]u64{5} });
+    data.project(&d);
+    d.pane.tab = .files;
+    data.project(&d);
+    _ = try expectRequest(&d, "browser.visible", .{ .tab_ids = &[_]u64{} });
+
+    // A new app language goes to the running engine.
+    d.pane.browser.language = .zh_CN;
+    data.project(&d);
+    _ = try expectRequest(&d, "browser.sync_language", .{ .language = "zh-CN" });
+    data.project(&d);
+    d.worker.?.flushPending();
+    try t.expect(d.worker.?.take() == null);
 }
 
 test "Issue #27: Settings refresh_usage tracks loading across quotas+probe and reports success or failure" {

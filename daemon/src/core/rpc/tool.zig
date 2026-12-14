@@ -24,12 +24,52 @@ pub const methods = [_]rpc.Method{
     .{ .method = "tool.artifact_publish", .handle = artifactPublish },
     .{ .method = "tool.artifact_read", .handle = artifactRead },
     .{ .method = "tool.ask_user", .handle = askUser, .blocking = true },
+    .{ .method = "tool.ask_user_cancel", .handle = askUserCancel },
     .{ .method = "tool.subagent_start", .handle = subagentStart, .blocking = true },
     .{ .method = "tool.subagent_wait", .handle = subagentWait, .blocking = true },
     .{ .method = "tool.subagent_status", .handle = subagentStatus },
     .{ .method = "tool.subagent_followup", .handle = subagentFollowup },
     .{ .method = "tool.subagent_cancel", .handle = subagentCancel },
+    .{ .method = "tool.dag_node_result", .handle = dagNodeResult },
+    .{ .method = "tool.dag_node_context", .handle = dagNodeContext },
 };
+
+/// MCP bridge (Go toolRPC "tool.dag_node_context"): whether the calling thread runs a
+/// DAG node attempt. The bridge uses it to show dag_node_result and to hide ask_user
+/// and the subagent tools unless the node allows them.
+fn dagNodeContext(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct { ThreadID: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try requireThread(p.value.ThreadID);
+    return ctx.subs.dag.nodeToolContextJsonAlloc(ctx.a, p.value.ThreadID);
+}
+
+/// MCP tool dag_node_result (Go toolRPC "tool.dag_node_result"): the agent of a
+/// DAG node reports its selected output port(s), a summary and artifact paths.
+/// The engine binds the report to the node attempt that runs in the calling thread.
+fn dagNodeResult(ctx: *const rpc.Ctx) ![]u8 {
+    const P = struct {
+        ThreadID: []const u8 = "",
+        Ports: ?[]const []const u8 = null,
+        ports: ?[]const []const u8 = null,
+        Text: []const u8 = "",
+        summary: []const u8 = "",
+        Artifacts: ?[]const []const u8 = null,
+        artifacts: ?[]const []const u8 = null,
+    };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try requireThread(p.value.ThreadID);
+    const v = p.value;
+    return ctx.subs.dag.reportNodeResult(
+        ctx.a,
+        v.ThreadID,
+        v.Ports orelse v.ports orelse &.{},
+        if (v.Text.len > 0) v.Text else v.summary,
+        v.Artifacts orelse v.artifacts orelse &.{},
+    );
+}
 
 /// Upper limit of a blocking wait. The bridge gives these tools a longer IPC
 /// timeout than this (mcp/bridge.zig), so the daemon answers first.
@@ -409,11 +449,13 @@ fn askSummaryAlloc(a: Allocator, questions: ?std.json.Value) ![]u8 {
 /// Show structured questions to the person as a card and wait for the answer.
 /// Result Status: "answered" (Answers maps question ID to the chosen values),
 /// "declined", "expired" (no answer before the timeout) or "cancelled" (the
-/// calling run ended).
+/// calling run ended, or the MCP client cancelled the request through
+/// tool.ask_user_cancel). `AskID` is optional: the MCP bridge sets it, so it
+/// can name the question in tool.ask_user_cancel while this call waits.
 fn askUser(ctx: *const rpc.Ctx) ![]u8 {
     const a = ctx.a;
     const d = ctx.daemon;
-    const P = struct { ThreadID: []const u8 = "", questions: ?std.json.Value = null, timeout_seconds: ?i64 = null };
+    const P = struct { ThreadID: []const u8 = "", AskID: []const u8 = "", questions: ?std.json.Value = null, timeout_seconds: ?i64 = null };
     const p = try ctx.parse(P);
     defer p.deinit();
     try requireThread(p.value.ThreadID);
@@ -421,7 +463,8 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
     defer a.free(summary);
     const wait_s = clampWait(p.value.timeout_seconds, max_wait_seconds);
 
-    const id = randomHex(16);
+    var id = randomHex(16);
+    if (isAskId(p.value.AskID)) @memcpy(&id, p.value.AskID);
     var run_id_buf: [64]u8 = undefined;
     var expires_buf: [32]u8 = undefined;
     const row: AskRow = blk: {
@@ -480,6 +523,8 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
         if (std.mem.startsWith(u8, dec, "answer:")) {
             status = "answered";
             answers = dec["answer:".len..];
+        } else if (std.mem.eql(u8, dec, ask_cancel_decision)) {
+            status = "cancelled";
         } else {
             status = "declined";
         }
@@ -508,6 +553,47 @@ fn askUser(ctx: *const rpc.Ctx) ![]u8 {
     if (answers_ok) try rb.fieldRaw(a, &f, "Answers", answers) else try rb.fieldString(a, &f, "Answers", answers);
     try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
+}
+
+/// The AskHub decision that tool.ask_user_cancel stores. The waiting
+/// tool.ask_user call then ends with Status "cancelled".
+const ask_cancel_decision = "cancel";
+
+/// True for an ask ID in the tool.ask_user format: 32 lowercase hex digits.
+fn isAskId(s: []const u8) bool {
+    if (s.len != 32) return false;
+    for (s) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// Cancel a waiting ask_user question of the calling session (Go
+/// toolAskUserCancel). The MCP bridge calls it when the MCP client sends
+/// notifications/cancelled for the tools/call that waits. Params: ThreadID,
+/// ID (the AskID of tool.ask_user). The waiting call ends with Status
+/// "cancelled". An unknown, answered or foreign question is not an error:
+/// the reply is {"ok":true}, as in Go.
+fn askUserCancel(ctx: *const rpc.Ctx) ![]u8 {
+    const a = ctx.a;
+    const P = struct { ThreadID: []const u8 = "", ID: []const u8 = "" };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try requireThread(p.value.ThreadID);
+    const id = std.mem.trim(u8, p.value.ID, " \t\r\n");
+    if (isAskId(id)) {
+        // Only a pending question of the calling session (Go: entry.runID == r.ID).
+        const row = try firstRow(a, try store(ctx).queryRawJsonArray(
+            \\SELECT data FROM approvals WHERE id=? AND state='pending'
+            \\AND json_extract(CAST(data AS TEXT),'$.ThreadID')=?
+        , &.{ id, p.value.ThreadID }));
+        if (row) |r| {
+            r.deinit();
+            _ = try ctx.subs.collab.asks.resolve(ctx.daemon.allocator, id, ask_cancel_decision);
+        }
+    }
+    return a.dupe(u8, "{\"ok\":true}");
 }
 
 /// Called by approval.decide (router.zig, actor_mu held). Returns the reply when
@@ -539,7 +625,8 @@ fn coreCallLocked(d: *Daemon, a: Allocator, method: []const u8, params: []const 
 
 /// Text that the child run wrote: its assistant timeline entries in order, tail kept.
 fn runOutputAlloc(a: Allocator, st: *Store, run_id: []const u8) ![]u8 {
-    const rows = try st.queryRawJsonArray("SELECT data FROM timeline WHERE run_id=? ORDER BY seq ASC", &.{run_id});
+    // Storage maintenance can move the rows of a settled run to chunks or an archive.
+    const rows = try @import("../../store/maintenance.zig").runEntriesJsonAlloc(a, st, run_id);
     defer a.free(rows);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, rows, .{});
     defer parsed.deinit();

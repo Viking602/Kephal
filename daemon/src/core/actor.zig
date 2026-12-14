@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const shared = @import("shared");
 const Store = @import("../store/db.zig").Store;
 const PtyManager = @import("../pty/pty.zig").PtyManager;
+const pty_mod = @import("../pty/pty.zig");
 const workspace = @import("../workspace/workspace.zig");
 const workspace_dirs = @import("workspace_dirs.zig");
 const executor = @import("../runtime/executor.zig");
@@ -13,9 +14,11 @@ const session_context = @import("../runtime/session_context.zig");
 const rt_core = @import("../runtime/core.zig");
 const codex_rt = @import("../runtime/codex.zig");
 const pi_rt = @import("../runtime/pi.zig");
+const dim_steer = @import("../runtime/dim_steer.zig");
 const thread_lock = @import("../runtime/thread_lock.zig");
 const title_gen = @import("../runtime/title.zig");
 const discover = @import("../runtime/discover.zig");
+const rt_preview = @import("../runtime/preview.zig");
 const version_check = @import("../runtime/version.zig");
 const auth_probe = @import("../runtime/auth.zig");
 const installer = @import("../runtime/install.zig");
@@ -25,8 +28,9 @@ const cua = @import("../cua/cua.zig");
 const providers_mod = @import("../providers/providers.zig");
 const updater_mod = @import("../updater/updater.zig");
 const relay_mod = @import("../relay/relay.zig");
-const github_mod = @import("../github/github.zig");
+const err_detail = @import("rpc/err_detail.zig");
 const app_proxy = @import("../net/proxy.zig");
+const task_life = @import("task_life.zig");
 const Allocator = std.mem.Allocator;
 
 pub const TitleGenHookFn = *const fn (ctx: ?*anyopaque, a: Allocator, runtime: []const u8, model: []const u8, prompt: []const u8) anyerror![]u8;
@@ -47,7 +51,10 @@ pub const ThreadLease = struct {
     }
 };
 
-pub const SteerKind = enum { codex, agy, pi };
+pub const SteerKind = enum { codex, agy, pi, dim };
+
+/// Placeholder stdin for DimAgent controls; the .dim paths never use it.
+var dim_no_stdin: std.Io.File = undefined;
 
 pub const LiveControl = struct {
     kind: SteerKind = .codex,
@@ -60,6 +67,8 @@ pub const LiveControl = struct {
     next_rpc_id: i64 = 100,
     agy_in_flight: ?*std.atomic.Value(i32) = null,
     steer_split: ?*std.atomic.Value(bool) = null,
+    /// DimAgent: the turn's steering inbox (the turn owns the RPC connection).
+    dim_inbox: ?*dim_steer.Inbox = null,
 
     pub fn deinit(self: *LiveControl, a: Allocator) void {
         a.free(self.thread_id);
@@ -268,7 +277,7 @@ pub const Daemon = struct {
         return rb.buf.toOwnedSlice(a);
     }
 
-    fn saveProbeMapJson(a: Allocator, dir: []const u8, probe_map_json: []const u8) void {
+    pub fn saveProbeMapJson(a: Allocator, dir: []const u8, probe_map_json: []const u8) void {
         if (dir.len == 0 or std.mem.eql(u8, dir, ":memory:")) return;
         const parsed = std.json.parseFromSlice(std.json.Value, a, probe_map_json, .{}) catch return;
         defer parsed.deinit();
@@ -379,11 +388,16 @@ pub const Daemon = struct {
         defer a.free(codex_auth);
         const proxy_status = app_proxy.statusJsonAlloc(a) catch try a.dupe(u8, "null");
         defer a.free(proxy_status);
+        // Go SettingsState.previews: launch previews for every registered runtime.
+        var ids: [discover.runtime_specs.len][]const u8 = undefined;
+        for (discover.runtime_specs, 0..) |s, i| ids[i] = s.id;
+        const previews = rt_preview.previewsMapJsonAlloc(a, &ids, trimmed, self.probe_json) catch try a.dupe(u8, "{}");
+        defer a.free(previews);
         const body = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
         if (body.len == 0) {
-            return std.fmt.allocPrint(a, "{{\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ codex_auth, proxy_status });
+            return std.fmt.allocPrint(a, "{{\"previews\":{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ previews, codex_auth, proxy_status });
         }
-        return std.fmt.allocPrint(a, "{{{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ body, codex_auth, proxy_status });
+        return std.fmt.allocPrint(a, "{{{s},\"previews\":{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ body, previews, codex_auth, proxy_status });
     }
 
     pub fn deinit(self: *Daemon) void {
@@ -603,6 +617,15 @@ pub const Daemon = struct {
         self.registerLiveControl(.pi, run_id, thread_id, epoch, io, stdin_f, "", null, steer_split);
     }
 
+    /// DimAgent: steering goes to the turn's inbox, not to a child stdin.
+    pub fn registerDimControl(self: *Daemon, run_id: []const u8, thread_id: []const u8, epoch: u64, inbox: *dim_steer.Inbox, steer_split: ?*std.atomic.Value(bool)) void {
+        const g_io = std.Io.Threaded.global_single_threaded.io();
+        self.registerLiveControl(.dim, run_id, thread_id, epoch, g_io, &dim_no_stdin, "", null, steer_split);
+        self.pid_mu.lockUncancelable(g_io);
+        defer self.pid_mu.unlock(g_io);
+        if (self.active_controls.getPtr(run_id)) |ctrl| ctrl.dim_inbox = inbox;
+    }
+
     fn registerLiveControl(
         self: *Daemon,
         kind: SteerKind,
@@ -680,7 +703,7 @@ pub const Daemon = struct {
         return switch (ctrl.kind) {
             .codex => ctrl.codex_thread_id.len > 0 and ctrl.codex_turn_id.len > 0,
             .agy => ctrl.codex_thread_id.len > 0,
-            .pi => true,
+            .pi, .dim => true,
         };
     }
 
@@ -728,6 +751,15 @@ pub const Daemon = struct {
                 rb.endObject(self.allocator) catch return false;
                 if (ctrl.steer_split) |flag| flag.store(true, .release);
                 executor.writeJsonLine(ctrl.io, ctrl.stdin_f, rb.bytes()) catch return false;
+                return true;
+            },
+            .dim => {
+                const box = ctrl.dim_inbox orelse return false;
+                const base_text = if (std.mem.trim(u8, text, " \t\r\n").len == 0 and attachments.len > 0) "Please inspect the attachments." else text;
+                const full = rt_core.appendAttachmentPathsAlloc(self.allocator, base_text, attachments) catch return false;
+                defer self.allocator.free(full);
+                if (!box.push(full)) return false;
+                if (ctrl.steer_split) |flag| flag.store(true, .release);
                 return true;
             },
             .agy => {
@@ -856,6 +888,8 @@ pub const Daemon = struct {
                     executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"clear_queue\"}") catch {};
                     executor.writeJsonLine(ctrl.io, ctrl.stdin_f, "{\"type\":\"abort\"}") catch {};
                 },
+                // The Dim turn loop polls the cancel flag and stops the session itself.
+                .dim => {},
             }
         }
         if (self.active_pids.get(run_id)) |pid| {
@@ -880,6 +914,7 @@ pub const Daemon = struct {
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
         if (!self.releaseThreadLeaseLocked(thread_id, run_id, epoch)) return;
+        task_life.onRunEndedLocked(self, run_id);
         self.drainThreadQueueLocked(thread_id);
     }
 
@@ -1262,10 +1297,24 @@ pub const Daemon = struct {
         const q_input = jsonGetStr(obj, "Input");
         const q_created = jsonGetStr(obj, "CreatedAt");
         if (q_id.len == 0) return;
+        if (std.mem.eql(u8, jsonGetStr(obj, "Kind"), "check")) {
+            // A queued run.check. When it cannot start, the run is failed and
+            // the next queued run starts.
+            task_life.startQueuedCheckLocked(self, thread_id, q_id, q_input, q_created) catch {
+                // Continue with the next queued run only when the failed check
+                // left the queue. This stops a loop on a run that stays queued.
+                const left = (self.store.getRunJsonAlloc(q_id) catch null) orelse return;
+                defer a.free(left);
+                if (std.mem.indexOf(u8, left, "\"State\":\"queued\"") != null) return;
+                self.drainThreadQueueLocked(thread_id);
+            };
+            return;
+        }
         const q_atts: []rt_core.OwnedAttachment = parseAttachmentsFromJsonValueAlloc(a, obj.get("Attachments")) catch &.{};
         defer freeOwnedAttachments(a, q_atts);
         const started_json = self.startRunImmediateLocked(thread_id, q_id, q_input, q_atts, q_created, 1) catch return;
         a.free(started_json);
+        task_life.onRunStartedLocked(self, q_id);
     }
 
     /// Update a thread's bound `ProviderID` & `LastActiveAt` while `actor_mu` is held.
@@ -1279,6 +1328,11 @@ pub const Daemon = struct {
         const arena = parsed.arena.allocator();
         const pid_dup = arena.dupe(u8, provider_id) catch return;
         parsed.value.object.put(arena, "ProviderID", .{ .string = pid_dup }) catch return;
+        // A new native session replaces an evicted one (Go clears these after the run).
+        if (provider_id.len > 0) {
+            _ = parsed.value.object.orderedRemove("NativeEvicted");
+            _ = parsed.value.object.orderedRemove("HandoffSummary");
+        }
         const rt = jsonGetStr(parsed.value.object, "Runtime");
         if (rt.len > 0) {
             var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
@@ -1489,7 +1543,7 @@ pub const Daemon = struct {
                 return .{ .codec = .json, .body = orig_thread_json };
             }
         else if (!std.mem.eql(u8, self.data_dir, ":memory:"))
-            title_gen.runEphemeralTitleTurnAlloc(a, probe_copy, target.runtime, target.model, worktree_copy, built_prompt) catch {
+            title_gen.runEphemeralTitleTurnAlloc(a, probe_copy, target.runtime, target.model, worktree_copy, built_prompt, self.data_dir) catch {
                 return .{ .codec = .json, .body = orig_thread_json };
             }
         else
@@ -1709,8 +1763,6 @@ pub const Daemon = struct {
             "providers.fetch_models",
             "providers.detect_magpie",
             "extensions.skill.read",
-            "extensions.plugin.badges",
-            "extensions.plugin.logs",
             "extensions.pi_market.search",
             "tool.session_messages",
             "shutdown",
@@ -1734,7 +1786,7 @@ pub const Daemon = struct {
     fn admitsWork(method: []const u8) bool {
         const work = [_][]const u8{
             "run.send",            "run.steer",              "run.promote",
-            "tool.subagent_start", "tool.subagent_followup", "tool.ask_user",
+            "run.check",           "tool.subagent_start", "tool.subagent_followup", "tool.ask_user",
             "dag.run.start",       "dag.run.resolve",        "dag.run.resume",
             "tern.spawn",          "tern.reopen",            "tern.relaunch",
             "tern.pty.attach",     "terminal.attach",        "runtime.install",
@@ -1752,7 +1804,7 @@ pub const Daemon = struct {
         return self.allocator.dupe(u8, self.settings_json);
     }
 
-    fn resolveRuntimeExeForAuthAlloc(self: *Daemon, runtime_id: []const u8) ![]u8 {
+    pub fn resolveRuntimeExeForAuthAlloc(self: *Daemon, runtime_id: []const u8) ![]u8 {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         var settings_snap: []u8 = &.{};
@@ -1811,14 +1863,16 @@ pub const Daemon = struct {
     pub fn dispatchRpc(self: *Daemon, method: []const u8, command_id: []const u8, params_json: []const u8, is_v2: bool) !RpcResult {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
+        // A detail of an earlier request on this thread must not reach this reply.
+        err_detail.clear();
         if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         // ── 1. Zero-contention PTY & health hot path (no actor_mu, no SQLite F_FULLFSYNC) ──
         if (std.mem.eql(u8, method, "tern.pty.input")) {
-            const P = struct { block_id: []const u8 = "", input: []const u8 = "" };
+            const P = struct { block_id: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const sess = self.pty.retainCliSession(p.value.block_id) orelse return error.NotFound;
+            const sess = try self.pty.retainPaneChecked(.cli, p.value.block_id, p.value.pane);
             defer sess.release();
             if (p.value.input.len > 0) {
                 const dec = std.base64.standard.Decoder;
@@ -1830,12 +1884,26 @@ pub const Daemon = struct {
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
+        // Go "tern.send" (Tern DAG preview): text, paste or named keys to the
+        // active pane of a Tern block. Another kind sends nothing, as in Go.
+        if (std.mem.eql(u8, method, "tern.send")) {
+            const P = struct { block_id: []const u8 = "", kind: []const u8 = "", value: []const u8 = "" };
+            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
+            defer p.deinit();
+            const sess = try self.pty.retainPaneChecked(.cli, std.mem.trim(u8, p.value.block_id, " \t\r\n"), 0);
+            defer sess.release();
+            if (try pty_mod.sendInputAlloc(a, p.value.kind, p.value.value, sess.bracketedPaste())) |raw| {
+                defer a.free(raw);
+                if (raw.len > 0) try sess.write(raw);
+            }
+            return .{ .codec = .json, .body = try a.dupe(u8, "true") };
+        }
         if (std.mem.eql(u8, method, "terminal.input")) {
-            const P = struct { ThreadID: []const u8 = "", input: []const u8 = "" };
+            const P = struct { ThreadID: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
             const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
-            const sess = self.pty.retainThreadSession(term_id) orelse return error.NotFound;
+            const sess = try self.pty.retainPaneChecked(.thread, term_id, p.value.pane);
             defer sess.release();
             if (p.value.input.len > 0) {
                 const dec = std.base64.standard.Decoder;
@@ -1851,12 +1919,19 @@ pub const Daemon = struct {
             const P = struct {
                 block_id: []const u8 = "",
                 size: struct { Cols: u16 = 80, Rows: u16 = 24 } = .{},
+                pane: u32 = 0,
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            if (self.pty.retainCliSession(p.value.block_id)) |sess| {
+            // Go bounds: columns 1..500, rows 1..200 (contract amendment 1).
+            if (!resizeInBounds(p.value.size.Cols, p.value.size.Rows)) return error.InvalidParams;
+            // An unknown terminal keeps the old reply (true). An unknown pane fails.
+            if (self.pty.retainPaneChecked(.cli, p.value.block_id, p.value.pane)) |sess| {
                 defer sess.release();
                 try sess.resize(p.value.size.Cols, p.value.size.Rows);
+            } else |err| switch (err) {
+                error.NotFound => {},
+                error.PaneNotFound => return error.PaneNotFound,
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
@@ -1864,20 +1939,48 @@ pub const Daemon = struct {
             const P = struct {
                 ThreadID: []const u8 = "",
                 size: struct { Cols: u16 = 80, Rows: u16 = 24 } = .{},
+                pane: u32 = 0,
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
             const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
-            if (self.pty.retainThreadSession(term_id)) |sess| {
+            // Go bounds: columns 1..500, rows 1..200 (contract amendment 1).
+            if (!resizeInBounds(p.value.size.Cols, p.value.size.Rows)) return error.InvalidParams;
+            // An unknown terminal keeps the old reply (true). An unknown pane fails.
+            if (self.pty.retainPaneChecked(.thread, term_id, p.value.pane)) |sess| {
                 defer sess.release();
                 try sess.resize(p.value.size.Cols, p.value.size.Rows);
+            } else |err| switch (err) {
+                error.NotFound => {},
+                error.PaneNotFound => return error.PaneNotFound,
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
-        if (std.mem.eql(u8, method, "tern.pty.split") or std.mem.eql(u8, method, "tern.pty.closePane") or std.mem.eql(u8, method, "tern.pty.focus") or
-            std.mem.eql(u8, method, "terminal.split") or std.mem.eql(u8, method, "terminal.closePane") or std.mem.eql(u8, method, "terminal.focus"))
-        {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":true}") };
+        if (paneMethod(method)) |pm| {
+            // Split panes (docs/terminal-panes.md). Every reply is the layout state.
+            const P = struct {
+                ThreadID: []const u8 = "",
+                block_id: []const u8 = "",
+                pane: u32 = 0,
+                split: u32 = 0,
+                vertical: bool = false,
+                Vertical: bool = false,
+                ratio: ?f64 = null,
+            };
+            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
+            defer p.deinit();
+            const key = switch (pm.kind) {
+                .cli => p.value.block_id,
+                .thread => if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__",
+            };
+            const body = switch (pm.op) {
+                .layout => try self.pty.paneLayoutJsonAlloc(a, pm.kind, key),
+                .split => try self.pty.splitPane(a, pm.kind, key, p.value.pane, p.value.vertical or p.value.Vertical),
+                .close_pane => try self.pty.closePane(a, pm.kind, key, p.value.pane),
+                .focus => try self.pty.focusPane(a, pm.kind, key, p.value.pane),
+                .ratio => try self.pty.setPaneRatio(a, pm.kind, key, p.value.split, p.value.ratio orelse return error.InvalidParams),
+            };
+            return .{ .codec = .json, .body = body };
         }
         if (std.mem.eql(u8, method, "tern.status")) {
             return .{ .codec = .json, .body = try self.pty.statusJsonAlloc(a) };
@@ -1943,6 +2046,9 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "relay.status") or std.mem.eql(u8, method, "relay.client.ping")) {
             return .{ .codec = .json, .body = try self.relay_mgr.statusJsonAlloc(a) };
         }
+        // The remote-host tunnel has its own locks; connect (20 s) and rpc (35 s) must not hold the actor.
+        if (std.mem.eql(u8, method, "relay.client.connect")) return .{ .codec = .json, .body = try self.relay_mgr.clientConnectAlloc(a, params_json) };
+        if (std.mem.eql(u8, method, "relay.client.rpc")) return .{ .codec = .json, .body = try self.relay_mgr.clientRpcAlloc(a, params_json) };
         if (std.mem.eql(u8, method, "runtime.install.status")) {
             return .{ .codec = .json, .body = try self.install_mgr.statusJsonAlloc(a) };
         }
@@ -2016,7 +2122,9 @@ pub const Daemon = struct {
             std.mem.eql(u8, method, "updater.open") or
             std.mem.eql(u8, method, "updater.open_downloaded"))
         {
-            return .{ .codec = .json, .body = try updater_mod.rpcAlloc(a, method, self.version) };
+            const settings_snap = try self.snapshotSettingsJsonAlloc();
+            defer a.free(settings_snap);
+            return .{ .codec = .json, .body = try updater_mod.rpcAlloc(a, method, params_json, .{ .version = self.version, .data_dir = self.data_dir, .self_exe = self.self_exe, .include_prerelease = updater_mod.includePrereleaseFromSettings(a, settings_snap) }) };
         }
         // `thread.generate_title` invokes an external LLM CLI (up to 30s), so it manages
         // its own short lock phases around SQLite reads/writes instead of blocking actor_mu.
@@ -2029,6 +2137,8 @@ pub const Daemon = struct {
             const params = try shared.protocol.parse(P, a, if (params_json.len == 0 or std.mem.eql(u8, params_json, "null")) "{}" else params_json);
             defer params.deinit();
             const only = std.mem.trim(u8, params.value.Runtime, " \t\r\n");
+            // Go probeRuntimes: a forced probe syncs the local Magpie gateway first.
+            if (params.value.Force) _ = @import("rpc/providers.zig").syncOnForcedProbe(self, only);
             return .{ .codec = .json, .body = try self.probeRuntimes(only, params.value.CachedOnly and !params.value.Force, params.value.Force) };
         }
         if (std.mem.eql(u8, method, "tool.list_agents")) {
@@ -2389,33 +2499,6 @@ pub const Daemon = struct {
             defer if (dir) |d| a.free(d);
             return .{ .codec = .json, .body = try workspace.gitCommitDiffJsonAlloc(a, dir orelse "", p.value.Hash, p.value.Path, p.value.OldPath) };
         }
-        if (std.mem.eql(u8, method, "github.prs") or std.mem.eql(u8, method, "github.pr.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const resolved = blk: {
-                self.actor_mu.lockUncancelable(io);
-                defer self.actor_mu.unlock(io);
-                break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
-            };
-            const dir = resolved orelse (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return .{ .codec = .json, .body = try github_mod.listPullRequestsJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit) };
-        }
-        if (std.mem.eql(u8, method, "github.issues") or std.mem.eql(u8, method, "github.issue.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const resolved = blk: {
-                self.actor_mu.lockUncancelable(io);
-                defer self.actor_mu.unlock(io);
-                break :blk try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID);
-            };
-            const dir = resolved orelse (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return .{ .codec = .json, .body = try github_mod.listIssuesJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit) };
-        }
-
         // Blocking agent tools wait for a person or a child run. They lock actor_mu
         // only for short store accesses, so they run before the lock below.
         if (self.blocking_router) |router| {
@@ -3264,6 +3347,7 @@ pub const Daemon = struct {
                         const ev_seq = try self.store.emitEvent("RunFinished", "core", tid, p.value.RunID, 0, null);
                         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
                         self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, updated);
+                        task_life.onRunEndedLocked(self, p.value.RunID);
                         return .{ .codec = .json, .body = updated };
                     }
 
@@ -3296,6 +3380,7 @@ pub const Daemon = struct {
                     const ev_seq = try self.store.emitEvent("RunFinished", "core", tid, p.value.RunID, 1, null);
                     self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
                     self.broadcastDelta(ev_seq, .{ .runs = true }, tid, .run_upsert, updated);
+                    task_life.onRunEndedLocked(self, p.value.RunID);
                     self.drainThreadQueueLocked(tid);
                     return .{ .codec = .json, .body = updated };
                 }
@@ -3583,29 +3668,8 @@ pub const Daemon = struct {
             self.extensions_settings_json = res.settings_json;
             return .{ .codec = .json, .body = res.state_json };
         }
-        if (std.mem.eql(u8, method, "extensions.plugin.delete")) {
-            const res = try ext.deletePluginAlloc(a, self.data_dir, self.extensions_settings_json, null, params_json);
-            if (self.extensions_settings_json) |old| a.free(old);
-            self.extensions_settings_json = res.settings_json;
-            return .{ .codec = .json, .body = res.state_json };
-        }
         if (std.mem.eql(u8, method, "extensions.plugin.reload")) {
             return .{ .codec = .json, .body = try ext.getStateJsonAlloc(a, self.data_dir, self.extensions_settings_json, null, "{\"include_host\":true}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.plugin.badges")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"badges\":[]}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.plugin.logs")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"logs\":[]}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.pi_market.search")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"packages\":[]}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.probe_mcp")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":false,\"server_name\":\"\",\"tools_count\":0,\"latency_ms\":0,\"error\":\"MCP live probe not configured\"}") };
-        }
-        if (std.mem.eql(u8, method, "extensions.test_hook")) {
-            return .{ .codec = .json, .body = try a.dupe(u8, "{\"ok\":false,\"exit_code\":-1,\"stdout\":\"\",\"stderr\":\"\",\"error\":\"Hook dry-run not configured\"}") };
         }
 
         // Computer Automation (cua-driver mutations; read/probe/check_update run unlocked above)
@@ -3676,9 +3740,6 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "relay.client.pair")) {
             return .{ .codec = .json, .body = try self.relay_mgr.clientPairAlloc(a, params_json) };
         }
-        if (std.mem.eql(u8, method, "relay.client.connect")) {
-            return .{ .codec = .json, .body = try self.relay_mgr.clientConnectAlloc(a, params_json) };
-        }
         if (std.mem.eql(u8, method, "relay.client.disconnect")) {
             return .{ .codec = .json, .body = try self.relay_mgr.clientDisconnectAlloc(a) };
         }
@@ -3694,6 +3755,7 @@ pub const Daemon = struct {
             defer a.free(root_dir);
             const new_dig = try workspace.saveFileChecked(a, root_dir, p.value.Path, p.value.Digest, p.value.Text);
             _ = self.store.emitEvent("FileSaved", "core", p.value.ThreadID, "", 0, null) catch {};
+            task_life.staleForThreadLocked(self, p.value.ThreadID);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
@@ -3848,6 +3910,7 @@ pub const Daemon = struct {
 
     /// Start accepting both legacy v1 AND persistent multiplexed v2 connections.
     pub fn serve(self: *Daemon, listener: *shared.transport.Listener) !void {
+        task_life.reconcileOnStartup(self);
         while (!self.stopping.load(.acquire)) {
             var conn = listener.accept() catch {
                 if (self.stopping.load(.acquire)) break;
@@ -3910,11 +3973,35 @@ pub const Daemon = struct {
         std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
     }
 
-    fn rpcErrorCode(err: anyerror) []const u8 {
+/// Go terminal size bounds for resize: columns 1..500, rows 1..200.
+fn resizeInBounds(cols: u16, rows: u16) bool {
+    return cols >= 1 and cols <= 500 and rows >= 1 and rows <= 200;
+}
+
+const PaneOp = enum { layout, split, close_pane, focus, ratio };
+const PaneMethod = struct { kind: PtyManager.TerminalKind, op: PaneOp };
+
+/// Pane RPC methods: `terminal.<name>` (ThreadID) and `tern.pty.<name>` (block_id).
+/// Each name is a literal so the parity scripts list it.
+fn paneMethod(method: []const u8) ?PaneMethod {
+    if (std.mem.eql(u8, method, "terminal.layout")) return .{ .kind = .thread, .op = .layout };
+    if (std.mem.eql(u8, method, "terminal.split")) return .{ .kind = .thread, .op = .split };
+    if (std.mem.eql(u8, method, "terminal.closePane")) return .{ .kind = .thread, .op = .close_pane };
+    if (std.mem.eql(u8, method, "terminal.focus")) return .{ .kind = .thread, .op = .focus };
+    if (std.mem.eql(u8, method, "terminal.ratio")) return .{ .kind = .thread, .op = .ratio };
+    if (std.mem.eql(u8, method, "tern.pty.layout")) return .{ .kind = .cli, .op = .layout };
+    if (std.mem.eql(u8, method, "tern.pty.split")) return .{ .kind = .cli, .op = .split };
+    if (std.mem.eql(u8, method, "tern.pty.closePane")) return .{ .kind = .cli, .op = .close_pane };
+    if (std.mem.eql(u8, method, "tern.pty.focus")) return .{ .kind = .cli, .op = .focus };
+    if (std.mem.eql(u8, method, "tern.pty.ratio")) return .{ .kind = .cli, .op = .ratio };
+    return null;
+}
+
+fn rpcErrorCode(err: anyerror) []const u8 {
         return switch (err) {
             error.Conflict, error.ThreadRunning => "conflict",
             error.InvalidParams => "invalid_params",
-            error.NotFound => "not_found",
+            error.NotFound, error.PaneNotFound => "not_found",
             else => "operation_failed",
         };
     }
@@ -3947,7 +4034,7 @@ pub const Daemon = struct {
                     break :blk std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                         .version = 1,
                         .request_id = req.value.request_id,
-                        .@"error" = .{ .code = rpcErrorCode(err), .message = @errorName(err) },
+                        .@"error" = .{ .code = rpcErrorCode(err), .message = @errorName(err), .detail = err_detail.take() },
                     }, .{}) catch return;
                 };
                 defer a.free(reply_json);
@@ -3980,7 +4067,7 @@ pub const Daemon = struct {
                                 ctx.write_mu.unlock(io);
                                 if (d.stopping.load(.acquire)) wakeAcceptLoop(a, d.data_dir);
                             } else |err| {
-                                const err_body = (shared.frame.V2Error{ .code = rpcErrorCode(err), .message = @errorName(err) }).encodeAlloc(a) catch continue;
+                                const err_body = (shared.frame.V2Error{ .code = rpcErrorCode(err), .message = @errorName(err), .detail = err_detail.take() }).encodeAlloc(a) catch continue;
                                 defer a.free(err_body);
                                 ctx.write_mu.lockUncancelable(io);
                                 ctx.conn.writeV2Frame(a, .{
@@ -4002,7 +4089,7 @@ pub const Daemon = struct {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         const is_cli = std.mem.eql(u8, method, "tern.pty.stream");
-        const P = struct { block_id: []const u8 = "", ThreadID: []const u8 = "", after: i64 = 0 };
+        const P = struct { block_id: []const u8 = "", ThreadID: []const u8 = "", after: i64 = 0, pane: u32 = 0 };
         const parsed = shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}") catch {
             const err_json = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                 .version = 1,
@@ -4016,10 +4103,11 @@ pub const Daemon = struct {
         defer parsed.deinit();
 
         const term_id = if (parsed.value.ThreadID.len > 0) parsed.value.ThreadID else "__global__";
+        // One stream per pane. pane 0 means the first pane that exists (docs/terminal-panes.md).
         const sess = (if (is_cli)
-            self.pty.retainCliSession(parsed.value.block_id)
+            self.pty.retainPane(.cli, parsed.value.block_id, parsed.value.pane, .stream)
         else
-            self.pty.retainThreadSession(term_id)) orelse {
+            self.pty.retainPane(.thread, term_id, parsed.value.pane, .stream)) orelse {
             const err_json = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                 .version = 1,
                 .request_id = request_id,
@@ -4037,15 +4125,25 @@ pub const Daemon = struct {
         var in_replay = false;
         var last_exited = false;
         var last_meta_rev: u64 = 0;
+        var last_ended = false;
+        var last_layout_rev: u64 = 0;
 
         while (!self.stopping.load(.acquire) and !ctx.conn.isPeerClosed()) {
             const wait_ms: u64 = if (in_replay) 0 else if (last_exited) 100 else 150;
-            const delta = sess.readDeltaAlloc(a, cursor, wait_ms) catch break;
+            // The wait also ends on a layout change, so the heartbeat update is prompt.
+            const delta = sess.readDeltaPaneAlloc(a, cursor, wait_ms, last_layout_rev) catch break;
             defer a.free(delta.bytes);
             const meta = sess.probeAndSnapshotMetaAlloc(a, !sent_initial) catch break;
             defer meta.deinit(a);
 
-            if (!sent_initial or delta.bytes.len > 0 or delta.exited != last_exited or meta.meta_rev != last_meta_rev) {
+            const layout_rev = sess.pane_layout_rev.load(.acquire);
+            const active = sess.pane_active.load(.acquire);
+            // A pane that left the layout ends its stream with ended=true.
+            const ended = delta.exited or sess.pane_removed.load(.acquire);
+
+            if (!sent_initial or delta.bytes.len > 0 or delta.exited != last_exited or meta.meta_rev != last_meta_rev or
+                ended != last_ended or layout_rev != last_layout_rev)
+            {
                 seq += 1;
                 const is_replay = delta.reset or in_replay;
                 in_replay = delta.has_more;
@@ -4064,8 +4162,10 @@ pub const Daemon = struct {
                 if (is_replay) rb.fieldBool(a, &f, "replay", true) catch break;
                 if (delta.cols > 0) rb.fieldInt(a, &f, "cols", delta.cols) catch break;
                 if (delta.rows > 0) rb.fieldInt(a, &f, "rows", delta.rows) catch break;
-                rb.fieldBool(a, &f, "ended", delta.exited) catch break;
-                rb.fieldInt(a, &f, "active", 0) catch break;
+                rb.fieldBool(a, &f, "ended", ended) catch break;
+                rb.fieldInt(a, &f, "pane", sess.pane_id) catch break;
+                rb.fieldInt(a, &f, "active", active) catch break;
+                rb.fieldInt(a, &f, "layout_rev", layout_rev) catch break;
                 rb.fieldString(a, &f, "cwd", meta.cwd) catch break;
                 rb.fieldString(a, &f, "title", meta.title) catch break;
                 rb.fieldString(a, &f, "location", meta.location) catch break;
@@ -4083,11 +4183,17 @@ pub const Daemon = struct {
                 cursor = delta.next_cursor;
                 last_exited = delta.exited;
                 last_meta_rev = meta.meta_rev;
+                last_ended = ended;
+                last_layout_rev = layout_rev;
                 sent_initial = true;
             } else if (last_exited) {
                 io.sleep(.fromMilliseconds(100), .awake) catch break;
             }
-            if (sess.closed.load(.acquire)) break;
+            // A pane stream ends after its ended=true update and the full replay
+            // (the pane exited or left the layout, contract amendment 1).
+            if (last_ended and !in_replay) break;
+            // A closed pane that left the layout sends its ended=true update first.
+            if (sess.closed.load(.acquire) and !sess.pane_removed.load(.acquire)) break;
         }
     }
 
@@ -4131,7 +4237,7 @@ test "Daemon Core Actor handles v1 ping + project.open + thread.create + v2 Segm
         defer app_proxy.freeSwitches(a, sw);
         try std.testing.expectEqualStrings("--proxy-server=http://127.0.0.1:7890", sw[0]);
 
-        const px_bad = try d.dispatchRpc("settings.save", "", "{\"proxy\":{\"mode\":\"manual\",\"url\":\"socks5://127.0.0.1:1080\"}}", false);
+        const px_bad = try d.dispatchRpc("settings.save", "", "{\"proxy\":{\"mode\":\"manual\",\"url\":\"socks4://127.0.0.1:1080\"}}", false);
         defer px_bad.deinit(a);
         try std.testing.expect(std.mem.indexOf(u8, px_bad.body, "SOCKS") != null);
         try std.testing.expect(std.mem.indexOf(u8, px_bad.body, "\"browser_restart_required\":true") != null);
@@ -4692,6 +4798,300 @@ test "PTY input/resize and health RPCs bypass actor_mu and skip SQLite command r
     try std.testing.expect((try d.store.lookupCommandReceipt("cmd-ping-no-receipt", &fp_null)) == null);
     try std.testing.expect((try d.store.lookupCommandReceipt("cmd-snap-no-receipt", &fp_empty)) == null);
     try std.testing.expect((try d.store.lookupCommandReceipt("cmd-set-no-receipt", &fp_null)) == null);
+}
+
+/// Helpers for the split-pane tests: dispatchRpc calls and one pane stream over a socket pair.
+const PaneRpcTest = struct {
+    extern "c" fn socketpair(domain: c_int, sock_type: c_int, protocol: c_int, sv: *[2]std.c.fd_t) c_int;
+
+    fn body(d: *Daemon, method: []const u8, params: []const u8) ![]u8 {
+        const res = try d.dispatchRpc(method, "", params, false);
+        defer res.deinit(d.allocator);
+        return d.allocator.dupe(u8, res.body);
+    }
+
+    fn state(d: *Daemon, method: []const u8, params: []const u8) !std.json.Parsed(std.json.Value) {
+        const b = try body(d, method, params);
+        defer d.allocator.free(b);
+        return std.json.parseFromSlice(std.json.Value, d.allocator, b, .{ .allocate = .alloc_always });
+    }
+
+    fn int(v: std.json.Value, key: []const u8) i64 {
+        const x = v.object.get(key) orelse return -1;
+        return if (x == .integer) x.integer else -1;
+    }
+
+    /// The "panes" entry with the ID, or null.
+    fn paneEntry(v: std.json.Value, id: i64) ?std.json.Value {
+        for (v.object.get("panes").?.array.items) |p| if (int(p, "id") == id) return p;
+        return null;
+    }
+
+    fn paneIds(v: std.json.Value, out: []i64) []i64 {
+        var n: usize = 0;
+        for (v.object.get("panes").?.array.items) |p| {
+            out[n] = int(p, "id");
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// Sends text to a pane through terminal.input.
+    fn input(d: *Daemon, tid: []const u8, pane: u32, text: []const u8) !void {
+        const a = d.allocator;
+        const enc = std.base64.standard.Encoder;
+        const b64 = try a.alloc(u8, enc.calcSize(text.len));
+        defer a.free(b64);
+        _ = enc.encode(b64, text);
+        const params = try std.fmt.allocPrint(a, "{{\"ThreadID\":\"{s}\",\"pane\":{d},\"input\":\"{s}\"}}", .{ tid, pane, b64 });
+        defer a.free(params);
+        a.free(try body(d, "terminal.input", params));
+    }
+
+    const Want = struct {
+        text: ?[]const u8 = null,
+        active: ?i64 = null,
+        min_rev: ?i64 = null,
+        ended: bool = false,
+        done: bool = false,
+    };
+
+    /// One terminal.stream connection served by Daemon.serveTerminalStream.
+    const Stream = struct {
+        d: *Daemon,
+        ctx: Daemon.ConnCtx,
+        client: shared.transport.Conn,
+        thread: std.Thread = undefined,
+        done: std.atomic.Value(bool) = .init(false),
+        params: []u8,
+        text: std.ArrayList(u8) = .empty,
+        frames: usize = 0,
+        pane: i64 = -1,
+        active: i64 = -1,
+        rev: i64 = -1,
+        ended: bool = false,
+
+        fn serve(s: *Stream) void {
+            s.d.serveTerminalStream(&s.ctx, "req-stream", "terminal.stream", s.params);
+            s.done.store(true, .release);
+        }
+
+        fn open(d: *Daemon, params: []const u8) !*Stream {
+            const a = d.allocator;
+            var fds: [2]std.c.fd_t = undefined;
+            if (socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+            const s = try a.create(Stream);
+            s.* = .{
+                .d = d,
+                .ctx = .{ .daemon = d, .conn = .{ .inner = fds[0], .is_server = true }, .peer_pid = null },
+                .client = .{ .inner = fds[1] },
+                .params = try a.dupe(u8, params),
+            };
+            s.thread = try std.Thread.spawn(.{}, serve, .{s});
+            return s;
+        }
+
+        /// Closes the client side. The server loop sees the closed peer and returns.
+        fn close(s: *Stream) void {
+            const a = s.d.allocator;
+            s.client.close(a);
+            s.thread.join();
+            s.ctx.conn.close(a);
+            a.free(s.params);
+            s.text.deinit(a);
+            a.destroy(s);
+        }
+
+        /// Reads one update if one arrives within timeout_ms.
+        fn pump(s: *Stream, timeout_ms: i32) !void {
+            const a = s.d.allocator;
+            var pfd = [1]std.c.pollfd{.{ .fd = s.client.inner, .events = std.c.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&pfd, 1, timeout_ms) <= 0) return;
+            if (pfd[0].revents & std.c.POLL.IN == 0) return;
+            const raw = s.client.readV1Frame(a) catch return;
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{ .allocate = .alloc_always });
+            defer parsed.deinit();
+            const res = parsed.value.object.get("result") orelse return error.StreamError;
+            s.frames += 1;
+            s.pane = int(res, "pane");
+            s.active = int(res, "active");
+            s.rev = int(res, "layout_rev");
+            if (res.object.get("ended")) |e| s.ended = e == .bool and e.bool;
+            if (res.object.get("raw")) |r| if (r == .string and r.string.len > 0) {
+                const dec = std.base64.standard.Decoder;
+                const n = try dec.calcSizeForSlice(r.string);
+                const buf = try a.alloc(u8, n);
+                defer a.free(buf);
+                try dec.decode(buf, r.string);
+                try s.text.appendSlice(a, buf);
+            };
+        }
+
+        fn matches(s: *Stream, w: Want) bool {
+            if (w.text) |t| if (std.mem.indexOf(u8, s.text.items, t) == null) return false;
+            if (w.active) |v| if (s.active != v) return false;
+            if (w.min_rev) |v| if (s.rev < v) return false;
+            if (w.ended and !s.ended) return false;
+            if (w.done and !s.done.load(.acquire)) return false;
+            return s.frames > 0;
+        }
+
+        fn waitUntil(s: *Stream, w: Want) !void {
+            var i: usize = 0;
+            while (i < 200) : (i += 1) {
+                if (s.matches(w)) return;
+                try s.pump(50);
+            }
+            std.debug.print("pane stream timeout: pane={d} active={d} rev={d} ended={} done={} text={s}\n", .{ s.pane, s.active, s.rev, s.ended, s.done.load(.acquire), s.text.items });
+            return error.Timeout;
+        }
+    };
+};
+
+test "terminal split panes through dispatchRpc and the pane stream" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const H = PaneRpcTest;
+    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    // A plain /bin/sh keeps the shell output predictable.
+    a.free(try d.pty.saveConfigJsonAlloc(a, "{\"shell\":\"custom\",\"custom_shell_path\":\"/bin/sh\"}"));
+
+    const key = "{\"ThreadID\":\"pane-rpc\"";
+    a.free(try H.body(d, "terminal.attach", key ++ ",\"size\":{\"Cols\":80,\"Rows\":24}}"));
+
+    // Attach starts one pane, ID 1, active.
+    const l0 = try H.state(d, "terminal.layout", key ++ "}");
+    defer l0.deinit();
+    try std.testing.expectEqual(@as(i64, 1), H.int(l0.value.object.get("layout").?, "pane"));
+    try std.testing.expectEqual(@as(i64, 1), H.int(l0.value, "active"));
+    const rev0 = H.int(l0.value, "layout_rev");
+
+    // Split right: {split 1, ratio 0.5, a: old, b: new}; the new pane is active.
+    {
+        const b = try H.body(d, "terminal.split", key ++ ",\"pane\":0,\"vertical\":false}");
+        defer a.free(b);
+        try std.testing.expect(std.mem.indexOf(u8, b, "\"layout\":{\"split\":1,\"ratio\":0.5,\"a\":{\"pane\":1},\"b\":{\"pane\":2}}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, b, "\"active\":2") != null);
+    }
+
+    const s1 = try H.Stream.open(d, key ++ ",\"pane\":0}");
+    defer s1.close();
+    const s2 = try H.Stream.open(d, key ++ ",\"pane\":2}");
+    defer s2.close();
+    try s1.waitUntil(.{});
+    try s2.waitUntil(.{});
+    // Pane 0 selects the first pane in tree order.
+    try std.testing.expectEqual(@as(i64, 1), s1.pane);
+    try std.testing.expectEqual(@as(i64, 2), s2.pane);
+    try std.testing.expectEqual(@as(i64, 2), s2.active);
+    try std.testing.expect(s2.rev > rev0);
+
+    // Input with a pane goes to that pane only. Pane 0 goes to the active pane.
+    try H.input(d, "pane-rpc", 2, "echo \"P2=[$KEPHAL_PANE_ID]\"\n");
+    try s2.waitUntil(.{ .text = "P2=[thread:pane-rpc:2]" });
+    try H.input(d, "pane-rpc", 0, "echo \"P0=[$KEPHAL_PANE_ID]\"\n");
+    try s2.waitUntil(.{ .text = "P0=[thread:pane-rpc:2]" });
+    try H.input(d, "pane-rpc", 1, "echo \"P1=[$KEPHAL_PANE_ID]\"\n");
+    try s1.waitUntil(.{ .text = "P1=[thread:pane-rpc:1]" });
+    try std.testing.expect(std.mem.indexOf(u8, s1.text.items, "P2=[thread") == null);
+
+    // Focus raises layout_rev and sends a heartbeat to every pane stream.
+    const f = try H.state(d, "terminal.focus", key ++ ",\"pane\":1}");
+    defer f.deinit();
+    try std.testing.expectEqual(@as(i64, 1), H.int(f.value, "active"));
+    const frev = H.int(f.value, "layout_rev");
+    try s2.waitUntil(.{ .active = 1, .min_rev = frev });
+    try s1.waitUntil(.{ .active = 1, .min_rev = frev });
+
+    // Unknown panes or splits fail with PaneNotFound. Bad values fail with InvalidParams.
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.focus", "", key ++ ",\"pane\":99}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.split", "", key ++ ",\"pane\":99}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.closePane", "", key ++ ",\"pane\":99}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.input", "", key ++ ",\"pane\":99,\"input\":\"YQ==\"}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.resize", "", key ++ ",\"pane\":99,\"size\":{\"Cols\":80,\"Rows\":24}}", false));
+    try std.testing.expectError(error.InvalidParams, d.dispatchRpc("terminal.resize", "", key ++ ",\"pane\":1,\"size\":{\"Cols\":501,\"Rows\":24}}", false));
+    try std.testing.expectError(error.PaneNotFound, d.dispatchRpc("terminal.ratio", "", key ++ ",\"split\":9,\"ratio\":0.5}", false));
+    try std.testing.expectError(error.InvalidParams, d.dispatchRpc("terminal.ratio", "", key ++ ",\"split\":1,\"ratio\":1e999}", false));
+    try std.testing.expectError(error.NotFound, d.dispatchRpc("terminal.layout", "", "{\"ThreadID\":\"no-such-terminal\"}", false));
+
+    // Ratio clamps to 0.15..0.85.
+    {
+        const b = try H.body(d, "terminal.ratio", key ++ ",\"split\":1,\"ratio\":2}");
+        defer a.free(b);
+        try std.testing.expect(std.mem.indexOf(u8, b, "\"ratio\":0.85") != null);
+        const b2 = try H.body(d, "terminal.ratio", key ++ ",\"split\":1,\"ratio\":0.01}");
+        defer a.free(b2);
+        try std.testing.expect(std.mem.indexOf(u8, b2, "\"ratio\":0.15") != null);
+    }
+
+    // A terminal has at most 8 panes.
+    var i: usize = 0;
+    while (i < 6) : (i += 1) a.free(try H.body(d, "terminal.split", key ++ ",\"pane\":1,\"vertical\":true}"));
+    try std.testing.expectError(error.PaneLimit, d.dispatchRpc("terminal.split", "", key ++ ",\"pane\":1}", false));
+
+    // closePane removes the leaf. The closed pane's stream sends ended=true and ends.
+    {
+        const c = try H.state(d, "terminal.closePane", key ++ ",\"pane\":2}");
+        defer c.deinit();
+        try std.testing.expect(H.paneEntry(c.value, 2) == null);
+    }
+    try s2.waitUntil(.{ .ended = true, .done = true });
+    var pane_id: u32 = 3;
+    while (pane_id <= 8) : (pane_id += 1) {
+        const p = try std.fmt.allocPrint(a, "{s},\"pane\":{d}}}", .{ key, pane_id });
+        defer a.free(p);
+        a.free(try H.body(d, "terminal.closePane", p));
+    }
+    try std.testing.expectError(error.LastPane, d.dispatchRpc("terminal.closePane", "", key ++ ",\"pane\":1}", false));
+
+    // An exited pane stays in the layout with ended=true and its exit_code
+    // (contract amendment 1). IDs are not reused: the next split is pane 9.
+    {
+        const sp = try H.state(d, "terminal.split", key ++ ",\"pane\":1}");
+        defer sp.deinit();
+        try std.testing.expectEqual(@as(i64, 9), H.int(sp.value, "active"));
+    }
+    const s9 = try H.Stream.open(d, key ++ ",\"pane\":9}");
+    defer s9.close();
+    try H.input(d, "pane-rpc", 9, "exit 3\n");
+    try s9.waitUntil(.{ .ended = true, .done = true });
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        const l = try H.state(d, "terminal.layout", key ++ "}");
+        defer l.deinit();
+        const e = H.paneEntry(l.value, 9) orelse return error.PaneMissing;
+        const ended = if (e.object.get("ended")) |v| v == .bool and v.bool else false;
+        if (ended) {
+            try std.testing.expectEqual(@as(i64, 3), H.int(e, "exit_code"));
+            // The active pane exited and pane 1 still runs, so pane 1 becomes active.
+            try std.testing.expectEqual(@as(i64, 1), H.int(l.value, "active"));
+            var ids_buf: [8]i64 = undefined;
+            try std.testing.expectEqualSlices(i64, &.{ 1, 9 }, H.paneIds(l.value, &ids_buf));
+            break;
+        }
+        if (tries > 200) return error.Timeout;
+        io.sleep(.fromMilliseconds(25), .awake) catch {};
+    }
+    // Pane 1 still runs.
+    try H.input(d, "pane-rpc", 0, "echo \"ALIVE=[$((40+2))]\"\n");
+    try s1.waitUntil(.{ .text = "ALIVE=[42]" });
+
+    // The last running pane exits: the terminal ends and its stream ends.
+    try H.input(d, "pane-rpc", 1, "exit\n");
+    try s1.waitUntil(.{ .ended = true, .done = true });
+    tries = 0;
+    while (true) : (tries += 1) {
+        if (d.dispatchRpc("terminal.layout", "", key ++ "}", false)) |res| {
+            res.deinit(a);
+        } else |err| {
+            try std.testing.expectEqual(error.NotFound, err);
+            break;
+        }
+        if (tries > 200) return error.Timeout;
+        io.sleep(.fromMilliseconds(25), .awake) catch {};
+    }
 }
 
 test "Image-only run.send persists attachments on run/timeline and global run ordinals stay visible in snapshot" {

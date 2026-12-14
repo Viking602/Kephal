@@ -70,7 +70,7 @@ const Fixture = struct {
         const f: *Fixture = @ptrCast(@alignCast(ptr.?));
         var e = Event{ .tag = std.meta.activeTag(action) };
         switch (action) {
-            .open_file, .open_dir, .reveal_file, .open_external_file, .terminal_input, .task_accept, .task_cancel => |bytes| e.copy(bytes),
+            .open_file, .open_dir, .reveal_file, .open_external_file, .terminal_input, .task_accept, .task_cancel, .run_check => |bytes| e.copy(bytes),
             .open_file_line => |v| {
                 e.copy(v.path);
                 e.number = v.line;
@@ -141,9 +141,32 @@ const Fixture = struct {
                 e.id = v.request_id;
                 e.number = @intFromBool(v.allow);
             },
+            .browser_context_menu => |v| {
+                e.id = v.menu_id;
+                e.number = @intCast(v.tab_id);
+                e.copy(v.action);
+            },
+            .browser_file_picker => |v| {
+                e.id = v.picker_id;
+                e.number = @intFromBool(v.choose);
+            },
+            .browser_site_data => |v| {
+                e.id = v.tab_id;
+                e.number = @intFromBool(v.reset_permissions);
+            },
+            .browser_command => |v| {
+                e.id = v.tab_id;
+                e.copy(@tagName(v.command));
+            },
             .terminal_resize => |v| {
                 e.x = @floatFromInt(v.cols);
                 e.y = @floatFromInt(v.rows);
+                e.number = v.pane;
+            },
+            .terminal_focus_pane, .terminal_close_pane => |pane| e.copy(pane),
+            .terminal_split_ratio => |v| {
+                e.number = v.split;
+                e.x = v.ratio;
             },
             .browser_select_tab, .browser_close_tab => |v| e.id = v,
             .browser_navigate => |v| {
@@ -1236,6 +1259,177 @@ test "GitHub full PR detail tabs, ReviewThreads, CI Fix with Agent, Watch & Crea
     try strings("Ship parity", (try f.last(.github_create_pr)).text());
 }
 
+test "split terminal draws every pane, routes focus and resize per pane and drags a divider to a ratio" {
+    const tf = try Fixture.init(.terminal);
+    defer tf.deinit();
+    const ts = &tf.state.terminal;
+    ts.open(testGhosttyLib()) catch |err| {
+        if (builtin.os.tag == .windows or err != error.LibraryNotFound) return err;
+        return error.SkipZigTest;
+    };
+    try ts.feed("one");
+    ts.root_pane = 1;
+    const layout_json =
+        \\{"layout":{"split":1,"ratio":0.5,"a":{"pane":1},"b":{"pane":2}},"active":2,"layout_rev":4,
+        \\"panes":[{"id":1,"title":"zsh","cwd":"/repo","location":"","ended":false,"exit_code":0},
+        \\{"id":2,"title":"","cwd":"/repo","location":"","ended":true,"exit_code":3}]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, layout_json, .{});
+    defer parsed.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(parsed.value));
+    try eq(@as(usize, 2), ts.paneCount());
+    try eq(@as(i32, 2), ts.active_pane);
+    const second = try ts.ensurePaneView(2);
+    try second.feed("two");
+    // An older layout state is ignored.
+    try eq(term.LayoutResult.stale, try ts.setLayout(parsed.value.object.get("panes").?));
+
+    try tf.t.frame();
+    try tf.t.frame();
+    try expect(!ts.viewport.isEmpty() and !second.viewport.isEmpty());
+    try expect(ts.viewport.right() <= second.viewport.x);
+    try expect(second.grid != null and second.grid.?.at(0, 0).?.codepoint == 't');
+    try expect(ts.grid != null and ts.grid.?.at(0, 0).?.codepoint == 'o');
+    // Each pane reports its own cell size.
+    var resized = [_]bool{ false, false };
+    for (tf.events.items) |e| if (e.tag == .terminal_resize and e.number >= 1 and e.number <= 2) {
+        resized[@intCast(e.number - 1)] = true;
+    };
+    try expect(resized[0] and resized[1]);
+    // The ended pane stays with an exit mark; "Close pane" is available with 2 panes.
+    const label = try term.paneLabel(a, ts, 2);
+    defer a.free(label);
+    try expect(std.mem.indexOf(u8, label, "(3)") != null);
+    tf.events.clearRetainingCapacity();
+    try tf.click(term.close_pane_id);
+    try strings("2", (try tf.last(.terminal_close_pane)).text());
+
+    // A click in the left pane makes it active.
+    tf.events.clearRetainingCapacity();
+    try tf.t.click(ts.viewport.x + 12, ts.viewport.y + 12);
+    try tf.t.frame();
+    try strings("1", (try tf.last(.terminal_focus_pane)).text());
+    try eq(@as(i32, 1), ts.active_pane);
+    try expect(ts.activeView() == ts);
+
+    // Dragging the divider moves the split and sends the ratio, clamped to 0.15..0.85.
+    tf.events.clearRetainingCapacity();
+    const div = try tf.region(term.dividerId(1));
+    const cx = div.x + div.w / 2;
+    const cy = div.y + div.h / 2;
+    try tf.t.mouseDown(cx, cy);
+    try tf.t.moveMouse(cx + 60, cy);
+    try tf.t.frame();
+    const moved = try tf.last(.terminal_split_ratio);
+    try eq(@as(i64, 1), moved.number);
+    try expect(moved.x > 0.5);
+    try tf.t.advance(100);
+    try tf.t.moveMouse(cx + 5000, cy);
+    try tf.t.mouseUp(cx + 5000, cy);
+    try tf.t.frame();
+    const released = try tf.last(.terminal_split_ratio);
+    try expect(@abs(released.x - 0.85) < 0.0001);
+    try expect(@abs(ts.layout.items[0].ratio - 0.85) < 0.0001);
+    try tf.t.frame();
+    try expect(ts.viewport.w > second.viewport.w);
+
+    // A layout with one pane drops the split tree and the other pane view.
+    const single = try std.json.parseFromSlice(std.json.Value, a, "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":5,\"panes\":[{\"id\":1}]}", .{});
+    defer single.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(single.value));
+    try expect(!ts.hasLayout() and ts.paneView(2) == null);
+    try tf.t.frame();
+}
+
+test "split terminal maximizes one pane and restores every pane (GUI-only zoom)" {
+    const tf = try Fixture.init(.terminal);
+    defer tf.deinit();
+    const ts = &tf.state.terminal;
+    ts.open(testGhosttyLib()) catch |err| {
+        if (builtin.os.tag == .windows or err != error.LibraryNotFound) return err;
+        return error.SkipZigTest;
+    };
+    try ts.feed("one");
+    ts.root_pane = 1;
+    const layout_json =
+        \\{"layout":{"split":1,"ratio":0.5,"a":{"pane":1},"b":{"pane":2}},"active":2,"layout_rev":4,
+        \\"panes":[{"id":1,"title":"zsh","cwd":"/repo","location":"","ended":false,"exit_code":0},
+        \\{"id":2,"title":"","cwd":"/repo","location":"","ended":false,"exit_code":0}]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, layout_json, .{});
+    defer parsed.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(parsed.value));
+    const second = try ts.ensurePaneView(2);
+    try second.feed("two");
+    try tf.t.frame();
+    try tf.t.frame();
+    const split_w = second.viewport.w;
+    try expect(split_w > 0 and !ts.viewport.isEmpty());
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+    {
+        const badge = try term.zoom.badgeLabel(a, ts);
+        defer a.free(badge);
+        try strings("2 panes", badge);
+    }
+    _ = try tf.region(term.dividerId(1));
+
+    // The header toggle zooms the active pane. The pane fills the terminal area,
+    // the divider is gone, and the daemon layout does not change (no pane RPC).
+    tf.events.clearRetainingCapacity();
+    try tf.click(term.pane_zoom_id);
+    try eq(@as(i32, 2), term.zoom.zoomed(ts));
+    try tf.t.frame();
+    try tf.t.frame();
+    try expect(second.viewport.w > split_w * 1.5);
+    try std.testing.expectError(error.MissingRegion, tf.region(term.dividerId(1)));
+    for (tf.events.items) |e| try expect(e.tag != .terminal_close_pane and e.tag != .terminal_focus_pane and
+        e.tag != .terminal_split_h and e.tag != .terminal_split_v and e.tag != .terminal_split_ratio);
+    {
+        const badge = try term.zoom.badgeLabel(a, ts);
+        defer a.free(badge);
+        try strings("Zoomed · 2", badge);
+    }
+    try strings("Restore panes", term.zoom.tooltip(ts, 2));
+
+    // The header toggle restores every pane.
+    try tf.click(term.pane_zoom_id);
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+    try tf.t.frame();
+    try tf.t.frame();
+    _ = try tf.region(term.dividerId(1));
+
+    // The strip toggle of the other pane makes that pane active and zooms it.
+    tf.events.clearRetainingCapacity();
+    try tf.click(term.zoom.paneButtonId(1));
+    try strings("1", (try tf.last(.terminal_focus_pane)).text());
+    try eq(@as(i32, 1), ts.active_pane);
+    try eq(@as(i32, 1), term.zoom.zoomed(ts));
+    try tf.t.frame();
+    try tf.t.frame();
+    try expect(ts.viewport.w > split_w * 1.5);
+    // The strip toggle of the zoomed pane restores every pane.
+    try tf.click(term.zoom.paneButtonId(1));
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+
+    // A split restores every pane before the daemon adds the new pane (Go setZoom(0)).
+    try tf.t.frame();
+    try tf.click(term.pane_zoom_id);
+    try eq(@as(i32, 1), term.zoom.zoomed(ts));
+    try tf.t.frame();
+    tf.events.clearRetainingCapacity();
+    try tf.click(term.split_h_id);
+    _ = try tf.last(.terminal_split_h);
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+
+    // The zoom clears when one pane remains in the layout.
+    term.zoom.set(ts, 1);
+    const single = try std.json.parseFromSlice(std.json.Value, a, "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":5,\"panes\":[{\"id\":1}]}", .{});
+    defer single.deinit();
+    _ = try ts.setLayout(single.value);
+    try eq(@as(i32, 0), ts.zoom_pane);
+    try eq(@as(i32, 0), term.zoom.zoomed(ts));
+}
+
 test "Terminal split/zoom/bracketed-paste & Browser engine banner, New Tab, dialog & permissions" {
     // 1. Terminal enhancements
     const tf = try Fixture.init(.terminal);
@@ -1477,6 +1671,45 @@ test "terminal cursor sleeps between blink phases and visually identical daemon 
     try eq(@as(f64, 0), t.ctx.next_wake_at);
 }
 
+test "terminal keeps the input method on while TUIs hide the cursor or history is scrolled" {
+    const f = try Fixture.init(.terminal);
+    defer f.deinit();
+    const t = f.t;
+    const s = &f.state.terminal;
+    s.open(testGhosttyLib()) catch |err| if (builtin.os.tag != .windows and err == error.LibraryNotFound) return error.SkipZigTest else return err;
+    try t.frame();
+    try expect(t.ctx.ime_target == null);
+    try expect(t.ctx.layout.setFocus(term.viewport_id));
+    // Agent TUIs hide the VT cursor (DECTCEM off) and draw their own caret.
+    try s.feed("\x1b[?25l\x1b[2;4Hprompt");
+    try t.frame();
+    try expect(!s.grid.?.cursor.visible);
+    const target = t.ctx.ime_target orelse return error.TestExpectedImeTarget;
+    try eq(term.viewport_id, target.id);
+    const caret = t.ctx.pixels(term.cellRect(s, 9, 1, 1));
+    try eq(@as(i32, @intFromFloat(caret[0])), target.caret.x);
+    try eq(@as(i32, @intFromFloat(caret[1])), target.caret.y);
+    // Composition still shows at the hidden cursor.
+    try s.preedit.appendSlice(s.allocator, "中");
+    try t.frame();
+    const pixels = try t.readbackBGRA(a);
+    defer a.free(pixels);
+    const pre = term.cellRect(s, 9, 1, 1);
+    try expect(coverage(f, pixels, w.rect(pre.x, pre.bottom() - 2, pre.w, 1), t.ctx.palette.terminal_fg, 10) > 1);
+    s.preedit.clearRetainingCapacity();
+    // Scrollback moves the cursor out of view. Text input stays enabled.
+    try s.feed("\x1b[?25h\r\n" ++ repeat("history\r\n", 64));
+    try t.frame();
+    try t.wheel(pre.x + 2, pre.y + 2, -s.cell_height * 3);
+    try t.frame();
+    try expect(s.grid.?.scrollback_offset < s.grid.?.total_rows -| s.grid.?.rows);
+    try eq(term.viewport_id, (t.ctx.ime_target orelse return error.TestExpectedImeTarget).id);
+    // An exited shell and a blurred terminal take no text.
+    s.exited = true;
+    try t.frame();
+    try expect(t.ctx.ime_target == null);
+}
+
 test "Mermaid preview switches source, copies the fenced text and opens a zoomed diagram" {
     const f = try Fixture.init(.files);
     defer f.deinit();
@@ -1551,6 +1784,200 @@ test "workspace dock accepts native horizontal wheel input and counts only open 
     try t.frame();
     try eq(@as(f32, 28), (try f.region(w.childId(ws.tabs_id, @backingInt(ws.WorkspaceTab.files)))).h);
     try f.settle();
+}
+
+test "Runs panel check bar sends run.check for the active session (Go checkBar)" {
+    const f = try Fixture.init(.runs);
+    defer f.deinit();
+    try f.t.frame();
+    // Without a session the button stays disabled.
+    try f.click(ws.run_check_input_id);
+    try f.t.textInput("zig build test");
+    try f.t.frame();
+    try f.click(ws.run_check_button_id);
+    try std.testing.expect(f.events.items.len == 0 or f.events.items[f.events.items.len - 1].tag != .run_check);
+    f.state.check_session = true;
+    try f.t.frame();
+    try f.click(ws.run_check_button_id);
+    try strings("zig build test", (try f.last(.run_check)).text());
+    try f.t.frame();
+    try strings("", f.state.check_input.text());
+    // A task worker session shows a note instead of the command field.
+    f.state.check_task_session = true;
+    try f.t.frame();
+    try std.testing.expectError(error.MissingRegion, f.region(ws.run_check_input_id));
+}
+
+fn countTag(f: *Fixture, tag: Tag) usize {
+    var n: usize = 0;
+    for (f.events.items) |e| {
+        if (e.tag == tag) n += 1;
+    }
+    return n;
+}
+
+test "browser page menu answers the engine once with the chosen command or dismiss (Go finishBrowserContextMenu)" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    var tab: shm.BrowserTabRecord = .{
+        .snapshot = .{ .tab_id = 7, .url = "https://a.example/", .title = "A", .can_go_back = true },
+        .context_menu = .{ .id = 5, .x = 10, .y = 20, .link = "https://b.example/x" },
+    };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 7;
+    try bf.t.frame();
+    try bf.t.advance(200);
+    // A link menu: open link, copy link, save link, inspect.
+    try bf.click(w.childId(browser.ctx_menu_id, 0));
+    const open = try bf.last(.browser_context_menu);
+    try strings("open_link", open.text());
+    try eq(@as(u64, 5), open.id);
+    try eq(@as(i64, 7), open.number);
+    // The daemon keeps the menu until it handles the reply: no second answer.
+    try bf.t.frame();
+    try bf.t.advance(200);
+    try eq(@as(usize, 1), countTag(bf, .browser_context_menu));
+
+    // An edit field menu closed with Escape is dismissed once.
+    tab.context_menu = .{ .id = 6, .x = 4, .y = 4, .edit = true, .edit_flags = 1 << 4 };
+    try bf.t.frame();
+    try bf.t.advance(200);
+    try std.testing.expect(!(try bf.region(w.childId(browser.ctx_menu_id, 4))).isEmpty());
+    try bf.t.keyDown(.escape, .{});
+    try bf.t.frame();
+    try bf.t.advance(200);
+    const dismissed = try bf.last(.browser_context_menu);
+    try strings("dismiss", dismissed.text());
+    try eq(@as(u64, 6), dismissed.id);
+    try eq(@as(usize, 2), countTag(bf, .browser_context_menu));
+
+    // A page menu without link, image or text shows the page group. Back
+    // dismisses the menu, then goes back.
+    tab.context_menu = .{ .id = 7, .x = 30, .y = 30 };
+    try bf.t.frame();
+    try bf.t.advance(200);
+    bf.events.clearRetainingCapacity();
+    try bf.click(w.childId(browser.ctx_menu_id, 0));
+    try eq(@as(usize, 2), bf.events.items.len);
+    try eq(Tag.browser_context_menu, bf.events.items[0].tag);
+    try strings("dismiss", bf.events.items[0].text());
+    try eq(@as(u64, 7), bf.events.items[0].id);
+    try eq(Tag.browser_back, bf.events.items[1].tag);
+
+    // The engine closed the menu (no state): the GUI closes it without a reply.
+    tab.context_menu = .{ .id = 8, .x = 30, .y = 30 };
+    try bf.t.frame();
+    try bf.t.advance(200);
+    bf.events.clearRetainingCapacity();
+    tab.context_menu = null;
+    try bf.t.frame();
+    try bf.t.advance(200);
+    try eq(@as(usize, 0), countTag(bf, .browser_context_menu));
+}
+
+test "page menu rows follow the Go groups and edit flags" {
+    var buf: [16]browser.MenuRow = undefined;
+    const link = browser.pageMenuRows(&buf, .en, .{ .id = 1, .link = "https://x.example/a", .image = "data:image/png;base64,AA" }, .{}, true);
+    try eq(@as(usize, 4), link.len);
+    try strings("Open link in new tab", link[0].label);
+    try strings("Inspect element", link[3].label);
+    try expect(link[3].separator_before);
+    const edit = browser.pageMenuRows(&buf, .en, .{ .id = 2, .edit = true, .text = "sel", .edit_flags = (1 << 3) | (1 << 2) }, .{}, true);
+    try eq(@as(usize, 7), edit.len);
+    try expect(!edit[0].enabled and edit[2].enabled and edit[3].enabled and !edit[4].enabled);
+    const page = browser.pageMenuRows(&buf, .en, .{ .id = 3 }, .{ .can_go_forward = true }, false);
+    try eq(@as(usize, 6), page.len);
+    try expect(!page[0].enabled and page[1].enabled and !page[3].enabled);
+    try expect(browser.isWebDestination("HTTPS://ok.example"));
+    try expect(!browser.isWebDestination("https://user@host.example/"));
+    try expect(!browser.isWebDestination("javascript:alert(1)"));
+}
+
+test "browser file chooser bar answers once: Choose asks the host, Cancel cancels" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    var tab: shm.BrowserTabRecord = .{
+        .snapshot = .{ .tab_id = 4, .url = "https://up.example/", .title = "Upload" },
+        .file_picker = .{ .id = 9, .mode = "multiple", .name = "" },
+    };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 4;
+    try bf.t.frame();
+    try bf.click(browser.file_pick_choose_id);
+    const chosen = try bf.last(.browser_file_picker);
+    try eq(@as(u64, 9), chosen.id);
+    try eq(@as(i64, 1), chosen.number);
+    // The answered chooser hides until the daemon clears it.
+    try bf.t.frame();
+    try std.testing.expectError(error.MissingRegion, bf.region(browser.file_pick_choose_id));
+    // A new chooser shows again; Cancel sends no choice.
+    tab.file_picker = .{ .id = 10, .mode = "folder" };
+    try bf.t.frame();
+    try bf.click(browser.file_pick_cancel_id);
+    const cancelled = try bf.last(.browser_file_picker);
+    try eq(@as(u64, 10), cancelled.id);
+    try eq(@as(i64, 0), cancelled.number);
+}
+
+test "browser site popover loads site data, shows saved permissions and resets them" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    bs.engine.cef = true;
+    var tab: shm.BrowserTabRecord = .{ .snapshot = .{ .tab_id = 3, .url = "https://site.example/", .title = "Site" } };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 3;
+    try bf.t.frame();
+    try bf.click(browser.site_info_id);
+    const load = try bf.last(.browser_site_data);
+    try eq(@as(u64, 3), load.id);
+    try eq(@as(i64, 0), load.number);
+    try expect(bs.site_data_loading);
+    // The reply arrives: one saved permission choice enables Reset.
+    var perms: std.json.ArrayHashMap(bool) = .{};
+    defer perms.map.deinit(a);
+    try perms.map.put(a, "camera", false);
+    bs.site_data = .{ .cookie_count = 2, .permissions = perms };
+    bs.site_data_tab = 3;
+    bs.site_data_loading = false;
+    try bf.t.frame();
+    try bf.t.advance(300);
+    try bf.click(browser.reset_site_permissions_id);
+    const reset = try bf.last(.browser_site_data);
+    try eq(@as(i64, 1), reset.number);
+    const note = try browser.sitePermissionNote(a, .en, bs.site_data);
+    defer a.free(note);
+    try strings("Site permission: camera · Permission blocked", note);
+    try strings("No saved permission choices for this site.", try browser.sitePermissionNote(a, .en, .{ .cookie_count = 0 }));
+}
+
+test "Ctrl+Shift+T and the More menu reopen the last closed tab (Go reopenBrowserTab)" {
+    const bf = try Fixture.init(.browser);
+    defer bf.deinit();
+    const bs = &bf.state.browser;
+    bs.engine.status = "ready";
+    var tab: shm.BrowserTabRecord = .{ .snapshot = .{ .tab_id = 5, .url = "https://a.example/", .title = "A" } };
+    bs.tabs = (&tab)[0..1];
+    bs.active_tab = 5;
+    try bf.t.frame();
+    try bf.click(browser.address_id);
+    try bf.t.keyDown(@enumFromInt('T'), .{ .ctrl = true, .shift = true });
+    try bf.t.frame();
+    const key = try bf.last(.browser_command);
+    try strings("reopen_tab", key.text());
+    bf.events.clearRetainingCapacity();
+    try bf.t.keyDown(@enumFromInt('T'), .{ .ctrl = true });
+    try bf.t.frame();
+    _ = try bf.last(.browser_new_tab);
+    try bf.click(browser.more_menu_id);
+    try bf.t.advance(300);
+    try bf.click(w.childId(browser.more_popover_id, 8));
+    try strings("reopen_tab", (try bf.last(.browser_command)).text());
 }
 
 test "markdown preview clamped at bottom never overscrolls or flickers on extra downward scroll" {
@@ -1648,4 +2075,31 @@ test "Issue #21: focused browser page reports IME target, forwards CJK preedit/c
     try expect(!s.composing);
     try strings("你好世界", (try f.last(.browser_key)).text());
     try expect(f.state.forwardNative(t.ctx, .{ .key_down = raw_key }));
+}
+
+test "terminal keeps the input method on after a split collapses to the root pane" {
+    const tf = try Fixture.init(.terminal);
+    defer tf.deinit();
+    const ts = &tf.state.terminal;
+    ts.open(testGhosttyLib()) catch |err| {
+        if (builtin.os.tag == .windows or err != error.LibraryNotFound) return err;
+        return error.SkipZigTest;
+    };
+    try ts.feed("one");
+    ts.root_pane = 1;
+    // Pane 2 is active, so paintSplit marks the root pane as not focused.
+    const split = try std.json.parseFromSlice(std.json.Value, a, "{\"layout\":{\"split\":1,\"ratio\":0.5,\"a\":{\"pane\":1},\"b\":{\"pane\":2}},\"active\":2,\"layout_rev\":1,\"panes\":[{\"id\":1},{\"id\":2}]}", .{});
+    defer split.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(split.value));
+    _ = try ts.ensurePaneView(2);
+    try tf.t.frame();
+    try expect(!ts.pane_focused);
+    // Pane 2 closes. One pane is left and it is the focused pane.
+    const single = try std.json.parseFromSlice(std.json.Value, a, "{\"layout\":{\"pane\":1},\"active\":1,\"layout_rev\":2,\"panes\":[{\"id\":1}]}", .{});
+    defer single.deinit();
+    try eq(term.LayoutResult.applied, try ts.setLayout(single.value));
+    try expect(tf.t.ctx.layout.setFocus(term.viewport_id));
+    try tf.t.frame();
+    try expect(ts.pane_focused);
+    try eq(term.viewport_id, (tf.t.ctx.ime_target orelse return error.TestExpectedImeTarget).id);
 }

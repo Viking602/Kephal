@@ -12,6 +12,8 @@ const w = ui.widgets;
 const Editor = core.editor_core.EditorCore;
 const number = ui.scene.number;
 const Allocator = std.mem.Allocator;
+/// "Maximize pane" view state of split panes.
+pub const zoom = @import("terminal_zoom.zig");
 
 pub const viewport_id: u64 = std.hash.Wyhash.hash(0, "workspace.terminal.viewport");
 pub const restart_id: u64 = std.hash.Wyhash.hash(0, "workspace.terminal.restart");
@@ -30,6 +32,8 @@ pub const find_input_id = w.childId(viewport_id, 11);
 pub const find_prev_id = w.childId(viewport_id, 12);
 pub const find_next_id = w.childId(viewport_id, 13);
 pub const find_close_id = w.childId(viewport_id, 14);
+/// Header toggle "Maximize pane" / "Restore panes" of the active pane.
+pub const pane_zoom_id = w.childId(viewport_id, 15);
 pub const pane_tab_base_id = w.childId(viewport_id, 100);
 
 pub const PaneInfo = struct {
@@ -58,6 +62,65 @@ pub const Appearance = struct {
     cursor_opacity_set: bool = false,
 };
 pub const CellPos = struct { col: u16, row: u16 };
+
+/// One node of the split-pane layout tree (docs/terminal-panes.md, Go `Layout`).
+/// A leaf has `split == 0` and a pane ID. A split node has two children `a` and `b`
+/// (indexes into the node list). `ratio` is the share of `a` (left or top).
+pub const LayoutNode = struct {
+    pane: i32 = 0,
+    split: i32 = 0,
+    vertical: bool = false,
+    ratio: f32 = 0.5,
+    a: u16 = 0,
+    b: u16 = 0,
+};
+
+/// Pane metadata from the layout state. The strings are owned by the terminal state.
+pub const PaneMeta = struct {
+    id: i32,
+    title: []u8 = &.{},
+    cwd: []u8 = &.{},
+    location: []u8 = &.{},
+    ended: bool = false,
+    exit_code: i32 = 0,
+
+    fn deinit(m: *PaneMeta, a: Allocator) void {
+        a.free(m.title);
+        a.free(m.cwd);
+        a.free(m.location);
+    }
+};
+
+/// A split pane that the root terminal state does not render itself.
+pub const PaneView = struct { id: i32, view: *State };
+
+/// Result of applying a layout state.
+pub const LayoutResult = enum { stale, applied, empty };
+
+/// One pane rectangle of the split tree, in logical coordinates.
+pub const Tile = struct { pane: i32, rect: w.Rect };
+
+/// One divider between the `a` and `b` children of a split node.
+pub const Divider = struct { split: i32, vertical: bool, ratio: f32, rect: w.Rect, span: f32 };
+
+const DividerDrag = struct {
+    split: i32,
+    start: f32,
+    ratio: f32,
+    span: f32,
+    sent_at: f64 = -1,
+    sent_ratio: f32,
+};
+
+/// Width of a divider between two panes (Go: 5).
+pub const divider_px: f32 = 5;
+/// Height of the label strip on top of each pane when the terminal has 2 or more panes.
+pub const pane_strip_h: f32 = 22;
+/// Minimum time between two `ratio` requests while the user drags a divider.
+const ratio_interval_s: f64 = 0.05;
+/// The daemon rejects larger sizes (docs/terminal-panes.md, Amendment 1).
+const max_cols: u16 = 500;
+const max_rows: u16 = 200;
 
 // These public VT operations complement the snapshot API in rich. Resolve
 // them from the *same* loaded library and use its published type manifest.
@@ -316,6 +379,30 @@ pub const State = struct {
     find_editor: Editor,
     find_active: usize = 0,
     find_matches: std.ArrayList(FindMatch) = .empty,
+    /// Library path of the open VT. Split pane views open the same library.
+    lib_path: []u8 = &.{},
+    /// False for a split pane that is not the active pane. Such a pane draws no cursor.
+    pane_focused: bool = true,
+    /// True when the pane process of this view ended but the pane stays in the layout.
+    pane_ended: bool = false,
+    /// Split-pane layout tree (docs/terminal-panes.md). Index 0 is the root node.
+    /// Empty when the terminal has one pane that this state renders itself.
+    layout: std.ArrayList(LayoutNode) = .empty,
+    layout_rev: i64 = 0,
+    /// Active pane ID of the terminal (0 = not known).
+    active_pane: i32 = 0,
+    /// Pane ID that this root state renders and streams (0 = not known yet).
+    root_pane: i32 = 0,
+    /// The root pane left the layout (closePane). This state's VT stays idle.
+    root_done: bool = false,
+    pane_meta: std.ArrayList(PaneMeta) = .empty,
+    pane_views: std.ArrayList(PaneView) = .empty,
+    /// Pane that received the last pointer press, so a drag stays in its pane.
+    pointer_pane: i32 = 0,
+    drag: ?DividerDrag = null,
+    /// Pane that fills the terminal area ("Maximize pane"), 0 = every pane shows.
+    /// GUI-only view state (Go nativeTerminalView.zoom). Read it with zoom.zoomed.
+    zoom_pane: i32 = 0,
 
     pub fn init(a: Allocator) !State {
         return .{ .allocator = a, .find_editor = try Editor.init(a, .{ .multiline = false }) };
@@ -335,7 +422,13 @@ pub const State = struct {
         const init_rows: u16 = if (s.rows > 0) s.rows else if (s.last_rows > 0) s.last_rows else 24;
         var terminal = try vt.TerminalVT.open(path, init_cols, init_rows);
         errdefer terminal.close();
-        const driver = try InputDriver.init(s.allocator, &terminal);
+        var driver = try InputDriver.init(s.allocator, &terminal);
+        errdefer driver.deinit();
+        if (!std.mem.eql(u8, s.lib_path, path)) {
+            const owned = try s.allocator.dupe(u8, path);
+            s.allocator.free(s.lib_path);
+            s.lib_path = owned;
+        }
         s.close();
         s.terminal = terminal;
         s.driver = driver;
@@ -373,14 +466,246 @@ pub const State = struct {
         s.wheel_remainder = 0;
         s.preedit.clearRetainingCapacity();
         s.blink_origin = null;
+        s.pane_ended = false;
         s.clearSelection();
+        s.clearLayout();
     }
 
     pub fn deinit(s: *State) void {
         s.close();
+        s.allocator.free(s.lib_path);
+        s.lib_path = &.{};
         s.preedit.deinit(s.allocator);
         s.find_matches.deinit(s.allocator);
         s.find_editor.deinit();
+    }
+
+    /// True when the terminal draws a split tree instead of one VT.
+    pub fn hasLayout(s: *const State) bool {
+        return s.layout.items.len > 0;
+    }
+
+    /// Number of panes in the layout (1 without a split tree).
+    pub fn paneCount(s: *const State) usize {
+        if (s.layout.items.len == 0) return 1;
+        var n: usize = 0;
+        for (s.layout.items) |node| {
+            if (node.split == 0) n += 1;
+        }
+        return n;
+    }
+
+    /// True when the layout lists the pane.
+    pub fn hasPane(s: *const State, id: i32) bool {
+        if (id == 0) return false;
+        if (s.layout.items.len == 0) return id == s.root_pane;
+        for (s.layout.items) |node| {
+            if (node.split == 0 and node.pane == id) return true;
+        }
+        return false;
+    }
+
+    /// The state that renders the pane, or null when no view exists for it yet.
+    pub fn paneView(s: *State, id: i32) ?*State {
+        if (id != 0 and id == s.root_pane and !s.root_done) return s;
+        for (s.pane_views.items) |pv| {
+            if (pv.id == id) return pv.view;
+        }
+        return null;
+    }
+
+    /// The state that receives keyboard input: the active pane's view.
+    pub fn activeView(s: *State) *State {
+        if (s.layout.items.len == 0) return s;
+        return s.paneView(s.active_pane) orelse s;
+    }
+
+    pub fn paneMeta(s: *State, id: i32) ?*PaneMeta {
+        for (s.pane_meta.items) |*m| {
+            if (m.id == id) return m;
+        }
+        return null;
+    }
+
+    /// Create the VT view of a split pane. The view opens the same library as this state.
+    pub fn ensurePaneView(s: *State, id: i32) !*State {
+        if (s.paneView(id)) |v| return v;
+        if (s.lib_path.len == 0) return error.TerminalClosed;
+        const v = try s.allocator.create(State);
+        errdefer s.allocator.destroy(v);
+        v.* = try State.init(s.allocator);
+        errdefer v.deinit();
+        v.appearance = s.appearance;
+        v.font_size = s.font_size;
+        v.pref_font_size = s.pref_font_size;
+        v.language = s.language;
+        v.hide_header = true;
+        v.last_cols = s.last_cols;
+        v.last_rows = s.last_rows;
+        try v.open(s.lib_path);
+        try s.pane_views.append(s.allocator, .{ .id = id, .view = v });
+        return v;
+    }
+
+    /// Mark a pane as ended. The pane stays visible with its last screen (Amendment 1).
+    pub fn markPaneEnded(s: *State, id: i32) !void {
+        if (s.paneView(id)) |v| {
+            v.pane_ended = true;
+            if (v != s) v.exited = true;
+        }
+        if (s.paneMeta(id)) |m| {
+            m.ended = true;
+            return;
+        }
+        try s.pane_meta.append(s.allocator, .{ .id = id, .ended = true });
+    }
+
+    /// True when every pane of the layout has ended.
+    pub fn allPanesEnded(s: *State) bool {
+        if (s.layout.items.len == 0) return false;
+        for (s.layout.items) |node| {
+            if (node.split != 0) continue;
+            const m = s.paneMeta(node.pane) orelse return false;
+            if (!m.ended) return false;
+        }
+        return true;
+    }
+
+    /// Replace the title and location of a pane from a stream update.
+    pub fn notePaneTitle(s: *State, id: i32, title: []const u8, location: []const u8) !bool {
+        const m = s.paneMeta(id) orelse blk: {
+            try s.pane_meta.append(s.allocator, .{ .id = id });
+            break :blk &s.pane_meta.items[s.pane_meta.items.len - 1];
+        };
+        var changed = false;
+        if (title.len > 0 and !std.mem.eql(u8, m.title, title)) {
+            const owned = try s.allocator.dupe(u8, title);
+            s.allocator.free(m.title);
+            m.title = owned;
+            changed = true;
+        }
+        if (location.len > 0 and !std.mem.eql(u8, m.location, location)) {
+            const owned = try s.allocator.dupe(u8, location);
+            s.allocator.free(m.location);
+            m.location = owned;
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// Set the ratio of a split node locally (divider drag before the daemon replies).
+    pub fn setRatio(s: *State, split: i32, ratio: f32) void {
+        for (s.layout.items) |*node| {
+            if (node.split == split) node.ratio = std.math.clamp(ratio, 0.15, 0.85);
+        }
+    }
+
+    /// Apply a layout state reply (docs/terminal-panes.md).
+    /// `stale`: the state is older than the applied one, or it is malformed.
+    /// `empty`: the state lists no pane, so the terminal ended.
+    pub fn setLayout(s: *State, value: std.json.Value) !LayoutResult {
+        if (value != .object) return .stale;
+        const obj = value.object;
+        if (obj.get("layout") == null and obj.get("panes") == null) return .stale;
+        const rev = jsonInt(i64, obj.get("layout_rev")) orelse 0;
+        if (rev < s.layout_rev) return .stale;
+        const a = s.allocator;
+        var nodes: std.ArrayList(LayoutNode) = .empty;
+        defer nodes.deinit(a);
+        if (obj.get("layout")) |root| {
+            if (root == .object) _ = parseLayoutNode(a, &nodes, root, 0) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return .stale,
+            };
+        }
+        var meta: std.ArrayList(PaneMeta) = .empty;
+        defer {
+            for (meta.items) |*m| m.deinit(a);
+            meta.deinit(a);
+        }
+        if (obj.get("panes")) |list| {
+            const items = if (list == .array) list.array.items else &.{};
+            for (items) |item| {
+                if (item != .object) continue;
+                const id = jsonInt(i32, item.object.get("id")) orelse continue;
+                try meta.append(a, .{ .id = id });
+                const m = &meta.items[meta.items.len - 1];
+                m.title = try a.dupe(u8, jsonStr(item.object.get("title")));
+                m.cwd = try a.dupe(u8, jsonStr(item.object.get("cwd")));
+                m.location = try a.dupe(u8, jsonStr(item.object.get("location")));
+                m.ended = if (item.object.get("ended")) |e| e == .bool and e.bool else false;
+                m.exit_code = jsonInt(i32, item.object.get("exit_code")) orelse 0;
+            }
+        }
+        // Keep the local ratio of the divider that the user drags now.
+        if (s.drag) |drag| {
+            for (s.layout.items) |old| {
+                if (old.split != drag.split) continue;
+                for (nodes.items) |*node| {
+                    if (node.split == drag.split) node.ratio = old.ratio;
+                }
+            }
+        }
+        std.mem.swap(std.ArrayList(LayoutNode), &s.layout, &nodes);
+        std.mem.swap(std.ArrayList(PaneMeta), &s.pane_meta, &meta);
+        s.layout_rev = rev;
+        if (jsonInt(i32, obj.get("active"))) |active| {
+            if (active > 0) s.active_pane = active;
+        }
+        zoom.prune(s);
+        if (s.layout.items.len == 0) return .empty;
+        if (s.root_pane != 0 and !s.hasPane(s.root_pane)) s.root_done = true;
+        // One pane that this state streams: draw it without a split tree.
+        if (s.layout.items.len == 1 and !s.root_done and (s.root_pane == 0 or s.layout.items[0].pane == s.root_pane)) {
+            if (s.root_pane == 0) s.root_pane = s.layout.items[0].pane;
+            s.layout.clearRetainingCapacity();
+        }
+        var i = s.pane_views.items.len;
+        while (i > 0) {
+            i -= 1;
+            const pv = s.pane_views.items[i];
+            if (s.hasPane(pv.id)) continue;
+            pv.view.deinit();
+            a.destroy(pv.view);
+            _ = s.pane_views.orderedRemove(i);
+        }
+        for (s.pane_meta.items) |m| {
+            if (!m.ended) continue;
+            if (s.paneView(m.id)) |v| {
+                v.pane_ended = true;
+                if (v != s) v.exited = true;
+            }
+        }
+        if (s.pointer_pane != 0 and !s.hasPane(s.pointer_pane)) s.pointer_pane = 0;
+        if (s.drag) |drag| {
+            var found = false;
+            for (s.layout.items) |node| found = found or node.split == drag.split;
+            if (!found) s.drag = null;
+        }
+        return .applied;
+    }
+
+    /// Drop the split tree and every pane view. A new start has one pane.
+    pub fn clearLayout(s: *State) void {
+        const a = s.allocator;
+        s.zoom_pane = 0;
+        for (s.pane_views.items) |pv| {
+            pv.view.deinit();
+            a.destroy(pv.view);
+        }
+        s.pane_views.deinit(a);
+        s.pane_views = .empty;
+        for (s.pane_meta.items) |*m| m.deinit(a);
+        s.pane_meta.deinit(a);
+        s.pane_meta = .empty;
+        s.layout.deinit(a);
+        s.layout = .empty;
+        s.layout_rev = 0;
+        s.active_pane = 0;
+        s.root_pane = 0;
+        s.root_done = false;
+        s.pointer_pane = 0;
+        s.drag = null;
     }
 
     /// Buffer a byte stream for the next scheduled render.
@@ -435,6 +760,80 @@ pub const State = struct {
 /// Shared routing moves focus before publishing Tab. Preserve the terminal's
 /// Tab and any following keystrokes in that native input batch. A pointer
 /// press or window blur starts a new focus destination.
+fn jsonInt(comptime T: type, value: ?std.json.Value) ?T {
+    const v = value orelse return null;
+    return switch (v) {
+        .integer => |n| std.math.cast(T, n),
+        else => null,
+    };
+}
+
+fn jsonStr(value: ?std.json.Value) []const u8 {
+    const v = value orelse return "";
+    return if (v == .string) v.string else "";
+}
+
+/// Parse one layout node (Go JSON tags) and its children. Returns the node index.
+fn parseLayoutNode(a: Allocator, nodes: *std.ArrayList(LayoutNode), value: std.json.Value, depth: u8) !u16 {
+    if (value != .object or depth > 16 or nodes.items.len >= 64) return error.InvalidLayout;
+    const obj = value.object;
+    const index: u16 = @intCast(nodes.items.len);
+    try nodes.append(a, .{});
+    const split = jsonInt(i32, obj.get("split")) orelse 0;
+    if (split == 0) {
+        const pane = jsonInt(i32, obj.get("pane")) orelse 0;
+        if (pane <= 0) return error.InvalidLayout;
+        nodes.items[index].pane = pane;
+        return index;
+    }
+    const first = try parseLayoutNode(a, nodes, obj.get("a") orelse return error.InvalidLayout, depth + 1);
+    const second = try parseLayoutNode(a, nodes, obj.get("b") orelse return error.InvalidLayout, depth + 1);
+    const raw_ratio: f64 = if (obj.get("ratio")) |r| switch (r) {
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        else => 0.5,
+    } else 0.5;
+    const ratio: f32 = if (std.math.isFinite(raw_ratio)) @floatCast(std.math.clamp(raw_ratio, 0.15, 0.85)) else 0.5;
+    nodes.items[index] = .{
+        .split = split,
+        .vertical = if (obj.get("vertical")) |v| v == .bool and v.bool else false,
+        .ratio = ratio,
+        .a = first,
+        .b = second,
+    };
+    return index;
+}
+
+/// Lay out the split tree inside `r`: one tile for each leaf (left/top first) and one
+/// divider for each split node (Go nativeTerminalLayout).
+pub fn tileLayout(a: Allocator, nodes: []const LayoutNode, index: usize, r: w.Rect, tiles: *std.ArrayList(Tile), dividers: *std.ArrayList(Divider)) !void {
+    const node = nodes[index];
+    if (node.split == 0) return tiles.append(a, .{ .pane = node.pane, .rect = r });
+    const span = if (node.vertical) r.h else r.w;
+    const first = @max(0, (span - divider_px) * node.ratio);
+    const second = @max(0, span - divider_px - first);
+    var ra: w.Rect = undefined;
+    var rd: w.Rect = undefined;
+    var rb: w.Rect = undefined;
+    if (node.vertical) {
+        ra = w.rect(r.x, r.y, r.w, first);
+        rd = w.rect(r.x, r.y + first, r.w, @min(divider_px, span));
+        rb = w.rect(r.x, r.y + first + divider_px, r.w, second);
+    } else {
+        ra = w.rect(r.x, r.y, first, r.h);
+        rd = w.rect(r.x + first, r.y, @min(divider_px, span), r.h);
+        rb = w.rect(r.x + first + divider_px, r.y, second, r.h);
+    }
+    try dividers.append(a, .{ .split = node.split, .vertical = node.vertical, .ratio = node.ratio, .rect = rd, .span = span });
+    try tileLayout(a, nodes, node.a, ra, tiles, dividers);
+    try tileLayout(a, nodes, node.b, rb, tiles, dividers);
+}
+
+/// Widget ID of the divider of a split node.
+pub fn dividerId(split: i32) u64 {
+    return w.childId(viewport_id, 0x5000 + @as(usize, @intCast(@max(0, split))));
+}
+
 pub fn captureTabs(c: *w.UiContext) void {
     var captured = false;
     for (c.events.items, 0..) |*event, i| {
@@ -532,108 +931,218 @@ fn copySelection(c: *w.UiContext, s: *State, range: CellRange) !void {
 }
 
 fn handleInput(c: *w.UiContext, s: *State, sink: Sink) !void {
-    const driver = &s.driver.?;
-    const term = &s.terminal.?;
     for (c.events.items) |event| {
         if (event.target != viewport_id) continue;
-        switch (event.input) {
-            .down => |point| {
-                try refreshGrid(s);
-                s.sel_anchor = cellAt(s, point);
-                s.sel_head = s.sel_anchor;
-                s.sel_active = true;
-            },
-            .move, .up => |point| if (s.sel_active) {
-                s.sel_head = cellAt(s, point);
-                if (event.input == .up) s.sel_active = false;
-            },
-            .blur, .cancel_ime => {
-                s.sel_active = false;
-                s.preedit.clearRetainingCapacity();
-                s.blink_origin = null;
-            },
-            .preedit => |composition| {
-                try s.preedit.replaceRange(s.allocator, 0, s.preedit.items.len, composition.bytes);
-                s.blink_origin = null;
-            },
-            .scroll => |wheel| {
-                s.wheel_remainder += wheel.dy / s.cell_height;
-                const lines = @trunc(s.wheel_remainder);
-                if (lines != 0) {
-                    s.scroll(driver.delta_tag, @intFromFloat(lines));
-                    s.wheel_remainder -= lines;
-                }
-            },
-            .text, .commit => |bytes| {
-                s.preedit.clearRetainingCapacity();
-                s.blink_origin = null;
+        try handleEvent(c, s, sink, event);
+    }
+}
+
+/// Apply one input event to one pane view.
+fn handleEvent(c: *w.UiContext, s: *State, sink: Sink, event: anytype) !void {
+    const driver = &s.driver.?;
+    const term = &s.terminal.?;
+    switch (event.input) {
+        .down => |point| {
+            try refreshGrid(s);
+            s.sel_anchor = cellAt(s, point);
+            s.sel_head = s.sel_anchor;
+            s.sel_active = true;
+        },
+        .move, .up => |point| if (s.sel_active) {
+            s.sel_head = cellAt(s, point);
+            if (event.input == .up) s.sel_active = false;
+        },
+        .blur, .cancel_ime => {
+            s.sel_active = false;
+            s.preedit.clearRetainingCapacity();
+            s.blink_origin = null;
+        },
+        .preedit => |composition| {
+            try s.preedit.replaceRange(s.allocator, 0, s.preedit.items.len, composition.bytes);
+            s.blink_origin = null;
+        },
+        .scroll => |wheel| {
+            s.wheel_remainder += wheel.dy / s.cell_height;
+            const lines = @trunc(s.wheel_remainder);
+            if (lines != 0) {
+                s.scroll(driver.delta_tag, @intFromFloat(lines));
+                s.wheel_remainder -= lines;
+            }
+        },
+        .text, .commit => |bytes| {
+            s.preedit.clearRetainingCapacity();
+            s.blink_origin = null;
+            s.clearSelection();
+            s.followOutput();
+            if (bytes.len > 0) sink.emit(.{ .terminal_input = bytes });
+        },
+        .key => |k| {
+            const code = @backingInt(k.code);
+            const is_mac = builtin.os.tag == .macos;
+            const copy_cmd = (is_mac and k.mods.super and !k.mods.ctrl and !k.mods.alt) or
+                (k.mods.ctrl and k.mods.shift and !k.mods.alt) or
+                (k.mods.ctrl and !k.mods.alt and CellRange.selected(s) != null);
+            if (k.code == .c and copy_cmd) {
+                if (CellRange.selected(s)) |range| try copySelection(c, s, range);
+                return;
+            }
+            if (k.mods.shift and !k.mods.ctrl and !k.mods.super and (k.code == .page_up or k.code == .page_down)) {
+                const delta: i64 = s.rows;
+                s.scroll(driver.delta_tag, if (k.code == .page_up) -delta else delta);
+                return;
+            }
+            const paste_cmd = (is_mac and k.mods.super and !k.mods.ctrl and !k.mods.alt) or
+                (k.mods.shift and k.mods.ctrl and !k.mods.alt);
+            if ((k.code == .v and paste_cmd) or (code == 45 and k.mods.shift)) {
                 s.clearSelection();
                 s.followOutput();
-                if (bytes.len > 0) sink.emit(.{ .terminal_input = bytes });
-            },
-            .key => |k| {
-                const code = @backingInt(k.code);
-                const is_mac = builtin.os.tag == .macos;
-                const copy_cmd = (is_mac and k.mods.super and !k.mods.ctrl and !k.mods.alt) or
-                    (k.mods.ctrl and k.mods.shift and !k.mods.alt) or
-                    (k.mods.ctrl and !k.mods.alt and CellRange.selected(s) != null);
-                if (k.code == .c and copy_cmd) {
-                    if (CellRange.selected(s)) |range| try copySelection(c, s, range);
-                    continue;
-                }
-                if (k.mods.shift and !k.mods.ctrl and !k.mods.super and (k.code == .page_up or k.code == .page_down)) {
-                    const delta: i64 = s.rows;
-                    s.scroll(driver.delta_tag, if (k.code == .page_up) -delta else delta);
-                    continue;
-                }
-                const paste_cmd = (is_mac and k.mods.super and !k.mods.ctrl and !k.mods.alt) or
-                    (k.mods.shift and k.mods.ctrl and !k.mods.alt);
-                if ((k.code == .v and paste_cmd) or (code == 45 and k.mods.shift)) {
-                    s.clearSelection();
-                    s.followOutput();
-                    try driver.paste(term, c, sink);
-                    continue;
-                }
-                const find_cmd = (is_mac and k.mods.super and !k.mods.ctrl and !k.mods.alt) or
-                    (k.mods.ctrl and k.mods.shift and !k.mods.alt);
-                if (code == 'F' and find_cmd) {
-                    s.find_open = true;
-                    s.focus_find = true;
-                    c.requestFrame();
-                    continue;
-                }
-                if (k.mods.primary() and !k.mods.alt) {
-                    if (code == 187 or code == 107 or code == '=') {
-                        s.adjustFontSize(1);
-                        c.requestFrame();
-                        continue;
-                    }
-                    if (code == 189 or code == 109 or code == '-') {
-                        s.adjustFontSize(-1);
-                        c.requestFrame();
-                        continue;
-                    }
-                    if (code == '0') {
-                        s.resetFontSize();
-                        c.requestFrame();
-                        continue;
-                    }
-                }
-                if (k.mods.super) continue;
-                s.clearSelection();
-                s.followOutput();
-                try driver.key(term, code, k.mods, sink);
-            },
-            .context => |point| {
-                const mem = try c.memory(viewport_id);
-                mem.ctx_menu_open = true;
-                mem.ctx_menu_x = point.x;
-                mem.ctx_menu_y = point.y;
-                mem.ctx_menu_opened_serial = c.serial;
+                try driver.paste(term, c, sink);
+                return;
+            }
+            const find_cmd = (is_mac and k.mods.super and !k.mods.ctrl and !k.mods.alt) or
+                (k.mods.ctrl and k.mods.shift and !k.mods.alt);
+            if (code == 'F' and find_cmd) {
+                s.find_open = true;
+                s.focus_find = true;
                 c.requestFrame();
+                return;
+            }
+            if (k.mods.primary() and !k.mods.alt) {
+                if (code == 187 or code == 107 or code == '=') {
+                    s.adjustFontSize(1);
+                    c.requestFrame();
+                    return;
+                }
+                if (code == 189 or code == 109 or code == '-') {
+                    s.adjustFontSize(-1);
+                    c.requestFrame();
+                    return;
+                }
+                if (code == '0') {
+                    s.resetFontSize();
+                    c.requestFrame();
+                    return;
+                }
+            }
+            if (k.mods.super) return;
+            s.clearSelection();
+            s.followOutput();
+            try driver.key(term, code, k.mods, sink);
+        },
+        .context => |point| {
+            const mem = try c.memory(viewport_id);
+            mem.ctx_menu_open = true;
+            mem.ctx_menu_x = point.x;
+            mem.ctx_menu_y = point.y;
+            mem.ctx_menu_opened_serial = c.serial;
+            c.requestFrame();
+        },
+        else => {},
+    }
+}
+
+/// Route input of a split terminal: pointer input goes to the pane under the pointer
+/// (a press there makes that pane active), keyboard input goes to the active pane.
+fn handleSplitInput(c: *w.UiContext, s: *State, tiles: []const Tile, sink: Sink) !void {
+    for (c.events.items) |event| {
+        if (event.target != viewport_id) continue;
+        const pane: i32 = switch (event.input) {
+            .down, .context => |point| blk: {
+                const id = tileAt(tiles, point.x, point.y) orelse break :blk s.active_pane;
+                s.pointer_pane = id;
+                if (id != s.active_pane) try focusPane(c, s, id, sink);
+                break :blk id;
             },
-            else => {},
+            .move, .up => |point| if (s.pointer_pane != 0) s.pointer_pane else tileAt(tiles, point.x, point.y) orelse s.active_pane,
+            .scroll => |wheel| tileAt(tiles, wheel.at.x, wheel.at.y) orelse s.active_pane,
+            else => s.active_pane,
+        };
+        if (event.input == .up) s.pointer_pane = 0;
+        const v = s.paneView(pane) orelse continue;
+        if (v.terminal == null or v.driver == null) continue;
+        try handleEvent(c, v, sink, event);
+    }
+}
+
+fn tileAt(tiles: []const Tile, x: f32, y: f32) ?i32 {
+    for (tiles) |tile| {
+        if (tile.rect.contains(.{ .x = x, .y = y })) return tile.pane;
+    }
+    return null;
+}
+
+/// Make a pane active locally and ask the daemon to focus it (Go: click on a pane).
+fn focusPane(c: *w.UiContext, s: *State, id: i32, sink: Sink) !void {
+    s.active_pane = id;
+    sink.emit(.{ .terminal_focus_pane = try std.fmt.allocPrint(c.temp(), "{d}", .{id}) });
+    c.requestFrame();
+}
+
+/// Drag a divider: update the ratio locally, send `ratio` at most every 50 ms
+/// and once more on release (Go nativeTerminalLayout divider).
+fn handleDividers(c: *w.UiContext, s: *State, dividers: []const Divider, sink: Sink) !void {
+    for (c.events.items) |event| {
+        const target = event.target orelse continue;
+        for (dividers) |dv| {
+            if (target != dividerId(dv.split)) continue;
+            switch (event.input) {
+                .down => |point| s.drag = .{
+                    .split = dv.split,
+                    .start = if (dv.vertical) point.y else point.x,
+                    .ratio = dv.ratio,
+                    .span = dv.span,
+                    .sent_ratio = dv.ratio,
+                },
+                .move => |point| if (s.drag) |*drag| {
+                    if (drag.split != dv.split or !event.dragging) continue;
+                    const next = dragRatio(drag.*, if (dv.vertical) point.y else point.x);
+                    s.setRatio(dv.split, next);
+                    if (next != drag.sent_ratio and (drag.sent_at < 0 or c.now - drag.sent_at >= ratio_interval_s)) {
+                        drag.sent_at = c.now;
+                        drag.sent_ratio = next;
+                        sink.emit(.{ .terminal_split_ratio = .{ .split = dv.split, .ratio = next } });
+                    }
+                },
+                .up => |point| if (s.drag) |drag| {
+                    if (drag.split != dv.split) continue;
+                    const next = dragRatio(drag, if (dv.vertical) point.y else point.x);
+                    s.setRatio(dv.split, next);
+                    s.drag = null;
+                    if (next != drag.sent_ratio) sink.emit(.{ .terminal_split_ratio = .{ .split = dv.split, .ratio = next } });
+                },
+                .blur => if (s.drag != null) {
+                    s.drag = null;
+                },
+                else => {},
+            }
+            c.requestFrame();
         }
+    }
+}
+
+fn dragRatio(drag: DividerDrag, pos: f32) f32 {
+    if (drag.span <= divider_px) return drag.ratio;
+    return std.math.clamp(drag.ratio + (pos - drag.start) / (drag.span - divider_px), 0.15, 0.85);
+}
+
+/// Fit a pane VT to its viewport. A changed cell size is reported for this pane
+/// (`pane` 0 = the active pane of a terminal without a split tree).
+fn fitPane(s: *State, term: *vt.TerminalVT, pane: i32, sink: Sink) !void {
+    const cols = @min(countCells(s.viewport.w, s.cell_width), max_cols);
+    const rows = @min(countCells(s.viewport.h, s.cell_height), max_rows);
+    s.last_cols = cols;
+    s.last_rows = rows;
+    if (s.vt_cols != cols or s.vt_rows != rows) {
+        try term.resize(cols, rows);
+        s.vt_cols = cols;
+        s.vt_rows = rows;
+        s.clearSelection();
+        s.dirty = true;
+    }
+    if (s.cols != cols or s.rows != rows) {
+        s.cols = cols;
+        s.rows = rows;
+        sink.emit(.{ .terminal_resize = .{ .cols = cols, .rows = rows, .pane = pane } });
     }
 }
 
@@ -722,7 +1231,8 @@ fn foregroundDecorations(c: *w.UiContext, cell: *const vt.Cell, r: w.Rect, ink: 
     if (cell.attrs.overline) try c.scene.box(.{ box[0], box[1], box[2], thickness }, 0, ink);
 }
 
-fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !void {
+/// `find` owns the find bar state whose matches this grid shows (null: no matches).
+fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32, find: ?*const State) !void {
     const grid = &s.grid.?;
     const term = &s.terminal.?;
     const colors = GridColors{
@@ -749,14 +1259,14 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
         if (selection) |range| {
             if (range.span(y, row)) |span| try c.box(cellRect(s, span.start, y, span.end - span.start), 0, ui.theme.withAlpha(c.palette.accent, 0.24));
         }
-        if (s.find_open and s.find_matches.items.len > 0) {
-            for (s.find_matches.items, 0..) |m, mi| {
+        if (find) |f| if (f.find_open and f.find_matches.items.len > 0) {
+            for (f.find_matches.items, 0..) |m, mi| {
                 if (m.row != y or m.col_end <= m.col_start) continue;
-                const active = mi == s.find_active;
+                const active = mi == f.find_active;
                 const tint = ui.theme.withAlpha(if (active) c.palette.warning else c.palette.accent, if (active) 0.42 else 0.22);
                 try c.box(cellRect(s, m.col_start, y, m.col_end - m.col_start), 2, tint);
             }
-        }
+        };
     }
     // Pass 2: emit all glyphs across the grid in one contiguous glyph batch.
     var has_decorations = false;
@@ -783,14 +1293,33 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
         }
     }
     const cur = grid.cursor;
-    if (!cur.visible or !cur.in_view or s.exited or !c.scheduler.window_focused or c.layout.focused != viewport_id or grid.scrollback_offset < grid.total_rows -| grid.rows) {
+    if (s.exited or s.pane_ended or !s.pane_focused or c.layout.focused != viewport_id) {
         s.blink_origin = null;
         return;
     }
-    const col = cur.x -| @as(u16, @intFromBool(cur.wide_tail));
-    const cell = grid.at(col, cur.y) orelse return;
-    const r = cellRect(s, col, cur.y, if (cell.width == .WIDE) 2 else 1);
+    // Keep the input method enabled while the terminal has focus. Agent TUIs
+    // hide the VT cursor and draw their own, and scrollback moves the cursor
+    // out of view. The shell still reads typed and composed text in both cases.
+    const live = cur.in_view and grid.scrollback_offset >= grid.total_rows -| grid.rows;
+    const col: usize = if (live) cur.x -| @as(u16, @intFromBool(cur.wide_tail)) else 0;
+    const row: usize = if (live) cur.y else grid.rows -| 1;
+    const cell = grid.at(col, row) orelse return;
+    const r = cellRect(s, col, row, if (cell.width == .WIDE) 2 else 1);
     c.setImeCaret(viewport_id, c.pixels(r), .{});
+    if (live and cur.visible and c.scheduler.window_focused) {
+        try drawCursor(c, s, cur, cell, r, font, ascent, colors);
+    } else s.blink_origin = null;
+    if (s.preedit.items.len != 0) {
+        const extent = (try c.text.measure(s.preedit.items, font, 0)).width / c.scale;
+        const pre = w.rect(r.x, r.y, @min(extent, s.viewport.right() - r.x), r.h);
+        try c.box(pre, 0, colors.bg);
+        try c.labelStyled(pre, s.preedit.items, .{ .mono = true, .px = s.font_size, .color = colors.fg });
+        try c.box(w.rect(pre.x, pre.bottom() - 2, pre.w, 1), 0, colors.fg);
+    }
+}
+
+fn drawCursor(c: *w.UiContext, s: *State, cur: vt.Cursor, cell: *const vt.Cell, r: w.Rect, font: ui.text.FontSpec, ascent: f32, colors: GridColors) !void {
+    const term = &s.terminal.?;
     if (!c.scheduler.reduce_motion and s.preedit.items.len == 0) {
         if (s.blink_origin == null) s.blink_origin = c.now;
         const phase = @mod(@max(0, c.now - s.blink_origin.?), 1.060);
@@ -833,20 +1362,14 @@ fn drawGrid(c: *w.UiContext, s: *State, font: ui.text.FontSpec, ascent: f32) !vo
             }
         },
     }
-    if (s.preedit.items.len != 0) {
-        const extent = (try c.text.measure(s.preedit.items, font, 0)).width / c.scale;
-        const pre = w.rect(r.x, r.y, @min(extent, s.viewport.right() - r.x), r.h);
-        try c.box(pre, 0, colors.bg);
-        try c.labelStyled(pre, s.preedit.items, .{ .mono = true, .px = s.font_size, .color = colors.fg });
-        try c.box(w.rect(pre.x, pre.bottom() - 2, pre.w, 1), 0, colors.fg);
-    }
 }
 
 fn countCells(extent: f32, advance: f32) u16 {
     return @intFromFloat(std.math.clamp(@floor(extent / advance), 1, 65535));
 }
 
-fn updateFindMatches(s: *State, a: Allocator) !void {
+/// Find the query of `s` in the grid of `src` (the active pane view).
+fn updateFindMatches(s: *State, src: *const State, a: Allocator) !void {
     s.find_matches.clearRetainingCapacity();
     if (!s.find_open) return;
     const query = s.find_editor.text();
@@ -854,7 +1377,7 @@ fn updateFindMatches(s: *State, a: Allocator) !void {
         s.find_active = 0;
         return;
     }
-    const grid = &(s.grid orelse return);
+    const grid = &(src.grid orelse return);
     var line_buf: std.ArrayList(u8) = .empty;
     var byte_to_col: std.ArrayList(u16) = .empty;
     for (0..grid.rows) |y| {
@@ -956,12 +1479,12 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
     try ui.glass.paintLiquidGlassBevel(c, bar, 0, false);
     try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
 
-    const has_multi = s.panes.len > 1;
+    const has_multi = s.panes.len > 1 or s.paneCount() > 1;
     const show_extras = bar.w >= 420;
     const show_zoom = bar.w >= 520;
     const bw: f32 = @min(26, bar.w / 10);
     const btn_y = bar.y + (bar.h - 26) / 2;
-    const btn_count: usize = 3 + (if (show_extras) @as(usize, 3) else 0) + (if (show_extras and has_multi) @as(usize, 1) else 0) + (if (show_zoom) @as(usize, 2) else 0);
+    const btn_count: usize = 3 + (if (show_extras) @as(usize, 3) else 0) + (if (show_extras and has_multi) @as(usize, 1) else 0) + (if (show_extras and s.paneCount() > 1) @as(usize, 1) else 0) + (if (show_zoom) @as(usize, 2) else 0);
     const controls = bar.right() - 6 - bw * number(btn_count);
 
     // Program status pill on the left
@@ -972,7 +1495,7 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
         try c.icon(.terminal, w.rect(pill_r.x + 7, pill_r.y + (pill_r.h - 15) / 2, 15, 15), p.icon_muted);
         const dot = if (s.connecting) p.warning else if (s.exited or s.terminal == null) p.text_subtle else p.success;
         try c.box(w.rect(pill_r.x + 26, pill_r.y + (pill_r.h - 6) / 2, 6, 6), 3, dot);
-        const osc_title = if (s.grid) |grid| grid.title else "";
+        const osc_title = if (s.activeView().grid) |grid| grid.title else "";
         const title = if (osc_title.len > 0) osc_title else tr(s.language, "Terminal", "终端");
         const location = if (s.remote_target.len > 0) s.remote_target else if (s.cwd_hint.len > 0) s.cwd_hint else s.host_label;
         var exit_w: f32 = 0;
@@ -986,8 +1509,16 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
             const tone: w.Tone = if (s.exit_code) |code| (if (code == 0) .neutral else .danger) else .neutral;
             try w.badge(c, w.rect(pill_r.right() - exit_w - 4, pill_r.y + 4, exit_w, pill_r.h - 8), elbl, tone);
         }
+        // Pane count badge of a split terminal: "N panes" or "Zoomed · N" (Go cli-hdr-pane-badge).
+        var panes_w: f32 = 0;
+        if (s.paneCount() > 1) {
+            const plbl = try zoom.badgeLabel(c.temp(), s);
+            panes_w = @min(120, 14 + (try c.text.measure(plbl, .{ .px = 11 * c.scale }, 0)).width / c.scale);
+            try w.badge(c, w.rect(pill_r.right() - exit_w - panes_w - 8, pill_r.y + 4, panes_w, pill_r.h - 8), plbl, .neutral);
+            panes_w += 4;
+        }
         const tx = pill_r.x + 37;
-        const avail = @max(0, pill_r.right() - tx - exit_w - 8);
+        const avail = @max(0, pill_r.right() - tx - exit_w - panes_w - 8);
         const title_w = if (location.len == 0) avail else @min(avail * 0.45, 4 + (try c.text.measure(title, .{ .px = 12.5 * c.scale, .weight = .medium }, 0)).width / c.scale);
         try c.labelStyled(w.rect(tx, pill_r.y, title_w, pill_r.h), title, .{ .px = 12.5, .weight = .medium, .ellipsis = true });
         if (location.len > 0 and avail > title_w + 16) {
@@ -997,12 +1528,25 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
 
     var cx = controls;
     if (show_extras) {
-        if ((try w.iconButton(c, split_h_id, w.rect(cx, btn_y, bw, 26), .panel_right, .{ .tooltip = tr(s.language, "Split right", "向右分屏") })).clicked) sink.emit(.terminal_split_h);
+        if ((try w.iconButton(c, split_h_id, w.rect(cx, btn_y, bw, 26), .panel_right, .{ .tooltip = tr(s.language, "Split right", "向右分屏") })).clicked) {
+            zoom.set(s, 0);
+            sink.emit(.terminal_split_h);
+        }
         cx += bw;
-        if ((try w.iconButton(c, split_v_id, w.rect(cx, btn_y, bw, 26), .panel_bottom, .{ .tooltip = tr(s.language, "Split below", "向下分屏") })).clicked) sink.emit(.terminal_split_v);
+        if ((try w.iconButton(c, split_v_id, w.rect(cx, btn_y, bw, 26), .panel_bottom, .{ .tooltip = tr(s.language, "Split below", "向下分屏") })).clicked) {
+            zoom.set(s, 0);
+            sink.emit(.terminal_split_v);
+        }
         cx += bw;
         if (has_multi) {
-            if ((try w.iconButton(c, close_pane_id, w.rect(cx, btn_y, bw, 26), .x, .{ .tooltip = tr(s.language, "Close pane", "关闭分屏") })).clicked) sink.emit(.{ .terminal_close_pane = s.pane_id });
+            if ((try w.iconButton(c, close_pane_id, w.rect(cx, btn_y, bw, 26), .x, .{ .tooltip = tr(s.language, "Close pane", "关闭分屏") })).clicked) sink.emit(.{ .terminal_close_pane = if (s.hasLayout()) try std.fmt.allocPrint(c.temp(), "{d}", .{s.active_pane}) else s.pane_id });
+            cx += bw;
+        }
+        if (s.paneCount() > 1) {
+            if ((try w.iconButton(c, pane_zoom_id, w.rect(cx, btn_y, bw, 26), zoom.icon(s, s.active_pane), .{ .active = zoom.zoomed(s) != 0, .tooltip = zoom.tooltip(s, s.active_pane) })).clicked) {
+                _ = zoom.toggleActive(s);
+                c.requestFrame();
+            }
             cx += bw;
         }
         if (show_zoom) {
@@ -1249,31 +1793,147 @@ fn paintTerminal(c: *w.UiContext, r: w.Rect, s: *State, sink: Sink, on_glass: bo
             defer c.text.preferred_mono = prev_mono;
             const font = ui.text.FontSpec{ .px = s.font_size * c.scale, .mono = true };
             const metrics = try c.text.measure("M", font, 0);
-            s.cell_width = @max(1, @round(metrics.width)) / c.scale;
-            s.cell_height = @max(1, @ceil(metrics.height)) / c.scale;
-            const cols = countCells(s.viewport.w, s.cell_width);
-            const rows = countCells(s.viewport.h, s.cell_height);
-            s.last_cols = cols;
-            s.last_rows = rows;
-            if (s.vt_cols != cols or s.vt_rows != rows) {
-                try term.resize(cols, rows);
-                s.vt_cols = cols;
-                s.vt_rows = rows;
-                s.clearSelection();
-                s.dirty = true;
+            const cell_w: f32 = @max(1, @round(metrics.width)) / c.scale;
+            const cell_h: f32 = @max(1, @ceil(metrics.height)) / c.scale;
+            if (s.hasLayout()) {
+                try paintSplit(c, canvas, s, sink, font, metrics.ascent, cell_w, cell_h);
+            } else {
+                // One pane is always the focused pane. A split that collapsed to
+                // this pane can leave the flag false from paintSplit.
+                s.pane_focused = true;
+                s.cell_width = cell_w;
+                s.cell_height = cell_h;
+                try fitPane(s, term, 0, sink);
+                syncThemeColors(c, s);
+                try refreshGrid(s);
+                try handleInput(c, s, sink);
+                try refreshGrid(s);
+                try updateFindMatches(s, s, c.temp());
+                if (!s.viewport.isEmpty()) try drawGrid(c, s, font, metrics.ascent, s);
+                try scrollbar(c, canvas, &s.grid.?);
             }
-            if (s.cols != cols or s.rows != rows) {
-                s.cols = cols;
-                s.rows = rows;
-                sink.emit(.{ .terminal_resize = .{ .cols = cols, .rows = rows } });
+            try contextMenu(c, s.activeView(), sink);
+        } else try emptyState(c, canvas, s, sink);
+    }
+    if (!find_r.isEmpty()) try findBar(c, find_r, s);
+    if (!panes_r.isEmpty()) try paneBar(c, panes_r, s, sink);
+    if (!bar.isEmpty()) try header(c, bar, s, sink);
+}
+
+/// Draw every pane of the split tree with its own VT, a label strip, a focus
+/// border on the active pane and the dividers (Go nativeTerminalLayout).
+fn paintSplit(c: *w.UiContext, canvas: w.Rect, s: *State, sink: Sink, font: ui.text.FontSpec, ascent: f32, cell_w: f32, cell_h: f32) !void {
+    const a = c.temp();
+    var tiles: std.ArrayList(Tile) = .empty;
+    var dividers: std.ArrayList(Divider) = .empty;
+    const zoomed_pane = zoom.zoomed(s);
+    if (zoomed_pane != 0)
+        try tiles.append(a, .{ .pane = zoomed_pane, .rect = canvas.inset(.all(4)) })
+    else
+        try tileLayout(a, s.layout.items, 0, canvas.inset(.all(4)), &tiles, &dividers);
+    if (tiles.items.len == 0) return;
+    const multi = tiles.items.len > 1 or zoomed_pane != 0;
+    if (!s.hasPane(s.active_pane)) s.active_pane = tiles.items[0].pane;
+    for (tiles.items) |tile| {
+        const v = s.paneView(tile.pane) orelse continue;
+        if (v != s) {
+            v.appearance = s.appearance;
+            v.font_size = s.font_size;
+            v.language = s.language;
+        }
+        v.pane_focused = tile.pane == s.active_pane;
+        v.cell_width = cell_w;
+        v.cell_height = cell_h;
+        v.viewport = paneBody(tile.rect, multi).inset(.all(4));
+        const term = if (v.terminal) |*t| t else continue;
+        try fitPane(v, term, tile.pane, sink);
+        syncThemeColors(c, v);
+        try refreshGrid(v);
+    }
+    try handleSplitInput(c, s, tiles.items, sink);
+    try handleDividers(c, s, dividers.items, sink);
+    const active_view = s.activeView();
+    try updateFindMatches(s, active_view, c.temp());
+    const p = c.palette;
+    for (tiles.items) |tile| {
+        const active = tile.pane == s.active_pane;
+        if (multi) try paneStrip(c, tile, s, active, sink);
+        const v = s.paneView(tile.pane) orelse continue;
+        if (v.terminal == null) continue;
+        try refreshGrid(v);
+        if (!v.viewport.isEmpty()) try drawGrid(c, v, font, ascent, if (v == active_view) s else null);
+        if (v.grid) |*grid| try scrollbar(c, paneBody(tile.rect, multi), grid);
+        if (multi and active) try c.border(tile.rect, 6, .{ 0, 0, 0, 0 }, ui.theme.withAlpha(p.accent, 0.72), 1.5);
+    }
+    for (dividers.items) |dv| {
+        const id = dividerId(dv.split);
+        const hot = c.hovered == id or (if (s.drag) |drag| drag.split == dv.split else false);
+        const thick: f32 = if (hot) 2 else 1;
+        const color = if (hot) ui.theme.withAlpha(p.accent, 0.72) else p.border_subtle;
+        const line = if (dv.vertical)
+            w.rect(dv.rect.x, dv.rect.y + (dv.rect.h - thick) / 2, dv.rect.w, thick)
+        else
+            w.rect(dv.rect.x + (dv.rect.w - thick) / 2, dv.rect.y, thick, dv.rect.h);
+        try c.box(line, thick / 2, color);
+        try c.region(id, dv.rect, false, if (dv.vertical) .resize_vertical else .resize_horizontal);
+    }
+}
+
+fn paneBody(tile: w.Rect, multi: bool) w.Rect {
+    if (!multi) return tile;
+    const strip = @min(pane_strip_h, tile.h);
+    return w.rect(tile.x, tile.y + strip, tile.w, @max(0, tile.h - strip));
+}
+
+/// Label of a pane (Go formatTerminalPaneTitle): title, location, cwd, or "Pane N",
+/// with an "exited (code)" mark when the pane process ended.
+pub fn paneLabel(a: Allocator, s: *State, id: i32) ![]const u8 {
+    const meta = s.paneMeta(id);
+    var name: []const u8 = "";
+    if (meta) |m| {
+        name = if (m.title.len > 0) m.title else if (m.location.len > 0) m.location else std.fs.path.basename(m.cwd);
+    }
+    if (name.len == 0) {
+        if (s.paneView(id)) |v| {
+            if (v.grid) |grid| name = grid.title;
+        }
+    }
+    const base = if (name.len > 0) try a.dupe(u8, name) else try std.fmt.allocPrint(a, "{s} {d}", .{ tr(s.language, "Pane", "窗格"), id });
+    const ended = if (meta) |m| m.ended else if (s.paneView(id)) |v| v.pane_ended else false;
+    if (!ended) return base;
+    defer a.free(base);
+    const code = if (meta) |m| m.exit_code else 0;
+    return std.fmt.allocPrint(a, "{s} · {s} ({d})", .{ base, tr(s.language, "exited", "已退出"), code });
+}
+
+fn paneStrip(c: *w.UiContext, tile: Tile, s: *State, active: bool, sink: Sink) !void {
+    const p = c.palette;
+    const strip = w.rect(tile.rect.x, tile.rect.y, tile.rect.w, @min(pane_strip_h, tile.rect.h));
+    if (strip.isEmpty()) return;
+    try c.box(strip, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.36, p.glass_level)));
+    try c.box(w.rect(strip.x, strip.bottom() - 1, strip.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    // Per-pane "Maximize pane" / "Restore panes" toggle (Go "pane-zoom").
+    var text_r = strip.inset(.symmetric(8, 0));
+    if (strip.w >= 80 and strip.h >= 18) {
+        const btn = w.rect(strip.right() - 21, strip.y + (strip.h - 18) / 2, 18, 18);
+        text_r.w = @max(0, btn.x - 4 - text_r.x);
+        const is_zoomed = zoom.zoomed(s) == tile.pane;
+        if ((try w.iconButton(c, zoom.paneButtonId(tile.pane), btn, zoom.icon(s, tile.pane), .{ .active = is_zoomed, .icon_size = 12, .tooltip = zoom.tooltip(s, tile.pane) })).clicked) {
+            if (is_zoomed) zoom.set(s, 0) else {
+                if (tile.pane != s.active_pane) try focusPane(c, s, tile.pane, sink);
+                zoom.set(s, tile.pane);
             }
-            syncThemeColors(c, s);
-            try refreshGrid(s);
-            try handleInput(c, s, sink);
-            try refreshGrid(s);
-            try updateFindMatches(s, c.temp());
-            if (!s.viewport.isEmpty()) try drawGrid(c, s, font, metrics.ascent);
-            try scrollbar(c, canvas, &s.grid.?);
+            c.requestFrame();
+        }
+    }
+    const label = try paneLabel(c.temp(), s, tile.pane);
+    try c.label(text_r, label, 11, if (active) p.accent else p.text_muted, true);
+}
+
+/// Right-click menu of the terminal. It acts on the active pane.
+fn contextMenu(c: *w.UiContext, s: *State, sink: Sink) !void {
+    const term = if (s.terminal) |*t| t else return;
+    {
             const term_mem = try c.memory(viewport_id);
             var ctx_open = term_mem.ctx_menu_open;
             const ctx_x = term_mem.ctx_menu_x;
@@ -1307,9 +1967,5 @@ fn paintTerminal(c: *w.UiContext, r: w.Rect, s: *State, sink: Sink, on_glass: bo
                 };
                 (try c.memory(viewport_id)).ctx_menu_open = ctx_open;
             }
-        } else try emptyState(c, canvas, s, sink);
     }
-    if (!find_r.isEmpty()) try findBar(c, find_r, s);
-    if (!panes_r.isEmpty()) try paneBar(c, panes_r, s, sink);
-    if (!bar.isEmpty()) try header(c, bar, s, sink);
 }

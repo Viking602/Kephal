@@ -4,6 +4,7 @@ const protocol = @import("app").protocol;
 const g = @import("drawing.zig");
 pub const Language = @import("app").i18n.Language;
 pub const dag_canvas = @import("dag_canvas.zig");
+pub const dag_attention = @import("dag_attention.zig");
 pub const kanban_board = @import("kanban_board.zig");
 pub const tern_dag = @import("tern_dag.zig");
 pub const hud_dashboard = @import("hud_dashboard.zig");
@@ -20,6 +21,8 @@ pub const StudioAction = union(enum) {
     dag_start_run: protocol.DagWorkflow,
     dag_cancel_run: []const u8,
     dag_resolve_gate: struct { target: NodeTarget, port: []const u8 },
+    /// Answer a possible timeout of an agent node (dag.node.confirm_timeout).
+    dag_confirm_timeout: struct { target: NodeTarget, cancel: bool },
     dag_save_workflow: protocol.DagWorkflow,
     dag_launch_node: protocol.DAGNode,
     dag_open_node_terminal: NodeTarget,
@@ -49,7 +52,9 @@ pub const StudioAction = union(enum) {
     tern_focus: []const u8,
     tern_relaunch: []const u8,
     tern_close: []const u8,
-    tern_send: struct { pane_id: []const u8, data: []const u8 },
+    /// Go "tern.send": kind "text", "paste" or "keys" (named keys such as
+    /// ctrl+c and enter) with its value, for the focused pane of a block.
+    tern_send: struct { pane_id: []const u8, kind: []const u8 = "text", value: []const u8 },
     tern_split: struct { pane_id: []const u8, vertical: bool },
     tern_open_dag: []const u8,
     hud_refresh_quotas: void,

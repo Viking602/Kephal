@@ -121,6 +121,46 @@ fn workspaceRoot(d: *D) !Str {
     return error.NoActiveProject;
 }
 
+/// Go browserAnswerFilePicker: the system dialog for the page file chooser,
+/// then browser.file_picker with the chosen absolute paths. Cancel, a closed
+/// dialog or a dialog error sends no paths, which cancels the page chooser.
+/// The dialog has no save mode here: "save" asks for a folder and keeps the
+/// suggested file name.
+fn answerFilePicker(d: *D, v: root.workspace.BrowserFilePickerReply) !void {
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var paths: std.ArrayList([]const u8) = .empty;
+    if (v.choose) choose: {
+        const rec = d.pane.browser.record(v.tab_id) orelse break :choose;
+        const fp = rec.file_picker orelse break :choose;
+        if (fp.id != v.picker_id) break :choose;
+        if (same(fp.mode, "multiple")) {
+            const files = platform.selectFiles(d.a, d.window) catch break :choose;
+            defer {
+                for (files) |f| d.a.free(f);
+                if (files.len > 0) d.a.free(files);
+            }
+            for (files) |f| try paths.append(a, try a.dupe(u8, f));
+        } else if (same(fp.mode, "folder") or same(fp.mode, "save")) {
+            const dir = (platform.selectPath(d.a, d.window, .directory) catch break :choose) orelse break :choose;
+            defer d.a.free(dir);
+            if (same(fp.mode, "folder")) {
+                try paths.append(a, try a.dupe(u8, dir));
+            } else {
+                const base = std.fs.path.basename(fp.name);
+                const name = if (base.len == 0 or same(base, ".") or same(base, "..")) "download" else base;
+                try paths.append(a, try std.fs.path.join(a, &.{ dir, name }));
+            }
+        } else {
+            const file = (platform.selectPath(d.a, d.window, .file) catch break :choose) orelse break :choose;
+            defer d.a.free(file);
+            try paths.append(a, try a.dupe(u8, file));
+        }
+    }
+    try d.rpc("browser.file_picker", .{ .tab_id = v.tab_id, .id = v.picker_id, .paths = paths.items });
+}
+
 fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void {
     if (wb.markdown_view.fileTarget(url) == null) {
         if (mode == .reveal) return error.InvalidFilePath;
@@ -153,7 +193,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .nav_back, .nav_forward => return,
         .request_mermaid_bitmap, .set_favorite_model, .restart_daemon, .pick_attachments, .pick_queue_edit_attachments, .copy_text => {},
         .rename_thread, .archive_thread, .delete_thread, .unarchive_thread, .generate_thread_title, .cancel_run => {},
-        .decide_approval, .answer_ask_user, .refresh_quotas, .checkout_branch, .create_branch, .invoke_plugin_command => {},
+        .decide_approval, .answer_ask_user, .refresh_quotas, .checkout_branch, .create_branch => {},
         .set_permission_mode, .set_service_tier, .set_orchestrator, .save_draft, .edit_queued_run, .promote_queued_run => {},
         .cancel_dag_run, .close_dag_run, .clear_dag_history, .cli_reopen_tab => {},
         else => d.c.requestFrame(),
@@ -360,7 +400,6 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .checkout_branch => |v| try d.rpc("git.checkout", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project), .Branch = v.branch, .Remote = v.remote }),
         .create_branch => |v| try d.rpc("git.checkout", .{ .ThreadID = wb.fallback(v.thread_id, d.store.active_thread), .ProjectID = wb.fallback(v.project_id, d.store.active_project), .Branch = v.branch, .Create = true, .Remote = false }),
         .refresh_branches => |v| try data.requestBranches(d, wb.fallback(v.project_id, d.store.active_project), wb.fallback(v.thread_id, d.store.active_thread)),
-        .invoke_plugin_command => |v| try d.rpc("extensions.plugin.invoke", .{ .plugin_id = v.plugin_id, .command = v.command }),
         .open_updater => {
             if (d.catalog.updater) |upd| {
                 const status = upd.job.status;
@@ -499,6 +538,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
             try d.rpc("browser.open", .{ .thread_id = d.store.active_thread, .url = url, .focused = true });
         },
+        .load_runtime_commands => |rt| try data.loadRuntimeCommands(d, rt),
         .invoke_host_command => |v| {
             if (same(v.action, "settings")) try d.settingsTab(.appearance) else if (same(v.action, "refresh_runtimes")) try d.rpc("probe", .{}) else if (same(v.action, "clear") or same(v.action, "new")) try workAction(d, .{ .new_thread = d.store.active_project }) else if (same(v.action, "changes")) try workAction(d, .{ .open_changes = "" }) else if (same(v.action, "dag")) try d.switchMode(.dag) else if (same(v.action, "board")) try d.switchMode(.board) else if (same(v.action, "hud")) try d.switchMode(.hud) else d.noticeKind(.info, v.action);
         },
@@ -990,7 +1030,6 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             ext.mcp_servers = list.items;
             return d.rpc("extensions.save", .{ .settings = ext });
         },
-        .extension_create_script_plugin => |v| return d.rpc("extensions.plugin.create_script", .{ .id = v.id, .name = v.name, .description = v.description }),
         .extension_import_local_plugin => {
             if (try platform.selectPath(d.a, d.window, .directory)) |dir| {
                 defer d.a.free(dir);
@@ -999,7 +1038,6 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return;
         },
         .extension_plugin_reload => |id| return d.rpc("extensions.plugin.reload", .{ .plugin_id = id }),
-        .extension_plugin_logs => |id| return d.rpc("extensions.plugin.logs", .{ .plugin_id = id }),
         .extension_delete_plugin => |id| return d.rpc("extensions.plugin.delete", .{ .id = id }),
         .extension_search_market => |v| return d.rpc("extensions.pi_market.search", .{ .query = v }),
         .extension_pi_check_compat => |spec| return d.rpc("extensions.pi_market.check_compat", .{ .spec = spec }),
@@ -1146,6 +1184,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             }
         },
         .cancel_run => |run_id| try d.rpc("run.cancel", p.RunParams{ .RunID = run_id }),
+        .run_check => |text| if (d.store.active_thread.len > 0) try d.rpc("run.check", .{ .ThreadID = d.store.active_thread, .Text = text }),
         .inspect_run => |run_id| {
             if (d.store.snapshot) |snap| {
                 for (snap.value.Runs orelse &.{}) |run| {
@@ -1293,9 +1332,11 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .terminal_resize => |v| {
             if (!d.terminal_ready or !d.terminalVisible()) return;
             const size = .{ .Cols = v.cols, .Rows = v.rows };
+            // A split pane reports its own cell size; 0 means the active pane.
+            const pane = if (v.pane != 0) v.pane else d.terminal_pane;
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.pty.resize", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .size = size });
-            } else try d.rpc("terminal.resize", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .size = size });
+                try d.rpc("tern.pty.resize", .{ .block_id = id, .attachment = &d.attachment, .pane = pane, .size = size });
+            } else try d.rpc("terminal.resize", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = pane, .size = size });
         },
         .terminal_split_h, .terminal_split_v => {
             const vertical = a == .terminal_split_v;
@@ -1312,9 +1353,20 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .terminal_focus_pane => |pane_str| {
             const pane_num = std.fmt.parseInt(i32, pane_str, 10) catch d.terminal_pane;
+            // Keyboard input goes to the clicked pane before the daemon replies.
+            if (pane_num > 0 and d.pane.terminal.hasPane(pane_num)) {
+                d.terminal_pane = pane_num;
+                d.pane.terminal.active_pane = pane_num;
+            }
             if (d.activeCliPtyBlock()) |id| {
                 try d.rpc("tern.pty.focus", .{ .block_id = id, .attachment = &d.attachment, .pane = pane_num });
             } else try d.rpc("terminal.focus", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = pane_num });
+        },
+        .terminal_split_ratio => |v| {
+            if (!d.terminal_ready or !d.terminalVisible()) return;
+            if (d.activeCliPtyBlock()) |id| {
+                try d.rpc("tern.pty.ratio", .{ .block_id = id, .attachment = &d.attachment, .split = v.split, .ratio = v.ratio });
+            } else try d.rpc("terminal.ratio", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .split = v.split, .ratio = v.ratio });
         },
         .terminal_restart => {
             if (d.activeCliPtyBlock()) |id| {
@@ -1384,12 +1436,20 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             .open_download, .reveal_download, .cancel_download => try d.rpc("browser.download_action", .{ .id = v.extra, .action = @tagName(v.command) }),
             .delete_bookmark => try d.rpc("browser.set_bookmark", .{ .url = v.url, .saved = false }),
             .clear_history => try d.rpc("browser.remove_history", .{ .all = true }),
+            .reopen_tab => try d.rpc("browser.reopen_tab", .{ .thread_id = tid }),
             .devtools => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "dev_tools" }),
             .mute, .unmute => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "set_muted", .muted = v.command == .mute }),
             else => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = @tagName(v.command) }),
         },
         .browser_dialog_reply => |v| try d.rpc("browser.dialog", .{ .tab_id = v.tab_id, .id = v.dialog_id, .accept = v.accept, .text = v.text }),
         .browser_permission_reply => |v| try d.rpc("browser.permission", .{ .tab_id = v.tab_id, .id = v.request_id, .allow = v.allow, .persist = v.persist }),
+        .browser_context_menu => |v| try d.rpc("browser.context_menu", .{ .tab_id = v.tab_id, .id = v.menu_id, .action = v.action }),
+        .browser_file_picker => |v| try answerFilePicker(d, v),
+        .browser_site_data => |v| {
+            const origin = if (d.pane.browser.record(v.tab_id)) |rec| rec.snapshot.url else "";
+            if (v.reset_permissions) try d.rpc("browser.reset_site_permissions", .{ .tab_id = v.tab_id, .origin = origin });
+            try d.rpc("browser.site_data", .{ .tab_id = v.tab_id, .origin = origin });
+        },
         .browser_pointer, .browser_wheel, .browser_key, .browser_frame_read, .browser_resize => try data.surfaceAction(d, a),
     }
 }
@@ -1409,6 +1469,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
         .dag_delete_run => |id| try d.rpc("dag.run.delete", .{ .run_id = id }),
         .dag_cancel_run => |id| try d.rpc("dag.run.cancel", .{ .run_id = id }),
         .dag_resolve_gate => |v| try d.rpc("dag.run.resolve", .{ .run_id = v.target.run_id, .node_id = v.target.node_id, .port = v.port }),
+        .dag_confirm_timeout => |v| try d.rpc("dag.node.confirm_timeout", .{ .run_id = v.target.run_id, .node_id = v.target.node_id, .action = if (v.cancel) "cancel" else "continue" }),
         .dag_launch_node => |v| try d.rpc("dag.node.launch", .{ .project_id = pid, .title = v.title, .kind = v.kind, .runner = v.runner, .sandbox = v.sandbox, .desc = v.desc }),
         .dag_open_node_terminal => |v| try d.rpc("dag.node.open_terminal", .{ .run_id = v.run_id, .node_id = v.node_id, .mode = "attach" }),
         .board_create_card => |v| {
@@ -1472,12 +1533,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
             try d.setActiveCliBlock(id);
             try data.syncTerminal(d);
         },
-        .tern_send => |v| {
-            const enc = std.base64.standard.Encoder;
-            const buf = try d.a.alloc(u8, enc.calcSize(v.data.len));
-            defer d.a.free(buf);
-            try d.rpc("tern.pty.input", .{ .block_id = v.pane_id, .attachment = &d.attachment, .input = enc.encode(buf, v.data) });
-        },
+        .tern_send => |v| try d.rpc("tern.send", .{ .block_id = v.pane_id, .kind = v.kind, .value = v.value }),
         .tern_split => |v| try d.rpc("tern.pty.split", .{ .block_id = v.pane_id, .attachment = &d.attachment, .vertical = v.vertical, .Vertical = v.vertical, .direction = if (v.vertical) "vertical" else "horizontal" }),
         .tern_open_dag => |run_id| {
             try d.switchMode(.dag);

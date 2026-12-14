@@ -283,7 +283,7 @@ fn lookupOverridePath(cfg_val: ?std.json.Value, id: []const u8) ?[]const u8 {
     return if (t.len > 0) t else null;
 }
 
-fn resolveBackendPathAlloc(
+pub fn resolveBackendPathAlloc(
     a: Allocator,
     id: []const u8,
     cfg_val: ?std.json.Value,

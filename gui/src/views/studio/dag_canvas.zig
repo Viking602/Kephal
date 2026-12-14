@@ -4,6 +4,7 @@ const core = @import("core");
 const p = @import("app").protocol;
 const g = @import("drawing.zig");
 const studio = @import("mod.zig");
+const attention = @import("dag_attention.zig");
 const tr = studio.tr;
 const Point = g.Point;
 const Rect = g.Rect;
@@ -14,7 +15,7 @@ const width: f32 = 264;
 pub const canvas_id = g.id("dag.viewport");
 pub const minimap_id = g.id("dag.minimap");
 
-pub const Status = enum { idle, active, succeeded, failed, waiting };
+pub const Status = enum { idle, active, succeeded, failed, waiting, cancelled };
 pub const NodeRun = struct {
     node_id: []const u8,
     status: Status = .idle,
@@ -70,6 +71,10 @@ pub const State = struct {
     run_id: []const u8 = "",
     run_active: bool = false,
     run_summary: []const u8 = "",
+    /// The pending possible_timeout of the last applied snapshot, and the
+    /// run of that snapshot ("" after a run list reply, which is newer).
+    attention: ?p.DAGRunAttention = null,
+    attention_run: []const u8 = "",
     runs: []const NodeRun = &.{},
     selected: ?u64 = null,
     selected_edge: ?usize = null,
@@ -123,6 +128,10 @@ pub const State = struct {
     ed_sandbox: Editor,
     ed_prompt: Editor,
     ed_timeout: Editor,
+    ed_soft_timeout: Editor,
+    ed_wf_soft_timeout: Editor,
+    /// False until the workflow soft timeout editor shows the loaded value.
+    wf_synced: bool = false,
     ed_max_loops: Editor,
     ed_join: Editor,
     ed_edge_label: Editor,
@@ -160,6 +169,10 @@ pub const State = struct {
         errdefer ed_prompt.deinit();
         var ed_timeout = try Editor.init(a, .{ .multiline = false });
         errdefer ed_timeout.deinit();
+        var ed_soft_timeout = try Editor.init(a, .{ .multiline = false });
+        errdefer ed_soft_timeout.deinit();
+        var ed_wf_soft_timeout = try Editor.init(a, .{ .multiline = false });
+        errdefer ed_wf_soft_timeout.deinit();
         var ed_max_loops = try Editor.init(a, .{ .multiline = false });
         errdefer ed_max_loops.deinit();
         var ed_join = try Editor.init(a, .{ .multiline = false });
@@ -180,6 +193,8 @@ pub const State = struct {
             .ed_sandbox = ed_sandbox,
             .ed_prompt = ed_prompt,
             .ed_timeout = ed_timeout,
+            .ed_soft_timeout = ed_soft_timeout,
+            .ed_wf_soft_timeout = ed_wf_soft_timeout,
             .ed_max_loops = ed_max_loops,
             .ed_join = ed_join,
             .ed_edge_label = ed_edge_label,
@@ -207,6 +222,8 @@ pub const State = struct {
         d.ed_sandbox.deinit();
         d.ed_prompt.deinit();
         d.ed_timeout.deinit();
+        d.ed_soft_timeout.deinit();
+        d.ed_wf_soft_timeout.deinit();
         d.ed_max_loops.deinit();
         d.ed_join.deinit();
         d.ed_edge_label.deinit();
@@ -231,6 +248,14 @@ pub const State = struct {
         var next_edges = try std.ArrayList(p.DAGEdge).initCapacity(a, source_edges.len);
         errdefer next_edges.deinit(a);
         next_edges.appendSliceAssumeCapacity(source_edges);
+        // A reload of the shown workflow (after a save or a daemon event) keeps
+        // the selected node and the camera.
+        const reload = workflow.id.len != 0 and std.mem.eql(u8, workflow.id, d.workflow.id);
+        const keep_selected: ?u64 = if (reload) blk: {
+            const sel = d.selected orelse break :blk null;
+            for (source_nodes) |n| if (nodeId(n.id) == sel) break :blk sel;
+            break :blk null;
+        } else null;
         d.nodes.deinit(a);
         d.edges.deinit(a);
         d.nodes = next_nodes;
@@ -238,19 +263,24 @@ pub const State = struct {
         d.workflow = workflow;
         d.workflow.nodes = d.nodes.items;
         d.workflow.edges = d.edges.items;
-        d.selected = if (d.nodes.items.len != 0) nodeId(d.nodes.items[0].id) else null;
+        d.selected = keep_selected orelse if (d.nodes.items.len != 0) nodeId(d.nodes.items[0].id) else null;
         d.selected_edge = null;
         d.synced_node = null;
         d.synced_edge = null;
         d.drag = null;
         d.middle = null;
         d.wiring = null;
-        d.cam_anim = .{};
-        d.fit_pending = true;
+        if (!reload) {
+            d.cam_anim = .{};
+            d.fit_pending = true;
+        }
         d.runs = &.{};
         d.run_id = "";
         d.run_active = false;
         d.run_summary = "";
+        d.attention = null;
+        d.attention_run = "";
+        d.wf_synced = false;
         d.inspector_scroll = 0;
         d.dsl_mode = false;
         d.validation_open = false;
@@ -269,17 +299,31 @@ pub const State = struct {
                 .succeeded
             else if (std.ascii.eqlIgnoreCase(nr.state, "failed") or std.ascii.eqlIgnoreCase(nr.state, "error"))
                 .failed
+            else if (std.ascii.eqlIgnoreCase(nr.state, "cancelled") or std.ascii.eqlIgnoreCase(nr.state, "canceled"))
+                .cancelled
             else if (std.ascii.eqlIgnoreCase(nr.state, "waiting") or std.ascii.eqlIgnoreCase(nr.state, "waiting_human") or std.ascii.eqlIgnoreCase(nr.state, "blocked"))
                 .waiting
+            else if (std.ascii.eqlIgnoreCase(nr.state, "cancelled") or std.ascii.eqlIgnoreCase(nr.state, "canceled"))
+                .cancelled
             else
                 .idle;
+            // A possible timeout shows its hint on the node until someone confirms.
+            const asks = if (snap.attention) |att| std.mem.eql(u8, att.node_id, nr.node_id) else false;
             try d.snapshot_runs.append(a, .{
                 .node_id = nr.node_id,
                 .status = st,
-                .output = nr.last_summary,
+                .output = if (asks) snap.attention.?.hint else nr.last_summary,
             });
         }
         d.runs = d.snapshot_runs.items;
+        d.attention = snap.attention;
+        d.attention_run = snap.run.id;
+        if (snap.attention) |att| d.run_summary = att.hint;
+    }
+
+    /// The pending possible_timeout of a run, from the newest source.
+    pub fn attentionFor(d: *const State, run_id: []const u8) ?p.DAGRunAttention {
+        return attention.forRun(d.attention_run, d.attention, d.run_history, run_id);
     }
 
     pub fn worldToScreen(d: *const State, pt: Point) Point {
@@ -1042,6 +1086,7 @@ fn statusLabel(lang: studio.Language, st: Status) []const u8 {
         .succeeded => tr(lang, "succeeded", "成功"),
         .failed => tr(lang, "failed", "失败"),
         .waiting => tr(lang, "waiting", "等待审批"),
+        .cancelled => tr(lang, "cancelled", "已取消"),
     };
 }
 fn statusColor(c: *g.C, status: Status) g.Color {
@@ -1051,6 +1096,8 @@ fn statusColor(c: *g.C, status: Status) g.Color {
         .succeeded => c.palette.success,
         .failed => c.palette.danger,
         .waiting => c.palette.warning,
+        // The run sidebar shows a cancelled run in the same subtle ink.
+        .cancelled => c.palette.text_subtle,
     };
 }
 fn kindColor(c: *g.C, k: Kind) g.Color {
@@ -1185,6 +1232,7 @@ fn syncNodeEditors(d: *State, n: p.DAGNode) !void {
     var buf: [32]u8 = undefined;
     try d.ed_timeout.setText(if (n.timeout_sec > 0) try std.fmt.bufPrint(&buf, "{d}", .{n.timeout_sec}) else "");
     try d.ed_max_loops.setText(if (n.max_loops > 0) try std.fmt.bufPrint(&buf, "{d}", .{n.max_loops}) else "");
+    try d.ed_soft_timeout.setText(attention.format(&buf, n.agent_soft_timeout_sec));
     try d.ed_join.setText(n.join);
 }
 
@@ -1246,7 +1294,9 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
 
     const node = d.find(d.selected);
     const gate = if (node) |n| kind(n.*) == .human_gate else false;
-    const content_h: f32 = if (d.inspector_tab == .edit) 580 else if (gate) 510 else 420;
+    const node_att = if (node) |n| if (d.attentionFor(d.run_id)) |att| eq(u8, att.node_id, n.id) else false else false;
+    const base_h: f32 = if (node == null) 160 else if (d.inspector_tab == .edit) 630 else if (gate) 510 else 420;
+    const content_h = base_h + (if (node_att and d.inspector_tab == .run) @as(f32, 40) else 0);
     g.wheelOffset(c, owner, &d.inspector_scroll, content_h, r.h);
     var y = r.y + 10 - d.inspector_scroll;
     try c.labelWeight(rect(x, y, @max(0, w - 28), 24), tr(lang, "Node inspector", "节点检查器"), 13.5, .semibold, c.palette.text, false);
@@ -1258,6 +1308,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     y += 28;
     const n_ptr = node orelse {
         try c.label(rect(x, y + 8, w, 24), tr(lang, "Select a workflow node or edge", "选择一个工作流节点或连线"), 12.5, c.palette.text_muted, false);
+        try workflowSettings(c, x, y + 44, w, s);
         return;
     };
     const sub = try g.w.segmentedControl(c, g.id("dag.insp.tab"), rect(x, y, w, 26), &.{ tr(lang, "Run", "运行"), tr(lang, "Edit", "编辑") }, @backingInt(d.inspector_tab));
@@ -1339,6 +1390,11 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
             n_ptr.join = try d.intern(s.allocator, d.ed_join.text());
         }
         y += 32;
+        // Agent and judge nodes run an agent turn, so a soft timeout applies.
+        if (kind(n_ptr.*) == .agent or kind(n_ptr.*) == .judge) {
+            if (try attention.paintField(c, attention.node_field_id, x, y, w, &d.ed_soft_timeout, lang, tr(lang, "Soft timeout (min)", "软超时（分钟）"))) |sec| n_ptr.agent_soft_timeout_sec = sec;
+            y += 50;
+        }
         try c.label(rect(x, y, w, 16), tr(lang, "Prompt / Description", "提示词 / 描述"), 11, c.palette.text_muted, false);
         y += 17;
         if ((try g.w.textArea(c, g.id("dag.ed.prompt"), rect(x, y, w, 92), &d.ed_prompt, .{ .placeholder = tr(lang, "Instructions for this node…", "节点执行指令…"), .font = .{ .px = 12 } })).changed) {
@@ -1384,6 +1440,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     y += 22;
     try g.outputTail(c, rect(x, y, w, 54), g.fallback(run.output, g.fallback(d.run_summary, tr(lang, "No output yet", "暂无输出"))), c.palette.text_muted);
     y += 60;
+    if (node_att) y += try attention.paintNodeButtons(c, x, y, w, s, target);
     if (gate and run.status == .waiting) {
         if (try g.button(c, g.id("dag.approve"), rect(x, y, w, 29), tr(lang, "Approve", "批准"), .primary)) s.emit(.{ .dag_resolve_gate = .{ .target = target, .port = run.approval_port } });
         y += 35;
@@ -1395,6 +1452,23 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         if (try g.button(c, g.id("dag.run.resume"), rect(x, y, half, 26), tr(lang, "Resume", "恢复运行"), .subtle)) s.emit(.{ .dag_resume_run = d.run_id });
         if (try g.button(c, g.id("dag.run.delete"), rect(x + half + 6, y, half, 26), tr(lang, "Delete run", "删除记录"), .ghost)) s.emit(.{ .dag_delete_run = d.run_id });
     }
+}
+
+/// Workflow fields that apply to all nodes. They show while no node is selected.
+fn workflowSettings(c: *g.C, x: f32, y0: f32, w: f32, s: *studio.StudioState) !void {
+    const d = &s.dag;
+    const lang = s.language;
+    if (!d.wf_synced) {
+        var buf: [32]u8 = undefined;
+        try d.ed_wf_soft_timeout.setText(attention.format(&buf, d.workflow.agent_soft_timeout_sec));
+        d.wf_synced = true;
+    }
+    var y = y0;
+    try c.box(rect(x, y, w, 1), 0, c.palette.border);
+    y += 10;
+    try c.labelWeight(rect(x, y, w, 22), tr(lang, "Workflow settings", "工作流设置"), 12.5, .medium, c.palette.text, false);
+    y += 28;
+    if (try attention.paintField(c, attention.workflow_field_id, x, y, w, &d.ed_wf_soft_timeout, lang, tr(lang, "Agent soft timeout (min)", "智能体软超时（分钟）"))) |sec| d.workflow.agent_soft_timeout_sec = sec;
 }
 
 const AddPaletteEnv = struct { studio: *studio.StudioState };
@@ -1786,7 +1860,8 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
         const r_labels = try c.temp().alloc([]const u8, d.run_history.len);
         var cur_r: usize = 0;
         for (d.run_history, r_labels, 0..) |rec, *lbl, i| {
-            lbl.* = try std.fmt.allocPrint(c.temp(), "{s} ({s})", .{ rec.id[0..@min(10, rec.id.len)], rec.state });
+            const asks = d.attentionFor(rec.id) != null;
+            lbl.* = try std.fmt.allocPrint(c.temp(), "{s}{s} ({s})", .{ if (asks) "! " else "", rec.id[0..@min(10, rec.id.len)], rec.state });
             if (eq(u8, rec.id, d.run_id)) cur_r = i;
         }
         const rpick = try g.w.dropdown(c, g.id("dag.run.history"), rect(lx, r.y + 10, rh_w, 30), r_labels, cur_r, &d.run_menu_open);
@@ -1897,6 +1972,10 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
 
         for (d.nodes.items) |n| try drawNode(c, s, n);
         if (d.nodes.items.len == 0) try c.label(v, tr(lang, "No workflow nodes", "暂无工作流节点"), 16, c.palette.text_muted, true);
+
+        // Possible-timeout notices of every listed run, not only the selected one.
+        var notice_buf: [attention.max_notices]attention.Notice = undefined;
+        try attention.paintNotices(c, v, s, attention.collect(&notice_buf, d.run_id, d.attention_run, d.attention, d.run_history));
 
         // Validation banner overlay inside viewport top (below floating canvasTools)
         if (d.validation_open) {

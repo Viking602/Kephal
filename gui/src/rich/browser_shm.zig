@@ -33,6 +33,8 @@ pub const BrowserDialog = struct { id: u64 = 0, kind: Str = "", origin: Str = ""
 pub const BrowserContextMenu = struct { id: u64 = 0, x: i32 = 0, y: i32 = 0, link: Str = "", image: Str = "", text: Str = "", edit: bool = false, edit_flags: ?u32 = null };
 pub const BrowserFindState = struct { tab_id: u64 = 0, count: u32 = 0, active_match: u32 = 0, final_update: bool = false };
 pub const BrowserPermission = struct { id: u64 = 0, origin: Str = "", top_origin: Str = "", kinds: ?[]const Str = null, is_media: bool = false };
+/// browser.site_data reply: cookie count and saved permission choices of a site.
+pub const BrowserSiteData = struct { cookie_count: u64 = 0, permissions: ?std.json.ArrayHashMap(bool) = null };
 pub const BrowserFilePicker = struct { id: u64 = 0, mode: Str = "", name: Str = "", accept: ?[]const Str = null };
 pub const BrowserDownload = struct {
     id: Str = "",

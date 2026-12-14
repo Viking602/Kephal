@@ -314,7 +314,7 @@ test "sidebar scope filter, running-only, magnetic snap-to-rail, rail flyout, na
     _ = try f.region(b.id("side.rail.flyout"));
 }
 
-test "titlebar branch switcher, plugin badges, updater pill and subheader telemetry/worker/reconcile badges" {
+test "titlebar branch switcher, updater pill and subheader telemetry/worker/reconcile badges" {
     var f = try ParityFixture.init();
     defer f.deinit();
     const projs = [_]b.p.Project{.{ .ID = "p1", .Name = "Kephal", .Branch = "main" }};
@@ -328,9 +328,6 @@ test "titlebar branch switcher, plugin badges, updater pill and subheader teleme
         .{ .name = "feat/parity", .current = false },
         .{ .name = "origin/release", .remote = true },
     };
-    f.state.plugin_badges = &.{
-        .{ .plugin_id = "ci", .id = "b1", .label = "CI", .value = "OK", .tone = "success", .command = "ci.open" },
-    };
     f.state.update_state = .{
         .check = .{ .update_available = true, .latest = .{ .version = "0.2.1" } },
         .job = .{ .status = "ready", .can_restart = true },
@@ -338,12 +335,7 @@ test "titlebar branch switcher, plugin badges, updater pill and subheader teleme
     try f.applyData(.{ .Projects = &projs, .Threads = &ths, .Runs = &runs, .Timeline = &timeline }, "t1");
     try f.start();
 
-    // Plugin badge & Updater pill actions
-    try f.click(b.w.childId(b.id("plugin.badge"), 0));
-    const plug = f.hasAction(.invoke_plugin_command) orelse return error.MissingPluginInvoke;
-    try strings("ci", plug.invoke_plugin_command.plugin_id);
-    try strings("ci.open", plug.invoke_plugin_command.command);
-
+    // Updater pill action
     try f.click(b.id("updater.pill"));
     try expect(f.hasAction(.open_updater) != null);
 
@@ -850,4 +842,35 @@ test "inline queued timeline supports collapse/expand, steer promotion, and inli
     try strings("/tmp/before.png", out_atts[0].path);
     try strings("/tmp/added.png", out_atts[1].path);
     try expect(!f.state.timeline.queue_edit.isActive());
+}
+
+test "slash menu asks the host for the runtime.commands catalog and uses it once loaded (Go commandsFor)" {
+    var f = try ParityFixture.init();
+    defer f.deinit();
+    const projs = [_]b.p.Project{.{ .ID = "p1", .Name = "Kephal" }};
+    const ths = [_]b.p.Thread{.{ .ID = "t1", .ProjectID = "p1", .Title = "Compose", .Runtime = "agy", .Model = "agy-orchestrator" }};
+    f.state.runtimes = &.{.{
+        .ID = "agy",
+        .Name = "AGY",
+        .Available = true,
+        .Models = &.{.{ .id = "agy-orchestrator", .name = "AGY Orchestrator" }},
+        .Commands = &.{.{ .name = "deploy", .description = "Probed deploy", .path = "/skills/deploy/SKILL.md" }},
+    }};
+    try f.applyData(.{ .Projects = &projs, .Threads = &ths }, "t1");
+    try f.start();
+    try f.click(b.id("composer.editor"));
+    try f.t.textInput("/");
+    try f.t.frame();
+    try strings("agy", (f.hasAction(.load_runtime_commands) orelse return error.MissingCatalogLoad).load_runtime_commands);
+    // The host stores the catalog: plugin and project skills replace the probe list.
+    f.state.runtime_commands = &.{.{ .name = "$ship", .description = "Ship it", .kind = "skill", .scope = "plugin", .path = "/plugins/ship/SKILL.md" }};
+    f.state.runtime_commands_runtime = "agy";
+    try f.t.textInput("ship");
+    try f.t.frame();
+    try f.t.keyDown(.enter, .{});
+    try f.t.frame();
+    const skills = f.state.compose.draft().skills.items;
+    try eq(@as(usize, 1), skills.len);
+    try strings("ship", skills[0].name);
+    try strings("/plugins/ship/SKILL.md", skills[0].path);
 }

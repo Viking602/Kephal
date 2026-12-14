@@ -14,7 +14,6 @@ const CollabHub = @import("../subagent/subagent.zig").CollabHub;
 const sandbox = @import("../sandbox/sandbox.zig");
 const ext_mod = @import("../ext/ext.zig");
 const ExtensionsStore = ext_mod.ExtensionsStore;
-const github = @import("../github/github.zig");
 const judge = @import("../judge/judge.zig");
 const BrowserManager = @import("../browser/browser.zig").BrowserManager;
 const relay = @import("../relay/relay.zig");
@@ -89,15 +88,10 @@ pub const Subsystems = struct {
             return try handle(&.{ .a = a, .daemon = d, .subs = self, .command_id = command_id, .params_json = params_json });
         }
 
-        // Passive GUI polls for removed plugins return empty collections silently;
-        // active plugin mutations/invocations/installs are explicitly rejected!
-        if (std.mem.eql(u8, method, "extensions.plugin.badges")) {
-            return try a.dupe(u8, "{\"badges\":[]}");
-        }
-        if (std.mem.eql(u8, method, "extensions.plugin.logs")) {
-            return try a.dupe(u8, "{\"logs\":[]}");
-        }
-        if (std.mem.startsWith(u8, method, "extensions.plugin.") or std.mem.startsWith(u8, method, "extensions.pi_market.")) {
+        // Script plugins (JS/TS run by Kephal) are removed: invoke, create_script, badges
+        // and logs have no handler. Managed plugin import/delete/reload and Pi installs
+        // are handled before this point.
+        if (std.mem.startsWith(u8, method, "extensions.plugin.")) {
             return error.PluginsRemoved;
         }
 
@@ -134,22 +128,6 @@ pub const Subsystems = struct {
         if (std.mem.eql(u8, method, "providers.quotas")) {
             return try a.dupe(u8, "{\"providers\":{},\"updated_at\":0}");
         }
-        if (std.mem.eql(u8, method, "providers.fetch_models")) {
-            return try a.dupe(u8, "{\"models\":[]}");
-        }
-        if (std.mem.eql(u8, method, "providers.test_connection")) {
-            return try a.dupe(u8, "{\"ok\":true}");
-        }
-        if (std.mem.eql(u8, method, "providers.oauth.status") or
-            std.mem.eql(u8, method, "providers.oauth.start") or
-            std.mem.eql(u8, method, "providers.oauth.cancel") or
-            std.mem.eql(u8, method, "providers.oauth.logout"))
-        {
-            return try a.dupe(u8, "{\"providers\":{}}");
-        }
-        if (std.mem.eql(u8, method, "providers.detect_magpie")) {
-            return try a.dupe(u8, "{\"found\":false,\"base_url\":\"\",\"version\":\"\",\"error\":\"Magpie not detected locally\"}");
-        }
 
         // Sandbox & Extensions (Skills/Hooks/MCP only)
         if (std.mem.eql(u8, method, "sandbox.test")) {
@@ -166,16 +144,9 @@ pub const Subsystems = struct {
             a.free(res.settings_json);
             return res.state_json;
         }
-        if (std.mem.eql(u8, method, "extensions.plugin.badges")) {
-            return try a.dupe(u8, "{\"badges\":[]}");
-        }
-
         // Storage & Usage (live SQLite stats)
         if (std.mem.eql(u8, method, "storage.stats")) {
             return try self.store.queryStorageStatsJsonAlloc();
-        }
-        if (std.mem.eql(u8, method, "storage.maintain")) {
-            return try a.dupe(u8, "{\"db\":{},\"artifacts_deleted\":0,\"artifacts_freed_bytes\":0,\"auto_archived_threads\":0,\"native_sessions_evicted\":0,\"native_cache_freed_bytes\":0}");
         }
         if (std.mem.eql(u8, method, "usage.stats")) {
             return try self.store.queryUsageStatsJsonAlloc();
@@ -281,24 +252,6 @@ pub const Subsystems = struct {
         }
 
         // GitHub & Judge
-        if (std.mem.eql(u8, method, "github.prs") or std.mem.eql(u8, method, "github.pr.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const dir = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID)) orelse
-                (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return try github.listPullRequestsJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit);
-        }
-        if (std.mem.eql(u8, method, "github.issues") or std.mem.eql(u8, method, "github.issue.list")) {
-            const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "", State: []const u8 = "open", Limit: usize = 30 };
-            const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
-            defer p.deinit();
-            const dir = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID)) orelse
-                (if (p.value.Path.len > 0) try a.dupe(u8, p.value.Path) else null);
-            defer if (dir) |d| a.free(d);
-            return try github.listIssuesJsonAlloc(a, dir orelse "", p.value.State, p.value.Limit);
-        }
         if (std.mem.eql(u8, method, "judge.eval")) {
             const P = struct { BaseURL: []const u8 = "", Payload: []const u8 = "{}" };
             const p = try shared.protocol.parse(P, a, params_json);

@@ -21,6 +21,7 @@ pub const actor = @import("core/actor.zig");
 pub const router = @import("core/router.zig");
 pub const cli = @import("cli/registry.zig");
 pub const mcp_bridge = @import("mcp/bridge.zig");
+pub const mcp_external = @import("mcp/external.zig");
 pub const runtime = @import("runtime/registry.zig");
 pub const runtime_executor = @import("runtime/executor.zig");
 pub const runtime_thread_lock = @import("runtime/thread_lock.zig");
@@ -143,6 +144,14 @@ fn launchNativeGui(a: std.mem.Allocator, gui_exe: []const u8, self_exe: []const 
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
+    // Hidden Landlock helper of the Landlock sandbox backend (Go cli.Run checks
+    // LandlockHelperMode first): restrict this process, then exec the command.
+    if (raw_args.len >= 2 and std.mem.eql(u8, raw_args[1], @import("sandbox/landlock.zig").helper_mode)) {
+        const aa = init.arena.allocator();
+        const words = try aa.alloc([]const u8, raw_args.len - 2);
+        for (raw_args[2..], words) |w, *o| o.* = w;
+        std.process.exit(@import("sandbox/landlock.zig").run(aa, init.io, init.environ_map, words));
+    }
 
     // Keep the sentinel type so `free` releases the same length that was allocated.
     const self_exe: [:0]u8 = std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), a) catch
@@ -174,6 +183,7 @@ pub fn main(init: std.process.Init) !void {
     var thread_opt: []const u8 = "";
     var command_id_opt: []const u8 = "";
     var exit_with_parent = false;
+    var external = false;
     var mode_opt: ?[]const u8 = null;
     var i: usize = arg_start;
     while (i < raw_args.len) : (i += 1) {
@@ -191,6 +201,8 @@ pub fn main(init: std.process.Init) !void {
             command_id_opt = raw_args[i];
         } else if (std.mem.eql(u8, raw_args[i], "--exit-with-parent")) {
             exit_with_parent = true;
+        } else if (std.mem.eql(u8, raw_args[i], "--external")) {
+            external = true;
         } else if (std.mem.eql(u8, raw_args[i], "--mode")) {
             i += 1;
             mode_opt = if (i < raw_args.len) raw_args[i] else "";
@@ -225,6 +237,11 @@ pub fn main(init: std.process.Init) !void {
         const subs = try router.Subsystems.init(a, version, data_dir, self_exe, &d.store);
         defer subs.deinit();
         subs.attach(d);
+        const storage_bg = try @import("core/rpc/storage.zig").Background.start(a, d);
+        defer storage_bg.stop(a);
+        // Go WarmProbes: sync the local Magpie gateway once after start.
+        const magpie_th = @import("core/rpc/providers.zig").startStartupSync(d);
+        defer if (magpie_th) |t| t.join();
         if (exit_with_parent) try cli.args.exitWithParent(data_dir);
         var reaper: @import("runtime/warm_pool.zig").IdleReaper = .{};
         try reaper.start();
@@ -233,6 +250,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (external and std.mem.eql(u8, cmd, "mcp")) return mcp_external.run(a, self_exe, data_dir);
     if (std.mem.eql(u8, cmd, "mcp") or std.mem.eql(u8, cmd, "browser-mcp") or std.mem.eql(u8, cmd, "computer-mcp")) {
         const mode: mcp_bridge.Mode = if (std.mem.eql(u8, cmd, "browser-mcp"))
             .browser
@@ -260,7 +278,7 @@ pub fn main(init: std.process.Init) !void {
         defer a.free(sb);
         const cs = try cua.statusJsonAlloc(a, true, "");
         defer a.free(cs);
-        const up = try updater.statusJsonAlloc(a, version, "stable");
+        const up = try updater.statusJsonAlloc(a, .{ .version = version });
         defer a.free(up);
         const settings = actor.Daemon.loadSettingsStateJsonAlloc(a, data_dir) catch try a.dupe(u8, "{}");
         defer a.free(settings);
@@ -301,7 +319,6 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
         "runtime.install.status",
         "sandbox.test",
         "extensions.get",
-        "extensions.plugin.badges",
         "computer.status",
         "computer.list_tools",
         "updater.status",
@@ -328,30 +345,36 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
         try std.testing.expectError(error.InvalidNumber, d.dispatchRpc(method, "", "{}", false));
         try std.testing.expectError(error.WorkspaceNotFound, d.dispatchRpc(method, "", "{\"Number\":17}", true));
     }
-    try std.testing.expectError(error.PluginsRemoved, d.dispatchRpc("extensions.plugin.invoke", "", "{}", false));
+    for ([_][]const u8{ "extensions.plugin.invoke", "extensions.plugin.create_script", "extensions.plugin.badges", "extensions.plugin.logs" }) |method| {
+        try std.testing.expectError(error.PluginsRemoved, d.dispatchRpc(method, "", "{}", false));
+    }
 }
 
 test {
     _ = c_libs;
     _ = http;
     _ = @import("net/proxy.zig");
+    _ = @import("test_tmp.zig");
     _ = store_archive;
     _ = store_db;
     _ = pty;
     _ = workspace;
     _ = actor;
     _ = mcp_bridge;
+    _ = mcp_external;
     _ = cli;
     _ = @import("core/rpc/registry.zig");
+    _ = @import("core/rpc/terminal_panes_e2e_tests.zig");
     _ = @import("mcp/tools/registry.zig");
     _ = runtime.core;
     _ = runtime.codex;
     _ = runtime.claude;
     _ = runtime.pi;
-    _ = runtime.dim;
     _ = runtime.acp;
     _ = runtime.opencode;
     _ = @import("runtime/opencode_test.zig");
+    _ = @import("runtime/preview.zig");
+    _ = @import("runtime/dim_live.zig");
     _ = runtime;
     _ = runtime_executor;
     _ = runtime_thread_lock;
@@ -362,6 +385,9 @@ test {
     _ = providers;
     _ = subagent;
     _ = sandbox;
+    _ = @import("sandbox/launch.zig");
+    _ = @import("sandbox/agent.zig");
+    _ = @import("sandbox/landlock.zig");
     _ = ext;
     _ = relay;
     _ = tern_dag;

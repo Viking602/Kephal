@@ -121,6 +121,8 @@ pub const ProviderProxy = struct {
     server: ?*http.LoopbackServer = null,
     providers: std.StringHashMapUnmanaged(ProviderConfig) = .empty,
     mu: std.Io.Mutex = .init,
+    /// Set by stop(). Upstream requests in flight see it and end.
+    stopping: std.atomic.Value(bool) = .init(false),
 
     pub fn start(a: Allocator, home_dir: []const u8) !*ProviderProxy {
         const self = try a.create(ProviderProxy);
@@ -133,11 +135,16 @@ pub const ProviderProxy = struct {
             .home_dir = try a.dupe(u8, home_dir),
         };
         errdefer a.free(self.home_dir);
-        self.server = try http.LoopbackServer.start(a, self, handleProxyRequest);
+        // One connection per thread: a long stream does not block other turns.
+        self.server = try http.LoopbackServer.startWith(a, self, handleProxyRequest, .{
+            .concurrent = true,
+            .read_timeout_ms = client_read_timeout_ms,
+        });
         return self;
     }
 
     pub fn stop(self: *ProviderProxy) void {
+        self.stopping.store(true, .release);
         if (self.server) |s| s.stop();
         var it = self.providers.valueIterator();
         while (it.next()) |p| {
@@ -216,27 +223,24 @@ pub const ProviderProxy = struct {
                 req_hdrs[hdr_n] = .{ .name = "Authorization", .value = ah };
                 hdr_n += 1;
             }
+            // Codex asks for a stream; answer with Responses API events as
+            // upstream chunks arrive.
+            if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
+                relayStream(a, cfd, up_url.?, req_hdrs[0..hdr_n], translated, &self.stopping);
+                return;
+            }
             const resp = http.fetch(a, .{
                 .method = "POST",
                 .url = up_url.?,
                 .headers = req_hdrs[0..hdr_n],
                 .body = translated,
                 .timeout_ms = 60_000,
+                .cancel = &self.stopping,
             }) catch {
                 http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
                 return;
             };
             defer resp.deinit(a);
-            // Codex asks for a stream; answer with Responses API events.
-            if (resp.status == 200 and std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                const sse = translateChatSseBodyAlloc(a, resp.body) catch {
-                    http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"invalid upstream stream\"}");
-                    return;
-                };
-                defer a.free(sse);
-                http.LoopbackServer.writeResponse(a, cfd, 200, "text/event-stream", sse);
-                return;
-            }
             http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", resp.body);
             return;
         }
@@ -245,31 +249,133 @@ pub const ProviderProxy = struct {
 };
 
 
-/// Translate a whole Chat Completions SSE body into Responses API SSE events.
-/// The output always ends with `response.completed`.
-fn translateChatSseBodyAlloc(a: Allocator, body: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
-    var done = false;
-    var it = std.mem.splitScalar(u8, body, '\n');
-    while (it.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (!std.mem.startsWith(u8, line, "data:")) continue;
-        const data = std.mem.trim(u8, line["data:".len..], " \t");
-        if (std.mem.eql(u8, data, "[DONE]")) done = true;
-        if (try translateChatSseLineToResponsesAlloc(a, data)) |ev| {
-            defer a.free(ev);
-            try out.appendSlice(a, ev);
+/// Upper bound for one streamed turn.
+const stream_timeout_ms: u32 = 30 * 60_000;
+/// An upstream that sends no byte for this long is dropped (Go transport
+/// ResponseHeaderTimeout is 120 s).
+const upstream_idle_timeout_ms: u32 = 120_000;
+/// A client that does not send its request within this time is dropped (Go
+/// server ReadHeaderTimeout is 30 s).
+const client_read_timeout_ms: u32 = 30_000;
+/// Upper bound for a buffered upstream error body.
+const max_error_body: usize = 1 << 20;
+
+/// Relays one streamed Chat Completions request to the loopback client.
+/// Each upstream `data:` line becomes a Responses API SSE event, which goes
+/// to the client before the next upstream chunk is read. The stream always
+/// ends with `response.completed`, also when upstream fails after the first
+/// event (Go bridgeChatSSEToResponsesSSE completes the response on a read error).
+fn relayStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
+    var relay: SseRelay = .{ .a = a, .cfd = cfd };
+    defer relay.deinit();
+    const sink: http.StreamSink = .{ .ctx = &relay, .on_chunk = SseRelay.onChunk, .on_status = SseRelay.onStatus };
+    const status = http.fetchStream(a, .{
+        .method = "POST",
+        .url = url,
+        .headers = headers,
+        .body = body,
+        .timeout_ms = stream_timeout_ms,
+        .idle_timeout_ms = upstream_idle_timeout_ms,
+        .cancel = cancel,
+    }, sink) catch {
+        if (!relay.started) {
+            http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
+            return;
         }
+        // The SSE head is out: drop the partial upstream line and complete the
+        // response, as Go does, so the client does not wait for more events.
+        if (relay.status == 200 and !relay.done) relay.line("data: [DONE]");
+        return;
+    };
+    if (status != 200) {
+        http.LoopbackServer.writeResponse(a, cfd, status, "application/json", relay.err_body.items);
+        return;
     }
-    if (!done) {
-        if (try translateChatSseLineToResponsesAlloc(a, "[DONE]")) |ev| {
-            defer a.free(ev);
-            try out.appendSlice(a, ev);
-        }
-    }
-    return out.toOwnedSlice(a);
+    // libcurl skips the status callback when the body is empty.
+    if (!relay.started) relay.start();
+    if (relay.pending.items.len > 0) relay.line(relay.pending.items);
+    if (!relay.done) relay.line("data: [DONE]");
 }
+
+const SseRelay = struct {
+    a: Allocator,
+    cfd: std.c.fd_t,
+    status: u16 = 0,
+    /// The SSE response head went to the client.
+    started: bool = false,
+    /// The client went away or memory ran out; stop reading upstream.
+    failed: bool = false,
+    /// Upstream sent `[DONE]`, so `response.completed` went out.
+    done: bool = false,
+    /// Bytes after the last newline of the upstream stream.
+    pending: std.ArrayList(u8) = .empty,
+    /// Upstream body of a non-200 answer, sent as is.
+    err_body: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *SseRelay) void {
+        self.pending.deinit(self.a);
+        self.err_body.deinit(self.a);
+    }
+
+    fn onStatus(ctx: *anyopaque, status: u16) void {
+        const self: *SseRelay = @ptrCast(@alignCast(ctx));
+        self.status = status;
+        if (status == 200 and !self.started) self.start();
+    }
+
+    fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
+        const self: *SseRelay = @ptrCast(@alignCast(ctx));
+        if (self.status != 200) {
+            const room = max_error_body -| self.err_body.items.len;
+            self.err_body.appendSlice(self.a, chunk[0..@min(room, chunk.len)]) catch return false;
+            return true;
+        }
+        self.pending.appendSlice(self.a, chunk) catch return false;
+        var used: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, self.pending.items, used, '\n')) |nl| {
+            self.line(self.pending.items[used..nl]);
+            used = nl + 1;
+        }
+        if (used > 0) self.pending.replaceRangeAssumeCapacity(0, used, &.{});
+        return !self.failed;
+    }
+
+    fn start(self: *SseRelay) void {
+        self.started = true;
+        self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    }
+
+    /// Translates one upstream SSE line and sends the event, if any.
+    fn line(self: *SseRelay, raw: []const u8) void {
+        if (self.failed or self.done) return;
+        const l = std.mem.trim(u8, raw, " \r");
+        if (!std.mem.startsWith(u8, l, "data:")) return;
+        const data = std.mem.trim(u8, l["data:".len..], " \t");
+        if (std.mem.eql(u8, data, "[DONE]")) self.done = true;
+        const ev = (translateChatSseLineToResponsesAlloc(self.a, data) catch {
+            self.failed = true;
+            return;
+        }) orelse return;
+        defer self.a.free(ev);
+        self.write(ev);
+    }
+
+    /// Writes and flushes at once, so the client gets each event without delay.
+    fn write(self: *SseRelay, bytes: []const u8) void {
+        if (self.failed) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const stream: std.Io.net.Stream = .{ .socket = .{ .handle = self.cfd, .address = .{ .ip4 = .loopback(0) } } };
+        var wbuf: [1024]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        w.interface.writeAll(bytes) catch {
+            self.failed = true;
+            return;
+        };
+        w.interface.flush() catch {
+            self.failed = true;
+        };
+    }
+};
 
 // -- Shared proxy for custom providers ---------------------------------------
 // One proxy serves the whole daemon. It starts on the first Codex turn that
@@ -1173,6 +1279,227 @@ test "providers catalog @embedFile, Responses<->Chat translation, and authentica
     defer auth.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), auth.status);
 }
+
+test "provider proxy streams Responses events before upstream finishes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    // Fake Chat Completions upstream: sends the first chunk, then holds the
+    // rest of the stream until the client got the first translated event.
+    const Upstream = struct {
+        released: std.atomic.Value(bool) = .init(false),
+        timed_out: std.atomic.Value(bool) = .init(false),
+        fn handle(ctx: *anyopaque, _: http.HttpRequest, cfd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            send(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+            send(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n");
+            var waited: u32 = 0;
+            while (!self.released.load(.acquire)) : (waited += 1) {
+                if (waited >= 500) {
+                    self.timed_out.store(true, .release);
+                    break;
+                }
+                std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+            // One SSE line split over two writes.
+            send(cfd, "data: {\"choices\":[{\"delta\":{\"con");
+            std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(20), .awake) catch {};
+            send(cfd, "tent\":\"second\"}}]}\n\ndata: [DONE]\n\n");
+        }
+        fn send(fd: std.c.fd_t, bytes: []const u8) void {
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+                if (n <= 0) return;
+                off += @intCast(n);
+            }
+        }
+    };
+    const Client = struct {
+        a: Allocator,
+        up: *Upstream,
+        got: std.ArrayList(u8) = .empty,
+        first_before_release: bool = false,
+        fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.got.appendSlice(self.a, chunk) catch return false;
+            if (!self.up.released.load(.acquire) and std.mem.indexOf(u8, self.got.items, "\"first\"") != null) {
+                self.first_before_release = true;
+                self.up.released.store(true, .release);
+            }
+            return true;
+        }
+    };
+
+    var up: Upstream = .{};
+    const up_srv = try http.LoopbackServer.start(a, &up, Upstream.handle);
+    defer up_srv.stop();
+    const up_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{up_srv.port});
+    defer a.free(up_base);
+
+    const proxy = try ProviderProxy.start(a, "/tmp");
+    defer proxy.stop();
+    try proxy.registerProvider("deep", up_base, "sk-test");
+    const base = try proxy.baseUrlAlloc(a);
+    defer a.free(base);
+    const url = try std.fmt.allocPrint(a, "{s}/_kephal/codex-chat/deep/responses", .{base});
+    defer a.free(url);
+
+    var client: Client = .{ .a = a, .up = &up };
+    defer client.got.deinit(a);
+    const status = try http.fetchStream(a, .{
+        .method = "POST",
+        .url = url,
+        .headers = &.{
+            .{ .name = proxy_token_header, .value = &proxy.token },
+            .{ .name = "Content-Type", .value = "application/json" },
+        },
+        .body = "{\"model\":\"m\",\"input\":\"hi\",\"stream\":true}",
+        .timeout_ms = 10_000,
+    }, .{ .ctx = &client, .on_chunk = Client.onChunk });
+    try std.testing.expectEqual(@as(u16, 200), status);
+    // The first event reached the client while upstream still held the rest.
+    try std.testing.expect(client.first_before_release);
+    try std.testing.expect(!up.timed_out.load(.acquire));
+    const got = client.got.items;
+    const i_first = std.mem.indexOf(u8, got, "response.output_text.delta\",\"delta\":\"first\"") orelse return error.TestExpectedEqual;
+    const i_second = std.mem.indexOf(u8, got, "response.output_text.delta\",\"delta\":\"second\"") orelse return error.TestExpectedEqual;
+    const i_done = std.mem.indexOf(u8, got, "response.completed") orelse return error.TestExpectedEqual;
+    try std.testing.expect(i_first < i_second and i_second < i_done);
+}
+
+test "provider proxy serves a second request during a long stream and completes a broken stream" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const sleep = struct {
+        fn ms(n: i64) void {
+            std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(n), .awake) catch {};
+        }
+    }.ms;
+    // Fake Chat Completions upstream. "hold" sends one chunk and waits for
+    // release; "break" sends one chunk of a chunked body and drops the socket.
+    const Upstream = struct {
+        hold: std.atomic.Value(bool) = .init(true),
+        first_sent: std.atomic.Value(bool) = .init(false),
+        released: std.atomic.Value(bool) = .init(false),
+        fn handle(ctx: *anyopaque, _: http.HttpRequest, cfd: std.c.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.hold.load(.acquire)) {
+                send(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                send(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n");
+                self.first_sent.store(true, .release);
+                var waited: u32 = 0;
+                while (!self.released.load(.acquire) and waited < 1000) : (waited += 1) sleep(10);
+                send(cfd, "data: [DONE]\n\n");
+            } else {
+                send(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                const ev = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n";
+                var hdr: [16]u8 = undefined;
+                send(cfd, std.fmt.bufPrint(&hdr, "{x}\r\n", .{ev.len}) catch unreachable);
+                send(cfd, ev ++ "\r\n");
+                // No closing chunk: upstream fails after the first event.
+            }
+        }
+        fn send(fd: std.c.fd_t, bytes: []const u8) void {
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+                if (n <= 0) return;
+                off += @intCast(n);
+            }
+        }
+    };
+    const Collect = struct {
+        a: Allocator,
+        got: std.ArrayList(u8) = .empty,
+        status: u16 = 0,
+        fn onChunk(ctx: *anyopaque, chunk: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.got.appendSlice(self.a, chunk) catch return false;
+            return true;
+        }
+        fn run(self: *@This(), url: []const u8, token: []const u8) void {
+            self.status = http.fetchStream(self.a, .{
+                .method = "POST",
+                .url = url,
+                .headers = &.{
+                    .{ .name = proxy_token_header, .value = token },
+                    .{ .name = "Content-Type", .value = "application/json" },
+                },
+                .body = "{\"model\":\"m\",\"input\":\"hi\",\"stream\":true}",
+                .timeout_ms = 20_000,
+            }, .{ .ctx = self, .on_chunk = onChunk }) catch 0;
+        }
+    };
+
+    var up: Upstream = .{};
+    const up_srv = try http.LoopbackServer.startWith(a, &up, Upstream.handle, .{ .concurrent = true });
+    defer up_srv.stop();
+    const up_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{up_srv.port});
+    defer a.free(up_base);
+
+    const proxy = try ProviderProxy.start(a, "/tmp");
+    defer proxy.stop();
+    try proxy.registerProvider("deep", up_base, "sk-test");
+    const base = try proxy.baseUrlAlloc(a);
+    defer a.free(base);
+    const url = try std.fmt.allocPrint(a, "{s}/_kephal/codex-chat/deep/responses", .{base});
+    defer a.free(url);
+    const health = try std.fmt.allocPrint(a, "{s}/_kephal/health", .{base});
+    defer a.free(health);
+
+    // 1. A long stream holds one proxy connection.
+    var long: Collect = .{ .a = a };
+    defer long.got.deinit(a);
+    const t = try std.Thread.spawn(.{}, Collect.run, .{ &long, url, @as([]const u8, &proxy.token) });
+    var i: u32 = 0;
+    while (!up.first_sent.load(.acquire) and i < 500) : (i += 1) sleep(10);
+    try std.testing.expect(up.first_sent.load(.acquire));
+    // 2. A second request gets its answer while the stream is open.
+    const resp = http.fetch(a, .{ .url = health, .headers = &.{.{ .name = proxy_token_header, .value = &proxy.token }}, .timeout_ms = 3000 });
+    const health_ok = if (resp) |r| blk: {
+        defer r.deinit(a);
+        break :blk r.status == 200;
+    } else |_| false;
+    const still_open = !up.released.load(.acquire);
+    up.released.store(true, .release);
+    t.join();
+    try std.testing.expect(health_ok);
+    try std.testing.expect(still_open);
+    try std.testing.expectEqual(@as(u16, 200), long.status);
+    try std.testing.expect(std.mem.indexOf(u8, long.got.items, "response.completed") != null);
+
+    // 3. Upstream drops the connection after the first event: the client still
+    // gets the event and then response.completed.
+    up.hold.store(false, .release);
+    var broken: Collect = .{ .a = a };
+    defer broken.got.deinit(a);
+    broken.run(url, &proxy.token);
+    try std.testing.expectEqual(@as(u16, 200), broken.status);
+    const i_first = std.mem.indexOf(u8, broken.got.items, "\"delta\":\"first\"") orelse return error.TestExpectedEqual;
+    const i_done = std.mem.indexOf(u8, broken.got.items, "response.completed") orelse return error.TestExpectedEqual;
+    try std.testing.expect(i_first < i_done);
+}
+
+test "LoopbackServer drops a client that sends no request within the read timeout" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Noop = struct {
+        fn handle(_: *anyopaque, _: http.HttpRequest, _: std.c.fd_t) void {}
+    };
+    var dummy: u8 = 0;
+    const srv = try http.LoopbackServer.startWith(std.testing.allocator, &dummy, Noop.handle, .{ .concurrent = true, .read_timeout_ms = 200 });
+    defer srv.stop();
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(srv.port) };
+    const idle = try addr.connect(io, .{ .mode = .stream });
+    defer idle.close(io);
+    var i: u32 = 0;
+    while (srv.activeConnections() == 0 and i < 200) : (i += 1) io.sleep(.fromMilliseconds(5), .awake) catch {};
+    try std.testing.expectEqual(@as(usize, 1), srv.activeConnections());
+    i = 0;
+    while (srv.activeConnections() != 0 and i < 400) : (i += 1) io.sleep(.fromMilliseconds(5), .awake) catch {};
+    try std.testing.expectEqual(@as(usize, 0), srv.activeConnections());
+}
+
 
 test "Issue #24: codexRouteAlloc routes openai-responses custom providers directly with env_key, headers, and stripped model ID" {
     const a = std.testing.allocator;
