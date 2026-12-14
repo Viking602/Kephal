@@ -4154,8 +4154,8 @@ fn rpcErrorCode(err: anyerror) []const u8 {
 
             const layout_rev = sess.pane_layout_rev.load(.acquire);
             const active = sess.pane_active.load(.acquire);
-            // A pane that left the layout ends its stream with ended=true.
-            const ended = delta.exited or sess.pane_removed.load(.acquire);
+            // A pane that exited, closed, or left the layout ends its stream with ended=true.
+            const ended = delta.exited or sess.pane_removed.load(.acquire) or sess.closed.load(.acquire);
 
             if (!sent_initial or delta.bytes.len > 0 or delta.exited != last_exited or meta.meta_rev != last_meta_rev or
                 ended != last_ended or layout_rev != last_layout_rev)
@@ -4206,10 +4206,8 @@ fn rpcErrorCode(err: anyerror) []const u8 {
                 io.sleep(.fromMilliseconds(100), .awake) catch break;
             }
             // A pane stream ends after its ended=true update and the full replay
-            // (the pane exited or left the layout, contract amendment 1).
+            // (the pane exited, closed, or left the layout, contract amendment 1).
             if (last_ended and !in_replay) break;
-            // A closed pane that left the layout sends its ended=true update first.
-            if (sess.closed.load(.acquire) and !sess.pane_removed.load(.acquire)) break;
         }
     }
 

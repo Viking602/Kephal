@@ -150,6 +150,7 @@ pub const FakeServer = struct {
 
     server: net.Server = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
+    active_fd: std.atomic.Value(i32) = .init(-1),
     thread: ?std.Thread = null,
 
     pub fn start(self: *FakeServer) !void {
@@ -165,10 +166,18 @@ pub const FakeServer = struct {
     pub fn stop(self: *FakeServer) void {
         const th = self.thread orelse return;
         self.thread = null;
+        const io = std.Io.Threaded.global_single_threaded.io();
         self.stopping.store(true, .release);
-        _ = std.c.shutdown(self.server.socket.handle, 2);
+        const cur = self.active_fd.load(.acquire);
+        if (cur >= 0) _ = std.c.shutdown(cur, std.c.SHUT.RDWR);
+        // On Darwin, shutdown() on a listening socket does not wake accept().
+        // Open a loopback wake connection just like LoopbackServer.stop().
+        if (builtin.os.tag != .linux or std.c.shutdown(self.server.socket.handle, std.c.SHUT.RDWR) != 0) {
+            const addr: net.IpAddress = .{ .ip4 = .loopback(self.port) };
+            if (addr.connect(io, .{ .mode = .stream })) |wake| wake.close(io) else |_| {}
+        }
         th.join();
-        self.server.deinit(std.Io.Threaded.global_single_threaded.io());
+        self.server.deinit(io);
     }
 
     pub fn name(self: *const FakeServer) []const u8 {
@@ -238,17 +247,27 @@ pub const FakeServer = struct {
         // Bound address as a name, to exercise the variable-length reply.
         if (!writeAll(fd, &.{ 5, 0, 0, 3, 4, 'f', 'a', 'k', 'e', 0x04, 0x38 })) return;
         self.tunnels += 1;
-        relay(fd, up.socket.handle);
+        self.active_fd.store(fd, .release);
+        defer self.active_fd.store(-1, .release);
+        self.relay(fd, up.socket.handle);
     }
 
-    fn relay(a_fd: std.c.fd_t, b_fd: std.c.fd_t) void {
+    fn relay(self: *FakeServer, a_fd: std.c.fd_t, b_fd: std.c.fd_t) void {
         var buf: [16384]u8 = undefined;
-        while (true) {
+        var idle_ms: i32 = 0;
+        while (!self.stopping.load(.acquire)) {
             var fds = [_]std.c.pollfd{
                 .{ .fd = a_fd, .events = std.c.POLL.IN, .revents = 0 },
                 .{ .fd = b_fd, .events = std.c.POLL.IN, .revents = 0 },
             };
-            if (std.c.poll(&fds, fds.len, 10_000) <= 0) return;
+            const rc = std.c.poll(&fds, fds.len, 50);
+            if (rc < 0) return;
+            if (rc == 0) {
+                idle_ms += 50;
+                if (idle_ms >= 10_000) return;
+                continue;
+            }
+            idle_ms = 0;
             for (fds, 0..) |p, i| {
                 if (p.revents == 0) continue;
                 const src = if (i == 0) a_fd else b_fd;
@@ -289,10 +308,12 @@ const t = std.testing;
 const Echo = struct {
     server: net.Server,
     port: u16,
+    stopping: std.atomic.Value(bool) = .init(false),
     thread: std.Thread,
 
     fn start(self: *Echo) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        self.stopping = .init(false);
         const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
         self.server = try addr.listen(io, .{});
         self.port = self.server.socket.address.getPort();
@@ -303,6 +324,7 @@ const Echo = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         const s = self.server.accept(io) catch return;
         defer s.close(io);
+        if (self.stopping.load(.acquire)) return;
         var buf: [256]u8 = undefined;
         while (true) {
             const n = std.c.read(s.socket.handle, &buf, buf.len);
@@ -312,9 +334,14 @@ const Echo = struct {
     }
 
     fn stop(self: *Echo) void {
-        _ = std.c.shutdown(self.server.socket.handle, 2);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.stopping.store(true, .release);
+        if (builtin.os.tag != .linux or std.c.shutdown(self.server.socket.handle, std.c.SHUT.RDWR) != 0) {
+            const addr: net.IpAddress = .{ .ip4 = .loopback(self.port) };
+            if (addr.connect(io, .{ .mode = .stream })) |wake| wake.close(io) else |_| {}
+        }
         self.thread.join();
-        self.server.deinit(std.Io.Threaded.global_single_threaded.io());
+        self.server.deinit(io);
     }
 };
 

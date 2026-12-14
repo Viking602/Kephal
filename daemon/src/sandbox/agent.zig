@@ -286,11 +286,19 @@ test "agent sandbox: a backend that cannot run fails the turn, never the host" {
     defer env.deinit();
     var sb: Sandbox = .{ .arena = .init(std.testing.allocator) };
     defer sb.deinit();
-    // No PATH: bwrap is not found.
-    resolveInto(&sb, .{ .backend = "bwrap" }, &env, .{ .runtime = "codex", .executable = "/bin/codex", .cwd = "/nonexistent/p" });
+    // No PATH: a host-supported backend executable is not found (or unsupported on Windows).
+    const missing_backend = switch (builtin.os.tag) {
+        .macos => "docker",
+        else => "bwrap",
+    };
+    resolveInto(&sb, .{ .backend = missing_backend }, &env, .{ .runtime = "codex", .executable = "/bin/codex", .cwd = "/nonexistent/p" });
     try std.testing.expect(!sb.active);
-    try std.testing.expect(std.mem.indexOf(u8, sb.err, "not found") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sb.err, "Bubblewrap") != null or std.mem.indexOf(u8, sb.err, "bwrap") != null);
+    if (builtin.os.tag == .windows) {
+        try std.testing.expect(std.mem.indexOf(u8, sb.err, "not supported") != null);
+    } else {
+        try std.testing.expect(std.mem.indexOf(u8, sb.err, "not found") != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, sb.err, "Bubblewrap") != null or std.mem.indexOf(u8, sb.err, "bwrap") != null or std.mem.indexOf(u8, sb.err, "Docker") != null or std.mem.indexOf(u8, sb.err, "docker") != null);
 }
 
 test "agent sandbox: bwrap and landlock argv of an agent turn follow Go" {

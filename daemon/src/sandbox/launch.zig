@@ -1106,9 +1106,17 @@ test "launch: an unusable backend fails closed with a clear message" {
     const none = try resolve(a, .{}, &env, .{ .cwd = "/nonexistent/p", .executable = "/bin/sh", .node = node });
     try std.testing.expect(none.policy == null);
     try std.testing.expect(none.degraded);
-    // A backend that is not installed: launches fail, they do not run on the host.
-    const missing = try resolve(a, .{ .backend = "bwrap" }, &env, .{ .cwd = "/nonexistent/p", .executable = "/bin/sh" });
-    try std.testing.expect(std.mem.indexOf(u8, missing.policy.?.err, "not found") != null);
+    // A backend that is not installed (or unsupported on Windows): launches fail closed, never on the host.
+    const missing_backend = switch (builtin.os.tag) {
+        .macos => "docker",
+        else => "bwrap",
+    };
+    const missing = try resolve(a, .{ .backend = missing_backend }, &env, .{ .cwd = "/nonexistent/p", .executable = "/bin/sh" });
+    if (builtin.os.tag == .windows) {
+        try std.testing.expect(std.mem.indexOf(u8, missing.policy.?.err, "not supported") != null);
+    } else {
+        try std.testing.expect(std.mem.indexOf(u8, missing.policy.?.err, "not found") != null);
+    }
     try std.testing.expectError(error.SandboxUnavailable, missing.policy.?.prefix(a, &.{}));
     if (builtin.os.tag == .linux) {
         // Landlock runs through the "sandbox-landlock" helper of the Kephal binary.

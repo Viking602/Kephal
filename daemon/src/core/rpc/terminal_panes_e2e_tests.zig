@@ -115,13 +115,14 @@ const Harness = struct {
     }
 };
 
-/// Writes <root>/bin/plainsh: /bin/sh without profile and rc files.
+/// Writes <root>/bin/plainsh: a portable POSIX /bin/sh without profile or rc files.
+/// Avoids bash-only flags (`--noprofile`/`--norc`) which fail on Ubuntu's dash `/bin/sh`.
 fn writePlainShell(env: *e2e.Env, a: A) ![]const u8 {
     const path = try std.fs.path.join(a, &.{ env.bin_dir, "plainsh" });
     try std.Io.Dir.cwd().writeFile(io(), .{
         .sub_path = path,
-        .data = "#!/bin/sh\nexec /bin/sh --noprofile --norc \"$@\"\n",
-        .flags = .{ .permissions = .fromMode(0o755) },
+        .data = "#!/bin/sh\nENV=/dev/null PS1='$ ' exec /bin/sh\n",
+        .flags = .{ .permissions = .executable_file },
     });
     return path;
 }
@@ -522,6 +523,7 @@ fn terminalGone(t: Term) !bool {
 
 /// Starts a daemon and a terminal with the prefix, then runs body on the terminal.
 fn run(prefix: Prefix, body: *const fn (Term) anyerror!void) !void {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();

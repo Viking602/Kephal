@@ -1341,11 +1341,13 @@ test "updater.check picks the platform asset and SHA256SUMS; download verifies, 
     defer a.free(on_disk);
     try t.expectEqualSlices(u8, payload, on_disk);
 
-    // Reveal shows the folder; apply opens the package.
+    // Reveal selects the file in Finder on macOS (`open -R <path>`) and opens the
+    // folder on Linux (`xdg-open <dir>`); apply opens the package directly.
     const opened = try d.dispatchRpc("updater.open_downloaded", "", "{\"Reveal\":true}", false);
     defer opened.deinit(a);
     try t.expectEqualStrings("true", opened.body);
-    try t.expectEqualStrings(std.fs.path.dirname(path).?, Rec.last[0..Rec.last_len]);
+    const want_reveal = if (builtin.os.tag == .macos) path else std.fs.path.dirname(path).?;
+    try t.expectEqualStrings(want_reveal, Rec.last[0..Rec.last_len]);
     const applied = try d.dispatchRpc("updater.apply", "", "{}", false);
     defer applied.deinit(a);
     try t.expectEqualStrings(path, Rec.last[0..Rec.last_len]);
