@@ -29,7 +29,7 @@
 - **多运行时统一编排** — 在同一工作台中并行调度 **Codex**、**Claude Code**、**Antigravity (AGY)**、**Pi**、**DimAgent** 与 **OpenCode**，支持常驻进程池、零侵入配置隔离、应用内原生 OAuth 登录与运行时安装/升级、按会话选择模型与思考强度、实时执行轨迹、回合中引导（steer）、可拖拽排序的消息队列、配额监控以及按需开启的进程 CPU / 内存 / GPU 监控。
 - **跨 Agent 委派与自动化审查** — 支持通过 `@agent` 或内置 MCP 工具（`delegate_task`、`subagent_wait`、`subagent_followup`）跨运行时委派子任务；同项目并行会话可通过文件锁（`session_claim_files`）与双向消息协作；支持跨项目契约交接，以及最多三轮自动修正的 **Claude 审查**闭环。
 - **隔离 Git Worktree、多目录工作区与 GitHub 停靠栏** — 每个会话均可运行在独立分支与 Git worktree 中（同时支持纯目录模式与多目录工作区链接）。内置语法高亮读文件卡片、内联富媒体/SVG 预览、单栏 / 并排回合差异对比、Git Log 与分支管理，以及右侧工作区停靠栏中的 PR / Issue / CI 状态视图。
-- **原生 VT 终端与 CLI 工作台** — 内置 `libghostty-vt` 终端内核，由 Zig 原生 GPU 渲染器直接绘制，支持分屏、滚动历史、**OSC 7501** 程序状态协议（实时运行/等待审批/进度/完成/异常状态展示）与 daemon 续接；同时提供 **CLI 工作台**模式，内置任务看板、持久化 **Tern** 终端标签页与原生 **DAG 工作流**编排画布。
+- **原生 VT 终端与 CLI 工作台** — 内置 `libghostty-vt` 终端内核，由 Zig 原生 GPU 渲染器直接绘制，支持分屏、滚动历史、**OSC 7501** 程序状态协议（实时运行/等待审批/进度/完成/异常状态展示）与 daemon 续接；同时提供 **CLI 工作台**模式，内置任务看板、终端标签页与原生 **DAG 工作流**编排画布。
 - **纯 Zig 内嵌浏览器与桌面自动化** — 集成**纯 Zig 实现的 CEF 158** 独立进程浏览器引擎（`browser-engine/`），在运行时加载 CEF C API（`dlopen` / `LoadLibraryExW`）并通过零拷贝共享内存传帧；支持基于 Chrome 的 Web 断言与截图取证，以及带密码框 / 安全输入拦截保护的渐进式 **Computer Use (CUA)**。
 - **内置 MCP、自定义模型供应商与扩展体系** — 提供绑定活跃回合权限的三大内置 MCP 服务（`kephal`、`kephal_browser`、`kephal_computer`），支持自定义 OpenAI / Anthropic / Magpie 模型供应商路由（含向 OpenCode 共享自定义模型池），以及生命周期 Hook（`hook-shim`；由 Kephal 统一管理的一套 Hook 会写入每个 Agent 的隔离环境并强制生效，同时沿用项目自带的 `.claude` / `.codex` Hook 文件，详见 [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)）、**moejs** JS/TS 脚本插件与 Pi 市场兼容。
 - **端到端加密远程中继（E2EE Relay）** — 通过二维码或 SPAKE2 配对（`kephal relay`），无需暴露本地端口即可从远端设备加密连接并调用本机 daemon。
@@ -246,7 +246,6 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 | `KEPHAL_OPENCODE` | 指定 `opencode` 可执行文件路径。设置项 `runtimes.opencode.executable` 优先。 |
 | `KEPHAL_AGY_TRANSPORT` | 设为 `stream-json` 可从 `agy acp` 回退到旧版 print 模式。 |
 | `KEPHAL_CHROME` | 指定外部 Web 验证使用的 Chrome / Chromium 可执行文件路径。 |
-| `KEPHAL_TERN` | 指定 CLI 工作台使用的 `tern` 可执行文件路径。 |
 | `KEPHAL_BROWSER_OUT_OF_PROCESS` | 在 Windows 上设为 `0` 时改由 `kephal gui` 进程内托管 CEF 引擎（后台 `kephal daemon` 保持零 CEF 依赖并经同一 socket 自动接入）。 |
 | `KEPHAL_WAIT_TIMEOUT` / `KEPHAL_HUMAN_TIMEOUT` | 覆盖 CLI 默认的 `--wait-timeout`（非 TTY 默认 100s）与 `--human-timeout`（非 TTY 默认 5m）。 |
 | `KEPHAL_DAEMON_IDLE_TIMEOUT` | 覆盖常驻后台 daemon 默认 10 分钟的空闲自动退出时间。 |
@@ -264,7 +263,6 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 │   ├── workspace/           # Git worktree、Diff、回合归属与路径隔离文件读写
 │   ├── browser/             # 浏览器引擎 sidecar 协调、CDP/AXTree 代理与策略
 │   ├── cua/                 # Computer Use (CUA) 驱动发现与状态探测
-│   ├── tern_dag/            # Tern 终端标签、DAG 工作流引擎、看板与 Studio 门户
 │   ├── subagent/            # 子 Agent 协调、文件锁、同级消息与工件发布
 │   ├── ext/                 # Skills、MCP 服务与生命周期 Hook（只读探测宿主 CLI 目录）
 │   ├── providers/           # 模型供应商目录、本地回环代理与 OAuth
@@ -288,7 +286,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 ├── installer/src/           # 纯 Zig 单文件自解压 Windows 安装器
 ├── shared/src/              # 共享 IPC 传输、分帧、协议类型与共享内存环形缓冲
 ├── protocol/                # IPC 线协议契约与 RPC 黄金样例
-├── assets/                  # 品牌标识、图标、供应商目录与 Tern Studio 页面
+├── assets/                  # 品牌标识、图标、供应商目录
 ├── third_party/             # 内置 C 源码：sqlite3、zstd、qrcodegen
 ├── packaging/               # Linux（tar.gz / AppDir / pacman）、macOS（.app / DMG）与 Windows 安装包
 ├── scripts/                 # 各平台 GUI 构建脚本、着色器编译与 libghostty-vt 拉取脚本

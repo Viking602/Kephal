@@ -2,7 +2,7 @@
 //! 1. Outbound HTTPS / HTTP2 / SSE client:
 //!    - macOS/Linux: system libcurl C-ABI (native HTTP/2, TLS certs, system proxy, SSE callbacks)
 //!    - Windows: native WinHTTP (HTTP/2, Schannel, WinINET proxy, streaming read)
-//! 2. Loopback HTTP/1.1 + chunked SSE server (`127.0.0.1:0`) for `provider_proxy` and `tern/portal`.
+//! 2. Loopback HTTP/1.1 + chunked SSE server (`127.0.0.1:0`) for `provider_proxy`.
 //! Outbound requests follow the application proxy (proxy.zig) when the daemon installed one.
 const std = @import("std");
 const builtin = @import("builtin");

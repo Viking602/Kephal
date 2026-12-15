@@ -29,7 +29,7 @@
 - **Multi-Runtime Agent Orchestration** — Run **Codex**, **Claude Code**, **Antigravity (AGY)**, **Pi**, **DimAgent**, and **OpenCode** in one unified workbench with warm process pooling, zero-intrusion profile isolation, native in-app OAuth sign-in & runtime installation/upgrades, per-session model & thinking-effort selection, live execution traces, mid-turn steering, drag-reorderable message queue, quota tracking, and an on-demand CPU/memory/GPU monitor.
 - **Cross-Agent Delegation & Automated Review** — Delegate subtasks across runtimes via `@agent` mentions or built-in MCP tools (`delegate_task`, `subagent_wait`, `subagent_followup`), coordinate sibling sessions with file-claim locks and bilateral messaging, hand off work across projects with frozen contracts, and run structured **Claude Review** loops (up to three revision rounds before delivery acceptance).
 - **Isolated Git Worktrees, Multi-Folder Workspaces & GitHub Dock** — Every session can run in its own branch and Git worktree (plain directories and multi-folder workspace links are also supported). Inspect syntax-highlighted read cards, inline rich media/SVG previews, inline and side-by-side per-turn diffs, Git Log & branch workflows, and Pull Requests, Issues, and CI status directly inside the workspace dock.
-- **Native VT Terminal & CLI Workbench** — Built-in `libghostty-vt` VT engine rendered natively by the Zig GPU renderer with split panes, scrollback, **OSC 7501** Program Status Protocol (live working/blocked/done/error badges & progress), and daemon-backed reconnection — alongside a **CLI Workbench** featuring a task board, persistent **Tern** terminal tabs, and a visual **DAG workflow** canvas.
+- **Native VT Terminal & CLI Workbench** — Built-in `libghostty-vt` VT engine rendered natively by the Zig GPU renderer with split panes, scrollback, **OSC 7501** Program Status Protocol (live working/blocked/done/error badges & progress), and daemon-backed reconnection — alongside a **CLI Workbench** featuring a task board, terminal tabs, and a visual **DAG workflow** canvas.
 - **Pure-Zig Embedded Browser & Computer Use** — Includes a **pure-Zig CEF 158** out-of-process browser engine (`browser-engine/`) that loads the CEF C API at runtime (`dlopen` / `LoadLibraryExW`) and delivers shared-memory zero-copy frames, Chrome-based web verification with DOM assertions and screenshots, and progressive-disclosure **Computer Use (CUA)** with automatic password and secure-input guards.
 - **Built-in MCP Servers, Custom Providers & Plugins** — Exposes session-scoped stdio MCP servers (`kephal`, `kephal_browser`, `kephal_computer`), routes custom OpenAI / Anthropic / Magpie model providers (including sharing custom pools with OpenCode), and supports lifecycle hooks (`hook-shim`; one Kephal-managed hook set enforced in every agent's isolated profile, plus the project's own `.claude` / `.codex` hook files — see [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)), **moejs** JS/TS script plugins, and Pi marketplace extensions.
 - **End-to-End Encrypted Remote Relay** — Pair remote machines via QR code or SPAKE2 (`kephal relay`) to send RPCs and proxy sessions over E2EE without opening inbound ports.
@@ -248,7 +248,6 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 | `KEPHAL_OPENCODE` | Explicit `opencode` executable path. A `runtimes.opencode.executable` setting takes priority. |
 | `KEPHAL_AGY_TRANSPORT` | Set to `stream-json` to fall back from `agy acp` to legacy print mode. |
 | `KEPHAL_CHROME` | Custom Chrome / Chromium binary path for web verification checks. |
-| `KEPHAL_TERN` | Custom `tern` CLI binary path for persistent CLI workbench tabs. |
 | `KEPHAL_BROWSER_OUT_OF_PROCESS` | Set to `0` on Windows to host CEF in-process inside `kephal gui` (while `kephal daemon` remains CEF-free and attaches over the shared socket). |
 | `KEPHAL_WAIT_TIMEOUT` / `KEPHAL_HUMAN_TIMEOUT` | Override default CLI `--wait-timeout` (100s non-TTY) and `--human-timeout` (5m non-TTY) durations. |
 | `KEPHAL_DAEMON_IDLE_TIMEOUT` | Override the 10-minute idle auto-exit duration for the detached daemon. |
@@ -266,7 +265,6 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 │   ├── workspace/           # Git worktrees, diffs, turn attribution & path-jailed file I/O
 │   ├── browser/             # Browser engine sidecar coordinator, CDP/AXTree agent & policy
 │   ├── cua/                 # Computer Use (CUA) driver discovery & status probing
-│   ├── tern_dag/            # Tern terminal tabs, DAG workflow engine, board & studio portal
 │   ├── subagent/            # Subagent coordination, file claims, sibling messages & artifacts
 │   ├── ext/                 # Skills, MCP servers & lifecycle hooks (read-only host CLI probing)
 │   ├── providers/           # Model provider catalog, loopback proxy & OAuth
@@ -290,7 +288,7 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 ├── installer/src/           # Pure-Zig single-file self-extracting Windows installer
 ├── shared/src/              # Shared IPC transport, framing, protocol types & SHM ring buffer
 ├── protocol/                # IPC wire contract & RPC golden fixtures
-├── assets/                  # Brand marks, icons, provider catalog & Tern studio page
+├── assets/                  # Brand marks, icons, provider catalog
 ├── third_party/             # Vendored C sources: sqlite3, zstd & qrcodegen
 ├── packaging/               # Linux (tar.gz / AppDir / pacman), macOS (.app / DMG) & Windows Setup
 ├── scripts/                 # Per-platform GUI build scripts, shader compilers & libghostty-vt fetchers

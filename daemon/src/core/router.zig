@@ -3,7 +3,7 @@
 //! - providers.* (presets, proxy, oauth, quotas, fetch_models, test_connection)
 //! - tool.* (collab claims, sibling messages, subagents, ask_user)
 //! - sandbox.* / extensions.* (Skills/Hooks/MCP ONLY; plugins explicitly removed!)
-//! - computer.* (CUA) / browser.* / github.* / judge.* / relay.* / dag.* / tern.* / board.*
+//! - computer.* (CUA) / browser.* / github.* / judge.* / relay.* / dag.* / cli.* / board.*
 //! - storage.* / usage.* / workspace file/diff/git
 const std = @import("std");
 const shared = @import("shared");

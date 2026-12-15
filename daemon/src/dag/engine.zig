@@ -763,6 +763,7 @@ pub const Engine = struct {
             self.gc(r);
         }
         try dagstore.deleteRun(st, id);
+        std.log.info("dag run {s}: deleted (state={s} run_dir={s})", .{ id, row.value.state, row.value.run_dir });
         if (row.value.run_dir.len > 0 and std.mem.indexOf(u8, row.value.run_dir, "dag") != null)
             std.Io.Dir.cwd().deleteTree(gio(), row.value.run_dir) catch {};
         self.notify(id);

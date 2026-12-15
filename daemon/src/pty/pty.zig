@@ -1,5 +1,5 @@
 //! Cross-platform PTY host (Unix openpty + Windows ConPTY) with 256 KiB reconnect ring buffer,
-//! monotonic byte-cursor delta streaming, CLI terminal tab lifecycle (`tern.*` / `tern.pty.*`),
+//! monotonic byte-cursor delta streaming, CLI terminal tab lifecycle (`cli.*` / `cli.pty.*`),
 //! and Workspace/Drawer session terminals (`terminal.*`).
 //! Contains ZERO server-side VT100 emulation — raw PTY bytes flow straight to `libghostty-vt`.
 const std = @import("std");
@@ -263,7 +263,7 @@ pub const PasteMode = struct {
     }
 };
 
-/// The bytes that tern.send writes to a terminal (Go cliTerminals.sendInput).
+/// The bytes that cli.send writes to a terminal (Go cliTerminals.sendInput).
 /// kind "text": the value with LF as CR. "paste": CRLF and LF as CR, ESC
 /// removed, in 200~/201~ markers when `bracketed`. "keys": space-separated
 /// key names (ctrl+c, ctrl+d, ctrl+z, enter, escape or esc); other names are
@@ -1458,7 +1458,6 @@ fn buildWindowsCommandLineAlloc(
 pub const CliConfig = struct {
     host: []u8,
     shell: []u8,
-    tern_path: []u8,
     custom_host_path: []u8,
     custom_host_args: []u8,
     custom_shell_path: []u8,
@@ -1470,7 +1469,6 @@ pub const CliConfig = struct {
         return .{
             .host = try a.dupe(u8, "builtin"),
             .shell = try a.dupe(u8, "auto"),
-            .tern_path = try a.dupe(u8, ""),
             .custom_host_path = try a.dupe(u8, ""),
             .custom_host_args = try a.dupe(u8, ""),
             .custom_shell_path = try a.dupe(u8, ""),
@@ -1481,7 +1479,6 @@ pub const CliConfig = struct {
     pub fn deinit(self: *CliConfig, a: Allocator) void {
         a.free(self.host);
         a.free(self.shell);
-        a.free(self.tern_path);
         a.free(self.custom_host_path);
         a.free(self.custom_host_args);
         a.free(self.custom_shell_path);
@@ -1743,7 +1740,7 @@ pub const PtyManager = struct {
         self.mu.unlock(io);
 
         // Wait for any detached reader/watcher threads from recently closed sessions
-        // (e.g. `tern.close` right before shutdown) to finish `release()` before returning
+        // (e.g. `cli.close` right before shutdown) to finish `release()` before returning
         // so allocator teardown never races with a dying thread.
         var thread_wait: usize = 0;
         while (thread_wait < 500 and self.live_threads.load(.acquire) > 0) : (thread_wait += 1) {
@@ -1922,7 +1919,7 @@ pub const PtyManager = struct {
         return sess;
     }
 
-    // ── CLI Terminal Mode API (`tern.*` / `tern.pty.*`) ─────────────────────
+    // ── CLI Terminal Mode API (`cli.*` / `cli.pty.*`) ───────────────────────
 
     pub fn spawnCliTab(
         self: *PtyManager,
@@ -2069,7 +2066,7 @@ pub const PtyManager = struct {
             if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
             var init_cols = cols;
             var init_rows = rows;
-            // tern.reopen stops all panes; the new start has one pane (docs/terminal-panes.md rule 10).
+            // cli.reopen stops all panes; the new start has one pane (docs/terminal-panes.md rule 10).
             if (tab.panes) |g| {
                 tab.panes = null;
                 g.destroy(self.allocator, false);
@@ -2152,7 +2149,7 @@ pub const PtyManager = struct {
     // -- Split panes (docs/terminal-panes.md) ----------------------------------
 
     /// The two kinds of terminal. A session terminal (`terminal.*`) has the
-    /// key ThreadID. A CLI tab (`tern.pty.*`) has the key block_id.
+    /// key ThreadID. A CLI tab (`cli.pty.*`) has the key block_id.
     pub const TerminalKind = enum { thread, cli };
 
     /// How a pane param of 0 resolves.
@@ -2473,7 +2470,6 @@ pub const PtyManager = struct {
         try rb.beginObject(a);
         try rb.fieldString(a, &cf, "host", cfg.host);
         try rb.fieldString(a, &cf, "shell", cfg.shell);
-        try rb.fieldString(a, &cf, "tern_path", cfg.tern_path);
         try rb.fieldString(a, &cf, "custom_host_path", cfg.custom_host_path);
         try rb.fieldString(a, &cf, "custom_host_args", cfg.custom_host_args);
         try rb.fieldString(a, &cf, "custom_shell_path", cfg.custom_shell_path);
@@ -2515,7 +2511,6 @@ pub const PtyManager = struct {
         const P = struct {
             host: []const u8 = "",
             shell: []const u8 = "",
-            tern_path: []const u8 = "",
             custom_host_path: []const u8 = "",
             custom_host_args: []const u8 = "",
             custom_shell_path: []const u8 = "",
@@ -2536,7 +2531,7 @@ pub const PtyManager = struct {
                 self.allocator.free(cfg.shell);
                 cfg.shell = v;
             }
-            inline for (.{ "tern_path", "custom_host_path", "custom_host_args", "custom_shell_path", "custom_shell_args" }) |fname| {
+            inline for (.{ "custom_host_path", "custom_host_args", "custom_shell_path", "custom_shell_args" }) |fname| {
                 const v = try self.allocator.dupe(u8, @field(parsed.value, fname));
                 self.allocator.free(@field(cfg, fname));
                 @field(cfg, fname) = v;

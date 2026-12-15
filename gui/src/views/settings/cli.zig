@@ -12,7 +12,6 @@ const Config = m.protocol.CliTerminal;
 
 const default_hosts = [_]Host{
     .{ .id = "builtin", .name = "Built-in terminal", .name_zh = "内置终端", .desc = "GPU-accelerated tabs inside Kephal.", .desc_zh = "Kephal 内置 GPU 多标签终端，开箱即用。", .available = true },
-    .{ .id = "tern", .name = "Tern persistent terminal", .name_zh = "Tern 持久化终端", .desc = "Keep sessions running in the Tern daemon.", .desc_zh = "通过 Tern 守护进程保持会话。" },
     .{ .id = "wt", .name = "Windows Terminal", .desc = "Launch in a Windows Terminal tab.", .desc_zh = "在 Windows Terminal 标签页中启动。" },
     .{ .id = "wezterm", .name = "WezTerm", .desc = "Open a WezTerm window.", .desc_zh = "在 WezTerm 终端窗口中启动。" },
     .{ .id = "alacritty", .name = "Alacritty", .desc = "Open an Alacritty window.", .desc_zh = "在 Alacritty 终端窗口中启动。" },
@@ -106,7 +105,7 @@ fn hostTileContent(f: *m.Frame, r: w.Rect, opt: Host, active: bool, dimmed: bool
     const badge_bg = if (builtin) pal.accent_surface else if (opt.available) pal.success_surface else pal.surface;
     try c.border(badge, badge.h / 2, badge_bg, ui.theme.withAlpha(badge_fg, 0.28), 1 / c.scale);
     try c.labelWeight(badge, status, 10, w.numericWeight(580), badge_fg, true);
-    try c.icon(if (m.equal(opt.id, "tern")) .layers else .square_terminal, rect(box.x, box.y + 3, 14, 14), if (active) pal.accent else if (dimmed) pal.text_subtle else pal.icon_muted);
+    try c.icon(.square_terminal, rect(box.x, box.y + 3, 14, 14), if (active) pal.accent else if (dimmed) pal.text_subtle else pal.icon_muted);
     try c.labelWeight(rect(box.x + 21, box.y, @max(0, box.w - 25 - pill_width), 22), name(s, opt), 13, w.numericWeight(620), if (dimmed) pal.text_muted else pal.text, false);
     try c.label(rect(box.x, box.y + 25, box.w, 19), s.local(opt.desc, m.fallback(opt.desc_zh, opt.desc)), 11.5, if (dimmed) pal.text_subtle else pal.text_muted, false);
     if (opt.path.len > 0) try c.labelStyled(rect(box.x, box.y + 45, box.w, 17), opt.path, .{ .px = 10.5, .mono = true, .color = pal.text_subtle });
@@ -273,13 +272,6 @@ pub fn paint(p: *l.Pane) !void {
         const is_sel = m.equal(opt.id, cfg.host);
         const dimmed = !hostEnabled(opt) and !is_sel;
         try hostTileContent(f, r, opt, is_sel, dimmed, input.focused, scanned_hosts.len != 0);
-    }
-    if (m.equal(cfg.host, "tern")) {
-        const path = try @import("tabs_general.zig").compactEditDivider(p, m.id("cli.tern.path"), s.local("Tern executable", "Tern 可执行文件"), cfg.tern_path, "tern", false);
-        if (!m.equal(path.text(), cfg.tern_path) and try l.settingsGlassButton(f.c, m.id("cli.tern.save"), p.actionRow(28), s.tr(.save), .save, true)) {
-            cfg.tern_path = path.text();
-            try f.emit(.{ .save_cli_terminal = cfg });
-        }
     }
     if (m.equal(cfg.host, "custom")) try customFields(p, &cfg, true) else p.pad(2);
     try p.section(s.local("Terminal shell", "终端启动 Shell"));

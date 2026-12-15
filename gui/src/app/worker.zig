@@ -60,9 +60,9 @@ const Queue = struct {
 };
 
 fn isTerminalInputMethod(method: []const u8) bool {
-    return std.mem.eql(u8, method, "tern.pty.input") or
+    return std.mem.eql(u8, method, "cli.pty.input") or
         std.mem.eql(u8, method, "terminal.input") or
-        std.mem.eql(u8, method, "tern.pty.resize") or
+        std.mem.eql(u8, method, "cli.pty.resize") or
         std.mem.eql(u8, method, "terminal.resize");
 }
 
@@ -71,7 +71,7 @@ fn isFastQueryMethod(method: []const u8) bool {
         "history",
         "thread.markers",
         "sandbox.config.get",
-        "tern.config.get",
+        "cli.config.get",
         "relay.status",
         "storage.stats",
         "usage.stats",

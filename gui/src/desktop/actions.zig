@@ -418,7 +418,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .cli_spawn => |v| {
             const known = data.hasKnownTerminalSize(d);
             const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
-            try d.rpc("tern.spawn", .{
+            try d.rpc("cli.spawn", .{
                 .project_id = d.work.surface.spawnProject(v.project_id),
                 .agent_kind = v.agent,
                 .initial_prompt = if (v.prompt.len != 0) v.prompt else null,
@@ -433,11 +433,11 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.work.cli_composing = false;
             try d.setActiveCliBlock(id);
             d.changed();
-            if (d.worker != null) try d.rpc("tern.focus", .{ .block_id = id });
+            if (d.worker != null) try d.rpc("cli.focus", .{ .block_id = id });
             try data.syncTerminal(d);
         },
         .cli_close_tab => |id| {
-            try d.rpc("tern.close", .{ .block_id = id });
+            try d.rpc("cli.close", .{ .block_id = id });
             if (same(d.work.active_cli_block, id)) {
                 const fallback = for (d.work.cli_tabs) |tab| {
                     if (!same(tab.block_id, id)) break tab.block_id;
@@ -450,7 +450,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .cli_reopen_tab => |id| {
             const known = data.hasKnownTerminalSize(d);
             const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
-            try d.rpc("tern.reopen", .{
+            try d.rpc("cli.reopen", .{
                 .block_id = id,
                 .cols = if (known) @as(?u16, sz.Cols) else null,
                 .rows = if (known) @as(?u16, sz.Rows) else null,
@@ -547,15 +547,9 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         },
         .open_usage_settings => try d.settingsTab(.usage),
         .open_dag_run => |v| {
-            if (v.open_logs) {
-                try d.switchMode(.tern);
-                d.studio.tern.active_dag_run_id = try d.own(v.run_id);
-                try d.rpc("dag.run.get", .{ .run_id = v.run_id });
-            } else {
-                try d.switchMode(.dag);
-                d.studio.dag.run_id = try d.own(v.run_id);
-                try d.rpc("dag.run.get", .{ .run_id = v.run_id });
-            }
+            try d.switchMode(.dag);
+            d.studio.dag.run_id = try d.own(v.run_id);
+            try d.rpc("dag.run.get", .{ .run_id = v.run_id });
         },
         .cancel_dag_run => |id| try d.rpc("dag.run.cancel", .{ .run_id = id }),
         .close_dag_run => |id| try d.rpc("dag.run.delete", .{ .run_id = id }),
@@ -729,7 +723,7 @@ fn saveSettings(d: *D, settings: std.json.Value) !void {
 }
 
 /// A full settings write must carry the daemon-validated CLI section, including
-/// when Tern rejected the immediately preceding host change.
+/// when the daemon rejected the immediately preceding host change.
 pub fn resumeSettingsSave(d: *D, response: Str) !void {
     const a = d.c.temp();
     const confirmed = try std.json.parseFromSliceLeaky(struct { settings: std.json.Value }, a, response, p.parse_options);
@@ -882,11 +876,11 @@ pub fn fetchProviderModels(d: *D, cfg: p.ProviderConfig) !void {
 }
 
 pub fn refreshCliTerminal(d: *D) !void {
-    try d.rpc("tern.config.get", .{ .force = true });
+    try d.rpc("cli.config.get", .{ .force = true });
 }
 
 pub fn saveCliTerminal(d: *D, config: p.CliTerminal) !void {
-    d.catalog.cli_save_ticket = try d.submit("tern.config.save", config);
+    d.catalog.cli_save_ticket = try d.submit("cli.config.save", config);
 }
 
 /// Views can emit any of these tags on SettingsAction. Keep RPC construction
@@ -1505,7 +1499,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             defer d.a.free(buf);
             const input = enc.encode(buf, v);
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.pty.input", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .input = input });
+                try d.rpc("cli.pty.input", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .input = input });
             } else try d.rpc("terminal.input", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .input = input });
         },
         .terminal_resize => |v| {
@@ -1514,20 +1508,20 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             // A split pane reports its own cell size; 0 means the active pane.
             const pane = if (v.pane != 0) v.pane else d.terminal_pane;
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.pty.resize", .{ .block_id = id, .attachment = &d.attachment, .pane = pane, .size = size });
+                try d.rpc("cli.pty.resize", .{ .block_id = id, .attachment = &d.attachment, .pane = pane, .size = size });
             } else try d.rpc("terminal.resize", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = pane, .size = size });
         },
         .terminal_split_h, .terminal_split_v => {
             const vertical = a == .terminal_split_v;
             const dir = if (vertical) "vertical" else "horizontal";
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.pty.split", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .vertical = vertical, .Vertical = vertical, .direction = dir });
+                try d.rpc("cli.pty.split", .{ .block_id = id, .attachment = &d.attachment, .pane = d.terminal_pane, .vertical = vertical, .Vertical = vertical, .direction = dir });
             } else try d.rpc("terminal.split", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = d.terminal_pane, .Vertical = vertical, .direction = dir });
         },
         .terminal_close_pane => |pane_str| {
             const pane_num = std.fmt.parseInt(i32, pane_str, 10) catch d.terminal_pane;
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.pty.closePane", .{ .block_id = id, .attachment = &d.attachment, .pane = pane_num });
+                try d.rpc("cli.pty.closePane", .{ .block_id = id, .attachment = &d.attachment, .pane = pane_num });
             } else try d.rpc("terminal.closePane", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = pane_num });
         },
         .terminal_focus_pane => |pane_str| {
@@ -1538,20 +1532,20 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
                 d.pane.terminal.active_pane = pane_num;
             }
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.pty.focus", .{ .block_id = id, .attachment = &d.attachment, .pane = pane_num });
+                try d.rpc("cli.pty.focus", .{ .block_id = id, .attachment = &d.attachment, .pane = pane_num });
             } else try d.rpc("terminal.focus", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .pane = pane_num });
         },
         .terminal_split_ratio => |v| {
             if (!d.terminal_ready or !d.terminalVisible()) return;
             if (d.activeCliPtyBlock()) |id| {
-                try d.rpc("tern.pty.ratio", .{ .block_id = id, .attachment = &d.attachment, .split = v.split, .ratio = v.ratio });
+                try d.rpc("cli.pty.ratio", .{ .block_id = id, .attachment = &d.attachment, .split = v.split, .ratio = v.ratio });
             } else try d.rpc("terminal.ratio", .{ .ThreadID = data.sessionTerminalTarget(d), .Attachment = &d.attachment, .split = v.split, .ratio = v.ratio });
         },
         .terminal_restart => {
             if (d.activeCliPtyBlock()) |id| {
                 const known = data.hasKnownTerminalSize(d);
                 const sz: data.TerminalSize = if (known) data.terminalSize(d) else .{ .Cols = 0, .Rows = 0 };
-                try d.rpc("tern.reopen", .{
+                try d.rpc("cli.reopen", .{
                     .block_id = id,
                     .cols = if (known) @as(?u16, sz.Cols) else null,
                     .rows = if (known) @as(?u16, sz.Rows) else null,
@@ -1686,7 +1680,7 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
             for (d.studio.board.cards.items) |card| if (same(card.item.id, id)) return d.rpc("board.launch_dag", .{ .project_id = pid, .template = card.item.workflow, .goal = card.item.title, .runtime = card.item.assigned_agent });
             return error.CardNotFound;
         },
-        .board_launch_tern => |id| try d.rpc("board.launch_tern", .{ .id = id }),
+        .board_launch_terminal => |id| try d.rpc("board.launch_terminal", .{ .id = id }),
         .handoff_accept => |id| try d.rpc("task.accept", .{ .ID = id }),
         .handoff_request_revision => |id| try d.rpc("task.delegate", .{ .ID = id, .Action = "request_revision" }),
         .handoff_cancel => |id| {
@@ -1705,25 +1699,11 @@ pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
             }
         },
         .handoff_open_finding => |v| try workspaceAction(d, .{ .open_file_line = .{ .path = v.file, .line = v.line } }),
-        .tern_spawn => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(d.prefs.value.LastRuntime, "codex"), .parent_id = v.parent_id }),
-        .tern_launch => |v| try d.rpc("tern.spawn", .{ .project_id = pid, .agent_kind = wb.fallback(v.agent_kind, wb.fallback(d.prefs.value.LastRuntime, "codex")), .initial_prompt = if (v.initial_prompt.len > 0) v.initial_prompt else null }),
-        .tern_attach => |id| {
+        .cli_attach => |id| {
             try d.setSurface(if (d.work.surface.usesSessions()) d.work.surface else .cli);
             try d.setActiveCliBlock(id);
             try data.syncTerminal(d);
         },
-        .tern_send => |v| try d.rpc("tern.send", .{ .block_id = v.pane_id, .kind = v.kind, .value = v.value }),
-        .tern_split => |v| try d.rpc("tern.pty.split", .{ .block_id = v.pane_id, .attachment = &d.attachment, .vertical = v.vertical, .Vertical = v.vertical, .direction = if (v.vertical) "vertical" else "horizontal" }),
-        .tern_open_dag => |run_id| {
-            try d.switchMode(.dag);
-            if (run_id.len > 0) {
-                d.studio.dag.run_id = try d.own(run_id);
-                try d.rpc("dag.run.get", .{ .run_id = run_id });
-            }
-        },
-        .tern_focus => |id| try d.rpc("tern.focus", .{ .block_id = id }),
-        .tern_relaunch => |id| try d.rpc("tern.relaunch", .{ .block_id = id }),
-        .tern_close => |id| try d.rpc("tern.close", .{ .block_id = id }),
         .hud_refresh_quotas => try settingsAction(d, .refresh_usage),
         .hud_open_settings_tab => |i| try d.settingsTab(@fromBackingInt(@min(i, @backingInt(st.SettingsTab.about)))),
     }

@@ -34,7 +34,6 @@ pub const subagent = @import("subagent/subagent.zig");
 pub const sandbox = @import("sandbox/sandbox.zig");
 pub const ext = @import("ext/ext.zig");
 pub const relay = @import("relay/relay.zig");
-pub const tern_dag = @import("tern_dag/dag.zig");
 pub const cua = @import("cua/cua.zig");
 pub const github = @import("github/github.zig");
 pub const judge = @import("judge/judge.zig");
@@ -391,7 +390,7 @@ test "end-to-end Core Actor + full Subsystems router covers all golden fixtures"
         "updater.status",
         "browser.state",
         "relay.status",
-        "tern.status",
+        "cli.status",
         "dag.run.list",
         "files",
         "changes",
@@ -456,7 +455,6 @@ test {
     _ = @import("sandbox/landlock.zig");
     _ = ext;
     _ = relay;
-    _ = tern_dag;
     _ = cua;
     _ = updater;
     _ = browser;

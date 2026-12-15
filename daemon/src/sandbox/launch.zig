@@ -387,7 +387,7 @@ pub fn buildPolicy(a: Allocator, in: Input) !?Policy {
             .{ .name = "plugin-data", .access = .rw, .why = "hook shim plugin data" },
             .{ .name = "extensions", .access = .ro, .why = "skills & plugins" },
             .{ .name = "nodes", .access = .ro, .why = "DAG node plugins" },
-            .{ .name = "tern", .access = .ro, .why = "CLI task contracts" },
+            .{ .name = "tasks", .access = .ro, .why = "CLI task contracts" },
             .{ .name = "attachments", .access = .ro, .why = "chat attachments" },
         };
         for (subs) |s| {
@@ -635,7 +635,7 @@ fn unitQuote(a: Allocator, p: []const u8) ![]const u8 {
 
 // ── DAG node sandboxes ─────────────────────────────────────────────────
 
-/// A node's physical isolation (Go tern.NodeSandbox), parsed from sandbox_cfg.
+/// A node's physical isolation (Go NodeSandbox), parsed from sandbox_cfg.
 pub const NodeSandbox = struct {
     mode: []const u8 = "",
     image: []const u8 = "",

@@ -104,9 +104,9 @@ pub const Desktop = struct {
     custom_wallpapers: []settings.CustomWallpaper = &.{},
     was_connected: bool = false,
     /// Set at each entry to `.terminal` and at each connection in `.terminal`.
-    /// The next `tern.status` reply clears it (see `ensureTerminalSession`).
+    /// The next `cli.status` reply clears it (see `ensureTerminalSession`).
     terminal_ensure: bool = false,
-    /// A `tern.spawn` has no reply yet. While true, a `tern.status` reply with 0 tabs keeps `work.cli_starting`.
+    /// A `cli.spawn` has no reply yet. While true, a `cli.status` reply with 0 tabs keeps `work.cli_starting`.
     cli_spawn_in_flight: bool = false,
     disconnect_retry_clicked: bool = false,
     toast: [384]u8 = undefined,
@@ -354,7 +354,6 @@ pub const Desktop = struct {
         d.pane.browser.remember_media = rememberMedia;
         d.studio.action_context = d;
         d.studio.on_action = studioSink;
-        d.studio.tern.on_launch = launchPane;
         d.studio.dag.launch_flow = launchDagFlow;
         d.studio.dag.plugin_command = dagPluginCommand;
         d.studio.dag.save_plugin = saveDagPlugin;
@@ -460,9 +459,6 @@ pub const Desktop = struct {
     }
     fn rememberMedia(ptr: ?*anyopaque, reply: workspace.BrowserPermissionReply) void {
         workspaceSink(ptr, .{ .browser_permission_reply = reply });
-    }
-    fn launchPane(ptr: ?*anyopaque, request: studio.tern_dag.LaunchRequest) void {
-        studioSink(ptr, .{ .tern_launch = request });
     }
     fn launchDagFlow(ptr: ?*anyopaque, wf: app.protocol.DagWorkflow, agent: []const u8, goal: []const u8) void {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
@@ -1194,7 +1190,6 @@ pub const Desktop = struct {
             .dag => .dag_canvas,
             .board => .kanban_board,
             .hud => .hud_dashboard,
-            .tern => .tern_dag,
             else => return,
         };
         if (mode_changed) {
@@ -1214,7 +1209,7 @@ pub const Desktop = struct {
     pub fn activeCliPtyBlock(d: *const Desktop) ?Str {
         if (!d.stageTerminal() or d.work.cli_composing) return null;
         const tab = d.activeCliTab() orelse return null;
-        if (wb.same(tab.host_kind, "external") or wb.same(tab.host_kind, "tern") or std.mem.startsWith(u8, tab.block_id, "ext-")) return null;
+        if (wb.same(tab.host_kind, "external") or std.mem.startsWith(u8, tab.block_id, "ext-")) return null;
         return if (wb.same(tab.host_kind, "builtin") or std.mem.startsWith(u8, tab.block_id, "vpty-")) tab.block_id else null;
     }
     pub fn setActiveCliBlock(d: *Desktop, id: Str) !void {

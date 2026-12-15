@@ -2,7 +2,7 @@
 
 > **状态**：详细设计定稿（待评审后进入编码）· 已按 2026-12-06 评审修订，见第 12 节  
 > **日期**：2026-12-06  
-> **关联模块（纯 Zig 实现）**：`daemon/src/tern_dag` · `daemon/src/core` · `daemon/src/store` · `daemon/src/mcp` · `daemon/src/pty` · `daemon/src/browser` · `daemon/src/sandbox` · `gui/src/views/studio`  
+> **关联模块（纯 Zig 实现）**：`daemon/src/core` · `daemon/src/store` · `daemon/src/mcp` · `daemon/src/pty` · `daemon/src/browser` · `daemon/src/sandbox` · `gui/src/views/studio`  
 > **说明**：本文其余 `internal/*` 与 `*.go` 路径指向已移除的 Go 实现，仅作历史对照。
 
 ---
@@ -77,7 +77,7 @@
 
 ## 3. Agents as Files：`MD + JSON` 包规范与磁盘布局
 
-现有代码（`internal/tern/nodes.go`）已采用 `<dataDir>/nodes/<id>/node.json` + `prompt.md` 的目录结构。本设计将该模式对称扩展到 **工作流（Flows）** 与 **项目级目录（`.kephal/`）**，形成统一的 `MD + JSON` 双文件规范。
+现有节点目录已采用 `<dataDir>/nodes/<id>/node.json` + `prompt.md` 的目录结构。本设计将该模式对称扩展到 **工作流（Flows）** 与 **项目级目录（`.kephal/`）**，形成统一的 `MD + JSON` 双文件规范。
 
 ### 3.1 搜索优先级（Resolution Order）
 
@@ -175,7 +175,7 @@ kephal flow run pr_merge --goal "验收 session 分层存储改动" --prop base_
 
 ## 4. 有界图数据模型与确定性调度语义
 
-### 4.1 模板结构演进（`internal/tern/dag.go`）
+### 4.1 模板结构演进（`daemon/src/dag`）
 
 保持对现有 JSON 字段 100% 向后兼容，新增结构化调度字段：
 
@@ -279,7 +279,7 @@ type DAGEdge struct {
 
 ### 4.3 内置模板可执行化修正
 
-现有 `internal/tern/dag.go` 中的内置模板是给 L0 主管看的不完整示意图，升级为确定性状态机时同步补齐闭环连线：
+现有内置模板是给 L0 主管看的不完整示意图，升级为确定性状态机时同步补齐闭环连线：
 1. **`pr_merge`**：
    - `n2`（黑盒测试，`MaxLoops: 4`）：`passed -> n4` 且 **`regression -> n4`**（无论过没过都把证据交给 `n4` 门禁汇合裁决）；
    - `n3`（只读审查，`MaxLoops: 4`）：`approved -> n4` 且 **`revision -> n4`**；
@@ -289,8 +289,8 @@ type DAGEdge struct {
    - `b2`（编写失败复现，`MaxLoops: 3`）：`reproduced -> b3`；去掉与实例 `Runner` 冲突的 `PluginID: gui-ab-pixel-bench`；
    - `b3`（`mude-1.0` 校验复现，`MaxLoops: 3`）：`matched -> b4`，新增回边 **`retry -> b2` (`BackEdge: true`)**；
    - `b4`（白盒修复源码，`MaxLoops: 3`）：`done -> b5`（新增确定性 `shell` 验证节点跑复现测试：`passed` 结束，`failed -> b4` 回环重修，标注 `BackEdge: true`；`b5` 设 `MaxLoops: 3`）。
-3. **`feature`**：`f1` 同时输出 `["track_src", "track_test"]` 并行触发 `f2` 与 `f3`，`f4`（`Join: "all"`）汇合执行 `zig build test`（Zig 引擎 `daemon/src/tern_dag/dag.zig` 尚未内置这些模板）。
-4. **内置占位脚本**：`gui-ab-pixel-bench` 的 `entrypoint.py` 目前固定输出 `passed`（`internal/tern/nodes.go`）。在真实实现完成前，它必须以非 0 退出并输出 `env_error`。引擎把该节点判为 `failed`，所以 `pr_merge` 不会无条件放行。
+3. **`feature`**：`f1` 同时输出 `["track_src", "track_test"]` 并行触发 `f2` 与 `f3`，`f4`（`Join: "all"`）汇合执行 `zig build test`（Zig 引擎 `daemon/src/dag` 尚未内置这些模板）。
+4. **内置占位脚本**：`gui-ab-pixel-bench` 的 `entrypoint.py` 目前固定输出 `passed`。在真实实现完成前，它必须以非 0 退出并输出 `env_error`。引擎把该节点判为 `failed`，所以 `pr_merge` 不会无条件放行。
 
 ---
 
@@ -570,7 +570,7 @@ Agent 节点与 judge 节点有一个软超时。软超时不结束 turn。软�
 ### 8.3 沙箱剥离 `/dev/tty` 时的双保险：`KEPHAL_PANE_ID`
 
 部分主 Agent（如开启强沙箱的 Codex）在派生子命令时会调用 `setsid()` 剥离控制终端，导致 `/dev/tty` 无法打开。为此增加内置终端直推兜底：
-- Kephal 内置终端与 Tern 在启动 PTY Shell 时注入非敏感定位变量 `KEPHAL_PANE_ID=<session_id>:<pane_id>`；
+- Kephal 内置终端在启动 PTY Shell 时注入非敏感定位变量 `KEPHAL_PANE_ID=<session_id>:<pane_id>`；
 - `kephal flow run` 发起 RPC 时附上 `os.Getenv("KEPHAL_PANE_ID")`；
 - 若 `/dev/tty` 不可写但 `caller_pane_id` 存在，Daemon 直接在服务端将该 OSC 7501 `ProgramStatus` 注入对应终端 Pane 的状态存储中，标签页徽章依然实时跳动。
 
@@ -598,7 +598,6 @@ OSC 7577（Program Resume Protocol，规范见 `https://www.superlogical.com/rex
 - 不在 Kephal PTY 上运行的子进程一律去掉 `OSC7577_TOKEN`：无界面的 Agent 运行（`internal/runtime/command.go` 的 `BuildEnv` 剥离列表）、DAG 的 shell 节点、MCP 子进程、git 辅助进程。
 - 10.1 自动拉起 Daemon 时，把 `OSC7577_TOKEN` 加入剥离列表。否则 Daemon 会长期持有调用方面板的令牌。
 - 在 PTY 内启动 Agent CLI 的包装命令（`internal/app/cli_terminal.go` 的 `UnsetEnv`）不去掉该变量。原因：面板自己的令牌必须传到 Agent CLI，Agent CLI 才能上报。外层继承的令牌已经在第 1 条被替换。
-- Kephal 拉起外部 `tern daemon` 时，同样去掉继承的令牌。由 Tern 托管的标签页的令牌由 Tern 负责。
 
 **角色 3：`kephal` CLI 作为上报方**
 - 上报条件：环境里有 `OSC7577_TOKEN`，并且 CLI 是终端的前台程序（stdout 是 TTY）。主 Agent 通过管道调用时不上报。原因：那时面板的拥有者是主 Agent；上报会让终端在恢复时运行 `kephal`，而不是主 Agent。
@@ -854,10 +853,10 @@ Zig 实现说明：
 | 阶段 | 核心交付内容 | 涉及主要文件 | 验收标准（DoD） |
 |---|---|---|---|
 | **Phase 1**<br>Daemon 常驻 + 指纹握手 + 环境变量净化 | 1. `BuildFingerprint` 与空闲旧 Daemon 自动热替换<br>2. `EnsureDaemon` 独立后台拉起（`Setsid` + 日志轮转）<br>3. GUI 改为纯客户端（不再进程内托管 Daemon），浏览器引擎只走 sidecar<br>4. Daemon 轻量化：界面后台任务按 GUI 连接启停，空闲 10 分钟自动退出<br>5. 非 PTY 子进程剥离 `OSC7577_TOKEN` | `daemon/src/build_info.zig`<br>`daemon/src/main.zig`<br>`gui/src/app/daemon.zig`<br>`daemon/src/runtime/`<br>`gui/src/desktop/desktop.zig`<br>`daemon/src/browser/browser.zig` | • 不开 GUI 执行 CLI 自动拉起后台 daemon<br>• 关闭 GUI 后 Daemon 与运行继续<br>• 没有 GUI 时，Daemon 不拉起浏览器引擎，也不运行配额轮询<br>• 空闲 10 分钟后 Daemon 自动退出，下一次调用重新拉起<br>• 重新编译二进制后空闲 daemon 自动平滑重启为新版 |
-| **Phase 2**<br>`MD + JSON` 包加载器 + SQLite 存储层 | 1. `010_dag_runs.sql` 三张表与 Store CRUD<br>2. `.kephal/{flows,nodes}` 与全局目录解析、`FLOW.md`/`NODE.md` 生成与解析<br>3. 内置三模板闭环连线与 `BackEdge`/`Join`/`MaxLoops` 校验 | `internal/store/migrations/010_dag_runs.sql`<br>`internal/store/dag.go`<br>`internal/tern/dag.go`<br>`internal/tern/nodes.go` | • 单测覆盖正向汇合、不可达分支级联 skip、有界回环重置、超限拦截、未连线端口作为终态端口、未标注回边的成环图被拒绝<br>• Store 读写与崩溃恢复状态迁移单测通过 |
+| **Phase 2**<br>`MD + JSON` 包加载器 + SQLite 存储层 | 1. `010_dag_runs.sql` 三张表与 Store CRUD<br>2. `.kephal/{flows,nodes}` 与全局目录解析、`FLOW.md`/`NODE.md` 生成与解析<br>3. 内置三模板闭环连线与 `BackEdge`/`Join`/`MaxLoops` 校验 | `internal/store/migrations/010_dag_runs.sql`<br>`internal/store/dag.go`<br>`daemon/src/dag/` | • 单测覆盖正向汇合、不可达分支级联 skip、有界回环重置、超限拦截、未连线端口作为终态端口、未标注回边的成环图被拒绝<br>• Store 读写与崩溃恢复状态迁移单测通过 |
 | **Phase 3**<br>DAG 执行引擎 + 节点内部 `dag_node_result` | 1. `internal/app/dag_engine.go` 调度协程与黑板目录落盘<br>2. 对接 `adapter.Execute`、`workspace.Verify`、`judge`、并行写入的改动归属与只读目录事后篡改拦截（违规改动先备份）<br>3. 内部 MCP 注入 `dag_node_result` | `internal/app/dag_engine.go`<br>`internal/app/dag_rpc.go`<br>`internal/app/tools.go`<br>`internal/tools/mcp.go` | • 三节点闭环（`claude 分析 -> shell 测试 <-> codex 修复`）在无 GUI 下完整跑通<br>• 故意篡改只读 `tests/` 能被自动还原并打回<br>• Daemon 模拟重启后能恢复未完运行<br>• `rw` 路径不相交的两个可写节点并行执行，改动归属正确 |
 | **Phase 4**<br>Agents as CLI + OSC 7501 带外通道 + 人工门禁 (A→B) | 1. `kephal flow` 与 `kephal node` 全套子命令与极简 stdout 格式<br>2. `/dev/tty` + `KEPHAL_PANE_ID` 双路 OSC 7501 发射器<br>3. `internal/platform/notify_*.go` XDG 系统通知 + `--human-timeout` 转 `exit 2` 交接<br>4. OSC 7577 宿主支持与 CLI 上报（见 8.4） | `internal/cli/flow.go`<br>`internal/cli/osc7501.go`<br>`internal/platform/notify_*.go`<br>`internal/app/terminal.go`<br>`internal/terminal/` | • 管道捕获 `kephal flow run` 的 stdout/stderr 零进度杂音，而终端标签实时显示节点进度与 `blocked` 徽章<br>• 启动后首行输出 `run_id`；杀掉 CLI 后运行继续，`flow wait` 可续等<br>• `human` 节点拉起桌面通知；设 `--human-timeout 2s` 验证返回 `exit 2`，随后 `resolve --wait` 无损续跑完成<br>• 在 Kephal 终端中运行支持 OSC 7577 的程序（如 `pi`），重启 Daemon 后该面板恢复原会话；`mac` 错误的报文被忽略 |
-| **Phase 5**<br>外部动态 MCP (`--external`) + GUI 画布运行态联动 | 1. `kephal mcp --external`：通用工具、MCP Tasks 扩展（受理回执 + 完成通知）与进度通知<br>2. GUI 画布订阅 `events` 实时渲染节点状态颜色与门禁一键放行卡片 | `daemon/src/mcp/bridge.zig`<br>`daemon/src/main.zig`<br>`daemon/src/tern_dag/dag.zig`<br>`gui/src/views/studio/` | • Claude Code 中 `flow_run` 立即返回任务回执，运行结束后主 Agent 收到结果<br>• Codex 中 `flow_run` 加 `flow_wait` 跑通同一个流程<br>• 重启 `kephal mcp --external` 后，同一个 `taskId` 仍可查询<br>• 中途打开 GUI 能实时看到画布节点跳动并点击放行人工门禁 |
+| **Phase 5**<br>外部动态 MCP (`--external`) + GUI 画布运行态联动 | 1. `kephal mcp --external`：通用工具、MCP Tasks 扩展（受理回执 + 完成通知）与进度通知<br>2. GUI 画布订阅 `events` 实时渲染节点状态颜色与门禁一键放行卡片 | `daemon/src/mcp/bridge.zig`<br>`daemon/src/main.zig`<br>`gui/src/views/studio/` | • Claude Code 中 `flow_run` 立即返回任务回执，运行结束后主 Agent 收到结果<br>• Codex 中 `flow_run` 加 `flow_wait` 跑通同一个流程<br>• 重启 `kephal mcp --external` 后，同一个 `taskId` 仍可查询<br>• 中途打开 GUI 能实时看到画布节点跳动并点击放行人工门禁 |
 
 **阶段依赖说明**：Phase 2 与 Phase 3 不依赖 Phase 1。测试时手动启动 `kephal daemon` 即可，所以这两个阶段可以先做。
 

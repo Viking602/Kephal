@@ -271,7 +271,7 @@ pub const Daemon = struct {
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
         if (self.stopping.load(.acquire)) return;
-        _ = self.store.emitEvent("tern.closed", "tern", block_id, "", 0, null) catch {};
+        _ = self.store.emitEvent("cli.closed", "cli", block_id, "", 0, null) catch {};
         self.event_cv.broadcast(io);
     }
 
@@ -1871,8 +1871,8 @@ pub const Daemon = struct {
             "run.send",            "run.steer",              "run.promote",
             "run.check",           "tool.subagent_start", "tool.subagent_followup", "tool.ask_user",
             "dag.run.start",       "dag.run.resolve",        "dag.run.resume",
-            "tern.spawn",          "tern.reopen",            "tern.relaunch",
-            "tern.pty.attach",     "terminal.attach",        "runtime.install",
+            "cli.spawn",          "cli.reopen",            "cli.relaunch",
+            "cli.pty.attach",     "terminal.attach",        "runtime.install",
             "runtime.auth.login",  "runtime.auth.logout",    "providers.oauth.start",
             "updater.download",    "computer.install",       "computer.update",
         };
@@ -1951,7 +1951,7 @@ pub const Daemon = struct {
         if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
 
         // ── 1. Zero-contention PTY & health hot path (no actor_mu, no SQLite F_FULLFSYNC) ──
-        if (std.mem.eql(u8, method, "tern.pty.input")) {
+        if (std.mem.eql(u8, method, "cli.pty.input")) {
             const P = struct { block_id: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
@@ -1967,9 +1967,9 @@ pub const Daemon = struct {
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
-        // Go "tern.send" (Tern DAG preview): text, paste or named keys to the
-        // active pane of a Tern block. Another kind sends nothing, as in Go.
-        if (std.mem.eql(u8, method, "tern.send")) {
+        // "cli.send": text, paste or named keys to the
+        // active pane of a CLI block. Another kind sends nothing, as in Go.
+        if (std.mem.eql(u8, method, "cli.send")) {
             const P = struct { block_id: []const u8 = "", kind: []const u8 = "", value: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
@@ -1998,7 +1998,7 @@ pub const Daemon = struct {
             }
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
-        if (std.mem.eql(u8, method, "tern.pty.resize")) {
+        if (std.mem.eql(u8, method, "cli.pty.resize")) {
             const P = struct {
                 block_id: []const u8 = "",
                 size: struct { Cols: u16 = 80, Rows: u16 = 24 } = .{},
@@ -2065,20 +2065,20 @@ pub const Daemon = struct {
             };
             return .{ .codec = .json, .body = body };
         }
-        if (std.mem.eql(u8, method, "tern.status")) {
+        if (std.mem.eql(u8, method, "cli.status")) {
             return .{ .codec = .json, .body = try self.pty.statusJsonAlloc(a) };
         }
-        if (std.mem.eql(u8, method, "tern.config.get")) {
+        if (std.mem.eql(u8, method, "cli.config.get")) {
             return .{ .codec = .json, .body = try self.pty.configJsonAlloc(a) };
         }
-        if (std.mem.eql(u8, method, "tern.focus")) {
+        if (std.mem.eql(u8, method, "cli.focus")) {
             const P = struct { block_id: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
             _ = self.pty.focusCliTab(p.value.block_id);
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
-        if (std.mem.eql(u8, method, "tern.capture")) {
+        if (std.mem.eql(u8, method, "cli.capture")) {
             const P = struct { block_id: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
@@ -2093,7 +2093,7 @@ pub const Daemon = struct {
             try rb.endObject(a);
             return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
         }
-        if (std.mem.eql(u8, method, "tern.pty.attach")) {
+        if (std.mem.eql(u8, method, "cli.pty.attach")) {
             const P = struct {
                 block_id: []const u8 = "",
                 size: struct { Cols: u16 = 0, Rows: u16 = 0 } = .{},
@@ -3930,8 +3930,8 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
 
-        // ── CLI Terminal (`tern.*` / `terminal.*` lifecycle mutations; hot I/O runs lock-free above) ──
-        if (std.mem.eql(u8, method, "tern.config.save")) {
+        // ── CLI Terminal (`cli.*` / `terminal.*` lifecycle mutations; hot I/O runs lock-free above) ──
+        if (std.mem.eql(u8, method, "cli.config.save")) {
             const caps = try self.pty.saveConfigJsonAlloc(a, params_json);
             errdefer a.free(caps);
             // settings.cli_terminal is the durable copy: a restart and settings.get read it.
@@ -3946,7 +3946,7 @@ pub const Daemon = struct {
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
             return .{ .codec = .json, .body = caps };
         }
-        if (std.mem.eql(u8, method, "tern.spawn")) {
+        if (std.mem.eql(u8, method, "cli.spawn")) {
             const P = struct {
                 project_id: []const u8 = "",
                 agent_kind: []const u8 = "shell",
@@ -3973,7 +3973,7 @@ pub const Daemon = struct {
             );
             defer a.free(bid);
             const io = std.Io.Threaded.global_single_threaded.io();
-            _ = self.store.emitEvent("tern.updated", "tern", bid, "", 0, null) catch {};
+            _ = self.store.emitEvent("cli.updated", "cli", bid, "", 0, null) catch {};
             self.event_cv.broadcast(io);
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
@@ -3983,17 +3983,17 @@ pub const Daemon = struct {
             try rb.endObject(a);
             return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
         }
-        if (std.mem.eql(u8, method, "tern.close")) {
+        if (std.mem.eql(u8, method, "cli.close")) {
             const P = struct { block_id: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
             _ = self.pty.closeCliTab(p.value.block_id);
             const io = std.Io.Threaded.global_single_threaded.io();
-            _ = self.store.emitEvent("tern.closed", "tern", p.value.block_id, "", 0, null) catch {};
+            _ = self.store.emitEvent("cli.closed", "cli", p.value.block_id, "", 0, null) catch {};
             self.event_cv.broadcast(io);
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
-        if (std.mem.eql(u8, method, "tern.reopen") or std.mem.eql(u8, method, "tern.relaunch")) {
+        if (std.mem.eql(u8, method, "cli.reopen") or std.mem.eql(u8, method, "cli.relaunch")) {
             const P = struct {
                 block_id: []const u8 = "",
                 cols: u16 = 0,
@@ -4006,7 +4006,7 @@ pub const Daemon = struct {
             const init_rows = if (p.value.rows > 0) p.value.rows else p.value.size.Rows;
             if (!try self.pty.reopenCliTab(p.value.block_id, init_cols, init_rows)) return error.NotFound;
             const io = std.Io.Threaded.global_single_threaded.io();
-            _ = self.store.emitEvent("tern.updated", "tern", p.value.block_id, "", 0, null) catch {};
+            _ = self.store.emitEvent("cli.updated", "cli", p.value.block_id, "", 0, null) catch {};
             self.event_cv.broadcast(io);
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);
@@ -4127,7 +4127,7 @@ fn resizeInBounds(cols: u16, rows: u16) bool {
 const PaneOp = enum { layout, split, close_pane, focus, ratio };
 const PaneMethod = struct { kind: PtyManager.TerminalKind, op: PaneOp };
 
-/// Pane RPC methods: `terminal.<name>` (ThreadID) and `tern.pty.<name>` (block_id).
+/// Pane RPC methods: `terminal.<name>` (ThreadID) and `cli.pty.<name>` (block_id).
 /// Each name is a literal so the parity scripts list it.
 fn paneMethod(method: []const u8) ?PaneMethod {
     if (std.mem.eql(u8, method, "terminal.layout")) return .{ .kind = .thread, .op = .layout };
@@ -4135,11 +4135,11 @@ fn paneMethod(method: []const u8) ?PaneMethod {
     if (std.mem.eql(u8, method, "terminal.closePane")) return .{ .kind = .thread, .op = .close_pane };
     if (std.mem.eql(u8, method, "terminal.focus")) return .{ .kind = .thread, .op = .focus };
     if (std.mem.eql(u8, method, "terminal.ratio")) return .{ .kind = .thread, .op = .ratio };
-    if (std.mem.eql(u8, method, "tern.pty.layout")) return .{ .kind = .cli, .op = .layout };
-    if (std.mem.eql(u8, method, "tern.pty.split")) return .{ .kind = .cli, .op = .split };
-    if (std.mem.eql(u8, method, "tern.pty.closePane")) return .{ .kind = .cli, .op = .close_pane };
-    if (std.mem.eql(u8, method, "tern.pty.focus")) return .{ .kind = .cli, .op = .focus };
-    if (std.mem.eql(u8, method, "tern.pty.ratio")) return .{ .kind = .cli, .op = .ratio };
+    if (std.mem.eql(u8, method, "cli.pty.layout")) return .{ .kind = .cli, .op = .layout };
+    if (std.mem.eql(u8, method, "cli.pty.split")) return .{ .kind = .cli, .op = .split };
+    if (std.mem.eql(u8, method, "cli.pty.closePane")) return .{ .kind = .cli, .op = .close_pane };
+    if (std.mem.eql(u8, method, "cli.pty.focus")) return .{ .kind = .cli, .op = .focus };
+    if (std.mem.eql(u8, method, "cli.pty.ratio")) return .{ .kind = .cli, .op = .ratio };
     return null;
 }
 
@@ -4164,7 +4164,7 @@ fn rpcErrorCode(err: anyerror) []const u8 {
                 const req = shared.protocol.parse(shared.protocol.V1Request, a, raw) catch return;
                 defer req.deinit();
 
-                if (std.mem.eql(u8, req.value.method, "tern.pty.stream") or std.mem.eql(u8, req.value.method, "terminal.stream")) {
+                if (std.mem.eql(u8, req.value.method, "cli.pty.stream") or std.mem.eql(u8, req.value.method, "terminal.stream")) {
                     d.serveTerminalStream(ctx, req.value.request_id, req.value.method, req.value.params.bytes);
                     return;
                 }
@@ -4234,7 +4234,7 @@ fn rpcErrorCode(err: anyerror) []const u8 {
     fn serveTerminalStream(self: *Daemon, ctx: *ConnCtx, request_id: []const u8, method: []const u8, params_json: []const u8) void {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
-        const is_cli = std.mem.eql(u8, method, "tern.pty.stream");
+        const is_cli = std.mem.eql(u8, method, "cli.pty.stream");
         const P = struct { block_id: []const u8 = "", ThreadID: []const u8 = "", after: i64 = 0, pane: u32 = 0 };
         const parsed = shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}") catch {
             const err_json = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
@@ -4857,7 +4857,7 @@ test "Issue #13: startup orphan reconciliation clears crashed running runs so th
     try std.testing.expect((try d.store.getActiveRunJsonForThreadAlloc("t1")) == null);
 }
 
-test "tern.config.save persists settings.cli_terminal and a restarted daemon applies it" {
+test "cli.config.save persists settings.cli_terminal and a restarted daemon applies it" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4866,7 +4866,7 @@ test "tern.config.save persists settings.cli_terminal and a restarted daemon app
     {
         const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
         defer d.deinit();
-        const saved = try d.dispatchRpc("tern.config.save", "cli-save", "{\"host\":\"builtin\",\"shell\":\"auto\",\"program_resume\":false}", false);
+        const saved = try d.dispatchRpc("cli.config.save", "cli-save", "{\"host\":\"builtin\",\"shell\":\"auto\",\"program_resume\":false}", false);
         defer saved.deinit(a);
         try std.testing.expect(std.mem.indexOf(u8, saved.body, "\"program_resume\":false") != null);
         const state = try d.dispatchRpc("settings.get", "", "null", false);
@@ -4876,7 +4876,7 @@ test "tern.config.save persists settings.cli_terminal and a restarted daemon app
     }
     const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
     defer d.deinit();
-    const caps = try d.dispatchRpc("tern.config.get", "", "null", false);
+    const caps = try d.dispatchRpc("cli.config.get", "", "null", false);
     defer caps.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, caps.body, "\"program_resume\":false") != null);
 }
@@ -4917,13 +4917,13 @@ test "PTY input/resize and health RPCs bypass actor_mu and skip SQLite command r
     // While actor_mu is HELD, lock-free hot-path RPCs must complete without deadlocking!
     const ping_r = try d.dispatchRpc("ping", "cmd-ping-no-receipt", "null", false);
     defer ping_r.deinit(a);
-    const tern_r = try d.dispatchRpc("tern.status", "cmd-tern-no-receipt", "{}", false);
-    defer tern_r.deinit(a);
-    const resize_r = try d.dispatchRpc("tern.pty.resize", "cmd-resize-no-receipt", "{\"block_id\":\"missing\",\"size\":{\"Cols\":120,\"Rows\":40}}", false);
+    const cli_r = try d.dispatchRpc("cli.status", "cmd-cli-no-receipt", "{}", false);
+    defer cli_r.deinit(a);
+    const resize_r = try d.dispatchRpc("cli.pty.resize", "cmd-resize-no-receipt", "{\"block_id\":\"missing\",\"size\":{\"Cols\":120,\"Rows\":40}}", false);
     defer resize_r.deinit(a);
     const relay_r = try d.dispatchRpc("relay.status", "cmd-relay-no-receipt", "{}", false);
     defer relay_r.deinit(a);
-    try std.testing.expectError(error.NotFound, d.dispatchRpc("tern.pty.input", "cmd-input-no-receipt", "{\"block_id\":\"missing\",\"input\":\"YQ==\"}", false));
+    try std.testing.expectError(error.NotFound, d.dispatchRpc("cli.pty.input", "cmd-input-no-receipt", "{\"block_id\":\"missing\",\"input\":\"YQ==\"}", false));
 
     // Release actor_mu and confirm read-only RPCs with command_id do NOT persist receipts in SQLite.
     holder.release.store(true, .release);

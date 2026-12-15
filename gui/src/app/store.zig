@@ -687,8 +687,8 @@ pub const AppStore = struct {
                 } else inline for (.{
                     .{ "ping", "daemon", p.ConnectInfo },                                   .{ "settings.get", "settings", p.SettingsState },
                     .{ "settings.save", "settings", p.SettingsState },                      .{ "usage.stats", "usage", p.UsageStats },
-                    .{ "storage.stats", "storage", p.StorageStats },                        .{ "tern.config.get", "cli_capabilities", p.CliTerminalCapabilities },
-                    .{ "tern.config.save", "cli_capabilities", p.CliTerminalCapabilities },
+                    .{ "storage.stats", "storage", p.StorageStats },                        .{ "cli.config.get", "cli_capabilities", p.CliTerminalCapabilities },
+                    .{ "cli.config.save", "cli_capabilities", p.CliTerminalCapabilities },
                 }) |spec| {
                     if (same(item.method, spec[0])) {
                         const parsed = try result.decode(spec[2], self.allocator);

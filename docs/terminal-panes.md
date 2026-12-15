@@ -7,7 +7,7 @@ The daemon and the GUI both implement this document. Change it only together.
 ## Terms
 
 - **Terminal:** one session terminal (`terminal.*`, key `ThreadID`, "__global__" when empty)
-  or one CLI terminal tab (`tern.pty.*`, key `block_id`). Both use the same pane model.
+  or one CLI terminal tab (`cli.pty.*`, key `block_id`). Both use the same pane model.
 - **Pane:** one PTY process inside a terminal. A terminal has 1 to 8 panes.
 - **Layout:** a binary split tree of panes (Go `Layout`).
 
@@ -29,7 +29,7 @@ The daemon and the GUI both implement this document. Change it only together.
    When the last pane exits, the terminal ends as it does today (`ended: true`).
 8. `ratio` clamps the value to 0.15..0.85. NaN or infinity: error `InvalidParams`.
 9. Every layout change (split, close, exit removal, focus, ratio) increments `layout_rev`.
-10. `terminal.stop`, a terminal restart and `tern.reopen` stop all panes. A new start has one pane (ID 1).
+10. `terminal.stop`, a terminal restart and `cli.reopen` stop all panes. A new start has one pane (ID 1).
 
 ## JSON shapes
 
@@ -49,7 +49,7 @@ Layout state (reply of every pane RPC below):
 ## RPC methods
 
 Each method exists twice: `terminal.<name>` (params carry `ThreadID`) and
-`tern.pty.<name>` (params carry `block_id`). The GUI already sends extra fields
+`cli.pty.<name>` (params carry `block_id`). The GUI already sends extra fields
 (`Attachment`/`attachment`, `Vertical`, `direction`); the daemon ignores unknown fields.
 
 | Method | Params (besides the key) | Reply |
@@ -67,7 +67,7 @@ Each method exists twice: `terminal.<name>` (params carry `ThreadID`) and
 
 ## Stream
 
-`terminal.stream` / `tern.pty.stream` stay raw-byte delta streams, one stream per pane.
+`terminal.stream` / `cli.pty.stream` stay raw-byte delta streams, one stream per pane.
 The GUI opens one stream for each pane in the layout. Each update keeps today's fields and adds:
 
 - `pane`: the pane ID of this stream.

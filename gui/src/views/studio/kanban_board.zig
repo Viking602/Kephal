@@ -34,7 +34,7 @@ pub const Card = struct {
 
     fn cloneItem(a: std.mem.Allocator, item: p.BoardItem) !p.BoardItem {
         var copy = item;
-        inline for (.{ "id", "project_id", "title", "description", "source", "issue_url", "column", "assigned_agent", "workflow", "tern_block_id", "created_at", "updated_at" }) |name| {
+        inline for (.{ "id", "project_id", "title", "description", "source", "issue_url", "column", "assigned_agent", "workflow", "terminal_block_id", "created_at", "updated_at" }) |name| {
             @field(copy, name) = try a.dupe(u8, @field(item, name));
         }
         if (item.labels) |labels| {
@@ -432,7 +432,7 @@ fn cardHeight(c: *g.C, card: Card, width: f32) !f32 {
     if (card.item.labels) |labels| if (labels.len > 0) {
         height += 24;
     };
-    if (card.column() != .done or card.item.tern_block_id.len > 0) height += 34;
+    if (card.column() != .done or card.item.terminal_block_id.len > 0) height += 34;
     return height;
 }
 fn cardAction(c: *g.C, key: u64, r: Rect, label: []const u8, tint: g.Color, enabled: bool) !bool {
@@ -520,7 +520,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     y += 7;
     var edit: ?Edit = null;
     const ix = @backingInt(col);
-    const has_terminal = it.tern_block_id.len != 0;
+    const has_terminal = it.terminal_block_id.len != 0;
     var ax = x;
     if (has_terminal or col != .done) {
         try c.box(rect(x, y, inner, 1), 0, g.theme.withAlpha(c.palette.border_subtle, 0.55));
@@ -529,7 +529,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     if (has_terminal or col != .done) {
         const bw = @min(inner * 0.5, if (has_terminal) @as(f32, 64) else 42);
         if (try cardAction(c, g.w.childId(key, 2), rect(ax, y, bw, 22), if (has_terminal) tr(lang, "Terminal", "终端") else tr(lang, "Run", "运行"), if (has_terminal) c.palette.success else c.palette.accent, exit_start == null)) {
-            if (has_terminal) s.emit(.{ .tern_attach = it.tern_block_id }) else s.emit(.{ .board_launch_tern = it.id });
+            if (has_terminal) s.emit(.{ .cli_attach = it.terminal_block_id }) else s.emit(.{ .board_launch_terminal = it.id });
         }
         ax += bw + 4;
     }
