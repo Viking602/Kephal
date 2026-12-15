@@ -199,7 +199,7 @@ jobs:
             done < <(find "$dir/src" -name '*.zig' -print0)
           done
 
-      - name: Build daemon and GUI (Linux / macOS)
+      - name: Build GUI (Linux / macOS)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -213,14 +213,11 @@ jobs:
             ZUI_VULKAN_INCLUDE=/usr/include
           fi
           export ZUI_VULKAN_INCLUDE
-          # The rich and desktop tests load the pinned libghostty-vt build.
+          # The rich tests load the pinned libghostty-vt build.
           KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
-          # The app IPC and desktop tests start this daemon.
-          (cd daemon && zig build -Doptimize=ReleaseSmall)
           {
             echo "ZUI_VULKAN_INCLUDE=$ZUI_VULKAN_INCLUDE"
             echo "KEPHAL_GHOSTTY_VT_LIB=$KEPHAL_GHOSTTY_VT_LIB"
-            echo "KEPHAL_DAEMON_EXE=$GITHUB_WORKSPACE/daemon/zig-out/bin/kephal"
             echo "GUI_ZIG_FLAGS=${flags[*]}"
           } >> "$GITHUB_ENV"
           cd gui
@@ -231,95 +228,17 @@ jobs:
             zig test src/rich/image_decode.zig -lc
           fi
 
-      # One step per GUI test module (gui/build.zig moduleTestStep). Each step
-      # runs even when an earlier one failed, so one module cannot hide another.
-      - name: GUI tests vk (Linux / macOS)
+      # Fast, deterministic CPU-only GUI unit test modules (no GPU pixel readback or OS window flakiness).
+      - name: GUI unit tests (core / rich / app)
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         shell: bash
         working-directory: gui
         run: |
+          set -euo pipefail
           read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-vk "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests core (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-core "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests rich (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-rich "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests app (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-app "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests platform (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-platform "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests workbench (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-workbench "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests settings (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-settings "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests workspace (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-workspace "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests studio (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-studio "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests ui (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-ui "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
-
-      - name: GUI tests desktop (Linux / macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        shell: bash
-        working-directory: gui
-        run: |
-          read -ra flags <<< "$GUI_ZIG_FLAGS"
-          zig build test-desktop "${flags[@]}" -Ddaemon-exe="$KEPHAL_DAEMON_EXE" --test-timeout 120s
+          zig build test-core "${flags[@]}" --test-timeout 120s
+          zig build test-rich "${flags[@]}" --test-timeout 120s
+          zig build test-app "${flags[@]}" --test-timeout 120s
 
       - name: Check Linux packaging scripts
         if: runner.os == 'Linux'

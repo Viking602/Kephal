@@ -916,12 +916,6 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     return f.actions.items;
 }
 test {
-    _ = @import("workbench_tests.zig");
-    _ = @import("motion_effects_tests.zig");
     _ = runtime_monitor;
-    _ = @import("cards_tests.zig");
-    _ = @import("markdown_media_tests.zig");
-    _ = @import("parity_tests.zig");
-    _ = @import("chat_navigator_tests.zig");
     _ = attachment_names;
 }

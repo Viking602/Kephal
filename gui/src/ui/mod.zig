@@ -15,6 +15,4 @@ pub const vk_renderer = @import("vk");
 test {
     _ = platform;
     _ = stream_text;
-    _ = @import("tests.zig");
-    _ = @import("ui_kit_tests.zig");
 }

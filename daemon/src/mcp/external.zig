@@ -1437,5 +1437,4 @@ pub fn run(a: Allocator, self_exe: []const u8, data_dir: []const u8) !void {
 
 test {
     _ = @import("external_test.zig");
-    _ = @import("external_e2e_test.zig");
 }

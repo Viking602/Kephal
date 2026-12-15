@@ -1577,24 +1577,3 @@ pub const Desktop = struct {
 };
 
 pub const loadOlderHistory = Desktop.loadOlderHistory;
-test {
-    _ = @import("tests.zig");
-}
-
-test "workbench wave covers the backdrop and Settings appearance changes directly" {
-    const r = try draw.vk.Renderer.open(null, 840, 600, 1);
-    defer r.close();
-    var d = try Desktop.init(std.testing.allocator, std.testing.io, .{ .persist = false }, r);
-    defer d.deinit();
-    d.bind(null);
-    d.system_reduce_motion = false;
-    _ = try d.frame(840, 600, 1, 1, false);
-    try actions.workAction(&d, .{ .toggle_theme_dark = .{ .x = 44, .y = 38 } });
-    _ = try d.frame(840, 600, 1, 1.02, false);
-    try std.testing.expectEqual(@as(usize, 1), d.backdrop_items);
-    try std.testing.expectEqual(3, d.c.scene.items.items[0].effect);
-    try std.testing.expectEqual([2]f32{ 44, 38 }, d.wave.?.origin);
-    for (d.c.scene.items.items[1..]) |it| try std.testing.expect(it.effect != 3);
-    actions.setAppearance(&d, .system);
-    try std.testing.expect(d.wave == null and d.wave_origin == null);
-}

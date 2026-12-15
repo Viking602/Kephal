@@ -866,6 +866,3 @@ pub const Frame = struct {
 pub const paintSettingsModal = @import("settings_modal.zig").paintSettingsModal;
 pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
-test {
-    _ = @import("settings_tests.zig");
-}

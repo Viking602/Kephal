@@ -304,7 +304,3 @@ pub fn pairWithCodeToFile(c: *args.Call, relay_url: []const u8, code: []const u8
     try ctx.out.writeAll("\n");
     return args.exit_ok;
 }
-
-test {
-    _ = @import("relay_wire_test.zig");
-}

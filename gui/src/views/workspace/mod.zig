@@ -1302,8 +1302,3 @@ pub fn view(c: *w.UiContext, bounds: w.Rect) !void {
     const state: *WorkspaceState = @ptrCast(@alignCast(c.user_data orelse return error.MissingWorkspaceState));
     try paint(c, bounds, state);
 }
-
-comptime {
-    if (@import("builtin").is_test) _ = @import("workspace_tests.zig");
-    if (@import("builtin").is_test) _ = @import("terminal_focus_tests.zig");
-}

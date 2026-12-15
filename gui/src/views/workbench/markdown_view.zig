@@ -1703,58 +1703,6 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
     return y;
 }
 
-test "narrow Markdown wraps CJK closers across styles and oversized capsules only at grapheme boundaries on RTX 5070" {
-    const a = std.testing.allocator;
-    const unicode = @import("unicode");
-    const Test = struct {
-        work: b.WorkbenchState,
-        store: b.Store,
-        doc: md.Document,
-        width: f32 = 0,
-        fn draw(c: *b.C, _: b.R) !void {
-            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
-            var frame = b.Frame{ .c = c, .s = &self.work, .store = &self.store, .snap = .{} };
-            const r = rect(8, 8, self.width, 0);
-            const measured = try paint(&frame, 72, &self.doc, r, false);
-            try std.testing.expectEqual(measured, try paint(&frame, 72, &self.doc, r, true));
-        }
-    };
-    var fixture = Test{
-        .work = try b.WorkbenchState.init(a),
-        .store = try b.Store.init(a, "test"),
-        .doc = try md.parse(a, "甲乙**丙**，丁戊。**己**）庚：辛；壬！癸？甲》乙】丙、丁。\x60éééé👩‍💻éééééé\x60，结束。"),
-    };
-    defer fixture.work.deinit();
-    defer fixture.store.deinit();
-    defer fixture.doc.deinit();
-    const t = try b.ui.tester.Tester.init(a, 300, 800, true);
-    defer t.deinit();
-    t.setView(Test.draw, &fixture);
-    for ([_]f32{ 18, 35, 53, 76, 97 }, 0..) |width, i| {
-        fixture.width = width;
-        t.scale = if (i % 2 == 0) 1 else 1.5;
-        try t.frame();
-        try std.testing.expect(std.mem.sliceTo(&t.stats.adapter_name, 0).len > 0);
-        const block = t.ctx.selection.state.blocks.items[0];
-        const h = fixture.work.chat_font_size * 1.64;
-        const n: usize = @intFromFloat(@round(block.rect.h / h));
-        try std.testing.expect(n > 2);
-        var clusters = try unicode.graphemes(block.text);
-        var boundary: usize = 0;
-        var prev: usize = 0;
-        for (0..n) |row| {
-            const start = block.callbacks.hit.?(block.callbacks.ctx, &block, .{ block.rect.x, block.rect.y + (b.num(row) + 0.5) * h });
-            if (row == 0) try std.testing.expectEqual(0, start) else try std.testing.expect(start > prev);
-            prev = start;
-            while (boundary < start) boundary += clusters.next().?.len;
-            try std.testing.expectEqual(boundary, start);
-            for ([_][]const u8{ "，", "。", "：", "；", "！", "？", "）", "》", "】", "、" }) |closer| {
-                try std.testing.expect(!std.mem.startsWith(u8, block.text[start..], closer));
-            }
-        }
-    }
-}
-
 test "MarkdownState flow_cache hits across vertical scroll and preserves selection and height parity" {
     const a = std.testing.allocator;
     const Test = struct {

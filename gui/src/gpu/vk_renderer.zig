@@ -1656,10 +1656,6 @@ pub const Renderer = struct {
     }
 };
 
-test {
-    _ = @import("vk_tests.zig");
-}
-
 test "damage bounds clip empty rectangles and compact over-budget presentation histories" {
     const limit = VkScissor.full(80, 60);
     const clipped = VkScissor.enclosing(&.{

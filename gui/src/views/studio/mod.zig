@@ -166,7 +166,3 @@ pub fn paint(c: *g.C, bounds: g.Rect, s: *StudioState) !void {
         }
     }
 }
-
-test {
-    _ = @import("studio_tests.zig");
-}

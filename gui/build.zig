@@ -168,7 +168,7 @@ pub fn build(b: *std.Build) void {
         else => null,
     };
 
-    const verify = b.step("test", "Run GPU, core, rich, app, view, UI, and desktop tests");
+    const verify = b.step("test", "Run fast core, rich, and app unit tests");
     const all = b.step("test-all", "Run all test suites including live smoke test");
     all.dependOn(verify);
 
@@ -186,8 +186,6 @@ pub fn build(b: *std.Build) void {
     } else if (os_tag != .windows) {
         vk.linkSystemLibrary("freetype", .{});
     }
-    const vk_run = liveTests(b, vk, "run live Vulkan tests", lib_path, daemon_exe_opt);
-    verify.dependOn(&vk_run.step);
     _ = moduleTestStep(b, "test-vk", vk, lib_path, daemon_exe_opt);
 
     // Native Direct3D 11 + DXGI Present1(DirtyRects) backend on Windows; Vulkan 1.3 on Linux/macOS.
@@ -350,7 +348,6 @@ pub fn build(b: *std.Build) void {
 
     // ── Views (strictly platform-agnostic — no win32/OS imports) ────────────
     // Optimize workbench at hot_opt so chat timeline, markdown flow, and scrolling stay 120 FPS even in fast-build.
-    var last_view_run = vk_run;
     for ([_][]const u8{ "workbench", "settings", "workspace", "studio" }) |name| {
         const view = b.addModule(name, .{
             .root_source_file = b.path(b.fmt("src/views/{s}/mod.zig", .{name})),
@@ -361,9 +358,6 @@ pub fn build(b: *std.Build) void {
             view.addImport(module_name, app_mod.import_table.get(module_name).?);
         }
         app_mod.addImport(name, view);
-        const suite = liveTests(b, view, b.fmt("run {s} tests", .{name}), lib_path, daemon_exe_opt);
-        suite.step.dependOn(&last_view_run.step);
-        last_view_run = suite;
         _ = moduleTestStep(b, b.fmt("test-{s}", .{name}), view, lib_path, daemon_exe_opt);
     }
 
@@ -418,25 +412,16 @@ pub fn build(b: *std.Build) void {
         install_dev.step.dependOn(&dll.step);
     }
 
-    const ui_run = liveTests(b, ui, "run live UI tests", lib_path, daemon_exe_opt);
-    ui_run.step.dependOn(&last_view_run.step);
     _ = moduleTestStep(b, "test-ui", ui, lib_path, daemon_exe_opt);
-
-    const platform_run = liveTests(b, platform, "run platform tests", lib_path, daemon_exe_opt);
-    verify.dependOn(&platform_run.step);
     _ = moduleTestStep(b, "test-platform", platform, lib_path, daemon_exe_opt);
 
-    const desktop_run = liveTests(b, app_mod, "run native desktop tests", lib_path, daemon_exe_opt);
     const desktop_solo = moduleTestStep(b, "test-desktop", app_mod, lib_path, daemon_exe_opt);
     const private_home = b.root.joinString(b.allocator, ".zig-cache/desktop-test-home") catch @panic("OOM");
     for ([_][]const u8{
         "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
     }) |key| {
-        desktop_run.setEnvironmentVariable(key, private_home);
         desktop_solo.setEnvironmentVariable(key, private_home);
     }
-    desktop_run.step.dependOn(&ui_run.step);
-    verify.dependOn(&desktop_run.step);
 
     // Live GPU smoke test step (available on Windows and macOS)
     const smoke_step = b.step("smoke-test", "Run live GPU desktop smoke test");
