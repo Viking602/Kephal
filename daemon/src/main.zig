@@ -254,6 +254,9 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "daemon")) {
+        // A release build has no segfault handler by default, so a crash left no
+        // line in daemon.log. Print the signal and the stack trace to stderr.
+        if (std.debug.have_segfault_handling_support) std.debug.attachSegfaultHandler();
         // Before any thread starts: the children of the daemon get the host environment.
         workspace.restoreHostEnviron();
         const io = std.Io.Threaded.global_single_threaded.io();
