@@ -133,7 +133,7 @@ pub const Daemon = struct {
     /// Serializes live runtime CLI probes (`probe` RPC) so concurrent GUI refreshes share one pass.
     probe_mu: std.Io.Mutex = .init,
     last_full_probe_ms: ?i64 = null,
-    /// Incremented whenever an install immediately updates `probe_json` so an in-flight
+    /// Incremented whenever an install or sign-in change updates `probe_json` so an in-flight
     /// older probe retries against the new catalog instead of overwriting it with stale data.
     probe_generation: u64 = 0,
     active_pids: std.StringHashMapUnmanaged(std.process.Child.Id) = .empty,
@@ -206,12 +206,43 @@ pub const Daemon = struct {
     fn onRuntimeAuthChanged(ctx: *anyopaque, runtime_id: []const u8, finished: bool) void {
         const self: *Daemon = @ptrCast(@alignCast(ctx));
         if (self.stopping.load(.acquire)) return;
+        if (finished and std.mem.eql(u8, runtime_id, "pi")) self.refreshPiAccount() catch {};
         const io = std.Io.Threaded.global_single_threaded.io();
         self.actor_mu.lockUncancelable(io);
         defer self.actor_mu.unlock(io);
         if (self.stopping.load(.acquire)) return;
         _ = self.store.emitEvent(if (finished) "RuntimeAuthFinished" else "RuntimeAuthUpdated", "auth", runtime_id, "", 0, null) catch {};
         self.event_cv.broadcast(io);
+    }
+
+    // Publish Pi's local auth.json state before the GUI sees RuntimeAuthFinished.
+    // A model or release check may still be blocked on the network.
+    fn refreshPiAccount(self: *Daemon) !void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const settings = try self.snapshotSettingsJsonAlloc();
+        defer self.allocator.free(settings);
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, settings, .{});
+        const env = try discover.Env.initProcess(a);
+        const status = try auth_probe.probeRuntimeStatusAlloc(a, "pi", "", &env.map, root, self.data_dir, 0, false);
+        const account = status.account orelse return;
+        const account_json = try account.toJsonAlloc(a);
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        if (self.stopping.load(.acquire) or !std.mem.eql(u8, settings, self.settings_json)) return;
+        var map = try std.json.parseFromSliceLeaky(std.json.Value, a, self.probe_json, .{});
+        if (map != .object) return;
+        const pi = map.object.getPtr("pi") orelse return;
+        if (pi.* != .object) return;
+        try pi.object.put(a, "Account", try std.json.parseFromSliceLeaky(std.json.Value, a, account_json, .{}));
+        const updated = try std.json.Stringify.valueAlloc(self.allocator, map, .{});
+        self.allocator.free(self.probe_json);
+        self.probe_json = updated;
+        self.probe_generation +%= 1;
+        saveProbeMapJson(self.allocator, self.data_dir, updated);
     }
 
     pub fn onRuntimeInstallFinished(self: *Daemon, runtime_id: []const u8, installed_path: []const u8, verified_version: []const u8) void {
@@ -2135,7 +2166,9 @@ pub const Daemon = struct {
             const is_logout = std.mem.eql(u8, method, "runtime.auth.logout");
             const exe = try self.resolveRuntimeExeForAuthAlloc(rt);
             defer a.free(exe);
-            try self.auth_mgr.startAction(rt, prov, p.value.CredentialID, exe, is_logout, p.value.NoBrowser or p.value.no_browser);
+            const settings = if (std.mem.eql(u8, rt, "pi")) try self.snapshotSettingsJsonAlloc() else null;
+            defer if (settings) |s| a.free(s);
+            try self.auth_mgr.startAction(rt, prov, p.value.CredentialID, exe, is_logout, p.value.NoBrowser or p.value.no_browser, settings orelse "{}");
             return .{ .codec = .json, .body = try self.auth_mgr.statusJsonAlloc(a) };
         }
         if (std.mem.eql(u8, method, "runtime.auth.input")) {
@@ -5586,6 +5619,77 @@ test "blocking router runs before actor_mu and falls through on null" {
     const ping = try d.dispatchRpc("ping", "", "null", false);
     defer ping.deinit(a);
     try std.testing.expect(ping.body.len > 0);
+}
+
+test "Pi OAuth signs out the stored alias in the configured profile, publishes the account, and detects a no-op" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "pi profile", .default_dir);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "pi profile", t.allocator);
+    defer t.allocator.free(dir);
+    const kept =
+        \\{"google-ai-ultra":{"type":"oauth","access":"google"},"xai":{"type":"api_key","key":"keep"}}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pi profile/auth.json", .data =
+        \\{"google-ai-ultra":{"type":"oauth","access":"google"},"xai":{"type":"api_key","key":"keep"},"xai-auth":{"type":"oauth","access":"legacy"}}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pi", .flags = .{ .permissions = .executable_file }, .data =
+        \\#!/bin/sh
+        \\case "$*" in
+        \\  "auth logout xai-auth") printf '%s' '
+    ++ kept ++
+        \\' > "$PI_CODING_AGENT_DIR/auth.json" ;;
+        \\  "auth logout google-ai-ultra") exit 0 ;;
+        \\  *) exit 9 ;;
+        \\esac
+    });
+    const exe = try tmp.dir.realPathFileAlloc(t.io, "pi", t.allocator);
+    defer t.allocator.free(exe);
+    const d = try Daemon.init(t.allocator, ":memory:", "test", "test", "test");
+    defer d.deinit();
+    const settings = try std.json.Stringify.valueAlloc(t.allocator, .{ .runtimes = .{ .pi = .{
+        .executable = exe,
+        .env = &.{.{ .key = "PI_CODING_AGENT_DIR", .value = dir }},
+    } } }, .{});
+    t.allocator.free(d.settings_json);
+    d.settings_json = settings;
+    const seed = try t.allocator.dupe(u8,
+        \\{"pi":{"Available":true,"Version":"1.9.1","Models":[{"id":"model"}],"Account":{"logged_in":true,"oauth_providers":[{"id":"xai","connected":true}]}},"opencode":{"Version":"2.2.5"}}
+    );
+    t.allocator.free(d.probe_json);
+    d.probe_json = seed;
+    for ([_][]const u8{ "xai", "google-ai-ultra" }, 1..) |provider, generation| {
+        const params = try std.json.Stringify.valueAlloc(t.allocator, .{ .Runtime = "pi", .Provider = provider }, .{});
+        defer t.allocator.free(params);
+        const start = try d.dispatchRpc("runtime.auth.logout", "", params, false);
+        defer start.deinit(t.allocator);
+        for (0..500) |_| {
+            d.actor_mu.lockUncancelable(t.io);
+            const ready = d.probe_generation >= generation;
+            d.actor_mu.unlock(t.io);
+            if (ready) break;
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.AuthTimeout;
+
+        const status = try d.dispatchRpc("runtime.auth.status", "", "{}", false);
+        defer status.deinit(t.allocator);
+        if (generation == 1) {
+            try t.expectEqualStrings("{\"jobs\":{}}", status.body);
+        } else {
+            try t.expect(std.mem.indexOf(u8, status.body, "\"state\":\"failed\"") != null);
+        }
+        const res = try d.dispatchRpc("probe", "", "{\"Runtime\":\"pi\",\"CachedOnly\":true}", false);
+        defer res.deinit(t.allocator);
+        try t.expect(std.mem.indexOf(u8, res.body, "\"id\":\"xai\",\"name\":\"xAI\",\"connected\":false") != null);
+        try t.expect(std.mem.indexOf(u8, res.body, "\"id\":\"google-ai-ultra\",\"name\":\"Google AI Ultra\",\"connected\":true") != null);
+        try t.expect(std.mem.indexOf(u8, res.body, "\"Models\":[{\"id\":\"model\"}]") != null);
+        try t.expect(std.mem.indexOf(u8, res.body, "\"opencode\":{\"Version\":\"2.2.5\"}") != null);
+        const raw = try tmp.dir.readFileAlloc(t.io, "pi profile/auth.json", t.allocator, .limited(1024));
+        defer t.allocator.free(raw);
+        try t.expectEqualStrings(kept, raw);
+    }
 }
 
 test "onRuntimeInstallFinished updates probe_json immediately without clearing full probe freshness" {
