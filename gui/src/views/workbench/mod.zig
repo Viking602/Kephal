@@ -892,7 +892,13 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
                 s.compose.dock_rect = dock;
                 const anchor = try chat.prepare(&f);
                 const plan = try chat.activePlan(&f);
-                try chat.paint(&f, pane, pane.bottom() - dock.y + 10, plan != null, anchor);
+                const top_guard: f32 = if (plan != null) 42 else 14;
+                const avail_ask = @max(@as(f32, 0), (dock.y - 8) - (pane.y + top_guard));
+                const max_ask_h = @min(avail_ask, @max(@as(f32, 220), pane.h * 0.62));
+                const ask_h = try chat.askDockHeight(&f, dock.w, max_ask_h);
+                const bottom_inset = (pane.bottom() - dock.y + 10) + (if (ask_h > 0) ask_h + 8 else 0);
+                try chat.paint(&f, pane, bottom_inset, plan != null, anchor);
+                if (ask_h > 0) try chat.paintAskDock(&f, rect(dock.x, dock.y - 8 - ask_h, dock.w, ask_h));
                 try composer.paint(&f, dock);
                 if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
             }

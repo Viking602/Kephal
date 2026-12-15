@@ -306,8 +306,8 @@ pub fn formatExpiry(a: A, s: *const b.WorkbenchState, expires_at: []const u8, no
             try std.fmt.allocPrint(a, "剩余 {d} 秒", .{remain});
         return .{ .label = lbl, .tone = tone };
     }
-    const mins = @divTrunc(remain, 60);
-    const secs = @mod(remain, 60);
+    const mins: u64 = @intCast(@divTrunc(remain, 60));
+    const secs: u64 = @intCast(@mod(remain, 60));
     const lbl = if (s.language == .en)
         try std.fmt.allocPrint(a, "{d}m {d:0>2}s left", .{ mins, secs })
     else
@@ -726,7 +726,7 @@ fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const 
     const focused = c.layout.focused == key;
     if (!focused) editor.imeCancel();
     const show_caret = try c.caretBlink(key, focused, editor.caret, had_interaction, editor.composition() != null);
-    try c.border(r, 8, if (c.hovered == key) c.palette.surface_hover else c.palette.surface, if (focused) c.palette.accent else c.palette.border, 1);
+    try c.border(r, 8, b.ui.glass.glassControlBg(c.palette, c.hovered == key), if (focused) c.palette.accent else b.ui.glass.glassCardBorder(c.palette), 1);
     const inner = r.inset(.symmetric(9, 1));
     if (inner.isEmpty()) return;
     try c.scene.pushClip(c.pixels(inner), 0);
@@ -749,30 +749,41 @@ fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const 
 }
 
 fn approvalGlass(c: *b.C, r: b.R, radius: f32, border: b.w.Color) !void {
+    if (r.isEmpty()) return;
     const p = c.palette;
     const theme = b.ui.theme;
     const white = theme.hex(0xffffff);
-    const base = if (p.dark) theme.mix(p.panel_opaque, white, 0.04) else if (p.surface_raised[3] >= 200.0 / 255.0) p.surface_raised else white;
-    const level = std.math.clamp(p.glass_level, 0, 1);
     const q = c.pixels(r);
     var shadow = q;
     shadow[1] += 8 * c.scale;
     try c.scene.shadow(shadow, radius * c.scale, b.ui.glass.floatingDockGlassShadow(p), 14 * c.scale, q, false);
-    if (level <= 0.005) return c.border(r, radius, theme.withAlpha(base, 1), border, 1);
-    const default_alpha: f32 = if (p.dark) 0.86 else 0.88;
-    const min_alpha: f32 = if (p.dark) 0.76 else 0.78;
-    const alpha = if (level <= 0.6) std.math.lerp(@as(f32, 1), default_alpha, level / 0.6) else std.math.lerp(default_alpha, min_alpha, (level - 0.6) / 0.4);
-    try c.scene.backdropBlur(q, radius * c.scale, theme.glassBlur(22, level) * c.scale);
-    try c.border(r, radius, theme.withAlpha(base, alpha), border, 1);
-    const gain = if (level <= 0.60) level / 0.60 else 1 + 0.18 * (level - 0.60) / 0.40;
-    try b.ui.glass.paintGlassOpticalSheen(c, r, radius, theme.withAlpha(white, gain * @as(f32, if (p.dark) 0.036 else 0.22)), theme.withAlpha(white, gain * @as(f32, if (p.dark) 0.11 else 0.72)));
+    if (p.glass_level <= 0.005) {
+        const base = if (p.dark) theme.mix(p.panel_opaque, white, 0.04) else if (p.surface_raised[3] >= 200.0 / 255.0) p.surface_raised else white;
+        return c.border(r, radius, theme.withAlpha(base, 1), border, 1);
+    }
+    // Bottom-docked Liquid Glass optical lens matching the floating composer dock:
+    // true edge refraction + translucent frosted veil + sculpted bevel + top catchlight.
+    const tint = b.ui.glass.floatingDockGlassTint(p, true);
+    const base_a: f32 = if (p.preset == .graphite)
+        (if (p.dark) @as(f32, 0.50) else 0.56)
+    else if (p.dark)
+        0.36
+    else
+        0.28;
+    const fill = theme.withAlpha(tint, theme.glassTint(base_a, p.glass_level));
+    var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.60, @splat(0));
+    lens.blur = theme.glassBlur(6.5, p.glass_level) * c.scale;
+    try c.scene.backdropGlassLens(q, radius * c.scale, lens);
+    try c.border(r, radius, @splat(0), border, 1);
+    try b.ui.glass.paintLiquidGlassBevel(c, r, radius, true);
+    try b.ui.glass.paintFloatingDockTopCatchlight(c, r, radius, 1.0);
 }
 
 fn askAction(c: *b.C, key: u64, r: b.R, label: []const u8, icon: ?b.w.IconId, primary: bool, enabled: bool) !bool {
     const hit = try c.control(key, r, enabled);
     const p = c.palette;
-    const fill = if (primary and enabled) p.primary_fill else if (hit.hovered) p.surface_hover else p.surface;
-    const rim = if (hit.focused and c.focus_visible) p.focus else if (primary) fill else p.border;
+    const fill = if (primary and enabled) p.primary_fill else b.ui.glass.glassControlBg(p, hit.hovered);
+    const rim = if (hit.focused and c.focus_visible) p.focus else if (primary and enabled) fill else if (hit.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.glassCardBorder(p);
     const ink = if (!enabled) p.text_subtle else if (primary) p.primary_fg else p.text;
     try c.border(r, 8, fill, rim, 1);
     var text_r = r.inset(.symmetric(11, 0));
@@ -795,6 +806,94 @@ const CardMode = union(enum) {
     approval: b.p.Approval,
     async_event: b.p.Entry,
 };
+
+fn measureToolApproval(f: *b.Frame, width: f32, a: b.p.Approval) !f32 {
+    const c = f.c;
+    const is_perm = isPermissionApproval(a.Method);
+    const doc = try t.payload(c.temp(), a.Summary);
+    const content = b.fallback(
+        t.string(doc.args, &.{ "command", "cmd", "commandLine", "reason", "description", "summary", "path" }),
+        b.fallback(doc.trailing, b.fallback(a.Summary, a.Method)),
+    );
+    const scopes = if (is_perm) try extractPermissionScopes(c.temp(), doc.args) else &.{};
+    const edit_files = try diffs.stepFiles(c.temp(), .{ .Kind = "tool", .Title = a.Method, .Text = a.Summary }, t.string(doc.args, &.{ "file_path", "path" }));
+    var lines = try wrapped(c, content, @max(1, width - 44), 12, .regular, !is_perm);
+    defer lines.deinit();
+    const scope_h: f32 = if (scopes.len > 0) 28 else 0;
+    const box_y: f32 = 40 + scope_h;
+    const box_h = if (edit_files.len == 0) lines.metrics.height / c.scale + 18 else 0;
+    var body_bottom = box_y + box_h;
+    if (edit_files.len > 0) {
+        const first = edit_files[0];
+        const line_count = @min(std.mem.count(u8, first.diff, "\n") + 1, 12);
+        const diff_h = 20 + @as(f32, @floatFromInt(line_count)) * 22 + 48;
+        body_bottom = box_y + diff_h;
+    }
+    return body_bottom + 49;
+}
+
+fn measureQuestionsCard(f: *b.Frame, state: *AskState, card_w: f32, id: u64, key: u64, qs: []const Q, is_async: bool) !f32 {
+    const c = f.c;
+    const draft = try state.get(id, key);
+    draft.active = @min(draft.active, qs.len - 1);
+    const width = @max(1, card_w - 28);
+    const step = draft.active;
+    const q = qs[step];
+    const qkey = b.keyId(key, try questionId(c.temp(), q, draft.active));
+    const slot = try draft.answers.getOrPut(state.allocator, qkey);
+    if (!slot.found_existing) slot.value_ptr.* = .{};
+    const answer = slot.value_ptr;
+    var question = try wrapped(c, b.fallback(q.question, q.header), width, 14.5, b.weight(620), false);
+    defer question.deinit();
+    const question_line_h = 14.5 * 1.4;
+    const question_h = question_line_h * b.num(question.metrics.line_count);
+    const last = step + 1 == qs.len;
+    const primary_label = if (last) f.s.tr("Submit answer", "提交回答") else f.s.tr("Next", "下一题");
+    const primary_w = 39 + try b.textWidth(c, primary_label, 12, b.weight(580));
+    const skip_label = f.s.tr("Skip", "跳过");
+    const skip_w = 22 + try b.textWidth(c, skip_label, 12, b.weight(580));
+    const prev_label = f.s.tr("Previous", "上一题");
+    const prev_w = if (step > 0) 39 + try b.textWidth(c, prev_label, 12, b.weight(580)) else 0;
+    const wrap_footer = skip_w + primary_w + prev_w + (if (step > 0) @as(f32, 12) else 6) > width;
+    const async_text = f.s.tr("Agent keeps running in the background — reply anytime or skip.", "Agent 正在后台继续执行，可随时回复或跳过。");
+    var async_lines = try wrapped(c, if (is_async) async_text else "", width, 11.5, .regular, false);
+    defer async_lines.deinit();
+    const async_h = if (is_async) async_lines.metrics.height / c.scale + 9 else 0;
+    var est_h: f32 = 12 + 24 + 9 + async_h;
+    if (qs.len > 1) {
+        const columns = @min(qs.len, @as(usize, @intFromFloat(@max(1, @floor((width + 5) / 82)))));
+        est_h += 27 * b.num((qs.len + columns - 1) / columns);
+    }
+    est_h += question_h + 7;
+    for (q.options orelse &.{}) |opt| {
+        if (other(opt.label)) continue;
+        const lbl = optionLabel(opt.label);
+        est_h += try choiceHeight(f, width, lbl.text, opt.description, lbl.recommended) + 5;
+    }
+    if (customAllowed(q)) {
+        est_h += try choiceHeight(f, width, f.s.tr("Other / custom answer", "其他 / 自定义回答"), "", false) + 5;
+        if (answer.custom) est_h += 38;
+    }
+    est_h += 4 + 10 + 28 + 12;
+    if (wrap_footer) est_h += 34;
+    return est_h;
+}
+
+pub fn measureApproval(f: *b.Frame, state: *AskState, width: f32, a: b.p.Approval) !f32 {
+    const qs = try questions(f.c.temp(), a.Summary);
+    const id = b.keyId(b.id("ask"), a.ID);
+    const key = b.keyId(id, a.Digest);
+    if (qs.len == 0) return measureToolApproval(f, width, a);
+    return measureQuestionsCard(f, state, width, id, key, qs, isNonblockingApproval(a));
+}
+
+pub fn measureAsyncEvent(f: *b.Frame, state: *AskState, width: f32, e: b.p.Entry) !f32 {
+    const qs = try parseAsyncQuestions(f.c.temp(), e);
+    if (qs.len == 0) return 0;
+    const id = asyncDraftId(e);
+    const key = b.keyId(id, e.Text);
+    return measureQuestionsCard(f, state, width, id, key, qs, true);
+}
 
 pub fn paintApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval) !f32 {
     const c = f.c;
@@ -878,7 +977,7 @@ fn paintQuestionsCard(
     est_h += 4 + 10 + 28 + 12;
     if (wrap_footer) est_h += 34;
     const card = rect(r.x, r.y, r.w, est_h);
-    try approvalGlass(c, card, 12, b.ui.glass.floatingDockGlassBorder(p));
+    try approvalGlass(c, card, 14, b.ui.glass.floatingDockGlassBorder(p));
     try c.box(rect(x, y, 24, 24), 6, p.accent_surface);
     try c.icon(.circle_help, rect(x + 5, y + 5, 14, 14), p.accent);
     var right_edge = x + width;
@@ -922,11 +1021,15 @@ fn paintQuestionsCard(
                 draft.active = i;
                 c.requestFrame();
             }
-            try c.border(tab, 11, if (draft.active == i) p.accent_surface else p.surface, if (draft.active == i) p.accent else p.border_subtle, 1);
+            const is_active = draft.active == i;
+            const tab_bg = if (is_active) p.accent_surface else b.ui.glass.glassControlBg(p, v.hovered);
+            const tab_bd = if (v.focused and c.focus_visible) p.focus else if (is_active) b.ui.theme.withAlpha(p.accent, 0.65) else if (v.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.glassCardBorder(p);
+            try c.border(tab, 11.5, tab_bg, tab_bd, 1);
             const qid = try questionId(c.temp(), item, i);
-            if (answered(draft, b.keyId(key, qid), item)) try c.box(rect(tab.x + 6, tab.y + 9, 5, 5), 3, p.success);
+            const is_ans = answered(draft, b.keyId(key, qid), item);
+            if (is_ans) try c.box(rect(tab.x + 8, tab.y + 9, 5, 5), 2.5, p.success);
             const label = if (item.header.len > 0) item.header else try std.fmt.allocPrint(c.temp(), "{d}", .{i + 1});
-            try c.label(tab.inset(.symmetric(11, 0)), label, 11, p.text, false);
+            try c.labelWeight(tab.inset(.{ .left = if (is_ans) 17 else 10, .right = 8 }), label, 11.5, if (is_active) .medium else .regular, if (is_active) p.text else p.text_muted, false);
         }
         y += 27 * b.num((qs.len + columns - 1) / columns);
     }
@@ -1015,6 +1118,22 @@ fn paintQuestionsCard(
         }
     }
     return .{ .height = y + 28 + 12 - r.y, .dismissed = dismissed };
+}
+
+test "formatExpiry pads seconds without a signed plus prefix" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var state = try b.WorkbenchState.init(std.testing.allocator);
+    defer state.deinit();
+    state.language = .zh_CN;
+    const zh = (try formatExpiry(alloc, &state, "2026-12-15T04:40:32Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
+    try std.testing.expectEqualStrings("剩余 7 分 32 秒", zh.label);
+    const zh_pad = (try formatExpiry(alloc, &state, "2026-12-15T04:40:05Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
+    try std.testing.expectEqualStrings("剩余 7 分 05 秒", zh_pad.label);
+    state.language = .en;
+    const en = (try formatExpiry(alloc, &state, "2026-12-15T04:40:05Z", parseExpiresUnix("2026-12-15T04:33:00Z").?)).?;
+    try std.testing.expectEqualStrings("7m 05s left", en.label);
 }
 
 test "human approval and question cards remain idle throughout a running turn" {

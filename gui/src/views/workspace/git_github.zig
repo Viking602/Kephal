@@ -624,6 +624,7 @@ pub const State = struct {
     detail_height: f32 = 0,
     related_offset: f32 = 0,
     snippets: std.ArrayList(md_preview.Snippet) = .empty,
+    images: md_preview.ImageResolver = .{},
     selected_commit: ?u64 = null,
     commit_index: usize = 0,
     branch_open: bool = false,
@@ -800,7 +801,7 @@ pub const State = struct {
     fn snippet(s: *State, c: *C, index: usize, area: Rect, top: f32, source: str) !f32 {
         if (source.len == 0) return 0;
         while (index >= s.snippets.items.len) try s.snippets.append(s.allocator, .{ .cache = .init(s.allocator) });
-        return s.snippets.items[index].paint(c, area, top, source, s.language);
+        return s.snippets.items[index].paintWithImages(c, area, top, source, s.language, s.images);
     }
 
     /// AuthError of the list of the tab ("" when gh works).

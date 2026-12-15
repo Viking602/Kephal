@@ -337,6 +337,14 @@ pub const Desktop = struct {
         d.store.result_context = d;
         d.pane.sink = .{ .context = d, .dispatch = workspaceSink };
         d.pane.files.refresh_changes = refreshChanges;
+        const ws_images = workspace.markdown_preview.ImageResolver{
+            .context = d,
+            .resolve = resolveWorkspaceImage,
+            .open_lightbox = openWorkspaceLightbox,
+            .open_link = openWorkspaceLink,
+        };
+        d.pane.files.images = ws_images;
+        d.pane.git.images = ws_images;
         d.pane.git.reopen_issue = reopenIssue;
         d.pane.browser.remember_media = rememberMedia;
         d.studio.action_context = d;
@@ -351,6 +359,84 @@ pub const Desktop = struct {
     fn lookupMermaidBitmap(ctx: ?*anyopaque, hash: u64, dark: bool) ?Str {
         const d: *Desktop = @ptrCast(@alignCast(ctx orelse return null));
         return d.mermaid_cache.paths.get(hash ^ @as(u64, @intFromBool(dark)));
+    }
+    fn activeWorkspaceRoot(d: *const Desktop) Str {
+        const snap = (d.store.snapshot orelse return "").value;
+        for (snap.Threads orelse &.{}) |thread| {
+            if (wb.same(thread.ID, d.store.active_thread) and thread.Worktree.len != 0) return thread.Worktree;
+        }
+        for (snap.Projects orelse &.{}) |pr| {
+            if (wb.same(pr.ID, d.store.active_project) and pr.Path.len != 0) return pr.Path;
+        }
+        return "";
+    }
+    fn resolveWorkspaceImagePath(d: *Desktop, a: std.mem.Allocator, doc_path: Str, raw_url: Str) !?Str {
+        const trimmed = std.mem.trim(u8, raw_url, " \t\r\n");
+        if (trimmed.len == 0) return null;
+        if (std.ascii.startsWithIgnoreCase(trimmed, "https://")) return trimmed;
+        if (std.mem.indexOf(u8, trimmed, "://") != null and !std.ascii.startsWithIgnoreCase(trimmed, "file://")) return null;
+        var clean = if (std.ascii.startsWithIgnoreCase(trimmed, "file://")) trimmed["file://".len..] else trimmed;
+        if (std.mem.indexOfAny(u8, clean, "?#")) |q| clean = clean[0..q];
+        if (clean.len == 0) return null;
+        if (std.fs.path.isAbsolute(clean)) return clean;
+        const root = d.activeWorkspaceRoot();
+        if (root.len == 0) return null;
+        // Support multi-folder workspace aliases if `doc_path` starts with `<alias>/...`.
+        var base_root = root;
+        var rel_doc = doc_path;
+        if (d.store.snapshot) |snap| {
+            for (snap.value.Projects orelse &.{}) |pr| {
+                if (!wb.same(pr.ID, d.store.active_project)) continue;
+                for (pr.Folders orelse &.{}) |folder| {
+                    if (folder.Alias.len == 0 or folder.Path.len == 0) continue;
+                    if (rel_doc.len > folder.Alias.len and std.mem.startsWith(u8, rel_doc, folder.Alias) and
+                        (rel_doc[folder.Alias.len] == '/' or rel_doc[folder.Alias.len] == '\\'))
+                    {
+                        base_root = folder.Path;
+                        rel_doc = rel_doc[folder.Alias.len + 1 ..];
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        const doc_dir = std.fs.path.dirname(rel_doc) orelse "";
+        const joined = if (doc_dir.len > 0)
+            try std.fs.path.resolveAlloc(a, &.{ base_root, doc_dir, clean })
+        else
+            try std.fs.path.resolveAlloc(a, &.{ base_root, clean });
+        return joined;
+    }
+    fn resolveWorkspaceImage(ctx: ?*anyopaque, c: *w.UiContext, doc_path: Str, raw_url: Str) anyerror!?workspace.markdown_preview.ImageTex {
+        const d: *Desktop = @ptrCast(@alignCast(ctx orelse return null));
+        const cache = if (d.work.images) |*im| im else return null;
+        const path = (try d.resolveWorkspaceImagePath(c.temp(), doc_path, raw_url)) orelse return null;
+        const tex = (try cache.get(c, path, .full)) orelse return null;
+        return .{
+            .handle = tex.handle,
+            .width = tex.width,
+            .height = tex.height,
+            .original_width = tex.original_width,
+            .original_height = tex.original_height,
+        };
+    }
+    fn openWorkspaceLightbox(ctx: ?*anyopaque, c: *w.UiContext, doc_path: Str, raw_url: Str, alt: Str, box: w.Rect, key: u64) void {
+        const d: *Desktop = @ptrCast(@alignCast(ctx orelse return));
+        const path = (d.resolveWorkspaceImagePath(c.temp(), doc_path, raw_url) catch return) orelse return;
+        const title = if (alt.len > 0) alt else std.fs.path.basename(path);
+        d.work.lightbox.openImageFrom(path, title, box, 8, key, 0);
+        d.work.lightbox.setOpenInput(c.focus_visible);
+        c.requestFrame();
+    }
+    fn openWorkspaceLink(ctx: ?*anyopaque, raw_url: Str) void {
+        const d: *Desktop = @ptrCast(@alignCast(ctx orelse return));
+        const trimmed = std.mem.trim(u8, raw_url, " \t\r\n");
+        if (trimmed.len == 0) return;
+        if (std.ascii.startsWithIgnoreCase(trimmed, "https://") or std.ascii.startsWithIgnoreCase(trimmed, "http://")) {
+            platform.openUrl(d.a, trimmed) catch {};
+            return;
+        }
+        workspaceSink(d, .{ .open_file = trimmed });
     }
     fn workspaceSink(ptr: ?*anyopaque, action: workspace.WorkspaceAction) void {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));

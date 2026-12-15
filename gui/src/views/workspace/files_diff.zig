@@ -182,6 +182,7 @@ pub const State = struct {
     refreshing: bool = false,
     refresh_changes: ?*const fn (?*anyopaque) void = null,
     diagrams: md_preview.DiagramPainter = .{},
+    images: md_preview.ImageResolver = .{},
     files_nav: Navigation = .{},
     changes_nav: Navigation = .{},
     split: bool = false,
@@ -758,7 +759,7 @@ fn paintMarkdownPane(c: *C, r: Rect, s: *State) !void {
     defer scope.end(c);
     try c.region(ids.md_scroll, r, false, .default);
     const area = r.inset(.{ .top = 20, .right = 24, .bottom = 36, .left = 24 });
-    const doc = try s.md_cache.ensure(s.editor.text());
+    const doc = try s.md_cache.ensureForTheme(s.editor.text(), p.dark);
     if (doc.blocks.len == 0) {
         s.md_scroll = 0;
         s.md_content_h = 0;
@@ -779,7 +780,7 @@ fn paintMarkdownPane(c: *C, r: Rect, s: *State) !void {
     const painted_scroll = s.md_scroll;
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
-    const content_h = try md_preview.paintDocumentWithDiagrams(c, area, doc, area.y - painted_scroll, s.ui_language, s.diagrams);
+    const content_h = try md_preview.paintDocumentEx(c, area, doc, area.y - painted_scroll, s.ui_language, s.diagrams, s.images, s.path);
     const max_scroll = @max(0, content_h - area.h);
     s.md_content_h = content_h;
     s.md_content_w = area.w;
@@ -1335,7 +1336,7 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
                     const q = c.pixels(segment);
                     try c.scene.gradient(q, c.scale, false, .{ q[0], 0, q[0] + q[2], 0 }, &.{ .{ .at = 0, .color = ui.theme.withAlpha(c.palette.accent, 0) }, .{ .at = 0.5, .color = ui.theme.withAlpha(c.palette.accent, 0.55) }, .{ .at = 1, .color = ui.theme.withAlpha(c.palette.accent, 0) } });
                 }
-                if (!bar.intersect(c.layer.clip).isEmpty()) c.animate();
+                if (!bar.intersect(c.layer.clip).isEmpty()) c.animateAmbient();
             }
         }
         const list = r.inset(.{ .top = if (s.refreshing) @as(f32, 42) else 40 });

@@ -377,6 +377,66 @@ pub const Engine = struct {
         e.version +%= 1;
         return .{ num(pos[0]), num(pos[1]), num(pos[0] + w), num(pos[1] + h) };
     }
+    pub const CompositeAnchor = enum { start, middle, end };
+
+    /// Composite a shaped single-line text run directly into a premultiplied RGBA
+    /// pixel buffer (used to render `<text>` runs inside decoded SVG images).
+    pub fn compositeIntoRgba(
+        e: *Engine,
+        dst: []u8,
+        dst_w: u32,
+        dst_h: u32,
+        bytes: []const u8,
+        spec: FontSpec,
+        x: f32,
+        baseline_y: f32,
+        anchor: CompositeAnchor,
+        premul_rgba: [4]u8,
+    ) void {
+        if (bytes.len == 0 or dst_w == 0 or dst_h == 0 or premul_rgba[3] == 0) return;
+        var line = e.shapeSingleLine(bytes, spec) catch return;
+        defer line.deinit();
+        const origin_x: f32 = switch (anchor) {
+            .start => x,
+            .middle => x - line.width * 0.5,
+            .end => x - line.width,
+        };
+        const iw: i32 = @intCast(dst_w);
+        const ih: i32 = @intCast(dst_h);
+        for (line.data.cells) |cell| {
+            const g = cell.g;
+            const gw = g.rect[2];
+            const gh = g.rect[3];
+            if (gw == 0 or gh == 0) continue;
+            const gx0: i32 = @intFromFloat(@round(origin_x + cell.x + g.bearing[0]));
+            const gy0: i32 = @intFromFloat(@round(baseline_y - g.bearing[1]));
+            if (g.is_color) continue;
+            if (e.mask.pixels.len == 0) continue;
+            for (0..gh) |sy| {
+                const dy = gy0 + @as(i32, @intCast(sy));
+                if (dy < 0 or dy >= ih) continue;
+                const mask_row = (g.rect[1] + sy) * e.mask.width + g.rect[0];
+                const dst_row = @as(usize, @intCast(dy)) * dst_w;
+                for (0..gw) |sx| {
+                    const dx = gx0 + @as(i32, @intCast(sx));
+                    if (dx < 0 or dx >= iw) continue;
+                    const cov: u16 = e.mask.pixels[mask_row + sx];
+                    if (cov == 0) continue;
+                    const sr: u16 = (@as(u16, premul_rgba[0]) * cov + 127) / 255;
+                    const sg: u16 = (@as(u16, premul_rgba[1]) * cov + 127) / 255;
+                    const sb: u16 = (@as(u16, premul_rgba[2]) * cov + 127) / 255;
+                    const sa: u16 = (@as(u16, premul_rgba[3]) * cov + 127) / 255;
+                    const inv_a: u16 = 255 - sa;
+                    const p = dst[(dst_row + @as(usize, @intCast(dx))) * 4 ..][0..4];
+                    p[0] = @intCast(@min(@as(u16, 255), sr + (@as(u16, p[0]) * inv_a + 127) / 255));
+                    p[1] = @intCast(@min(@as(u16, 255), sg + (@as(u16, p[1]) * inv_a + 127) / 255));
+                    p[2] = @intCast(@min(@as(u16, 255), sb + (@as(u16, p[2]) * inv_a + 127) / 255));
+                    p[3] = @intCast(@min(@as(u16, 255), sa + (@as(u16, p[3]) * inv_a + 127) / 255));
+                }
+            }
+        }
+    }
+
     /// Shape one styled span. Positions and metrics are in device pixels.
     /// The returned value owns a reference and remains valid across cache eviction.
     pub fn shapeRun(e: *Engine, bytes: []const u8, spec: FontSpec) !ShapedRun {

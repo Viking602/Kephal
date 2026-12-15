@@ -106,11 +106,50 @@ const Bounds = struct {
         return .{ .a = b.hi[0] - b.lo[0], .d = b.hi[1] - b.lo[1], .e = b.lo[0], .f = b.lo[1] };
     }
 };
+const ScratchSlot = struct {
+    buf: std.ArrayList(Color) = .empty,
+    in_use: bool = false,
+};
+const ScratchPool = struct {
+    a: Allocator,
+    slots: [4]ScratchSlot = @splat(.{}),
+    col_sums: std.ArrayList(V4) = .empty,
+    fn deinit(p: *ScratchPool) void {
+        for (&p.slots) |*s| s.buf.deinit(p.a);
+        p.col_sums.deinit(p.a);
+    }
+    const Lease = struct {
+        pixels: []Color,
+        slot: ?*ScratchSlot = null,
+        fn release(l: Lease, a: Allocator) void {
+            if (l.slot) |s| s.in_use = false else a.free(l.pixels);
+        }
+    };
+    fn acquire(p: *ScratchPool, count: usize, zero: bool) !Lease {
+        for (&p.slots) |*s| {
+            if (!s.in_use) {
+                if (s.buf.items.len < count) try s.buf.resize(p.a, count);
+                s.in_use = true;
+                const slice = s.buf.items[0..count];
+                if (zero) @memset(slice, paint.clear);
+                return .{ .pixels = slice, .slot = s };
+            }
+        }
+        const slice = try p.a.alloc(Color, count);
+        if (zero) @memset(slice, paint.clear);
+        return .{ .pixels = slice, .slot = null };
+    }
+    fn acquireColSums(p: *ScratchPool, count: usize) ![]V4 {
+        if (p.col_sums.items.len < count) try p.col_sums.resize(p.a, count);
+        return p.col_sums.items[0..count];
+    }
+};
 const Renderer = struct {
     a: Allocator,
     doc: xml.Document,
     v: P,
     ink: Color,
+    pool: *ScratchPool,
     fn bounds(r: Renderer, a: Allocator, i: usize, m: Matrix, b: *Bounds, depth: usize) anyerror!void {
         if (depth > 128) return error.SvgNesting;
         const n = r.doc.nodes.items[i];
@@ -176,16 +215,24 @@ const Renderer = struct {
         // A Gaussian receives contributions from geometry outside the viewport.
         const padx: usize = @intFromFloat(@ceil(sigma[0] * 3));
         const pady: usize = @intFromFloat(@ceil(sigma[1] * 3));
-        const layer = try Surface.init(r.a, dst.w + 2 * padx, dst.h + 2 * pady, dst.x - @as(i32, @intCast(padx)), dst.y - @as(i32, @intCast(pady)));
-        defer r.a.free(layer.pixels);
+        const lw = dst.w + 2 * padx;
+        const lh = dst.h + 2 * pady;
+        const layer_lease = try r.pool.acquire(lw * lh, true);
+        defer layer_lease.release(r.a);
+        const layer = Surface{
+            .w = lw,
+            .h = lh,
+            .x = dst.x - @as(i32, @intCast(padx)),
+            .y = dst.y - @as(i32, @intCast(pady)),
+            .pixels = layer_lease.pixels,
+        };
         try r.content(i, m, s, layer, clip, depth);
         if (filter_id) |id| {
             const filter_node = r.doc.nodes.items[id];
-            try filterPrimitives(r.a, r.doc.nodes.items[id + 1 .. filter_node.end], layer, m);
+            const crop = CropRect{ .x0 = padx, .y0 = pady, .x1 = padx + dst.w, .y1 = pady + dst.h };
+            try filterPrimitives(r.a, r.pool, r.doc.nodes.items[id + 1 .. filter_node.end], layer, m, crop);
             const region = try r.effectRegion(i, filter_node, m, "filterUnits");
-            for (layer.pixels, 0..) |*color, j| if (!region.contains(samplePoint(layer, j))) {
-                color.* = paint.clear;
-            };
+            clipLayerToRegion(layer, region, crop);
         }
         for ([2]?usize{ clip_id, mask_id }, 0..) |ref, k| {
             const id = ref orelse continue;
@@ -214,13 +261,18 @@ const Renderer = struct {
                 layer.pixels[index] = paint.scale(layer.pixels[index], alpha);
             }
         }
-        for (dst.pixels, 0..) |*col, j| {
-            var src = paint.scale(layer.pixels[(pady + j / dst.w) * layer.w + padx + j % dst.w], opacity);
-            if (gray > 0) {
-                const y: f64 = @floatFromInt(luminance(src));
-                for (0..3) |k| src[k] = paint.byte((1 - gray) * @as(f64, @floatFromInt(src[k])) + gray * y);
+        for (0..dst.h) |dy| {
+            const src_row = layer.pixels[(pady + dy) * layer.w + padx ..][0..dst.w];
+            const dst_row = dst.pixels[dy * dst.w ..][0..dst.w];
+            for (dst_row, src_row) |*col, raw| {
+                if (raw[3] == 0) continue;
+                var src = if (opacity == 255) raw else paint.scale(raw, opacity);
+                if (gray > 0) {
+                    const y: f64 = @floatFromInt(luminance(src));
+                    for (0..3) |k| src[k] = paint.byte((1 - gray) * @as(f64, @floatFromInt(src[k])) + gray * y);
+                }
+                composite(col, src, mode);
             }
-            composite(col, src, mode);
         }
     }
     fn effectRegion(r: Renderer, target: usize, n: Node, m: Matrix, units_key: []const u8) !Region {
@@ -279,26 +331,200 @@ fn composite(dst: *Color, src: Color, mode: BlendMode) void {
     }
     dst[3] = paint.byte(255 * (a + b - a * b));
 }
-fn boxPass(src: []const Color, dst: []Color, lines: usize, count: usize, line_step: usize, step: usize, radius: usize) void {
+const CropRect = struct { x0: usize, y0: usize, x1: usize, y1: usize };
+fn clipLayerToRegion(layer: Surface, region: Region, crop: CropRect) void {
+    const m = region.inverse orelse {
+        for (crop.y0..crop.y1) |ly| @memset(layer.pixels[ly * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
+        return;
+    };
+    if (m.b == 0 and m.c == 0 and m.a > 0 and m.d > 0) {
+        // Axis-aligned positive-scale inverse: compute exact pixel interval once.
+        const sx0: f64 = @floatFromInt(layer.x);
+        const sy0: f64 = @floatFromInt(layer.y);
+        const fx0 = (region.lo[0] - m.e) / m.a - sx0 - 0.5;
+        const fx1 = (region.hi[0] - m.e) / m.a - sx0 - 0.5;
+        const fy0 = (region.lo[1] - m.f) / m.d - sy0 - 0.5;
+        const fy1 = (region.hi[1] - m.f) / m.d - sy0 - 0.5;
+        var ix0: usize = crop.x0;
+        if (fx0 > @as(f64, @floatFromInt(crop.x0))) {
+            ix0 = @min(crop.x1, @as(usize, @intFromFloat(@ceil(fx0))));
+        }
+        var ix1: usize = crop.x1;
+        if (fx1 < @as(f64, @floatFromInt(crop.x1))) {
+            const c = @ceil(fx1);
+            ix1 = if (c <= 0) 0 else @min(crop.x1, @as(usize, @intFromFloat(c)));
+        }
+        var iy0: usize = crop.y0;
+        if (fy0 > @as(f64, @floatFromInt(crop.y0))) {
+            iy0 = @min(crop.y1, @as(usize, @intFromFloat(@ceil(fy0))));
+        }
+        var iy1: usize = crop.y1;
+        if (fy1 < @as(f64, @floatFromInt(crop.y1))) {
+            const c = @ceil(fy1);
+            iy1 = if (c <= 0) 0 else @min(crop.y1, @as(usize, @intFromFloat(c)));
+        }
+        if (ix0 >= ix1 or iy0 >= iy1) {
+            for (crop.y0..crop.y1) |ly| @memset(layer.pixels[ly * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
+            return;
+        }
+        for (crop.y0..iy0) |ly| @memset(layer.pixels[ly * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
+        for (iy1..crop.y1) |ly| @memset(layer.pixels[ly * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
+        for (iy0..iy1) |ly| {
+            const row = layer.pixels[ly * layer.w ..];
+            if (ix0 > crop.x0) @memset(row[crop.x0..ix0], paint.clear);
+            if (ix1 < crop.x1) @memset(row[ix1..crop.x1], paint.clear);
+            // Boundary pixels where floating-point rounding might sit on exact lo/hi.
+            const py: f64 = @as(f64, @floatFromInt(layer.y + @as(i32, @intCast(ly)))) + 0.5;
+            if (ly == iy0 or ly + 1 == iy1) {
+                for (ix0..ix1) |lx| if (row[lx][3] != 0) {
+                    const px: f64 = @as(f64, @floatFromInt(layer.x + @as(i32, @intCast(lx)))) + 0.5;
+                    if (!region.contains(.{ px, py })) row[lx] = paint.clear;
+                };
+            } else {
+                for ([2]usize{ ix0, ix1 - 1 }) |lx| if (row[lx][3] != 0) {
+                    const px: f64 = @as(f64, @floatFromInt(layer.x + @as(i32, @intCast(lx)))) + 0.5;
+                    if (!region.contains(.{ px, py })) row[lx] = paint.clear;
+                };
+            }
+        }
+        return;
+    }
+    for (crop.y0..crop.y1) |ly| {
+        const py: f64 = @as(f64, @floatFromInt(layer.y + @as(i32, @intCast(ly)))) + 0.5;
+        const row = layer.pixels[ly * layer.w ..];
+        for (crop.x0..crop.x1) |lx| if (row[lx][3] != 0) {
+            const px: f64 = @as(f64, @floatFromInt(layer.x + @as(i32, @intCast(lx)))) + 0.5;
+            if (!region.contains(.{ px, py })) row[lx] = paint.clear;
+        };
+    }
+}
+const V4 = @Vector(4, u32);
+const V4u64 = @Vector(4, u64);
+inline fn colorToV4(c: Color) V4 {
+    return .{ c[0], c[1], c[2], c[3] };
+}
+inline fn divColor(sum: V4, half: V4, mul: V4u64, win: u32, fast: bool) Color {
+    if (fast) {
+        const q = (@as(V4u64, sum + half) * mul) >> @splat(32);
+        return .{ @intCast(q[0]), @intCast(q[1]), @intCast(q[2]), @intCast(q[3]) };
+    }
+    const wv: V4 = @splat(win);
+    const q = (sum + half) / wv;
+    return .{ @intCast(q[0]), @intCast(q[1]), @intCast(q[2]), @intCast(q[3]) };
+}
+fn activeRowBounds(pixels: []const Color, w: usize, h: usize) [2]usize {
+    var y0: usize = h;
+    var y1: usize = 0;
+    for (0..h) |y| {
+        const row = pixels[y * w ..][0..w];
+        var any = false;
+        for (row) |px| {
+            if (px[3] != 0) {
+                any = true;
+                break;
+            }
+        }
+        if (any) {
+            if (y0 == h) y0 = y;
+            y1 = y + 1;
+        }
+    }
+    return .{ y0, y1 };
+}
+fn boxPassH(src: []const Color, dst: []Color, w: usize, radius: usize, y0: usize, y1: usize) void {
+    if (y0 >= y1) return;
     if (radius == 0) {
-        @memcpy(dst, src);
+        @memcpy(dst[y0 * w .. y1 * w], src[y0 * w .. y1 * w]);
         return;
     }
     const win: u32 = @intCast(2 * radius + 1);
-    for (0..lines) |line| {
-        const start = line * line_step;
-        var sum = [4]u32{ 0, 0, 0, 0 };
-        for (0..@min(count, radius + 1)) |i| for (0..4) |c| {
-            sum[c] += src[start + i * step][c];
-        };
-        for (0..count) |i| {
-            for (0..4) |c| {
-                dst[start + i * step][c] = @intCast((sum[c] + win / 2) / win);
-                if (i >= radius) sum[c] -= src[start + (i - radius) * step][c];
-                if (i + radius + 1 < count) sum[c] += src[start + (i + radius + 1) * step][c];
+    const half: V4 = @splat(win / 2);
+    const fast = win <= 4088;
+    const mul: V4u64 = @splat(if (fast) ((@as(u64, 1) << 32) + win - 1) / win else 0);
+    for (y0..y1) |y| {
+        const srow = src[y * w ..][0..w];
+        const drow = dst[y * w ..][0..w];
+        var sum: V4 = @splat(0);
+        for (0..@min(w, radius + 1)) |i| sum += colorToV4(srow[i]);
+        if (2 * radius + 1 < w) {
+            const mid_end = w - radius - 1;
+            for (0..radius) |i| {
+                drow[i] = divColor(sum, half, mul, win, fast);
+                sum += colorToV4(srow[i + radius + 1]);
+            }
+            for (radius..mid_end) |i| {
+                drow[i] = divColor(sum, half, mul, win, fast);
+                sum = sum - colorToV4(srow[i - radius]) + colorToV4(srow[i + radius + 1]);
+            }
+            for (mid_end..w) |i| {
+                drow[i] = divColor(sum, half, mul, win, fast);
+                sum -= colorToV4(srow[i - radius]);
+            }
+        } else {
+            for (0..w) |i| {
+                drow[i] = divColor(sum, half, mul, win, fast);
+                if (i >= radius) sum -= colorToV4(srow[i - radius]);
+                if (i + radius + 1 < w) sum += colorToV4(srow[i + radius + 1]);
             }
         }
     }
+}
+fn boxPassV(
+    src: []const Color,
+    dst: []Color,
+    col_sums: []V4,
+    w: usize,
+    h: usize,
+    radius: usize,
+    src_y0: usize,
+    src_y1: usize,
+    x0: usize,
+    x1: usize,
+    out_y0_limit: usize,
+    out_y1_limit: usize,
+) [2]usize {
+    const out_y0 = @max(out_y0_limit, src_y0 -| radius);
+    const out_y1 = @min(out_y1_limit, @min(h, src_y1 + radius));
+    if (src_y0 >= src_y1 or out_y0 >= out_y1 or x0 >= x1) {
+        return .{ h, 0 };
+    }
+    const span = x1 - x0;
+    if (radius == 0) {
+        for (out_y0..out_y1) |y| {
+            @memcpy(dst[y * w + x0 ..][0..span], src[y * w + x0 ..][0..span]);
+        }
+        return .{ out_y0, out_y1 };
+    }
+    const win: u32 = @intCast(2 * radius + 1);
+    const half: V4 = @splat(win / 2);
+    const fast = win <= 4088;
+    const mul: V4u64 = @splat(if (fast) ((@as(u64, 1) << 32) + win - 1) / win else 0);
+    const sums = col_sums[0..span];
+    @memset(sums, @splat(0));
+    const init_lo = @max(out_y0 -| radius, src_y0);
+    const init_hi = @min(@min(h, out_y0 + radius + 1), src_y1);
+    for (init_lo..init_hi) |k| {
+        const srow = src[k * w + x0 ..][0..span];
+        for (sums, srow) |*s, px| s.* += colorToV4(px);
+    }
+    for (out_y0..out_y1) |y| {
+        const drow = dst[y * w + x0 ..][0..span];
+        for (drow, sums) |*d, s| d.* = divColor(s, half, mul, win, fast);
+        const sub_ok = y >= radius and y - radius >= src_y0 and y - radius < src_y1;
+        const add_ok = y + radius + 1 < h and y + radius + 1 >= src_y0 and y + radius + 1 < src_y1;
+        if (sub_ok and add_ok) {
+            const sub_row = src[(y - radius) * w + x0 ..][0..span];
+            const add_row = src[(y + radius + 1) * w + x0 ..][0..span];
+            for (sums, sub_row, add_row) |*s, sp, ap| s.* = s.* - colorToV4(sp) + colorToV4(ap);
+        } else if (sub_ok) {
+            const sub_row = src[(y - radius) * w + x0 ..][0..span];
+            for (sums, sub_row) |*s, sp| s.* -= colorToV4(sp);
+        } else if (add_ok) {
+            const add_row = src[(y + radius + 1) * w + x0 ..][0..span];
+            for (sums, add_row) |*s, ap| s.* += colorToV4(ap);
+        }
+    }
+    return .{ out_y0, out_y1 };
 }
 fn boxRadius(sigma: f64, pass: usize) usize {
     const ideal = @sqrt(4 * sigma * sigma + 1);
@@ -308,56 +534,141 @@ fn boxRadius(sigma: f64, pass: usize) usize {
     const small = @round((12 * sigma * sigma - 3 * w * w - 12 * w - 9) / (-4 * w - 4));
     return lower / 2 + @intFromBool(@as(f64, @floatFromInt(pass)) >= small);
 }
-fn filterPrimitives(a: Allocator, nodes: []const Node, layer: Surface, m: Matrix) !void {
+const FilterBuf = struct { pixels: []const Color = &.{}, zero: bool = false };
+fn filterPrimitives(a: Allocator, pool: *ScratchPool, nodes: []const Node, layer: Surface, m: Matrix, crop: CropRect) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();
-    var results: std.StringHashMapUnmanaged([]const Color) = .empty;
-    try results.put(temp, "SourceGraphic", layer.pixels);
-    var previous: []const Color = layer.pixels;
-    for (nodes) |n| {
+    var results: std.StringHashMapUnmanaged(FilterBuf) = .empty;
+    const src_buf = FilterBuf{ .pixels = layer.pixels };
+    try results.put(temp, "SourceGraphic", src_buf);
+    var previous: FilterBuf = src_buf;
+    var active_rows_known = false;
+    var active_y0: usize = 0;
+    var active_y1: usize = layer.h;
+    var last_output_cropped = false;
+    for (nodes, 0..) |n, node_idx| {
+        const is_last = node_idx + 1 == nodes.len;
         const input_name = n.attr("in") orelse "";
         if (eq(input_name, "SourceAlpha") and !results.contains("SourceAlpha")) {
             const alpha = try temp.alloc(Color, layer.pixels.len);
             for (alpha, layer.pixels) |*c, p| c.* = .{ 0, 0, 0, p[3] };
-            try results.put(temp, "SourceAlpha", alpha);
+            try results.put(temp, "SourceAlpha", .{ .pixels = alpha });
         }
         const input = results.get(input_name) orelse previous;
-        const other = results.get(n.attr("in2") orelse "") orelse layer.pixels;
-        const out = try temp.alloc(Color, input.len);
+        const other = results.get(n.attr("in2") orelse "") orelse src_buf;
+        var next_buf: FilterBuf = undefined;
         if (eq(n.name, "feGaussianBlur")) {
-            const tmp = try temp.alloc(Color, input.len);
-            const sigma = blurSigma(n, m);
-            for (0..3) |pass| {
-                boxPass(if (pass == 0) input else out, tmp, layer.h, layer.w, layer.w, 1, boxRadius(sigma[0], pass));
-                boxPass(tmp, out, layer.w, layer.h, 1, layer.w, boxRadius(sigma[1], pass));
+            if (input.zero) {
+                next_buf = .{ .zero = true };
+            } else {
+                const tmp_lease = try pool.acquire(input.pixels.len, false);
+                defer tmp_lease.release(a);
+                const tmp = tmp_lease.pixels;
+                // When this blur is the final primitive, write straight back into a pooled
+                // scratch buffer and copy the cropped output to layer.pixels on exit;
+                // intermediate blurs own their output in `temp` so later references stay valid.
+                const out_lease: ?ScratchPool.Lease = if (is_last) try pool.acquire(input.pixels.len, false) else null;
+                defer if (out_lease) |ol| ol.release(a);
+                const out = if (out_lease) |ol| ol.pixels else try temp.alloc(Color, input.pixels.len);
+                const col_sums = try pool.acquireColSums(layer.w);
+                const sigma = blurSigma(n, m);
+                var ry0: usize = 0;
+                var ry1: usize = layer.h;
+                if (active_rows_known and input.pixels.ptr == previous.pixels.ptr) {
+                    ry0 = active_y0;
+                    ry1 = active_y1;
+                } else {
+                    const bounds = activeRowBounds(input.pixels, layer.w, layer.h);
+                    ry0 = bounds[0];
+                    ry1 = bounds[1];
+                }
+                if (ry0 >= ry1) {
+                    next_buf = .{ .zero = true };
+                } else {
+                    for (0..3) |pass| {
+                        const rx = boxRadius(sigma[0], pass);
+                        const ry = boxRadius(sigma[1], pass);
+                        const src_slice = if (pass == 0) input.pixels else out;
+                        const final_crop = is_last and pass == 2;
+                        const hy0 = if (final_crop) @max(ry0, crop.y0 -| ry) else ry0;
+                        const hy1 = if (final_crop) @min(ry1, @min(layer.h, crop.y1 + ry)) else ry1;
+                        boxPassH(src_slice, tmp, layer.w, rx, hy0, hy1);
+                        const vx0 = if (final_crop) crop.x0 else 0;
+                        const vx1 = if (final_crop) crop.x1 else layer.w;
+                        const vy0 = if (final_crop) crop.y0 else 0;
+                        const vy1 = if (final_crop) crop.y1 else layer.h;
+                        const next_rows = boxPassV(tmp, out, col_sums, layer.w, layer.h, ry, hy0, hy1, vx0, vx1, vy0, vy1);
+                        ry0 = next_rows[0];
+                        ry1 = next_rows[1];
+                    }
+                    if (is_last) {
+                        const clear_top = @min(crop.y1, ry0);
+                        for (crop.y0..clear_top) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
+                        const copy_lo = @max(crop.y0, ry0);
+                        const copy_hi = @min(crop.y1, ry1);
+                        for (copy_lo..copy_hi) |y| {
+                            @memcpy(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], out[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0]);
+                        }
+                        const clear_bot = @max(crop.y0, ry1);
+                        for (clear_bot..crop.y1) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
+                        last_output_cropped = true;
+                        next_buf = .{ .pixels = layer.pixels };
+                    } else {
+                        if (ry0 > 0) @memset(out[0 .. @min(ry0, layer.h) * layer.w], paint.clear);
+                        if (ry1 < layer.h) @memset(out[ry1 * layer.w ..], paint.clear);
+                        next_buf = .{ .pixels = out };
+                    }
+                    active_rows_known = true;
+                    active_y0 = ry0;
+                    active_y1 = ry1;
+                }
             }
         } else if (eq(n.name, "feFlood")) {
             var c = paint.solid(n.prop("flood-color") orelse "black", paint.black, .{}, 0);
             c[3] = paint.mul8(c[3], paint.byte(255 * paint.measure(n.prop("flood-opacity") orelse "1", 1, 1)));
             for (0..3) |k| c[k] = paint.mul8(c[k], c[3]);
-            @memset(out, c);
+            if (c[3] == 0) {
+                next_buf = .{ .zero = true };
+            } else {
+                const out = try temp.alloc(Color, layer.pixels.len);
+                @memset(out, c);
+                active_rows_known = false;
+                next_buf = .{ .pixels = out };
+            }
         } else if (eq(n.name, "feColorMatrix")) {
             var nums: geom.Numbers = .{ .s = n.attr("values") orelse "" };
             var mat: [20]f64 = undefined;
             for (&mat) |*v| v.* = nums.next() orelse return error.InvalidFilter;
-            for (out, input) |*dst, c| {
-                const alpha: f64 = @floatFromInt(c[3]);
-                const f = if (alpha > 0) 1 / alpha else 0;
-                const channels = [5]f64{ @as(f64, @floatFromInt(c[0])) * f, @as(f64, @floatFromInt(c[1])) * f, @as(f64, @floatFromInt(c[2])) * f, alpha / 255, 1 };
-                for (0..4) |row| {
-                    var v: f64 = 0;
-                    for (channels, 0..) |component, k| v += mat[row * 5 + k] * component;
-                    dst[row] = paint.byte(255 * v);
+            const out = try temp.alloc(Color, layer.pixels.len);
+            if (input.zero) {
+                var c = Color{ paint.byte(255 * mat[4]), paint.byte(255 * mat[9]), paint.byte(255 * mat[14]), paint.byte(255 * mat[19]) };
+                for (0..3) |k| c[k] = paint.mul8(c[k], c[3]);
+                @memset(out, c);
+            } else {
+                for (out, input.pixels) |*dst, c| {
+                    const alpha: f64 = @floatFromInt(c[3]);
+                    const f = if (alpha > 0) 1 / alpha else 0;
+                    const channels = [5]f64{ @as(f64, @floatFromInt(c[0])) * f, @as(f64, @floatFromInt(c[1])) * f, @as(f64, @floatFromInt(c[2])) * f, alpha / 255, 1 };
+                    for (0..4) |row| {
+                        var v: f64 = 0;
+                        for (channels, 0..) |component, k| v += mat[row * 5 + k] * component;
+                        dst[row] = paint.byte(255 * v);
+                    }
+                    for (0..3) |k| dst[k] = paint.mul8(dst[k], dst[3]);
                 }
-                for (0..3) |k| dst[k] = paint.mul8(dst[k], dst[3]);
             }
+            active_rows_known = false;
+            next_buf = .{ .pixels = out };
         } else if (eq(n.name, "feComposite") and eq(n.attr("operator") orelse "", "arithmetic")) {
             const k1 = value(n, "k1", 1);
             const k2 = value(n, "k2", 1);
             const k3 = value(n, "k3", 1);
             const k4 = value(n, "k4", 1);
-            for (out, input, other) |*dst, c, b| {
+            const out = try temp.alloc(Color, layer.pixels.len);
+            for (out, 0..) |*dst, j| {
+                const c = if (input.zero) paint.clear else input.pixels[j];
+                const b = if (other.zero) paint.clear else other.pixels[j];
                 for (0..4) |k| {
                     const x: f64 = @floatFromInt(c[k]);
                     const y: f64 = @floatFromInt(b[k]);
@@ -365,27 +676,55 @@ fn filterPrimitives(a: Allocator, nodes: []const Node, layer: Surface, m: Matrix
                 }
                 for (0..3) |k| dst[k] = @min(dst[k], dst[3]);
             }
+            active_rows_known = false;
+            next_buf = .{ .pixels = out };
         } else if (eq(n.name, "feBlend")) {
             const mode = std.meta.stringToEnum(BlendMode, n.attr("mode") orelse "") orelse .normal;
-            for (out, input, other) |*dst, c, b| {
-                dst.* = b;
-                composite(dst, c, mode);
+            if (other.zero) {
+                next_buf = input;
+            } else if (input.zero) {
+                next_buf = other;
+            } else {
+                const out = try temp.alloc(Color, layer.pixels.len);
+                for (out, input.pixels, other.pixels) |*dst, c, b| {
+                    dst.* = b;
+                    composite(dst, c, mode);
+                }
+                active_rows_known = false;
+                next_buf = .{ .pixels = out };
             }
         } else if (eq(n.name, "feOffset")) {
-            @memset(out, paint.clear);
-            const offset = m.apply(.{ value(n, "dx", 1), value(n, "dy", 1) }) - P{ m.e, m.f };
-            const dx: isize = @intFromFloat(std.math.clamp(@round(offset[0]), -1e8, 1e8));
-            const dy: isize = @intFromFloat(std.math.clamp(@round(offset[1]), -1e8, 1e8));
-            for (out, 0..) |*c, i| {
-                const x = @as(isize, @intCast(i % layer.w)) - dx;
-                const y = @as(isize, @intCast(i / layer.w)) - dy;
-                if (x >= 0 and y >= 0 and x < layer.w and y < layer.h) c.* = input[@as(usize, @intCast(y)) * layer.w + @as(usize, @intCast(x))];
+            if (input.zero) {
+                next_buf = .{ .zero = true };
+            } else {
+                const out = try temp.alloc(Color, layer.pixels.len);
+                @memset(out, paint.clear);
+                const offset = m.apply(.{ value(n, "dx", 1), value(n, "dy", 1) }) - P{ m.e, m.f };
+                const dx: isize = @intFromFloat(std.math.clamp(@round(offset[0]), -1e8, 1e8));
+                const dy: isize = @intFromFloat(std.math.clamp(@round(offset[1]), -1e8, 1e8));
+                for (out, 0..) |*c, i| {
+                    const x = @as(isize, @intCast(i % layer.w)) - dx;
+                    const y = @as(isize, @intCast(i / layer.w)) - dy;
+                    if (x >= 0 and y >= 0 and x < layer.w and y < layer.h) c.* = input.pixels[@as(usize, @intCast(y)) * layer.w + @as(usize, @intCast(x))];
+                }
+                active_rows_known = false;
+                next_buf = .{ .pixels = out };
             }
         } else continue;
-        if (n.attr("result")) |key| try results.put(temp, key, out);
-        previous = out;
+        if (n.attr("result")) |key| try results.put(temp, key, next_buf);
+        previous = next_buf;
     }
-    if (previous.ptr != layer.pixels.ptr) @memcpy(layer.pixels, previous);
+    if (previous.zero) {
+        for (crop.y0..crop.y1) |y| @memset(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], paint.clear);
+    } else if (previous.pixels.ptr != layer.pixels.ptr) {
+        if (last_output_cropped) {
+            for (crop.y0..crop.y1) |y| {
+                @memcpy(layer.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0], previous.pixels[y * layer.w + crop.x0 ..][0 .. crop.x1 - crop.x0]);
+            }
+        } else {
+            @memcpy(layer.pixels, previous.pixels);
+        }
+    }
 }
 fn blurSigma(n: Node, m: Matrix) P {
     var nums: geom.Numbers = .{ .s = n.attr("stdDeviation") orelse "" };
@@ -416,7 +755,9 @@ pub fn rasterizeRgba(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba: C
     const m: Matrix = .{ .a = fit, .d = fit, .e = pad[0] - origin[0] * fit, .f = pad[1] - origin[1] * fit };
     const surface = try Surface.init(a, sw, sh, 0, 0);
     defer a.free(surface.pixels);
-    const renderer: Renderer = .{ .a = a, .doc = doc, .v = size, .ink = ink_rgba };
+    var pool = ScratchPool{ .a = a };
+    defer pool.deinit();
+    const renderer: Renderer = .{ .a = a, .doc = doc, .v = size, .ink = ink_rgba, .pool = &pool };
     try renderer.render(0, m, .{ .ink = ink_rgba }, surface, false, false, 0);
     const out = try a.alloc(u8, @as(usize, w) * h * 4);
     const left: usize = @intFromFloat(@max(0, @ceil(pad[0] - 0.5)));
@@ -448,4 +789,291 @@ pub fn rasterizeAlphaMask(a: Allocator, data: []const u8, w: u16, h: u16) ![]u8 
     const rgba = try rasterizeRgba(a, data, w, h, .{ 255, 255, 255, 255 }, false);
     defer a.free(rgba);
     return alphaFromRgba(a, rgba);
+}
+
+pub const TextAnchor = enum { start, middle, end };
+
+pub const TextRun = struct {
+    text: []u8,
+    x: f32,
+    y: f32,
+    px: f32,
+    bold: bool = false,
+    anchor: TextAnchor = .start,
+    color: Color = .{ 0, 0, 0, 255 },
+};
+
+pub fn freeTextRuns(a: Allocator, runs: []const TextRun) void {
+    for (runs) |r| a.free(r.text);
+    if (runs.len > 0) a.free(runs);
+}
+
+fn findXmlAttr(tag: []const u8, name: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i + name.len + 2 <= tag.len) : (i += 1) {
+        if (i > 0 and !std.ascii.isWhitespace(tag[i - 1])) continue;
+        if (!std.ascii.eqlIgnoreCase(tag[i..][0..name.len], name)) continue;
+        var j = i + name.len;
+        while (j < tag.len and std.ascii.isWhitespace(tag[j])) : (j += 1) {}
+        if (j >= tag.len or tag[j] != '=') continue;
+        j += 1;
+        while (j < tag.len and std.ascii.isWhitespace(tag[j])) : (j += 1) {}
+        if (j >= tag.len) return null;
+        const q = tag[j];
+        if (q == '"' or q == '\'') {
+            j += 1;
+            const end = std.mem.indexOfScalarPos(u8, tag, j, q) orelse return null;
+            return tag[j..end];
+        }
+    }
+    return null;
+}
+
+fn unescapeXmlText(a: Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '<') {
+            // Skip nested <tspan ...> / </tspan> tags while keeping their text.
+            if (std.mem.indexOfScalarPos(u8, raw, i + 1, '>')) |gt| {
+                i = gt + 1;
+                continue;
+            }
+        }
+        if (raw[i] == '&') {
+            if (std.mem.indexOfScalarPos(u8, raw, i + 1, ';')) |semi| {
+                const ent = raw[i + 1 .. semi];
+                if (std.mem.eql(u8, ent, "amp")) {
+                    try out.append(a, '&');
+                    i = semi + 1;
+                    continue;
+                } else if (std.mem.eql(u8, ent, "lt")) {
+                    try out.append(a, '<');
+                    i = semi + 1;
+                    continue;
+                } else if (std.mem.eql(u8, ent, "gt")) {
+                    try out.append(a, '>');
+                    i = semi + 1;
+                    continue;
+                } else if (std.mem.eql(u8, ent, "quot")) {
+                    try out.append(a, '"');
+                    i = semi + 1;
+                    continue;
+                } else if (std.mem.eql(u8, ent, "apos")) {
+                    try out.append(a, '\'');
+                    i = semi + 1;
+                    continue;
+                } else if (ent.len >= 2 and ent[0] == '#') {
+                    const cp_opt = if (ent[1] == 'x' or ent[1] == 'X')
+                        std.fmt.parseInt(u21, ent[2..], 16) catch null
+                    else
+                        std.fmt.parseInt(u21, ent[1..], 10) catch null;
+                    if (cp_opt) |cp| {
+                        var ubuf: [4]u8 = undefined;
+                        if (std.unicode.utf8Encode(cp, &ubuf)) |n| {
+                            try out.appendSlice(a, ubuf[0..n]);
+                            i = semi + 1;
+                            continue;
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+        try out.append(a, raw[i]);
+        i += 1;
+    }
+    const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
+    if (trimmed.len == out.items.len) return out.toOwnedSlice(a);
+    const copy = try a.dupe(u8, trimmed);
+    out.deinit(a);
+    return copy;
+}
+
+fn parseBoldWeight(raw: []const u8) bool {
+    const t = std.mem.trim(u8, raw, " \t");
+    if (std.ascii.eqlIgnoreCase(t, "bold") or std.ascii.eqlIgnoreCase(t, "bolder")) return true;
+    const n = std.fmt.parseInt(u32, t, 10) catch return false;
+    return n >= 600;
+}
+
+/// Extract `<text>` elements from `data` mapped into destination `(w, h)` pixel
+/// coordinates matching `rasterizeRgba`. Enables crisp text rendering in brand
+/// lockups and shields.io SVG badges across all platforms.
+pub fn extractTextRuns(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba: Color, dark: bool) ![]TextRun {
+    if (w == 0 or h == 0 or std.ascii.findIgnoreCase(data, "<text") == null) return &.{};
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const doc = try xml.Document.parse(arena.allocator(), data, dark);
+    const root = doc.nodes.items[0];
+    var origin: P = .{ 0, 0 };
+    var size: P = .{ paint.number(root.attr("width") orelse "", 24), paint.number(root.attr("height") orelse "", 24) };
+    if (root.attr("viewBox")) |box| {
+        var nums: geom.Numbers = .{ .s = box };
+        inline for (0..2) |i| origin[i] = nums.next() orelse return &.{};
+        inline for (0..2) |i| size[i] = nums.next() orelse return &.{};
+    }
+    if (size[0] <= 0 or size[1] <= 0) return &.{};
+    const grid = P{ @floatFromInt(w), @floatFromInt(h) };
+    const fit = @min(grid[0] / size[0], grid[1] / size[1]);
+    const pad = geom.times(grid - geom.times(size, fit), 0.5);
+    const root_m: Matrix = .{ .a = fit, .d = fit, .e = pad[0] - origin[0] * fit, .f = pad[1] - origin[1] * fit };
+
+    const TextState = struct {
+        m: Matrix,
+        fill: []const u8 = "black",
+        opacity: f64 = 1,
+        font_size: f64 = 16,
+        bold: bool = false,
+        anchor: TextAnchor = .start,
+    };
+    var stack: [32]TextState = undefined;
+    var depth: usize = 1;
+    stack[0] = .{ .m = root_m };
+
+    var runs: std.ArrayList(TextRun) = .empty;
+    errdefer {
+        for (runs.items) |r| a.free(r.text);
+        runs.deinit(a);
+    }
+
+    var i: usize = 0;
+    while (i < data.len) {
+        const lt = std.mem.indexOfScalarPos(u8, data, i, '<') orelse break;
+        if (std.mem.startsWith(u8, data[lt..], "<!--")) {
+            i = (std.mem.indexOfPos(u8, data, lt + 4, "-->") orelse break) + 3;
+            continue;
+        }
+        const gt = std.mem.indexOfScalarPos(u8, data, lt + 1, '>') orelse break;
+        const raw_tag = data[lt + 1 .. gt];
+        const t = std.mem.trim(u8, raw_tag, " \t\r\n");
+        if (t.len == 0 or t[0] == '?' or t[0] == '!') {
+            i = gt + 1;
+            continue;
+        }
+        const closing = t[0] == '/';
+        const self_closing = t[t.len - 1] == '/';
+        const ns: usize = if (closing) 1 else 0;
+        var ne = ns;
+        while (ne < t.len and (std.ascii.isAlphanumeric(t[ne]) or t[ne] == '-' or t[ne] == ':')) : (ne += 1) {}
+        const tag = t[ns..ne];
+
+        if (closing) {
+            if (std.ascii.eqlIgnoreCase(tag, "g") or std.ascii.eqlIgnoreCase(tag, "svg")) {
+                if (depth > 1) depth -= 1;
+            }
+            i = gt + 1;
+            continue;
+        }
+
+        const is_g = std.ascii.eqlIgnoreCase(tag, "g");
+        const is_text = std.ascii.eqlIgnoreCase(tag, "text");
+        if (!is_g and !is_text) {
+            i = gt + 1;
+            continue;
+        }
+
+        var st = stack[depth - 1];
+        if (findXmlAttr(raw_tag, "transform")) |tr| st.m = st.m.mul(geom.transform(tr));
+        if (findXmlAttr(raw_tag, "fill")) |f| st.fill = f;
+        if (findXmlAttr(raw_tag, "opacity")) |op| st.opacity *= std.math.clamp(paint.measure(op, 1, 1), 0, 1);
+        if (findXmlAttr(raw_tag, "fill-opacity")) |op| st.opacity *= std.math.clamp(paint.measure(op, 1, 1), 0, 1);
+        if (findXmlAttr(raw_tag, "font-size")) |fs| st.font_size = paint.number(fs, st.font_size);
+        if (findXmlAttr(raw_tag, "font-weight")) |fw| st.bold = parseBoldWeight(fw);
+        if (findXmlAttr(raw_tag, "text-anchor")) |ta| {
+            if (std.ascii.eqlIgnoreCase(ta, "middle")) st.anchor = .middle else if (std.ascii.eqlIgnoreCase(ta, "end")) st.anchor = .end else st.anchor = .start;
+        }
+
+        if (is_g) {
+            if (!self_closing and depth < stack.len) {
+                stack[depth] = st;
+                depth += 1;
+            }
+            i = gt + 1;
+            continue;
+        }
+
+        // <text ...>...</text>
+        if (self_closing) {
+            i = gt + 1;
+            continue;
+        }
+        const close_rel = std.ascii.findIgnoreCase(data[gt + 1 ..], "</text>") orelse {
+            i = gt + 1;
+            continue;
+        };
+        const inner = data[gt + 1 .. gt + 1 + close_rel];
+        i = gt + 1 + close_rel + 7;
+
+        if (st.opacity <= 0.01 or std.ascii.eqlIgnoreCase(st.fill, "none")) continue;
+        // Skip hidden accessibility duplicates (e.g. aria-hidden="true" shadow text is kept, fill="none" skipped).
+        const ux = if (findXmlAttr(raw_tag, "x")) |xv| paint.number(xv, 0) else 0;
+        const uy = if (findXmlAttr(raw_tag, "y")) |yv| paint.number(yv, 0) else 0;
+        const pos = st.m.apply(.{ ux, uy });
+        const scale_y = @sqrt(st.m.c * st.m.c + st.m.d * st.m.d);
+        const px: f32 = @floatCast(st.font_size * scale_y);
+        if (!std.math.isFinite(px) or px < 3.0) continue;
+
+        const decoded = try unescapeXmlText(a, inner);
+        if (decoded.len == 0) {
+            a.free(decoded);
+            continue;
+        }
+        var col = paint.solid(st.fill, ink_rgba, doc, 0);
+        // `paint.solid` returns straight RGBA; apply opacity and premultiply.
+        col[3] = paint.mul8(col[3], paint.byte(255.0 * st.opacity));
+        for (0..3) |k| col[k] = paint.mul8(col[k], col[3]);
+        if (col[3] == 0) {
+            a.free(decoded);
+            continue;
+        }
+        try runs.append(a, .{
+            .text = decoded,
+            .x = @floatCast(pos[0]),
+            .y = @floatCast(pos[1]),
+            .px = px,
+            .bold = st.bold,
+            .anchor = st.anchor,
+            .color = col,
+        });
+    }
+    return runs.toOwnedSlice(a);
+}
+
+test "extractTextRuns parses lockup and shields.io SVG text with transform, anchor and premultiplied opacity" {
+    const a = std.testing.allocator;
+    const lockup =
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 56" width="260" height="56">
+        \\  <text x="118" y="38" font-size="30" font-weight="700" fill="#242A35">Kephal</text>
+        \\</svg>
+    ;
+    const runs1 = try extractTextRuns(a, lockup, 520, 112, .{ 255, 255, 255, 255 }, false);
+    defer freeTextRuns(a, runs1);
+    try std.testing.expectEqual(@as(usize, 1), runs1.len);
+    try std.testing.expectEqualStrings("Kephal", runs1[0].text);
+    try std.testing.expectApproxEqAbs(@as(f32, 236), runs1[0].x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 76), runs1[0].y, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 60), runs1[0].px, 0.5);
+    try std.testing.expect(runs1[0].bold);
+    try std.testing.expectEqual(TextAnchor.start, runs1[0].anchor);
+    try std.testing.expectEqual([4]u8{ 0x24, 0x2A, 0x35, 255 }, runs1[0].color);
+
+    const badge =
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="84" height="20">
+        \\  <g fill="#fff" text-anchor="middle" font-size="110">
+        \\    <text x="265" y="150" fill="#010101" fill-opacity=".3" transform="scale(.1)">License</text>
+        \\    <text x="265" y="140" transform="scale(.1)" fill="#fff">License</text>
+        \\  </g>
+        \\</svg>
+    ;
+    const runs2 = try extractTextRuns(a, badge, 168, 40, .{ 0, 0, 0, 255 }, true);
+    defer freeTextRuns(a, runs2);
+    try std.testing.expectEqual(@as(usize, 2), runs2.len);
+    try std.testing.expectEqualStrings("License", runs2[0].text);
+    try std.testing.expectEqual(TextAnchor.middle, runs2[0].anchor);
+    try std.testing.expectApproxEqAbs(@as(f32, 53), runs2[0].x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 30), runs2[0].y, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 22), runs2[0].px, 0.5);
+    try std.testing.expect(runs2[0].color[3] >= 70 and runs2[0].color[3] <= 80);
+    try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, runs2[1].color);
 }

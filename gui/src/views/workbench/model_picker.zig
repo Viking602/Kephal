@@ -1017,6 +1017,7 @@ fn content(c: *b.C, r: b.R) !void {
         try items.append(c.temp(), .{ .header = .{ .group = g, .count = 0 } });
         const by_provider = b.contains(g.name, query);
         const active_sel = composer.selection(f);
+        var custom_seen: std.StringHashMapUnmanaged(usize) = .empty;
         for (g.rows.items) |row| {
             const key = composer.modelKey(row.choice);
             if (read_only and !b.same(row.choice.runtime, active_sel.runtime)) continue;
@@ -1033,15 +1034,37 @@ fn content(c: *b.C, r: b.R) !void {
             // Deduplicate multi-agent custom provider deployments in list display (keep active agent if matched).
             var deduped = false;
             if (g.custom) {
-                for (items.items[header + 1 ..]) |*existing| {
+                var existing_idx: ?usize = custom_seen.get(row.choice.model);
+                if (existing_idx == null and row.resolved.len > 0) existing_idx = custom_seen.get(row.resolved);
+                if (existing_idx == null) {
+                    for (row.aliases) |alias| {
+                        if (alias.len == 0) continue;
+                        if (custom_seen.get(alias)) |idx| {
+                            existing_idx = idx;
+                            break;
+                        }
+                    }
+                }
+                if (existing_idx) |idx| {
+                    const existing = &items.items[idx];
                     if (existing.* == .model and existing.model.row.sameDeployment(row)) {
                         if (row.matches(active_sel)) existing.model.row = row;
                         deduped = true;
-                        break;
+                        if (row.choice.model.len > 0) try custom_seen.put(c.temp(), row.choice.model, idx);
+                        if (row.resolved.len > 0) try custom_seen.put(c.temp(), row.resolved, idx);
+                        for (row.aliases) |alias| if (alias.len > 0) try custom_seen.put(c.temp(), alias, idx);
                     }
                 }
             }
-            if (!deduped) try items.append(c.temp(), .{ .model = .{ .row = row, .group_name = g.name, .show_provider = show_provider } });
+            if (!deduped) {
+                const idx = items.items.len;
+                try items.append(c.temp(), .{ .model = .{ .row = row, .group_name = g.name, .show_provider = show_provider } });
+                if (g.custom) {
+                    if (row.choice.model.len > 0) try custom_seen.put(c.temp(), row.choice.model, idx);
+                    if (row.resolved.len > 0) try custom_seen.put(c.temp(), row.resolved, idx);
+                    for (row.aliases) |alias| if (alias.len > 0) try custom_seen.put(c.temp(), alias, idx);
+                }
+            }
         }
         const count = items.items.len - header - 1;
         if (count == 0 and (recent or fav or !by_provider)) {

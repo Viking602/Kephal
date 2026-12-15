@@ -45,9 +45,7 @@ const PrefixMatch = struct {
 
 fn matchPrefix(line: []const u8, kind: PrefixKind) ?PrefixMatch {
     var i: usize = 0;
-    if (kind != .colon_num) {
-        while (i < line.len and line[i] == ' ') i += 1;
-    }
+    while (i < line.len and line[i] == ' ') i += 1;
     const digit_start = i;
     while (i < line.len and std.ascii.isDigit(line[i])) i += 1;
     const digit_len = i - digit_start;
@@ -74,12 +72,52 @@ fn matchPrefix(line: []const u8, kind: PrefixKind) ?PrefixMatch {
             null,
         .colon_num => if (std.mem.startsWith(u8, rest, ": "))
             .{ .number = num, .rest = rest[2..] }
+        else if (rest.len == 1 and rest[0] == ':')
+            .{ .number = num, .rest = "" }
         else
             null,
     };
 }
 
-fn detectPrefixKind(raw_lines: []const []const u8) ?PrefixKind {
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isLeadingReadBanner(line: []const u8) bool {
+    const t = std.mem.trim(u8, line, " \t");
+    if (t.len < 15) return false;
+    if (!std.ascii.startsWithIgnoreCase(t, "showing lines ")) return false;
+    var i: usize = "showing lines ".len;
+    const d0 = i;
+    while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+    if (i == d0 or i >= t.len or t[i] != '-') return false;
+    i += 1;
+    const d1 = i;
+    while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+    return i > d1;
+}
+
+fn isTrailingReadFooter(line: []const u8) enum { none, end_of_file, truncated } {
+    const t = std.mem.trim(u8, line, " \t");
+    if (t.len == 0) return .none;
+    if (std.mem.eql(u8, t, "\xe2\x80\xa6") or std.mem.eql(u8, t, "...")) return .truncated;
+    if (std.ascii.startsWithIgnoreCase(t, "(end of file")) return .end_of_file;
+    if (std.ascii.startsWithIgnoreCase(t, "(file has more lines") or
+        std.ascii.startsWithIgnoreCase(t, "(truncated") or
+        std.ascii.startsWithIgnoreCase(t, "[truncated") or
+        std.ascii.startsWithIgnoreCase(t, "... ("))
+    {
+        return .truncated;
+    }
+    return .none;
+}
+
+fn detectPrefixKind(raw_lines: []const []const u8, had_banner: bool) ?PrefixKind {
     var non_empty: usize = 0;
     for (raw_lines) |l| {
         if (l.len > 0) non_empty += 1;
@@ -111,7 +149,7 @@ fn detectPrefixKind(raw_lines: []const []const u8) ?PrefixKind {
         if (!ok or matched == 0) continue;
         // Require stronger evidence for generic punctuation delimiters so real
         // code/JSON/YAML lines are never stripped by mistake.
-        if (kind == .colon_num and (matched < 2 or !all_consecutive)) continue;
+        if (kind == .colon_num and ((!had_banner and matched < 2) or !all_consecutive)) continue;
         if (kind == .pipe_num and matched < 2 and !has_zero_padded) continue;
         return kind;
     }
@@ -145,22 +183,59 @@ pub fn parseLines(a: A, raw_in: []const u8, default_start: usize, truncated_in: 
         try raw_list.append(a, std.mem.trimEnd(u8, line, "\r"));
     }
 
-    // Strip a trailing standalone horizontal-ellipsis marker ("…") emitted by
-    // legacy truncated previews and surface it via the card footer instead.
-    if (raw_list.items.len > 1 and std.mem.eql(u8, std.mem.trim(u8, raw_list.items[raw_list.items.len - 1], " \t"), "…")) {
-        _ = raw_list.pop();
-        truncated = true;
+    // Strip a leading runtime banner (e.g. AGY `Showing lines 5730-5780 of 6528`)
+    // before detecting numbered prefixes so it neither blocks detection nor shifts
+    // gutter line numbers by +1.
+    var start_idx: usize = 0;
+    var had_banner = false;
+    if (raw_list.items.len >= 2 and isLeadingReadBanner(raw_list.items[0])) {
+        if (containsIgnoreCase(raw_list.items[0], "truncat")) truncated = true;
+        start_idx = 1;
+        had_banner = true;
+        if (start_idx + 1 < raw_list.items.len and raw_list.items[start_idx].len == 0 and
+            detectPrefixKind(raw_list.items[start_idx + 1 ..], true) != null)
+        {
+            start_idx += 1;
+        }
     }
 
-    const prefix_kind = detectPrefixKind(raw_list.items);
-    const out = try a.alloc(CodeLine, raw_list.items.len);
+    // Strip trailing runtime truncation / end-of-file markers emitted after code lines.
+    var end_idx: usize = raw_list.items.len;
+    while (end_idx > start_idx + 1) {
+        const tail = raw_list.items[end_idx - 1];
+        if (tail.len == 0 and end_idx - 2 > start_idx and isTrailingReadFooter(raw_list.items[end_idx - 2]) != .none) {
+            end_idx -= 1;
+            continue;
+        }
+        switch (isTrailingReadFooter(tail)) {
+            .none => break,
+            .end_of_file => {
+                if (detectPrefixKind(raw_list.items[start_idx .. end_idx - 1], had_banner) == null) break;
+                end_idx -= 1;
+            },
+            .truncated => {
+                if (!std.mem.eql(u8, std.mem.trim(u8, tail, " \t"), "\xe2\x80\xa6") and
+                    detectPrefixKind(raw_list.items[start_idx .. end_idx - 1], had_banner) == null) break;
+                end_idx -= 1;
+                truncated = true;
+            },
+        }
+    }
+    // Trim blank spacer lines left directly before a stripped runtime footer.
+    while (end_idx < raw_list.items.len and end_idx > start_idx + 1 and raw_list.items[end_idx - 1].len == 0) {
+        end_idx -= 1;
+    }
+
+    const raw_slice = raw_list.items[start_idx..end_idx];
+    const prefix_kind = detectPrefixKind(raw_slice, had_banner);
+    const out = try a.alloc(CodeLine, raw_slice.len);
     const base_start = @max(@as(usize, 1), default_start);
     var last_num: usize = base_start;
     var max_num: usize = base_start;
 
     if (prefix_kind) |kind| {
         var clean_parts: std.ArrayList([]const u8) = .empty;
-        for (raw_list.items, 0..) |l, i| {
+        for (raw_slice, 0..) |l, i| {
             if (matchPrefix(l, kind)) |m| {
                 out[i] = .{ .number = m.number, .text = m.rest };
                 last_num = m.number;
@@ -183,19 +258,179 @@ pub fn parseLines(a: A, raw_in: []const u8, default_start: usize, truncated_in: 
         };
     }
 
-    for (raw_list.items, 0..) |l, i| {
+    for (raw_slice, 0..) |l, i| {
         const n = base_start +| i;
         out[i] = .{ .number = n, .text = l };
         if (n > max_num) max_num = n;
     }
+    const copy_plain = if (start_idx == 0 and end_idx == raw_list.items.len)
+        text
+    else
+        try std.mem.join(a, "\n", raw_slice);
     return .{
         .lines = out,
-        .copy_text = text,
+        .copy_text = copy_plain,
         .first_line = out[0].number,
         .last_line = out[out.len - 1].number,
         .max_line_num = max_num,
         .truncated = truncated,
     };
+}
+
+/// True when `path` points to a raster image extension that should be rendered
+/// as a visual preview rather than a line-numbered source code card.
+pub fn isRasterImagePath(path: []const u8) bool {
+    const clean = stripRangeSuffix(path);
+    const end = std.mem.indexOfAny(u8, clean, "?#") orelse clean.len;
+    const ext = std.fs.path.extension(clean[0..end]);
+    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico" }) |s| {
+        if (std.ascii.eqlIgnoreCase(ext, s)) return true;
+    }
+    return false;
+}
+
+/// True when a `.read` tool step read an image (either a raster image file or
+/// a binary image notice such as AGY's `Showing binary file of type image/...`).
+pub fn isImageRead(path: []const u8, raw_output: []const u8) bool {
+    if (isRasterImagePath(path)) return true;
+    const trimmed = std.mem.trim(u8, raw_output, " \t\r\n");
+    if (std.ascii.startsWithIgnoreCase(trimmed, "showing binary file of type image/")) return true;
+    return false;
+}
+
+fn imageFormatLabel(a: A, path: []const u8) ![]const u8 {
+    const clean = stripRangeSuffix(path);
+    const end = std.mem.indexOfAny(u8, clean, "?#") orelse clean.len;
+    const ext = std.fs.path.extension(clean[0..end]);
+    if (ext.len <= 1 or ext.len > 6) return "";
+    const out = try a.alloc(u8, ext.len - 1);
+    for (ext[1..], out) |ch, *dst| dst.* = std.ascii.toUpper(ch);
+    return out;
+}
+
+/// Paints an inline image preview with click-to-lightbox zoom and folder reveal
+/// for `.read` tool steps that inspected an image file.
+pub fn paintReadImage(
+    f: *b.Frame,
+    key: u64,
+    r: b.R,
+    resolved_path: []const u8,
+    display_name: []const u8,
+    live: bool,
+) !f32 {
+    const c = f.c;
+    const a = c.temp();
+    const img_key = b.keyId(key, "read.img");
+    const tex = if (f.s.images) |*cache| try cache.get(c, resolved_path, .full) else null;
+
+    if (tex) |t| {
+        const ow = @max(@as(f32, 1), b.num(t.original_width));
+        const oh = @max(@as(f32, 1), b.num(t.original_height));
+        const compact = ow <= 260 and oh <= 44;
+        const max_w: f32 = @min(r.w, if (compact) @as(f32, 260) else 480);
+        const max_h: f32 = if (compact) 44 else 320;
+        const scale = @min(@as(f32, 1), @min(max_w / ow, max_h / oh));
+        const img_w = @max(@as(f32, 24), ow * scale);
+        const img_h = @max(@as(f32, 24), oh * scale);
+        const radius: f32 = if (compact) 6 else 10;
+        const img_box = rect(r.x, r.y, img_w, img_h);
+
+        const lb = &f.s.lightbox;
+        if (lb.open and lb.origin_key == img_key) {
+            lb.origin_rect = img_box;
+        } else if (lb.closing_active and lb.closing_origin_key == img_key and lb.closing_origin_rect != null) {
+            lb.closing_origin_rect = img_box;
+        }
+
+        const hit = try c.control(img_key, img_box, true);
+        if (hit.clicked) {
+            const title = b.fallback(display_name, std.fs.path.basename(resolved_path));
+            lb.openImageFrom(resolved_path, title, img_box, radius, img_key, t.size_bytes);
+            lb.setOpenInput(c.focus_visible);
+            c.requestFrame();
+        }
+
+        if (!lb.isOriginHidden(img_key, c.scheduler.reduce_motion)) {
+            const press = try c.tween(b.keyId(img_key, "press"), if (hit.pressed and !c.scheduler.reduce_motion) 1 else 0, 0.14, .easeOut);
+            const box = img_box.inset(.symmetric(img_box.w * 0.02 * press, img_box.h * 0.02 * press));
+            const bg = if (!c.palette.dark and c.palette.preset == .spring_missive)
+                b.ui.theme.withAlpha(c.palette.panel_opaque, 0.92)
+            else
+                c.palette.surface_raised;
+            try c.box(box, radius, bg);
+            try c.scene.image(c.pixels(box), radius * c.scale, t.handle, .{ 0, 0, 1, 1 }, t.handle);
+            const rim = if (hit.hovered or (hit.focused and c.focus_visible)) c.palette.accent else c.palette.border_subtle;
+            try c.border(box, radius, @splat(0), rim, 1);
+            if (hit.hovered and box.w >= 34 and box.h >= 34) {
+                const zoom = rect(box.right() - 34, box.y + 8, 26, 26);
+                try c.box(zoom, 7, b.ui.theme.rgba(15, 23, 42, 0.72));
+                try c.icon(.maximize_2, zoom.inset(.all(6.5)), b.ui.theme.hex(0xffffff));
+            }
+        }
+
+        // Compact footer with natural dimensions + reveal-in-folder action.
+        const footer_h: f32 = 22;
+        const footer_w = @min(r.w, @max(img_box.w, 200));
+        const footer = rect(r.x, img_box.bottom() + 4, footer_w, footer_h);
+        var left_right = footer.right();
+        if (resolved_path.len > 0) {
+            const caption = f.s.tr("Show in folder", "打开目录");
+            const btn_w = 28 + try b.textWidth(c, caption, 11.5, .medium);
+            const icon_only = footer.w < btn_w + 84;
+            const action = rect(footer.right() - (if (icon_only) @as(f32, 22) else btn_w), footer.y, if (icon_only) 22 else btn_w, footer_h);
+            const rev_hit = try c.control(b.keyId(key, "read.reveal"), action, true);
+            if (rev_hit.clicked) try f.emit(.{ .reveal_link = resolved_path });
+            if (rev_hit.hovered or (rev_hit.focused and c.focus_visible)) try c.box(action, 6, c.palette.surface_hover);
+            const ink = if (rev_hit.hovered or rev_hit.focused) c.palette.accent else c.palette.text_muted;
+            try c.icon(.folder_open, rect(action.x + 5, action.y + 5, 12, 12), ink);
+            if (!icon_only) try c.labelWeight(rect(action.x + 21, footer.y, action.w - 23, footer_h), caption, 11.5, .medium, ink, false);
+            if (icon_only and rev_hit.hovered) try b.w.tooltip(c, action, caption);
+            left_right = action.x - 6;
+        }
+        const fmt_tag = try imageFormatLabel(a, b.fallback(display_name, resolved_path));
+        const meta = if (fmt_tag.len > 0)
+            try std.fmt.allocPrint(a, "{d} × {d} · {s}", .{ t.original_width, t.original_height, fmt_tag })
+        else
+            try std.fmt.allocPrint(a, "{d} × {d}", .{ t.original_width, t.original_height });
+        if (left_right > footer.x + 12) {
+            try drawTnumCentered(c, rect(footer.x + 2, footer.y, left_right - footer.x - 2, footer_h), meta, 11.5, .regular, false, c.palette.text_subtle, false);
+        }
+        return img_box.h + 4 + footer_h;
+    }
+
+    // Loading or unavailable fallback chip (never renders a 1-line binary text code block).
+    const loading = live or (f.s.images != null and f.s.images.?.isInFlight(resolved_path, .full));
+    const chip_h: f32 = 34;
+    const chip_w = @min(r.w, 360);
+    const chip = rect(r.x, r.y, chip_w, chip_h);
+    const light_spring = !c.palette.dark and c.palette.preset == .spring_missive;
+    const chip_bg = if (light_spring) b.ui.theme.withAlpha(c.palette.panel_opaque, 0.92) else c.palette.surface;
+    try c.border(chip, 9, chip_bg, c.palette.border_subtle, 1);
+    const icon_r = rect(chip.x + 10, chip.y + (chip_h - 14) / 2, 14, 14);
+    if (display_name.len > 0) try c.fileIcon(display_name, icon_r) else try c.icon(.image, icon_r, c.palette.icon_muted);
+
+    var right = chip.right() - 8;
+    if (!loading and resolved_path.len > 0) {
+        const caption = f.s.tr("Show in folder", "打开目录");
+        const rev_r = rect(right - 22, chip.y + (chip_h - 22) / 2, 22, 22);
+        const rev_hit = try c.control(b.keyId(key, "read.reveal"), rev_r, true);
+        if (rev_hit.clicked) try f.emit(.{ .reveal_link = resolved_path });
+        if (rev_hit.hovered or (rev_hit.focused and c.focus_visible)) try c.box(rev_r, 6, c.palette.surface_hover);
+        try c.icon(.folder_open, rect(rev_r.x + 5, rev_r.y + 5, 12, 12), if (rev_hit.hovered) c.palette.accent else c.palette.icon_muted);
+        if (rev_hit.hovered) try b.w.tooltip(c, rev_r, caption);
+        right = rev_r.x - 6;
+    }
+    const label_x = icon_r.right() + 8;
+    const status_msg = if (loading)
+        f.s.tr("Loading image…", "正在加载图片…")
+    else if (display_name.len > 0)
+        try std.fmt.allocPrint(a, "{s} · {s}", .{ display_name, f.s.tr("Image unavailable", "无法加载图片") })
+    else
+        f.s.tr("Image unavailable", "无法加载图片");
+    if (right > label_x + 8) {
+        try c.label(rect(label_x, chip.y, right - label_x, chip_h), status_msg, 12, c.palette.text_muted, false);
+    }
+    return chip_h;
 }
 
 /// Strips a trailing ` L2910-L2974` or ` L2910` range suffix from a display target.
