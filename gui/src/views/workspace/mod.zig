@@ -495,14 +495,12 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
     c.layer.wheel = launcher_menu_id;
     defer c.layer.wheel = wheel;
     try c.region(launcher_menu_id, r, false, .default);
-    for (c.events.items) |e| if (e.target == launcher_menu_id and e.input == .scroll) {
-        s.launcher_scroll += e.input.scroll.dy;
-    };
     var description = try c.text.layoutLines(c.temp(), tr(s.language, "Work alongside your main thread — inspect files, review PRs, track issues, or preview pages.", "浏览文件、审查 PR、跟踪议题或预览网页。"), .{ .px = 12.5 * c.scale }, @max(1, (width - 12) * c.scale), .word, false);
     defer description.deinit();
     description.line_height = 18.75 * c.scale;
-    s.launcher_scroll = std.math.clamp(s.launcher_scroll, 0, @max(0, (76 - 42) + 76 + 18.75 * ui.scene.number(description.lines.items.len) + entries.len * 54 + 36 - r.h));
-    var y = r.y + (76 - 42) - s.launcher_scroll;
+    const launcher_max = @max(0, (76 - 42) + 76 + 18.75 * ui.scene.number(description.lines.items.len) + entries.len * 54 + 36 - r.h);
+    const lres = try c.smoothScroll(launcher_menu_id, &s.launcher_scroll, launcher_max, .{});
+    var y = r.y + (76 - 42) - lres.snapped;
     try c.labelWeight(w.rect(x + 6, y, width - 12, 16), tr(s.language, "Right panel", "右侧面板"), 11.5, w.numericWeight(540), c.palette.text_subtle, false);
     var heading = try c.text.layoutLines(c.temp(), tr(s.language, "Add panel", "添加面板"), .{ .px = 21 * c.scale, .weight = w.numericWeight(650) }, (width - 12) * c.scale, .none, true);
     defer heading.deinit();
@@ -624,9 +622,6 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
     try c.region(tabs_id, track, false, .default);
     try c.scene.pushClip(c.pixels(track), 0);
     defer c.scene.popClip() catch unreachable;
-    for (c.events.items) |e| if (e.target == tabs_id and e.input == .scroll) {
-        s.dock_scroll = @max(0, s.dock_scroll + e.input.scroll.dy);
-    };
     var pos: f32 = 0;
     var close: ?usize = null;
     const previous = s.last_active;
@@ -652,7 +647,7 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
     }
     s.dock_bounds = track.intersect(c.layer.clip);
     s.dock_max_scroll = @max(0, pos - 4 - track.w);
-    s.dock_scroll = std.math.clamp(s.dock_scroll, 0, s.dock_max_scroll);
+    _ = try c.smoothScroll(tabs_id, &s.dock_scroll, s.dock_max_scroll, .{});
     pos = 0;
     const track_first = c.scene.items.items.len;
     for (s.panels.items, measured_tabs, 0..) |key, layout, index| {
@@ -912,16 +907,9 @@ fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
     }
     try c.region(scroll_id, body, false, .default);
     const inner = body.inset(.symmetric(12, 10));
-    var scroll_delta: f32 = 0;
-    for (c.events.items) |ev| if (ev.target == scroll_id and ev.input == .scroll) {
-        scroll_delta += ev.input.scroll.dy;
-    };
-    if (state.runs_content_h > 0) {
-        state.runs_scroll = std.math.clamp(state.runs_scroll + scroll_delta, 0, @max(0, state.runs_content_h - inner.h));
-    } else {
-        state.runs_scroll = @max(0, state.runs_scroll + scroll_delta);
-    }
-    const painted_scroll = state.runs_scroll;
+    const max_opt: ?f32 = if (state.runs_content_h > 0) @max(0, state.runs_content_h - inner.h) else null;
+    const rres = try c.smoothScroll(scroll_id, &state.runs_scroll, max_opt, .{});
+    const painted_scroll = rres.snapped;
     try c.scene.pushClip(c.pixels(body), 0);
     defer c.scene.popClip() catch unreachable;
     const first_item = c.scene.items.items.len;
@@ -1068,16 +1056,9 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
     }
     try c.region(scroll_id, body, false, .default);
     const inner = body.inset(.all(12));
-    var scroll_delta: f32 = 0;
-    for (c.events.items) |ev| if (ev.target == scroll_id and ev.input == .scroll) {
-        scroll_delta += ev.input.scroll.dy;
-    };
-    if (state.handoffs_content_h > 0) {
-        state.handoffs_scroll = std.math.clamp(state.handoffs_scroll + scroll_delta, 0, @max(0, state.handoffs_content_h - inner.h));
-    } else {
-        state.handoffs_scroll = @max(0, state.handoffs_scroll + scroll_delta);
-    }
-    const painted_scroll = state.handoffs_scroll;
+    const max_opt: ?f32 = if (state.handoffs_content_h > 0) @max(0, state.handoffs_content_h - inner.h) else null;
+    const hres = try c.smoothScroll(scroll_id, &state.handoffs_scroll, max_opt, .{});
+    const painted_scroll = hres.snapped;
     try c.scene.pushClip(c.pixels(body), 0);
     defer c.scene.popClip() catch unreachable;
     const first_item = c.scene.items.items.len;

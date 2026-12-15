@@ -89,6 +89,7 @@ pub const Cache = struct {
     threads: Io.Threaded,
     group: Io.Group = .init,
     entries: [128]Entry = @splat(.{}),
+    upload_version: u64 = 0,
     renderer: *ui.vk_renderer.Renderer,
     pub fn create(a: std.mem.Allocator, r: *ui.vk_renderer.Renderer) !*Cache {
         const self = try a.create(Cache);
@@ -126,6 +127,7 @@ pub const Cache = struct {
                     if (r.cb == null) try r.begin();
                     const handle = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
                     e.photo = .{ .texture = handle, .width = img.width, .height = img.height };
+                    self.upload_version +%= 1;
                     img.deinit(allocator);
                     e.bitmap = null;
                 }

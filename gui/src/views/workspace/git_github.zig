@@ -654,6 +654,8 @@ pub const State = struct {
     preview_menu: bool = false,
     commit_list: List,
     hub_list: List,
+    painted_commit_scroll: ?f64 = null,
+    painted_hub_scroll: ?f64 = null,
     detail_offset: f32 = 0,
     drafts: std.AutoHashMapUnmanaged(ItemKey, Editor) = .empty,
     thread_replies: std.StringHashMapUnmanaged(Editor) = .empty,
@@ -1406,15 +1408,12 @@ fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
     try c.region(wheel, list_r, false, .default);
     var counts = [_]usize{ 0, 0 };
     for (branches) |branch| counts[@intFromBool(branch.remote)] += 1;
-    for (c.events.items) |e| if (e.target == wheel and e.input == .scroll) {
-        s.branch_sidebar_scroll += e.input.scroll.dy;
-    };
     var content: f32 = 120;
     for (counts, 0..) |count, i| if (!s.branch_collapsed[i]) {
         content += num(count) * 27;
     };
-    s.branch_sidebar_scroll = std.math.clamp(s.branch_sidebar_scroll, 0, @max(0, content - list_r.h));
-    var y = list_r.y - s.branch_sidebar_scroll;
+    const bres = try c.smoothScroll(wheel, &s.branch_sidebar_scroll, @max(0, content - list_r.h), .{});
+    var y = list_r.y - bres.snapped;
 
     // 1. All branches row
     {
@@ -1813,13 +1812,10 @@ fn paintCommitDetailsPane(c: *C, panel: Rect, s: *State, commits: []const protoc
     try c.scene.pushClip(c.pixels(list_r), 0);
     defer c.scene.popClip() catch unreachable;
     try c.region(fwheel, list_r, false, .default);
-    for (c.events.items) |ev| if (ev.target == fwheel and ev.input == .scroll) {
-        s.details_files_scroll += ev.input.scroll.dy;
-    };
     const total_h = num(files.len) * 28;
-    s.details_files_scroll = std.math.clamp(s.details_files_scroll, 0, @max(0, total_h - list_r.h));
+    const fres = try c.smoothScroll(fwheel, &s.details_files_scroll, @max(0, total_h - list_r.h), .{});
 
-    var fy = list_r.y - s.details_files_scroll;
+    var fy = list_r.y - fres.snapped;
     for (files, 0..) |cf, fi| {
         const frow = rect(list_r.x, fy, list_r.w, 28);
         fy += 28;
@@ -2037,7 +2033,64 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const bottom_h = if (bottom_details) try LogSplit.bottom.size(c, &s.layout.Bottom, @floor(usable_h * 0.5), @min(104, usable_h * 0.5), usable_h - min_list) else 0;
     const height = usable_h - bottom_h;
     const list_h = @max(0, height - load_more_h);
-    try w.virtualListView(c, ids.log, rect(body.x, body.y + hdr_h, body.w, list_h), &s.commit_list, commits.len, commitRow);
+    const list_rect = rect(body.x, body.y + hdr_h, body.w, list_h);
+    var incoming_commit_scroll = false;
+    for (c.events.items) |ev| {
+        if (ev.target == ids.log and ev.input == .scroll) {
+            incoming_commit_scroll = true;
+            break;
+        }
+    }
+    const suppress_commit_hover = c.pressed == null and !c.selection.state.dragging and (s.commit_list.isActivelyScrolling() or incoming_commit_scroll);
+    const saved_commit_hover = c.hovered;
+    if (suppress_commit_hover) c.hovered = null;
+    const commit_first = c.scene.items.items.len;
+    const commit_regions_before = c.layout.regions.items.len;
+    var commit_rows_end: usize = commit_first;
+    var commit_paint_rect = list_rect;
+    {
+        defer if (suppress_commit_hover) {
+            c.hovered = saved_commit_hover;
+        };
+        try w.virtualListViewWithOptions(c, ids.log, list_rect, &s.commit_list, commits.len, commitRow, .{
+            .out_rows_end = &commit_rows_end,
+            .out_paint_rect = &commit_paint_rect,
+        });
+    }
+    const commit_scroll_changed = s.painted_commit_scroll != null and s.painted_commit_scroll.? != s.commit_list.scroll_y;
+    const commit_scrolling = s.commit_list.isActivelyScrolling();
+    if ((commit_scroll_changed or commit_scrolling) and commit_rows_end > commit_first and !c.scroll_edge_fade) {
+        const eff_hovered: ?u64 = if (suppress_commit_hover) null else c.hovered;
+        var row_hovered: u64 = 0;
+        var row_pressed: u64 = 0;
+        var row_focused: u64 = 0;
+        for (c.layout.regions.items[commit_regions_before..]) |reg| {
+            if (reg.id == ids.log) continue;
+            if (eff_hovered != null and reg.id == eff_hovered.?) row_hovered = reg.id;
+            if (c.pressed != null and reg.id == c.pressed.?) row_pressed = reg.id;
+            if (c.layout.focused != null and reg.id == c.layout.focused.?) row_focused = reg.id;
+        }
+        var kh = std.hash.Wyhash.init(0x67697463);
+        const total_h = s.commit_list.totalHeight();
+        kh.update(std.mem.asBytes(&s.graph_src_ptr));
+        kh.update(std.mem.asBytes(&s.graph_src_len));
+        kh.update(std.mem.asBytes(&s.graph_first_hash));
+        kh.update(std.mem.asBytes(&s.selected_commit));
+        kh.update(std.mem.asBytes(&total_h));
+        kh.update(std.mem.asBytes(&s.language));
+        kh.update(std.mem.asBytes(&list_rect.w));
+        kh.update(std.mem.asBytes(&c.scale));
+        kh.update(std.mem.asBytes(&c.palette.dark));
+        kh.update(std.mem.asBytes(&c.palette.preset));
+        kh.update(std.mem.asBytes(&c.palette.glass_level));
+        kh.update(std.mem.asBytes(&row_hovered));
+        kh.update(std.mem.asBytes(&row_pressed));
+        kh.update(std.mem.asBytes(&row_focused));
+        const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+        const scroll_px: i32 = @intFromFloat(@round(s.commit_list.scroll_y * scale_f64));
+        c.attachScrollBlit(commit_first, commit_rows_end, commit_paint_rect, scroll_px, kh.final(), false);
+    }
+    s.painted_commit_scroll = s.commit_list.scroll_y;
 
     if (s.log.has_more and height >= load_more_h) {
         const more_r = rect(body.x + 10, body.y + hdr_h + list_h + 2, @max(0, body.w - 20), 26);
@@ -2602,11 +2655,8 @@ fn detailViewport(c: *C, area: Rect, s: *State, item: Item, pr: ?protocol.GitHub
         c.layer.clip = prev_clip;
     }
     try c.region(ids.detail_scroll, area, false, .default);
-    var delta: f32 = 0;
-    for (c.events.items) |ev| {
-        if (ev.target == ids.detail_scroll and ev.input == .scroll) delta += ev.input.scroll.dy;
-    }
-    if (s.detail_height > 0) s.detail_offset = std.math.clamp(s.detail_offset + delta, 0, @max(0, s.detail_height - area.h));
+    const max_opt: ?f32 = if (s.detail_height > 0) @max(0, s.detail_height - area.h) else 0;
+    _ = try c.smoothScroll(ids.detail_scroll, &s.detail_offset, max_opt, .{});
     try c.scene.pushClip(c.pixels(area), 0);
     defer c.scene.popClip() catch unreachable;
     const parent = s.parent_issue != null;
@@ -3157,5 +3207,72 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
     var data = Rows{ .state = s, .sink = sink };
     c.user_data = &data;
     defer c.user_data = prev;
-    try w.virtualListView(c, ids.items, body, &s.hub_list, s.filtered_indices.items.len, hubRow);
+    var incoming_hub_scroll = false;
+    for (c.events.items) |ev| {
+        if (ev.target == ids.items and ev.input == .scroll) {
+            incoming_hub_scroll = true;
+            break;
+        }
+    }
+    const suppress_hub_hover = c.pressed == null and !c.selection.state.dragging and (s.hub_list.isActivelyScrolling() or incoming_hub_scroll);
+    const saved_hub_hover = c.hovered;
+    if (suppress_hub_hover) c.hovered = null;
+    const hub_first = c.scene.items.items.len;
+    const hub_regions_before = c.layout.regions.items.len;
+    var hub_rows_end: usize = hub_first;
+    var hub_paint_rect = body;
+    {
+        defer if (suppress_hub_hover) {
+            c.hovered = saved_hub_hover;
+        };
+        try w.virtualListViewWithOptions(c, ids.items, body, &s.hub_list, s.filtered_indices.items.len, hubRow, .{
+            .out_rows_end = &hub_rows_end,
+            .out_paint_rect = &hub_paint_rect,
+        });
+    }
+    const hub_scroll_changed = s.painted_hub_scroll != null and s.painted_hub_scroll.? != s.hub_list.scroll_y;
+    const hub_scrolling = s.hub_list.isActivelyScrolling();
+    if ((hub_scroll_changed or hub_scrolling) and hub_rows_end > hub_first and !c.scroll_edge_fade) {
+        const eff_hovered: ?u64 = if (suppress_hub_hover) null else c.hovered;
+        var row_hovered: u64 = 0;
+        var row_pressed: u64 = 0;
+        var row_focused: u64 = 0;
+        for (c.layout.regions.items[hub_regions_before..]) |reg| {
+            if (reg.id == ids.items) continue;
+            if (eff_hovered != null and reg.id == eff_hovered.?) row_hovered = reg.id;
+            if (c.pressed != null and reg.id == c.pressed.?) row_pressed = reg.id;
+            if (c.layout.focused != null and reg.id == c.layout.focused.?) row_focused = reg.id;
+        }
+        var kh = std.hash.Wyhash.init(0x67697468);
+        const items_ptr: usize = @intFromPtr(all_items.ptr);
+        const items_len: usize = all_items.len;
+        const filt_len: usize = s.filtered_indices.items.len;
+        const total_h = s.hub_list.totalHeight();
+        const avatar_ver: u64 = if (s.avatar_cache) |cache| cache.upload_version else 0;
+        const avatars_ptr: usize = @intFromPtr(s.avatars.ptr);
+        const avatars_len: usize = s.avatars.len;
+        kh.update(std.mem.asBytes(&s.hub_tab));
+        kh.update(std.mem.asBytes(&s.hub_state));
+        kh.update(std.mem.asBytes(&s.selected_item));
+        kh.update(std.mem.asBytes(&items_ptr));
+        kh.update(std.mem.asBytes(&items_len));
+        kh.update(std.mem.asBytes(&filt_len));
+        kh.update(std.mem.asBytes(&total_h));
+        kh.update(std.mem.asBytes(&avatar_ver));
+        kh.update(std.mem.asBytes(&avatars_ptr));
+        kh.update(std.mem.asBytes(&avatars_len));
+        kh.update(std.mem.asBytes(&s.language));
+        kh.update(std.mem.asBytes(&body.w));
+        kh.update(std.mem.asBytes(&c.scale));
+        kh.update(std.mem.asBytes(&c.palette.dark));
+        kh.update(std.mem.asBytes(&c.palette.preset));
+        kh.update(std.mem.asBytes(&c.palette.glass_level));
+        kh.update(std.mem.asBytes(&row_hovered));
+        kh.update(std.mem.asBytes(&row_pressed));
+        kh.update(std.mem.asBytes(&row_focused));
+        const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+        const scroll_px: i32 = @intFromFloat(@round(s.hub_list.scroll_y * scale_f64));
+        c.attachScrollBlit(hub_first, hub_rows_end, hub_paint_rect, scroll_px, kh.final(), false);
+    }
+    s.painted_hub_scroll = s.hub_list.scroll_y;
 }

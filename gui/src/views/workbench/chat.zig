@@ -580,6 +580,9 @@ pub const State = struct {
     arrival_times: std.AutoHashMapUnmanaged(u64, f64) = .empty,
     tool_arrivals: std.array_hash_map.Auto(u64, ToolArrival) = .empty,
     disclosure_heights: std.AutoHashMapUnmanaged(u64, f32) = .empty,
+    reasoning_heights: std.AutoHashMapUnmanaged(u64, struct { height: f32, layout_sig: u64, src_len: usize, width_q: i32 }) = .empty,
+    read_cards: read_card.Cache = .{},
+    content_version: u64 = 0,
     turn_folds: std.AutoHashMapUnmanaged(u64, TurnFold) = .empty,
     fn turnFoldProgress(s: *const State, key: u64, want_open: bool) f32 {
         if (s.turn_folds.get(key)) |tf| return std.math.clamp(@as(f32, @floatCast(tf.tween.value)), 0, 1);
@@ -676,6 +679,8 @@ pub const State = struct {
         s.arrival_times.deinit(a);
         s.tool_arrivals.deinit(a);
         s.disclosure_heights.deinit(a);
+        s.reasoning_heights.deinit(a);
+        s.read_cards.deinit(a);
         s.turn_folds.deinit(a);
     }
 };
@@ -1115,17 +1120,7 @@ fn planRunCancelled(f: *const b.Frame, plan_index: usize) bool {
         if (b.same(later.Kind, "result") and isCancelledState(later.Status)) return true;
     }
     if (e.RunID.len == 0 and f.run == null and f.thread.ID.len > 0 and f.s.timeline.latest_plan == plan_index) {
-        var latest: ?b.p.Run = null;
-        var latest_ts: []const u8 = "";
-        for (f.snap.Runs orelse &.{}) |run| {
-            if (!b.same(run.ThreadID, f.thread.ID)) continue;
-            const ts = b.fallback(run.FinishedAt, b.fallback(run.StartedAt, run.CreatedAt));
-            if (latest == null or (ts.len > 0 and (latest_ts.len == 0 or std.mem.order(u8, ts, latest_ts) == .gt))) {
-                latest = run;
-                latest_ts = ts;
-            }
-        }
-        if (latest) |run| return isCancelledState(run.State);
+        if (b.latestThreadRun(f.snap.Runs orelse &.{}, f.thread.ID)) |run| return isCancelledState(run.State);
     }
     return false;
 }
@@ -1462,8 +1457,12 @@ fn segments(f: *b.Frame) !usize {
         if (active) s.latest = i;
         _ = scratch.reset(.retain_capacity);
         const tool_meta = if (isFoldableWorkRow(e)) try cachedToolMeta(f, scratch.allocator(), e, active) else null;
-        const kind: Kind = if (b.same(e.Kind, "plan") or (tool_meta != null and tool_meta.?.is_plan_update)) .plan else if (tool_meta != null) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
-        if (kind == .plan and try plans.parsePlan(scratch.allocator(), planEntry(e)) != null) s.latest_plan = i;
+        const parsed_plan = if (b.same(e.Kind, "plan") or (tool_meta != null and tool_meta.?.is_plan_update))
+            try plans.parsePlan(scratch.allocator(), planEntry(e))
+        else
+            null;
+        const kind: Kind = if (b.same(e.Kind, "plan") or parsed_plan != null) .plan else if (tool_meta != null) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
+        if (kind == .plan and parsed_plan != null) s.latest_plan = i;
         const merge = (kind == .tools or kind == .reasoning) and raw.items.len > group_start and raw.items[raw.items.len - 1].kind == kind;
         if (!merge) {
             const continued = run_id.len == 0 and raw.items.len > group_start and b.same(entries[raw.items[raw.items.len - 1].start].Kind, "assistant");
@@ -1558,6 +1557,7 @@ fn toggle(set: *Set, f: *b.Frame, key: u64) !void {
         try set.put(f.s.allocator, key, {});
         f.s.timeline.list.following_bottom = false;
     }
+    f.s.timeline.content_version +%= 1;
     f.c.requestFrame();
 }
 
@@ -1578,7 +1578,8 @@ pub fn stepOpen(f: *b.Frame, g: Segment) bool {
 fn chooseStep(f: *b.Frame, g: Segment) !void {
     const open = !stepOpen(f, g);
     try f.s.timeline.step_choice.put(f.s.allocator, g.key, open);
-    try startTurnFold(f, g.key, open);
+    f.s.timeline.content_version +%= 1;
+    try beginFold(f, g.key, open, .header);
     if (open) f.s.timeline.list.following_bottom = false;
     f.c.requestFrame();
 }
@@ -2295,6 +2296,7 @@ fn toggleInspection(f: *b.Frame, key: u64) !void {
     const tw = slot.value_ptr;
     const open = tw.to == 0;
     tw.retargetProportional(if (open) 1 else 0, if (open) 0.24 else 0.19, 0.05, if (open) .disclosureOpen else .easeInOutCubic);
+    s.content_version +%= 1;
     if (open and f.c.layer.wheel != b.id("subagent.drawer.scroll")) s.list.following_bottom = false;
     f.c.requestFrame();
 }
@@ -2667,9 +2669,10 @@ fn childDisclosure(f: *b.Frame, key: u64, initial: bool, clicked: bool) !struct 
     if (clicked) {
         open = !open;
         try choices.put(f.s.allocator, key, open);
+        f.s.timeline.content_version +%= 1;
         f.c.requestFrame();
     }
-    const progress = try f.c.tween(b.keyId(key, "child.fold"), if (open) 1 else 0, if (open) 0.24 else 0.19, if (open) .disclosureOpen else .easeInOutCubic);
+    const progress = try f.c.tweenInteractive(b.keyId(key, "child.fold"), if (open) 1 else 0, if (open) 0.24 else 0.19, if (open) .disclosureOpen else .easeInOutCubic);
     return .{ .open = open, .progress = progress };
 }
 
@@ -2697,9 +2700,10 @@ pub fn agentCard(f: *b.Frame, key: u64, r: b.R, source: AgentSource, header: age
     const hit = try c.control(key, head, true);
     if (hit.clicked) {
         open.* = !open.*;
+        f.s.timeline.content_version +%= 1;
         c.requestFrame();
     }
-    const p = try c.tween(b.keyId(key, "expand"), if (open.*) 1 else 0, if (open.*) 0.24 else 0.19, if (open.*) .disclosureOpen else .easeInOutCubic);
+    const p = try c.tweenInteractive(b.keyId(key, "expand"), if (open.*) 1 else 0, if (open.*) 0.24 else 0.19, if (open.*) .disclosureOpen else .easeInOutCubic);
     if (hit.hovered or (hit.focused and c.focus_visible)) try c.box(head, 7, c.palette.surface_hover);
     try agentHeading(f, key, head, header, p);
     if (p <= 0) return head.h;
@@ -3206,10 +3210,30 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     const first_body_item = c.scene.items.items.len;
     const first_body_clip = c.scene.clips.items.len;
     var height: f32 = 0;
+    const body_wq: i32 = @intFromFloat(@round(body.w * 4));
+    const settled_reason = !g.live and !s.streams.contains(g.key);
     const wrap_height = ReplyWrap.clipHeight(s, g.key, c.scale);
     if (!open or progress < 1 or wrap_height != null) {
         height = wrap_height orelse blk: {
-            const full_h = try render.paintProse(f, g.key, doc, body, false, &s.markdown, font, ink, opts);
+            const full_h = cached_h: {
+                if (settled_reason) {
+                    if (s.reasoning_heights.get(g.key)) |rh| {
+                        if (rh.layout_sig == s.layout_sig and rh.src_len == doc.source.len and rh.width_q == body_wq) {
+                            break :cached_h rh.height;
+                        }
+                    }
+                }
+                const measured = try render.paintProse(f, g.key, doc, body, false, &s.markdown, font, ink, opts);
+                if (settled_reason) {
+                    try s.reasoning_heights.put(f.s.allocator, g.key, .{
+                        .height = measured,
+                        .layout_sig = s.layout_sig,
+                        .src_len = doc.source.len,
+                        .width_q = body_wq,
+                    });
+                }
+                break :cached_h measured;
+            };
             try s.disclosure_heights.put(f.s.allocator, g.key, full_h);
             break :blk s.reasoningHeight(g.key, full_h, progress);
         };
@@ -3229,6 +3253,14 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
     } else {
         height = try render.paintProse(f, g.key, doc, body, true, &s.markdown, font, ink, opts);
         try s.disclosure_heights.put(f.s.allocator, g.key, height);
+        if (settled_reason) {
+            try s.reasoning_heights.put(f.s.allocator, g.key, .{
+                .height = height,
+                .layout_sig = s.layout_sig,
+                .src_len = doc.source.len,
+                .width_q = body_wq,
+            });
+        }
     }
     if (s.arrival_times.get(g.key)) |at| {
         const age = c.now - at;
@@ -4188,12 +4220,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
 
 fn failedRunFor(f: *const b.Frame) ?b.p.Run {
     if (f.run != null or f.thread.ID.len == 0) return null;
-    var latest: ?b.p.Run = null;
-    for (f.snap.Runs orelse &.{}) |run| {
-        if (!b.same(run.ThreadID, f.thread.ID)) continue;
-        latest = run;
-    }
-    if (latest) |run| {
+    if (b.latestThreadRun(f.snap.Runs orelse &.{}, f.thread.ID)) |run| {
         if (b.same(run.State, "failed") or b.same(run.State, "interrupted") or b.contains(run.State, "cancel")) return run;
     }
     return null;
@@ -4983,16 +5010,50 @@ fn starterCards(f: *b.Frame, area: b.R, existing: bool, draw: bool) !f32 {
 }
 
 fn welcomeNewSession(f: *b.Frame, pane: b.R) !void {
-    const dock = b.composer.bounds(f, pane);
+    const c = f.c;
+    const dock = b.composer.restBounds(f, pane);
     const cx = dock.x + dock.w / 2;
     const col_w = dock.w;
     const hero_top = b.composer.newSessionHeroTopHeight(f);
     const start_y = @max(pane.y + 8, dock.y - hero_top);
+
+    const hero_first_item = c.scene.items.items.len;
+    const hero_first_clip = c.scene.clips.items.len;
     _ = try paintHeroHeader(f, pane, cx, col_w, start_y);
+    if (f.s.compose.dock_transition) |tr| if (tr.to_new_session) {
+        const age = c.now - tr.start;
+        if (tr.project_only) {
+            const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(age / 0.22, 0.0, 1.0)));
+            c.scene.applyPoseAndOpacity(hero_first_item, hero_first_clip, 0, (1 - u) * 10.0 * c.scale, 1, 1, 0, 0, 0.15 + 0.85 * u);
+        } else {
+            const hu: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp(age / 0.26, 0.0, 1.0)));
+            const sc: f32 = 0.965 + 0.035 * hu;
+            c.scene.applyPoseAndOpacity(
+                hero_first_item,
+                hero_first_clip,
+                0,
+                (1 - hu) * 18.0 * c.scale,
+                sc,
+                sc,
+                cx * c.scale,
+                (start_y + hero_top * 0.45) * c.scale,
+                hu,
+            );
+        }
+    };
 
     // 3 starter cards directly below the composer card + below-card workspace/branch strip.
     const starter_y = dock.bottom() + 8 + 24 + 18;
-    if (installerHeight(f) == 0 and nebulaPalette(f.c.palette)) _ = try starterCards(f, rect(cx - col_w / 2, starter_y, col_w, 0), false, true);
+    if (installerHeight(f) == 0 and nebulaPalette(f.c.palette)) {
+        const cards_first_item = c.scene.items.items.len;
+        const cards_first_clip = c.scene.clips.items.len;
+        _ = try starterCards(f, rect(cx - col_w / 2, starter_y, col_w, 0), false, true);
+        if (f.s.compose.dock_transition) |tr| if (tr.to_new_session and !tr.project_only) {
+            const age = c.now - tr.start;
+            const cu: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp((age - 0.055) / 0.245, 0.0, 1.0)));
+            c.scene.applyPoseAndOpacity(cards_first_item, cards_first_clip, 0, (1 - cu) * 20.0 * c.scale, 1, 1, 0, 0, cu);
+        };
+    }
 }
 
 const WelcomeTag = struct {
@@ -5149,6 +5210,9 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.arrival_times.clearRetainingCapacity();
         s.tool_arrivals.clearRetainingCapacity();
         s.disclosure_heights.clearRetainingCapacity();
+        s.reasoning_heights.clearRetainingCapacity();
+        s.read_cards.clear();
+        s.content_version +%= 1;
         s.turn_folds.clearRetainingCapacity();
         s.live_turn_key = null;
         s.layout_sig = 0;
@@ -5511,8 +5575,28 @@ fn measureSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: u
             const pacer_shown: usize = if (g.live or s.streams.contains(g.key)) (try paced(f, g, src)).shown else src.len;
             const doc = try document(f, g.key, src[0..pacer_shown]);
             const body_w = @max(1, width - 32.75);
+            const body_wq: i32 = @intFromFloat(@round(body_w * 4));
             const font = @max(12, f.s.chat_font_size - 1.5);
-            const prose_h = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
+            const settled_reason = !g.live and !s.streams.contains(g.key);
+            const prose_h = cached_h: {
+                if (settled_reason) {
+                    if (s.reasoning_heights.get(g.key)) |rh| {
+                        if (rh.layout_sig == s.layout_sig and rh.src_len == doc.source.len and rh.width_q == body_wq) {
+                            break :cached_h rh.height;
+                        }
+                    }
+                }
+                const measured = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
+                if (settled_reason) {
+                    try s.reasoning_heights.put(f.s.allocator, g.key, .{
+                        .height = measured,
+                        .layout_sig = s.layout_sig,
+                        .src_len = doc.source.len,
+                        .width_q = body_wq,
+                    });
+                }
+                break :cached_h measured;
+            };
             try s.disclosure_heights.put(f.s.allocator, g.key, prose_h);
             h = 24 + 2 * progress + s.reasoningHeight(g.key, prose_h, progress);
         }
@@ -5556,6 +5640,7 @@ fn premeasureAroundViewport(f: *b.Frame, width: f32, viewport_h: f32, top_pad: f
     if (s.layout_sig != sig) {
         s.layout_sig = sig;
         s.row_heights.clearRetainingCapacity();
+        s.reasoning_heights.clearRetainingCapacity();
         s.measured_tail = @splat(null);
         s.reply_wrap = null;
     }
@@ -5712,8 +5797,28 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 } else if (shows_body) {
                     const doc = try document(f, g.key, src[0..pacer_shown]);
                     const body_w = @max(1, width - 32.75);
+                    const body_wq: i32 = @intFromFloat(@round(body_w * 4));
                     const font = @max(12, f.s.chat_font_size - 1.5);
-                    const prose_h = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
+                    const settled_reason = !g.live and !s.streams.contains(g.key);
+                    const prose_h = cached_h: {
+                        if (settled_reason) {
+                            if (s.reasoning_heights.get(g.key)) |rh| {
+                                if (rh.layout_sig == s.layout_sig and rh.src_len == doc.source.len and rh.width_q == body_wq) {
+                                    break :cached_h rh.height;
+                                }
+                            }
+                        }
+                        const measured = try render.paintProse(f, g.key, doc, rect(0, 0, body_w, 0), false, &s.markdown, font, c.palette.text_muted, .{ .line_height = 1.58 });
+                        if (settled_reason) {
+                            try s.reasoning_heights.put(f.s.allocator, g.key, .{
+                                .height = measured,
+                                .layout_sig = s.layout_sig,
+                                .src_len = doc.source.len,
+                                .width_q = body_wq,
+                            });
+                        }
+                        break :cached_h measured;
+                    };
                     if (wrap) {
                         ReplyWrap.measure(s, stamp, prose_h, 26);
                         h = s.reply_wrap.?.advance(f);
@@ -5936,8 +6041,13 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         // Without glass there is no later lens boundary to return to at rest.
         const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
         const actively_scrolling = s.list.isActivelyScrolling() or s.navigator.scroll != null;
-        if (s.history_moving or p.glass_level <= 0.005 or scroll_changed or actively_scrolling)
-            c.scene.scroll_base = list_first_item;
+        // Keep the stationary chrome (FireFly plaid, radial washes, sidebar, header) frozen
+        // behind the chat list across all disclosures, folds, inspections, hovers, and scrolls.
+        // When Sidebar already claimed `scroll_blit` and Chat is stationary, preserve Sidebar's `scroll_base`.
+        if (c.scene.scroll_blit == null or scroll_changed or actively_scrolling) {
+            if (rows_end > list_first_item or s.history_moving or p.glass_level <= 0.005 or scroll_changed or actively_scrolling)
+                c.scene.scroll_base = list_first_item;
+        }
         if ((scroll_changed or actively_scrolling) and
             c.scene.scroll_base == list_first_item and
             rows_end > list_first_item and
@@ -5988,12 +6098,14 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 h.update(std.mem.asBytes(&c.scale));
                 h.update(std.mem.asBytes(&p.dark));
                 h.update(std.mem.asBytes(&p.preset));
+                h.update(std.mem.asBytes(&p.glass_level));
+                h.update(std.mem.asBytes(&s.content_version));
                 h.update(std.mem.asBytes(&row_hovered));
                 h.update(std.mem.asBytes(&row_pressed));
                 h.update(std.mem.asBytes(&row_focused));
                 const sel_active = c.selection.state.dragging or c.selection.state.hasSelection();
                 h.update(std.mem.asBytes(&sel_active));
-                const exp_n = s.expanded.count() +% s.inspected.count() *% 31 +% s.plan_expanded.count() *% 131 +% s.changes_expanded.count() *% 257;
+                const exp_n = s.expanded.count() +% s.step_choice.count() *% 17 +% s.live_collapsed.count() *% 23 +% s.inspected.count() *% 31 +% s.plan_expanded.count() *% 131 +% s.changes_expanded.count() *% 257 +% s.hooks_expanded.count() *% 521 +% s.diff_files_expanded.count() *% 1031;
                 h.update(std.mem.asBytes(&exp_n));
                 const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
                 c.scene.scroll_blit = .{
@@ -6046,7 +6158,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     }
     // Retain parsed Markdown ASTs in a bounded LRU cache so scrolling through
     // long conversations does not re-parse off-screen turns every frame.
-    const max_cached_docs: usize = 96;
+    const max_cached_docs: usize = 256;
     while (s.docs.count() > max_cached_docs) {
         var oldest_key: ?u64 = null;
         var oldest_serial: u64 = std.math.maxInt(u64);
@@ -6122,14 +6234,10 @@ pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
     try c.region(dock_id, dock_rect, false, .default);
     const max_scroll = @max(@as(f32, 0), total_h - dock_rect.h);
     if (max_scroll > 0.5) {
-        for (c.events.items) |ev| {
-            if (ev.input == .scroll and dock_rect.contains(ev.input.scroll.at)) {
-                s.ask_dock_scroll = std.math.clamp(s.ask_dock_scroll + ev.input.scroll.dy, 0, max_scroll);
-                c.requestFrame();
-            }
-        }
+        _ = try c.smoothScroll(dock_id, &s.ask_dock_scroll, max_scroll, .{ .hit_rect = dock_rect });
+    } else {
+        s.ask_dock_scroll = 0;
     }
-    s.ask_dock_scroll = std.math.clamp(s.ask_dock_scroll, 0, max_scroll);
 
     const clipped = max_scroll > 0.5;
     const old_clip = c.layer.clip;

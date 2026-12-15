@@ -211,18 +211,16 @@ fn compactTabs(f: *m.Frame, r: w.Rect) !void {
         tiles[@backingInt(tab)] = tile;
         x = tile.right() + 14;
     };
-    var offset = state.scroll_x;
-    for (c.events.items) |e| if (e.input == .scroll and r.contains(e.input.scroll.at)) {
-        offset += e.input.scroll.dy;
-    };
+    const max_offset = @max(0, x - r.w);
     const active = tiles[@backingInt(s.tab)];
     if (!state.flag or state.index != @backingInt(s.tab)) {
-        offset = std.math.clamp(offset, active.right() + 14 - r.w, active.x - 14);
+        state.scroll_x = std.math.clamp(state.scroll_x, active.right() + 14 - r.w, active.x - 14);
+        state.scroll_x = std.math.clamp(state.scroll_x, 0, max_offset);
         state.flag = true;
         state.index = @backingInt(s.tab);
     }
-    offset = std.math.clamp(offset, 0, @max(0, x - r.w));
-    state.scroll_x = offset;
+    const sres = try c.smoothScroll(key, &state.scroll_x, max_offset, .{ .hit_rect = r });
+    const offset = sres.snapped;
     const clip = c.layer.clip;
     const wheel = c.layer.wheel;
     c.layer.clip = clip.intersect(r);

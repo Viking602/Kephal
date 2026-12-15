@@ -77,8 +77,10 @@ pub fn paintTabGlideIfNeeded(f: *b.Frame) !void {
     const list_r = s.cli_glide_list_rect;
     if (list_r.isEmpty()) return;
 
-    const scroll_dy = list.scroll_y - s.cli_glide_last_scroll;
-    s.cli_glide_last_scroll = list.scroll_y;
+    const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+    const snapped_scroll = @round(list.scroll_y * scale_f64) / scale_f64;
+    const scroll_dy = snapped_scroll - s.cli_glide_last_scroll;
+    s.cli_glide_last_scroll = snapped_scroll;
     const y_id = b.id("cli.tab.sel.y");
     const h_id = b.id("cli.tab.sel.h");
     if (scroll_dy != 0) {
@@ -95,7 +97,7 @@ pub fn paintTabGlideIfNeeded(f: *b.Frame) !void {
     var pill_y = s.cli_glide_last_y;
     var pill_h = s.cli_glide_last_h;
     if (s.cli_glide_row_index) |idx| {
-        const target_y: f32 = list_r.y + @as(f32, @floatCast(list.rowOffset(idx) - list.scroll_y)) + 2.0;
+        const target_y: f32 = list_r.y + @as(f32, @floatCast(list.rowOffset(idx) - snapped_scroll)) + 2.0;
         const target_h: f32 = @max(10, @as(f32, @floatCast(list.rowHeight(idx))) - 4.0);
         if (!s.cli_glide_tracked or alpha_val <= 0.01) {
             (try c.memory(y_id)).spring = b.core.motion.Spring.fromDurationBounce(target_y, 0.26, 0.08, 0.25);

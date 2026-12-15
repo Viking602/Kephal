@@ -1193,12 +1193,13 @@ pub const Renderer = struct {
                 if (!clipped.empty()) r.backend.extra.vkCmdClearAttachments(r.cb, 1, &att, 1, &.{ .rect = clipped.rect(), .layerCount = 1 });
             }
         }
+        var active_render_area = render_area;
         const partial = areas.len != 1 or !std.meta.eql(areas[0], full);
         var pipeline: vk.VkPipeline = null;
         var prev_set: vk.VkDescriptorSet = null;
         var prev_scissor = std.mem.zeroes(VkScissor);
         for (batches, 0..) |*b, batch_idx| {
-            var sc = b.scissor.intersect(render_area);
+            var sc = b.scissor.intersect(active_render_area);
             if (partial and !b.bounds.empty()) sc = sc.intersect(b.bounds);
             if (b.count == 0 or sc.empty()) continue;
             for (areas) |a| {
@@ -1260,7 +1261,23 @@ pub const Renderer = struct {
                         scene = try r.sceneSet(list, &buffers, r.backdropView());
                     }
                     if (mode == .sample_input) return;
-                    try r.mainRendering(im, list, scene, render_area, false, &.{}, null);
+                    // Tighten resumed render pass area to remaining batches so TBDR GPUs
+                    // do not load/store millions of untouched chat tiles just to draw the Composer.
+                    var resume_area = std.mem.zeroes(VkScissor);
+                    for (batches[batch_idx..]) |*rem| {
+                        if (rem.count == 0) continue;
+                        var rsc = rem.scissor.intersect(render_area);
+                        if (!rem.bounds.empty()) rsc = rsc.intersect(rem.bounds);
+                        if (rsc.empty()) continue;
+                        for (areas) |a| {
+                            const hit = rsc.intersect(a);
+                            if (!hit.empty()) resume_area = if (resume_area.empty()) hit else resume_area.combine(hit);
+                        }
+                    }
+                    if (resume_area.empty()) return;
+                    active_render_area = resume_area;
+                    sc = sc.intersect(active_render_area);
+                    try r.mainRendering(im, list, scene, active_render_area, false, &.{}, null);
                     rendering_active = true;
                     pipeline = null;
                     prev_set = null;
@@ -1457,6 +1474,43 @@ pub const Renderer = struct {
         const entry = r.resources.textures.getPtr(cur_handle).?;
         entry.revision +%= 1;
         return .{ .handle = cur_handle, .revision = entry.revision };
+    }
+
+    /// Maintain a single-texture ring-buffered BGRA8 offscreen scroll layer.
+    /// Zero ping-pong copy (`vkCmdCopyImage` / `scroll_copy` pass); only newly
+    /// exposed strip(s) are rasterized directly into the wrapped band.
+    pub fn updateScrollLayerRing(
+        r: *Renderer,
+        width: u32,
+        height: u32,
+        list: ?*const VkDrawList,
+        strip_areas: []const VkScissor,
+        full_seed: bool,
+    ) !ScrollLayerRef {
+        if (r.cb == null or !validExtent(&r.backend, width, height)) return error.InvalidCanvas;
+        const t = r.backend.target;
+        r.resources.scroll_idx = 0;
+        if (!full_seed and strip_areas.len == 0) {
+            const handle = r.resources.scroll_handles[0];
+            if (handle != 0) {
+                const entry = r.resources.textures.getPtr(handle).?;
+                if (entry.image.width == width and entry.image.height == height) {
+                    try res.move(t, &entry.image, res.read);
+                    return .{ .handle = handle, .revision = entry.revision };
+                }
+            }
+        }
+        const handle = try r.resources.scrollSlot(0, width, height);
+        const im = try r.resources.resolve(handle);
+        if (full_seed) {
+            try r.drawBuilt(im, list orelse return error.MissingList, &.{VkScissor.full(im.width, im.height)}, .clear_whole, false);
+        } else if (strip_areas.len > 0) {
+            try r.drawBuilt(im, list orelse return error.MissingList, strip_areas, .clear_areas, false);
+        }
+        try res.move(t, im, res.read);
+        const entry = r.resources.textures.getPtr(handle).?;
+        entry.revision +%= 1;
+        return .{ .handle = handle, .revision = entry.revision };
     }
 
     // Subtract previously covered rectangles before drawing translucent batches.

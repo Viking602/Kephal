@@ -16,26 +16,82 @@ const num = ui.scene.number;
 
 pub const image_base_id: u64 = 0x57534d44494d4700;
 
+pub const CachedParaLine = struct {
+    line: ui.text.ShapedLine,
+    y_off: f32,
+    line_h: f32,
+    code_boxes: []const [2]f32 = &.{},
+};
+
+pub const CachedParagraph = struct {
+    lines: []CachedParaLine = &.{},
+    height: f32 = 0,
+    touched: u64 = 0,
+
+    fn deinit(self: *CachedParagraph, a: std.mem.Allocator) void {
+        for (self.lines) |*pl| {
+            pl.line.deinit();
+            if (pl.code_boxes.len > 0) a.free(pl.code_boxes);
+        }
+        if (self.lines.len > 0) a.free(self.lines);
+        self.* = .{};
+    }
+};
+
+pub const CachedCodeBlock = struct {
+    lines: []?ui.text.ShapedLine = &.{},
+    touched: u64 = 0,
+
+    fn deinit(self: *CachedCodeBlock, a: std.mem.Allocator) void {
+        for (self.lines) |*slot| {
+            if (slot.*) |*sl| sl.deinit();
+        }
+        if (self.lines.len > 0) a.free(self.lines);
+        self.* = .{};
+    }
+};
+
 pub const Cache = struct {
     allocator: std.mem.Allocator,
     doc: ?md.Document = null,
     normalized: ?[]u8 = null,
     hash: u64 = 0,
     len: usize = 0,
+    version: ?u64 = null,
     dark: bool = false,
     theme_dependent: bool = false,
+    heights: std.ArrayList(f32) = .empty,
+    layout_sig: u64 = 0,
+    paragraphs: std.AutoHashMapUnmanaged(u64, CachedParagraph) = .empty,
+    code_blocks: std.AutoHashMapUnmanaged(usize, CachedCodeBlock) = .empty,
 
     pub fn init(a: std.mem.Allocator) Cache {
         return .{ .allocator = a };
     }
 
+    pub fn clearLayout(self: *Cache) void {
+        var pit = self.paragraphs.valueIterator();
+        while (pit.next()) |p| p.deinit(self.allocator);
+        self.paragraphs.clearRetainingCapacity();
+        var cit = self.code_blocks.valueIterator();
+        while (cit.next()) |cb| cb.deinit(self.allocator);
+        self.code_blocks.clearRetainingCapacity();
+        self.heights.clearRetainingCapacity();
+        self.layout_sig = 0;
+    }
+
     pub fn deinit(self: *Cache) void {
+        self.clearLayout();
+        self.paragraphs.deinit(self.allocator);
+        self.code_blocks.deinit(self.allocator);
+        self.heights.deinit(self.allocator);
         if (self.doc) |*d| d.deinit();
         if (self.normalized) |n| self.allocator.free(n);
         self.doc = null;
         self.normalized = null;
         self.hash = 0;
         self.len = 0;
+        self.version = null;
         self.dark = false;
         self.theme_dependent = false;
     }
@@ -45,23 +101,91 @@ pub const Cache = struct {
     }
 
     pub fn ensureForTheme(self: *Cache, source: []const u8, dark: bool) !*const md.Document {
+        return self.ensureForThemeVersioned(source, dark, null);
+    }
+
+    pub fn ensureForThemeVersioned(self: *Cache, source: []const u8, dark: bool, version: ?u64) !*const md.Document {
+        if (version) |ver| {
+            if (self.doc != null and self.version != null and self.version.? == ver and self.len == source.len and (!self.theme_dependent or self.dark == dark)) {
+                return &self.doc.?;
+            }
+        }
         const h = std.hash.Wyhash.hash(0, source);
         if (self.doc != null and self.hash == h and self.len == source.len and (!self.theme_dependent or self.dark == dark)) {
+            self.version = version;
             return &self.doc.?;
         }
         const owned = try preprocessHtmlAllocForTheme(self.allocator, source, dark);
         errdefer self.allocator.free(owned);
         var fresh = try md.parse(self.allocator, owned);
         errdefer fresh.deinit();
+        self.clearLayout();
         if (self.doc) |*old| old.deinit();
         if (self.normalized) |old_n| self.allocator.free(old_n);
         self.doc = fresh;
         self.normalized = owned;
         self.hash = h;
         self.len = source.len;
+        self.version = version;
         self.dark = dark;
         self.theme_dependent = std.ascii.findIgnoreCase(source, "<picture") != null;
         return &self.doc.?;
+    }
+
+    pub fn paintCached(
+        self: *Cache,
+        c: *C,
+        area: Rect,
+        top_y: f32,
+        source: []const u8,
+        version: ?u64,
+        lang: ws.Language,
+        diagrams: DiagramPainter,
+        images: ImageResolver,
+        doc_path: []const u8,
+    ) !f32 {
+        return self.paintCachedClipped(c, area, area, top_y, source, version, lang, diagrams, images, doc_path);
+    }
+
+    pub fn paintCachedClipped(
+        self: *Cache,
+        c: *C,
+        area: Rect,
+        cull: Rect,
+        top_y: f32,
+        source: []const u8,
+        version: ?u64,
+        lang: ws.Language,
+        diagrams: DiagramPainter,
+        images: ImageResolver,
+        doc_path: []const u8,
+    ) !f32 {
+        const doc = try self.ensureForThemeVersioned(source, c.palette.dark, version);
+        if (doc.blocks.len == 0) return 0;
+        const wq: i32 = @intFromFloat(@round(area.w * 4));
+        const sq: i32 = @intFromFloat(@round(c.scale * 16));
+        const sig_data = extern struct {
+            doc_hash: u64,
+            doc_len: usize,
+            wq: i32,
+            sq: i32,
+            flags: u32,
+            _pad: u32 = 0,
+        }{
+            .doc_hash = self.hash,
+            .doc_len = self.len,
+            .wq = wq,
+            .sq = sq,
+            .flags = (@as(u32, @intFromBool(c.palette.dark)) << 0) | (@as(u32, @intFromEnum(c.palette.preset)) << 1),
+        };
+        const sig = std.hash.Wyhash.hash(0x6d646c61, std.mem.asBytes(&sig_data));
+        if (self.layout_sig != sig or self.heights.items.len != doc.blocks.len) {
+            self.clearLayout();
+            try self.heights.resize(self.allocator, doc.blocks.len);
+            @memset(self.heights.items, 0);
+            self.layout_sig = sig;
+        }
+        return paintBlocks(c, area, cull, doc, top_y, lang, diagrams, images, doc_path, self.heights.items, self);
     }
 };
 
@@ -449,7 +573,184 @@ fn parseImageSpan(doc: *const md.Document, span: md.InlineSpan, key: u64) ?Previ
     return null;
 }
 
+fn emitCachedParagraph(c: *C, cp: *const CachedParagraph, area: Rect, top: f32, clip: ?Rect) !f32 {
+    if (clip) |visible| {
+        for (cp.lines) |pl| {
+            const y = top + pl.y_off;
+            if (y + pl.line_h <= visible.y or y >= visible.bottom()) continue;
+            for (pl.code_boxes) |box| {
+                try c.box(rect(area.x + box[0] - 1, y + 2, box[1] + 2, pl.line_h - 4), 4, c.palette.inline_code_bg);
+            }
+            const baseline = (y + pl.line_h * 0.5) * c.scale + (pl.line.ascent - pl.line.descent) * 0.5;
+            try pl.line.emit(c.scene, area.x * c.scale, baseline, c.palette.text);
+        }
+    }
+    return cp.height;
+}
+
+fn buildCachedParagraph(c: *C, cache: *Cache, para_key: u64, doc: *const md.Document, range: md.Range, area: Rect, px: f32, weight: ui.text.FontWeight, color: Color) !*const CachedParagraph {
+    const a = cache.allocator;
+    const max_cached_paras: usize = 256;
+    while (cache.paragraphs.count() >= max_cached_paras and !cache.paragraphs.contains(para_key)) {
+        var oldest_k: ?u64 = null;
+        var oldest_t: u64 = std.math.maxInt(u64);
+        var it = cache.paragraphs.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_t) {
+                oldest_t = kv.value_ptr.touched;
+                oldest_k = kv.key_ptr.*;
+            }
+        }
+        const victim = oldest_k orelse break;
+        if (cache.paragraphs.fetchRemove(victim)) |gone| {
+            var old = gone.value;
+            old.deinit(a);
+        }
+    }
+
+    var out_lines: std.ArrayList(CachedParaLine) = .empty;
+    errdefer {
+        for (out_lines.items) |*pl| {
+            pl.line.deinit();
+            if (pl.code_boxes.len > 0) a.free(pl.code_boxes);
+        }
+        out_lines.deinit(a);
+    }
+    var runs: std.ArrayList(ui.text.InlineSpan) = .empty;
+    var y_off: f32 = 0;
+    const line_h = px * leading;
+
+    const flushRuns = struct {
+        fn run(ctx: *C, alloc: std.mem.Allocator, r_items: []const ui.text.InlineSpan, ar: Rect, lh: f32, y_cur: *f32, dest: *std.ArrayList(CachedParaLine)) !void {
+            if (r_items.len == 0) return;
+            var has_visible = false;
+            for (r_items) |it| {
+                if (std.mem.trim(u8, it.text, " \t\r\n").len > 0) {
+                    has_visible = true;
+                    break;
+                }
+            }
+            if (!has_visible) return;
+            var paragraph = try ctx.text.shapeInline(r_items);
+            defer paragraph.deinit();
+            const stops = paragraph.data.stops;
+            const cells = paragraph.data.cells;
+            var first: usize = 0;
+            var run_index: usize = 0;
+            var run_start: usize = 0;
+            var row_runs: std.ArrayList(ui.text.InlineSpan) = .empty;
+            while (first < stops.len) {
+                var end = first;
+                var legal = first;
+                var width: f32 = 0;
+                while (end < stops.len) {
+                    const stop = stops[end];
+                    const last = cells[stop.last];
+                    width += (last.x + last.g.advance - cells[stop.first].x) * (stop.right - stop.left);
+                    if (width > ar.w * ctx.scale and end > first) break;
+                    end += 1;
+                    if (stop.legal) legal = end;
+                }
+                if (end < stops.len and legal > first) end = legal;
+                const lo = stops[first].from;
+                const hi = stops[end - 1].to;
+                while (run_start + r_items[run_index].text.len <= lo) {
+                    run_start += r_items[run_index].text.len;
+                    run_index += 1;
+                }
+                row_runs.clearRetainingCapacity();
+                var start = run_start;
+                for (r_items[run_index..]) |r_it| {
+                    if (start >= hi) break;
+                    var part = r_it;
+                    part.text = r_it.text[lo -| start..@min(r_it.text.len, hi - start)];
+                    try row_runs.append(ctx.temp(), part);
+                    start += r_it.text.len;
+                }
+                var line = try ctx.text.shapeInline(row_runs.items);
+                errdefer line.deinit();
+                var boxes: std.ArrayList([2]f32) = .empty;
+                errdefer boxes.deinit(alloc);
+                var offset: usize = 0;
+                for (row_runs.items) |r_it| {
+                    if (r_it.spec.mono) {
+                        const spans = try line.selectionRects(ctx.temp(), offset, offset + r_it.text.len);
+                        for (spans) |span| {
+                            try boxes.append(alloc, .{ span[0] / ctx.scale, span[2] / ctx.scale });
+                        }
+                    }
+                    offset += r_it.text.len;
+                }
+                const owned_boxes: []const [2]f32 = if (boxes.items.len > 0) try boxes.toOwnedSlice(alloc) else &.{};
+                errdefer if (owned_boxes.len > 0) alloc.free(owned_boxes);
+                try dest.append(alloc, .{
+                    .line = line,
+                    .y_off = y_cur.*,
+                    .line_h = lh,
+                    .code_boxes = owned_boxes,
+                });
+                first = end;
+                y_cur.* += lh;
+            }
+        }
+    }.run;
+
+    for (range.slice(doc.spans), 0..) |span, si| {
+        if (parseImageSpan(doc, span, si) != null) continue;
+        if (span.kind == .hard_break) {
+            const before = y_off;
+            try flushRuns(c, a, runs.items, area, line_h, &y_off, &out_lines);
+            if (y_off == before) y_off += line_h;
+            runs.clearRetainingCapacity();
+            continue;
+        }
+        const bytes = if (span.kind == .soft_break) " " else doc.text(span.text);
+        if (bytes.len == 0) continue;
+        const code = span.kind == .code;
+        try runs.append(c.temp(), .{
+            .text = bytes,
+            .spec = .{
+                .px = (if (code) px * 0.875 else px) * c.scale,
+                .weight = if (span.style.strong or span.kind == .strong) .bold else weight,
+                .italic = span.style.emphasis or span.kind == .emphasis,
+                .mono = code,
+            },
+            .color = if (span.url != null or span.kind == .link) c.palette.accent else if (code) c.palette.inline_code_fg else color,
+        });
+    }
+    try flushRuns(c, a, runs.items, area, line_h, &y_off, &out_lines);
+    const owned_lines = try out_lines.toOwnedSlice(a);
+    errdefer {
+        for (owned_lines) |*pl| {
+            pl.line.deinit();
+            if (pl.code_boxes.len > 0) a.free(pl.code_boxes);
+        }
+        a.free(owned_lines);
+    }
+    const slot = try cache.paragraphs.getOrPut(a, para_key);
+    if (slot.found_existing) slot.value_ptr.deinit(a);
+    slot.value_ptr.* = .{
+        .lines = owned_lines,
+        .height = y_off,
+        .touched = c.serial,
+    };
+    return slot.value_ptr;
+}
+
 /// A null clip measures the same shaped runs used during painting.
+fn renderSpansCached(c: *C, cache: ?*Cache, para_key: u64, doc: *const md.Document, range: md.Range, area: Rect, clip: ?Rect, px: f32, weight: ui.text.FontWeight, color: Color) !f32 {
+    if (area.w <= 0) return 0;
+    if (cache) |mc| {
+        if (mc.paragraphs.getPtr(para_key)) |existing| {
+            existing.touched = c.serial;
+            return emitCachedParagraph(c, existing, area, area.y, clip);
+        }
+        const built = try buildCachedParagraph(c, mc, para_key, doc, range, area, px, weight, color);
+        return emitCachedParagraph(c, built, area, area.y, clip);
+    }
+    return renderSpans(c, doc, range, area, clip, px, weight, color);
+}
+
 fn renderSpans(c: *C, doc: *const md.Document, range: md.Range, area: Rect, clip: ?Rect, px: f32, weight: ui.text.FontWeight, color: Color) !f32 {
     if (area.w <= 0) return 0;
     var runs: std.ArrayList(ui.text.InlineSpan) = .empty;
@@ -634,7 +935,7 @@ pub fn paintDocumentWithDiagrams(c: *C, area: Rect, doc: *const md.Document, top
     return paintDocumentEx(c, area, doc, top_y, lang, diagrams, .{}, "");
 }
 pub fn paintDocumentEx(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter, images: ImageResolver, doc_path: []const u8) !f32 {
-    return paintBlocks(c, area, doc, top_y, lang, diagrams, images, doc_path, null);
+    return paintBlocks(c, area, area, doc, top_y, lang, diagrams, images, doc_path, null, null);
 }
 
 /// A detail stays on screen through many scroll frames and background refreshes.
@@ -656,28 +957,84 @@ pub const Snippet = struct {
 
     pub fn paintWithImages(self: *Snippet, c: *C, area: Rect, top: f32, source: []const u8, lang: ws.Language, images: ImageResolver) !f32 {
         if (source.len == 0) return 0;
-        const hash = self.cache.hash;
-        const length = self.cache.len;
-        const prev_dark = self.cache.dark;
-        const doc = try self.cache.ensureForTheme(source, c.palette.dark);
-        if (hash != self.cache.hash or length != source.len or prev_dark != self.cache.dark or self.width != area.w or self.scale != c.scale or self.heights.items.len != doc.blocks.len) {
-            try self.heights.resize(self.cache.allocator, doc.blocks.len);
-            @memset(self.heights.items, 0);
-            self.width = area.w;
-            self.scale = c.scale;
-        }
-        return paintBlocks(c, area, doc, top, lang, .{}, images, "", self.heights.items);
+        return self.cache.paintCached(c, area, top, source, null, lang, .{}, images, "");
     }
 };
 
-fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter, images: ImageResolver, doc_path: []const u8, block_heights: ?[]f32) !f32 {
+fn buildCachedCodeBlock(c: *C, cache: *Cache, block_index: usize, syn_lang: syntax.Language, code: []const u8, line_count: usize) !*const CachedCodeBlock {
+    const a = cache.allocator;
+    const max_cached_code: usize = 64;
+    while (cache.code_blocks.count() >= max_cached_code and !cache.code_blocks.contains(block_index)) {
+        var oldest_k: ?usize = null;
+        var oldest_t: u64 = std.math.maxInt(u64);
+        var it = cache.code_blocks.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_t) {
+                oldest_t = kv.value_ptr.touched;
+                oldest_k = kv.key_ptr.*;
+            }
+        }
+        const victim = oldest_k orelse break;
+        if (cache.code_blocks.fetchRemove(victim)) |gone| {
+            var old = gone.value;
+            old.deinit(a);
+        }
+    }
+    const p = c.palette;
+    const spec = ui.text.FontSpec{ .mono = true, .px = 12 * c.scale };
+    const out = try a.alloc(?ui.text.ShapedLine, line_count);
+    @memset(out, null);
+    errdefer {
+        for (out) |*slot| if (slot.*) |*sl| sl.deinit();
+        a.free(out);
+    }
+    var lines = std.mem.splitScalar(u8, code, '\n');
+    var carry: syntax.LineState = .{};
+    var spans_buf: std.ArrayList(ui.text.InlineSpan) = .empty;
+    var li: usize = 0;
+    while (lines.next()) |raw_line| : (li += 1) {
+        if (li >= out.len) break;
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const tokens = try syntax.tokenizeLine(c.temp(), syn_lang, line, &carry);
+        if (line.len == 0) continue;
+        spans_buf.clearRetainingCapacity();
+        var cursor: usize = 0;
+        for (tokens) |tok| {
+            if (tok.start > cursor) {
+                try spans_buf.append(c.temp(), .{ .text = line[cursor..tok.start], .spec = spec, .color = p.text });
+            }
+            const end = @min(line.len, tok.start + tok.len);
+            if (end > tok.start) {
+                const col = tokenColor(p, tok.kind);
+                if (spans_buf.items.len > 0 and spans_buf.items[spans_buf.items.len - 1].color != null and std.meta.eql(spans_buf.items[spans_buf.items.len - 1].color.?, col) and @intFromPtr(spans_buf.items[spans_buf.items.len - 1].text.ptr) + spans_buf.items[spans_buf.items.len - 1].text.len == @intFromPtr(line.ptr) + tok.start) {
+                    spans_buf.items[spans_buf.items.len - 1].text.len += end - tok.start;
+                } else {
+                    try spans_buf.append(c.temp(), .{ .text = line[tok.start..end], .spec = spec, .color = col });
+                }
+            }
+            cursor = end;
+        }
+        if (cursor < line.len) {
+            try spans_buf.append(c.temp(), .{ .text = line[cursor..], .spec = spec, .color = p.text });
+        }
+        if (spans_buf.items.len > 0) {
+            out[li] = try c.text.shapeInline(spans_buf.items);
+        }
+    }
+    const slot = try cache.code_blocks.getOrPut(a, block_index);
+    if (slot.found_existing) slot.value_ptr.deinit(a);
+    slot.value_ptr.* = .{ .lines = out, .touched = c.serial };
+    return slot.value_ptr;
+}
+
+fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter, images: ImageResolver, doc_path: []const u8, block_heights: ?[]f32, cache: ?*Cache) !f32 {
     if (area.w <= 4) return 0;
     const p = c.palette;
     var y = top_y;
     for (doc.blocks, 0..) |block, block_index| {
         const start = y;
         if (block_heights) |sizes| {
-            if (sizes[block_index] > 0 and (y + sizes[block_index] < area.y - 2 or y > area.bottom() + 2)) {
+            if (sizes[block_index] > 0 and (y + sizes[block_index] < cull.y - 2 or y > cull.bottom() + 2)) {
                 y += sizes[block_index];
                 continue;
             }
@@ -695,7 +1052,7 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                 var fm_layout = try c.text.layoutLines(c.temp(), raw, .{ .px = 11.5 * c.scale, .mono = true }, @max(1, (area.w - 20) * c.scale), .word, false);
                 defer fm_layout.deinit();
                 const h = fm_layout.metrics.height / c.scale;
-                if (y + h + 12 >= area.y and y <= area.bottom()) {
+                if (y + h + 12 >= cull.y and y <= cull.bottom()) {
                     try c.border(rect(area.x, y, area.w, h + 12), 8, p.surface, p.border_subtle, 1);
                     try fm_layout.emitGlyphs(c.scene, (area.x + 10) * c.scale, (y + 6) * c.scale, p.text_subtle);
                 }
@@ -706,7 +1063,7 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                 const lvl = std.math.clamp(block.level, 1, 6);
                 const px = sizes[lvl - 1];
                 if (y > top_y) y += if (lvl <= 2) @as(f32, 10) else 7;
-                const h = try renderSpans(c, doc, block.spans, rect(area.x, y, area.w, 0), area, px, if (block.level == 1) w.numericWeight(650) else w.numericWeight(620), p.text);
+                const h = try renderSpansCached(c, cache, (@as(u64, block_index) << 16), doc, block.spans, rect(area.x, y, area.w, 0), cull, px, if (block.level == 1) w.numericWeight(650) else w.numericWeight(620), p.text);
                 y += h + 8;
             },
             .paragraph => {
@@ -717,11 +1074,11 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                         try imgs.append(c.temp(), img);
                     }
                 }
-                const text_h = try renderSpans(c, doc, block.spans, rect(area.x, y, area.w, 0), area, body_px, .regular, p.text);
+                const text_h = try renderSpansCached(c, cache, (@as(u64, block_index) << 16), doc, block.spans, rect(area.x, y, area.w, 0), cull, body_px, .regular, p.text);
                 y += text_h;
                 if (imgs.items.len > 0) {
                     if (text_h > 0) y += 6;
-                    y += try paintImageRow(c, area, y, area, imgs.items, doc_path, images);
+                    y += try paintImageRow(c, area, y, cull, imgs.items, doc_path, images);
                 }
                 if (text_h > 0 or imgs.items.len > 0) y += 8;
             },
@@ -732,15 +1089,16 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                 const header_h: f32 = if (block.alert != null) 20 else 0;
                 const inner = rect(inner_x, y + 6 + header_h, inner_w, 0);
                 const ink = if (block.alert != null) p.text else p.text_muted;
-                const text_h = try renderSpans(c, doc, block.spans, inner, null, body_px, .regular, ink);
+                const bq_key = (@as(u64, block_index) << 16);
+                const text_h = try renderSpansCached(c, cache, bq_key, doc, block.spans, inner, null, body_px, .regular, ink);
                 const box_h = header_h + text_h + 12;
-                if (y + box_h >= area.y and y <= area.bottom()) {
+                if (y + box_h >= cull.y and y <= cull.bottom()) {
                     try c.box(rect(area.x, y, area.w, box_h), 7, ui.theme.withAlpha(accent, if (block.alert != null) 0.10 else 0.06));
                     try c.box(rect(area.x, y + 2, 3, box_h - 4), 1.5, accent);
                     if (block.alert) |a| {
                         try c.labelWeight(rect(inner_x, y + 4, inner_w, 18), alertLabel(lang, a), 11.5, .semibold, accent, false);
                     }
-                    _ = try renderSpans(c, doc, block.spans, inner, area, body_px, .regular, ink);
+                    _ = try renderSpansCached(c, cache, bq_key, doc, block.spans, inner, cull, body_px, .regular, ink);
                 }
                 y += box_h + 8;
             },
@@ -749,8 +1107,8 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                 const bx = area.x + indent;
                 const tx = bx + 20;
                 const tw = @max(10, area.right() - tx);
-                const h = try renderSpans(c, doc, block.spans, rect(tx, y, tw, 0), area, body_px, .regular, p.text);
-                if (y + h >= area.y and y <= area.bottom()) {
+                const h = try renderSpansCached(c, cache, (@as(u64, block_index) << 16), doc, block.spans, rect(tx, y, tw, 0), cull, body_px, .regular, p.text);
+                if (y + h >= cull.y and y <= cull.bottom()) {
                     switch (block.task) {
                         .checked => {
                             try c.border(rect(bx + 2, y + 3, 13, 13), 3, p.accent_fill, p.accent, 1);
@@ -790,7 +1148,7 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                     const copy = rect(header.right() - 32, y + 4, 26, 25);
                     const track_w: f32 = @min(106, @max(0, copy.x - header.x - 68));
                     const track = rect(copy.x - track_w - 6, y + 4, track_w, 24);
-                    if (!header.intersect(area).isEmpty()) {
+                    if (!header.intersect(cull).isEmpty()) {
                         try c.border(header, 8, p.surface, p.code_border, 1);
                         try c.labelWeight(header.inset(.{ .left = 10, .right = @min(header.w - 10, track_w + 46) }), "Mermaid", 12, .medium, p.text, false);
                         if (track_w >= 64) {
@@ -835,7 +1193,7 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                 const line_h: f32 = 18;
                 const header_h: f32 = if (!block.is_mermaid) 26 else 0;
                 const box_h = header_h + num(line_count) * line_h + 12;
-                if (y + box_h >= area.y and y <= area.bottom()) {
+                if (y + box_h >= cull.y and y <= cull.bottom()) {
                     try c.border(rect(area.x, y, area.w, box_h), 8, p.code_bg, p.code_border, 1);
                     if (header_h > 0) {
                         const code_key = std.hash.Wyhash.hash(block.raw_code.range.start, code);
@@ -848,32 +1206,69 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                             if (c.clipboard) |cb| cb.write(cb.context, code) catch {} else if (c.window) |win| win.clipboardWrite(code) catch {};
                         }
                     }
-                    var lines = std.mem.splitScalar(u8, code, '\n');
-                    var carry: syntax.LineState = .{};
-                    var ly = y + header_h + 6;
-                    const spec = ui.text.FontSpec{ .mono = true, .px = 12 * c.scale };
-                    while (lines.next()) |raw_line| : (ly += line_h) {
-                        const line = std.mem.trimEnd(u8, raw_line, "\r");
-                        const tokens = try syntax.tokenizeLine(c.temp(), syn_lang, line, &carry);
-                        if (ly + line_h < area.y or ly > area.bottom()) continue;
-                        var l = try c.text.layoutLines(c.temp(), line, spec, 0, .none, false);
-                        defer l.deinit();
-                        var tok_i: usize = 0;
+                    if (cache) |mc| {
+                        const cb = blk: {
+                            if (mc.code_blocks.getPtr(block_index)) |existing| {
+                                existing.touched = c.serial;
+                                break :blk existing;
+                            }
+                            break :blk try buildCachedCodeBlock(c, mc, block_index, syn_lang, code, line_count);
+                        };
+                        const max_code_w = @max(0, area.w - 18) * c.scale;
+                        var any_overflow = false;
+                        var ly = y + header_h + 6;
+                        for (cb.lines) |maybe_line| {
+                            if (ly + line_h >= cull.y and ly <= cull.bottom()) {
+                                if (maybe_line) |sl| {
+                                    if (sl.width > max_code_w) {
+                                        any_overflow = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            ly += line_h;
+                        }
+                        if (any_overflow) try c.scene.pushClip(c.pixels(rect(area.x + 1, y + header_h, @max(0, area.w - 2), @max(0, box_h - header_h))), 0);
+                        defer if (any_overflow) c.scene.popClip() catch unreachable;
+                        ly = y + header_h + 6;
                         const ox = (area.x + 10) * c.scale;
-                        const top = (ly + line_h / 2) * c.scale - l.line_height / 2;
-                        for (l.cells.items) |cell| {
-                            if (ox + cell.x > (area.right() - 8) * c.scale) break;
-                            while (tok_i > 0 and cell.start < tokens[tok_i - 1].start + tokens[tok_i - 1].len) tok_i -= 1;
-                            while (tok_i < tokens.len and cell.start >= tokens[tok_i].start + tokens[tok_i].len) tok_i += 1;
-                            const q = cell.g.rect;
-                            if (q[2] == 0 or q[3] == 0) continue;
-                            const ink = if (tok_i < tokens.len) tokenColor(p, tokens[tok_i].kind) else p.text;
-                            try c.scene.glyph(
-                                .{ @round(ox + cell.x + cell.g.bearing[0]), @round(top + l.metrics.ascent - cell.g.bearing[1]), num(q[2]) * cell.g.scale, num(q[3]) * cell.g.scale },
-                                .{ num(q[0]), num(q[1]), num(q[0] + q[2]), num(q[1] + q[3]) },
-                                ink,
-                                cell.g.is_color,
-                            );
+                        for (cb.lines) |maybe_line| {
+                            if (ly + line_h >= cull.y and ly <= cull.bottom()) {
+                                if (maybe_line) |sl| {
+                                    const baseline = (ly + line_h * 0.5) * c.scale + (sl.ascent - sl.descent) * 0.5;
+                                    try sl.emit(c.scene, ox, baseline, p.text);
+                                }
+                            }
+                            ly += line_h;
+                        }
+                    } else {
+                        var lines = std.mem.splitScalar(u8, code, '\n');
+                        var carry: syntax.LineState = .{};
+                        var ly = y + header_h + 6;
+                        const spec = ui.text.FontSpec{ .mono = true, .px = 12 * c.scale };
+                        while (lines.next()) |raw_line| : (ly += line_h) {
+                            const line = std.mem.trimEnd(u8, raw_line, "\r");
+                            const tokens = try syntax.tokenizeLine(c.temp(), syn_lang, line, &carry);
+                            if (ly + line_h < cull.y or ly > cull.bottom()) continue;
+                            var l = try c.text.layoutLines(c.temp(), line, spec, 0, .none, false);
+                            defer l.deinit();
+                            var tok_i: usize = 0;
+                            const ox = (area.x + 10) * c.scale;
+                            const top = (ly + line_h / 2) * c.scale - l.line_height / 2;
+                            for (l.cells.items) |cell| {
+                                if (ox + cell.x > (area.right() - 8) * c.scale) break;
+                                while (tok_i > 0 and cell.start < tokens[tok_i - 1].start + tokens[tok_i - 1].len) tok_i -= 1;
+                                while (tok_i < tokens.len and cell.start >= tokens[tok_i].start + tokens[tok_i].len) tok_i += 1;
+                                const q = cell.g.rect;
+                                if (q[2] == 0 or q[3] == 0) continue;
+                                const ink = if (tok_i < tokens.len) tokenColor(p, tokens[tok_i].kind) else p.text;
+                                try c.scene.glyph(
+                                    .{ @round(ox + cell.x + cell.g.bearing[0]), @round(top + l.metrics.ascent - cell.g.bearing[1]), num(q[2]) * cell.g.scale, num(q[3]) * cell.g.scale },
+                                    .{ num(q[0]), num(q[1]), num(q[0] + q[2]), num(q[1] + q[3]) },
+                                    ink,
+                                    cell.g.is_color,
+                                );
+                            }
                         }
                     }
                 }
@@ -886,9 +1281,9 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                 const col_w = area.w / num(col_count);
                 const heights = try c.temp().alloc(f32, row_count);
                 @memset(heights, 26);
-                for (cells) |cell| {
+                for (cells, 0..) |cell, ci| {
                     if (cell.row >= row_count or cell.column >= col_count) continue;
-                    const h = try renderSpans(c, doc, cell.spans, rect(0, 0, col_w - 12, 0), null, body_px, if (cell.header) .semibold else .regular, p.text);
+                    const h = try renderSpansCached(c, cache, (@as(u64, block_index) << 16) | @as(u64, @intCast(ci + 1)), doc, cell.spans, rect(0, 0, col_w - 12, 0), null, body_px, if (cell.header) .semibold else .regular, if (cell.header) p.text else p.text_muted);
                     heights[cell.row] = @max(heights[cell.row], h + 6);
                 }
                 const offsets = try c.temp().alloc(f32, row_count);
@@ -897,21 +1292,21 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                     offset.* = table_h;
                     table_h += h;
                 }
-                if (y + table_h >= area.y and y <= area.bottom()) {
+                if (y + table_h >= cull.y and y <= cull.bottom()) {
                     try c.border(rect(area.x, y, area.w, table_h), 7, p.surface, p.border_subtle, 1);
                     try c.box(rect(area.x + 1, y + 1, area.w - 2, heights[0] - 1), 6, p.surface_raised);
                     for (offsets[1..]) |offset| try c.box(rect(area.x, y + offset, area.w, 1), 0, p.border_subtle);
                     for (1..col_count) |ci| try c.box(rect(area.x + num(ci) * col_w, y, 1, table_h), 0, p.border_subtle);
-                    for (cells) |cell| {
+                    for (cells, 0..) |cell, ci| {
                         if (cell.row >= row_count or cell.column >= col_count) continue;
                         const cr = rect(area.x + num(cell.column) * col_w + 6, y + offsets[cell.row] + 3, col_w - 12, heights[cell.row] - 6);
-                        _ = try renderSpans(c, doc, cell.spans, cr, area, body_px, if (cell.header) .semibold else .regular, if (cell.header) p.text else p.text_muted);
+                        _ = try renderSpansCached(c, cache, (@as(u64, block_index) << 16) | @as(u64, @intCast(ci + 1)), doc, cell.spans, cr, cull, body_px, if (cell.header) .semibold else .regular, if (cell.header) p.text else p.text_muted);
                     }
                 }
                 y += table_h + 10;
             },
             .thematic_break => {
-                if (y + 8 >= area.y and y <= area.bottom()) {
+                if (y + 8 >= cull.y and y <= cull.bottom()) {
                     try c.box(rect(area.x, y + 4, area.w, 1), 0, p.border);
                 }
                 y += 12;

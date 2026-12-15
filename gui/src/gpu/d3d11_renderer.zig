@@ -1538,6 +1538,37 @@ pub const Renderer = struct {
         return .{ .handle = cur_handle, .revision = entry.revision };
     }
 
+    pub fn updateScrollLayerRing(
+        r: *Renderer,
+        width: u32,
+        height: u32,
+        list: ?*const VkDrawList,
+        strip_areas: []const VkScissor,
+        full_seed: bool,
+    ) !ScrollLayerRef {
+        if (r.cb == null or width == 0 or height == 0) return error.InvalidCanvas;
+        r.resources.scroll_idx = 0;
+        if (!full_seed and strip_areas.len == 0) {
+            const handle = r.resources.scroll_handles[0];
+            if (handle != 0) {
+                const entry = r.resources.textures.getPtr(handle).?;
+                if (entry.image.width == width and entry.image.height == height) {
+                    return .{ .handle = handle, .revision = entry.revision };
+                }
+            }
+        }
+        const handle = try r.resources.scrollSlot(0, width, height);
+        const im = try r.resources.resolve(handle);
+        if (full_seed) {
+            try r.drawBuilt(im, list orelse return error.MissingList, &.{VkScissor.full(im.width, im.height)}, true, false, false);
+        } else if (strip_areas.len > 0) {
+            try r.drawBuilt(im, list orelse return error.MissingList, strip_areas, false, true, false);
+        }
+        const entry = r.resources.textures.getPtr(handle).?;
+        entry.revision +%= 1;
+        return .{ .handle = handle, .revision = entry.revision };
+    }
+
     fn dirty(r: *Renderer, boxes: []const VkScissor, full: VkScissor) ![]const VkScissor {
         r.damage.clearRetainingCapacity();
         for (boxes) |box| {

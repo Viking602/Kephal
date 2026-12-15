@@ -1007,10 +1007,22 @@ fn copySelection(c: *w.UiContext, s: *State, range: CellRange) !void {
 }
 
 fn handleInput(c: *w.UiContext, s: *State, sink: Sink) !void {
+    var scroll_moved = false;
+    var scroll_trackpad = false;
+    var scroll_ended = false;
     for (c.events.items) |event| {
         if (event.target != viewport_id) continue;
+        switch (event.input) {
+            .scroll => |wheel| {
+                if (wheel.dy != 0) scroll_moved = true;
+                if (wheel.source == .trackpad) scroll_trackpad = true;
+            },
+            .end_trackpad => scroll_ended = true,
+            else => {},
+        }
         try handleEvent(c, s, sink, event);
     }
+    try c.holdScrollCadence(viewport_id, scroll_moved, scroll_trackpad, scroll_ended);
 }
 
 /// Apply one input event to one pane view.
@@ -1120,8 +1132,19 @@ fn handleEvent(c: *w.UiContext, s: *State, sink: Sink, event: anytype) !void {
 /// Route input of a split terminal: pointer input goes to the pane under the pointer
 /// (a press there makes that pane active), keyboard input goes to the active pane.
 fn handleSplitInput(c: *w.UiContext, s: *State, tiles: []const Tile, sink: Sink) !void {
+    var scroll_moved = false;
+    var scroll_trackpad = false;
+    var scroll_ended = false;
     for (c.events.items) |event| {
         if (event.target != viewport_id) continue;
+        switch (event.input) {
+            .scroll => |wheel| {
+                if (wheel.dy != 0) scroll_moved = true;
+                if (wheel.source == .trackpad) scroll_trackpad = true;
+            },
+            .end_trackpad => scroll_ended = true,
+            else => {},
+        }
         const pane: i32 = switch (event.input) {
             .down, .context => |point| blk: {
                 const id = tileAt(tiles, point.x, point.y) orelse break :blk s.active_pane;
@@ -1138,6 +1161,7 @@ fn handleSplitInput(c: *w.UiContext, s: *State, tiles: []const Tile, sink: Sink)
         if (v.terminal == null or v.driver == null) continue;
         try handleEvent(c, v, sink, event);
     }
+    try c.holdScrollCadence(viewport_id, scroll_moved, scroll_trackpad, scroll_ended);
 }
 
 fn tileAt(tiles: []const Tile, x: f32, y: f32) ?i32 {

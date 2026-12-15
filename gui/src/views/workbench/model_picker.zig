@@ -369,14 +369,8 @@ const ConfigCard = struct {
                     }
                 }
             }
-            for (c.events.items) |ev| {
-                if (ev.target == scroll_key and ev.input == .scroll) {
-                    mem.scroll_x += ev.input.scroll.dy;
-                    c.requestFrame();
-                }
-            }
-            mem.scroll_x = std.math.clamp(mem.scroll_x, 0, max_scroll);
-            scroll_y = mem.scroll_x;
+            const sres = try c.smoothScroll(scroll_key, &mem.scroll_x, max_scroll, .{});
+            scroll_y = sres.snapped;
         }
         {
             const prev_clip = c.layer.clip;

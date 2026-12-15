@@ -462,6 +462,15 @@ pub fn planSteps(v: V) V {
     return .null;
 }
 
+fn looksLikePlanSteps(list: V) bool {
+    if (list != .array or list.array.items.len == 0) return false;
+    for (list.array.items) |item| {
+        if (item == .string and trim(item.string).len > 0) return true;
+        if (item == .object and trim(string(item, &.{ "step", "title", "content", "text", "activeForm" })).len > 0) return true;
+    }
+    return false;
+}
+
 fn isToolScope(raw_tool: []const u8, keyword: []const u8) bool {
     if (std.mem.indexOfAny(u8, raw_tool, "\r\n") != null) return false;
     if (!b.contains(raw_tool, keyword)) return false;
@@ -484,7 +493,7 @@ fn categoryFor(e: b.p.Entry, raw_tool: []const u8, title: []const u8, doc: Paylo
     if (oneOf(e.Kind, &.{ "reasoning", "thinking" })) return .reasoning;
     if (nameIs(e.Kind, "subagent") or b.contains(title, "subagent") or b.contains(title, "collab:") or oneOf(title, &.{ "agent", "task", "delegate_task", "spawn_agent", "wait_agent", "send_input", "close_agent", "taskoutput", "list_agents" })) return .subagent;
     if (isToolScope(title, "browser") or isToolScope(raw_tool, "browser")) return .browser;
-    if (isToolScope(title, "computer") or isToolScope(raw_tool, "computer") or b.contains(string(doc.root, &.{ "server", "serverName" }), "computer") or b.contains(title, "cua")) return .computer;
+    if (isToolScope(title, "computer") or isToolScope(raw_tool, "computer") or b.contains(string(doc.root, &.{ "server", "serverName" }), "computer") or b.contains(title, "cua") or isToolScope(raw_tool, "cua")) return .computer;
     if (b.contains(title, "web") or oneOf(title, &.{ "fetch", "fetch_url", "open_url", "read_url_content" })) return .web;
     if (oneOf(title, &.{ "tool", "result" })) {
         if (std.meta.stringToEnum(ToolCategory, e.Kind)) |category| return category;
@@ -492,8 +501,8 @@ fn categoryFor(e: b.p.Entry, raw_tool: []const u8, title: []const u8, doc: Paylo
     if (oneOf(title, &.{ "read", "read_file", "view_file", "view_file_outline", "image", "imageView", "view_image", "cat" })) return .read;
     if (oneOf(title, &.{ "edit", "multiedit", "notebook_edit", "write", "move", "delete", "edit_file", "write_file", "apply_patch", "write_to_file", "replace_file_content", "multi_replace_file_content", "str_replace", "patch", "create_file", "delete_file", "remove_file" })) return .edit;
     if (oneOf(title, &.{ "grep", "rg", "grep_search", "search", "glob", "find", "find_by_name", "ls", "list", "list_dir", "list_directory", "file_search", "search_files" })) return .search;
-    if (doc.args == .object and planSteps(doc.args) == .array) return .plan;
     if (b.contains(e.Title, "mcp") or b.contains(e.Title, " / ") or nameIs(e.Kind, "mcp")) return .mcp;
+    if (doc.args == .object and looksLikePlanSteps(planSteps(doc.args))) return .plan;
     if (oneOf(title, &.{ "thinking", "think", "reasoning" })) return .reasoning;
     return .other;
 }

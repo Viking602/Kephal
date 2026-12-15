@@ -106,6 +106,7 @@ const chrome_table = std.enums.directEnumArray(Surface, Chrome, 0, .{
 pub const PasteTarget = enum { composer, queue_edit };
 pub const WorkbenchAction = union(enum) {
     select_project: []const u8,
+    toggle_project_collapsed: struct { project_id: []const u8, collapsed: bool },
     select_thread: struct { project: []const u8, thread: []const u8 },
     new_thread: []const u8,
     rename_thread: p.RenameThreadParams,
@@ -573,6 +574,27 @@ fn stageOrder(mode: StudioMode, cli: bool) i32 {
     };
 }
 
+/// Return the latest executed run for `thread_id`.
+/// Daemon snapshots return `Runs` in `ORDER BY ordinal DESC` (newest first), so earlier
+/// entries win when timestamps are absent, while ISO-8601 `FinishedAt`/`StartedAt`/`CreatedAt`
+/// resolves actual execution order and skips queued items cancelled before they ever started.
+pub fn latestThreadRun(runs: []const p.Run, thread_id: []const u8) ?p.Run {
+    if (thread_id.len == 0) return null;
+    var best: ?p.Run = null;
+    var best_ts: []const u8 = "";
+    for (runs) |run| {
+        if (!same(run.ThreadID, thread_id)) continue;
+        if (same(run.State, "queued")) continue;
+        if (same(run.State, "cancelled") and run.StartedAt.len == 0 and run.FinishedAt.len == 0 and run.CreatedAt.len > 0) continue;
+        const ts = fallback(run.FinishedAt, fallback(run.StartedAt, run.CreatedAt));
+        if (best == null or (ts.len > 0 and best_ts.len > 0 and std.mem.order(u8, ts, best_ts) == .gt)) {
+            best = run;
+            best_ts = ts;
+        }
+    }
+    return best;
+}
+
 fn header(f: *Frame, r: R) !void {
     const c = f.c;
     const s = f.s;
@@ -593,13 +615,17 @@ fn header(f: *Frame, r: R) !void {
         try c.labelWeight(rect(r.x + 98, r.y, r.w - 114, r.h), label, 13, .medium, p_pal.text, false);
         return;
     }
-    var failed = false;
     var needs_reconcile = s.needs_reconcile;
     for (f.snap.Runs orelse &.{}) |run| {
-        if (!same(run.ThreadID, f.thread.ID)) continue;
-        if (same(run.State, "failed")) failed = true;
-        if (same(run.State, "needs_reconcile")) needs_reconcile = true;
+        if (same(run.ThreadID, f.thread.ID) and same(run.State, "needs_reconcile")) {
+            needs_reconcile = true;
+            break;
+        }
     }
+    const failed = if (latestThreadRun(f.snap.Runs orelse &.{}, f.thread.ID)) |latest|
+        same(latest.State, "failed")
+    else
+        false;
     const ink = if (f.run != null) p_pal.run_accent else if (needs_reconcile) p_pal.wait_accent else if (failed) p_pal.danger else p_pal.accent_fill;
     const dot = rect(r.x + 16, r.y + (r.h - 7) / 2, 7, 7);
     // Static 7x7 status dot with crisp 2px spread c@0.18 halo (MyGo `atelier-island-hdr`).
@@ -882,31 +908,36 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         }
         s.content_rect = pane;
         if (s.mode == .chat and s.surface.usesSessions() and !pane.isEmpty()) {
+            s.compose.resetTransition();
             try cli_stage.paint(&f, pane);
         } else if (s.mode == .chat and !pane.isEmpty() and f.project.ID.len == 0 and composer.isNewSessionCanvas(&f)) {
+            s.compose.resetTransition();
             try chat.paintOpenProject(&f, pane);
         } else if (s.mode == .chat and !pane.isEmpty()) {
             const island = pane;
             pane = try subagent_card.conversationRect(&f, island);
             s.content_rect = pane;
             if (!pane.isEmpty()) {
-                const dock = composer.bounds(&f, pane);
+                const rest_dock = composer.restBounds(&f, pane);
+                const dock = composer.animatedBounds(&f, pane, rest_dock);
                 s.compose.dock_rect = dock;
                 const anchor = try chat.prepare(&f);
                 const plan = try chat.activePlan(&f);
                 const top_guard: f32 = if (plan != null) 42 else 14;
-                const avail_ask = @max(@as(f32, 0), (dock.y - 8) - (pane.y + top_guard));
+                const avail_ask = @max(@as(f32, 0), (rest_dock.y - 8) - (pane.y + top_guard));
                 const max_ask_h = @min(avail_ask, @max(@as(f32, 220), pane.h * 0.62));
-                const ask_h = try chat.askDockHeight(&f, dock.w, max_ask_h);
-                const bottom_inset = (pane.bottom() - dock.y + 10) + (if (ask_h > 0) ask_h + 8 else 0);
+                const ask_h = try chat.askDockHeight(&f, rest_dock.w, max_ask_h);
+                const bottom_inset = (pane.bottom() - rest_dock.y + 10) + (if (ask_h > 0) ask_h + 8 else 0);
                 try chat.paint(&f, pane, bottom_inset, plan != null, anchor);
-                if (ask_h > 0) try chat.paintAskDock(&f, rect(dock.x, dock.y - 8 - ask_h, dock.w, ask_h));
+                if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
                 try composer.paint(&f, dock);
                 if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
             }
             try subagent_card.paintDrawer(&f, island);
             try chat_annotations.paintSelectionPill(&f);
             try chat_annotations.paintContextMenu(&f);
+        } else {
+            s.compose.resetTransition();
         }
         if (stage_p < 0.999) {
             const offset = (1.0 - stage_p) * 14.0 * s.stage_trans_dir * c.scale;

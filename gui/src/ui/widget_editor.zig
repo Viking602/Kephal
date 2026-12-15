@@ -757,10 +757,8 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
                 const clicks = countClicks(state, p, c.now);
                 try pointerEdit(c, e, p, q, o, multi, state.scroll_x, clicks, clicks == 1 and c.shift_down);
             },
-            .scroll => |s| if (multi) {
-                e.scroll_y = @max(0, e.scroll_y + s.dy);
+            .scroll => if (multi) {
                 wheel_scrolled = true;
-                c.requestFrame();
             },
             .context => |p| {
                 _ = c.layout.setFocus(id);
@@ -833,20 +831,19 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
     const cx = l.xForCaretIndex(row, caret);
     const cy = draw.number(row) * l.line_height;
     const caret_w = @max(1, @round(1.5 * c.scale));
+    var painted_scroll_y: f32 = 0;
     if (multi) {
         const content_h = draw.number(l.lines.items.len) * l.line_height / c.scale;
         const max_scroll = if (o.auto_grow_lines > 0 and l.lines.items.len <= o.auto_grow_lines)
             0
         else
             @max(0, content_h - q[3] / c.scale);
-        if (wheel_scrolled) {
-            e.scroll_y = std.math.clamp(e.scroll_y, 0, max_scroll);
-        } else if (had_interaction or result.changed) {
+        if (!wheel_scrolled and (had_interaction or result.changed)) {
             e.scroll_y = std.math.clamp(e.scroll_y, @max(0, (cy - @max(0, q[3] - l.line_height)) / c.scale), cy / c.scale);
             e.scroll_y = std.math.clamp(e.scroll_y, 0, max_scroll);
-        } else {
-            e.scroll_y = std.math.clamp(e.scroll_y, 0, max_scroll);
         }
+        const sres = try c.smoothScroll(id, &e.scroll_y, max_scroll, .{});
+        painted_scroll_y = sres.snapped;
         (try c.memory(id)).scroll_x = 0;
     } else {
         const mem = try c.memory(id);
@@ -854,7 +851,7 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
         e.scroll_y = 0;
     }
     const x = q[0] - (try c.memory(id)).scroll_x * c.scale;
-    const y = originY(q, l, multi, e.scroll_y * c.scale);
+    const y = originY(q, l, multi, painted_scroll_y * c.scale);
     if (!pl.proj.isEmpty() and c.hovered == id and !e.hasSelection()) {
         const py = c.pointer.y * c.scale - y;
         if (py >= 0 and py < draw.number(l.lines.items.len) * l.line_height) {

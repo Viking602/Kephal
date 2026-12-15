@@ -160,6 +160,7 @@ pub const Desktop = struct {
         if (renderer != null) work.images = wb.image_lightbox.ImageCache.init(a, io);
         work.side.width = std.math.clamp(prefs.value.Sidebar, 160, 640);
         work.side.mode = if (prefs.value.SidebarHidden or prefs.value.SidebarRail) .rail else .expanded;
+        try work.side.setCollapsedProjects(a, prefs.value.CollapsedProjects);
         work.surface = startSurface(config.surface, prefs.value);
         if (config.surface == null) {
             if (work.surface == .terminal) work.surface = .cli;

@@ -423,21 +423,8 @@ fn scrollBody(c: *b.C, key: u64, r: b.R, limit: f32) !f32 {
     c.layer.wheel = key;
     defer c.layer.wheel = wheel;
     try c.region(key, r, true, .default);
-    for (c.events.items) |ev| if (ev.target == key) switch (ev.input) {
-        .scroll => |s| memory.scroll_x += s.dy,
-        .key => |k| switch (k.code) {
-            .up => memory.scroll_x -= 36,
-            .down => memory.scroll_x += 36,
-            .page_up => memory.scroll_x -= r.h,
-            .page_down => memory.scroll_x += r.h,
-            .home => memory.scroll_x = 0,
-            .end => memory.scroll_x = limit,
-            else => {},
-        },
-        else => {},
-    };
-    memory.scroll_x = std.math.clamp(memory.scroll_x, 0, limit);
-    return memory.scroll_x;
+    const sres = try c.smoothScroll(key, &memory.scroll_x, limit, .{ .keyboard_page = r.h, .keyboard_line = 36 });
+    return sres.snapped;
 }
 
 pub fn paintTopPulldown(f: *b.Frame, pane: b.R, plan: PlanData, expanded: *bool) !f32 {

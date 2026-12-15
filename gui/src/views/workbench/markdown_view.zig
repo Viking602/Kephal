@@ -111,7 +111,7 @@ fn lookupCachedFlow(state: ?*MarkdownState, cache_id: u64, ck: inline_flow.Cache
 
 fn storeCachedFlow(state: ?*MarkdownState, allocator: std.mem.Allocator, cache_id: u64, flow: *const Flow, ck: inline_flow.CacheKey, serial: u64) !?*const inline_flow.CachedFlow {
     const s = state orelse return null;
-    const max_cached_flows: usize = 128;
+    const max_cached_flows: usize = 1024;
     while (s.flow_cache.count() >= max_cached_flows and !s.flow_cache.contains(cache_id)) {
         // Evict the least-recently-used off-screen block.
         var oldest_key: ?u64 = null;

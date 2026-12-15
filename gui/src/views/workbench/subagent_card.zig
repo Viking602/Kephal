@@ -706,18 +706,9 @@ pub fn paintDrawer(f: *b.Frame, stage: b.R) !void {
     if (body.isEmpty()) return;
     const scroll_id = b.id("subagent.drawer.scroll");
     c.layer.wheel = scroll_id;
-    var scroll_delta: f32 = 0;
-    for (c.events.items) |ev| {
-        if (ev.target == scroll_id and ev.input == .scroll) {
-            scroll_delta += ev.input.scroll.dy;
-        }
-    }
-    if (d.content_h > 0) {
-        d.scroll_y = std.math.clamp(d.scroll_y + scroll_delta, 0, @max(0, d.content_h - body.h));
-    } else {
-        d.scroll_y = @max(0, d.scroll_y + scroll_delta);
-    }
-    const painted_scroll = d.scroll_y;
+    const max_opt: ?f32 = if (d.content_h > 0) @max(0, d.content_h - body.h) else null;
+    const sres = try c.smoothScroll(scroll_id, &d.scroll_y, max_opt, .{});
+    const painted_scroll = sres.snapped;
     try c.scene.pushClip(c.pixels(body), 0);
     defer c.scene.popClip() catch unreachable;
     const old_clip = c.layer.clip;

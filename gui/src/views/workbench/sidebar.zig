@@ -126,6 +126,8 @@ pub const State = struct {
     cli_glide_last_y: f32 = 0,
     cli_glide_last_h: f32 = 42,
     cli_glide_tracked: bool = false,
+    painted_scroll_y: ?f64 = null,
+    painted_cli_scroll_y: ?f64 = null,
 
     pub fn showSearch(s: *State) void {
         s.mode = .expanded;
@@ -179,6 +181,31 @@ pub const State = struct {
         list.setEstimatedHeight(38);
         list.preserve_anchor = false;
         return .{ .search = search, .rename = rename, .scope_search = scope_search, .list = list };
+    }
+
+    pub fn setCollapsedProjects(s: *State, a: A, map: ?b.p.Map(bool)) !void {
+        s.collapsed.clearRetainingCapacity();
+        if (map) |m| {
+            var it = m.map.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.*) try s.collapsed.put(a, hash(entry.key_ptr.*), {});
+            }
+        }
+        s.filter_hash = null;
+    }
+
+    pub fn setProjectCollapsed(s: *State, a: A, project_id: []const u8, collapsed: bool) !void {
+        const key = hash(project_id);
+        if (collapsed) {
+            try s.collapsed.put(a, key, {});
+        } else {
+            _ = s.collapsed.remove(key);
+        }
+        s.filter_hash = null;
+    }
+
+    pub fn isProjectCollapsed(s: *const State, project_id: []const u8) bool {
+        return s.collapsed.contains(hash(project_id));
     }
 
     pub fn deinit(s: *State, a: A) void {
@@ -488,8 +515,10 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
     const list_r = s.sel_list_rect;
     if (list_r.isEmpty()) return;
 
-    const scroll_dy = s.list.scroll_y - s.sel_last_scroll;
-    s.sel_last_scroll = s.list.scroll_y;
+    const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+    const snapped_scroll = @round(s.list.scroll_y * scale_f64) / scale_f64;
+    const scroll_dy = snapped_scroll - s.sel_last_scroll;
+    s.sel_last_scroll = snapped_scroll;
     const y_id = b.id("sidebar.sel.y");
     if (scroll_dy != 0) {
         const ym = try c.memory(y_id);
@@ -508,7 +537,7 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
     if (s.sel_row_index) |idx| {
         const row_h: f32 = @floatCast(s.list.rowHeight(idx));
         const full_h = naturalRowHeight(s.rows.items[idx].kind);
-        const row_top: f32 = list_r.y + @as(f32, @floatCast(s.list.rowOffset(idx) - s.list.scroll_y));
+        const row_top: f32 = list_r.y + @as(f32, @floatCast(s.list.rowOffset(idx) - snapped_scroll));
         const target_y: f32 = row_top + 1.0;
         const target_h: f32 = @max(10, full_h - 2.0);
         const active_hash = hash(f.store.active_thread);
@@ -657,12 +686,10 @@ pub fn prepare(f: *b.Frame) !void {
     if (runs_changed or s.activity_revision != f.store.dirty_chat) {
         s.wait_phases.clearRetainingCapacity();
         // Reconciliation is stationary and therefore absent from the active-run index.
+        // Runs arrive in `ORDER BY ordinal DESC`, so older completed runs must not clear an active reconciliation badge.
         for (f.snap.Runs orelse &.{}) |run| {
-            const key = hash(run.ThreadID);
             if (b.same(run.State, "needs_reconcile")) {
-                try s.wait_phases.put(a, key, .confirmation);
-            } else {
-                _ = s.wait_phases.remove(key);
+                try s.wait_phases.put(a, hash(run.ThreadID), .confirmation);
             }
         }
         for (f.store.active_runs) |run| try s.wait_phases.put(a, hash(run.ThreadID), waitPhase(f, run));
@@ -965,6 +992,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
                     _ = s.project_folds.remove(project_key);
                 }
                 s.filter_hash = null;
+                try f.emit(.{ .toggle_project_collapsed = .{ .project_id = project.ID, .collapsed = now_collapsed } });
                 c.requestFrame();
             }
             if (v.hovered or v.focused) try c.box(hdr_r, 8, c.palette.sidebar_row_hover);
@@ -1286,15 +1314,7 @@ fn scopePopoverContent(c: *b.C, r: b.R) !void {
     const list_r = rect(r.x, y, r.w, @max(0, r.bottom() - 42 - y));
     const total_h = b.num(matched.items.len) * 32;
     const max_scroll = @max(0, total_h - list_r.h);
-    if (list_r.contains(c.pointer)) {
-        for (c.events.items) |ev| {
-            if (ev.input == .scroll) {
-                s.scope_scroll = std.math.clamp(s.scope_scroll + ev.input.scroll.dy, 0, max_scroll);
-                c.requestFrame();
-            }
-        }
-    }
-    s.scope_scroll = std.math.clamp(s.scope_scroll, 0, max_scroll);
+    _ = try c.smoothScroll(b.id("side.scope.scroll"), &s.scope_scroll, max_scroll, .{ .hit_rect = list_r });
 
     const shift_held = c.shift_down;
 
@@ -1560,8 +1580,69 @@ fn threadList(f: *b.Frame, r: b.R) !void {
         if (f.s.side.cli_rows.items.len == 0) {
             if (r.w >= 60) try f.c.label(rect(r.x + 12, r.y, r.w - 24, 32), f.s.tr("No running terminals", "暂无运行中的终端"), 12, f.c.palette.text_subtle, false);
         } else {
-            b.cli_stage.prepareTabGlide(f, r);
-            try w.virtualListView(f.c, b.id("cli.tabs"), r, &f.s.cli_tab_list, f.s.side.cli_rows.items.len, cliRow);
+            const c = f.c;
+            const list_id = b.id("cli.tabs");
+            var incoming = false;
+            for (c.events.items) |ev| {
+                if (ev.target == list_id and ev.input == .scroll) {
+                    incoming = true;
+                    break;
+                }
+            }
+            const suppress_hover = c.pressed == null and !c.selection.state.dragging and (f.s.cli_tab_list.isActivelyScrolling() or incoming);
+            const saved_hover = c.hovered;
+            if (suppress_hover) c.hovered = null;
+            const list_first = c.scene.items.items.len;
+            const regions_before = c.layout.regions.items.len;
+            var rows_end: usize = list_first;
+            var paint_rect = r;
+            {
+                defer if (suppress_hover) {
+                    c.hovered = saved_hover;
+                };
+                b.cli_stage.prepareTabGlide(f, r);
+                try w.virtualListViewWithOptions(c, list_id, r, &f.s.cli_tab_list, f.s.side.cli_rows.items.len, cliRow, .{
+                    .out_rows_end = &rows_end,
+                    .out_paint_rect = &paint_rect,
+                });
+            }
+            const scroll_changed = f.s.side.painted_cli_scroll_y != null and f.s.side.painted_cli_scroll_y.? != f.s.cli_tab_list.scroll_y;
+            const scrolling = f.s.cli_tab_list.isActivelyScrolling();
+            const glide_y_active = if ((try c.memory(b.id("cli.tab.sel.y"))).spring) |sp| sp.active else false;
+            const glide_h_active = if ((try c.memory(b.id("cli.tab.sel.h"))).spring) |sp| sp.active else false;
+            const glide_a_active = if ((try c.memory(b.id("cli.tab.sel.alpha"))).tween) |tw| tw.active else false;
+            if ((scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and c.scene.moving_column == null and !glide_y_active and !glide_h_active and !glide_a_active) {
+                const eff_hovered: ?u64 = if (suppress_hover) null else c.hovered;
+                var row_hovered: u64 = 0;
+                var row_pressed: u64 = 0;
+                var row_focused: u64 = 0;
+                for (c.layout.regions.items[regions_before..]) |reg| {
+                    if (reg.id == list_id) continue;
+                    if (eff_hovered != null and reg.id == eff_hovered.?) row_hovered = reg.id;
+                    if (c.pressed != null and reg.id == c.pressed.?) row_pressed = reg.id;
+                    if (c.layout.focused != null and reg.id == c.layout.focused.?) row_focused = reg.id;
+                }
+                var kh = std.hash.Wyhash.init(0x636c6974);
+                const cli_len: usize = f.s.side.cli_rows.items.len;
+                const total_h = f.s.cli_tab_list.totalHeight();
+                kh.update(std.mem.asBytes(&f.s.side.revision));
+                kh.update(std.mem.asBytes(&f.s.side.activity_revision));
+                kh.update(std.mem.asBytes(&cli_len));
+                kh.update(std.mem.asBytes(&total_h));
+                kh.update(std.mem.asBytes(&f.s.side.cli_glide_row_index));
+                kh.update(std.mem.asBytes(&r.w));
+                kh.update(std.mem.asBytes(&c.scale));
+                kh.update(std.mem.asBytes(&c.palette.dark));
+                kh.update(std.mem.asBytes(&c.palette.preset));
+                kh.update(std.mem.asBytes(&c.palette.glass_level));
+                kh.update(std.mem.asBytes(&row_hovered));
+                kh.update(std.mem.asBytes(&row_pressed));
+                kh.update(std.mem.asBytes(&row_focused));
+                const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+                const scroll_px: i32 = @intFromFloat(@round(f.s.cli_tab_list.scroll_y * scale_f64));
+                c.attachScrollBlit(list_first, rows_end, paint_rect, scroll_px, kh.final(), true);
+            }
+            f.s.side.painted_cli_scroll_y = f.s.cli_tab_list.scroll_y;
         }
         return;
     }
@@ -1569,14 +1650,84 @@ fn threadList(f: *b.Frame, r: b.R) !void {
     try rebuild(f);
     try syncRowHeights(f);
     if (!r.isEmpty()) {
-        if ((f.s.side.project_folds.count() != 0 or f.s.side.overflow_folds.count() != 0) and f.c.scene.moving_column == null) {
-            f.c.scene.moving_column = .{
-                .first = f.c.scene.items.items.len,
-                .right = @intFromFloat(@ceil(r.right() * f.c.scale)),
+        const c = f.c;
+        const s = &f.s.side;
+        const list_id = b.id("side.list");
+        const folding = s.project_folds.count() != 0 or s.overflow_folds.count() != 0;
+        if (folding and c.scene.moving_column == null) {
+            c.scene.moving_column = .{
+                .first = c.scene.items.items.len,
+                .right = @intFromFloat(@ceil(r.right() * c.scale)),
             };
         }
-        prepareThreadGlide(f, r);
-        try w.virtualListView(f.c, b.id("side.list"), r, &f.s.side.list, f.s.side.rows.items.len, row);
+        var incoming = false;
+        for (c.events.items) |ev| {
+            if (ev.target == list_id and ev.input == .scroll) {
+                incoming = true;
+                break;
+            }
+        }
+        const suppress_hover = c.pressed == null and !c.selection.state.dragging and (s.list.isActivelyScrolling() or incoming);
+        const saved_hover = c.hovered;
+        if (suppress_hover) c.hovered = null;
+        const list_first = c.scene.items.items.len;
+        const regions_before = c.layout.regions.items.len;
+        var rows_end: usize = list_first;
+        var paint_rect = r;
+        {
+            defer if (suppress_hover) {
+                c.hovered = saved_hover;
+            };
+            prepareThreadGlide(f, r);
+            try w.virtualListViewWithOptions(c, list_id, r, &s.list, s.rows.items.len, row, .{
+                .out_rows_end = &rows_end,
+                .out_paint_rect = &paint_rect,
+            });
+        }
+        const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
+        const scrolling = s.list.isActivelyScrolling();
+        const pill_y_active = if ((try c.memory(b.id("sidebar.sel.y"))).spring) |sp| sp.active else false;
+        const pill_a_active = if ((try c.memory(b.id("sidebar.sel.alpha"))).tween) |tw| tw.active else false;
+        if ((scroll_changed or scrolling) and rows_end > list_first and !c.scroll_edge_fade and c.scene.moving_column == null and !folding and !s.renaming and s.wait_phases.count() == 0 and !pill_y_active and !pill_a_active) {
+            const eff_hovered: ?u64 = if (suppress_hover) null else c.hovered;
+            var row_hovered: u64 = 0;
+            var row_pressed: u64 = 0;
+            var row_focused: u64 = 0;
+            for (c.layout.regions.items[regions_before..]) |reg| {
+                if (reg.id == list_id) continue;
+                if (eff_hovered != null and reg.id == eff_hovered.?) row_hovered = reg.id;
+                if (c.pressed != null and reg.id == c.pressed.?) row_pressed = reg.id;
+                if (c.layout.focused != null and reg.id == c.layout.focused.?) row_focused = reg.id;
+            }
+            var kh = std.hash.Wyhash.init(0x73696465);
+            const row_len: usize = s.rows.items.len;
+            const col_len: usize = s.collapsed.count();
+            const total_h = s.list.totalHeight();
+            const active_t = hash(f.store.active_thread);
+            const active_p = hash(f.store.active_project);
+            kh.update(std.mem.asBytes(&s.revision));
+            kh.update(std.mem.asBytes(&s.activity_revision));
+            kh.update(std.mem.asBytes(&s.filter_hash));
+            kh.update(std.mem.asBytes(&row_len));
+            kh.update(std.mem.asBytes(&col_len));
+            kh.update(std.mem.asBytes(&total_h));
+            kh.update(std.mem.asBytes(&active_t));
+            kh.update(std.mem.asBytes(&active_p));
+            kh.update(std.mem.asBytes(&s.mode));
+            kh.update(std.mem.asBytes(&s.active_run_count));
+            kh.update(std.mem.asBytes(&r.w));
+            kh.update(std.mem.asBytes(&c.scale));
+            kh.update(std.mem.asBytes(&c.palette.dark));
+            kh.update(std.mem.asBytes(&c.palette.preset));
+            kh.update(std.mem.asBytes(&c.palette.glass_level));
+            kh.update(std.mem.asBytes(&row_hovered));
+            kh.update(std.mem.asBytes(&row_pressed));
+            kh.update(std.mem.asBytes(&row_focused));
+            const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+            const scroll_px: i32 = @intFromFloat(@round(s.list.scroll_y * scale_f64));
+            c.attachScrollBlit(list_first, rows_end, paint_rect, scroll_px, kh.final(), true);
+        }
+        s.painted_scroll_y = s.list.scroll_y;
     }
 }
 

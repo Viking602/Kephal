@@ -369,6 +369,9 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
     }
     m.index = @min(m.index, options.len - 1);
     m.first = @min(m.first, options.len - rows);
+    var scroll_moved = false;
+    var scroll_trackpad = false;
+    var scroll_ended = false;
     for (c.events.items) |e| {
         if (!open.* or c.layout.focus_trap != trap) break;
         switch (e.input) {
@@ -400,10 +403,14 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
                 m.index = @min(options.len - 1, m.first + offset);
             },
             .scroll => |s| if (r.contains(s.at)) {
+                const prev_first = m.first;
                 const delta: usize = @intFromFloat(@max(1, @round(@abs(s.dy) / step_h)));
                 m.first = if (s.dy > 0) @min(options.len - rows, m.first +| delta) else m.first -| delta;
                 m.index = std.math.clamp(m.index, m.first, m.first + rows - 1);
+                if (m.first != prev_first) scroll_moved = true;
+                if (s.source == .trackpad) scroll_trackpad = true;
             },
+            .end_trackpad => scroll_ended = true,
             else => {},
         }
         if (e.clicked) for (m.first..m.first + rows) |i| {
@@ -414,6 +421,7 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
             }
         };
     }
+    if (open.*) try c.holdScrollCadence(trap, scroll_moved, scroll_trackpad, scroll_ended);
     const first = m.first;
     const index = m.index;
     const t = try CornerTransition.sample(c, id, open.*) orelse return result;

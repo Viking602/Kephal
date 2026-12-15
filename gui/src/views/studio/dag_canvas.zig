@@ -765,6 +765,9 @@ pub const State = struct {
     }
 
     fn input(d: *State, c: *g.C, s: *studio.StudioState) !void {
+        var zoom_moved = false;
+        var zoom_trackpad = false;
+        var zoom_ended = false;
         for (c.events.items) |e| switch (e.input) {
             .down => |pt| {
                 // Check output port drag first!
@@ -859,9 +862,18 @@ pub const State = struct {
                     }
                 }
             },
-            .scroll => |v| if (e.target == canvas_id) d.zoomAt(v.at, d.zoom * @exp(std.math.clamp(-v.dy / 360, -3, 3))),
+            .scroll => |v| if (e.target == canvas_id) {
+                const prev_zoom = d.zoom;
+                d.zoomAt(v.at, d.zoom * @exp(std.math.clamp(-v.dy / 360, -3, 3)));
+                if (@abs(d.zoom - prev_zoom) > 0.0001) zoom_moved = true;
+                if (v.source == .trackpad) zoom_trackpad = true;
+            },
+            .end_trackpad => if (e.target == canvas_id) {
+                zoom_ended = true;
+            },
             else => {},
         };
+        try c.holdScrollCadence(canvas_id, zoom_moved, zoom_trackpad, zoom_ended);
     }
 
     pub fn middleEvent(d: *State, c: *g.C, event: ui.platform.Event) bool {

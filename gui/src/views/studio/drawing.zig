@@ -136,10 +136,13 @@ pub fn orthoEdge(c: *C, pts: []const Point, scale: f32, ink: Color, selected: bo
 }
 
 pub fn wheelOffset(c: *C, owner: u64, offset: *f32, content: f32, viewport: f32) void {
-    for (c.events.items) |ev| if (ev.target == owner and ev.input == .scroll) {
-        offset.* += ev.input.scroll.dy;
+    const limit = @max(0, content - viewport);
+    _ = c.smoothScroll(owner, offset, limit, .{}) catch {
+        for (c.events.items) |ev| if (ev.target == owner and ev.input == .scroll) {
+            offset.* += ev.input.scroll.dy;
+        };
+        offset.* = std.math.clamp(offset.*, 0, limit);
     };
-    offset.* = std.math.clamp(offset.*, 0, @max(0, content - viewport));
 }
 
 /// Display the most recent complete or partial output lines in time order.
