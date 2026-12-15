@@ -28,14 +28,27 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 /// thread starts. Without KEPHAL_HOST_<name> it changes nothing.
 pub fn restoreHostEnviron() void {
     if (@import("builtin").os.tag == .windows) return;
+    var changed: usize = 0;
     inline for (wrapper_vars, 0..) |name, i| {
         const host_key = "KEPHAL_HOST_" ++ name;
         if (std.c.getenv(host_key)) |saved| {
             if (std.c.getenv(name)) |value| wrapper_values[i] = std.heap.c_allocator.dupe(u8, std.mem.span(value)) catch null;
             _ = if (saved[0] == 0) unsetenv(name) else setenv(name, saved, 1);
             _ = unsetenv(host_key);
+            changed += 1;
         }
     }
+    if (changed == 0) return;
+    // The start code gave the global Io a slice of the environment array of the
+    // process start. unsetenv moves the later entries down inside that array, so
+    // the old slice now ends in null entries, and setenv can move the array. The
+    // next process spawn through the global Io scans that slice for PATH and
+    // reads a null entry (daemon segfault in Io.Threaded.scanEnviron). Give the
+    // global Io the current array.
+    const g = std.Io.Threaded.global_single_threaded;
+    g.environ = .{ .process_environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } } };
+    g.environ_initialized = false;
+    std.log.info("daemon: restored {d} host environment variable(s) from the launcher wrapper", .{changed});
 }
 
 /// Puts the wrapper values back into env, for a Kephal sidecar that needs the
