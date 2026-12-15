@@ -210,6 +210,21 @@ jobs:
             libcurl4-openssl-dev \
             librsvg2-bin
 
+      - name: Ensure Vulkan 1.4 headers (Linux ${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          if ! grep -q 'VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR' /usr/include/vulkan/vulkan_core.h 2>/dev/null; then
+            VK_VER="1.4.341"
+            VK_DIR="${RUNNER_TEMP}/vulkan-headers"
+            mkdir -p "$VK_DIR"
+            curl -fsSL --retry 3 "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VK_VER}.tar.gz" \
+              | tar -xz -C "$VK_DIR"
+            VK_INCLUDE="${VK_DIR}/Vulkan-Headers-${VK_VER}/include"
+            grep -q 'VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR' "${VK_INCLUDE}/vulkan/vulkan_core.h"
+            echo "ZUI_VULKAN_INCLUDE=${VK_INCLUDE}" >> "$GITHUB_ENV"
+            echo "Using Vulkan-Headers ${VK_VER} at ${VK_INCLUDE}"
+          fi
+
       - name: Cache Spotify CEF 158 (Linux ${{ matrix.arch }})
         uses: actions/cache@v4
         with:
@@ -264,9 +279,27 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Install macOS Vulkan & text dependencies
+      - name: Cache macOS Vulkan & text dependencies (${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/kephal/macos-deps-${{ matrix.arch }}
+          key: macos-deps-mvk1.4.2-png1.6.59-ft2.14.1-hb15.2.0-${{ matrix.arch }}-v1
+
+      - name: Build macOS Vulkan & text dependencies (${{ matrix.arch }})
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          brew install freetype harfbuzz molten-vk vulkan-headers
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          DEPS_DIR="$HOME/Library/Caches/kephal/macos-deps-${{ matrix.arch }}"
+          bash packaging/macos/build-macos-deps.sh --arch "${{ matrix.arch }}" --prefix "$DEPS_DIR"
+          {
+            echo "KEPHAL_FREETYPE_PREFIX=${DEPS_DIR}"
+            echo "KEPHAL_MOLTENVK_LIBRARY=${DEPS_DIR}/lib/libMoltenVK.dylib"
+            echo "ZUI_VULKAN_INCLUDE=${DEPS_DIR}/include"
+          } >> "$GITHUB_ENV"
 
       - name: Cache Spotify CEF 158 (macOS ${{ matrix.arch }})
         uses: actions/cache@v4
@@ -431,6 +464,21 @@ jobs:
             curl \
             libcurl4-openssl-dev \
             librsvg2-bin
+
+      - name: Ensure Vulkan 1.4 headers (Arch / Linux amd64)
+        run: |
+          set -euo pipefail
+          if ! grep -q 'VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR' /usr/include/vulkan/vulkan_core.h 2>/dev/null; then
+            VK_VER="1.4.341"
+            VK_DIR="${RUNNER_TEMP}/vulkan-headers"
+            mkdir -p "$VK_DIR"
+            curl -fsSL --retry 3 "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VK_VER}.tar.gz" \
+              | tar -xz -C "$VK_DIR"
+            VK_INCLUDE="${VK_DIR}/Vulkan-Headers-${VK_VER}/include"
+            grep -q 'VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR' "${VK_INCLUDE}/vulkan/vulkan_core.h"
+            echo "ZUI_VULKAN_INCLUDE=${VK_INCLUDE}" >> "$GITHUB_ENV"
+            echo "Using Vulkan-Headers ${VK_VER} at ${VK_INCLUDE}"
+          fi
 
       - name: Cache Spotify CEF 158 (Linux amd64)
         uses: actions/cache@v4

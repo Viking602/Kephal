@@ -15,6 +15,9 @@ fi
 mkdir -p "$destination"
 destination=$(cd "$destination" && pwd)
 prefix=${KEPHAL_FREETYPE_PREFIX:-$(brew --prefix)}
+if [ -d "$prefix/lib/pkgconfig" ]; then
+    export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+fi
 export ZUI_VULKAN_INCLUDE="${ZUI_VULKAN_INCLUDE:-${RYN_VULKAN_INCLUDE:-$(brew --prefix vulkan-headers)/include}}"
 molten=${KEPHAL_MOLTENVK_LIBRARY:-$(brew --prefix molten-vk)/lib/libMoltenVK.dylib}
 if [ ! -f "$molten" ]; then
@@ -71,7 +74,7 @@ printf '%s\n' "$destination/kephal-gui" > "$queue_file"
 while [ -s "$queue_file" ]; do
     current=$(head -n 1 "$queue_file")
     tail -n +2 "$queue_file" > "$queue_file.next" && mv "$queue_file.next" "$queue_file"
-    deps=$(otool -L "$current" | tail -n +2 | awk '{print $1}' | grep -E '^/(opt/homebrew|usr/local)/' || true)
+    deps=$(otool -L "$current" | tail -n +2 | awk -v pfx="$prefix/" '$1 ~ /^\/(opt\/homebrew|usr\/local)\// || index($1, pfx) == 1 {print $1}' || true)
     for dep in $deps; do
         [ -f "$dep" ] || continue
         base=$(basename "$dep")
