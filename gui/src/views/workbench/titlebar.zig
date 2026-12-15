@@ -138,16 +138,51 @@ fn dockToggleButton(c: *b.C, key: u64, r: b.R, icon: w.IconId, active: bool, tip
     return v;
 }
 
+fn paintRotatedIcon(c: *b.C, icon: w.IconId, r: b.R, ink: w.Color, angle: f32) !void {
+    const first = c.scene.items.items.len;
+    try c.icon(icon, r, ink);
+    if (angle == 0 or c.scene.items.items.len == first) return;
+    const cx = (r.x + r.w * 0.5) * c.scale;
+    const cy = (r.y + r.h * 0.5) * c.scale;
+    const cs = @cos(angle);
+    const sn = @sin(angle);
+    c.scene.transformLast(.{ cs, -sn, cx - cs * cx + sn * cy }, .{ sn, cs, cy - sn * cx - cs * cy });
+}
+
 fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     const daemon = if (f.store.daemon) |d| d.value else b.p.ConnectInfo{};
-    if (!(f.store.connected and f.store.outdated_version and b.same(daemon.Backend, "kephal"))) return;
+    const outdated = f.store.connected and f.store.outdated_version and b.same(daemon.Backend, "kephal");
+    const restarting = f.s.restarting;
+    if (!outdated and !restarting) return;
     if (edge.* - 26 - 6 < min_x) return;
 
     const c = f.c;
     const s = f.s;
     const p = c.palette;
-    const idle = daemon.ActiveJobs == 0 and daemon.ActiveRuns == 0 and daemon.ActiveDAGRuns == 0 and f.store.active_runs.len == 0;
     const r = s.chrome.hit(rect(edge.* - 26, bar_y + 7, 26, 26));
+    if (restarting) {
+        const key = b.id("restart.progress");
+        const v = try c.control(key, r, false);
+        const hovered = v.hovered or c.hovered == key;
+        const moving = !c.scheduler.reduce_motion and !c.paused();
+        const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0.5;
+        const ink = if (outdated) p.warning else p.accent;
+        const bg = b.ui.theme.withAlpha(ink, 0.14 + 0.10 * pulse);
+        const rim = b.ui.theme.withAlpha(ink, 0.36 + 0.22 * pulse);
+        try c.border(r, 8, bg, rim, 1);
+        const angle: f32 = if (moving) @floatCast(@mod(c.now, 0.85) / 0.85 * (2 * std.math.pi)) else 0;
+        try paintRotatedIcon(c, .refresh_cw, rect(r.x + (r.w - 14) / 2, r.y + (r.h - 14) / 2, 14, 14), ink, angle);
+        if (moving) c.animateAmbient();
+        if (hovered and !v.focused) {
+            const tip = s.tr("Restarting backend…", "正在重启后端…");
+            const elapsed = c.now - c.hover_since;
+            if (elapsed >= 0.25) try w.tooltip(c, r, tip) else c.scheduleWake(0.25 - elapsed);
+        }
+        edge.* = r.x - 6;
+        return;
+    }
+
+    const idle = daemon.ActiveJobs == 0 and daemon.ActiveRuns == 0 and daemon.ActiveDAGRuns == 0 and f.store.active_runs.len == 0;
     const key = if (idle) b.id("restart") else b.id("restart.busy");
     const v = try c.control(key, r, idle);
     const hovered = v.hovered or c.hovered == key;
@@ -214,7 +249,16 @@ fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     const bg = if (hit.hovered) b.ui.theme.withAlpha(ink, 0.22) else b.ui.theme.withAlpha(ink, 0.13);
     try c.border(r, 14, bg, b.ui.theme.withAlpha(ink, 0.36), 1);
     const icon: w.IconId = if (ready) .rotate_cw else if (downloaded) .external_link else .arrow_up_circle;
-    try c.icon(icon, rect(r.x + 8.5, r.y + (r.h - 12.5) / 2, 12.5, 12.5), ink);
+    const spinning_upd = b.same(job.status, "restarting") or (ready and s.restarting);
+    const icon_r = rect(r.x + 8.5, r.y + (r.h - 12.5) / 2, 12.5, 12.5);
+    if (spinning_upd) {
+        const moving = !c.scheduler.reduce_motion and !c.paused();
+        const angle: f32 = if (moving) @floatCast(@mod(c.now, 0.85) / 0.85 * (2 * std.math.pi)) else 0;
+        try paintRotatedIcon(c, .rotate_cw, icon_r, ink, angle);
+        if (moving) c.animateAmbient();
+    } else {
+        try c.icon(icon, icon_r, ink);
+    }
     try b.composer.drawTnumLabel(c, rect(r.x + 25, r.y, @max(0, r.w - 33), r.h), label, 11.5, b.weight(600), false, ink);
     if (hit.hovered and !hit.focused) {
         const tip = if (ready)

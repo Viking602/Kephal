@@ -29,6 +29,8 @@ pub const Params = struct {
     CompactLegacyTimelines: bool = false,
     RunAutoArchive: bool = false,
     RunNativeCacheGC: bool = false,
+    /// Explicitly vacuum / defragment the SQLite file and truncate WAL (used by manual "Maintain / Vacuum").
+    Vacuum: bool = false,
 };
 
 pub const Report = struct {
@@ -42,6 +44,13 @@ pub const Report = struct {
     checkpoint_busy: i64 = 0,
     checkpoint_log_frames: i64 = 0,
     checkpoint_checkpointed: i64 = 0,
+    db_bytes_before: i64 = 0,
+    db_bytes_after: i64 = 0,
+    wal_bytes_before: i64 = 0,
+    wal_bytes_after: i64 = 0,
+    freed_bytes: i64 = 0,
+    reclaimed_pages: i64 = 0,
+    vacuumed: bool = false,
 };
 
 pub const Result = struct {
@@ -74,8 +83,8 @@ pub const Result = struct {
 
     pub fn changedAnything(self: Result) bool {
         return self.db.pruned_events > 0 or self.db.pruned_commands > 0 or self.db.pruned_snapshot_artifacts > 0 or
-            self.db.compacted_runs > 0 or self.artifacts_deleted > 0 or self.auto_archived_threads > 0 or
-            self.native_sessions_evicted > 0;
+            self.db.compacted_runs > 0 or self.db.vacuumed or self.db.freed_bytes > 0 or self.db.reclaimed_pages > 0 or
+            self.artifacts_deleted > 0 or self.auto_archived_threads > 0 or self.native_sessions_evicted > 0;
     }
 };
 
@@ -106,10 +115,72 @@ pub const Config = struct {
     }
 };
 
+pub const VacuumMetrics = struct {
+    page_size: i64 = 0,
+    page_count: i64 = 0,
+    freelist_count: i64 = 0,
+    auto_vacuum: i64 = 0,
+    db_bytes: i64 = 0,
+    wal_bytes: i64 = 0,
+    reclaimable_bytes: i64 = 0,
+};
+
+fn queryPragmaInt(db: *sqlite.Db, sql: []const u8) i64 {
+    const s = Stmt.init(db, sql) catch return 0;
+    defer s.deinit();
+    return if (s.step() catch false) s.colInt(0) else 0;
+}
+
+fn statFileBytes(dir: []const u8, name: []const u8) i64 {
+    if (std.mem.eql(u8, dir, ":memory:")) return 0;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch return 0;
+    if (std.Io.Dir.cwd().statFile(io, path, .{})) |st| return @intCast(st.size) else |_| return 0;
+}
+
+/// Snapshots SQLite page / freelist / WAL metrics for stats and auto-compaction checks.
+pub fn inspectVacuum(st: *Store) VacuumMetrics {
+    const page_size = queryPragmaInt(st.db, "PRAGMA page_size");
+    const page_count = queryPragmaInt(st.db, "PRAGMA page_count");
+    const freelist_count = queryPragmaInt(st.db, "PRAGMA freelist_count");
+    const auto_vacuum = queryPragmaInt(st.db, "PRAGMA auto_vacuum");
+    const logical_bytes = page_size *| page_count;
+    const file_db = statFileBytes(st.dir, "kephal.sqlite");
+    const file_wal = statFileBytes(st.dir, "kephal.sqlite-wal");
+    return .{
+        .page_size = page_size,
+        .page_count = page_count,
+        .freelist_count = freelist_count,
+        .auto_vacuum = auto_vacuum,
+        .db_bytes = if (file_db > 0) file_db else logical_bytes,
+        .wal_bytes = file_wal,
+        .reclaimable_bytes = freelist_count *| page_size,
+    };
+}
+
+pub const auto_compact_min_bytes: i64 = 8 << 20; // 8 MiB reclaimable freelist pages
+pub const auto_compact_ratio_min_bytes: i64 = 2 << 20; // 2 MiB if >= 25% of DB or legacy auto_vacuum=NONE
+pub const auto_compact_wal_bytes: i64 = 16 << 20; // 16 MiB WAL file waiting to be truncated
+
+/// True when the SQLite store has substantial reclaimable space (freelist holes, legacy
+/// auto_vacuum=NONE bloat, or a large WAL) worth compacting automatically while idle.
+pub fn needsAutoCompaction(st: *Store) bool {
+    const m = inspectVacuum(st);
+    if (m.reclaimable_bytes >= auto_compact_min_bytes) return true;
+    if (m.reclaimable_bytes >= auto_compact_ratio_min_bytes) {
+        if (m.auto_vacuum != 2) return true;
+        if (m.db_bytes > 0 and m.reclaimable_bytes *| 4 >= m.db_bytes) return true;
+    }
+    if (m.wal_bytes >= auto_compact_wal_bytes) return true;
+    return false;
+}
+
 /// One maintenance pass. `now_secs` is the Unix time; tests pass a fixed value.
 pub fn run(a: Allocator, st: *Store, cfg: Config, p: Params, now_secs: i64) !Result {
     var out: Result = .{};
     errdefer out.deinit(a);
+    const before = inspectVacuum(st);
     cleanupStaleArchiveTemps(st);
     out.db = try maintainDb(a, st, p);
     const gc = gcOrphanArtifacts(a, st);
@@ -119,6 +190,7 @@ pub fn run(a: Allocator, st: *Store, cfg: Config, p: Params, now_secs: i64) !Res
         out.archived_ids = try autoArchive(a, st, cfg, now_secs);
         out.auto_archived_threads = @intCast(out.archived_ids.len);
     }
+    reclaimSpace(st, p, &out.db, out.auto_archived_threads > 0, before);
     st.cache.threads.invalidate(st.allocator);
     st.cache.runs.invalidate(st.allocator);
     return out;
@@ -188,17 +260,97 @@ fn maintainDb(a: Allocator, st: *Store, p: Params) !Report {
         if (p.CompactLegacyTimelines) try compactSettledRuns(a, db, &rep);
         try exec(db, "COMMIT");
     }
-    // Reclaim WAL and free pages outside the transaction. Errors here are not fatal.
-    if (Stmt.init(db, "PRAGMA wal_checkpoint(PASSIVE)")) |s| {
-        defer s.deinit();
-        if (s.step() catch false) {
-            rep.checkpoint_busy = s.colInt(0);
-            rep.checkpoint_log_frames = s.colInt(1);
-            rep.checkpoint_checkpointed = s.colInt(2);
-        }
-    } else |_| {}
-    exec(db, std.fmt.comptimePrint("PRAGMA incremental_vacuum({d})", .{vacuum_pages})) catch {};
     return rep;
+}
+
+fn runCheckpoint(db: *sqlite.Db, sql: []const u8, rep: *Report) bool {
+    const s = Stmt.init(db, sql) catch return false;
+    defer s.deinit();
+    if (!(s.step() catch false)) return false;
+    rep.checkpoint_busy = s.colInt(0);
+    rep.checkpoint_log_frames = s.colInt(1);
+    rep.checkpoint_checkpointed = s.colInt(2);
+    return rep.checkpoint_busy == 0;
+}
+
+/// Reclaims SQLite freelist pages and checkpoints/truncates the WAL after all
+/// table mutations (pruning, run chunk compaction, and thread auto-archiving).
+/// Errors here are non-fatal so maintenance still reports completed work.
+fn reclaimSpace(st: *Store, p: Params, rep: *Report, archived_any: bool, before: VacuumMetrics) void {
+    const db = st.db;
+    const pre = inspectVacuum(st);
+    const mutated = rep.pruned_events > 0 or rep.pruned_commands > 0 or rep.pruned_snapshot_artifacts > 0 or rep.compacted_runs > 0 or archived_any;
+    var did_vacuum = false;
+
+    if (p.Vacuum) {
+        // Explicit user-requested compaction: migrate legacy auto_vacuum=NONE databases
+        // to INCREMENTAL and run a full VACUUM when fragmentation or mutations exist.
+        if (pre.auto_vacuum != 2) {
+            exec(db, "PRAGMA auto_vacuum=INCREMENTAL") catch {};
+            if (exec(db, "VACUUM")) |_| {
+                did_vacuum = true;
+            } else |_| {}
+        } else {
+            if (pre.freelist_count > 0) {
+                exec(db, "PRAGMA incremental_vacuum") catch {};
+            }
+            const mid = inspectVacuum(st);
+            if (mid.freelist_count < pre.freelist_count) did_vacuum = true;
+            if (mid.freelist_count > 0 or pre.reclaimable_bytes >= (1 << 20) or mutated) {
+                if (exec(db, "VACUUM")) |_| {
+                    did_vacuum = true;
+                } else |_| {}
+            }
+        }
+    } else {
+        // Automatic / background pass: reclaim incremental free pages or run a one-time
+        // VACUUM on heavily fragmented or legacy auto_vacuum=NONE databases.
+        if (pre.auto_vacuum == 2) {
+            if (pre.reclaimable_bytes >= auto_compact_ratio_min_bytes) {
+                exec(db, "PRAGMA incremental_vacuum") catch {};
+                const mid = inspectVacuum(st);
+                if (mid.freelist_count < pre.freelist_count) did_vacuum = true;
+                if (mid.reclaimable_bytes >= auto_compact_min_bytes) {
+                    if (exec(db, "VACUUM")) |_| {
+                        did_vacuum = true;
+                    } else |_| {}
+                }
+            } else if (pre.freelist_count > 0) {
+                exec(db, std.fmt.comptimePrint("PRAGMA incremental_vacuum({d})", .{vacuum_pages})) catch {};
+                const mid = inspectVacuum(st);
+                if (mid.freelist_count < pre.freelist_count) did_vacuum = true;
+            }
+        } else {
+            const worthy_ratio = pre.reclaimable_bytes >= auto_compact_ratio_min_bytes and
+                (p.CompactLegacyTimelines or (pre.db_bytes > 0 and pre.reclaimable_bytes *| 4 >= pre.db_bytes));
+            if (pre.reclaimable_bytes >= auto_compact_min_bytes or worthy_ratio) {
+                exec(db, "PRAGMA auto_vacuum=INCREMENTAL") catch {};
+                if (exec(db, "VACUUM")) |_| {
+                    did_vacuum = true;
+                } else |_| {}
+            }
+        }
+    }
+
+    const want_truncate = p.Vacuum or did_vacuum or pre.wal_bytes >= (4 << 20);
+    if (want_truncate) {
+        if (!runCheckpoint(db, "PRAGMA wal_checkpoint(TRUNCATE)", rep)) {
+            _ = runCheckpoint(db, "PRAGMA wal_checkpoint(PASSIVE)", rep);
+        }
+    } else {
+        _ = runCheckpoint(db, "PRAGMA wal_checkpoint(PASSIVE)", rep);
+    }
+
+    const after = inspectVacuum(st);
+    rep.db_bytes_before = before.db_bytes;
+    rep.db_bytes_after = after.db_bytes;
+    rep.wal_bytes_before = before.wal_bytes;
+    rep.wal_bytes_after = after.wal_bytes;
+    rep.reclaimed_pages = @max(@as(i64, 0), pre.freelist_count - after.freelist_count);
+    const total_before = before.db_bytes +| before.wal_bytes;
+    const total_after = after.db_bytes +| after.wal_bytes;
+    rep.freed_bytes = @max(@as(i64, 0), total_before - total_after);
+    rep.vacuumed = did_vacuum or rep.reclaimed_pages > 0 or (before.wal_bytes > after.wal_bytes and before.wal_bytes - after.wal_bytes >= 64 * 1024);
 }
 
 /// Keeps the `keep` newest rows. `cutoff_sql` finds the newest row to drop.

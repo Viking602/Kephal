@@ -697,6 +697,7 @@ pub const StoreStats = struct {
     archives_bytes: i64 = 0,
     artifacts_bytes: i64 = 0,
     backups_bytes: i64 = 0,
+    reclaimable_bytes: i64 = 0,
     hot_timeline_rows: i64 = 0,
     warm_chunk_rows: i64 = 0,
     warm_chunk_raw_bytes: i64 = 0,
@@ -712,6 +713,7 @@ pub const StorageMaintainParams = struct {
     CompactLegacyTimelines: bool = false,
     RunAutoArchive: bool = false,
     RunNativeCacheGC: bool = false,
+    Vacuum: bool = false,
 };
 
 pub const StorageMaintainResult = struct {
@@ -734,6 +736,13 @@ pub const MaintainReport = struct {
     checkpoint_busy: i64 = 0,
     checkpoint_log_frames: i64 = 0,
     checkpoint_checkpointed: i64 = 0,
+    db_bytes_before: i64 = 0,
+    db_bytes_after: i64 = 0,
+    wal_bytes_before: i64 = 0,
+    wal_bytes_after: i64 = 0,
+    freed_bytes: i64 = 0,
+    reclaimed_pages: i64 = 0,
+    vacuumed: bool = false,
 };
 
 pub const UsageStats = struct {

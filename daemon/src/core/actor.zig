@@ -1822,6 +1822,18 @@ pub const Daemon = struct {
         return n;
     }
 
+    /// True when no agent runs, DAG runs, auth jobs, runtime installs, or CUA installs are running.
+    /// Open interactive terminals do not block idle background storage compaction.
+    pub fn isMaintenanceIdle(self: *Daemon) bool {
+        if (self.stopping.load(.acquire) or self.draining.load(.acquire)) return false;
+        if (self.active_runs.load(.acquire) != 0) return false;
+        if (self.active_dag_runs.load(.acquire) != 0) return false;
+        if (self.auth_mgr.runningJobCount() != 0) return false;
+        if (self.install_mgr.runningJobCount() != 0) return false;
+        if (cua.installRunning()) return false;
+        return true;
+    }
+
     /// RPCs that start long-lived work. A draining daemon refuses them.
     fn admitsWork(method: []const u8) bool {
         const work = [_][]const u8{

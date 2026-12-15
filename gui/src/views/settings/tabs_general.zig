@@ -1624,8 +1624,28 @@ fn storage(p: *Pane) !void {
         cache += bytes;
     };
     for (fields, [_]i64{ stats.store.db_bytes, stats.store.wal_bytes, stats.store.archives_bytes, stats.store.artifacts_bytes, stats.store.backups_bytes, stats.attachments_bytes, cache, stats.total_managed_bytes }) |label, bytes| try detailPair(p, label, if (data.storage != null) try f.fmt("{Bi:.1}", .{@as(u64, @intCast(@max(0, bytes)))}) else "—");
+    if (data.storage != null and stats.store.reclaimable_bytes >= (1 << 20)) {
+        const rec_val = try f.fmt("{Bi:.1} · {s}", .{
+            @as(u64, @intCast(stats.store.reclaimable_bytes)),
+            s.local("auto-compacts when idle", "空闲时自动压缩"),
+        });
+        try detailPair(p, s.local("Reclaimable space", "可回收空间"), rec_val);
+    }
     try p.cardDivider();
-    if (try l.settingsGlassButton(c, id("storage.maintain"), p.actionRow(28), s.local("Maintain / Vacuum", "维护并压缩数据库"), .database, true)) try f.emit(.storage_maintain);
+    const maint_busy = data.storage_maintaining;
+    const maint_lbl = if (maint_busy)
+        s.local("Compacting database…", "正在维护并压缩数据库…")
+    else
+        s.local("Maintain / Vacuum", "维护并压缩数据库");
+    if (try l.settingsGlassButtonState(c, id("storage.maintain"), p.actionRow(28), maint_lbl, .database, !maint_busy, maint_busy)) {
+        try f.emit(.storage_maintain);
+    }
+    if (maint_busy) {
+        try l.indeterminateBar(c, p.spacedRow(3, 6), c.palette.accent);
+    } else if (data.storage_maintain_status.len > 0) {
+        const tone: w.Tone = if (data.storage_maintain_ok == true) .success else if (data.storage_maintain_ok == false) .danger else .info;
+        try l.banner(p, data.storage_maintain_status, tone);
+    }
 
     // Danger Zone: explicit Stop daemon & quit
     try p.section(s.local("Danger zone", "危险操作"));
@@ -1720,11 +1740,14 @@ fn restartControls(p: *Pane, area: w.Rect, active_runs: i64, active_terms: i64, 
     const s = f.s;
     const c = f.c;
     const busy = active_runs > 0 or active_terms > 0 or active_jobs > 0;
-    if (try l.settingsGlassButton(c, id("daemon.restart"), area, if (s.data.restarting) s.tr(.restarting) else s.tr(.restart_backend), .refresh, !s.data.restarting)) {
+    if (try l.settingsGlassButtonState(c, id("daemon.restart"), area, if (s.data.restarting) s.tr(.restarting) else s.tr(.restart_backend), .refresh, !s.data.restarting, s.data.restarting)) {
         if (busy) {
             s.confirm_restart = true;
             c.requestFrame();
         } else try f.emit(.restart_backend_daemon);
+    }
+    if (s.data.restarting) {
+        try l.indeterminateBar(c, p.spacedRow(3, 6), c.palette.accent);
     }
     if (s.confirm_restart) {
         const msg = try f.fmt("{s} ({s}: {d}, {s}: {d}, {s}: {d})", .{
@@ -1844,12 +1867,15 @@ fn about(p: *Pane) !void {
         if (try l.settingsGlassButton(c, id("about.check"), rect(hero.right() - inline_actions_w, hero.y, check_width, hero.h), check_lbl, .refresh, !downloading)) try f.emit(.check_updates);
         if (show_restart_hero) {
             const busy = active_runs > 0 or active_terms > 0 or active_jobs > 0;
-            if (try l.settingsGlassButton(c, id("daemon.restart"), rect(hero.right() - restart_width, hero.y, restart_width, hero.h), restart_lbl, .refresh, !s.data.restarting)) {
+            if (try l.settingsGlassButtonState(c, id("daemon.restart"), rect(hero.right() - restart_width, hero.y, restart_width, hero.h), restart_lbl, .refresh, !s.data.restarting, s.data.restarting)) {
                 if (busy) {
                     s.confirm_restart = true;
                     c.requestFrame();
                 } else try f.emit(.restart_backend_daemon);
             }
+        }
+        if (s.data.restarting) {
+            try l.indeterminateBar(c, p.spacedRow(3, 8), c.palette.accent);
         }
         if (s.confirm_restart) {
             _ = p.spacedRow(10, 0);
@@ -1956,9 +1982,9 @@ fn about(p: *Pane) !void {
                 x += rw + 8;
             }
             if (ready_restart) {
-                const ri_lbl = s.local("Restart & install", "重启并安装");
+                const ri_lbl = if (s.data.restarting) s.tr(.restarting) else s.local("Restart & install", "重启并安装");
                 const riw = @min(up_r.right() - x, try l.buttonWidth(c, ri_lbl, .rotate_cw));
-                if (riw > 40 and try l.accentButton(c, id("about.restart_install"), rect(x, up_r.y, riw, 28), ri_lbl, .rotate_cw, true)) {
+                if (riw > 40 and try l.accentButtonState(c, id("about.restart_install"), rect(x, up_r.y, riw, 28), ri_lbl, .rotate_cw, !s.data.restarting, s.data.restarting)) {
                     try f.emit(.restart_backend_daemon);
                 }
             }

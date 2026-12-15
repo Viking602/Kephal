@@ -89,9 +89,17 @@ pub fn projectSelect(d: *D, id: Str) !void {
     try d.select(id, "");
 }
 fn restart(d: *D) !void {
-    if (d.restarting) return;
-    try d.rpc("shutdown", null);
+    if (d.restarting or d.restart_notice_pending) return;
     d.restarting = true;
+    d.restart_notice_pending = true;
+    d.restart_started_at = d.c.now;
+    d.restart_info_rev = d.store.info_revision;
+    d.rpc("shutdown", null) catch |err| {
+        d.restarting = false;
+        d.restart_notice_pending = false;
+        d.c.requestFrame();
+        return err;
+    };
     d.c.requestFrame();
 }
 fn appearance(d: *D, preset: ?root.ui.theme.Preset, dark: ?bool, origin: ?wb.Point) void {
@@ -509,6 +517,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             if (d.catalog.updater) |upd| {
                 const status = upd.job.status;
                 if (upd.job.can_restart or same(status, "ready_to_restart") or same(status, "ready")) {
+                    d.noticeKindIcon(.info, d.work.tr("Applying update & restarting…", "正在应用更新并重启…"), .rotate_cw);
                     try d.rpc("updater.apply", .{});
                 } else if (same(status, "downloaded")) {
                     try d.rpc("updater.open", .{ .reveal = false });
@@ -1040,7 +1049,29 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             pref.LastEffort = try d.own(v.effort);
             d.work.compose.has_resolved = false;
         },
-        .storage_maintain => return d.rpc("storage.maintain", p.StorageMaintainParams{ .PruneNonTaskSnapshots = true, .CompactLegacyTimelines = true, .RunAutoArchive = true, .RunNativeCacheGC = true }),
+        .storage_maintain => {
+            if (d.catalog.storage_maintaining) return;
+            if (d.worker == null) {
+                data.setStorageMaintainResult(d, false, d.modal.local("Backend is offline — unable to maintain database.", "后端未连接，无法维护数据库。"));
+                return;
+            }
+            d.catalog.storage_maintaining = true;
+            d.catalog.storage_maintain_status = "";
+            d.catalog.storage_maintain_ok = null;
+            d.c.requestFrame();
+            d.rpc("storage.maintain", p.StorageMaintainParams{
+                .PruneNonTaskSnapshots = true,
+                .CompactLegacyTimelines = true,
+                .RunAutoArchive = true,
+                .RunNativeCacheGC = true,
+                .Vacuum = true,
+            }) catch |err| {
+                d.catalog.storage_maintaining = false;
+                data.setStorageMaintainResult(d, false, @errorName(err));
+                return err;
+            };
+            return;
+        },
         .reveal_data_dir => {
             const dir = wb.fallback(d.modal.data.data_dir, d.config.dir);
             if (dir.len > 0) try platform.revealPath(d.a, dir);

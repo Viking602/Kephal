@@ -668,7 +668,9 @@ pub fn paintSandbox(p: *Pane) !void {
         const unsupported = matches(status, "unsupported") or matches(status, "method not found") or matches(status, "methodnotfound") or matches(status, "unknown method");
         const label = if (status.len > 0) status else if (!s.data.connected) s.local("Backend disconnected", "后端未连接") else s.local("Loading isolation backends…", "正在加载隔离后端…");
         try l.banner(p, label, if (status.len > 0) .warning else .info);
-        if (unsupported and try l.settingsGlassButton(c, id("sandbox.restart"), p.row(28), s.tr(.restart_backend), .refresh, true)) try f.emit(.restart_backend_daemon);
+        const restart_lbl = if (s.data.restarting) s.tr(.restarting) else s.tr(.restart_backend);
+        if (unsupported and try l.settingsGlassButtonState(c, id("sandbox.restart"), p.row(28), restart_lbl, .refresh, !s.data.restarting, s.data.restarting)) try f.emit(.restart_backend_daemon);
+        if (unsupported and s.data.restarting) try l.indeterminateBar(c, p.spacedRow(3, 6), c.palette.accent);
         p.pad(6);
         return;
     }

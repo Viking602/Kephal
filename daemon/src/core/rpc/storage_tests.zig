@@ -181,3 +181,77 @@ test "native cache GC evicts the least recently active session; the next turn re
     try std.testing.expect(j1b.value.object.get("NativeEvicted") == null);
     try std.testing.expect(j1b.value.object.get("HandoffSummary") == null);
 }
+
+test "storage.maintain vacuums legacy NONE databases and idle background auto-compacts only when no task is active" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite = @import("../../c_libs.zig").sqlite;
+    const storage_rpc = @import("storage.zig");
+    const maintenance = @import("../../store/maintenance.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const d = try Daemon.init(a, dir, "0.2.0-zig", "release:1:1", "/tmp/kephal-zig");
+    defer d.deinit();
+    const subs = try Subsystems.init(a, "0.2.0-zig", dir, "", &d.store);
+    defer subs.deinit();
+    subs.attach(d);
+
+    // Simulate a legacy auto_vacuum=NONE database with > 3 MiB of deleted freelist holes.
+    try sqlite.exec(d.store.db, "PRAGMA auto_vacuum=NONE; VACUUM;");
+    try sqlite.exec(d.store.db, "CREATE TABLE tmp_bloat(id INTEGER PRIMARY KEY, pad BLOB);");
+    try sqlite.exec(d.store.db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 80) INSERT INTO tmp_bloat(id, pad) SELECT i, zeroblob(48000) FROM n;");
+    try sqlite.exec(d.store.db, "DELETE FROM tmp_bloat; DROP TABLE tmp_bloat;");
+    try sqlite.exec(d.store.db, "PRAGMA wal_checkpoint(TRUNCATE);");
+
+    const before_m = maintenance.inspectVacuum(&d.store);
+    try std.testing.expectEqual(@as(i64, 0), before_m.auto_vacuum);
+    try std.testing.expect(before_m.reclaimable_bytes >= 2 << 20);
+    try std.testing.expect(maintenance.needsAutoCompaction(&d.store));
+
+    // Storage stats expose reclaimable_bytes before compaction.
+    const stats_raw = try d.store.queryStorageStatsJsonAlloc();
+    defer a.free(stats_raw);
+    const StatsView = struct { store: struct { db_bytes: i64 = 0, reclaimable_bytes: i64 = 0 } = .{} };
+    const stats_parsed = try std.json.parseFromSlice(StatsView, a, stats_raw, .{ .ignore_unknown_fields = true });
+    defer stats_parsed.deinit();
+    try std.testing.expect(stats_parsed.value.store.reclaimable_bytes >= 2 << 20);
+
+    // Background auto-compaction MUST skip while any run is active.
+    var bg = storage_rpc.Background{ .d = d };
+    _ = d.active_runs.fetchAdd(1, .acq_rel);
+    try std.testing.expect(!bg.compactIfNeeded());
+    _ = d.active_runs.fetchSub(1, .acq_rel);
+
+    // Once idle, automatic compaction shrinks the DB and migrates auto_vacuum to INCREMENTAL (2).
+    try std.testing.expect(bg.compactIfNeeded());
+    const after_auto = maintenance.inspectVacuum(&d.store);
+    try std.testing.expectEqual(@as(i64, 2), after_auto.auto_vacuum);
+    try std.testing.expect(after_auto.db_bytes < before_m.db_bytes);
+    try std.testing.expect(!maintenance.needsAutoCompaction(&d.store));
+
+    // Create another batch of holes and verify explicit manual Vacuum RPC reports freed bytes.
+    try sqlite.exec(d.store.db, "CREATE TABLE tmp_bloat2(id INTEGER PRIMARY KEY, pad BLOB);");
+    try sqlite.exec(d.store.db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 40) INSERT INTO tmp_bloat2(id, pad) SELECT i, zeroblob(48000) FROM n;");
+    try sqlite.exec(d.store.db, "DELETE FROM tmp_bloat2; DROP TABLE tmp_bloat2;");
+    try sqlite.exec(d.store.db, "PRAGMA wal_checkpoint(TRUNCATE);");
+
+    const res = try d.dispatchRpc("storage.maintain", "", "{\"PruneNonTaskSnapshots\":true,\"CompactLegacyTimelines\":true,\"RunAutoArchive\":true,\"RunNativeCacheGC\":true,\"Vacuum\":true}", false);
+    defer res.deinit(a);
+    const R = struct {
+        db: struct {
+            db_bytes_before: i64 = 0,
+            db_bytes_after: i64 = 0,
+            freed_bytes: i64 = 0,
+            reclaimed_pages: i64 = 0,
+            vacuumed: bool = false,
+        } = .{},
+    };
+    const parsed = try std.json.parseFromSlice(R, a, res.body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.db.vacuumed);
+    try std.testing.expect(parsed.value.db.freed_bytes > 0);
+    try std.testing.expect(parsed.value.db.db_bytes_after < parsed.value.db.db_bytes_before);
+}
