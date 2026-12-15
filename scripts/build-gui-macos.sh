@@ -40,7 +40,9 @@ esac
         set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
     fi
     if [ -n "${KEPHAL_VERSION:-}" ]; then
-        set -- "$@" "-Dversion=${KEPHAL_VERSION#v}"
+        ver="${KEPHAL_VERSION#v}"
+        ver="${ver#V}"
+        set -- "$@" "-Dversion=$ver"
     fi
     "${ZIG:-zig}" "$@"
     cp -f zig-out/bin/kephal-gui "$destination/kephal-gui"
@@ -119,7 +121,9 @@ if [ "$gui_only" = false ]; then
             set -- "$@" "-Dtarget=$KEPHAL_ZIG_TARGET"
         fi
         if [ -n "${KEPHAL_VERSION:-}" ]; then
-            set -- "$@" "-Dversion=${KEPHAL_VERSION#v}"
+            ver="${KEPHAL_VERSION#v}"
+            ver="${ver#V}"
+            set -- "$@" "-Dversion=$ver"
         fi
         "${ZIG:-zig}" "$@"
         cp -f zig-out/bin/kephal "$destination/kephal"

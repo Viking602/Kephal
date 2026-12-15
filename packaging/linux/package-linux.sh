@@ -159,7 +159,7 @@ else
   (
     cd "$ROOT/gui"
     export ZUI_VULKAN_INCLUDE="${ZUI_VULKAN_INCLUDE:-/usr/include}"
-    "${ZIG:-zig}" build "$GUI_ZIG_STEP" -Doptimize=ReleaseSafe ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+    "${ZIG:-zig}" build "$GUI_ZIG_STEP" -Doptimize=ReleaseSafe "-Dversion=$APP_VERSION" ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
     cp -f "zig-out/bin/$GUI_BIN_NAME" "$USR_BIN/$GUI_BIN_NAME"
   )
 fi

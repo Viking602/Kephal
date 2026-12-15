@@ -174,7 +174,7 @@ cat > "$WORK_DIR/PKGBUILD" <<PKGBUILD
 pkgname='${PKG_NAME}'
 pkgver='${ARCH_PKGVER}'
 pkgrel='${PKG_REL}'
-pkgdesc='Multi-agent desktop workspace for Codex, Claude Code, AGY, Pi, and DimAgent'
+pkgdesc='Multi-agent desktop workspace for Codex, Claude Code, AGY, Pi, DimAgent, and OpenCode'
 arch=('${ARCH_TARGET}')
 url='https://github.com/Viking602/Kephal'
 license=('MIT')

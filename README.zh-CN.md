@@ -26,14 +26,15 @@
 
 ## 核心特性
 
-- **多运行时统一编排** — 在同一工作台中并行调度 **Codex**、**Claude Code**、**Antigravity (AGY)**、**Pi** 与 **DimAgent**，支持常驻进程池、零侵入配置隔离、应用内原生 OAuth 登录、按会话选择模型与思考强度、实时执行轨迹、回合中引导（steer）与配额监控。
+- **多运行时统一编排** — 在同一工作台中并行调度 **Codex**、**Claude Code**、**Antigravity (AGY)**、**Pi**、**DimAgent** 与 **OpenCode**，支持常驻进程池、零侵入配置隔离、应用内原生 OAuth 登录与运行时安装/升级、按会话选择模型与思考强度、实时执行轨迹、回合中引导（steer）、可拖拽排序的消息队列、配额监控以及按需开启的进程 CPU / 内存 / GPU 监控。
 - **跨 Agent 委派与自动化审查** — 支持通过 `@agent` 或内置 MCP 工具（`delegate_task`、`subagent_wait`、`subagent_followup`）跨运行时委派子任务；同项目并行会话可通过文件锁（`session_claim_files`）与双向消息协作；支持跨项目契约交接，以及最多三轮自动修正的 **Claude 审查**闭环。
-- **隔离 Git Worktree 与 GitHub 工作区** — 每个会话均可运行在独立分支与 Git worktree 中（同时支持纯目录模式）。内置单栏 / 并排回合差异对比、Git Log 与分支管理，以及右侧工作区停靠栏中的 PR / Issue / CI 状态视图。
-- **原生 VT 终端与 CLI 工作台** — 内置 `libghostty-vt` 终端内核，由 Zig Vulkan 渲染器原生绘制，支持分屏、滚动历史、**OSC 7501** 程序状态协议（实时运行/等待审批/进度/完成/异常状态展示）与 daemon 续接；同时提供 **CLI 工作台**模式，内置任务看板、持久化 **Tern** 终端标签页与原生 **DAG 工作流**编排画布。
+- **隔离 Git Worktree、多目录工作区与 GitHub 停靠栏** — 每个会话均可运行在独立分支与 Git worktree 中（同时支持纯目录模式与多目录工作区链接）。内置语法高亮读文件卡片、内联富媒体/SVG 预览、单栏 / 并排回合差异对比、Git Log 与分支管理，以及右侧工作区停靠栏中的 PR / Issue / CI 状态视图。
+- **原生 VT 终端与 CLI 工作台** — 内置 `libghostty-vt` 终端内核，由 Zig 原生 GPU 渲染器直接绘制，支持分屏、滚动历史、**OSC 7501** 程序状态协议（实时运行/等待审批/进度/完成/异常状态展示）与 daemon 续接；同时提供 **CLI 工作台**模式，内置任务看板、持久化 **Tern** 终端标签页与原生 **DAG 工作流**编排画布。
 - **纯 Zig 内嵌浏览器与桌面自动化** — 集成**纯 Zig 实现的 CEF 158** 独立进程浏览器引擎（`browser-engine/`），在运行时加载 CEF C API（`dlopen` / `LoadLibraryExW`）并通过零拷贝共享内存传帧；支持基于 Chrome 的 Web 断言与截图取证，以及带密码框 / 安全输入拦截保护的渐进式 **Computer Use (CUA)**。
-- **内置 MCP、自定义模型供应商与扩展体系** — 提供绑定活跃回合权限的三大内置 MCP 服务（`kephal`、`kephal_browser`、`kephal_computer`），支持自定义 OpenAI / Anthropic / Magpie 模型供应商路由，以及生命周期 Hook（`hook-shim`；由 Kephal 统一管理的一套 Hook 会写入每个 Agent 的隔离环境并强制生效，同时沿用项目自带的 `.claude` / `.codex` Hook 文件，详见 [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)）、**moejs** JS/TS 脚本插件与 Pi 市场兼容。
+- **内置 MCP、自定义模型供应商与扩展体系** — 提供绑定活跃回合权限的三大内置 MCP 服务（`kephal`、`kephal_browser`、`kephal_computer`），支持自定义 OpenAI / Anthropic / Magpie 模型供应商路由（含向 OpenCode 共享自定义模型池），以及生命周期 Hook（`hook-shim`；由 Kephal 统一管理的一套 Hook 会写入每个 Agent 的隔离环境并强制生效，同时沿用项目自带的 `.claude` / `.codex` Hook 文件，详见 [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)）、**moejs** JS/TS 脚本插件与 Pi 市场兼容。
 - **端到端加密远程中继（E2EE Relay）** — 通过二维码或 SPAKE2 配对（`kephal relay`），无需暴露本地端口即可从远端设备加密连接并调用本机 daemon。
-- **Atelier 悬浮岛屿原生界面** — 基于项目自研的 Zig Vulkan 渲染器（`gui/src/gpu/`、`gui/src/ui/`）打造，具备光学校准的 Liquid Glass 玻璃材质、FireFly / Nebula Glass / Graphite 多主题、明暗模式切换、中英双语界面，以及严格的**静息 0 FPS** GPU 性能控制。
+- **Atelier 悬浮岛屿原生界面** — 基于项目自研的 Zig GPU 渲染器（`gui/src/gpu/`、`gui/src/ui/` — Windows 原生 **Direct3D 11 + DXGI `Present1`**，macOS 与 Linux Wayland 使用 **Vulkan 1.3** / MoltenVK）打造，具备光学校准的 Liquid Glass 玻璃材质、7 套主题（**FireFly**、**Nebula Glass**、**Graphite** 与四套暗夜地平线主题 **Velvet Eclipse**、**Glacier Violet**、**Wonder Horizon**、**Aurora Slate**）、明暗模式切换、中英双语界面、**ProMotion 120 Hz VRR** 丝滑滚动与零拷贝环形纹理硬件滚动缓存（`scroll_blit`）、底部停靠 Liquid Glass `ask_user` 提问卡片、优先级会话导航条，以及严格的**静息 0 FPS** GPU 性能控制。
+- **本地优先 SQLite 存储与自动压缩** — 采用 SQLite WAL 与六域分段缓存，支持真实 `VACUUM` 与空闲自动压缩，以及可随机定位的 `.karc` 会话归档格式。
 
 ## 支持的 Agent 运行时
 
@@ -48,12 +49,23 @@
 
 ## 快速开始
 
+### 预构建安装包与预发布版本
+
+可从 [GitHub Releases](https://github.com/Viking602/Kephal/releases) 直接下载各平台预构建安装包：
+
+- **Windows（x64）**：`Kephal-Setup-windows-amd64.exe`（单文件安装包，内置 CEF 158 浏览器引擎）
+- **macOS（Apple Silicon & Intel）**：已签名并公证的 `Kephal-darwin-arm64.dmg` / `Kephal-darwin-amd64.dmg`
+- **Linux（Wayland / XDG — x86_64 & arm64）**：`kephal-linux-amd64.tar.gz` / `kephal-linux-arm64.tar.gz`
+- **Arch Linux / Omarchy（x86_64）**：`kephal-<pkgver>-1-x86_64.pkg.tar.zst`
+
+预发布版本（如 `v1.0.0-alpha.1`、`beta`、`rc`）会标记为 GitHub Pre-release，不会覆盖稳定版 `Latest` 标签。如需在应用内接收预发布更新，请在 **设置 → 关于 → 包含预发布版本** 中开启。
+
 ### 环境要求
 
 - **Zig 0.17.1**
-- **GUI 构建依赖** — Vulkan 头文件与 loader、FreeType、HarfBuzz、fontconfig（NixOS 上请在 `nix develop` 中执行全部构建命令）
+- **GUI 构建依赖** — FreeType、HarfBuzz、fontconfig 与 Vulkan 头文件及 loader（macOS / Linux；Windows 运行时使用原生 Direct3D 11，构建期需要 MSYS2 FreeType、HarfBuzz 与 Vulkan 头文件；NixOS 上请在 `nix develop` 中执行全部构建命令）
 - **Git**
-- 至少安装并登录一个受支持的 Agent CLI（Codex、Claude Code、AGY、Pi 或 DimAgent）
+- 至少安装并登录一个受支持的 Agent CLI（Codex、Claude Code、AGY、Pi、DimAgent 或 OpenCode）
 - *（可选）* Chrome 或 Chromium（用于外部 Web 验证任务）
 
 ### 从源码构建与运行
@@ -246,8 +258,8 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 .
 ├── daemon/src/              # 纯 Zig `kephal` 可执行文件：后台 daemon、CLI 与 MCP stdio 桥
 │   ├── core/                # 单线程 Core Actor 中枢与领域 RPC 路由（IPC v1 + v2）
-│   ├── runtime/             # Agent 适配器：codex、claude、acp/agy、pi、dim 及探测与认证
-│   ├── store/               # SQLite WAL 存储、六域分段缓存、迁移与 .karc 归档
+│   ├── runtime/             # Agent 适配器：codex、claude、acp（agy、opencode）、pi、dim 及探测、认证与升级
+│   ├── store/               # SQLite WAL 存储、六域分段缓存、VACUUM/空闲压缩、迁移与 .karc 归档
 │   ├── pty/                 # 跨平台 PTY 宿主（openpty / ConPTY）与续接环形缓冲
 │   ├── workspace/           # Git worktree、Diff、回合归属与路径隔离文件读写
 │   ├── browser/             # 浏览器引擎 sidecar 协调、CDP/AXTree 代理与策略
@@ -263,8 +275,8 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 │   ├── net/                 # 出站 HTTP / HTTP2 / SSE 客户端（libcurl / WinHTTP）
 │   ├── mcp/                 # MCP stdio 与本地 IPC 之间的桥（`mcp`、`browser-mcp`、`computer-mcp`）
 │   └── updater/             # GitHub 发布检查、SHA-256 校验与原子自替换
-├── gui/src/                 # 纯 Zig `kephal-gui` 桌面应用（Vulkan 渲染，无 Web 技术栈）
-│   ├── gpu/                 # Vulkan 渲染器、SPIR-V 管线与 GPU 资源管理
+├── gui/src/                 # 纯 Zig `kephal-gui` 桌面应用（Windows 为 Direct3D 11，macOS/Linux 为 Vulkan 1.3，无 Web 技术栈）
+│   ├── gpu/                 # Direct3D 11 与 Vulkan 1.3 渲染器、着色器、滚动缓存与 GPU 资源管理
 │   ├── ui/                  # Atelier Liquid Glass 控件、主题、文本排版与场景编译
 │   ├── views/               # workbench、workspace、studio（看板与 DAG 画布）与设置页
 │   ├── core/                # 布局引擎、几何、动效弹簧与虚拟列表
@@ -279,7 +291,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 ├── assets/                  # 品牌标识、图标、供应商目录与 Tern Studio 页面
 ├── third_party/             # 内置 C 源码：sqlite3、zstd、qrcodegen
 ├── packaging/               # Linux（tar.gz / AppDir / pacman）、macOS（.app / DMG）与 Windows 安装包
-├── scripts/                 # 各平台 GUI 构建脚本与 Go→Zig 对齐检查脚本
+├── scripts/                 # 各平台 GUI 构建脚本、着色器编译与 libghostty-vt 拉取脚本
 ├── design.md                # Atelier UI 设计语言与 GPU 性能工程规范
 └── docs/acceptance.md       # V1 实施验收记录
 ```
@@ -296,6 +308,10 @@ make test           # 全部测试套件（可单独执行 test-shared、test-da
 更多工程文档：
 - [Atelier UI 设计语言与工程规范（`design.md`）](design.md)
 - [IPC 与线协议契约（`protocol/README.md`）](protocol/README.md)
+- [无头 DAG 编排规范（`docs/headless-dag-orchestration.md`）](docs/headless-dag-orchestration.md)
+- [生命周期 Hook 说明（`docs/lifecycle-hooks.md`）](docs/lifecycle-hooks.md)
+- [操作系统沙箱说明（`docs/sandboxing.md`）](docs/sandboxing.md)
+- [终端分屏规范（`docs/terminal-panes.md`）](docs/terminal-panes.md)
 - [V1 实施验收记录（`docs/acceptance.md`）](docs/acceptance.md)
 
 ## 开源协议

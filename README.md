@@ -26,14 +26,15 @@
 
 ## Highlights
 
-- **Multi-Runtime Agent Orchestration** — Run **Codex**, **Claude Code**, **Antigravity (AGY)**, **Pi**, and **DimAgent** in one unified workbench with warm process pooling, zero-intrusion profile isolation, native in-app OAuth sign-in, per-session model & thinking-effort selection, live execution traces, mid-turn steering, and quota tracking.
+- **Multi-Runtime Agent Orchestration** — Run **Codex**, **Claude Code**, **Antigravity (AGY)**, **Pi**, **DimAgent**, and **OpenCode** in one unified workbench with warm process pooling, zero-intrusion profile isolation, native in-app OAuth sign-in & runtime installation/upgrades, per-session model & thinking-effort selection, live execution traces, mid-turn steering, drag-reorderable message queue, quota tracking, and an on-demand CPU/memory/GPU monitor.
 - **Cross-Agent Delegation & Automated Review** — Delegate subtasks across runtimes via `@agent` mentions or built-in MCP tools (`delegate_task`, `subagent_wait`, `subagent_followup`), coordinate sibling sessions with file-claim locks and bilateral messaging, hand off work across projects with frozen contracts, and run structured **Claude Review** loops (up to three revision rounds before delivery acceptance).
-- **Isolated Git Worktrees & GitHub Dock** — Every session can run in its own branch and Git worktree (plain directories are also supported). Inspect inline and side-by-side per-turn diffs, browse Git Log & branch workflows, and track Pull Requests, Issues, and CI status directly inside the workspace dock.
-- **Native VT Terminal & CLI Workbench** — Built-in `libghostty-vt` VT engine rendered natively by the Zig Vulkan renderer with split panes, scrollback, **OSC 7501** Program Status Protocol (live working/blocked/done/error badges & progress), and daemon-backed reconnection — alongside a **CLI Workbench** featuring a task board, persistent **Tern** terminal tabs, and a visual **DAG workflow** canvas.
+- **Isolated Git Worktrees, Multi-Folder Workspaces & GitHub Dock** — Every session can run in its own branch and Git worktree (plain directories and multi-folder workspace links are also supported). Inspect syntax-highlighted read cards, inline rich media/SVG previews, inline and side-by-side per-turn diffs, Git Log & branch workflows, and Pull Requests, Issues, and CI status directly inside the workspace dock.
+- **Native VT Terminal & CLI Workbench** — Built-in `libghostty-vt` VT engine rendered natively by the Zig GPU renderer with split panes, scrollback, **OSC 7501** Program Status Protocol (live working/blocked/done/error badges & progress), and daemon-backed reconnection — alongside a **CLI Workbench** featuring a task board, persistent **Tern** terminal tabs, and a visual **DAG workflow** canvas.
 - **Pure-Zig Embedded Browser & Computer Use** — Includes a **pure-Zig CEF 158** out-of-process browser engine (`browser-engine/`) that loads the CEF C API at runtime (`dlopen` / `LoadLibraryExW`) and delivers shared-memory zero-copy frames, Chrome-based web verification with DOM assertions and screenshots, and progressive-disclosure **Computer Use (CUA)** with automatic password and secure-input guards.
-- **Built-in MCP Servers, Custom Providers & Plugins** — Exposes session-scoped stdio MCP servers (`kephal`, `kephal_browser`, `kephal_computer`), routes custom OpenAI / Anthropic / Magpie model providers, and supports lifecycle hooks (`hook-shim`; one Kephal-managed hook set enforced in every agent's isolated profile, plus the project's own `.claude` / `.codex` hook files — see [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)), **moejs** JS/TS script plugins, and Pi marketplace extensions.
+- **Built-in MCP Servers, Custom Providers & Plugins** — Exposes session-scoped stdio MCP servers (`kephal`, `kephal_browser`, `kephal_computer`), routes custom OpenAI / Anthropic / Magpie model providers (including sharing custom pools with OpenCode), and supports lifecycle hooks (`hook-shim`; one Kephal-managed hook set enforced in every agent's isolated profile, plus the project's own `.claude` / `.codex` hook files — see [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)), **moejs** JS/TS script plugins, and Pi marketplace extensions.
 - **End-to-End Encrypted Remote Relay** — Pair remote machines via QR code or SPAKE2 (`kephal relay`) to send RPCs and proxy sessions over E2EE without opening inbound ports.
-- **Atelier Floating Island UI** — Native desktop interface built on the project's own Zig Vulkan renderer (`gui/src/gpu/`, `gui/src/ui/`) with calibrated Liquid Glass materials, multiple themes (FireFly, Nebula Glass, Graphite), light/dark modes, bilingual UI (English / Chinese), and strict **0 FPS at rest** GPU efficiency.
+- **Atelier Floating Island UI** — Native desktop interface built on the project's own Zig GPU renderer (`gui/src/gpu/`, `gui/src/ui/` — **Direct3D 11 + DXGI `Present1`** on Windows, **Vulkan 1.3** on macOS via MoltenVK and Linux Wayland) with calibrated Liquid Glass materials, 7 themes (**FireFly**, **Nebula Glass**, **Graphite**, and four Dark-Horizon themes: **Velvet Eclipse**, **Glacier Violet**, **Wonder Horizon**, **Aurora Slate**), light/dark modes, bilingual UI (English / Chinese), **ProMotion 120 Hz VRR** smooth scrolling with zero-copy ring-buffered hardware scroll caching (`scroll_blit`), bottom-docked Liquid Glass `ask_user` cards, a priority chat navigator, and strict **0 FPS at rest** GPU efficiency.
+- **Local-First SQLite Storage & Compaction** — Persists sessions, turns, and artifacts in SQLite WAL with a six-domain segment cache, real `VACUUM` + idle auto-compaction, and seekable `.karc` session archives.
 
 ## Supported Agent Runtimes
 
@@ -48,12 +49,23 @@
 
 ## Getting Started
 
+### Prebuilt Releases & Pre-releases
+
+Download prebuilt installers from [GitHub Releases](https://github.com/Viking602/Kephal/releases):
+
+- **Windows (x64)**: `Kephal-Setup-windows-amd64.exe` (single-file installer with bundled CEF 158 browser engine)
+- **macOS (Apple Silicon & Intel)**: signed & notarized `Kephal-darwin-arm64.dmg` / `Kephal-darwin-amd64.dmg`
+- **Linux (Wayland / XDG — x86_64 & arm64)**: `kephal-linux-amd64.tar.gz` / `kephal-linux-arm64.tar.gz`
+- **Arch Linux / Omarchy (x86_64)**: `kephal-<pkgver>-1-x86_64.pkg.tar.zst`
+
+Pre-release builds (e.g. `v1.0.0-alpha.1`, `beta`, `rc`) are published as GitHub Pre-releases without replacing the stable `Latest` release. To receive pre-release update checks inside Kephal, enable **Settings → About → Include pre-releases**.
+
 ### Prerequisites
 
 - **Zig 0.17.1**
-- **GUI build dependencies** — Vulkan headers and loader, FreeType, HarfBuzz, fontconfig (on NixOS run every build command inside `nix develop`)
+- **GUI build dependencies** — FreeType, HarfBuzz, fontconfig, and Vulkan headers/loader (macOS/Linux; Windows uses native Direct3D 11 at runtime and MSYS2 FreeType, HarfBuzz & Vulkan headers at build time; on NixOS run every build command inside `nix develop`)
 - **Git**
-- At least one supported agent CLI installed and authenticated (Codex, Claude Code, AGY, Pi, or DimAgent)
+- At least one supported agent CLI installed and authenticated (Codex, Claude Code, AGY, Pi, DimAgent, or OpenCode)
 - *(Optional)* Chrome or Chromium for external web verification checks
 
 ### Build & Run from Source
@@ -248,8 +260,8 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 .
 ├── daemon/src/              # Pure-Zig `kephal` binary: daemon, CLI & MCP stdio bridges
 │   ├── core/                # Single-thread Core Actor hub & domain RPC router (IPC v1 + v2)
-│   ├── runtime/             # Agent adapters: codex, claude, acp/agy, pi, dim + discovery & auth
-│   ├── store/               # SQLite WAL store, 6-domain segment cache, migrations & .karc archives
+│   ├── runtime/             # Agent adapters: codex, claude, acp (agy, opencode), pi, dim + discovery, auth & upgrades
+│   ├── store/               # SQLite WAL store, 6-domain segment cache, VACUUM/idle compaction, migrations & .karc archives
 │   ├── pty/                 # Cross-platform PTY host (openpty / ConPTY) with reconnect ring buffer
 │   ├── workspace/           # Git worktrees, diffs, turn attribution & path-jailed file I/O
 │   ├── browser/             # Browser engine sidecar coordinator, CDP/AXTree agent & policy
@@ -265,8 +277,8 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 │   ├── net/                 # Outbound HTTP/HTTP2/SSE client (libcurl / WinHTTP)
 │   ├── mcp/                 # MCP stdio <-> IPC bridge (`mcp`, `browser-mcp`, `computer-mcp`)
 │   └── updater/             # GitHub release check, SHA-256 verification & atomic self-replace
-├── gui/src/                 # Pure-Zig `kephal-gui` desktop app (Vulkan renderer, no web stack)
-│   ├── gpu/                 # Vulkan renderer, SPIR-V pipelines & GPU resource management
+├── gui/src/                 # Pure-Zig `kephal-gui` desktop app (Direct3D 11 on Windows, Vulkan 1.3 on macOS/Linux)
+│   ├── gpu/                 # Direct3D 11 & Vulkan 1.3 renderers, shaders, scroll-blit & GPU resource management
 │   ├── ui/                  # Atelier Liquid Glass widgets, themes, text shaping & scene compiler
 │   ├── views/               # workbench, workspace, studio (board & DAG canvas) and settings views
 │   ├── core/                # Layout engine, geometry, motion springs & virtual lists
@@ -281,7 +293,7 @@ Kephal registers three grant-scoped MCP servers bound to the active session turn
 ├── assets/                  # Brand marks, icons, provider catalog & Tern studio page
 ├── third_party/             # Vendored C sources: sqlite3, zstd & qrcodegen
 ├── packaging/               # Linux (tar.gz / AppDir / pacman), macOS (.app / DMG) & Windows Setup
-├── scripts/                 # Per-platform GUI build scripts & Go-to-Zig parity checks
+├── scripts/                 # Per-platform GUI build scripts, shader compilers & libghostty-vt fetchers
 ├── design.md                # Atelier UI design language & GPU performance specification (zh-CN)
 └── docs/acceptance.md       # V1 implementation acceptance notes (zh-CN)
 ```
@@ -298,6 +310,10 @@ Set `KEPHAL_VERSION=<semver>` (or build an exact git tag) to stamp the release v
 Additional technical documentation:
 - [UI Design System & Engineering Spec (`design.md`)](design.md)
 - [IPC & Wire Protocol Contract (`protocol/README.md`)](protocol/README.md)
+- [Headless DAG Orchestration (`docs/headless-dag-orchestration.md`)](docs/headless-dag-orchestration.md)
+- [Lifecycle Hooks (`docs/lifecycle-hooks.md`)](docs/lifecycle-hooks.md)
+- [OS Sandboxing (`docs/sandboxing.md`)](docs/sandboxing.md)
+- [Terminal Panes (`docs/terminal-panes.md`)](docs/terminal-panes.md)
 - [Acceptance Notes (`docs/acceptance.md`)](docs/acceptance.md)
 
 ## License
