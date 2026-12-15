@@ -261,6 +261,16 @@ const LiveSink = struct {
     /// pre-steer assistant/reasoning bubble and opens a fresh block strictly below
     /// the steering bubble in chronological order.
     pending_steer_split: std.atomic.Value(bool) = .init(false),
+    /// Coalesce rapid in-flight token/tool-output SQLite writes to ~22 Hz (45 ms)
+    /// while flushing the first delta and every block/tool completion immediately.
+    /// Eliminates O(N^2) per-token WAL write amplification and page fragmentation.
+    last_assistant_persist_ms: i64 = 0,
+    last_reasoning_persist_ms: i64 = 0,
+    assistant_dirty: bool = false,
+    reasoning_dirty: bool = false,
+
+    const stream_persist_interval_ms: i64 = 45;
+    const tool_persist_interval_ms: i64 = 60;
 
     const ToolState = struct {
         seq: i64,
@@ -270,6 +280,8 @@ const LiveSink = struct {
         started_len: usize = 0,
         exit_code: ?i32 = null,
         done: bool = false,
+        last_persist_ms: i64 = 0,
+        dirty: bool = false,
     };
 
     const PlanState = struct {
@@ -280,6 +292,7 @@ const LiveSink = struct {
     };
 
     fn deinit(self: *LiveSink) void {
+        self.flushDirtyStreaming();
         self.assistant_buf.deinit(self.a);
         self.reasoning_buf.deinit(self.a);
         if (self.assistant_item_id.len > 0) self.a.free(self.assistant_item_id);
@@ -328,6 +341,7 @@ const LiveSink = struct {
             },
             .stream_pause => {
                 self.closeStreamSpan();
+                self.flushDirtyStreaming();
             },
             .text_delta => {
                 if (ev.text.len == 0) return;
@@ -337,7 +351,8 @@ const LiveSink = struct {
                 }
                 self.noteStreamDelta();
                 self.outcome.text_bytes += ev.text.len;
-                if (self.assistant_seq == 0) {
+                const newly_started = self.assistant_seq == 0;
+                if (newly_started) {
                     self.assistant_buf.clearRetainingCapacity();
                     self.assistant_seq = self.allocSeq();
                     const s = std.fmt.bufPrint(&self.assistant_id, "{s}-asst-{d}", .{ self.run_id, self.assistant_seq }) catch "asst";
@@ -349,17 +364,24 @@ const LiveSink = struct {
                     self.setItemId(&self.assistant_item_id, ev.id);
                 }
                 self.assistant_buf.appendSlice(self.a, ev.text) catch return;
-                self.upsertEntry(
-                    self.assistant_id[0..self.assistant_id_len],
-                    self.assistant_seq,
-                    "assistant",
-                    "",
-                    self.assistant_buf.items,
-                    "inProgress",
-                    self.assistant_started_at[0..self.assistant_started_len],
-                    "",
-                    null,
-                );
+                const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+                if (newly_started or now_ms - self.last_assistant_persist_ms >= stream_persist_interval_ms) {
+                    self.assistant_dirty = false;
+                    self.last_assistant_persist_ms = now_ms;
+                    self.upsertEntry(
+                        self.assistant_id[0..self.assistant_id_len],
+                        self.assistant_seq,
+                        "assistant",
+                        "",
+                        self.assistant_buf.items,
+                        "inProgress",
+                        self.assistant_started_at[0..self.assistant_started_len],
+                        "",
+                        null,
+                    );
+                } else {
+                    self.assistant_dirty = true;
+                }
             },
             .text_end => {
                 if (self.stream_span_start_ms > 0) self.noteStreamDelta();
@@ -391,7 +413,8 @@ const LiveSink = struct {
                 }
                 self.noteStreamDelta();
                 self.outcome.reasoning_bytes += ev.text.len;
-                if (self.reasoning_seq == 0) {
+                const newly_started = self.reasoning_seq == 0;
+                if (newly_started) {
                     self.reasoning_buf.clearRetainingCapacity();
                     self.reasoning_seq = self.allocSeq();
                     const s = std.fmt.bufPrint(&self.reasoning_id, "{s}-reason-{d}", .{ self.run_id, self.reasoning_seq }) catch "reason";
@@ -403,17 +426,24 @@ const LiveSink = struct {
                     self.setItemId(&self.reasoning_item_id, ev.id);
                 }
                 self.reasoning_buf.appendSlice(self.a, ev.text) catch return;
-                self.upsertEntry(
-                    self.reasoning_id[0..self.reasoning_id_len],
-                    self.reasoning_seq,
-                    "reasoning",
-                    "Thinking",
-                    self.reasoning_buf.items,
-                    "inProgress",
-                    self.reasoning_started_at[0..self.reasoning_started_len],
-                    "",
-                    null,
-                );
+                const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+                if (newly_started or now_ms - self.last_reasoning_persist_ms >= stream_persist_interval_ms) {
+                    self.reasoning_dirty = false;
+                    self.last_reasoning_persist_ms = now_ms;
+                    self.upsertEntry(
+                        self.reasoning_id[0..self.reasoning_id_len],
+                        self.reasoning_seq,
+                        "reasoning",
+                        "Thinking",
+                        self.reasoning_buf.items,
+                        "inProgress",
+                        self.reasoning_started_at[0..self.reasoning_started_len],
+                        "",
+                        null,
+                    );
+                } else {
+                    self.reasoning_dirty = true;
+                }
             },
             .reasoning_end => {
                 if (self.stream_span_start_ms > 0) self.noteStreamDelta();
@@ -473,6 +503,16 @@ const LiveSink = struct {
                 if (ev.exit_code) |ec| gop.value_ptr.exit_code = ec;
                 const is_done = ev.kind == .tool_end;
                 if (is_done) gop.value_ptr.done = true;
+
+                const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+                const must_persist = !gop.found_existing or ev.kind == .tool_start or is_done or
+                    (now_ms - gop.value_ptr.last_persist_ms >= tool_persist_interval_ms);
+                if (!must_persist) {
+                    gop.value_ptr.dirty = true;
+                    return;
+                }
+                gop.value_ptr.dirty = false;
+                gop.value_ptr.last_persist_ms = now_ms;
 
                 var eid_buf: [96]u8 = undefined;
                 const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, gop.value_ptr.seq }) catch "tool";
@@ -679,8 +719,58 @@ const LiveSink = struct {
         return self.stream_active_ms +| open;
     }
 
+    fn flushDirtyStreaming(self: *LiveSink) void {
+        if (self.assistant_dirty and self.assistant_seq != 0) {
+            self.assistant_dirty = false;
+            self.upsertEntry(
+                self.assistant_id[0..self.assistant_id_len],
+                self.assistant_seq,
+                "assistant",
+                "",
+                self.assistant_buf.items,
+                "inProgress",
+                self.assistant_started_at[0..self.assistant_started_len],
+                "",
+                null,
+            );
+        }
+        if (self.reasoning_dirty and self.reasoning_seq != 0) {
+            self.reasoning_dirty = false;
+            self.upsertEntry(
+                self.reasoning_id[0..self.reasoning_id_len],
+                self.reasoning_seq,
+                "reasoning",
+                "Thinking",
+                self.reasoning_buf.items,
+                "inProgress",
+                self.reasoning_started_at[0..self.reasoning_started_len],
+                "",
+                null,
+            );
+        }
+        var it = self.tool_seqs.iterator();
+        while (it.next()) |kv| {
+            if (!kv.value_ptr.dirty or kv.value_ptr.done) continue;
+            kv.value_ptr.dirty = false;
+            var eid_buf: [96]u8 = undefined;
+            const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, kv.value_ptr.seq }) catch "tool";
+            self.upsertEntry(
+                eid,
+                kv.value_ptr.seq,
+                "tool",
+                kv.value_ptr.title,
+                kv.value_ptr.output.items,
+                "inProgress",
+                kv.value_ptr.started_at[0..kv.value_ptr.started_len],
+                "",
+                kv.value_ptr.exit_code,
+            );
+        }
+    }
+
     fn finishAssistantIfOpen(self: *LiveSink) void {
         if (self.assistant_seq != 0) {
+            self.assistant_dirty = false;
             self.closeStreamSpan();
             var end_buf: [32]u8 = undefined;
             const ended = formatIsoNowBuf(&end_buf);
@@ -703,6 +793,7 @@ const LiveSink = struct {
 
     fn finishReasoningIfOpen(self: *LiveSink) void {
         if (self.reasoning_seq != 0) {
+            self.reasoning_dirty = false;
             self.closeStreamSpan();
             var end_buf: [32]u8 = undefined;
             const ended = formatIsoNowBuf(&end_buf);
@@ -789,8 +880,16 @@ const LiveSink = struct {
         if (exit_code) |ec| rb.fieldInt(self.a, &f, "ExitCode", @as(i64, ec)) catch return;
         rb.endObject(self.a) catch return;
 
-        self.daemon.store.upsertTimelineEntry(eid, self.thread_id, self.run_id, seq, rb.bytes()) catch return;
-        const ev_seq = self.daemon.store.emitEvent("EntryUpdated", self.runtime_id, self.thread_id, self.run_id, @as(i64, @intCast(self.epoch)), seq) catch seq;
+        const ev_seq = self.daemon.store.upsertTimelineEntryWithEvent(
+            eid,
+            self.thread_id,
+            self.run_id,
+            seq,
+            rb.bytes(),
+            "EntryUpdated",
+            self.runtime_id,
+            @as(i64, @intCast(self.epoch)),
+        ) catch return;
         self.daemon.event_cv.broadcast(io);
         self.daemon.broadcastDelta(ev_seq, .{ .timeline = true }, self.thread_id, .entry_upsert, rb.bytes());
     }

@@ -284,6 +284,19 @@ pub const Task = struct {
     Summary: String = "",
 };
 
+pub const NavMarker = struct {
+    ID: String = "",
+    Seq: i64 = 0,
+    Kind: String = "",
+    Title: String = "",
+    Preview: String = "",
+};
+
+pub const ThreadMarkers = struct {
+    ThreadID: String = "",
+    Markers: ?[]const NavMarker = null,
+};
+
 pub const Snapshot = struct {
     CutoffSeq: i64 = 0,
     BrowserRevision: u64 = 0,
@@ -295,6 +308,7 @@ pub const Snapshot = struct {
     ExtraTimelines: ?Map(ThreadTimeline) = null,
     Approvals: ?[]const Approval = null,
     HasOlder: bool = false,
+    NavMarkers: ?[]const NavMarker = null,
     Tasks: ?[]const Task = null,
 };
 
@@ -316,6 +330,7 @@ pub const ThreadParams = struct {
 pub const HistoryParams = struct {
     ThreadID: String = "",
     Before: i64 = 0,
+    MinSeq: i64 = 0,
     Limit: i64 = 0,
     MaxTurns: i64 = 0,
     Compact: bool = false,

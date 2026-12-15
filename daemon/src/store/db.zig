@@ -342,6 +342,89 @@ pub const Store = struct {
         self.cache.runs.invalidate(self.allocator);
     }
 
+    fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
+        if (s.len <= max_bytes) return s;
+        var end = max_bytes;
+        while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+        return s[0..end];
+    }
+
+    const ParsedNavMarker = struct {
+        id: []u8,
+        seq: i64,
+        kind: []u8,
+        title: []u8,
+        preview: []u8,
+
+        fn deinit(self: ParsedNavMarker, a: Allocator) void {
+            if (self.id.len > 0) a.free(self.id);
+            if (self.kind.len > 0) a.free(self.kind);
+            if (self.title.len > 0) a.free(self.title);
+            if (self.preview.len > 0) a.free(self.preview);
+        }
+    };
+
+    fn maybeUserMarkerJson(raw: []const u8) bool {
+        return std.mem.indexOf(u8, raw, "\"input\"") != null or
+            std.mem.indexOf(u8, raw, "\"user\"") != null or
+            std.mem.indexOf(u8, raw, "\"steer\"") != null;
+    }
+
+    fn extractNavMarker(a: Allocator, raw: []const u8, fallback_id: []const u8, fallback_seq: i64) ?ParsedNavMarker {
+        if (!maybeUserMarkerJson(raw)) return null;
+        const EntryView = struct {
+            ID: []const u8 = "",
+            Seq: i64 = 0,
+            Kind: []const u8 = "",
+            Text: []const u8 = "",
+        };
+        const parsed = std.json.parseFromSlice(EntryView, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        const k = parsed.value.Kind;
+        if (!std.mem.eql(u8, k, "input") and !std.mem.eql(u8, k, "user") and !std.mem.eql(u8, k, "steer")) return null;
+        const seq = if (parsed.value.Seq > 0) parsed.value.Seq else fallback_seq;
+        if (seq <= 0) return null;
+        const id_src = if (parsed.value.ID.len > 0) parsed.value.ID else fallback_id;
+        const trimmed = std.mem.trim(u8, parsed.value.Text, " \t\r\n");
+        var title_raw: []const u8 = trimmed;
+        var preview_raw: []const u8 = "";
+        if (std.mem.indexOfScalar(u8, trimmed, '\n')) |nl| {
+            title_raw = std.mem.trim(u8, trimmed[0..nl], " \t\r");
+            preview_raw = std.mem.trim(u8, trimmed[nl + 1 ..], " \t\r\n");
+        }
+        const id_dup = a.dupe(u8, id_src) catch return null;
+        errdefer a.free(id_dup);
+        const kind_dup = a.dupe(u8, k) catch return null;
+        errdefer a.free(kind_dup);
+        const title_dup = a.dupe(u8, truncateUtf8(title_raw, 160)) catch return null;
+        errdefer a.free(title_dup);
+        const preview_dup = a.dupe(u8, truncateUtf8(preview_raw, 200)) catch return null;
+        return .{
+            .id = id_dup,
+            .seq = seq,
+            .kind = kind_dup,
+            .title = title_dup,
+            .preview = preview_dup,
+        };
+    }
+
+    fn upsertTimelineMarkerRow(self: *Store, thread_id: []const u8, m: ParsedNavMarker) void {
+        const sql =
+            \\INSERT INTO timeline_markers(thread_id,seq,id,kind,title,preview) VALUES(?,?,?,?,?,?)
+            \\ON CONFLICT(thread_id,seq) DO UPDATE SET id=excluded.id, kind=excluded.kind, title=excluded.title, preview=excluded.preview
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        sqlite.bindText(stmt.?, 1, thread_id) catch return;
+        _ = sqlite.sqlite3_bind_int64(stmt.?, 2, m.seq);
+        sqlite.bindText(stmt.?, 3, m.id) catch return;
+        sqlite.bindText(stmt.?, 4, m.kind) catch return;
+        sqlite.bindText(stmt.?, 5, m.title) catch return;
+        sqlite.bindText(stmt.?, 6, m.preview) catch return;
+        _ = sqlite.sqlite3_step(stmt.?);
+    }
+
     pub fn upsertTimelineEntry(self: *Store, id: []const u8, thread_id: []const u8, run_id: []const u8, seq: i64, json_data: []const u8) !void {
         const sql =
             \\INSERT INTO timeline(id,thread_id,seq,data,run_id) VALUES(?,?,?,?,?)
@@ -356,6 +439,33 @@ pub const Store = struct {
         try sqlite.bindBlob(stmt.?, 4, json_data);
         try sqlite.bindText(stmt.?, 5, run_id);
         if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        // Incrementally keep the lightweight turn marker index updated for user/steer rows.
+        if (extractNavMarker(self.allocator, json_data, id, seq)) |marker| {
+            defer marker.deinit(self.allocator);
+            self.upsertTimelineMarkerRow(thread_id, marker);
+        }
+    }
+
+    /// Atomically upsert a timeline entry and emit its corresponding event in a single
+    /// SQLite transaction (halving WAL commits compared to separate autocommit calls).
+    pub fn upsertTimelineEntryWithEvent(
+        self: *Store,
+        id: []const u8,
+        thread_id: []const u8,
+        run_id: []const u8,
+        seq: i64,
+        json_data: []const u8,
+        event_kind: []const u8,
+        source: []const u8,
+        epoch: i64,
+    ) !i64 {
+        const own_tx = sqlite.sqlite3_get_autocommit(self.db) != 0;
+        if (own_tx) try sqlite.exec(self.db, "BEGIN IMMEDIATE");
+        errdefer if (own_tx) sqlite.exec(self.db, "ROLLBACK") catch {};
+        try self.upsertTimelineEntry(id, thread_id, run_id, seq, json_data);
+        const ev_seq = try self.emitEvent(event_kind, source, thread_id, run_id, epoch, seq);
+        if (own_tx) try sqlite.exec(self.db, "COMMIT");
+        return ev_seq;
     }
 
     /// Insert or update one approval row. `cachedApprovals` lists the rows whose
@@ -448,12 +558,16 @@ pub const Store = struct {
         return std.mem.indexOf(u8, thread_id, "..") == null;
     }
 
-    fn readArchiveBytesAlloc(self: *Store, thread_id: []const u8) ?[]u8 {
+    fn archivePathAlloc(self: *Store, thread_id: []const u8) ?[]u8 {
         if (self.dir.len == 0 or std.mem.eql(u8, self.dir, ":memory:")) return null;
         if (!isSafeArchiveThreadId(thread_id)) return null;
         const fname = std.fmt.allocPrint(self.allocator, "{s}.karc", .{thread_id}) catch return null;
         defer self.allocator.free(fname);
-        const path = std.fs.path.join(self.allocator, &.{ self.dir, "archives", fname }) catch return null;
+        return std.fs.path.join(self.allocator, &.{ self.dir, "archives", fname }) catch null;
+    }
+
+    fn readArchiveBytesAlloc(self: *Store, thread_id: []const u8) ?[]u8 {
+        const path = self.archivePathAlloc(thread_id) orelse return null;
         defer self.allocator.free(path);
         const io = std.Io.Threaded.global_single_threaded.io();
         return std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(64 << 20)) catch null;
@@ -479,19 +593,14 @@ pub const Store = struct {
             } else |_| {}
         }
         if (next_seq <= 1) {
-            if (self.readArchiveBytesAlloc(thread_id)) |karc_bytes| {
-                defer self.allocator.free(karc_bytes);
-                if (archive.decodeRangeAlloc(self.allocator, karc_bytes, std.math.minInt(i64), std.math.maxInt(i64))) |lines_val| {
-                    var lines = lines_val;
-                    defer {
-                        for (lines.items) |it| self.allocator.free(it);
-                        lines.deinit(self.allocator);
-                    }
+            if (self.archivePathAlloc(thread_id)) |path| {
+                defer self.allocator.free(path);
+                // Read ONLY the 32B header + trailing JSON index (zero Zstd decompression).
+                if (archive.readIndexFromFileAlloc(self.allocator, path)) |idx| {
+                    defer self.allocator.free(idx);
                     var max_arch_seq: i64 = 0;
-                    for (lines.items) |line| {
-                        const meta = parseEntryMeta(self.allocator, line);
-                        if (meta.id.len > 0) self.allocator.free(meta.id);
-                        if (meta.seq > max_arch_seq) max_arch_seq = meta.seq;
+                    for (idx) |fe| {
+                        if (fe.max_seq > max_arch_seq) max_arch_seq = fe.max_seq;
                     }
                     if (max_arch_seq + 1 > next_seq) next_seq = max_arch_seq + 1;
                 } else |_| {}
@@ -821,6 +930,8 @@ pub const Store = struct {
         "DELETE FROM events WHERE thread_id=?1",
         "DELETE FROM timeline WHERE thread_id=?1",
         "DELETE FROM timeline_chunks WHERE thread_id=?1",
+        "DELETE FROM timeline_markers WHERE thread_id=?1",
+        "DELETE FROM timeline_markers_state WHERE thread_id=?1",
         "DELETE FROM thread_blobs WHERE thread_id=?1",
         "DELETE FROM runs WHERE thread_id=?1",
         "DELETE FROM threads WHERE id=?1",
@@ -1164,6 +1275,8 @@ pub const Store = struct {
         defer deinitRawTimelineItems(a, &items);
 
         // 1. Hot rows from `timeline`
+        var hot_count: usize = 0;
+        var min_hot_seq: i64 = std.math.maxInt(i64);
         {
             const sql = if (after_seq > 0)
                 "SELECT id, seq, data FROM timeline WHERE thread_id=? AND seq>? ORDER BY seq ASC LIMIT ?"
@@ -1190,24 +1303,39 @@ pub const Store = struct {
                 const data_dup = try a.dupe(u8, raw_data);
                 errdefer a.free(data_dup);
                 try items.append(a, .{ .id = id_dup, .seq = seq, .raw = data_dup, .from_hot = true });
+                hot_count += 1;
+                if (seq < min_hot_seq) min_hot_seq = seq;
             }
         }
 
-        // 2. Warm chunks from `timeline_chunks` (compacted runs in shared/warm DBs)
+        // 2. Warm chunks from `timeline_chunks` (compacted runs in shared/warm DBs).
+        // When backward pagination already satisfied `limit + 1` hot rows, skip older
+        // non-overlapping chunks (`max_seq < min_hot_seq`) to avoid wasted Zstd decompression.
         var has_older_chunks = false;
         {
+            const hot_full = after_seq <= 0 and hot_count >= limit + 1;
             const sql = if (after_seq > 0)
-                "SELECT codec, payload FROM timeline_chunks WHERE thread_id=? AND max_seq>? ORDER BY min_seq ASC"
+                "SELECT codec, payload FROM timeline_chunks WHERE thread_id=? AND max_seq>? AND min_seq<? ORDER BY min_seq ASC"
+            else if (hot_full)
+                "SELECT codec, payload FROM timeline_chunks WHERE thread_id=? AND max_seq>=? AND min_seq<? ORDER BY max_seq DESC"
             else
                 "SELECT codec, payload FROM timeline_chunks WHERE thread_id=? AND min_seq<? ORDER BY max_seq DESC";
             var stmt: ?*sqlite.Stmt = null;
             if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
                 defer _ = sqlite.sqlite3_finalize(stmt.?);
                 sqlite.bindText(stmt.?, 1, thread_id) catch {};
-                _ = sqlite.sqlite3_bind_int64(stmt.?, 2, if (after_seq > 0) after_seq else upper);
+                if (after_seq > 0) {
+                    _ = sqlite.sqlite3_bind_int64(stmt.?, 2, after_seq);
+                    _ = sqlite.sqlite3_bind_int64(stmt.?, 3, upper);
+                } else if (hot_full) {
+                    _ = sqlite.sqlite3_bind_int64(stmt.?, 2, min_hot_seq);
+                    _ = sqlite.sqlite3_bind_int64(stmt.?, 3, upper);
+                } else {
+                    _ = sqlite.sqlite3_bind_int64(stmt.?, 2, upper);
+                }
                 var chunk_entries: usize = 0;
                 while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
-                    if (after_seq <= 0 and chunk_entries >= limit + 1) {
+                    if (after_seq <= 0 and !hot_full and chunk_entries >= limit + 1) {
                         has_older_chunks = true;
                         break;
                     }
@@ -1218,12 +1346,14 @@ pub const Store = struct {
             }
         }
 
-        // 2b. Cold-tier `.karc` seekable archive (auto-archived threads on disk)
+        // 2b. Cold-tier `.karc` seekable archive (auto-archived threads on disk).
+        // Seeks directly to only the frames needed for `limit + 1` instead of reading the whole file.
         if (items.items.len < limit + 1) {
-            if (self.readArchiveBytesAlloc(thread_id)) |karc_bytes| {
-                defer a.free(karc_bytes);
+            if (self.archivePathAlloc(thread_id)) |karc_path| {
+                defer a.free(karc_path);
                 const lower = if (after_seq > 0) after_seq else std.math.minInt(i64);
-                if (archive.decodeRangeAlloc(a, karc_bytes, lower, upper)) |arch_lines_val| {
+                const need: usize = (limit + 1) -| items.items.len;
+                if (archive.readRangeFromFileAlloc(a, karc_path, lower, upper, need + 1)) |arch_lines_val| {
                     var arch_lines = arch_lines_val;
                     defer {
                         for (arch_lines.items) |line| a.free(line);
@@ -1319,6 +1449,127 @@ pub const Store = struct {
         return .{ .entries_json = try rb.buf.toOwnedSlice(a), .has_older = has_older };
     }
 
+    fn ensureNavMarkersIndexed(self: *Store, thread_id: []const u8) !void {
+        if (thread_id.len == 0) return;
+        if (try self.hasRow("SELECT 1 FROM timeline_markers_state WHERE thread_id=?1", thread_id)) return;
+
+        const a = self.allocator;
+        var collected: std.ArrayList(ParsedNavMarker) = .empty;
+        defer {
+            for (collected.items) |m| m.deinit(a);
+            collected.deinit(a);
+        }
+
+        // 1. Hot timeline rows (only decode rows matching user/input/steer).
+        {
+            const sql = "SELECT id, seq, data FROM timeline WHERE thread_id=? ORDER BY seq ASC";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                sqlite.bindText(stmt.?, 1, thread_id) catch {};
+                while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    const raw_id = sqlite.columnSlice(stmt.?, 0);
+                    const seq = sqlite.sqlite3_column_int64(stmt.?, 1);
+                    const raw_data = sqlite.columnSlice(stmt.?, 2);
+                    if (extractNavMarker(a, raw_data, raw_id, seq)) |m| {
+                        try collected.append(a, m);
+                    }
+                }
+            }
+        }
+
+        // 2. Warm chunks from `timeline_chunks` (one-time backfill per thread).
+        {
+            const sql = "SELECT codec, payload FROM timeline_chunks WHERE thread_id=? ORDER BY min_seq ASC";
+            var stmt: ?*sqlite.Stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
+                defer _ = sqlite.sqlite3_finalize(stmt.?);
+                sqlite.bindText(stmt.?, 1, thread_id) catch {};
+                while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+                    const codec = sqlite.columnSlice(stmt.?, 0);
+                    const payload = sqlite.columnSlice(stmt.?, 1);
+                    if (payload.len == 0) continue;
+                    const decoded: []u8 = if (std.mem.eql(u8, codec, "zstd"))
+                        c_libs.zstd.decompressAlloc(a, payload, 32 << 20) catch continue
+                    else if (codec.len == 0 or std.mem.eql(u8, codec, "raw") or std.mem.eql(u8, codec, "none"))
+                        a.dupe(u8, payload) catch continue
+                    else
+                        continue;
+                    defer a.free(decoded);
+                    var lines = std.mem.splitScalar(u8, decoded, '\n');
+                    while (lines.next()) |line| {
+                        const trimmed = std.mem.trim(u8, line, " \r\t");
+                        if (trimmed.len < 2 or trimmed[0] != '{') continue;
+                        if (extractNavMarker(a, trimmed, "", 0)) |m| {
+                            try collected.append(a, m);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Cold `.karc` archive (one-time backfill per archived thread).
+        if (self.archivePathAlloc(thread_id)) |karc_path| {
+            defer a.free(karc_path);
+            if (archive.readRangeFromFileAlloc(a, karc_path, std.math.minInt(i64), std.math.maxInt(i64), 0)) |arch_lines_val| {
+                var arch_lines = arch_lines_val;
+                defer {
+                    for (arch_lines.items) |line| a.free(line);
+                    arch_lines.deinit(a);
+                }
+                for (arch_lines.items) |line| {
+                    const trimmed = std.mem.trim(u8, line, " \r\t");
+                    if (trimmed.len < 2 or trimmed[0] != '{') continue;
+                    if (extractNavMarker(a, trimmed, "", 0)) |m| {
+                        try collected.append(a, m);
+                    }
+                }
+            } else |_| {}
+        }
+
+        // Persist all discovered markers + mark thread indexed in a single transaction.
+        const own_tx = sqlite.sqlite3_get_autocommit(self.db) != 0;
+        if (own_tx) try sqlite.exec(self.db, "BEGIN IMMEDIATE");
+        errdefer if (own_tx) sqlite.exec(self.db, "ROLLBACK") catch {};
+        for (collected.items) |m| self.upsertTimelineMarkerRow(thread_id, m);
+        try self.stepBound("INSERT OR REPLACE INTO timeline_markers_state(thread_id,indexed) VALUES(?1,1)", thread_id);
+        if (own_tx) try sqlite.exec(self.db, "COMMIT");
+    }
+
+    /// Return all user/steer navigation markers across hot, warm, and archived history
+    /// as a compact JSON array. Served from the indexed `timeline_markers` table in <0.1 ms.
+    pub fn queryThreadNavMarkersAlloc(self: *Store, thread_id: []const u8) ![]u8 {
+        const a = self.allocator;
+        if (thread_id.len == 0) return a.dupe(u8, "[]");
+        try self.ensureNavMarkersIndexed(thread_id);
+
+        const sql = "SELECT id, seq, kind, title, preview FROM timeline_markers WHERE thread_id=? ORDER BY seq ASC";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindText(stmt.?, 1, thread_id);
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        try rb.beginArray(a);
+        var first_item = true;
+        while (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
+            if (!first_item) try rb.appendRaw(a, ",");
+            first_item = false;
+            var f = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &f, "ID", sqlite.columnSlice(stmt.?, 0));
+            try rb.fieldInt(a, &f, "Seq", sqlite.sqlite3_column_int64(stmt.?, 1));
+            try rb.fieldString(a, &f, "Kind", sqlite.columnSlice(stmt.?, 2));
+            try rb.fieldString(a, &f, "Title", sqlite.columnSlice(stmt.?, 3));
+            const prev = sqlite.columnSlice(stmt.?, 4);
+            if (prev.len > 0) try rb.fieldString(a, &f, "Preview", prev);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+        return rb.buf.toOwnedSlice(a);
+    }
+
     pub fn queryThreadTimelineRaw(self: *Store, thread_id: []const u8, after_seq: i64, limit: i64) ![]u8 {
         const page = try self.queryThreadTimelinePageAlloc(thread_id, after_seq, 0, limit);
         return page.entries_json;
@@ -1385,6 +1636,13 @@ pub const Store = struct {
             try self.queryThreadTimelinePageAlloc(thread_id, after_seq, 0, 240);
         defer self.allocator.free(page.entries_json);
 
+        const is_delta = after_seq > 0 or delta != null;
+        const nav_markers: ?[]u8 = if (!is_delta and thread_id.len > 0)
+            self.queryThreadNavMarkersAlloc(thread_id) catch null
+        else
+            null;
+        defer if (nav_markers) |nm| self.allocator.free(nm);
+
         self.rb.reset(self.allocator);
         var first = true;
         try self.rb.beginObject(self.allocator);
@@ -1394,9 +1652,10 @@ pub const Store = struct {
         try self.rb.fieldRaw(self.allocator, &first, "Threads", threads);
         try self.rb.fieldRaw(self.allocator, &first, "Runs", runs);
         try self.rb.fieldRaw(self.allocator, &first, "Timeline", page.entries_json);
-        try self.rb.fieldBool(self.allocator, &first, "TimelineDelta", after_seq > 0 or delta != null);
+        try self.rb.fieldBool(self.allocator, &first, "TimelineDelta", is_delta);
         try self.rb.fieldRaw(self.allocator, &first, "Approvals", approvals);
         try self.rb.fieldBool(self.allocator, &first, "HasOlder", page.has_older);
+        if (nav_markers) |nm| try self.rb.fieldRaw(self.allocator, &first, "NavMarkers", nm);
         try self.rb.fieldRaw(self.allocator, &first, "Tasks", tasks);
         try self.rb.endObject(self.allocator);
         return self.allocator.dupe(u8, self.rb.bytes());
@@ -2141,6 +2400,28 @@ test "Store reads warm timeline_chunks + cold .karc archive and sets has_older o
     const idx2 = std.mem.indexOf(u8, page2.entries_json, "archived ans") orelse return error.MissingArchive2;
     const idx3 = std.mem.indexOf(u8, page2.entries_json, "new q") orelse return error.MissingHot3;
     try std.testing.expect(idx1 < idx2 and idx2 < idx3);
+
+    // Persistent nav markers index spans both cold .karc and hot timeline and ignores assistant rows.
+    const markers1 = try st.queryThreadNavMarkersAlloc("t-arch");
+    defer a.free(markers1);
+    try std.testing.expect(std.mem.indexOf(u8, markers1, "\"archived q\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, markers1, "\"new q\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, markers1, "archived ans") == null);
+
+    // Subsequent incremental user upsert updates timeline_markers without re-reading archive.
+    const ev_seq = try st.upsertTimelineEntryWithEvent("h4", "t-arch", "r2", 40, "{\"ID\":\"h4\",\"ThreadID\":\"t-arch\",\"Seq\":40,\"Kind\":\"steer\",\"Text\":\"steer title\\nsecond line\"}", "EntryUpdated", "test", 1);
+    try std.testing.expect(ev_seq > 0);
+    const markers2 = try st.queryThreadNavMarkersAlloc("t-arch");
+    defer a.free(markers2);
+    try std.testing.expect(std.mem.indexOf(u8, markers2, "\"steer title\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, markers2, "\"second line\"") != null);
+
+    // WAL mode runs with PRAGMA synchronous=NORMAL (1), not FULL (2).
+    var sync_stmt: ?*sqlite.Stmt = null;
+    try std.testing.expectEqual(sqlite.OK, sqlite.sqlite3_prepare_v2(st.db, "PRAGMA synchronous", 18, &sync_stmt, null));
+    defer _ = sqlite.sqlite3_finalize(sync_stmt.?);
+    try std.testing.expectEqual(sqlite.ROW, sqlite.sqlite3_step(sync_stmt.?));
+    try std.testing.expectEqual(@as(i64, 1), sqlite.sqlite3_column_int64(sync_stmt.?, 0));
 }
 
 test "cachedThreads sorts by LastActiveAt descending across UTC and timezone offsets and syncs last_active_at column" {

@@ -5171,6 +5171,9 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.markdown.source_blocks.clearRetainingCapacity();
         s.annotations.clear(f.s.allocator);
         s.navigator.scroll = null;
+        s.navigator.pending_jump_seq = 0;
+        s.navigator.hovered = null;
+        s.navigator.dragging = false;
         s.navigator.markers.clearRetainingCapacity();
         inline for (.{ "changes_expanded", "diff_files_expanded", "plan_expanded", "live_collapsed", "hooks_expanded" }) |name| @field(s, name).clearRetainingCapacity();
         s.dock_expanded = false;
@@ -5869,6 +5872,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         if (!has_docked_asks and !f.store.timeline_pending) {
             try welcome(f, r);
         }
+        if (s.navigator.markers.items.len > 0) {
+            try b.chat_navigator.paint(f, r);
+        }
     } else {
         const total = s.segments.items.len;
         const approval_end = total;
@@ -5882,6 +5888,7 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         try measureLiveTail(f, b.columnWidth(r), failed_run, has_recovery, top_pad, total, approval_end, async_end, recovery_end, now_end, queue_end);
         layoutTurnFolds(s, c.scale, r.h);
         if (history_anchor) |anchor| anchor.restore(&s.list);
+        b.chat_navigator.resolvePendingJump(f);
         const list_first_item = c.scene.items.items.len;
         const list_first_clip = c.scene.clips.items.len;
         b.chat_navigator.advance(f);

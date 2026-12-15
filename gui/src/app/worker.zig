@@ -69,6 +69,7 @@ fn isTerminalInputMethod(method: []const u8) bool {
 fn isFastQueryMethod(method: []const u8) bool {
     const fast = [_][]const u8{
         "history",
+        "thread.markers",
         "sandbox.config.get",
         "tern.config.get",
         "relay.status",
@@ -152,6 +153,7 @@ test "offline polls give restart a grace period, then wake an idle desktop with 
 }
 
 test "CachedOnly probes route to the fast query lane while live probes stay on the background lane" {
+    try std.testing.expect(isFastQuery("thread.markers", "{\"ThreadID\":\"t1\"}"));
     try std.testing.expect(isFastQuery("probe", "{\"Runtime\":\"opencode\",\"CachedOnly\":true}"));
     try std.testing.expect(!isFastQuery("probe", "{\"CachedOnly\":true}"));
     try std.testing.expect(!isFastQuery("probe", "{\"Runtime\":\"\",\"CachedOnly\":true}"));

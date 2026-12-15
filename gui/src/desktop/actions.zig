@@ -677,6 +677,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 _ = d.mermaid_cache.markPending(v.source, v.dark);
             }
         },
+        .load_history_to_seq => |seq| try d.loadOlderHistoryToSeq(seq),
         .nav_back, .nav_forward => {},
     }
 }

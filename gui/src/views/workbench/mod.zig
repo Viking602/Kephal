@@ -183,6 +183,7 @@ pub const WorkbenchAction = union(enum) {
     /// calls "runtime.commands"). The host answers through runtime_commands.
     load_runtime_commands: []const u8,
     request_mermaid_bitmap: struct { hash: u64, source: []const u8, dark: bool },
+    load_history_to_seq: i64,
     nav_back,
     nav_forward,
 };

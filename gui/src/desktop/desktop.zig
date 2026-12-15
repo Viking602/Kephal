@@ -134,6 +134,7 @@ pub const Desktop = struct {
     scope_start: u64 = 0,
     citation: ?struct { ticket: u64, first: usize, last: usize } = null,
     history_at_top: bool = false,
+    pending_history_target_seq: i64 = 0,
     refresh_change_summary: bool = true,
     // Pending new-session composer selections before the first message creates the thread (matches Go MyGo UI).
     new_perm_mode: Str = "",
@@ -922,16 +923,31 @@ pub const Desktop = struct {
         prefs.Thread = try d.own(thread);
         try d.store.select(project, thread);
         d.history_at_top = false;
+        d.pending_history_target_seq = 0;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
         d.changed();
         try data.scopeChanged(d, same_workspace);
     }
     pub fn loadOlderHistory(d: *Desktop) !void {
+        return d.loadOlderHistoryInternal(0);
+    }
+    pub fn loadOlderHistoryToSeq(d: *Desktop, target_seq: i64) !void {
+        if (target_seq <= 0) return;
+        d.pending_history_target_seq = target_seq;
+        const store = &d.store;
+        if (store.oldest_seq > 0 and target_seq >= store.oldest_seq) {
+            d.pending_history_target_seq = 0;
+            return;
+        }
+        return d.loadOlderHistoryInternal(target_seq);
+    }
+    fn loadOlderHistoryInternal(d: *Desktop, min_seq: i64) !void {
         const store = &d.store;
         if (!store.has_older or store.loading_older or store.oldest_seq <= 0 or store.active_thread.len == 0) return;
         store.pending_history = try d.submit("history", app.protocol.HistoryParams{
             .ThreadID = store.active_thread,
             .Before = store.oldest_seq,
+            .MinSeq = min_seq,
             .Limit = 80,
         });
         store.loading_older = true;
@@ -1739,7 +1755,7 @@ pub const Desktop = struct {
             p.SidebarRail = side_rail;
             d.changed();
         }
-        d.flush() catch |err| d.notice(@errorName(err));
+        if (d.c.pressed == null) d.flush() catch |err| d.notice(@errorName(err));
         d.last_mode = mode;
         return mode;
     }

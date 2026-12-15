@@ -134,6 +134,113 @@ pub fn decodeRangeAlloc(a: Allocator, karc_bytes: []const u8, after_seq: i64, be
     return results;
 }
 
+/// Read ONLY the 32B header and trailing JSON frame index from a `.karc` file on disk
+/// (no full-file read and zero Zstd frame decompression).
+pub fn readIndexFromFileAlloc(a: Allocator, path: []const u8) ![]FrameIndexEntry {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    const file_len = try f.length(io);
+    if (file_len < header_size) return error.InvalidKarc;
+
+    var hdr: [header_size]u8 = undefined;
+    if (try f.readPositionalAll(io, &hdr, 0) != header_size) return error.InvalidKarc;
+    if (!std.mem.eql(u8, hdr[0..4], &magic)) return error.InvalidKarc;
+    const ver = std.mem.readInt(u16, hdr[4..6], .little);
+    if (ver != version) return error.UnsupportedKarcVersion;
+    const idx_off = std.mem.readInt(u64, hdr[16..24], .little);
+    const idx_len = std.mem.readInt(u32, hdr[24..28], .little);
+    const idx_crc = std.mem.readInt(u32, hdr[28..32], .little);
+    if (idx_len > 16 << 20 or idx_off + idx_len > file_len) return error.CorruptKarc;
+
+    const idx_buf = try a.alloc(u8, idx_len);
+    defer a.free(idx_buf);
+    if (try f.readPositionalAll(io, idx_buf, idx_off) != idx_len) return error.CorruptKarc;
+    if (std.hash.Crc32.hash(idx_buf) != idx_crc) return error.CorruptKarc;
+
+    const parsed_idx = try std.json.parseFromSlice([]const FrameIndexEntry, a, idx_buf, .{ .ignore_unknown_fields = true });
+    defer parsed_idx.deinit();
+    return a.dupe(FrameIndexEntry, parsed_idx.value);
+}
+
+/// Seek directly to ONLY the `.karc` frames overlapping `(after_seq, before_seq)` on disk.
+/// When `after_seq <= 0` and `max_entries > 0`, reads frames from newest to oldest and stops
+/// as soon as `max_entries` lines are collected, avoiding full-archive I/O and decompression.
+pub fn readRangeFromFileAlloc(
+    a: Allocator,
+    path: []const u8,
+    after_seq: i64,
+    before_seq: i64,
+    max_entries: usize,
+) !std.ArrayList([]u8) {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    const file_len = try f.length(io);
+    if (file_len < header_size) return error.InvalidKarc;
+
+    var hdr: [header_size]u8 = undefined;
+    if (try f.readPositionalAll(io, &hdr, 0) != header_size) return error.InvalidKarc;
+    if (!std.mem.eql(u8, hdr[0..4], &magic)) return error.InvalidKarc;
+    const ver = std.mem.readInt(u16, hdr[4..6], .little);
+    if (ver != version) return error.UnsupportedKarcVersion;
+    const idx_off = std.mem.readInt(u64, hdr[16..24], .little);
+    const idx_len = std.mem.readInt(u32, hdr[24..28], .little);
+    const idx_crc = std.mem.readInt(u32, hdr[28..32], .little);
+    if (idx_len > 16 << 20 or idx_off + idx_len > file_len) return error.CorruptKarc;
+
+    const idx_buf = try a.alloc(u8, idx_len);
+    defer a.free(idx_buf);
+    if (try f.readPositionalAll(io, idx_buf, idx_off) != idx_len) return error.CorruptKarc;
+    if (std.hash.Crc32.hash(idx_buf) != idx_crc) return error.CorruptKarc;
+
+    const parsed_idx = try std.json.parseFromSlice([]const FrameIndexEntry, a, idx_buf, .{ .ignore_unknown_fields = true });
+    defer parsed_idx.deinit();
+
+    var results: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (results.items) |it| a.free(it);
+        results.deinit(a);
+    }
+
+    const frames = parsed_idx.value;
+    const reverse = after_seq <= 0 and max_entries > 0;
+    var guaranteed_count: usize = 0;
+    var step: usize = 0;
+    while (step < frames.len) : (step += 1) {
+        const fi = if (reverse) frames.len - 1 - step else step;
+        const fe = frames[fi];
+        if (fe.max_seq <= after_seq or fe.min_seq >= before_seq) continue;
+        if (fe.comp_len > 32 << 20 or fe.offset + fe.comp_len > file_len) return error.CorruptKarc;
+
+        const comp_buf = try a.alloc(u8, fe.comp_len);
+        defer a.free(comp_buf);
+        if (try f.readPositionalAll(io, comp_buf, fe.offset) != fe.comp_len) return error.CorruptKarc;
+        const raw = if (fe.codec == codec_zstd)
+            try c_libs.zstd.decompressAlloc(a, comp_buf, 16 << 20)
+        else
+            try a.dupe(u8, comp_buf);
+        defer a.free(raw);
+        if (std.hash.Crc32.hash(raw) != fe.crc32) return error.CorruptKarc;
+
+        var frame_lines: usize = 0;
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \r\t");
+            if (trimmed.len == 0) continue;
+            try results.append(a, try a.dupe(u8, trimmed));
+            frame_lines += 1;
+        }
+        // Only count frames strictly interior to (after_seq, before_seq) toward early stop
+        // so boundary frames with out-of-range rows never truncate the requested page.
+        if (fe.min_seq > after_seq and fe.max_seq < before_seq) {
+            guaranteed_count += frame_lines;
+        }
+        if (max_entries > 0 and guaranteed_count >= max_entries) break;
+    }
+    return results;
+}
+
 test "KARC seekable zstd archive roundtrip with CRC verification" {
     const a = std.testing.allocator;
     const entries = [_][]const u8{
@@ -153,4 +260,26 @@ test "KARC seekable zstd archive roundtrip with CRC verification" {
     try std.testing.expectEqual(@as(usize, 3), decoded.items.len);
     try std.testing.expectEqualStrings(entries[0], decoded.items[0]);
     try std.testing.expectEqualStrings(entries[2], decoded.items[2]);
+
+    // Verify positional file index & seekable range read on disk.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample.karc", .data = karc });
+    const full = try tmp.dir.realPathFileAlloc(io, "sample.karc", a);
+    defer a.free(full);
+
+    const idx = try readIndexFromFileAlloc(a, full);
+    defer a.free(idx);
+    try std.testing.expectEqual(@as(usize, 1), idx.len);
+    try std.testing.expectEqual(@as(i64, 1), idx[0].min_seq);
+    try std.testing.expectEqual(@as(i64, 3), idx[0].max_seq);
+
+    var seeked = try readRangeFromFileAlloc(a, full, 0, 100, 2);
+    defer {
+        for (seeked.items) |it| a.free(it);
+        seeked.deinit(a);
+    }
+    try std.testing.expectEqual(@as(usize, 3), seeked.items.len);
+    try std.testing.expectEqualStrings(entries[2], seeked.items[2]);
 }

@@ -46,6 +46,8 @@ pub const MarkerKind = enum {
 pub const Marker = struct {
     list_index: usize,
     segment_key: u64,
+    seq: i64 = 0,
+    loaded: bool = true,
     kind: MarkerKind,
     title: []const u8,
     preview: []const u8 = "",
@@ -58,6 +60,7 @@ pub const NavState = struct {
     scroll: ?struct { from: f64, to: f64, at: f64 } = null,
     flash_key: ?u64 = null,
     flash_until: f64 = 0,
+    pending_jump_seq: i64 = 0,
     markers: std.ArrayList(Marker) = .empty,
 
     pub fn deinit(self: *NavState, a: A) void {
@@ -111,7 +114,13 @@ fn splitHeadline(raw: []const u8, fallback_title: []const u8) struct { title: []
     return .{ .title = trimmed, .preview = "" };
 }
 
-/// Scans timeline segments to extract one chronological navigation node per user-initiated message.
+fn unloadedKey(seq: i64) u64 {
+    return b.keyId(b.id("chat.nav.unloaded"), std.mem.asBytes(&seq));
+}
+
+/// Scans persistent thread markers plus loaded timeline segments to extract one
+/// chronological navigation node per user-initiated message, including earlier
+/// unloaded pages and initial loading before the full timeline arrives.
 pub fn extractMarkers(f: *b.Frame) !void {
     const s = &f.s.timeline;
     const nav = &s.navigator;
@@ -119,6 +128,24 @@ pub fn extractMarkers(f: *b.Frame) !void {
     const a = f.s.allocator;
     const entries = f.store.timeline;
     const history_offset: usize = @intFromBool(s.history_slot);
+    const first_loaded_seq: i64 = if (entries.len > 0) entries[0].Seq else std.math.maxInt(i64);
+
+    if (f.store.nav_markers.len > 0 and (entries.len == 0 or f.store.has_older)) {
+        for (f.store.nav_markers) |nm| {
+            if (entries.len > 0 and nm.Seq >= first_loaded_seq) continue;
+            const is_steer = b.same(nm.Kind, "steer");
+            const fallback_title = if (is_steer) f.s.tr("Steering message", "中途插话") else f.s.tr("User message", "用户消息");
+            try nav.markers.append(a, .{
+                .list_index = 0,
+                .segment_key = unloadedKey(nm.Seq),
+                .seq = nm.Seq,
+                .loaded = false,
+                .kind = if (is_steer) .steer else .user,
+                .title = b.fallback(nm.Title, fallback_title),
+                .preview = nm.Preview,
+            });
+        }
+    }
 
     for (s.segments.items, 0..) |seg, si| {
         if (seg.kind != .entry or seg.start >= entries.len) continue;
@@ -129,6 +156,8 @@ pub fn extractMarkers(f: *b.Frame) !void {
             try nav.markers.append(a, .{
                 .list_index = list_idx,
                 .segment_key = seg.key,
+                .seq = e.Seq,
+                .loaded = true,
                 .kind = .user,
                 .title = sp.title,
                 .preview = sp.preview,
@@ -138,11 +167,51 @@ pub fn extractMarkers(f: *b.Frame) !void {
             try nav.markers.append(a, .{
                 .list_index = list_idx,
                 .segment_key = seg.key,
+                .seq = e.Seq,
+                .loaded = true,
                 .kind = .steer,
                 .title = sp.title,
                 .preview = sp.preview,
             });
         }
+    }
+}
+
+pub fn activateMarker(f: *b.Frame, marker: Marker) !void {
+    const s = &f.s.timeline;
+    if (marker.loaded) {
+        s.navigator.pending_jump_seq = 0;
+        jumpTo(f, marker);
+        if (marker.list_index + 1 >= s.list.itemCount()) s.list.following_bottom = true;
+        return;
+    }
+    s.list.following_bottom = false;
+    s.navigator.scroll = null;
+    s.navigator.pending_jump_seq = marker.seq;
+    try f.emit(.{ .load_history_to_seq = marker.seq });
+    f.c.requestFrame();
+}
+
+pub fn resolvePendingJump(f: *b.Frame) void {
+    const s = &f.s.timeline;
+    const nav = &s.navigator;
+    const target = nav.pending_jump_seq;
+    if (target <= 0) return;
+    var fallback_marker: ?Marker = null;
+    for (nav.markers.items) |m| {
+        if (!m.loaded) continue;
+        if (m.seq == target) {
+            nav.pending_jump_seq = 0;
+            jumpTo(f, m);
+            return;
+        }
+        if (fallback_marker == null and m.seq > target) {
+            fallback_marker = m;
+        }
+    }
+    if (!f.store.timeline_pending and !f.store.has_older and !f.store.loading_older) {
+        nav.pending_jump_seq = 0;
+        if (fallback_marker) |m| jumpTo(f, m);
     }
 }
 
@@ -160,11 +229,13 @@ pub fn jumpTo(f: *b.Frame, marker: Marker) void {
 
 pub fn advance(f: *b.Frame) void {
     const s = &f.s.timeline;
-    const scroll = s.navigator.scroll orelse return;
+    if (s.navigator.scroll == null and s.navigator.pending_jump_seq == 0) return;
     for (f.c.events.items) |ev| if (ev.input == .scroll or (ev.input == .down and ev.target != b.id("chat.nav.rail"))) {
         s.navigator.scroll = null;
+        s.navigator.pending_jump_seq = 0;
         return;
     };
+    const scroll = s.navigator.scroll orelse return;
     const u: f64 = if (f.c.instant_transition or f.c.scheduler.reduce_motion) 1 else std.math.clamp((f.c.workbench_time - scroll.at) / 0.22, 0, 1);
     s.list.scrollTo(std.math.lerp(scroll.from, scroll.to, b.core.motion.Easing.sample(.easeOutCubic, u)));
     if (u >= 1) s.navigator.scroll = null else if (!f.c.paused()) f.c.animate();
@@ -257,6 +328,7 @@ pub fn paintBubbleHighlight(f: *b.Frame, key: u64, bubble: b.R, radius: f32, tai
 pub fn paintArrivalHighlight(f: *b.Frame, key: u64, row_rect: b.R) !void {
     const strength = f.s.timeline.navigator.flashStrength(key, f.c.workbench_time);
     if (strength <= 0.01 or row_rect.w <= 4 or row_rect.h <= 4) return;
+    f.s.timeline.live_row_painted = true;
     const c = f.c;
     if (!c.scheduler.reduce_motion and !c.paused()) c.animateAmbient();
     const hl = c.palette.accent;
@@ -279,16 +351,36 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     const mid = (range.first + range.last) / 2;
     var active: usize = 0;
     var found_visible = false;
+    var found_before = false;
+    var first_loaded: ?usize = null;
     for (nav.markers.items, 0..) |m, i| {
+        if (!m.loaded) continue;
+        if (first_loaded == null) first_loaded = i;
         if (m.list_index >= range.first and m.list_index < range.last) {
             active = i;
             found_visible = true;
         } else if (!found_visible and m.list_index <= mid) {
             active = i;
+            found_before = true;
         }
+    }
+    if (first_loaded) |fl| {
+        if (!found_visible and !found_before) {
+            active = if (fl > 0) fl - 1 else fl;
+        }
+    } else if (nav.markers.items.len > 0) {
+        active = nav.markers.items.len - 1;
     }
     const max_slots: usize = @max(3, 1 + @as(usize, @intFromFloat(@max(@as(f32, 0), (rail.h - 16) / 8.5))));
     const markers = try sampledMarkers(c.temp(), nav.markers.items, max_slots, active);
+    const has_unloaded = markers.len > 0 and !markers[0].loaded;
+    var loaded_first_slot: usize = markers.len;
+    for (markers, 0..) |m, i| {
+        if (m.loaded) {
+            loaded_first_slot = i;
+            break;
+        }
+    }
     const rail_id = b.id("chat.nav.rail");
     try c.region(rail_id, rail, true, .pointer);
 
@@ -297,44 +389,62 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
         if (ev.input == .key and ev.input.key.mods.primary() and ev.input.key.mods.alt and markers.len > 0) {
             if (ev.input.key.code == .up or ev.input.key.code == .down) {
                 const target_i: usize = if (ev.input.key.code == .up) (active -| 1) else @min(nav.markers.items.len - 1, active + 1);
-                jumpTo(f, nav.markers.items[target_i]);
+                try activateMarker(f, nav.markers.items[target_i]);
                 continue;
             }
         }
         if (ev.target != rail_id) continue;
         if (ev.input == .key and markers.len > 0) {
             switch (ev.input.key.code) {
-                .up => jumpTo(f, nav.markers.items[active -| 1]),
-                .down => jumpTo(f, nav.markers.items[@min(nav.markers.items.len - 1, active + 1)]),
-                .home => jumpTo(f, nav.markers.items[0]),
+                .up => try activateMarker(f, nav.markers.items[active -| 1]),
+                .down => try activateMarker(f, nav.markers.items[@min(nav.markers.items.len - 1, active + 1)]),
+                .home => try activateMarker(f, nav.markers.items[0]),
                 .end => {
-                    jumpTo(f, nav.markers.items[nav.markers.items.len - 1]);
-                    s.list.following_bottom = true;
+                    const last = nav.markers.items[nav.markers.items.len - 1];
+                    try activateMarker(f, last);
+                    if (last.loaded) s.list.following_bottom = true;
                 },
                 else => {},
             }
             continue;
         }
-        if (ev.input == .up or ev.input == .blur) nav.dragging = false;
+        if (ev.input == .up or ev.input == .blur) {
+            if (ev.input == .up and nav.dragging and markers.len > 0) {
+                const chosen = markers[nearestMarkerIndex(rail, c.pointer.y, markers.len)];
+                if (!chosen.loaded and nav.pending_jump_seq != chosen.seq) {
+                    try activateMarker(f, chosen);
+                }
+            }
+            nav.dragging = false;
+        }
         if (ev.input != .down and ev.input != .move) continue;
         if (ev.input == .down) nav.dragging = true;
         const y = if (ev.input == .down) ev.input.down.y else ev.input.move.y;
         if (!nav.dragging and !ev.dragging) continue;
         const frac = std.math.clamp((y - rail.y - 8) / @max(1, rail.h - 16), 0, 1);
         if (ev.input == .move and nav.dragging) {
-            // Direct scrub during drag instead of restarting 220ms tween per pixel.
-            s.list.scrollTo(frac * s.list.maxScroll());
-            s.list.following_bottom = frac >= 0.995;
-            c.requestFrame();
+            if (s.list.maxScroll() > 0) {
+                const scrub_frac: f64 = if (!has_unloaded or loaded_first_slot == 0 or markers.len <= 1)
+                    frac
+                else if (loaded_first_slot >= markers.len)
+                    0
+                else blk: {
+                    const start_f = @as(f64, @floatFromInt(loaded_first_slot)) / @as(f64, @floatFromInt(markers.len - 1));
+                    break :blk std.math.clamp((@as(f64, frac) - start_f) / @max(0.001, 1.0 - start_f), 0.0, 1.0);
+                };
+                // Direct scrub during drag instead of restarting 220ms tween per pixel.
+                s.list.scrollTo(scrub_frac * s.list.maxScroll());
+                s.list.following_bottom = scrub_frac >= 0.995;
+                c.requestFrame();
+            }
         } else {
             const chosen = markers[nearestMarkerIndex(rail, y, markers.len)];
-            jumpTo(f, chosen);
-            if (chosen.list_index + 1 >= s.list.itemCount()) s.list.following_bottom = true;
+            try activateMarker(f, chosen);
         }
     }
     nav.hovered = if ((rail_hovered or nav.dragging) and markers.len > 0) nearestMarkerIndex(rail, c.pointer.y, markers.len) else null;
     const active_idx = for (markers, 0..) |m, i| {
-        if (m.list_index == nav.markers.items[active].list_index) break i;
+        if (m.segment_key == nav.markers.items[active].segment_key) break i;
     } else 0;
 
     const hovered = rail_hovered or nav.dragging;
@@ -343,18 +453,29 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
     const active_w: f32 = if (narrow) 11 else 14;
     const peak: f32 = if (hovered) (if (narrow) @as(f32, 15) else 19) else active_w;
     const fraction: f32 = @floatCast(s.list.scroll_y / @max(1, s.list.maxScroll()));
-    const focus_y = if (hovered) c.pointer.y else if (s.list.maxScroll() > 24 and markers.len >= 2) rail.y + 8 + (rail.h - 16) * fraction else tickY(rail, active_idx, markers.len);
+    const focus_y = if (hovered) c.pointer.y else if (!has_unloaded and s.list.maxScroll() > 24 and markers.len >= 2) rail.y + 8 + (rail.h - 16) * fraction else tickY(rail, active_idx, markers.len);
     for (markers, 0..) |m, i| {
         const ty = tickY(rail, i, markers.len);
         const focused = if (nav.hovered) |idx| idx == i else i == active_idx;
         const active_tick = i == active_idx;
+        const loading_tick = !m.loaded and nav.pending_jump_seq == m.seq;
         const sigma: f32 = if (hovered) 2 else 1.6;
         const d = (ty - focus_y) / (8.5 * sigma);
         var width = base_w + (peak - base_w) * @exp(-0.5 * d * d);
-        if (focused) width = peak else if (active_tick and !hovered) width = active_w;
+        if (focused) width = peak else if ((active_tick or loading_tick) and !hovered) width = active_w;
         if (m.kind.isPriority()) width = @max(width, base_w + 2);
-        const height: f32 = if (focused) 1.9 else if (active_tick) 1.7 else if (m.kind.isPriority()) 1.5 else 1.25;
-        const ink = if (hovered and !focused and !active_tick and !m.kind.isPriority()) b.ui.theme.withAlpha(c.palette.text_muted, if (c.palette.dark) 0.52 else 0.46) else m.kind.color(c.palette, active_tick or focused);
+        const height: f32 = if (focused) 1.9 else if (active_tick or loading_tick) 1.7 else if (m.kind.isPriority()) 1.5 else 1.25;
+        const ink = if (loading_tick)
+            c.palette.accent
+        else if (!m.loaded and !focused and !active_tick)
+            if (m.kind == .steer)
+                b.ui.theme.withAlpha(c.palette.accent, if (hovered) 0.50 else 0.36)
+            else
+                b.ui.theme.withAlpha(c.palette.text_muted, if (hovered) (if (c.palette.dark) 0.40 else 0.34) else (if (c.palette.dark) 0.28 else 0.24))
+        else if (hovered and !focused and !active_tick and !m.kind.isPriority())
+            b.ui.theme.withAlpha(c.palette.text_muted, if (c.palette.dark) 0.52 else 0.46)
+        else
+            m.kind.color(c.palette, active_tick or focused);
         try c.box(rect(rail.x + 2, ty - height / 2, width, height), height / 2, ink);
     }
 
@@ -373,9 +494,17 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
         } else hi;
         const pos_lbl = try std.fmt.allocPrint(c.temp(), "{d} / {d}", .{ chronological + 1, nav.markers.items.len });
         const pos_w = try b.textWidth(c, pos_lbl, 10.5, .medium) + 4;
-        const dot_col = m.kind.color(c.palette, true);
+        const loading_this = !m.loaded and nav.pending_jump_seq == m.seq;
+        const dot_col = if (loading_this) c.palette.accent else m.kind.color(c.palette, true);
+        const hdr_lbl = if (m.loaded)
+            m.kind.label(f.s)
+        else if (loading_this)
+            f.s.tr("Loading...", "正在加载...")
+        else
+            try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ m.kind.label(f.s), f.s.tr("Click to load", "点击加载") });
+        const hdr_col = if (loading_this) c.palette.accent else if (m.kind.isPriority()) dot_col else c.palette.text_muted;
         try c.box(rect(pop.x + 11, pop.y + 13, 6, 6), 3, dot_col);
-        try c.labelWeight(rect(pop.x + 22, pop.y + 7, pop.w - 34 - pos_w, 18), m.kind.label(f.s), 11, .medium, if (m.kind.isPriority()) dot_col else c.palette.text_muted, false);
+        try c.labelWeight(rect(pop.x + 22, pop.y + 7, pop.w - 34 - pos_w, 18), hdr_lbl, 11, .medium, hdr_col, false);
         try c.labelStyled(rect(pop.right() - pos_w - 10, pop.y + 7, pos_w, 18), pos_lbl, .{ .px = 10.5, .align_x = .right, .color = c.palette.text_subtle });
         try c.labelWeight(rect(pop.x + 11, pop.y + 27, pop.w - 22, 20), m.title, 12.5, .medium, c.palette.text, false);
         if (m.preview.len > 0) {

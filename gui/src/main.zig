@@ -273,7 +273,7 @@ const Host = struct {
             }
         }
         var drained_work = false;
-        if (d.awakened or d.store.refresh_snapshot) {
+        if (d.awakened or d.store.refresh_snapshot or d.store.refresh_nav_markers) {
             const before = d.store.dirty_any;
             const requested = d.c.requested;
             const term_seq_before = d.terminal_seq;
