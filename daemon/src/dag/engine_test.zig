@@ -1030,7 +1030,7 @@ test "dag: node launch and open_terminal open terminal blocks" {
         const b = try std.json.parseFromSlice(B, a, body, .{ .ignore_unknown_fields = true });
         defer b.deinit();
         try std.testing.expect(std.mem.startsWith(u8, b.value.block_id, "vpty-"));
-        a.free(try e.callf("tern.close", "{{\"block_id\":\"{s}\"}}", .{b.value.block_id}));
+        a.free(try e.callf("cli.close", "{{\"block_id\":\"{s}\"}}", .{b.value.block_id}));
     }
     try std.testing.expectError(error.InvalidParams, e.call("dag.node.launch", "{\"kind\":\"human_gate\"}"));
 }

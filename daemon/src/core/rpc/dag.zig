@@ -204,12 +204,12 @@ fn oneNodeWorkflowAlloc(a: Allocator, plug: model.Plugin) ![]u8 {
 
 // ── terminals ─────────────────────────────────────────────────────────
 
-/// Open a terminal block (same path as tern.spawn) and announce it.
+/// Open a terminal block (same path as cli.spawn) and announce it.
 fn spawnTerminal(ctx: *const rpc.Ctx, project_id: []const u8, cwd: []const u8, agent_kind: []const u8, prompt: []const u8) ![]u8 {
     const d = ctx.daemon;
     const bid = try d.pty.spawnCliTabSized(project_id, cwd, agent_kind, prompt, "", 0, 0);
     defer d.pty.allocator.free(bid);
-    _ = d.store.emitEvent("tern.updated", "tern", bid, "", 0, null) catch {};
+    _ = d.store.emitEvent("cli.updated", "cli", bid, "", 0, null) catch {};
     d.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
     return std.json.Stringify.valueAlloc(ctx.a, .{ .block_id = bid }, .{});
 }
@@ -250,7 +250,10 @@ fn nodeOpenTerminal(ctx: *const rpc.Ctx) anyerror![]u8 {
 // ── runs ───────────────────────────────────────────────────────────────
 
 fn snapshot(ctx: *const rpc.Ctx, id: []const u8) ![]u8 {
-    const snap = (try dagstore.snapshotJsonAlloc(&ctx.daemon.store, ctx.a, id)) orelse return error.NotFound;
+    const snap = (try dagstore.snapshotJsonAlloc(&ctx.daemon.store, ctx.a, id)) orelse {
+        std.log.warn("dag run {s}: not found in the store", .{id});
+        return error.NotFound;
+    };
     return withAttention(ctx.a, snap);
 }
 

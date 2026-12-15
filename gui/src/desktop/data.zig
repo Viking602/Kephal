@@ -32,8 +32,7 @@ const Slot = enum {
     board,
     dag,
     run,
-    tern,
-    capture,
+    cli_status,
     browser,
     bookmarks,
     history,
@@ -261,7 +260,6 @@ const commands = [_]root.settings.Command{
     .{ .id = "workspace_dock", .label = "Move workspace between right and bottom" },
     .{ .id = "dag", .label = "DAG workflow canvas" },
     .{ .id = "board", .label = "Kanban board" },
-    .{ .id = "tern", .label = "Tern DAG" },
     .{ .id = "hud", .label = "Telemetry dashboard" },
     .{ .id = "chat", .label = "Chat workbench" },
 };
@@ -464,10 +462,7 @@ pub fn project(d: *D) void {
     d.pane.git.pr_detail = m.pr_detail;
     d.pane.git.check_logs = m.check_logs;
     d.studio.dag.run_history = m.dag_runs;
-    d.studio.tern.host_name = d.work.cli_host_label;
-    d.studio.tern.host_connected = d.store.connected;
-    d.studio.tern.active_dag_run_id = d.studio.dag.run_id;
-    d.studio.tern.active_dag_name = d.studio.dag.workflow.name;
+    d.studio.host_connected = d.store.connected;
     if (store_changed) d.studio.hud.readStore(&d.store);
     d.studio.hud.setClock(d.work.now_unix, d.c.now);
     d.work.board_count = 0;
@@ -476,8 +471,6 @@ pub fn project(d: *D) void {
     };
     d.work.dag_count = @intFromBool(d.studio.dag.run_active);
     d.studio.board.project_id = d.store.active_project;
-    d.studio.tern.capture_context = d;
-    d.studio.tern.request_capture = capture;
     syncBrowserVisibility(d);
     syncBrowserLanguage(d);
     projectRuntimeCommands(d);
@@ -661,10 +654,6 @@ fn projectTerminalInfo(d: *D) void {
     term.cwd_hint = fallback(term.cwd_hint, "~");
     term.host_label = fallback(term.host_label, d.work.tr("Terminal", "终端"));
 }
-fn capture(ptr: ?*anyopaque, id: Str) void {
-    const d: *D = @ptrCast(@alignCast(ptr.?));
-    d.rpc("tern.capture", .{ .block_id = id, .scrollback = true }) catch |err| d.notice(@errorName(err));
-}
 pub fn extensionsQuery(d: *D) struct { worktree: Str = "", project_path: Str = "", include_host: bool = true } {
     var wt: Str = "";
     var pp: Str = "";
@@ -715,7 +704,7 @@ pub fn loadTab(d: *D, tab: root.settings.SettingsTab) !void {
             try d.rpc("settings.get", null);
             try d.rpc("providers.oauth.status", .{});
         },
-        .cli_terminal => try d.rpc("tern.config.get", .{ .force = false }),
+        .cli_terminal => try d.rpc("cli.config.get", .{ .force = false }),
         .about => try d.rpc("updater.status", null),
         else => {},
     }
@@ -730,7 +719,6 @@ pub fn loadStudio(d: *D) !void {
             try loadDagRuns(d);
         },
         .board => try d.rpc("board.list", .{ .project_id = d.store.active_project }),
-        .tern => try refreshCli(d),
         .hud => try loadTab(d, .usage),
         else => {},
     }
@@ -937,7 +925,7 @@ pub fn syncTerminal(d: *D) !void {
     if (d.pane.terminal.terminal == null) try openTerminalLibrary(d);
     if (d.worker == null) return;
     d.terminal_attach_ticket = if (cli != null)
-        try d.submit("tern.pty.attach", .{ .block_id = target, .attachment = &d.attachment, .protocol = 1, .size = size })
+        try d.submit("cli.pty.attach", .{ .block_id = target, .attachment = &d.attachment, .protocol = 1, .size = size })
     else
         try d.submit("terminal.attach", .{ .ThreadID = target, .Attachment = &d.attachment, .protocol = 1, .Reopen = true, .size = size });
     d.catalog.pending_terminal = true;
@@ -1030,7 +1018,7 @@ fn subscribeTerminal(d: *D) !void {
     else
         try std.json.Stringify.valueAlloc(d.a, .{ .ThreadID = d.terminal_target, .Attachment = &d.attachment, .after = d.terminal_seq }, .{});
     defer d.a.free(json);
-    _ = try d.terminal_worker.?.subscribe(if (d.terminal_is_cli) "tern.pty.stream" else "terminal.stream", json);
+    _ = try d.terminal_worker.?.subscribe(if (d.terminal_is_cli) "cli.pty.stream" else "terminal.stream", json);
 }
 pub fn drainTerminal(d: *D) !void {
     drainPaneStreams(d);
@@ -1100,7 +1088,7 @@ pub fn requestTerminalLayout(d: *D, rev: ?i64) !void {
         d.terminal_layout_asked = r;
     }
     if (d.terminal_is_cli) {
-        try d.rpc("tern.pty.layout", .{ .block_id = d.terminal_target, .attachment = &d.attachment });
+        try d.rpc("cli.pty.layout", .{ .block_id = d.terminal_target, .attachment = &d.attachment });
     } else try d.rpc("terminal.layout", .{ .ThreadID = d.terminal_target, .Attachment = &d.attachment });
 }
 
@@ -1132,7 +1120,7 @@ pub fn syncPaneStreams(d: *D) !void {
         else
             try std.json.Stringify.valueAlloc(d.a, .{ .ThreadID = d.terminal_target, .Attachment = &d.attachment, .after = @as(i64, 0), .pane = node.pane }, .{});
         defer d.a.free(json);
-        _ = try worker.subscribe(if (d.terminal_is_cli) "tern.pty.stream" else "terminal.stream", json);
+        _ = try worker.subscribe(if (d.terminal_is_cli) "cli.pty.stream" else "terminal.stream", json);
         try d.terminal_pane_streams.append(d.a, .{ .pane = node.pane, .worker = worker });
     }
 }
@@ -1205,7 +1193,7 @@ pub fn applyPaneUpdate(d: *D, ps: *PaneStream, result: root.app.ipc_client.CallR
 fn isPaneLayoutMethod(method: Str) bool {
     for ([_]Str{ "layout", "split", "closePane", "focus", "ratio" }) |name| {
         if (method.len == "terminal.".len + name.len and std.mem.startsWith(u8, method, "terminal.") and std.mem.endsWith(u8, method, name)) return true;
-        if (method.len == "tern.pty.".len + name.len and std.mem.startsWith(u8, method, "tern.pty.") and std.mem.endsWith(u8, method, name)) return true;
+        if (method.len == "cli.pty.".len + name.len and std.mem.startsWith(u8, method, "cli.pty.") and std.mem.endsWith(u8, method, name)) return true;
     }
     return false;
 }
@@ -1323,14 +1311,6 @@ pub fn applyTerminalUpdate(d: *D, result: root.app.ipc_client.CallResult) !bool 
                     }
                     if (live_cwd.len > 0 and !same(tab.cwd, live_cwd)) {
                         tab.cwd = try d.own(live_cwd);
-                        meta_changed = true;
-                    }
-                    break;
-                }
-                for (@constCast(d.studio.tern.panes)) |*pane| {
-                    if (!same(pane.id, d.terminal_target)) continue;
-                    if (live_title.len > 0 and !same(pane.title, live_title)) {
-                        pane.title = try d.own(live_title);
                         meta_changed = true;
                     }
                     break;
@@ -1720,7 +1700,7 @@ fn parseListOrWrapped(comptime T: type, comptime Wrapper: type, comptime field: 
 
 pub fn refreshCli(d: *D) !void {
     if (d.worker == null) return;
-    try d.rpc("tern.status", null);
+    try d.rpc("cli.status", null);
     if (d.work.cli_host_label.len == 0 or d.work.cli_shell_label.len == 0) try loadTab(d, .cli_terminal);
 }
 
@@ -1811,16 +1791,14 @@ fn parseOptionalHexColor(raw: Str) ?root.ui.theme.Color {
 fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     const status = try parse(struct { tabs: ?[]const CliRow = null, last_spawned_block_id: Str = "", capabilities: ?CliCapabilities = null }, a, bytes);
     const rows = status.tabs orelse &.{};
-    const panes = try a.alloc(root.studio.tern_dag.Pane, rows.len);
     const tabs = try a.alloc(root.wb.CliTab, rows.len);
     var focused: Str = "";
-    for (rows, panes, tabs) |row, *pane, *tab| {
+    for (rows, tabs) |row, *tab| {
         const title = fallback(row.live_title, fallback(row.live_location, row.title));
         const cwd = if (row.live_remote_target.len > 0 and !same(row.live_remote_target, title))
             row.live_remote_target
         else
             fallback(row.live_cwd, row.cwd);
-        pane.* = .{ .id = row.block_id, .title = title, .parent_id = row.parent_id, .runtime = row.agent_kind, .status = if (row.exited != null) .exited else if (row.live) .running else .idle };
         tab.* = .{
             .block_id = row.block_id,
             .title = title,
@@ -1847,8 +1825,6 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     d.work.cli_tabs = tabs;
     // A status reply that left before the spawn reply can still show 0 tabs.
     if (tabs.len != 0 or !d.cli_spawn_in_flight) d.work.cli_starting = false;
-    d.studio.tern.panes = panes;
-    d.studio.tern.focused = if (focused.len != 0) root.studio.tern_dag.paneId(focused) else null;
     d.catalog.status_caps = status.capabilities orelse .{};
     d.catalog.prefer_config_caps = false;
     projectCliLabels(d);
@@ -1926,7 +1902,7 @@ fn consume(d: *D, node: *const Item) !void {
             var studio_dirty = false;
             // DAGRun* events change runs only: reload the run list, not the canvas.
             var dag_runs_dirty = false;
-            var tern_dirty = false;
+            var cli_dirty = false;
             var browser_dirty = false;
             var quota_dirty = false;
             var auth_dirty = false;
@@ -1939,7 +1915,7 @@ fn consume(d: *D, node: *const Item) !void {
                 const dag_run_event = std.ascii.startsWithIgnoreCase(ev.kind, "dagrun");
                 dag_runs_dirty = dag_runs_dirty or dag_run_event;
                 studio_dirty = studio_dirty or (!dag_run_event and std.ascii.startsWithIgnoreCase(ev.kind, "dag")) or std.ascii.startsWithIgnoreCase(ev.kind, "board");
-                tern_dirty = tern_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "tern");
+                cli_dirty = cli_dirty or std.ascii.startsWithIgnoreCase(ev.kind, "cli.");
                 const finished = same(ev.kind, "RunFinished");
                 if (finished) d.catalog.branches_dirty = true;
                 workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "TurnChanges");
@@ -1978,10 +1954,12 @@ fn consume(d: *D, node: *const Item) !void {
             if (browser_dirty and d.work.workspace_open and d.pane.tab == .browser) try browserStatus(d);
             if (workspace_dirty and d.work.workspace_open and d.pane.tab != .terminal and d.pane.tab != .browser) try loadPane(d);
             if (workspace_dirty) d.refresh_change_summary = !(d.work.workspace_open and d.pane.tab == .changes);
-            if (tern_dirty) try refreshCli(d);
-            if (studio_dirty and !(tern_dirty and d.work.mode == .tern)) {
+            if (cli_dirty) try refreshCli(d);
+            if (studio_dirty) {
                 try loadStudio(d);
-            } else if (dag_runs_dirty and d.worker != null and d.work.mode == .dag) {
+            } else if (dag_runs_dirty and d.worker != null) {
+                // The sidebar lists DAG runs in every mode, so a deleted or
+                // finished run must leave the list outside the DAG view too.
                 try loadDagRuns(d);
             }
             return;
@@ -2006,8 +1984,8 @@ fn consume(d: *D, node: *const Item) !void {
         if (load.ticket != 0) load.status = .failed;
         d.c.requestFrame();
     }
-    const attach = same(method, "terminal.attach") or same(method, "tern.pty.attach");
-    const cli_mutation = same(method, "tern.spawn") or same(method, "tern.reopen") or same(method, "tern.close") or same(method, "tern.focus");
+    const attach = same(method, "terminal.attach") or same(method, "cli.pty.attach");
+    const cli_mutation = same(method, "cli.spawn") or same(method, "cli.reopen") or same(method, "cli.close") or same(method, "cli.focus");
     // A tab can be closed and reselected while its first attach is still in flight.
     if (attach and node.ticket != d.terminal_attach_ticket) return;
     const is_manual_quota = m.manual_quota_pending > 0 and
@@ -2031,7 +2009,7 @@ fn consume(d: *D, node: *const Item) !void {
     }
     if (same(method, "runtime.commands")) return runtimeCommandsReply(d, node);
     if (same(method, "browser.site_data")) return siteDataReply(d, node);
-    if (same(method, "tern.spawn")) {
+    if (same(method, "cli.spawn")) {
         d.cli_spawn_in_flight = false;
         if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
     }
@@ -2063,7 +2041,7 @@ fn consume(d: *D, node: *const Item) !void {
             setStorageMaintainResult(d, false, msg);
             return;
         }
-        if (same(method, "settings.save") or same(method, "tern.config.save")) d.store.refresh_settings = true;
+        if (same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) {
             if (d.restarting and isTransientDaemonError(err)) {
                 d.ensure(.restart) catch |e| {
@@ -2089,7 +2067,7 @@ fn consume(d: *D, node: *const Item) !void {
     };
     if (result.response.value.@"error") |err| {
         // An older daemon has no layout or markers method; a gone terminal has no layout.
-        if (same(method, "terminal.layout") or same(method, "tern.pty.layout") or same(method, "thread.markers")) return;
+        if (same(method, "terminal.layout") or same(method, "cli.pty.layout") or same(method, "thread.markers")) return;
         if (same(method, "history")) d.pending_history_target_seq = 0;
         if (same(method, "updater.check")) {
             showUpdateHint(d);
@@ -2121,7 +2099,7 @@ fn consume(d: *D, node: *const Item) !void {
             setStorageMaintainResult(d, false, detail);
             return;
         }
-        if (same(method, "settings.save") or same(method, "tern.config.save")) d.store.refresh_settings = true;
+        if (same(method, "settings.save") or same(method, "cli.config.save")) d.store.refresh_settings = true;
         if (same(method, "shutdown")) {
             d.restarting = false;
             d.restart_notice_pending = false;
@@ -2225,7 +2203,7 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     // These results belong to the daemon, even when startup selects a different thread.
-    const global = same(method, "probe") or std.mem.startsWith(u8, method, "providers.") or std.mem.startsWith(u8, method, "tern.") or std.mem.startsWith(u8, method, "updater.") or std.mem.startsWith(u8, method, "computer.") or std.mem.startsWith(u8, method, "runtime.") or std.mem.startsWith(u8, method, "extensions.") or std.mem.startsWith(u8, method, "dag.") or std.mem.startsWith(u8, method, "sandbox.") or std.mem.startsWith(u8, method, "relay.") or std.mem.startsWith(u8, method, "storage.") or std.mem.startsWith(u8, method, "usage.") or attach or same(method, "terminal.stop");
+    const global = same(method, "probe") or std.mem.startsWith(u8, method, "providers.") or std.mem.startsWith(u8, method, "cli.") or std.mem.startsWith(u8, method, "updater.") or std.mem.startsWith(u8, method, "computer.") or std.mem.startsWith(u8, method, "runtime.") or std.mem.startsWith(u8, method, "extensions.") or std.mem.startsWith(u8, method, "dag.") or std.mem.startsWith(u8, method, "sandbox.") or std.mem.startsWith(u8, method, "relay.") or std.mem.startsWith(u8, method, "storage.") or std.mem.startsWith(u8, method, "usage.") or attach or same(method, "terminal.stop");
     if (!global and !branch_query and !git_mutation and node.ticket < d.scope_start) return;
     // These polls only project the response body. A mutation that shares a
     // slot invalidates its comparison bytes when it replaces that slot below.
@@ -2407,8 +2385,8 @@ fn consume(d: *D, node: *const Item) !void {
             if (d.config.persist and runtimes.len > 0) d.bootstrap.updateProbe(d.a, bytes);
             break :out .probe;
         }
-        if (same(method, "tern.config.get") or same(method, "tern.config.save")) {
-            if (same(method, "tern.config.save")) d.store.refresh_settings = true;
+        if (same(method, "cli.config.get") or same(method, "cli.config.save")) {
+            if (same(method, "cli.config.save")) d.store.refresh_settings = true;
             m.config_caps = try parse(CliCapabilities, a, bytes);
             m.prefer_config_caps = true;
             projectCliLabels(d);
@@ -2901,12 +2879,12 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (std.mem.startsWith(u8, method, "runtime.")) return d.rpc("probe", .{ .Force = true });
         if (std.mem.startsWith(u8, method, "extensions.") and !same(method, "extensions.get") and !same(method, "extensions.save")) return d.rpc("extensions.get", extensionsQuery(d));
-        if (same(method, "tern.status")) {
+        if (same(method, "cli.status")) {
             try projectCliStatus(d, a, bytes);
             try d.ensureTerminalSession();
-            break :out .tern;
+            break :out .cli_status;
         }
-        if (same(method, "tern.spawn")) {
+        if (same(method, "cli.spawn")) {
             const tab = try parse(std.json.Value, a, bytes);
             const id = if (tab == .object) tab.object.get("block_id") orelse .null else std.json.Value.null;
             if (id == .string and id.string.len != 0) {
@@ -2916,17 +2894,12 @@ fn consume(d: *D, node: *const Item) !void {
             }
             return refreshCli(d);
         }
-        if (same(method, "tern.reopen")) {
+        if (same(method, "cli.reopen")) {
             const req = try parse(struct { block_id: Str }, a, node.params_json);
             if (d.terminal_is_cli and same(req.block_id, d.terminal_target)) stopTerminal(d);
             return refreshCli(d);
         }
-        if (same(method, "tern.close") or same(method, "tern.focus") or same(method, "tern.relaunch")) return refreshCli(d);
-        if (same(method, "tern.capture")) {
-            const v = try parse(struct { block_id: Str, text: Str }, a, bytes);
-            for (@constCast(d.studio.tern.panes)) |*pane| pane.capture = if (same(pane.id, v.block_id)) v.text else "";
-            break :out .capture;
-        }
+        if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
         if (same(method, "browser.status")) {
             const v = try parse(shm.BrowserState, a, bytes);
             d.pane.browser.engine = v.engine;
@@ -2951,7 +2924,7 @@ fn consume(d: *D, node: *const Item) !void {
         if (isPaneLayoutMethod(method)) {
             if (!d.terminal_ready) return;
             const req = parse(struct { ThreadID: Str = "", block_id: Str = "" }, a, node.params_json) catch return;
-            const target = if (std.mem.startsWith(u8, method, "tern.pty.")) req.block_id else req.ThreadID;
+            const target = if (std.mem.startsWith(u8, method, "cli.pty.")) req.block_id else req.ThreadID;
             if (!same(target, d.terminal_target)) return;
             const parsed = std.json.parseFromSlice(std.json.Value, d.a, bytes, .{}) catch return;
             defer parsed.deinit();
@@ -3077,7 +3050,7 @@ fn consume(d: *D, node: *const Item) !void {
             }
         },
     }
-    if (slot == .tern and d.work.surface.usesSessions()) try syncTerminal(d);
+    if (slot == .cli_status and d.work.surface.usesSessions()) try syncTerminal(d);
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {
     return rich.diff.generateUnifiedDiff(a, v.Path, v.Before, v.After);

@@ -33,7 +33,7 @@ const plan_card = @import("plan_card.zig");
 pub const telemetry = @import("telemetry.zig");
 pub const runtime_monitor = @import("runtime_monitor.zig");
 pub const attachment_names = @import("attachment_names.zig");
-pub const StudioMode = enum { chat, board, dag, hud, models, tern };
+pub const StudioMode = enum { chat, board, dag, hud, models };
 pub const Model = struct { runtime: []const u8, model: []const u8, provider: []const u8 = "" };
 pub const SessionTelemetry = telemetry.SessionTelemetry;
 pub const MermaidBitmapLookup = *const fn (?*anyopaque, u64, bool) ?[]const u8;
@@ -77,7 +77,7 @@ pub const Surface = enum(u8) {
     pub fn chrome(self: Surface) Chrome {
         return chrome_table[@backingInt(self)];
     }
-    /// The only source of `project_id` for `tern.spawn`. A terminal session never has a project.
+    /// The only source of `project_id` for `cli.spawn`. A terminal session never has a project.
     pub fn spawnProject(self: Surface, active_project: []const u8) []const u8 {
         return if (self == .terminal) "" else active_project;
     }
@@ -158,7 +158,7 @@ pub const WorkbenchAction = union(enum) {
     refresh_branches: struct { thread_id: []const u8 = "", project_id: []const u8 = "" },
     open_updater,
     open_usage_settings,
-    open_dag_run: struct { run_id: []const u8, open_logs: bool = false },
+    open_dag_run: struct { run_id: []const u8 },
     cancel_dag_run: []const u8,
     close_dag_run: []const u8,
     clear_dag_history,
@@ -311,7 +311,7 @@ pub const WorkbenchState = struct {
     cli_tabs: []const CliTab = &.{},
     active_cli_block: []const u8 = "",
     cli_composing: bool = false,
-    /// A `tern.spawn` is sent and its session is not in `cli_tabs` yet. The terminal empty card waits.
+    /// A `cli.spawn` is sent and its session is not in `cli_tabs` yet. The terminal empty card waits.
     cli_starting: bool = false,
     cli_agent: []const u8 = "shell",
     cli_host_label: []const u8 = "",
@@ -570,7 +570,6 @@ fn stageOrder(mode: StudioMode, cli: bool) i32 {
         .dag => 3,
         .hud => 4,
         .models => 5,
-        .tern => 6,
     };
 }
 
@@ -608,7 +607,6 @@ fn header(f: *Frame, r: R) !void {
             .board => s.tr("Task Board", "任务看板"),
             .dag => s.tr("DAG Studio", "DAG 编排"),
             .hud => "HUD",
-            .tern => "Tern",
             .models => s.tr("Models", "模型"),
             .chat => unreachable,
         };

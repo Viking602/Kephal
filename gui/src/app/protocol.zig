@@ -14,7 +14,6 @@ pub const CliTerminal = struct {
     host: String = "",
     custom_host_path: String = "",
     custom_host_args: String = "",
-    tern_path: String = "",
     shell: String = "",
     custom_shell_path: String = "",
     custom_shell_args: String = "",
@@ -1531,7 +1530,7 @@ pub const BoardItem = struct {
     column: String = "",
     assigned_agent: String = "",
     workflow: String = "",
-    tern_block_id: String = "",
+    terminal_block_id: String = "",
     created_at: String = "",
     updated_at: String = "",
 };

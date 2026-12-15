@@ -9,6 +9,5 @@
         "mod.zig",
         "providers.json",
         "cua_schemas.json",
-        "tern_studio.html",
     },
 }

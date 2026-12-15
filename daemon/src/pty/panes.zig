@@ -3,7 +3,7 @@
 //! Wire contract: docs/terminal-panes.md. This ports the Go layout logic
 //! (internal/terminal/session.go: Split, ClosePane, Focus, Ratio, replaceLayout).
 //! A terminal is a session terminal (`terminal.*`, key ThreadID) or a CLI tab
-//! (`tern.pty.*`, key block_id). Each pane is one PtySession.
+//! (`cli.pty.*`, key block_id). Each pane is one PtySession.
 //! The PtyManager mutex protects every PaneGroup. The streams read the layout
 //! revision and the active pane from atomics on each PtySession (PtySession.noteLayout).
 const std = @import("std");

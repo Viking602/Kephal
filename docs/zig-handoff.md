@@ -118,9 +118,9 @@ OUT=<目录> bash scripts/parity/run-all.sh
 - `runtime.*`（3）：`install`、`install.cancel`、`install.status`
 - `storage.*`（1）：`maintain`
 - `terminal.*`（3）：`closePane`、`focus`、`split`
-- `tern.pty.*`（3）：`closePane`、`focus`、`split`
+- `cli.pty.*`（3）：`closePane`、`focus`、`split`
 
-终端和 `tern.pty*` 的 6 个方法可能是有意的空操作。这需要作者确认。
+终端和 `cli.pty*` 的 6 个方法可能是有意的空操作。这需要作者确认。
 
 ### 4.3 其他检查的数字
 
@@ -201,7 +201,7 @@ OUT=<目录> bash scripts/parity/run-all.sh
 ## 6. 需要作者决定的事项
 
 1. 4.4 中没有移植的 CLI 命令：移植，还是正式删除。
-2. 4.2 中终端和 `tern.pty` 的 6 个方法：是有意的空操作，还是缺口。
+2. 4.2 中终端和 `cli.pty` 的 6 个方法：是有意的空操作，还是缺口。
 3. `scripts/parity/allow/` 目前是空的。哪些 `go_only` 行是有意不做的，需要作者写进允许清单。本轮没有代作者做这个决定。
 4. `threads.storage_tier` 的默认值（`hot` 或 `warm`）。
 5. Windows 浏览器引擎和无障碍支持不在本轮范围内。

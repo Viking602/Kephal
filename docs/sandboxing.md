@@ -18,7 +18,7 @@ When a backend is selected, a launch can:
 | Launch path | Sandboxed | Notes |
 |---|---|---|
 | Chat sessions (claude, codex, agy, pi stdio adapters) | yes | wrapped in `runtime.Spec.Sandbox` through `stdio.OpenSandboxed`; warm pools key on the policy signature |
-| Built-in CLI terminal tabs (agent kinds) | yes | `tern.AgentLaunchSpec.Wrapper` prefixes the agent command; plain `shell` tabs are not wrapped |
+| Built-in CLI terminal tabs (agent kinds) | yes | The agent launch wrapper prefixes the agent command; plain `shell` tabs are not wrapped |
 | DAG agent nodes | yes | node `sandbox_cfg` is mapped onto the policy (see below) |
 | DAG shell nodes (prompt and argv commands) | yes | run under the same policy with the run directory writable |
 | Subagents (`delegate_task`) | yes | they go through the same `prepareRuntimeSpec` path |
@@ -83,7 +83,7 @@ overrides the global setting.
   `~/.npm-global`) and any `PATH` directories under `$HOME`: all read-only.
 - The Kephal profile dirs (`runtime-profiles`, `plugin-data`): rw. This covers the managed
   config home, hook shim, MCP config and credentials, including symlink targets the profile
-  points at. `extensions`, `nodes`, `tern` and `attachments` are read-only.
+  points at. `extensions`, `nodes`, `tasks` and `attachments` are read-only.
 - The Kephal IPC socket dir (`/tmp/kephal-<uid>`): rw, so the hook shim and MCP bridge
   reach the daemon.
 - `/etc/resolv.conf`, CA bundles and the rest of `/` stay readable, so DNS and TLS work.

@@ -4,7 +4,7 @@
 //! BoardState shape that gui/src/app/protocol.zig parses. After each board.* reply
 //! the GUI sends board.list again, so mutations reply with the same state.
 //! board.generate runs one read-only planner turn (blocking, without actor_mu).
-//! board.launch_tern and board.launch_dag open a CLI terminal tab on a task
+//! board.launch_terminal and board.launch_dag open a CLI terminal tab on a task
 //! contract. board.sync_github lives in rpc/github.zig.
 const std = @import("std");
 const rpc = @import("registry.zig");
@@ -20,7 +20,7 @@ pub const methods = [_]rpc.Method{
     .{ .method = "board.update", .handle = update },
     .{ .method = "board.delete", .handle = delete },
     .{ .method = "board.generate", .handle = generate, .blocking = true },
-    .{ .method = "board.launch_tern", .handle = launchTern },
+    .{ .method = "board.launch_terminal", .handle = launchTerminal },
     .{ .method = "board.launch_dag", .handle = launchDag },
 };
 
@@ -40,7 +40,7 @@ const Item = struct {
     column: []const u8 = "",
     assigned_agent: []const u8 = "",
     workflow: []const u8 = "",
-    tern_block_id: []const u8 = "",
+    terminal_block_id: []const u8 = "",
     created_at: []const u8 = "",
     updated_at: []const u8 = "",
 };
@@ -62,7 +62,7 @@ const UpdateParams = struct {
     column: []const u8 = "",
     assigned_agent: []const u8 = "",
     workflow: ?[]const u8 = null,
-    tern_block_id: []const u8 = "",
+    terminal_block_id: []const u8 = "",
     title: []const u8 = "",
     description: []const u8 = "",
     desc_set: bool = false,
@@ -232,7 +232,7 @@ fn updateAlloc(a: Allocator, data_dir: []const u8, params_json: []const u8) ![]u
     if (p.column.len > 0) it.column = normalizeColumn(p.column);
     if (p.assigned_agent.len > 0) it.assigned_agent = normalizeAgent(p.assigned_agent);
     if (p.workflow) |w| it.workflow = trim(w);
-    if (trim(p.tern_block_id).len > 0) it.tern_block_id = trim(p.tern_block_id);
+    if (trim(p.terminal_block_id).len > 0) it.terminal_block_id = trim(p.terminal_block_id);
     if (trim(p.title).len > 0) it.title = trim(p.title);
     if (p.description.len > 0 or p.desc_set) it.description = trim(p.description);
     if (p.labels) |labels| it.labels = labels;
@@ -261,9 +261,8 @@ fn deleteAlloc(a: Allocator, data_dir: []const u8, params_json: []const u8) ![]u
     return stateAlloc(a, ar, data, project_id);
 }
 
-// ── board.generate / board.launch_tern / board.launch_dag ─────────────────
-// Ports Go internal/app/board.go: generateBoardTasks, launchBoardItemInTern
-// and launchDAGWorkflowInTern.
+// ── board.generate / board.launch_terminal / board.launch_dag ─────────────────
+// Card task generation, card terminal launch and card DAG launch.
 
 /// Go waits 45 s for the planner turn. The GUI request timeout is also 45 s.
 const generate_timeout_ms: i64 = 45_000;
@@ -444,10 +443,10 @@ fn resolveCwdLocked(ctx: *const rpc.Ctx, ar: Allocator, project_id: []const u8) 
     return ar.dupe(u8, dir);
 }
 
-/// Write the task contract to <data_dir>/tern/tasks/<id>.md and return the
+/// Write the task contract to <data_dir>/tasks/<id>.md and return the
 /// path. Go ignores write errors, so this does too.
 fn writeTaskFileAlloc(ar: Allocator, data_dir: []const u8, id: []const u8, contract: []const u8) ![]u8 {
-    const dir = try std.fs.path.join(ar, &.{ data_dir, "tern", "tasks" });
+    const dir = try std.fs.path.join(ar, &.{ data_dir, "tasks" });
     const name = try std.fmt.allocPrint(ar, "{s}.md", .{id});
     const path = try std.fs.path.join(ar, &.{ dir, name });
     std.Io.Dir.cwd().createDirPath(io(), dir) catch return path;
@@ -465,14 +464,14 @@ const Tab = struct {
     task_file: []const u8,
 };
 
-/// Open a CLI terminal tab (same path as tern.spawn) and announce it.
+/// Open a CLI terminal tab (same path as cli.spawn) and announce it.
 /// Caller holds actor_mu.
 fn openTab(ctx: *const rpc.Ctx, ar: Allocator, project_id: []const u8, cwd: []const u8, agent_kind: []const u8, prompt: []const u8, name: []const u8, task_file: []const u8) !Tab {
     const d = ctx.daemon;
     const bid = try d.pty.spawnCliTabSized(project_id, cwd, agent_kind, prompt, "", 0, 0);
     defer d.pty.allocator.free(bid);
     _ = d.pty.setCliTabTitle(bid, name) catch false;
-    _ = d.store.emitEvent("tern.updated", "tern", bid, "", 0, null) catch {};
+    _ = d.store.emitEvent("cli.updated", "cli", bid, "", 0, null) catch {};
     d.event_cv.broadcast(io());
     return .{ .block_id = try ar.dupe(u8, bid), .name = name, .agent_kind = agent_kind, .project_id = project_id, .cwd = cwd, .task_file = task_file };
 }
@@ -481,8 +480,8 @@ fn launchResultAlloc(a: Allocator, item: Item, tab: Tab) ![]u8 {
     return std.json.Stringify.valueAlloc(a, .{ .item = item, .tab = tab }, .{ .emit_null_optional_fields = false });
 }
 
-/// Task contract of a card (Go launchBoardItemInTern).
-fn ternContractAlloc(ar: Allocator, item: Item, runtime: []const u8) ![]u8 {
+/// Task contract of a card.
+fn taskContractAlloc(ar: Allocator, item: Item, runtime: []const u8) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(ar);
     const out = &w.writer;
     try out.print("# Task: {s}\n", .{item.title});
@@ -494,16 +493,16 @@ fn ternContractAlloc(ar: Allocator, item: Item, runtime: []const u8) ![]u8 {
 }
 
 /// Tab name of a card: "CODEX · short title" or "CODEX · #7 short title".
-fn ternTabNameAlloc(ar: Allocator, item: Item, runtime: []const u8) ![]u8 {
+fn taskTabNameAlloc(ar: Allocator, item: Item, runtime: []const u8) ![]u8 {
     const short = try truncRunesAlloc(ar, item.title, 18);
     const up = try upperAlloc(ar, runtime);
     if (item.issue_number > 0) return std.fmt.allocPrint(ar, "{s} · #{d} {s}", .{ up, item.issue_number, short });
     return std.fmt.allocPrint(ar, "{s} · {s}", .{ up, short });
 }
 
-/// board.launch_tern: write the task contract of a card, open a terminal
+/// board.launch_terminal: write the task contract of a card, open a terminal
 /// tab with the assigned agent, and move the card to in_progress.
-fn launchTern(ctx: *const rpc.Ctx) anyerror![]u8 {
+fn launchTerminal(ctx: *const rpc.Ctx) anyerror![]u8 {
     var arena = std.heap.ArenaAllocator.init(ctx.a);
     defer arena.deinit();
     const ar = arena.allocator();
@@ -519,13 +518,13 @@ fn launchTern(ctx: *const rpc.Ctx) anyerror![]u8 {
 
     const runtime = if (trim(p.runtime).len > 0) normalizeAgent(p.runtime) else it.assigned_agent;
     const cwd = try resolveCwdLocked(ctx, ar, it.project_id);
-    const task_file = try writeTaskFileAlloc(ar, data_dir, it.id, try ternContractAlloc(ar, it.*, runtime));
+    const task_file = try writeTaskFileAlloc(ar, data_dir, it.id, try taskContractAlloc(ar, it.*, runtime));
     const prompt = try std.fmt.allocPrint(ar, "请先阅读任务契约文件 {s} ，确认目标、沙盒边界与验收标准后立即开始执行。", .{task_file});
-    const tab = try openTab(ctx, ar, it.project_id, cwd, runtime, prompt, try ternTabNameAlloc(ar, it.*, runtime), task_file);
+    const tab = try openTab(ctx, ar, it.project_id, cwd, runtime, prompt, try taskTabNameAlloc(ar, it.*, runtime), task_file);
 
     it.column = "in_progress";
     it.assigned_agent = runtime;
-    it.tern_block_id = tab.block_id;
+    it.terminal_block_id = tab.block_id;
     it.updated_at = try nowIso(ar);
     try save(ar, data_dir, data);
     return launchResultAlloc(ctx.a, it.*, tab);
@@ -582,9 +581,7 @@ fn savedStagesAlloc(ar: Allocator, raw: []const u8) !?struct { name: []const u8,
     return .{ .name = trim(doc.name), .stages = try w.toOwnedSlice() };
 }
 
-/// Orchestration contract of a DAG launch (Go launchDAGWorkflowInTern).
-/// Go also appends the live Tern canvas JSON; the Zig daemon has no Tern
-/// canvas state, so that section is left out.
+/// Orchestration contract of a DAG launch.
 fn dagContractAlloc(ar: Allocator, label: []const u8, item_id: []const u8, runtime: []const u8, key: []const u8, goal: []const u8, stages: []const u8) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(ar);
     const out = &w.writer;
@@ -638,7 +635,7 @@ fn launchDag(ctx: *const rpc.Ctx) anyerror![]u8 {
         .column = "in_progress",
         .assigned_agent = runtime,
         .workflow = key,
-        .tern_block_id = tab.block_id,
+        .terminal_block_id = tab.block_id,
         .created_at = now,
         .updated_at = now,
     };
@@ -753,10 +750,10 @@ test "board launch contracts follow the Go text" {
     try std.testing.expectEqualStrings("任务…", try truncRunesAlloc(ar, "任务目标", 2));
 
     const item: Item = .{ .id = "tsk-1", .title = "Fix the very long login redirect bug", .issue_number = 7, .issue_url = "https://x/7", .workflow = "bug_fix", .description = "Repro first" };
-    const c = try ternContractAlloc(ar, item, "codex");
+    const c = try taskContractAlloc(ar, item, "codex");
     try std.testing.expect(std.mem.startsWith(u8, c, "# Task: Fix the very long login redirect bug\n- Task ID: `tsk-1`\n- Assigned Agent: `codex`\n- GitHub Issue: #7 (https://x/7)\n"));
     try std.testing.expect(std.mem.endsWith(u8, c, "Criteria\nRepro first\n"));
-    try std.testing.expectEqualStrings("CODEX · #7 Fix the very long …", try ternTabNameAlloc(ar, item, "codex"));
+    try std.testing.expectEqualStrings("CODEX · #7 Fix the very long …", try taskTabNameAlloc(ar, item, "codex"));
 
     try std.testing.expectEqualStrings("bug_fix", templateSpec(" BUG_FIX ").key);
     try std.testing.expectEqualStrings("pr_merge", templateSpec("other").key);

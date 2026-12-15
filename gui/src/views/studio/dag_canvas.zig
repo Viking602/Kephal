@@ -1152,7 +1152,7 @@ fn drawNode(c: *g.C, s: *studio.StudioState, n: p.DAGNode) !void {
     const at = d.worldToScreen(.{ .x = @floatCast(n.x), .y = @floatCast(n.y) });
     const r = rect(at.x, at.y, width * z, nodeHeight(n) * z);
     const run = d.execution(n);
-    const is_running = s.tern.host_connected and run.status == .active and (d.run_id.len == 0 or d.run_active);
+    const is_running = s.host_connected and run.status == .active and (d.run_id.len == 0 or d.run_active);
     const glow: f32 = if (is_running) 1 else 0;
     if (r.outset(.all(36 * z)).intersect(d.viewport).isEmpty()) return;
     const key = nodeId(n.id);
@@ -1935,7 +1935,7 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
             const from_st = d.execution(from).status;
             const to_st = d.execution(to).status;
             const connected_hov = c.hovered == nodeId(from.id) or c.hovered == nodeId(to.id);
-            const animate_flow = s.tern.host_connected and !c.paused() and !c.scheduler.reduce_motion and
+            const animate_flow = s.host_connected and !c.paused() and !c.scheduler.reduce_motion and
                 (is_sel or connected_hov or d.run_active or from_st == .active or to_st == .active);
             const ink = if (is_sel) c.palette.accent else statusColor(c, from_st);
             const use_ortho = d.orthogonal_edges or edgeObstructed(d.nodes.items, from_i, to_i, from, to, e.fromPort, e.backEdge);

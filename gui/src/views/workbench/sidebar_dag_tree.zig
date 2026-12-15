@@ -348,7 +348,7 @@ pub fn paintRow(f: *b.Frame, tree: *TreeState, item: DagRow, r: b.R) !void {
             const row_r = rect(tile.x + indent_px, tile.y, @max(0, tile.w - indent_px), tile.h);
             const hit = try c.control(key, row_r, true);
             if (hit.hovered or hit.focused) try c.box(row_r, 8, p.sidebar_row_hover);
-            if (hit.clicked) try f.emit(.{ .open_dag_run = .{ .run_id = run.id, .open_logs = true } });
+            if (hit.clicked) try f.emit(.{ .open_dag_run = .{ .run_id = run.id } });
             if (c.contextClick(key)) |pt| {
                 tree.menu_open = true;
                 tree.menu_run_index = item.run_index;
@@ -408,8 +408,6 @@ pub fn paintContextMenu(f: *b.Frame, tree: *TreeState) !void {
     var count: usize = 0;
     labels_buf[count] = f.s.tr("View DAG Canvas", "查看 DAG 画布");
     count += 1;
-    labels_buf[count] = f.s.tr("Open Logs", "查看运行日志");
-    count += 1;
     if (active) {
         labels_buf[count] = f.s.tr("Cancel Run", "取消运行");
         count += 1;
@@ -423,12 +421,10 @@ pub fn paintContextMenu(f: *b.Frame, tree: *TreeState) !void {
     if (!choice.changed) return;
     const idx = choice.index;
     if (idx == 0) {
-        try f.emit(.{ .open_dag_run = .{ .run_id = run.id, .open_logs = false } });
-    } else if (idx == 1) {
-        try f.emit(.{ .open_dag_run = .{ .run_id = run.id, .open_logs = true } });
-    } else if (active and idx == 2) {
+        try f.emit(.{ .open_dag_run = .{ .run_id = run.id } });
+    } else if (active and idx == 1) {
         try f.emit(.{ .cancel_dag_run = run.id });
-    } else if ((!active and idx == 2) or (active and idx == 3)) {
+    } else if ((!active and idx == 1) or (active and idx == 2)) {
         try f.emit(.{ .close_dag_run = run.id });
     } else {
         try f.emit(.clear_dag_history);
