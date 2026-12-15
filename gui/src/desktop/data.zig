@@ -148,6 +148,7 @@ pub const Models = struct {
     computer: ?p.ComputerState = null,
     computer_tools: []const Str = &.{},
     auth_jobs: []const p.AuthJob = &.{},
+    auth_ticket: u64 = 0,
     install_status: ?p.InstallStatusResponse = null,
     install_ticket: u64 = 0,
     probe_ticket: u64 = 0,
@@ -1930,6 +1931,7 @@ fn consume(d: *D, node: *const Item) !void {
             var quota_dirty = false;
             var auth_dirty = false;
             var auth_finished = false;
+            var pi_auth_finished = false;
             var auth_finished_rt: Str = "";
             for (batch.value orelse &.{}) |ev| {
                 quota_dirty = quota_dirty or same(ev.kind, "QuotaUpdated");
@@ -1951,11 +1953,21 @@ fn consume(d: *D, node: *const Item) !void {
                 }
                 if (same(ev.kind, "RuntimeAuthFinished")) {
                     auth_dirty = true;
+                    if (same(ev.thread_id, "pi")) {
+                        pi_auth_finished = true;
+                        continue;
+                    }
                     auth_finished = true;
                     if (ev.thread_id.len > 0) auth_finished_rt = ev.thread_id;
                 }
             }
             if (auth_dirty) try d.rpc("runtime.auth.status", null);
+            if (pi_auth_finished) {
+                // The daemon has already re-read auth.json. Show it on the fast
+                // query lane, then refresh Pi's model list in the background.
+                try d.rpc("probe", p.ProbeParams{ .Runtime = "pi", .CachedOnly = true });
+                try d.rpc("probe", p.ProbeParams{ .Runtime = "pi" });
+            }
             if (auth_finished) {
                 if (auth_finished_rt.len > 0)
                     try d.rpc("probe", p.ProbeParams{ .Runtime = auth_finished_rt, .Force = true })
@@ -2224,13 +2236,18 @@ fn consume(d: *D, node: *const Item) !void {
     }) |entry| {
         if (same(method, entry[0])) break entry[1];
     } else null;
+    if (std.mem.startsWith(u8, method, "runtime.auth.")) {
+        // An empty completion poll can overtake the original "running" reply,
+        // even when its body is identical to the preceding idle poll.
+        if (node.ticket < m.auth_ticket) return;
+        m.auth_ticket = node.ticket;
+    }
     const status_bytes = if (passive) |which| bytes_copy: {
         if (m.status_bytes[@backingInt(which)]) |old| if (same(old, bytes)) return;
         break :bytes_copy try a.dupe(u8, bytes);
     } else null;
     const PostCommit = union(enum) {
         none,
-        probe_force,
         changes_diff: ?Str,
         git_commit_detail: Str,
         git_commit_diffs,
@@ -2270,16 +2287,10 @@ fn consume(d: *D, node: *const Item) !void {
                 var v = parsed_resp;
                 if (v.jobs) |*map| {
                     m.auth_jobs = map.map.values();
-                    if (same(method, "runtime.auth.cancel") or same(method, "runtime.auth.logout")) {
-                        post_commit = .probe_force;
-                    }
                     break :out .auth_jobs;
                 }
             } else |_| {}
             try d.rpc("runtime.auth.status", null);
-            if (same(method, "runtime.auth.cancel") or same(method, "runtime.auth.logout")) {
-                try d.rpc("probe", p.ProbeParams{ .Force = true });
-            }
             return;
         }
         if (same(method, "runtime.install.status") or same(method, "runtime.install") or same(method, "runtime.install.cancel")) {
@@ -3042,7 +3053,6 @@ fn consume(d: *D, node: *const Item) !void {
     // has been committed so persistent slices in d.*/m.* can never dangle on error.
     switch (post_commit) {
         .none => {},
-        .probe_force => try d.rpc("probe", p.ProbeParams{ .Force = true }),
         .changes_diff => |path_opt| {
             m.clearDiffs(d.a);
             try d.pane.files.diff.setPatch("");

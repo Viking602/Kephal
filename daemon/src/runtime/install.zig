@@ -10,6 +10,11 @@ const Str = []const u8;
 const Runtime = enum { codex, claude, agy, pi, dim, opencode };
 const Method = enum { official, npm };
 const State = enum { idle, running, succeeded, failed, cancelled };
+const Daemon = @import("../core/actor.zig").Daemon;
+const command_timeout_ms = 300_000;
+// A standalone OpenCode update can download over 100 MiB. Keep cancellation
+// responsive while giving slow downloads more time than a local CLI command.
+const download_timeout_ms = 2 * 60 * 60 * 1000;
 
 pub const Params = struct {
     Runtime: Str = "",
@@ -76,7 +81,7 @@ pub const Manager = struct {
         if (j.result.state == .running) j.cancel.store(true, .release);
     }
 
-    pub fn start(self: *Manager, daemon: *@import("../core/actor.zig").Daemon, params: Params) !void {
+    pub fn start(self: *Manager, daemon: *Daemon, params: Params) !void {
         const rt = std.meta.stringToEnum(Runtime, params.Runtime) orelse return error.InvalidParams;
         const method = if (params.Method.len > 0)
             std.meta.stringToEnum(Method, params.Method) orelse return error.InvalidParams
@@ -101,13 +106,15 @@ pub const Manager = struct {
         if (previous) |thread| thread.join();
     }
 
-    fn worker(self: *Manager, daemon: *@import("../core/actor.zig").Daemon, rt: Runtime, settings: []u8) void {
+    fn worker(self: *Manager, daemon: *Daemon, rt: Runtime, settings: []u8) void {
         defer daemon.allocator.free(settings);
         const job = &self.jobs[@backingInt(rt)];
         var result: Result = .{ .state = .succeeded };
         var installed_path: ?[]u8 = null;
         defer if (installed_path) |p| daemon.allocator.free(p);
-        execute(daemon.allocator, daemon.data_dir, rt, settings, job, &result, &installed_path) catch |err| {
+        const latest = if (rt == .opencode and job.upgrade) cachedOpenCodeVersion(daemon) else null;
+        defer if (latest) |v| daemon.allocator.free(v);
+        execute(daemon.allocator, daemon.data_dir, rt, settings, latest orelse "", job, &result, &installed_path) catch |err| {
             result.state = if (err == error.Canceled) .cancelled else .failed;
             result.message = @errorName(err);
         };
@@ -148,6 +155,18 @@ pub const Manager = struct {
         return std.json.Stringify.valueAlloc(a, .{ .jobs = jobs, .options = struct {}{} }, .{});
     }
 };
+
+fn cachedOpenCodeVersion(daemon: *Daemon) ?[]u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    daemon.actor_mu.lockUncancelable(io);
+    defer daemon.actor_mu.unlock(io);
+    const Catalog = struct { opencode: struct { LatestVersion: Str = "" } = .{} };
+    const parsed = std.json.parseFromSlice(Catalog, daemon.allocator, daemon.probe_json, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    const latest = parsed.value.opencode.LatestVersion;
+    if (latest.len == 0 or !std.mem.eql(u8, latest, version.extractSemver(latest)) or version.majorVersion(latest) != 2) return null;
+    return daemon.allocator.dupe(u8, latest) catch null;
+}
 
 fn npmPackage(rt: Runtime) ?Str {
     return switch (rt) {
@@ -197,7 +216,7 @@ fn stopDimDaemons(a: Allocator, gpa: Allocator, data_dir: Str, exe: Str, env: *s
             }
         }
         const argv = try discover.fixedCliArgv(a, exe, if (home == null) args[2..] else &args, env);
-        try runCommand(gpa, argv, env, &job.cancel, result);
+        try runCommand(gpa, argv, env, &job.cancel, result, command_timeout_ms);
     }
     io.sleep(.fromMilliseconds(300), .awake) catch {};
 }
@@ -211,17 +230,77 @@ fn dimNpmPrefix(a: Allocator, exe: Str, output: Str) !?Str {
     return prefix;
 }
 
-fn openCodeNpmPrefix(a: Allocator, exe: Str) !?Str {
-    if (!windows) return null;
+// A different Node installation can be first on PATH. Only use npm when the
+// selected launcher actually belongs to the package under this very prefix.
+fn runtimeNpmPrefix(a: Allocator, rt: Runtime, exe: Str) !?Str {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const pkg: Str = switch (rt) {
+        .pi => "@earendil-works/pi-coding-agent",
+        .opencode => "@opencode/cli",
+        else => return null,
+    };
+    const bin = std.fs.path.dirname(exe) orelse return null;
     const base = std.fs.path.basename(exe);
-    if (!std.ascii.eqlIgnoreCase(base, "opencode2.cmd") and !std.ascii.eqlIgnoreCase(base, "opencode.cmd")) return null;
-    const prefix = std.fs.path.dirname(exe) orelse return null;
-    const pkg = try std.fs.path.join(a, &.{ prefix, "node_modules", "@opencode", "cli", "package.json" });
-    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), pkg, .{}) catch return null;
+    if (windows) {
+        if (rt == .pi and !std.ascii.eqlIgnoreCase(base, "pi.cmd")) return null;
+        if (rt == .opencode and !std.ascii.eqlIgnoreCase(base, "opencode2.cmd") and !std.ascii.eqlIgnoreCase(base, "opencode.cmd")) return null;
+        const manifest = try std.fs.path.join(a, &.{ bin, "node_modules", pkg, "package.json" });
+        cwd.access(io, manifest, .{}) catch return null;
+        return bin;
+    }
+    if (!std.mem.eql(u8, std.fs.path.basename(bin), "bin")) return null;
+    if (rt == .pi and !std.mem.eql(u8, base, "pi")) return null;
+    if (rt == .opencode and !std.mem.eql(u8, base, "opencode") and !std.mem.eql(u8, base, "opencode2")) return null;
+    const prefix = std.fs.path.dirname(bin) orelse return null;
+    const root = try std.fs.path.join(a, &.{ prefix, "lib", "node_modules", pkg });
+    const manifest = try std.fs.path.join(a, &.{ root, "package.json" });
+    cwd.access(io, manifest, .{}) catch return null;
+    const actual = cwd.realPathFileAlloc(io, exe, a) catch return null;
+    const package_dir = cwd.realPathFileAlloc(io, root, a) catch return null;
+    if (!std.mem.startsWith(u8, actual, package_dir) or actual.len <= package_dir.len or actual[package_dir.len] != '/') return null;
     return prefix;
 }
 
-fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, job: *Job, result: *Result, installed_path: *?[]u8) !void {
+fn setNpmPrefix(env: *std.process.Environ.Map, prefix: Str) !void {
+    _ = env.swapRemove("NPM_CONFIG_PREFIX");
+    try env.put("npm_config_prefix", prefix);
+}
+
+// npm moves the current CLI out of the way before fetching the package.
+// Download and verify in an isolated prefix first. Cancellation and network
+// failures during this step leave the working installation intact.
+fn upgradeNpmPi(a: Allocator, gpa: Allocator, data_dir: Str, prefix: Str, npm: Str, before: Str, env: *std.process.Environ.Map, job: *Job, result: *Result) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var nonce: [12]u8 = undefined;
+    io.random(&nonce);
+    const stage = try std.fs.path.join(a, &.{ data_dir, try std.fmt.allocPrint(a, "pi-update-{s}", .{std.fmt.bytesToHex(nonce, .lower)}) });
+    try std.Io.Dir.cwd().createDir(io, stage, if (windows) .default_dir else .fromMode(0o700));
+    defer std.Io.Dir.cwd().deleteTree(io, stage) catch {};
+    try setNpmPrefix(env, stage);
+    const flags = [_]Str{ "install", "-g", "--ignore-scripts", "--no-fund", "--no-audit" };
+    const fetch_args = flags ++ [_]Str{npmPackage(.pi).?};
+    const fetch = try discover.fixedCliArgv(a, npm, &fetch_args, env);
+    try runCommand(gpa, fetch, env, &job.cancel, result, download_timeout_ms);
+    const staged = try std.fs.path.join(a, &.{ stage, if (windows) "pi.cmd" else "bin/pi" });
+    const check = try discover.verifyExecutableAlloc(a, staged, 8000, env);
+    const target = version.extractSemver(check.version);
+    if (!check.available or target.len == 0) return error.VerificationFailed;
+    if (!version.isNewerVersion(before, target)) return error.VersionUnchanged;
+
+    // Pin the verified version. Let npm finish the short offline replacement
+    // even if a cancellation arrives while it is relinking bin/pi.
+    try setNpmPrefix(env, prefix);
+    const spec = try std.fmt.allocPrint(a, "@earendil-works/pi-coding-agent@{s}", .{target});
+    const install_args = flags ++ [_]Str{ "--offline", spec };
+    const install = try discover.fixedCliArgv(a, npm, &install_args, env);
+    if (job.cancel.load(.acquire)) return error.Canceled;
+    const committing: std.atomic.Value(bool) = .init(false);
+    result.output_len = 0;
+    try runCommand(gpa, install, env, &committing, result, command_timeout_ms);
+}
+
+fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, latest: Str, job: *Job, result: *Result, installed_path: *?[]u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -242,18 +321,22 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, job: 
     // can opt into the CLI's own updater, never the before/after version probes.
     if (rt == .agy) _ = child_env.swapRemove("AGY_CLI_DISABLE_AUTO_UPDATE");
     if (rt == .claude) _ = child_env.swapRemove("DISABLE_AUTOUPDATER");
+    if (rt == .opencode) _ = child_env.swapRemove("OPENCODE_DISABLE_AUTOUPDATE");
     if (rt == .pi) {
         _ = child_env.swapRemove("PI_OFFLINE");
         _ = child_env.swapRemove("PI_SKIP_VERSION_CHECK");
     }
     try child_env.put("NO_COLOR", "1");
-    const npm = job.method == .npm;
+    const pi_prefix = if (rt == .pi and job.upgrade) try runtimeNpmPrefix(a, rt, exe.?) else null;
+    const npm = job.method == .npm or pi_prefix != null;
     const cmd = if (npm) try resolve(a, &env, settings, rt, true) orelse return error.NpmNotFound else exe orelse return error.RuntimeNotFound;
     const args: []const Str = if (npm)
         &.{ "install", "-g", npmPackage(rt) orelse return error.NoSupportedInstaller }
     else switch (rt) {
         .pi => &.{ "update", "--self" },
-        .opencode => &.{"upgrade"},
+        // Reuse the version from the provider card. A second check in the CLI
+        // can time out or reset even after the daemon found the release.
+        .opencode => if (version.isNewerVersion(before, latest)) &.{ "upgrade", latest } else &.{"upgrade"},
         else => &.{"update"},
     };
     if (rt == .dim and job.upgrade) {
@@ -261,21 +344,26 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, job: 
         result.output_len = 0;
     }
 
-    const argv = try discover.fixedCliArgv(a, cmd, args, &child_env);
-    runCommand(gpa, argv, &child_env, &job.cancel, result) catch |err| {
-        if (err != error.CommandFailed or npm or !job.upgrade) return err;
-        const prefix = if (rt == .dim)
-            try dimNpmPrefix(a, cmd, result.output[0..result.output_len]) orelse return err
-        else if (rt == .opencode)
-            try openCodeNpmPrefix(a, cmd) orelse return err
-        else
-            return err;
-        const npm_path = try resolve(a, &env, settings, rt, true) orelse return error.NpmNotFound;
-        try child_env.put("npm_config_prefix", prefix);
-        const retry = try discover.fixedCliArgv(a, npm_path, &.{ "install", "-g", npmPackage(rt) orelse return err }, &child_env);
-        result.output_len = 0;
-        try runCommand(gpa, retry, &child_env, &job.cancel, result);
-    };
+    if (pi_prefix) |prefix| {
+        try upgradeNpmPi(a, gpa, data_dir, prefix, cmd, before, &child_env, job, result);
+    } else {
+        const timeout_ms: i64 = if (rt == .pi or rt == .opencode) download_timeout_ms else command_timeout_ms;
+        const argv = try discover.fixedCliArgv(a, cmd, args, &child_env);
+        runCommand(gpa, argv, &child_env, &job.cancel, result, timeout_ms) catch |err| {
+            if (err != error.CommandFailed or npm or !job.upgrade) return err;
+            const prefix = if (rt == .dim)
+                try dimNpmPrefix(a, cmd, result.output[0..result.output_len]) orelse return err
+            else if (rt == .opencode)
+                try runtimeNpmPrefix(a, rt, cmd) orelse return err
+            else
+                return err;
+            const npm_path = try resolve(a, &env, settings, rt, true) orelse return error.NpmNotFound;
+            try setNpmPrefix(&child_env, prefix);
+            const retry = try discover.fixedCliArgv(a, npm_path, &.{ "install", "-g", npmPackage(rt) orelse return err }, &child_env);
+            result.output_len = 0;
+            try runCommand(gpa, retry, &child_env, &job.cancel, result, timeout_ms);
+        };
+    }
 
     const installed = try resolve(a, &env, settings, rt, false) orelse return error.RuntimeNotFound;
     const after = try discover.verifyExecutableAlloc(a, installed, 8000, &probe_env);
@@ -308,12 +396,13 @@ const Watch = struct {
     id: std.process.Child.Id,
     group: if (windows) ?std.os.windows.HANDLE else void,
     cancel: *const std.atomic.Value(bool),
+    timeout_ms: i64,
     done: std.atomic.Value(bool) = .init(false),
     expired: bool = false,
 
     fn run(w: *Watch) void {
         const io = std.Io.Threaded.global_single_threaded.io();
-        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + w.timeout_ms;
         while (!w.done.load(.acquire)) {
             w.expired = std.Io.Clock.awake.now(io).toMilliseconds() >= deadline;
             if (w.expired or w.cancel.load(.acquire)) {
@@ -328,7 +417,7 @@ const Watch = struct {
     }
 };
 
-fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.Map, cancel: *const std.atomic.Value(bool), result: *Result) !void {
+fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.Map, cancel: *const std.atomic.Value(bool), result: *Result, timeout_ms: i64) !void {
     if (cancel.load(.acquire)) return error.Canceled;
     var threaded = std.Io.Threaded.init(a, .{ .environ = @import("../workspace/workspace.zig").processEnviron() });
     defer threaded.deinit();
@@ -351,7 +440,7 @@ fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.M
     var streams: std.Io.File.MultiReader = undefined;
     streams.init(a, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer streams.deinit();
-    var watch: Watch = .{ .id = child.id.?, .group = group, .cancel = cancel };
+    var watch: Watch = .{ .id = child.id.?, .group = group, .cancel = cancel, .timeout_ms = timeout_ms };
     {
         const monitor = try std.Thread.spawn(.{}, Watch.run, .{&watch});
         defer {
@@ -386,6 +475,95 @@ test "installer rejects unrecognized methods and runtimes before starting a proc
     try t.expectEqual(@as(usize, 0), d.install_mgr.runningJobCount());
 }
 
+test "OpenCode upgrades to the probed v2 release using the selected launcher" {
+    if (windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "opencode2", .flags = .{ .permissions = .executable_file }, .data =
+        \\#!/bin/sh
+        \\if [ "$1" = --version ]; then
+        \\  if [ -f "$0.done" ]; then echo 'opencode v2.5.1'; else echo 'opencode v2.2.5'; fi
+        \\  exit 0
+        \\fi
+        \\[ -z "$OPENCODE_DISABLE_AUTOUPDATE" ] && [ "$*" = 'upgrade 2.5.1' ] && echo ok > "$0.done"
+    });
+    const exe = try tmp.dir.realPathFileAlloc(t.io, "opencode2", a);
+    defer a.free(exe);
+    const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{ .opencode = .{
+        .executable = exe,
+        .env = &.{.{ .key = "OPENCODE_DISABLE_AUTOUPDATE", .value = "true" }},
+    } } }, .{});
+    defer a.free(settings);
+    const d = try Daemon.init(a, ":memory:", "test", "test", "test");
+    defer d.deinit();
+    for ([_]Str{ "2.5.1 && echo", "1.4.0", "2.5.1" }) |v| {
+        const catalog = try std.json.Stringify.valueAlloc(a, .{ .opencode = .{ .LatestVersion = v, .Available = true } }, .{});
+        a.free(d.probe_json);
+        d.probe_json = catalog;
+        if (!std.mem.eql(u8, v, "2.5.1")) try t.expect(cachedOpenCodeVersion(d) == null);
+    }
+    const target = cachedOpenCodeVersion(d) orelse return error.MissingVersion;
+    defer a.free(target);
+    var job: Job = .{ .upgrade = true };
+    var result: Result = .{};
+    var path: ?[]u8 = null;
+    defer if (path) |p| a.free(p);
+    try execute(a, "", .opencode, settings, target, &job, &result, &path);
+    try t.expectEqualStrings(exe, path.?);
+    try t.expectEqualStrings("opencode v2.5.1", result.ver[0..result.ver_len]);
+}
+
+test "npm Pi stages before replacing the original prefix and refuses failed or stale downloads" {
+    if (windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const module = "custom prefix/lib/node_modules/@earendil-works/pi-coding-agent";
+    try tmp.dir.createDirPath(t.io, module);
+    try tmp.dir.createDirPath(t.io, "custom prefix/bin");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = module ++ "/package.json", .data = "{}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = module ++ "/cli.js", .data = "#!/bin/sh\necho 1.9.1\n", .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.symLink(t.io, "../lib/node_modules/@earendil-works/pi-coding-agent/cli.js", "custom prefix/bin/pi", .{});
+    const data_dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const exe = try std.fs.path.join(a, &.{ data_dir, "custom prefix/bin/pi" });
+    const prefix = try runtimeNpmPrefix(a, .pi, exe) orelse return error.MissingPrefix;
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ data_dir, "custom prefix" }), prefix);
+    const npm = try std.fs.path.join(a, &.{ data_dir, "npm" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "npm", .flags = .{ .permissions = .executable_file }, .data =
+        \\#!/bin/sh
+        \\set -eu
+        \\if [ "$npm_config_prefix" = "$EXPECTED_PREFIX" ]; then
+        \\  case "$*" in
+        \\    *"--offline @earendil-works/pi-coding-agent@1.10.0") echo ok > "$EXPECTED_PREFIX/installed" ;;
+        \\    *) exit 10 ;;
+        \\  esac
+        \\else
+        \\  [ "$STAGE" != fail ] || exit 8
+        \\  mkdir -p "$npm_config_prefix/bin"
+        \\  printf '#!/bin/sh\necho %s\n' "$STAGE" > "$npm_config_prefix/bin/pi"
+        \\  chmod +x "$npm_config_prefix/bin/pi"
+        \\fi
+    });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("EXPECTED_PREFIX", prefix);
+    var job: Job = .{ .upgrade = true };
+    var result: Result = .{};
+    try env.put("STAGE", "fail");
+    try t.expectError(error.CommandFailed, upgradeNpmPi(a, t.allocator, data_dir, prefix, npm, "1.9.1", &env, &job, &result));
+    try env.put("STAGE", "1.9.1");
+    try t.expectError(error.VersionUnchanged, upgradeNpmPi(a, t.allocator, data_dir, prefix, npm, "1.9.1", &env, &job, &result));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "custom prefix/installed", .{}));
+    try env.put("STAGE", "1.10.0");
+    try upgradeNpmPi(a, t.allocator, data_dir, prefix, npm, "1.9.1", &env, &job, &result);
+    try tmp.dir.access(t.io, "custom prefix/installed", .{});
+}
+
 test "Windows Pi update rejects a successful exit with an unchanged version and reports command failure" {
     if (!windows) return error.SkipZigTest;
     const t = std.testing;
@@ -403,9 +581,9 @@ test "Windows Pi update rejects a successful exit with an unchanged version and 
     var result: Result = .{};
     var installed_path: ?[]u8 = null;
     defer if (installed_path) |p| a.free(p);
-    try t.expectError(error.VersionUnchanged, execute(a, "", .pi, settings, &job, &result, &installed_path));
+    try t.expectError(error.VersionUnchanged, execute(a, "", .pi, settings, "", &job, &result, &installed_path));
     try tmp.dir.writeFile(t.io, .{ .sub_path = shim, .data = version_only ++ "echo test_failure 1>&2\r\nexit /b 3\r\n" });
-    try t.expectError(error.CommandFailed, execute(a, "", .pi, settings, &job, &result, &installed_path));
+    try t.expectError(error.CommandFailed, execute(a, "", .pi, settings, "", &job, &result, &installed_path));
     try t.expect(std.mem.indexOf(u8, result.output[0..result.output_len], "test_failure") != null);
 }
 
@@ -439,7 +617,7 @@ test "Windows Dim stops current and legacy homes and only retries a missing npm 
     var result: Result = .{};
     var installed_path: ?[]u8 = null;
     defer if (installed_path) |p| t.allocator.free(p);
-    try t.expectError(error.CommandFailed, execute(t.allocator, dir, .dim, settings, &job, &result, &installed_path));
+    try t.expectError(error.CommandFailed, execute(t.allocator, dir, .dim, settings, "", &job, &result, &installed_path));
     try tmp.dir.access(t.io, "a & b/.kephal/runtime-profiles/dim/home/marker", .{});
     try tmp.dir.access(t.io, "a & b/.vortex/runtime-profiles/dim/home/marker", .{});
     const missing = "Error: npm: program not found";

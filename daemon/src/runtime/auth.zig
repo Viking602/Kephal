@@ -1734,6 +1734,38 @@ fn piOAuthDisplayName(id: []const u8) []const u8 {
     return formatPiProviderDisplayName(id);
 }
 
+fn piAgentDirAlloc(a: Allocator, env: *const std.process.Environ.Map) !?[]u8 {
+    if (getEnvTrimmed(env, "PI_CODING_AGENT_DIR")) |dir| return try a.dupe(u8, dir);
+    const home = homeDirFromEnv(env) orelse return null;
+    return try std.fs.path.join(a, &.{ home, ".pi", "agent" });
+}
+
+// Pi's logout command removes credentials by their literal storage key, including
+// API keys. Resolve the current OAuth entry before invoking it, even for a stale card.
+fn piLogoutKeyAlloc(a: Allocator, dir: []const u8, provider: []const u8) !?[]u8 {
+    const path = try std.fs.path.join(a, &.{ dir, "auth.json" });
+    defer a.free(path);
+    const raw = std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, a, .limited(256 << 10)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer a.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidAuthFile;
+    var it = parsed.value.object.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        if (!std.ascii.eqlIgnoreCase(canonicalPiOAuthId(key), canonicalPiOAuthId(provider))) continue;
+        if (kv.value_ptr.* != .object) continue;
+        const kind = kv.value_ptr.object.get("type") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "oauth")) continue;
+        if (!isValidProviderToken(key) or key[0] == '-') return error.InvalidParams;
+        return try a.dupe(u8, key);
+    }
+    return null;
+}
+
 fn probePiStatusAlloc(
     a: Allocator,
     base_env: *const std.process.Environ.Map,
@@ -1763,12 +1795,7 @@ fn probePiStatusAlloc(
     var seen_keys: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_keys.deinit(a);
 
-    const agent_dir: ?[]u8 = if (getEnvTrimmed(&env, "PI_CODING_AGENT_DIR")) |d|
-        try a.dupe(u8, d)
-    else if (homeDirFromEnv(&env)) |home|
-        try std.fs.path.join(a, &.{ home, ".pi", "agent" })
-    else
-        null;
+    const agent_dir = try piAgentDirAlloc(a, &env);
     defer if (agent_dir) |d| a.free(d);
 
     // Read ONLY Pi's own `auth.json` — Codex and all other OAuth providers sign in independently via `pi auth login <provider>`.
@@ -2270,6 +2297,7 @@ pub const RuntimeAuthManager = struct {
         mgr: *RuntimeAuthManager,
         runtime: []u8,
         provider: []u8 = &.{},
+        pi_logout_dir: []u8 = &.{},
         action: []u8 = &.{},
         state: []u8 = &.{},
         message: []u8 = &.{},
@@ -2287,6 +2315,7 @@ pub const RuntimeAuthManager = struct {
             }
             a.free(self.runtime);
             if (self.provider.len > 0) a.free(self.provider);
+            if (self.pi_logout_dir.len > 0) a.free(self.pi_logout_dir);
             if (self.action.len > 0) a.free(self.action);
             if (self.state.len > 0) a.free(self.state);
             if (self.message.len > 0) a.free(self.message);
@@ -2391,6 +2420,12 @@ pub const RuntimeAuthManager = struct {
         var rt_buf: [32]u8 = undefined;
         var rt_len: usize = 0;
         var active = false;
+        // Pi can exit 0 even when it didn't remove any credential.
+        const logout_verified = if (exit_code == 0 and job.pi_logout_dir.len > 0) blk: {
+            const remaining = piLogoutKeyAlloc(mgr.allocator, job.pi_logout_dir, job.provider) catch break :blk false;
+            if (remaining) |key| mgr.allocator.free(key);
+            break :blk remaining == null;
+        } else true;
         {
             mgr.mu.lockUncancelable(io);
             defer mgr.mu.unlock(io);
@@ -2405,6 +2440,9 @@ pub const RuntimeAuthManager = struct {
                 replaceStr(mgr.allocator, &job.state, "cancelled");
                 replaceStr(mgr.allocator, &job.message, "Authentication cancelled.");
                 job.output.clearRetainingCapacity();
+            } else if (!logout_verified) {
+                replaceStr(mgr.allocator, &job.state, "failed");
+                replaceStr(mgr.allocator, &job.message, "Could not verify Pi sign-out. Check the selected provider's credentials.");
             } else if (exit_code == 0) {
                 const is_logout = std.mem.eql(u8, job.action, "logout");
                 if (std.mem.eql(u8, job.runtime, "agy")) {
@@ -2435,16 +2473,16 @@ pub const RuntimeAuthManager = struct {
         cli_exe: []const u8,
         is_logout: bool,
         no_browser: bool,
+        settings_json: []const u8,
     ) !void {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         if (cli_exe.len == 0) return error.RuntimeNotFound;
 
-        const provider = std.mem.trim(u8, provider_in, " \t\r\n");
-        if (std.mem.eql(u8, runtime_id, "pi")) {
-            const target_prov = if (provider.len > 0) provider else "openai-codex";
-            if (!isValidProviderToken(target_prov)) return error.InvalidParams;
-        }
+        const is_pi = std.mem.eql(u8, runtime_id, "pi");
+        const trimmed = std.mem.trim(u8, provider_in, " \t\r\n");
+        const provider = if (is_pi and trimmed.len == 0) "openai-codex" else trimmed;
+        if (is_pi and (!isValidProviderToken(provider) or provider[0] == '-')) return error.InvalidParams;
 
         // Build CLI argument string safely (validated tokens only).
         var scratch = std.heap.ArenaAllocator.init(a);
@@ -2453,7 +2491,7 @@ pub const RuntimeAuthManager = struct {
         var exe = cli_exe;
         var args: []const []const u8 = &.{};
         var overrides: std.ArrayList(pty_mod.SpawnOptions.EnvOverride) = .empty;
-        var args_buf: [160]u8 = undefined;
+        var pi_logout_dir: []const u8 = "";
         const custom_args: []const u8 = if (std.mem.eql(u8, runtime_id, "opencode")) blk: {
             const auth_args = try openCodeArgs(temp, provider, credential, is_logout, no_browser);
             var env = try (std.process.Environ{
@@ -2475,15 +2513,32 @@ pub const RuntimeAuthManager = struct {
                 if (env.get(key)) |value| try overrides.append(temp, .{ .key = key, .value = try temp.dupeSentinel(u8, value, 0) });
             }
             break :blk "";
-        } else if (std.mem.eql(u8, runtime_id, "pi")) blk: {
-            const target_prov = if (provider.len > 0) provider else "openai-codex";
-            if (is_logout) {
-                break :blk try std.fmt.bufPrint(&args_buf, "auth logout {s}", .{target_prov});
-            } else if (no_browser) {
-                break :blk try std.fmt.bufPrint(&args_buf, "auth login {s} --no-browser", .{target_prov});
-            } else {
-                break :blk try std.fmt.bufPrint(&args_buf, "auth login {s}", .{target_prov});
+        } else if (is_pi) blk: {
+            const settings = try std.json.parseFromSliceLeaky(std.json.Value, temp, settings_json, .{});
+            const base = try @import("discover.zig").Env.initProcess(temp);
+            var env = try buildRuntimeEnvAlloc(temp, &base.map, settings, "pi", &.{});
+            const dir = try piAgentDirAlloc(temp, &env) orelse return error.MissingHome;
+            try env.put("PI_CODING_AGENT_DIR", dir);
+            const target = if (is_logout) key: {
+                pi_logout_dir = dir;
+                break :key try piLogoutKeyAlloc(temp, dir, provider) orelse {
+                    self.notify(runtime_id, true);
+                    return;
+                };
+            } else provider;
+            const auth_args: []const []const u8 = if (is_logout)
+                &.{ "auth", "logout", target }
+            else if (no_browser)
+                &.{ "auth", "login", target, "--no-browser" }
+            else
+                &.{ "auth", "login", target };
+            const argv = try @import("discover.zig").fixedCliArgv(temp, cli_exe, auth_args, &env);
+            exe = argv[0];
+            args = argv[1..];
+            for ([_][:0]const u8{ "PI_CODING_AGENT_DIR", "KEPHAL_PROBE_CLI" }) |key| {
+                if (env.get(key)) |value| try overrides.append(temp, .{ .key = key, .value = try temp.dupeSentinel(u8, value, 0) });
             }
+            break :blk "";
         } else if (std.mem.eql(u8, runtime_id, "codex")) blk: {
             if (!is_logout) detachLegacyCodexAuthHardlinks(a, self.data_dir);
             break :blk if (is_logout) "logout" else if (no_browser) "login --device-auth" else "login";
@@ -2495,22 +2550,15 @@ pub const RuntimeAuthManager = struct {
             break :blk if (is_logout) "logout" else "login";
         } else return error.InvalidParams;
 
-        // If logging out Pi xAI, also clean up legacy `xai-auth` key if present in `~/.pi/agent/auth.json`.
-        if (is_logout and std.mem.eql(u8, runtime_id, "pi") and std.ascii.eqlIgnoreCase(provider, "xai")) {
-            removePiAuthJsonKey(a, "xai-auth");
-        }
-
         const job = try a.create(LiveAuthJob);
-        errdefer a.destroy(job);
-        job.* = .{
-            .mgr = self,
-            .runtime = try a.dupe(u8, runtime_id),
-            .provider = if (provider.len > 0) try a.dupe(u8, provider) else &.{},
-            .action = try a.dupe(u8, if (is_logout) "logout" else "login"),
-            .state = try a.dupe(u8, "running"),
-            .message = try a.dupe(u8, if (is_logout) "Signing out…" else "Starting sign-in…"),
-        };
+        job.* = .{ .mgr = self, .runtime = &.{} };
         errdefer job.deinit(a);
+        job.runtime = try a.dupe(u8, runtime_id);
+        job.provider = try a.dupe(u8, provider);
+        job.pi_logout_dir = try a.dupe(u8, pi_logout_dir);
+        job.action = try a.dupe(u8, if (is_logout) "logout" else "login");
+        job.state = try a.dupe(u8, "running");
+        job.message = try a.dupe(u8, if (is_logout) "Signing out…" else "Starting sign-in…");
 
         // Spawn PTY while holding `self.mu` and only insert into `self.jobs` once spawned,
         // so callbacks observe the registered job and spawn errors never leave dangling entries.
@@ -2518,6 +2566,12 @@ pub const RuntimeAuthManager = struct {
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
+            if (is_pi) {
+                if (self.jobs.get(runtime_id)) |active_job| {
+                    if (std.mem.eql(u8, active_job.state, "running")) return error.AuthAlreadyRunning;
+                }
+            }
+            try self.jobs.ensureUnusedCapacity(a, 1);
             const sess = try pty_mod.PtySession.spawnEx(a, job.runtime, .{
                 .shell_path = exe,
                 .args = args,
@@ -2538,7 +2592,7 @@ pub const RuntimeAuthManager = struct {
             if (self.jobs.fetchRemove(runtime_id)) |kv| {
                 old_job = kv.value;
             }
-            try self.jobs.put(a, job.runtime, job);
+            self.jobs.putAssumeCapacity(job.runtime, job);
         }
         if (old_job) |oj| {
             if (oj.session) |s| {
@@ -2647,35 +2701,6 @@ pub const RuntimeAuthManager = struct {
         return rb.buf.toOwnedSlice(a);
     }
 };
-
-fn removePiAuthJsonKey(a: Allocator, key_name: []const u8) void {
-    const auth_path = blk: {
-        if (std.c.getenv("PI_CODING_AGENT_DIR")) |p| {
-            const d = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
-            if (d.len > 0) break :blk std.fs.path.join(a, &.{ d, "auth.json" }) catch return;
-        }
-        const home = hblk: {
-            if (is_windows) {
-                if (std.c.getenv("USERPROFILE")) |p| break :hblk std.mem.span(p);
-            } else {
-                if (std.c.getenv("HOME")) |p| break :hblk std.mem.span(p);
-            }
-            return;
-        };
-        break :blk std.fs.path.join(a, &.{ home, ".pi", "agent", "auth.json" }) catch return;
-    };
-    defer a.free(auth_path);
-    const raw = readFileLimitedAlloc(a, auth_path, 256 << 10) orelse return;
-    defer a.free(raw);
-    var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return;
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-    if (!parsed.value.object.swapRemove(key_name)) return;
-    const updated = std.json.Stringify.valueAlloc(a, parsed.value, .{ .whitespace = .indent_2 }) catch return;
-    defer a.free(updated);
-    const io = std.Io.Threaded.global_single_threaded.io();
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = auth_path, .data = updated }) catch {};
-}
 
 const WinCodexLink = if (is_windows) struct {
     const HANDLE = std.os.windows.HANDLE;
@@ -2896,7 +2921,7 @@ test "OpenCode 2 OAuth PTY preserves method ID and targets the same XDG profile"
     defer a.free(exe);
     var mgr = RuntimeAuthManager{ .allocator = a, .data_dir = root };
     defer mgr.deinit();
-    try mgr.startAction("opencode", "openai", "", exe, false, false);
+    try mgr.startAction("opencode", "openai", "", exe, false, false, "{}");
     for (0..500) |_| {
         if (mgr.runningJobCount() == 0) break;
         try testing.io.sleep(.fromMilliseconds(10), .awake);
