@@ -1635,7 +1635,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
 pub fn studioAction(d: *D, a: root.studio.StudioAction) anyerror!void {
     const pid = d.store.active_project;
     switch (a) {
-        .dag_start_run => |v| try d.rpc("dag.run.start", .{ .project_id = pid, .target = v.id, .kind = "flow", .caller_thread_id = d.store.active_thread }),
+        .dag_start_run => |v| try d.rpc("dag.run.start", .{ .project_id = root.dagProjectId(d), .target = v.id, .kind = "flow", .caller_thread_id = d.store.active_thread }),
         .dag_save_workflow => |v| try d.rpc("dag.workflow.save", v),
         .dag_select_workflow => |id| try d.rpc("dag.studio.get", .{ .template_id = id }),
         .dag_create_workflow => |name| try d.rpc("dag.workflow.save", p.DagWorkflow{ .id = name, .name = name }),

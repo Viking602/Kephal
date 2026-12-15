@@ -221,6 +221,14 @@ pub const State = struct {
     }
 };
 
+/// The project that a DAG run from the GUI starts in: the one project that the
+/// sidebar scope shows, else `fallback` (the active project).
+pub fn scopedProjectId(s: *const State, projects: []const b.p.Project, fallback: []const u8) []const u8 {
+    if (s.project_filter_ids.count() != 1) return fallback;
+    for (projects) |pr| if (s.project_filter_ids.contains(hash(pr.ID))) return pr.ID;
+    return fallback;
+}
+
 fn hash(key: []const u8) u64 {
     return b.keyId(b.id("sidebar.row"), key);
 }

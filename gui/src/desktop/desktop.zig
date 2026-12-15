@@ -467,7 +467,7 @@ pub const Desktop = struct {
     fn launchDagFlow(ptr: ?*anyopaque, wf: app.protocol.DagWorkflow, agent: []const u8, goal: []const u8) void {
         const d: *Desktop = @ptrCast(@alignCast(ptr.?));
         d.rpc("dag.run.start", .{
-            .project_id = d.store.active_project,
+            .project_id = dagProjectId(d),
             .target = wf.id,
             .kind = "flow",
             .lead_agent = agent,
@@ -1797,3 +1797,10 @@ pub const Desktop = struct {
 };
 
 pub const loadOlderHistory = Desktop.loadOlderHistory;
+
+/// The project of a DAG run started from the GUI. The sidebar scope wins over the
+/// active project, so the run starts in the project that the user sees.
+pub fn dagProjectId(d: *const Desktop) []const u8 {
+    const projects: []const app.protocol.Project = if (d.store.snapshot) |snap| (snap.value.Projects orelse &.{}) else &.{};
+    return wb.sidebar.scopedProjectId(&d.work.side, projects, d.store.active_project);
+}
