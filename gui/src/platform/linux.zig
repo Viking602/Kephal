@@ -39,6 +39,22 @@ pub fn currentPid() u32 {
     return @intCast(std.c.getpid());
 }
 
+var malloc_trim_state: std.atomic.Value(u8) = .init(0);
+var malloc_trim_fn: ?*const fn (usize) callconv(.c) c_int = null;
+
+/// Return unused glibc heap pages to the OS when idle or backgrounded.
+/// Resolved lazily via libc.so.6 so musl and static builds stay portable.
+pub fn reclaimAllocatorMemory() void {
+    if (malloc_trim_state.load(.acquire) == 0) {
+        if (std.DynLib.open("libc.so.6")) |lib| {
+            var libc = lib;
+            malloc_trim_fn = libc.lookup(*const fn (usize) callconv(.c) c_int, "malloc_trim");
+        } else |_| {}
+        malloc_trim_state.store(1, .release);
+    }
+    if (malloc_trim_fn) |trim| _ = trim(0);
+}
+
 pub fn systemPrefersDark() bool {
     return appearance.detect().dark;
 }
@@ -985,6 +1001,10 @@ fn mapLinuxButton(button: u32) ?ui.Button {
     };
 }
 
+fn isPreciseAxisSource(source: u32) bool {
+    return source == wl_pointer_axis_source_finger or source == wl_pointer_axis_source_continuous;
+}
+
 fn scrollDeltaFromWayland(axis_px: f32, source: u32, horizontal: bool) f32 {
     // Win32 / macOS emit positive dy for scrolling UP (towards top of document)
     // and negative dy for scrolling DOWN, scaled so 1 wheel notch = 1.0 (40 DIPs
@@ -1410,10 +1430,12 @@ pub const Window = struct {
     pointer_enter_serial: u32 = 0,
     pointer_inside: bool = false,
     last_caption_click_ms: u64 = 0,
-    axis_dx: f32 = 0,
-    axis_dy: f32 = 0,
+    axis_raw_dx: f32 = 0,
+    axis_raw_dy: f32 = 0,
     axis_source: u32 = wl_pointer_axis_source_wheel,
     axis_pending: bool = false,
+    axis_stopped: bool = false,
+    axis_precise_active: bool = false,
 
     // Keyboard modifier & repeat state
     mod_shift: bool = false,
@@ -2274,17 +2296,30 @@ pub const Window = struct {
     }
 
     fn flushScroll(self: *Window) void {
-        if (!self.axis_pending) return;
-        const dx = self.axis_dx;
-        const dy = self.axis_dy;
-        self.axis_dx = 0;
-        self.axis_dy = 0;
+        if (!self.axis_pending and !self.axis_stopped) return;
+        const raw_dx = self.axis_raw_dx;
+        const raw_dy = self.axis_raw_dy;
+        const source = self.axis_source;
+        const stopped = self.axis_stopped;
+        self.axis_raw_dx = 0;
+        self.axis_raw_dy = 0;
         self.axis_pending = false;
-        if (dx == 0 and dy == 0) return;
+        self.axis_stopped = false;
+        const dx = scrollDeltaFromWayland(raw_dx, source, true);
+        const dy = scrollDeltaFromWayland(raw_dy, source, false);
+        const precise = isPreciseAxisSource(source) or (stopped and self.axis_precise_active);
+        if (precise and (dx != 0 or dy != 0) and !stopped) {
+            self.axis_precise_active = true;
+        }
+        const ended = stopped and precise;
+        if (ended) self.axis_precise_active = false;
+        if (dx == 0 and dy == 0 and !ended) return;
         self.send(.{ .scroll = .{
             .at = .{ .x = self.pointer_x, .y = self.pointer_y },
             .dx = dx,
             .dy = dy,
+            .precise = precise,
+            .ended = ended,
         } });
     }
 
@@ -2653,6 +2688,7 @@ pub const Window = struct {
     fn onPointerLeave(data: ?*anyopaque, _: *WlProxy, _: u32, _: ?*WlProxy) callconv(.c) void {
         const self = fromData(data) orelse return;
         self.pointer_inside = false;
+        if (self.axis_precise_active) self.axis_stopped = true;
         self.flushScroll();
         self.send(.pointer_leave);
     }
@@ -2707,10 +2743,10 @@ pub const Window = struct {
         const self = fromData(data) orelse return;
         const px = wlFixedToF32(value);
         if (axis == wl_pointer_axis_vertical) {
-            self.axis_dy += scrollDeltaFromWayland(px, self.axis_source, false);
+            self.axis_raw_dy += px;
             self.axis_pending = true;
         } else if (axis == wl_pointer_axis_horizontal) {
-            self.axis_dx += scrollDeltaFromWayland(px, self.axis_source, true);
+            self.axis_raw_dx += px;
             self.axis_pending = true;
         }
         if (self.wl) |api| {
@@ -2729,7 +2765,12 @@ pub const Window = struct {
         self.axis_source = source;
     }
 
-    fn onPointerAxisStop(_: ?*anyopaque, _: *WlProxy, _: u32, _: u32) callconv(.c) void {}
+    fn onPointerAxisStop(data: ?*anyopaque, _: *WlProxy, _: u32, axis: u32) callconv(.c) void {
+        const self = fromData(data) orelse return;
+        if (axis == wl_pointer_axis_vertical or axis == wl_pointer_axis_horizontal) {
+            self.axis_stopped = true;
+        }
+    }
     fn onPointerAxisDiscrete(_: ?*anyopaque, _: *WlProxy, _: u32, _: i32) callconv(.c) void {}
 
     fn onTextEnter(data: ?*anyopaque, input: *WlProxy, surface_ptr: ?*WlProxy) callconv(.c) void {
@@ -3073,6 +3114,44 @@ test "Wayland key, button, scroll and fixed-point conversions match platform con
     // Downward wheel tick (+15px on Wayland) -> -1.0 dy (matching Win32/macOS)
     try std.testing.expectEqual(@as(f32, -1.0), scrollDeltaFromWayland(15.0, wl_pointer_axis_source_wheel, false));
     try std.testing.expectEqual(@as(f32, 1.0), scrollDeltaFromWayland(15.0, wl_pointer_axis_source_wheel, true));
+
+    // Wayland trackpad finger scroll emits precise=true (1:1 DIP with px_per_unit=40) and ended=true on axis_stop.
+    const ScrollTrace = struct {
+        events: [8]ui.Event = undefined,
+        len: usize = 0,
+        fn onEvent(ctx: *anyopaque, ev: ui.Event) void {
+            const tr: *@This() = @ptrCast(@alignCast(ctx));
+            if (tr.len < tr.events.len) {
+                tr.events[tr.len] = ev;
+                tr.len += 1;
+            }
+        }
+    };
+    var strace: ScrollTrace = .{};
+    var swin: Window = .{ .context = &strace, .handler = ScrollTrace.onEvent, .pointer_x = 120, .pointer_y = 240 };
+    const dummy_ptr: *WlProxy = @ptrFromInt(1);
+    // 1. Axis arriving BEFORE axis_source(finger) in the same frame still scales by 40 and sets precise=true.
+    Window.onPointerAxis(&swin, dummy_ptr, 1, wl_pointer_axis_vertical, 20 * 256);
+    Window.onPointerAxisSource(&swin, dummy_ptr, wl_pointer_axis_source_finger);
+    Window.onPointerFrame(&swin, dummy_ptr);
+    try std.testing.expectEqual(@as(usize, 1), strace.len);
+    const s0 = strace.events[0].scroll;
+    try std.testing.expect(s0.precise and !s0.ended);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.5), s0.dy, 0.0001);
+    // 2. Finger lift sends axis_stop + frame -> ended=true with precise=true even when delta is 0.
+    Window.onPointerAxisStop(&swin, dummy_ptr, 2, wl_pointer_axis_vertical);
+    Window.onPointerFrame(&swin, dummy_ptr);
+    try std.testing.expectEqual(@as(usize, 2), strace.len);
+    const s1 = strace.events[1].scroll;
+    try std.testing.expect(s1.precise and s1.ended and s1.dy == 0 and s1.dx == 0);
+    // 3. Mouse wheel tick emits precise=false and ended=false.
+    Window.onPointerAxisSource(&swin, dummy_ptr, wl_pointer_axis_source_wheel);
+    Window.onPointerAxis(&swin, dummy_ptr, 3, wl_pointer_axis_vertical, 15 * 256);
+    Window.onPointerFrame(&swin, dummy_ptr);
+    try std.testing.expectEqual(@as(usize, 3), strace.len);
+    const s2 = strace.events[2].scroll;
+    try std.testing.expect(!s2.precise and !s2.ended);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), s2.dy, 0.0001);
 
     // Semantic VK codes matching macos.m, win32.zig, desktop.zig, and browser.zig
     try std.testing.expectEqual(@as(u32, 27), mapWaylandKey(1, 0xff1b).code);

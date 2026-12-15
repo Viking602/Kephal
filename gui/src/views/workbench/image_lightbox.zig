@@ -870,6 +870,9 @@ fn unit(v: f32) f32 {
 }
 
 fn lightboxInput(c: *b.C, lb: *LightboxState, cx: f32, cy: f32) void {
+    var zoom_moved = false;
+    var zoom_trackpad = false;
+    var zoom_ended = false;
     for (c.events.items) |e| switch (e.input) {
         .key => |key| {
             if (c.layout.focus_trap != modal_id) continue;
@@ -887,7 +890,13 @@ fn lightboxInput(c: *b.C, lb: *LightboxState, cx: f32, cy: f32) void {
             }
         },
         .scroll => |w| if (e.target == image_id) {
+            const prev_zoom = lb.zoom;
             lb.zoomAt(std.math.pow(f32, step, std.math.clamp(-w.dy / 100, -4, 4)), w.at.x - cx, w.at.y - cy);
+            if (@abs(lb.zoom - prev_zoom) > 0.0001) zoom_moved = true;
+            if (w.source == .trackpad) zoom_trackpad = true;
+        },
+        .end_trackpad => if (e.target == image_id) {
+            zoom_ended = true;
         },
         .down => |p| if (e.target == image_id) {
             lb.drag_at = p;
@@ -925,6 +934,7 @@ fn lightboxInput(c: *b.C, lb: *LightboxState, cx: f32, cy: f32) void {
         .blur => lb.drag_at = null,
         else => {},
     };
+    c.holdScrollCadence(image_id, zoom_moved, zoom_trackpad, zoom_ended) catch {};
 }
 
 fn toggleActual(lb: *LightboxState) void {

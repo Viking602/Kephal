@@ -582,7 +582,8 @@ pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, materia
             const q = c.pixels(r);
             var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.68, clear);
             // Keep text behind the editor soft without losing the shapes of passing messages.
-            lens.blur = theme.glassBlur(if (elevated) 5.5 else 3.5, p.glass_level) * c.scale;
+            // Use >= 4.2 DIP so 2x Retina reaches the quarter-resolution (d=4) blur tier.
+            lens.blur = theme.glassBlur(if (elevated) 5.5 else 4.2, p.glass_level) * c.scale;
             try c.scene.backdropGlassLens(q, radius * c.scale, lens);
             fill = clear;
         } else {

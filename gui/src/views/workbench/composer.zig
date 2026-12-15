@@ -239,6 +239,15 @@ fn setOwnedBytes(a: A, buf: *std.ArrayList(u8), val: []const u8) !void {
     buf.appendSliceAssumeCapacity(val);
 }
 
+pub const DockTransition = struct {
+    start: f64,
+    duration: f64,
+    from_y: f32,
+    from_w: f32,
+    to_new_session: bool,
+    project_only: bool = false,
+};
+
 pub const State = struct {
     marquee: marquee.MarqueeState = .{},
     drafts: std.AutoHashMapUnmanaged(u64, Draft) = .empty,
@@ -271,6 +280,9 @@ pub const State = struct {
     trigger_key: ?u64 = null,
     picker: picker.State,
     dock_rect: b.R = .{},
+    prev_new_session: ?bool = null,
+    prev_new_session_project: u64 = 0,
+    dock_transition: ?DockTransition = null,
     editor_rect: b.R = .{},
     editor_max_lines: usize = 8,
     model_rect: b.R = .{},
@@ -375,6 +387,12 @@ pub const State = struct {
         f.s.stats_pop_open = false;
         s.att_visual_h = 0;
         s.chip_config_index = null;
+    }
+
+    pub fn resetTransition(s: *State) void {
+        s.prev_new_session = null;
+        s.prev_new_session_project = 0;
+        s.dock_transition = null;
     }
 
     pub fn draft(s: *State) *Draft {
@@ -704,6 +722,10 @@ fn attachmentTargetHeight(f: *const b.Frame, files: []const b.p.Attachment, widt
 }
 
 pub fn bounds(f: *b.Frame, pane: b.R) b.R {
+    return restBounds(f, pane);
+}
+
+pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
     const s = &f.s.compose;
     const d = s.draft();
     const new_session = isNewSessionCanvas(f);
@@ -743,6 +765,73 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     }
 
     return rect(pane.x + (pane.w - width) / 2, pane.bottom() - height - below_reserve, width, height);
+}
+
+/// Animate the composer dock smoothly between bottom-docked conversation mode and
+/// the centered New Session home page (and gently cross-rise hero text when switching
+/// projects while already on the New Session home page).
+pub fn animatedBounds(f: *b.Frame, pane: b.R, target: b.R) b.R {
+    const c = f.c;
+    const s = &f.s.compose;
+    // Ignore transient empty frames while an existing thread's snapshot is still loading.
+    const is_new = isNewSessionCanvas(f) and f.store.active_thread.len == 0;
+    const proj_key = b.keyId(b.id("compose.proj"), f.project.ID);
+    const motion_ok = !c.paused() and !c.instant_transition and !c.scheduler.reduce_motion;
+
+    if (s.prev_new_session == null) {
+        s.prev_new_session = is_new;
+        s.prev_new_session_project = proj_key;
+        s.dock_transition = null;
+    } else if (s.prev_new_session.? != is_new) {
+        s.prev_new_session = is_new;
+        s.prev_new_session_project = proj_key;
+        if (motion_ok and !s.dock_rect.isEmpty()) {
+            s.dock_transition = .{
+                .start = c.now,
+                .duration = if (is_new) 0.30 else 0.26,
+                .from_y = s.dock_rect.y,
+                .from_w = s.dock_rect.w,
+                .to_new_session = is_new,
+                .project_only = false,
+            };
+        } else {
+            s.dock_transition = null;
+        }
+    } else if (is_new and s.prev_new_session_project != proj_key) {
+        s.prev_new_session_project = proj_key;
+        if (motion_ok) {
+            s.dock_transition = .{
+                .start = c.now,
+                .duration = 0.22,
+                .from_y = target.y,
+                .from_w = target.w,
+                .to_new_session = true,
+                .project_only = true,
+            };
+        } else {
+            s.dock_transition = null;
+        }
+    }
+
+    const tr = s.dock_transition orelse return target;
+    if (!motion_ok) {
+        s.dock_transition = null;
+        return target;
+    }
+    const age = c.now - tr.start;
+    if (age >= tr.duration) {
+        s.dock_transition = null;
+        return target;
+    }
+    c.animate();
+    if (tr.project_only) return target;
+    const glide_dur: f64 = if (tr.to_new_session) 0.27 else 0.25;
+    const gt = std.math.clamp(age / glide_dur, 0.0, 1.0);
+    const u: f32 = @floatCast(b.core.motion.Easing.sample(.workspaceOpen, gt));
+    const y = tr.from_y + (target.y - tr.from_y) * u;
+    const w_cur = tr.from_w + (target.w - tr.from_w) * u;
+    const x = pane.x + (pane.w - w_cur) / 2.0;
+    return rect(x, y, w_cur, target.h);
 }
 
 fn hasStructuredDraft(d: *const Draft) bool {
@@ -2202,7 +2291,14 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     // 5. Below-card Workspace Mode & Git Branch Strip (New Session Canvas only, matching Go chat.go:259).
     if (isNewSessionCanvas(f)) {
+        const strip_first_item = c.scene.items.items.len;
+        const strip_first_clip = c.scene.clips.items.len;
         try paintWorkspaceBranchStrip(f, rect(r.x + 4, r.bottom() + 8, @max(0, r.w - 8), 24));
+        if (s.dock_transition) |tr| if (tr.to_new_session and !tr.project_only) {
+            const age = c.now - tr.start;
+            const su: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp((age - 0.035) / 0.225, 0.0, 1.0)));
+            c.scene.applyPoseAndOpacity(strip_first_item, strip_first_clip, 0, (1 - su) * 6.0 * c.scale, 1, 1, 0, 0, su);
+        };
     }
 
     // 6. Compact inline file drag-drop banner + 1.5px accent rim (preserves draft visibility).

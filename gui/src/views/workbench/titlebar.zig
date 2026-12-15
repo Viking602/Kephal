@@ -356,15 +356,7 @@ fn branchPopoverContent(c: *b.C, r: b.R) !void {
         (if (remote_list.items.len > 0) @as(f32, 22) + b.num(remote_list.items.len) * row_step else 0);
     const max_scroll = @max(0, total_h - list_r.h);
     const scroll_id = b.id("branch.list.scroll");
-    if (list_r.contains(c.pointer)) {
-        for (c.events.items) |ev| {
-            if (ev.input == .scroll) {
-                s.chrome.branch_scroll = std.math.clamp(s.chrome.branch_scroll + ev.input.scroll.dy, 0, max_scroll);
-                c.requestFrame();
-            }
-        }
-    }
-    s.chrome.branch_scroll = std.math.clamp(s.chrome.branch_scroll, 0, max_scroll);
+    _ = try c.smoothScroll(scroll_id, &s.chrome.branch_scroll, max_scroll, .{ .hit_rect = list_r });
 
     {
         const prev_clip = c.layer.clip;

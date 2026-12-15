@@ -221,10 +221,9 @@ const Host = struct {
         if (d.c.renderer.?.present_deferred or d.wave != null or d.wave_origin != null) {
             return motion.FrameRateRange.interactive(cap);
         }
-        const anim = d.c.animationRateRange();
-        if (!anim.isIdle()) return anim.clamp(cap);
-        if (d.c.requested) return motion.FrameRateRange.interactive(cap);
-        return .idle;
+        var range = d.c.animationRateRange().clamp(cap);
+        if (d.c.requested) range = range.merge(motion.FrameRateRange.interactive(cap));
+        return range;
     }
 
     fn frameRate(h: *const Host, d: *const root.Desktop) u32 {

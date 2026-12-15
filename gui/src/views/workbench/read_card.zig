@@ -30,6 +30,57 @@ pub const ParsedCode = struct {
     truncated: bool,
 };
 
+pub const CachedRow = struct {
+    num_line: b.ui.text.ShapedLine,
+    code_line: ?b.ui.text.ShapedLine = null,
+    is_single: bool = false,
+};
+
+pub const CachedCard = struct {
+    sig: u64,
+    touched: u64,
+    arena: std.heap.ArenaAllocator,
+    parsed: ParsedCode,
+    states: []const syntax.LineState,
+    row_heights: []const f32,
+    shaped_rows: []?CachedRow,
+    total_rows_h: f32,
+    gutter_w: f32,
+    code_offset: f32,
+    code_w: f32,
+    char_w: f32,
+    needs_scroll: bool,
+    body_h: f32,
+    footer_h: f32,
+    total_h: f32,
+
+    pub fn deinit(self: *CachedCard) void {
+        for (self.shaped_rows) |*slot| {
+            if (slot.*) |*row| {
+                row.num_line.deinit();
+                if (row.code_line) |*cl| cl.deinit();
+                slot.* = null;
+            }
+        }
+        self.arena.deinit();
+    }
+};
+
+pub const Cache = struct {
+    entries: std.AutoHashMapUnmanaged(u64, CachedCard) = .empty,
+
+    pub fn clear(self: *Cache) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |v| v.deinit();
+        self.entries.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *Cache, a: A) void {
+        self.clear();
+        self.entries.deinit(a);
+    }
+};
+
 const PrefixKind = enum {
     claude_arrow, // "   10→code"
     tab_num, // "    10\tcode"
@@ -548,6 +599,7 @@ const RowPainter = struct {
     lines: []const CodeLine,
     states: []const syntax.LineState,
     row_heights: []const f32,
+    shaped_rows: []?CachedRow,
     lang: syntax.Language,
     gutter_w: f32,
     code_offset: f32,
@@ -566,17 +618,45 @@ const RowPainter = struct {
         if (rr.intersect(c.layer.clip).isEmpty()) return;
         const line = self.lines[i];
         const a = c.temp();
+        const num_ink = b.ui.theme.withAlpha(c.palette.text_subtle, c.palette.text_subtle[3] * 0.80);
+        const code_x = rr.x + self.code_offset;
+
+        if (self.shaped_rows[i]) |cached| {
+            const num_need_clip = cached.num_line.width > (self.gutter_w - 11) * c.scale;
+            if (cached.is_single) {
+                if (cached.code_line) |shaped| {
+                    const baseline = (rr.y + self.base_row_h / 2) * c.scale + (shaped.ascent - shaped.descent) / 2;
+                    if (num_need_clip) try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
+                    try cached.num_line.emit(c.scene, (rr.x + self.gutter_w - 9) * c.scale - cached.num_line.width, baseline, num_ink);
+                    if (num_need_clip) try c.scene.popClip();
+                    const code_need_clip = shaped.width > (self.code_w + 2) * c.scale;
+                    if (code_need_clip) try c.scene.pushClip(c.pixels(rect(code_x - 1, rr.y, self.code_w + 4, rr.h)), 0);
+                    try shaped.emit(c.scene, code_x * c.scale, baseline, c.palette.text);
+                    if (code_need_clip) try c.scene.popClip();
+                    return;
+                } else {
+                    const num_baseline = (rr.y + self.base_row_h / 2) * c.scale + (cached.num_line.ascent - cached.num_line.descent) / 2;
+                    if (num_need_clip) try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
+                    try cached.num_line.emit(c.scene, (rr.x + self.gutter_w - 9) * c.scale - cached.num_line.width, num_baseline, num_ink);
+                    if (num_need_clip) try c.scene.popClip();
+                    return;
+                }
+            }
+        }
 
         const num_str = try std.fmt.allocPrint(a, "{d}", .{line.number});
         var num_shaped = try c.text.shapeSingleLine(num_str, self.num_spec);
-        defer num_shaped.deinit();
-        const num_ink = b.ui.theme.withAlpha(c.palette.text_subtle, c.palette.text_subtle[3] * 0.80);
+        var num_owned = true;
+        defer if (num_owned) num_shaped.deinit();
 
+        const num_need_clip = num_shaped.width > (self.gutter_w - 11) * c.scale;
         if (line.text.len == 0) {
             const num_baseline = (rr.y + self.base_row_h / 2) * c.scale + (num_shaped.ascent - num_shaped.descent) / 2;
-            try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
+            if (num_need_clip) try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
             try num_shaped.emit(c.scene, (rr.x + self.gutter_w - 9) * c.scale - num_shaped.width, num_baseline, num_ink);
-            try c.scene.popClip();
+            if (num_need_clip) try c.scene.popClip();
+            self.shaped_rows[i] = .{ .num_line = num_shaped, .code_line = null, .is_single = true };
+            num_owned = false;
             return;
         }
         const expanded = try expandTabs(a, line.text);
@@ -584,24 +664,30 @@ const RowPainter = struct {
         const spans = try buildMergedSpans(a, c, self.lang, expanded, &st, self.code_spec);
         if (spans.len == 0) {
             const num_baseline = (rr.y + self.base_row_h / 2) * c.scale + (num_shaped.ascent - num_shaped.descent) / 2;
-            try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
+            if (num_need_clip) try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
             try num_shaped.emit(c.scene, (rr.x + self.gutter_w - 9) * c.scale - num_shaped.width, num_baseline, num_ink);
-            try c.scene.popClip();
+            if (num_need_clip) try c.scene.popClip();
+            self.shaped_rows[i] = .{ .num_line = num_shaped, .code_line = null, .is_single = true };
+            num_owned = false;
             return;
         }
 
-        const code_x = rr.x + self.code_offset;
         const fits_single = isPureAscii(expanded) and @as(f32, @floatFromInt(expanded.len)) * self.char_w <= self.code_w - 1.5;
         if (fits_single) {
             var shaped = try c.text.shapeInline(spans);
-            defer shaped.deinit();
+            var code_owned = true;
+            defer if (code_owned) shaped.deinit();
             const baseline = (rr.y + self.base_row_h / 2) * c.scale + (shaped.ascent - shaped.descent) / 2;
-            try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
+            if (num_need_clip) try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
             try num_shaped.emit(c.scene, (rr.x + self.gutter_w - 9) * c.scale - num_shaped.width, baseline, num_ink);
-            try c.scene.popClip();
-            try c.scene.pushClip(c.pixels(rect(code_x - 1, rr.y, self.code_w + 4, rr.h)), 0);
+            if (num_need_clip) try c.scene.popClip();
+            const code_need_clip = shaped.width > (self.code_w + 2) * c.scale;
+            if (code_need_clip) try c.scene.pushClip(c.pixels(rect(code_x - 1, rr.y, self.code_w + 4, rr.h)), 0);
             try shaped.emit(c.scene, code_x * c.scale, baseline, c.palette.text);
-            try c.scene.popClip();
+            if (code_need_clip) try c.scene.popClip();
+            self.shaped_rows[i] = .{ .num_line = num_shaped, .code_line = shaped, .is_single = true };
+            num_owned = false;
+            code_owned = false;
             return;
         }
 
@@ -610,12 +696,13 @@ const RowPainter = struct {
         const text_h = layout.metrics.height / c.scale;
         const top_y = rr.y + @max(0, (rr.h - text_h) / 2);
         const first_baseline = top_y * c.scale + layout.metrics.ascent;
-        try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
+        if (num_need_clip) try c.scene.pushClip(c.pixels(rect(rr.x + 2, rr.y, @max(0, self.gutter_w - 6), rr.h)), 0);
         try num_shaped.emit(c.scene, (rr.x + self.gutter_w - 9) * c.scale - num_shaped.width, first_baseline, num_ink);
-        try c.scene.popClip();
-        try c.scene.pushClip(c.pixels(rect(code_x - 1, rr.y, self.code_w + 4, rr.h)), 0);
+        if (num_need_clip) try c.scene.popClip();
+        const code_need_clip = layout.metrics.width > (self.code_w + 2) * c.scale or text_h > rr.h + 1;
+        if (code_need_clip) try c.scene.pushClip(c.pixels(rect(code_x - 1, rr.y, self.code_w + 4, rr.h)), 0);
         try layout.emitGlyphs(c.scene, code_x * c.scale, top_y * c.scale, c.palette.text);
-        try c.scene.popClip();
+        if (code_need_clip) try c.scene.popClip();
     }
 };
 
@@ -641,14 +728,184 @@ pub fn paintReadCode(
 
     const clean_path = stripRangeSuffix(info.path);
     const lang = syntax.normalizeLanguage(clean_path);
-    const parsed = try parseLines(a, raw_text, info.start_line, truncated_in);
-    const footer_h: f32 = if (parsed.truncated and parsed.lines.len > 0) 24 else 0;
+    const code_spec = b.ui.text.FontSpec{ .px = 12.5 * c.scale, .mono = true };
+    const num_spec = b.ui.text.FontSpec{ .px = 11.5 * c.scale, .mono = true, .tnum = true, .liga = false };
+
+    const width_q: i32 = @intFromFloat(@round(r.w * 4));
+    const scale_q: i32 = @intFromFloat(@round(c.scale * 16));
+    var sig_h = std.hash.Wyhash.init(0x52eadca4);
+    sig_h.update(raw_text);
+    const meta_sig = extern struct {
+        start_line: usize,
+        width_q: i32,
+        scale_q: i32,
+        lang: u32,
+        flags: u32,
+    }{
+        .start_line = info.start_line,
+        .width_q = width_q,
+        .scale_q = scale_q,
+        .lang = @intFromEnum(lang),
+        .flags = (@as(u32, @intFromBool(truncated_in)) << 0) |
+            (@as(u32, @intFromBool(light_spring)) << 1) |
+            (@as(u32, @intFromBool(c.palette.dark)) << 2) |
+            (@as(u32, @intFromEnum(c.palette.preset)) << 3),
+    };
+    sig_h.update(std.mem.asBytes(&meta_sig));
+    const card_sig = sig_h.final();
+
+    var cached_ptr: ?*CachedCard = null;
+    if (f.s.timeline.read_cards.entries.getPtr(key)) |existing| {
+        if (existing.sig == card_sig) {
+            existing.touched = c.serial;
+            cached_ptr = existing;
+        }
+    }
+
+    if (cached_ptr == null) {
+        const cache = &f.s.timeline.read_cards.entries;
+        const max_cached_cards: usize = 32;
+        while (cache.count() >= max_cached_cards and !cache.contains(key)) {
+            var oldest_k: ?u64 = null;
+            var oldest_t: u64 = std.math.maxInt(u64);
+            var it = cache.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_t) {
+                    oldest_t = kv.value_ptr.touched;
+                    oldest_k = kv.key_ptr.*;
+                }
+            }
+            const victim = oldest_k orelse break;
+            if (cache.fetchRemove(victim)) |gone| {
+                var old_card = gone.value;
+                old_card.deinit();
+            }
+        }
+        var card_arena = std.heap.ArenaAllocator.init(f.s.allocator);
+        errdefer card_arena.deinit();
+        const ca = card_arena.allocator();
+        const raw_owned = try ca.dupe(u8, raw_text);
+        const parsed = try parseLines(ca, raw_owned, info.start_line, truncated_in);
+        const footer_h: f32 = if (parsed.truncated and parsed.lines.len > 0) 24 else 0;
+
+        if (parsed.lines.len == 0) {
+            const body_h: f32 = 34;
+            const total_h = 1 + header_h + 1 + body_h + 1;
+            const slot = try cache.getOrPut(f.s.allocator, key);
+            if (slot.found_existing) slot.value_ptr.deinit();
+            slot.value_ptr.* = .{
+                .sig = card_sig,
+                .touched = c.serial,
+                .arena = card_arena,
+                .parsed = parsed,
+                .states = &.{},
+                .row_heights = &.{},
+                .shaped_rows = &.{},
+                .total_rows_h = 0,
+                .gutter_w = 0,
+                .code_offset = 0,
+                .code_w = 0,
+                .char_w = 0,
+                .needs_scroll = false,
+                .body_h = body_h,
+                .footer_h = 0,
+                .total_h = total_h,
+            };
+            cached_ptr = slot.value_ptr;
+        } else {
+            // Dynamic tabular gutter width so 4- or 5-digit line ranges (e.g. L2910-L2974) never clip.
+            var sample_buf: [8]u8 = @splat('8');
+            const digits = @min(sample_buf.len, countDigits(parsed.max_line_num));
+            const digit_metrics = try c.text.measure(sample_buf[0..digits], num_spec, 0);
+            const gutter_w: f32 = @max(36, @ceil(digit_metrics.width / c.scale) + 18);
+            const code_offset: f32 = gutter_w + 11;
+            const inner_w = @max(40, r.w - 2);
+            const char_metrics = try c.text.measure("M", code_spec, 0);
+            const char_w: f32 = @max(5.5, char_metrics.width / c.scale);
+
+            // Pre-compute incremental syntax carry state before each line so virtual
+            // scrolling jumps straight to any row with exact multi-line comment/string state.
+            const states = try ca.alloc(syntax.LineState, parsed.lines.len);
+            const row_heights = try ca.alloc(f32, parsed.lines.len);
+            var carry: syntax.LineState = .{};
+            // Any file with >= 16 lines already exceeds max_body_h at base_row_h; reserve
+            // the scrollbar gutter on Pass 1 so we skip the redundant second layout pass.
+            const guaranteed_scroll = @as(f32, @floatFromInt(parsed.lines.len)) * base_row_h + body_pad_y * 2 > max_body_h;
+            var code_w: f32 = @max(32, inner_w - code_offset - @as(f32, if (guaranteed_scroll) 14 else 10));
+
+            var total_rows_h: f32 = 0;
+            for (parsed.lines, 0..) |line, i| {
+                states[i] = carry;
+                const expanded = try expandTabs(a, line.text);
+                _ = try syntax.tokenizeLine(a, lang, expanded, &carry);
+                if (expanded.len == 0 or (isPureAscii(expanded) and @as(f32, @floatFromInt(expanded.len)) * char_w <= code_w - 1.5)) {
+                    row_heights[i] = base_row_h;
+                } else {
+                    var st_copy = states[i];
+                    const spans = try buildMergedSpans(a, c, lang, expanded, &st_copy, code_spec);
+                    var layout = try c.text.layoutInlineLines(a, spans, code_spec, @max(24, code_w) * c.scale, .word);
+                    defer layout.deinit();
+                    row_heights[i] = @max(base_row_h, @ceil(layout.metrics.height / c.scale) + 2);
+                }
+                total_rows_h += row_heights[i];
+            }
+
+            const needs_scroll = guaranteed_scroll or (total_rows_h + body_pad_y * 2 > max_body_h);
+            if (needs_scroll and !guaranteed_scroll) {
+                // Reserve `design.md` §5.3 scrollbarGutter (12 DIP) so the floating thumb never overlaps code.
+                code_w = @max(32, inner_w - code_offset - 14);
+                total_rows_h = 0;
+                for (parsed.lines, 0..) |line, i| {
+                    const expanded = try expandTabs(a, line.text);
+                    if (expanded.len == 0 or (isPureAscii(expanded) and @as(f32, @floatFromInt(expanded.len)) * char_w <= code_w - 1.5)) {
+                        row_heights[i] = base_row_h;
+                    } else {
+                        var st_copy = states[i];
+                        const spans = try buildMergedSpans(a, c, lang, expanded, &st_copy, code_spec);
+                        var layout = try c.text.layoutInlineLines(a, spans, code_spec, @max(24, code_w) * c.scale, .word);
+                        defer layout.deinit();
+                        row_heights[i] = @max(base_row_h, @ceil(layout.metrics.height / c.scale) + 2);
+                    }
+                    total_rows_h += row_heights[i];
+                }
+            }
+
+            const body_h: f32 = if (needs_scroll) max_body_h else total_rows_h + body_pad_y * 2;
+            const total_h: f32 = 1 + header_h + 1 + body_h + footer_h + 1;
+            const shaped_rows = try ca.alloc(?CachedRow, parsed.lines.len);
+            @memset(shaped_rows, null);
+            const slot = try cache.getOrPut(f.s.allocator, key);
+            if (slot.found_existing) slot.value_ptr.deinit();
+            slot.value_ptr.* = .{
+                .sig = card_sig,
+                .touched = c.serial,
+                .arena = card_arena,
+                .parsed = parsed,
+                .states = states,
+                .row_heights = row_heights,
+                .shaped_rows = shaped_rows,
+                .total_rows_h = total_rows_h,
+                .gutter_w = gutter_w,
+                .code_offset = code_offset,
+                .code_w = code_w,
+                .char_w = char_w,
+                .needs_scroll = needs_scroll,
+                .body_h = body_h,
+                .footer_h = footer_h,
+                .total_h = total_h,
+            };
+            cached_ptr = slot.value_ptr;
+        }
+    }
+
+    const card = cached_ptr.?;
+    const parsed = card.parsed;
+    const total_h = card.total_h;
+    const frame = rect(r.x, r.y, r.w, total_h);
+    if (frame.intersect(c.layer.clip).isEmpty()) return total_h;
 
     // Empty / live waiting state.
     if (parsed.lines.len == 0) {
-        const body_h: f32 = 34;
-        const total_h = 1 + header_h + 1 + body_h + 1;
-        const frame = rect(r.x, r.y, r.w, total_h);
         try paintCardChrome(f, key, frame, header_h, radius, light_spring, clean_path, lang, info, parsed);
         try c.scene.pushClip(c.pixels(frame.inset(.all(1))), (radius - 1) * c.scale);
         defer c.scene.popClip() catch unreachable;
@@ -657,71 +914,20 @@ pub fn paintReadCode(
             try stream.paintWaitFigure(c, rect(frame.x + 12, body_y + 8, 18, 18), f.s.stream_config.resolveEffect(.code), !c.scheduler.reduce_motion, 1.0);
         } else {
             const msg = if (info.live) f.s.tr("Reading…", "正在读取…") else f.s.tr("No output", "无输出");
-            try c.labelStyled(rect(frame.x + 12, body_y, @max(0, frame.w - 24), body_h), msg, .{ .px = 12, .color = c.palette.text_subtle });
+            try c.labelStyled(rect(frame.x + 12, body_y, @max(0, frame.w - 24), card.body_h), msg, .{ .px = 12, .color = c.palette.text_subtle });
         }
         return total_h;
     }
 
-    const code_spec = b.ui.text.FontSpec{ .px = 12.5 * c.scale, .mono = true };
-    const num_spec = b.ui.text.FontSpec{ .px = 11.5 * c.scale, .mono = true, .tnum = true, .liga = false };
-
-    // Dynamic tabular gutter width so 4- or 5-digit line ranges (e.g. L2910-L2974) never clip.
-    var sample_buf: [8]u8 = @splat('8');
-    const digits = @min(sample_buf.len, countDigits(parsed.max_line_num));
-    const digit_metrics = try c.text.measure(sample_buf[0..digits], num_spec, 0);
-    const gutter_w: f32 = @max(36, @ceil(digit_metrics.width / c.scale) + 18);
-    const code_offset: f32 = gutter_w + 11;
-    const inner_w = @max(40, r.w - 2);
-    const char_metrics = try c.text.measure("M", code_spec, 0);
-    const char_w: f32 = @max(5.5, char_metrics.width / c.scale);
-
-    // Pre-compute incremental syntax carry state before each line so virtual
-    // scrolling jumps straight to any row with exact multi-line comment/string state.
-    const states = try a.alloc(syntax.LineState, parsed.lines.len);
-    const row_heights = try a.alloc(f32, parsed.lines.len);
-    var carry: syntax.LineState = .{};
-    var code_w: f32 = @max(32, inner_w - code_offset - 10);
-
-    var total_rows_h: f32 = 0;
-    for (parsed.lines, 0..) |line, i| {
-        states[i] = carry;
-        const expanded = try expandTabs(a, line.text);
-        _ = try syntax.tokenizeLine(a, lang, expanded, &carry);
-        if (expanded.len == 0 or (isPureAscii(expanded) and @as(f32, @floatFromInt(expanded.len)) * char_w <= code_w - 1.5)) {
-            row_heights[i] = base_row_h;
-        } else {
-            var st_copy = states[i];
-            const spans = try buildMergedSpans(a, c, lang, expanded, &st_copy, code_spec);
-            var layout = try c.text.layoutInlineLines(a, spans, code_spec, @max(24, code_w) * c.scale, .word);
-            defer layout.deinit();
-            row_heights[i] = @max(base_row_h, @ceil(layout.metrics.height / c.scale) + 2);
-        }
-        total_rows_h += row_heights[i];
-    }
-
-    const needs_scroll = total_rows_h + body_pad_y * 2 > max_body_h;
-    if (needs_scroll) {
-        // Reserve `design.md` §5.3 scrollbarGutter (12 DIP) so the floating thumb never overlaps code.
-        code_w = @max(32, inner_w - code_offset - 14);
-        total_rows_h = 0;
-        for (parsed.lines, 0..) |line, i| {
-            const expanded = try expandTabs(a, line.text);
-            if (expanded.len == 0 or (isPureAscii(expanded) and @as(f32, @floatFromInt(expanded.len)) * char_w <= code_w - 1.5)) {
-                row_heights[i] = base_row_h;
-            } else {
-                var st_copy = states[i];
-                const spans = try buildMergedSpans(a, c, lang, expanded, &st_copy, code_spec);
-                var layout = try c.text.layoutInlineLines(a, spans, code_spec, @max(24, code_w) * c.scale, .word);
-                defer layout.deinit();
-                row_heights[i] = @max(base_row_h, @ceil(layout.metrics.height / c.scale) + 2);
-            }
-            total_rows_h += row_heights[i];
-        }
-    }
-
-    const body_h: f32 = if (needs_scroll) max_body_h else total_rows_h + body_pad_y * 2;
-    const total_h: f32 = 1 + header_h + 1 + body_h + footer_h + 1;
-    const frame = rect(r.x, r.y, r.w, total_h);
+    const gutter_w = card.gutter_w;
+    const code_offset = card.code_offset;
+    const code_w = card.code_w;
+    const char_w = card.char_w;
+    const states = card.states;
+    const row_heights = card.row_heights;
+    const needs_scroll = card.needs_scroll;
+    const body_h = card.body_h;
+    const footer_h = card.footer_h;
 
     try paintCardChrome(f, key, frame, header_h, radius, light_spring, clean_path, lang, info, parsed);
 
@@ -744,6 +950,7 @@ pub fn paintReadCode(
         .lines = parsed.lines,
         .states = states,
         .row_heights = row_heights,
+        .shaped_rows = card.shaped_rows,
         .lang = lang,
         .gutter_w = gutter_w,
         .code_offset = code_offset,
@@ -803,9 +1010,10 @@ fn drawTnumCentered(c: *b.C, r: b.R, text: []const u8, px: f32, weight: b.w.Font
     defer line.deinit();
     const x = if (center) r.x + @max(0, (r.w - line.width / c.scale) / 2) else r.x;
     const baseline = (r.y + r.h / 2) * c.scale + (line.ascent - line.descent) / 2;
-    try c.scene.pushClip(c.pixels(r), 0);
+    const need_clip = line.width > r.w * c.scale;
+    if (need_clip) try c.scene.pushClip(c.pixels(r), 0);
     try line.emit(c.scene, x * c.scale, baseline, ink);
-    try c.scene.popClip();
+    if (need_clip) try c.scene.popClip();
 }
 
 fn paintCardChrome(

@@ -95,6 +95,7 @@ pub const Prefs = struct {
     Settled: ?p.Map(bool) = null,
     SettledCollapsed: bool = true,
     ProjectsCollapsed: bool = false,
+    CollapsedProjects: ?p.Map(bool) = null,
     ReduceMotion: bool = false,
     AutoFoldSteps: bool = true,
     ReduceTransparency: bool = false,

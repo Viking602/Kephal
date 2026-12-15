@@ -106,6 +106,208 @@ pub const RectAnim = struct {
     was_active: bool = false,
     last_key: u64 = 0,
 };
+pub const SmoothScroll = struct {
+    target_y: f64 = 0,
+    velocity: f64 = 0,
+    motion: enum { idle, wheel, touch } = .idle,
+    touch_hold: f64 = 0,
+    last_now: f64 = 0,
+    last_scroll: f32 = 0,
+    seen: u64 = 0,
+    initialized: bool = false,
+
+    pub const touch_hold_duration: f64 = 0.12;
+    const wheel_omega: f64 = 26.0;
+    const wheel_kick: f64 = 0.45;
+
+    pub const Options = struct {
+        hit_rect: ?Rect = null,
+        keyboard_page: ?f32 = null,
+        keyboard_line: f32 = 40,
+        instant: bool = false,
+    };
+
+    pub const StepResult = struct {
+        active: bool = false,
+        changed: bool = false,
+        had_wheel: bool = false,
+        had_trackpad: bool = false,
+        snapped: f32 = 0,
+        scroll_px: i32 = 0,
+    };
+
+    pub fn reset(self: *SmoothScroll, val: f32) void {
+        self.target_y = val;
+        self.velocity = 0;
+        self.motion = .idle;
+        self.touch_hold = 0;
+        self.last_scroll = val;
+        self.initialized = true;
+    }
+
+    pub fn step(self: *SmoothScroll, c: *UiContext, id: u64, scroll: *f32, max_scroll_opt: ?f32) bool {
+        return self.stepOpts(c, id, scroll, max_scroll_opt, .{}).active;
+    }
+
+    pub fn stepOpts(self: *SmoothScroll, c: *UiContext, id: u64, scroll: *f32, max_scroll_opt: ?f32, options: Options) StepResult {
+        self.seen = c.serial;
+        const limit: f64 = if (max_scroll_opt) |m| @max(0, @as(f64, m)) else std.math.inf(f64);
+        const prev_scroll = scroll.*;
+        if (!self.initialized or @abs(scroll.* - self.last_scroll) > 0.01) {
+            self.target_y = @min(limit, @max(0, @as(f64, scroll.*)));
+            self.velocity = 0;
+            self.motion = .idle;
+            self.touch_hold = 0;
+            self.initialized = true;
+        } else {
+            self.target_y = @min(limit, @max(0, self.target_y));
+        }
+        const prev_now = self.last_now;
+        self.last_now = c.now;
+        const wall_dt: f64 = if (prev_now > 0 and c.now > prev_now) c.now - prev_now else c.dt;
+
+        var had_wheel = false;
+        var had_trackpad = false;
+        var trackpad_moved = false;
+        var cur: f64 = @min(limit, @max(0, @as(f64, scroll.*)));
+        for (c.events.items) |ev| {
+            switch (ev.input) {
+                .scroll => |sc| {
+                    const matched = if (options.hit_rect) |hr| hr.contains(sc.at) else ev.target == id;
+                    if (!matched) continue;
+                    if (!std.math.isFinite(sc.dy) or sc.dy == 0) continue;
+                    const dy: f64 = sc.dy;
+                    if (sc.source == .trackpad or c.scheduler.reduce_motion or options.instant) {
+                        const before = cur;
+                        cur = std.math.clamp(cur + dy, 0, limit);
+                        self.target_y = cur;
+                        if (sc.source == .trackpad) had_trackpad = true else had_wheel = true;
+                        if (!c.scheduler.reduce_motion) {
+                            const moved = cur - before;
+                            if (@abs(moved) > 0.001) {
+                                trackpad_moved = true;
+                                self.velocity = moved / @max(0.004, wall_dt);
+                                self.motion = .touch;
+                                self.touch_hold = touch_hold_duration;
+                            }
+                        } else {
+                            self.velocity = 0;
+                            self.motion = .idle;
+                            self.touch_hold = 0;
+                        }
+                    } else {
+                        had_wheel = true;
+                        const was_wheel = self.motion == .wheel;
+                        const base = if (was_wheel) self.target_y else cur;
+                        self.target_y = std.math.clamp(base + dy, 0, limit);
+                        const diff = self.target_y - cur;
+                        if (@abs(diff) < 0.01) {
+                            cur = self.target_y;
+                            self.velocity = 0;
+                            self.motion = .idle;
+                        } else {
+                            const max_v = wheel_omega * @abs(diff);
+                            const min_v = wheel_kick * max_v;
+                            const kept = if (was_wheel and diff * self.velocity > 0) @abs(self.velocity) else 0;
+                            const mag = std.math.clamp(@max(kept, min_v), 0, max_v);
+                            self.velocity = if (diff > 0) mag else -mag;
+                            self.motion = .wheel;
+                        }
+                    }
+                },
+                .end_trackpad => {
+                    if (ev.target == id or (options.hit_rect != null and self.motion == .touch)) {
+                        self.touch_hold = 0;
+                        if (self.motion == .touch) {
+                            self.motion = .idle;
+                            self.velocity = 0;
+                        }
+                    }
+                },
+                .key => |k| if (options.keyboard_page) |page| if (ev.target == id) {
+                    const next_opt: ?f64 = switch (k.code) {
+                        .down => cur + options.keyboard_line,
+                        .up => cur - options.keyboard_line,
+                        .page_down => cur + page,
+                        .page_up => cur - page,
+                        .home => 0,
+                        .end => if (std.math.isFinite(limit)) limit else null,
+                        else => null,
+                    };
+                    if (next_opt) |next| {
+                        cur = std.math.clamp(next, 0, limit);
+                        self.target_y = cur;
+                        self.velocity = 0;
+                        self.motion = .idle;
+                        self.touch_hold = 0;
+                    }
+                },
+                else => {},
+            }
+        }
+
+        if (c.scheduler.reduce_motion) {
+            if (self.motion == .wheel) cur = std.math.clamp(self.target_y, 0, limit);
+            self.motion = .idle;
+            self.velocity = 0;
+            self.touch_hold = 0;
+        } else if (!c.paused()) {
+            const step_dt: f64 = if (had_wheel and self.motion == .wheel and c.dt < 0.001)
+                0.5 / @as(f64, @floatFromInt(c.refreshRate()))
+            else
+                c.dt;
+            if (self.motion == .wheel and step_dt > 0) {
+                const dt = @min(step_dt, 0.1);
+                const x0 = cur - self.target_y;
+                const exp_val = @exp(-wheel_omega * dt);
+                const c1 = x0;
+                const c2 = self.velocity + wheel_omega * x0;
+                const next_x = (c1 + c2 * dt) * exp_val;
+                const next_v = (c2 - wheel_omega * (c1 + c2 * dt)) * exp_val;
+                if (@abs(next_x) < 0.15 and @abs(next_v) < 2.0) {
+                    cur = self.target_y;
+                    self.velocity = 0;
+                    self.motion = .idle;
+                } else {
+                    cur = std.math.clamp(self.target_y + next_x, 0, limit);
+                    self.velocity = next_v;
+                }
+            } else if (self.motion == .touch and step_dt > 0) {
+                self.touch_hold = @max(0, self.touch_hold - step_dt);
+                if (self.touch_hold <= 0) {
+                    self.motion = .idle;
+                    self.velocity = 0;
+                }
+            }
+        }
+
+        if (self.motion == .wheel) {
+            const vel = @abs(self.velocity);
+            const gap = @abs(self.target_y - cur);
+            const eff = @max(vel, gap * 10.0);
+            c.animateVelocity(if (had_wheel and eff >= 20) @max(eff, 950.0) else eff);
+        } else if (trackpad_moved or (self.motion == .touch and self.touch_hold > 0)) {
+            c.animateVelocity(@max(@abs(self.velocity), if (trackpad_moved) @as(f64, 950.0) else 240.0));
+        }
+
+        cur = std.math.clamp(cur, 0, limit);
+        scroll.* = @floatCast(cur);
+        self.last_scroll = scroll.*;
+        const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+        const scroll_px_f = @round(cur * scale_f64);
+        const scroll_px: i32 = @intFromFloat(scroll_px_f);
+        const snapped: f32 = @floatCast(scroll_px_f / scale_f64);
+        const active = self.motion == .wheel or (self.motion == .touch and self.touch_hold > 0);
+        return .{
+            .active = active,
+            .changed = @abs(scroll.* - prev_scroll) > 0.0001,
+            .had_wheel = had_wheel,
+            .had_trackpad = had_trackpad,
+            .snapped = snapped,
+            .scroll_px = scroll_px,
+        };
+    }
+};
 pub const Memory = struct {
     seen: u64,
     effort: ?*@import("effort_slider.zig").EffortSliderState = null,
@@ -149,6 +351,7 @@ pub const UiContext = struct {
     renderer: ?*draw.vk.Renderer,
     cache: draw.Cache,
     state: std.AutoHashMapUnmanaged(u64, Memory) = .empty,
+    smooth_scrolls: std.AutoHashMapUnmanaged(u64, SmoothScroll) = .empty,
     events: std.ArrayList(Routed) = .empty,
     wheels: std.ArrayList(?u64) = .empty,
     focus_stack: std.ArrayList(FocusScope) = .empty,
@@ -216,6 +419,7 @@ pub const UiContext = struct {
         var memories = c.state.valueIterator();
         while (memories.next()) |m| if (m.effort) |s| c.a.destroy(s);
         c.state.deinit(c.a);
+        c.smooth_scrolls.deinit(c.a);
         c.pointer_tracks.deinit(c.a);
         c.keep_selections.deinit(c.a);
         c.wheels.deinit(c.a);
@@ -300,6 +504,74 @@ pub const UiContext = struct {
         const slot = try c.state.getOrPut(c.a, id);
         slot.value_ptr.* = .{ .seen = c.serial };
         return slot.value_ptr;
+    }
+    /// Step a stateful smooth scroll controller stored in `UiContext` by widget `id`.
+    /// Drives critically-damped wheel springs, 1:1 trackpad following, and ProMotion VRR cadence,
+    /// parking cleanly to 0 Hz at rest or when hitting scroll limits.
+    pub fn smoothScroll(c: *UiContext, id: u64, scroll: *f32, max_scroll_opt: ?f32, options: SmoothScroll.Options) !SmoothScroll.StepResult {
+        const slot = try c.smooth_scrolls.getOrPut(c.a, id);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        return slot.value_ptr.stepOpts(c, id, scroll, max_scroll_opt, options);
+    }
+    /// Hold smooth ProMotion VRR cadence across discrete or zoom scroll streams
+    /// (e.g. terminal scrollback, DAG zoom, lightbox zoom) without spring lag,
+    /// parking immediately to 0 Hz on `.end_trackpad` or after `touch_hold_duration`.
+    pub fn holdScrollCadence(c: *UiContext, id: u64, moved: bool, had_trackpad: bool, ended: bool) !void {
+        const slot = try c.smooth_scrolls.getOrPut(c.a, id);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        const s = slot.value_ptr;
+        s.seen = c.serial;
+        if (ended or c.scheduler.reduce_motion) {
+            s.motion = .idle;
+            s.touch_hold = 0;
+            s.velocity = 0;
+            return;
+        }
+        if (moved) {
+            s.motion = .touch;
+            s.touch_hold = SmoothScroll.touch_hold_duration;
+            c.animateVelocity(if (had_trackpad) 950.0 else 480.0);
+        } else if (s.motion == .touch and s.touch_hold > 0) {
+            if (!c.paused() and c.dt > 0) {
+                s.touch_hold = @max(0, s.touch_hold - c.dt);
+            }
+            if (s.touch_hold > 0) {
+                c.animateVelocity(240.0);
+            } else {
+                s.motion = .idle;
+                s.velocity = 0;
+            }
+        }
+    }
+    /// Attach the single-texture ring-buffered GPU scroll cache (`Scene.scroll_blit`)
+    /// to an already painted item range `[first_item, end_item)` clipped to `clip_r`.
+    /// When `force_base` is true (e.g. Sidebar painted before Chat), takes ownership of `scroll_base`.
+    pub fn attachScrollBlit(c: *UiContext, first_item: usize, end_item: usize, clip_r: Rect, scroll_y_px: i32, content_key: u64, force_base: bool) void {
+        if (c.scene.scroll_blit != null or c.has_modal or end_item <= first_item) return;
+        if (force_base) {
+            c.scene.scroll_base = first_item;
+        } else {
+            if (c.scene.scroll_base == null) c.scene.scroll_base = first_item;
+            if (first_item < c.scene.scroll_base.?) return;
+        }
+        const vis = clip_r.intersect(c.layer.clip);
+        if (vis.isEmpty()) return;
+        const q = c.pixels(vis);
+        const sb_box = draw.Box{
+            .left = @intFromFloat(@floor(q[0])),
+            .top = @intFromFloat(@floor(q[1])),
+            .right = @intFromFloat(@ceil(q[0] + q[2])),
+            .bottom = @intFromFloat(@ceil(q[1] + q[3])),
+        };
+        if (sb_box.empty()) return;
+        c.scene.scroll_blit = .{
+            .first = first_item,
+            .end = end_item,
+            .rect = sb_box,
+            .scroll_y_px = scroll_y_px,
+            .content_key = content_key,
+            .clip = c.scene.active_clip,
+        };
     }
     /// Report an editable target even while the caret is in the off phase of a blink.
     pub fn setImeCaret(c: *UiContext, id: u64, q: draw.Rect, options: struct { password: bool = false, multiline: bool = false, read_only: bool = false }) void {
@@ -390,13 +662,17 @@ pub const UiContext = struct {
     }
     /// Animated scalar tween (snaps under reduce_motion or instant_transition).
     pub fn tween(c: *UiContext, id: u64, target: f64, duration_s: f64, easing: core.motion.Easing) !f32 {
-        return c.tweenOpts(id, target, duration_s, easing, false);
+        return c.tweenOpts(id, target, duration_s, easing, false, false);
+    }
+    /// Interactive scalar tween running at full display cadence (e.g. click-driven disclosures).
+    pub fn tweenInteractive(c: *UiContext, id: u64, target: f64, duration_s: f64, easing: core.motion.Easing) !f32 {
+        return c.tweenOpts(id, target, duration_s, easing, false, true);
     }
     /// Non-motion opacity/color fade that remains gently animated even under reduce_motion.
     pub fn tweenFade(c: *UiContext, id: u64, target: f64, duration_s: f64, easing: core.motion.Easing) !f32 {
-        return c.tweenOpts(id, target, duration_s, easing, true);
+        return c.tweenOpts(id, target, duration_s, easing, true, false);
     }
-    fn tweenOpts(c: *UiContext, id: u64, target: f64, duration_s: f64, easing: core.motion.Easing, allow_reduce_motion: bool) !f32 {
+    fn tweenOpts(c: *UiContext, id: u64, target: f64, duration_s: f64, easing: core.motion.Easing, allow_reduce_motion: bool, interactive: bool) !f32 {
         const m = try c.memory(id);
         if (m.tween == null) {
             m.tween = core.motion.Tween.init(target, target, 0, easing);
@@ -420,7 +696,9 @@ pub const UiContext = struct {
         } else if (can_step) {
             _ = tw.step(c.dt);
         }
-        if (tw.active) c.animateAmbient();
+        if (tw.active) {
+            if (interactive) c.animate() else c.animateAmbient();
+        }
         return @floatCast(tw.value);
     }
     /// Asymmetric elastic active pill (MyGo `attachElasticPillReactive`: 180ms lead, 16ms+274ms trail, cross-squeeze).
@@ -975,6 +1253,10 @@ pub const UiContext = struct {
             if (entry.value_ptr.effort) |s| c.a.destroy(s);
             _ = c.state.remove(entry.key_ptr.*);
         };
+        var siter = c.smooth_scrolls.iterator();
+        while (siter.next()) |entry| if (entry.value_ptr.seen != c.serial) {
+            _ = c.smooth_scrolls.remove(entry.key_ptr.*);
+        };
         if (c.ime_target) |t| {
             if (c.layout.focused != t.id) c.ime_target = null;
         }
@@ -1006,7 +1288,7 @@ pub const UiContext = struct {
         // Keep inline links and other interactive regions above the text.
         var at = c.layer.regions.items.len;
         for (c.layer.regions.items, 0..) |r, i| {
-            if (r.hit.cursor != .default and !c.selection.indices.contains(r.hit.id) and !r.hit.rect.intersect(bounds).isEmpty()) {
+            if (r.hit.cursor != .default and !r.hit.rect.intersect(bounds).isEmpty() and !c.selection.indices.contains(r.hit.id)) {
                 at = i;
                 break;
             }

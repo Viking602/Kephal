@@ -121,6 +121,22 @@ fn runtimeId(name: Str) !Str {
     const id = p.canonicalRuntimeId(name);
     return if (id.len != 0) id else error.UnknownRuntime;
 }
+fn setProjectCollapsed(d: *D, project_id: Str, collapsed: bool) !void {
+    if (project_id.len == 0) return;
+    const a = d.prefs.arena.allocator();
+    if (d.prefs.value.CollapsedProjects == null) d.prefs.value.CollapsedProjects = .{};
+    const map = &d.prefs.value.CollapsedProjects.?.map;
+    const was = map.get(project_id) orelse false;
+    if (was == collapsed) return;
+    if (collapsed) {
+        try map.put(a, try a.dupe(u8, project_id), true);
+    } else {
+        _ = map.swapRemove(project_id);
+        if (map.count() == 0) d.prefs.value.CollapsedProjects = null;
+    }
+    try d.work.side.setProjectCollapsed(d.a, project_id, collapsed);
+    d.changed();
+}
 fn favorite(d: *D, m: wb.Model, enabled: ?bool) !void {
     const a = d.prefs.arena.allocator();
     if (d.prefs.value.FavoriteModels == null) d.prefs.value.FavoriteModels = .{};
@@ -303,7 +319,7 @@ fn openChatLink(d: *D, url: Str, mode: enum { normal, external, reveal }) !void 
 pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
     switch (action) {
         .nav_back, .nav_forward => return,
-        .request_mermaid_bitmap, .set_favorite_model, .restart_daemon, .pick_attachments, .pick_queue_edit_attachments, .copy_text => {},
+        .request_mermaid_bitmap, .set_favorite_model, .toggle_project_collapsed, .restart_daemon, .pick_attachments, .pick_queue_edit_attachments, .copy_text => {},
         .rename_thread, .archive_thread, .delete_thread, .unarchive_thread, .generate_thread_title, .cancel_run => {},
         .decide_approval, .answer_ask_user, .answer_async_ask, .refresh_quotas, .checkout_branch, .create_branch => {},
         .set_permission_mode, .set_service_tier, .set_orchestrator, .save_draft, .edit_queued_run, .promote_queued_run, .reorder_queued_runs => {},
@@ -313,6 +329,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
     const pref = &d.prefs.value;
     switch (action) {
         .select_project => |id| try projectSelect(d, id),
+        .toggle_project_collapsed => |v| try setProjectCollapsed(d, v.project_id, v.collapsed),
         .select_thread => |v| {
             try d.switchMode(.chat);
             try d.select(v.project, v.thread);
@@ -603,7 +620,10 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 if (d.store.snapshot) |snap| {
                     for (snap.value.Runs orelse &.{}) |run| {
                         if ((v.run_id.len > 0 and same(run.ID, v.run_id)) or (v.run_id.len == 0 and same(run.ThreadID, tid))) {
-                            if (run.Input.len > 0) original = run.Input;
+                            if (run.Input.len > 0) {
+                                original = run.Input;
+                                break;
+                            }
                         }
                     }
                 }

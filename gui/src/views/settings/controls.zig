@@ -568,32 +568,19 @@ pub const Pane = struct {
         const thumb = @min(track, @max(28, track * view.h / @max(1, scroll.height)));
         const travel = @max(1, track - thumb);
         for (c.events.items) |e| {
-            if (e.target == key) switch (e.input) {
-                .scroll => |v| scroll.offset += v.dy,
-                .key => |k| switch (k.code) {
-                    .down => scroll.offset += 40,
-                    .up => scroll.offset -= 40,
-                    .page_down => scroll.offset += view.h,
-                    .page_up => scroll.offset -= view.h,
-                    .home => scroll.offset = 0,
-                    .end => scroll.offset = max_y,
-                    else => {},
-                },
-                else => {},
-            };
             if (e.target == thumb_id and max_y > 0) switch (e.input) {
                 .down => |p| {
                     const relative = p.y - view.y - 4 - travel * scroll.offset / max_y;
                     scroll.grab = if (relative >= 0 and relative < thumb) relative else thumb / 2;
-                    scroll.offset = (p.y - view.y - 4 - scroll.grab) / travel * max_y;
+                    scroll.offset = std.math.clamp((p.y - view.y - 4 - scroll.grab) / travel * max_y, 0, max_y);
                 },
                 .move => |p| if (e.dragging) {
-                    scroll.offset = (p.y - view.y - 4 - scroll.grab) / travel * max_y;
+                    scroll.offset = std.math.clamp((p.y - view.y - 4 - scroll.grab) / travel * max_y, 0, max_y);
                 },
                 else => {},
             };
         }
-        scroll.offset = std.math.clamp(scroll.offset, 0, max_y);
+        const sres = try c.smoothScroll(key, &scroll.offset, max_y, .{ .keyboard_page = view.h, .keyboard_line = 40 });
         try c.scene.pushClip(c.pixels(view), 0);
         c.layer.wheel = key;
         c.layer.clip = old_clip.intersect(view);
@@ -605,7 +592,7 @@ pub const Pane = struct {
         try c.region(key, view, true, .default);
         const bw = @min(width, @max(0, view.w - 16));
         const body = rect(view.x + (view.w - bw) / 2, view.y, bw, view.h);
-        return .{ .f = f, .view = view, .body = body, .key = key, .scroll = scroll, .start = view.y - scroll.offset, .y = view.y - scroll.offset, .old_wheel = old_wheel, .old_clip = old_clip };
+        return .{ .f = f, .view = view, .body = body, .key = key, .scroll = scroll, .start = view.y - sres.snapped, .y = view.y - sres.snapped, .old_wheel = old_wheel, .old_clip = old_clip };
     }
     pub fn restore(p: *Pane) void {
         p.f.c.layer.wheel = p.old_wheel;

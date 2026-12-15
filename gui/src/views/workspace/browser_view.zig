@@ -887,17 +887,15 @@ fn library(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
         c.layer.wheel = old_wheel;
     }
     try c.region(owner, body, false, .default);
-    for (c.events.items) |e| if (e.target == owner and e.input == .scroll) {
-        s.library_offset += e.input.scroll.dy;
-    };
     const height: f32 = 42;
-    s.library_offset = std.math.clamp(s.library_offset, 0, @max(0, num(count) * height - body.h));
-    const first: usize = @intFromFloat(@floor(s.library_offset / height));
-    const last: usize = @min(count, @as(usize, @intFromFloat(@ceil((s.library_offset + body.h) / height))));
+    const lres = try c.smoothScroll(owner, &s.library_offset, @max(0, num(count) * height - body.h), .{});
+    const snapped = lres.snapped;
+    const first: usize = @intFromFloat(@floor(snapped / height));
+    const last: usize = @min(count, @as(usize, @intFromFloat(@ceil((snapped + body.h) / height))));
     try c.scene.pushClip(c.pixels(body), 0);
     defer c.scene.popClip() catch unreachable;
     for (first..last) |i| {
-        const tile = rect(body.x, body.y + num(i) * height - s.library_offset, body.w, height - 2);
+        const tile = rect(body.x, body.y + num(i) * height - snapped, body.w, height - 2);
         const title, const meta, const url = switch (group) {
             .bookmarks => .{ s.bookmarks[i].title, s.bookmarks[i].url, s.bookmarks[i].url },
             .history => .{ s.history[i].title, s.history[i].url, s.history[i].url },

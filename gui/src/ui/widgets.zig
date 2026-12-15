@@ -42,6 +42,7 @@ pub const EffortSliderResult = effort_api.EffortSliderResult;
 pub const EffortControlOptions = effort_api.EffortControlOptions;
 const draw = @import("scene.zig");
 pub const UiContext = ctx.UiContext;
+pub const SmoothScroll = ctx.SmoothScroll;
 pub const View = ctx.View;
 pub const viewFn = ctx.viewFn;
 pub const Rect = ctx.Rect;

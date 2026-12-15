@@ -54,6 +54,126 @@ pub fn isImagePath(path: []const u8) bool {
     return false;
 }
 
+pub const SmoothScroll = ui.widgets.SmoothScroll;
+
+const DigitFont = struct {
+    sig: u64 = 0,
+    ascent: f32 = 0,
+    line_height: f32 = 0,
+    digits: [10]ui.text.Glyph = undefined,
+    space_adv: f32 = 0,
+    plus: ui.text.Glyph = undefined,
+    minus: ui.text.Glyph = undefined,
+
+    fn ensure(self: *DigitFont, c: *C, px_dip: f32, mono: bool) !void {
+        const px_q: i32 = @intFromFloat(@round(px_dip * c.scale * 16));
+        const keys = c.text.fontKeys();
+        const sig_data = extern struct { px_q: i32, mono: u32, k0: u16, k1: u16 }{
+            .px_q = px_q,
+            .mono = @intFromBool(mono),
+            .k0 = keys[0],
+            .k1 = keys[1],
+        };
+        const sig = std.hash.Wyhash.hash(0x64676674, std.mem.asBytes(&sig_data));
+        if (self.sig == sig) return;
+        const spec: ui.text.FontSpec = .{ .px = px_dip * c.scale, .mono = mono };
+        var sample = try c.text.shapeSingleLine("0", spec);
+        defer sample.deinit();
+        self.ascent = sample.ascent;
+        self.line_height = sample.line_height;
+        for (0..10) |d| {
+            self.digits[d] = try c.text.glyph(@as(u21, '0') + @as(u21, @intCast(d)), spec);
+        }
+        self.space_adv = (try c.text.glyph(' ', spec)).advance;
+        self.plus = try c.text.glyph('+', spec);
+        self.minus = try c.text.glyph(0x2212, spec);
+        self.sig = sig;
+    }
+
+    fn emitAscii(self: *DigitFont, c: *C, r: Rect, text: []const u8, px_dip: f32, mono: bool, align_x: enum { left, center, right }, color: Color) !void {
+        if (text.len == 0 or r.isEmpty()) return;
+        try self.ensure(c, px_dip, mono);
+        var total_w: f32 = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const b = text[i];
+            if (b >= '0' and b <= '9') {
+                total_w += self.digits[b - '0'].advance;
+                i += 1;
+            } else if (b == ' ') {
+                total_w += self.space_adv;
+                i += 1;
+            } else if (b == '+') {
+                total_w += self.plus.advance;
+                i += 1;
+            } else if (i + 3 <= text.len and std.mem.eql(u8, text[i .. i + 3], "−")) {
+                total_w += self.minus.advance;
+                i += 3;
+            } else {
+                // Unexpected character: fall back cleanly to shaped label.
+                return c.labelStyled(r, text, .{ .px = px_dip, .mono = mono, .align_x = switch (align_x) { .left => .left, .center => .center, .right => .right }, .color = color });
+            }
+        }
+        const q = c.pixels(r);
+        const slack = q[2] - total_w;
+        const off: f32 = switch (align_x) {
+            .left => 0,
+            .center => slack * 0.5,
+            .right => slack,
+        };
+        var pen_x = @round(q[0] + off);
+        const baseline = @round(q[1] + (q[3] - self.line_height) * 0.5 + self.ascent);
+        i = 0;
+        while (i < text.len) {
+            const b = text[i];
+            var g: ?ui.text.Glyph = null;
+            if (b >= '0' and b <= '9') {
+                g = self.digits[b - '0'];
+                i += 1;
+            } else if (b == ' ') {
+                pen_x += self.space_adv;
+                i += 1;
+            } else if (b == '+') {
+                g = self.plus;
+                i += 1;
+            } else {
+                g = self.minus;
+                i += 3;
+            }
+            if (g) |gl| {
+                const gr = gl.rect;
+                if (gr[2] > 0 and gr[3] > 0) {
+                    try c.scene.glyph(
+                        .{ @round(pen_x + gl.bearing[0]), @round(baseline - gl.bearing[1]), n(gr[2]) * gl.scale, n(gr[3]) * gl.scale },
+                        .{ n(gr[0]), n(gr[1]), n(gr[0] + gr[2]), n(gr[1] + gr[3]) },
+                        color,
+                        gl.is_color,
+                    );
+                }
+                pen_x += gl.advance;
+            }
+        }
+    }
+};
+
+const CachedCodeLine = struct {
+    sig: u64,
+    line: ui.text.ShapedLine,
+    touched: u64,
+};
+
+const CachedDiffLine = struct {
+    sig: u64,
+    line: ui.text.ShapedLine,
+    word_boxes: []const [2]f32 = &.{},
+    touched: u64,
+
+    fn deinit(self: *CachedDiffLine, a: Allocator) void {
+        self.line.deinit();
+        if (self.word_boxes.len > 0) a.free(self.word_boxes);
+    }
+};
+
 pub const DiffView = struct {
     allocator: Allocator,
     raw: []const u8 = "",
@@ -63,13 +183,25 @@ pub const DiffView = struct {
     syntax: []const RowSyntax = &.{},
     counts: []const Delta = &.{},
     scroll: f32 = 0,
+    scroll_anim: SmoothScroll = .{},
+    painted_scroll: ?f32 = null,
+    line_cache: std.AutoHashMapUnmanaged(u64, CachedDiffLine) = .empty,
+    num_digits: DigitFont = .{},
+    sign_digits: DigitFont = .{},
     const RowSyntax = struct { before: []const rich.syntax.Token = &.{}, after: []const rich.syntax.Token = &.{} };
     const Delta = struct { added: usize = 0, removed: usize = 0 };
 
     pub fn init(a: Allocator) DiffView {
         return .{ .allocator = a };
     }
+    fn clearLineCache(self: *DiffView) void {
+        var it = self.line_cache.valueIterator();
+        while (it.next()) |v| v.deinit(self.allocator);
+        self.line_cache.clearRetainingCapacity();
+    }
     pub fn deinit(self: *DiffView) void {
+        self.clearLineCache();
+        self.line_cache.deinit(self.allocator);
         if (self.patch) |*patch| patch.deinit();
         self.allocator.free(self.raw);
         self.allocator.free(self.counts);
@@ -172,13 +304,28 @@ pub const State = struct {
     language: rich.syntax.Language = .plain,
     // Entry i is the lexer state immediately after line i.
     states: std.ArrayList(rich.syntax.LineState) = .empty,
+    editor_version: u64 = 1,
+    code_lines: std.AutoHashMapUnmanaged(usize, CachedCodeLine) = .empty,
+    gutter_digits: DigitFont = .{},
     tree_scroll: f32 = 0,
+    tree_scroll_anim: SmoothScroll = .{},
+    painted_tree_scroll: ?f32 = null,
+    tree_cache_sig: u64 = 0,
+    tree_visible: std.ArrayList(usize) = .empty,
+    tree_has_children: std.ArrayList(bool) = .empty,
+    tree_selected_row: ?usize = null,
+    collapsed_version: u64 = 0,
+    loaded_dirs_version: u64 = 0,
+    code_scroll_anim: SmoothScroll = .{},
+    painted_code_scroll: ?f32 = null,
     horizontal: f32 = 0,
     diff: DiffView,
     selected_change: usize = 0,
     file_list_visible: bool = false,
     change_detail: ?bool = null,
     changes_scroll: f32 = 0,
+    changes_scroll_anim: SmoothScroll = .{},
+    painted_changes_scroll: ?f32 = null,
     refreshing: bool = false,
     refresh_changes: ?*const fn (?*anyopaque) void = null,
     diagrams: md_preview.DiagramPainter = .{},
@@ -189,6 +336,8 @@ pub const State = struct {
     markdown_preview: bool = false,
     md_cache: md_preview.Cache,
     md_scroll: f32 = 0,
+    md_scroll_anim: SmoothScroll = .{},
+    painted_md_scroll: ?f32 = null,
     md_content_h: f32 = 0,
     md_content_w: f32 = 0,
     pending_open_path: ?[]u8 = null,
@@ -222,10 +371,19 @@ pub const State = struct {
         self.clearPendingOpen();
         self.pending_open_path = copy;
     }
+    fn clearCodeLineCache(self: *State) void {
+        var it = self.code_lines.valueIterator();
+        while (it.next()) |v| v.line.deinit();
+        self.code_lines.clearRetainingCapacity();
+    }
     pub fn deinit(self: *State) void {
         const a = self.allocator;
         self.dropImageTexture();
         self.clearPendingOpen();
+        self.clearCodeLineCache();
+        self.code_lines.deinit(a);
+        self.tree_visible.deinit(a);
+        self.tree_has_children.deinit(a);
         self.md_cache.deinit();
         if (self.image_owned.len > 0) a.free(self.image_owned);
         var keys = self.collapsed.keyIterator();
@@ -273,10 +431,17 @@ pub const State = struct {
         self.language = rich.syntax.normalizeLanguage(name);
         self.markdown_preview = !file.Binary and isMarkdownPath(name);
         self.md_scroll = 0;
+        self.md_scroll_anim.reset(0);
+        self.painted_md_scroll = null;
         self.md_content_h = 0;
         self.md_content_w = 0;
+        self.code_scroll_anim.reset(0);
+        self.painted_code_scroll = null;
         self.horizontal = 0;
         self.states.clearRetainingCapacity();
+        self.clearCodeLineCache();
+        self.editor_version +%= 1;
+        self.tree_cache_sig = 0;
     }
     pub fn revealLines(self: *State, first: usize, last: usize) void {
         if (first == 0 or self.binary) return;
@@ -318,6 +483,7 @@ pub const State = struct {
         return false;
     }
     fn toggleFolder(self: *State, path: []const u8) !bool {
+        self.collapsed_version +%= 1;
         if (self.collapsed.fetchRemove(path)) |old| {
             self.allocator.free(old.key);
             return true; // now expanded
@@ -327,6 +493,54 @@ pub const State = struct {
             try self.collapsed.put(self.allocator, key, {});
             return false; // now collapsed
         }
+    }
+    fn ensureTreeCache(self: *State, a: Allocator) !void {
+        const filter_text = std.mem.trim(u8, self.filter.text(), " \t");
+        var h = std.hash.Wyhash.init(0x74726565);
+        const ptr_val: usize = @intFromPtr(self.nodes.ptr);
+        const len_val: usize = self.nodes.len;
+        h.update(std.mem.asBytes(&ptr_val));
+        h.update(std.mem.asBytes(&len_val));
+        if (len_val > 0) {
+            h.update(self.nodes[0].Path);
+            h.update(self.nodes[len_val - 1].Path);
+        }
+        h.update(filter_text);
+        h.update(std.mem.asBytes(&self.collapsed_version));
+        h.update(std.mem.asBytes(&self.loaded_dirs_version));
+        h.update(self.path);
+        const sig = h.final();
+        if (self.tree_cache_sig == sig and self.tree_has_children.items.len == self.nodes.len) return;
+
+        self.tree_visible.clearRetainingCapacity();
+        try self.tree_has_children.resize(self.allocator, self.nodes.len);
+        @memset(self.tree_has_children.items, false);
+        self.tree_selected_row = null;
+
+        // Build parent-dir set in one O(N) pass so folder expand indicators never scan O(N^2).
+        var parents: std.StringHashMapUnmanaged(void) = .empty;
+        for (self.nodes) |node| {
+            var pos = node.Path.len;
+            while (pos > 0) {
+                pos -= 1;
+                if (node.Path[pos] == '/' or node.Path[pos] == '\\') {
+                    try parents.put(a, node.Path[0..pos], {});
+                    break;
+                }
+            }
+        }
+        for (self.nodes, 0..) |node, idx| {
+            if (node.Directory) {
+                self.tree_has_children.items[idx] = parents.contains(node.Path);
+            }
+            if (self.visible(node.Path)) {
+                if (self.path.len > 0 and std.mem.eql(u8, node.Path, self.path)) {
+                    self.tree_selected_row = self.tree_visible.items.len;
+                }
+                try self.tree_visible.append(self.allocator, idx);
+            }
+        }
+        self.tree_cache_sig = sig;
     }
     fn visible(self: *const State, path: []const u8) bool {
         const query = std.mem.trim(u8, self.filter.text(), " \t");
@@ -373,19 +587,126 @@ const Scope = struct {
         c.scene.popClip() catch unreachable;
     }
 };
-const Window = struct { first: usize, last: usize, offset: f32 };
-fn visibleRows(c: *C, r: Rect, id: u64, count: usize, height: f32, scroll: *f32) Window {
+const Window = struct {
+    first: usize,
+    last: usize,
+    offset: f32,
+    scroll_px: i32 = 0,
+    snapped: f32 = 0,
+    active: bool = false,
+};
+fn visibleRowsSmooth(c: *C, r: Rect, id: u64, count: usize, height: f32, scroll: *f32, anim: *SmoothScroll) Window {
     if (height <= 0 or !std.math.isFinite(height)) return .{ .first = 0, .last = 0, .offset = 0 };
-    for (c.events.items) |event| if (event.target == id and event.input == .scroll) {
-        scroll.* += event.input.scroll.dy;
+    const max_s = @max(@as(f32, 0), n(count) * height - @max(0, r.h));
+    const active = anim.step(c, id, scroll, max_s);
+    const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+    const scroll_px_f = @round(@as(f64, scroll.*) * scale_f64);
+    const snapped: f32 = @floatCast(scroll_px_f / scale_f64);
+    const first: usize = @min(count, @as(usize, @intFromFloat(@max(0, @floor(snapped / height)))));
+    const last: usize = @min(count, @as(usize, @intFromFloat(@max(0, @ceil((snapped + @max(0, r.h)) / height)))));
+    return .{
+        .first = first,
+        .last = last,
+        .offset = n(first) * height - snapped,
+        .scroll_px = @intFromFloat(scroll_px_f),
+        .snapped = snapped,
+        .active = active,
     };
-    scroll.* = std.math.clamp(scroll.*, 0, @max(0, n(count) * height - @max(0, r.h)));
-    const first: usize = @min(count, @as(usize, @intFromFloat(@max(0, @floor(scroll.* / height)))));
-    const last: usize = @min(count, @as(usize, @intFromFloat(@max(0, @ceil((scroll.* + @max(0, r.h)) / height)))));
-    return .{ .first = first, .last = last, .offset = n(first) * height - scroll.* };
 }
 
-fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
+fn attachWorkspaceScrollBlit(c: *C, first_item: usize, end_item: usize, clip_r: Rect, scroll_y_px: i32, content_key: u64) void {
+    c.attachScrollBlit(first_item, end_item, clip_r, scroll_y_px, content_key, false);
+}
+
+fn expandTabsCols(a: Allocator, bytes: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, bytes, '\t') == null) return bytes;
+    var out: std.ArrayList(u8) = .empty;
+    var col: usize = 0;
+    for (bytes) |ch| {
+        if (ch == '\t') {
+            const spaces = 4 - (col % 4);
+            try out.appendNTimes(a, ' ', spaces);
+            col += spaces;
+        } else {
+            try out.append(a, ch);
+            col += 1;
+        }
+    }
+    return out.items;
+}
+
+fn buildSyntaxSpans(a: Allocator, c: *C, bytes: []const u8, tokens: []const rich.syntax.Token, spec: ui.text.FontSpec) ![]const ui.text.InlineSpan {
+    const p = c.palette;
+    var spans: std.ArrayList(ui.text.InlineSpan) = .empty;
+    var cursor: usize = 0;
+    for (tokens) |tok| {
+        if (tok.start > cursor) {
+            const seg = try expandTabsCols(a, bytes[cursor..tok.start]);
+            if (seg.len > 0) try spans.append(a, .{ .text = seg, .spec = spec, .color = p.text });
+        }
+        const end = @min(bytes.len, tok.start + tok.len);
+        if (end > tok.start) {
+            const seg = try expandTabsCols(a, bytes[tok.start..end]);
+            if (seg.len > 0) {
+                const col = syntaxInk(p, tok.kind);
+                if (spans.items.len > 0 and spans.items[spans.items.len - 1].color != null and std.meta.eql(spans.items[spans.items.len - 1].color.?, col) and @intFromPtr(spans.items[spans.items.len - 1].text.ptr) + spans.items[spans.items.len - 1].text.len == @intFromPtr(seg.ptr)) {
+                    spans.items[spans.items.len - 1].text.len += seg.len;
+                } else {
+                    try spans.append(a, .{ .text = seg, .spec = spec, .color = col });
+                }
+            }
+        }
+        cursor = end;
+    }
+    if (cursor < bytes.len) {
+        const seg = try expandTabsCols(a, bytes[cursor..]);
+        if (seg.len > 0) try spans.append(a, .{ .text = seg, .spec = spec, .color = p.text });
+    }
+    return spans.items;
+}
+
+fn getCachedCodeLine(
+    c: *C,
+    a: Allocator,
+    cache: anytype,
+    key: anytype,
+    sig: u64,
+    bytes: []const u8,
+    tokens: []const rich.syntax.Token,
+    spec: ui.text.FontSpec,
+) !ui.text.ShapedLine {
+    if (cache.getPtr(key)) |existing| {
+        if (existing.sig == sig) {
+            existing.touched = c.serial;
+            return existing.line;
+        }
+    }
+    const max_lines: usize = 256;
+    while (cache.count() >= max_lines and !cache.contains(key)) {
+        var oldest_k: ?@TypeOf(key) = null;
+        var oldest_t: u64 = std.math.maxInt(u64);
+        var it = cache.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_t) {
+                oldest_t = kv.value_ptr.touched;
+                oldest_k = kv.key_ptr.*;
+            }
+        }
+        const victim = oldest_k orelse break;
+        if (cache.fetchRemove(victim)) |gone| {
+            var old = gone.value;
+            old.line.deinit();
+        }
+    }
+    const spans = try buildSyntaxSpans(c.temp(), c, bytes, tokens, spec);
+    const shaped = if (spans.len > 0) try c.text.shapeInline(spans) else try c.text.shapeSingleLine("", spec);
+    const slot = try cache.getOrPut(a, key);
+    if (slot.found_existing) slot.value_ptr.line.deinit();
+    slot.value_ptr.* = .{ .sig = sig, .line = shaped, .touched = c.serial };
+    return shaped;
+}
+
+fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
     const p = c.palette;
     const inset = r.inset(.all(6));
     const filter_rect = rect(inset.x, inset.y, inset.w, 28);
@@ -405,42 +726,67 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
         if (ch.clicked) {
             try s.filter.setText("");
             s.tree_scroll = 0;
+            s.tree_scroll_anim.reset(0);
             c.requestFrame();
         }
     }
-    if (result.changed) s.tree_scroll = 0;
+    if (result.changed) {
+        s.tree_scroll = 0;
+        s.tree_scroll_anim.reset(0);
+    }
     const list = rect(r.x, filter_rect.bottom() + 5, r.w, r.bottom() - filter_rect.bottom() - 5);
     if (list.isEmpty()) return;
     const scope = try Scope.begin(c, list, ids.tree);
     defer scope.end(c);
     try c.region(ids.tree, list, false, .default);
-    var nodes: std.ArrayList(usize) = .empty;
-    for (s.nodes, 0..) |node, idx| if (s.visible(node.Path)) {
-        try nodes.append(c.temp(), idx);
-    };
-    if (nodes.items.len == 0) {
+    try s.ensureTreeCache(c.temp());
+    const nodes = s.tree_visible.items;
+    if (nodes.len == 0) {
         try c.label(list, if (s.filter.text().len == 0) tr(s.ui_language, "No files", "暂无文件") else tr(s.ui_language, "No matching files", "没有匹配的文件"), 12, p.text_subtle, true);
         return;
     }
     const row_pitch: f32 = 30;
-    const range = visibleRows(c, list, ids.tree, nodes.items.len, row_pitch, &s.tree_scroll);
+    const range = visibleRowsSmooth(c, list, ids.tree, nodes.len, row_pitch, &s.tree_scroll, &s.tree_scroll_anim);
+    const scroll_changed = s.painted_tree_scroll != null and s.painted_tree_scroll.? != range.snapped;
+    s.painted_tree_scroll = range.snapped;
+    const suppress_hover = range.active and c.pressed == null;
     const tree_first = c.scene.items.items.len;
-    for (nodes.items[range.first..range.last], 0..) |index, i| {
+    const vis_slice = nodes[range.first..range.last];
+
+    const IconTask = struct {
+        path: []const u8,
+        dir: bool,
+        opened: bool,
+        mark: Rect,
+    };
+    const icon_tasks = try c.temp().alloc(IconTask, vis_slice.len);
+    var icon_count: usize = 0;
+    var row_hovered: u64 = 0;
+    var row_focused: u64 = 0;
+
+    // Pass 1: hit regions, hover fills, folder chevrons, and filename labels (batched in mask atlas).
+    for (vis_slice, 0..) |index, i| {
         const node = s.nodes[index];
         const item = rect(list.x + 4, list.y + range.offset + n(i) * row_pitch, list.w - 8, row_pitch - 1);
         const row_id = std.hash.Wyhash.hash(ids.tree, node.Path);
         const cp_id = w.childId(row_id, 77);
         const hit = try c.control(row_id, item, true);
         const selected = std.mem.eql(u8, node.Path, s.path);
-        const row_hot = hit.hovered or c.hovered == cp_id;
+        const row_hot = !suppress_hover and (hit.hovered or c.hovered == cp_id);
+        if (row_hot) row_hovered = row_id;
+        if (hit.focused) row_focused = row_id;
         if (!selected and row_hot) try c.box(item, 7, ui.glass.glassHoverBg(p));
         if (hit.clicked) {
             if (node.Directory) {
-                if (!s.hasLoadedChildren(node.Path) and !s.loaded_dirs.contains(node.Path)) {
-                    if (s.collapsed.fetchRemove(node.Path)) |old| s.allocator.free(old.key);
+                if (!s.tree_has_children.items[index] and !s.loaded_dirs.contains(node.Path)) {
+                    if (s.collapsed.fetchRemove(node.Path)) |old| {
+                        s.allocator.free(old.key);
+                        s.collapsed_version +%= 1;
+                    }
                     const kdup = try s.allocator.dupe(u8, node.Path);
                     errdefer s.allocator.free(kdup);
                     try s.loaded_dirs.put(s.allocator, kdup, {});
+                    s.loaded_dirs_version +%= 1;
                     sink.emit(.{ .open_dir = node.Path });
                 } else {
                     _ = try s.toggleFolder(node.Path);
@@ -460,12 +806,10 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
         }
         const depth = std.mem.countScalar(u8, node.Path, '/') + std.mem.countScalar(u8, node.Path, '\\');
         const x = item.x + @min(item.w * 0.5, 4 + 12 * n(depth));
-        const opened = !s.collapsed.contains(node.Path) and (s.hasLoadedChildren(node.Path) or s.loaded_dirs.contains(node.Path));
+        const opened = node.Directory and !s.collapsed.contains(node.Path) and (s.tree_has_children.items[index] or s.loaded_dirs.contains(node.Path));
         if (node.Directory) try c.icon(if (opened) .chevron_down else .chevron_right, rect(x, item.y + 8.5, 12, 12), p.icon_muted);
-        const mark = rect(x + 14, item.y + 7, 15, 15);
-        if (node.Directory) {
-            try c.icons.drawFileIcon(c.scene, if (opened) .file_folder_open else .file_folder, mark, &c.palette, c.scale);
-        } else try c.fileIcon(node.Path, mark);
+        icon_tasks[icon_count] = .{ .path = node.Path, .dir = node.Directory, .opened = opened, .mark = rect(x + 14, item.y + 7, 15, 15) };
+        icon_count += 1;
         const trail_w: f32 = if (row_hot) 26 else 4;
         try c.labelStyled(rect(x + 34, item.y, @max(0, item.right() - x - 34 - trail_w), item.h), if (node.Name.len > 0) node.Name else basename(node.Path), .{ .px = 12.5, .weight = if (node.Directory) w.numericWeight(520) else w.numericWeight(440), .color = p.text, .ellipsis = true });
         if (row_hot) {
@@ -476,21 +820,39 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink) !void {
             }
         }
     }
-    if (s.path.len > 0) {
-        for (nodes.items, 0..) |node_idx, row_i| {
-            if (std.mem.eql(u8, s.nodes[node_idx].Path, s.path)) {
-                var pill = try c.elasticPillFor(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), rect(4, n(row_i) * row_pitch, list.w - 8, row_pitch - 1), false, 0.06, c.focus_visible);
-                pill.x += list.x;
-                pill.y += list.y - s.tree_scroll;
-                if (!pill.intersect(list).isEmpty()) {
-                    const before_pill = c.scene.items.items.len;
-                    try ui.glass.paintLiquidActivePill(c, pill, 7, 1);
-                    const slice = c.scene.items.items[tree_first..];
-                    std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - tree_first);
-                }
-                break;
-            }
+    // Pass 2: file & folder color icons batched together (prevents alternating mask/color draw splits).
+    for (icon_tasks[0..icon_count]) |task| {
+        if (task.dir) {
+            try c.icons.drawFileIcon(c.scene, if (task.opened) .file_folder_open else .file_folder, task.mark, &c.palette, c.scale);
+        } else {
+            try c.fileIcon(task.path, task.mark);
         }
+    }
+    var pill_animating = false;
+    if (s.tree_selected_row) |row_i| {
+        const target_pill = rect(4, n(row_i) * row_pitch, list.w - 8, row_pitch - 1);
+        var pill = try c.elasticPillFor(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), target_pill, false, 0.06, c.focus_visible);
+        if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
+        pill.x += list.x;
+        pill.y += list.y - range.snapped;
+        if (!pill.intersect(list).isEmpty()) {
+            const before_pill = c.scene.items.items.len;
+            try ui.glass.paintLiquidActivePill(c, pill, 7, 1);
+            const slice = c.scene.items.items[tree_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - tree_first);
+        }
+    }
+    const tree_end = c.scene.items.items.len;
+    if ((range.active or scroll_changed) and nav_settled and !pill_animating) {
+        var kh = std.hash.Wyhash.init(0x7472626c);
+        kh.update(std.mem.asBytes(&s.tree_cache_sig));
+        kh.update(std.mem.asBytes(&c.scale));
+        kh.update(std.mem.asBytes(&p.dark));
+        kh.update(std.mem.asBytes(&p.preset));
+        kh.update(std.mem.asBytes(&p.glass_level));
+        kh.update(std.mem.asBytes(&row_hovered));
+        kh.update(std.mem.asBytes(&row_focused));
+        attachWorkspaceScrollBlit(c, tree_first, tree_end, list, range.scroll_px, kh.final());
     }
 }
 
@@ -670,6 +1032,8 @@ fn editorInput(c: *C, r: Rect, s: *State, sink: Sink) !bool {
         if (changed) {
             const from = @min(affected, e.offsetToLine(e.caret));
             s.states.shrinkRetainingCapacity(@min(s.states.items.len, from));
+            s.clearCodeLineCache();
+            s.editor_version +%= 1;
             follow = true;
         }
     };
@@ -686,7 +1050,35 @@ fn editorInput(c: *C, r: Rect, s: *State, sink: Sink) !bool {
     return had_interaction;
 }
 
-fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
+fn hashCodeLineSig(ver: u64, carry: rich.syntax.LineState, scale_q: i32, theme: u32) u64 {
+    var h = std.hash.Wyhash.init(0x636f6465);
+    std.hash.autoHash(&h, ver);
+    std.hash.autoHash(&h, scale_q);
+    std.hash.autoHash(&h, theme);
+    std.hash.autoHash(&h, carry.html_tag);
+    std.hash.autoHash(&h, std.meta.activeTag(carry.carry));
+    switch (carry.carry) {
+        .rust_raw => |v| std.hash.autoHash(&h, v),
+        .here_string => |v| std.hash.autoHash(&h, v),
+        .yaml_scalar => |v| std.hash.autoHash(&h, v),
+        .cpp_raw => |d| {
+            std.hash.autoHash(&h, d.len);
+            h.update(d.bytes[0..d.len]);
+        },
+        else => {},
+    }
+    if (carry.fence) |f| {
+        std.hash.autoHash(&h, @as(u8, 1));
+        std.hash.autoHash(&h, f.char);
+        std.hash.autoHash(&h, f.width);
+        std.hash.autoHash(&h, f.content);
+    } else {
+        std.hash.autoHash(&h, @as(u8, 0));
+    }
+    return h.final();
+}
+
+fn codePane(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
     const scope = try Scope.begin(c, r, ids.editor);
@@ -695,51 +1087,107 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const had_interaction = try editorInput(c, r, s, sink);
     try c.box(r, 0, p.code_bg);
     const code = rect(r.x + gutter, r.y, r.w - gutter, r.h);
-    try c.box(rect(code.x - 6, r.y, 1, r.h), 0, p.code_border);
     const e = &s.editor;
     const editor_focused = c.layout.focused == ids.editor;
     const show_caret = try c.caretBlink(ids.editor, editor_focused, e.caret, had_interaction, e.composition() != null);
-    const rows = visibleRows(c, r, ids.editor, e.lineCount(), row_h, &e.scroll_y);
-    const x = (code.x - s.horizontal) * c.scale;
-    var carry = try s.checkpoint(rows.first);
+    const rows = visibleRowsSmooth(c, r, ids.editor, e.lineCount(), row_h, &e.scroll_y, &s.code_scroll_anim);
+    const scroll_changed = s.painted_code_scroll != null and s.painted_code_scroll.? != rows.snapped;
+    s.painted_code_scroll = rows.snapped;
+    const rows_first = c.scene.items.items.len;
+
+    // Pass 1: emit all visible line numbers using cached glyph digits (zero HarfBuzz calls per frame).
     for (rows.first..rows.last) |i| {
         const y = r.y + rows.offset + n(i - rows.first) * row_h;
         var number: [24]u8 = undefined;
-        try c.label(rect(r.x, y, gutter - 8, row_h), try std.fmt.bufPrint(&number, "{d}", .{i + 1}), 11, p.text_subtle, true);
-        if (code.isEmpty()) continue;
-        const bytes = s.line(i);
-        const tokens = try rich.syntax.tokenizeLine(c.temp(), s.language, bytes, &carry);
-        if (i == s.states.items.len) try s.states.append(s.allocator, carry);
-        var l = try shape(c, bytes);
-        defer l.deinit();
-        const top = (y + row_h / 2) * c.scale - l.line_height / 2;
+        try s.gutter_digits.emitAscii(c, rect(r.x, y, gutter - 8, row_h), try std.fmt.bufPrint(&number, "{d}", .{i + 1}), 11, false, .center, p.text_subtle);
+    }
+
+    // Pass 2: push code column clip ONCE for all visible code lines (collapses 43+ clips to 1).
+    if (!code.isEmpty()) {
         const code_scope = try Scope.begin(c, code, ids.editor);
         defer code_scope.end(c);
-        const start = e.lineStart(i);
-        const range = e.selectionRange();
-        if (range.end > start and range.start <= e.lineEnd(i) and e.hasSelection()) {
-            const left = l.xForCaretIndex(0, range.start -| start);
-            const right = l.xForCaretIndex(0, range.end -| start);
-            try c.scene.box(.{ x + left, y * c.scale, @max(c.scale, right - left), row_h * c.scale }, 0, p.selection_bg);
-        }
-        try coloredLine(c, l, x, top, tokens, code);
-        if (editor_focused and i == e.offsetToLine(e.caret)) {
-            var cx = x + l.xForCaretIndex(0, e.caret - start);
-            if (e.composition()) |pre| {
-                var composed = try shape(c, pre.preedit);
-                defer composed.deinit();
-                cx = x + l.xForCaretIndex(0, pre.range.start -| start);
-                try c.scene.box(.{ cx, y * c.scale, composed.metrics.width, row_h * c.scale }, 0, p.panel_opaque);
-                try composed.emitGlyphs(c.scene, cx, top, p.text);
-                try c.scene.box(.{ cx, (y + row_h - 2) * c.scale, composed.metrics.width, c.scale }, 0, p.accent);
-                cx += composed.xForCaretIndex(0, pre.caret_utf8_offset);
+        const x = (code.x - s.horizontal) * c.scale;
+        const spec: ui.text.FontSpec = .{ .mono = true, .px = 13 * c.scale };
+        const scale_q: i32 = @intFromFloat(@round(c.scale * 16));
+        const theme_flags: u32 = (@as(u32, @intFromBool(p.dark)) << 0) | (@as(u32, @intFromEnum(p.preset)) << 1);
+        const sel_range = e.selectionRange();
+        const has_sel = e.hasSelection();
+        const caret_line: ?usize = if (editor_focused) e.offsetToLine(e.caret) else null;
+        var carry = try s.checkpoint(rows.first);
+        for (rows.first..rows.last) |i| {
+            const y = r.y + rows.offset + n(i - rows.first) * row_h;
+            const bytes = s.line(i);
+            const start = e.lineStart(i);
+            const line_has_sel = has_sel and sel_range.end > start and sel_range.start <= e.lineEnd(i);
+            const line_has_caret = caret_line != null and caret_line.? == i;
+            const carry_before = carry;
+            if (!line_has_sel and !line_has_caret and i < s.states.items.len) {
+                // Fast cached path: carry state after line i is already known and syntax line can be reused.
+                carry = s.states.items[i];
+                const line_sig = hashCodeLineSig(s.editor_version, carry_before, scale_q, theme_flags);
+                if (s.code_lines.getPtr(i)) |existing| {
+                    if (existing.sig == line_sig) {
+                        existing.touched = c.serial;
+                        const baseline = (y + row_h / 2) * c.scale + (existing.line.ascent - existing.line.descent) / 2;
+                        try existing.line.emit(c.scene, x, baseline, p.text);
+                        continue;
+                    }
+                }
+                var tmp_carry = carry_before;
+                const tokens = try rich.syntax.tokenizeLine(c.temp(), s.language, bytes, &tmp_carry);
+                const shaped = try getCachedCodeLine(c, s.allocator, &s.code_lines, i, line_sig, bytes, tokens, spec);
+                const baseline = (y + row_h / 2) * c.scale + (shaped.ascent - shaped.descent) / 2;
+                try shaped.emit(c.scene, x, baseline, p.text);
+                continue;
             }
-            const caret = ui.scene.Rect{ cx, top, @max(1, @round(1.5 * c.scale)), l.line_height };
-            c.setImeCaret(ids.editor, caret, .{ .multiline = true });
-            if (show_caret and (e.composition() != null or !e.hasSelection())) {
-                try c.scene.box(caret, 0, p.accent);
+            const tokens = try rich.syntax.tokenizeLine(c.temp(), s.language, bytes, &carry);
+            if (i == s.states.items.len) try s.states.append(s.allocator, carry);
+            if (!line_has_sel and !line_has_caret) {
+                const line_sig = hashCodeLineSig(s.editor_version, carry_before, scale_q, theme_flags);
+                const shaped = try getCachedCodeLine(c, s.allocator, &s.code_lines, i, line_sig, bytes, tokens, spec);
+                const baseline = (y + row_h / 2) * c.scale + (shaped.ascent - shaped.descent) / 2;
+                try shaped.emit(c.scene, x, baseline, p.text);
+                continue;
+            }
+            var l = try shape(c, bytes);
+            defer l.deinit();
+            const top = (y + row_h / 2) * c.scale - l.line_height / 2;
+            if (line_has_sel) {
+                const left = l.xForCaretIndex(0, sel_range.start -| start);
+                const right = l.xForCaretIndex(0, sel_range.end -| start);
+                try c.scene.box(.{ x + left, y * c.scale, @max(c.scale, right - left), row_h * c.scale }, 0, p.selection_bg);
+            }
+            try coloredLine(c, l, x, top, tokens, code);
+            if (line_has_caret) {
+                var cx = x + l.xForCaretIndex(0, e.caret - start);
+                if (e.composition()) |pre| {
+                    var composed = try shape(c, pre.preedit);
+                    defer composed.deinit();
+                    cx = x + l.xForCaretIndex(0, pre.range.start -| start);
+                    try c.scene.box(.{ cx, y * c.scale, composed.metrics.width, row_h * c.scale }, 0, p.panel_opaque);
+                    try composed.emitGlyphs(c.scene, cx, top, p.text);
+                    try c.scene.box(.{ cx, (y + row_h - 2) * c.scale, composed.metrics.width, c.scale }, 0, p.accent);
+                    cx += composed.xForCaretIndex(0, pre.caret_utf8_offset);
+                }
+                const caret = ui.scene.Rect{ cx, top, @max(1, @round(1.5 * c.scale)), l.line_height };
+                c.setImeCaret(ids.editor, caret, .{ .multiline = true });
+                if (show_caret and (e.composition() != null or !has_sel)) {
+                    try c.scene.box(caret, 0, p.accent);
+                }
             }
         }
+    }
+    const rows_end = c.scene.items.items.len;
+    try c.box(rect(code.x - 6, r.y, 1, r.h), 0, p.code_border);
+    if ((rows.active or scroll_changed) and nav_settled and !editor_focused and !e.hasSelection()) {
+        var kh = std.hash.Wyhash.init(0x636f626c);
+        kh.update(std.mem.asBytes(&s.editor_version));
+        kh.update(std.mem.asBytes(&s.horizontal));
+        kh.update(std.mem.asBytes(&c.scale));
+        kh.update(std.mem.asBytes(&p.dark));
+        kh.update(std.mem.asBytes(&p.preset));
+        kh.update(std.mem.asBytes(&p.glass_level));
+        attachWorkspaceScrollBlit(c, rows_first, rows_end, r, rows.scroll_px, kh.final());
     }
     const ed_mem = try c.memory(ids.editor);
     var ctx_open = ed_mem.ctx_menu_open;
@@ -747,11 +1195,15 @@ fn codePane(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const ctx_y = ed_mem.ctx_menu_y;
     const opened_now = ed_mem.ctx_menu_opened_serial == c.serial;
     const menu_out = try w.paintEditContextMenu(c, w.childId(ids.editor, 0xCE71), rect(ctx_x, ctx_y, 1, 1), e, false, &ctx_open, opened_now);
-    if (menu_out.changed) s.states.clearRetainingCapacity();
+    if (menu_out.changed) {
+        s.states.clearRetainingCapacity();
+        s.clearCodeLineCache();
+        s.editor_version +%= 1;
+    }
     (try c.memory(ids.editor)).ctx_menu_open = ctx_open;
 }
 
-fn paintMarkdownPane(c: *C, r: Rect, s: *State) !void {
+fn paintMarkdownPane(c: *C, r: Rect, s: *State, nav_settled: bool) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
     try c.box(r, 0, p.canvas);
@@ -759,36 +1211,49 @@ fn paintMarkdownPane(c: *C, r: Rect, s: *State) !void {
     defer scope.end(c);
     try c.region(ids.md_scroll, r, false, .default);
     const area = r.inset(.{ .top = 20, .right = 24, .bottom = 36, .left = 24 });
-    const doc = try s.md_cache.ensureForTheme(s.editor.text(), p.dark);
+    const doc = try s.md_cache.ensureForThemeVersioned(s.editor.text(), p.dark, s.editor_version);
     if (doc.blocks.len == 0) {
         s.md_scroll = 0;
+        s.md_scroll_anim.reset(0);
         s.md_content_h = 0;
         s.md_content_w = area.w;
         try c.label(rect(area.x, area.y, area.w, 20), tr(s.ui_language, "Empty document", "空文档"), 12.5, p.text_subtle, false);
         return;
     }
-    var scroll_delta: f32 = 0;
-    for (c.events.items) |ev| if (ev.target == ids.md_scroll and ev.input == .scroll) {
-        scroll_delta += ev.input.scroll.dy;
-    };
-    if (s.md_content_h > 0 and @abs(s.md_content_w - area.w) < 0.5) {
-        const known_max = @max(0, s.md_content_h - area.h);
-        s.md_scroll = std.math.clamp(s.md_scroll + scroll_delta, 0, known_max);
-    } else {
-        s.md_scroll = @max(0, s.md_scroll + scroll_delta);
-    }
-    const painted_scroll = s.md_scroll;
+    const known_max: ?f32 = if (s.md_content_h > 0 and @abs(s.md_content_w - area.w) < 0.5)
+        @max(@as(f32, 0), s.md_content_h - area.h)
+    else
+        null;
+    const md_active = s.md_scroll_anim.step(c, ids.md_scroll, &s.md_scroll, known_max);
+    const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
+    const scroll_px_f = @round(@as(f64, s.md_scroll) * scale_f64);
+    const painted_scroll: f32 = @floatCast(scroll_px_f / scale_f64);
+    const scroll_changed = s.painted_md_scroll != null and s.painted_md_scroll.? != painted_scroll;
+    s.painted_md_scroll = painted_scroll;
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
-    const content_h = try md_preview.paintDocumentEx(c, area, doc, area.y - painted_scroll, s.ui_language, s.diagrams, s.images, s.path);
+    const content_h = try s.md_cache.paintCachedClipped(c, area, r, area.y - painted_scroll, s.editor.text(), s.editor_version, s.ui_language, s.diagrams, s.images, s.path);
     const max_scroll = @max(0, content_h - area.h);
     s.md_content_h = content_h;
     s.md_content_w = area.w;
+    var clamped_now = false;
     if (s.md_scroll > max_scroll) {
         const dy = (painted_scroll - max_scroll) * c.scale;
         if (@abs(dy) > 0.01) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, 1);
         s.md_scroll = max_scroll;
+        s.md_scroll_anim.reset(max_scroll);
+        clamped_now = true;
         c.requestFrame();
+    }
+    const md_end = c.scene.items.items.len;
+    if ((md_active or scroll_changed) and nav_settled and !clamped_now) {
+        var kh = std.hash.Wyhash.init(0x6d64626c);
+        kh.update(std.mem.asBytes(&s.md_cache.layout_sig));
+        kh.update(std.mem.asBytes(&c.scale));
+        kh.update(std.mem.asBytes(&p.dark));
+        kh.update(std.mem.asBytes(&p.preset));
+        kh.update(std.mem.asBytes(&p.glass_level));
+        attachWorkspaceScrollBlit(c, first_item, md_end, r, @intFromFloat(scroll_px_f), kh.final());
     }
     if (max_scroll > 0.5 and area.h > 0) {
         const thumb = @min(area.h, @max(20, area.h * area.h / content_h));
@@ -1030,9 +1495,10 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const first = c.scene.items.items.len;
     const clips = c.scene.clips.items.len;
     defer pagePose(c, first, clips, progress, detail);
+    const nav_settled = progress >= 1;
     const right = r;
     if (!detail) {
-        try paintTree(c, r, s, sink);
+        try paintTree(c, r, s, sink, nav_settled);
         return;
     }
     const header_r = rect(right.x, right.y, right.w, 40);
@@ -1052,9 +1518,9 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     } else if (s.binary) {
         try c.label(body, tr(s.ui_language, "Binary file", "二进制文件"), 13, p.text_subtle, true);
     } else if (isMarkdownPath(s.path) and s.markdown_preview) {
-        try paintMarkdownPane(c, body, s);
+        try paintMarkdownPane(c, body, s, nav_settled);
     } else {
-        try codePane(c, body, s, sink);
+        try codePane(c, body, s, sink, nav_settled);
     }
     detailPose(c, content_first, content_clips, progress, false);
     const header_first = c.scene.items.items.len;
@@ -1069,13 +1535,61 @@ fn filePath(file: rich.diff.File) []const u8 {
 pub fn wordInk(p: ui.theme.Palette, kind: rich.diff.RowKind) Color {
     return ui.theme.withAlpha(if (kind == .add) p.diff_add else p.diff_del, if (p.dark) 0.30 else 0.24);
 }
-fn diffLine(c: *C, r: Rect, row: rich.diff.UnifiedRow, syntax: DiffView.RowSyntax, mode: enum { unified, before, after }) !void {
+fn getCachedDiffLine(
+    c: *C,
+    view: *DiffView,
+    key: u64,
+    sig: u64,
+    row: rich.diff.UnifiedRow,
+    tokens: []const rich.syntax.Token,
+    spec: ui.text.FontSpec,
+) !*const CachedDiffLine {
+    if (view.line_cache.getPtr(key)) |existing| {
+        if (existing.sig == sig) {
+            existing.touched = c.serial;
+            return existing;
+        }
+    }
+    const a = view.allocator;
+    const max_lines: usize = 256;
+    while (view.line_cache.count() >= max_lines and !view.line_cache.contains(key)) {
+        var oldest_k: ?u64 = null;
+        var oldest_t: u64 = std.math.maxInt(u64);
+        var it = view.line_cache.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.touched != c.serial and kv.value_ptr.touched < oldest_t) {
+                oldest_t = kv.value_ptr.touched;
+                oldest_k = kv.key_ptr.*;
+            }
+        }
+        const victim = oldest_k orelse break;
+        if (view.line_cache.fetchRemove(victim)) |gone| {
+            var old = gone.value;
+            old.deinit(a);
+        }
+    }
+    const spans = try buildSyntaxSpans(c.temp(), c, row.text, tokens, spec);
+    var shaped = if (spans.len > 0) try c.text.shapeInline(spans) else try c.text.shapeSingleLine("", spec);
+    errdefer shaped.deinit();
+    var wboxes: std.ArrayList([2]f32) = .empty;
+    errdefer wboxes.deinit(a);
+    for (row.changes) |span| {
+        const frags = try shaped.selectionRects(c.temp(), span.start, span.start + span.len);
+        for (frags) |part| try wboxes.append(a, .{ part[0], part[2] });
+    }
+    const owned_boxes: []const [2]f32 = if (wboxes.items.len > 0) try wboxes.toOwnedSlice(a) else &.{};
+    errdefer if (owned_boxes.len > 0) a.free(owned_boxes);
+    const slot = try view.line_cache.getOrPut(a, key);
+    if (slot.found_existing) slot.value_ptr.deinit(a);
+    slot.value_ptr.* = .{ .sig = sig, .line = shaped, .word_boxes = owned_boxes, .touched = c.serial };
+    return slot.value_ptr;
+}
+
+fn diffLine(c: *C, r: Rect, view: *DiffView, row_idx: usize, row: rich.diff.UnifiedRow, syntax: DiffView.RowSyntax, mode: enum { unified, before, after }) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
     const change = row.kind == .add or row.kind == .del;
     const ink = if (row.kind == .add) p.diff_add else p.diff_del;
-    const scope = try Scope.begin(c, r, c.layer.wheel);
-    defer scope.end(c);
     const number_width: f32 = if (mode == .unified) 76 else 44;
     if (change) {
         try c.box(r, 0, ui.theme.withAlpha(ink, if (p.dark) 0.14 else 0.11));
@@ -1097,9 +1611,28 @@ fn diffLine(c: *C, r: Rect, row: rich.diff.UnifiedRow, syntax: DiffView.RowSynta
         .before => old_num,
         .after => new_num,
     };
-    try c.labelStyled(rect(r.x + 2, r.y, number_width - 16, r.h), caption, .{ .px = 11, .mono = true, .align_x = .right, .color = if (change) ink else p.text_subtle });
-    if (change) try c.labelStyled(rect(r.x + number_width - 13, r.y, 12, r.h), if (row.kind == .add) "+" else "−", .{ .px = 12, .mono = true, .align_x = .center, .color = ink });
+    try view.num_digits.emitAscii(c, rect(r.x + 2, r.y, number_width - 16, r.h), caption, 11, true, .right, if (change) ink else p.text_subtle);
+    if (change) try view.sign_digits.emitAscii(c, rect(r.x + number_width - 13, r.y, 12, r.h), if (row.kind == .add) "+" else "−", 12, true, .center, ink);
     const x = (r.x + number_width) * c.scale;
+    const tokens = if (mode == .before or row.kind == .del) syntax.before else syntax.after;
+    if (row.changes.len == 0 or std.mem.indexOfScalar(u8, row.text, '\t') == null) {
+        const spec: ui.text.FontSpec = .{ .mono = true, .px = 13 * c.scale };
+        const scale_q: i32 = @intFromFloat(@round(c.scale * 16));
+        const theme_flags: u32 = (@as(u32, @intFromBool(p.dark)) << 0) | (@as(u32, @intFromEnum(p.preset)) << 1);
+        const cache_key: u64 = (@as(u64, row_idx) << 2) | @intFromEnum(mode);
+        const sig_data = extern struct { scale_q: i32, theme: u32 }{ .scale_q = scale_q, .theme = theme_flags };
+        const sig = std.hash.Wyhash.hash(0x64696666, std.mem.asBytes(&sig_data));
+        const cached = try getCachedDiffLine(c, view, cache_key, sig, row, tokens, spec);
+        if (cached.word_boxes.len > 0) {
+            const wcol = wordInk(p, row.kind);
+            for (cached.word_boxes) |wb_part| {
+                try c.scene.box(.{ x + wb_part[0], (r.y + 2) * c.scale, wb_part[1], (r.h - 4) * c.scale }, 2 * c.scale, wcol);
+            }
+        }
+        const baseline = (r.y + r.h / 2) * c.scale + (cached.line.ascent - cached.line.descent) / 2;
+        try cached.line.emit(c.scene, x, baseline, p.text);
+        return;
+    }
     var l = try shape(c, row.text);
     defer l.deinit();
     // parseUnifiedDiff paired the two sides and ran intraLineDiff; offsets
@@ -1108,38 +1641,77 @@ fn diffLine(c: *C, r: Rect, row: rich.diff.UnifiedRow, syntax: DiffView.RowSynta
         const fragments = try l.selectionRects(c.temp(), span.start, span.start + span.len);
         for (fragments) |part| try c.scene.box(.{ x + part[0], (r.y + 2) * c.scale, part[2], (r.h - 4) * c.scale }, 2 * c.scale, wordInk(p, row.kind));
     }
-    const tokens = if (mode == .before or row.kind == .del) syntax.before else syntax.after;
     try coloredLine(c, l, x, (r.y + r.h / 2) * c.scale - l.line_height / 2, tokens, r);
 }
 
 pub fn paintDiff(c: *C, r: Rect, view: *DiffView, file_index: usize, split: bool, id: u64, lang: ws.Language) !void {
     if (r.isEmpty()) return;
+    const p = c.palette;
     const scope = try Scope.begin(c, r, id);
     defer scope.end(c);
     try c.region(id, r, false, .default);
-    try c.box(r, 0, c.palette.code_bg);
+    try c.box(r, 0, p.code_bg);
     const patch = view.patch orelse return;
     if (file_index >= patch.files.len) return;
     const file = patch.files[file_index];
     if (file.binary or file.unified.len == 0) {
-        try c.label(r, if (file.binary) tr(lang, "Binary file changed", "二进制文件已更改") else tr(lang, "No text changes", "没有文本更改"), 13, c.palette.text_subtle, true);
+        try c.label(r, if (file.binary) tr(lang, "Binary file changed", "二进制文件已更改") else tr(lang, "No text changes", "没有文本更改"), 13, p.text_subtle, true);
         return;
     }
     const span = if (split) file.split else file.unified;
-    const rows = visibleRows(c, r, id, span.len, row_h, &view.scroll);
-    for (rows.first..rows.last) |i| {
-        const row = rect(r.x, r.y + rows.offset + n(i - rows.first) * row_h, r.w, row_h);
-        const idx = i + span.start;
-        if (!split) {
-            try diffLine(c, row, patch.unified_rows[idx], view.syntax[idx], .unified);
-        } else {
-            const sides = patch.split_rows[idx];
-            const half = @floor(r.w * 0.5);
-            if (sides.left) |left| try diffLine(c, rect(r.x, row.y, half, row.h), patch.unified_rows[left], view.syntax[left], .before);
-            if (sides.right) |right| try diffLine(c, rect(r.x + half + 1, row.y, r.w - half - 1, row.h), patch.unified_rows[right], view.syntax[right], .after);
+    const rows = visibleRowsSmooth(c, r, id, span.len, row_h, &view.scroll, &view.scroll_anim);
+    const scroll_changed = view.painted_scroll != null and view.painted_scroll.? != rows.snapped;
+    view.painted_scroll = rows.snapped;
+    const diff_first = c.scene.items.items.len;
+    if (!split) {
+        for (rows.first..rows.last) |i| {
+            const row = rect(r.x, r.y + rows.offset + n(i - rows.first) * row_h, r.w, row_h);
+            const idx = i + span.start;
+            try diffLine(c, row, view, idx, patch.unified_rows[idx], view.syntax[idx], .unified);
         }
+    } else {
+        const half = @floor(r.w * 0.5);
+        {
+            const left_col = rect(r.x, r.y, half, r.h);
+            const lscope = try Scope.begin(c, left_col, id);
+            defer lscope.end(c);
+            for (rows.first..rows.last) |i| {
+                const idx = i + span.start;
+                if (patch.split_rows[idx].left) |left| {
+                    const y = r.y + rows.offset + n(i - rows.first) * row_h;
+                    try diffLine(c, rect(r.x, y, half, row_h), view, left, patch.unified_rows[left], view.syntax[left], .before);
+                }
+            }
+        }
+        {
+            const right_col = rect(r.x + half + 1, r.y, @max(0, r.w - half - 1), r.h);
+            const rscope = try Scope.begin(c, right_col, id);
+            defer rscope.end(c);
+            for (rows.first..rows.last) |i| {
+                const idx = i + span.start;
+                if (patch.split_rows[idx].right) |right| {
+                    const y = r.y + rows.offset + n(i - rows.first) * row_h;
+                    try diffLine(c, rect(right_col.x, y, right_col.w, row_h), view, right, patch.unified_rows[right], view.syntax[right], .after);
+                }
+            }
+        }
+        try c.box(rect(r.x + half, r.y, 1, r.h), 0, p.border_strong);
     }
-    if (split) try c.box(rect(r.x + @floor(r.w * 0.5), r.y, 1, r.h), 0, c.palette.border_strong);
+    const diff_end = c.scene.items.items.len;
+    if (rows.active or scroll_changed) {
+        var kh = std.hash.Wyhash.init(0x6466626c);
+        const raw_ptr: usize = @intFromPtr(view.raw.ptr);
+        const raw_len: usize = view.raw.len;
+        kh.update(std.mem.asBytes(&raw_ptr));
+        kh.update(std.mem.asBytes(&raw_len));
+        kh.update(std.mem.asBytes(&file_index));
+        kh.update(std.mem.asBytes(&split));
+        kh.update(std.mem.asBytes(&c.scale));
+        kh.update(std.mem.asBytes(&p.dark));
+        kh.update(std.mem.asBytes(&p.preset));
+        kh.update(std.mem.asBytes(&p.glass_level));
+        attachWorkspaceScrollBlit(c, diff_first, diff_end, r, rows.scroll_px, kh.final());
+    }
 }
 
 fn drawCount(c: *C, x: f32, y: f32, text: []const u8, ink: Color) !f32 {
@@ -1151,25 +1723,34 @@ fn drawCount(c: *C, x: f32, y: f32, text: []const u8, ink: Color) !f32 {
     return width + 4;
 }
 
-fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void {
+fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File, nav_settled: bool) !void {
     const p = c.palette;
     const scope = try Scope.begin(c, r, ids.changes);
     defer scope.end(c);
     try c.region(ids.changes, r, false, .default);
-    const rows = visibleRows(c, r, ids.changes, files.len, 43, &s.changes_scroll);
+    const rows = visibleRowsSmooth(c, r, ids.changes, files.len, 43, &s.changes_scroll, &s.changes_scroll_anim);
+    const scroll_changed = s.painted_changes_scroll != null and s.painted_changes_scroll.? != rows.snapped;
+    s.painted_changes_scroll = rows.snapped;
+    const suppress_hover = c.pressed == null and rows.active;
     const list_first = c.scene.items.items.len;
+    var row_hovered: u64 = 0;
+    var row_focused: u64 = 0;
     for (rows.first..rows.last) |i| {
         const file = files[i];
         const path = filePath(file);
         const bounds = rect(r.x + 4, r.y + rows.offset + n(i - rows.first) * 43, r.w - 8, 42);
-        const hit = try c.control(std.hash.Wyhash.hash(ids.changes, path), bounds, true);
+        const row_id = std.hash.Wyhash.hash(ids.changes, path);
+        const hit = try c.control(row_id, bounds, true);
         if (hit.clicked) {
             s.change_detail = true;
             s.selected_change = i;
             s.diff.scroll = 0;
             c.requestFrame();
         }
-        if (i != s.selected_change and hit.hovered) try c.box(bounds, 7, ui.glass.glassHoverBg(p));
+        const hot = !suppress_hover and hit.hovered;
+        if (hot) row_hovered = row_id;
+        if (hit.focused and c.focus_visible) row_focused = row_id;
+        if (i != s.selected_change and hot) try c.box(bounds, 7, ui.glass.glassHoverBg(p));
         const badge = rect(bounds.x + 4, bounds.y + 11, 19, 19);
         const status = switch (file.kind) {
             .modified => "M",
@@ -1204,10 +1785,13 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
             if (dir_end > 1) try c.label(rect(cx + 2, bounds.y + 21, @max(0, bounds.right() - cx - 6), 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
         }
     }
+    var pill_animating = false;
     if (s.selected_change < files.len) {
-        var pill = try c.elasticPillFor(w.childId(ids.changes, 901), s.selected_change, rect(4, n(s.selected_change) * 43, r.w - 8, 42), false, 0.06, c.focus_visible);
+        const target_pill = rect(4, n(s.selected_change) * 43, r.w - 8, 42);
+        var pill = try c.elasticPillFor(w.childId(ids.changes, 901), s.selected_change, target_pill, false, 0.06, c.focus_visible);
+        if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
         pill.x += r.x;
-        pill.y += r.y - s.changes_scroll;
+        pill.y += r.y - rows.snapped;
         if (!pill.intersect(r).isEmpty()) {
             const before_pill = c.scene.items.items.len;
             try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
@@ -1215,20 +1799,44 @@ fn changedFiles(c: *C, r: Rect, s: *State, files: []const rich.diff.File) !void 
             std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - list_first);
         }
     }
+    const list_end = c.scene.items.items.len;
+    if ((rows.active or scroll_changed) and nav_settled and !pill_animating) {
+        var kh = std.hash.Wyhash.init(0x6368666c);
+        const fptr: usize = @intFromPtr(files.ptr);
+        const flen: usize = files.len;
+        kh.update(std.mem.asBytes(&fptr));
+        kh.update(std.mem.asBytes(&flen));
+        kh.update(std.mem.asBytes(&s.selected_change));
+        kh.update(std.mem.asBytes(&s.ui_language));
+        kh.update(std.mem.asBytes(&r.w));
+        kh.update(std.mem.asBytes(&c.scale));
+        kh.update(std.mem.asBytes(&p.dark));
+        kh.update(std.mem.asBytes(&p.preset));
+        kh.update(std.mem.asBytes(&p.glass_level));
+        kh.update(std.mem.asBytes(&row_hovered));
+        kh.update(std.mem.asBytes(&row_focused));
+        attachWorkspaceScrollBlit(c, list_first, list_end, r, rows.scroll_px, kh.final());
+    }
 }
 
-fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
+fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
     const p = c.palette;
     const scope = try Scope.begin(c, r, ids.changes);
     defer scope.end(c);
     try c.region(ids.changes, r, false, .default);
-    const rows = visibleRows(c, r, ids.changes, s.changes.len, 43, &s.changes_scroll);
+    const rows = visibleRowsSmooth(c, r, ids.changes, s.changes.len, 43, &s.changes_scroll, &s.changes_scroll_anim);
+    const scroll_changed = s.painted_changes_scroll != null and s.painted_changes_scroll.? != rows.snapped;
+    s.painted_changes_scroll = rows.snapped;
+    const suppress_hover = c.pressed == null and rows.active;
     const list_first = c.scene.items.items.len;
+    var row_hovered: u64 = 0;
+    var row_focused: u64 = 0;
     for (rows.first..rows.last) |i| {
         const ch = s.changes[i];
         const path = ch.Path;
         const bounds = rect(r.x + 4, r.y + rows.offset + n(i - rows.first) * 43, r.w - 8, 42);
-        const hit = try c.control(std.hash.Wyhash.hash(ids.changes, path), bounds, true);
+        const row_id = std.hash.Wyhash.hash(ids.changes, path);
+        const hit = try c.control(row_id, bounds, true);
         if (hit.clicked) {
             s.change_detail = true;
             s.selected_change = i;
@@ -1236,7 +1844,10 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
             sink.emit(.{ .select_change = path });
             c.requestFrame();
         }
-        if (i != s.selected_change and hit.hovered) try c.box(bounds, 7, ui.glass.glassHoverBg(p));
+        const hot = !suppress_hover and hit.hovered;
+        if (hot) row_hovered = row_id;
+        if (hit.focused and c.focus_visible) row_focused = row_id;
+        if (i != s.selected_change and hot) try c.box(bounds, 7, ui.glass.glassHoverBg(p));
         const badge = rect(bounds.x + 4, bounds.y + 11, 19, 19);
         const st = if (ch.Status.len > 0) ch.Status[0] else 'M';
         const status_str = if (ch.Status.len > 0) ch.Status[0..1] else "M";
@@ -1268,16 +1879,37 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink) !void {
             if (dir_end > 1) try c.label(rect(cx + 2, bounds.y + 21, @max(0, bounds.right() - cx - 6), 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
         }
     }
+    var pill_animating = false;
     if (s.selected_change < s.changes.len) {
-        var pill = try c.elasticPillFor(w.childId(ids.changes, 901), s.selected_change, rect(4, n(s.selected_change) * 43, r.w - 8, 42), false, 0.06, c.focus_visible);
+        const target_pill = rect(4, n(s.selected_change) * 43, r.w - 8, 42);
+        var pill = try c.elasticPillFor(w.childId(ids.changes, 901), s.selected_change, target_pill, false, 0.06, c.focus_visible);
+        if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
         pill.x += r.x;
-        pill.y += r.y - s.changes_scroll;
+        pill.y += r.y - rows.snapped;
         if (!pill.intersect(r).isEmpty()) {
             const before_pill = c.scene.items.items.len;
             try ui.glass.paintLiquidActivePill(c, pill, 8, 1);
             const slice = c.scene.items.items[list_first..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - list_first);
         }
+    }
+    const list_end = c.scene.items.items.len;
+    if ((rows.active or scroll_changed) and nav_settled and !pill_animating) {
+        var kh = std.hash.Wyhash.init(0x6368656e);
+        const cptr: usize = @intFromPtr(s.changes.ptr);
+        const clen: usize = s.changes.len;
+        kh.update(std.mem.asBytes(&cptr));
+        kh.update(std.mem.asBytes(&clen));
+        kh.update(std.mem.asBytes(&s.selected_change));
+        kh.update(std.mem.asBytes(&s.ui_language));
+        kh.update(std.mem.asBytes(&r.w));
+        kh.update(std.mem.asBytes(&c.scale));
+        kh.update(std.mem.asBytes(&p.dark));
+        kh.update(std.mem.asBytes(&p.preset));
+        kh.update(std.mem.asBytes(&p.glass_level));
+        kh.update(std.mem.asBytes(&row_hovered));
+        kh.update(std.mem.asBytes(&row_focused));
+        attachWorkspaceScrollBlit(c, list_first, list_end, r, rows.scroll_px, kh.final());
     }
 }
 
@@ -1340,7 +1972,8 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
             }
         }
         const list = r.inset(.{ .top = if (s.refreshing) @as(f32, 42) else 40 });
-        if (lazy) try changedEntries(c, list, s, sink) else try changedFiles(c, list, s, files);
+        const nav_settled = progress >= 1;
+        if (lazy) try changedEntries(c, list, s, sink, nav_settled) else try changedFiles(c, list, s, files, nav_settled);
         return;
     }
     const selector_w = @min(main.w * 0.43, if (s.ui_language == .zh_CN) @as(f32, 162) else 142);

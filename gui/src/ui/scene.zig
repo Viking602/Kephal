@@ -74,7 +74,7 @@ const Item = struct {
     overlay_start: ?usize = null,
 };
 const Stamp = struct { key: u64, area: Box, hollow: Box = std.mem.zeroes(Box) };
-const LensInput = struct { index: usize, key: u64 };
+const LensInput = struct { index: usize, stamp_index: usize, key: u64 };
 const CachedEffect = struct {
     slot: usize,
     index: usize,
@@ -86,6 +86,7 @@ const CachedEffect = struct {
 const EffectRecord = struct {
     slot: usize,
     index: usize,
+    stamp_index: usize,
     sample_key: u64,
     pose_key: u64,
     bk_sig: u64,
@@ -109,6 +110,7 @@ pub const ScrollBlit = struct {
     rect: Box,
     scroll_y_px: i32,
     content_key: u64,
+    clip: usize = none,
 };
 
 pub const Cache = struct {
@@ -128,6 +130,7 @@ pub const Cache = struct {
     scroll_blit_key: ?u64 = null,
     scroll_blit_rect: Box = std.mem.zeroes(Box),
     scroll_blit_y: i32 = 0,
+    scroll_blit_ring_y: u32 = 0,
     scroll_blit_valid: bool = false,
     scratch: std.heap.ArenaAllocator.State = .{},
     base: ?u64 = null,
@@ -557,7 +560,96 @@ pub const Scene = struct {
         it.textures = .{ new, old };
         it.revision = revision;
     }
+    const AtlasSigs = struct { mask: u64, color: u64 };
+    fn computeAtlasSigs(s: *const Scene) AtlasSigs {
+        var mh = std.hash.Wyhash.init(0x6d61736b);
+        const mid = s.atlases.mask_identity orelse s.atlases.mask;
+        mh.update(std.mem.asBytes(&mid));
+        if (s.atlases.mask_identity == null) mh.update(std.mem.asBytes(&s.atlases.mask_size));
+        mh.update(std.mem.asBytes(&s.atlases.version));
+
+        var ch = std.hash.Wyhash.init(0x636f6c72);
+        const cid = s.atlases.color_identity orelse s.atlases.color;
+        ch.update(std.mem.asBytes(&cid));
+        if (s.atlases.color_identity == null) ch.update(std.mem.asBytes(&s.atlases.color_size));
+        ch.update(std.mem.asBytes(&s.atlases.version));
+        return .{ .mask = mh.final(), .color = ch.final() };
+    }
     fn key(s: *Scene, r: *R, it: *const Item) u64 {
+        return s.keyWithSigs(r, it, s.computeAtlasSigs());
+    }
+    fn keyWithSigs(s: *Scene, r: *R, it: *const Item, sigs: AtlasSigs) u64 {
+        const clip_key: u64 = if (it.clip != none) s.clips.items[it.clip].key else 0x9e3779b97f4a7c15;
+        if (it.effect == 0 and it.flags == 0 and it.image == 0 and it.stops_len == 0) {
+            if (it.classes == 16 and it.i.params[0] == 2 and it.i.transform0[3] == 0) {
+                const FastGlyph = extern struct {
+                    rect: [4]f32,
+                    color: [4]f32,
+                    uv: [4]f32,
+                    opacity: f32,
+                    gamma_flag: f32,
+                    clip_key: u64,
+                    atlas_sig: u64,
+                };
+                const fg = FastGlyph{
+                    .rect = it.i.rect,
+                    .color = it.i.color,
+                    .uv = it.i.uv,
+                    .opacity = it.i.params[3],
+                    .gamma_flag = it.i.inner[0],
+                    .clip_key = clip_key,
+                    .atlas_sig = sigs.mask,
+                };
+                return std.hash.Wyhash.hash(0x16a1b2c3d4e5f601, std.mem.asBytes(&fg));
+            }
+            if (it.classes == 17 and it.i.params[0] == 2 and it.i.transform0[3] != 0 and
+                it.i.transform0[0] == 1 and it.i.transform0[1] == 0 and
+                it.i.transform1[0] == 0 and it.i.transform1[1] == 1 and
+                it.i.transform2[0] == 0 and it.i.transform2[1] == 0 and it.i.transform2[2] == 0)
+            {
+                const FastTransGlyph = extern struct {
+                    rect: [4]f32,
+                    color: [4]f32,
+                    uv: [4]f32,
+                    opacity: f32,
+                    gamma_flag: f32,
+                    tx: f32,
+                    ty: f32,
+                    clip_key: u64,
+                    atlas_sig: u64,
+                };
+                const fg = FastTransGlyph{
+                    .rect = it.i.rect,
+                    .color = it.i.color,
+                    .uv = it.i.uv,
+                    .opacity = it.i.params[3],
+                    .gamma_flag = it.i.inner[0],
+                    .tx = it.i.transform0[2],
+                    .ty = it.i.transform1[2],
+                    .clip_key = clip_key,
+                    .atlas_sig = sigs.mask,
+                };
+                return std.hash.Wyhash.hash(0x17a1b2c3d4e5f602, std.mem.asBytes(&fg));
+            }
+            if (it.classes == 2 and it.i.params[0] == 0 and it.i.params[1] == 0 and it.i.params[2] == 0 and it.i.transform0[3] == 0) {
+                const FastBox = extern struct {
+                    rect: [4]f32,
+                    radii: [4]f32,
+                    color: [4]f32,
+                    opacity: f32,
+                    _pad: u32 = 0,
+                    clip_key: u64,
+                };
+                const fb = FastBox{
+                    .rect = it.i.rect,
+                    .radii = it.i.radii,
+                    .color = it.i.color,
+                    .opacity = it.i.params[3],
+                    .clip_key = clip_key,
+                };
+                return std.hash.Wyhash.hash(0x02a1b2c3d4e5f603, std.mem.asBytes(&fb));
+            }
+        }
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.asBytes(&it.i));
         const meta = extern struct {
@@ -589,15 +681,8 @@ pub const Scene = struct {
         }
         if (it.clip != none) h.update(std.mem.asBytes(&s.clips.items[it.clip].key));
         if (it.i.params[0] == 2 or it.i.params[0] == 3) {
-            const mask = it.i.params[0] == 2;
-            const identity = if (mask) s.atlases.mask_identity else s.atlases.color_identity;
-            const atlas_id = identity orelse if (mask) s.atlases.mask else s.atlases.color;
-            h.update(std.mem.asBytes(&atlas_id));
-            if (identity == null) {
-                const sz = if (mask) s.atlases.mask_size else s.atlases.color_size;
-                h.update(std.mem.asBytes(&sz));
-            }
-            h.update(std.mem.asBytes(&s.atlases.version));
+            const sig = if (it.i.params[0] == 2) sigs.mask else sigs.color;
+            h.update(std.mem.asBytes(&sig));
         }
         if (it.stops_len > 0) h.update(std.mem.sliceAsBytes(s.stops.items[it.stops_start..][0..it.stops_len]));
         if (it.effect == 3) h.update(std.mem.asBytes(&s.waves.items[it.wave]));
@@ -680,13 +765,86 @@ pub const Scene = struct {
         var samples_match = true;
         var lens_input: ?LensInput = null;
         s.sample_change = null;
-        const stamps = try a.alloc(Stamp, s.items.items.len);
-        for (s.items.items, 0..) |*it, j| {
+        const sigs = s.computeAtlasSigs();
+        const BlitPrep = struct {
+            first: usize,
+            end: usize,
+            view: Box,
+            uniform: bool,
+            layer_clear: Vec4,
+            layer_key: u64,
+            scroll_y_px: i32,
+            clip_key: u64,
+        };
+        const collapse_blit: ?BlitPrep = blk: {
+            const sb = s.scroll_blit orelse break :blk null;
+            const sbase = s.scroll_base orelse break :blk null;
+            if (s.moving_column != null) break :blk null;
+            if (sb.first < sbase or sb.end <= sb.first or sb.end > s.items.items.len) break :blk null;
+            if (s.items.items[s.items.items.len - 1].overlay_start != null) break :blk null;
+            const sb_clip = if (sb.clip != none and sb.clip < s.clips.items.len) sb.clip else none;
+            const view = sb.rect.intersect(s.clipBounds(sb_clip)).intersect(Box.full(s.width, s.height));
+            if (view.empty()) break :blk null;
+            const opaque_clip = sb_clip == none or s.opaqueClips(sb_clip, view);
+            var uniform_color = s.clear;
+            var uniform = opaque_clip and s.clear[3] >= 0.9999;
+            if (opaque_clip) {
+                for (s.items.items[0..sb.first]) |source| {
+                    const area = source.area.intersect(s.clipBounds(source.clip));
+                    if (area.intersect(view).empty()) continue;
+                    const inside = bounds(source.i.rect, -(@abs(source.i.radii[0]) + 1));
+                    const covers = source.classes == 2 and source.effect == 0 and source.flags == 0 and
+                        source.i.params[0] == 0 and source.i.color[3] >= 0.9999 and source.i.params[3] >= 0.9999 and
+                        source.i.transform0[3] == 0 and (source.clip == none or std.meta.eql(s.clipBounds(source.clip).intersect(view), view)) and
+                        std.meta.eql(inside.intersect(view), view);
+                    if (covers) {
+                        uniform = true;
+                        uniform_color = source.i.color;
+                    } else {
+                        uniform = false;
+                    }
+                }
+            }
+            for (s.items.items[sb.first..sb.end]) |it| {
+                if (it.effect != 0 or it.overlay_start != null or (!uniform and (it.flags & 6) != 0)) break :blk null;
+            }
+            const layer_clear: Vec4 = if (uniform) uniform_color else .{ 0, 0, 0, 0 };
+            const layer_key = hash(hash(sb.content_key, uniform), layer_clear);
+            const clip_key: u64 = if (sb_clip == none) 0 else s.clips.items[sb_clip].key;
+            break :blk .{
+                .first = sb.first,
+                .end = sb.end,
+                .view = view,
+                .uniform = uniform,
+                .layer_clear = layer_clear,
+                .layer_key = layer_key,
+                .scroll_y_px = sb.scroll_y_px,
+                .clip_key = clip_key,
+            };
+        };
+        const stamp_cap = if (collapse_blit) |cb| s.items.items.len - (cb.end - cb.first) + 1 else s.items.items.len;
+        const stamps_buf = try a.alloc(Stamp, stamp_cap);
+        const stamp_items = try a.alloc(usize, stamp_cap);
+        var stamp_len: usize = 0;
+        var j: usize = 0;
+        while (j < s.items.items.len) : (j += 1) {
             if (s.scroll_base == j) {
                 scroll_content = full;
                 scroll_inputs = sample_inputs.items.len;
                 scroll_effects = effects;
             }
+            if (collapse_blit) |cb| {
+                if (j == cb.first) {
+                    const scroll_stamp_key = hash(hash(hash(cb.layer_key, cb.scroll_y_px), cb.view), cb.clip_key);
+                    full = hash(full, scroll_stamp_key);
+                    stamps_buf[stamp_len] = .{ .key = scroll_stamp_key, .area = cb.view };
+                    stamp_items[stamp_len] = none;
+                    stamp_len += 1;
+                    j = cb.end - 1;
+                    continue;
+                }
+            }
+            const it = &s.items.items[j];
             if (it.overlay_start != overlay_start) {
                 layer_underlay = full;
                 overlay_start = it.overlay_start;
@@ -694,10 +852,12 @@ pub const Scene = struct {
             const clip = s.clipBounds(it.clip);
             const output = it.area.intersect(clip);
             if (output.empty()) {
-                stamps[j] = .{ .key = 0, .area = output };
+                stamps_buf[stamp_len] = .{ .key = 0, .area = output };
+                stamp_items[stamp_len] = j;
+                stamp_len += 1;
                 continue;
             }
-            var k = s.key(r, it);
+            var k = s.keyWithSigs(r, it, sigs);
             if (it.effect == 1 or it.effect == 2) {
                 const raw_key = k;
                 const source_rect = sampleRect(it);
@@ -707,9 +867,14 @@ pub const Scene = struct {
                 var deps = if (anchored) hash(hash(hash(base, source_rect), clip), it.blur) else hash(base, k);
                 var uniform_color = s.clear;
                 var uniform = s.clear[3] == 1;
-                for (stamps[0..j], s.items.items[0..j]) |prior, source| {
+                for (stamps_buf[0..stamp_len], stamp_items[0..stamp_len]) |prior, src_idx| {
                     if (prior.area.intersect(sample).empty()) continue;
                     deps = hash(deps, prior.key);
+                    if (src_idx == none) {
+                        uniform = false;
+                        continue;
+                    }
+                    const source = s.items.items[src_idx];
                     // A flat opaque box covering the entire footprint hides
                     // all preceding variation, including rounded/AA edges.
                     const inside = bounds(source.i.rect, -(@abs(source.i.radii[0]) + 1));
@@ -718,7 +883,7 @@ pub const Scene = struct {
                         source.i.transform0[3] == 0 and source.clip == none and std.meta.eql(inside.intersect(sample), sample);
                     if (uniform) uniform_color = source.i.color;
                 }
-                if (!anchored and !uniform and bk.has_blur != 0) lens_input = .{ .index = j, .key = k };
+                if (!anchored and !uniform and bk.has_blur != 0) lens_input = .{ .index = j, .stamp_index = stamp_len, .key = k };
                 it.uniform_blur = uniform and it.effect == 2;
                 it.sample_color = if (uniform) uniform_color else null;
                 it.sample_change = null;
@@ -738,6 +903,7 @@ pub const Scene = struct {
                     cur_effects[cur_effect_count] = .{
                         .slot = effects,
                         .index = j,
+                        .stamp_index = stamp_len,
                         .sample_key = deps,
                         .pose_key = raw_key,
                         .bk_sig = vk.backdropSig(&bk),
@@ -758,9 +924,12 @@ pub const Scene = struct {
                 overlay_underlay = if (overlay_start != null) layer_underlay else null;
             }
             full = hash(full, k);
-            stamps[j] = .{ .key = k, .area = output, .hollow = hollowCenter(it) };
+            stamps_buf[stamp_len] = .{ .key = k, .area = output, .hollow = hollowCenter(it) };
+            stamp_items[stamp_len] = j;
+            stamp_len += 1;
             if (split == j + 1) prefix_content = full;
         }
+        const stamps = stamps_buf[0..stamp_len];
         try r.reserveSamples(effects);
         for (0..effects) |ei| r.touchSample(ei);
         const retained = c.last_renderer == r and c.last_submission == r.submission_id and !(present and r.present_whole);
@@ -770,8 +939,9 @@ pub const Scene = struct {
         // repairs overlays also handles a moving sidebar, wallpaper or resize.
         const scrolling = scroll_content != null and overlay_underlay == null;
         const orig_scroll_base = s.scroll_base;
+        const orig_items_len = s.items.items.len;
         const columns = if (scrolling and s.moving_column != null) try s.partitionColumns(a, r, stamps) else null;
-        const item_shift = s.items.items.len - stamps.len;
+        const item_shift = s.items.items.len - orig_items_len;
         if (scrolling) {
             if (columns) |prefix| {
                 var signature = base;
@@ -794,7 +964,7 @@ pub const Scene = struct {
         const dynamic_effects = effects -| scroll_effects;
         const timeline_lens = scrolling and dynamic_effects == 1 and lens_input != null and lens_input.?.index >= orig_scroll_base.?;
         const same_lens = timeline_lens and frozen and !repair and c.lens_input != null and
-            c.lens_input.?.index < c.previous.items.len and c.lens_input.?.key == lens_input.?.key;
+            c.lens_input.?.stamp_index < c.previous.items.len and c.lens_input.?.key == lens_input.?.key;
         // Keep the snapshot current during an overlay transition or when the
         // chrome changes during a scroll. Only repair the changed rectangles.
         const update_prefix = !capture and !frozen and (scrolling or (overlay_underlay != null and c.overlay_underlay == overlay_underlay));
@@ -816,9 +986,10 @@ pub const Scene = struct {
             if (same_lens) {
                 // Align the two paint streams at the stationary composer. A
                 // changing number of glyphs must not invalidate its shadow.
-                const old = c.lens_input.?.index;
-                const current = lens_input.?.index;
-                const lens_slot = s.items.items[current + item_shift].region_slot.?;
+                const old = c.lens_input.?.stamp_index;
+                const current = lens_input.?.stamp_index;
+                const lens_item_idx = lens_input.?.index + item_shift;
+                const lens_slot = s.items.items[lens_item_idx].region_slot.?;
                 try changedAreas(a, &damage, c.previous.items[0..old], stamps[0..current]);
                 var lens_damage: ?Box = null;
                 if (sample_inputs.items.len == 1 and scroll_inputs == 0 and r.samples.items[lens_slot].key == c.previous.items[old].key) {
@@ -829,7 +1000,7 @@ pub const Scene = struct {
                         if (!hit.empty()) lens_change = if (lens_change) |change| combine(change, hit) else hit;
                     }
                     if (lens_change) |change| {
-                        const glass = &s.items.items[current + item_shift];
+                        const glass = &s.items.items[lens_item_idx];
                         const bk = backdrop(glass.i.rect, s.clipBounds(glass.clip), glass.blur);
                         const changed = vk.SampleRegion.compute(&bk, change);
                         input.* = changed.input;
@@ -870,7 +1041,7 @@ pub const Scene = struct {
                     if (pe.index < prev_cursor or pe.index >= c.previous.items.len) continue;
                     if (pe.bk_sig != e.bk_sig or slot_state.key.? != pe.sample_key) continue;
 
-                    try changedAreas(a, &damage, c.previous.items[prev_cursor..pe.index], stamps[cur_cursor..e.index]);
+                    try changedAreas(a, &damage, c.previous.items[prev_cursor..pe.index], stamps[cur_cursor..e.stamp_index]);
                     var eff_change: ?Box = null;
                     for (damage.items) |region| {
                         const hit = e.sample.intersect(region);
@@ -895,14 +1066,14 @@ pub const Scene = struct {
                             });
                             if (!lens_damage.empty()) try addArea(a, &damage, lens_damage);
                             prev_cursor = pe.index + 1;
-                            cur_cursor = e.index + 1;
+                            cur_cursor = e.stamp_index + 1;
                         } else {
                             prev_cursor = pe.index;
-                            cur_cursor = e.index;
+                            cur_cursor = e.stamp_index;
                         }
                     } else {
                         prev_cursor = pe.index;
-                        cur_cursor = e.index;
+                        cur_cursor = e.stamp_index;
                     }
                 }
                 try changedAreas(a, &damage, c.previous.items[prev_cursor..], stamps[cur_cursor..]);
@@ -989,7 +1160,7 @@ pub const Scene = struct {
         for (cur_effects[0..cur_effect_count], 0..) |e, ei| {
             c.prev_effects[ei] = .{
                 .slot = e.slot,
-                .index = e.index,
+                .index = e.stamp_index,
                 .sample_key = e.sample_key,
                 .pose_key = e.pose_key,
                 .bk_sig = e.bk_sig,
@@ -1002,10 +1173,33 @@ pub const Scene = struct {
         c.submissions += 1;
         return mode;
     }
-    /// Maintain a ping-pong offscreen scroll layer (`scroll_buf[2]`) and replace the
-    /// scrollable item range with a single opaque textured quad. On incremental scroll,
-    /// GPU `vkCmdCopyImage` shifts the preserved pixels and only the newly exposed `|dy|`
-    /// strip is rasterized, avoiding re-rendering thousands of glyphs & code blocks.
+    fn isAncestorClip(clips: []const Clip, root: usize, target: usize) bool {
+        var cur = root;
+        while (cur != none and cur < clips.len) {
+            if (cur == target) return true;
+            cur = clips[cur].parent;
+        }
+        return false;
+    }
+
+    fn stripScrollAncestorClips(local: *Scene, parent_clips: []const Clip, sb_clip: usize) void {
+        if (sb_clip == none) return;
+        for (local.items.items) |*it| {
+            if (it.clip != none and isAncestorClip(parent_clips, sb_clip, it.clip)) it.clip = none;
+        }
+        const full = Box.full(local.width, local.height);
+        for (local.clips.items) |*clip| {
+            if (clip.parent != none and isAncestorClip(parent_clips, sb_clip, clip.parent)) clip.parent = none;
+            clip.key = hash(hash(if (clip.parent == none) 0 else local.clips.items[clip.parent].key, clip.rect), clip.radius);
+            const parent_bounds = if (clip.parent == none) full else local.clips.items[clip.parent].bounds;
+            clip.bounds = parent_bounds.intersect(bounds(clip.rect, 0));
+        }
+    }
+
+    /// Maintain a single-texture ring-buffered offscreen scroll layer (`scroll_handles[0]`)
+    /// and replace the scrollable item range with 1 or 2 batched textured quads. On incremental
+    /// scroll, zero texture copy (`vkCmdCopyImage` / `scroll_copy`) is needed: only the newly
+    /// exposed `|dy|` strip is rasterized into the wrapped band of the ring texture.
     fn prepareScrollBlit(s: *const Scene, a: A, r: *R, c: *Cache, split: usize, item_shift: usize) !?[]const Item {
         const sb = s.scroll_blit orelse {
             c.scroll_blit_valid = false;
@@ -1017,31 +1211,36 @@ pub const Scene = struct {
             c.scroll_blit_valid = false;
             return null;
         }
-        const view = sb.rect.intersect(Box.full(s.width, s.height));
+        const sb_clip = if (sb.clip != none and sb.clip < s.clips.items.len) sb.clip else none;
+        const view = sb.rect.intersect(s.clipBounds(sb_clip)).intersect(Box.full(s.width, s.height));
         if (view.empty()) {
             c.scroll_blit_valid = false;
             return null;
         }
+        const opaque_clip = sb_clip == none or s.opaqueClips(sb_clip, view);
         // Check if the background behind `view` is a single uniform opaque color.
-        // When uniform, clear scroll_buf to that color and blit with BlendMode.none
-        // (zero destination readback). When non-uniform (theme gradients, glass glows,
-        // or wallpaper), render into a premultiplied transparent scroll_buf ({0,0,0,0})
-        // and composite with BlendMode.over so hardware scroll-copy works on all themes.
+        // When uniform and not intersected by a rounded ancestor clip, clear scroll_buf to
+        // that color and blit with BlendMode.none (zero destination readback). When non-uniform
+        // (theme gradients, glass glows, wallpaper, or rounded outer island corners), render into
+        // a premultiplied transparent scroll_buf ({0,0,0,0}) and composite with BlendMode.over so
+        // anti-aliased rounded corners never double-blend with the underlying opaque fill.
         var uniform_color = s.clear;
-        var uniform = s.clear[3] >= 0.9999;
-        for (s.items.items[0..blit_first]) |source| {
-            const area = source.area.intersect(s.clipBounds(source.clip));
-            if (area.intersect(view).empty()) continue;
-            const inside = bounds(source.i.rect, -(@abs(source.i.radii[0]) + 1));
-            const covers = source.classes == 2 and source.effect == 0 and source.flags == 0 and
-                source.i.params[0] == 0 and source.i.color[3] >= 0.9999 and source.i.params[3] >= 0.9999 and
-                source.i.transform0[3] == 0 and (source.clip == none or std.meta.eql(s.clipBounds(source.clip).intersect(view), view)) and
-                std.meta.eql(inside.intersect(view), view);
-            if (covers) {
-                uniform = true;
-                uniform_color = source.i.color;
-            } else {
-                uniform = false;
+        var uniform = opaque_clip and s.clear[3] >= 0.9999;
+        if (opaque_clip) {
+            for (s.items.items[0..blit_first]) |source| {
+                const area = source.area.intersect(s.clipBounds(source.clip));
+                if (area.intersect(view).empty()) continue;
+                const inside = bounds(source.i.rect, -(@abs(source.i.radii[0]) + 1));
+                const covers = source.classes == 2 and source.effect == 0 and source.flags == 0 and
+                    source.i.params[0] == 0 and source.i.color[3] >= 0.9999 and source.i.params[3] >= 0.9999 and
+                    source.i.transform0[3] == 0 and (source.clip == none or std.meta.eql(s.clipBounds(source.clip).intersect(view), view)) and
+                    std.meta.eql(inside.intersect(view), view);
+                if (covers) {
+                    uniform = true;
+                    uniform_color = source.i.color;
+                } else {
+                    uniform = false;
+                }
             }
         }
         for (s.items.items[blit_first..blit_end]) |it| {
@@ -1058,58 +1257,118 @@ pub const Scene = struct {
         const dy_px: i32 = if (same_cache) c.scroll_blit_y - sb.scroll_y_px else 0;
         const full_seed = !same_cache or @abs(dy_px) >= bh;
 
+        var ring_y: u32 = 0;
         var ref: R.ScrollLayerRef = undefined;
-        if (full_seed or dy_px != 0) {
+        if (full_seed) {
+            ring_y = 0;
             var local = Scene.init(a, bw, bh, layer_clear);
             local.atlases = s.atlases;
             local.stops = s.stops;
             try local.clips.appendSlice(a, s.clips.items);
-            try local.items.appendSlice(a, s.items.items[blit_first..blit_end]);
+            try local.items.ensureTotalCapacity(a, blit_end - blit_first);
+            for (s.items.items[blit_first..blit_end]) |it| {
+                if (!it.area.intersect(view).empty()) local.items.appendAssumeCapacity(it);
+            }
+            stripScrollAncestorClips(&local, s.clips.items, sb_clip);
             local.translateInt(-view.left, -view.top);
-            if (full_seed) {
-                const full_list = try local.compile(r, a, local.items.items, false, null);
-                ref = try r.updateScrollLayer(bw, bh, 0, &full_list, &.{}, true);
-            } else {
-                const shift: i32 = @intCast(@abs(dy_px));
-                const strip_box = if (dy_px > 0)
-                    Box{ .left = 0, .top = 0, .right = @intCast(bw), .bottom = shift }
-                else
-                    Box{ .left = 0, .top = @as(i32, @intCast(bh)) - shift, .right = @intCast(bw), .bottom = @intCast(bh) };
-                const strip_areas = [_]Box{strip_box};
-                const strip_list = try local.compile(r, a, local.items.items, false, &strip_areas);
-                ref = try r.updateScrollLayer(bw, bh, dy_px, &strip_list, &strip_areas, false);
+            const full_list = try local.compile(r, a, local.items.items, false, null);
+            ref = try r.updateScrollLayerRing(bw, bh, &full_list, &.{}, true);
+        } else if (dy_px != 0) {
+            const bh_i64: i64 = @intCast(bh);
+            ring_y = @intCast(@mod(@as(i64, c.scroll_blit_ring_y) - @as(i64, dy_px), bh_i64));
+            const shift: u32 = @intCast(@abs(dy_px));
+            const strip_top: u32 = if (dy_px > 0) 0 else bh - shift;
+            const tex_top: u32 = (ring_y + strip_top) % bh;
+            const h1: u32 = @min(shift, bh - tex_top);
+            const h2: u32 = shift - h1;
+
+            const renderStrip = struct {
+                fn run(
+                    parent: *const Scene,
+                    arena: A,
+                    ren: *R,
+                    src_items: []const Item,
+                    v: Box,
+                    w: u32,
+                    h: u32,
+                    clear_col: Vec4,
+                    anc_clip: usize,
+                    vp_y: u32,
+                    dst_y: u32,
+                    sh: u32,
+                ) !R.ScrollLayerRef {
+                    const screen_strip = Box{
+                        .left = v.left,
+                        .top = v.top + @as(i32, @intCast(vp_y)),
+                        .right = v.right,
+                        .bottom = v.top + @as(i32, @intCast(vp_y + sh)),
+                    };
+                    var local = Scene.init(arena, w, h, clear_col);
+                    local.atlases = parent.atlases;
+                    local.stops = parent.stops;
+                    try local.clips.appendSlice(arena, parent.clips.items);
+                    for (src_items) |it| {
+                        if (!it.area.intersect(screen_strip).empty()) try local.items.append(arena, it);
+                    }
+                    stripScrollAncestorClips(&local, parent.clips.items, anc_clip);
+                    local.translateInt(-v.left, @as(i32, @intCast(dst_y)) - (v.top + @as(i32, @intCast(vp_y))));
+                    const tex_box = Box{ .left = 0, .top = @intCast(dst_y), .right = @intCast(w), .bottom = @intCast(dst_y + sh) };
+                    const strip_areas = [_]Box{tex_box};
+                    const strip_list = try local.compile(ren, arena, local.items.items, false, &strip_areas);
+                    return ren.updateScrollLayerRing(w, h, &strip_list, &strip_areas, false);
+                }
+            }.run;
+
+            ref = try renderStrip(s, a, r, s.items.items[blit_first..blit_end], view, bw, bh, layer_clear, sb_clip, strip_top, tex_top, h1);
+            if (h2 > 0) {
+                ref = try renderStrip(s, a, r, s.items.items[blit_first..blit_end], view, bw, bh, layer_clear, sb_clip, strip_top + h1, 0, h2);
             }
         } else {
-            ref = try r.updateScrollLayer(bw, bh, 0, null, &.{}, false);
+            ring_y = c.scroll_blit_ring_y;
+            ref = try r.updateScrollLayerRing(bw, bh, null, &.{}, false);
         }
         c.scroll_blit_valid = true;
         c.scroll_blit_key = layer_key;
         c.scroll_blit_rect = view;
         c.scroll_blit_y = sb.scroll_y_px;
+        c.scroll_blit_ring_y = ring_y;
 
-        var quad = Item{
+        const quad_count: usize = if (ring_y == 0) 1 else 2;
+        const before_len = blit_first - split;
+        const after_len = s.items.items.len - blit_end;
+        const out = try a.alloc(Item, before_len + quad_count + after_len);
+        @memcpy(out[0..before_len], s.items.items[split..blit_first]);
+
+        const top_h = bh - ring_y;
+        const split_v = number(ring_y) / number(bh);
+        var q1 = Item{
             .i = std.mem.zeroes(vk.Instance),
             .classes = 64,
             // Opaque uniform layer skips destination blend readback (BlendMode.none);
             // transparent layer composites premultiplied rows over the stationary backdrop.
             .flags = if (uniform) 4 else 0,
+            .clip = sb_clip,
             .image = ref.handle,
             .revision = ref.revision,
-            .area = view,
+            .area = .{ .left = view.left, .top = view.top, .right = view.right, .bottom = view.top + @as(i32, @intCast(top_h)) },
         };
-        quad.i.rect = .{ number(view.left), number(view.top), number(bw), number(bh) };
-        quad.i.color = @splat(1);
-        quad.i.params = .{ 4, 0, 0, 1 };
-        quad.i.uv = .{ 0, 0, 1, 1 };
-        quad.i.transform0[0] = 1;
-        quad.i.transform1 = .{ 0, 1, 0, 3 };
+        q1.i.rect = .{ number(view.left), number(view.top), number(bw), number(top_h) };
+        q1.i.color = @splat(1);
+        q1.i.params = .{ 4, 0, 0, 1 };
+        q1.i.uv = .{ 0, split_v, 1, 1 };
+        q1.i.transform0[0] = 1;
+        q1.i.transform1 = .{ 0, 1, 0, 3 };
+        out[before_len] = q1;
 
-        const before_len = blit_first - split;
-        const after_len = s.items.items.len - blit_end;
-        const out = try a.alloc(Item, before_len + 1 + after_len);
-        @memcpy(out[0..before_len], s.items.items[split..blit_first]);
-        out[before_len] = quad;
-        @memcpy(out[before_len + 1 ..], s.items.items[blit_end..]);
+        if (ring_y > 0) {
+            var q2 = q1;
+            const y2 = view.top + @as(i32, @intCast(top_h));
+            q2.area = .{ .left = view.left, .top = y2, .right = view.right, .bottom = view.bottom };
+            q2.i.rect = .{ number(view.left), number(y2), number(bw), number(ring_y) };
+            q2.i.uv = .{ 0, 0, 1, split_v };
+            out[before_len + 1] = q2;
+        }
+        @memcpy(out[before_len + quad_count ..], s.items.items[blit_end..]);
         return out;
     }
 
@@ -1360,11 +1619,12 @@ pub const Scene = struct {
             // even when a particular segment happens to be horizontal.
             const simple_fill = it.classes != 1 and i.params[0] == 0 and i.params[1] == 0 and i.border[3] == 0 and
                 (i.params[2] == 0 or i.params[2] == 4);
+            const simple_glyph = it.classes != 1 and (i.params[0] == 2 or i.params[0] == 3);
             if (b.effect_id == 0 and i.transform0[3] != 0 and
                 i.transform0[0] == 1 and i.transform0[1] == 0 and
                 i.transform1[0] == 0 and i.transform1[1] == 1 and
                 i.transform2[0] == 0 and i.transform2[1] == 0 and i.transform2[2] == 0 and
-                (simple_fill or (i.rect[2] >= 2 and i.rect[3] >= 2)))
+                (simple_fill or simple_glyph or (i.rect[2] >= 2 and i.rect[3] >= 2)))
             {
                 const tx = i.transform0[2];
                 const ty = i.transform1[2];

@@ -257,9 +257,10 @@ const DiffPainter = struct {
         var number = try c.text.shapeSingleLine(try std.fmt.allocPrint(c.temp(), "{d}", .{row.number}), numeral_spec);
         defer number.deinit();
         const baseline = (rr.y + rr.h / 2) * c.scale + (number.ascent - number.descent) / 2;
-        try c.scene.pushClip(c.pixels(rect(rr.x + 2.5, rr.y, 42, rr.h)), 0);
+        const need_num_clip = number.width > 32 * c.scale;
+        if (need_num_clip) try c.scene.pushClip(c.pixels(rect(rr.x + 2.5, rr.y, 42, rr.h)), 0);
         try number.emit(c.scene, (rr.x + 34.5) * c.scale - number.width, baseline, if (row.kind == .context) c.palette.text_subtle else number_color);
-        try c.scene.popClip();
+        if (need_num_clip) try c.scene.popClip();
         if (row.text.len == 0) return;
         const spans = try c.temp().alloc(b.ui.text.InlineSpan, tokens.len);
         for (tokens, spans) |token, *span| span.* = .{ .text = row.text[token.start..][0..token.len], .spec = spec, .color = b.markdown_view.tokenInk(c, token.kind) };
