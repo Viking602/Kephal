@@ -35,6 +35,7 @@ extern "c" fn kephal_macos_window_bring_to_front(?*Handle) void;
 extern "c" fn kephal_macos_window_drawable(?*const Handle) bool;
 extern "c" fn kephal_macos_window_focused(?*const Handle) bool;
 extern "c" fn kephal_macos_window_take_appearance_changed(?*Handle) bool;
+extern "c" fn kephal_macos_window_has_surface_invalidated(?*const Handle) bool;
 extern "c" fn kephal_macos_window_take_surface_invalidated(?*Handle) bool;
 extern "c" fn kephal_macos_test_post_workspace_notification(u8) void;
 extern "c" fn kephal_macos_window_is_minimized(?*const Handle) bool;
@@ -52,6 +53,9 @@ extern "c" fn kephal_macos_window_set_ime_caret(?*Handle, i32, i32, i32) void;
 extern "c" fn kephal_macos_window_post_wake(?*const Handle) void;
 extern "c" fn kephal_macos_window_pump(?*Handle) void;
 extern "c" fn kephal_macos_window_wait(?*Handle, i64) bool;
+extern "c" fn kephal_macos_window_wait_range(?*Handle, i64, u32, u32, u32) bool;
+extern "c" fn kephal_macos_window_low_power_mode(?*const Handle) bool;
+extern "c" fn kephal_macos_window_display_link_active(?*const Handle) bool;
 extern "c" fn kephal_macos_window_take_timer_fired(?*Handle) bool;
 extern "c" fn kephal_macos_window_schedule_wake_ns(?*Handle, i64) void;
 extern "c" fn kephal_macos_window_cancel_wake(?*Handle) void;
@@ -381,6 +385,9 @@ pub const Window = struct {
     pub fn takeAppearanceChanged(self: *Window) bool {
         return kephal_macos_window_take_appearance_changed(self.handle);
     }
+    pub fn hasSurfaceInvalidated(self: *const Window) bool {
+        return kephal_macos_window_has_surface_invalidated(self.handle);
+    }
     pub fn takeSurfaceInvalidated(self: *Window) bool {
         return kephal_macos_window_take_surface_invalidated(self.handle);
     }
@@ -445,7 +452,10 @@ pub const Window = struct {
 
     pub fn pump(self: *Window) void {
         kephal_macos_window_pump(self.handle);
-        self.refresh_hz = self.refreshRate();
+        if (self.handle != null) {
+            self.dpi = kephal_macos_window_dpi(self.handle);
+            self.refresh_hz = self.refreshRate();
+        }
     }
 
     pub fn wait(self: *Window, animate: bool) bool {
@@ -453,8 +463,25 @@ pub const Window = struct {
     }
 
     pub fn waitRate(self: *Window, animate: bool, max_hz: u32) bool {
-        const due = self.frame_start + ui.framePeriod(self.frequency, self.refreshRate(), max_hz);
-        return kephal_macos_window_wait(self.handle, if (animate) due else 0);
+        if (!animate) return kephal_macos_window_wait_range(self.handle, 0, 0, 0, 0);
+        const hz = if (max_hz == 0) self.refreshRate() else @min(self.refreshRate(), max_hz);
+        const due = self.frame_start + ui.framePeriod(self.frequency, self.refreshRate(), hz);
+        return kephal_macos_window_wait_range(self.handle, due, @min(hz, 24), hz, hz);
+    }
+
+    pub fn waitRange(self: *Window, range: ui.FrameRateRange) bool {
+        if (range.isIdle()) return kephal_macos_window_wait_range(self.handle, 0, 0, 0, 0);
+        const eff = range.clamp(self.refreshRate());
+        const due = self.frame_start + ui.framePeriod(self.frequency, self.refreshRate(), eff.preferred);
+        return kephal_macos_window_wait_range(self.handle, due, eff.min, eff.max, eff.preferred);
+    }
+
+    pub fn lowPowerMode(self: *const Window) bool {
+        return kephal_macos_window_low_power_mode(self.handle);
+    }
+
+    pub fn displayLinkActive(self: *const Window) bool {
+        return kephal_macos_window_display_link_active(self.handle);
     }
 
     pub fn refreshRate(self: *const Window) u32 {

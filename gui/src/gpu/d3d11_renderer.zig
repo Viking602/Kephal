@@ -90,6 +90,28 @@ pub const VkScissor = extern struct {
 
 pub const VkPass = extern struct { origin: [2]i32, limit: [2]i32, shift: [2]i32, dir: [2]i32, down: i32, radius: i32, sigma: f32, mode: i32 };
 pub const VkBackdrop = extern struct { down: VkPass, blur_h: VkPass, blur_v: VkPass, width: u32, height: u32, has_blur: u32 };
+pub fn backdropSig(bk: *const VkBackdrop) u64 {
+    const key = struct {
+        width: u32,
+        height: u32,
+        has_blur: u32,
+        origin: [2]i32,
+        limit: [2]i32,
+        down: i32,
+        radius: i32,
+        sigma_bits: u32,
+    }{
+        .width = bk.width,
+        .height = bk.height,
+        .has_blur = bk.has_blur,
+        .origin = bk.down.origin,
+        .limit = bk.down.limit,
+        .down = bk.down.down,
+        .radius = bk.blur_h.radius,
+        .sigma_bits = @bitCast(bk.blur_h.sigma),
+    };
+    return std.hash.Wyhash.hash(0xb4c4d209, std.mem.asBytes(&key));
+}
 
 const FusedBlurPush = extern struct {
     origin: [2]i32,
@@ -703,6 +725,8 @@ const Sample = struct {
     image: Image = .{},
     down_image: Image = .{},
     key: ?u64 = null,
+    backdrop_sig: u64 = 0,
+    is_uniform: bool = false,
     last_frame: u64 = 0,
 };
 
@@ -843,6 +867,12 @@ pub const Renderer = struct {
     }
 
     pub fn savePipelineCache(_: *Renderer, _: std.mem.Allocator, _: std.Io, _: []const u8) void {}
+    pub fn prewarmOverlayPipelines(_: *Renderer) void {}
+    pub fn markSurfaceInvalidated(r: *Renderer) void {
+        r.present_deferred = false;
+        r.present_whole = true;
+        r.backend.target.stale = true;
+    }
 
     pub fn close(r: *Renderer) void {
         d3d.flush(r.ctx);
@@ -940,6 +970,8 @@ pub const Renderer = struct {
                 sample.image.destroy();
                 sample.down_image.destroy();
                 sample.key = null;
+                sample.backdrop_sig = 0;
+                sample.is_uniform = false;
             }
         }
         r.resources.trimTransient(max_idle, force_scratch) catch {};
@@ -955,13 +987,19 @@ pub const Renderer = struct {
             sample.image.destroy();
             sample.down_image.destroy();
             sample.key = null;
+            sample.backdrop_sig = 0;
+            sample.is_uniform = false;
         }
         r.resources.trimTransient(0, true) catch {};
         r.invalidate();
     }
 
     fn invalidate(r: *Renderer) void {
-        for (r.samples.items) |*s| s.key = null;
+        for (r.samples.items) |*s| {
+            s.key = null;
+            s.backdrop_sig = 0;
+            s.is_uniform = false;
+        }
         r.pending_count = 0;
         r.valid_surface = false;
         r.valid_backdrop = false;
@@ -1304,15 +1342,19 @@ pub const Renderer = struct {
                     slot.last_frame = r.resources.frame;
                     const need_sample = slot.key != b.shader_textures[1] or slot.image.tex == null or slot.image.width != bk.width or slot.image.height != bk.height;
                     if (need_sample) {
+                        const sig = backdropSig(bk);
                         const resized = slot.image.tex == null or slot.image.width != bk.width or slot.image.height != bk.height;
+                        const can_partial = !resized and slot.key != null and !slot.is_uniform and slot.backdrop_sig == sig;
                         try r.resources.fit(&slot.image, bk.width, bk.height, d3d.DXGI_FORMAT_R8G8B8A8_UNORM, bind);
                         if (b.flags & uniform_sample != 0) {
                             d3d.clearRTV(r.ctx, slot.image.rtv.?, @bitCast(b.shader_textures[2..4].*));
                         } else {
-                            const reg = if (resized or slot.key == null) SampleRegion.compute(bk, null) else sampleRegion(bk, b);
+                            const reg = if (can_partial) sampleRegion(bk, b) else SampleRegion.compute(bk, null);
                             try r.readBackdropRegion(im, &slot.image, &slot.down_image, bk, reg);
                         }
                         slot.key = b.shader_textures[1];
+                        slot.backdrop_sig = sig;
+                        slot.is_uniform = (b.flags & uniform_sample) != 0;
                     }
                     cur_bk_srv = slot.image.srv;
                     try bindTarget(r, im, list, inst_srv, stop_srv, mask_img, color_img, cur_bk_srv);

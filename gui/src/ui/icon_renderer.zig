@@ -89,6 +89,24 @@ pub const IconAtlas = struct {
         self.entries.putAssumeCapacity(key, uv);
     }
 
+    /// Pre-rasterize a brand SVG (color or mask) into the shared atlas so first
+    /// popover/picker open never stalls on SVG inflation or filter blur.
+    pub fn warmBrandSlug(self: *IconAtlas, slug: []const u8, dip_size: f32, scale: f32, dark: bool) void {
+        if (slug.len == 0) return;
+        const px = pixelSize(dip_size, scale) catch return;
+        _ = self.brandImage(slug, px, dark) catch {};
+    }
+
+    pub fn warmRuntimeBrand(self: *IconAtlas, runtime_id: []const u8, dip_size: f32, scale: f32, dark: bool) void {
+        if (runtime_id.len == 0) return;
+        self.warmBrandSlug(rich.ai_logo.aiBrandSlug(runtime_id), dip_size, scale, dark);
+    }
+
+    pub fn warmAgentTileBrand(self: *IconAtlas, runtime_id: []const u8, tile_dip_size: f32, scale: f32, dark: bool) void {
+        if (runtime_id.len == 0) return;
+        self.warmBrandSlug(rich.ai_logo.aiBrandSlug(runtime_id), tile_dip_size * 0.62, scale, dark);
+    }
+
     /// A null renderer records a quad for a batched Engine.prepare at frame end.
     pub fn drawIcon(self: *IconAtlas, scene: *draw.Scene, renderer: ?*draw.vk.Renderer, id: IconId, rect: Rect, color: draw.Vec4, scale: f32) !void {
         if (rect.isEmpty()) return;

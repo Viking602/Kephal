@@ -867,6 +867,7 @@ pub const Window = struct {
     refresh_schedule: RefreshSchedule = .{},
     monitor: w.HMONITOR = null,
     appearance_changed: bool = true,
+    surface_invalidated: bool = false,
     in_live_resize: bool = false,
     app_icons: [2]w.HICON = .{ null, null },
     pending_show: enum { none, normal, maximized } = .none,
@@ -1121,8 +1122,13 @@ pub const Window = struct {
         self.appearance_changed = false;
         return changed;
     }
-    pub fn takeSurfaceInvalidated(_: *Window) bool {
-        return false;
+    pub fn hasSurfaceInvalidated(self: *const Window) bool {
+        return self.surface_invalidated;
+    }
+    pub fn takeSurfaceInvalidated(self: *Window) bool {
+        const inv = self.surface_invalidated;
+        self.surface_invalidated = false;
+        return inv;
     }
     fn scheduleWakeAt(self: *Window, deadline: i64) void {
         if (self.hwnd == null or self.isMinimized()) return;
@@ -1189,6 +1195,12 @@ pub const Window = struct {
         const result = w.MsgWaitForMultipleObjectsEx(count, if (count == 0) null else &self.timer, delay_ms, w.QS_ALLINPUT, w.MWMO_INPUTAVAILABLE);
         if (count != 0 and result != w.WAIT_OBJECT_0) _ = w.CancelWaitableTimer(self.timer);
         return frame_due != null and now() >= frame_due.?;
+    }
+    pub fn waitRange(self: *Window, range: ui.FrameRateRange) bool {
+        return self.waitRate(!range.isIdle(), range.preferred);
+    }
+    pub fn lowPowerMode(_: *const Window) bool {
+        return false;
     }
     fn compositionTiming() ?w.DWM_TIMING_INFO {
         var timing = w.DWM_TIMING_INFO{ .cbSize = @sizeOf(w.DWM_TIMING_INFO) };
@@ -1451,13 +1463,17 @@ pub const Window = struct {
             },
             w.WM_SIZE => self.send(.{ .resize = self.size() }),
             w.WM_MOVE => self.send(.move),
-            w.WM_DISPLAYCHANGE => self.refresh_hz = self.monitorRefreshRate(),
+            w.WM_DISPLAYCHANGE => {
+                self.refresh_hz = self.monitorRefreshRate();
+                self.surface_invalidated = true;
+            },
             w.WM_WINDOWPOSCHANGED => {
                 if (!self.isMinimized()) {
                     const monitor = w.MonitorFromWindow(hwnd, w.MONITOR_DEFAULTTONEAREST);
                     if (self.monitor != monitor) {
                         self.monitor = monitor;
                         self.refresh_hz = self.monitorRefreshRate();
+                        self.surface_invalidated = true;
                     }
                 }
                 // DefWindowProc delivers WM_SIZE and WM_MOVE for this change.

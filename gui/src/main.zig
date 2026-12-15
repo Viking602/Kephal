@@ -71,6 +71,7 @@ const Host = struct {
     in_frame: bool = false,
     in_live_paint: bool = false,
     consecutive_frame_errors: u32 = 0,
+    deferred_present_retries: u32 = 0,
     bounds_dirty: bool = false,
     bounds_dirty_at: i64 = 0,
     needs_unfocused_paint: bool = false,
@@ -106,6 +107,14 @@ const Host = struct {
             return;
         }
         if (d.quit or h.window.isMinimized() or !h.window.drawable()) return;
+        // During display hot-unplug / screen switch / backing-scale transition,
+        // defer GPU rendering to the main loop so surface invalidation cleanly
+        // rebuilds the swapchain after AppKit finishes display reconfiguration.
+        if (h.window.hasSurfaceInvalidated()) {
+            d.c.requestFrame();
+            h.window.postWake();
+            return;
+        }
         const size = h.window.size();
         if (size.w == 0 or size.h == 0) return;
         const scale = kit.scene.number(h.window.dpi) / 96;
@@ -164,15 +173,31 @@ const Host = struct {
         h.window.beginFrame(h.frame_start);
         const now = @as(f64, @floatFromInt(h.frame_start)) / @as(f64, @floatFromInt(h.window.frequency));
         const renderer = d.c.renderer.?;
+        const scale = kit.scene.number(h.window.dpi) / 96;
         if (renderer.present_deferred) {
-            if (size.w != d.size.w or size.h != d.size.h) {
+            if (size.w != d.size.w or size.h != d.size.h or scale != d.dpi_scale) {
                 renderer.present_deferred = false;
                 renderer.backend.target.stale = true;
-            } else if (!try renderer.retryPresent() or !d.frameRequested()) {
-                return .unchanged;
+                h.deferred_present_retries = 0;
+            } else {
+                const presented = try renderer.retryPresent();
+                if (!presented) {
+                    // Never starve pending UI clicks/keys or spin indefinitely on
+                    // a busy swapchain (e.g. after unplugging/switching a display).
+                    h.deferred_present_retries +|= 1;
+                    if (d.c.events.items.len == 0 and h.deferred_present_retries < 3) {
+                        return .unchanged;
+                    }
+                    renderer.present_deferred = false;
+                    renderer.backend.target.stale = true;
+                    h.deferred_present_retries = 0;
+                } else {
+                    h.deferred_present_retries = 0;
+                    if (!d.frameRequested() and d.c.events.items.len == 0) return .unchanged;
+                }
             }
         }
-        const mode = try d.frame(size.w, size.h, kit.scene.number(h.window.dpi) / 96, now, true);
+        const mode = try d.frame(size.w, size.h, scale, now, true);
         if (profile_enabled and h.profile_frames < 5) {
             h.profile_frames += 1;
             const elapsed_ms = @as(f64, @floatFromInt(kit.platform.now() - profile_t0)) * 1000.0 / @as(f64, @floatFromInt(h.window.frequency));
@@ -191,13 +216,19 @@ const Host = struct {
         return mode;
     }
 
-    fn frameRate(h: *const Host, d: *const root.Desktop) u32 {
+    fn frameRateRange(h: *const Host, d: *const root.Desktop) motion.FrameRateRange {
         const cap = @min(h.window.refreshRate(), kit.platform.max_frame_hz);
-        if (d.c.renderer.?.present_deferred or d.wave != null or d.wave_origin != null) return cap;
-        const anim = d.c.animationRate();
-        if (anim != 0) return @min(anim, cap);
-        if (d.c.requested) return cap;
-        return 0;
+        if (d.c.renderer.?.present_deferred or d.wave != null or d.wave_origin != null) {
+            return motion.FrameRateRange.interactive(cap);
+        }
+        const anim = d.c.animationRateRange();
+        if (!anim.isIdle()) return anim.clamp(cap);
+        if (d.c.requested) return motion.FrameRateRange.interactive(cap);
+        return .idle;
+    }
+
+    fn frameRate(h: *const Host, d: *const root.Desktop) u32 {
+        return h.frameRateRange(d).preferred;
     }
 
     const Loop = struct {
@@ -208,14 +239,19 @@ const Host = struct {
         input: u64 = 0,
         idle_trim_at: i64 = 0,
         idle_trimmed: bool = true,
+        arbiter: motion.ProMotionArbiter = .{},
     };
 
     fn dispatch(h: *Host, loop: *Loop, frame_due: bool) !u32 {
+        return (try h.dispatchRange(loop, frame_due)).preferred;
+    }
+
+    fn dispatchRange(h: *Host, loop: *Loop, frame_due: bool) !motion.FrameRateRange {
         const d = h.desktop.?;
         // On Frame 1 bootstrap, render and submit before the first OS event pump
         // (macOS AppKit's initial pump/updateWindows flushes WindowServer for ~60ms).
         if (h.frame_start != 0) h.window.pump();
-        if (d.quit) return 0;
+        if (d.quit) return .idle;
         if (h.window.takeAppearanceChanged()) {
             d.refreshSystemAppearance();
             h.needs_unfocused_paint = true;
@@ -272,8 +308,9 @@ const Host = struct {
             loop.last_unchanged = false;
             loop.idle_trim_at = 0;
             loop.idle_trimmed = true;
+            loop.arbiter.reset();
             if (!h.bounds_dirty) h.window.cancelWake();
-            return 0;
+            return .idle;
         }
         const now_ticks_for_trim = kit.platform.now();
         var consumed_idle_trim_timer = false;
@@ -286,10 +323,16 @@ const Host = struct {
         const became_visible = !loop.was_visible or surface_invalidated;
         if (became_visible) {
             if (d.c.renderer) |r| {
-                r.present_deferred = false;
-                r.present_whole = true;
-                r.backend.target.stale = true;
+                if (surface_invalidated) {
+                    r.markSurfaceInvalidated();
+                } else {
+                    if (r.cb != null or r.backend.target.recording) r.abandon();
+                    r.present_deferred = false;
+                    r.present_whole = true;
+                    r.backend.target.stale = true;
+                }
             }
+            h.deferred_present_retries = 0;
             h.consecutive_frame_errors = 0;
             d.c.requestFrame();
             loop.allow_followup = true;
@@ -322,18 +365,24 @@ const Host = struct {
             h.last_insets_left = h.window.titlebarInsets().left;
             const mode = h.frame() catch |err| {
                 logGuiError(d.io, d.config.dir, "dispatch.frame", err);
+                h.deferred_present_retries = 0;
+                h.consecutive_frame_errors +|= 1;
                 if (d.c.renderer) |r| {
-                    if (r.cb != null or r.backend.target.recording) r.abandon();
-                    r.present_deferred = false;
-                    r.backend.target.stale = true;
+                    if (h.consecutive_frame_errors >= 2) {
+                        r.markSurfaceInvalidated();
+                    } else {
+                        if (r.cb != null or r.backend.target.recording) r.abandon();
+                        r.present_deferred = false;
+                        r.backend.target.stale = true;
+                    }
                 }
                 if (h.window.drawable() and err != error.GpuTimeout) d.noticeError(err);
-                h.consecutive_frame_errors +|= 1;
                 if (h.window.drawable() and h.consecutive_frame_errors <= 12) {
                     d.c.requestFrame();
                     h.window.scheduleWakeAfterMs(@min(500, 32 * h.consecutive_frame_errors));
                 }
-                return 0;
+                loop.arbiter.reset();
+                return .idle;
             };
             h.consecutive_frame_errors = 0;
             if (builtin.os.tag == .windows and h.window.needsInitialPresent() and !d.c.renderer.?.present_deferred) {
@@ -364,8 +413,11 @@ const Host = struct {
                 loop.allow_followup = false;
             }
         }
-        const rate = h.frameRate(d);
-        if (rate == 0) {
+        const raw_range = h.frameRateRange(d);
+        const now_s = @as(f64, @floatFromInt(kit.platform.now())) / @as(f64, @floatFromInt(h.window.frequency));
+        const display_cap = @min(h.window.refreshRate(), kit.platform.max_frame_hz);
+        const range = loop.arbiter.resolve(raw_range, now_s, display_cap, h.window.lowPowerMode(), h.window.focused());
+        if (range.isIdle()) {
             loop.was_idle = true;
             loop.last_unchanged = false;
             if (h.sample_seconds == 0 and d.wave == null and loop.idle_trim_at == 0 and d.c.next_wake_at == 0) {
@@ -378,7 +430,7 @@ const Host = struct {
         } else {
             loop.idle_trim_at = 0;
         }
-        return rate;
+        return range;
     }
 
     fn run(h: *Host) !void {
@@ -387,11 +439,11 @@ const Host = struct {
         // Present Frame 1 immediately on loop entry instead of waiting one refresh period.
         var due = true;
         while (!d.quit) {
-            const hz = h.dispatch(&loop, due) catch |err| blk: {
+            const range = h.dispatchRange(&loop, due) catch |err| blk: {
                 logGuiError(d.io, d.config.dir, "run.dispatch", err);
                 d.notice(@errorName(err));
                 h.window.scheduleWakeAfterMs(60);
-                break :blk 0;
+                break :blk motion.FrameRateRange.idle;
             };
             if (d.quit) break;
             if (h.immediate_followup) {
@@ -399,7 +451,7 @@ const Host = struct {
                 due = true;
                 continue;
             }
-            due = h.window.waitRate(hz != 0, hz);
+            due = h.window.waitRange(range);
         }
         if (d.worker) |q| {
             // The CLI validator and its settings read-back may release a staged
@@ -467,9 +519,9 @@ const Host = struct {
         while (true) {
             h.window.pump();
             if (h.window.takeTimerFired() and d.c.scheduler.window_visible) d.c.requestFrame();
-            const hz = h.frameRate(d);
-            if (hz == 0 and d.c.next_wake_at == 0) return error.MissingAnimation;
-            if (h.window.waitRate(hz != 0, hz)) return;
+            const range = h.frameRateRange(d);
+            if (range.isIdle() and d.c.next_wake_at == 0) return error.MissingAnimation;
+            if (h.window.waitRange(range)) return;
         }
     }
 
@@ -560,10 +612,10 @@ const Host = struct {
             const start = kit.platform.now();
             var due = false;
             while (true) {
-                const rate = try h.dispatch(&loop, due);
-                if (rate == 0 and (!loop.was_visible or d.c.next_wake_at == 0)) break;
+                const range = try h.dispatchRange(&loop, due);
+                if (range.isIdle() and (!loop.was_visible or d.c.next_wake_at == 0)) break;
                 if (kit.platform.now() - start > h.window.frequency * 4) return error.DesktopDidNotSettle;
-                due = h.window.waitRate(rate != 0, rate);
+                due = h.window.waitRange(range);
             }
             const input = h.input_serial;
             const submissions = d.c.renderer.?.queue_submissions;
@@ -573,7 +625,7 @@ const Host = struct {
             defer worker.join();
             const cpu_start = try kit.platform.threadCpuNs();
             while (!h.idle_probe.load(.acquire)) {
-                _ = h.window.wait(false);
+                _ = h.window.waitRange(.idle);
                 const rate = try h.dispatch(&loop, false);
                 if (input != h.input_serial) break;
                 if (rate != 0) return error.IdleFrameRequested;

@@ -953,9 +953,91 @@ pub const Desktop = struct {
             _ = d.c.text.glyph(cp, spec) catch {};
         }
     }
+    /// Pre-rasterize model picker icons, brand logos, text glyphs, and transformed
+    /// overlay shader pipelines off the Frame 1 critical path so opening the model
+    /// list for the first time after cold start renders without a frame hitch.
+    pub fn warmupModelPickerUi(d: *Desktop) void {
+        const scale = if (d.dpi_scale > 0) d.dpi_scale else 2.0;
+        const dark = d.c.palette.dark;
+        const lang = d.modal.language();
+
+        // Exact DIP sizes used by model_picker.zig and widgets.modelRow.
+        d.c.icons.warmIcon(.history, 15, scale);
+        d.c.icons.warmIcon(.star_filled, 14, scale);
+        d.c.icons.warmIcon(.star_filled, 11.5, scale);
+        d.c.icons.warmIcon(.star, 11.5, scale);
+        d.c.icons.warmIcon(.plus, 13, scale);
+        d.c.icons.warmIcon(.sliders_horizontal, 10.5, scale);
+        d.c.icons.warmIcon(.check, 13, scale);
+        d.c.icons.warmIcon(.search, 13.5, scale);
+        d.c.icons.warmIcon(.x, 11, scale);
+
+        // Core official runtime & brand logos at rail (19px tile), header (15px tile),
+        // model row (18px), and effort badge (12px) sizes.
+        for ([_]Str{ "codex", "agy", "claude", "dim", "pi", "opencode" }) |rt| {
+            d.c.icons.warmAgentTileBrand(rt, 19, scale, dark);
+            d.c.icons.warmAgentTileBrand(rt, 15, scale, dark);
+            d.c.icons.warmRuntimeBrand(rt, 12, scale, dark);
+            d.c.icons.warmRuntimeBrand(rt, 18, scale, dark);
+        }
+        for ([_]Str{ "gemini", "openai", "antigravity", "claude", "deepseek", "qwen", "magpie", "opencode" }) |slug| {
+            d.c.icons.warmBrandSlug(slug, 18, scale, dark);
+        }
+
+        // Also warm currently loaded custom provider badges and top visible model slugs (bounded).
+        var extra_warmed: usize = 0;
+        if (d.store.settings) |sets| {
+            for (sets.value.settings.model_providers orelse &.{}) |prov| {
+                if (!prov.enabled or prov.id.len == 0) continue;
+                d.c.icons.warmRuntimeBrand(prov.id, 19 * 0.56, scale, dark);
+                d.c.icons.warmRuntimeBrand(prov.id, 15 * 0.56, scale, dark);
+                for (prov.models orelse &.{}) |m| {
+                    if (!m.enabled or m.is_group or m.id.len == 0) continue;
+                    const slug = rich.ai_logo.catalogModelBrandSlug(prov.id, m.id, m.name);
+                    d.c.icons.warmBrandSlug(slug, 18, scale, dark);
+                    extra_warmed += 1;
+                    if (extra_warmed >= 12) break;
+                }
+                if (extra_warmed >= 12) break;
+            }
+        }
+        for (d.work.runtimes) |rt| {
+            if (!rt.Available) continue;
+            const rt_id = if (rt.ID.len > 0) rt.ID else rt.Name;
+            for (rt.Models orelse &.{}) |m| {
+                if (m.id.len == 0) continue;
+                const prov = if (m.custom_provider_id.len > 0) m.custom_provider_id else rt_id;
+                const slug = rich.ai_logo.catalogModelBrandSlug(prov, m.id, m.name);
+                d.c.icons.warmBrandSlug(slug, 18, scale, dark);
+                extra_warmed += 1;
+                if (extra_warmed >= 20) break;
+            }
+            if (extra_warmed >= 20) break;
+        }
+
+        const picker_samples: []const Str = if (lang == .zh_CN) &.{
+            "全部模型最近使用收藏搜索模型或供应商默认低中高极高最大双模规划执行",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_/() ·",
+        } else &.{
+            "All models Recent Favorites Search model or provider Default Low Medium High Extra Max Dual",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_/() ·",
+        };
+        for (picker_samples) |sample| {
+            d.warmTextGlyphs(sample, 11.5, .medium);
+            d.warmTextGlyphs(sample, 12.0, .medium);
+            d.warmTextGlyphs(sample, 13.5, .medium);
+            d.warmTextGlyphs(sample, 13.5, .semibold);
+        }
+        // Group count badges use 11 DIP tabular numerals (`tnum = true`).
+        var tnum_layout = d.c.text.layoutLines(d.c.temp(), "· 0123456789", .{ .px = 11 * scale, .tnum = true }, 0, .none, false) catch null;
+        if (tnum_layout) |*l| l.deinit();
+
+        if (d.c.renderer) |r| r.prewarmOverlayPipelines();
+    }
     /// Post-Frame-1 warmup off the critical startup path: starts async OS font
-    /// enumeration and pre-rasterizes Settings nav/Appearance icons and glyphs
-    /// so the very first click on Settings renders with near-zero CPU stall.
+    /// enumeration and pre-rasterizes Settings nav/Appearance and Model Picker
+    /// icons, brand logos, glyphs, and overlay pipelines so the very first click
+    /// renders with near-zero CPU stall.
     pub fn warmupSettingsUi(d: *Desktop) void {
         d.startOsFontsPrefetch();
         const scale = if (d.dpi_scale > 0) d.dpi_scale else 2.0;
@@ -978,6 +1060,7 @@ pub const Desktop = struct {
             d.warmTextGlyphs(sample, 12.5, .medium);
             d.warmTextGlyphs(sample, 14.5, .semibold);
         }
+        d.warmupModelPickerUi();
     }
     pub fn settingsTab(d: *Desktop, tab: settings.SettingsTab) !void {
         d.ensureOsFonts();
