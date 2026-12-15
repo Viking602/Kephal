@@ -94,16 +94,21 @@ pub fn glassCardRadius(c: *w.UiContext, card: Rect, radius: f32) !void {
 }
 fn paintButtonContent(c: *w.UiContext, r: Rect, label: m.Str, icon: ?w.IconId, icon_ink: w.Color, label_ink: w.Color, loading: bool) !void {
     const body = r.inset(.symmetric(10, 0));
-    if (icon) |image| {
+    const effective_icon: ?w.IconId = icon orelse (if (loading) w.IconId.loader_circle else null);
+    if (effective_icon) |image| {
         const icon_side: f32 = 12.5;
         const gap: f32 = 5.5;
+        const spin_icon: w.IconId = switch (image) {
+            .refresh, .refresh_cw, .rotate_cw => image,
+            else => .loader_circle,
+        };
         if (label.len == 0) {
             const glyph = rect(r.x + (r.w - icon_side) / 2, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
             if (loading) {
                 const moving = !c.scheduler.reduce_motion and !c.paused();
                 const angle: f32 = if (moving) @floatCast(@mod(c.now, 0.85) / 0.85 * (2 * std.math.pi)) else 0;
-                try rotatedIcon(c, .loader_circle, glyph, c.palette.accent, angle);
-                if (moving) c.animate();
+                try rotatedIcon(c, spin_icon, glyph, icon_ink, angle);
+                if (moving) c.animateAmbient();
             } else try c.icon(image, glyph, icon_ink);
             return;
         }
@@ -115,8 +120,8 @@ fn paintButtonContent(c: *w.UiContext, r: Rect, label: m.Str, icon: ?w.IconId, i
         if (loading) {
             const moving = !c.scheduler.reduce_motion and !c.paused();
             const angle: f32 = if (moving) @floatCast(@mod(c.now, 0.85) / 0.85 * (2 * std.math.pi)) else 0;
-            try rotatedIcon(c, .loader_circle, glyph, c.palette.accent, angle);
-            if (moving) c.animate();
+            try rotatedIcon(c, spin_icon, glyph, icon_ink, angle);
+            if (moving) c.animateAmbient();
         } else try c.icon(image, glyph, icon_ink);
         try c.labelWeight(rect(start_x + icon_side + gap, body.y, @max(0, body.right() - (start_x + icon_side + gap)), body.h), label, 12, w.numericWeight(540), label_ink, false);
     } else if (label.len > 0) {
@@ -125,15 +130,24 @@ fn paintButtonContent(c: *w.UiContext, r: Rect, label: m.Str, icon: ?w.IconId, i
 }
 /// Solid primary SendGrad CTA button (e.g. "+ Add provider", "Update to vX.Y.Z", "Save & Apply").
 pub fn accentButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
+    return accentButtonState(c, key, r, label, icon, enabled, false);
+}
+pub fn accentButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool, loading: bool) !bool {
     if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
-    const input = if (enabled) try c.control(key, r, true) else w.Interaction{};
+    const clickable = enabled and !loading;
+    const input = if (clickable) try c.control(key, r, true) else w.Interaction{};
     const pal = c.palette;
-    const target: f64 = if (!enabled) 0.0 else if (input.pressed) -1.0 else if (input.hovered) 1.0 else 0.0;
+    const target: f64 = if (!clickable) 0.0 else if (input.pressed) -1.0 else if (input.hovered) 1.0 else 0.0;
     const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
-    const alpha_mul: f32 = if (enabled) 1.0 else 0.42;
+    const moving = loading and !c.scheduler.reduce_motion and !c.paused();
+    const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0;
+    const alpha_mul: f32 = if (clickable or loading) 1.0 else 0.42;
     var c0 = pal.send_grad[0];
     var c1 = pal.send_grad[1];
-    if (!enabled) {
+    if (loading) {
+        c0 = ui.theme.mix(c0, white, 0.05 + 0.09 * pulse);
+        c1 = ui.theme.mix(c1, white, 0.05 + 0.09 * pulse);
+    } else if (!clickable) {
         c0 = ui.theme.withAlpha(c0, alpha_mul);
         c1 = ui.theme.withAlpha(c1, alpha_mul);
     } else if (t < -0.005) {
@@ -144,7 +158,7 @@ pub fn accentButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.I
         c1 = ui.theme.mix(c1, white, 0.08 * t);
     }
     const q = c.pixels(r);
-    if (enabled) {
+    if (clickable or loading) {
         var sh = q;
         sh[1] += 2 * c.scale;
         try c.scene.shadow(sh, 8 * c.scale, ui.theme.withAlpha(pal.send_grad[0], 0.32), 7 * c.scale, q, false);
@@ -161,7 +175,7 @@ pub fn accentButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.I
     if (r.w > 4) try c.box(rect(r.x + 2, r.y + 0.5, r.w - 4, 1), 0.5, ui.theme.withAlpha(white, 0.24 * alpha_mul));
     if (input.focused and c.focus_visible) try c.border(r, 8, @splat(0), pal.focus, 1.5);
     const ink = ui.theme.withAlpha(white, alpha_mul);
-    try paintButtonContent(c, r, label, icon, ink, ink, false);
+    try paintButtonContent(c, r, label, icon, ink, ink, loading);
     return input.clicked;
 }
 pub fn buttonWidth(c: *w.UiContext, label: m.Str, icon: ?w.IconId) !f32 {
@@ -170,9 +184,28 @@ pub fn buttonWidth(c: *w.UiContext, label: m.Str, icon: ?w.IconId) !f32 {
 }
 /// Right-align a label-sized button within its slot, keeping its actual hit target compact.
 pub fn settingsGlassButton(c: *w.UiContext, key: u64, area: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
-    const width = @min(area.w, try buttonWidth(c, label, icon));
+    return settingsGlassButtonState(c, key, area, label, icon, enabled, false);
+}
+pub fn settingsGlassButtonState(c: *w.UiContext, key: u64, area: Rect, label: m.Str, icon: ?w.IconId, enabled: bool, loading: bool) !bool {
+    const width = @min(area.w, try buttonWidth(c, label, icon orelse (if (loading) w.IconId.loader_circle else null)));
     const r = rect(area.right() - width, area.y + (area.h - 28) / 2, width, 28);
-    return glassButton(c, key, r, label, icon, enabled);
+    return glassButtonState(c, key, r, label, icon, enabled, loading);
+}
+/// Sleek animated indeterminate shimmer track shown beneath active settings operations.
+pub fn indeterminateBar(c: *w.UiContext, r: Rect, accent: w.Color) !void {
+    if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return;
+    const rad = @min(r.h * 0.5, 2.0);
+    try c.box(r, rad, ui.theme.withAlpha(accent, 0.14));
+    const moving = !c.scheduler.reduce_motion and !c.paused();
+    const pill_w = @max(@min(r.w * 0.35, 110), @min(r.w, 36));
+    const phase: f32 = if (moving) @floatCast(@mod(c.now, 1.25) / 1.25) else 0.35;
+    const start_x = r.x - pill_w + (r.w + pill_w) * phase;
+    const vis_x = @max(r.x, start_x);
+    const vis_r = @min(r.right(), start_x + pill_w);
+    if (vis_r > vis_x + 1) {
+        try c.box(rect(vis_x, r.y, vis_r - vis_x, r.h), rad, ui.theme.withAlpha(accent, 0.85));
+    }
+    if (moving) c.animateAmbient();
 }
 /// Left-aligned compact glass button for action bars.
 pub fn rotatedIcon(c: *w.UiContext, icon: w.IconId, r: Rect, ink: w.Color, angle: f32) !void {
@@ -190,20 +223,35 @@ pub fn glassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.Ic
 }
 pub fn glassButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool, loading: bool) !bool {
     if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
-    const input = if (enabled and !loading) try c.control(key, r, true) else w.Interaction{};
+    const clickable = enabled and !loading;
+    const input = if (clickable) try c.control(key, r, true) else w.Interaction{};
     const pal = c.palette;
-    const target: f64 = if (!enabled) 0.0 else if (input.pressed) 1.0 else if (input.hovered) 0.7 else 0.0;
+    const target: f64 = if (!clickable) 0.0 else if (input.pressed) 1.0 else if (input.hovered) 0.7 else 0.0;
     const t = try c.tween(w.childId(key, 777), target, 0.15, .softEase);
     const hov = @min(@as(f32, 1.0), t / 0.7);
     const prs = @max(@as(f32, 0.0), (t - 0.7) / 0.3);
     const rest_fill = glassFill(pal, 0.64, 0.48);
     const hov_fill = glassFill(pal, 0.84, 0.64);
-    const base_fill = if (!enabled) glassFill(pal, 0.44, 0.36) else ui.theme.mix(rest_fill, hov_fill, hov);
+    const moving = loading and !c.scheduler.reduce_motion and !c.paused();
+    const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0;
+    const base_fill = if (loading)
+        ui.theme.mix(rest_fill, pal.accent_surface, 0.35 + 0.25 * pulse)
+    else if (!clickable)
+        glassFill(pal, 0.44, 0.36)
+    else
+        ui.theme.mix(rest_fill, hov_fill, hov);
     const fill = if (prs > 0.005) ui.theme.mix(base_fill, pal.surface_pressed, 0.35 * prs) else base_fill;
-    const edge = if (input.focused and c.focus_visible) pal.focus else if (!enabled) pal.border_subtle else ui.theme.mix(rim(pal), pal.border_strong, hov);
+    const edge = if (input.focused and c.focus_visible)
+        pal.focus
+    else if (loading)
+        ui.theme.withAlpha(pal.accent, 0.34 + 0.22 * pulse)
+    else if (!clickable)
+        pal.border_subtle
+    else
+        ui.theme.mix(rim(pal), pal.border_strong, hov);
     try c.border(r, 8, fill, edge, 1 / c.scale);
-    const icon_ink = if (!enabled) pal.text_subtle else ui.theme.mix(pal.icon_muted, pal.accent, hov);
-    const label_ink = if (enabled) pal.text else pal.text_subtle;
+    const icon_ink = if (loading) pal.accent else if (!clickable) pal.text_subtle else ui.theme.mix(pal.icon_muted, pal.accent, hov);
+    const label_ink = if (clickable or loading) pal.text else pal.text_subtle;
     try paintButtonContent(c, r, label, icon, icon_ink, label_ink, loading);
     return input.clicked;
 }

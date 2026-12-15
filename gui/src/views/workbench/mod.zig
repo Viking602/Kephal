@@ -339,6 +339,7 @@ pub const WorkbenchState = struct {
     runtime_commands_runtime: []const u8 = "",
     dag_runs: []const p.DAGRunRecord = &.{},
     update_state: ?p.AppUpdateState = null,
+    restarting: bool = false,
     settings_open: bool = false,
     palette_open: bool = false,
     branches: []const p.GitBranchInfo = &.{},

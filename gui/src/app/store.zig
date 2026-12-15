@@ -153,9 +153,11 @@ pub const AppStore = struct {
     usage: ?Parsed(p.UsageStats) = null,
     daemon: ?Parsed(p.ConnectInfo) = null,
     daemon_pid: ?u32 = null,
+    info_revision: u64 = 0,
     connected: bool = false,
     explicitly_offline: bool = false,
     outdated_version: bool = false,
+    refresh_storage: bool = false,
     last_error: ?anyerror = null,
     event_cursor: i64 = 0,
     timeline_cutoff: i64 = 0,
@@ -553,6 +555,11 @@ pub const AppStore = struct {
     pub fn applyEvent(self: *AppStore, ev: p.DaemonEvent) void {
         if (ev.seq <= self.event_cursor) return;
         self.event_cursor = ev.seq;
+        if (same(ev.kind, "StorageMaintained")) {
+            self.refresh_storage = true;
+            self.mark(.{ .settings = true });
+            return;
+        }
         const settings_changed = same(ev.kind, "SettingsUpdated") or same(ev.kind, "QuotaUpdated");
         const foreground = ev.thread_id.len == 0 or same(ev.thread_id, self.active_thread);
         const ws = same(ev.kind, "browser.updated") or same(ev.kind, "DAGRunUpdated") or
@@ -685,6 +692,7 @@ pub const AppStore = struct {
                 }) |spec| {
                     if (same(item.method, spec[0])) {
                         const parsed = try result.decode(spec[2], self.allocator);
+                        if (spec[2] == p.ConnectInfo) self.info_revision +%= 1;
                         if (@field(self, spec[1])) |old| {
                             const same_peer = spec[2] != p.ConnectInfo or self.daemon_pid == result.peer_pid;
                             if (same_peer and contentEqual(old.value, parsed.value)) {

@@ -66,6 +66,9 @@ pub const Desktop = struct {
     start_done: std.atomic.Value(bool) = .init(false),
     start_error: ?anyerror = null,
     restarting: bool = false,
+    restart_notice_pending: bool = false,
+    restart_started_at: f64 = 0,
+    restart_info_rev: u64 = 0,
     recovery_due: bool = false,
     recovering: bool = false,
     work: wb.WorkbenchState,
@@ -634,9 +637,18 @@ pub const Desktop = struct {
         if (d.starter != null and d.start_done.load(.acquire)) {
             d.starter.?.join();
             d.starter = null;
+            const was_restarting = d.restarting;
             d.restarting = false;
             if (d.start_error) |err| {
-                if (!d.recovering and !data.isTransientDaemonError(err)) d.notice(@errorName(err));
+                if (was_restarting or d.restart_notice_pending) {
+                    d.restart_notice_pending = false;
+                    var nbuf: [256]u8 = undefined;
+                    const prefix = app.i18n.tr(d.modal.language(), .restart_failed);
+                    const msg = std.fmt.bufPrint(&nbuf, "{s}: {s}", .{ prefix, @errorName(err) }) catch prefix;
+                    d.noticeKind(.err, msg);
+                } else if (!d.recovering and !data.isTransientDaemonError(err)) {
+                    d.notice(@errorName(err));
+                }
             } else {
                 d.store.refresh_info = true;
                 d.store.refresh_snapshot = true;
@@ -1670,9 +1682,20 @@ pub const Desktop = struct {
         const palette_jobs = try settings.paintCommandPalette(c, c.viewport, &d.modal);
         const picker_jobs = try settings.paintProjectPicker(c, c.viewport, &d.modal);
         d.disconnect_retry_clicked = false;
-        var toast_buf: [2]w.Toast = undefined;
+        var toast_buf: [4]w.Toast = undefined;
         var toast_count: usize = 0;
-        if (d.worker != null and !d.store.connected and d.recovering and !d.restarting) {
+        const restart_busy = d.restarting or d.restart_notice_pending;
+        if (restart_busy) {
+            toast_buf[toast_count] = .{
+                .text = app.i18n.tr(d.modal.language(), .restarting),
+                .id = wb.id("toast.restarting"),
+                .kind = .info,
+                .icon = .refresh_cw,
+                .loading = true,
+                .persistent = true,
+            };
+            toast_count += 1;
+        } else if (d.worker != null and !d.store.connected and d.recovering) {
             toast_buf[toast_count] = .{
                 .text = if (d.was_connected)
                     d.work.tr("Restoring backend connection…", "正在恢复后端连接…")
@@ -1683,6 +1706,17 @@ pub const Desktop = struct {
                 .persistent = true,
                 .action_label = d.work.tr("Retry", "重试"),
                 .action_clicked = &d.disconnect_retry_clicked,
+            };
+            toast_count += 1;
+        }
+        if (d.catalog.storage_maintaining) {
+            toast_buf[toast_count] = .{
+                .text = d.modal.local("Maintaining & compacting database…", "正在维护并压缩数据库…"),
+                .id = wb.id("toast.maintaining"),
+                .kind = .info,
+                .icon = .loader_circle,
+                .loading = true,
+                .persistent = true,
             };
             toast_count += 1;
         }

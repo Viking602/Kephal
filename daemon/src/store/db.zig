@@ -2239,13 +2239,38 @@ pub const Store = struct {
         return rb.buf.toOwnedSlice(a);
     }
 
+    fn sumDirBytes(io: std.Io, base: []const u8, sub: []const u8) i64 {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ base, sub }) catch return 0;
+        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return 0;
+        defer dir.close(io);
+        var total: i64 = 0;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |ent| {
+            if (ent.kind != .file) continue;
+            if (dir.statFile(io, ent.name, .{ .follow_symlinks = false })) |st| {
+                total +|= @intCast(st.size);
+            } else |_| {}
+        }
+        return total;
+    }
+
     pub fn queryStorageStatsJsonAlloc(self: *Store) ![]u8 {
-        const active_threads = self.queryScalarI64("SELECT COUNT(*) FROM threads");
+        const active_threads = self.queryScalarI64("SELECT COUNT(*) FROM threads WHERE storage_tier <> 'archived'");
+        const archived_threads = self.queryScalarI64("SELECT COUNT(*) FROM threads WHERE storage_tier = 'archived'");
         const hot_rows = self.queryScalarI64("SELECT COUNT(*) FROM timeline");
+        const warm_chunk_rows = self.queryScalarI64("SELECT COUNT(*) FROM timeline_chunks");
         const ev_rows = self.queryScalarI64("SELECT COUNT(*) FROM events");
         const cmd_rows = self.queryScalarI64("SELECT COUNT(*) FROM commands");
+        const page_size = self.queryScalarI64("PRAGMA page_size");
+        const freelist_count = self.queryScalarI64("PRAGMA freelist_count");
+        const reclaimable_bytes = page_size *| freelist_count;
         var db_bytes: i64 = 0;
         var wal_bytes: i64 = 0;
+        var archives_bytes: i64 = 0;
+        var artifacts_bytes: i64 = 0;
+        var backups_bytes: i64 = 0;
+        var attachments_bytes: i64 = 0;
         if (!std.mem.eql(u8, self.dir, ":memory:")) {
             const io = std.Io.Threaded.global_single_threaded.io();
             if (std.fs.path.join(self.allocator, &.{ self.dir, "kephal.sqlite" })) |p| {
@@ -2256,11 +2281,16 @@ pub const Store = struct {
                 defer self.allocator.free(p);
                 if (std.Io.Dir.cwd().statFile(io, p, .{})) |st| wal_bytes = @intCast(st.size) else |_| {}
             } else |_| {}
+            archives_bytes = sumDirBytes(io, self.dir, "archives");
+            artifacts_bytes = sumDirBytes(io, self.dir, "artifacts");
+            backups_bytes = sumDirBytes(io, self.dir, "backups");
+            attachments_bytes = sumDirBytes(io, self.dir, "attachments");
         }
+        const total_managed = db_bytes +| wal_bytes +| archives_bytes +| artifacts_bytes +| backups_bytes +| attachments_bytes;
         return std.fmt.allocPrint(
             self.allocator,
-            "{{\"store\":{{\"db_bytes\":{d},\"wal_bytes\":{d},\"hot_timeline_rows\":{d},\"active_threads\":{d},\"event_rows\":{d},\"command_rows\":{d}}},\"attachments_bytes\":0,\"total_managed_bytes\":{d},\"storage_config\":{{}}}}",
-            .{ db_bytes, wal_bytes, hot_rows, active_threads, ev_rows, cmd_rows, db_bytes + wal_bytes },
+            "{{\"store\":{{\"db_bytes\":{d},\"wal_bytes\":{d},\"archives_bytes\":{d},\"artifacts_bytes\":{d},\"backups_bytes\":{d},\"reclaimable_bytes\":{d},\"hot_timeline_rows\":{d},\"warm_chunk_rows\":{d},\"archived_threads\":{d},\"active_threads\":{d},\"event_rows\":{d},\"command_rows\":{d}}},\"attachments_bytes\":{d},\"total_managed_bytes\":{d},\"storage_config\":{{}}}}",
+            .{ db_bytes, wal_bytes, archives_bytes, artifacts_bytes, backups_bytes, reclaimable_bytes, hot_rows, warm_chunk_rows, archived_threads, active_threads, ev_rows, cmd_rows, attachments_bytes, total_managed },
         );
     }
 };

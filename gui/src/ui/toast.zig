@@ -23,6 +23,8 @@ pub const ToastItem = struct {
     persistent: bool = false,
     /// Optional semantic icon override (e.g. `.wifi` for reconnect toast).
     icon: ?w.IconId = null,
+    /// Show a spinning loading icon and subtle progress shimmer while an operation is in progress.
+    loading: bool = false,
     /// Optional inline action button label (e.g. "Retry" / "重试").
     action_label: []const u8 = "",
     /// Set to true when the user clicks the inline action button.
@@ -136,11 +138,34 @@ fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.
     var shadow = q;
     shadow[1] += 10 * c.scale;
     try c.scene.shadow(shadow, rad * c.scale, glass.liquidGlassShadow(c.palette), 14 * c.scale, q, false);
-    const fill = theme.withAlpha(theme.mix(c.palette.panel_opaque, accent, if (c.palette.dark) 0.14 else 0.08), 0.96);
-    try c.border(r, rad, fill, theme.withAlpha(accent, if (c.palette.dark) 0.42 else 0.34), 1);
+    const moving = item.loading and !c.scheduler.reduce_motion and !c.paused();
+    const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0;
+    const fill = theme.withAlpha(theme.mix(c.palette.panel_opaque, accent, if (c.palette.dark) 0.14 + 0.04 * pulse else 0.08 + 0.03 * pulse), 0.96);
+    const rim_alpha: f32 = if (item.loading)
+        (if (c.palette.dark) 0.42 + 0.20 * pulse else 0.34 + 0.18 * pulse)
+    else if (c.palette.dark) 0.42 else 0.34;
+    try c.border(r, rad, fill, theme.withAlpha(accent, rim_alpha), 1);
     const badge = rect(r.x + 12, r.y + (r.h - 22) / 2, 22, 22);
-    try c.box(badge, 11, theme.withAlpha(accent, if (c.palette.dark) 0.18 else 0.14));
-    try c.icon(icon, badge.inset(.all(4.25)), accent);
+    try c.box(badge, 11, theme.withAlpha(accent, (if (c.palette.dark) @as(f32, 0.18) else 0.14) + 0.08 * pulse));
+    const glyph_rect = badge.inset(.all(4.25));
+    if (item.loading) {
+        const spin_icon: w.IconId = switch (icon) {
+            .refresh, .refresh_cw, .rotate_cw => icon,
+            else => .loader_circle,
+        };
+        const first_icon = c.scene.items.items.len;
+        try c.icon(spin_icon, glyph_rect, accent);
+        if (moving and c.scene.items.items.len > first_icon) {
+            const angle: f32 = @floatCast(@mod(c.now, 0.9) / 0.9 * (2 * std.math.pi));
+            const cx = (glyph_rect.x + glyph_rect.w * 0.5) * c.scale;
+            const cy = (glyph_rect.y + glyph_rect.h * 0.5) * c.scale;
+            const cs = @cos(angle);
+            const sn = @sin(angle);
+            c.scene.transformLast(.{ cs, -sn, cx - cs * cx + sn * cy }, .{ sn, cs, cy - sn * cx - cs * cy });
+        }
+    } else {
+        try c.icon(icon, glyph_rect, accent);
+    }
     const text_right = if (!action_r.isEmpty()) action_r.x - 8 else close.x - 8;
     var lines = try c.text.layoutLines(c.temp(), item.text, .{ .px = 12.5 * c.scale, .weight = w.numericWeight(580) }, @max(1, text_right - badge.right() - 9) * c.scale, .word, false);
     defer lines.deinit();
@@ -154,6 +179,19 @@ fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.
     }
     if (hot) try c.box(close, 11, glass.glassHoverBg(c.palette));
     try c.icon(.x, close.inset(.all(5.25)), c.palette.text_muted);
+    if (item.loading and r.w > 48) {
+        const track = rect(r.x + 18, r.bottom() - 2.5, r.w - 36, 2.0);
+        try c.box(track, 1, theme.withAlpha(accent, 0.14));
+        const pill_w = @max(28, track.w * 0.34);
+        const phase: f32 = if (moving) @floatCast(@mod(c.now, 1.35) / 1.35) else 0.35;
+        const travel = track.w + pill_w;
+        const start_x = track.x - pill_w + travel * phase;
+        const vis_x = @max(track.x, start_x);
+        const vis_r = @min(track.right(), start_x + pill_w);
+        if (vis_r > vis_x + 1) {
+            try c.box(rect(vis_x, track.y, vis_r - vis_x, track.h), 1, theme.withAlpha(accent, 0.78));
+        }
+    }
     // Apply enter/exit scale & opacity uniformly across glass, glyphs and shadows.
     c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, scale_val, scale_val, (r.x + r.w * 0.5) * c.scale, (r.y + r.h * 0.5) * c.scale, std.math.clamp(opacity, 0, 1));
 }
@@ -252,6 +290,8 @@ pub fn paint(c: *w.UiContext, viewport: Rect, toasts: []const ToastItem) !void {
         // Only spin frames during active enter/leave motion; schedule a single OS wake during stationary hold!
         if (t.phase == .enter or t.phase == .refresh or t.phase == .leave) {
             c.animate();
+        } else if (item.loading and !c.scheduler.reduce_motion) {
+            c.animateAmbient();
         } else if (t.phase == .hold and !item.persistent) {
             const leave_in_ms = (t.mark -| (if (c.scheduler.reduce_motion) @as(usize, 0) else leave_ms)) -| now;
             if (leave_in_ms == 0) {
@@ -346,4 +386,31 @@ test "legacy toast on a modal presents during its hold and sleeps until its exit
     try std.testing.expect(!std.mem.eql(u8, shown, expired));
     try std.testing.expect(!tester.frameRequested());
     try std.testing.expectEqual(@as(f64, 0), tester.ctx.next_wake_at);
+}
+
+test "loading toast spins at ambient cadence and stops animating under reduce_motion" {
+    const Fixture = struct {
+        fn view(c: *w.UiContext, viewport: Rect) !void {
+            try paint(c, viewport, &.{.{
+                .id = 99,
+                .text = "Restarting backend…",
+                .kind = .info,
+                .icon = .refresh_cw,
+                .loading = true,
+                .persistent = true,
+            }});
+        }
+    };
+    const tester = try @import("tester.zig").Tester.init(std.testing.allocator, 480, 140, false);
+    defer tester.deinit();
+    var f = Fixture{};
+    tester.setView(Fixture.view, &f);
+    try tester.frame();
+    // Advance past the 280 ms drop-in phase into stationary persistent hold.
+    try tester.advance(340);
+    try std.testing.expect(tester.ctx.animationRate() > 0);
+    // Reduce-motion keeps the persistent toast visible without spinning frames.
+    tester.ctx.scheduler.reduce_motion = true;
+    try tester.advance(50);
+    try std.testing.expectEqual(@as(u32, 0), tester.ctx.animationRate());
 }

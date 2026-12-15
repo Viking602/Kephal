@@ -63,6 +63,7 @@ const Slot = enum {
     hook_test,
     codex_reset,
     quota_err,
+    storage_maintain,
 };
 /// The runtime.commands catalog of the GUI slash menu (Go
 /// desktop.runtimeCommands for one key). The key is "runtime|worktree|project".
@@ -165,6 +166,9 @@ pub const Models = struct {
     magpie_base_url: Str = "",
     codex_reset_busy: bool = false,
     codex_reset_error: Str = "",
+    storage_maintaining: bool = false,
+    storage_maintain_status: Str = "",
+    storage_maintain_ok: ?bool = null,
     branches: []const p.GitBranchInfo = &.{},
     branch_head: ?p.GitHead = null,
     branch_scope_start: u64 = 0,
@@ -321,7 +325,11 @@ pub fn project(d: *D) void {
     view.custom_wallpapers = d.custom_wallpapers;
     if (d.store.daemon) |info| view.active_jobs = info.value.ActiveDAGRuns + info.value.ActiveRuns;
     view.commands = &commands;
-    view.restarting = d.restarting;
+    const restart_busy = d.restarting or d.restart_notice_pending;
+    view.restarting = restart_busy;
+    view.storage_maintaining = m.storage_maintaining;
+    view.storage_maintain_status = m.storage_maintain_status;
+    view.storage_maintain_ok = m.storage_maintain_ok;
     view.selected_model = .{ .provider = d.prefs.value.LastProvider, .model = d.prefs.value.LastModel, .effort = d.prefs.value.LastEffort };
     const style = d.prefs.value.terminalStyle();
     view.terminal = .{ .font = style.font, .size = style.size, .cursor = style.cursor, .theme = style.theme };
@@ -422,6 +430,7 @@ pub fn project(d: *D) void {
     d.work.quotas_loading = m.quota_requests > 0 or m.manual_quota_pending > 0;
     d.work.dag_runs = m.dag_runs;
     d.work.update_state = m.updater;
+    d.work.restarting = restart_busy;
     d.work.branches = m.branches;
     d.work.branch_head = m.branch_head;
     d.work.branches_loading = m.branches_loading;
@@ -1426,8 +1435,13 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     const count = try d.store.drainAsyncResults(queue);
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
     if (d.store.connected) {
+        if (d.restart_notice_pending and !d.restarting and d.starter == null and d.store.info_revision > d.restart_info_rev) {
+            d.restart_notice_pending = false;
+            d.recovering = false;
+            d.noticeKindIcon(.success, root.app.i18n.tr(d.modal.language(), .restart_complete), .check_circle);
+        }
         if (!prev_connected and d.was_connected) {
-            if (d.recovering) d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
+            if (d.recovering and !d.restart_notice_pending) d.noticeKindIcon(.success, d.work.tr("Reconnected", "已重新连接"), .wifi);
             // A daemon restart drops all sessions, so terminal mode checks the list again.
             if (d.work.surface == .terminal) d.terminal_ensure = true;
             // A spawn sent before the drop gets no reply.
@@ -1435,6 +1449,10 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.work.cli_starting = false;
         }
         d.recovering = false;
+        if (d.store.refresh_storage) {
+            d.store.refresh_storage = false;
+            if (d.modal.open and d.modal.tab == .data_storage) d.rpc("storage.stats", null) catch {};
+        }
         if (!prev_connected) {
             d.was_connected = true;
             d.catalog.branches_dirty = true;
@@ -1448,6 +1466,9 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
                 loadTab(d, d.modal.tab) catch {};
             }
         }
+    } else if (d.restart_notice_pending and !d.restarting and d.starter == null and d.c.now - d.restart_started_at > 15.0) {
+        d.restart_notice_pending = false;
+        d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
     }
     if (revision != d.store.dirty_any) if (d.store.snapshot) |snap| {
         d.consumePendingNotifiedThread();
@@ -1479,6 +1500,69 @@ pub fn beginManualQuotaRefresh(d: *D, count: usize) void {
     m.quotas_refresh_ok = false;
     d.work.quotas_loading = true;
     d.c.requestFrame();
+}
+
+pub fn setStorageMaintainResult(d: *D, ok: bool, msg: Str) void {
+    const m = &d.catalog;
+    var msg_arena = std.heap.ArenaAllocator.init(d.a);
+    const copied = msg_arena.allocator().dupe(u8, msg) catch msg;
+    const dest = &m.arenas[@backingInt(Slot.storage_maintain)];
+    if (dest.*) |*old| old.deinit();
+    dest.* = msg_arena;
+    m.storage_maintaining = false;
+    m.storage_maintain_ok = ok;
+    m.storage_maintain_status = copied;
+    d.noticeKindIcon(if (ok) .success else .err, copied, if (ok) .check_circle else null);
+    d.c.requestFrame();
+}
+
+fn formatStorageMaintainSummary(d: *D, a: std.mem.Allocator, v: p.StorageMaintainResult) !Str {
+    const zh = d.modal.language() != .en;
+    const total_freed = v.db.freed_bytes +| v.artifacts_freed_bytes +| v.native_cache_freed_bytes;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    if (total_freed >= 1024) {
+        if (v.db.db_bytes_before > 0 and v.db.db_bytes_after > 0 and v.db.db_bytes_after < v.db.db_bytes_before) {
+            try out.print(a, "{s} · {s} {Bi:.1} ({Bi:.1} → {Bi:.1})", .{
+                if (zh) "数据库压缩完成" else "Database compacted",
+                if (zh) "释放" else "freed",
+                @as(u64, @intCast(total_freed)),
+                @as(u64, @intCast(v.db.db_bytes_before)),
+                @as(u64, @intCast(v.db.db_bytes_after)),
+            });
+        } else {
+            try out.print(a, "{s} · {s} {Bi:.1}", .{
+                if (zh) "数据库压缩完成" else "Database compacted",
+                if (zh) "释放" else "freed",
+                @as(u64, @intCast(total_freed)),
+            });
+        }
+    } else if (v.db.compacted_runs > 0 or v.db.pruned_events > 0 or v.db.pruned_commands > 0 or
+        v.db.pruned_snapshot_artifacts > 0 or v.artifacts_deleted > 0 or v.auto_archived_threads > 0 or
+        v.native_sessions_evicted > 0 or v.db.vacuumed)
+    {
+        try out.appendSlice(a, if (zh) "数据库维护与压缩完成" else "Database maintenance complete");
+    } else if (v.db.db_bytes_after > 0) {
+        try out.print(a, "{s} ({Bi:.1})", .{
+            if (zh) "数据库已处于最佳状态，无需额外压缩" else "Database is already compact",
+            @as(u64, @intCast(v.db.db_bytes_after)),
+        });
+    } else {
+        try out.appendSlice(a, if (zh) "数据库已处于最佳状态，无需额外压缩" else "Database is already compact");
+    }
+    if (v.db.compacted_runs > 0) {
+        try out.print(a, " · {s} {d}", .{ if (zh) "压缩运行" else "compacted runs", v.db.compacted_runs });
+    }
+    if (v.auto_archived_threads > 0) {
+        try out.print(a, " · {s} {d}", .{ if (zh) "归档会话" else "archived threads", v.auto_archived_threads });
+    }
+    if (v.artifacts_deleted > 0) {
+        try out.print(a, " · {s} {d}", .{ if (zh) "清理产物" else "cleaned artifacts", v.artifacts_deleted });
+    }
+    if (v.native_sessions_evicted > 0) {
+        try out.print(a, " · {s} {d}", .{ if (zh) "清理缓存" else "evicted caches", v.native_sessions_evicted });
+    }
+    return out.toOwnedSlice(a);
 }
 
 pub fn setManualQuotaError(d: *D, msg: Str) void {
@@ -1960,8 +2044,29 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "sandbox.config.get") and (!isTransientDaemonError(err) or d.store.connected)) {
             setSandboxStatusError(d, @errorName(err));
         }
+        if (same(method, "storage.maintain")) {
+            var nbuf: [256]u8 = undefined;
+            const prefix = d.modal.local("Database maintenance failed", "数据库维护失败");
+            const msg = std.fmt.bufPrint(&nbuf, "{s}: {s}", .{ prefix, @errorName(err) }) catch prefix;
+            setStorageMaintainResult(d, false, msg);
+            return;
+        }
         if (same(method, "settings.save") or same(method, "tern.config.save")) d.store.refresh_settings = true;
-        if (same(method, "shutdown")) d.restarting = false;
+        if (same(method, "shutdown")) {
+            if (d.restarting and isTransientDaemonError(err)) {
+                d.ensure(.restart) catch |e| {
+                    d.restarting = false;
+                    d.restart_notice_pending = false;
+                    d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
+                    return e;
+                };
+                return;
+            }
+            d.restarting = false;
+            d.restart_notice_pending = false;
+            d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
+            return;
+        }
         if (attach) stopTerminal(d);
         if (cli_mutation) try refreshCli(d);
         if (isTransientDaemonError(err)) {
@@ -1998,8 +2103,19 @@ fn consume(d: *D, node: *const Item) !void {
             manual_quota_done = true;
             finishManualQuotaRequest(d, if (err.message.len > 0) err.message else err.code);
         }
+        if (same(method, "storage.maintain")) {
+            var nbuf: [384]u8 = undefined;
+            const detail = err.noticeText(&nbuf);
+            setStorageMaintainResult(d, false, detail);
+            return;
+        }
         if (same(method, "settings.save") or same(method, "tern.config.save")) d.store.refresh_settings = true;
-        if (same(method, "shutdown")) d.restarting = false;
+        if (same(method, "shutdown")) {
+            d.restarting = false;
+            d.restart_notice_pending = false;
+            d.noticeKind(.err, root.app.i18n.tr(d.modal.language(), .restart_failed));
+            return;
+        }
         if (attach) stopTerminal(d);
         if (cli_mutation) try refreshCli(d);
         if (same(method, "thread.delete") and same(err.code, "conflict")) {
@@ -2892,7 +3008,12 @@ fn consume(d: *D, node: *const Item) !void {
             d.c.requestFrame();
             return;
         }
-        if (same(method, "storage.maintain")) return d.rpc("storage.stats", null);
+        if (same(method, "storage.maintain")) {
+            const parsed = parse(p.StorageMaintainResult, a, bytes) catch p.StorageMaintainResult{};
+            const summary = try formatStorageMaintainSummary(d, a, parsed);
+            setStorageMaintainResult(d, true, summary);
+            return d.rpc("storage.stats", null);
+        }
         // Run and terminal methods change runs, not the workflow on the canvas.
         if (std.mem.startsWith(u8, method, "dag.run.") or std.mem.startsWith(u8, method, "dag.trust.") or same(method, "dag.node.launch") or same(method, "dag.node.open_terminal") or same(method, "dag.node.confirm_timeout")) {
             if (d.worker != null and d.work.mode == .dag) try loadDagRuns(d);
