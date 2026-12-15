@@ -2408,11 +2408,12 @@ test "macOS openConfigured restores exact bounds without edge shifting, emits mo
     const scale_num: i32 = @intCast(@max(@as(u32, 1), (dpi + 48) / 96));
     probe.window.close();
 
-    // Open at left edge (x=0, y=100pt) — Stage Manager must NOT shift x right on cold start.
+    // Open at left edge (x=0, y=90pt) — Stage Manager must NOT shift x right on cold start.
+    // Keep bounds (760x560pt) within headless CI's 1024x768 visibleFrame (above Dock, below menu bar).
     const want_x: i32 = 0;
-    const want_y: i32 = 100 * scale_num;
-    const want_w: u32 = @intCast(900 * scale_num);
-    const want_h: u32 = @intCast(640 * scale_num);
+    const want_y: i32 = 90 * scale_num;
+    const want_w: u32 = @intCast(760 * scale_num);
+    const want_h: u32 = @intCast(560 * scale_num);
     probe = .{};
     try probe.window.openConfigured(&probe, Probe.onEvent, true, .{
         .width = want_w,
@@ -2431,8 +2432,8 @@ test "macOS openConfigured restores exact bounds without edge shifting, emits mo
     try t.expectEqual(@as(i32, @intCast(want_h)), restored.h);
 
     // Moving the window emits .move and updates bounds().
-    const moved_x: i32 = 120 * scale_num;
-    const moved_y: i32 = 140 * scale_num;
+    const moved_x: i32 = 80 * scale_num;
+    const moved_y: i32 = 120 * scale_num;
     probe.moves = 0;
     probe.window.setPosition(moved_x, moved_y);
     probe.window.pump();
