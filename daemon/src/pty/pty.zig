@@ -1772,6 +1772,7 @@ pub const PtyManager = struct {
     }
 
     fn keeperSockAllocLocked(self: *PtyManager, a: Allocator, block_id: []const u8) !?[]u8 {
+        if (!keeper.supported) return null;
         if (self.keeper_dir.len == 0) return null;
         self.keeper_seq += 1;
         // The daemon pid and a counter keep the name unique: an old keeper of a
