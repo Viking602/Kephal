@@ -282,6 +282,24 @@ pub const sql_011: [:0]const u8 =
     \\UPDATE tasks SET summary_json = json_remove(CAST(data AS TEXT),'$.Contract','$.Request','$.Check') WHERE summary_json IS NULL;
 ;
 
+/// Additive lightweight user-turn index so the chat navigator renders all turns
+/// immediately without paginating or decompressing full historical timelines.
+pub const sql_012: [:0]const u8 =
+    \\CREATE TABLE IF NOT EXISTS timeline_markers (
+    \\    thread_id TEXT NOT NULL,
+    \\    seq INTEGER NOT NULL,
+    \\    id TEXT NOT NULL DEFAULT '',
+    \\    kind TEXT NOT NULL,
+    \\    title TEXT NOT NULL DEFAULT '',
+    \\    preview TEXT NOT NULL DEFAULT '',
+    \\    PRIMARY KEY (thread_id, seq)
+    \\);
+    \\CREATE TABLE IF NOT EXISTS timeline_markers_state (
+    \\    thread_id TEXT PRIMARY KEY,
+    \\    indexed INTEGER NOT NULL DEFAULT 1
+    \\);
+;
+
 const all_migrations = [_][:0]const u8{
     sql_001, sql_002, sql_003, sql_004, sql_005,
     sql_006, sql_007, sql_008, sql_009, sql_010,
@@ -311,7 +329,9 @@ pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
     if (ver == 0) {
         sqlite.exec(db, "PRAGMA auto_vacuum=INCREMENTAL;") catch {};
     }
-    try sqlite.exec(db, "PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=16777216; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
+    // In WAL mode, synchronous=NORMAL is corruption-safe and avoids per-commit F_FULLFSYNC
+    // disk storms during streaming token writes (fsync still happens on WAL checkpoints).
+    try sqlite.exec(db, "PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=16777216; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;");
 
     if (ver > current_version) return error.DatabaseTooNew;
 
@@ -365,4 +385,5 @@ pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
     // Pending DAG node attention (agent soft timeout), additive like summary_json.
     try addColumnIfMissing(db, a, "dag_node_states", "attention_json", "TEXT NOT NULL DEFAULT ''");
     try sqlite.exec(db, sql_011);
+    try sqlite.exec(db, sql_012);
 }

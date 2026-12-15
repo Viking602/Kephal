@@ -142,6 +142,10 @@ pub const AppStore = struct {
     tail_arena: std.heap.ArenaAllocator = undefined,
     tail_in_tail_arena: bool = false,
     timeline_stale_bytes: usize = 0,
+    nav_markers: []const p.NavMarker = &.{},
+    nav_markers_arena: std.heap.ArenaAllocator = undefined,
+    refresh_nav_markers: bool = false,
+    pending_nav_markers: ?u64 = null,
     active_runs: []const p.Run = &.{},
     settings: ?Parsed(p.SettingsState) = null,
     cli_capabilities: ?Parsed(p.CliTerminalCapabilities) = null,
@@ -183,6 +187,7 @@ pub const AppStore = struct {
             .local_build = try a.dupe(u8, local_build),
             .timeline_arena = std.heap.ArenaAllocator.init(a),
             .tail_arena = std.heap.ArenaAllocator.init(a),
+            .nav_markers_arena = std.heap.ArenaAllocator.init(a),
         };
     }
     pub fn deinit(self: *AppStore) void {
@@ -195,6 +200,26 @@ pub const AppStore = struct {
         self.timeline_index.deinit(self.allocator);
         self.timeline_arena.deinit();
         self.tail_arena.deinit();
+        self.nav_markers_arena.deinit();
+    }
+    fn clearNavMarkers(self: *AppStore) void {
+        _ = self.nav_markers_arena.reset(.{ .retain_with_limit = 64 * 1024 });
+        self.nav_markers = &.{};
+    }
+    fn replaceNavMarkersOwned(self: *AppStore, markers: []const p.NavMarker) !void {
+        var fresh_arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer fresh_arena.deinit();
+        const fa = fresh_arena.allocator();
+        const owned = try copyRow(fa, markers);
+        self.nav_markers_arena.deinit();
+        self.nav_markers_arena = fresh_arena;
+        self.nav_markers = owned;
+    }
+    pub fn applyNavMarkers(self: *AppStore, markers: []const p.NavMarker, thread: []const u8) !void {
+        if (!same(thread, self.active_thread)) return;
+        if (contentEqual(self.nav_markers, markers)) return;
+        try self.replaceNavMarkersOwned(markers);
+        self.mark(.{ .chat = true });
     }
     fn clearTimeline(self: *AppStore) void {
         self.timeline_rows.clearRetainingCapacity();
@@ -308,6 +333,7 @@ pub const AppStore = struct {
         self.active_project = next_project;
         self.active_thread = next_thread;
         self.clearTimeline();
+        self.clearNavMarkers();
         self.has_older = false;
         self.loading_older = false;
         self.pending_history = null;
@@ -316,8 +342,11 @@ pub const AppStore = struct {
         if (self.snapshot) |*snap| {
             snap.value.Timeline = null;
             snap.value.HasOlder = false;
+            snap.value.NavMarkers = null;
         }
         self.refresh_snapshot = true;
+        self.refresh_nav_markers = thread.len > 0;
+        self.pending_nav_markers = null;
         self.timeline_pending = thread.len > 0;
         self.mark(.{ .sidebar = true, .chat = true, .workspace = true });
     }
@@ -409,6 +438,10 @@ pub const AppStore = struct {
             }
         }
 
+        const nav_markers_update: ?[]const p.NavMarker = if (!next.value.TimelineDelta) next.value.NavMarkers else null;
+        const nav_markers_changed = if (nav_markers_update) |nm| !contentEqual(self.nav_markers, nm) else false;
+        if (nav_markers_update != null) self.refresh_nav_markers = false;
+
         var dirty = Dirty{ .sidebar = true, .chat = true, .workspace = true };
         if (self.snapshot) |old| {
             const x = old.value;
@@ -418,7 +451,7 @@ pub const AppStore = struct {
             const threads_changed = !equalItems(x.Threads, y.Threads);
             const projects_changed = !equalItems(x.Projects, y.Projects);
             dirty.sidebar = runs_changed or tasks_changed or threads_changed or projects_changed;
-            dirty.chat = dirty.sidebar or timeline_changed or
+            dirty.chat = dirty.sidebar or timeline_changed or nav_markers_changed or
                 !contentEqual(@as(p.Map(p.ThreadTimeline), x.ExtraTimelines orelse .{}), y.ExtraTimelines orelse .{}) or !equalItems(x.Approvals, y.Approvals) or self.has_older != next_has_older;
             dirty.workspace = runs_changed or tasks_changed or projects_changed or threads_changed or x.BrowserRevision != y.BrowserRevision;
             const run_count = count: {
@@ -491,6 +524,9 @@ pub const AppStore = struct {
                 try self.replaceTimelineOwned(fresh_timeline);
             }
         }
+        if (nav_markers_changed) {
+            try self.replaceNavMarkersOwned(nav_markers_update.?);
+        }
 
         var runs: std.ArrayList(p.Run) = .empty;
         for (next.value.Runs orelse &.{}) |run| if (!self.explicitly_offline and active(run.State)) {
@@ -538,12 +574,14 @@ pub const AppStore = struct {
         self.timeline_cutoff = 0;
         if (online) {
             self.refresh_snapshot = true;
+            if (self.active_thread.len != 0) self.refresh_nav_markers = true;
             self.refresh_info = true;
             self.refresh_settings = true;
             self.refresh_catalog = true;
         } else {
             self.event_cursor = 0;
             self.pending_history = null;
+            self.pending_nav_markers = null;
             self.loading_older = false;
         }
         self.mark(.{ .sidebar = true, .chat = true, .settings = true });
@@ -573,6 +611,7 @@ pub const AppStore = struct {
 
     pub fn consumeCompletion(self: *AppStore, item: *const worker.Completion) !void {
         if (self.pending_snapshot == item.ticket) self.pending_snapshot = null;
+        if (self.pending_nav_markers == item.ticket) self.pending_nav_markers = null;
         if (same(item.method, "history")) {
             if (self.pending_history != item.ticket) return;
             self.pending_history = null;
@@ -598,7 +637,16 @@ pub const AppStore = struct {
                 const result = try outcome;
                 const was_online = self.connected;
                 if (!self.explicitly_offline) self.setOnline(true);
-                if (result.response.value.@"error" != null) return error.RemoteError;
+                if (result.response.value.@"error" != null) {
+                    if (same(item.method, "thread.markers")) return;
+                    return error.RemoteError;
+                }
+                if (same(item.method, "thread.markers")) {
+                    const parsed = try result.decode(p.ThreadMarkers, self.allocator);
+                    defer parsed.deinit();
+                    try self.applyNavMarkers(parsed.value.Markers orelse &.{}, parsed.value.ThreadID);
+                    return;
+                }
                 if (same(item.method, "run.send")) return self.acceptSentRun(result.response.value.result.bytes);
                 if (same(item.method, "snapshot") or same(item.method, "history")) {
                     const scope = try p.parse(p.HistoryParams, self.allocator, item.params_json);
@@ -706,6 +754,12 @@ pub const AppStore = struct {
             defer self.allocator.free(body);
             self.pending_snapshot = try queue.submit("snapshot", "", body, 10000);
             self.refresh_snapshot = false;
+        }
+        if (self.connected and self.refresh_nav_markers and self.pending_nav_markers == null and self.active_thread.len != 0) {
+            const body = try std.json.Stringify.valueAlloc(self.allocator, p.ThreadParams{ .ThreadID = self.active_thread }, .{ .emit_null_optional_fields = false });
+            defer self.allocator.free(body);
+            self.pending_nav_markers = try queue.submit("thread.markers", "", body, 5000);
+            self.refresh_nav_markers = false;
         }
         if (self.connected and self.refresh_catalog) {
             _ = try queue.submit("probe", "", "{\"CachedOnly\":true}", 20000);
@@ -857,4 +911,41 @@ test "streaming tail deltas update in O(delta) without copying or invalidating e
     try std.testing.expectEqual(old_text_ptr, store.timeline[0].Text.ptr);
     try std.testing.expectEqualStrings("step 1 chunk 49", store.timeline[1].Text);
     try std.testing.expectEqualStrings("done", store.timeline[2].Text);
+}
+
+test "nav markers hydrate before snapshot, survive streaming deltas, and clear on thread switch" {
+    const a = std.testing.allocator;
+    var store = try AppStore.init(a, "");
+    defer store.deinit();
+    try store.select("p1", "t1");
+    try std.testing.expect(store.timeline_pending);
+    try std.testing.expect(store.refresh_nav_markers);
+
+    const early = [_]p.NavMarker{
+        .{ .ID = "m1", .Seq = 1, .Kind = "input", .Title = "First prompt", .Preview = "Detail 1" },
+        .{ .ID = "m2", .Seq = 50, .Kind = "steer", .Title = "Steer turn" },
+    };
+    try store.applyNavMarkers(&early, "t1");
+    try std.testing.expectEqual(@as(usize, 2), store.nav_markers.len);
+    try std.testing.expectEqualStrings("First prompt", store.nav_markers[0].Title);
+    try std.testing.expect(store.timeline_pending);
+
+    // Full snapshot with NavMarkers replaces and clears pending flag.
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":60,"HasOlder":true,"Timeline":[{"ID":"m2","Seq":50,"Kind":"steer","Text":"Steer turn"}],"NavMarkers":[{"ID":"m1","Seq":1,"Kind":"input","Title":"First prompt","Preview":"Detail 1"},{"ID":"m2","Seq":50,"Kind":"steer","Title":"Steer turn"}]}
+    ), "t1");
+    try std.testing.expect(!store.timeline_pending);
+    try std.testing.expect(!store.refresh_nav_markers);
+    try std.testing.expectEqual(@as(usize, 2), store.nav_markers.len);
+
+    // Streaming deltas without NavMarkers retain existing markers.
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":61,"TimelineDelta":true,"Timeline":[{"ID":"a1","Seq":51,"Kind":"assistant","Text":"hi"}]}
+    ), "t1");
+    try std.testing.expectEqual(@as(usize, 2), store.nav_markers.len);
+
+    // Switching threads clears nav markers and marks refresh_nav_markers for the new thread.
+    try store.select("p1", "t2");
+    try std.testing.expectEqual(@as(usize, 0), store.nav_markers.len);
+    try std.testing.expect(store.refresh_nav_markers);
 }

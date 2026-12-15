@@ -1944,7 +1944,8 @@ fn consume(d: *D, node: *const Item) !void {
             showUpdateHint(d);
             return;
         }
-        if (same(method, "computer.list_tools")) return;
+        if (same(method, "computer.list_tools") or same(method, "thread.markers")) return;
+        if (same(method, "history")) d.pending_history_target_seq = 0;
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
@@ -1970,13 +1971,15 @@ fn consume(d: *D, node: *const Item) !void {
         return err;
     };
     if (result.response.value.@"error") |err| {
-        // An older daemon has no layout method; a gone terminal has no layout.
-        if (same(method, "terminal.layout") or same(method, "tern.pty.layout")) return;
+        // An older daemon has no layout or markers method; a gone terminal has no layout.
+        if (same(method, "terminal.layout") or same(method, "tern.pty.layout") or same(method, "thread.markers")) return;
+        if (same(method, "history")) d.pending_history_target_seq = 0;
         if (same(method, "updater.check")) {
             showUpdateHint(d);
             return;
         }
-        if (same(method, "computer.list_tools")) return;
+        if (same(method, "computer.list_tools") or same(method, "thread.markers")) return;
+        if (same(method, "history")) d.pending_history_target_seq = 0;
         if (same(method, "thread.generate_title")) {
             if (std.mem.indexOf(u8, node.params_json, "\"Force\":true") == null) return;
         }
@@ -2042,6 +2045,13 @@ fn consume(d: *D, node: *const Item) !void {
         if (d.config.persist) if (d.store.snapshot) |snap| {
             if (!snap.value.TimelineDelta) d.bootstrap.updateSnapshot(d.a, d.store.active_thread, bytes);
         };
+        if (d.pending_history_target_seq > 0) {
+            if (d.store.has_older and d.store.oldest_seq > d.pending_history_target_seq) {
+                try d.loadOlderHistoryToSeq(d.pending_history_target_seq);
+            } else if (!d.store.timeline_pending) {
+                d.pending_history_target_seq = 0;
+            }
+        }
         if (m.first_snapshot and d.store.snapshot != null) {
             m.first_snapshot = false;
             if (d.work.surface.usesSessions()) try refreshCli(d);
@@ -2070,7 +2080,17 @@ fn consume(d: *D, node: *const Item) !void {
         const t = try parse(p.Thread, a, bytes);
         return d.select(t.ProjectID, t.ID);
     }
-    if (same(method, "thread.generate_title")) return;
+    if (same(method, "history")) {
+        if (d.pending_history_target_seq > 0) {
+            if (d.store.has_older and d.store.oldest_seq > d.pending_history_target_seq) {
+                try d.loadOlderHistoryToSeq(d.pending_history_target_seq);
+            } else {
+                d.pending_history_target_seq = 0;
+            }
+        }
+        return;
+    }
+    if (same(method, "thread.markers") or same(method, "thread.generate_title")) return;
     if (same(method, "project.import") or same(method, "project.create") or same(method, "project.clone")) {
         const proj = try parse(p.Project, a, bytes);
         if (proj.ID.len != 0) try d.select(proj.ID, "");

@@ -2627,9 +2627,31 @@ pub const Daemon = struct {
             }
         }
 
+        if (std.mem.eql(u8, method, "thread.markers")) {
+            const P = struct { ThreadID: []const u8 = "" };
+            var thread_id: []const u8 = "";
+            var parsed_opt: ?std.json.Parsed(P) = null;
+            defer if (parsed_opt) |p| p.deinit();
+            if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) {
+                parsed_opt = shared.protocol.parse(P, a, params_json) catch null;
+                if (parsed_opt) |p| thread_id = p.value.ThreadID;
+            }
+            const markers_json = try self.store.queryThreadNavMarkersAlloc(thread_id);
+            defer a.free(markers_json);
+            var rb: shared.json_raw.RawBuilder = .{};
+            errdefer rb.deinit(a);
+            var f = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &f, "ThreadID", thread_id);
+            try rb.fieldRaw(a, &f, "Markers", markers_json);
+            try rb.endObject(a);
+            return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
+        }
+
         if (std.mem.eql(u8, method, "history")) {
             var thread_id: []const u8 = "";
             var before_seq: i64 = 0;
+            var min_seq: i64 = 0;
             var limit: i64 = 240;
             var parsed_opt: ?std.json.Parsed(shared.protocol.HistoryParams) = null;
             defer if (parsed_opt) |p| p.deinit();
@@ -2638,10 +2660,17 @@ pub const Daemon = struct {
                 if (parsed_opt) |p| {
                     thread_id = p.value.ThreadID;
                     before_seq = p.value.Before;
+                    min_seq = p.value.MinSeq;
                     if (p.value.Limit > 0) limit = p.value.Limit;
                 }
             }
-            const page = try self.store.queryThreadTimelinePageAlloc(thread_id, 0, before_seq, limit);
+            // When jumping to a specific unloaded navigator turn (`MinSeq > 0`), expand
+            // the page ceiling up to 1000 rows so the jump usually settles in one RPC.
+            const eff_limit: i64 = if (min_seq > 0 and before_seq > min_seq)
+                @min(@as(i64, 1000), @max(limit, before_seq - min_seq + 32))
+            else
+                limit;
+            const page = try self.store.queryThreadTimelinePageAlloc(thread_id, 0, before_seq, eff_limit);
             defer a.free(page.entries_json);
             var rb: shared.json_raw.RawBuilder = .{};
             errdefer rb.deinit(a);

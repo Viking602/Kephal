@@ -39,6 +39,7 @@ pub const sqlite = struct {
     pub extern "c" fn sqlite3_errmsg(db: *Db) [*:0]const u8;
     pub extern "c" fn sqlite3_changes(db: *Db) c_int;
     pub extern "c" fn sqlite3_last_insert_rowid(db: *Db) i64;
+    pub extern "c" fn sqlite3_get_autocommit(db: *Db) c_int;
     pub extern "c" fn sqlite3_busy_timeout(db: *Db, ms: c_int) c_int;
 
     pub extern "c" fn sqlite3_prepare_v2(db: *Db, zSql: [*]const u8, nByte: c_int, ppStmt: *?*Stmt, pzTail: ?*?[*:0]const u8) c_int;
