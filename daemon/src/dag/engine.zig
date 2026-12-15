@@ -407,7 +407,12 @@ pub const Engine = struct {
             id_len = id.len;
             const run_dir = try self.runDirAlloc(aa, id);
             std.Io.Dir.cwd().createDirPath(gio(), run_dir) catch return error.RunDirFailed;
-            const cwd = if (spec.cwd.len > 0) spec.cwd else (try self.projectPathAlloc(aa, spec.project_id)) orelse run_dir;
+            const project_path = if (spec.cwd.len > 0) null else try self.projectPathAlloc(aa, spec.project_id);
+            const cwd = if (spec.cwd.len > 0) spec.cwd else project_path orelse run_dir;
+            if (spec.cwd.len == 0 and project_path == null)
+                std.log.warn("dag run {s}: workflow={s} project={s} has no path; cwd falls back to run dir {s}", .{ id, wf.id, spec.project_id, run_dir })
+            else
+                std.log.info("dag run {s}: workflow={s} project={s} caller={s} cwd={s}", .{ id, wf.id, spec.project_id, spec.caller_kind, cwd });
             const snapshot = try std.json.Stringify.valueAlloc(aa, wf, model.stringify_options);
             const props = try std.json.Stringify.valueAlloc(aa, .{ .lead_agent = spec.lead_agent, .depth = spec.depth, .props = run_props }, .{});
             const now = nowSec();
