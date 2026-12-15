@@ -1,0 +1,383 @@
+//! AF_UNIX NDJSON server & dedicated-thread CEF message-pump loop.
+//! Coalesces high-frequency `mouse_move` / `wheel` / `resize` bursts, adapts pump cadence
+//! (`2ms` active burst / `16ms` awake idle / `50ms` hidden), and enforces `15s` reconnect
+//! grace + `60s` empty idle exit.
+const std = @import("std");
+const builtin = @import("builtin");
+const wire = @import("wire.zig");
+const platform = @import("platform.zig");
+const hub_mod = @import("hub.zig");
+const cef_backend = @import("cef_backend.zig");
+
+const Allocator = std.mem.Allocator;
+const Stream = std.Io.net.Stream;
+const NetServer = std.Io.net.Server;
+
+pub const default_reconnect_grace_ms: i64 = 15_000;
+pub const default_empty_grace_ms: i64 = 60_000;
+const max_events_per_turn: usize = 64;
+const awake_active_pump_ms: i64 = 2;
+const awake_idle_pump_ms: i64 = 16;
+const active_burst_window_ms: i64 = 500;
+const idle_pump_ms: i64 = 50;
+
+pub const Options = struct {
+    socket_path: []const u8,
+    profile_dir: []const u8,
+    language: []const u8 = "",
+    reconnect_grace_ms: i64 = default_reconnect_grace_ms,
+    empty_grace_ms: i64 = default_empty_grace_ms,
+    print_listening: bool = true,
+};
+
+const EventKind = enum(u8) {
+    connected,
+    disconnected,
+    host,
+    pump,
+};
+
+pub const LoopEvent = struct {
+    kind: EventKind,
+    client_id: u64 = 0,
+    stream: ?Stream = null,
+    parsed_msg: ?std.json.Parsed(wire.HostMsg) = null,
+    delay_ms: i64 = 0,
+
+    fn deinit(self: *LoopEvent) void {
+        if (self.parsed_msg) |*pm| {
+            pm.deinit();
+            self.parsed_msg = null;
+        }
+    }
+};
+
+const EventQueue = struct {
+    a: Allocator,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    items: std.ArrayList(LoopEvent) = .empty,
+    stopping: bool = false,
+
+    fn push(self: *EventQueue, ev: LoopEvent) void {
+        self.mu.lockUncancelable(self.io);
+        if (self.stopping) {
+            self.mu.unlock(self.io);
+            var copy = ev;
+            copy.deinit();
+            return;
+        }
+        // Coalesce duplicate wake-pump signals so high-frequency CEF callbacks never overflow queue.
+        if (ev.kind == .pump and self.items.items.len > 0) {
+            const last = &self.items.items[self.items.items.len - 1];
+            if (last.kind == .pump) {
+                if (ev.delay_ms < last.delay_ms) last.delay_ms = ev.delay_ms;
+                self.cv.signal(self.io);
+                self.mu.unlock(self.io);
+                return;
+            }
+        }
+        self.items.append(self.a, ev) catch {
+            self.mu.unlock(self.io);
+            var copy = ev;
+            copy.deinit();
+            return;
+        };
+        self.cv.signal(self.io);
+        self.mu.unlock(self.io);
+    }
+
+    fn drainWait(self: *EventQueue, out: *std.ArrayList(LoopEvent), wait_ms: i64) void {
+        out.clearRetainingCapacity();
+        self.mu.lockUncancelable(self.io);
+        if (self.items.items.len == 0 and !self.stopping and wait_ms > 0) {
+            self.cv.waitTimeout(self.io, &self.mu, .{
+                .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake },
+            }) catch {};
+        }
+        const take = @min(self.items.items.len, max_events_per_turn);
+        if (take > 0) {
+            out.appendSlice(self.a, self.items.items[0..take]) catch {};
+            if (take == self.items.items.len) {
+                self.items.clearRetainingCapacity();
+            } else {
+                const rem = self.items.items.len - take;
+                std.mem.copyForwards(LoopEvent, self.items.items[0..rem], self.items.items[take..]);
+                self.items.shrinkRetainingCapacity(rem);
+            }
+        }
+        self.mu.unlock(self.io);
+    }
+
+    fn deinit(self: *EventQueue) void {
+        self.mu.lockUncancelable(self.io);
+        self.stopping = true;
+        self.cv.broadcast(self.io);
+        for (self.items.items) |*ev| ev.deinit();
+        self.items.deinit(self.a);
+        self.mu.unlock(self.io);
+    }
+};
+
+fn wakePumpCallback(ctx: *anyopaque, delay_ms: i64) void {
+    const q: *EventQueue = @ptrCast(@alignCast(ctx));
+    q.push(.{ .kind = .pump, .delay_ms = delay_ms });
+}
+
+const AcceptCtx = struct {
+    a: Allocator,
+    io: std.Io,
+    listener: *NetServer,
+    queue: *EventQueue,
+    next_id: std.atomic.Value(u64) = .init(0),
+};
+
+const ReaderCtx = struct {
+    a: Allocator,
+    io: std.Io,
+    client_id: u64,
+    stream: Stream,
+    queue: *EventQueue,
+};
+
+fn acceptLoop(ctx: *AcceptCtx) void {
+    while (true) {
+        const stream = ctx.listener.accept(ctx.io) catch return;
+        const cid = ctx.next_id.fetchAdd(1, .monotonic) + 1;
+        ctx.queue.push(.{ .kind = .connected, .client_id = cid, .stream = stream });
+
+        const rctx = ctx.a.create(ReaderCtx) catch {
+            stream.close(ctx.io);
+            ctx.queue.push(.{ .kind = .disconnected, .client_id = cid });
+            continue;
+        };
+        rctx.* = .{
+            .a = ctx.a,
+            .io = ctx.io,
+            .client_id = cid,
+            .stream = stream,
+            .queue = ctx.queue,
+        };
+        if (std.Thread.spawn(.{}, readClientLoop, .{rctx})) |th| {
+            th.detach();
+        } else |_| {
+            ctx.a.destroy(rctx);
+            stream.close(ctx.io);
+            ctx.queue.push(.{ .kind = .disconnected, .client_id = cid });
+        }
+    }
+}
+
+fn readClientLoop(ctx: *ReaderCtx) void {
+    defer {
+        ctx.stream.close(ctx.io);
+        ctx.queue.push(.{ .kind = .disconnected, .client_id = ctx.client_id });
+        ctx.a.destroy(ctx);
+    }
+    const rbuf = ctx.a.alloc(u8, 1 << 20) catch return;
+    defer ctx.a.free(rbuf);
+    var reader = ctx.stream.reader(ctx.io, rbuf);
+    while (true) {
+        const line = reader.interface.takeDelimiter('\n') catch return orelse return;
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        const parsed = std.json.parseFromSlice(wire.HostMsg, ctx.a, trimmed, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        }) catch continue;
+        ctx.queue.push(.{ .kind = .host, .client_id = ctx.client_id, .parsed_msg = parsed });
+    }
+}
+
+/// Coalesce adjacent `mouse_move`, `wheel`, and `resize` events for the same client & tab.
+pub fn coalesceLoopEvents(items: []LoopEvent) usize {
+    var out_len: usize = 0;
+    for (items) |*ev| {
+        if (out_len > 0 and ev.kind == .host and ev.parsed_msg != null) {
+            const prev = &items[out_len - 1];
+            if (prev.kind == .host and prev.parsed_msg != null and prev.client_id == ev.client_id) {
+                const pm = &prev.parsed_msg.?.value;
+                const em = &ev.parsed_msg.?.value;
+                if (pm.tab_id == em.tab_id and std.mem.eql(u8, pm.type, em.type)) {
+                    if (std.mem.eql(u8, em.type, "mouse_move") and pm.mods == em.mods and !pm.leave and !em.leave) {
+                        pm.x = em.x;
+                        pm.y = em.y;
+                        ev.deinit();
+                        continue;
+                    }
+                    if (std.mem.eql(u8, em.type, "wheel") and pm.mods == em.mods and pm.precise == em.precise) {
+                        pm.dx += em.dx;
+                        pm.dy += em.dy;
+                        pm.x = em.x;
+                        pm.y = em.y;
+                        ev.deinit();
+                        continue;
+                    }
+                    if (std.mem.eql(u8, em.type, "resize")) {
+                        prev.deinit();
+                        prev.* = ev.*;
+                        ev.parsed_msg = null;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (out_len != (@intFromPtr(ev) - @intFromPtr(items.ptr)) / @sizeOf(LoopEvent)) {
+            items[out_len] = ev.*;
+            ev.parsed_msg = null;
+        }
+        out_len += 1;
+    }
+    return out_len;
+}
+
+pub fn run(a: Allocator, io: std.Io, args: []const []const u8, opts: Options) !void {
+    const proc_guard = platform.initProcess();
+    defer proc_guard.deinit();
+
+    if (std.fs.path.dirname(opts.socket_path)) |dir| {
+        if (dir.len > 0) {
+            std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+            platform.ensurePrivateDir(dir);
+        }
+    }
+    std.Io.Dir.cwd().deleteFile(io, opts.socket_path) catch {};
+
+    const addr = try std.Io.net.UnixAddress.init(opts.socket_path);
+    var listener = try addr.listen(io, .{});
+    defer {
+        listener.deinit(io);
+        std.Io.Dir.cwd().deleteFile(io, opts.socket_path) catch {};
+    }
+
+    var hub = hub_mod.Hub.init(a, io);
+    defer hub.deinit();
+
+    var queue: EventQueue = .{ .a = a, .io = io };
+    defer queue.deinit();
+
+    var backend = try cef_backend.CefBackend.init(a, io, args, opts.profile_dir, opts.language, &hub);
+    defer backend.close();
+    try backend.start(wakePumpCallback, &queue);
+
+    if (opts.print_listening) {
+        const ready_line = "listening\n";
+        std.Io.File.stdout().writeStreamingAll(io, ready_line) catch {};
+    }
+
+    var accept_ctx: AcceptCtx = .{
+        .a = a,
+        .io = io,
+        .listener = &listener,
+        .queue = &queue,
+    };
+    const accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{&accept_ctx});
+    accept_thread.detach();
+
+    const start_ms = platform.nowMs(io);
+    var no_clients_since: ?i64 = start_ms;
+    var empty_since: ?i64 = start_ms;
+    var next_pump_ms: i64 = start_ms;
+    var active_until_ms: i64 = start_ms + active_burst_window_ms;
+
+    var batch: std.ArrayList(LoopEvent) = .empty;
+    defer {
+        for (batch.items) |*ev| ev.deinit();
+        batch.deinit(a);
+    }
+
+    while (true) {
+        const now = platform.nowMs(io);
+        if (hub.hasClients()) {
+            no_clients_since = null;
+        } else {
+            if (no_clients_since == null) no_clients_since = now;
+            if (now - no_clients_since.? >= opts.reconnect_grace_ms) return;
+        }
+        if (!backend.isEmpty()) {
+            empty_since = null;
+        } else {
+            if (empty_since == null) empty_since = now;
+            if (now - empty_since.? >= opts.empty_grace_ms) return;
+        }
+
+        const base_delay: i64 = if (backend.hasAwakeTabs())
+            (if (now < active_until_ms) awake_active_pump_ms else awake_idle_pump_ms)
+        else
+            idle_pump_ms;
+
+        var delay = base_delay;
+        const until_pump = next_pump_ms - now;
+        if (until_pump < delay) delay = @max(0, until_pump);
+
+        if (delay == 0) {
+            backend.pumpWork();
+            next_pump_ms = platform.nowMs(io) + base_delay;
+            delay = base_delay;
+        }
+
+        queue.drainWait(&batch, delay);
+        if (batch.items.len == 0) {
+            backend.pumpWork();
+            next_pump_ms = platform.nowMs(io) + base_delay;
+            continue;
+        }
+
+        const count = coalesceLoopEvents(batch.items);
+        var keep_running = true;
+        for (batch.items[0..count]) |*item| {
+            if (item.kind == .host or (item.kind == .pump and item.delay_ms <= 4)) {
+                active_until_ms = platform.nowMs(io) + active_burst_window_ms;
+            }
+            switch (item.kind) {
+                .connected => {
+                    if (item.stream) |st| hub.add(item.client_id, st) catch {};
+                },
+                .disconnected => hub.remove(item.client_id),
+                .host => {
+                    next_pump_ms = platform.nowMs(io);
+                    if (item.parsed_msg) |pm| {
+                        if (!backend.handle(item.client_id, pm.value)) {
+                            keep_running = false;
+                        }
+                    }
+                },
+                .pump => {
+                    const target = platform.nowMs(io) + @max(0, item.delay_ms);
+                    if (target < next_pump_ms) next_pump_ms = target;
+                },
+            }
+            item.deinit();
+            if (!keep_running) return;
+        }
+    }
+}
+
+test "coalesceLoopEvents collapses mouse_move, accumulates wheel, keeps latest resize" {
+    const a = std.testing.allocator;
+    const p1 = try std.json.parseFromSlice(wire.HostMsg, a, "{\"type\":\"mouse_move\",\"tab_id\":1,\"x\":10,\"y\":20}", .{ .allocate = .alloc_always });
+    const p2 = try std.json.parseFromSlice(wire.HostMsg, a, "{\"type\":\"mouse_move\",\"tab_id\":1,\"x\":30,\"y\":40}", .{ .allocate = .alloc_always });
+    const p3 = try std.json.parseFromSlice(wire.HostMsg, a, "{\"type\":\"wheel\",\"tab_id\":1,\"dx\":1,\"dy\":-5}", .{ .allocate = .alloc_always });
+    const p4 = try std.json.parseFromSlice(wire.HostMsg, a, "{\"type\":\"wheel\",\"tab_id\":1,\"dx\":2,\"dy\":-7}", .{ .allocate = .alloc_always });
+    const p5 = try std.json.parseFromSlice(wire.HostMsg, a, "{\"type\":\"resize\",\"tab_id\":1,\"width_pt\":800,\"height_pt\":600}", .{ .allocate = .alloc_always });
+    const p6 = try std.json.parseFromSlice(wire.HostMsg, a, "{\"type\":\"resize\",\"tab_id\":1,\"width_pt\":1000,\"height_pt\":700}", .{ .allocate = .alloc_always });
+
+    var evs = [_]LoopEvent{
+        .{ .kind = .host, .client_id = 1, .parsed_msg = p1 },
+        .{ .kind = .host, .client_id = 1, .parsed_msg = p2 },
+        .{ .kind = .host, .client_id = 1, .parsed_msg = p3 },
+        .{ .kind = .host, .client_id = 1, .parsed_msg = p4 },
+        .{ .kind = .host, .client_id = 1, .parsed_msg = p5 },
+        .{ .kind = .host, .client_id = 1, .parsed_msg = p6 },
+    };
+    const n = coalesceLoopEvents(&evs);
+    defer for (evs[0..n]) |*e| e.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(@as(f32, 30), evs[0].parsed_msg.?.value.x);
+    try std.testing.expectEqual(@as(f32, 40), evs[0].parsed_msg.?.value.y);
+    try std.testing.expectEqual(@as(f32, 3), evs[1].parsed_msg.?.value.dx);
+    try std.testing.expectEqual(@as(f32, -12), evs[1].parsed_msg.?.value.dy);
+    try std.testing.expectEqual(@as(f32, 1000), evs[2].parsed_msg.?.value.width_pt);
+}

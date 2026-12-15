@@ -1,0 +1,2 @@
+# Allowlist of rpc-stubs.sh. One entry per line: name<TAB>reason. Only the operator adds entries.
+# name: RPC method name, e.g. board.list

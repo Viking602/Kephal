@@ -1,0 +1,2 @@
+# Allowlist of cli-diff.sh. One entry per line: name<TAB>reason. Only the operator adds entries.
+# name: CLI entry as printed in cli-go-only.txt, e.g. flow run --async

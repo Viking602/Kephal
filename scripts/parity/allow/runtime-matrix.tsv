@@ -1,0 +1,2 @@
+# Allowlist of runtime-matrix.sh. One entry per line: name<TAB>reason. Only the operator adds entries.
+# name: runtime.Capability, e.g. dim.Execute

@@ -2,7 +2,8 @@
 
 > **状态**：详细设计定稿（待评审后进入编码）· 已按 2026-12-06 评审修订，见第 12 节  
 > **日期**：2026-12-06  
-> **关联模块**：`internal/tern` · `internal/app` · `internal/cli` · `internal/store` · `internal/tools` · `internal/terminal` · `internal/browser` · `internal/platform`
+> **关联模块（纯 Zig 实现）**：`daemon/src/tern_dag` · `daemon/src/core` · `daemon/src/store` · `daemon/src/mcp` · `daemon/src/pty` · `daemon/src/browser` · `daemon/src/sandbox` · `gui/src/views/studio`  
+> **说明**：本文其余 `internal/*` 与 `*.go` 路径指向已移除的 Go 实现，仅作历史对照。
 
 ---
 
@@ -164,7 +165,7 @@ kephal flow run pr_merge --goal "验收 session 分层存储改动" --prop base_
     └── n2/
         ├── attempt-1/
         │   ├── result.json
-        │   └── output.md             # 第 1 轮失败的完整 go test 报错堆栈（不进主 Agent stdout）
+        │   └── output.md             # 第 1 轮失败的完整 `zig build test` 报错堆栈（不进主 Agent stdout）
         └── attempt-2/
             ├── result.json
             └── output.md
@@ -288,7 +289,7 @@ type DAGEdge struct {
    - `b2`（编写失败复现，`MaxLoops: 3`）：`reproduced -> b3`；去掉与实例 `Runner` 冲突的 `PluginID: gui-ab-pixel-bench`；
    - `b3`（`mude-1.0` 校验复现，`MaxLoops: 3`）：`matched -> b4`，新增回边 **`retry -> b2` (`BackEdge: true`)**；
    - `b4`（白盒修复源码，`MaxLoops: 3`）：`done -> b5`（新增确定性 `shell` 验证节点跑复现测试：`passed` 结束，`failed -> b4` 回环重修，标注 `BackEdge: true`；`b5` 设 `MaxLoops: 3`）。
-3. **`feature`**：`f1` 同时输出 `["track_src", "track_test"]` 并行触发 `f2` 与 `f3`，`f4`（`Join: "all"`）汇合执行 `go vet && go test`。
+3. **`feature`**：`f1` 同时输出 `["track_src", "track_test"]` 并行触发 `f2` 与 `f3`，`f4`（`Join: "all"`）汇合执行 `zig build test`（Zig 引擎 `daemon/src/tern_dag/dag.zig` 尚未内置这些模板）。
 4. **内置占位脚本**：`gui-ab-pixel-bench` 的 `entrypoint.py` 目前固定输出 `passed`（`internal/tern/nodes.go`）。在真实实现完成前，它必须以非 0 退出并输出 `env_error`。引擎把该节点判为 `failed`，所以 `pr_merge` 不会无条件放行。
 
 ---
@@ -502,6 +503,37 @@ shell 节点另有 `KEPHAL_NODE_PROPS_JSON`。
 - **macOS / Windows**：分别使用原生通知命令兜底，失败静默降级不阻塞引擎。
 - **幂等防骚扰**：通过 `dag_node_states.notified_at` 保证同一阻塞周期只弹一次系统通知。
 
+### 7.2 Agent 节点软超时（possible_timeout）
+
+Agent 节点与 judge 节点有一个软超时。软超时不结束 turn。软超时只请等待运行的调用方确认。
+
+- **时长**：节点字段 `agent_soft_timeout_sec` 优先。节点值为 0 时，使用工作流字段 `agent_soft_timeout_sec`。两者都为 0 时，默认值是 1800 秒（30 分钟）。负值关闭软超时。
+- **硬超时不变**：节点字段 `timeout_sec` 仍是硬上限。到达硬上限时，引擎取消 turn，节点失败（`agent turn timed out after <n>s`）。硬上限与待确认的软超时无关。
+- **触发**：turn 运行超过一个软超时窗口后，引擎在当前节点尝试上记录一个待确认事项（attention），种类是 `possible_timeout`。turn 继续运行。
+- **持久化**：待确认事项保存在 `dag_node_states.attention_json`。第二个等待方读到同一个事项。Daemon 重启后，记录仍在，但运行按 5.1 停为 `interrupted`，所以等待方不再因它返回。
+- **等待方**：`dag.run.wait` 发现待确认事项时立即返回（与人工门禁相同）。每个运行快照（`dag.run.wait`、`dag.run.get`、MCP `flow_wait`、`flow_status`）在最前面带顶层字段：
+
+  ```json
+  {"attention":{"kind":"possible_timeout","node_id":"a","attempt":1,"elapsed_sec":1805,"soft_timeout_sec":1800,"hint":"..."}, "run":{...}}
+  ```
+
+  `hint` 是一行说明，告诉调用方怎样确认。
+- **确认**：调用方用 RPC `dag.node.confirm_timeout`（MCP 工具 `flow_confirm_timeout`，CLI `kephal flow confirm-timeout <run_id> <node_id> --action continue|cancel`）回答：
+  - `continue`：清除待确认事项，开始一个新的软超时窗口。
+  - `cancel`：取消该节点的 turn，与硬超时的取消方式相同。节点进入 `cancelled` 状态，不进入 `failed` 状态。错误文本是 `cancelled after possible timeout`。
+    - 该节点不走失败路由（`on_failure` 边），也不重试。
+    - 依赖该节点的节点不运行。这些节点也进入 `cancelled` 状态，没有尝试记录（与 `dag.run.cancel` 的约定相同）。`join: any` 的节点在另一个输入激活时仍运行。不依赖该节点的分支继续运行。
+    - 没有其他节点失败时，运行的终态是 `cancelled`（与 `dag.run.cancel` 的值相同）。`dag.run.resume` 对该运行返回 `conflict`。
+    - 另一个节点失败时，运行的终态是 `failed`。`--retry-failed` 只重试失败的节点。被取消的节点保持 `cancelled`，不产生新的尝试。
+    - `attention_json` 保存标记 `{"kind":"timeout_cancelled"}`。Daemon 重启并续跑后，该节点仍是 `cancelled`。
+    - `dag.run.wait`、`flow_wait` 和 `dag.run.get` 的快照中，该节点的 `state` 是 `cancelled`，运行的 `error` 是 `node <id>: cancelled after possible timeout`。`kephal flow wait` 打印 `cancelled_node: <节点>`，按 9.1 以 exit 1 退出（与取消的运行相同）。
+    - GUI 用计划卡片的取消颜色显示该节点，标签是“已取消”。
+  - 其他值返回 `InvalidParams`。没有待确认事项时返回 `InvalidState`。
+- **CLI**：`kephal flow run/wait` 遇到待确认事项时，在 stderr 打印 hint 和确认命令，以 exit 2 交接。
+- **运行列表**：`dag.run.list` 的每一行带该运行的第一个待确认事项（`attention`：`kind`、`node_id`、`attempt`、`elapsed_sec`、`soft_timeout_sec`，没有 `hint`）。只有 `running` 或 `waiting_human` 运行中 `running` 节点的事项进入列表。
+- **GUI 与通知**：引擎发 `DAGRunAttention` 与 `DAGRunUpdated` 事件。Studio 重新读取运行快照，在运行摘要和该节点输出上显示 hint。画布左下角为每个有待确认事项的运行显示一条提示（最多 3 条），不只显示当前选中的运行。每条提示和该节点的运行页都有"继续等待"与"取消轮次"按钮。按钮发送 `dag.node.confirm_timeout`，然后 GUI 重新读取运行列表和选中的运行。重新读取运行列表时，选中的运行仍在列表中则保持选中。Linux 与 macOS 另发一条桌面通知（`KEPHAL_DAG_NOTIFY=0` 关闭）。
+- **Studio 字段**：节点编辑页（agent 与 judge 节点）和未选中节点时的工作流设置都有"软超时（分钟）"输入框。空值表示默认 30 分钟（存为 0），`off` 或负数表示关闭（存为 -1），其他数字是分钟（存为秒）。
+
 ---
 
 ## 8. OSC 7501 带外状态通道设计
@@ -655,7 +687,7 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 
 - **启动时**：CLI 取得 `run_id` 后，立即在 stdout 输出受理回执，共两行：`status: started` 与 `run_id: dag-8f2a9c10`。调用方的工具超时杀掉 CLI 时，主 Agent 仍然可以用 `kephal flow wait <run_id>` 续等。
 - **CLI 退出不等于取消**：CLI 收到 SIGINT / SIGTERM / SIGHUP 或被杀时，运行在 Daemon 内继续。只有 `kephal flow cancel` 取消运行。
-- **退出码**：`0` 完成，且终态端口全部属于 `success_ports`；`3` 完成，但含其他终态端口（负面结论）；`2` 等待交接（`waiting_human` 或 `running`）；`1` 引擎失败或参数错误。现有 `cmd/kephal/main.go` 对所有错误都返回 1，需要为 `flow` / `node` 命令增加退出码传递。
+- **退出码**：`0` 完成，且终态端口全部属于 `success_ports`；`3` 完成，但含其他终态端口（负面结论）；`2` 等待交接（`waiting_human` 或 `running`）；`1` 引擎失败或参数错误。Zig CLI 在 `daemon/src/cli/flow.zig`、`node.zig`、`dag.zig` 实现 `flow`、`dag`、`node` 命令与上述退出码（见 9.4）。
 - **成功收敛（`exit 0`）**：
   ```text
   status: completed
@@ -717,9 +749,63 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 - `dag.run.get` / `dag.run.list`：查询单次或最近运行快照
 - `dag.run.wait`：服务端长轮询等待运行到达终态或达到 `human_timeout_sec`（单次 chunk `<= 25s` 循环续等，复用 `events` 唤醒通道）
 - `dag.run.resolve`：提交人工门禁端口选择并恢复调度
+- `dag.node.confirm_timeout`：回答 Agent 节点的软超时待确认事项（`action`：`continue` 或 `cancel`），见 7.2
 - `dag.run.resume`：恢复 `interrupted` 运行（`retry_interrupted`）；`retry_failed=true` 时只重跑 `failed` 运行中的失败节点，见 5.1。其他终态运行返回 `conflict`
 - `dag.run.cancel`：取消正在执行的节点 Run 并终止 DAG
 - **中继暴露面**：`isRemoteRPCAllowed`（`internal/app/relay.go`）目前只拦截 `shutdown` 与 `tool.*`，已配对设备已经可以远程启动 Agent 运行。因此 `dag.run.*` 与现有策略保持一致，全部开放：已配对设备可以远程启动工作流和审批人工门禁。新增拦截 `dag.trust.*`：项目级包的信任只能在本机确认。
+
+### 9.4 Zig 版能力对照（Studio · CLI · Daemon）
+
+本节记录 Zig 树的现状。Go 实现只作参考。单元格取值：`有`、`CLI 缺`、`Daemon 缺`、`UI 缺`、`不适用`。CLI 代码在 `daemon/src/cli/`（`flow.zig`、`node.zig`、`dag.zig`、`args.zig`、`dag_result.zig`），RPC 在 `daemon/src/core/rpc/dag.zig`。
+
+| 能力 | Studio（GUI） | CLI | Daemon RPC |
+|---|---|---|---|
+| 列出工作流与节点插件 | 有（`dag.studio.get`） | 有（`flow ls`、`node ls`） | 有（`dag.catalog`、`dag.trust.list`） |
+| 查看一个工作流或节点 | 有（选中工作流、插件表单） | 有（`flow inspect`、`node inspect`） | 有（`dag.studio.get`、`dag.catalog`） |
+| 保存工作流 | 有 | 有（`flow save`） | 有（`dag.workflow.save`） |
+| 删除工作流 | 有 | 有（`flow rm`） | 有（`dag.workflow.delete`） |
+| 保存节点插件 | 有 | 有（`node save`） | 有（`dag.node.save`） |
+| 删除节点插件 | 有 | 有（`node rm`） | 有（`dag.node.delete`） |
+| 单节点运行 | 有（`dag.node.test`） | 有（`node run`） | 有（`dag.run.start`，kind=node） |
+| 启动工作流运行 | 有（`dag.run.start`） | 有（`flow run`、`--async`） | 有 |
+| 运行目标、属性、工作目录 | UI 缺 | 有（`--goal`、`--prop`、`--cwd`） | 有（`dag.run.start` 的 `goal`、`props`、`cwd`） |
+| 等待运行结束 | 有（`DAGRunUpdated` 事件） | 有（`flow run`、`flow wait`、`flow status -w`） | 有（`dag.run.wait`，阻塞处理器） |
+| 人工门禁超时交接 | 不适用（GUI 本身就是审批者） | 有（`--human-timeout`，exit 2） | 有（`dag.run.wait` 的 `human_timeout_sec`） |
+| Agent 节点软超时确认 | 有（运行摘要、节点输出和画布提示显示 hint；"继续等待"/"取消轮次"按钮；节点与工作流软超时字段） | 有（`flow confirm-timeout`，等待时 exit 2） | 有（`dag.node.confirm_timeout`，快照顶层 `attention`） |
+| 人工门禁桌面通知 | 有（Studio 显示门禁） | 不适用 | 有（引擎在门禁开始等待时发系统通知） |
+| 运行列表与详情 | 有（`dag.run.list`、`dag.run.get`） | 有（`flow status`） | 有 |
+| 审批人工门禁 | 有（`dag.run.resolve`） | 有（`flow resolve --port --note`） | 有（含 `note`） |
+| 续接运行 | 有（`dag.run.resume`） | 有（`flow resume`） | 有 |
+| 取消运行 | 有（`dag.run.cancel`） | 有（`flow cancel --reason`） | 有（含 `reason`） |
+| 删除运行记录 | 有（`dag.run.delete`） | 有（`flow rm-run`） | 有 |
+| 节点日志与跟随 | UI 缺 | 有（`flow logs`、`flow tail -f`） | 有（`dag.run.log`） |
+| 在运行目录打开终端 | 有（`dag.node.open_terminal`） | 有（`flow open`，在 GUI 中打开终端块） | 有 |
+| 交互式启动节点 | 有（`dag.node.launch`） | 有（`node launch`） | 有 |
+| 信任项目级包 | UI 缺 | 有（`flow trust`，只限交互式终端） | 有（`dag.trust.set`、`dag.trust.list`） |
+| 按 id 或路径运行项目级包 | UI 缺 | 有（`flow run <id|path>`） | 有（`dag.run.start` 检查信任记录） |
+| 要求隔离 | UI 缺 | 有（`--require-isolation`） | 有（`dag.run.start` 的 `require_isolation`） |
+| 嵌套深度上限 | 不适用 | 有（`KEPHAL_DAG_DEPTH` + 1） | 有（`depth`，上限 4） |
+| 生成包装脚本 | 不适用 | 有（`flow shim`） | 不适用（本地文件） |
+
+Zig 实现说明：
+
+- 项目级包是 JSON 文件：`<cwd>/.kephal/flows/<id>.json` 或 `<cwd>/.kephal/flows/<id>/flow.json`；节点用 `nodes/` 与 `node.json`。Zig 树没有 `FLOW.md` / `NODE.md`。`flow inspect` 从 JSON 生成契约文本。
+- 信任记录在 `<data_dir>/dag/trust.json`，保存包文件的 SHA-256。文件改动后，包回到未信任状态。
+- shell 节点在 Settings > Sandbox 选定的后端中运行（见 `docs/sandboxing.md`）。`--require-isolation` 与 Go 版相同：只有节点声明了所选后端无法执行的 container 或 deny 隔离时，才拒绝启动（exit 1，`IsolationUnavailable`）。
+- Ctrl+C、SIGTERM 或 SIGHUP 在 Linux 与 macOS 上结束等待，输出 `status: running` 交接（exit 2）。运行在 Daemon 内继续。Windows 上 Ctrl+C 结束 CLI 进程，运行同样继续。
+- 系统通知：Linux 用 `notify-send`，macOS 用 `osascript`。Windows 不发通知，由 GUI 显示门禁。`KEPHAL_DAG_NOTIFY=0` 关闭通知。
+- Windows 上 shell 节点通过 `pwsh`（没有时用 `powershell`）的 `-EncodedCommand` 运行，与 Go 版相同。取消时用 `taskkill /T /F` 结束进程树。
+
+#### UI 缺项（留给后续 GUI 单元）
+
+| UI 缺项 | GUI 可以调用的 RPC |
+|---|---|
+| 启动运行时填写目标、属性、工作目录 | `dag.run.start` 的 `goal`、`props`（字符串对象）、`cwd` |
+| 节点日志视图与实时跟随 | `dag.run.log` 的 `run_id`、`node_id`、`attempt`、`offset`、`all`；用返回的 `offset` 轮询，`done` 为 true 时停止 |
+| 项目级包列表与信任确认 | `dag.trust.list` 的 `cwd`；`dag.trust.set` 的 `path`、`cwd`、`kind`、`trusted` |
+| 运行项目级包 | `dag.run.start` 的 `target`（id 或路径）与 `cwd` |
+| 要求隔离开关 | `dag.run.start` 的 `require_isolation` |
+| 取消原因、审批备注 | `dag.run.cancel` 的 `reason`；`dag.run.resolve` 的 `note` |
 
 ---
 
@@ -751,8 +837,8 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 
 ### 10.2 编译指纹自动握手（防止重编译后连上旧 Daemon）
 
-现有 `ConnectInfo` 的 `Version` 硬编码为 `"0.1.0"`，本地重新 `go build` 后旧 Daemon 仍在跑旧逻辑。改造方案：
-1. 在 `internal/buildinfo` 中新增 `BuildFingerprint()`：组合编译通道 + 当前可执行文件的大小与修改时间（纳秒）。只做一次 `stat`，**无需依赖 `-ldflags` 注入，本地 `go build` 后指纹随之变化**。指纹必须在进程启动时立即计算并保存：懒计算会在文件被替换后读到新文件，使旧 Daemon 报出新指纹。不使用全文件 `sha256`：当前二进制约 73 MB，每次 CLI 调用都计算的开销过大。
+版本号由 `daemon/src/build_info.zig` 提供（`zig build -Dversion=<semver>`，发布脚本传入 git tag 或 `KEPHAL_VERSION`）。本地重新 `zig build` 后旧 Daemon 仍可能在跑旧逻辑，握手方案如下（纯 Zig 实现已落地）：
+1. 编译指纹由 `daemon/src/main.zig` 的 `computeBuildIdAlloc` 生成（格式 `release:<size>:<mtime_ns>`，与 `gui/src/desktop/desktop.zig` 的计算保持一致）：组合编译通道 + 当前可执行文件的大小与修改时间（纳秒）。只做一次 `stat`，**无需依赖链接期注入，本地重新 `zig build` 后指纹随之变化**。指纹必须在进程启动时立即计算并保存：懒计算会在文件被替换后读到新文件，使旧 Daemon 报出新指纹。不使用全文件 `sha256`：每次 CLI 调用都重算整个二进制的开销过大。
 2. `ConnectInfo` 扩展为 `{Version, Backend, BuildID, ExePath, ActiveRuns, ActiveDAGRuns, ActiveTerminals, Clients}`。
 3. 客户端 `EnsureDaemon` 发现 `daemon.BuildID != local.BuildID` 时：
    - 仅当 `ExePath` 相同（同一路径的二进制被重新编译）且 Daemon 空闲时：自动调 `shutdown` 停掉旧 Daemon 并拉起新二进制 Daemon。空闲的定义：`ActiveRuns`、`ActiveDAGRuns`（含 `waiting_human`）、`ActiveTerminals`、`Clients`（已连接的 GUI 与中继）全部为 0。Daemon 还持有终端 PTY，所以不能只看运行数；
@@ -767,11 +853,11 @@ kephal flow trust <flow|path>               # 信任项目级包（仅限交互�
 
 | 阶段 | 核心交付内容 | 涉及主要文件 | 验收标准（DoD） |
 |---|---|---|---|
-| **Phase 1**<br>Daemon 常驻 + 指纹握手 + 环境变量净化 | 1. `BuildFingerprint` 与空闲旧 Daemon 自动热替换<br>2. `EnsureDaemon` 独立后台拉起（`Setsid` + 日志轮转）<br>3. GUI 改为纯客户端（不再进程内托管 Daemon），浏览器引擎只走 sidecar<br>4. Daemon 轻量化：界面后台任务按 GUI 连接启停，空闲 10 分钟自动退出<br>5. 非 PTY 子进程剥离 `OSC7577_TOKEN` | `internal/buildinfo/`<br>`internal/cli/session.go`<br>`internal/cli/daemon.go`<br>`internal/runtime/`<br>`internal/ui/`<br>`internal/browser/manager.go` | • 不开 GUI 执行 CLI 自动拉起后台 daemon<br>• 关闭 GUI 后 Daemon 与运行继续<br>• 没有 GUI 时，Daemon 不拉起浏览器引擎，也不运行配额轮询<br>• 空闲 10 分钟后 Daemon 自动退出，下一次调用重新拉起<br>• 重新编译二进制后空闲 daemon 自动平滑重启为新版 |
+| **Phase 1**<br>Daemon 常驻 + 指纹握手 + 环境变量净化 | 1. `BuildFingerprint` 与空闲旧 Daemon 自动热替换<br>2. `EnsureDaemon` 独立后台拉起（`Setsid` + 日志轮转）<br>3. GUI 改为纯客户端（不再进程内托管 Daemon），浏览器引擎只走 sidecar<br>4. Daemon 轻量化：界面后台任务按 GUI 连接启停，空闲 10 分钟自动退出<br>5. 非 PTY 子进程剥离 `OSC7577_TOKEN` | `daemon/src/build_info.zig`<br>`daemon/src/main.zig`<br>`gui/src/app/daemon.zig`<br>`daemon/src/runtime/`<br>`gui/src/desktop/desktop.zig`<br>`daemon/src/browser/browser.zig` | • 不开 GUI 执行 CLI 自动拉起后台 daemon<br>• 关闭 GUI 后 Daemon 与运行继续<br>• 没有 GUI 时，Daemon 不拉起浏览器引擎，也不运行配额轮询<br>• 空闲 10 分钟后 Daemon 自动退出，下一次调用重新拉起<br>• 重新编译二进制后空闲 daemon 自动平滑重启为新版 |
 | **Phase 2**<br>`MD + JSON` 包加载器 + SQLite 存储层 | 1. `010_dag_runs.sql` 三张表与 Store CRUD<br>2. `.kephal/{flows,nodes}` 与全局目录解析、`FLOW.md`/`NODE.md` 生成与解析<br>3. 内置三模板闭环连线与 `BackEdge`/`Join`/`MaxLoops` 校验 | `internal/store/migrations/010_dag_runs.sql`<br>`internal/store/dag.go`<br>`internal/tern/dag.go`<br>`internal/tern/nodes.go` | • 单测覆盖正向汇合、不可达分支级联 skip、有界回环重置、超限拦截、未连线端口作为终态端口、未标注回边的成环图被拒绝<br>• Store 读写与崩溃恢复状态迁移单测通过 |
 | **Phase 3**<br>DAG 执行引擎 + 节点内部 `dag_node_result` | 1. `internal/app/dag_engine.go` 调度协程与黑板目录落盘<br>2. 对接 `adapter.Execute`、`workspace.Verify`、`judge`、并行写入的改动归属与只读目录事后篡改拦截（违规改动先备份）<br>3. 内部 MCP 注入 `dag_node_result` | `internal/app/dag_engine.go`<br>`internal/app/dag_rpc.go`<br>`internal/app/tools.go`<br>`internal/tools/mcp.go` | • 三节点闭环（`claude 分析 -> shell 测试 <-> codex 修复`）在无 GUI 下完整跑通<br>• 故意篡改只读 `tests/` 能被自动还原并打回<br>• Daemon 模拟重启后能恢复未完运行<br>• `rw` 路径不相交的两个可写节点并行执行，改动归属正确 |
 | **Phase 4**<br>Agents as CLI + OSC 7501 带外通道 + 人工门禁 (A→B) | 1. `kephal flow` 与 `kephal node` 全套子命令与极简 stdout 格式<br>2. `/dev/tty` + `KEPHAL_PANE_ID` 双路 OSC 7501 发射器<br>3. `internal/platform/notify_*.go` XDG 系统通知 + `--human-timeout` 转 `exit 2` 交接<br>4. OSC 7577 宿主支持与 CLI 上报（见 8.4） | `internal/cli/flow.go`<br>`internal/cli/osc7501.go`<br>`internal/platform/notify_*.go`<br>`internal/app/terminal.go`<br>`internal/terminal/` | • 管道捕获 `kephal flow run` 的 stdout/stderr 零进度杂音，而终端标签实时显示节点进度与 `blocked` 徽章<br>• 启动后首行输出 `run_id`；杀掉 CLI 后运行继续，`flow wait` 可续等<br>• `human` 节点拉起桌面通知；设 `--human-timeout 2s` 验证返回 `exit 2`，随后 `resolve --wait` 无损续跑完成<br>• 在 Kephal 终端中运行支持 OSC 7577 的程序（如 `pi`），重启 Daemon 后该面板恢复原会话；`mac` 错误的报文被忽略 |
-| **Phase 5**<br>外部动态 MCP (`--external`) + GUI 画布运行态联动 | 1. `kephal mcp --external`：通用工具、MCP Tasks 扩展（受理回执 + 完成通知）与进度通知<br>2. GUI 画布订阅 `events` 实时渲染节点状态颜色与门禁一键放行卡片 | `internal/tools/mcp_external.go`<br>`internal/cli/cli.go`<br>`internal/tern/studio_page.go`<br>`internal/ui/` | • Claude Code 中 `flow_run` 立即返回任务回执，运行结束后主 Agent 收到结果<br>• Codex 中 `flow_run` 加 `flow_wait` 跑通同一个流程<br>• 重启 `kephal mcp --external` 后，同一个 `taskId` 仍可查询<br>• 中途打开 GUI 能实时看到画布节点跳动并点击放行人工门禁 |
+| **Phase 5**<br>外部动态 MCP (`--external`) + GUI 画布运行态联动 | 1. `kephal mcp --external`：通用工具、MCP Tasks 扩展（受理回执 + 完成通知）与进度通知<br>2. GUI 画布订阅 `events` 实时渲染节点状态颜色与门禁一键放行卡片 | `daemon/src/mcp/bridge.zig`<br>`daemon/src/main.zig`<br>`daemon/src/tern_dag/dag.zig`<br>`gui/src/views/studio/` | • Claude Code 中 `flow_run` 立即返回任务回执，运行结束后主 Agent 收到结果<br>• Codex 中 `flow_run` 加 `flow_wait` 跑通同一个流程<br>• 重启 `kephal mcp --external` 后，同一个 `taskId` 仍可查询<br>• 中途打开 GUI 能实时看到画布节点跳动并点击放行人工门禁 |
 
 **阶段依赖说明**：Phase 2 与 Phase 3 不依赖 Phase 1。测试时手动启动 `kephal daemon` 即可，所以这两个阶段可以先做。
 

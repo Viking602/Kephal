@@ -1,0 +1,9 @@
+{
+  "Backend": "kephal",
+  "Version": "0.2.0-dev",
+  "BuildID": "dev:123456:1700000000",
+  "ExePath": "/Applications/Kephal Dev.app/Contents/MacOS/kephal-dev",
+  "DataDir": "/Users/example/.kephal-dev",
+  "ActiveRuns": 0,
+  "ActiveDAGRuns": 0
+}

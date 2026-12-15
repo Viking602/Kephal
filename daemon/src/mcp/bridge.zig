@@ -1,0 +1,773 @@
+//! Ultralight pure-Zig MCP stdio <-> local IPC bridge (`kephal mcp`, `browser-mcp`, `computer-mcp`).
+//! Replaces the 35-48 MB RSS Go MCP bridge processes with a ~2-4 MB RSS Zig bridge,
+//! maintaining a single persistent IPC v2 connection (with automatic v1 fallback against legacy Go daemon).
+const std = @import("std");
+const shared = @import("shared");
+const build_info = @import("../build_info.zig");
+const Allocator = std.mem.Allocator;
+const tool_files = @import("tools/registry.zig");
+
+pub const Mode = enum {
+    workspace,
+    browser,
+    computer,
+
+    pub fn serverName(self: Mode) []const u8 {
+        return switch (self) {
+            .workspace => "kephal",
+            .browser => "kephal_browser",
+            .computer => "kephal_computer",
+        };
+    }
+};
+
+const workspace_instructions =
+    \\Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools:
+    \\- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Kephal renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] or bulleted option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
+    \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, and subagent_cancel for cross-agent delegation.
+    \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
+;
+
+const ToolSpec = tool_files.ToolSpec;
+
+const browser_tools = [_]ToolSpec{
+    .{
+        .name = "list_tools",
+        .ipc_method = "browser.list_tools",
+        .description = "Discover local embedded browser tools and retrieve their JSON schemas.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+        .read_only = true,
+    },
+    .{
+        .name = "call_tool",
+        .ipc_method = "browser.call_tool",
+        .description = "Invoke a local embedded browser tool by name and arguments.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+    },
+};
+
+const computer_tools = [_]ToolSpec{
+    .{
+        .name = "list_tools",
+        .ipc_method = "computer.list_tools",
+        .description = "Discover local desktop computer-use tools and retrieve their JSON schemas.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+        .read_only = true,
+    },
+    .{
+        .name = "call_tool",
+        .ipc_method = "computer.call_tool",
+        .description = "Invoke a local desktop computer-use tool by name and arguments.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"}},\"required\":[\"name\"]}",
+    },
+};
+
+const workspace_tools = [_]ToolSpec{
+    .{
+        .name = "ask_user",
+        .ipc_method = "tool.ask_user",
+        .description = "Ask the user one or more structured clarifying questions in Kephal's native interactive question card (supports single-select, multi-select, and custom free-text answers) and wait for their reply up to timeout_seconds (default and maximum 600). Use this instead of printing plain-text numbered or bulleted option lists.",
+        .input_schema =
+        \\{"type":"object","properties":{"questions":{"type":"array","description":"One to six structured questions to present in Kephal's interactive question card","items":{"type":"object","properties":{"id":{"type":"string","description":"Optional stable question identifier (defaults to q1, q2, ...)"},"header":{"type":"string","description":"Optional short category badge (e.g. 'Auth', 'Scope', 'Target')"},"question":{"type":"string","description":"The question text to present to the user"},"options":{"type":"array","description":"Selectable choices; omit for a free-text input question","items":{"type":"object","properties":{"label":{"type":"string","description":"Concise choice label displayed on the selectable option button"},"description":{"type":"string","description":"Optional brief explanation or trade-off shown beneath the label"}},"required":["label"]}},"multi_select":{"type":"boolean","description":"Set true to allow selecting multiple options"},"allow_custom":{"type":"boolean","description":"Allow typing a custom free-text answer in addition to options (default true)"},"secret":{"type":"boolean","description":"Mask custom text input (for tokens or passwords)"}},"required":["question"]}},"timeout_seconds":{"type":"integer","description":"Maximum seconds to wait for a user answer (default and maximum 600)"}},"required":["questions"]}
+        ,
+        .read_only = true,
+        .timeout_ms = 630_000,
+    },
+    .{ .name = "list_agents", .ipc_method = "tool.list_agents", .description = "List available agent runtimes, models, and thinking effort levels.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
+    .{ .name = "delegate_task", .ipc_method = "tool.subagent_start", .description = "Delegate a subtask to a specific coding agent, model, and effort.", .input_schema = "{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"read_only\":{\"type\":\"boolean\"},\"background\":{\"type\":\"boolean\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"agent\",\"prompt\"]}", .timeout_ms = 630_000 },
+    .{ .name = "subagent_wait", .ipc_method = "tool.subagent_wait", .description = "Wait for delegated background subagents to complete.", .input_schema = "{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_seconds\":{\"type\":\"integer\"}}}", .read_only = true, .timeout_ms = 630_000 },
+    .{ .name = "subagent_status", .ipc_method = "tool.subagent_status", .description = "Inspect status of delegated subagents.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}", .read_only = true },
+    .{ .name = "subagent_followup", .ipc_method = "tool.subagent_followup", .description = "Send a follow-up prompt to a delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"id\",\"prompt\"]}" },
+    .{ .name = "subagent_cancel", .ipc_method = "tool.subagent_cancel", .description = "Cancel a running delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}" },
+    .{ .name = "thread_list", .ipc_method = "tool.thread_list", .description = "List this session, sibling sessions in the same project, and claimed files.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
+    .{ .name = "session_claim_files", .ipc_method = "tool.session_claim_files", .description = "Reserve project-relative file or directory paths before editing in a shared project.", .input_schema = "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"note\":{\"type\":\"string\"}},\"required\":[\"paths\"]}" },
+    .{ .name = "session_release_files", .ipc_method = "tool.session_release_files", .description = "Release previously claimed file or directory paths.", .input_schema = "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}" },
+    .{ .name = "message_send", .ipc_method = "tool.message_send", .description = "Send a direct message to a sibling session or task handoff participant.", .input_schema = "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}" },
+    .{ .name = "session_messages", .ipc_method = "tool.session_messages", .description = "Read messages from sibling sessions in the same project.", .input_schema = "{\"type\":\"object\",\"properties\":{\"peer_thread_id\":{\"type\":\"string\"},\"unread_only\":{\"type\":\"boolean\"},\"wait_seconds\":{\"type\":\"integer\"}}}", .read_only = true },
+    .{ .name = "task_status", .ipc_method = "tool.task_status", .description = "Read a handoff task status, contract, and evidence IDs.", .input_schema = "{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"}},\"required\":[\"task_id\"]}", .read_only = true },
+    .{ .name = "artifact_publish", .ipc_method = "tool.artifact_publish", .description = "Publish a named artifact revision for sibling sessions.", .input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"name\",\"content\"]}" },
+    .{ .name = "artifact_read", .ipc_method = "tool.artifact_read", .description = "Read a published artifact by ID or owner/name/revision.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"revision\":{\"type\":\"integer\"}}}", .read_only = true },
+    .{ .name = "dag_node_result", .ipc_method = "tool.dag_node_result", .description = "Report the final selected output port(s), concise summary (<= 1000 chars), and optional artifact file paths for the current workflow node. Call it once before you finish a DAG node turn; ports must be among the node's declared outputs.", .input_schema = "{\"type\":\"object\",\"properties\":{\"ports\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"summary\":{\"type\":\"string\"},\"artifacts\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"ports\",\"summary\"]}" },
+    .{ .name = "flow_list", .ipc_method = "dag.catalog", .description = "List available workflow templates.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
+    .{ .name = "flow_run", .ipc_method = "dag.run.start", .description = "Start a workflow DAG run.", .input_schema = "{\"type\":\"object\",\"properties\":{\"workflow_id\":{\"type\":\"string\"},\"goal\":{\"type\":\"string\"}},\"required\":[\"workflow_id\"]}" },
+    .{ .name = "flow_status", .ipc_method = "dag.run.get", .description = "Inspect a workflow DAG run status. A top-level \"attention\" field means an agent node ran past its soft timeout and waits for flow_confirm_timeout.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"}},\"required\":[\"run_id\"]}", .read_only = true },
+    .{ .name = "flow_wait", .ipc_method = "dag.run.wait", .description = "Wait for a workflow DAG run to reach completion or human review. It also returns early with a top-level \"attention\" object (kind possible_timeout) when an agent node runs longer than its soft timeout (default 30 min); the turn keeps running until you call flow_confirm_timeout with action continue or cancel.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"timeout_seconds\":{\"type\":\"integer\"}},\"required\":[\"run_id\"]}", .read_only = true },
+    .{ .name = "flow_confirm_timeout", .ipc_method = "dag.node.confirm_timeout", .description = "Answer a possible_timeout attention from flow_wait or flow_status: action \"continue\" waits another soft timeout window, \"cancel\" stops the agent node's turn (the node fails).", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"node_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"continue\",\"cancel\"]}},\"required\":[\"run_id\",\"node_id\",\"action\"]}" },
+    .{ .name = "flow_resolve", .ipc_method = "dag.run.resolve", .description = "Resolve a human gate on a waiting DAG run.", .input_schema = "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"node_id\":{\"type\":\"string\"},\"decision\":{\"type\":\"string\"}},\"required\":[\"run_id\",\"node_id\",\"decision\"]}" },
+};
+
+pub fn toolsForMode(mode: Mode) []const ToolSpec {
+    return switch (mode) {
+        .workspace => &(workspace_tools ++ tool_files.workspace),
+        .browser => &(browser_tools ++ tool_files.browser),
+        .computer => &(computer_tools ++ tool_files.computer),
+    };
+}
+
+pub const Bridge = struct {
+    allocator: Allocator,
+    mode: Mode,
+    data_dir: []const u8,
+    token: []const u8,
+    thread_id: []const u8,
+    v2_client: ?shared.transport.V2Client = null,
+    prefer_v2: bool = true,
+    /// DAG node context of this session, loaded on first use (workspace mode only).
+    dag: DagContext = .{},
+    /// The tools/call that waits in tool.ask_user now. notifications/cancelled
+    /// from the MCP client (another thread, see serveStdio) cancels it.
+    ask: AskFlight = .{},
+
+    pub fn deinit(self: *Bridge) void {
+        if (self.v2_client) |*c| c.close();
+        self.v2_client = null;
+        if (self.dag.ports_note.len > 0) self.allocator.free(self.dag.ports_note);
+        self.dag.ports_note = &.{};
+    }
+
+    /// Go fetchDAGNodeToolContext: ask the daemon once whether this session runs a DAG
+    /// node attempt. A failed call counts as "not bound", as in Go.
+    fn dagContext(self: *Bridge) *const DagContext {
+        if (self.dag.loaded) return &self.dag;
+        self.dag.loaded = true;
+        if (self.mode != .workspace or self.thread_id.len == 0) return &self.dag;
+        const a = self.allocator;
+        var pb: shared.json_raw.RawBuilder = .{};
+        defer pb.deinit(a);
+        var f = true;
+        pb.beginObject(a) catch return &self.dag;
+        pb.fieldString(a, &f, "Token", self.token) catch return &self.dag;
+        pb.fieldString(a, &f, "ThreadID", self.thread_id) catch return &self.dag;
+        pb.endObject(a) catch return &self.dag;
+        const body = self.callDaemon("tool.dag_node_context", pb.bytes(), 3000) catch return &self.dag;
+        defer a.free(body);
+        const P = struct { bound: bool = false, outputs: []const []const u8 = &.{}, allow_subagents: bool = false, allow_ask_user: bool = false };
+        const p = std.json.parseFromSlice(P, a, body, .{ .ignore_unknown_fields = true }) catch return &self.dag;
+        defer p.deinit();
+        self.dag.bound = p.value.bound;
+        self.dag.allow_subagents = p.value.allow_subagents;
+        self.dag.allow_ask_user = p.value.allow_ask_user;
+        if (p.value.bound and p.value.outputs.len > 0) {
+            const joined = std.mem.join(a, ", ", p.value.outputs) catch return &self.dag;
+            defer a.free(joined);
+            self.dag.ports_note = std.fmt.allocPrint(a, " Valid output ports: {s}.", .{joined}) catch &.{};
+        }
+        return &self.dag;
+    }
+
+    /// Go newWorkspaceMCPServer: dag_node_result only inside a DAG node attempt; there,
+    /// ask_user and the subagent tools only when the node allows them.
+    fn toolVisible(self: *Bridge, name: []const u8) bool {
+        if (self.mode != .workspace) return true;
+        const dc = self.dagContext();
+        if (std.mem.eql(u8, name, "dag_node_result")) return dc.bound;
+        if (!dc.bound) return true;
+        if (std.mem.eql(u8, name, "ask_user")) return dc.allow_ask_user;
+        for (subagent_tool_names) |n| if (std.mem.eql(u8, name, n)) return dc.allow_subagents;
+        return true;
+    }
+
+    fn callDaemon(self: *Bridge, method: []const u8, params_json: []const u8, timeout_ms: u32) ![]u8 {
+        if (self.prefer_v2) {
+            if (self.v2_client == null) {
+                self.v2_client = shared.transport.V2Client.connect(self.allocator, self.data_dir) catch null;
+            }
+            if (self.v2_client) |*c| {
+                if (c.call(method, "", params_json, timeout_ms)) |reply| {
+                    defer reply.deinit(self.allocator);
+                    if (!reply.is_error) return self.allocator.dupe(u8, reply.body);
+                    return error.RemoteRpcError;
+                } else |_| {
+                    // Legacy Go daemon drops unknown 'KP' v2 header -> fall back cleanly to v1!
+                    c.close();
+                    self.v2_client = null;
+                    self.prefer_v2 = false;
+                }
+            }
+        }
+        const parsed = try shared.transport.callV1(self.allocator, self.data_dir, method, "", params_json, timeout_ms);
+        defer parsed.deinit();
+        if (parsed.value.@"error" != null) return error.RemoteRpcError;
+        return self.allocator.dupe(u8, parsed.value.result.bytes);
+    }
+
+    /// MCP notifications/cancelled: cancel the waiting ask_user call when
+    /// `params.requestId` names it. Null params cancel any waiting call (stdin
+    /// closed). Other threads may call it while handleJsonRpcLine waits: it
+    /// uses only `ask` and its own daemon connection.
+    pub fn cancelRequest(self: *Bridge, params: ?std.json.Value) void {
+        var request_id: ?std.json.Value = null;
+        if (params) |pv| {
+            if (pv != .object) return;
+            request_id = pv.object.get("requestId") orelse return;
+        }
+        const ask_id = self.ask.cancel(request_id) orelse return;
+        self.cancelAsk(&ask_id);
+    }
+
+    /// Handles `line` when it is a notifications/cancelled message. Returns
+    /// false for every other line. Thread-safe as cancelRequest.
+    pub fn handleCancelLine(self: *Bridge, line: []const u8) bool {
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (std.mem.indexOf(u8, trimmed, "notifications/cancelled") == null) return false;
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        const m = parsed.value.object.get("method") orelse return false;
+        if (m != .string or !std.mem.eql(u8, m.string, "notifications/cancelled")) return false;
+        self.cancelRequest(parsed.value.object.get("params"));
+        return true;
+    }
+
+    /// Go toolAskUserCancel call. It uses a new connection: the shared one
+    /// waits in tool.ask_user.
+    fn cancelAsk(self: *Bridge, ask_id: []const u8) void {
+        const a = self.allocator;
+        var pb: shared.json_raw.RawBuilder = .{};
+        defer pb.deinit(a);
+        var f = true;
+        pb.beginObject(a) catch return;
+        pb.fieldString(a, &f, "Token", self.token) catch return;
+        pb.fieldString(a, &f, "ThreadID", self.thread_id) catch return;
+        pb.fieldString(a, &f, "ID", ask_id) catch return;
+        pb.endObject(a) catch return;
+        var once: Bridge = .{ .allocator = a, .mode = self.mode, .data_dir = self.data_dir, .token = self.token, .thread_id = self.thread_id };
+        defer once.deinit();
+        const body = once.callDaemon("tool.ask_user_cancel", pb.bytes(), 3000) catch return;
+        a.free(body);
+    }
+
+    /// Handle a single JSON-RPC 2.0 MCP line and return optional JSON response line (null for notifications).
+    pub fn handleJsonRpcLine(self: *Bridge, line: []const u8) !?[]u8 {
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (trimmed.len == 0) return null;
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch {
+            return try self.allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}");
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const obj = parsed.value.object;
+        const method_val = obj.get("method") orelse return null;
+        if (method_val != .string) return null;
+        const method = method_val.string;
+
+        // Notifications omit "id" and expect no reply.
+        // Go mcp-go cancels the request context; the ask_user tool then
+        // calls tool.ask_user_cancel. Notifications get no reply.
+        if (std.mem.eql(u8, method, "notifications/cancelled")) {
+            self.cancelRequest(obj.get("params"));
+            return null;
+        }
+        const id_val = obj.get("id") orelse return null;
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.allocator);
+
+        var first = true;
+        try rb.beginObject(self.allocator);
+        try rb.fieldString(self.allocator, &first, "jsonrpc", "2.0");
+        try rb.fieldKey(self.allocator, &first, "id");
+        try writeJsonValue(self.allocator, &rb, id_val);
+
+        if (std.mem.eql(u8, method, "initialize")) {
+            try rb.fieldKey(self.allocator, &first, "result");
+            var rf = true;
+            try rb.beginObject(self.allocator);
+            try rb.fieldString(self.allocator, &rf, "protocolVersion", "2025-03-26");
+            try rb.fieldRaw(self.allocator, &rf, "capabilities", "{\"tools\":{}}");
+            try rb.fieldKey(self.allocator, &rf, "serverInfo");
+            var sf = true;
+            try rb.beginObject(self.allocator);
+            try rb.fieldString(self.allocator, &sf, "name", self.mode.serverName());
+            try rb.fieldString(self.allocator, &sf, "version", build_info.version);
+            try rb.endObject(self.allocator);
+            if (self.mode == .workspace) {
+                try rb.fieldString(self.allocator, &rf, "instructions", workspace_instructions);
+            }
+            try rb.endObject(self.allocator);
+        } else if (std.mem.eql(u8, method, "ping")) {
+            try rb.fieldRaw(self.allocator, &first, "result", "{}");
+        } else if (std.mem.eql(u8, method, "tools/list")) {
+            try rb.fieldKey(self.allocator, &first, "result");
+            try rb.appendRaw(self.allocator, "{\"tools\":[");
+            var tf = true;
+            for (toolsForMode(self.mode)) |tool| {
+                if (!self.toolVisible(tool.name)) continue;
+                if (!tf) try rb.appendByte(self.allocator, ',') else tf = false;
+                var of = true;
+                try rb.beginObject(self.allocator);
+                try rb.fieldString(self.allocator, &of, "name", tool.name);
+                const desc = if (std.mem.eql(u8, tool.name, "dag_node_result") and self.dag.ports_note.len > 0)
+                    try std.mem.concat(self.allocator, u8, &.{ tool.description, self.dag.ports_note })
+                else
+                    null;
+                defer if (desc) |s| self.allocator.free(s);
+                try rb.fieldString(self.allocator, &of, "description", desc orelse tool.description);
+                try rb.fieldRaw(self.allocator, &of, "inputSchema", tool.input_schema);
+                if (tool.read_only) {
+                    try rb.fieldRaw(self.allocator, &of, "annotations", "{\"readOnlyHint\":true}");
+                }
+                try rb.endObject(self.allocator);
+            }
+            try rb.appendRaw(self.allocator, "]}");
+        } else if (std.mem.eql(u8, method, "tools/call")) {
+            const params_obj = if (obj.get("params")) |pv| (if (pv == .object) pv.object else null) else null;
+            const tool_name = if (params_obj) |po| (if (po.get("name")) |nv| (if (nv == .string) nv.string else "") else "") else "";
+            const spec = if (self.toolVisible(tool_name)) findTool(self.mode, tool_name) else null;
+            if (spec == null) {
+                try rb.fieldRaw(self.allocator, &first, "error", "{\"code\":-32602,\"message\":\"unknown tool\"}");
+            } else {
+                // Inject session Token & ThreadID alongside tool arguments.
+                var pbuf: shared.json_raw.RawBuilder = .{};
+                defer pbuf.deinit(self.allocator);
+                var pf = true;
+                try pbuf.beginObject(self.allocator);
+                try pbuf.fieldString(self.allocator, &pf, "Token", self.token);
+                if (self.thread_id.len > 0) try pbuf.fieldString(self.allocator, &pf, "ThreadID", self.thread_id);
+                // ask_user gets an ID from the bridge, so a cancel can name it.
+                const is_ask = std.mem.eql(u8, spec.?.name, "ask_user");
+                // Without a random ID the daemon picks one; the call then
+                // cannot be cancelled.
+                const ask_id: ?[32]u8 = if (is_ask) randomAskId() else null;
+                if (ask_id) |*aid| try pbuf.fieldString(self.allocator, &pf, "AskID", aid);
+                if (params_obj) |po| {
+                    if (po.get("arguments")) |args_val| {
+                        if (args_val == .object) {
+                            var it = args_val.object.iterator();
+                            while (it.next()) |kv| {
+                                // The bridge sets AskID itself.
+                                if (is_ask and std.mem.eql(u8, kv.key_ptr.*, "AskID")) continue;
+                                try pbuf.fieldKey(self.allocator, &pf, kv.key_ptr.*);
+                                try writeJsonValue(self.allocator, &pbuf, kv.value_ptr.*);
+                            }
+                        }
+                    }
+                }
+                try pbuf.endObject(self.allocator);
+
+                if (ask_id) |aid| self.ask.begin(id_val, aid);
+                const call_res = self.callDaemon(spec.?.ipc_method, pbuf.bytes(), spec.?.timeout_ms);
+                // MCP: a request that the client cancelled gets no reply.
+                if (ask_id != null and self.ask.end()) {
+                    if (call_res) |body| self.allocator.free(body) else |_| {}
+                    return null;
+                }
+                if (call_res) |body| {
+                    defer self.allocator.free(body);
+                    try rb.fieldKey(self.allocator, &first, "result");
+                    var rf = true;
+                    try rb.beginObject(self.allocator);
+                    try rb.fieldKey(self.allocator, &rf, "content");
+                    try rb.appendRaw(self.allocator, "[{\"type\":\"text\",\"text\":");
+                    try rb.appendQuoted(self.allocator, body);
+                    try rb.appendRaw(self.allocator, "}]");
+                    try rb.endObject(self.allocator);
+                } else |err| {
+                    const err_text = try std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"errorCode\":\"IPC_ERROR\",\"message\":\"{s}\"}}", .{@errorName(err)});
+                    defer self.allocator.free(err_text);
+                    try rb.fieldKey(self.allocator, &first, "result");
+                    var rf = true;
+                    try rb.beginObject(self.allocator);
+                    try rb.fieldBool(self.allocator, &rf, "isError", true);
+                    try rb.fieldKey(self.allocator, &rf, "content");
+                    try rb.appendRaw(self.allocator, "[{\"type\":\"text\",\"text\":");
+                    try rb.appendQuoted(self.allocator, err_text);
+                    try rb.appendRaw(self.allocator, "}]");
+                    try rb.endObject(self.allocator);
+                }
+            }
+        } else {
+            try rb.fieldRaw(self.allocator, &first, "error", "{\"code\":-32601,\"message\":\"method not found\"}");
+        }
+
+        try rb.endObject(self.allocator);
+        return try self.allocator.dupe(u8, rb.bytes());
+    }
+};
+
+/// DAG node tool context (Go app.DAGNodeToolContext) as the bridge keeps it.
+const DagContext = struct {
+    loaded: bool = false,
+    bound: bool = false,
+    allow_subagents: bool = false,
+    allow_ask_user: bool = false,
+    /// " Valid output ports: a, b." for the dag_node_result description, or "". Owned.
+    ports_note: []u8 = &.{},
+};
+
+/// Go addSubagentTools: the tools a DAG node gets only with allow_subagents.
+const subagent_tool_names = [_][]const u8{ "list_agents", "delegate_task", "subagent_wait", "subagent_status", "subagent_followup", "subagent_cancel" };
+
+fn findTool(mode: Mode, name: []const u8) ?ToolSpec {
+    for (toolsForMode(mode)) |t| {
+        if (std.mem.eql(u8, t.name, name)) return t;
+    }
+    return null;
+}
+
+fn writeJsonValue(a: Allocator, rb: *shared.json_raw.RawBuilder, val: std.json.Value) !void {
+    const s = try std.json.Stringify.valueAlloc(a, val, .{});
+    defer a.free(s);
+    try rb.appendRaw(a, s);
+}
+
+/// Serve MCP JSON-RPC 2.0 over stdin/stdout until EOF. This thread reads
+/// stdin. A worker thread handles the requests in order and writes the
+/// replies. This thread handles notifications/cancelled at once, so it can
+/// cancel the ask_user call that the worker waits on (Go mcp-go cancels the
+/// request context). At EOF the client is gone: a waiting ask_user call is
+/// cancelled, then the worker ends after the queued requests.
+pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const u8, thread_id: []const u8) !void {
+    if (token.len < 40 or token.len > 128) return error.MissingSessionGrant;
+    var bridge: Bridge = .{
+        .allocator = a,
+        .mode = mode,
+        .data_dir = data_dir,
+        .token = token,
+        .thread_id = thread_id,
+    };
+    defer bridge.deinit();
+    var queue: LineQueue = .{ .a = a };
+    defer queue.deinit();
+    const worker = try std.Thread.spawn(.{}, serveQueue, .{ &bridge, &queue });
+    defer {
+        bridge.cancelRequest(null);
+        queue.close();
+        worker.join();
+    }
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const stdin_file = std.Io.File.stdin();
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(a);
+    var chunk: [4096]u8 = undefined;
+
+    while (true) {
+        const n = stdin_file.readStreaming(io, &.{&chunk}) catch break;
+        if (n == 0) break;
+        const data = chunk[0..n];
+        var start: usize = 0;
+        for (data, 0..) |c, i| {
+            if (c == '\n') {
+                try line_buf.appendSlice(a, data[start..i]);
+                if (!bridge.handleCancelLine(line_buf.items)) try queue.push(line_buf.items);
+                line_buf.clearRetainingCapacity();
+                start = i + 1;
+            }
+        }
+        if (start < data.len) try line_buf.appendSlice(a, data[start..]);
+    }
+}
+
+/// The worker of serveStdio: handles the queued lines in order and writes
+/// each reply as one stdout line.
+fn serveQueue(bridge: *Bridge, queue: *LineQueue) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const stdout_file = std.Io.File.stdout();
+    while (queue.pop()) |line| {
+        defer queue.a.free(line);
+        const resp = (bridge.handleJsonRpcLine(line) catch null) orelse continue;
+        defer bridge.allocator.free(resp);
+        stdout_file.writeStreamingAll(io, resp) catch {};
+        stdout_file.writeStreamingAll(io, "\n") catch {};
+    }
+}
+
+/// Lines from stdin for the serveStdio worker, oldest first.
+const LineQueue = struct {
+    a: Allocator,
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    lines: std.ArrayList([]u8) = .empty,
+    head: usize = 0,
+    closed: bool = false,
+
+    fn push(q: *LineQueue, line: []const u8) !void {
+        const owned = try q.a.dupe(u8, line);
+        errdefer q.a.free(owned);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        q.mu.lockUncancelable(io);
+        defer q.mu.unlock(io);
+        try q.lines.append(q.a, owned);
+        q.cv.signal(io);
+    }
+
+    /// No more lines come. pop returns null when the queue is empty.
+    fn close(q: *LineQueue) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        q.mu.lockUncancelable(io);
+        defer q.mu.unlock(io);
+        q.closed = true;
+        q.cv.broadcast(io);
+    }
+
+    /// The next line (the caller frees it with q.a), or null after close.
+    fn pop(q: *LineQueue) ?[]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        q.mu.lockUncancelable(io);
+        defer q.mu.unlock(io);
+        while (true) {
+            if (q.head < q.lines.items.len) {
+                const line = q.lines.items[q.head];
+                q.head += 1;
+                if (q.head == q.lines.items.len) {
+                    q.lines.clearRetainingCapacity();
+                    q.head = 0;
+                }
+                return line;
+            }
+            if (q.closed) return null;
+            q.cv.waitUncancelable(io, &q.mu);
+        }
+    }
+
+    fn deinit(q: *LineQueue) void {
+        for (q.lines.items[q.head..]) |line| q.a.free(line);
+        q.lines.deinit(q.a);
+    }
+};
+
+/// The ask_user tools/call that waits now. The worker handles one request at
+/// a time, so one slot is enough. `request_id` is the JSON text of the MCP
+/// request id.
+const AskFlight = struct {
+    mu: std.Io.Mutex = .init,
+    active: bool = false,
+    cancelled: bool = false,
+    request_id: [64]u8 = undefined,
+    request_id_len: usize = 0,
+    ask_id: [32]u8 = undefined,
+
+    fn begin(self: *AskFlight, request_id: std.json.Value, ask_id: [32]u8) void {
+        var buf: [64]u8 = undefined;
+        const text = idText(&buf, request_id);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.active = true;
+        self.cancelled = false;
+        self.ask_id = ask_id;
+        @memcpy(self.request_id[0..text.len], text);
+        self.request_id_len = text.len;
+    }
+
+    /// Ends the call. True when the client cancelled it.
+    fn end(self: *AskFlight) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.active = false;
+        return self.cancelled;
+    }
+
+    /// Marks the call cancelled when `request_id` names it (null: any call)
+    /// and returns its ask ID. Null when no call matches or it is already
+    /// cancelled.
+    fn cancel(self: *AskFlight, request_id: ?std.json.Value) ?[32]u8 {
+        var buf: [64]u8 = undefined;
+        const text: ?[]const u8 = if (request_id) |v| idText(&buf, v) else null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (!self.active or self.cancelled) return null;
+        if (text) |t| {
+            if (t.len == 0 or !std.mem.eql(u8, t, self.request_id[0..self.request_id_len])) return null;
+        }
+        self.cancelled = true;
+        return self.ask_id;
+    }
+};
+
+/// The JSON text of an MCP request id (number or string), or "" when it is
+/// longer than `buf`.
+fn idText(buf: *[64]u8, v: std.json.Value) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    std.json.Stringify.value(v, .{}, &w) catch return "";
+    return w.buffered();
+}
+
+/// A random ask ID (32 lowercase hex digits), or null without a random source.
+fn randomAskId() ?[32]u8 {
+    var raw: [16]u8 = undefined;
+    std.Io.Threaded.global_single_threaded.io().randomSecure(&raw) catch return null;
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
+test "MCP bridge handles initialize, ping, tools/list, and tools/call over persistent v2 IPC" {
+    const a = std.testing.allocator;
+    const dir = @import("../test_tmp.zig").path("mcp-bridge-unit-test");
+    var ln = try shared.transport.Listener.bind(a, dir);
+    defer ln.close();
+
+    const MockDaemon = struct {
+        fn run(alloc: Allocator, listener: *shared.transport.Listener) void {
+            var conn = listener.accept() catch return;
+            defer conn.close(alloc);
+            const sniff = conn.sniffPrefix() catch return;
+            if (sniff.version != .v2) return;
+            var first4: ?[4]u8 = sniff.first4;
+            // Serve requests until the bridge closes the connection.
+            while (true) {
+                const f = conn.readV2FrameWithPrefix(alloc, first4) catch return;
+                first4 = null;
+                const req = shared.frame.V2Request.decode(f.body) catch return;
+                const resp = if (std.mem.eql(u8, req.method, "tool.thread_list"))
+                    "{\"threads\":[{\"id\":\"t1\"}]}"
+                else if (std.mem.eql(u8, req.method, "tool.dag_node_context"))
+                    "{\"bound\":true,\"dag_run_id\":\"r1\",\"node_id\":\"n1\",\"attempt\":1,\"outputs\":[\"pass\",\"fail\"],\"allow_subagents\":false,\"allow_ask_user\":true}"
+                else
+                    "{}";
+                conn.writeV2Frame(alloc, .{ .kind = .res_ok, .codec = .json, .stream_id = f.header.stream_id, .body_len = 0 }, resp) catch return;
+            }
+        }
+    };
+
+    const t = try std.Thread.spawn(.{}, MockDaemon.run, .{ a, &ln });
+
+    {
+        var bridge: Bridge = .{
+            .allocator = a,
+            .mode = .workspace,
+            .data_dir = dir,
+            .token = "012345678901234567890123456789012345678901234",
+            .thread_id = "t1",
+        };
+        defer bridge.deinit();
+
+        const init_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")).?;
+        defer a.free(init_resp);
+        try std.testing.expect(std.mem.indexOf(u8, init_resp, "\"protocolVersion\"") != null);
+
+        const list_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+        defer a.free(list_resp);
+        // A DAG node session: dag_node_result names the ports; subagents stay hidden
+        // because the node does not allow them; ask_user stays because it does.
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"dag_node_result\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "Valid output ports: pass, fail.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"ask_user\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"delegate_task\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"subagent_wait\"") == null);
+
+        const hidden_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"delegate_task\",\"arguments\":{}}}")).?;
+        defer a.free(hidden_resp);
+        try std.testing.expect(std.mem.indexOf(u8, hidden_resp, "unknown tool") != null);
+
+        const call_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"thread_list\",\"arguments\":{}}}")).?;
+        defer a.free(call_resp);
+        try std.testing.expect(std.mem.indexOf(u8, call_resp, "t1") != null);
+
+        // Notification produces null reply
+        try std.testing.expectEqual(@as(?[]u8, null), try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"));
+    }
+    t.join();
+}
+
+test "MCP flow tools pass the possible_timeout attention through and confirm it" {
+    const a = std.testing.allocator;
+    const dir = @import("../test_tmp.zig").path("mcp-bridge-attention-test");
+    var ln = try shared.transport.Listener.bind(a, dir);
+    defer ln.close();
+
+    const MockDaemon = struct {
+        var confirm_params: [512]u8 = undefined;
+        var confirm_len: usize = 0;
+        fn run(alloc: Allocator, listener: *shared.transport.Listener) void {
+            var conn = listener.accept() catch return;
+            defer conn.close(alloc);
+            // 3 requests: tool.dag_node_context (thread t1), dag.run.wait, dag.node.confirm_timeout.
+            var served: usize = 0;
+            while (served < 3) : (served += 1) {
+                const sniff = conn.sniffPrefix() catch return;
+                if (sniff.version != .v2) return;
+                const f = conn.readV2FrameWithPrefix(alloc, sniff.first4) catch return;
+                const req = shared.frame.V2Request.decode(f.body) catch return;
+                const resp = if (std.mem.eql(u8, req.method, "dag.run.wait"))
+                    "{\"attention\":{\"kind\":\"possible_timeout\",\"node_id\":\"a\",\"attempt\":1,\"elapsed_sec\":1801,\"soft_timeout_sec\":1800,\"hint\":\"Confirm with flow_confirm_timeout\"},\"run\":{\"id\":\"r1\",\"state\":\"running\"}}"
+                else if (std.mem.eql(u8, req.method, "dag.node.confirm_timeout")) blk: {
+                    confirm_len = @min(req.params.len, confirm_params.len);
+                    @memcpy(confirm_params[0..confirm_len], req.params[0..confirm_len]);
+                    break :blk "{\"run\":{\"id\":\"r1\",\"state\":\"running\"}}";
+                } else "{}";
+                conn.writeV2Frame(alloc, .{ .kind = .res_ok, .codec = .json, .stream_id = f.header.stream_id, .body_len = 0 }, resp) catch return;
+            }
+        }
+    };
+    const t = try std.Thread.spawn(.{}, MockDaemon.run, .{ a, &ln });
+    {
+        var bridge: Bridge = .{ .allocator = a, .mode = .workspace, .data_dir = dir, .token = "012345678901234567890123456789012345678901234", .thread_id = "t1" };
+        defer bridge.deinit();
+        const list = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).?;
+        defer a.free(list);
+        try std.testing.expect(std.mem.indexOf(u8, list, "\"flow_confirm_timeout\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, list, "possible_timeout") != null);
+        const wait = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"flow_wait\",\"arguments\":{\"run_id\":\"r1\"}}}")).?;
+        defer a.free(wait);
+        try std.testing.expect(std.mem.indexOf(u8, wait, "possible_timeout") != null);
+        try std.testing.expect(std.mem.indexOf(u8, wait, "flow_confirm_timeout") != null);
+        const conf = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"flow_confirm_timeout\",\"arguments\":{\"run_id\":\"r1\",\"node_id\":\"a\",\"action\":\"continue\"}}}")).?;
+        defer a.free(conf);
+        try std.testing.expect(std.mem.indexOf(u8, conf, "isError") == null);
+    }
+    t.join();
+    const sent = MockDaemon.confirm_params[0..MockDaemon.confirm_len];
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"action\":\"continue\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"node_id\":\"a\"") != null);
+}
+
+test "MCP bridge outside a DAG node hides dag_node_result and keeps ask_user and subagents" {
+    const a = std.testing.allocator;
+    // No ThreadID: the bridge does not ask the daemon and treats the session as unbound.
+    var bridge: Bridge = .{
+        .allocator = a,
+        .mode = .workspace,
+        .data_dir = "/nonexistent-kephal-bridge-test",
+        .token = "012345678901234567890123456789012345678901234",
+        .thread_id = "",
+    };
+    defer bridge.deinit();
+    const list_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).?;
+    defer a.free(list_resp);
+    try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"dag_node_result\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"ask_user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"delegate_task\"") != null);
+    const call_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"dag_node_result\",\"arguments\":{}}}")).?;
+    defer a.free(call_resp);
+    try std.testing.expect(std.mem.indexOf(u8, call_resp, "unknown tool") != null);
+}
+
+test "MCP ask_user schema defines items on questions and options and advertises readOnlyHint" {
+    const a = std.testing.allocator;
+    var bridge: Bridge = .{
+        .allocator = a,
+        .mode = .workspace,
+        .data_dir = "/nonexistent-kephal-ask-schema-test",
+        .token = "012345678901234567890123456789012345678901234",
+        .thread_id = "",
+    };
+    defer bridge.deinit();
+
+    const init_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")).?;
+    defer a.free(init_resp);
+    try std.testing.expect(std.mem.indexOf(u8, init_resp, "ask_user") != null);
+
+    const list_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+    defer a.free(list_resp);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, list_resp, .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+    var found = false;
+    for (tools) |tool| {
+        if (!std.mem.eql(u8, tool.object.get("name").?.string, "ask_user")) continue;
+        found = true;
+        const ann = tool.object.get("annotations").?.object;
+        try std.testing.expect(ann.get("readOnlyHint").?.bool);
+        const schema = tool.object.get("inputSchema").?.object;
+        const q_items = schema.get("properties").?.object.get("questions").?.object.get("items").?.object;
+        const opt_items = q_items.get("properties").?.object.get("options").?.object.get("items").?.object;
+        try std.testing.expectEqualStrings("object", opt_items.get("type").?.string);
+        try std.testing.expect(opt_items.get("properties").?.object.get("label") != null);
+        break;
+    }
+    try std.testing.expect(found);
+}

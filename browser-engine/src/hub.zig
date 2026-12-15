@@ -1,0 +1,276 @@
+//! Multi-client AF_UNIX NDJSON event router.
+//! Routes control-plane events (`ready`, `tab_update`, `cdp_response`, dialogs, etc.)
+//! to Daemon (`control`) clients, and high-frequency frame/cursor events (`shm_pool`,
+//! `shm_frame`, `tab_cursor`) directly to GUI (`surface`) clients.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Stream = std.Io.net.Stream;
+
+pub const Role = enum(u8) {
+    unknown = 0,
+    control = 1,
+    surface = 2,
+};
+
+const max_queue_items: usize = 512;
+const max_batch_bytes: usize = 64 * 1024;
+
+const ClientConn = struct {
+    a: Allocator,
+    io: std.Io,
+    hub: *Hub,
+    id: u64,
+    role: Role = .unknown,
+    stream: Stream,
+
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    closed: bool = false,
+    queue: std.ArrayList([]u8) = .empty,
+    refs: std.atomic.Value(u32) = .init(2), // 1 = hub map, 1 = writer thread
+
+    fn acquire(self: *ClientConn) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *ClientConn) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            for (self.queue.items) |line| self.a.free(line);
+            self.queue.deinit(self.a);
+            self.a.destroy(self);
+        }
+    }
+
+    fn enqueueOwned(self: *ClientConn, line: []u8) bool {
+        self.mu.lockUncancelable(self.io);
+        if (self.closed or self.queue.items.len >= max_queue_items) {
+            const was_open = !self.closed;
+            self.closed = true;
+            self.cv.broadcast(self.io);
+            self.mu.unlock(self.io);
+            self.a.free(line);
+            if (was_open) self.stream.shutdown(self.io, .both) catch {};
+            return false;
+        }
+        self.queue.append(self.a, line) catch {
+            self.mu.unlock(self.io);
+            self.a.free(line);
+            return false;
+        };
+        self.cv.signal(self.io);
+        self.mu.unlock(self.io);
+        return true;
+    }
+
+    fn close(self: *ClientConn) void {
+        self.mu.lockUncancelable(self.io);
+        const was_open = !self.closed;
+        self.closed = true;
+        self.cv.broadcast(self.io);
+        self.mu.unlock(self.io);
+        if (was_open) self.stream.shutdown(self.io, .both) catch {};
+    }
+
+    fn writeLoop(self: *ClientConn) void {
+        defer self.release();
+        var batch: std.ArrayList(u8) = .empty;
+        defer batch.deinit(self.a);
+        var wbuf: [4096]u8 = undefined;
+        var writer = self.stream.writer(self.io, &wbuf);
+
+        while (true) {
+            self.mu.lockUncancelable(self.io);
+            while (!self.closed and self.queue.items.len == 0) {
+                self.cv.waitUncancelable(self.io, &self.mu);
+            }
+            if (self.queue.items.len == 0 and self.closed) {
+                self.mu.unlock(self.io);
+                return;
+            }
+            var drained = self.queue;
+            self.queue = .empty;
+            self.mu.unlock(self.io);
+
+            defer {
+                for (drained.items) |line| self.a.free(line);
+                drained.deinit(self.a);
+            }
+
+            var idx: usize = 0;
+            while (idx < drained.items.len) {
+                batch.clearRetainingCapacity();
+                while (idx < drained.items.len and (batch.items.len == 0 or batch.items.len + drained.items[idx].len <= max_batch_bytes)) : (idx += 1) {
+                    batch.appendSlice(self.a, drained.items[idx]) catch return;
+                }
+                writer.interface.writeAll(batch.items) catch {
+                    self.hub.removePtr(self);
+                    self.stream.shutdown(self.io, .both) catch {};
+                    return;
+                };
+                writer.interface.flush() catch {
+                    self.hub.removePtr(self);
+                    self.stream.shutdown(self.io, .both) catch {};
+                    return;
+                };
+            }
+        }
+    }
+};
+
+pub const Hub = struct {
+    a: Allocator,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    clients: std.AutoHashMapUnmanaged(u64, *ClientConn) = .empty,
+
+    pub fn init(a: Allocator, io: std.Io) Hub {
+        return .{ .a = a, .io = io };
+    }
+
+    pub fn deinit(self: *Hub) void {
+        self.mu.lockUncancelable(self.io);
+        var list: std.ArrayList(*ClientConn) = .empty;
+        var it = self.clients.valueIterator();
+        while (it.next()) |cp| list.append(self.a, cp.*) catch {};
+        self.clients.clearAndFree(self.a);
+        self.mu.unlock(self.io);
+        for (list.items) |c| {
+            c.close();
+            c.release();
+        }
+        list.deinit(self.a);
+    }
+
+    pub fn add(self: *Hub, id: u64, stream: Stream) !void {
+        const c = try self.a.create(ClientConn);
+        c.* = .{ .a = self.a, .io = self.io, .hub = self, .id = id, .stream = stream };
+        const th = std.Thread.spawn(.{}, ClientConn.writeLoop, .{c}) catch |err| {
+            self.a.destroy(c);
+            return err;
+        };
+        th.detach();
+
+        self.mu.lockUncancelable(self.io);
+        const prev = self.clients.fetchPut(self.a, id, c) catch |err| {
+            self.mu.unlock(self.io);
+            c.close();
+            c.release();
+            return err;
+        };
+        self.mu.unlock(self.io);
+        if (prev) |kv| {
+            kv.value.close();
+            kv.value.release();
+        }
+    }
+
+    pub fn remove(self: *Hub, id: u64) void {
+        self.mu.lockUncancelable(self.io);
+        const removed = self.clients.fetchRemove(id);
+        self.mu.unlock(self.io);
+        if (removed) |kv| {
+            kv.value.close();
+            kv.value.release();
+        }
+    }
+
+    fn removePtr(self: *Hub, target: *ClientConn) void {
+        self.mu.lockUncancelable(self.io);
+        var found = false;
+        if (self.clients.get(target.id)) |cur| {
+            if (cur == target) {
+                _ = self.clients.remove(target.id);
+                found = true;
+            }
+        }
+        self.mu.unlock(self.io);
+        target.close();
+        if (found) target.release();
+    }
+
+    pub fn setRole(self: *Hub, id: u64, role: Role) void {
+        self.mu.lockUncancelable(self.io);
+        if (self.clients.get(id)) |c| c.role = role;
+        self.mu.unlock(self.io);
+    }
+
+    pub fn hasClients(self: *Hub) bool {
+        self.mu.lockUncancelable(self.io);
+        const n = self.clients.count();
+        self.mu.unlock(self.io);
+        return n > 0;
+    }
+
+    /// Send one NDJSON line (must end with '\n') to a single client ID.
+    pub fn sendTo(self: *Hub, id: u64, line: []const u8) void {
+        self.mu.lockUncancelable(self.io);
+        const c = self.clients.get(id);
+        if (c) |cc| cc.acquire();
+        self.mu.unlock(self.io);
+        if (c) |cc| {
+            defer cc.release();
+            const copy = self.a.dupe(u8, line) catch return;
+            if (!cc.enqueueOwned(copy)) self.removePtr(cc);
+        }
+    }
+
+    /// Deliver control-plane events to Daemon (`control` or `unknown`) clients.
+    pub fn sendControl(self: *Hub, line: []const u8) void {
+        var targets: [16]*ClientConn = undefined;
+        var count: usize = 0;
+
+        self.mu.lockUncancelable(self.io);
+        var it = self.clients.valueIterator();
+        while (it.next()) |cp| {
+            if (cp.*.role == .control or cp.*.role == .unknown) {
+                if (count < targets.len) {
+                    cp.*.acquire();
+                    targets[count] = cp.*;
+                    count += 1;
+                }
+            }
+        }
+        self.mu.unlock(self.io);
+
+        for (targets[0..count]) |cc| {
+            defer cc.release();
+            const copy = self.a.dupe(u8, line) catch continue;
+            if (!cc.enqueueOwned(copy)) self.removePtr(cc);
+        }
+    }
+
+    /// Deliver SHM pool/frame/cursor events directly to GUI (`surface`) clients,
+    /// falling back to `control`/`unknown` clients when no surface client is attached.
+    pub fn sendFrame(self: *Hub, line: []const u8) void {
+        var targets: [16]*ClientConn = undefined;
+        var count: usize = 0;
+
+        self.mu.lockUncancelable(self.io);
+        var has_surface = false;
+        {
+            var it = self.clients.valueIterator();
+            while (it.next()) |cp| {
+                if (cp.*.role == .surface) {
+                    has_surface = true;
+                    break;
+                }
+            }
+        }
+        var it = self.clients.valueIterator();
+        while (it.next()) |cp| {
+            const match = if (has_surface) (cp.*.role == .surface) else (cp.*.role == .control or cp.*.role == .unknown);
+            if (match and count < targets.len) {
+                cp.*.acquire();
+                targets[count] = cp.*;
+                count += 1;
+            }
+        }
+        self.mu.unlock(self.io);
+
+        for (targets[0..count]) |cc| {
+            defer cc.release();
+            const copy = self.a.dupe(u8, line) catch continue;
+            if (!cc.enqueueOwned(copy)) self.removePtr(cc);
+        }
+    }
+};

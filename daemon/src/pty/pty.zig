@@ -1,0 +1,2862 @@
+//! Cross-platform PTY host (Unix openpty + Windows ConPTY) with 256 KiB reconnect ring buffer,
+//! monotonic byte-cursor delta streaming, CLI terminal tab lifecycle (`tern.*` / `tern.pty.*`),
+//! and Workspace/Drawer session terminals (`terminal.*`).
+//! Contains ZERO server-side VT100 emulation — raw PTY bytes flow straight to `libghostty-vt`.
+const std = @import("std");
+const builtin = @import("builtin");
+const shared = @import("shared");
+pub const location = @import("location.zig");
+pub const panes = @import("panes.zig");
+pub const PaneGroup = panes.PaneGroup;
+const discover = @import("../runtime/discover.zig");
+const Allocator = std.mem.Allocator;
+
+const is_windows = builtin.os.tag == .windows;
+pub const default_ring_bytes: usize = 256 << 10;
+
+pub const RingBuffer = struct {
+    buf: []u8,
+    head: usize = 0, // next write pos
+    len: usize = 0,
+
+    pub fn init(a: Allocator, cap: usize) !RingBuffer {
+        return .{ .buf = try a.alloc(u8, cap) };
+    }
+
+    pub fn deinit(self: *RingBuffer, a: Allocator) void {
+        a.free(self.buf);
+    }
+
+    pub fn append(self: *RingBuffer, data: []const u8) void {
+        if (data.len == 0 or self.buf.len == 0) return;
+        const src = if (data.len >= self.buf.len) data[data.len - self.buf.len ..] else data;
+        if (src.len == self.buf.len) {
+            @memcpy(self.buf, src);
+            self.head = 0;
+            self.len = self.buf.len;
+            return;
+        }
+        const first = @min(src.len, self.buf.len - self.head);
+        @memcpy(self.buf[self.head..][0..first], src[0..first]);
+        const rest = src.len - first;
+        if (rest > 0) @memcpy(self.buf[0..rest], src[first..]);
+        self.head = (self.head + src.len) % self.buf.len;
+        self.len = @min(self.buf.len, self.len + src.len);
+    }
+
+    pub fn tailAlloc(self: *const RingBuffer, a: Allocator, want: usize) ![]u8 {
+        const take = @min(want, self.len);
+        return self.sliceFromTailAlloc(a, take, take);
+    }
+
+    /// Return `seg_len` bytes starting `offset_from_end` bytes before the newest byte in the ring.
+    pub fn sliceFromTailAlloc(self: *const RingBuffer, a: Allocator, offset_from_end: usize, seg_len: usize) ![]u8 {
+        const clamped_off = @min(offset_from_end, self.len);
+        const take = @min(seg_len, clamped_off);
+        const out = try a.alloc(u8, take);
+        if (take == 0) return out;
+        const start = (self.head + self.buf.len - clamped_off) % self.buf.len;
+        const first = @min(take, self.buf.len - start);
+        @memcpy(out[0..first], self.buf[start..][0..first]);
+        if (first < take) @memcpy(out[first..], self.buf[0 .. take - first]);
+        return out;
+    }
+
+    pub fn snapshotAlloc(self: *const RingBuffer, a: Allocator) ![]u8 {
+        return self.tailAlloc(a, self.len);
+    }
+};
+
+const WinSize = extern struct {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16 = 0,
+    ws_ypixel: u16 = 0,
+};
+
+const unix_pty = if (!is_windows) struct {
+    pub extern "c" fn openpty(amaster: *c_int, aslave: *c_int, name: ?[*]u8, termp: ?*anyopaque, winp: ?*const WinSize) c_int;
+    pub extern "c" fn setsid() c_int;
+    pub extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
+    pub extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+    pub extern "c" fn chdir(path: [*:0]const u8) c_int;
+    pub extern "c" fn ioctl(fd: c_int, req: c_ulong, ...) c_int;
+    pub extern "c" fn waitpid(pid: std.c.pid_t, status: ?*c_int, options: c_int) std.c.pid_t;
+    pub extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
+    pub extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+    pub const TIOCSWINSZ: c_ulong = if (builtin.os.tag == .macos) 0x80087467 else 0x5414;
+    pub const TIOCSCTTY: c_ulong = if (builtin.os.tag == .macos) 0x20007461 else 0x540E;
+} else struct {};
+
+const win_pty = if (is_windows) struct {
+    pub const HANDLE = *anyopaque;
+    pub const HPCON = HANDLE;
+    pub const BOOL = i32;
+    pub const DWORD = u32;
+
+    pub const COORD = extern struct {
+        X: i16,
+        Y: i16,
+    };
+
+    pub const SECURITY_ATTRIBUTES = extern struct {
+        nLength: DWORD = @sizeOf(SECURITY_ATTRIBUTES),
+        lpSecurityDescriptor: ?*anyopaque = null,
+        bInheritHandle: BOOL = 0,
+    };
+
+    pub const STARTUPINFOW = extern struct {
+        cb: DWORD = @sizeOf(STARTUPINFOW),
+        lpReserved: ?[*:0]u16 = null,
+        lpDesktop: ?[*:0]u16 = null,
+        lpTitle: ?[*:0]u16 = null,
+        dwX: DWORD = 0,
+        dwY: DWORD = 0,
+        dwXSize: DWORD = 0,
+        dwYSize: DWORD = 0,
+        dwXCountChars: DWORD = 0,
+        dwYCountChars: DWORD = 0,
+        dwFillAttribute: DWORD = 0,
+        dwFlags: DWORD = 0,
+        wShowWindow: u16 = 0,
+        cbReserved2: u16 = 0,
+        lpReserved2: ?[*]u8 = null,
+        hStdInput: ?HANDLE = null,
+        hStdOutput: ?HANDLE = null,
+        hStdError: ?HANDLE = null,
+    };
+
+    pub const STARTUPINFOEXW = extern struct {
+        StartupInfo: STARTUPINFOW = .{ .cb = @sizeOf(STARTUPINFOEXW) },
+        lpAttributeList: ?*anyopaque = null,
+    };
+
+    pub const PROCESS_INFORMATION = extern struct {
+        hProcess: ?HANDLE = null,
+        hThread: ?HANDLE = null,
+        dwProcessId: DWORD = 0,
+        dwThreadId: DWORD = 0,
+    };
+
+    pub const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+    pub const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x00080000;
+    pub const STARTF_USESHOWWINDOW: DWORD = 0x00000001;
+    pub const SW_HIDE: u16 = 0;
+    pub const STARTF_USESTDHANDLES: DWORD = 0x00000100;
+    pub const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x00000400;
+    pub extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*]u16;
+    pub extern "kernel32" fn FreeEnvironmentStringsW(penv: [*]u16) callconv(.winapi) BOOL;
+    pub const INFINITE: DWORD = 0xFFFFFFFF;
+
+    pub extern "kernel32" fn CreatePipe(hReadPipe: *?HANDLE, hWritePipe: *?HANDLE, lpPipeAttributes: ?*const SECURITY_ATTRIBUTES, nSize: DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn CreatePseudoConsole(size: COORD, hInput: HANDLE, hOutput: HANDLE, dwFlags: DWORD, phPC: *?HPCON) callconv(.winapi) i32;
+    pub extern "kernel32" fn ResizePseudoConsole(hPC: HPCON, size: COORD) callconv(.winapi) i32;
+    pub extern "kernel32" fn ClosePseudoConsole(hPC: HPCON) callconv(.winapi) void;
+    pub extern "kernel32" fn InitializeProcThreadAttributeList(lpAttributeList: ?*anyopaque, dwAttributeCount: DWORD, dwFlags: DWORD, lpSize: *usize) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn UpdateProcThreadAttribute(lpAttributeList: *anyopaque, dwFlags: DWORD, Attribute: usize, lpValue: ?*anyopaque, cbSize: usize, lpPreviousValue: ?*anyopaque, lpReturnSize: ?*usize) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn DeleteProcThreadAttributeList(lpAttributeList: *anyopaque) callconv(.winapi) void;
+    pub extern "kernel32" fn CreateProcessW(lpApplicationName: ?[*:0]const u16, lpCommandLine: ?[*:0]u16, lpProcessAttributes: ?*const SECURITY_ATTRIBUTES, lpThreadAttributes: ?*const SECURITY_ATTRIBUTES, bInheritHandles: BOOL, dwCreationFlags: DWORD, lpEnvironment: ?*anyopaque, lpCurrentDirectory: ?[*:0]const u16, lpStartupInfo: *const STARTUPINFOW, lpProcessInformation: *PROCESS_INFORMATION) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: [*]u8, nNumberOfBytesToRead: DWORD, lpNumberOfBytesRead: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn WriteFile(hFile: HANDLE, lpBuffer: [*]const u8, nNumberOfBytesToWrite: DWORD, lpNumberOfBytesWritten: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
+    pub extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn SearchPathW(lpPath: ?[*:0]const u16, lpFileName: [*:0]const u16, lpExtension: ?[*:0]const u16, nBufferLength: DWORD, lpBuffer: [*]u16, lpFilePart: ?*?[*:0]u16) callconv(.winapi) DWORD;
+} else struct {};
+
+pub const OutputCallback = *const fn (ctx: *anyopaque, session_id: []const u8, chunk: []const u8) void;
+pub const ExitCallback = *const fn (ctx: *anyopaque, session_id: []const u8, exit_code: i32) void;
+pub const SessionExitCallback = *const fn (ctx: *anyopaque, sess: *PtySession, exit_code: i32) void;
+
+pub const SpawnOptions = struct {
+    pub const EnvOverride = struct { key: [:0]const u8, value: [:0]const u8 };
+
+    shell_path: []const u8 = "",
+    cwd: []const u8 = "",
+    agent_kind: []const u8 = "shell",
+    initial_prompt: []const u8 = "",
+    custom_args: []const u8 = "",
+    /// Already separated arguments, including labels that contain spaces.
+    args: []const []const u8 = &.{},
+    env_overrides: []const EnvOverride = &.{},
+    title: []const u8 = "",
+    cols: u16 = 80,
+    rows: u16 = 24,
+    login_shell: bool = true,
+    on_output: ?OutputCallback = null,
+    on_output_ctx: ?*anyopaque = null,
+    on_exit: ?SessionExitCallback = null,
+    on_exit_ctx: ?*anyopaque = null,
+    /// Split-pane ID inside the terminal (docs/terminal-panes.md). Pane 1 is the first pane.
+    pane_id: u32 = 1,
+    /// Terminal key for KEPHAL_PANE_ID=<pane_scope>:<pane_key>:<pane_id>. Empty sets no variable.
+    pane_key: []const u8 = "",
+    /// "thread" for session terminals, "cli" for CLI tabs (Go prefix, contract amendment 1).
+    pane_scope: []const u8 = "thread",
+    /// Optional counter incremented for each background PTY thread and decremented after
+    /// `release()` returns, so `PtyManager.deinit()` waits for previously closed sessions
+    /// without retaining an extra reference on `PtySession`.
+    owner_live_threads: ?*std.atomic.Value(usize) = null,
+};
+
+pub const StreamDelta = struct {
+    bytes: []u8,
+    next_cursor: u64,
+    seq: i64,
+    reset: bool,
+    has_more: bool = false,
+    exited: bool,
+    exit_code: i32,
+    cols: u16 = 0,
+    rows: u16 = 0,
+};
+
+const ResizeMark = struct {
+    offset: u64,
+    cols: u16,
+    rows: u16,
+};
+
+/// Bracketed paste mode from the program output (Go terminal
+/// screen.bracketedPaste). It finds the plain "ESC [ ? 2004 h" and "l" forms,
+/// also when a read boundary splits them.
+pub const PasteMode = struct {
+    on: bool = false,
+    tail: [7]u8 = undefined,
+    tail_len: usize = 0,
+
+    const seq = "\x1b[?2004";
+
+    pub fn feed(self: *PasteMode, chunk: []const u8) void {
+        // A sequence that starts in the tail ends in the first 8 bytes of chunk.
+        var join: [7 + 8]u8 = undefined;
+        const head = chunk[0..@min(chunk.len, 8)];
+        @memcpy(join[0..self.tail_len], self.tail[0..self.tail_len]);
+        @memcpy(join[self.tail_len..][0..head.len], head);
+        self.scan(join[0 .. self.tail_len + head.len]);
+        self.scan(chunk);
+        // Keep the last 7 bytes of tail ++ chunk.
+        var all: [7 + 7]u8 = undefined;
+        const last = chunk[chunk.len - @min(chunk.len, 7) ..];
+        @memcpy(all[0..self.tail_len], self.tail[0..self.tail_len]);
+        @memcpy(all[self.tail_len..][0..last.len], last);
+        const n = self.tail_len + last.len;
+        const keep = @min(n, 7);
+        @memcpy(self.tail[0..keep], all[n - keep .. n]);
+        self.tail_len = keep;
+    }
+
+    fn scan(self: *PasteMode, buf: []const u8) void {
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, buf, pos, seq)) |i| {
+            const end = i + seq.len;
+            if (end >= buf.len) return;
+            switch (buf[end]) {
+                'h' => self.on = true,
+                'l' => self.on = false,
+                else => {},
+            }
+            pos = end;
+        }
+    }
+};
+
+/// The bytes that tern.send writes to a terminal (Go cliTerminals.sendInput).
+/// kind "text": the value with LF as CR. "paste": CRLF and LF as CR, ESC
+/// removed, in 200~/201~ markers when `bracketed`. "keys": space-separated
+/// key names (ctrl+c, ctrl+d, ctrl+z, enter, escape or esc); other names are
+/// skipped. Another kind gives null (Go sends nothing). Caller frees.
+pub fn sendInputAlloc(a: Allocator, kind: []const u8, value: []const u8, bracketed: bool) !?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    const k = std.mem.trim(u8, kind, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(k, "text")) {
+        for (value) |c| try out.append(a, if (c == '\n') '\r' else c);
+    } else if (std.ascii.eqlIgnoreCase(k, "paste")) {
+        if (bracketed) try out.appendSlice(a, "\x1b[200~");
+        var i: usize = 0;
+        while (i < value.len) : (i += 1) {
+            const c = value[i];
+            if (c == 0x1b) continue;
+            if (c == '\r' and i + 1 < value.len and value[i + 1] == '\n') {
+                try out.append(a, '\r');
+                i += 1;
+            } else try out.append(a, if (c == '\n') '\r' else c);
+        }
+        if (bracketed) try out.appendSlice(a, "\x1b[201~");
+    } else if (std.ascii.eqlIgnoreCase(k, "keys")) {
+        var it = std.mem.tokenizeAny(u8, value, " \t\r\n");
+        while (it.next()) |name| {
+            const byte: ?u8 = if (std.ascii.eqlIgnoreCase(name, "ctrl+c"))
+                0x03
+            else if (std.ascii.eqlIgnoreCase(name, "ctrl+d"))
+                0x04
+            else if (std.ascii.eqlIgnoreCase(name, "ctrl+z"))
+                0x1a
+            else if (std.ascii.eqlIgnoreCase(name, "enter"))
+                '\r'
+            else if (std.ascii.eqlIgnoreCase(name, "escape") or std.ascii.eqlIgnoreCase(name, "esc"))
+                0x1b
+            else
+                null;
+            if (byte) |b| try out.append(a, b);
+        }
+    } else return null;
+    return try out.toOwnedSlice(a);
+}
+
+test "PasteMode follows DECSET 2004 also across read boundaries" {
+    var m: PasteMode = .{};
+    m.feed("hello \x1b[?2004h prompt");
+    try std.testing.expect(m.on);
+    m.feed("out\x1b[?20");
+    try std.testing.expect(m.on);
+    m.feed("04l more");
+    try std.testing.expect(!m.on);
+    m.feed("\x1b");
+    m.feed("[?2004");
+    m.feed("h");
+    try std.testing.expect(m.on);
+    m.feed("\x1b[?2004l\x1b[?2004h");
+    try std.testing.expect(m.on);
+}
+
+test "sendInputAlloc encodes text, paste and named keys like Go" {
+    const a = std.testing.allocator;
+    const t = (try sendInputAlloc(a, "text", "y\n", false)).?;
+    defer a.free(t);
+    try std.testing.expectEqualStrings("y\r", t);
+    const p = (try sendInputAlloc(a, "paste", "a\r\nb\x1bc\n", true)).?;
+    defer a.free(p);
+    try std.testing.expectEqualStrings("\x1b[200~a\rbc\r\x1b[201~", p);
+    const raw = (try sendInputAlloc(a, "paste", "a\nb", false)).?;
+    defer a.free(raw);
+    try std.testing.expectEqualStrings("a\rb", raw);
+    const k = (try sendInputAlloc(a, "keys", "Ctrl+C enter ctrl+d ctrl+z esc escape f13", false)).?;
+    defer a.free(k);
+    try std.testing.expectEqualStrings("\x03\r\x04\x1a\x1b\x1b", k);
+    try std.testing.expectEqual(@as(?[]u8, null), try sendInputAlloc(a, "mouse", "x", false));
+}
+
+pub const PtySession = struct {
+    allocator: Allocator,
+    id: []u8,
+    cwd: []u8,
+    title: []u8,
+    master_fd: if (is_windows) ?*anyopaque else std.c.fd_t,
+    child_pid: if (is_windows) u32 else std.c.pid_t,
+    win_mu: std.Io.Mutex = .init,
+    win_hpc: if (is_windows) ?win_pty.HPCON else void = if (is_windows) null else {},
+    win_in_write: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
+    win_out_read: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
+    win_proc: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
+    cols: u16,
+    rows: u16,
+    resize_marks: [32]ResizeMark = undefined,
+    resize_mark_len: usize = 0,
+    ring: RingBuffer,
+    loc: location.LocationTracker,
+    total_bytes: u64 = 0,
+    seq: i64 = 1,
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    ref_count: std.atomic.Value(usize) = .init(1),
+    closed: std.atomic.Value(bool) = .init(false),
+    exited: std.atomic.Value(bool) = .init(false),
+    exit_code: std.atomic.Value(i32) = .init(0),
+    on_output: ?OutputCallback = null,
+    on_output_ctx: ?*anyopaque = null,
+    on_exit: ?SessionExitCallback = null,
+    on_exit_ctx: ?*anyopaque = null,
+    /// Split-pane state. The PtyManager writes it under its mutex through noteLayout;
+    /// the stream reads it lock-free and sends a heartbeat when layout_rev changes.
+    pane_id: u32 = 1,
+    pane_active: std.atomic.Value(u32) = .init(1),
+    pane_layout_rev: std.atomic.Value(u64) = .init(1),
+    /// True after the pane left the layout (closePane or exit removal).
+    /// The pane stream sends a last update with ended=true and ends.
+    pane_removed: std.atomic.Value(bool) = .init(false),
+    /// Bracketed paste mode of the program (DECSET 2004). Guarded by mu.
+    paste_mode: PasteMode = .{},
+    owner_live_threads: ?*std.atomic.Value(usize) = null,
+
+    pub fn retain(self: *PtySession) void {
+        _ = self.ref_count.fetchAdd(1, .acq_rel);
+    }
+
+    pub fn release(self: *PtySession) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            if (is_windows) {
+                if (self.win_hpc) |h| win_pty.ClosePseudoConsole(h);
+                if (self.win_in_write) |h| _ = win_pty.CloseHandle(h);
+                if (self.win_out_read) |h| _ = win_pty.CloseHandle(h);
+                if (self.win_proc) |h| _ = win_pty.CloseHandle(h);
+            }
+            self.ring.deinit(self.allocator);
+            self.allocator.free(self.id);
+            self.allocator.free(self.cwd);
+            self.allocator.free(self.title);
+            self.allocator.destroy(self);
+        }
+    }
+
+    fn closeWinHpc(self: *PtySession) void {
+        if (!is_windows) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.win_mu.lockUncancelable(io);
+        const hpc = self.win_hpc;
+        self.win_hpc = null;
+        self.win_mu.unlock(io);
+        if (hpc) |h| win_pty.ClosePseudoConsole(h);
+    }
+
+    fn winWaitLoop(self: *PtySession) void {
+        const live_threads = self.owner_live_threads;
+        defer if (live_threads) |c| {
+            _ = c.fetchSub(1, .acq_rel);
+        };
+        defer self.release();
+        if (!is_windows) return;
+        if (self.win_proc) |proc| {
+            _ = win_pty.WaitForSingleObject(proc, win_pty.INFINITE);
+            var code: win_pty.DWORD = 0;
+            if (win_pty.GetExitCodeProcess(proc, &code) != 0) {
+                self.exit_code.store(@bitCast(code), .release);
+            }
+        }
+        self.closeWinHpc();
+    }
+
+    /// Backwards-compatible simple spawn signature used by existing tests.
+    pub fn spawn(a: Allocator, id: []const u8, shell: []const u8, cwd: []const u8, cols: u16, rows: u16, cb: ?OutputCallback, cb_ctx: ?*anyopaque) !*PtySession {
+        return spawnEx(a, id, .{
+            .shell_path = shell,
+            .cwd = cwd,
+            .agent_kind = "shell",
+            .cols = cols,
+            .rows = rows,
+            .login_shell = false,
+            .on_output = cb,
+            .on_output_ctx = cb_ctx,
+        });
+    }
+
+    pub fn spawnEx(a: Allocator, id: []const u8, opts: SpawnOptions) !*PtySession {
+        if (is_windows) return spawnExWindows(a, id, opts);
+        var master: c_int = -1;
+        var slave: c_int = -1;
+        var ws: WinSize = .{
+            .ws_row = if (opts.rows > 0) opts.rows else 24,
+            .ws_col = if (opts.cols > 0) opts.cols else 80,
+        };
+        if (unix_pty.openpty(&master, &slave, null, null, &ws) != 0) return error.OpenPtyFailed;
+        errdefer {
+            _ = std.c.close(master);
+            _ = std.c.close(slave);
+        }
+
+        const shell_str = if (opts.shell_path.len > 0) opts.shell_path else defaultUnixShell();
+        const shell_z = try a.dupeSentinel(u8, shell_str, 0);
+        defer a.free(shell_z);
+
+        const resolved_cwd = if (opts.cwd.len > 0) opts.cwd else homeDir();
+        const cwd_z: ?[:0]u8 = if (resolved_cwd.len > 0) try a.dupeSentinel(u8, resolved_cwd, 0) else null;
+        defer if (cwd_z) |c| a.free(c);
+
+        // Build PATH augmentation before fork so child does zero allocations.
+        const augmented_path = try buildAugmentedPathZ(a);
+        defer if (augmented_path) |p| a.free(p);
+        const pane_env_z: ?[:0]u8 = if (opts.pane_key.len > 0)
+            try std.fmt.allocPrintSentinel(a, "{s}:{s}:{d}", .{ opts.pane_scope, opts.pane_key, opts.pane_id }, 0)
+        else
+            null;
+        defer if (pane_env_z) |p| a.free(p);
+
+        const is_shell = opts.agent_kind.len == 0 or std.ascii.eqlIgnoreCase(opts.agent_kind, "shell");
+        const login_argv0: ?[:0]u8 = if (is_shell and opts.login_shell)
+            try std.fmt.allocPrintSentinel(a, "-{s}", .{std.fs.path.basename(shell_str)}, 0)
+        else
+            null;
+        defer if (login_argv0) |s| a.free(s);
+
+        const agent_cmd_z: ?[:0]u8 = if (!is_shell)
+            try buildAgentCommandZ(a, opts.agent_kind, opts.initial_prompt)
+        else
+            null;
+        defer if (agent_cmd_z) |s| a.free(s);
+
+        // Optional custom shell args split on whitespace (max 16 args).
+        var custom_arg_buf: [16][:0]u8 = undefined;
+        var custom_arg_count: usize = 0;
+        defer for (custom_arg_buf[0..custom_arg_count]) |arg| a.free(arg);
+        if (is_shell and opts.args.len > 0) {
+            if (opts.args.len > custom_arg_buf.len) return error.TooManyArguments;
+            for (opts.args) |arg| {
+                custom_arg_buf[custom_arg_count] = try a.dupeSentinel(u8, arg, 0);
+                custom_arg_count += 1;
+            }
+        } else if (is_shell and opts.custom_args.len > 0) {
+            var it = std.mem.tokenizeAny(u8, opts.custom_args, " \t");
+            while (it.next()) |tok| {
+                if (custom_arg_count >= custom_arg_buf.len) break;
+                custom_arg_buf[custom_arg_count] = try a.dupeSentinel(u8, tok, 0);
+                custom_arg_count += 1;
+            }
+        }
+
+        const pid = std.c.fork();
+        if (pid < 0) return error.ForkFailed;
+        if (pid == 0) {
+            _ = std.c.close(master);
+            _ = unix_pty.setsid();
+            _ = unix_pty.ioctl(slave, unix_pty.TIOCSCTTY, @as(c_int, 0));
+            _ = unix_pty.dup2(slave, 0);
+            _ = unix_pty.dup2(slave, 1);
+            _ = unix_pty.dup2(slave, 2);
+            if (slave > 2) _ = std.c.close(slave);
+            // Close any inherited daemon sockets/SQLite/PTY fds so child doesn't pin them open.
+            var fd: c_int = 3;
+            while (fd < 1024) : (fd += 1) {
+                _ = std.c.close(fd);
+            }
+            if (cwd_z) |c| _ = unix_pty.chdir(c.ptr);
+
+            _ = unix_pty.setenv("TERM", "xterm-256color", 1);
+            _ = unix_pty.setenv("COLORTERM", "truecolor", 1);
+            _ = unix_pty.setenv("TERM_PROGRAM", "Kephal", 1);
+            if (std.c.getenv("LANG") == null) _ = unix_pty.setenv("LANG", "en_US.UTF-8", 0);
+            if (augmented_path) |p| _ = unix_pty.setenv("PATH", p.ptr, 1);
+            if (pane_env_z) |p| _ = unix_pty.setenv("KEPHAL_PANE_ID", p.ptr, 1);
+            for (opts.env_overrides) |pair| {
+                if (unix_pty.setenv(pair.key.ptr, pair.value.ptr, 1) != 0) std.c._exit(127);
+            }
+
+            if (agent_cmd_z) |cmd| {
+                const dash_lc = "-lc";
+                const argv = [_:null]?[*:0]const u8{ shell_z.ptr, dash_lc.ptr, cmd.ptr, null };
+                _ = unix_pty.execvp(shell_z.ptr, &argv);
+            } else if (custom_arg_count > 0) {
+                var argv: [18]?[*:0]const u8 = @splat(null);
+                argv[0] = if (login_argv0) |la| la.ptr else shell_z.ptr;
+                for (custom_arg_buf[0..custom_arg_count], 0..) |arg, idx| {
+                    argv[idx + 1] = arg.ptr;
+                }
+                _ = unix_pty.execvp(shell_z.ptr, @ptrCast(&argv));
+            } else {
+                const argv0 = if (login_argv0) |la| la.ptr else shell_z.ptr;
+                const argv = [_:null]?[*:0]const u8{ argv0, null };
+                _ = unix_pty.execvp(shell_z.ptr, &argv);
+            }
+            std.c._exit(127);
+        }
+        _ = std.c.close(slave);
+
+        const self = try a.create(PtySession);
+        errdefer a.destroy(self);
+        const id_copy = try a.dupe(u8, id);
+        errdefer a.free(id_copy);
+        const cwd_copy = try a.dupe(u8, resolved_cwd);
+        errdefer a.free(cwd_copy);
+        const title_src = if (opts.title.len > 0) opts.title else std.fs.path.basename(shell_str);
+        const title_copy = try a.dupe(u8, title_src);
+        errdefer a.free(title_copy);
+        var ring = try RingBuffer.init(a, default_ring_bytes);
+        errdefer ring.deinit(a);
+
+        self.* = .{
+            .allocator = a,
+            .id = id_copy,
+            .cwd = cwd_copy,
+            .title = title_copy,
+            .master_fd = master,
+            .child_pid = pid,
+            .cols = ws.ws_col,
+            .rows = ws.ws_row,
+            .ring = ring,
+            .loc = location.LocationTracker.init(title_copy, cwd_copy),
+            .on_output = opts.on_output,
+            .on_output_ctx = opts.on_output_ctx,
+            .on_exit = opts.on_exit,
+            .on_exit_ctx = opts.on_exit_ctx,
+            .pane_id = opts.pane_id,
+            .owner_live_threads = opts.owner_live_threads,
+        };
+        self.recordResizeMarkLocked(0, ws.ws_col, ws.ws_row);
+
+        // Reader thread holds its own reference so closing while streaming never UAFs.
+        self.retain();
+        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
+        const t = std.Thread.spawn(.{}, readLoop, .{self}) catch |err| {
+            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
+            self.release();
+            _ = unix_pty.kill(-pid, 9);
+            _ = std.c.close(master);
+            return err;
+        };
+        t.detach();
+
+        // For interactive blank shell with an initial prompt, write it into stdin immediately.
+        if (is_shell and opts.initial_prompt.len > 0) {
+            self.write(opts.initial_prompt) catch {};
+            self.write("\r") catch {};
+        }
+
+        return self;
+    }
+
+    fn spawnExWindows(a: Allocator, id: []const u8, opts: SpawnOptions) !*PtySession {
+        if (!is_windows) return error.UnsupportedPlatform;
+        const cols: u16 = @max(@as(u16, 2), if (opts.cols > 0) opts.cols else 80);
+        const rows: u16 = @max(@as(u16, 2), if (opts.rows > 0) opts.rows else 24);
+
+        const owned_def_shell: ?[]u8 = if (opts.shell_path.len == 0) try defaultShellAlloc(a) else null;
+        defer if (owned_def_shell) |s| a.free(s);
+        const shell_str = if (opts.shell_path.len > 0) opts.shell_path else owned_def_shell.?;
+
+        const resolved_cwd = if (opts.cwd.len > 0) opts.cwd else homeDir();
+        const is_shell = opts.agent_kind.len == 0 or std.ascii.eqlIgnoreCase(opts.agent_kind, "shell");
+
+        var args: std.ArrayList(u8) = .empty;
+        defer args.deinit(a);
+        for (opts.args, 0..) |arg, i| {
+            if (i != 0) try args.append(a, ' ');
+            try appendWinDoubleQuoted(a, &args, arg);
+        }
+        const cmdline_utf8 = try buildWindowsCommandLineAlloc(a, shell_str, opts.agent_kind, opts.initial_prompt, if (opts.args.len > 0) args.items else opts.custom_args);
+        defer a.free(cmdline_utf8);
+        const cmdline_w = try std.unicode.wtf8ToWtf16LeAllocZ(a, cmdline_utf8);
+        defer a.free(cmdline_w);
+
+        const cwd_w: ?[:0]u16 = if (resolved_cwd.len > 0) try std.unicode.wtf8ToWtf16LeAllocZ(a, resolved_cwd) else null;
+        defer if (cwd_w) |c| a.free(c);
+
+        var pty_in_read: ?win_pty.HANDLE = null;
+        var pty_in_write: ?win_pty.HANDLE = null;
+        var pty_out_read: ?win_pty.HANDLE = null;
+        var pty_out_write: ?win_pty.HANDLE = null;
+
+        if (win_pty.CreatePipe(&pty_in_read, &pty_in_write, null, 0) == 0) return error.OpenPtyFailed;
+        errdefer {
+            if (pty_in_read) |h| _ = win_pty.CloseHandle(h);
+            if (pty_in_write) |h| _ = win_pty.CloseHandle(h);
+        }
+        if (win_pty.CreatePipe(&pty_out_read, &pty_out_write, null, 0) == 0) return error.OpenPtyFailed;
+        errdefer {
+            if (pty_out_read) |h| _ = win_pty.CloseHandle(h);
+            if (pty_out_write) |h| _ = win_pty.CloseHandle(h);
+        }
+
+        var hpc: ?win_pty.HPCON = null;
+        const hr = win_pty.CreatePseudoConsole(
+            .{ .X = @intCast(cols), .Y = @intCast(rows) },
+            pty_in_read.?,
+            pty_out_write.?,
+            0,
+            &hpc,
+        );
+        if (hr < 0 or hpc == null) return error.OpenPtyFailed;
+        errdefer if (hpc) |h| win_pty.ClosePseudoConsole(h);
+
+        // ConPTY duplicated its pipe ends; close ours immediately so ReadFile observes EOF on close.
+        _ = win_pty.CloseHandle(pty_in_read.?);
+        pty_in_read = null;
+        _ = win_pty.CloseHandle(pty_out_write.?);
+        pty_out_write = null;
+
+        var attr_size: usize = 0;
+        _ = win_pty.InitializeProcThreadAttributeList(null, 1, 0, &attr_size);
+        if (attr_size == 0) return error.OpenPtyFailed;
+        const attr_buf = try a.alignedAlloc(u8, .@"8", attr_size);
+        defer a.free(attr_buf);
+        if (win_pty.InitializeProcThreadAttributeList(attr_buf.ptr, 1, 0, &attr_size) == 0) return error.OpenPtyFailed;
+        defer win_pty.DeleteProcThreadAttributeList(attr_buf.ptr);
+
+        if (win_pty.UpdateProcThreadAttribute(
+            attr_buf.ptr,
+            0,
+            win_pty.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            hpc.?,
+            @sizeOf(win_pty.HPCON),
+            null,
+            null,
+        ) == 0) return error.OpenPtyFailed;
+
+        var si_ex: win_pty.STARTUPINFOEXW = .{
+            .StartupInfo = .{
+                .cb = @sizeOf(win_pty.STARTUPINFOEXW),
+                // The shell must stay connected to ConPTY for in-app terminal I/O.
+                .dwFlags = win_pty.STARTF_USESTDHANDLES | win_pty.STARTF_USESHOWWINDOW,
+                .wShowWindow = win_pty.SW_HIDE,
+                .hStdInput = null,
+                .hStdOutput = null,
+                .hStdError = null,
+            },
+            .lpAttributeList = attr_buf.ptr,
+        };
+        var pi: win_pty.PROCESS_INFORMATION = .{};
+        const env_block = if (opts.env_overrides.len > 0 or opts.pane_key.len > 0) blk: {
+            var env = try (std.process.Environ{ .block = .global }).createMap(a);
+            defer env.deinit();
+            for (opts.env_overrides) |pair| try env.put(pair.key, pair.value);
+            if (opts.pane_key.len > 0) {
+                const pane_value = try std.fmt.allocPrint(a, "{s}:{s}:{d}", .{ opts.pane_scope, opts.pane_key, opts.pane_id });
+                defer a.free(pane_value);
+                try env.put("KEPHAL_PANE_ID", pane_value);
+            }
+            break :blk try env.createWindowsBlock(a, .{});
+        } else null;
+        defer if (env_block) |block| block.deinit(a);
+        const create_unicode_environment = 0x00000400;
+        if (win_pty.CreateProcessW(
+            null,
+            cmdline_w.ptr,
+            null,
+            null,
+            0,
+            win_pty.EXTENDED_STARTUPINFO_PRESENT | @as(u32, if (env_block != null) create_unicode_environment else 0),
+            if (env_block) |block| @ptrCast(@constCast(block.slice.ptr)) else null,
+            if (cwd_w) |c| c.ptr else null,
+            &si_ex.StartupInfo,
+            &pi,
+        ) == 0) return error.ForkFailed;
+        if (pi.hThread) |th| _ = win_pty.CloseHandle(th);
+        errdefer if (pi.hProcess) |ph| {
+            _ = win_pty.TerminateProcess(ph, 1);
+            _ = win_pty.CloseHandle(ph);
+        };
+
+        const self = try a.create(PtySession);
+        errdefer a.destroy(self);
+        const id_copy = try a.dupe(u8, id);
+        errdefer a.free(id_copy);
+        const cwd_copy = try a.dupe(u8, resolved_cwd);
+        errdefer a.free(cwd_copy);
+        const title_src = if (opts.title.len > 0) opts.title else std.fs.path.basename(shell_str);
+        const title_copy = try a.dupe(u8, title_src);
+        errdefer a.free(title_copy);
+        var ring = try RingBuffer.init(a, default_ring_bytes);
+        errdefer ring.deinit(a);
+
+        // Ownership of hpc, pty_in_write, pty_out_read, pi.hProcess transfers into PtySession.
+        const owned_hpc = hpc.?;
+        const owned_in_write = pty_in_write.?;
+        const owned_out_read = pty_out_read.?;
+        const owned_proc = pi.hProcess.?;
+        hpc = null;
+        pty_in_write = null;
+        pty_out_read = null;
+        pi.hProcess = null;
+
+        self.* = .{
+            .allocator = a,
+            .id = id_copy,
+            .cwd = cwd_copy,
+            .title = title_copy,
+            .master_fd = null,
+            .child_pid = pi.dwProcessId,
+            .win_hpc = owned_hpc,
+            .win_in_write = owned_in_write,
+            .win_out_read = owned_out_read,
+            .win_proc = owned_proc,
+            .cols = cols,
+            .rows = rows,
+            .ring = ring,
+            .loc = location.LocationTracker.init(title_copy, cwd_copy),
+            .on_output = opts.on_output,
+            .on_output_ctx = opts.on_output_ctx,
+            .on_exit = opts.on_exit,
+            .on_exit_ctx = opts.on_exit_ctx,
+            .pane_id = opts.pane_id,
+            .owner_live_threads = opts.owner_live_threads,
+        };
+        self.recordResizeMarkLocked(0, cols, rows);
+
+        // Reader thread drains ConPTY output pipe; watcher thread closes ConPTY when child exits.
+        self.retain();
+        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
+        const reader = std.Thread.spawn(.{}, readLoop, .{self}) catch |err| {
+            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
+            self.release();
+            self.stop(true);
+            return err;
+        };
+        reader.detach();
+
+        self.retain();
+        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
+        const watcher = std.Thread.spawn(.{}, winWaitLoop, .{self}) catch |err| {
+            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
+            self.release();
+            self.stop(true);
+            return err;
+        };
+        watcher.detach();
+
+        if (is_shell and opts.initial_prompt.len > 0) {
+            self.write(opts.initial_prompt) catch {};
+            self.write("\r") catch {};
+        }
+
+        return self;
+    }
+
+/// Minimal ECMA-48 / VT500 stream scanner that answers stateless terminal
+/// capability queries (DA1, DA2, DSR-5, XTVERSION) directly on the PTY.
+/// Answering in `PtySession.readLoop` guarantees sub-millisecond, strictly
+/// in-order responses even before a GUI attaches (e.g. `fish` startup DA1 probe).
+pub const VtQueryResponder = struct {
+    state: State = .ground,
+    prefix: u8 = 0,
+    params: [24]u8 = undefined,
+    param_len: usize = 0,
+    has_inter: bool = false,
+    overflow: bool = false,
+
+    const State = enum { ground, esc, esc_inter, csi, str_body, str_esc };
+
+    fn resetCsi(self: *VtQueryResponder) void {
+        self.prefix = 0;
+        self.param_len = 0;
+        self.has_inter = false;
+        self.overflow = false;
+    }
+
+    pub fn feed(self: *VtQueryResponder, bytes: []const u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), []const u8) void) void {
+        for (bytes) |b| {
+            if (b == 0x18 or b == 0x1a) {
+                self.state = .ground;
+                continue;
+            }
+            if (b == 0x1b) {
+                if (self.state == .str_body) {
+                    self.state = .str_esc;
+                } else {
+                    self.resetCsi();
+                    self.state = .esc;
+                }
+                continue;
+            }
+            switch (self.state) {
+                .ground => {},
+                .esc => switch (b) {
+                    '[' => {
+                        self.resetCsi();
+                        self.state = .csi;
+                    },
+                    ']', 'P', 'X', '^', '_' => self.state = .str_body,
+                    0x20...0x2f => self.state = .esc_inter,
+                    else => self.state = .ground,
+                },
+                .esc_inter => switch (b) {
+                    0x20...0x2f => {},
+                    else => self.state = .ground,
+                },
+                .str_body => {
+                    if (b == 0x07) self.state = .ground;
+                },
+                .str_esc => switch (b) {
+                    '\\' => self.state = .ground,
+                    0x07 => self.state = .ground,
+                    else => self.state = .str_body,
+                },
+                .csi => {
+                    if (b < 0x20) continue; // C0 controls execute within CSI without aborting it.
+                    if (b >= 0x40 and b <= 0x7e) {
+                        const params = self.params[0..self.param_len];
+                        const reply: ?[]const u8 = if (!self.overflow and !self.has_inter) blk: {
+                            if (b == 'c' and self.prefix == 0 and (params.len == 0 or std.mem.eql(u8, params, "0")))
+                                break :blk "\x1b[?62;22c";
+                            if (b == 'c' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
+                                break :blk "\x1b[>1;0;0c";
+                            if (b == 'n' and self.prefix == 0 and std.mem.eql(u8, params, "5"))
+                                break :blk "\x1b[0n";
+                            if (b == 'q' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
+                                break :blk "\x1bP>|Kephal\x1b\\";
+                            break :blk null;
+                        } else null;
+                        self.state = .ground;
+                        if (reply) |r| emit(ctx, r);
+                    } else if (b >= 0x20 and b <= 0x2f) {
+                        self.has_inter = true;
+                    } else if (b >= 0x3c and b <= 0x3f and self.param_len == 0 and !self.has_inter and self.prefix == 0) {
+                        self.prefix = b;
+                    } else if ((b >= '0' and b <= '9') or b == ';' or b == ':') {
+                        if (self.has_inter) {
+                            self.overflow = true;
+                        } else if (self.param_len < self.params.len) {
+                            self.params[self.param_len] = b;
+                            self.param_len += 1;
+                        } else {
+                            self.overflow = true;
+                        }
+                    } else {
+                        self.state = .ground;
+                    }
+                },
+            }
+        }
+    }
+};
+
+fn readLoop(self: *PtySession) void {
+        const live_threads = self.owner_live_threads;
+        defer if (live_threads) |c| {
+            _ = c.fetchSub(1, .acq_rel);
+        };
+        defer self.release();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var buf: [8192]u8 = undefined;
+        var vt_responder: VtQueryResponder = .{};
+        while (if (is_windows) true else !self.closed.load(.acquire)) {
+            const n_bytes: usize = if (is_windows) blk: {
+                const h = self.win_out_read orelse break;
+                var n_read: win_pty.DWORD = 0;
+                const ok = win_pty.ReadFile(h, &buf, @intCast(buf.len), &n_read, null);
+                if (ok == 0 or n_read == 0) break;
+                break :blk @intCast(n_read);
+            } else blk: {
+                const n = std.c.read(self.master_fd, &buf, buf.len);
+                if (n <= 0) break;
+                break :blk @intCast(n);
+            };
+            // On Windows, keep draining ConPTY pipe until EOF even after stop() so ClosePseudoConsole never blocks.
+            if (self.closed.load(.acquire)) continue;
+            const chunk = buf[0..n_bytes];
+            self.mu.lockUncancelable(io);
+            self.ring.append(chunk);
+            self.loc.feedOutput(chunk);
+            self.paste_mode.feed(chunk);
+            self.total_bytes += chunk.len;
+            self.seq += 1;
+            self.cv.broadcast(io);
+            self.mu.unlock(io);
+            vt_responder.feed(chunk, self, PtySession.writeRawReply);
+            if (self.on_output) |cb| {
+                if (self.on_output_ctx) |ctx| cb(ctx, self.id, chunk);
+            }
+        }
+        if (!is_windows) {
+            var status: c_int = 0;
+            if (unix_pty.waitpid(self.child_pid, &status, 0) > 0) {
+                const code: i32 = if ((status & 0x7f) == 0) @intCast((status >> 8) & 0xff) else 128 + @as(i32, @intCast(status & 0x7f));
+                self.exit_code.store(code, .release);
+            }
+            _ = std.c.close(self.master_fd);
+            self.master_fd = -1;
+        }
+        self.mu.lockUncancelable(io);
+        self.exited.store(true, .release);
+        self.seq += 1;
+        self.cv.broadcast(io);
+        self.mu.unlock(io);
+        if (!self.closed.load(.acquire)) {
+            if (self.on_exit) |cb| {
+                if (self.on_exit_ctx) |ctx| cb(ctx, self, self.exit_code.load(.acquire));
+            }
+        }
+    }
+
+    /// True when the program turned on bracketed paste (DECSET 2004).
+    pub fn bracketedPaste(self: *PtySession) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.paste_mode.on;
+    }
+
+    fn writeRawReply(self: *PtySession, data: []const u8) void {
+        if (self.closed.load(.acquire) or self.exited.load(.acquire)) return;
+        if (is_windows) {
+            const h = self.win_in_write orelse return;
+            var pos: usize = 0;
+            while (pos < data.len) {
+                const chunk_len: win_pty.DWORD = @intCast(@min(data.len - pos, 65536));
+                var written: win_pty.DWORD = 0;
+                if (win_pty.WriteFile(h, data[pos..].ptr, chunk_len, &written, null) == 0 or written == 0) return;
+                pos += @intCast(written);
+            }
+            return;
+        }
+        const fd = self.master_fd;
+        if (fd < 0) return;
+        var pos: usize = 0;
+        while (pos < data.len) {
+            const n = std.c.write(fd, data[pos..].ptr, data.len - pos);
+            if (n <= 0) return;
+            pos += @intCast(n);
+        }
+    }
+
+    pub fn write(self: *PtySession, data: []const u8) !void {
+        if (self.closed.load(.acquire) or self.exited.load(.acquire)) return error.Closed;
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            self.loc.noteInput(data);
+            self.mu.unlock(io);
+        }
+        if (is_windows) {
+            const h = self.win_in_write orelse return error.Closed;
+            var pos: usize = 0;
+            while (pos < data.len) {
+                const chunk_len: win_pty.DWORD = @intCast(@min(data.len - pos, 65536));
+                var written: win_pty.DWORD = 0;
+                if (win_pty.WriteFile(h, data[pos..].ptr, chunk_len, &written, null) == 0 or written == 0) {
+                    return error.IoWriteFailed;
+                }
+                pos += @intCast(written);
+            }
+            return;
+        }
+        const fd = self.master_fd;
+        if (fd < 0) return error.Closed;
+        var pos: usize = 0;
+        while (pos < data.len) {
+            const n = std.c.write(fd, data[pos..].ptr, data.len - pos);
+            if (n <= 0) return error.IoWriteFailed;
+            pos += @intCast(n);
+        }
+    }
+
+    pub fn probeAndSnapshotMetaAlloc(self: *PtySession, a: Allocator, force_probe: bool) !location.MetaSnapshot {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (!is_windows and !self.closed.load(.acquire) and !self.exited.load(.acquire) and self.master_fd >= 0) {
+            self.loc.probeOsForeground(self.master_fd, @intCast(self.child_pid), force_probe);
+        }
+        return self.loc.snapshotAlloc(a);
+    }
+
+    fn recordResizeMarkLocked(self: *PtySession, offset: u64, cols: u16, rows: u16) void {
+        if (self.resize_mark_len > 0) {
+            const last = &self.resize_marks[self.resize_mark_len - 1];
+            if (last.offset == offset) {
+                last.cols = cols;
+                last.rows = rows;
+                return;
+            }
+            if (last.cols == cols and last.rows == rows) return;
+        }
+        if (self.resize_mark_len < self.resize_marks.len) {
+            self.resize_marks[self.resize_mark_len] = .{ .offset = offset, .cols = cols, .rows = rows };
+            self.resize_mark_len += 1;
+        } else {
+            std.mem.copyForwards(ResizeMark, self.resize_marks[0 .. self.resize_marks.len - 1], self.resize_marks[1..]);
+            self.resize_marks[self.resize_marks.len - 1] = .{ .offset = offset, .cols = cols, .rows = rows };
+        }
+    }
+
+    fn sizeAtOffsetLocked(self: *const PtySession, offset: u64) struct { cols: u16, rows: u16, next_boundary: ?u64 } {
+        var cols: u16 = self.cols;
+        var rows: u16 = self.rows;
+        var next_boundary: ?u64 = null;
+        for (self.resize_marks[0..self.resize_mark_len]) |mark| {
+            if (mark.offset <= offset) {
+                cols = mark.cols;
+                rows = mark.rows;
+            } else {
+                next_boundary = mark.offset;
+                break;
+            }
+        }
+        return .{ .cols = cols, .rows = rows, .next_boundary = next_boundary };
+    }
+
+    pub fn resize(self: *PtySession, cols: u16, rows: u16) !void {
+        if (self.closed.load(.acquire) or self.exited.load(.acquire)) return;
+        if (cols == 0 or rows == 0) return;
+        const c_clamped: u16 = @max(@as(u16, 2), cols);
+        const r_clamped: u16 = @max(@as(u16, 2), rows);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.cols == c_clamped and self.rows == r_clamped) return;
+            self.cols = c_clamped;
+            self.rows = r_clamped;
+            self.recordResizeMarkLocked(self.total_bytes, c_clamped, r_clamped);
+        }
+        if (is_windows) {
+            self.win_mu.lockUncancelable(io);
+            defer self.win_mu.unlock(io);
+            if (self.win_hpc) |h| {
+                _ = win_pty.ResizePseudoConsole(h, .{ .X = @intCast(c_clamped), .Y = @intCast(r_clamped) });
+            }
+            return;
+        }
+        const fd = self.master_fd;
+        if (fd < 0) return;
+        var ws: WinSize = .{ .ws_row = r_clamped, .ws_col = c_clamped };
+        _ = unix_pty.ioctl(fd, unix_pty.TIOCSWINSZ, &ws);
+    }
+
+    pub fn replayAlloc(self: *PtySession, a: Allocator) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.ring.snapshotAlloc(a);
+    }
+
+    /// Wait up to `wait_ms` for new PTY output beyond `cursor_bytes`, returning either
+    /// a width-segmented ring replay (`reset=true` / `replay=true`) or the exact incremental tail delta.
+    pub fn readDeltaAlloc(self: *PtySession, a: Allocator, cursor_bytes: u64, wait_ms: u64) !StreamDelta {
+        return self.readDeltaPaneAlloc(a, cursor_bytes, wait_ms, null);
+    }
+
+    /// Records a layout change of the terminal and wakes the waiting stream of this pane.
+    /// The PtyManager calls it with its mutex held.
+    pub fn noteLayout(self: *PtySession, layout_rev: u64, active: u32) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.pane_layout_rev.store(layout_rev, .release);
+        self.pane_active.store(active, .release);
+        self.cv.broadcast(io);
+    }
+
+    /// readDeltaAlloc for a pane stream: the wait also ends when layout_rev differs
+    /// from `seen_layout_rev`, so the stream can send a heartbeat update.
+    pub fn readDeltaPaneAlloc(self: *PtySession, a: Allocator, cursor_bytes: u64, wait_ms: u64, seen_layout_rev: ?u64) !StreamDelta {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+
+        const layout_same = if (seen_layout_rev) |r| self.pane_layout_rev.load(.acquire) == r else true;
+        if (self.total_bytes == cursor_bytes and !self.exited.load(.acquire) and !self.closed.load(.acquire) and wait_ms > 0 and layout_same) {
+            self.cv.waitTimeout(io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(wait_ms)), .clock = .awake } }) catch {};
+        }
+
+        const total = self.total_bytes;
+        const ring_start = total -| self.ring.len;
+        const diff = total -| cursor_bytes;
+        const reset = (cursor_bytes == 0 and self.ring.len > 0) or (diff > self.ring.len);
+        const seg_start: u64 = if (reset) ring_start else cursor_bytes;
+        const sz_info = self.sizeAtOffsetLocked(seg_start);
+        var seg_end: u64 = total;
+        if (sz_info.next_boundary) |nb| {
+            if (nb > seg_start and nb < seg_end) {
+                seg_end = nb;
+            }
+        }
+
+        const seg_len: usize = @intCast(seg_end -| seg_start);
+        var bytes = if (seg_len > 0)
+            try self.ring.sliceFromTailAlloc(a, @intCast(total -| seg_start), seg_len)
+        else
+            try a.alloc(u8, 0);
+
+        // If the 256 KiB ring buffer has wrapped around, advance the reset replay start to the
+        // first newline boundary within the leading 512 bytes so we don't begin mid-escape/PROMPT_SP.
+        if (reset and total > self.ring.buf.len and bytes.len > 0) {
+            const scan_len = @min(bytes.len, 512);
+            if (std.mem.indexOfScalar(u8, bytes[0..scan_len], '\n')) |nl| {
+                const rest = bytes[nl + 1 ..];
+                const trimmed = try a.dupe(u8, rest);
+                a.free(bytes);
+                bytes = trimmed;
+            }
+        }
+
+        return .{
+            .bytes = bytes,
+            .next_cursor = seg_end,
+            .seq = self.seq,
+            .reset = reset,
+            .has_more = seg_end < total,
+            .exited = self.exited.load(.acquire),
+            .exit_code = self.exit_code.load(.acquire),
+            .cols = sz_info.cols,
+            .rows = sz_info.rows,
+        };
+    }
+
+    pub fn stop(self: *PtySession, force_kill: bool) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const was_closed = self.closed.swap(true, .acq_rel);
+        if (is_windows) {
+            const hpc = blk: {
+                self.win_mu.lockUncancelable(io);
+                defer self.win_mu.unlock(io);
+                if (self.win_proc) |proc| {
+                    _ = win_pty.TerminateProcess(proc, if (force_kill) 1 else 0);
+                }
+                const h = self.win_hpc;
+                self.win_hpc = null;
+                break :blk h;
+            };
+            if (hpc) |h| win_pty.ClosePseudoConsole(h);
+        } else {
+            if (!self.exited.load(.acquire) and self.child_pid > 0) {
+                if (!was_closed) {
+                    _ = unix_pty.kill(-self.child_pid, 1); // SIGHUP process group
+                    _ = unix_pty.kill(self.child_pid, 1); // SIGHUP child directly (before setsid)
+                    _ = unix_pty.kill(self.child_pid, 15); // SIGTERM
+                }
+                if (force_kill) {
+                    _ = unix_pty.kill(-self.child_pid, 9);
+                    _ = unix_pty.kill(self.child_pid, 9);
+                }
+            }
+        }
+        self.mu.lockUncancelable(io);
+        self.cv.broadcast(io);
+        self.mu.unlock(io);
+    }
+
+    /// Legacy convenience close: stop child and release caller's ref.
+    pub fn close(self: *PtySession) void {
+        self.stop(false);
+        self.release();
+    }
+};
+
+fn defaultUnixShell() []const u8 {
+    if (is_windows) return "cmd.exe";
+    if (std.c.getenv("SHELL")) |sh| {
+        const s = std.mem.span(sh);
+        if (s.len > 0) return s;
+    }
+    if (pathExists("/bin/zsh")) return "/bin/zsh";
+    if (pathExists("/bin/bash")) return "/bin/bash";
+    return "/bin/sh";
+}
+
+fn searchWindowsPathAlloc(a: Allocator, exe_name: []const u8) ?[]u8 {
+    if (!is_windows or exe_name.len == 0) return null;
+    const name_w = std.unicode.wtf8ToWtf16LeAllocZ(a, exe_name) catch return null;
+    defer a.free(name_w);
+    var out_w: [512]u16 = undefined;
+    const len = win_pty.SearchPathW(null, name_w.ptr, null, out_w.len, &out_w, null);
+    if (len == 0 or len >= out_w.len) return null;
+    return std.unicode.wtf16LeToWtf8Alloc(a, out_w[0..len]) catch null;
+}
+
+/// Resolve a bare executable name through PATH. Hosts such as NixOS keep shells
+/// outside /bin and /usr/bin, so the fixed candidate paths alone miss them.
+fn searchPathAlloc(a: Allocator, exe_name: []const u8) !?[]u8 {
+    if (is_windows) return searchWindowsPathAlloc(a, exe_name);
+    const path_env = std.mem.span(std.c.getenv("PATH") orelse return null);
+    var dirs: std.ArrayList([]const u8) = .empty;
+    defer dirs.deinit(a);
+    var it = std.mem.tokenizeScalar(u8, path_env, ':');
+    while (it.next()) |dir| try dirs.append(a, dir);
+    return discover.resolveInDirsAlloc(a, exe_name, dirs.items, null);
+}
+
+fn defaultShellAlloc(a: Allocator) ![]u8 {
+    if (!is_windows) return try a.dupe(u8, defaultUnixShell());
+    for ([_][]const u8{ "pwsh.exe", "powershell.exe" }) |exe| {
+        if (searchWindowsPathAlloc(a, exe)) |p| return p;
+    }
+    for ([_][]const u8{
+        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "C:\\Windows\\System32\\cmd.exe",
+    }) |p| {
+        if (pathExists(p)) return try a.dupe(u8, p);
+    }
+    if (std.c.getenv("COMSPEC")) |c| {
+        const s = std.mem.span(c);
+        if (s.len > 0) return try a.dupe(u8, s);
+    }
+    return try a.dupe(u8, "cmd.exe");
+}
+
+fn homeDir() []const u8 {
+    if (is_windows) {
+        if (std.c.getenv("USERPROFILE")) |h| {
+            const s = std.mem.span(h);
+            if (s.len > 0) return s;
+        }
+        if (std.c.getenv("TEMP")) |t| {
+            const s = std.mem.span(t);
+            if (s.len > 0) return s;
+        }
+        if (std.c.getenv("TMP")) |t| {
+            const s = std.mem.span(t);
+            if (s.len > 0) return s;
+        }
+        return "C:\\";
+    }
+    if (std.c.getenv("HOME")) |h| {
+        const s = std.mem.span(h);
+        if (s.len > 0) return s;
+    }
+    return "/tmp";
+}
+
+fn pathExists(path: []const u8) bool {
+    if (path.len == 0) return false;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
+}
+
+fn buildAugmentedPathZ(a: Allocator) !?[:0]u8 {
+    if (is_windows) return null;
+    const existing = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin:/usr/sbin:/sbin";
+    const home = homeDir();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try out.appendSlice(a, existing);
+
+    const extras_static = [_][]const u8{ "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin" };
+    for (extras_static) |dir| {
+        if (std.mem.indexOf(u8, out.items, dir) == null) {
+            try out.append(a, ':');
+            try out.appendSlice(a, dir);
+        }
+    }
+    const home_suffixes = [_][]const u8{ "/.local/bin", "/.cargo/bin", "/.bun/bin", "/.npm-global/bin" };
+    for (home_suffixes) |suf| {
+        const full = try std.fmt.allocPrint(a, "{s}{s}", .{ home, suf });
+        defer a.free(full);
+        if (std.mem.indexOf(u8, out.items, full) == null) {
+            try out.append(a, ':');
+            try out.appendSlice(a, full);
+        }
+    }
+    return try a.dupeSentinel(u8, out.items, 0);
+}
+
+fn appendShellSingleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(a, '\'');
+    for (s) |ch| {
+        if (ch == '\'') {
+            try out.appendSlice(a, "'\\''");
+        } else {
+            try out.append(a, ch);
+        }
+    }
+    try out.append(a, '\'');
+}
+
+fn resolveAgentBinary(agent_kind: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(agent_kind, "antigravity") or std.ascii.eqlIgnoreCase(agent_kind, "agy")) return "agy";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "claude")) return "claude";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "codex")) return "codex";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "pi")) return "pi";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "dim")) return "dim";
+    return agent_kind;
+}
+
+fn buildAgentCommandZ(a: Allocator, agent_kind: []const u8, initial_prompt: []const u8) ![:0]u8 {
+    const bin = resolveAgentBinary(agent_kind);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a, "exec ");
+    try buf.appendSlice(a, bin);
+    const trimmed = std.mem.trim(u8, initial_prompt, " \t\r\n");
+    if (trimmed.len > 0) {
+        try buf.append(a, ' ');
+        try appendShellSingleQuoted(a, &buf, trimmed);
+    }
+    return try a.dupeSentinel(u8, buf.items, 0);
+}
+
+fn appendWinDoubleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    const needs_quotes = s.len == 0 or std.mem.indexOfAny(u8, s, " \t\"") != null;
+    if (!needs_quotes) {
+        try out.appendSlice(a, s);
+        return;
+    }
+    try out.append(a, '"');
+    var backslashes: usize = 0;
+    for (s) |ch| {
+        if (ch == '\\') {
+            backslashes += 1;
+            try out.append(a, '\\');
+        } else if (ch == '"') {
+            for (0..backslashes) |_| try out.append(a, '\\');
+            backslashes = 0;
+            try out.appendSlice(a, "\\\"");
+        } else {
+            backslashes = 0;
+            try out.append(a, ch);
+        }
+    }
+    for (0..backslashes) |_| try out.append(a, '\\');
+    try out.append(a, '"');
+}
+
+fn appendPowerShellSingleQuoted(a: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(a, '\'');
+    for (s) |ch| {
+        if (ch == '\'') {
+            try out.appendSlice(a, "''");
+        } else {
+            try out.append(a, ch);
+        }
+    }
+    try out.append(a, '\'');
+}
+
+fn buildWindowsCommandLineAlloc(
+    a: Allocator,
+    shell_str: []const u8,
+    agent_kind: []const u8,
+    initial_prompt: []const u8,
+    custom_args: []const u8,
+) ![]u8 {
+    const base = std.fs.path.basename(shell_str);
+    const is_pwsh = std.ascii.eqlIgnoreCase(base, "pwsh.exe") or std.ascii.eqlIgnoreCase(base, "pwsh") or
+        std.ascii.eqlIgnoreCase(base, "powershell.exe") or std.ascii.eqlIgnoreCase(base, "powershell");
+    const is_bash = std.ascii.eqlIgnoreCase(base, "bash.exe") or std.ascii.eqlIgnoreCase(base, "bash");
+    const is_shell = agent_kind.len == 0 or std.ascii.eqlIgnoreCase(agent_kind, "shell");
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try appendWinDoubleQuoted(a, &out, shell_str);
+
+    if (is_shell) {
+        const trimmed_args = std.mem.trim(u8, custom_args, " \t");
+        if (trimmed_args.len > 0) {
+            try out.append(a, ' ');
+            try out.appendSlice(a, trimmed_args);
+        } else if (is_pwsh) {
+            try out.appendSlice(a, " -NoLogo");
+        }
+        return try out.toOwnedSlice(a);
+    }
+
+    const bin = resolveAgentBinary(agent_kind);
+    const trimmed_prompt = std.mem.trim(u8, initial_prompt, " \t\r\n");
+    if (is_bash) {
+        const cmd_z = try buildAgentCommandZ(a, agent_kind, trimmed_prompt);
+        defer a.free(cmd_z);
+        try out.appendSlice(a, " -lc ");
+        try appendWinDoubleQuoted(a, &out, cmd_z);
+        return try out.toOwnedSlice(a);
+    }
+    if (is_pwsh) {
+        var ps_cmd: std.ArrayList(u8) = .empty;
+        defer ps_cmd.deinit(a);
+        try ps_cmd.appendSlice(a, "& ");
+        try ps_cmd.appendSlice(a, bin);
+        if (trimmed_prompt.len > 0) {
+            try ps_cmd.append(a, ' ');
+            try appendPowerShellSingleQuoted(a, &ps_cmd, trimmed_prompt);
+        }
+        try out.appendSlice(a, " -NoLogo -Command ");
+        try appendWinDoubleQuoted(a, &out, ps_cmd.items);
+        return try out.toOwnedSlice(a);
+    }
+    // cmd.exe or generic shell fallback
+    try out.appendSlice(a, " /c ");
+    try out.appendSlice(a, bin);
+    if (trimmed_prompt.len > 0) {
+        try out.append(a, ' ');
+        try appendWinDoubleQuoted(a, &out, trimmed_prompt);
+    }
+    return try out.toOwnedSlice(a);
+}
+
+pub const CliConfig = struct {
+    host: []u8,
+    shell: []u8,
+    tern_path: []u8,
+    custom_host_path: []u8,
+    custom_host_args: []u8,
+    custom_shell_path: []u8,
+    custom_shell_args: []u8,
+    /// Resume the last agent program in a new tab. Null means the GUI default.
+    program_resume: ?bool = null,
+
+    pub fn initDefault(a: Allocator) !CliConfig {
+        return .{
+            .host = try a.dupe(u8, "builtin"),
+            .shell = try a.dupe(u8, "auto"),
+            .tern_path = try a.dupe(u8, ""),
+            .custom_host_path = try a.dupe(u8, ""),
+            .custom_host_args = try a.dupe(u8, ""),
+            .custom_shell_path = try a.dupe(u8, ""),
+            .custom_shell_args = try a.dupe(u8, ""),
+        };
+    }
+
+    pub fn deinit(self: *CliConfig, a: Allocator) void {
+        a.free(self.host);
+        a.free(self.shell);
+        a.free(self.tern_path);
+        a.free(self.custom_host_path);
+        a.free(self.custom_host_args);
+        a.free(self.custom_shell_path);
+        a.free(self.custom_shell_args);
+    }
+};
+
+pub const CliTab = struct {
+    block_id: []u8,
+    parent_id: []u8,
+    project_id: []u8,
+    agent_kind: []u8,
+    title: []u8,
+    host_kind: []u8,
+    host_label: []u8,
+    shell_label: []u8,
+    shell_path: []u8,
+    cwd: []u8,
+    initial_prompt: []u8,
+    focused: bool = false,
+    session: ?*PtySession = null,
+    /// Split panes of this tab. Null until the first pane RPC.
+    panes: ?*PaneGroup = null,
+
+    pub fn deinit(self: *CliTab, a: Allocator, force_kill: bool) void {
+        if (self.panes) |g| g.destroy(a, force_kill);
+        if (self.session) |s| {
+            s.stop(force_kill);
+            s.release();
+        }
+        a.free(self.block_id);
+        a.free(self.parent_id);
+        a.free(self.project_id);
+        a.free(self.agent_kind);
+        a.free(self.title);
+        a.free(self.host_kind);
+        a.free(self.host_label);
+        a.free(self.shell_label);
+        a.free(self.shell_path);
+        a.free(self.cwd);
+        a.free(self.initial_prompt);
+        a.destroy(self);
+    }
+};
+
+const ShellCandidate = struct {
+    id: []const u8,
+    name: []const u8,
+    name_zh: []const u8,
+    exe: []const u8 = "",
+    paths: []const []const u8,
+};
+
+const unix_shell_candidates = [_]ShellCandidate{
+    .{ .id = "zsh", .name = "Zsh", .name_zh = "Zsh", .exe = "zsh", .paths = &.{ "/bin/zsh", "/usr/bin/zsh", "/opt/homebrew/bin/zsh" } },
+    .{ .id = "bash", .name = "Bash", .name_zh = "Bash", .exe = "bash", .paths = &.{ "/bin/bash", "/usr/bin/bash", "/opt/homebrew/bin/bash" } },
+    .{ .id = "fish", .name = "Fish", .name_zh = "Fish", .exe = "fish", .paths = &.{ "/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish" } },
+    .{ .id = "nu", .name = "Nushell (nu)", .name_zh = "Nushell (nu)", .exe = "nu", .paths = &.{ "/opt/homebrew/bin/nu", "/usr/local/bin/nu", "/usr/bin/nu" } },
+    .{ .id = "sh", .name = "POSIX sh", .name_zh = "POSIX sh", .paths = &.{"/bin/sh"} },
+};
+
+const win_shell_candidates = [_]ShellCandidate{
+    .{ .id = "pwsh", .name = "PowerShell 7 (pwsh)", .name_zh = "PowerShell 7 (pwsh)", .exe = "pwsh.exe", .paths = &.{"C:\\Program Files\\PowerShell\\7\\pwsh.exe"} },
+    .{ .id = "powershell", .name = "Windows PowerShell", .name_zh = "Windows PowerShell", .exe = "powershell.exe", .paths = &.{"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"} },
+    .{ .id = "nu", .name = "Nushell (nu)", .name_zh = "Nushell (nu)", .exe = "nu.exe", .paths = &.{} },
+    .{ .id = "git-bash", .name = "Git Bash", .name_zh = "Git Bash", .paths = &.{ "C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files (x86)\\Git\\bin\\bash.exe" } },
+    .{ .id = "cmd", .name = "Command Prompt (cmd)", .name_zh = "命令提示符 (cmd)", .exe = "cmd.exe", .paths = &.{"C:\\Windows\\System32\\cmd.exe"} },
+};
+
+const platform_shell_candidates: []const ShellCandidate = if (is_windows) &win_shell_candidates else &unix_shell_candidates;
+
+fn findCandidatePathAlloc(a: Allocator, cand: ShellCandidate) ![]u8 {
+    if (cand.exe.len > 0) {
+        if (try searchPathAlloc(a, cand.exe)) |p| return p;
+    }
+    for (cand.paths) |p| if (pathExists(p)) return try a.dupe(u8, p);
+    return try a.dupe(u8, "");
+}
+
+const ResolvedShell = struct {
+    path: []u8,
+    label: []u8,
+    custom_args: []u8,
+
+    fn deinit(self: ResolvedShell, a: Allocator) void {
+        a.free(self.path);
+        a.free(self.label);
+        a.free(self.custom_args);
+    }
+};
+
+fn defaultTitleForKind(agent_kind: []const u8, shell_label: []const u8) []const u8 {
+    if (agent_kind.len == 0 or std.ascii.eqlIgnoreCase(agent_kind, "shell")) {
+        return if (shell_label.len > 0) shell_label else "shell";
+    }
+    if (std.ascii.eqlIgnoreCase(agent_kind, "claude")) return "Claude Code";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "codex")) return "OpenAI Codex";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "agy") or std.ascii.eqlIgnoreCase(agent_kind, "antigravity")) return "Antigravity (AGY)";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "pi")) return "Pi";
+    if (std.ascii.eqlIgnoreCase(agent_kind, "dim")) return "DimAgent";
+    return agent_kind;
+}
+
+pub const PtyManager = struct {
+    allocator: Allocator,
+    mu: std.Io.Mutex = .init,
+    sessions: std.StringHashMapUnmanaged(*PtySession) = .empty,
+    /// Split panes of session terminals, by ThreadID. The entry exists after
+    /// the first pane RPC. The primary pane is also in `sessions`.
+    thread_groups: std.StringHashMapUnmanaged(*PaneGroup) = .empty,
+    cli_tabs: std.ArrayListUnmanaged(*CliTab) = .empty,
+    last_spawned_block_id: []u8 = &.{},
+    next_block_seq: u64 = 1,
+    config: ?CliConfig = null,
+    shutting_down: std.atomic.Value(bool) = .init(false),
+    /// Number of detached `readLoop`/`winWaitLoop` threads still active across all
+    /// sessions created by this manager (including recently closed tabs/panes).
+    live_threads: std.atomic.Value(usize) = .init(0),
+    on_cli_exit: ?ExitCallback = null,
+    on_cli_exit_ctx: ?*anyopaque = null,
+
+    pub fn setExitCallback(self: *PtyManager, ctx: *anyopaque, cb: ExitCallback) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.on_cli_exit_ctx = ctx;
+        self.on_cli_exit = cb;
+    }
+
+    fn onCliSessionExit(ctx: *anyopaque, sess: *PtySession, exit_code: i32) void {
+        const self: *PtyManager = @ptrCast(@alignCast(ctx));
+        if (self.shutting_down.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var removed_tab: ?*CliTab = null;
+        var cb: ?ExitCallback = null;
+        var cb_ctx: ?*anyopaque = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.shutting_down.load(.acquire)) return;
+            for (self.cli_tabs.items, 0..) |tab, i| {
+                // An exited pane stays in the layout with ended=true. The tab
+                // ends only when every pane has ended (contract amendment 1).
+                const in_group = if (tab.panes) |g| g.indexOfSession(sess) != null else false;
+                if (in_group) {
+                    if (tab.panes.?.paneExited(sess)) break;
+                }
+                if (in_group or tab.session == sess) {
+                    const was_focused = tab.focused;
+                    removed_tab = self.cli_tabs.orderedRemove(i);
+                    if (was_focused and self.cli_tabs.items.len > 0) {
+                        const next_idx = @min(i, self.cli_tabs.items.len - 1);
+                        self.cli_tabs.items[next_idx].focused = true;
+                    }
+                    if (self.last_spawned_block_id.len > 0 and std.mem.eql(u8, self.last_spawned_block_id, tab.block_id)) {
+                        self.allocator.free(self.last_spawned_block_id);
+                        self.last_spawned_block_id = &.{};
+                    }
+                    cb = self.on_cli_exit;
+                    cb_ctx = self.on_cli_exit_ctx;
+                    break;
+                }
+            }
+        }
+        if (removed_tab) |tab| {
+            tab.deinit(self.allocator, false);
+            if (cb) |notify| if (cb_ctx) |nctx| notify(nctx, sess.id, exit_code);
+        }
+    }
+
+    fn onThreadSessionExit(ctx: *anyopaque, sess: *PtySession, _: i32) void {
+        const self: *PtyManager = @ptrCast(@alignCast(ctx));
+        if (self.shutting_down.load(.acquire)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var removed: ?*PtySession = null;
+        var group: ?*PaneGroup = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.shutting_down.load(.acquire)) return;
+            // An exited pane stays in the layout with ended=true. The terminal
+            // ends only when every pane has ended (contract amendment 1).
+            const g_opt = self.thread_groups.get(sess.id);
+            const in_group = if (g_opt) |g| g.indexOfSession(sess) != null else false;
+            if (in_group and g_opt.?.paneExited(sess)) return;
+            if (self.sessions.get(sess.id)) |cur| {
+                if (cur == sess or in_group) {
+                    _ = self.sessions.remove(sess.id);
+                    removed = cur;
+                    if (self.thread_groups.fetchRemove(sess.id)) |kv| group = kv.value;
+                }
+            }
+        }
+        if (group) |g| g.destroy(self.allocator, false);
+        if (removed) |s| {
+            s.stop(false);
+            s.release();
+        }
+    }
+
+    pub fn deinit(self: *PtyManager) void {
+        self.shutting_down.store(true, .release);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+
+        // Force-stop every live child and wait briefly for reader threads to finish & release cleanly.
+        var it = self.sessions.valueIterator();
+        while (it.next()) |s| s.*.stop(true);
+        for (self.cli_tabs.items) |tab| {
+            if (tab.session) |s| s.stop(true);
+            if (tab.panes) |g| stopGroupPanes(g);
+        }
+        var git = self.thread_groups.valueIterator();
+        while (git.next()) |g| stopGroupPanes(g.*);
+
+        // Wait up to 1s for all reader/watcher threads to observe exit & drop their refs.
+        // A primary pane has one more reference while its terminal has a PaneGroup.
+        var wait_iters: usize = 0;
+        while (wait_iters < 100) : (wait_iters += 1) {
+            var any_alive = false;
+            var it2 = self.sessions.iterator();
+            while (it2.next()) |kv| {
+                const s = kv.value_ptr.*;
+                const owners: usize = if (self.thread_groups.contains(kv.key_ptr.*)) 2 else 1;
+                if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > owners) any_alive = true;
+            }
+            for (self.cli_tabs.items) |tab| {
+                const owners: usize = if (tab.panes != null) 2 else 1;
+                if (tab.session) |s| if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > owners) {
+                    any_alive = true;
+                };
+                if (tab.panes) |g| if (groupBusy(g)) {
+                    any_alive = true;
+                };
+            }
+            var git2 = self.thread_groups.valueIterator();
+            while (git2.next()) |g| if (groupBusy(g.*)) {
+                any_alive = true;
+            };
+            if (!any_alive) break;
+            self.mu.unlock(io);
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+            self.mu.lockUncancelable(io);
+        }
+
+        var git3 = self.thread_groups.valueIterator();
+        while (git3.next()) |g| g.*.destroy(self.allocator, true);
+        self.thread_groups.deinit(self.allocator);
+
+        var it3 = self.sessions.valueIterator();
+        while (it3.next()) |s| s.*.release();
+        self.sessions.deinit(self.allocator);
+
+        for (self.cli_tabs.items) |tab| tab.deinit(self.allocator, true);
+        self.cli_tabs.deinit(self.allocator);
+
+        if (self.last_spawned_block_id.len > 0) self.allocator.free(self.last_spawned_block_id);
+        if (self.config) |*cfg| cfg.deinit(self.allocator);
+        self.mu.unlock(io);
+
+        // Wait for any detached reader/watcher threads from recently closed sessions
+        // (e.g. `tern.close` right before shutdown) to finish `release()` before returning
+        // so allocator teardown never races with a dying thread.
+        var thread_wait: usize = 0;
+        while (thread_wait < 500 and self.live_threads.load(.acquire) > 0) : (thread_wait += 1) {
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+    }
+
+    fn stopGroupPanes(g: *PaneGroup) void {
+        for (g.panes[0..g.len]) |p| p.sess.stop(true);
+    }
+
+    /// True while a pane of the group still runs or a reader thread or stream
+    /// still holds a reference. The primary pane also has the terminal reference.
+    fn groupBusy(g: *PaneGroup) bool {
+        const primary = g.primary();
+        for (g.panes[0..g.len]) |p| {
+            const owners: usize = if (p.sess == primary) 2 else 1;
+            if (!p.sess.exited.load(.acquire) or p.sess.ref_count.load(.acquire) > owners) return true;
+        }
+        return false;
+    }
+
+    fn ensureConfigLocked(self: *PtyManager) !*CliConfig {
+        if (self.config == null) {
+            self.config = try CliConfig.initDefault(self.allocator);
+        }
+        return &self.config.?;
+    }
+
+    fn resolvedShellLocked(self: *PtyManager, a: Allocator) !ResolvedShell {
+        const cfg = try self.ensureConfigLocked();
+        if (std.ascii.eqlIgnoreCase(cfg.shell, "custom") and cfg.custom_shell_path.len > 0) {
+            return .{
+                .path = try a.dupe(u8, cfg.custom_shell_path),
+                .label = try a.dupe(u8, std.fs.path.basename(cfg.custom_shell_path)),
+                .custom_args = try a.dupe(u8, cfg.custom_shell_args),
+            };
+        }
+        if (!std.ascii.eqlIgnoreCase(cfg.shell, "auto") and cfg.shell.len > 0) {
+            for (platform_shell_candidates) |cand| {
+                if (std.ascii.eqlIgnoreCase(cand.id, cfg.shell)) {
+                    const p = try findCandidatePathAlloc(a, cand);
+                    if (p.len > 0) {
+                        errdefer a.free(p);
+                        return .{
+                            .path = p,
+                            .label = try a.dupe(u8, std.fs.path.basename(p)),
+                            .custom_args = try a.dupe(u8, ""),
+                        };
+                    }
+                    a.free(p);
+                }
+            }
+        }
+        const def = try defaultShellAlloc(a);
+        errdefer a.free(def);
+        return .{
+            .path = def,
+            .label = try a.dupe(u8, std.fs.path.basename(def)),
+            .custom_args = try a.dupe(u8, ""),
+        };
+    }
+
+    // ── Legacy / Direct Session API ─────────────────────────────────────────
+
+    pub fn spawn(self: *PtyManager, id: []const u8, shell: []const u8, cwd: []const u8, cols: u16, rows: u16, cb: ?OutputCallback, cb_ctx: ?*anyopaque) !*PtySession {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.sessions.get(id)) |existing| return existing;
+        const sess = try PtySession.spawnEx(self.allocator, id, .{
+            .shell_path = shell,
+            .cwd = cwd,
+            .agent_kind = "shell",
+            .cols = cols,
+            .rows = rows,
+            .login_shell = false,
+            .on_output = cb,
+            .on_output_ctx = cb_ctx,
+            .owner_live_threads = &self.live_threads,
+        });
+        errdefer sess.close();
+        try self.sessions.put(self.allocator, sess.id, sess);
+        return sess;
+    }
+
+    pub fn get(self: *PtyManager, id: []const u8) ?*PtySession {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.sessions.get(id);
+    }
+
+    pub fn closeSession(self: *PtyManager, id: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        const removed = self.sessions.fetchRemove(id);
+        const group = self.thread_groups.fetchRemove(id);
+        self.mu.unlock(io);
+        // terminal.stop stops all panes (docs/terminal-panes.md rule 10).
+        if (group) |kv| kv.value.destroy(self.allocator, false);
+        if (removed) |kv| {
+            kv.value.stop(false);
+            kv.value.release();
+            return true;
+        }
+        return false;
+    }
+
+    pub fn activeCount(self: *PtyManager) usize {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var n: usize = 0;
+        var it = self.sessions.valueIterator();
+        while (it.next()) |s| {
+            if (!s.*.exited.load(.acquire) and !s.*.closed.load(.acquire)) n += 1;
+        }
+        for (self.cli_tabs.items) |tab| {
+            if (tab.session) |s| {
+                if (!s.exited.load(.acquire) and !s.closed.load(.acquire)) n += 1;
+            }
+        }
+        return n;
+    }
+
+    // ── Workspace / Drawer Thread Terminal API (`terminal.*`) ───────────────
+
+    pub fn attachThreadTerminal(self: *PtyManager, thread_id: []const u8, cwd: []const u8, cols: u16, rows: u16, reopen: bool) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+
+        if (self.sessions.get(thread_id)) |existing| {
+            if (!existing.exited.load(.acquire) and !existing.closed.load(.acquire)) {
+                if (cols > 0 and rows > 0) existing.resize(cols, rows) catch {};
+                return;
+            }
+            if (!reopen) return;
+            // A terminal restart stops all panes (docs/terminal-panes.md rule 10).
+            if (self.thread_groups.fetchRemove(thread_id)) |kv| kv.value.destroy(self.allocator, false);
+            _ = self.sessions.remove(thread_id);
+            existing.stop(false);
+            existing.release();
+        }
+
+        const sh = try self.resolvedShellLocked(self.allocator);
+        defer sh.deinit(self.allocator);
+        const sess = try PtySession.spawnEx(self.allocator, thread_id, .{
+            .shell_path = sh.path,
+            .cwd = cwd,
+            .agent_kind = "shell",
+            .custom_args = sh.custom_args,
+            .title = sh.label,
+            .cols = if (cols > 0) cols else 80,
+            .rows = if (rows > 0) rows else 24,
+            .login_shell = true,
+            .on_exit = onThreadSessionExit,
+            .on_exit_ctx = self,
+            .pane_key = thread_id,
+            .owner_live_threads = &self.live_threads,
+        });
+        errdefer {
+            sess.stop(true);
+            sess.release();
+        }
+        try self.sessions.put(self.allocator, sess.id, sess);
+    }
+
+    pub fn retainThreadSession(self: *PtyManager, thread_id: []const u8) ?*PtySession {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const sess = self.sessions.get(thread_id) orelse return null;
+        sess.retain();
+        return sess;
+    }
+
+    // ── CLI Terminal Mode API (`tern.*` / `tern.pty.*`) ─────────────────────
+
+    pub fn spawnCliTab(
+        self: *PtyManager,
+        project_id: []const u8,
+        cwd: []const u8,
+        agent_kind_in: []const u8,
+        initial_prompt: []const u8,
+        parent_id: []const u8,
+    ) ![]u8 {
+        return self.spawnCliTabSized(project_id, cwd, agent_kind_in, initial_prompt, parent_id, 80, 24);
+    }
+
+    pub fn spawnCliTabSized(
+        self: *PtyManager,
+        project_id: []const u8,
+        cwd: []const u8,
+        agent_kind_in: []const u8,
+        initial_prompt: []const u8,
+        parent_id: []const u8,
+        cols: u16,
+        rows: u16,
+    ) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+
+        const a = self.allocator;
+        const sh = try self.resolvedShellLocked(a);
+        defer sh.deinit(a);
+        const agent_kind = if (agent_kind_in.len > 0) agent_kind_in else "shell";
+        const block_id = try std.fmt.allocPrint(a, "vpty-{d}", .{self.next_block_seq});
+        self.next_block_seq += 1;
+        errdefer a.free(block_id);
+
+        const title = defaultTitleForKind(agent_kind, sh.label);
+        const resolved_cwd = if (cwd.len > 0) cwd else homeDir();
+        const sess = try PtySession.spawnEx(a, block_id, .{
+            .shell_path = sh.path,
+            .cwd = resolved_cwd,
+            .agent_kind = agent_kind,
+            .initial_prompt = initial_prompt,
+            .custom_args = sh.custom_args,
+            .title = title,
+            .cols = if (cols > 0) cols else 80,
+            .rows = if (rows > 0) rows else 24,
+            .login_shell = true,
+            .on_exit = onCliSessionExit,
+            .on_exit_ctx = self,
+            .pane_key = block_id,
+            .pane_scope = "cli",
+            .owner_live_threads = &self.live_threads,
+        });
+        errdefer {
+            sess.stop(true);
+            sess.release();
+        }
+
+        const tab = try a.create(CliTab);
+        errdefer a.destroy(tab);
+        tab.* = .{
+            .block_id = block_id,
+            .parent_id = try a.dupe(u8, parent_id),
+            .project_id = try a.dupe(u8, project_id),
+            .agent_kind = try a.dupe(u8, agent_kind),
+            .title = try a.dupe(u8, title),
+            .host_kind = try a.dupe(u8, "builtin"),
+            .host_label = try a.dupe(u8, "Built-in"),
+            .shell_label = try a.dupe(u8, sh.label),
+            .shell_path = try a.dupe(u8, sh.path),
+            .cwd = try a.dupe(u8, resolved_cwd),
+            .initial_prompt = try a.dupe(u8, initial_prompt),
+            .focused = true,
+            .session = sess,
+        };
+
+        for (self.cli_tabs.items) |other| other.focused = false;
+        try self.cli_tabs.append(a, tab);
+
+        const last_copy = try a.dupe(u8, block_id);
+        if (self.last_spawned_block_id.len > 0) a.free(self.last_spawned_block_id);
+        self.last_spawned_block_id = last_copy;
+
+        return try a.dupe(u8, block_id);
+    }
+
+    /// Replace the display title of a CLI tab. Returns false when the tab is gone.
+    pub fn setCliTabTitle(self: *PtyManager, block_id: []const u8, title: []const u8) !bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        for (self.cli_tabs.items) |tab| {
+            if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
+            const copy = try self.allocator.dupe(u8, title);
+            self.allocator.free(tab.title);
+            tab.title = copy;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn focusCliTab(self: *PtyManager, block_id: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var found = false;
+        for (self.cli_tabs.items) |tab| {
+            const match = std.mem.eql(u8, tab.block_id, block_id);
+            tab.focused = match;
+            if (match) found = true;
+        }
+        return found;
+    }
+
+    pub fn closeCliTab(self: *PtyManager, block_id: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var removed: ?*CliTab = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            for (self.cli_tabs.items, 0..) |tab, i| {
+                if (std.mem.eql(u8, tab.block_id, block_id)) {
+                    const was_focused = tab.focused;
+                    removed = self.cli_tabs.orderedRemove(i);
+                    if (was_focused and self.cli_tabs.items.len > 0) {
+                        const next_idx = @min(i, self.cli_tabs.items.len - 1);
+                        self.cli_tabs.items[next_idx].focused = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if (removed) |tab| {
+            tab.deinit(self.allocator, false);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn reopenCliTab(self: *PtyManager, block_id: []const u8, cols: u16, rows: u16) !bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        for (self.cli_tabs.items) |tab| {
+            if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
+            var init_cols = cols;
+            var init_rows = rows;
+            // tern.reopen stops all panes; the new start has one pane (docs/terminal-panes.md rule 10).
+            if (tab.panes) |g| {
+                tab.panes = null;
+                g.destroy(self.allocator, false);
+            }
+            if (tab.session) |old| {
+                if (init_cols == 0) init_cols = old.cols;
+                if (init_rows == 0) init_rows = old.rows;
+                old.stop(false);
+                old.release();
+                tab.session = null;
+            }
+            const sh = try self.resolvedShellLocked(self.allocator);
+            defer sh.deinit(self.allocator);
+            tab.session = try PtySession.spawnEx(self.allocator, tab.block_id, .{
+                .shell_path = sh.path,
+                .cwd = tab.cwd,
+                .agent_kind = tab.agent_kind,
+                .custom_args = sh.custom_args,
+                .title = tab.title,
+                .cols = if (init_cols > 0) init_cols else 80,
+                .rows = if (init_rows > 0) init_rows else 24,
+                .login_shell = true,
+                .on_exit = onCliSessionExit,
+                .on_exit_ctx = self,
+                .pane_key = tab.block_id,
+                .pane_scope = "cli",
+                .owner_live_threads = &self.live_threads,
+            });
+            return true;
+        }
+        return false;
+    }
+
+    pub fn attachCliPty(self: *PtyManager, block_id: []const u8, cols: u16, rows: u16) !bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        for (self.cli_tabs.items) |tab| {
+            if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
+            if (tab.session) |s| {
+                if (cols > 0 and rows > 0) s.resize(cols, rows) catch {};
+                return true;
+            }
+            const sh = try self.resolvedShellLocked(self.allocator);
+            defer sh.deinit(self.allocator);
+            tab.session = try PtySession.spawnEx(self.allocator, tab.block_id, .{
+                .shell_path = sh.path,
+                .cwd = tab.cwd,
+                .agent_kind = tab.agent_kind,
+                .custom_args = sh.custom_args,
+                .title = tab.title,
+                .cols = if (cols > 0) cols else 80,
+                .rows = if (rows > 0) rows else 24,
+                .login_shell = true,
+                .on_exit = onCliSessionExit,
+                .on_exit_ctx = self,
+                .pane_key = tab.block_id,
+                .pane_scope = "cli",
+                .owner_live_threads = &self.live_threads,
+            });
+            return true;
+        }
+        return false;
+    }
+
+    pub fn retainCliSession(self: *PtyManager, block_id: []const u8) ?*PtySession {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        for (self.cli_tabs.items) |tab| {
+            if (std.mem.eql(u8, tab.block_id, block_id)) {
+                const s = tab.session orelse return null;
+                s.retain();
+                return s;
+            }
+        }
+        return null;
+    }
+
+    // -- Split panes (docs/terminal-panes.md) ----------------------------------
+
+    /// The two kinds of terminal. A session terminal (`terminal.*`) has the
+    /// key ThreadID. A CLI tab (`tern.pty.*`) has the key block_id.
+    pub const TerminalKind = enum { thread, cli };
+
+    /// How a pane param of 0 resolves.
+    pub const PaneTarget = enum {
+        /// 0 means the active pane (input, resize).
+        active,
+        /// 0 means the first pane that exists in tree order (stream).
+        stream,
+    };
+
+    fn findCliTabLocked(self: *PtyManager, block_id: []const u8) ?*CliTab {
+        for (self.cli_tabs.items) |tab| {
+            if (std.mem.eql(u8, tab.block_id, block_id)) return tab;
+        }
+        return null;
+    }
+
+    fn groupLocked(self: *PtyManager, kind: TerminalKind, key: []const u8) ?*PaneGroup {
+        return switch (kind) {
+            .thread => self.thread_groups.get(key),
+            .cli => if (self.findCliTabLocked(key)) |tab| tab.panes else null,
+        };
+    }
+
+    /// The terminal session: the first pane in tree order.
+    fn primaryLocked(self: *PtyManager, kind: TerminalKind, key: []const u8) ?*PtySession {
+        return switch (kind) {
+            .thread => self.sessions.get(key),
+            .cli => if (self.findCliTabLocked(key)) |tab| tab.session else null,
+        };
+    }
+
+    /// Returns the PaneGroup of the terminal. The first pane RPC creates it
+    /// with the terminal session as pane 1. Unknown terminal: NotFound.
+    fn ensureGroupLocked(self: *PtyManager, kind: TerminalKind, key: []const u8) !*PaneGroup {
+        if (self.groupLocked(kind, key)) |g| return g;
+        const first = self.primaryLocked(kind, key) orelse return error.NotFound;
+        if (kind == .thread) try self.thread_groups.ensureUnusedCapacity(self.allocator, 1);
+        first.retain();
+        const g = PaneGroup.create(self.allocator, key, first.cwd, first) catch |err| {
+            first.release();
+            return err;
+        };
+        switch (kind) {
+            .thread => self.thread_groups.putAssumeCapacity(g.key, g),
+            .cli => self.findCliTabLocked(key).?.panes = g,
+        }
+        return g;
+    }
+
+    /// Keeps the terminal session equal to the first pane in tree order.
+    /// Status, capture, stop and the exit callbacks use the terminal session.
+    fn syncPrimaryLocked(self: *PtyManager, kind: TerminalKind, key: []const u8, g: *PaneGroup) void {
+        const want = g.primary();
+        switch (kind) {
+            .thread => {
+                const entry = self.sessions.getEntry(key) orelse return;
+                const old = entry.value_ptr.*;
+                if (old == want) return;
+                want.retain();
+                entry.key_ptr.* = want.id;
+                entry.value_ptr.* = want;
+                old.release();
+            },
+            .cli => {
+                const tab = self.findCliTabLocked(key) orelse return;
+                const old = tab.session orelse return;
+                if (old == want) return;
+                want.retain();
+                tab.session = want;
+                old.release();
+            },
+        }
+    }
+
+    /// Removes a pane from the layout. The caller gets the group's reference
+    /// and must release it. The pane stream ends after its last update.
+    fn removePaneLocked(self: *PtyManager, kind: TerminalKind, key: []const u8, g: *PaneGroup, id: u32) !*PtySession {
+        const sess = try g.removePane(self.allocator, id);
+        sess.pane_removed.store(true, .release);
+        self.syncPrimaryLocked(kind, key, g);
+        return sess;
+    }
+
+    /// Layout state JSON of a terminal.
+    pub fn paneLayoutJsonAlloc(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Splits a pane (0 = active). The new pane runs the user's shell in the
+    /// terminal cwd, starts with the size of the split pane and becomes active.
+    pub fn splitPane(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, pane: u32, vertical: bool) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        const target_id = try g.checkSplit(pane);
+        const target = g.get(target_id) orelse return error.PaneNotFound;
+        target.mu.lockUncancelable(io);
+        const cols = target.cols;
+        const rows = target.rows;
+        target.mu.unlock(io);
+
+        const sh = try self.resolvedShellLocked(self.allocator);
+        defer sh.deinit(self.allocator);
+        const new_id = g.next_pane;
+        const sess = try PtySession.spawnEx(self.allocator, g.key, .{
+            .shell_path = sh.path,
+            .cwd = g.cwd,
+            .agent_kind = "shell",
+            .custom_args = sh.custom_args,
+            .title = sh.label,
+            .cols = if (cols > 0) cols else 80,
+            .rows = if (rows > 0) rows else 24,
+            .login_shell = true,
+            .on_exit = switch (kind) {
+                .thread => onThreadSessionExit,
+                .cli => onCliSessionExit,
+            },
+            .on_exit_ctx = self,
+            .pane_key = g.key,
+            .pane_scope = switch (kind) {
+                .thread => "thread",
+                .cli => "cli",
+            },
+            .pane_id = new_id,
+            .owner_live_threads = &self.live_threads,
+        });
+        g.addSplit(self.allocator, target_id, vertical, new_id, sess) catch |err| {
+            sess.stop(true);
+            sess.release();
+            return err;
+        };
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Kills a pane (0 = active) and removes it from the layout.
+    pub fn closePane(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, pane: u32) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var removed: ?*PtySession = null;
+        // Runs after the unlock below: stop can wait on ConPTY.
+        defer if (removed) |s| {
+            s.stop(true);
+            s.release();
+        };
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        const id = if (pane == 0) g.active else pane;
+        removed = try self.removePaneLocked(kind, key, g, id);
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Makes a pane (0 = active) the active pane.
+    pub fn focusPane(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, pane: u32) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        try g.focus(pane);
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Sets the ratio of a split node. The value is clamped to 0.15..0.85.
+    pub fn setPaneRatio(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, split_id: u32, ratio: f64) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const g = try self.ensureGroupLocked(kind, key);
+        try g.setRatio(split_id, ratio);
+        return g.stateJsonAlloc(a);
+    }
+
+    /// Retains one pane of a terminal. Null when the terminal or the pane
+    /// does not exist. Without a PaneGroup the terminal session is pane 1.
+    pub fn retainPane(self: *PtyManager, kind: TerminalKind, key: []const u8, pane: u32, target: PaneTarget) ?*PtySession {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const sess = if (self.groupLocked(kind, key)) |g| switch (target) {
+            .active => g.resolve(pane),
+            .stream => g.resolveStream(pane),
+        } else blk: {
+            const p = self.primaryLocked(kind, key) orelse return null;
+            break :blk if (pane == 0 or pane == p.pane_id) p else null;
+        };
+        const s = sess orelse return null;
+        s.retain();
+        return s;
+    }
+
+
+    /// retainPane for input and resize: an unknown terminal is NotFound, an
+    /// unknown pane of a known terminal is PaneNotFound.
+    pub fn retainPaneChecked(self: *PtyManager, kind: TerminalKind, key: []const u8, pane: u32) error{ NotFound, PaneNotFound }!*PtySession {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const sess = if (self.groupLocked(kind, key)) |g| g.resolve(pane) else blk: {
+            const p = self.primaryLocked(kind, key) orelse return error.NotFound;
+            break :blk if (pane == 0 or pane == p.pane_id) p else null;
+        };
+        const s = sess orelse return error.PaneNotFound;
+        s.retain();
+        return s;
+    }
+
+    pub fn captureCliTabAlloc(self: *PtyManager, a: Allocator, block_id: []const u8) ![]u8 {
+        const sess = self.retainCliSession(block_id) orelse return try a.dupe(u8, "");
+        defer sess.release();
+        return try sess.replayAlloc(a);
+    }
+
+    fn writeCapabilitiesLocked(self: *PtyManager, a: Allocator, rb: *shared.json_raw.RawBuilder) !void {
+        const cfg = try self.ensureConfigLocked();
+        const sh = try self.resolvedShellLocked(a);
+        defer sh.deinit(a);
+        const def_shell = try defaultShellAlloc(a);
+        defer a.free(def_shell);
+
+        var f = true;
+        try rb.beginObject(a);
+
+        // config
+        try rb.fieldKey(a, &f, "config");
+        try writeConfigObject(cfg, a, rb);
+
+        // hosts
+        try rb.fieldKey(a, &f, "hosts");
+        try rb.beginArray(a);
+        {
+            var af = true;
+            try rb.appendArrayRawItem(a, &af, "");
+            var hf = true;
+            try rb.beginObject(a);
+            try rb.fieldString(a, &hf, "id", "builtin");
+            try rb.fieldString(a, &hf, "name", "Built-in terminal");
+            try rb.fieldString(a, &hf, "name_zh", "内置终端");
+            try rb.fieldString(a, &hf, "desc", "GPU-accelerated tabs inside Kephal.");
+            try rb.fieldString(a, &hf, "desc_zh", "Kephal 内置 GPU 多标签终端，开箱即用。");
+            try rb.fieldBool(a, &hf, "available", true);
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        // shells
+        try rb.fieldKey(a, &f, "shells");
+        try rb.beginArray(a);
+        {
+            var af = true;
+            // auto
+            try rb.appendArrayRawItem(a, &af, "");
+            {
+                var sf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &sf, "id", "auto");
+                try rb.fieldString(a, &sf, "name", "System default");
+                try rb.fieldString(a, &sf, "name_zh", "系统默认");
+                try rb.fieldString(a, &sf, "path", def_shell);
+                try rb.fieldBool(a, &sf, "available", true);
+                try rb.endObject(a);
+            }
+            for (platform_shell_candidates) |cand| {
+                const found_path = try findCandidatePathAlloc(a, cand);
+                defer a.free(found_path);
+                try rb.appendArrayRawItem(a, &af, "");
+                var sf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &sf, "id", cand.id);
+                try rb.fieldString(a, &sf, "name", cand.name);
+                try rb.fieldString(a, &sf, "name_zh", cand.name_zh);
+                try rb.fieldString(a, &sf, "path", found_path);
+                try rb.fieldBool(a, &sf, "available", found_path.len > 0);
+                try rb.endObject(a);
+            }
+            // custom
+            try rb.appendArrayRawItem(a, &af, "");
+            {
+                var sf = true;
+                try rb.beginObject(a);
+                try rb.fieldString(a, &sf, "id", "custom");
+                try rb.fieldString(a, &sf, "name", "Custom shell");
+                try rb.fieldString(a, &sf, "name_zh", "自定义 Shell");
+                try rb.fieldString(a, &sf, "path", cfg.custom_shell_path);
+                try rb.fieldBool(a, &sf, "available", true);
+                try rb.endObject(a);
+            }
+        }
+        try rb.endArray(a);
+
+        try rb.fieldString(a, &f, "host_label", "Built-in");
+        try rb.fieldString(a, &f, "shell_label", sh.label);
+        try rb.fieldString(a, &f, "default_host", "builtin");
+        try rb.fieldString(a, &f, "default_shell", "auto");
+        const preview = try std.fmt.allocPrint(a, "[Built-in] {s} ({s})", .{ sh.label, sh.path });
+        defer a.free(preview);
+        try rb.fieldString(a, &f, "launch_preview", preview);
+
+        try rb.endObject(a);
+    }
+
+    pub fn configJsonAlloc(self: *PtyManager, a: Allocator) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        try self.writeCapabilitiesLocked(a, &rb);
+        return rb.buf.toOwnedSlice(a);
+    }
+
+    fn writeConfigObject(cfg: *const CliConfig, a: Allocator, rb: *shared.json_raw.RawBuilder) !void {
+        var cf = true;
+        try rb.beginObject(a);
+        try rb.fieldString(a, &cf, "host", cfg.host);
+        try rb.fieldString(a, &cf, "shell", cfg.shell);
+        try rb.fieldString(a, &cf, "tern_path", cfg.tern_path);
+        try rb.fieldString(a, &cf, "custom_host_path", cfg.custom_host_path);
+        try rb.fieldString(a, &cf, "custom_host_args", cfg.custom_host_args);
+        try rb.fieldString(a, &cf, "custom_shell_path", cfg.custom_shell_path);
+        try rb.fieldString(a, &cf, "custom_shell_args", cfg.custom_shell_args);
+        if (cfg.program_resume) |v| try rb.fieldBool(a, &cf, "program_resume", v);
+        try rb.endObject(a);
+    }
+
+    /// The CLI terminal config as the settings.cli_terminal object.
+    pub fn configObjectJsonAlloc(self: *PtyManager, a: Allocator) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        try writeConfigObject(try self.ensureConfigLocked(), a, &rb);
+        return rb.buf.toOwnedSlice(a);
+    }
+
+    /// Apply settings.cli_terminal from a settings.get wrapper or a bare settings
+    /// object. The daemon calls this at start and after settings.save.
+    pub fn applySettingsJson(self: *PtyManager, a: Allocator, settings_json: []const u8) !void {
+        const parsed = std.json.parseFromSlice(std.json.Value, a, settings_json, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const root = if (parsed.value.object.get("settings")) |s| (if (s == .object) s.object else return) else parsed.value.object;
+        const cli = root.get("cli_terminal") orelse return;
+        if (cli != .object) return;
+        const raw = try std.json.Stringify.valueAlloc(a, cli, .{});
+        defer a.free(raw);
+        a.free(try self.saveConfigJsonAlloc(a, raw));
+    }
+
+    pub fn saveConfigJsonAlloc(self: *PtyManager, a: Allocator, params_json: []const u8) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+
+        const P = struct {
+            host: []const u8 = "",
+            shell: []const u8 = "",
+            tern_path: []const u8 = "",
+            custom_host_path: []const u8 = "",
+            custom_host_args: []const u8 = "",
+            custom_shell_path: []const u8 = "",
+            custom_shell_args: []const u8 = "",
+            program_resume: ?bool = null,
+        };
+        if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) {
+            const parsed = try shared.protocol.parse(P, a, params_json);
+            defer parsed.deinit();
+            const cfg = try self.ensureConfigLocked();
+            if (parsed.value.host.len > 0) {
+                const v = try self.allocator.dupe(u8, parsed.value.host);
+                self.allocator.free(cfg.host);
+                cfg.host = v;
+            }
+            if (parsed.value.shell.len > 0) {
+                const v = try self.allocator.dupe(u8, parsed.value.shell);
+                self.allocator.free(cfg.shell);
+                cfg.shell = v;
+            }
+            inline for (.{ "tern_path", "custom_host_path", "custom_host_args", "custom_shell_path", "custom_shell_args" }) |fname| {
+                const v = try self.allocator.dupe(u8, @field(parsed.value, fname));
+                self.allocator.free(@field(cfg, fname));
+                @field(cfg, fname) = v;
+            }
+            if (parsed.value.program_resume) |v| cfg.program_resume = v;
+        }
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        try self.writeCapabilitiesLocked(a, &rb);
+        return rb.buf.toOwnedSlice(a);
+    }
+
+    pub fn statusJsonAlloc(self: *PtyManager, a: Allocator) ![]u8 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(a);
+        var f = true;
+        try rb.beginObject(a);
+        try rb.fieldKey(a, &f, "tabs");
+        try rb.beginArray(a);
+        var af = true;
+        for (self.cli_tabs.items) |tab| {
+            try rb.appendArrayRawItem(a, &af, "");
+            var tf = true;
+            const live = if (tab.session) |s| (!s.exited.load(.acquire) and !s.closed.load(.acquire)) else false;
+            const exited = if (tab.session) |s| s.exited.load(.acquire) else true;
+            const meta: ?location.MetaSnapshot = if (tab.session) |s| s.probeAndSnapshotMetaAlloc(a, live) catch null else null;
+            defer if (meta) |m| m.deinit(a);
+            const live_title = if (meta) |m| (if (m.title.len > 0) m.title else tab.title) else tab.title;
+            const live_cwd = if (meta) |m| (if (m.cwd.len > 0) m.cwd else tab.cwd) else tab.cwd;
+            const live_loc = if (meta) |m| m.location else "";
+            const live_rt = if (meta) |m| m.remote_target else "";
+            try rb.beginObject(a);
+            try rb.fieldString(a, &tf, "block_id", tab.block_id);
+            try rb.fieldString(a, &tf, "parent_id", tab.parent_id);
+            try rb.fieldString(a, &tf, "title", tab.title);
+            try rb.fieldString(a, &tf, "live_title", live_title);
+            try rb.fieldString(a, &tf, "live_location", live_loc);
+            try rb.fieldString(a, &tf, "live_remote_target", live_rt);
+            try rb.fieldString(a, &tf, "agent_kind", tab.agent_kind);
+            try rb.fieldString(a, &tf, "host_kind", tab.host_kind);
+            try rb.fieldString(a, &tf, "host_id", tab.host_kind);
+            try rb.fieldString(a, &tf, "host_label", tab.host_label);
+            try rb.fieldString(a, &tf, "shell_label", tab.shell_label);
+            try rb.fieldString(a, &tf, "cwd", tab.cwd);
+            try rb.fieldString(a, &tf, "live_cwd", live_cwd);
+            try rb.fieldString(a, &tf, "project_id", tab.project_id);
+            try rb.fieldBool(a, &tf, "live", live);
+            try rb.fieldBool(a, &tf, "shown", true);
+            try rb.fieldBool(a, &tf, "focused", tab.focused);
+            if (exited) {
+                const code = if (tab.session) |s| s.exit_code.load(.acquire) else 0;
+                try rb.fieldInt(a, &tf, "exited", code);
+            }
+            try rb.endObject(a);
+        }
+        try rb.endArray(a);
+
+        try rb.fieldString(a, &f, "last_spawned_block_id", self.last_spawned_block_id);
+        try rb.fieldKey(a, &f, "capabilities");
+        try self.writeCapabilitiesLocked(a, &rb);
+        try rb.endObject(a);
+        return rb.buf.toOwnedSlice(a);
+    }
+};
+
+/// Wait until the caller holds the last reference to `sess`. After stop, the
+/// reader thread still owns one reference until it reads EOF and exits. On a
+/// loaded host that can take seconds. A silent timeout would end the test while
+/// the reader still runs: its allocations show as leaks and its exit callback
+/// reaches a manager that is out of scope.
+fn expectSoleOwner(io: std.Io, sess: *PtySession, need_exit: bool) !void {
+    for (0..1000) |_| {
+        if ((!need_exit or sess.exited.load(.acquire)) and sess.ref_count.load(.acquire) == 1) return;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    return error.SessionStillReferenced;
+}
+
+test {
+    _ = panes;
+}
+
+test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-project CLI tab lifecycle" {
+    _ = location;
+    const a = std.testing.allocator;
+    var rb = try RingBuffer.init(a, 8);
+    defer rb.deinit(a);
+    rb.append("abcdef");
+    rb.append("12345");
+    const snap = try rb.snapshotAlloc(a);
+    defer a.free(snap);
+    try std.testing.expectEqualStrings("def12345", snap);
+    const tail = try rb.tailAlloc(a, 3);
+    defer a.free(tail);
+    try std.testing.expectEqualStrings("345", tail);
+
+    var mgr: PtyManager = .{ .allocator = a };
+    defer mgr.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const direct_shell = if (is_windows) "cmd.exe" else "/bin/sh";
+    const direct_cwd = if (is_windows) "" else "/tmp";
+    const sess = try mgr.spawn("pty-test-1", direct_shell, direct_cwd, 80, 24, null, null);
+    try sess.resize(100, 30);
+    try sess.write(if (is_windows) "echo KEPHAL_PTY_OK\r\nexit\r\n" else "echo KEPHAL_PTY_OK\nexit\n");
+    var waits: usize = 0;
+    while (waits < 120 and !sess.exited.load(.acquire)) : (waits += 1) {
+        io.sleep(.fromMilliseconds(25), .awake) catch break;
+    }
+    const out = try sess.replayAlloc(a);
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "KEPHAL_PTY_OK") != null);
+
+    // Verify CLI tab spawn with NO project_id and NO cwd (defaults to user home dir),
+    // plus delta read, input, resize, status JSON, and clean close.
+    const bid = try mgr.spawnCliTab("", "", "shell", "echo KEPHAL_NO_PROJECT_CLI_OK", "");
+    defer a.free(bid);
+    try std.testing.expect(std.mem.startsWith(u8, bid, "vpty-"));
+    const tab_sess = mgr.retainCliSession(bid).?;
+    defer tab_sess.release();
+    var saw_marker = false;
+    var cursor: u64 = 0;
+    for (0..120) |_| {
+        const delta = try tab_sess.readDeltaAlloc(a, cursor, 50);
+        defer a.free(delta.bytes);
+        cursor = delta.next_cursor;
+        if (std.mem.indexOf(u8, delta.bytes, "KEPHAL_NO_PROJECT_CLI_OK") != null) {
+            saw_marker = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_marker);
+    const status_json = try mgr.statusJsonAlloc(a);
+    defer a.free(status_json);
+    try std.testing.expect(std.mem.indexOf(u8, status_json, bid) != null);
+    try std.testing.expect(mgr.closeCliTab(bid));
+    try expectSoleOwner(io, tab_sess, true);
+
+    // Verify global (no-project / no-thread) session terminal attach in home directory.
+    try mgr.attachThreadTerminal("__global__", "", 80, 24, true);
+    const global_sess = mgr.retainThreadSession("__global__").?;
+    defer global_sess.release();
+    try std.testing.expect(global_sess.cwd.len > 0);
+    try std.testing.expect(mgr.closeSession("__global__"));
+    try expectSoleOwner(io, global_sess, true);
+}
+
+test "PtySession width-segmented replay preserves exact historical cols across resizes" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var ring = try RingBuffer.init(a, 64);
+    defer ring.deinit(a);
+
+    var sess: PtySession = .{
+        .allocator = a,
+        .id = @constCast("seg-test"),
+        .cwd = @constCast("/tmp"),
+        .title = @constCast("zsh"),
+        .master_fd = if (is_windows) null else -1,
+        .child_pid = 0,
+        .cols = 236,
+        .rows = 55,
+        .ring = ring,
+        .loc = location.LocationTracker.init("zsh", "/tmp"),
+    };
+    sess.recordResizeMarkLocked(0, 236, 55);
+
+    // Emit 10 bytes at 236x55, resize to 120x40, emit 8 bytes, then resize to 80x24 at EOF.
+    {
+        sess.mu.lockUncancelable(io);
+        defer sess.mu.unlock(io);
+        sess.ring.append("0123456789");
+        sess.total_bytes += 10;
+        sess.cols = 120;
+        sess.rows = 40;
+        sess.recordResizeMarkLocked(sess.total_bytes, 120, 40);
+        sess.ring.append("abcdefgh");
+        sess.total_bytes += 8;
+        sess.cols = 80;
+        sess.rows = 24;
+        sess.recordResizeMarkLocked(sess.total_bytes, 80, 24);
+    }
+
+    // Segment 1: bytes 0..10 must replay at 236x55 with reset=true and has_more=true!
+    const d1 = try sess.readDeltaAlloc(a, 0, 0);
+    defer a.free(d1.bytes);
+    try std.testing.expect(d1.reset);
+    try std.testing.expect(d1.has_more);
+    try std.testing.expectEqual(@as(u16, 236), d1.cols);
+    try std.testing.expectEqual(@as(u16, 55), d1.rows);
+    try std.testing.expectEqualStrings("0123456789", d1.bytes);
+    try std.testing.expectEqual(@as(u64, 10), d1.next_cursor);
+
+    // Segment 2: bytes 10..18 must replay at 120x40 with reset=false and has_more=false!
+    const d2 = try sess.readDeltaAlloc(a, d1.next_cursor, 0);
+    defer a.free(d2.bytes);
+    try std.testing.expect(!d2.reset);
+    try std.testing.expect(!d2.has_more);
+    try std.testing.expectEqual(@as(u16, 120), d2.cols);
+    try std.testing.expectEqual(@as(u16, 40), d2.rows);
+    try std.testing.expectEqualStrings("abcdefgh", d2.bytes);
+    try std.testing.expectEqual(@as(u64, 18), d2.next_cursor);
+}
+
+test "CLI terminal tab automatically closes and notifies callback when shell exits" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var mgr: PtyManager = .{ .allocator = a };
+    defer mgr.deinit();
+
+    const ExitSink = struct {
+        fired: std.atomic.Value(bool) = .init(false),
+        fn onExit(ctx: *anyopaque, _: []const u8, _: i32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.fired.store(true, .release);
+        }
+    };
+    var sink: ExitSink = .{};
+    mgr.setExitCallback(&sink, ExitSink.onExit);
+
+    const bid = try mgr.spawnCliTab("", "", "shell", "exit", "");
+    defer a.free(bid);
+    const sess = mgr.retainCliSession(bid);
+    defer if (sess) |s| s.release();
+
+    var waits: usize = 0;
+    while (waits < 200 and !sink.fired.load(.acquire)) : (waits += 1) {
+        io.sleep(.fromMilliseconds(20), .awake) catch break;
+    }
+    try std.testing.expect(sink.fired.load(.acquire));
+    if (sess) |s| try expectSoleOwner(io, s, false);
+
+    const status_json = try mgr.statusJsonAlloc(a);
+    defer a.free(status_json);
+    try std.testing.expect(std.mem.indexOf(u8, status_json, bid) == null);
+    try std.testing.expect(mgr.retainCliSession(bid) == null);
+}
+
+test "Unix shell candidates resolve through PATH" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for (unix_shell_candidates) |cand| {
+        if (!std.mem.eql(u8, cand.id, "bash")) continue;
+        const p = try findCandidatePathAlloc(a, cand);
+        defer a.free(p);
+        try std.testing.expect(std.fs.path.isAbsolute(p));
+        try std.testing.expectEqualStrings("bash", std.fs.path.basename(p));
+    }
+}
+
+test "Issue #25: VtQueryResponder answers DA1/DA2/DSR/XTVERSION across split chunks and ignores OSC/UTF-8" {
+    const a = std.testing.allocator;
+    const Sink = struct {
+        a: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+        fn emit(self: *@This(), data: []const u8) void {
+            self.buf.appendSlice(self.a, data) catch {};
+        }
+    };
+    var sink: Sink = .{ .a = a };
+    defer sink.buf.deinit(a);
+    var r: PtySession.VtQueryResponder = .{};
+
+    // Split DA1 across chunks, plus DA1 with explicit 0 param, DA2, DSR-5, XTVERSION.
+    r.feed("hello \x1b", &sink, Sink.emit);
+    r.feed("[c", &sink, Sink.emit);
+    try std.testing.expectEqualStrings("\x1b[?62;22c", sink.buf.items);
+
+    sink.buf.clearRetainingCapacity();
+    r.feed("\x1b[0c\x1b[>c\x1b[5n\x1b[>0q", &sink, Sink.emit);
+    try std.testing.expectEqualStrings("\x1b[?62;22c\x1b[>1;0;0c\x1b[0n\x1bP>|Kephal\x1b\\", sink.buf.items);
+
+    // Must ignore DA1 bytes embedded inside an OSC title string or UTF-8 containing 0x9b.
+    sink.buf.clearRetainingCapacity();
+    r.feed("\x1b]0;title \x1b[c\x07\xe4\xb8\x9b[c\x1b(c", &sink, Sink.emit);
+    try std.testing.expectEqual(@as(usize, 0), sink.buf.items.len);
+}
+
+test "Issue #25: live PTY responds to fish-style DA1 query automatically" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Put PTY into raw/-echo mode, emit DA1 (\033[c), and print the received reply bytes in hex.
+    const sess = try PtySession.spawnEx(a, "da1-live", .{
+        .shell_path = "/bin/sh",
+        .args = &.{ "-c", "stty -echo raw; printf '\\033[c'; dd bs=1 count=9 2>/dev/null | od -An -tx1; exit 0" },
+        .cols = 80,
+        .rows = 24,
+    });
+    defer {
+        sess.stop(true);
+        var wait_refs: usize = 0;
+        while (wait_refs < 200 and sess.ref_count.load(.acquire) > 1) : (wait_refs += 1) {
+            io.sleep(.fromMilliseconds(10), .awake) catch break;
+        }
+        sess.release();
+    }
+    var tries: usize = 0;
+    while (tries < 200 and !sess.exited.load(.acquire)) : (tries += 1) {
+        io.sleep(.fromMilliseconds(15), .awake) catch break;
+    }
+    try std.testing.expect(sess.exited.load(.acquire));
+    const out = try sess.replayAlloc(a);
+    defer a.free(out);
+    // "\x1b[?62;22c" in hex bytes = "1b 5b 3f 36 32 3b 32 32 63"
+    try std.testing.expect(std.mem.indexOf(u8, out, "1b") != null and std.mem.indexOf(u8, out, "3f") != null and std.mem.indexOf(u8, out, "63") != null);
+}
+
+test "PtyManager.deinit waits for recently closed CLI tabs before returning" {
+    const a = std.testing.allocator;
+    var mgr: PtyManager = .{ .allocator = a };
+    defer mgr.deinit();
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        const bid = try mgr.spawnCliTabSized("", "", "shell", "", "", 80, 24);
+        defer a.free(bid);
+        try std.testing.expect(mgr.closeCliTab(bid));
+    }
+}

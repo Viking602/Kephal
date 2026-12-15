@@ -1,0 +1,14 @@
+.{
+    .name = .kephal_installer,
+    .version = "0.2.0",
+    .fingerprint = 0xab5dfecbe21dcb46,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .third_party = .{ .path = "../third_party" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

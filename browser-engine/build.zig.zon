@@ -1,0 +1,14 @@
+.{
+    .name = .kephal_browser_engine,
+    .version = "0.2.0",
+    .fingerprint = 0x13e65c5d7d767b98,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .shared = .{ .path = "../shared" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

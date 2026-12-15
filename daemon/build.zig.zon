@@ -1,0 +1,16 @@
+.{
+    .name = .kephal_daemon,
+    .version = "0.2.0",
+    .fingerprint = 0x40c3e09954ef851c,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .shared = .{ .path = "../shared" },
+        .third_party = .{ .path = "../third_party" },
+        .assets = .{ .path = "../assets" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

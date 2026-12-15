@@ -1,0 +1,2 @@
+# Allowlist of schema-diff.sh. One entry per line: name<TAB>reason. Only the operator adds entries.
+# name: KIND table name, e.g. COLUMN threads storage_tier
