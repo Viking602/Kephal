@@ -152,6 +152,11 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(@import("sandbox/landlock.zig").run(aa, init.io, init.environ_map, words));
     }
 
+    // A CLI terminal keeper (pty/keeper.zig): the parent of one terminal
+    // program, so the program outlives a daemon restart.
+    if (raw_args.len >= 2 and std.mem.eql(u8, raw_args[1], "pty-keeper")) {
+        std.process.exit(@import("pty/keeper.zig").main(raw_args[2..]));
+    }
     // Keep the sentinel type so `free` releases the same length that was allocated.
     const self_exe: [:0]u8 = std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), a) catch
         try a.dupeSentinel(u8, if (raw_args.len > 0) raw_args[0] else "kephal", 0);
@@ -269,6 +274,10 @@ pub fn main(init: std.process.Init) !void {
         defer a.free(bid);
         const d = try actor.Daemon.init(a, data_dir, version, bid, self_exe);
         defer d.deinit();
+        // CLI tab programs run under keepers: take back the tabs that the
+        // previous daemon left running.
+        d.pty.enableKeepers(data_dir, self_exe);
+        d.pty.reclaimKeepers();
         const subs = try router.Subsystems.init(a, version, data_dir, self_exe, &d.store);
         defer subs.deinit();
         subs.attach(d);

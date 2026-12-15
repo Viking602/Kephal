@@ -8,6 +8,7 @@ const shared = @import("shared");
 pub const location = @import("location.zig");
 pub const panes = @import("panes.zig");
 pub const PaneGroup = panes.PaneGroup;
+pub const keeper = @import("keeper.zig");
 const discover = @import("../runtime/discover.zig");
 const Allocator = std.mem.Allocator;
 
@@ -199,6 +200,11 @@ pub const SpawnOptions = struct {
     /// `release()` returns, so `PtyManager.deinit()` waits for previously closed sessions
     /// without retaining an extra reference on `PtySession`.
     owner_live_threads: ?*std.atomic.Value(usize) = null,
+    /// Unix: run the program under a keeper process (`kephal pty-keeper`) so it
+    /// survives a daemon restart. Both must be set: the Kephal executable and the
+    /// socket path of the keeper.
+    keeper_exe: []const u8 = "",
+    keeper_sock: []const u8 = "",
 };
 
 pub const StreamDelta = struct {
@@ -381,6 +387,19 @@ pub const PtySession = struct {
     /// Bracketed paste mode of the program (DECSET 2004). Guarded by mu.
     paste_mode: PasteMode = .{},
     owner_live_threads: ?*std.atomic.Value(usize) = null,
+    /// The keeper process when this daemon forked it. It is the parent of the
+    /// program and exits with the exit code of the program.
+    keeper_pid: if (is_windows) u32 else std.c.pid_t = 0,
+    /// The socket to a keeper that this daemon took over after a restart. The
+    /// keeper writes the exit code of the program to it.
+    keeper_sock: c_int = -1,
+    /// True after a daemon shutdown left the program running in its keeper.
+    /// stop() then changes nothing.
+    detached: std.atomic.Value(bool) = .init(false),
+
+    pub fn hasKeeper(self: *const PtySession) bool {
+        return self.keeper_pid > 0 or self.keeper_sock >= 0;
+    }
 
     pub fn retain(self: *PtySession) void {
         _ = self.ref_count.fetchAdd(1, .acq_rel);
@@ -394,6 +413,7 @@ pub const PtySession = struct {
                 if (self.win_out_read) |h| _ = win_pty.CloseHandle(h);
                 if (self.win_proc) |h| _ = win_pty.CloseHandle(h);
             }
+            if (!is_windows) keeper.closeFd(self.keeper_sock);
             self.ring.deinit(self.allocator);
             self.allocator.free(self.id);
             self.allocator.free(self.cwd);
@@ -506,7 +526,62 @@ pub const PtySession = struct {
             }
         }
 
-        const pid = std.c.fork();
+        // A keeper (CLI tab primary pane): the daemon forks the keeper, the keeper
+        // forks the program and then becomes `kephal pty-keeper`. The program pid
+        // comes back through a pipe. The strings are made before the fork.
+        const keeper_exe_z: ?[:0]u8 = if (opts.keeper_exe.len > 0 and opts.keeper_sock.len > 0) try a.dupeSentinel(u8, opts.keeper_exe, 0) else null;
+        defer if (keeper_exe_z) |k| a.free(k);
+        const keeper_sock_z: ?[:0]u8 = if (keeper_exe_z != null) try a.dupeSentinel(u8, opts.keeper_sock, 0) else null;
+        defer if (keeper_sock_z) |k| a.free(k);
+        var keeper_pid: std.c.pid_t = 0;
+        const pid: std.c.pid_t = pid: {
+            const kz = keeper_exe_z orelse break :pid std.c.fork();
+            var pp: [2]std.c.fd_t = .{ -1, -1 };
+            if (std.c.pipe(&pp) != 0) return error.ForkFailed;
+            const k = std.c.fork();
+            if (k < 0) {
+                _ = std.c.close(pp[0]);
+                _ = std.c.close(pp[1]);
+                return error.ForkFailed;
+            }
+            if (k == 0) {
+                // The keeper: its own session, so a signal to the daemon group
+                // never reaches it.
+                _ = std.c.close(pp[0]);
+                _ = unix_pty.setsid();
+                const g = std.c.fork();
+                if (g == 0) {
+                    _ = std.c.close(pp[1]);
+                    break :pid 0; // the program: the child code below
+                }
+                if (g > 0) _ = std.c.write(pp[1], @ptrCast(&g), @sizeOf(std.c.pid_t));
+                _ = std.c.close(pp[1]);
+                if (g < 0) std.c._exit(127);
+                _ = std.c.close(slave);
+                var kfd: c_int = 3;
+                while (kfd < 1024) : (kfd += 1) {
+                    if (kfd != master) _ = std.c.close(kfd);
+                }
+                var pid_buf: [24]u8 = undefined;
+                var fd_buf: [24]u8 = undefined;
+                const pid_z = std.fmt.bufPrintSentinel(&pid_buf, "{d}", .{g}, 0) catch std.c._exit(127);
+                const fd_z = std.fmt.bufPrintSentinel(&fd_buf, "{d}", .{master}, 0) catch std.c._exit(127);
+                const kargv = [_:null]?[*:0]const u8{ kz.ptr, "pty-keeper", "--sock", keeper_sock_z.?.ptr, "--pid", pid_z.ptr, "--master-fd", fd_z.ptr, null };
+                _ = unix_pty.execvp(kz.ptr, &kargv);
+                std.c._exit(127);
+            }
+            keeper_pid = k;
+            _ = std.c.close(pp[1]);
+            var g: std.c.pid_t = -1;
+            const got = std.c.read(pp[0], @ptrCast(&g), @sizeOf(std.c.pid_t));
+            _ = std.c.close(pp[0]);
+            if (got != @sizeOf(std.c.pid_t) or g <= 0) {
+                var st: c_int = 0;
+                _ = unix_pty.waitpid(k, &st, 0);
+                return error.ForkFailed;
+            }
+            break :pid g;
+        };
         if (pid < 0) return error.ForkFailed;
         if (pid == 0) {
             _ = std.c.close(master);
@@ -572,6 +647,7 @@ pub const PtySession = struct {
             .title = title_copy,
             .master_fd = master,
             .child_pid = pid,
+            .keeper_pid = keeper_pid,
             .cols = ws.ws_col,
             .rows = ws.ws_row,
             .ring = ring,
@@ -603,6 +679,51 @@ pub const PtySession = struct {
             self.write("\r") catch {};
         }
 
+        return self;
+    }
+
+    /// Takes over a program that runs under a keeper (after a daemon restart):
+    /// the PTY master and the pid come from keeper.claim, nothing is forked.
+    pub fn adopt(a: Allocator, id: []const u8, claimed: keeper.Claimed, opts: SpawnOptions) !*PtySession {
+        if (is_windows) return error.Unsupported;
+        const self = try a.create(PtySession);
+        errdefer a.destroy(self);
+        const id_copy = try a.dupe(u8, id);
+        errdefer a.free(id_copy);
+        const cwd_copy = try a.dupe(u8, opts.cwd);
+        errdefer a.free(cwd_copy);
+        const title_copy = try a.dupe(u8, if (opts.title.len > 0) opts.title else "Terminal");
+        errdefer a.free(title_copy);
+        var ring = try RingBuffer.init(a, default_ring_bytes);
+        errdefer ring.deinit(a);
+        self.* = .{
+            .allocator = a,
+            .id = id_copy,
+            .cwd = cwd_copy,
+            .title = title_copy,
+            .master_fd = claimed.master,
+            .child_pid = claimed.pid,
+            .keeper_sock = claimed.sock,
+            .cols = opts.cols,
+            .rows = opts.rows,
+            .ring = ring,
+            .loc = location.LocationTracker.init(title_copy, cwd_copy),
+            .on_output = opts.on_output,
+            .on_output_ctx = opts.on_output_ctx,
+            .on_exit = opts.on_exit,
+            .on_exit_ctx = opts.on_exit_ctx,
+            .pane_id = opts.pane_id,
+            .owner_live_threads = opts.owner_live_threads,
+        };
+        self.recordResizeMarkLocked(0, opts.cols, opts.rows);
+        self.retain();
+        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
+        const t = std.Thread.spawn(.{}, readLoop, .{self}) catch |err| {
+            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
+            self.release();
+            return err;
+        };
+        t.detach();
         return self;
     }
 
@@ -939,7 +1060,13 @@ fn readLoop(self: *PtySession) void {
         }
         if (!is_windows) {
             var status: c_int = 0;
-            if (unix_pty.waitpid(self.child_pid, &status, 0) > 0) {
+            // With a keeper the program is not a child of this daemon: the keeper
+            // that this daemon forked exits with the code of the program, and a
+            // keeper taken back after a restart writes the code to its socket.
+            const waited: std.c.pid_t = if (self.keeper_pid > 0) self.keeper_pid else self.child_pid;
+            if (self.keeper_sock >= 0) {
+                if (keeper.readExit(self.keeper_sock, 3000)) |code| self.exit_code.store(code, .release);
+            } else if (unix_pty.waitpid(waited, &status, 0) > 0) {
                 const code: i32 = if ((status & 0x7f) == 0) @intCast((status >> 8) & 0xff) else 128 + @as(i32, @intCast(status & 0x7f));
                 self.exit_code.store(code, .release);
             }
@@ -1174,6 +1301,7 @@ fn readLoop(self: *PtySession) void {
     }
 
     pub fn stop(self: *PtySession, force_kill: bool) void {
+        if (self.detached.load(.acquire)) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         const was_closed = self.closed.swap(true, .acq_rel);
         if (is_windows) {
@@ -1599,6 +1727,204 @@ pub const PtyManager = struct {
     live_threads: std.atomic.Value(usize) = .init(0),
     on_cli_exit: ?ExitCallback = null,
     on_cli_exit_ctx: ?*anyopaque = null,
+    /// <data_dir>/pty-keepers when keepers are on (the Unix daemon), else empty.
+    keeper_dir: []u8 = &.{},
+    /// The Kephal executable that runs `kephal pty-keeper`.
+    keeper_exe: []u8 = &.{},
+    keeper_seq: u32 = 0,
+
+    // ── Keepers: CLI tabs that outlive a daemon restart (pty/keeper.zig) ──
+
+    /// A CLI tab as its keeper record keeps it, so the next daemon can show the
+    /// tab again. File: <data_dir>/pty-keepers/<block_id>.json.
+    const KeeperRecord = struct {
+        block_id: []const u8 = "",
+        sock: []const u8 = "",
+        parent_id: []const u8 = "",
+        project_id: []const u8 = "",
+        agent_kind: []const u8 = "shell",
+        title: []const u8 = "",
+        shell_label: []const u8 = "",
+        shell_path: []const u8 = "",
+        cwd: []const u8 = "",
+        cols: u16 = 80,
+        rows: u16 = 24,
+    };
+
+    /// Turns keepers on (Unix only). The daemon calls it once at start, before
+    /// reclaimKeepers. Without it (tests) a tab program is a child of the daemon.
+    pub fn enableKeepers(self: *PtyManager, data_dir: []const u8, self_exe: []const u8) void {
+        if (!keeper.supported or self.keeper_dir.len > 0) return;
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const dir = std.fs.path.join(a, &.{ data_dir, keeper.dir_name }) catch return;
+        std.Io.Dir.cwd().createDirPath(io, dir) catch |err| {
+            std.log.warn("pty keeper: cannot create {s}: {t}; terminal programs stop with the daemon", .{ dir, err });
+            a.free(dir);
+            return;
+        };
+        const exe = a.dupe(u8, self_exe) catch {
+            a.free(dir);
+            return;
+        };
+        self.keeper_dir = dir;
+        self.keeper_exe = exe;
+    }
+
+    fn keeperSockAllocLocked(self: *PtyManager, a: Allocator, block_id: []const u8) !?[]u8 {
+        if (self.keeper_dir.len == 0) return null;
+        self.keeper_seq += 1;
+        // The daemon pid and a counter keep the name unique: an old keeper of a
+        // reopened tab removes only its own socket when it exits.
+        const p = try std.fmt.allocPrint(a, "{s}/{s}-{d}-{d}.sock", .{ self.keeper_dir, block_id, std.c.getpid(), self.keeper_seq });
+        // A Unix socket path is short (104 bytes on macOS).
+        if (p.len >= 100) {
+            std.log.warn("pty keeper: socket path too long ({d} bytes); {s} stops with the daemon", .{ p.len, block_id });
+            a.free(p);
+            return null;
+        }
+        return p;
+    }
+
+    fn saveKeeperRecord(self: *PtyManager, tab: *const CliTab, sock: []const u8) void {
+        if (self.keeper_dir.len == 0) return;
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const s = tab.session orelse return;
+        const rec: KeeperRecord = .{
+            .block_id = tab.block_id,
+            .sock = sock,
+            .parent_id = tab.parent_id,
+            .project_id = tab.project_id,
+            .agent_kind = tab.agent_kind,
+            .title = tab.title,
+            .shell_label = tab.shell_label,
+            .shell_path = tab.shell_path,
+            .cwd = tab.cwd,
+            .cols = s.cols,
+            .rows = s.rows,
+        };
+        const json = std.json.Stringify.valueAlloc(a, rec, .{}) catch return;
+        defer a.free(json);
+        const path = std.fmt.allocPrint(a, "{s}/{s}.json", .{ self.keeper_dir, tab.block_id }) catch return;
+        defer a.free(path);
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json }) catch |err|
+            std.log.warn("pty keeper: cannot write {s}: {t}", .{ path, err });
+    }
+
+    fn dropKeeperRecord(self: *PtyManager, block_id: []const u8) void {
+        if (self.keeper_dir.len == 0) return;
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const path = std.fmt.allocPrint(a, "{s}/{s}.json", .{ self.keeper_dir, block_id }) catch return;
+        defer a.free(path);
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+
+    fn blockSeq(block_id: []const u8) u64 {
+        if (!std.mem.startsWith(u8, block_id, "vpty-")) return 0;
+        return std.fmt.parseInt(u64, block_id["vpty-".len..], 10) catch 0;
+    }
+
+    fn recordNameLess(_: void, x: []u8, y: []u8) bool {
+        return blockSeq(std.mem.trimEnd(u8, x, ".json")) < blockSeq(std.mem.trimEnd(u8, y, ".json"));
+    }
+
+    /// Takes back the CLI tabs whose programs still run under a keeper (after a
+    /// daemon restart). A record without a live keeper is removed.
+    pub fn reclaimKeepers(self: *PtyManager) void {
+        if (self.keeper_dir.len == 0) return;
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var dir = std.Io.Dir.cwd().openDir(io, self.keeper_dir, .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        var names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (names.items) |n| a.free(n);
+            names.deinit(a);
+        }
+        var it = dir.iterate();
+        while (it.next(io) catch null) |ent| {
+            if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".json")) continue;
+            const n = a.dupe(u8, ent.name) catch continue;
+            names.append(a, n) catch a.free(n);
+        }
+        std.mem.sort([]u8, names.items, {}, recordNameLess);
+        for (names.items) |name| self.reclaimOne(dir, name);
+    }
+
+    fn reclaimOne(self: *PtyManager, dir: std.Io.Dir, name: []const u8) void {
+        const a = self.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const raw = dir.readFileAlloc(io, name, a, .limited(64 * 1024)) catch return;
+        defer a.free(raw);
+        const parsed = std.json.parseFromSlice(KeeperRecord, a, raw, .{ .ignore_unknown_fields = true }) catch {
+            std.log.warn("pty keeper: bad record {s}; removed", .{name});
+            dir.deleteFile(io, name) catch {};
+            return;
+        };
+        defer parsed.deinit();
+        const rec = parsed.value;
+        const claimed = keeper.claim(rec.sock) catch |err| {
+            std.log.info("pty keeper: {s} has no live keeper ({t}); its tab is removed", .{ rec.block_id, err });
+            dir.deleteFile(io, name) catch {};
+            return;
+        };
+        self.adoptCliTab(rec, claimed) catch |err| {
+            std.log.warn("pty keeper: cannot take back {s}: {t}", .{ rec.block_id, err });
+            keeper.closeFd(claimed.master);
+            keeper.closeFd(claimed.sock);
+            return;
+        };
+        std.log.info("pty keeper: took back {s} ({s}, pid {d})", .{ rec.block_id, rec.agent_kind, claimed.pid });
+    }
+
+    fn adoptCliTab(self: *PtyManager, rec: KeeperRecord, claimed: keeper.Claimed) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const a = self.allocator;
+        const cols: u16 = if (rec.cols > 0) rec.cols else 80;
+        const rows: u16 = if (rec.rows > 0) rec.rows else 24;
+        const block_id = try a.dupe(u8, rec.block_id);
+        errdefer a.free(block_id);
+        const sess = try PtySession.adopt(a, block_id, claimed, .{
+            .cwd = rec.cwd,
+            .agent_kind = rec.agent_kind,
+            .title = rec.title,
+            .cols = cols,
+            .rows = rows,
+            .on_exit = onCliSessionExit,
+            .on_exit_ctx = self,
+            .pane_key = block_id,
+            .pane_scope = "cli",
+            .owner_live_threads = &self.live_threads,
+        });
+        const tab = try a.create(CliTab);
+        tab.* = .{
+            .block_id = block_id,
+            .parent_id = try a.dupe(u8, rec.parent_id),
+            .project_id = try a.dupe(u8, rec.project_id),
+            .agent_kind = try a.dupe(u8, rec.agent_kind),
+            .title = try a.dupe(u8, rec.title),
+            .host_kind = try a.dupe(u8, "builtin"),
+            .host_label = try a.dupe(u8, "Built-in"),
+            .shell_label = try a.dupe(u8, rec.shell_label),
+            .shell_path = try a.dupe(u8, rec.shell_path),
+            .cwd = try a.dupe(u8, rec.cwd),
+            .initial_prompt = try a.dupe(u8, ""),
+            .session = sess,
+        };
+        try self.cli_tabs.append(a, tab);
+        const seq = blockSeq(rec.block_id);
+        if (seq >= self.next_block_seq) self.next_block_seq = seq + 1;
+        // The new daemon has an empty screen: a size change makes the program
+        // draw its screen again (SIGWINCH).
+        if (rows > 1) {
+            sess.resize(cols, rows - 1) catch {};
+            sess.resize(cols, rows) catch {};
+        }
+    }
 
     pub fn setExitCallback(self: *PtyManager, ctx: *anyopaque, cb: ExitCallback) void {
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -1644,6 +1970,7 @@ pub const PtyManager = struct {
             }
         }
         if (removed_tab) |tab| {
+            self.dropKeeperRecord(tab.block_id);
             tab.deinit(self.allocator, false);
             if (cb) |notify| if (cb_ctx) |nctx| notify(nctx, sess.id, exit_code);
         }
@@ -1687,6 +2014,15 @@ pub const PtyManager = struct {
         // Force-stop every live child and wait briefly for reader threads to finish & release cleanly.
         var it = self.sessions.valueIterator();
         while (it.next()) |s| s.*.stop(true);
+        // A program under a keeper keeps running: the next daemon takes its tab
+        // back (reclaimKeepers). Count those reader threads: they stay blocked.
+        var detached_readers: usize = 0;
+        for (self.cli_tabs.items) |tab| {
+            if (tab.session) |s| if (s.hasKeeper() and !s.exited.load(.acquire)) {
+                s.detached.store(true, .release);
+                detached_readers += 1;
+            };
+        }
         for (self.cli_tabs.items) |tab| {
             if (tab.session) |s| s.stop(true);
             if (tab.panes) |g| stopGroupPanes(g);
@@ -1707,7 +2043,7 @@ pub const PtyManager = struct {
             }
             for (self.cli_tabs.items) |tab| {
                 const owners: usize = if (tab.panes != null) 2 else 1;
-                if (tab.session) |s| if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > owners) {
+                if (tab.session) |s| if (!s.detached.load(.acquire) and (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > owners)) {
                     any_alive = true;
                 };
                 if (tab.panes) |g| if (groupBusy(g)) {
@@ -1737,13 +2073,15 @@ pub const PtyManager = struct {
 
         if (self.last_spawned_block_id.len > 0) self.allocator.free(self.last_spawned_block_id);
         if (self.config) |*cfg| cfg.deinit(self.allocator);
+        if (self.keeper_dir.len > 0) self.allocator.free(self.keeper_dir);
+        if (self.keeper_exe.len > 0) self.allocator.free(self.keeper_exe);
         self.mu.unlock(io);
 
         // Wait for any detached reader/watcher threads from recently closed sessions
         // (e.g. `cli.close` right before shutdown) to finish `release()` before returning
         // so allocator teardown never races with a dying thread.
         var thread_wait: usize = 0;
-        while (thread_wait < 500 and self.live_threads.load(.acquire) > 0) : (thread_wait += 1) {
+        while (thread_wait < 500 and self.live_threads.load(.acquire) > detached_readers) : (thread_wait += 1) {
             io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
     }
@@ -1956,6 +2294,8 @@ pub const PtyManager = struct {
 
         const title = defaultTitleForKind(agent_kind, sh.label);
         const resolved_cwd = if (cwd.len > 0) cwd else homeDir();
+        const ksock = try self.keeperSockAllocLocked(a, block_id);
+        defer if (ksock) |k| a.free(k);
         const sess = try PtySession.spawnEx(a, block_id, .{
             .shell_path = sh.path,
             .cwd = resolved_cwd,
@@ -1971,6 +2311,8 @@ pub const PtyManager = struct {
             .pane_key = block_id,
             .pane_scope = "cli",
             .owner_live_threads = &self.live_threads,
+            .keeper_exe = if (ksock != null) self.keeper_exe else "",
+            .keeper_sock = ksock orelse "",
         });
         errdefer {
             sess.stop(true);
@@ -1997,6 +2339,7 @@ pub const PtyManager = struct {
 
         for (self.cli_tabs.items) |other| other.focused = false;
         try self.cli_tabs.append(a, tab);
+        if (ksock) |k| self.saveKeeperRecord(tab, k);
 
         const last_copy = try a.dupe(u8, block_id);
         if (self.last_spawned_block_id.len > 0) a.free(self.last_spawned_block_id);
@@ -2052,6 +2395,7 @@ pub const PtyManager = struct {
             }
         }
         if (removed) |tab| {
+            self.dropKeeperRecord(tab.block_id);
             tab.deinit(self.allocator, false);
             return true;
         }
@@ -2080,6 +2424,8 @@ pub const PtyManager = struct {
             }
             const sh = try self.resolvedShellLocked(self.allocator);
             defer sh.deinit(self.allocator);
+            const ksock = try self.keeperSockAllocLocked(self.allocator, tab.block_id);
+            defer if (ksock) |k| self.allocator.free(k);
             tab.session = try PtySession.spawnEx(self.allocator, tab.block_id, .{
                 .shell_path = sh.path,
                 .cwd = tab.cwd,
@@ -2094,7 +2440,10 @@ pub const PtyManager = struct {
                 .pane_key = tab.block_id,
                 .pane_scope = "cli",
                 .owner_live_threads = &self.live_threads,
+                .keeper_exe = if (ksock != null) self.keeper_exe else "",
+                .keeper_sock = ksock orelse "",
             });
+            if (ksock) |k| self.saveKeeperRecord(tab, k) else self.dropKeeperRecord(tab.block_id);
             return true;
         }
         return false;
