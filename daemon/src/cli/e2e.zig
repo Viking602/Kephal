@@ -264,7 +264,7 @@ fn fakeGui(env: *Env) ![]u8 {
     errdefer env.a.free(marker);
     const script = try std.fmt.allocPrint(env.a, "#!/bin/sh\necho \"$@\" >> '{s}'\n", .{marker});
     defer env.a.free(script);
-    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = gui, .data = script, .flags = .{ .permissions = .fromMode(0o755) } });
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = gui, .data = script, .flags = .{ .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o755) } });
     try env.environ.put("KEPHAL_GUI_EXE", gui);
     return marker;
 }

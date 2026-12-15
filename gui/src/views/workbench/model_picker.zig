@@ -612,16 +612,39 @@ fn renderQuickConfig(
     const scrollable = content_h > tray_h + 0.5;
     const scroll_reserve: f32 = if (scrollable) 7 else 0;
     const grid_w = @max(0, inner_w - agent_tray_pad * 2 - scroll_reserve);
-    const cell_w = if (cols == 1) grid_w else @max(0, (grid_w - agent_col_gap) / 2);
-    for (chips.items, 0..) |*chip, idx| {
-        const col = idx % cols;
-        const row_idx = idx / cols;
-        chip.bounds = rect(
-            agent_tray_pad + b.num(col) * (cell_w + agent_col_gap),
-            agent_tray_pad + b.num(row_idx) * (agent_tile_h + agent_row_gap),
-            cell_w,
-            agent_tile_h,
-        );
+    if (chips.items.len == 2) {
+        const avail = @max(0, grid_w - agent_col_gap);
+        const half = avail / 2;
+        const w0_need = 22 + try b.textWidth(c, agentLabel(chips.items[0].row.choice.runtime, 2), 10.5, .medium) + 15;
+        const w1_need = 22 + try b.textWidth(c, agentLabel(chips.items[1].row.choice.runtime, 2), 10.5, .medium) + 15;
+        var w0 = half;
+        var w1 = avail - w0;
+        if (w0_need > half or w1_need > half) {
+            const total_need = w0_need + w1_need;
+            if (total_need <= avail) {
+                const slack = (avail - total_need) / 2;
+                w0 = w0_need + slack;
+                w1 = avail - w0;
+            } else if (total_need > 0) {
+                const min_w = avail * 0.35;
+                w0 = std.math.clamp(avail * (w0_need / total_need), min_w, avail - min_w);
+                w1 = avail - w0;
+            }
+        }
+        chips.items[0].bounds = rect(agent_tray_pad, agent_tray_pad, w0, agent_tile_h);
+        chips.items[1].bounds = rect(agent_tray_pad + w0 + agent_col_gap, agent_tray_pad, w1, agent_tile_h);
+    } else {
+        const cell_w = if (cols == 1) grid_w else @max(0, (grid_w - agent_col_gap) / 2);
+        for (chips.items, 0..) |*chip, idx| {
+            const col = idx % cols;
+            const row_idx = idx / cols;
+            chip.bounds = rect(
+                agent_tray_pad + b.num(col) * (cell_w + agent_col_gap),
+                agent_tray_pad + b.num(row_idx) * (agent_tile_h + agent_row_gap),
+                cell_w,
+                agent_tile_h,
+            );
+        }
     }
     const agents_bottom = agent_tray_top + tray_h;
     var desc_h = try descriptionHeight(c, models.effortDescription(f.s, ""), inner_w);

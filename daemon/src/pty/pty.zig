@@ -195,6 +195,10 @@ pub const SpawnOptions = struct {
     pane_key: []const u8 = "",
     /// "thread" for session terminals, "cli" for CLI tabs (Go prefix, contract amendment 1).
     pane_scope: []const u8 = "thread",
+    /// Optional counter incremented for each background PTY thread and decremented after
+    /// `release()` returns, so `PtyManager.deinit()` waits for previously closed sessions
+    /// without retaining an extra reference on `PtySession`.
+    owner_live_threads: ?*std.atomic.Value(usize) = null,
 };
 
 pub const StreamDelta = struct {
@@ -376,6 +380,7 @@ pub const PtySession = struct {
     pane_removed: std.atomic.Value(bool) = .init(false),
     /// Bracketed paste mode of the program (DECSET 2004). Guarded by mu.
     paste_mode: PasteMode = .{},
+    owner_live_threads: ?*std.atomic.Value(usize) = null,
 
     pub fn retain(self: *PtySession) void {
         _ = self.ref_count.fetchAdd(1, .acq_rel);
@@ -408,6 +413,10 @@ pub const PtySession = struct {
     }
 
     fn winWaitLoop(self: *PtySession) void {
+        const live_threads = self.owner_live_threads;
+        defer if (live_threads) |c| {
+            _ = c.fetchSub(1, .acq_rel);
+        };
         defer self.release();
         if (!is_windows) return;
         if (self.win_proc) |proc| {
@@ -572,12 +581,15 @@ pub const PtySession = struct {
             .on_exit = opts.on_exit,
             .on_exit_ctx = opts.on_exit_ctx,
             .pane_id = opts.pane_id,
+            .owner_live_threads = opts.owner_live_threads,
         };
         self.recordResizeMarkLocked(0, ws.ws_col, ws.ws_row);
 
         // Reader thread holds its own reference so closing while streaming never UAFs.
         self.retain();
+        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
         const t = std.Thread.spawn(.{}, readLoop, .{self}) catch |err| {
+            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
             _ = unix_pty.kill(-pid, 9);
             _ = std.c.close(master);
@@ -757,12 +769,15 @@ pub const PtySession = struct {
             .on_exit = opts.on_exit,
             .on_exit_ctx = opts.on_exit_ctx,
             .pane_id = opts.pane_id,
+            .owner_live_threads = opts.owner_live_threads,
         };
         self.recordResizeMarkLocked(0, cols, rows);
 
         // Reader thread drains ConPTY output pipe; watcher thread closes ConPTY when child exits.
         self.retain();
+        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
         const reader = std.Thread.spawn(.{}, readLoop, .{self}) catch |err| {
+            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
             self.stop(true);
             return err;
@@ -770,7 +785,9 @@ pub const PtySession = struct {
         reader.detach();
 
         self.retain();
+        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
         const watcher = std.Thread.spawn(.{}, winWaitLoop, .{self}) catch |err| {
+            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
             self.release();
             self.stop(true);
             return err;
@@ -884,6 +901,10 @@ pub const VtQueryResponder = struct {
 };
 
 fn readLoop(self: *PtySession) void {
+        const live_threads = self.owner_live_threads;
+        defer if (live_threads) |c| {
+            _ = c.fetchSub(1, .acq_rel);
+        };
         defer self.release();
         const io = std.Io.Threaded.global_single_threaded.io();
         var buf: [8192]u8 = undefined;
@@ -1168,9 +1189,10 @@ fn readLoop(self: *PtySession) void {
             };
             if (hpc) |h| win_pty.ClosePseudoConsole(h);
         } else {
-            if (!self.exited.load(.acquire)) {
+            if (!self.exited.load(.acquire) and self.child_pid > 0) {
                 if (!was_closed) {
                     _ = unix_pty.kill(-self.child_pid, 1); // SIGHUP process group
+                    _ = unix_pty.kill(self.child_pid, 1); // SIGHUP child directly (before setsid)
                     _ = unix_pty.kill(self.child_pid, 15); // SIGTERM
                 }
                 if (force_kill) {
@@ -1575,6 +1597,9 @@ pub const PtyManager = struct {
     next_block_seq: u64 = 1,
     config: ?CliConfig = null,
     shutting_down: std.atomic.Value(bool) = .init(false),
+    /// Number of detached `readLoop`/`winWaitLoop` threads still active across all
+    /// sessions created by this manager (including recently closed tabs/panes).
+    live_threads: std.atomic.Value(usize) = .init(0),
     on_cli_exit: ?ExitCallback = null,
     on_cli_exit_ctx: ?*anyopaque = null,
 
@@ -1716,6 +1741,14 @@ pub const PtyManager = struct {
         if (self.last_spawned_block_id.len > 0) self.allocator.free(self.last_spawned_block_id);
         if (self.config) |*cfg| cfg.deinit(self.allocator);
         self.mu.unlock(io);
+
+        // Wait for any detached reader/watcher threads from recently closed sessions
+        // (e.g. `tern.close` right before shutdown) to finish `release()` before returning
+        // so allocator teardown never races with a dying thread.
+        var thread_wait: usize = 0;
+        while (thread_wait < 500 and self.live_threads.load(.acquire) > 0) : (thread_wait += 1) {
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
     }
 
     fn stopGroupPanes(g: *PaneGroup) void {
@@ -1781,7 +1814,17 @@ pub const PtyManager = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         if (self.sessions.get(id)) |existing| return existing;
-        const sess = try PtySession.spawn(self.allocator, id, shell, cwd, cols, rows, cb, cb_ctx);
+        const sess = try PtySession.spawnEx(self.allocator, id, .{
+            .shell_path = shell,
+            .cwd = cwd,
+            .agent_kind = "shell",
+            .cols = cols,
+            .rows = rows,
+            .login_shell = false,
+            .on_output = cb,
+            .on_output_ctx = cb_ctx,
+            .owner_live_threads = &self.live_threads,
+        });
         errdefer sess.close();
         try self.sessions.put(self.allocator, sess.id, sess);
         return sess;
@@ -1861,6 +1904,7 @@ pub const PtyManager = struct {
             .on_exit = onThreadSessionExit,
             .on_exit_ctx = self,
             .pane_key = thread_id,
+            .owner_live_threads = &self.live_threads,
         });
         errdefer {
             sess.stop(true);
@@ -1929,6 +1973,7 @@ pub const PtyManager = struct {
             .on_exit_ctx = self,
             .pane_key = block_id,
             .pane_scope = "cli",
+            .owner_live_threads = &self.live_threads,
         });
         errdefer {
             sess.stop(true);
@@ -1993,19 +2038,25 @@ pub const PtyManager = struct {
 
     pub fn closeCliTab(self: *PtyManager, block_id: []const u8) bool {
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        for (self.cli_tabs.items, 0..) |tab, i| {
-            if (std.mem.eql(u8, tab.block_id, block_id)) {
-                const was_focused = tab.focused;
-                _ = self.cli_tabs.orderedRemove(i);
-                tab.deinit(self.allocator, false);
-                if (was_focused and self.cli_tabs.items.len > 0) {
-                    const next_idx = @min(i, self.cli_tabs.items.len - 1);
-                    self.cli_tabs.items[next_idx].focused = true;
+        var removed: ?*CliTab = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            for (self.cli_tabs.items, 0..) |tab, i| {
+                if (std.mem.eql(u8, tab.block_id, block_id)) {
+                    const was_focused = tab.focused;
+                    removed = self.cli_tabs.orderedRemove(i);
+                    if (was_focused and self.cli_tabs.items.len > 0) {
+                        const next_idx = @min(i, self.cli_tabs.items.len - 1);
+                        self.cli_tabs.items[next_idx].focused = true;
+                    }
+                    break;
                 }
-                return true;
             }
+        }
+        if (removed) |tab| {
+            tab.deinit(self.allocator, false);
+            return true;
         }
         return false;
     }
@@ -2045,6 +2096,7 @@ pub const PtyManager = struct {
                 .on_exit_ctx = self,
                 .pane_key = tab.block_id,
                 .pane_scope = "cli",
+                .owner_live_threads = &self.live_threads,
             });
             return true;
         }
@@ -2076,6 +2128,7 @@ pub const PtyManager = struct {
                 .on_exit_ctx = self,
                 .pane_key = tab.block_id,
                 .pane_scope = "cli",
+                .owner_live_threads = &self.live_threads,
             });
             return true;
         }
@@ -2230,6 +2283,7 @@ pub const PtyManager = struct {
                 .cli => "cli",
             },
             .pane_id = new_id,
+            .owner_live_threads = &self.live_threads,
         });
         g.addSplit(self.allocator, target_id, vertical, new_id, sess) catch |err| {
             sess.stop(true);
@@ -2778,6 +2832,10 @@ test "Issue #25: live PTY responds to fish-style DA1 query automatically" {
     });
     defer {
         sess.stop(true);
+        var wait_refs: usize = 0;
+        while (wait_refs < 200 and sess.ref_count.load(.acquire) > 1) : (wait_refs += 1) {
+            io.sleep(.fromMilliseconds(10), .awake) catch break;
+        }
         sess.release();
     }
     var tries: usize = 0;
@@ -2789,4 +2847,16 @@ test "Issue #25: live PTY responds to fish-style DA1 query automatically" {
     defer a.free(out);
     // "\x1b[?62;22c" in hex bytes = "1b 5b 3f 36 32 3b 32 32 63"
     try std.testing.expect(std.mem.indexOf(u8, out, "1b") != null and std.mem.indexOf(u8, out, "3f") != null and std.mem.indexOf(u8, out, "63") != null);
+}
+
+test "PtyManager.deinit waits for recently closed CLI tabs before returning" {
+    const a = std.testing.allocator;
+    var mgr: PtyManager = .{ .allocator = a };
+    defer mgr.deinit();
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        const bid = try mgr.spawnCliTabSized("", "", "shell", "", "", 80, 24);
+        defer a.free(bid);
+        try std.testing.expect(mgr.closeCliTab(bid));
+    }
 }
