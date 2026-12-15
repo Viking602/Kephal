@@ -18,6 +18,7 @@ pub const VirtualList = struct {
     const Motion = enum { idle, wheel, touch, momentum };
     const hide_delay = 0.55;
     const fade_duration = 0.22;
+    const touch_hold_duration = 0.12;
     const wheel_omega = 26.0;
     const wheel_kick = 0.45;
 
@@ -35,6 +36,7 @@ pub const VirtualList = struct {
     target_y: f64 = 0,
     velocity: f64 = 0,
     motion: Motion = .idle,
+    touch_hold: f64 = 0,
     fade_remaining: f64 = 0,
     grab_fraction: ?f64 = null,
 
@@ -227,6 +229,7 @@ pub const VirtualList = struct {
         self.target_y = y;
         self.velocity = 0;
         self.motion = .idle;
+        self.touch_hold = 0;
     }
 
     fn destination(self: *VirtualList, desired: f64, direction: f64) f64 {
@@ -287,6 +290,7 @@ pub const VirtualList = struct {
                 else
                     0;
                 self.motion = .touch;
+                self.touch_hold = touch_hold_duration;
             },
         }
     }
@@ -294,6 +298,7 @@ pub const VirtualList = struct {
     /// Request generated momentum when the host does not send native momentum
     /// samples. For native momentum, feed those deltas and end with false.
     pub fn endTrackpad(self: *VirtualList, synthesize_momentum: bool) void {
+        self.touch_hold = 0;
         if (self.motion != .touch) return;
         if (synthesize_momentum and @abs(self.velocity) >= 2) {
             self.motion = .momentum;
@@ -306,6 +311,14 @@ pub const VirtualList = struct {
 
     pub fn isScrolling(self: *const VirtualList) bool {
         return self.motion == .wheel or self.motion == .momentum;
+    }
+
+    pub fn isTrackpadActive(self: *const VirtualList) bool {
+        return self.motion == .touch and self.touch_hold > 0;
+    }
+
+    pub fn isActivelyScrolling(self: *const VirtualList) bool {
+        return self.isScrolling() or self.isTrackpadActive();
     }
 
     pub fn holdRemaining(self: *const VirtualList) f64 {
@@ -350,7 +363,14 @@ pub const VirtualList = struct {
                 if (self.scroll_y != requested or @abs(self.velocity) < 2) self.place(self.scroll_y);
                 self.showScrollbar();
             },
-            .touch, .idle => {},
+            .touch => {
+                self.touch_hold = @max(0, self.touch_hold - dt);
+                if (self.touch_hold == 0) {
+                    self.velocity = 0;
+                    self.motion = .idle;
+                }
+            },
+            .idle => {},
         }
         if (self.grab_fraction == null) {
             self.fade_remaining = @max(0, self.fade_remaining - dt);

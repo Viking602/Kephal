@@ -721,10 +721,16 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
     const h = header_h + 15 + body_h;
     if (!draw) return h;
     const card = rect(area.x, area.y, area.w, h);
-    if (card.intersect(c.layer.clip).isEmpty() and !selectionActive(c)) return h;
+    const card_visible = !card.intersect(c.layer.clip).isEmpty() or selectionActive(c);
     const radius: f32 = if (light_spring) 11 else 10;
     const q = c.pixels(card);
-    if (light_spring) try c.scene.shadow(.{ q[0], q[1] + 3 * c.scale, q[2], q[3] }, radius * c.scale, b.ui.theme.rgba(36, 42, 53, 0.04), 5 * c.scale, q, false);
+    if (light_spring) {
+        const shadow_box = rect(card.x - 16, card.y - 13, card.w + 32, card.h + 32);
+        if (!shadow_box.intersect(c.layer.clip).isEmpty()) {
+            try c.scene.shadow(.{ q[0], q[1] + 3 * c.scale, q[2], q[3] }, radius * c.scale, b.ui.theme.rgba(36, 42, 53, 0.04), 5 * c.scale, q, false);
+        }
+    }
+    if (!card_visible) return h;
     try c.border(card, radius, c.palette.code_bg, c.palette.code_border, 1);
     try c.scene.pushClip(c.pixels(card), radius * c.scale);
     defer c.scene.popClip() catch unreachable;

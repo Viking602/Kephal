@@ -174,6 +174,7 @@ pub const UiContext = struct {
     active: [2]bool = .{ false, false },
     scroll: [2]bool = .{ false, false },
     ambient: [2]bool = .{ false, false },
+    rate_demand: [2]core.motion.FrameRateRange = .{ .idle, .idle },
     next_wake_at: f64 = 0,
     pointer_tracks: std.ArrayList(bool) = .empty,
     keep_selections: std.ArrayList(bool) = .empty,
@@ -232,18 +233,41 @@ pub const UiContext = struct {
     pub fn refreshRate(c: *const UiContext) u32 {
         return @min(if (c.window) |w| @max(w.refreshRate(), 1) else 120, platform.max_frame_hz);
     }
+    pub fn animationRateRange(c: *const UiContext) core.motion.FrameRateRange {
+        if (!c.scheduler.window_visible) return .idle;
+        const max_hz = c.refreshRate();
+        const wb_ok = !c.scheduler.modal_occludes_workbench;
+        var range: core.motion.FrameRateRange = .idle;
+        if (wb_ok) range = range.merge(c.rate_demand[0]);
+        range = range.merge(c.rate_demand[1]);
+        if ((c.active[0] and wb_ok) or c.active[1] or c.scheduler.frameRequested()) {
+            range = range.merge(core.motion.FrameRateRange.interactive(max_hz));
+        }
+        if ((c.scroll[0] and wb_ok) or c.scroll[1]) {
+            const sc = @min(max_hz, platform.scroll_frame_hz);
+            range = range.merge(core.motion.FrameRateRange.init(@min(sc, 60), sc, sc));
+        }
+        if ((c.ambient[0] and wb_ok) or c.ambient[1]) {
+            range = range.merge(core.motion.FrameRateRange.ambient(platform.ambient_frame_hz, max_hz));
+        }
+        return range.clamp(max_hz);
+    }
     pub fn animationRate(c: *const UiContext) u32 {
-        if (!c.scheduler.window_visible) return 0;
-        if ((c.active[0] and !c.scheduler.modal_occludes_workbench) or c.active[1] or c.scheduler.frameRequested()) return c.refreshRate();
-        if ((c.scroll[0] and !c.scheduler.modal_occludes_workbench) or c.scroll[1]) return @min(c.refreshRate(), platform.scroll_frame_hz);
-        if ((c.ambient[0] and !c.scheduler.modal_occludes_workbench) or c.ambient[1]) return @min(c.refreshRate(), platform.ambient_frame_hz);
-        return 0;
+        return c.animationRateRange().preferred;
     }
     pub fn needsFrame(c: *const UiContext) bool {
         return c.requested or c.animationRate() != 0;
     }
+    pub fn requestFrameRate(c: *UiContext, range: core.motion.FrameRateRange) void {
+        const slot = &c.rate_demand[@backingInt(c.layer.motion_layer)];
+        slot.* = slot.merge(range);
+    }
     pub fn animate(c: *UiContext) void {
         c.active[@backingInt(c.layer.motion_layer)] = true;
+    }
+    /// Request continuous frames scaled dynamically to visual velocity (DIP/s) for ProMotion VRR.
+    pub fn animateVelocity(c: *UiContext, speed_dip_per_s: f64) void {
+        c.requestFrameRate(core.motion.FrameRateRange.forVelocity(speed_dip_per_s, c.refreshRate()));
     }
     /// Request continuous frames at the scroll inertia cadence (`scroll_frame_hz`, 120 Hz).
     pub fn animateScroll(c: *UiContext) void {
@@ -253,6 +277,11 @@ pub const UiContext = struct {
     /// so text streaming, shimmers, and spinners stay smooth with ~1% GPU usage.
     pub fn animateAmbient(c: *UiContext) void {
         c.ambient[@backingInt(c.layer.motion_layer)] = true;
+    }
+    /// Request continuous frames at a subtle 24 Hz cadence (evenly dividing 120 Hz ProMotion)
+    /// for tiny breathing dots, sidebar spinners, and gentle status shimmers.
+    pub fn animateSubtle(c: *UiContext) void {
+        c.requestFrameRate(core.motion.FrameRateRange.subtle(c.refreshRate()));
     }
     /// Schedule a single future wake without spinning at monitor refresh rate.
     pub fn scheduleWake(c: *UiContext, delay_sec: f64) void {
@@ -346,10 +375,15 @@ pub const UiContext = struct {
         s.setTarget(target);
         if (c.scheduler.reduce_motion or c.instant_transition) s.snap() else if (!c.paused()) _ = s.step(c.dt);
         if (s.active) {
-            if (ambient_only or (@abs(s.velocity) < 240 and @abs(s.target - s.value) < 24)) {
+            if (ambient_only) {
                 c.animateAmbient();
             } else {
-                c.animate();
+                // Normalized 0..1 springs (small epsilon) represent ~120 DIP visual travel;
+                // pixel springs carry DIP/s directly. Boost by remaining distance on frame 0
+                // so motion starts immediately at high cadence and ramps smoothly down to settle.
+                const unit_scale: f64 = if (s.epsilon <= 0.01) 120.0 else 1.0;
+                const speed = @max(@abs(s.velocity), @abs(s.target - s.value) * 6.0) * unit_scale;
+                c.animateVelocity(speed);
             }
         }
         return @floatCast(s.value);
@@ -424,7 +458,13 @@ pub const UiContext = struct {
         const elapsed = c.now - a.start;
         const total = a.trail_delay + a.trail_dur;
         if (elapsed < total and !c.paused()) {
-            c.animate();
+            const travel: f64 = std.math.hypot(@as(f64, a.to.x - a.from.x), @as(f64, a.to.y - a.from.y)) +
+                @abs(@as(f64, a.to.w - a.from.w)) + @abs(@as(f64, a.to.h - a.from.h));
+            const progress = std.math.clamp(elapsed / @max(0.05, total), 0.0, 1.0);
+            const curve_gain: f64 = if (progress < 0.45) 2.2 else if (progress < 0.75) 0.9 else 0.25;
+            const speed = travel / @max(0.05, total) * curve_gain;
+            const floor_speed: f64 = if (progress < 0.25) 450.0 else 0.0;
+            c.animateVelocity(@max(speed, floor_speed));
             return evalElasticRect(a, c.now, horizontal, max_squeeze).bounds;
         }
         a.from = a.to;
@@ -475,7 +515,15 @@ pub const UiContext = struct {
             return target;
         }
         if (c.now - a.start < a.trail_delay + a.trail_dur and !c.paused()) {
-            c.animate();
+            const el = c.now - a.start;
+            const tot = a.trail_delay + a.trail_dur;
+            const travel: f64 = std.math.hypot(@as(f64, a.to.x - a.from.x), @as(f64, a.to.y - a.from.y)) +
+                @abs(@as(f64, a.to.w - a.from.w)) + @abs(@as(f64, a.to.h - a.from.h));
+            const progress = std.math.clamp(el / @max(0.05, tot), 0.0, 1.0);
+            const curve_gain: f64 = if (progress < 0.45) 2.2 else if (progress < 0.75) 0.9 else 0.25;
+            const speed = travel / @max(0.05, tot) * curve_gain;
+            const floor_speed: f64 = if (progress < 0.25) 450.0 else 0.0;
+            c.animateVelocity(@max(speed, floor_speed));
             return evalElasticRect(a, c.now, horizontal, max_squeeze).bounds;
         }
         a.from = a.to;
@@ -794,6 +842,7 @@ pub const UiContext = struct {
         c.active = .{ false, false };
         c.scroll = .{ false, false };
         c.ambient = .{ false, false };
+        c.rate_demand = .{ .idle, .idle };
         c.next_wake_at = 0;
         c.completion_editor = null;
         c.has_modal = false;
@@ -1164,12 +1213,33 @@ test "keyed elasticPill stays locked during scroll and resize while gliding on s
     // Changing the logical key triggers the elastic glide.
     const next_seg = rect(100, 40, 86, 26);
     _ = try c.elasticPillFor(9, 2, next_seg, true, 0.15, false);
-    try std.testing.expect(c.animationRate() != 0);
+    try std.testing.expect(c.animationRate() >= 60);
     c.now += 0.06;
     const mid = try c.elasticPillFor(9, 2, next_seg, true, 0.15, false);
     try std.testing.expect(mid.x > resized.x and mid.x < next_seg.x);
+    // Settling tail ramps down below peak 120 Hz without dropping below smooth 60 Hz or 0 early.
+    c.rate_demand = .{ .idle, .idle };
+    c.now += 0.19;
+    _ = try c.elasticPillFor(9, 2, next_seg, true, 0.15, false);
+    try std.testing.expect(c.animationRate() >= 60 and c.animationRate() <= 80);
     c.now += 0.4;
+    c.rate_demand = .{ .idle, .idle };
     try std.testing.expectEqual(next_seg, try c.elasticPillFor(9, 2, next_seg, true, 0.15, false));
+    try std.testing.expectEqual(@as(u32, 0), c.animationRate());
+}
+
+test "UiContext ProMotion rate demands merge without throttling and respect subtle 24 Hz cadence" {
+    const c = try UiContext.init(std.testing.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(800, 600, 1, 1);
+    c.animateSubtle();
+    try std.testing.expectEqual(@as(u32, 24), c.animationRate());
+    // Fast velocity merges above subtle without losing subtle's floor or being capped at 24 Hz.
+    c.animateVelocity(1200);
+    try std.testing.expectEqual(@as(u32, 120), c.animationRate());
+    // Beginning the next frame clears per-frame rate demands back to 0 FPS.
+    try c.beginFrame(800, 600, 1, 1.016);
+    try std.testing.expectEqual(@as(u32, 0), c.animationRate());
 }
 
 test "releaseFrameArenas detaches selection and preserves queued input events without use-after-free" {

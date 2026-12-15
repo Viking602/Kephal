@@ -70,10 +70,38 @@ const Item = struct {
     region_slot: ?usize = null,
     uniform_blur: bool = false,
     sample_color: ?Vec4 = null,
+    sample_change: ?Box = null,
     overlay_start: ?usize = null,
 };
 const Stamp = struct { key: u64, area: Box, hollow: Box = std.mem.zeroes(Box) };
 const LensInput = struct { index: usize, key: u64 };
+const CachedEffect = struct {
+    slot: usize,
+    index: usize,
+    sample_key: u64,
+    pose_key: u64,
+    bk_sig: u64,
+    area: Box,
+};
+const EffectRecord = struct {
+    slot: usize,
+    index: usize,
+    sample_key: u64,
+    pose_key: u64,
+    bk_sig: u64,
+    area: Box,
+    bk: vk.VkBackdrop,
+    sample: Box,
+    sample_input_idx: ?usize,
+};
+const max_cached_effects = 16;
+
+fn findPrevEffect(prev: []const CachedEffect, slot: usize) ?CachedEffect {
+    for (prev) |pe| {
+        if (pe.slot == slot) return pe;
+    }
+    return null;
+}
 
 pub const ScrollBlit = struct {
     first: usize,
@@ -95,6 +123,8 @@ pub const Cache = struct {
     overlay_underlay: ?u64 = null,
     glass_count: usize = 0,
     lens_input: ?LensInput = null,
+    prev_effects: [max_cached_effects]CachedEffect = undefined,
+    prev_effect_count: usize = 0,
     scroll_blit_key: ?u64 = null,
     scroll_blit_rect: Box = std.mem.zeroes(Box),
     scroll_blit_y: i32 = 0,
@@ -412,6 +442,54 @@ pub const Scene = struct {
         }
     }
 
+    /// Translate all clips and items by an exact integer pixel offset without enabling
+    /// affine transforms on axis-aligned primitives, preserving fast_ui / fast_grad / fast_shadow.
+    fn translateInt(s: *Scene, dx: i32, dy: i32) void {
+        if (dx == 0 and dy == 0) return;
+        const tx = number(dx);
+        const ty = number(dy);
+        const full = Box.full(s.width, s.height);
+        for (s.clips.items) |*clip| {
+            clip.rect[0] += tx;
+            clip.rect[1] += ty;
+            clip.key = hash(hash(if (clip.parent == none) 0 else s.clips.items[clip.parent].key, clip.rect), clip.radius);
+            const parent_bounds = if (clip.parent == none) full else s.clips.items[clip.parent].bounds;
+            clip.bounds = parent_bounds.intersect(bounds(clip.rect, 0));
+        }
+        for (s.items.items) |*it| {
+            if (it.i.transform0[3] == 0) {
+                it.i.rect[0] += tx;
+                it.i.rect[1] += ty;
+                if (it.i.params[0] == 1) {
+                    // Shadow cutout rect.
+                    it.i.uv[0] += tx;
+                    it.i.uv[1] += ty;
+                } else if (it.classes == 4) {
+                    if (it.i.params[2] == 4 or it.i.params[2] == 5) {
+                        // Linear gradient endpoints (x0, y0, x1, y1).
+                        it.i.grad[0] += tx;
+                        it.i.grad[1] += ty;
+                        it.i.grad[2] += tx;
+                        it.i.grad[3] += ty;
+                    } else if (it.i.params[2] == 8 or it.i.params[2] == 6) {
+                        // Radial / conic gradient center (cx, cy).
+                        it.i.grad[0] += tx;
+                        it.i.grad[1] += ty;
+                    }
+                }
+            } else {
+                it.i.transform0[2] += tx;
+                it.i.transform1[2] += ty;
+            }
+            it.area = .{
+                .left = it.area.left + dx,
+                .top = it.area.top + dy,
+                .right = it.area.right + dx,
+                .bottom = it.area.bottom + dy,
+            };
+        }
+    }
+
     pub fn backdropGlass(s: *Scene, q: Rect, radius: f32, p: theme.Palette, scale: f32) !void {
         if (p.glass_level <= 0.005) return s.box(q, radius, theme.withAlpha(theme.settingsSheetBase(p), 1));
         if (scale <= 0) return error.InvalidScale;
@@ -596,9 +674,12 @@ pub const Scene = struct {
         var scroll_inputs: usize = 0;
         var scroll_effects: usize = 0;
         var effects: usize = 0;
+        var cur_effects: [max_cached_effects]EffectRecord = undefined;
+        var cur_effect_count: usize = 0;
         var sample_inputs: std.ArrayList(Box) = .empty;
         var samples_match = true;
         var lens_input: ?LensInput = null;
+        s.sample_change = null;
         const stamps = try a.alloc(Stamp, s.items.items.len);
         for (s.items.items, 0..) |*it, j| {
             if (s.scroll_base == j) {
@@ -618,6 +699,7 @@ pub const Scene = struct {
             }
             var k = s.key(r, it);
             if (it.effect == 1 or it.effect == 2) {
+                const raw_key = k;
                 const source_rect = sampleRect(it);
                 const bk = backdrop(source_rect, clip, it.blur);
                 const sample = Box{ .left = bk.down.origin[0], .top = bk.down.origin[1], .right = bk.down.limit[0] + 1, .bottom = bk.down.limit[1] + 1 };
@@ -639,13 +721,32 @@ pub const Scene = struct {
                 if (!anchored and !uniform and bk.has_blur != 0) lens_input = .{ .index = j, .key = k };
                 it.uniform_blur = uniform and it.effect == 2;
                 it.sample_color = if (uniform) uniform_color else null;
+                it.sample_change = null;
                 it.region_slot = effects;
                 it.sample_key = deps;
+                var sample_input_idx: ?usize = null;
                 if (!it.uniform_blur and (effects >= r.samples.items.len or r.samples.items[effects].key != deps)) {
                     samples_match = false;
                     // A partial frame contains last frame's foreground. Replay
                     // the padded footprint before reading a new nonuniform sample.
-                    if (!uniform) try sample_inputs.append(a, sample);
+                    if (!uniform) {
+                        sample_input_idx = sample_inputs.items.len;
+                        try sample_inputs.append(a, sample);
+                    }
+                }
+                if (cur_effect_count < max_cached_effects) {
+                    cur_effects[cur_effect_count] = .{
+                        .slot = effects,
+                        .index = j,
+                        .sample_key = deps,
+                        .pose_key = raw_key,
+                        .bk_sig = vk.backdropSig(&bk),
+                        .area = output,
+                        .bk = bk,
+                        .sample = sample,
+                        .sample_input_idx = sample_input_idx,
+                    };
+                    cur_effect_count += 1;
                 }
                 effects += 1;
                 // Separate the cached sample identity from the visible pose.
@@ -722,15 +823,18 @@ pub const Scene = struct {
                 var lens_damage: ?Box = null;
                 if (sample_inputs.items.len == 1 and scroll_inputs == 0 and r.samples.items[lens_slot].key == c.previous.items[old].key) {
                     const input = &sample_inputs.items[0];
+                    var lens_change: ?Box = null;
                     for (damage.items) |region| {
                         const hit = input.intersect(region);
-                        if (!hit.empty()) s.sample_change = if (s.sample_change) |change| combine(change, hit) else hit;
+                        if (!hit.empty()) lens_change = if (lens_change) |change| combine(change, hit) else hit;
                     }
-                    if (s.sample_change) |change| {
+                    if (lens_change) |change| {
                         const glass = &s.items.items[current + item_shift];
                         const bk = backdrop(glass.i.rect, s.clipBounds(glass.clip), glass.blur);
                         const changed = vk.SampleRegion.compute(&bk, change);
                         input.* = changed.input;
+                        glass.sample_change = change;
+                        s.sample_change = change;
                         // The lens itself didn't move. Its output can change
                         // only inside the blur footprint plus refraction and
                         // a bilinear texel at each edge.
@@ -748,7 +852,61 @@ pub const Scene = struct {
                     try addArea(a, &damage, area);
                     try changedAreas(a, &damage, c.previous.items[old + 1 ..], stamps[current + 1 ..]);
                 } else try changedAreas(a, &damage, c.previous.items[old..], stamps[current..]);
-            } else try changedAreas(a, &damage, c.previous.items, stamps);
+            } else {
+                // Generalize partial backdrop blur to all stationary glass/blur
+                // layers (including popovers over live header indicators and
+                // multiple glass surfaces) by aligning the previous and current
+                // item streams at each qualifying retained-sample slot.
+                var prev_cursor: usize = 0;
+                var cur_cursor: usize = 0;
+                for (cur_effects[0..cur_effect_count]) |e| {
+                    const si = e.sample_input_idx orelse continue;
+                    if (e.bk.has_blur == 0) continue;
+                    if (c.stale_prefix.items.len > 0 and e.index < split) continue;
+                    if (e.slot >= r.samples.items.len) continue;
+                    const slot_state = &r.samples.items[e.slot];
+                    if (slot_state.key == null or slot_state.is_uniform or slot_state.backdrop_sig != e.bk_sig) continue;
+                    const pe = findPrevEffect(c.prev_effects[0..c.prev_effect_count], e.slot) orelse continue;
+                    if (pe.index < prev_cursor or pe.index >= c.previous.items.len) continue;
+                    if (pe.bk_sig != e.bk_sig or slot_state.key.? != pe.sample_key) continue;
+
+                    try changedAreas(a, &damage, c.previous.items[prev_cursor..pe.index], stamps[cur_cursor..e.index]);
+                    var eff_change: ?Box = null;
+                    for (damage.items) |region| {
+                        const hit = e.sample.intersect(region);
+                        if (!hit.empty()) eff_change = if (eff_change) |acc| combine(acc, hit) else hit;
+                    }
+                    if (eff_change) |change| {
+                        const glass_idx = if (columns != null and e.index >= orig_scroll_base.?) e.index + item_shift else e.index;
+                        const glass = &s.items.items[glass_idx];
+                        const changed = vk.SampleRegion.compute(&e.bk, change);
+                        sample_inputs.items[si] = changed.input;
+                        glass.sample_change = change;
+                        s.sample_change = change;
+                        const stationary = pe.pose_key == e.pose_key and std.meta.eql(pe.area, e.area);
+                        if (stationary) {
+                            const d = e.bk.down.down;
+                            const pad = d + @as(i32, @intFromFloat(@ceil(@abs(glass.i.inner[1]))));
+                            const lens_damage = e.area.intersect(.{
+                                .left = e.bk.down.origin[0] + changed.output.left * d - pad,
+                                .top = e.bk.down.origin[1] + changed.output.top * d - pad,
+                                .right = e.bk.down.origin[0] + changed.output.right * d + pad,
+                                .bottom = e.bk.down.origin[1] + changed.output.bottom * d + pad,
+                            });
+                            if (!lens_damage.empty()) try addArea(a, &damage, lens_damage);
+                            prev_cursor = pe.index + 1;
+                            cur_cursor = e.index + 1;
+                        } else {
+                            prev_cursor = pe.index;
+                            cur_cursor = e.index;
+                        }
+                    } else {
+                        prev_cursor = pe.index;
+                        cur_cursor = e.index;
+                    }
+                }
+                try changedAreas(a, &damage, c.previous.items[prev_cursor..], stamps[cur_cursor..]);
+            }
             // Direct frames leave the offscreen surface behind. Replay its
             // exact outstanding rectangles before a fallback or readback.
             if (direct) {
@@ -827,6 +985,17 @@ pub const Scene = struct {
         c.overlay_underlay = overlay_underlay;
         c.glass_count = effects;
         c.lens_input = if (timeline_lens) lens_input else null;
+        c.prev_effect_count = cur_effect_count;
+        for (cur_effects[0..cur_effect_count], 0..) |e, ei| {
+            c.prev_effects[ei] = .{
+                .slot = e.slot,
+                .index = e.index,
+                .sample_key = e.sample_key,
+                .pose_key = e.pose_key,
+                .bk_sig = e.bk_sig,
+                .area = e.area,
+            };
+        }
         c.base = base;
         c.previous.clearRetainingCapacity();
         c.previous.appendSliceAssumeCapacity(stamps);
@@ -853,8 +1022,11 @@ pub const Scene = struct {
             c.scroll_blit_valid = false;
             return null;
         }
-        // Only enable GPU scroll-blit when the background behind `view` is a uniform
-        // opaque color (no wallpaper or gradient that stays fixed while rows translate).
+        // Check if the background behind `view` is a single uniform opaque color.
+        // When uniform, clear scroll_buf to that color and blit with BlendMode.none
+        // (zero destination readback). When non-uniform (theme gradients, glass glows,
+        // or wallpaper), render into a premultiplied transparent scroll_buf ({0,0,0,0})
+        // and composite with BlendMode.over so hardware scroll-copy works on all themes.
         var uniform_color = s.clear;
         var uniform = s.clear[3] >= 0.9999;
         for (s.items.items[0..blit_first]) |source| {
@@ -872,30 +1044,28 @@ pub const Scene = struct {
                 uniform = false;
             }
         }
-        if (!uniform) {
-            c.scroll_blit_valid = false;
-            return null;
-        }
         for (s.items.items[blit_first..blit_end]) |it| {
-            if (it.effect != 0 or it.overlay_start != null) {
+            if (it.effect != 0 or it.overlay_start != null or (!uniform and (it.flags & 6) != 0)) {
                 c.scroll_blit_valid = false;
                 return null;
             }
         }
+        const layer_clear: Vec4 = if (uniform) uniform_color else .{ 0, 0, 0, 0 };
+        const layer_key = hash(hash(sb.content_key, uniform), layer_clear);
         const bw: u32 = @intCast(view.right - view.left);
         const bh: u32 = @intCast(view.bottom - view.top);
-        const same_cache = c.scroll_blit_valid and c.last_renderer == r and r.hasScrollLayer() and c.scroll_blit_key == sb.content_key and std.meta.eql(c.scroll_blit_rect, view);
+        const same_cache = c.scroll_blit_valid and c.last_renderer == r and r.hasScrollLayer() and c.scroll_blit_key == layer_key and std.meta.eql(c.scroll_blit_rect, view);
         const dy_px: i32 = if (same_cache) c.scroll_blit_y - sb.scroll_y_px else 0;
         const full_seed = !same_cache or @abs(dy_px) >= bh;
 
         var ref: R.ScrollLayerRef = undefined;
         if (full_seed or dy_px != 0) {
-            var local = Scene.init(a, bw, bh, uniform_color);
+            var local = Scene.init(a, bw, bh, layer_clear);
             local.atlases = s.atlases;
             local.stops = s.stops;
             try local.clips.appendSlice(a, s.clips.items);
             try local.items.appendSlice(a, s.items.items[blit_first..blit_end]);
-            local.applyPoseAndOpacity(0, 0, -number(view.left), -number(view.top), 1, 1, 0, 0, 1);
+            local.translateInt(-view.left, -view.top);
             if (full_seed) {
                 const full_list = try local.compile(r, a, local.items.items, false, null);
                 ref = try r.updateScrollLayer(bw, bh, 0, &full_list, &.{}, true);
@@ -913,14 +1083,16 @@ pub const Scene = struct {
             ref = try r.updateScrollLayer(bw, bh, 0, null, &.{}, false);
         }
         c.scroll_blit_valid = true;
-        c.scroll_blit_key = sb.content_key;
+        c.scroll_blit_key = layer_key;
         c.scroll_blit_rect = view;
         c.scroll_blit_y = sb.scroll_y_px;
 
         var quad = Item{
             .i = std.mem.zeroes(vk.Instance),
             .classes = 64,
-            .flags = 4, // BlendMode.none: scroll_buf has opaque clear, skip destination blend readback
+            // Opaque uniform layer skips destination blend readback (BlendMode.none);
+            // transparent layer composites premultiplied rows over the stationary backdrop.
+            .flags = if (uniform) 4 else 0,
             .image = ref.handle,
             .revision = ref.revision,
             .area = view,
@@ -1261,7 +1433,7 @@ pub const Scene = struct {
                         if (it.sample_color) |solid| {
                             b.flags |= vk.uniform_sample;
                             b.shader_textures[2..4].* = @bitCast(solid);
-                        } else if (s.sample_change) |change| {
+                        } else if (it.sample_change) |change| {
                             b.flags |= vk.partial_sample;
                             b.shader_textures[2..4].* = @bitCast([4]i32{ change.left, change.top, change.right, change.bottom });
                         }
@@ -2388,5 +2560,119 @@ test "GPU scroll-blit translates preserved rows under live glass and matches who
         _ = try s.render(r, &c, false);
         if (frame > 0) try std.testing.expect(c.scroll_blit_valid);
         try expectWholePixels(&s, r, reference);
+    }
+}
+
+test "stationary glass overlay over a small live indicator uses partial blur and matches whole render" {
+    const a = std.testing.allocator;
+    const w = 960;
+    const h = 640;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const reference = try R.open(null, w, h, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    const pop_rect = Rect{ 500, 40, 420, 460 };
+    var partial_hits: usize = 0;
+    for (0..5) |frame| {
+        var s = Scene.init(a, w, h, .{ 0.94, 0.93, 0.90, 1 });
+        defer s.deinit();
+        // Rich workbench background + stationary composer glass + small animating top-right orb.
+        try s.gradient(.{ 0, 0, w, h }, 0, false, .{ 0, 0, w, h }, &.{
+            .{ .at = 0, .color = .{ 0.96, 0.95, 0.92, 1 } },
+            .{ .at = 1, .color = .{ 0.85, 0.88, 0.91, 1 } },
+        });
+        try s.box(.{ 24, 180 + number(frame % 2) * 2, 18, 18 }, 9, .{ 0.2, 0.6, 0.5, 1 }); // disjoint sidebar spinner
+        try s.box(.{ 860, 72, 24, 24 }, 12, .{ 0.15 + 0.12 * number(frame), 0.55, 0.72, 1 }); // live orb under popover
+        try s.backdropGlass(.{ 160, 520, 620, 96 }, 14, theme.palette(.spring_missive, false), 1);
+
+        // Append stationary menuGlass popover overlay directly over the live top-right orb.
+        var overlay = Scene.init(a, w, h, .{ 0, 0, 0, 0 });
+        defer overlay.deinit();
+        const glass = theme.regularGlass(theme.palette(.spring_missive, false), pop_rect[3], 1, .{ 0.95, 0.96, 0.98, 0.52 }, 0.65, @splat(0));
+        try overlay.menuGlass(pop_rect, 14, glass, 8);
+        try overlay.box(.{ pop_rect[0] + 20, pop_rect[1] + 24, 180, 16 }, 4, .{ 0.2, 0.24, 0.28, 0.85 });
+        try s.appendScene(&overlay);
+
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        _ = try s.renderCached(arena.allocator(), r, &c, false);
+        if (frame >= 2) {
+            try std.testing.expect(s.sample_change != null);
+            const sample_rect = Rect{ pop_rect[0], pop_rect[1] - 8, pop_rect[2], pop_rect[3] + 16 };
+            const bk = backdrop(sample_rect, Box.full(w, h), glass.blur);
+            const clipped = vk.SampleRegion.compute(&bk, s.sample_change);
+            if (clipped.output.pixels() < bk.width * bk.height / 2) partial_hits += 1;
+            var dmg_px: i64 = 0;
+            for (r.damage.items) |d| dmg_px += d.pixels();
+            // Partial backdrop blur avoids damaging the entire 420x460 (193,200 px) popover.
+            try std.testing.expect(dmg_px < 95_000);
+        }
+        try expectWholePixels(&s, r, reference);
+    }
+    try std.testing.expect(partial_hits >= 3);
+}
+
+test "transparent premultiplied scroll-blit works over radial gradient glass backdrops within 1 LSB" {
+    const a = std.testing.allocator;
+    const w = 480;
+    const h = 360;
+    const r = try R.open(null, w, h, 1);
+    defer r.close();
+    const reference = try R.open(null, w, h, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    const view_box = Box{ .left = 40, .top = 40, .right = 440, .bottom = 320 };
+    for (0..5) |frame| {
+        var s = Scene.init(a, w, h, .{ 0.95, 0.94, 0.91, 1 });
+        defer s.deinit();
+        // Non-uniform atmospheric linear + radial backdrop (same structure as Spring Missive / Nebula glass).
+        try s.gradient(.{ 0, 0, w, h }, 0, false, .{ 0, 0, w, h }, &.{
+            .{ .at = 0, .color = .{ 0.96, 0.94, 0.90, 1 } },
+            .{ .at = 1, .color = .{ 0.87, 0.90, 0.95, 1 } },
+        });
+        try s.gradient(.{ 0, 0, w, h }, 0, true, .{ 80, 40, 260, 0 }, &.{
+            .{ .at = 0, .color = .{ 0.32, 0.87, 0.78, 0.16 } },
+            .{ .at = 0.76, .color = .{ 0.32, 0.87, 0.78, 0 } },
+        });
+        const list_first = s.items.items.len;
+        s.scroll_base = list_first;
+        try s.pushClip(.{ 40, 40, 400, 280 }, 0);
+        const scroll_y: i32 = @intCast(frame * 18);
+        for (0..12) |row_i| {
+            const ry = 48 + @as(f32, @floatFromInt(row_i * 42)) - @as(f32, @floatFromInt(scroll_y));
+            if (ry + 34 < 40 or ry > 320) continue;
+            try s.border(.{ 52, ry, 376, 32 }, 8, .{ 1, 1, 1, 0.72 }, .{ 0.2, 0.25, 0.32, 0.25 }, @splat(1), false);
+            try s.box(.{ 64, ry + 10, 120, 12 }, 3, .{ 0.14, 0.18, 0.24, 0.9 });
+        }
+        try s.popClip();
+        const rows_end = s.items.items.len;
+        s.scroll_blit = .{
+            .first = list_first,
+            .end = rows_end,
+            .rect = view_box,
+            .scroll_y_px = scroll_y,
+            .content_key = 0x55aa1234,
+        };
+        try s.backdropGlass(.{ 70, 250, 340, 62 }, 14, theme.palette(.spring_missive, false), 1);
+        _ = try s.render(r, &c, false);
+        if (frame > 0) try std.testing.expect(c.scroll_blit_valid);
+
+        const actual = try a.alloc(u8, w * h * 4);
+        defer a.free(actual);
+        try r.readback(actual, w * 4);
+        try reference.begin();
+        try s.renderWhole(reference, false);
+        const expected = try a.alloc(u8, w * h * 4);
+        defer a.free(expected);
+        try reference.readback(expected, w * 4);
+        var max_diff: u8 = 0;
+        for (actual, expected) |av, ev| {
+            const d: u8 = if (av > ev) av - ev else ev - av;
+            if (d > max_diff) max_diff = d;
+        }
+        try std.testing.expect(max_diff <= 1);
     }
 }

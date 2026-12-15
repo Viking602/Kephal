@@ -172,6 +172,7 @@ const AgentSummary = struct {
 const TurnFold = struct {
     tween: b.core.motion.Tween,
     open: bool,
+    interactive: bool = false,
     reasoning_limit: ?f32 = null,
 };
 const Segment = struct {
@@ -551,6 +552,8 @@ pub const State = struct {
     // Same-frame correction for rows after a newly wrapped or expanded entry.
     paint_offset: f32 = 0,
     painted_scroll_y: ?f64 = null,
+    live_row_painted: bool = false,
+    suppress_row_hover: bool = false,
     measurements: std.ArrayList(SizeChange) = .empty,
     // Chat transition animations (thread-switch reveal, incoming arrival fade, disclosure height cache).
     reveal_on_load: bool = false,
@@ -960,8 +963,9 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     };
     const copied = try render.copyFeedback(c, &f.s.timeline.markdown, copy_id, copy.clicked);
     const action_focused = (if (branch) |h| h.focused else false) or (if (edit) |h| h.focused else false);
-    const show = copied or (c.layout.focus_trap == null and hover_zone.contains(c.pointer)) or (c.focus_visible and (copy.focused or action_focused));
+    const show = copied or (!f.s.timeline.suppress_row_hover and c.layout.focus_trap == null and hover_zone.contains(c.pointer)) or (c.focus_visible and (copy.focused or action_focused));
     const op = try c.tween(b.keyId(copy_id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
+    if ((show and op < 0.999) or (!show and op > 0.001)) f.s.timeline.live_row_painted = true;
     if (op > 0.01) {
         if (copy.hovered or copy.focused) {
             try c.box(copy_r, 6, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * op));
@@ -2063,8 +2067,11 @@ fn beginFold(f: *b.Frame, key: u64, open: bool, source: enum { automatic, header
             if (wrap.key == key) limit = wrap.visible(c.scale);
         }
     }
-    try s.turn_folds.put(f.s.allocator, key, .{ .tween = tw, .open = open, .reasoning_limit = limit });
-    if (tw.active and !c.paused()) c.animate();
+    const interactive = source == .header;
+    try s.turn_folds.put(f.s.allocator, key, .{ .tween = tw, .open = open, .interactive = interactive, .reasoning_limit = limit });
+    if (tw.active and !c.paused()) {
+        if (interactive) c.animate() else c.animateAmbient();
+    }
 }
 
 fn stepTurnFolds(f: *b.Frame) void {
@@ -2085,7 +2092,9 @@ fn stepTurnFolds(f: *b.Frame) void {
             _ = tf.tween.step(c.dt);
         }
         if (tf.tween.active) {
-            if (!c.paused()) c.animate();
+            if (!c.paused()) {
+                if (tf.interactive) c.animate() else c.animateAmbient();
+            }
         } else if (!tf.open and done_count < done_closed.len) {
             done_closed[done_count] = entry.key_ptr.*;
             done_count += 1;
@@ -2129,7 +2138,7 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     if (g.live and age >= 0 and age < 0.22 and !c.instant_transition and !c.paused() and b.isAnimatingRun(f, f.run)) {
         const u: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, age / 0.22));
         c.scene.applyPoseAndOpacity(first, clip, 0, 6 * (1 - u) * c.scale, 1, 1, 0, 0, u);
-        if (!c.paused()) c.animate();
+        if (!c.paused()) c.animateAmbient();
     }
     return head.h;
 }
@@ -2366,7 +2375,7 @@ const ToolMotion = struct {
             self.from = self.to;
             return 1;
         }
-        c.animate();
+        c.animateAmbient();
         return @floatCast(t * t * (3 - 2 * t));
     }
 };
@@ -2541,7 +2550,7 @@ fn steps(f: *b.Frame, g: Segment, r: b.R, interactive: bool) !f32 {
             y += tile.h * progress;
             continue;
         }
-        if (progress < 1) c.animate();
+        if (progress < 1) c.animateAmbient();
         if (progress <= 0) continue;
         const reveal = try ToolReveal.begin(c, rect(r.x, y, r.w, tile.h), progress);
         defer reveal.end(c);
@@ -2677,8 +2686,9 @@ fn agentProse(f: *b.Frame, key: u64, r: b.R, text: []const u8, live: bool, final
     const copy = try c.control(id, area, true);
     if (copy.clicked) try f.emit(.{ .copy_text = text });
     const copied = try render.copyFeedback(c, &s.markdown, id, copy.clicked);
-    const show = copied or rect(r.x, r.y, r.w, height + 26).contains(c.pointer) or (c.focus_visible and copy.focused);
+    const show = copied or (!s.suppress_row_hover and rect(r.x, r.y, r.w, height + 26).contains(c.pointer)) or (c.focus_visible and copy.focused);
     const opacity = try c.tween(b.keyId(id, "fade"), if (show) 1 else 0, 0.14, .easeOut);
+    if ((show and opacity < 0.999) or (!show and opacity > 0.001)) s.live_row_painted = true;
     if (opacity > 0.01) try paintMessageAction(f, copy, area, if (copied) w.IconId.check else w.IconId.copy, f.s.tr("Copy", "复制"), opacity);
     return height + 26;
 }
@@ -2726,7 +2736,7 @@ fn agentSteps(f: *b.Frame, key: u64, r: b.R, data: agents.SubagentData) !f32 {
         if (continuing and running and ordinal >= previous and motion.seen == 0 and motionAllowed(f) and !c.scheduler.reduce_motion)
             motion.arrival = c.now;
         const progress = if (motion.arrival) |at| (ToolArrival{ .group = key, .at = at }).progress(c.now) else 1;
-        if (progress < 1) c.animate() else motion.arrival = null;
+        if (progress < 1) c.animateAmbient() else motion.arrival = null;
         const hit: w.Interaction = if (visible and progress >= 1) try c.control(id, row_r, true) else .{};
         {
             const reveal = try ToolReveal.begin(c, row_r, progress);
@@ -4491,6 +4501,9 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     var h: f32 = 0;
     if (i < total) {
         const segment = s.segments.items[i];
+        if (segment.live or segment.activity_footer or s.markdown.streaming_key == segment.key) {
+            s.live_row_painted = true;
+        }
         const e = if (segment.start < entries.len) entries[segment.start] else b.p.Entry{};
         const key = segment.key;
         arrival_key = key;
@@ -4607,8 +4620,9 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 if (footer_h > 0) h += @max(footer_h, 24) else if (!assistant or !betweenSteps(s, segment)) h += 6;
                 const hover_bounds = rect(r.x, r.y, r.w, h + 24);
                 const branch_focused = if (branch) |bh| bh.focused else false;
-                const show_copy = copied or (c.layout.focus_trap == null and hover_bounds.contains(c.pointer)) or (c.focus_visible and (copy.focused or branch_focused));
+                const show_copy = copied or (!s.suppress_row_hover and c.layout.focus_trap == null and hover_bounds.contains(c.pointer)) or (c.focus_visible and (copy.focused or branch_focused));
                 const copy_op = try c.tween(b.keyId(copy_id, "fade"), if (show_copy) 1 else 0, 0.14, .easeOut);
+                if ((show_copy and copy_op < 0.999) or (!show_copy and copy_op > 0.001)) s.live_row_painted = true;
                 if (copy_op > 0.01) {
                     if (copy.hovered or copy.focused) {
                         try c.box(copy_rect, 6, b.ui.theme.withAlpha(p.surface_hover, p.surface_hover[3] * copy_op));
@@ -4640,6 +4654,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         const fr = failed_run.?;
         h = try paintRecoveryBar(f, b.keyId(b.id("chat.recovery"), fr.ID), r, fr.ID, fr.State, fr.Detail);
     } else if (s.show_now and i < now_end) {
+        s.live_row_painted = true;
         h = try unfoldStatus(f, r, null);
     } else if (i < queue_end) {
         const q_idx = i - now_end;
@@ -5843,25 +5858,48 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         const dock = f.s.compose.dock_rect;
         const paint_below = if (dock.isEmpty()) 0 else @max(0, @min(pane.bottom(), dock.bottom()) - r.bottom());
         s.history_moving = false;
+        s.live_row_painted = false;
         if (s.history_arrivals.count() != 0 and !motionAllowed(f)) s.history_arrivals.clearRetainingCapacity();
         var rows_end: usize = list_first_item;
         var paint_rect: b.R = r;
         try handleQueueDrag(f);
         s.queue_drag.slot_rects = @splat(.{});
         s.queue_drag.slot_count = 0;
-        try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{
-            .paint_below = paint_below,
-            .out_rows_end = &rows_end,
-            .out_paint_rect = &paint_rect,
-        });
+        var incoming_scroll = false;
+        for (c.events.items) |ev| {
+            if (ev.target == b.id("chat.list") and ev.input == .scroll) {
+                incoming_scroll = true;
+                break;
+            }
+        }
+        // Suppress row hover highlights & hover-reveal action buttons while actively scrolling
+        // (matching native macOS scroll views) so buttons do not strobe at 120 Hz or invalidate scroll-blit.
+        const suppress_row_hover = c.pressed == null and !c.selection.state.dragging and (s.list.isActivelyScrolling() or incoming_scroll or s.navigator.scroll != null);
+        s.suppress_row_hover = suppress_row_hover;
+        defer s.suppress_row_hover = false;
+        const saved_hovered = c.hovered;
+        if (suppress_row_hover) c.hovered = null;
+        const regions_before = c.layout.regions.items.len;
+        {
+            defer if (suppress_row_hover) {
+                c.hovered = saved_hovered;
+            };
+            try w.virtualListViewWithOptions(c, b.id("chat.list"), r, &s.list, tail + 1, row, .{
+                .paint_below = paint_below,
+                .paint_overscan = 26,
+                .out_rows_end = &rows_end,
+                .out_paint_rect = &paint_rect,
+            });
+        }
         try paintQueueDragOverlay(f, r);
-        // The scroll offset includes wheel inertia, navigation and follow-tail
+        // The scroll offset includes wheel inertia, trackpad momentum, navigation and follow-tail
         // corrections. Keep all rows and the lens that reads them in paint order.
         // Without glass there is no later lens boundary to return to at rest.
         const scroll_changed = s.painted_scroll_y != null and s.painted_scroll_y.? != s.list.scroll_y;
-        if (s.history_moving or p.glass_level <= 0.005 or scroll_changed)
+        const actively_scrolling = s.list.isActivelyScrolling() or s.navigator.scroll != null;
+        if (s.history_moving or p.glass_level <= 0.005 or scroll_changed or actively_scrolling)
             c.scene.scroll_base = list_first_item;
-        if ((scroll_changed or s.list.isScrolling()) and
+        if ((scroll_changed or actively_scrolling) and
             c.scene.scroll_base == list_first_item and
             rows_end > list_first_item and
             !c.scroll_edge_fade and
@@ -5876,9 +5914,8 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
             s.reply_wrap == null and
             s.reply_intro == null and
             s.launch == null and
-            s.navigator.scroll == null and
             s.measurements.items.len == 0 and
-            f.run == null)
+            !s.live_row_painted)
         {
             const q = c.pixels(paint_rect);
             const sb_box = b.ui.scene.Box{
@@ -5888,6 +5925,19 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 .bottom = @intFromFloat(@floor(q[1] + q[3])),
             };
             if (!sb_box.empty()) {
+                // Only hash hover/press/focus IDs that belong to a painted chat-row control,
+                // so hovering chrome/sidebar/composer never invalidates the scroll layer cache.
+                const eff_hovered: ?u64 = if (suppress_row_hover) null else c.hovered;
+                var row_hovered: u64 = 0;
+                var row_pressed: u64 = 0;
+                var row_focused: u64 = 0;
+                const list_id = b.id("chat.list");
+                for (c.layout.regions.items[regions_before..]) |reg| {
+                    if (reg.id == list_id) continue;
+                    if (eff_hovered != null and reg.id == eff_hovered.?) row_hovered = reg.id;
+                    if (c.pressed != null and reg.id == c.pressed.?) row_pressed = reg.id;
+                    if (c.layout.focused != null and reg.id == c.layout.focused.?) row_focused = reg.id;
+                }
                 var h = std.hash.Wyhash.init(0x5c2011b1);
                 h.update(std.mem.asBytes(&s.thread));
                 h.update(std.mem.asBytes(&s.revision));
@@ -5899,9 +5949,9 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
                 h.update(std.mem.asBytes(&c.scale));
                 h.update(std.mem.asBytes(&p.dark));
                 h.update(std.mem.asBytes(&p.preset));
-                h.update(std.mem.asBytes(&c.hovered));
-                h.update(std.mem.asBytes(&c.pressed));
-                h.update(std.mem.asBytes(&c.layout.focused));
+                h.update(std.mem.asBytes(&row_hovered));
+                h.update(std.mem.asBytes(&row_pressed));
+                h.update(std.mem.asBytes(&row_focused));
                 const sel_active = c.selection.state.dragging or c.selection.state.hasSelection();
                 h.update(std.mem.asBytes(&sel_active));
                 const exp_n = s.expanded.count() +% s.inspected.count() *% 31 +% s.plan_expanded.count() *% 131 +% s.changes_expanded.count() *% 257;

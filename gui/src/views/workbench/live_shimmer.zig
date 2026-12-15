@@ -64,7 +64,7 @@ pub fn paintShimmerLabelKeyed(f: *b.Frame, key: u64, r: b.R, text: []const u8, p
     const amount: f32 = @floatCast(tw.value);
 
     if (amount <= 0.002) {
-        if (tw.active and !c.paused()) c.animateAmbient();
+        if (tw.active and !c.paused()) c.animateSubtle();
         return b.composer.drawTnumLabel(c, r, text, px, weight, false, base_ink);
     }
 
@@ -77,7 +77,7 @@ pub fn paintShimmerLabelKeyed(f: *b.Frame, key: u64, r: b.R, text: []const u8, p
     if (first == last) return;
     const phase = shimmerPhaseAt(c.workbench_time);
     const center = shimmerCenter(phase);
-    if (!c.paused()) c.animateAmbient();
+    if (!c.paused()) c.animateSubtle();
     var stops: [17]f32 = undefined;
     for (&stops, 0..) |*stop, i| stop.* = shimmerAlpha(b.num(i) / 16, center, amount);
     if (std.mem.allEqual(f32, &stops, stops[0])) {
@@ -147,7 +147,7 @@ pub fn paintGlyph(c: *b.C, glyph: b.w.IconId, r: b.R, ink: b.w.Color) !void {
 pub fn breathInk(f: *b.Frame, active: bool) b.w.Color {
     const c = f.c;
     if (!active or c.paused() or c.instant_transition) return c.palette.run_accent;
-    if (!c.paused()) c.animateAmbient();
+    if (!c.paused()) c.animateSubtle();
     const opacity = 0.62 + 0.38 * (0.5 + 0.5 * @cos(2 * std.math.pi * shimmerPhaseAt(c.workbench_time)));
     return theme.withAlpha(c.palette.run_accent, opacity);
 }
@@ -163,7 +163,7 @@ pub fn paintActivity(f: *b.Frame, slot: b.R, size: f32, glyph: b.w.IconId, live:
     if (glyph == .loader and moving and c.scene.items.items.len > first) {
         const angle: f32 = @floatCast(@mod(c.workbench_time, 1.1) * (2 * std.math.pi / 1.1));
         rotateLast(c, r, angle);
-        if (!c.paused()) c.animateAmbient();
+        if (!c.paused()) c.animateSubtle();
     }
 }
 
@@ -203,7 +203,7 @@ pub fn paintPulseDot(f: *b.Frame, center_x: f32, center_y: f32, radius: f32, col
     defer c.scene.popClip() catch unreachable;
     var core = color;
     if (active and !c.instant_transition and !c.paused()) {
-        if (!c.paused()) c.animateAmbient();
+        if (!c.paused()) c.animateSubtle();
         const phase = shimmerPhaseAt(c.workbench_time);
         const breath = 0.5 + 0.5 * @cos(2 * std.math.pi * phase);
         const outer = radius * (1 + 1.3 * phase);
@@ -225,7 +225,7 @@ pub fn paintSpinningLoader(f: *b.Frame, r: b.R, color: b.w.Color, active: bool) 
     const y = r.y + r.h / 2;
     if (!active or c.paused() or c.instant_transition)
         return c.icon(.loader, b.rect(x - size / 2, y - size / 2, size, size), color);
-    if (!c.paused()) c.animateAmbient();
+    if (!c.paused()) c.animateSubtle();
     const turn: f32 = @floatCast(@mod(c.workbench_time, 1.1) / 1.1);
     for (0..12) |i| {
         const tail = b.num(i) / 12;

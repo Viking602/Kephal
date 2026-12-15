@@ -1869,6 +1869,9 @@ pub const Window = struct {
     pub fn takeAppearanceChanged(_: *Window) bool {
         return false;
     }
+    pub fn hasSurfaceInvalidated(_: *const Window) bool {
+        return false;
+    }
     pub fn takeSurfaceInvalidated(_: *Window) bool {
         return false;
     }
@@ -1973,6 +1976,14 @@ pub const Window = struct {
 
     pub fn wait(self: *Window, animate: bool) bool {
         return self.waitRate(animate, 0);
+    }
+
+    pub fn waitRange(self: *Window, range: ui.FrameRateRange) bool {
+        return self.waitRate(!range.isIdle(), range.preferred);
+    }
+
+    pub fn lowPowerMode(_: *const Window) bool {
+        return false;
     }
 
     pub fn waitRate(self: *Window, animate: bool, max_hz: u32) bool {

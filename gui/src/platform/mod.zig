@@ -95,6 +95,7 @@ const impl = switch (builtin.os.tag) {
 /// takeTimerFired consumes a widget wake. waitRate returns true when a frame is
 /// due. Idle waits have no frame deadline. A zero active rate selects native Hz.
 pub const Window = impl.Window;
+pub const FrameRateRange = @import("core").motion.FrameRateRange;
 
 /// The focused, writable editor and its caret in window pixels. No document
 /// text crosses this boundary, including for password or terminal input.
@@ -118,7 +119,9 @@ pub const max_frame_hz: u32 = 240;
 /// Ceiling for wheel / trackpad scroll inertia (120 Hz keeps motion silky while halving DWM overhead).
 pub const scroll_frame_hz: u32 = 120;
 /// Ceiling for continuous ambient / streaming animations (stream pacer, shimmer, spinners).
-pub const ambient_frame_hz: u32 = 45;
+/// 30 Hz on macOS evenly divides both 60 Hz and 120 Hz ProMotion displays without
+/// frame-pacing judder while cutting continuous Apple Silicon GPU/CPU wakeups by 33%.
+pub const ambient_frame_hz: u32 = if (builtin.os.tag == .macos) 30 else 45;
 
 pub fn framePeriod(frequency: i64, refresh_hz: u32, max_hz: u32) i64 {
     const native = @max(1, refresh_hz);

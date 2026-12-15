@@ -249,7 +249,7 @@ pub fn paint(f: *b.Frame, r: b.R, radius: f32, state: *MarqueeState, focused: bo
             state.focus_start = null;
             return steady(c, r, radius, focus_t);
         }
-        c.animate();
+        c.animateAmbient();
         const eased_lap = 0.60 * smooth(st) + 0.40 * st;
         const phase = start_phase + eased_lap;
         const env: f32 = if (st < 0.08)

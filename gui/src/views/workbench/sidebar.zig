@@ -363,7 +363,7 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
     try c.border(rect(cx - radius, cy - radius, d, d), radius, .{ 0, 0, 0, 0 }, b.ui.theme.withAlpha(arc_col, track_alpha), stroke * 0.92);
     const paused = c.scheduler.isPaused(.workbench);
     if (!paused) {
-        c.animateAmbient();
+        c.animateSubtle();
         if (c.scene.moving_column == null) c.scene.moving_column = .{
             .first = c.scene.items.items.len,
             .right = @intFromFloat(@ceil(c.layer.clip.right() * c.scale)),

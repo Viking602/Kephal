@@ -117,6 +117,11 @@ pub const VkBackend = struct {
     /// are omitted to avoid the Apple Silicon AGX CDM context.
     submit_ns: [2]u64 = .{ 0, 0 },
     complete_ns: [2]u64 = .{ 0, 0 },
+    /// Retained CAMetalLayer handle on macOS owned WSI so VkSurfaceKHR can be
+    /// cleanly recreated after display hot-unplug / VK_ERROR_SURFACE_LOST_KHR.
+    metal_layer: ?*anyopaque = null,
+    consecutive_busy: u32 = 0,
+    surface_lost: bool = false,
 
     pub fn open(surface: ?zui.Surface, width: u32, height: u32, scale: f32) !VkBackend {
         if (width == 0 or height == 0) return error.InvalidExtent;
@@ -159,6 +164,7 @@ pub const VkBackend = struct {
                 .owned_wsi = true,
                 .no_cdm = no_cdm,
                 .host_copy = has_hic,
+                .metal_layer = surface.?.window,
             };
         }
         const canvas = if (surface) |s| try zui.Canvas.open(alloc, s, .{ .width = width, .height = height, .scale = scale }) else null;
@@ -236,7 +242,48 @@ pub const VkBackend = struct {
         return true;
     }
 
+    pub fn markSurfaceLost(b: *VkBackend) void {
+        b.target.stale = true;
+        if (b.owned_wsi) b.surface_lost = true;
+    }
+
+    pub fn cancelEmptyRecording(b: *VkBackend) void {
+        const t = b.target;
+        if (!t.recording) return;
+        if (b.owned_wsi) {
+            const slot = &t.slots[t.slot];
+            _ = b.device.d.vkResetCommandPool(b.device.handle, slot.pool, 0);
+            t.recording = false;
+            return;
+        }
+        t.send() catch {};
+    }
+
+    pub fn settleBounded(b: *VkBackend, timeout_ns: u64) bool {
+        const t = b.target;
+        if (!b.owned_wsi) {
+            for (&t.slots) |*s| {
+                if (!s.pending) continue;
+                const res = b.device.d.vkWaitForFences(b.device.handle, 1, &s.fence, 1, timeout_ns);
+                if (res != vk.VK_SUCCESS) return false;
+            }
+            t.settle();
+            return true;
+        }
+        if (t.recording) b.send() catch {};
+        var all_idle = true;
+        for (0..t.slots.len) |idx| {
+            const idle = b.pollSlotIdle(idx, timeout_ns) catch false;
+            if (!idle) all_idle = false;
+        }
+        return all_idle;
+    }
+
     pub fn settle(b: *VkBackend) void {
+        if (b.has_window) {
+            _ = b.settleBounded(interactive_fence_timeout_ns);
+            return;
+        }
         const t = b.target;
         if (!b.owned_wsi) {
             t.settle();
@@ -291,17 +338,56 @@ pub const VkBackend = struct {
 
     pub const Acquired = enum { busy, ready, rebuilt };
 
+    fn recreateOwnedSurface(b: *VkBackend) !void {
+        if (comptime builtin.os.tag != .macos) return;
+        const layer = b.metal_layer orelse return;
+        const t = b.target;
+        const d = b.device;
+        // Both slots are idle when called from rebuildOwnedSwapchain (after commands()).
+        // Release all retired swapchains before destroying VkSurfaceKHR per Vulkan spec.
+        for (0..t.slots.len) |idx| releaseSlotRetired(t, idx);
+        b.destroySwapchain();
+        if (t.surface != null) {
+            d.i.vkDestroySurfaceKHR(d.instance, t.surface, null);
+            t.surface = null;
+        }
+        const sci = vk.VkMetalSurfaceCreateInfoEXT{
+            .sType = vk.VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
+            .pLayer = layer,
+        };
+        try check(d.s.vkCreateMetalSurfaceEXT(d.instance, &sci, null, &t.surface));
+        b.surface_lost = false;
+        b.consecutive_busy = 0;
+        t.stale = true;
+    }
+
     fn rebuildOwnedSwapchain(b: *VkBackend) !bool {
         const t = b.target;
         const d = b.device;
+        if (comptime builtin.os.tag == .macos) {
+            if (b.surface_lost and b.metal_layer != null) try b.recreateOwnedSurface();
+        }
         var caps: vk.VkSurfaceCapabilitiesKHR = undefined;
-        try check(d.i.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d.physical, t.surface, &caps));
+        var cap_res = d.i.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d.physical, t.surface, &caps);
+        if (comptime builtin.os.tag == .macos) {
+            if (cap_res == vk.VK_ERROR_SURFACE_LOST_KHR and b.metal_layer != null) {
+                try b.recreateOwnedSurface();
+                cap_res = d.i.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d.physical, t.surface, &caps);
+            }
+        }
+        try check(cap_res);
         const fixed = caps.currentExtent.width != std.math.maxInt(u32);
         const extent: vk.VkExtent2D = if (fixed) caps.currentExtent else .{
             .width = std.math.clamp(t.width, caps.minImageExtent.width, caps.maxImageExtent.width),
             .height = std.math.clamp(t.height, caps.minImageExtent.height, caps.maxImageExtent.height),
         };
         if (extent.width == 0 or extent.height == 0) return false;
+        // After repeated busy acquires (e.g. display hot-unplug), destroy the old
+        // swapchain outright so MoltenVK drops any stale CAMetalDrawable state.
+        if (t.swapchain != null and b.consecutive_busy >= 2) {
+            for (0..t.slots.len) |idx| releaseSlotRetired(t, idx);
+            b.destroySwapchain();
+        }
         var wanted = @max(t.images, caps.minImageCount);
         if (caps.maxImageCount != 0) wanted = @min(wanted, caps.maxImageCount);
         const opaque_alpha = vk.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -316,8 +402,8 @@ pub const VkBackend = struct {
             vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
         else
             vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        const old = t.swapchain;
-        const info = vk.VkSwapchainCreateInfoKHR{
+        var old = t.swapchain;
+        var info = vk.VkSwapchainCreateInfoKHR{
             .sType = vk.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             .surface = t.surface,
             .minImageCount = wanted,
@@ -336,7 +422,17 @@ pub const VkBackend = struct {
         const slot = &t.slots[t.slot];
         try slot.retired.ensureUnusedCapacity(alloc, t.frames.len + t.finished.len + 1);
         var swapchain: vk.VkSwapchainKHR = null;
-        try check(d.d.vkCreateSwapchainKHR(d.handle, &info, null, &swapchain));
+        var create_res = d.d.vkCreateSwapchainKHR(d.handle, &info, null, &swapchain);
+        if (comptime builtin.os.tag == .macos) {
+            if ((create_res == vk.VK_ERROR_SURFACE_LOST_KHR or create_res == vk.VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) and b.metal_layer != null) {
+                try b.recreateOwnedSurface();
+                old = null;
+                info.surface = t.surface;
+                info.oldSwapchain = null;
+                create_res = d.d.vkCreateSwapchainKHR(d.handle, &info, null, &swapchain);
+            }
+        }
+        try check(create_res);
         for (t.frames) |*im| {
             if (im.view != null) {
                 slot.retired.appendAssumeCapacity(.{ .image = .{ .view = im.view } });
@@ -390,14 +486,25 @@ pub const VkBackend = struct {
                 const result = b.device.d.vkAcquireNextImageKHR(b.device.handle, t.swapchain, 0, semaphore, null, &index);
                 switch (result) {
                     vk.VK_SUCCESS, vk.VK_SUBOPTIMAL_KHR => {
+                        b.consecutive_busy = 0;
+                        b.surface_lost = false;
                         t.stale = result == vk.VK_SUBOPTIMAL_KHR;
                         t.current = index;
                         t.await_image = semaphore;
                         t.frames[index].layout = vk.VK_IMAGE_LAYOUT_UNDEFINED;
                         return if (rebuilt) .rebuilt else .ready;
                     },
-                    vk.VK_NOT_READY, vk.VK_TIMEOUT => return .busy,
-                    vk.VK_ERROR_OUT_OF_DATE_KHR, vk.VK_ERROR_SURFACE_LOST_KHR => t.stale = true,
+                    vk.VK_NOT_READY, vk.VK_TIMEOUT => {
+                        b.consecutive_busy +|= 1;
+                        if (b.consecutive_busy >= 2) t.stale = true;
+                        if (b.consecutive_busy >= 4) b.surface_lost = true;
+                        return .busy;
+                    },
+                    vk.VK_ERROR_OUT_OF_DATE_KHR => t.stale = true,
+                    vk.VK_ERROR_SURFACE_LOST_KHR => {
+                        t.stale = true;
+                        b.surface_lost = true;
+                    },
                     else => return error.AcquireFailed,
                 }
             }
@@ -494,7 +601,12 @@ pub const VkBackend = struct {
             .pImageIndices = &index,
         };
         const result = b.device.d.vkQueuePresentKHR(b.device.queue, &info);
-        if (result == vk.VK_ERROR_OUT_OF_DATE_KHR or result == vk.VK_SUBOPTIMAL_KHR or result == vk.VK_ERROR_SURFACE_LOST_KHR) t.stale = true else try check(result);
+        if (result == vk.VK_ERROR_SURFACE_LOST_KHR) {
+            t.stale = true;
+            if (b.owned_wsi) b.surface_lost = true;
+        } else if (result == vk.VK_ERROR_OUT_OF_DATE_KHR or result == vk.VK_SUBOPTIMAL_KHR) {
+            t.stale = true;
+        } else try check(result);
     }
 
     const interactive_fence_timeout_ns: u64 = 2 * std.time.ns_per_s;

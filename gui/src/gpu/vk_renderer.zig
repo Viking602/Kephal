@@ -86,6 +86,28 @@ pub const VkScissor = extern struct {
 };
 pub const VkPass = extern struct { origin: [2]i32, limit: [2]i32, shift: [2]i32, dir: [2]i32, down: i32, radius: i32, sigma: f32, mode: i32 };
 pub const VkBackdrop = extern struct { down: VkPass, blur_h: VkPass, blur_v: VkPass, width: u32, height: u32, has_blur: u32 };
+pub fn backdropSig(bk: *const VkBackdrop) u64 {
+    const key = struct {
+        width: u32,
+        height: u32,
+        has_blur: u32,
+        origin: [2]i32,
+        limit: [2]i32,
+        down: i32,
+        radius: i32,
+        sigma_bits: u32,
+    }{
+        .width = bk.width,
+        .height = bk.height,
+        .has_blur = bk.has_blur,
+        .origin = bk.down.origin,
+        .limit = bk.down.limit,
+        .down = bk.down.down,
+        .radius = bk.blur_h.radius,
+        .sigma_bits = @bitCast(bk.blur_h.sigma),
+    };
+    return std.hash.Wyhash.hash(0xb4c4d209, std.mem.asBytes(&key));
+}
 // Work backwards from the changed output texels. The vertical pass reads
 // neighbouring rows, and the horizontal pass reads neighbouring columns.
 // Keep the original viewport, texel phase and clamp limits for all passes.
@@ -261,7 +283,7 @@ pub const Renderer = struct {
             return shown[0..n];
         }
     };
-    const Sample = struct { key: ?u64 = null, last_frame: u64 = 0, image: Image = .{} };
+    const Sample = struct { key: ?u64 = null, backdrop_sig: u64 = 0, is_uniform: bool = false, last_frame: u64 = 0, image: Image = .{} };
     samples: std.ArrayList(Sample) = .empty,
     backend: ext.VkBackend,
     shaders: pipes.Shaders,
@@ -336,6 +358,17 @@ pub const Renderer = struct {
         };
         r.shaders.cache_dirty = false;
     }
+    /// Pre-compile the transformed glass & UI shader pipelines used by popovers
+    /// and modals during post-Frame-1 warmup so the first popover animation
+    /// never stalls on MoltenVK/driver PSO creation.
+    pub fn prewarmOverlayPipelines(r: *Renderer) void {
+        r.shaders.register(1, 1, &.{}) catch {};
+        _ = r.shaders.getFastEffect(1) catch {};
+        _ = r.shaders.getEffect(1, false, true) catch {};
+        for ([_]u32{ 1, 1 | 4, 1 | 8, 1 | 16, 1 | 32 }) |classes| {
+            _ = r.shaders.get(.{ .classes = classes, .continuous = false, .mode = .over }) catch {};
+        }
+    }
     pub fn close(r: *Renderer) void {
         r.backend.settle();
         _ = r.backend.device.d.vkDeviceWaitIdle(r.backend.device.handle);
@@ -405,6 +438,8 @@ pub const Renderer = struct {
             if (sample.image.handle == null) continue;
             if (r.resources.frame -| sample.last_frame > max_idle) {
                 sample.key = null;
+                sample.backdrop_sig = 0;
+                sample.is_uniform = false;
                 if (gpu_idle) {
                     sample.image.destroy(d);
                 } else {
@@ -416,12 +451,28 @@ pub const Renderer = struct {
         }
         r.resources.trimTransient(max_idle, force_scratch, false, gpu_idle) catch {};
     }
+    /// Mark the window surface invalidated (e.g. after display hot-unplug,
+    /// screen switch, or wake) so the next frame abandons any pending recording
+    /// and cleanly recreates the swapchain/surface.
+    pub fn markSurfaceInvalidated(r: *Renderer) void {
+        if (r.cb != null or r.backend.target.recording) r.abandon();
+        r.present_deferred = false;
+        r.present_whole = true;
+        r.backend.markSurfaceLost();
+    }
     /// Reclaim all recreatable GPU surfaces when the window is hidden, minimized,
     /// occluded, or screen-locked. Caller-owned `.texture` handles stay alive.
     pub fn reclaimBackground(r: *Renderer) void {
         if (r.cb != null or r.backend.target.recording) r.abandon();
         r.present_deferred = false;
-        r.backend.settle();
+        const idle = r.backend.settleBounded(500 * std.time.ns_per_ms);
+        if (!idle) {
+            // Never destroy GPU resources still referenced by an in-flight frame
+            // (or hang the UI thread forever on a wedged display fence).
+            r.invalidate();
+            r.backend.markSurfaceLost();
+            return;
+        }
         _ = r.backend.trim();
         const d = r.backend.device;
         r.resources.backdrop_image.destroy(d);
@@ -429,6 +480,8 @@ pub const Renderer = struct {
         for (r.samples.items) |*sample| {
             sample.image.destroy(d);
             sample.key = null;
+            sample.backdrop_sig = 0;
+            sample.is_uniform = false;
         }
         r.resources.trimTransient(0, true, true, true) catch {};
         r.backend.destroySwapchain();
@@ -436,7 +489,11 @@ pub const Renderer = struct {
         r.backend.target.stale = true;
     }
     fn invalidate(r: *Renderer) void {
-        for (r.samples.items) |*sample| sample.key = null;
+        for (r.samples.items) |*sample| {
+            sample.key = null;
+            sample.backdrop_sig = 0;
+            sample.is_uniform = false;
+        }
         r.present_images = @splat(.{});
         r.pending_count = 0;
         r.valid_surface = false;
@@ -725,11 +782,15 @@ pub const Renderer = struct {
         try r.passRegion(from, to, VkScissor.full(w, h), p, pipeline);
     }
     fn passRegion(r: *Renderer, from: *Image, to: *Image, area: VkScissor, p: *const VkPass, pipeline: vk.VkPipeline) !void {
+        return r.passRegionLoad(from, to, area, p, pipeline, false);
+    }
+    fn passRegionLoad(r: *Renderer, from: *Image, to: *Image, area: VkScissor, p: *const VkPass, pipeline: vk.VkPipeline, preserve_outside: bool) !void {
         const d = &r.backend.device.d;
         try res.move(r.backend.target, from, res.read);
         const desc = try r.passSet(from.view);
         try res.move(r.backend.target, to, res.color);
-        r.rendering(to, area, vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, @splat(0));
+        const partial_dst = preserve_outside and !std.meta.eql(area, VkScissor.full(to.width, to.height));
+        r.rendering(to, area, if (partial_dst) vk.VK_ATTACHMENT_LOAD_OP_LOAD else vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, @splat(0));
         d.vkCmdSetScissor(r.cb, 0, 1, &area.rect());
         d.vkCmdBindPipeline(r.cb, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         r.bind(r.shaders.pass_layout, 0, desc);
@@ -930,6 +991,116 @@ pub const Renderer = struct {
         r.current.draw_calls += 1;
         r.current.instances += b.count;
     }
+    const max_tight_areas = 16;
+    const TightCluster = struct {
+        bounds: VkScissor,
+        mask: u16,
+    };
+
+    /// Greedily merge nearby damage boxes into tight render-pass clusters so TBDR GPUs
+    /// skip millions of untouched tiles without paying per-encoder overhead for adjacent
+    /// strips (such as the 4 perimeter strips of a hollow focus border).
+    fn buildTightClusters(areas: []const VkScissor, full: VkScissor, waste_limit: i64, out: *[max_tight_areas]TightCluster) usize {
+        if (areas.len <= 1 or areas.len > max_tight_areas) return 0;
+        var count: usize = 0;
+        for (areas, 0..) |a, ai| {
+            const clipped = a.intersect(full);
+            if (clipped.empty()) continue;
+            out[count] = .{ .bounds = clipped, .mask = @as(u16, 1) << @intCast(ai) };
+            count += 1;
+        }
+        if (count <= 1) return count;
+        while (count > 1) {
+            var best_i: usize = 0;
+            var best_j: usize = 0;
+            var best_waste: i64 = std.math.maxInt(i64);
+            var best_box: VkScissor = undefined;
+            for (0..count) |i| {
+                for (i + 1..count) |j| {
+                    const merged = VkScissor{
+                        .left = @min(out[i].bounds.left, out[j].bounds.left),
+                        .top = @min(out[i].bounds.top, out[j].bounds.top),
+                        .right = @max(out[i].bounds.right, out[j].bounds.right),
+                        .bottom = @max(out[i].bounds.bottom, out[j].bounds.bottom),
+                    };
+                    const waste = merged.pixels() - out[i].bounds.pixels() - out[j].bounds.pixels();
+                    if (waste < best_waste) {
+                        best_waste = waste;
+                        best_i = i;
+                        best_j = j;
+                        best_box = merged;
+                    }
+                }
+            }
+            if (best_waste > waste_limit) break;
+            out[best_i].bounds = best_box;
+            out[best_i].mask |= out[best_j].mask;
+            var k = best_j;
+            while (k + 1 < count) : (k += 1) out[k] = out[k + 1];
+            count -= 1;
+        }
+        return count;
+    }
+
+    /// True when splitting `areas` into the clustered render passes `clusters` preserves
+    /// exact backdrop semantics: every backdrop batch is either already cached in its
+    /// retained sample slot, a uniform clear, or its required sample input is completely
+    /// contained inside a single box of one cluster that runs before (or is) any cluster
+    /// intersecting the backdrop's visible output.
+    fn canSplitTightClusters(r: *Renderer, list: *const VkDrawList, areas: []const VkScissor, clusters: []const TightCluster, full: VkScissor) bool {
+        if (list.backdrop_count == 0) return true;
+        const batches = slice(VkBatch, list.batches, list.batch_count) catch return false;
+        const backdrops = slice(VkBackdrop, list.backdrops, list.backdrop_count) catch return false;
+        for (batches) |*b| {
+            if (b.backdrop_index == 0 or b.count == 0) continue;
+            var b_vis = b.scissor.intersect(full);
+            if (!b.bounds.empty()) b_vis = b_vis.intersect(b.bounds);
+            if (b_vis.empty()) continue;
+            const sample = r.retainedSample(b) orelse return false;
+            if (sample.key == b.shader_textures[1]) continue;
+            if (b.flags & uniform_sample != 0) continue;
+            if (b.backdrop_index > backdrops.len) return false;
+            const bk = &backdrops[b.backdrop_index - 1];
+            const can_partial = (b.flags & partial_sample != 0) and sample.key != null and !sample.is_uniform and
+                sample.backdrop_sig == backdropSig(bk) and sample.image.handle != null and
+                sample.image.width == bk.width and sample.image.height == bk.height;
+            const req = (if (can_partial) sampleRegion(bk, b) else SampleRegion.compute(bk, null)).input.intersect(full);
+            var req_owner: ?usize = null;
+            for (clusters, 0..) |cl, ci| {
+                var hits_req = false;
+                var contains_req = false;
+                for (areas, 0..) |a, ai| {
+                    if ((cl.mask & (@as(u16, 1) << @intCast(ai))) == 0) continue;
+                    const clipped = a.intersect(full);
+                    const hit = clipped.intersect(req);
+                    if (!hit.empty()) {
+                        hits_req = true;
+                        if (std.meta.eql(hit, req)) contains_req = true;
+                    }
+                }
+                if (hits_req) {
+                    if (req_owner != null or !contains_req) return false;
+                    req_owner = ci;
+                }
+            }
+            for (clusters, 0..) |cl, ci| {
+                var hits_vis = false;
+                for (areas, 0..) |a, ai| {
+                    if ((cl.mask & (@as(u16, 1) << @intCast(ai))) == 0) continue;
+                    if (!a.intersect(full).intersect(b_vis).empty()) {
+                        hits_vis = true;
+                        break;
+                    }
+                }
+                if (hits_vis) {
+                    const owner = req_owner orelse return false;
+                    if (ci < owner) return false;
+                }
+            }
+        }
+        return true;
+    }
+
     fn drawBuilt(r: *Renderer, im: *Image, list: *const VkDrawList, areas: []const VkScissor, mode: ClearMode, foreground: bool) !void {
         const buffers = try r.sceneBuffers(list);
         if (mode == .direct) {
@@ -944,28 +1115,39 @@ pub const Renderer = struct {
                 const slot = r.retainedSample(batch) orelse return error.InvalidBackdrop;
                 if (slot.key == batch.shader_textures[1]) continue;
                 const bk = &backdrops[batch.backdrop_index - 1];
-                const footprint = sampleRegion(bk, batch).input;
+                const can_partial = (batch.flags & partial_sample != 0) and slot.key != null and !slot.is_uniform and
+                    slot.backdrop_sig == backdropSig(bk) and slot.image.handle != null and
+                    slot.image.width == bk.width and slot.image.height == bk.height;
+                const footprint = (if (can_partial) sampleRegion(bk, batch) else SampleRegion.compute(bk, null)).input;
                 try r.drawPrepared(r.resources.surfaceImage(), list, &.{footprint}, .sample_input, true, buffers);
                 if (slot.key != batch.shader_textures[1]) return error.InvalidBackdrop;
             }
         }
         // On TBDR / integrated GPUs (Apple Silicon, Intel Xe/Iris, mobile, APUs),
-        // split widely separated damage boxes into tight per-area render passes so
-        // the tile engine never loads/stores millions of untouched tiles across the
-        // full screen bounding box. Discrete IMR GPUs keep 1 pass to avoid extra
-        // render-pass setup overhead.
+        // split widely separated damage clusters into tight render passes so the
+        // tile engine never loads/stores millions of untouched tiles across the
+        // full screen bounding box, while keeping nearby boxes (e.g. hollow border
+        // strips) in a single render pass to avoid extra Metal encoder overhead.
         const prefer_tight_passes = builtin.os.tag == .macos or
             r.backend.props.deviceType != vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-        if (prefer_tight_passes and mode != .clear_whole and areas.len > 1 and list.backdrop_count == 0) {
-            const full = VkScissor.full(list.width, list.height);
-            const enclosing = VkScissor.enclosing(areas, full);
-            var sum_px: i64 = 0;
-            for (areas) |a| sum_px += a.intersect(full).pixels();
-            const enc_px = enclosing.pixels();
-            if (enc_px > 2 * sum_px and enc_px - sum_px >= 32_768) {
-                for (areas) |a| {
-                    const clipped = a.intersect(full);
-                    if (!clipped.empty()) try r.drawPrepared(im, list, &.{clipped}, mode, foreground, buffers);
+        const full = VkScissor.full(list.width, list.height);
+        if (prefer_tight_passes and mode != .clear_whole and areas.len > 1) {
+            const waste_limit: i64 = if (builtin.os.tag == .macos) 786_432 else 65_536;
+            var clusters: [max_tight_areas]TightCluster = undefined;
+            const cluster_count = buildTightClusters(areas, full, waste_limit, &clusters);
+            if (cluster_count > 1 and r.canSplitTightClusters(list, areas, clusters[0..cluster_count], full)) {
+                var group: [max_tight_areas]VkScissor = undefined;
+                for (clusters[0..cluster_count]) |cl| {
+                    var gn: usize = 0;
+                    for (areas, 0..) |a, ai| {
+                        if ((cl.mask & (@as(u16, 1) << @intCast(ai))) == 0) continue;
+                        const clipped = a.intersect(full);
+                        if (!clipped.empty()) {
+                            group[gn] = clipped;
+                            gn += 1;
+                        }
+                    }
+                    if (gn > 0) try r.drawPrepared(im, list, group[0..gn], mode, foreground, buffers);
                 }
                 return;
             }
@@ -1037,6 +1219,10 @@ pub const Renderer = struct {
                     rendering_active = false;
                     if (sample) |slot| {
                         slot.last_frame = r.resources.frame;
+                        const sig = backdropSig(bk);
+                        const can_partial = (b.flags & partial_sample != 0) and slot.key != null and !slot.is_uniform and
+                            slot.backdrop_sig == sig and slot.image.handle != null and
+                            slot.image.width == bk.width and slot.image.height == bk.height;
                         try r.resources.fitFormat(&slot.image, bk.width, bk.height, res.rgba, r.resources.sampleUsage());
                         if (b.flags & uniform_sample != 0) {
                             // Clear via render pass instead of vkCmdClearColorImage so Apple Silicon
@@ -1048,25 +1234,27 @@ pub const Renderer = struct {
                         } else if (bk.has_blur == 0) {
                             try r.pass(im, &slot.image, bk.width, bk.height, &bk.down, try r.shaders.getPass(.down));
                         } else if (!r.backend.no_cdm and canUseFusedDirect(bk)) {
-                            const region = sampleRegion(bk, b);
+                            const region = if (can_partial) sampleRegion(bk, b) else SampleRegion.compute(bk, null);
                             try r.fusedBlur(im, &slot.image, bk, region.output);
                         } else if (!r.backend.no_cdm and canUseFusedBlur(bk)) {
                             const pair = &r.resources.backdrop;
                             r.resources.backdrop_frame = r.resources.frame;
                             try r.resources.fitSingleStorage(&pair[0], bk.width, bk.height, true);
-                            const region = sampleRegion(bk, b);
+                            const region = if (can_partial) sampleRegion(bk, b) else SampleRegion.compute(bk, null);
                             try r.downCompute(im, &pair[0], bk, region.down);
                             try r.fusedBlurHV(&pair[0], &slot.image, bk, region.output);
                         } else {
                             const pair = &r.resources.backdrop;
                             r.resources.backdrop_frame = r.resources.frame;
                             try r.resources.fitPair(pair, bk.width, bk.height, true);
-                            const region = sampleRegion(bk, b);
+                            const region = if (can_partial) sampleRegion(bk, b) else SampleRegion.compute(bk, null);
                             try r.passRegion(im, &pair[0], region.down, &bk.down, try r.shaders.getPass(.down));
                             try r.passRegion(&pair[0], &pair[1], region.horizontal, &bk.blur_h, try r.shaders.getPass(.blur));
-                            try r.passRegion(&pair[1], &slot.image, region.output, &bk.blur_v, try r.shaders.getPass(.blur));
+                            try r.passRegionLoad(&pair[1], &slot.image, region.output, &bk.blur_v, try r.shaders.getPass(.blur), can_partial);
                         }
                         slot.key = b.shader_textures[1];
+                        slot.backdrop_sig = sig;
+                        slot.is_uniform = (b.flags & uniform_sample) != 0;
                     } else {
                         try r.readBackdrop(im, bk);
                         scene = try r.sceneSet(list, &buffers, r.backdropView());
@@ -1613,9 +1801,11 @@ pub const Renderer = struct {
         }
         const acquired = try r.backend.acquire();
         if (acquired == .busy) {
+            r.backend.cancelEmptyRecording();
             r.cb = null;
             return false;
         }
+        if (r.backend.no_cdm) try r.resources.begin(&r.backend);
         try r.presentCanvas(acquired);
         r.cb = null;
         r.queue_submissions +%= 1;

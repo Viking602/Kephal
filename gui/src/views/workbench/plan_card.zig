@@ -144,7 +144,7 @@ fn paintTaskBlinkDot(f: *b.Frame, center_x: f32, center_y: f32, radius: f32, col
     if (bounds.intersect(c.layer.clip).isEmpty()) return;
     const animate = active and !c.instant_transition and !c.paused() and !c.scheduler.reduce_motion;
     if (animate) {
-        c.animateAmbient();
+        c.animateSubtle();
         const phase = taskBlinkPhase(c.workbench_time);
         const wave = 0.5 + 0.5 * @cos(2 * std.math.pi * phase);
         const fade = (1.0 - phase) * (1.0 - phase);
@@ -399,11 +399,15 @@ pub fn paintCard(f: *b.Frame, key: u64, r: b.R, plan: PlanData, expanded: *bool)
     return height;
 }
 
-// Clip the top corners and top border into the attachment edge. The glass
-// primitive has one radius, so its material extends behind the session header.
+// Clip only the top attachment edge so the upper rounded corners and top border
+// tuck seamlessly behind the session header/sheet while the outer drop shadow
+// radiates cleanly around the rounded bottom-left and bottom-right corners.
 fn hangingGlass(c: *b.C, r: b.R, radius: f32, is_sheet: bool, elevated: bool) !void {
     if (r.isEmpty()) return;
-    try c.scene.pushClip(c.pixels(r), 0);
+    const pad: f32 = if (is_sheet) 84 else 52;
+    const clip = c.layer.clip.intersect(rect(r.x - pad, r.y, r.w + pad * 2, r.h + pad));
+    if (clip.isEmpty()) return;
+    try c.scene.pushClip(c.pixels(clip), 0);
     defer c.scene.popClip() catch unreachable;
     const surface = rect(r.x, r.y - radius, r.w, r.h + radius);
     if (is_sheet) {
@@ -489,17 +493,32 @@ pub fn paintTopPulldown(f: *b.Frame, pane: b.R, plan: PlanData, expanded: *bool)
     const edge = pane.y + progress * height;
     if (progress > 0.001) {
         const sheet = rect(bounds.x, edge - height, width, height);
-        const visible = rect(bounds.x, pane.y, width, edge - pane.y);
         const previous = c.layer.clip;
-        c.layer.clip = previous.intersect(visible);
-        defer c.layer.clip = previous;
-        try c.scene.pushClip(c.pixels(c.layer.clip), 0);
-        defer c.scene.popClip() catch unreachable;
-        try hangingGlass(c, sheet, 14, true, false);
-        try header(f, b.keyId(key, "header"), rect(sheet.x, sheet.y, width, 38), plan, expanded, progress, true);
-        const body = rect(sheet.x, sheet.y + 38, width, body_h);
-        const offset = try scrollBody(c, b.keyId(key, "scroll"), body, content_h - body_h);
-        try planBody(f, body, plan, offset);
+        // Keep the top clipped at `pane.y` while leaving room on left/right/bottom
+        // for the glass drop shadow so it never gets trapped inside the rounded
+        // bottom-left and bottom-right corner triangles.
+        const shadow_pad: f32 = 84;
+        const glass_clip = previous.intersect(rect(bounds.x - shadow_pad, pane.y, width + shadow_pad * 2, (edge - pane.y) + shadow_pad));
+        if (!glass_clip.isEmpty()) {
+            c.layer.clip = glass_clip;
+            defer c.layer.clip = previous;
+            try c.scene.pushClip(c.pixels(glass_clip), 0);
+            defer c.scene.popClip() catch unreachable;
+            try hangingGlass(c, sheet, 14, true, false);
+        }
+        const visible = previous.intersect(rect(bounds.x, pane.y, width, edge - pane.y));
+        if (!visible.isEmpty()) {
+            c.layer.clip = visible;
+            defer c.layer.clip = previous;
+            try c.scene.pushClip(c.pixels(visible), 0);
+            defer c.scene.popClip() catch unreachable;
+            try c.scene.pushClip(c.pixels(rect(sheet.x, sheet.y - 14, width, height + 14)), 14 * c.scale);
+            defer c.scene.popClip() catch unreachable;
+            try header(f, b.keyId(key, "header"), rect(sheet.x, sheet.y, width, 38), plan, expanded, progress, true);
+            const body = rect(sheet.x, sheet.y + 38, width, body_h);
+            const offset = try scrollBody(c, b.keyId(key, "scroll"), body, content_h - body_h);
+            try planBody(f, body, plan, offset);
+        }
     }
     const counter = try std.fmt.allocPrint(c.temp(), "{d}/{d}", .{ plan.completed, plan.steps.len });
     var line = try c.text.shapeSingleLine(counter, .{ .px = 11.5 * c.scale, .weight = .medium, .tnum = true });

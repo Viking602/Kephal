@@ -791,6 +791,8 @@ pub const VirtualListOptions = struct {
     render_bg: ?ListBgView = null,
     /// Extra rows visible through a floating surface, outside the scroll and input viewport.
     paint_below: f32 = 0,
+    /// Extra top/bottom overscan (DIP) so outer drop shadows extending past row bounds stay seamless during scroll.
+    paint_overscan: f32 = 0,
     /// Optional out-params for GPU scroll-blit: scene item index right after rows (before scrollbar) and painted rect.
     out_rows_end: ?*usize = null,
     out_paint_rect: ?*Rect = null,
@@ -809,11 +811,12 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
     const rail = rect(r.right() - 8, r.y, 8, r.h);
     const thumb_id = childId(id, std.math.maxInt(usize));
     var had_wheel = false;
+    var had_trackpad = false;
     for (c.events.items) |e| {
         if (e.target == id) switch (e.input) {
             .scroll => |s| {
                 list.onScroll(s.source, s.dy, c.dt);
-                if (s.source == .wheel) had_wheel = true;
+                if (s.source == .wheel) had_wheel = true else had_trackpad = true;
             },
             .end_trackpad => |momentum| list.endTrackpad(momentum),
             .key => |k| switch (k.code) {
@@ -859,26 +862,33 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
             c.dt;
         _ = list.tick(step_dt);
     }
-    // Demand-driven pacing (nsh/Ghostty style): full interactive rate during active
-    // motion, ambient rate during slow inertia landing & scrollbar fade, 0 FPS during hold.
+    // ProMotion VRR scroll pacing: keep full refresh cadence across wheel inertia and
+    // active trackpad gestures/native momentum (preventing CADisplayLink pause/unpause
+    // thrashing between trackpad samples), then drop immediately to 0 FPS on rest.
     if (list.isScrolling()) {
-        if (@abs(list.velocity) >= 180 or @abs(list.target_y - list.scroll_y) >= 18) {
-            c.animateScroll();
+        const vel = @abs(list.velocity);
+        const gap = @abs(list.target_y - list.scroll_y);
+        const effective_speed = @max(vel, gap * 10.0);
+        if (had_wheel and effective_speed >= 20) {
+            c.animateVelocity(@max(effective_speed, 950.0));
         } else {
-            c.animateAmbient();
+            c.animateVelocity(effective_speed);
         }
+    } else if (had_trackpad or list.isTrackpadActive()) {
+        const vel = @abs(list.velocity);
+        c.animateVelocity(@max(vel, if (had_trackpad) @as(f64, 950.0) else 240.0));
     } else if (list.holdRemaining() > 0) {
         c.scheduleWake(list.holdRemaining());
     } else if (list.isFadingScrollbar()) {
-        c.animateAmbient();
+        c.animateSubtle();
     }
-    var window = list.visibleRange(r.h, 0);
+    var window = list.visibleRange(r.h, options.paint_overscan);
     var paint = r;
     const old_hit_clip = layer.hit_clip;
     defer layer.hit_clip = old_hit_clip;
     if (options.paint_below > 0 and list.scroll_y < list.maxScroll()) {
         // Extend only the trailing edge. Keep the first row and scroll physics anchored at r.
-        window.last = list.visibleRange(r.h, options.paint_below).last;
+        window.last = @max(window.last, list.visibleRange(r.h, options.paint_below + options.paint_overscan).last);
         paint.h += options.paint_below;
         layer.hit_clip = layer.hitClip();
         layer.clip = old_clip.intersect(paint);
@@ -886,12 +896,14 @@ pub fn virtualListViewWithOptions(c: *UiContext, id: u64, r: Rect, list: *core.v
     try c.scene.pushClip(c.pixels(paint), 0);
     defer c.scene.popClip() catch unreachable;
     if (options.render_bg) |bg| try bg(c, r);
-    // Snap the visible viewport origin to whole device pixels while keeping VirtualList.scroll_y
-    // high-precision for spring physics. Preserves exact anchor alignment (window.first_y - scroll_y)
-    // and guarantees every row, text baseline, code pill, and border translates by an exact
-    // integer pixel delta per frame with zero 1px breathing jitter.
+    // Snap scroll_y (not window.first_y - scroll_y) to whole device pixels while keeping
+    // VirtualList.scroll_y high-precision for spring physics. Subtracting an integer-pixel
+    // scroll_px preserves exact per-row subpixel phase across window.first transitions and
+    // fractional scales (125%/150%), so every row translates by the exact integer dy_px used
+    // by hardware scroll-blit with zero 1px rounding drift.
     const scale_f64: f64 = @max(1.0, @as(f64, c.scale));
-    var y = @round((window.first_y - list.scroll_y) * scale_f64) / scale_f64;
+    const scroll_px = @round(list.scroll_y * scale_f64);
+    var y = window.first_y - scroll_px / scale_f64;
     for (window.first..window.last) |i| {
         const h = list.rowHeight(i);
         if (h > 0) try render_row(c, i, rect(r.x, r.y + @as(f32, @floatCast(y)), r.w, @floatCast(h)));
