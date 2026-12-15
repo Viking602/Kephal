@@ -14,12 +14,16 @@ const rect = w.rect;
 const Color = ui.theme.Color;
 const num = ui.scene.number;
 
+pub const image_base_id: u64 = 0x57534d44494d4700;
+
 pub const Cache = struct {
     allocator: std.mem.Allocator,
     doc: ?md.Document = null,
     normalized: ?[]u8 = null,
     hash: u64 = 0,
     len: usize = 0,
+    dark: bool = false,
+    theme_dependent: bool = false,
 
     pub fn init(a: std.mem.Allocator) Cache {
         return .{ .allocator = a };
@@ -32,14 +36,20 @@ pub const Cache = struct {
         self.normalized = null;
         self.hash = 0;
         self.len = 0;
+        self.dark = false;
+        self.theme_dependent = false;
     }
 
     pub fn ensure(self: *Cache, source: []const u8) !*const md.Document {
+        return self.ensureForTheme(source, self.dark);
+    }
+
+    pub fn ensureForTheme(self: *Cache, source: []const u8, dark: bool) !*const md.Document {
         const h = std.hash.Wyhash.hash(0, source);
-        if (self.doc != null and self.hash == h and self.len == source.len) {
+        if (self.doc != null and self.hash == h and self.len == source.len and (!self.theme_dependent or self.dark == dark)) {
             return &self.doc.?;
         }
-        const owned = try preprocessHtmlAlloc(self.allocator, source);
+        const owned = try preprocessHtmlAllocForTheme(self.allocator, source, dark);
         errdefer self.allocator.free(owned);
         var fresh = try md.parse(self.allocator, owned);
         errdefer fresh.deinit();
@@ -49,6 +59,8 @@ pub const Cache = struct {
         self.normalized = owned;
         self.hash = h;
         self.len = source.len;
+        self.dark = dark;
+        self.theme_dependent = std.ascii.findIgnoreCase(source, "<picture") != null;
         return &self.doc.?;
     }
 };
@@ -74,10 +86,53 @@ fn extractHtmlAttr(tag: []const u8, attr: []const u8) ?[]const u8 {
     return null;
 }
 
+fn firstSrcsetUrl(srcset: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, srcset, " \t\r\n");
+    const first_item = if (std.mem.indexOfScalar(u8, trimmed, ',')) |ci| trimmed[0..ci] else trimmed;
+    const item = std.mem.trim(u8, first_item, " \t\r\n");
+    const end = std.mem.indexOfAny(u8, item, " \t") orelse item.len;
+    return item[0..end];
+}
+
+fn pickPictureImage(block: []const u8, dark: bool) struct { src: []const u8, alt: []const u8 } {
+    var chosen: []const u8 = "";
+    var fallback_src: []const u8 = "";
+    var alt: []const u8 = "";
+    var pos: usize = 0;
+    while (pos < block.len) {
+        const lt = std.mem.indexOfScalarPos(u8, block, pos, '<') orelse break;
+        const gt = std.mem.indexOfScalarPos(u8, block, lt + 1, '>') orelse break;
+        const tag = block[lt + 1 .. gt];
+        const t = std.mem.trim(u8, tag, " \t\r\n");
+        pos = gt + 1;
+        if (std.ascii.startsWithIgnoreCase(t, "source")) {
+            const media = extractHtmlAttr(tag, "media") orelse "";
+            const srcset = extractHtmlAttr(tag, "srcset") orelse "";
+            const url = firstSrcsetUrl(srcset);
+            if (url.len == 0) continue;
+            const wants_dark = std.ascii.findIgnoreCase(media, "prefers-color-scheme") != null and std.ascii.findIgnoreCase(media, "dark") != null;
+            const wants_light = std.ascii.findIgnoreCase(media, "prefers-color-scheme") != null and std.ascii.findIgnoreCase(media, "light") != null;
+            if ((dark and wants_dark) or (!dark and wants_light)) {
+                chosen = url;
+            } else if (media.len == 0 and chosen.len == 0) {
+                chosen = url;
+            }
+        } else if (std.ascii.startsWithIgnoreCase(t, "img")) {
+            if (extractHtmlAttr(tag, "src")) |s| fallback_src = s;
+            if (extractHtmlAttr(tag, "alt")) |a_val| alt = a_val;
+        }
+    }
+    return .{ .src = if (chosen.len > 0) chosen else fallback_src, .alt = alt };
+}
+
 /// Convert common GitHub README HTML tags (`<div>`, `<p>`, `<picture>`, `<img>`,
 /// `<a>`, `<strong>`, `<em>`, `<code>`, `<br>`, `<h1..h6>`) into clean Markdown
 /// outside fenced code blocks so workspace previews render cleanly without raw tags.
 pub fn preprocessHtmlAlloc(a: std.mem.Allocator, src: []const u8) ![]u8 {
+    return preprocessHtmlAllocForTheme(a, src, false);
+}
+
+pub fn preprocessHtmlAllocForTheme(a: std.mem.Allocator, src: []const u8, dark: bool) ![]u8 {
     if (std.mem.indexOfScalar(u8, src, '<') == null) return a.dupe(u8, src);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -116,17 +171,22 @@ pub fn preprocessHtmlAlloc(a: std.mem.Allocator, src: []const u8) ![]u8 {
                     continue;
                 }
             }
-            // <picture>...</picture> -> emit alt text as clean badge/heading
+            // <picture>...</picture> -> emit theme-matched Markdown image `![alt](src)`
             if (std.ascii.startsWithIgnoreCase(src[i..], "<picture")) {
                 if (std.ascii.findIgnoreCase(src[i..], "</picture>")) |rel_pe| {
                     const pe = i + rel_pe;
                     const block = src[i .. pe + 10];
-                    if (extractHtmlAttr(block, "alt")) |alt| {
-                        if (alt.len > 0) {
-                            try out.appendSlice(a, "**");
-                            try out.appendSlice(a, alt);
-                            try out.appendSlice(a, "**");
-                        }
+                    const picked = pickPictureImage(block, dark);
+                    if (picked.src.len > 0) {
+                        try out.appendSlice(a, "![");
+                        try out.appendSlice(a, picked.alt);
+                        try out.appendSlice(a, "](");
+                        try out.appendSlice(a, picked.src);
+                        try out.append(a, ')');
+                    } else if (picked.alt.len > 0) {
+                        try out.appendSlice(a, "**");
+                        try out.appendSlice(a, picked.alt);
+                        try out.appendSlice(a, "**");
                     }
                     i = pe + 10;
                     at_line_start = false;
@@ -188,12 +248,18 @@ pub fn preprocessHtmlAlloc(a: std.mem.Allocator, src: []const u8) ![]u8 {
                         at_line_start = false;
                         continue;
                     } else if (std.ascii.eqlIgnoreCase(tag_name, "img")) {
-                        if (extractHtmlAttr(raw_tag, "alt")) |alt| {
-                            if (alt.len > 0) {
-                                try out.append(a, '`');
-                                try out.appendSlice(a, alt);
-                                try out.appendSlice(a, "` ");
-                            }
+                        const img_src = extractHtmlAttr(raw_tag, "src") orelse "";
+                        const img_alt = extractHtmlAttr(raw_tag, "alt") orelse "";
+                        if (img_src.len > 0) {
+                            try out.appendSlice(a, "![");
+                            try out.appendSlice(a, img_alt);
+                            try out.appendSlice(a, "](");
+                            try out.appendSlice(a, img_src);
+                            try out.appendSlice(a, ") ");
+                        } else if (img_alt.len > 0) {
+                            try out.append(a, '`');
+                            try out.appendSlice(a, img_alt);
+                            try out.appendSlice(a, "` ");
                         }
                         i = gt + 1;
                         at_line_start = false;
@@ -204,7 +270,7 @@ pub fn preprocessHtmlAlloc(a: std.mem.Allocator, src: []const u8) ![]u8 {
                                 const ae = gt + 1 + rel_ae;
                                 const inner_raw = src[gt + 1 .. ae];
                                 const href = extractHtmlAttr(raw_tag, "href") orelse "";
-                                const inner_clean = try preprocessHtmlAlloc(a, inner_raw);
+                                const inner_clean = try preprocessHtmlAllocForTheme(a, inner_raw, dark);
                                 defer a.free(inner_clean);
                                 const lbl = std.mem.trim(u8, inner_clean, " \t\r\n");
                                 if (lbl.len > 0 and href.len > 0) {
@@ -353,13 +419,44 @@ fn renderParagraph(c: *C, runs: []const ui.text.InlineSpan, area: Rect, top: f32
     return y - top;
 }
 
+const PreviewImage = struct {
+    url: []const u8,
+    alt: []const u8,
+    link: []const u8 = "",
+    key: u64,
+};
+
+fn parseImageSpan(doc: *const md.Document, span: md.InlineSpan, key: u64) ?PreviewImage {
+    if (span.kind == .image) {
+        const url = doc.text(span.url orelse return null);
+        if (url.len == 0) return null;
+        return .{ .url = url, .alt = doc.text(span.text), .key = key };
+    }
+    if (span.kind == .link) {
+        const alt_raw = doc.text(span.text);
+        if (std.mem.startsWith(u8, alt_raw, "![") and std.mem.endsWith(u8, alt_raw, ")")) {
+            const split = std.mem.indexOf(u8, alt_raw, "](") orelse return null;
+            const img_url = alt_raw[split + 2 .. alt_raw.len - 1];
+            if (img_url.len == 0) return null;
+            return .{
+                .url = img_url,
+                .alt = alt_raw[2..split],
+                .link = if (span.url) |u| doc.text(u) else "",
+                .key = key,
+            };
+        }
+    }
+    return null;
+}
+
 /// A null clip measures the same shaped runs used during painting.
 fn renderSpans(c: *C, doc: *const md.Document, range: md.Range, area: Rect, clip: ?Rect, px: f32, weight: ui.text.FontWeight, color: Color) !f32 {
     if (area.w <= 0) return 0;
     var runs: std.ArrayList(ui.text.InlineSpan) = .empty;
     var y = area.y;
     const line_h = px * leading;
-    for (range.slice(doc.spans)) |span| {
+    for (range.slice(doc.spans), 0..) |span, si| {
+        if (parseImageSpan(doc, span, si) != null) continue;
         if (span.kind == .hard_break) {
             y += @max(line_h, try renderParagraph(c, runs.items, area, y, line_h, clip));
             runs.clearRetainingCapacity();
@@ -379,7 +476,111 @@ fn renderSpans(c: *C, doc: *const md.Document, range: md.Range, area: Rect, clip
             .color = if (span.url != null or span.kind == .link) c.palette.accent else if (code) c.palette.inline_code_fg else color,
         });
     }
+    var has_visible_text = false;
+    for (runs.items) |run| {
+        if (std.mem.trim(u8, run.text, " \t\r\n").len > 0) {
+            has_visible_text = true;
+            break;
+        }
+    }
+    if (!has_visible_text) return y - area.y;
     return y - area.y + try renderParagraph(c, runs.items, area, y, line_h, clip);
+}
+
+fn paintImageRow(
+    c: *C,
+    area: Rect,
+    top_y: f32,
+    clip: ?Rect,
+    images: []const PreviewImage,
+    doc_path: []const u8,
+    resolver: ImageResolver,
+) !f32 {
+    if (images.len == 0 or area.w <= 4) return 0;
+    const multi = images.len > 1;
+    var x = area.x;
+    var y = top_y;
+    var row_h: f32 = 0;
+
+    for (images) |img| {
+        const tex = if (resolver.resolve) |func| try func(resolver.context, c, doc_path, img.url) else null;
+        var w_dip: f32 = 0;
+        var h_dip: f32 = 0;
+        var radius: f32 = 6;
+        var draw_frame = false;
+
+        if (tex) |t| {
+            const ow = @max(@as(f32, 1), num(t.original_width));
+            const oh = @max(@as(f32, 1), num(t.original_height));
+            const is_badge = oh <= 36 and ow <= 360;
+            const is_lockup = !is_badge and oh <= 72 and ow <= 480;
+            if (is_badge) {
+                const sc = @min(@as(f32, 1), @min(area.w, 320) / ow);
+                w_dip = ow * sc;
+                h_dip = oh * sc;
+                radius = 4;
+            } else if (is_lockup) {
+                const sc = @min(@as(f32, 1), area.w / ow);
+                w_dip = ow * sc;
+                h_dip = oh * sc;
+                radius = 0;
+            } else {
+                const max_w = @min(area.w, if (multi) @as(f32, 260) else 480);
+                const max_h: f32 = if (multi) 200 else 320;
+                const sc = @min(@as(f32, 1), @min(max_w / ow, max_h / oh));
+                w_dip = @max(24, ow * sc);
+                h_dip = @max(24, oh * sc);
+                radius = 8;
+                draw_frame = true;
+            }
+        } else {
+            const label = if (img.alt.len > 0) img.alt else std.fs.path.basename(img.url);
+            const tw = (try c.text.measure(label, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale;
+            w_dip = @min(area.w, tw + 30);
+            h_dip = 24;
+            radius = 6;
+        }
+
+        if (x > area.x and x + w_dip > area.right() + 0.5) {
+            x = area.x;
+            y += row_h + 8;
+            row_h = 0;
+        }
+        const box = rect(x, y, w_dip, h_dip);
+        if (clip) |vis| if (box.bottom() >= vis.y - 4 and box.y <= vis.bottom() + 4) {
+            const hit = try c.control(img.key, box, true);
+            if (tex) |t| {
+                if (draw_frame) try c.box(box, radius, c.palette.surface_raised);
+                try c.scene.image(c.pixels(box), radius * c.scale, t.handle, .{ 0, 0, 1, 1 }, t.handle);
+                if (draw_frame) {
+                    try c.border(box, radius, @splat(0), if (hit.hovered) c.palette.accent else c.palette.border_subtle, 1);
+                    if (img.link.len == 0 and hit.hovered and box.w >= 34 and box.h >= 34) {
+                        const zoom = rect(box.right() - 32, box.y + 6, 24, 24);
+                        try c.box(zoom, 6, ui.theme.rgba(15, 23, 42, 0.72));
+                        try c.icon(.maximize_2, zoom.inset(.all(6)), ui.theme.hex(0xffffff));
+                    }
+                }
+                if (hit.clicked) {
+                    if (img.link.len > 0) {
+                        if (resolver.open_link) |open_fn| open_fn(resolver.context, img.link);
+                    } else if (resolver.open_lightbox) |lb_fn| {
+                        lb_fn(resolver.context, c, doc_path, img.url, img.alt, box, img.key);
+                    }
+                }
+            } else {
+                const label = if (img.alt.len > 0) img.alt else std.fs.path.basename(img.url);
+                try c.border(box, radius, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
+                try c.icon(if (img.link.len > 0) .external_link else .image, rect(box.x + 8, box.y + 6, 12, 12), c.palette.icon_muted);
+                try c.labelWeight(rect(box.x + 24, box.y, @max(0, box.w - 30), box.h), label, 11.5, .medium, c.palette.text_muted, false);
+                if (hit.clicked and img.link.len > 0) {
+                    if (resolver.open_link) |open_fn| open_fn(resolver.context, img.link);
+                }
+            }
+        };
+        x += w_dip + 8;
+        row_h = @max(row_h, h_dip);
+    }
+    return (y - top_y) + row_h;
 }
 
 fn paintWrapped(c: *C, clip: Rect, x: f32, y: f32, max_w: f32, bytes: []const u8, spec: ui.text.FontSpec, color: Color) !f32 {
@@ -398,6 +599,19 @@ fn paintWrapped(c: *C, clip: Rect, x: f32, y: f32, max_w: f32, bytes: []const u8
 const Diagram = @import("mermaid_native.zig").Layout;
 pub const DiagramCard = *const fn (?*anyopaque, *C, []const u8, Rect, u64) anyerror!?f32;
 pub const DiagramPainter = struct { context: ?*anyopaque = null, paint: ?DiagramCard = null };
+pub const ImageTex = struct {
+    handle: u64,
+    width: u32,
+    height: u32,
+    original_width: u32,
+    original_height: u32,
+};
+pub const ImageResolver = struct {
+    context: ?*anyopaque = null,
+    resolve: ?*const fn (?*anyopaque, *C, []const u8, []const u8) anyerror!?ImageTex = null,
+    open_lightbox: ?*const fn (?*anyopaque, *C, []const u8, []const u8, []const u8, Rect, u64) void = null,
+    open_link: ?*const fn (?*anyopaque, []const u8) void = null,
+};
 const Zoom = struct {
     diagram: *const Diagram,
     open: bool,
@@ -414,10 +628,13 @@ const Zoom = struct {
 /// `[area.x, area.right()]`, culling blocks outside `[area.y, area.bottom()]`.
 /// Returns total rendered height in DIPs.
 pub fn paintDocument(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language) !f32 {
-    return paintDocumentWithDiagrams(c, area, doc, top_y, lang, .{});
+    return paintDocumentEx(c, area, doc, top_y, lang, .{}, .{}, "");
 }
 pub fn paintDocumentWithDiagrams(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter) !f32 {
-    return paintBlocks(c, area, doc, top_y, lang, diagrams, null);
+    return paintDocumentEx(c, area, doc, top_y, lang, diagrams, .{}, "");
+}
+pub fn paintDocumentEx(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter, images: ImageResolver, doc_path: []const u8) !f32 {
+    return paintBlocks(c, area, doc, top_y, lang, diagrams, images, doc_path, null);
 }
 
 /// A detail stays on screen through many scroll frames and background refreshes.
@@ -434,21 +651,26 @@ pub const Snippet = struct {
     }
 
     pub fn paint(self: *Snippet, c: *C, area: Rect, top: f32, source: []const u8, lang: ws.Language) !f32 {
+        return self.paintWithImages(c, area, top, source, lang, .{});
+    }
+
+    pub fn paintWithImages(self: *Snippet, c: *C, area: Rect, top: f32, source: []const u8, lang: ws.Language, images: ImageResolver) !f32 {
         if (source.len == 0) return 0;
         const hash = self.cache.hash;
         const length = self.cache.len;
-        const doc = try self.cache.ensure(source);
-        if (hash != self.cache.hash or length != source.len or self.width != area.w or self.scale != c.scale or self.heights.items.len != doc.blocks.len) {
+        const prev_dark = self.cache.dark;
+        const doc = try self.cache.ensureForTheme(source, c.palette.dark);
+        if (hash != self.cache.hash or length != source.len or prev_dark != self.cache.dark or self.width != area.w or self.scale != c.scale or self.heights.items.len != doc.blocks.len) {
             try self.heights.resize(self.cache.allocator, doc.blocks.len);
             @memset(self.heights.items, 0);
             self.width = area.w;
             self.scale = c.scale;
         }
-        return paintBlocks(c, area, doc, top, lang, .{}, self.heights.items);
+        return paintBlocks(c, area, doc, top, lang, .{}, images, "", self.heights.items);
     }
 };
 
-fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter, block_heights: ?[]f32) !f32 {
+fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.Language, diagrams: DiagramPainter, images: ImageResolver, doc_path: []const u8, block_heights: ?[]f32) !f32 {
     if (area.w <= 4) return 0;
     const p = c.palette;
     var y = top_y;
@@ -488,8 +710,20 @@ fn paintBlocks(c: *C, area: Rect, doc: *const md.Document, top_y: f32, lang: ws.
                 y += h + 8;
             },
             .paragraph => {
-                const h = try renderSpans(c, doc, block.spans, rect(area.x, y, area.w, 0), area, body_px, .regular, p.text);
-                y += h + 8;
+                var imgs: std.ArrayList(PreviewImage) = .empty;
+                const block_key = w.childId(image_base_id, block_index);
+                for (block.spans.slice(doc.spans), 0..) |span, si| {
+                    if (parseImageSpan(doc, span, w.childId(block_key, si))) |img| {
+                        try imgs.append(c.temp(), img);
+                    }
+                }
+                const text_h = try renderSpans(c, doc, block.spans, rect(area.x, y, area.w, 0), area, body_px, .regular, p.text);
+                y += text_h;
+                if (imgs.items.len > 0) {
+                    if (text_h > 0) y += 6;
+                    y += try paintImageRow(c, area, y, area, imgs.items, doc_path, images);
+                }
+                if (text_h > 0 or imgs.items.len > 0) y += 8;
             },
             .blockquote, .alert => {
                 const accent = if (block.alert) |a| alertColor(p, a) else p.border_strong;
@@ -709,11 +943,15 @@ test "preprocessHtmlAlloc converts GitHub README HTML tags to Markdown and prese
         \\<div align="center">keep raw</div>
         \\```
     ;
-    const out = try preprocessHtmlAlloc(a, input);
-    defer a.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "**Kephal**") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "**使用纯 Zig 构建的原生本地多 Agent 开发工作台。**") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "[English](README.md) · **简体中文**") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "<picture") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "<div align=\"center\">keep raw</div>") != null);
+    const out_light = try preprocessHtmlAllocForTheme(a, input, false);
+    defer a.free(out_light);
+    try std.testing.expect(std.mem.indexOf(u8, out_light, "![Kephal](light.svg)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_light, "**使用纯 Zig 构建的原生本地多 Agent 开发工作台。**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_light, "[English](README.md) · **简体中文**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_light, "<picture") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out_light, "<div align=\"center\">keep raw</div>") != null);
+
+    const out_dark = try preprocessHtmlAllocForTheme(a, input, true);
+    defer a.free(out_dark);
+    try std.testing.expect(std.mem.indexOf(u8, out_dark, "![Kephal](dark.svg)") != null);
 }

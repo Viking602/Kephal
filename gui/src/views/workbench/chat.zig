@@ -533,6 +533,8 @@ pub const State = struct {
     approvals: std.ArrayList(usize) = .empty,
     async_asks: std.ArrayList(usize) = .empty,
     dismissed_async_asks: Set = .empty,
+    ask_dock_scroll: f32 = 0,
+    ask_dock_rect: b.R = .{},
     navigator: b.chat_navigator.NavState = .{},
     annotations: b.chat_annotations.AnnotationState = .{},
     live_collapsed: Set = .empty,
@@ -1598,6 +1600,22 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
         const read_res = try tools.readOutput(c.temp(), e);
         const raw_output = read_res.text;
         const tool_live = f.run != null and e.EndedAt.len == 0 and Status.from(e, true) == .running;
+        const display_path = b.fallback(read_card.stripRangeSuffix(info.target), read_path);
+        const failed_read = e.ExitCode != null and e.ExitCode.? != 0;
+        if (!failed_read and read_card.isImageRead(b.fallback(read_path, display_path), raw_output)) {
+            const raw_file = b.fallback(read_path, display_path);
+            const stripped = if (std.mem.startsWith(u8, raw_file, "file://")) blk: {
+                const rest = raw_file["file://".len..];
+                break :blk if (rest.len >= 3 and rest[0] == '/' and std.ascii.isAlphabetic(rest[1]) and rest[2] == ':') rest[1..] else rest;
+            } else raw_file;
+            const root = b.fallback(f.thread.Worktree, f.project.Path);
+            const resolved = if (stripped.len > 0 and !std.fs.path.isAbsolute(stripped) and root.len > 0)
+                try std.fs.path.join(c.temp(), &.{ root, stripped })
+            else
+                stripped;
+            const img_h = try read_card.paintReadImage(f, key, rect(r.x, r.y + height, r.w, 0), resolved, display_path, tool_live);
+            return height + img_h + bottom_pad;
+        }
         const out_key = b.keyId(key, "tool.out");
         var display = raw_output;
         var reveal: ?*const stream.StreamReveal = null;
@@ -1615,7 +1633,6 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
             display = raw_output[0..p.shown];
             reveal = revealFor(f, p, !rect(r.x, r.y + height, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty());
         }
-        const display_path = b.fallback(read_card.stripRangeSuffix(info.target), read_path);
         const card_h = try read_card.paintReadCode(f, key, rect(r.x, r.y + height, r.w, 0), .{
             .path = display_path,
             .start_line = info.read_start_line,
@@ -1914,8 +1931,6 @@ fn liveStatus(f: *b.Frame, head: b.R, standalone: bool) !void {
         const side = stream.waitFigureSide(f.s.chat_font_size);
         try stream.paintWaitFigure(c, rect(area.x, area.y + (area.h - side) / 2, side, side), f.s.stream_config.resolveEffect(.prose), !waiting, 1.0);
         label_offset = side + 10;
-    } else if (!waiting and item.phase == .streaming and f.s.stream_config.wait_figure) {
-        try stream.paintWaitFigure(c, rect(area.x + 2, area.y + (area.h - 16) / 2, 16, 16), f.s.stream_config.resolveEffect(.prose), true, 1.0);
     } else {
         const glyph: w.IconId = if (waiting) .clock else if (item.phase == .thinking) .brain else .loader;
         try b.live_shimmer.paintActivity(f, rect(area.x, area.y + (area.h - 20) / 2, 20, 20), 14, glyph, !waiting);
@@ -2398,16 +2413,24 @@ const ToolLabel = struct {
     verb_w: f32,
     state_w: f32,
     running: bool,
+    failed: bool,
 
     fn init(f: *b.Frame, info: tools.ToolInfo, status: Status, raw: []const u8, live: bool) !ToolLabel {
         const c = f.c;
         const running = live and status == .running;
+        const failed = status == .failed;
         const verb = if (running or status == .complete)
             try info.stepVerb(c.temp(), f.s.language, running)
         else
             f.s.tr(info.verb_en, info.verb_zh);
         const weight = if (running) b.weight(450) else b.weight(420);
-        const state = status.label(f.s, raw);
+        // Primary lifecycle states (completed / running / failed) are expressed
+        // directly on the row itself (verb, icon, color) to keep the trailing
+        // edge clean for edit diff deltas and auxiliary metadata.
+        const state = switch (status) {
+            .complete, .running, .failed => "",
+            else => status.label(f.s, raw),
+        };
         return .{
             .verb = verb,
             .target = if (info.category == .search and !info.listing and status == .complete) "" else info.target,
@@ -2420,8 +2443,9 @@ const ToolLabel = struct {
             },
             .weight = weight,
             .verb_w = 2 + try b.textWidth(c, verb, 12.5, weight),
-            .state_w = 4 + try b.textWidth(c, state, 12, .medium),
+            .state_w = if (state.len == 0) 0 else 4 + try b.textWidth(c, state, 12, .medium),
             .running = running,
+            .failed = failed,
         };
     }
 
@@ -2431,7 +2455,10 @@ const ToolLabel = struct {
         const y = tile.y + dy;
         const width = @min(@max(0, slots.edge - tile.x - 30), self.verb_w);
         const area = rect(tile.x + 26, y, width, tile.h);
-        const ink = b.ui.theme.withAlpha(c.palette.text_muted, alpha * c.palette.text_muted[3]);
+        const verb_base = if (self.failed) c.palette.fail_accent else if (self.running) c.palette.run_accent else c.palette.text_muted;
+        const target_base = if (self.failed) c.palette.fail_accent else c.palette.text_muted;
+        const ink = b.ui.theme.withAlpha(verb_base, alpha * verb_base[3]);
+        const target_ink = b.ui.theme.withAlpha(target_base, alpha * target_base[3]);
         {
             // Clip only the fading overhang, without re-shaping the verb
             // with an ellipsis as the file name moves into its final slot.
@@ -2445,12 +2472,14 @@ const ToolLabel = struct {
                 try b.composer.drawTnumLabel(c, area, self.verb, 12.5, self.weight, false, ink);
             }
         }
-        if (slots.target_x == null) try self.paintTarget(c, tile, slots.edge, tile.x + 30 + width, y, ink);
-        const badge = rect(tile.right() - self.state_w - 5, y, self.state_w, tile.h);
-        const clip_badge = badge.x < slots.badge_x;
-        if (clip_badge) try c.scene.pushClip(c.pixels(rect(slots.badge_x, y, tile.right() - slots.badge_x, tile.h)), 0);
-        defer if (clip_badge) c.scene.popClip() catch unreachable;
-        try c.labelWeight(badge, self.state, 12, .regular, b.ui.theme.withAlpha(self.ink, self.ink[3] * alpha), false);
+        if (slots.target_x == null) try self.paintTarget(c, tile, slots.edge, tile.x + 30 + width, y, target_ink);
+        if (self.state.len > 0) {
+            const badge = rect(tile.right() - self.state_w - 5, y, self.state_w, tile.h);
+            const clip_badge = badge.x < slots.badge_x;
+            if (clip_badge) try c.scene.pushClip(c.pixels(rect(slots.badge_x, y, tile.right() - slots.badge_x, tile.h)), 0);
+            defer if (clip_badge) c.scene.popClip() catch unreachable;
+            try c.labelWeight(badge, self.state, 12, .regular, b.ui.theme.withAlpha(self.ink, self.ink[3] * alpha), false);
+        }
     }
 
     fn paintTarget(self: ToolLabel, c: *b.C, tile: b.R, edge: f32, x: f32, y: f32, ink: w.Color) !void {
@@ -2465,41 +2494,49 @@ fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: 
     const current = try ToolLabel.init(f, info, status, raw, live);
     const old = if (p < 1) try ToolLabel.init(f, info, motion.from.status, motion.from.custom, true) else current;
     const strength = if (current.running) p else if (old.running) 1 - p else 0;
+    const failed_strength = if (current.failed) p else if (old.failed) 1 - p else 0;
     const accent = if (strength > 0) b.live_shimmer.breathInk(f, !c.scheduler.reduce_motion and b.isAnimatingRun(f, f.run)) else c.palette.run_accent;
-    const ink = b.ui.theme.mix(c.palette.icon_muted, accent, strength);
+    const base_ink = b.ui.theme.mix(c.palette.icon_muted, accent, strength);
+    const ink = b.ui.theme.mix(base_ink, c.palette.fail_accent, failed_strength);
     const size = 13.5 - 4 * p * (1 - p);
     const icon_slot = rect(tile.x + 2, tile.y + 4, 20, 20);
-    var painted_favicon = false;
-    if ((info.category == .web or info.category == .browser) and info.site_host.len > 0) {
-        if (f.s.images) |*cache| {
-            if (try cache.getFavicon(c, info.site_host)) |tex| {
-                const fav_sz: f32 = 14.0 - 3.0 * p * (1.0 - p);
-                const fav_r = b.live_shimmer.centered(icon_slot, fav_sz);
-                if (c.palette.dark) {
-                    const bg_r = b.live_shimmer.centered(icon_slot, fav_sz + 2.0);
-                    try c.border(bg_r, 4.0, b.ui.theme.rgba(255, 255, 255, 0.10), b.ui.theme.rgba(255, 255, 255, 0.14), 0.75);
+    if (current.failed) {
+        try b.live_shimmer.paintGlyph(c, .x, b.live_shimmer.centered(icon_slot, size), ink);
+    } else {
+        var painted_favicon = false;
+        if ((info.category == .web or info.category == .browser) and info.site_host.len > 0) {
+            if (f.s.images) |*cache| {
+                if (try cache.getFavicon(c, info.site_host)) |tex| {
+                    const fav_sz: f32 = 14.0 - 3.0 * p * (1.0 - p);
+                    const fav_r = b.live_shimmer.centered(icon_slot, fav_sz);
+                    if (c.palette.dark) {
+                        const bg_r = b.live_shimmer.centered(icon_slot, fav_sz + 2.0);
+                        try c.border(bg_r, 4.0, b.ui.theme.rgba(255, 255, 255, 0.10), b.ui.theme.rgba(255, 255, 255, 0.14), 0.75);
+                    }
+                    try c.scene.image(c.pixels(fav_r), 3.5 * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+                    painted_favicon = true;
                 }
-                try c.scene.image(c.pixels(fav_r), 3.5 * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
-                painted_favicon = true;
+            }
+        }
+        if (!painted_favicon) {
+            const read_file = if (info.category == .read and !current.running and !old.running) read_card.stripRangeSuffix(info.target) else "";
+            if (read_file.len > 0 and b.rich.file_icons.iconForPath(read_file) != .file_generic) {
+                try c.fileIcon(read_file, b.live_shimmer.centered(icon_slot, size));
+            } else {
+                try b.live_shimmer.paintGlyph(c, info.icon, b.live_shimmer.centered(icon_slot, size), ink);
             }
         }
     }
-    if (!painted_favicon) {
-        const read_file = if (info.category == .read and !current.running and !old.running) read_card.stripRangeSuffix(info.target) else "";
-        if (read_file.len > 0 and b.rich.file_icons.iconForPath(read_file) != .file_generic) {
-            try c.fileIcon(read_file, b.live_shimmer.centered(icon_slot, size));
-        } else {
-            try b.live_shimmer.paintGlyph(c, info.icon, b.live_shimmer.centered(icon_slot, size), ink);
-        }
-    }
 
-    const badge_x = tile.right() - ToolLabel.slotWidth(old.state_w, current.state_w, p) - 5;
+    const badge_w = ToolLabel.slotWidth(old.state_w, current.state_w, p);
+    const badge_x = tile.right() - badge_w - 5;
     var edge = badge_x;
-    if (info.category == .edit) {
+    if (info.category == .edit and !current.failed) {
         const moving = (current.running or old.running) and !c.scheduler.reduce_motion and motionAllowed(f);
         const add = if (moving) try liveDelta(c, b.keyId(key, "add"), info.diff_add) else info.diff_add;
         const del = if (moving) try liveDelta(c, b.keyId(key, "del"), info.diff_del) else info.diff_del;
-        edge = try diffs.deltas(c, edge - 5, tile.y + 6, add, del);
+        const delta_right = if (badge_w > 0) edge - 5 else tile.right() - 8;
+        edge = try diffs.deltas(c, delta_right, tile.y + 6, add, del);
     }
 
     // Keep the command/file on one baseline. Only completed searches fold
@@ -2513,7 +2550,10 @@ fn paintToolStatus(f: *b.Frame, key: u64, tile: b.R, motion: *ToolMotion, info: 
     if (p < 1 and !motion.reversed) try old.paint(f, key, tile, slots, 1 - p, -slide * p);
     try current.paint(f, key, tile, slots, p, slide * (1 - p));
     if (p < 1 and motion.reversed) try old.paint(f, key, tile, slots, 1 - p, -slide * p);
-    if (slots.target_x) |x| try current.paintTarget(c, tile, edge, x, tile.y, c.palette.text_muted);
+    if (slots.target_x) |x| {
+        const shared_target_ink = b.ui.theme.mix(c.palette.text_muted, c.palette.fail_accent, failed_strength);
+        try current.paintTarget(c, tile, edge, x, tile.y, shared_target_ink);
+    }
 }
 
 fn liveDelta(c: *b.C, key: u64, count: usize) !usize {
@@ -4464,8 +4504,8 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     }
     const failed_run = failedRunFor(f);
     const has_recovery = failed_run != null and !(total > 0 and s.segments.items[total - 1].start < entries.len and b.same(entries[s.segments.items[total - 1].start].Kind, "result"));
-    const approval_end = total + s.approvals.items.len;
-    const async_end = approval_end + s.async_asks.items.len;
+    const approval_end = total;
+    const async_end = total;
     const recovery_end = async_end + @as(usize, @intFromBool(has_recovery));
     const now_end = recovery_end + @as(usize, @intFromBool(s.show_now));
     const q_rows = queueRowCount(s);
@@ -4639,17 +4679,6 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             h += try attachments(f, b.keyId(key, "attachments"), rect(r.x, r.y + h, r.w, 0), files, false, true);
         };
         if (!b.chat_navigator.isSelfHighlightedRow(segment.kind, e)) try b.chat_navigator.paintArrivalHighlight(f, key, rect(r.x, r.y, r.w, h));
-    } else if (i < approval_end) {
-        h = try ask_card.paintApproval(f, &s.ask, r, f.snap.Approvals.?[s.approvals.items[i - total]]);
-    } else if (i < async_end) {
-        const ae = entries[s.async_asks.items[i - approval_end]];
-        const res = try ask_card.paintAsyncEvent(f, &s.ask, r, ae);
-        h = res.height;
-        if (res.dismissed) {
-            try s.dismissed_async_asks.put(f.s.allocator, asyncDismissKey(f.store.active_thread, ae), {});
-            s.revision = null;
-            c.requestFrame();
-        }
     } else if (has_recovery and i < recovery_end) {
         const fr = failed_run.?;
         h = try paintRecoveryBar(f, b.keyId(b.id("chat.recovery"), fr.ID), r, fr.ID, fr.State, fr.Detail);
@@ -5153,6 +5182,8 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.dock_drag = null;
         s.segments.clearRetainingCapacity();
         s.async_asks.clearRetainingCapacity();
+        s.ask_dock_scroll = 0;
+        s.ask_dock_rect = .{};
         s.queued_runs.clearRetainingCapacity();
         s.queued_revision = null;
         s.queue_collapsed = false;
@@ -5809,10 +5840,11 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     const failed_run = failedRunFor(f);
     const has_recovery = failed_run != null and !(s.segments.items.len > 0 and s.segments.items[s.segments.items.len - 1].start < f.store.timeline.len and b.same(f.store.timeline[s.segments.items[s.segments.items.len - 1].start].Kind, "result"));
     const q_rows = queueRowCount(s);
-    const count = s.segments.items.len + s.approvals.items.len + s.async_asks.items.len + @as(usize, @intFromBool(has_recovery)) + @as(usize, @intFromBool(s.show_now)) + q_rows;
+    const count = s.segments.items.len + @as(usize, @intFromBool(has_recovery)) + @as(usize, @intFromBool(s.show_now)) + q_rows;
+    const has_docked_asks = s.approvals.items.len > 0 or s.async_asks.items.len > 0;
 
     // Centered New Session Canvas uses the full pane around the centered composer dock.
-    if (count == 0 and !f.store.has_older and b.composer.isNewSessionCanvas(f)) {
+    if (count == 0 and !has_docked_asks and !f.store.has_older and b.composer.isNewSessionCanvas(f)) {
         s.shapes.begin(c.serial);
         s.rows_painted = 0;
         s.paint_offset = 0;
@@ -5834,13 +5866,13 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
     if (count == 0 and !f.store.has_older) {
         try s.list.setItemCount(0);
         s.row_keys.clearRetainingCapacity();
-        if (!f.store.timeline_pending) {
+        if (!has_docked_asks and !f.store.timeline_pending) {
             try welcome(f, r);
         }
     } else {
         const total = s.segments.items.len;
-        const approval_end = total + s.approvals.items.len;
-        const async_end = approval_end + s.async_asks.items.len;
+        const approval_end = total;
+        const async_end = total;
         const recovery_end = async_end + @as(usize, @intFromBool(has_recovery));
         const now_end = recovery_end + @as(usize, @intFromBool(s.show_now));
         const queue_end = now_end + q_rows;
@@ -6024,3 +6056,112 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
         if (s.reasoning_sources.fetchRemove(victim)) |source| f.s.allocator.free(source.value.bytes);
     }
 }
+
+pub fn askDockHeight(f: *b.Frame, width: f32, max_h: f32) !f32 {
+    const s = &f.s.timeline;
+    const total_cards = s.approvals.items.len + s.async_asks.items.len;
+    if (total_cards == 0 or width <= 1 or max_h <= 1) {
+        s.ask_dock_rect = .{};
+        s.ask_dock_scroll = 0;
+        return 0;
+    }
+    var total_h: f32 = 0;
+    var count: usize = 0;
+    if (f.snap.Approvals) |all_approvals| {
+        for (s.approvals.items) |idx| {
+            if (idx >= all_approvals.len) continue;
+            const ch = try ask_card.measureApproval(f, &s.ask, width, all_approvals[idx]);
+            if (ch > 0) {
+                if (count > 0) total_h += 8;
+                total_h += ch;
+                count += 1;
+            }
+        }
+    }
+    const entries = f.store.timeline;
+    for (s.async_asks.items) |ei| {
+        if (ei >= entries.len) continue;
+        const ch = try ask_card.measureAsyncEvent(f, &s.ask, width, entries[ei]);
+        if (ch > 0) {
+            if (count > 0) total_h += 8;
+            total_h += ch;
+            count += 1;
+        }
+    }
+    if (count == 0) {
+        s.ask_dock_rect = .{};
+        s.ask_dock_scroll = 0;
+        return 0;
+    }
+    return @min(total_h, max_h);
+}
+
+/// Paint pending approvals and `ask_user` cards anchored to the bottom of the chat pane
+/// directly above the composer with true Liquid Glass refraction over the scrolling feed.
+pub fn paintAskDock(f: *b.Frame, dock_rect: b.R) !void {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const total_cards = s.approvals.items.len + s.async_asks.items.len;
+    if (total_cards == 0 or dock_rect.isEmpty()) {
+        s.ask_dock_rect = .{};
+        s.ask_dock_scroll = 0;
+        return;
+    }
+    s.ask_dock_rect = dock_rect;
+    const total_h = try askDockHeight(f, dock_rect.w, 1e6);
+    if (total_h <= 0) return;
+
+    const dock_id = b.id("chat.ask_dock");
+    try c.region(dock_id, dock_rect, false, .default);
+    const max_scroll = @max(@as(f32, 0), total_h - dock_rect.h);
+    if (max_scroll > 0.5) {
+        for (c.events.items) |ev| {
+            if (ev.input == .scroll and dock_rect.contains(ev.input.scroll.at)) {
+                s.ask_dock_scroll = std.math.clamp(s.ask_dock_scroll + ev.input.scroll.dy, 0, max_scroll);
+                c.requestFrame();
+            }
+        }
+    }
+    s.ask_dock_scroll = std.math.clamp(s.ask_dock_scroll, 0, max_scroll);
+
+    const clipped = max_scroll > 0.5;
+    const old_clip = c.layer.clip;
+    const old_hit_clip = c.layer.hit_clip;
+    if (clipped) {
+        c.layer.clip = old_clip.intersect(dock_rect);
+        c.layer.hit_clip = c.layer.hitClip().intersect(dock_rect);
+        try c.scene.pushClip(c.pixels(dock_rect), 14 * c.scale);
+    }
+    defer if (clipped) {
+        c.scene.popClip() catch unreachable;
+        c.layer.clip = old_clip;
+        c.layer.hit_clip = old_hit_clip;
+    };
+
+    var y = if (clipped) dock_rect.y - s.ask_dock_scroll else dock_rect.bottom() - total_h;
+    var painted: usize = 0;
+    if (f.snap.Approvals) |all_approvals| {
+        for (s.approvals.items) |idx| {
+            if (idx >= all_approvals.len) continue;
+            if (painted > 0) y += 8;
+            const h = try ask_card.paintApproval(f, &s.ask, rect(dock_rect.x, y, dock_rect.w, 0), all_approvals[idx]);
+            y += h;
+            painted += 1;
+        }
+    }
+    const entries = f.store.timeline;
+    for (s.async_asks.items) |ei| {
+        if (ei >= entries.len) continue;
+        const ae = entries[ei];
+        if (painted > 0) y += 8;
+        const res = try ask_card.paintAsyncEvent(f, &s.ask, rect(dock_rect.x, y, dock_rect.w, 0), ae);
+        y += res.height;
+        painted += 1;
+        if (res.dismissed) {
+            try s.dismissed_async_asks.put(f.s.allocator, asyncDismissKey(f.store.active_thread, ae), {});
+            s.revision = null;
+            c.requestFrame();
+        }
+    }
+}
+

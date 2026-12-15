@@ -38,6 +38,7 @@ const DecodedResult = struct {
     size_bytes: i64 = 0,
     is_svg: bool = false,
     pixels: []u8 = &.{},
+    svg_texts: []const b.rich.svg.TextRun = &.{},
     width: u32 = 0,
     height: u32 = 0,
     original_width: u32 = 0,
@@ -46,6 +47,7 @@ const DecodedResult = struct {
     fn deinit(self: *DecodedResult, a: std.mem.Allocator) void {
         a.free(self.path);
         if (self.pixels.len > 0) a.free(self.pixels);
+        b.rich.svg.freeTextRuns(a, self.svg_texts);
     }
 };
 
@@ -91,7 +93,21 @@ fn svgSize(bytes: []const u8) [2]u32 {
     return .{ @intFromFloat(std.math.clamp(@round(w), 1, std.math.maxInt(u32))), @intFromFloat(std.math.clamp(@round(h), 1, std.math.maxInt(u32))) };
 }
 
-fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, size: ImageSize) !struct { pixels: []u8, width: u32, height: u32, original_width: u32, original_height: u32, is_svg: bool } {
+fn compositeSvgTexts(c: *b.C, pixels: []u8, w: u32, h: u32, runs: []const b.rich.svg.TextRun) void {
+    for (runs) |run| {
+        const anchor: b.ui.text.Engine.CompositeAnchor = switch (run.anchor) {
+            .start => .start,
+            .middle => .middle,
+            .end => .end,
+        };
+        c.text.compositeIntoRgba(pixels, w, h, run.text, .{
+            .px = run.px,
+            .weight = if (run.bold) .bold else .medium,
+        }, run.x, run.y, anchor, run.color);
+    }
+}
+
+fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, size: ImageSize) !struct { pixels: []u8, svg_texts: []const b.rich.svg.TextRun = &.{}, width: u32, height: u32, original_width: u32, original_height: u32, is_svg: bool } {
     const header = std.mem.trimStart(u8, bytes[0..@min(256, bytes.len)], " \t\r\n");
     if (isSvgPath(path) or std.mem.startsWith(u8, header, "<svg") or (std.mem.startsWith(u8, header, "<?xml") and std.mem.indexOf(u8, header, "<svg") != null)) {
         const px: u16 = if (size == .thumbnail) 256 else 1024;
@@ -100,8 +116,11 @@ fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, si
         const width: u16 = @intFromFloat(@max(1, @round(b.num(natural[0]) * factor)));
         const height: u16 = @intFromFloat(@max(1, @round(b.num(natural[1]) * factor)));
         const rgba = try b.rich.svg.rasterizeRgba(a, bytes, width, height, .{ 255, 255, 255, 255 }, true);
+        errdefer a.free(rgba);
+        const texts = b.rich.svg.extractTextRuns(a, bytes, width, height, .{ 255, 255, 255, 255 }, true) catch &.{};
         return .{
             .pixels = rgba,
+            .svg_texts = texts,
             .width = width,
             .height = height,
             .original_width = natural[0],
@@ -202,6 +221,7 @@ const AsyncDecoder = struct {
                 res.size_bytes = @intCast(bytes.len);
                 res.is_svg = img.is_svg;
                 res.pixels = img.pixels;
+                res.svg_texts = img.svg_texts;
                 res.width = img.width;
                 res.height = img.height;
                 res.original_width = img.original_width;
@@ -331,6 +351,7 @@ pub const ImageCache = struct {
                 entry.retry_after = c.now + 5;
                 continue;
             }
+            if (item.svg_texts.len > 0) compositeSvgTexts(c, item.pixels, item.width, item.height, item.svg_texts);
             if (r.cb == null) r.begin() catch {
                 entry.retry_after = c.now + 2;
                 continue;
@@ -351,6 +372,11 @@ pub const ImageCache = struct {
                 .size_bytes = item.size_bytes,
             });
         }
+    }
+
+    pub fn isInFlight(self: *const ImageCache, path: []const u8, size: ImageSize) bool {
+        const entry = self.entries.getPtr(path) orelse return false;
+        return entry.in_flight[@backingInt(size)];
     }
 
     pub fn get(self: *ImageCache, c: *b.C, path: []const u8, size: ImageSize) !?Texture {
@@ -410,6 +436,8 @@ pub const ImageCache = struct {
             },
         };
         defer self.allocator.free(img.pixels);
+        defer b.rich.svg.freeTextRuns(self.allocator, img.svg_texts);
+        if (img.svg_texts.len > 0) compositeSvgTexts(c, img.pixels, img.width, img.height, img.svg_texts);
         if (r.cb == null) try r.begin();
         const handle = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
         const tex = Texture{
@@ -440,6 +468,8 @@ pub const ImageCache = struct {
         const key = std.fmt.bufPrint(&key_buf, "favicon://{s}", .{host}) catch return null;
         const img = try decodeFileBytes(self.allocator, key, bytes, .thumbnail);
         defer self.allocator.free(img.pixels);
+        defer b.rich.svg.freeTextRuns(self.allocator, img.svg_texts);
+        if (img.svg_texts.len > 0) compositeSvgTexts(c, img.pixels, img.width, img.height, img.svg_texts);
         if (r.cb == null) try r.begin();
         const handle = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
         const entry = self.entries.getPtr(key) orelse fresh: {
